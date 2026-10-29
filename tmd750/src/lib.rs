@@ -11,7 +11,7 @@ pub use error::{
     AckStage, CommandName, Error, FileError, McpError, McpWriteOperation, ProtocolError,
     ReplyField, ReplyFieldError, SchemaError, SettingName, TimeoutOperation, ValidationError,
 };
-pub use file::{FileLayout, RadioConfig};
+pub use file::{D750Export, ExportLayout, FileLayout, RadioConfig, UncapturedFill};
 pub use memory::{ChannelAccess, MemoryImage, PatchPlanner, PatchSet, TerminalGatewayRoute};
 pub use radio::backup::{McpBackupOutcome, McpBackupReport, McpBackupStage};
 pub use radio::menu::{

@@ -107,6 +107,7 @@
 
 ## API contracts
 
+- `file::D750Export` is the one place unread image bytes get a fill, and it names the fill; its byte-0 type code is pinned for `K,2,1` only.
 - `McpSession::exit` is the only exit API: one `E`/ACK, then no baud change,
   reconnect, retry or CAT on that handle; the caller closes and drops it.
 - Exit retires the handle's protocol state, so further managed traffic returns
@@ -190,6 +191,7 @@ manifest with the TM-D750 command in `mcp-d75-extract/AGENTS.md`.
 
 ## Testing
 
+- Fixture pages added beside `menu_regions()` must not overlap them: `Configuration::from_pages` returns `PageOverlap`.
 - `MockTransport` scripting: one `expect(write, reply)` per `write()` call, in
   order. The session sends a write header and its data as ONE write, so script
   the concatenated frame. A queued reply is delivered in as many `read()`

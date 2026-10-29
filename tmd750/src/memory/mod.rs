@@ -27,7 +27,9 @@
 //!   [`mic_e::MicETypeCodeTables`]; a PM slot's VFO memory with
 //!   [`vfo::VfoMemory`]; the DTMF and `EchoLink` memories with
 //!   [`dtmf::DtmfMemories`]; the GPS position memory with
-//!   [`position::PositionMemory`].
+//!   [`position::PositionMemory`]; the D-STAR RX history and the positions
+//!   its calls carried with [`rx_history::RxHistory`], from a `.d750` file or
+//!   a capture that read them, which a standard backup never does.
 //! - Store and clear memory channels, the priority channel included, with
 //!   [`MemoryChannelPlan`]; regroup them with [`ChannelGroupPlan`].
 //! - Restore a whole captured configuration with [`restore::RestorePlan`].
@@ -100,6 +102,7 @@ mod my_callsigns;
 pub mod position;
 pub mod repeater_list;
 pub mod restore;
+pub mod rx_history;
 pub mod schema;
 mod stored_text;
 mod terminal;

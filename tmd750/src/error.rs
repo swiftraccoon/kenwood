@@ -859,4 +859,31 @@ pub enum FileError {
         /// The unchanged radio-type payload that could not be represented.
         payload: String,
     },
+    /// A firmware version whose `V`-prefixed form overruns the eight bytes
+    /// from header offset 8 of a newly constructed radio-export header.
+    #[error(
+        "cannot construct a radio-export header from firmware {payload:?}: V and the version must fit the eight bytes at offset 8"
+    )]
+    UnsupportedFirmware {
+        /// The unchanged firmware version.
+        payload: String,
+    },
+    /// The radio type has no pinned value for image byte 0 of an exported file.
+    #[error(
+        "radio type {payload:?} has no pinned .d750 image type code; only K,2,1 (code 0x02) is established"
+    )]
+    UnknownImageTypeCode {
+        /// The unchanged radio-type payload.
+        payload: String,
+    },
+    /// An export needs every standard page, and this region was not captured.
+    #[error(
+        "standard region {start}..{end} was not captured; a .d750 export needs every standard page"
+    )]
+    IncompleteStandardCoverage {
+        /// First byte of the uncaptured standard region.
+        start: u32,
+        /// One past its last byte.
+        end: u32,
+    },
 }

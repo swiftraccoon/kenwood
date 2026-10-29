@@ -124,10 +124,12 @@ impl RestorePlan {
     /// Plan restoring the standard schedule's bytes of a `.d750` file onto a
     /// radio holding `current`.
     ///
-    /// The file carries no firmware, so its bytes take `current`'s identity
-    /// once the header's radio-type bytes equal `current`'s radio type
-    /// without its separators; every other rule is [`Self::new`]'s. Bytes
-    /// outside the standard schedule are not read.
+    /// The header's radio-type bytes must equal `current`'s radio type
+    /// without its separators. Its version marker at offset 8, the official
+    /// program's version or, in the radio's own export, the radio's firmware
+    /// version, is not compared, so the file's bytes take `current`'s
+    /// identity; every other rule is [`Self::new`]'s. Bytes outside the
+    /// standard schedule are not read.
     ///
     /// # Errors
     ///

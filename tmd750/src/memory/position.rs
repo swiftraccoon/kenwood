@@ -190,7 +190,10 @@ impl fmt::Display for PositionTime {
 }
 
 /// An APRS symbol: the table identifier and the symbol code, each a graphic
-/// ASCII byte, record bytes 28 and 29.
+/// ASCII byte.
+///
+/// A position memory record stores it in bytes 28 and 29, a received
+/// position ([`crate::memory::rx_history::RxPosition`]) in bytes 50 and 51.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PositionSymbol {
     table: u8,

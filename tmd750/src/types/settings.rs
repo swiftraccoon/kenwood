@@ -1217,8 +1217,9 @@ impl fmt::Display for TncState {
     }
 }
 
-/// The radio's clock as `RT` reports it: twelve digits `YYMMDDHHMMSS` in
-/// the radio's local time, with the year counted from 2000.
+/// The radio's clock in its local time, with the year counted from 2000:
+/// `RT` reports it as twelve digits `YYMMDDHHMMSS`, and an RX history record
+/// ([`crate::memory::rx_history`]) stores it as six binary bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClockComponents {
     /// Full year, 2000 through 2099.
@@ -1235,7 +1236,8 @@ pub struct ClockComponents {
     pub second: u8,
 }
 
-/// A checked CAT clock value with an actual Gregorian date in 2000..=2099.
+/// A checked clock value with an actual Gregorian date in 2000..=2099, as
+/// `RT` reports and an RX history record stores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RealTimeClock(ClockComponents);
 
