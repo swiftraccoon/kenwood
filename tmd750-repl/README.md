@@ -301,11 +301,14 @@ and contain every standard page in order with exact addresses and lengths.
 Native Bluetooth backups use their separate schema described above. They are
 accepted for offline inspection and previews, not by USB write workflows.
 
-This is a standard-region backup, not a full memory dump or a restorable `.d750`
-file. The official application seeds omitted bytes from its current model;
-knowing the file header does not justify filling those gaps with guessed values.
-A compatible export still needs a validated matching template. Keep captures
-private: they can contain callsigns, messages, and other personal settings.
+This is a standard-region backup, not a full memory dump. `mcp export d750`
+writes a `.d750` file for it in the official program's full layout or the
+radio's short one (see Export a `.d750` file below): every captured page at
+its address, the layout's normalization of the first image bytes, and an
+explicit fill for the bytes the backup did not read. The official application
+seeds those bytes from its current model instead, and no exported file has
+been opened by it. Keep captures private: they can contain callsigns,
+messages, and other personal settings.
 
 ### General keyboard menu control
 
@@ -992,6 +995,74 @@ may remove CAT/MCP access on the selected interface, so do not assume that
 activation can be followed by another backup on that port. Protocol handoff,
 return to CAT, and restoration are not validated on hardware.
 
+## Export a `.d750` file
+
+`mcp export d750` writes a standard backup as a `.d750` file offline; it
+never enumerates or opens an endpoint and never overwrites an existing file.
+`--layout program`, the default, writes the 1,929,728-byte file the official
+program saves, with its save normalization of the first eight image bytes:
+the radio type's image code at byte 0 and `0xFF` at bytes 1 to 7.
+`--layout radio` writes the 393,472-byte file the radio's Menu 800 exports to
+its microSD card: the radio's header, which carries the backup's firmware
+version at offset 8, the image up to address 393216, and `0xFF` at image
+bytes 0 to 5. Either file holds every captured page at its address, the
+position-memory pages too when the backup has them, and the `--fill` value,
+`erased` (`0xFF`, the default) or `zero`, in every other byte the backup did
+not read. `--startup-screen FILE` places a raw capture of the startup-screen
+area, exactly 1,536,000 bytes for image addresses 393216..1929216, in the
+program layout; the radio layout ends before the area and refuses the option.
+The command prints the uncaptured regions the fill wrote. The official program
+seeds those bytes from its current model instead, and no exported file has
+been opened by it; the radio's own export holds its stored values there, and
+loading an exported file on the radio is unverified.
+`mcp restore preview --from-file` reads either layout's standard bytes back.
+
+```bash
+cargo run -p tmd750-repl -- mcp export d750 \
+  --backup backup-01/report.json --out program.d750 --fill zero
+cargo run -p tmd750-repl -- mcp export d750 --layout radio \
+  --backup backup-01/report.json --out radio.d750
+```
+
+## Export the callsign and hotspot lists
+
+`mcp export callsign-list` and `mcp export hotspot-list` write a standard
+backup's D-STAR callsign list or hotspot list offline as the file the radio's
+Menu 803 or 804 writes to its microSD card: UTF-16LE text after the
+byte-order mark `FF FE`, every line ended by CR LF, a header line and one
+tab-separated row per entry in display order. Neither enumerates or opens an
+endpoint, and an existing file is never overwritten. An empty list is the
+radio's own export byte for byte. A callsign list row is the entry's name,
+callsign and memo. A hotspot list row spells the record's fields as the
+radio's repeater list export does; a record whose bytes without a column hold
+values no exported record held is refused, as is a field holding a double
+quote, and nothing is written. The radio has exported no populated hotspot
+list, so a written hotspot row is unverified.
+
+```bash
+cargo run -p tmd750-repl -- mcp export callsign-list \
+  --backup backup-01/report.json --out callsign.tsv
+cargo run -p tmd750-repl -- mcp export hotspot-list \
+  --backup backup-01/report.json --out hotspot.tsv
+```
+
+## D-STAR RX history
+
+`mcp dstar-history list` prints the D-STAR RX history, up to 100 calls the
+radio received in DV or DR mode, in slot order: each record's reception time
+on the radio's clock, MY callsign and suffix, UR, RPT1 and RPT2 callsigns and
+message. A record whose call carried a position is followed by a line with its
+Maidenhead locator, its latitude and longitude in degrees and minutes without
+a sign, its APRS symbol and its text. `--file` reads a `.d750` file of either
+layout, such as the one Menu 800 writes to the microSD card. `--backup` reads
+a backup report and fails with the history's uncovered byte range for a
+standard backup, which never reads those pages. The command is offline and
+never enumerates or opens an endpoint.
+
+```bash
+cargo run -p tmd750-repl -- mcp dstar-history list --file radio.d750
+```
+
 ## Restore a configuration backup
 
 `mcp restore preview` and `mcp restore apply` restore one standard backup,
@@ -1527,8 +1598,10 @@ Startup-only workflows are described above:
   capture directories.
 - `mcp reentry-probe` runs one read-only MCP session pair with Gateway Off and
   passive macOS serial-registry observation.
-- `mcp text list|show|preview` and `mcp terminal preflight` work offline without
-  enumerating or opening a radio endpoint.
+- `mcp text list|show|preview`, `mcp terminal preflight`,
+  `mcp export d750 --layout program|radio`,
+  `mcp export callsign-list|hotspot-list` and `mcp dstar-history list` work
+  offline without enumerating or opening a radio endpoint.
 - `mcp menu list|describe|show|preview` discovers and inspects registered fields
   offline. `mcp menu apply` uses the ordinary scalar policy, an explicit
   endpoint (`--port`, or `--bluetooth` with a native backup of that radio), a

@@ -2,6 +2,8 @@
 
 ## Rules
 
+- A new `mcp` subcommand adds its variant plus arms in `McpCommand::validate_endpoint_selection` (offline commands return `Ok(())`), `run_offline` (offline commands return `Some`) and the exhaustive `run` match; `prepare_native_write` has a wildcard.
+- `transcript.jsonl` events carry `"bytes":[82,0,0,8,40]` with no spaces; filter on `write_requested` when scanning for host requests, because `read_completed` chunks can look like headers.
 - No direct or transitive `kenwood-thd75` dependency.
   `tests/dependency_seam.rs` rejects another model's source imports and
   manifest ownership.

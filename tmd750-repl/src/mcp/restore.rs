@@ -71,7 +71,7 @@ enum Source<'a> {
 }
 
 /// Read a `.d750` file of at most a full file's length.
-fn read_d750(path: &Path) -> AppResult<RadioConfig> {
+pub(super) fn read_d750(path: &Path) -> AppResult<RadioConfig> {
     let unreadable = |error: std::io::Error| {
         CommandError(format!("{} could not be read: {error}", path.display()))
     };

@@ -111,7 +111,9 @@ fn ends_page() -> AppResult<Region> {
 }
 
 /// The list decoded from a backup that captured its slots and ends.
-fn captured(snapshot: &Snapshot) -> AppResult<(CallsignList, &kenwood_tmd750::MemoryImage)> {
+pub(super) fn captured(
+    snapshot: &Snapshot,
+) -> AppResult<(CallsignList, &kenwood_tmd750::MemoryImage)> {
     let _table = snapshot.image_covering(table()?)?;
     let image = snapshot.image_covering(ends_page()?)?;
     Ok((CallsignList::read(image)?, image))

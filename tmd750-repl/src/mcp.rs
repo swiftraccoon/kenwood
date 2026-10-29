@@ -30,9 +30,11 @@ mod callsign_list;
 mod channel_groups;
 mod channel_names;
 mod channels;
+mod dstar_history;
 mod dtmf;
 #[cfg(test)]
 mod eligibility_tests;
+mod export;
 pub(crate) mod fixed;
 mod group_names;
 mod link;
@@ -107,6 +109,12 @@ pub(crate) enum McpCommand {
     GroupNames(group_names::GroupNamesRequest),
     /// Preview restoring a backup offline, or write it in one session.
     Restore(restore::RestoreRequest),
+    /// Write a backup's `.d750` file in the program's or the radio's layout,
+    /// or the radio's callsign or hotspot list file, offline.
+    Export(export::ExportRequest),
+    /// List the D-STAR RX history of a `.d750` file or a backup, with the
+    /// positions its calls carried, offline.
+    DstarHistory(dstar_history::DstarHistoryRequest),
 }
 
 impl McpCommand {
@@ -130,7 +138,7 @@ impl McpCommand {
             Self::GroupNames(request) => request.validate_endpoint_selection(explicit_port),
             Self::Restore(request) => request.validate_endpoint_selection(explicit_port),
             Self::Channels(request) => request.validate_endpoint_selection(explicit_port),
-            Self::Terminal(_) => Ok(()),
+            Self::Terminal(_) | Self::Export(_) | Self::DstarHistory(_) => Ok(()),
             Self::Probe(_) | Self::Backup(_) | Self::ReentryProbe(_) if explicit_port => Ok(()),
             Self::Probe(_) => Err(Box::new(crate::CommandError(
                 "mcp probe requires an explicit --port before mcp; USB paths are not physical radio identities"
@@ -166,6 +174,8 @@ pub(crate) fn run_offline(request: &McpCommand) -> Option<AppResult<()>> {
         McpCommand::GroupNames(request) => group_names::run_offline(request),
         McpCommand::Restore(request) => restore::run_offline(request),
         McpCommand::Channels(request) => channels::run_offline(request),
+        McpCommand::Export(request) => Some(export::run(request)),
+        McpCommand::DstarHistory(request) => Some(dstar_history::run(request)),
         McpCommand::Terminal(request) => Some(terminal::run(request)),
         McpCommand::Probe(_) | McpCommand::ReentryProbe(_) | McpCommand::Backup(_) => None,
     }
@@ -448,6 +458,8 @@ pub(crate) async fn run(
         McpCommand::GroupNames(request) => group_names::run_selected(endpoint, baud, request).await,
         McpCommand::Restore(request) => restore::run_selected(endpoint, baud, request).await,
         McpCommand::Channels(request) => channels::run_selected(endpoint, baud, request).await,
+        McpCommand::Export(request) => export::run(request),
+        McpCommand::DstarHistory(request) => dstar_history::run(request),
         McpCommand::Terminal(request) => terminal::run(request),
     }
 }
