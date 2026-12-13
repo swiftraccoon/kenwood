@@ -25,7 +25,7 @@ const GUIDANCE_INPUT_CAPACITY: u64 = 1024;
 #[derive(Parser, Debug)]
 #[command(version, about)]
 struct Cli {
-    /// Serial port path; omission discovers one USB port, then native Bluetooth.
+    /// Serial path or macOS/Linux Bluetooth address. Omission prefers USB.
     #[arg(short, long)]
     port: Option<String>,
     /// Nonzero serial CAT baud rate.

@@ -16,12 +16,19 @@ The baud rate must be nonzero. Omit `--port` to discover one USB serial port;
 multiple matches require explicit selection. With no USB port, macOS selects
 the paired Bluetooth display name `TH-D75` through the native transport, which
 rejects ambiguous names. Other platforms discover one Bluetooth serial port.
-An explicit `--port` always names a serial port.
+On macOS and Linux, `--port 00-11-22-33-44-55` selects an exact Bluetooth
+address. Direct Linux RFCOMM uses channel 2. Each open waits for the kernel
+to confirm the connection and retries a busy socket once after one second
+within the same 20-second deadline.
+On Linux and Windows, prefix an opaque Bluetooth serial path with
+`bluetooth:` (for example `--port bluetooth:COM7`) to force the SPP preset.
+Use USB control to switch Bluetooth off.
 
 Initial connection reads the CAT model and serial identity before enabling
 auto-information. Reconnect closes the previous connection, searches the
-original endpoint and available USB paths, and compares the original CAT
-serial before sending state-changing commands. Native Bluetooth reconnect uses
+original USB endpoint and available USB paths, and compares the original CAT
+serial number and model code before sending state-changing commands.
+Serial Bluetooth retains its path and preset. Native Bluetooth reconnect uses
 the exact opened address. A failed connection close stops replacement attempts.
 Unproved binary links are refused rather than receiving a mode-changing recovery
 preamble. `--exit-terminal-mode` offers Menu 650 guidance after the corresponding

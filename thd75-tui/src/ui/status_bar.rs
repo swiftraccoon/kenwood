@@ -23,9 +23,9 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, area: Rect) {
     }
 
     // Firmware
-    if !app.state.firmware_version.is_empty() {
+    if let Some(version) = &app.state.firmware_version {
         spans.push(Span::styled(
-            format!("FW:{} ", app.state.firmware_version),
+            format!("FW:{version} "),
             Style::default().fg(Color::DarkGray),
         ));
     }

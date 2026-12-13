@@ -9,7 +9,7 @@ Terminal dashboard with one retained radio task and one joined keyboard reader.
   meter/busy values.
 - Missing CAT observations stay `None`. A relative edit must refuse an
   unavailable current value; never choose an Off, zero or first-enum fallback.
-- Keep the proven CAT serial across USB re-enumeration. Close the previous
+- Keep the proven CAT serial and model code across USB re-enumeration. Close the previous
   connection before opening candidates; identify each candidate with read-only
   ID/AE before AI or writes. Native Bluetooth retains the exact opened address.
   A failed close stops replacement. Never send a recovery preamble to an

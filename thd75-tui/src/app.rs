@@ -752,7 +752,7 @@ pub(crate) struct RadioState {
     pub vox_gain: Option<VoxGain>,
     pub vox_delay: Option<VoxDelay>,
     pub af_gain: Option<AfGainLevel>,
-    pub firmware_version: String,
+    pub firmware_version: Option<kenwood_thd75::FirmwareIdentity>,
     pub radio_type: String,
     pub gps_settings: Option<GpsSettings>,
     /// Validated, nonempty NMEA sentence selection.
@@ -871,7 +871,7 @@ pub(crate) enum Message {
     Status(String),
     /// Connection metadata, separate from periodically unavailable observations.
     RadioIdentity {
-        firmware_version: String,
+        firmware_version: Option<kenwood_thd75::FirmwareIdentity>,
         radio_type: String,
     },
     /// The sole terminal input thread failed; stop the dashboard.
@@ -1091,7 +1091,7 @@ impl App {
             }
             Message::Key(key) => self.handle_key(key),
             Message::RadioUpdate(mut state) => {
-                state.firmware_version = std::mem::take(&mut self.state.firmware_version);
+                state.firmware_version = self.state.firmware_version.take();
                 state.radio_type = std::mem::take(&mut self.state.radio_type);
                 self.state = state;
                 self.connected = true;
@@ -3491,7 +3491,7 @@ mod tests {
     -> TestResult {
         let mut app = App::with_cache_path(String::new(), None);
         assert!(app.update(Message::RadioIdentity {
-            firmware_version: "1.03".to_owned(),
+            firmware_version: Some(kenwood_thd75::FirmwareIdentity::new("1.03")?),
             radio_type: "TH-D75A".to_owned()
         }));
         let initial = RadioState {
@@ -3507,7 +3507,8 @@ mod tests {
         assert!(app.update(Message::RadioUpdate(RadioState::default())));
 
         assert_eq!(
-            app.state.firmware_version, "1.03",
+            app.state.firmware_version,
+            Some(kenwood_thd75::FirmwareIdentity::new("1.03")?),
             "firmware version must survive a poll that omits it"
         );
         assert_eq!(

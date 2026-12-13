@@ -180,7 +180,17 @@ fn render_settings_list(
             .fg(Color::Yellow)
             .add_modifier(Modifier::BOLD),
     )));
-    lines.push(kv(" Firmware", &s.firmware_version));
+    if let Some(version) = &s.firmware_version {
+        lines.push(kv(" Firmware", version.as_str()));
+        let profile = match kenwood_thd75::FirmwareProfile::from_identity(version) {
+            kenwood_thd75::FirmwareProfile::StandardCat => "Standard CAT",
+            kenwood_thd75::FirmwareProfile::AzimuthAutomation => "Azimuth, ABI unchecked",
+            kenwood_thd75::FirmwareProfile::Unknown => "Unknown, GM/GW blocked",
+        };
+        lines.push(kv(" Profile", profile));
+    } else {
+        lines.push(kv(" Firmware", "Unavailable"));
+    }
     lines.push(kv(" Type", &s.radio_type));
     lines.push(kv(" Port", &app.port_path));
     lines.push(Line::from(""));

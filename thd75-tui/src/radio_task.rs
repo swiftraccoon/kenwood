@@ -7,8 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kenwood_thd75::radio::LinkState;
-use kenwood_thd75::transport::{EitherTransport, SerialTransport};
-use kenwood_thd75::types::{Band, DvGatewayMode, GpsRadioMode, SerialNumber};
+use kenwood_thd75::transport::{
+    EitherTransport, SerialEndpoint, SerialSelectionError, SerialTransport,
+};
+use kenwood_thd75::types::{
+    Band, DvGatewayMode, GpsRadioMode, PcOutputInterface, SerialInformation,
+};
 use kenwood_thd75::{Error, FirmwareProfile, LinkDiagnosis, Radio, StateMonitor};
 use kenwood_transport::{Transport, TransportError};
 use tokio::sync::{mpsc, watch};
@@ -71,6 +75,16 @@ pub(crate) enum OpenFailure {
     /// More than one distinct serial endpoint matched discovery.
     AmbiguousPorts(Vec<String>),
 }
+
+impl From<SerialSelectionError> for OpenFailure {
+    fn from(error: SerialSelectionError) -> Self {
+        match error {
+            SerialSelectionError::Ambiguous { paths } => Self::AmbiguousPorts(paths),
+            SerialSelectionError::Invalid(error) => Self::Transport(error),
+        }
+    }
+}
+
 impl OpenFailure {
     /// Whether the backend reported an unconfirmed release that forbids another open.
     const fn prevents_replacement(&self) -> bool {
@@ -254,7 +268,8 @@ pub(crate) enum Endpoint {
         path: String,
         baud: NonZeroU32,
     },
-    #[cfg(target_os = "macos")]
+    BluetoothSerial(String),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Bluetooth(kenwood_transport::bluetooth::BluetoothAddress),
 }
 
@@ -290,24 +305,38 @@ impl ConnectionRequest {
 }
 fn open_retry(endpoint: Endpoint) -> Result<(String, EitherTransport), OpenFailure> {
     let path = match &endpoint {
-        Endpoint::Serial { path, .. } => path.clone(),
-        #[cfg(target_os = "macos")]
+        Endpoint::Serial { path, .. } | Endpoint::BluetoothSerial(path) => path.clone(),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         Endpoint::Bluetooth(address) => format!("bluetooth:{address}"),
     };
     open_endpoint(endpoint).map(|transport| (path, transport))
 }
 impl Endpoint {
-    #[cfg(target_os = "macos")]
-    fn from_transport(path: String, baud: NonZeroU32, transport: &EitherTransport) -> Self {
+    fn from_transport(path: &str, baud: NonZeroU32, transport: &EitherTransport) -> Self {
+        #[cfg(target_os = "macos")]
         if let EitherTransport::Bluetooth(bluetooth) = transport {
             return Self::Bluetooth(bluetooth.address().clone());
         }
-        Self::Serial { path, baud }
+        #[cfg(target_os = "linux")]
+        if let EitherTransport::Rfcomm(socket) = transport {
+            return Self::Bluetooth(socket.address().clone());
+        }
+        if transport.uses_bluetooth() {
+            return Self::BluetoothSerial(path.to_owned());
+        }
+        Self::Serial {
+            path: path.to_owned(),
+            baud,
+        }
     }
 
-    #[cfg(not(target_os = "macos"))]
-    const fn from_transport(path: String, baud: NonZeroU32, _transport: &EitherTransport) -> Self {
-        Self::Serial { path, baud }
+    const fn interface(&self) -> PcOutputInterface {
+        match self {
+            Self::Serial { .. } => PcOutputInterface::Usb,
+            Self::BluetoothSerial(_) => PcOutputInterface::Bluetooth,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Self::Bluetooth(_) => PcOutputInterface::Bluetooth,
+        }
     }
 }
 
@@ -320,11 +349,27 @@ pub(crate) fn discover_and_open_transport(
     baud: NonZeroU32,
 ) -> Result<(String, EitherTransport), OpenFailure> {
     if let Some(path) = port.filter(|path| *path != "auto") {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Ok(address) = path.parse::<kenwood_transport::bluetooth::BluetoothAddress>() {
+            return open_retry(Endpoint::Bluetooth(address));
+        }
+        #[cfg(not(target_os = "macos"))]
+        if let Some(name) = path.strip_prefix("bluetooth:") {
+            return open_retry(Endpoint::BluetoothSerial(name.to_owned()));
+        }
+        #[cfg(target_os = "windows")]
+        if SerialTransport::discover_bluetooth()
+            .map_err(OpenFailure::Transport)?
+            .iter()
+            .any(|entry| entry.port_name.eq_ignore_ascii_case(path))
+        {
+            return open_retry(Endpoint::BluetoothSerial(path.to_owned()));
+        }
         return open_serial(path, baud);
     }
     let usb = SerialTransport::discover_usb().map_err(OpenFailure::Transport)?;
-    if let Some(path) = unique_port(usb.into_iter().map(|port| port.port_name).collect())? {
-        return open_serial(&path, baud);
+    if let Some(port) = SerialEndpoint::unique(usb, PcOutputInterface::Usb)? {
+        return open_selected(&port, baud);
     }
     #[cfg(target_os = "macos")]
     {
@@ -338,19 +383,17 @@ pub(crate) fn discover_and_open_transport(
     #[cfg(not(target_os = "macos"))]
     {
         let bluetooth = SerialTransport::discover_bluetooth().map_err(OpenFailure::Transport)?;
-        let path = unique_port(bluetooth.into_iter().map(|port| port.port_name).collect())?
+        let port = SerialEndpoint::unique(bluetooth, PcOutputInterface::Bluetooth)?
             .ok_or(OpenFailure::Transport(TransportError::NotFound))?;
-        open_serial(&path, baud)
+        open_selected(&port, baud)
     }
 }
-fn unique_port(mut paths: Vec<String>) -> Result<Option<String>, OpenFailure> {
-    paths.sort();
-    paths.dedup();
-    match paths.len() {
-        0 => Ok(None),
-        1 => Ok(paths.pop()),
-        _ => Err(OpenFailure::AmbiguousPorts(paths)),
-    }
+fn open_selected(
+    port: &SerialEndpoint,
+    baud: NonZeroU32,
+) -> Result<(String, EitherTransport), OpenFailure> {
+    let transport = port.open(baud).map_err(OpenFailure::Transport)?;
+    Ok((port.path().to_owned(), EitherTransport::Serial(transport)))
 }
 fn open_serial(path: &str, baud: NonZeroU32) -> Result<(String, EitherTransport), OpenFailure> {
     SerialTransport::open_with_baud(path, baud)
@@ -366,7 +409,7 @@ pub(crate) async fn spawn_with_transport(
     tx: mpsc::UnboundedSender<Message>,
     cmd_rx: mpsc::Receiver<RadioCommand>,
 ) -> Result<(String, RadioWorker), Box<ConnectFailure>> {
-    let endpoint = Endpoint::from_transport(path.clone(), baud, &transport);
+    let endpoint = Endpoint::from_transport(&path, baud, &transport);
     let mut radio = Radio::new(transport);
     if let Err(error) = radio.identify().await {
         let diagnosis = radio.probe_silent_link().await;
@@ -383,7 +426,7 @@ pub(crate) async fn spawn_with_transport(
         }));
     }
     let serial = match radio.get_serial_information().await {
-        Ok(identity) => identity.serial_number().clone(),
+        Ok(identity) => identity,
         Err(error) => {
             return Err(Box::new(ConnectFailure {
                 message: format!("CAT serial identity unavailable: {error}"),
@@ -436,7 +479,7 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 
 struct WorkerInputs {
     endpoint: Endpoint,
-    serial: SerialNumber,
+    serial: SerialInformation,
     tx: mpsc::UnboundedSender<Message>,
     commands: mpsc::Receiver<RadioCommand>,
     stop: watch::Receiver<bool>,
@@ -449,7 +492,12 @@ async fn run_radio<T, F, Fut>(
 ) -> WorkerCompletion
 where
     T: Transport,
-    F: FnMut(Endpoint, SerialNumber, mpsc::UnboundedSender<Message>, watch::Receiver<bool>) -> Fut
+    F: FnMut(
+            Endpoint,
+            SerialInformation,
+            mpsc::UnboundedSender<Message>,
+            watch::Receiver<bool>,
+        ) -> Fut
         + Send,
     Fut: Future<Output = Result<Option<Radio<T>>, Box<WorkerCompletion>>> + Send,
 {
@@ -463,7 +511,14 @@ where
     let mut radio = radio;
     let mut completion = WorkerCompletion::default();
     loop {
-        let action = run_cat(&mut radio, &tx, &mut commands, &mut stop).await;
+        let action = run_cat(
+            &mut radio,
+            endpoint.interface(),
+            &tx,
+            &mut commands,
+            &mut stop,
+        )
+        .await;
         match action {
             CatExit::Stop => break,
             CatExit::Aprs(config) => {
@@ -511,6 +566,7 @@ enum CatExit {
 
 async fn run_cat<T: Transport>(
     radio: &mut Radio<T>,
+    interface: PcOutputInterface,
     tx: &mpsc::UnboundedSender<Message>,
     commands: &mut mpsc::Receiver<RadioCommand>,
     stop: &mut watch::Receiver<bool>,
@@ -548,6 +604,9 @@ async fn run_cat<T: Transport>(
             command = commands.recv() => {
                 let Some(command) = command else { return CatExit::Stop; };
                 match command {
+                    RadioCommand::SetBluetooth(false) if interface == PcOutputInterface::Bluetooth => {
+                        let _send = tx.send(Message::Status("Use USB control to turn Bluetooth off.".to_owned()));
+                    }
                     RadioCommand::EnterAprs { config } => return CatExit::Aprs(config),
                     RadioCommand::ReadMemory => {
                         let progress = tx.clone();
@@ -653,16 +712,16 @@ async fn execute_cat<T: Transport>(
 /// Identify a replacement using only CAT reads before any state mutation.
 async fn qualify_replacement<T: Transport>(
     radio: &mut Radio<T>,
-    expected: &SerialNumber,
+    expected: &SerialInformation,
 ) -> Result<bool, Error> {
     let _model = radio.identify().await?;
     let identity = radio.get_serial_information().await?;
-    Ok(identity.serial_number() == expected)
+    Ok(&identity == expected)
 }
 
 async fn reconnect(
     endpoint: &Endpoint,
-    serial: &SerialNumber,
+    serial: &SerialInformation,
     tx: &mpsc::UnboundedSender<Message>,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<Option<Radio<EitherTransport>>, Box<WorkerCompletion>> {
@@ -771,13 +830,21 @@ fn open_replacements(endpoint: Endpoint) -> Result<Vec<Endpoint>, OpenFailure> {
                 .map(|path| Endpoint::Serial { path, baud })
                 .collect())
         }
-        #[cfg(target_os = "macos")]
+        Endpoint::BluetoothSerial(path) => Ok(vec![Endpoint::BluetoothSerial(path)]),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         Endpoint::Bluetooth(address) => Ok(vec![Endpoint::Bluetooth(address)]),
     }
 }
 fn open_endpoint(endpoint: Endpoint) -> Result<EitherTransport, OpenFailure> {
     match endpoint {
         Endpoint::Serial { path, baud } => open_serial(&path, baud).map(|(_, transport)| transport),
+        Endpoint::BluetoothSerial(path) => SerialTransport::open_bluetooth(&path)
+            .map(EitherTransport::Serial)
+            .map_err(OpenFailure::Transport),
+        #[cfg(target_os = "linux")]
+        Endpoint::Bluetooth(address) => tokio::runtime::Handle::current()
+            .block_on(EitherTransport::connect_rfcomm(address))
+            .map_err(OpenFailure::Transport),
         #[cfg(target_os = "macos")]
         Endpoint::Bluetooth(address) => {
             kenwood_thd75::BluetoothTransport::open(Some(address.as_str()))
@@ -868,16 +935,13 @@ async fn poll_band<T: Transport>(radio: &mut Radio<T>, band: Band) -> Result<Ban
 }
 async fn read_firmware_profile<T: Transport>(
     radio: &mut Radio<T>,
-) -> (String, Option<FirmwareProfile>) {
-    radio.get_firmware_version().await.map_or_else(
-        |_error| (String::new(), None),
-        |identity| {
-            (
-                identity.to_string(),
-                Some(FirmwareProfile::from_identity(&identity)),
-            )
-        },
-    )
+) -> (
+    Option<kenwood_thd75::FirmwareIdentity>,
+    Option<FirmwareProfile>,
+) {
+    let identity = radio.get_firmware_version().await.ok();
+    let profile = identity.as_ref().map(FirmwareProfile::from_identity);
+    (identity, profile)
 }
 async fn poll_collision_sensitive_state<T: Transport>(
     radio: &mut Radio<T>,
@@ -1036,7 +1100,7 @@ mod tests {
                     path: "fixture".to_owned(),
                     baud: NonZeroU32::new(9600).ok_or("nonzero baud")?,
                 },
-                serial: SerialNumber::new("C3C10368")?,
+                serial: fixture_identity()?,
                 tx: messages,
                 commands: receiver,
                 stop: stopped_rx,
@@ -1090,7 +1154,8 @@ mod tests {
                     assert_eq!(actual, baud);
                     Ok((path, EitherTransport::Mock(MockTransport::new())))
                 }
-                #[cfg(target_os = "macos")]
+                Endpoint::BluetoothSerial(_) => Err(OpenFailure::AmbiguousPorts(Vec::new())),
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 Endpoint::Bluetooth(_) => Err(OpenFailure::AmbiguousPorts(Vec::new())),
             },
         )?;
@@ -1114,7 +1179,14 @@ mod tests {
         let mut radio = Radio::new(MockTransport::new());
         assert!(
             matches!(
-                run_cat(&mut radio, &messages, &mut receiver, &mut stopped_rx).await,
+                run_cat(
+                    &mut radio,
+                    PcOutputInterface::Usb,
+                    &messages,
+                    &mut receiver,
+                    &mut stopped_rx
+                )
+                .await,
                 CatExit::Stop
             ),
             "stop ignored before polling"
@@ -1123,7 +1195,14 @@ mod tests {
         receiver.close();
         assert!(
             matches!(
-                run_cat(&mut radio, &messages, &mut receiver, &mut stopped_rx).await,
+                run_cat(
+                    &mut radio,
+                    PcOutputInterface::Usb,
+                    &messages,
+                    &mut receiver,
+                    &mut stopped_rx
+                )
+                .await,
                 CatExit::Stop
             ),
             "closed command receiver kept polling"
@@ -1132,10 +1211,17 @@ mod tests {
         Ok(())
     }
 
+    fn fixture_identity() -> Result<SerialInformation, Box<dyn std::error::Error>> {
+        Ok(SerialInformation::new(
+            kenwood_thd75::SerialNumber::new("C3C10368")?,
+            kenwood_thd75::ModelCode::new("K01")?,
+        ))
+    }
+
     #[tokio::test]
     async fn replacement_serial_is_proved_before_any_mutating_command()
     -> Result<(), Box<dyn std::error::Error>> {
-        let expected = SerialNumber::new("C3C10368")?;
+        let expected = fixture_identity()?;
         let mut mock = MockTransport::new();
         mock.expect(b"ID\r", b"ID TH-D75\r");
         mock.expect(b"AE\r", b"AE C5310165,K01\r");
@@ -1148,15 +1234,26 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn ambiguous_serial_discovery_requires_selection() -> Result<(), Box<dyn std::error::Error>> {
+    #[tokio::test]
+    async fn replacement_rejects_changed_model_code() -> Result<(), Box<dyn std::error::Error>> {
+        let mut mock = MockTransport::new();
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"AE\r", b"AE C3C10368,E01\r");
+        let mut radio = Radio::new(mock);
         assert!(
-            unique_port(vec!["one".to_owned(), "two".to_owned()]).is_err(),
-            "ambiguous ports were selected"
+            !qualify_replacement(&mut radio, &fixture_identity()?).await?,
+            "accepted a different model code"
         );
-        assert_eq!(
-            unique_port(vec!["one".to_owned(), "one".to_owned()])?,
-            Some("one".to_owned())
+        radio.disconnect().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_bluetooth_retry_preserves_interface() -> Result<(), Box<dyn std::error::Error>> {
+        let ports = open_replacements(Endpoint::BluetoothSerial("COM7".to_owned()))?;
+        assert!(
+            matches!(ports.as_slice(), [Endpoint::BluetoothSerial(path)] if path == "COM7"),
+            "lost SPP port"
         );
         Ok(())
     }
