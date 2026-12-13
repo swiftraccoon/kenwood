@@ -561,7 +561,7 @@ fn pump_join_failure(error: tokio::task::JoinError) -> IoFailure {
 fn transport_err_to_io(err: TransportError) -> io::Error {
     match err {
         TransportError::Disconnected(e) => io::Error::new(io::ErrorKind::BrokenPipe, e),
-        TransportError::Read(e) | TransportError::Write(e) => e,
+        TransportError::Read(e) | TransportError::Write(e) | TransportError::RfcommConnect(e) => e,
         TransportError::NotFound => io::Error::new(io::ErrorKind::NotFound, "device not found"),
         error @ (TransportError::Open { .. } | TransportError::BluetoothHelper { .. }) => {
             let kind = match &error {

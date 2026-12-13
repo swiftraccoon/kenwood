@@ -1,4 +1,8 @@
-//! Model-neutral native Bluetooth endpoints and isolated macOS RFCOMM transport.
+//! Native Bluetooth endpoints, Linux RFCOMM sockets and isolated macOS helpers.
+//!
+//! Linux callers use `RfcommTransport` with an explicit address and channel.
+//!
+//! # macOS
 //!
 //! Opens `IOBluetoothRFCOMMChannel` directly, without the OS serial-device
 //! layer. This module selects and opens an endpoint; identifying the radio and
@@ -28,6 +32,14 @@ pub use types::{
 };
 
 mod types;
+
+#[cfg(any(target_os = "linux", test))]
+mod socket;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::RfcommTransport;
 
 #[cfg(target_os = "macos")]
 #[expect(
@@ -1134,6 +1146,10 @@ mod inner {
     }
 
     impl Transport for BluetoothTransport {
+        fn uses_bluetooth(&self) -> bool {
+            true
+        }
+
         /// Submit the complete byte slice to the helper's stdin pipe.
         ///
         /// See the [type's I/O contract](BluetoothTransport#io-completion-and-cancellation)

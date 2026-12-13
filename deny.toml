@@ -68,6 +68,11 @@ allow-wildcard-paths = true
 # Each entry names a whole release line (`crate@0.5`, `crate@1`), so a patch
 # release that a fresh lockfile picks up stays covered.
 skip = [
+  # BlueZ bluer 0.17 uses strum 0.26. Remove when it matches the UI stack.
+  { crate = "strum@0.26" },
+  { crate = "strum_macros@0.26" },
+  # bluer uses nix 0.29 for ioctl. Remove when it matches mio-serial.
+  { crate = "nix@0.29" },
   # ─────────────────────────────────────────────────────────────────────
   # thd75 serial stack (serialport → mio-serial → tokio-serial)
   # ─────────────────────────────────────────────────────────────────────

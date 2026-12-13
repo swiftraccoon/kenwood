@@ -34,9 +34,20 @@ pub mod stream;
 /// than trait objects. The [crate examples](crate) show mock exchanges and the
 /// Tokio stream adapter.
 pub trait Transport: Send + Sync {
+    /// Whether this connection is known to depend on Bluetooth.
+    ///
+    /// Bluetooth backends return `true` so a model driver can refuse to
+    /// disable its own control link. Wrappers must forward the underlying
+    /// value. The default covers other and unidentified transports, so
+    /// `false` alone cannot establish USB connectivity.
+    fn uses_bluetooth(&self) -> bool {
+        false
+    }
+
     /// Submit all supplied bytes according to the backend's completion contract.
     ///
-    /// Serial completes its write and the stream flush behind it. Native
+    /// Linux RFCOMM completes socket submission. Serial completes its write
+    /// and the stream flush behind it. macOS native
     /// Bluetooth completes a write to the helper's stdin pipe, not an RFCOMM
     /// write-completion callback. The mock matches one scripted write and
     /// queues its response. [`StreamAdapter`] preserves these boundaries.
@@ -48,8 +59,7 @@ pub trait Transport: Send + Sync {
     ///
     /// A dropped future may already have transmitted a prefix, so a resend can
     /// duplicate bytes on the wire. Canceling a pending native Bluetooth write
-    /// also invalidates its helper; that connection must not be reused for
-    /// another exchange.
+    /// retires the Linux socket or invalidates the macOS helper.
     ///
     /// # Errors
     ///
@@ -62,7 +72,7 @@ pub trait Transport: Send + Sync {
     ///
     /// A short read is normal and does not delimit a protocol message. For a
     /// nonempty buffer, `Ok(0)` represents EOF; a backend may instead report
-    /// EOF as an error. Serial forwards stream EOF, native Bluetooth reports
+    /// EOF as an error. Serial and Linux RFCOMM forward EOF, macOS Bluetooth reports
     /// [`TransportError::Read`] with [`std::io::ErrorKind::UnexpectedEof`],
     /// and the mock returns its explicitly scripted EOF. [`StreamAdapter`]
     /// treats either form as terminal.
@@ -109,12 +119,12 @@ pub trait Transport: Send + Sync {
     ///
     /// There is no trait-wide deadline or cancellation guarantee. Serial takes
     /// its descriptor before awaiting shutdown, so cancellation still leaves
-    /// it closed. Native Bluetooth performs bounded synchronous helper cleanup
+    /// it closed. Linux RFCOMM drops the socket. macOS Bluetooth performs bounded synchronous helper cleanup
     /// in one poll; an async timeout cannot preempt that poll. Its Drop path
     /// can block similarly. Mock close only clears pending responses and
     /// retains future scripted exchanges; it models no physical resource.
     ///
-    /// Repeated serial/mock closes succeed. Native close retains its first
+    /// Repeated serial/mock and Linux RFCOMM closes succeed. macOS close retains its first
     /// cleanup outcome, including failure, and repeats it on every later call.
     ///
     /// # Errors

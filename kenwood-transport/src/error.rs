@@ -134,6 +134,10 @@ pub enum TransportError {
         /// Why bounded cleanup could not confirm the close.
         failure: BluetoothCloseFailure,
     },
+    /// A direct RFCOMM socket could not connect to the selected peer.
+    #[error("RFCOMM connection failed: {0}")]
+    RfcommConnect(#[source] std::io::Error),
+
     /// Failed to open the serial port at the given path.
     #[error("failed to open serial port at {path}")]
     Open {

@@ -42,7 +42,17 @@ device. The backend determines the precise write-completion boundary:
 | --- | --- | --- |
 | Mock | One matching expected write was consumed and its response queued | Response consumption or physical I/O |
 | Serial | All bytes and the serial backend's stream flush completed | Independent hardware drain or peer receipt |
-| Native Bluetooth | All bytes entered helper stdin | RFCOMM write completion or peer receipt |
+| macOS Bluetooth | All bytes entered helper stdin | RFCOMM write completion or peer receipt |
+| Linux RFCOMM | The local socket accepted all bytes | Peer receipt or command acceptance |
+
+On Linux, `native-bluetooth` provides `bluetooth::RfcommTransport` through
+the `BlueZ` project's `bluer` socket API. Supply an exact address and channel.
+No serial device node or service search is required. Opening includes
+checking `RFCOMM_CONNINFO` every 10 ms while the kernel reports
+`NotConnected`. The 20-second deadline covers both socket creation and this
+check. Reopening connects to the same peer and channel. An immediate open
+after close can return `ResourceBusy`. Each call makes one attempt and
+leaves retry policy to the caller.
 
 `StreamAdapter::flush` waits for those underlying calls; it does not strengthen
 their guarantees. Protocol framing, response validation and readback belong to
@@ -178,6 +188,8 @@ configuration. Address, name, and channel types are portable; `BluetoothTranspor
 exists only on macOS. `BluetoothAddress` rustdoc contains an executable offline
 normalization and validation example, available with this feature on every
 platform. Validation sends no traffic and proves no pairing or reachability.
+### macOS helper
+
 Each open selects one paired device and performs one bounded
 attempt. Exact addresses never fall back to names, and ambiguous names fail.
 `BluetoothService::SerialPort` requires a fresh successful SDP callback and
