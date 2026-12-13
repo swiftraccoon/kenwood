@@ -16,6 +16,8 @@
 //! Cancelling or failing an operation therefore requires a transport reconnect
 //! before any further CAT traffic.
 
+#![doc = include_str!("../../AUTOMATION.md")]
+
 use std::time::Duration;
 
 use crate::error::{Error, ValidationError};
@@ -32,6 +34,7 @@ use crate::types::{SerialNumber, TncDataBand, TncState};
 
 #[path = "automation_runtime.rs"]
 mod automation_runtime;
+pub mod workflow;
 
 const EXPECTED_MODEL_FRAME: &[u8] = b"ID TH-D75\r";
 const EXPECTED_FIRMWARE_FRAME: &[u8] = b"FV 1.03.AZM\r";
@@ -64,7 +67,7 @@ const MAX_CAPTURE_ATTEMPTS: u32 = 3;
 const MAX_HOST_CAPTURE_ATTEMPTS: u8 = 3;
 const TAP_HOLD: Duration = Duration::from_millis(40);
 const CAPTURE_RETRY_DELAY: Duration = Duration::from_millis(40);
-const CHANGED_CONTEXT_CANARY_SETTLE: Duration = Duration::from_millis(140);
+const NAVIGATION_SETTLE: Duration = Duration::from_millis(140);
 /// Maximum post-validation interval a host may hold a guarded snapshot lease.
 ///
 /// The clock starts only after raw/RLE transfer, metadata continuity, and CRC
@@ -871,6 +874,11 @@ impl<T: Transport> std::fmt::Debug for AutomationSession<'_, T> {
 }
 
 impl<T: Transport> AutomationSession<'_, T> {
+    #[cfg(target_os = "macos")]
+    pub(super) fn uses_bluetooth(&self) -> bool {
+        self.radio.transport.uses_bluetooth()
+    }
+
     const fn abi_supports_guarded_input(abi: AutomationAbi) -> bool {
         abi.version == EXPECTED_ABI.version
             && abi.features == EXPECTED_ABI.features
@@ -1301,7 +1309,7 @@ impl<T: Transport> AutomationSession<'_, T> {
                 change_release_sequence,
             )
             .await?;
-            tokio::time::sleep(CHANGED_CONTEXT_CANARY_SETTLE).await;
+            tokio::time::sleep(NAVIGATION_SETTLE).await;
 
             let guarded_deadline = tokio::time::Instant::now() + GUARDED_ROUTE_MAX_DURATION;
             let status = tokio::time::timeout_at(
@@ -1430,7 +1438,7 @@ impl<T: Transport> AutomationSession<'_, T> {
                 change_release_sequence,
             )
             .await?;
-            tokio::time::sleep(CHANGED_CONTEXT_CANARY_SETTLE).await;
+            tokio::time::sleep(NAVIGATION_SETTLE).await;
 
             let status = tokio::time::timeout(
                 GUARDED_ROUTE_MAX_DURATION,
@@ -2717,6 +2725,7 @@ impl<T: Transport> Radio<T> {
             Ok(metadata) => {
                 self.desynced = false;
                 self.gm_poisoned = false;
+                self.record_cat_response();
                 self.firmware_version = Some(crate::types::FirmwareIdentity::new(
                     super::AZIMUTH_AUTOMATION_FIRMWARE,
                 )?);
@@ -2816,6 +2825,8 @@ impl<T: Transport> Radio<T> {
 
 #[cfg(test)]
 mod tests {
+    mod workflow;
+
     use std::time::Duration;
 
     use super::{
@@ -3587,10 +3598,35 @@ mod tests {
         let mut radio = Radio::new(mock);
         let session = radio.qualify_automation().await?;
         assert_eq!(session.abi(), EXPECTED_ABI);
+        assert_eq!(
+            session.capabilities().verified_automation(),
+            Some(EXPECTED_ABI),
+            "qualified runtime"
+        );
         assert_eq!(session.last_generation, 8);
         assert_eq!(session.last_command_count, 42);
         assert_eq!(session.last_seqlock, 84);
         assert!(session.is_valid());
+        radio.transport.assert_complete();
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn pairing_refuses_bluetooth_before_first_capture() -> TestResult {
+        let initial = metadata_bytes_for(EXPECTED_ABI, MetadataFixture::default())?;
+        let mut mock = MockTransport::new();
+        queue_qualification(&mut mock, &initial)?;
+        let mut radio = Radio::new(crate::radio::tests::BluetoothMock(mock));
+        let mut session = radio.qualify_automation().await?;
+        assert!(
+            matches!(
+                session.enter_bluetooth_pairing_mode().await,
+                Err(crate::radio::pairing::PairingError::BluetoothControlActive)
+            ),
+            "pairing attempted over the active Bluetooth service"
+        );
+        radio.transport.0.assert_complete();
         Ok(())
     }
 

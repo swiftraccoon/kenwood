@@ -11,7 +11,167 @@ use std::time::Duration;
 use ::mmdvm::probe::probe_version;
 use kenwood_transport::Transport;
 
+use super::FirmwareProfile;
+use super::automation::{AutomationAbi, AutomationSession};
 use super::{BinaryProtocolProof, CatState, LinkState, McpPhase, Radio};
+use crate::types::{
+    FirmwareIdentity, RadioModel, SerialInformation, TncDataBand, TncMode, TncState,
+};
+
+/// Cumulative counters for one [`Radio`], retained across reconnects and
+/// exclusive sessions. Counters saturate at [`u64::MAX`].
+///
+/// Timing covers ordinary typed CAT exchanges from write dispatch through
+/// the final result, excluding preflight, inter-command spacing, stale-input
+/// draining and cancelled exchanges. Binary protocols and recovery probes
+/// have separate framing and do not contribute to CAT timings.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LinkHealth {
+    /// Completed exchanges, including negative replies and I/O errors.
+    pub exchanges: u64,
+    /// Completed exchanges returning an error, including timeouts.
+    pub errors: u64,
+    /// CAT write or reply deadline expirations.
+    pub timeouts: u64,
+    /// Duration of the last completed exchange.
+    pub last_latency: Option<Duration>,
+    /// Longest completed exchange.
+    pub max_latency: Option<Duration>,
+    /// CAT reconnects started, including MCP exit recovery and cancellations.
+    pub reconnects: u64,
+    /// Reconnects that proved identity and restored cached streaming state.
+    pub restored: u64,
+    /// Notifications missed by [`Radio::monitor`] receivers due to queue overflow.
+    pub missed_notifications: u64,
+}
+
+impl LinkHealth {
+    pub(super) const fn record_lag(&mut self, missed: u64) {
+        self.missed_notifications = self.missed_notifications.saturating_add(missed);
+    }
+
+    pub(super) fn record_exchange(&mut self, elapsed: Duration, error: Option<&crate::Error>) {
+        self.exchanges = self.exchanges.saturating_add(1);
+        self.last_latency = Some(elapsed);
+        self.max_latency = self.max_latency.max(Some(elapsed));
+        if error.is_some() {
+            self.errors = self.errors.saturating_add(1);
+        }
+        if matches!(error, Some(crate::Error::Timeout(_))) {
+            self.timeouts = self.timeouts.saturating_add(1);
+        }
+    }
+}
+
+/// Command policy and automation checks observed on one connection.
+///
+/// An identity read can select the CAT profile. Only a qualified automation
+/// session can report its checked runtime ABI. Neither hashes the installed image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirmwareCapabilities {
+    profile: FirmwareProfile,
+    automation: Option<AutomationAbi>,
+}
+
+impl FirmwareCapabilities {
+    /// Select the CAT profile from an exact firmware token, without runtime checks.
+    #[must_use]
+    pub fn from_identity(version: &FirmwareIdentity) -> Self {
+        Self {
+            profile: FirmwareProfile::from_identity(version),
+            automation: None,
+        }
+    }
+
+    /// Policy for bare GPS and gateway reads.
+    #[must_use]
+    pub const fn profile(self) -> FirmwareProfile {
+        self.profile
+    }
+
+    /// ABI checked by qualification, including screen capture and guarded routes.
+    /// A historical report never authorizes commands on another session.
+    #[must_use]
+    pub const fn verified_automation(self) -> Option<AutomationAbi> {
+        self.automation
+    }
+}
+
+impl<T: Transport> AutomationSession<'_, T> {
+    /// Report the profile and ABI established at session qualification.
+    /// Check [`Self::is_valid`] separately before further input.
+    #[must_use]
+    pub const fn capabilities(&self) -> FirmwareCapabilities {
+        FirmwareCapabilities {
+            profile: FirmwareProfile::AzimuthAutomation,
+            automation: Some(self.abi()),
+        }
+    }
+}
+
+/// Successful read-only CAT inspection of one connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatInspection {
+    /// Exact model returned by `ID`.
+    pub model: RadioModel,
+    /// Firmware token returned by `FV`.
+    pub firmware: FirmwareIdentity,
+    /// Serial number and model code retained for recovery.
+    pub identity: SerialInformation,
+    /// Bluetooth power setting, independent of pairing and service state.
+    pub bluetooth_enabled: bool,
+    /// Whether the transport identifies Bluetooth as its control link.
+    /// False includes custom transports with an unknown interface.
+    pub bluetooth_control: bool,
+    /// Current packet mode and data band.
+    pub tnc: TncState,
+}
+
+impl CatInspection {
+    /// CAT command policy at inspection time. An automation profile still
+    /// requires [`Radio::qualify_automation`] to check the runtime ABI.
+    #[must_use]
+    pub fn firmware_capabilities(&self) -> FirmwareCapabilities {
+        FirmwareCapabilities::from_identity(&self.firmware)
+    }
+
+    /// Whether the model and firmware match the generated MCP menu schema.
+    /// Live operations repeat the check before entering programming mode.
+    #[must_use]
+    pub fn supports_menu_schema(&self) -> bool {
+        crate::memory::is_supported_mcp_d75_schema_target(self.model, &self.firmware)
+    }
+
+    /// The data band when firmware-managed APRS was selected. Other TNC
+    /// modes retain a band selection but return `None` here.
+    #[must_use]
+    pub const fn active_aprs_band(&self) -> Option<TncDataBand> {
+        match self.tnc.mode {
+            TncMode::Aprs => Some(self.tnc.data_band),
+            TncMode::Off | TncMode::Kiss | TncMode::Mmdvm => None,
+        }
+    }
+}
+
+/// Read that stopped a CAT inspection. No recovery or later read was sent.
+#[derive(Debug, thiserror::Error)]
+pub enum InspectionError {
+    /// Model identification failed.
+    #[error("ID model check failed: {0}")]
+    Model(#[source] crate::Error),
+    /// Firmware identification failed.
+    #[error("FV firmware check failed: {0}")]
+    Firmware(#[source] crate::Error),
+    /// Serial number or model code failed validation.
+    #[error("AE identity check failed: {0}")]
+    Identity(#[source] crate::Error),
+    /// Bluetooth state could not be read.
+    #[error("BT state unavailable: {0}")]
+    Bluetooth(#[source] crate::Error),
+    /// TNC state could not be read.
+    #[error("TN state unavailable: {0}")]
+    Tnc(#[source] crate::Error),
+}
 
 /// Overall write-and-reply budget for one read-only MMDVM version probe.
 const MMDVM_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -70,6 +230,42 @@ Check that:\n\
 }
 
 impl<T: Transport> Radio<T> {
+    /// Read the cumulative CAT counters without I/O or resetting them.
+    #[must_use]
+    pub const fn link_health(&self) -> LinkHealth {
+        self.health
+    }
+
+    /// Read `ID`, `FV`, `AE`, `BT` and `TN` in order. Retains firmware and
+    /// serial identity. Sends no recovery, binary probe or mode change.
+    ///
+    /// Each read uses the configured CAT write and reply deadlines separately.
+    /// Cancelling an outstanding exchange leaves CAT blocked until recovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InspectionError`] at the first failed check. Silence alone
+    /// cannot distinguish a busy connection from another protocol.
+    pub async fn inspect_cat(&mut self) -> Result<CatInspection, InspectionError> {
+        Ok(CatInspection {
+            model: self.identify().await.map_err(InspectionError::Model)?.model,
+            firmware: self
+                .get_firmware_version()
+                .await
+                .map_err(InspectionError::Firmware)?,
+            identity: self
+                .get_serial_information()
+                .await
+                .map_err(InspectionError::Identity)?,
+            bluetooth_enabled: self
+                .get_bluetooth()
+                .await
+                .map_err(InspectionError::Bluetooth)?,
+            bluetooth_control: self.transport.uses_bluetooth(),
+            tnc: self.get_tnc_mode().await.map_err(InspectionError::Tnc)?,
+        })
+    }
+
     /// Probe an already-open link to find out why CAT control is silent.
     ///
     /// Call this only after a CAT command (e.g. [`identify`](Radio::identify))
@@ -179,6 +375,73 @@ mod tests {
     const MMDVM_GET_VERSION_PROBE: [u8; 3] = [0xE0, 0x03, 0x00];
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn inspection_requires_answers_and_never_recovers() -> TestResult {
+        let mut mock = MockTransport::new();
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"FV\r", b"FV 1.03.AZM\r");
+        mock.expect(b"AE\r", b"AE SYN00001,K01\r");
+        mock.expect(b"BT\r", b"BT 1\r");
+        mock.expect(b"TN\r", b"TN 0,1\r");
+        let mut radio = Radio::new(mock);
+        let state = radio.link_state();
+        assert_eq!(
+            *state.borrow(),
+            LinkState::Unverified,
+            "open alone cannot verify CAT"
+        );
+        let report = radio.inspect_cat().await?;
+        assert_eq!(*state.borrow(), LinkState::Up, "inspection established CAT");
+        let features = report.firmware_capabilities();
+        assert!(report.supports_menu_schema(), "qualified firmware");
+        assert!(
+            report.bluetooth_enabled && !report.bluetooth_control,
+            "power and control are independent"
+        );
+        assert_eq!(report.active_aprs_band(), None);
+        assert_eq!(
+            features.profile(),
+            FirmwareProfile::AzimuthAutomation,
+            "wrong profile"
+        );
+        assert_eq!(
+            features.verified_automation(),
+            None,
+            "FV cannot verify runtime"
+        );
+        radio.transport.assert_complete();
+        let mut silent = MockTransport::new();
+        silent.expect_eof(b"ID\r");
+        let mut radio = Radio::new(silent);
+        let result = radio.inspect_cat().await;
+        assert!(
+            matches!(result, Err(InspectionError::Model(_))),
+            "{result:?}"
+        );
+        assert_eq!(radio.transport.writes().len(), 1, "unexpected fallback");
+        radio.transport.assert_complete();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn inspection_reports_bluetooth_control_and_aprs_independently_of_schema() -> TestResult {
+        use crate::radio::tests::BluetoothMock;
+        let mut mock = MockTransport::new();
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"FV\r", b"FV 1.99\r");
+        mock.expect(b"AE\r", b"AE SYN00001,K01\r");
+        mock.expect(b"BT\r", b"BT 1\r");
+        mock.expect(b"TN\r", b"TN 1,1\r");
+        let mut radio = Radio::new(BluetoothMock(mock));
+        let report = radio.inspect_cat().await?;
+        assert!(report.bluetooth_control, "the transport reports Bluetooth");
+        assert!(!report.supports_menu_schema(), "unrecognized firmware");
+        assert_eq!(report.active_aprs_band(), Some(TncDataBand::B));
+        assert_eq!(radio.link_health().exchanges, 5);
+        radio.transport.0.assert_complete();
+        Ok(())
+    }
 
     #[derive(Debug, Default)]
     struct FailedClose {

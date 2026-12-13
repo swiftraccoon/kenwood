@@ -19,11 +19,12 @@ use kiss_tnc as _;
 
 // Convenience re-exports for the most commonly used types.
 pub use error::Error;
-pub use radio::diagnostics::LinkDiagnosis;
+pub use radio::diagnostics::{LinkDiagnosis, LinkHealth};
 pub use radio::if_tap::{
     IfTapConfig, IfTapEnterError, IfTapRestoreReport, IfTapRestoreStep, IfTapSavedState,
     IfTapSession,
 };
+pub use radio::monitor::{CatMonitor, MonitorEvent};
 pub use radio::programming::{McpPage, McpSession, McpWriteProgress, WritableMcpPage};
 pub use radio::state_monitor::{BandState, StateChange, StateMonitor};
 pub use radio::terminal_mode::{TerminalModeTransition, TerminalModeTransitionError};

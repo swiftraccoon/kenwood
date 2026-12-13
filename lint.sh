@@ -120,6 +120,9 @@ FUZZ_MANIFESTS=()
 if [ -z "$PKG" ] || [ "$PKG" = "dstar-gateway-core" ]; then
     FUZZ_MANIFESTS+=(dstar-gateway-core/fuzz/Cargo.toml)
 fi
+if [ -z "$PKG" ] || [ "$PKG" = "kenwood-thd75" ]; then
+    FUZZ_MANIFESTS+=(thd75/fuzz/Cargo.toml)
+fi
 if [ -z "$PKG" ] || [ "$PKG" = "kenwood-tmd750" ]; then
     FUZZ_MANIFESTS+=(tmd750/fuzz/Cargo.toml)
 fi

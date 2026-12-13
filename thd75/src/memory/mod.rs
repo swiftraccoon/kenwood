@@ -39,6 +39,7 @@ pub use schema::{FieldDescriptor, PagePatch, PatchPlanner, PatchSet, SchemaError
 pub use settings::{SettingsAccess, SettingsValueError, SettingsWriter};
 
 pub mod aprs;
+pub mod backup;
 pub mod channels;
 pub mod dstar;
 pub mod gps;

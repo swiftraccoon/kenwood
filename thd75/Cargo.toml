@@ -74,6 +74,10 @@ name = "automation_audit"
 test = true
 
 [[example]]
+name = "backup"
+test = true
+
+[[example]]
 name = "config_backup"
 test = true
 
@@ -87,6 +91,10 @@ test = true
 
 [[example]]
 name = "mcp_menu"
+test = true
+
+[[example]]
+name = "monitor"
 test = true
 
 [[example]]

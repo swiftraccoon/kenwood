@@ -13,11 +13,11 @@ use crate::memory::{
     is_supported_mcp_d75_schema_target,
 };
 use crate::protocol::programming::{self, McpPage, WritableMcpPage};
-use kenwood_schema::DecodedFieldValue;
+use kenwood_schema::{DecodedFieldValue, ValueDomain};
 use kenwood_transport::Transport;
 
-use super::Radio;
 use super::programming::McpPageExchange;
+use super::{Radio, mcp_offsets};
 
 /// Sparse MCP snapshot covering a chosen set of menu fields.
 ///
@@ -26,9 +26,6 @@ use super::programming::McpPageExchange;
 /// for a stale-safe [`Radio::compare_exchange_menu_patches`] write.
 #[derive(Debug)]
 pub struct MenuFieldSnapshot {
-    /// Zero-filled full-size image with the fetched pages copied in, so
-    /// [`crate::memory::FieldDescriptor::read`] can address it directly.
-    image: Vec<u8>,
     /// The fetched pages, ascending, exactly as read from the radio.
     pages: Vec<(McpPage, [u8; programming::PAGE_SIZE])>,
 }
@@ -43,23 +40,18 @@ impl MenuFieldSnapshot {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::McpPageOutOfRange`] when a page index lies outside
-    /// the radio's image; impossible for pages produced by this library's
-    /// validated [`McpPage`] reads, but typed rather than assumed.
-    pub fn from_pages(pages: Vec<(McpPage, [u8; programming::PAGE_SIZE])>) -> Result<Self, Error> {
-        let mut image = vec![0_u8; programming::TOTAL_SIZE];
-        for (page, data) in &pages {
-            let slot = image
-                .as_chunks_mut::<{ programming::PAGE_SIZE }>()
-                .0
-                .get_mut(usize::from(page.as_raw()))
-                .ok_or(Error::McpPageOutOfRange {
-                    page: page.as_raw(),
-                    total_pages: programming::TOTAL_PAGES,
-                })?;
-            slot.copy_from_slice(data);
+    /// Returns [`Error::McpSnapshotDuplicatePage`] for any repeated address,
+    /// even when the two copies have identical bytes.
+    pub fn from_pages(
+        mut pages: Vec<(McpPage, [u8; programming::PAGE_SIZE])>,
+    ) -> Result<Self, Error> {
+        pages.sort_unstable_by_key(|(page, _)| *page);
+        for [(page, _), (next, _)] in pages.array_windows() {
+            if page == next {
+                return Err(Error::McpSnapshotDuplicatePage { page: *page });
+            }
         }
-        Ok(Self { image, pages })
+        Ok(Self { pages })
     }
 
     /// Decode one menu field from the snapshot.
@@ -72,8 +64,7 @@ impl MenuFieldSnapshot {
     /// not fetched, or the schema decode error for malformed or out-of-domain
     /// stored bytes.
     pub fn value(&self, field: &MenuField) -> Result<DecodedFieldValue, SchemaError> {
-        self.ensure_field_covered(field)?;
-        field.descriptor.read(&self.image)
+        self.decode(field, ValueDomain::Writable)
     }
 
     /// Decode one menu field exactly as stored in the snapshot.
@@ -88,20 +79,34 @@ impl MenuFieldSnapshot {
     /// not fetched, or the schema decode error for malformed stored bytes or
     /// an invalid field descriptor.
     pub fn stored_value(&self, field: &MenuField) -> Result<DecodedFieldValue, SchemaError> {
-        self.ensure_field_covered(field)?;
-        field.read_stored(&self.image)
+        self.decode(field, ValueDomain::Stored)
     }
 
-    fn ensure_field_covered(&self, field: &MenuField) -> Result<(), SchemaError> {
-        for page in field.descriptor.pages()? {
-            if self.page(page).is_none() {
-                return Err(SchemaError::SnapshotPageMissing {
-                    field: field.descriptor.name,
-                    page,
-                });
+    fn decode(
+        &self,
+        field: &MenuField,
+        domain: ValueDomain,
+    ) -> Result<DecodedFieldValue, SchemaError> {
+        let descriptor = field.descriptor;
+        let mut start = descriptor.offset % programming::PAGE_SIZE;
+        let len = descriptor.codec.encoded_len();
+        let mut bytes = Vec::new();
+        for page in descriptor.pages()? {
+            let data = self.page(page).ok_or(SchemaError::SnapshotPageMissing {
+                field: descriptor.name,
+                page,
+            })?;
+            let count = (len - bytes.len()).min(programming::PAGE_SIZE - start);
+            let part = data
+                .get(start..start + count)
+                .unwrap_or_else(|| unreachable!("field fragment fits its page"));
+            if count == len {
+                return descriptor.decode_bytes(part, domain);
             }
+            bytes.extend_from_slice(part);
+            start = 0;
         }
-        Ok(())
+        descriptor.decode_bytes(&bytes, domain)
     }
 
     /// The fetched pages, ascending, exactly as read from the radio.
@@ -113,14 +118,30 @@ impl MenuFieldSnapshot {
     /// The fetched bytes for one page, when it was part of the read set.
     #[must_use]
     pub fn page(&self, page: McpPage) -> Option<&[u8; programming::PAGE_SIZE]> {
-        self.pages
-            .iter()
-            .find(|(read, _)| *read == page)
-            .map(|(_, data)| data)
+        let index = self
+            .pages
+            .binary_search_by_key(&page, |(read, _)| *read)
+            .ok()?;
+        self.pages.get(index).map(|(_, data)| data)
     }
 }
 
 impl<T: Transport> Radio<T> {
+    fn check_menu_bluetooth(&self, patches: &PatchSet) -> Result<(), Error> {
+        let page = WritableMcpPage::new(mcp_offsets::page(mcp_offsets::BLUETOOTH))?;
+        let index = mcp_offsets::byte_index(mcp_offsets::BLUETOOTH);
+        if self.transport.uses_bluetooth()
+            && let Some(patch) = patches.page(page)
+            && patch
+                .bytes()
+                .iter()
+                .any(|byte| byte.offset() == index && byte.apply(1) != 1)
+        {
+            return Err(Error::BluetoothControlActive);
+        }
+        Ok(())
+    }
+
     /// Apply schema-generated menu patches in one MCP programming session.
     ///
     /// Every touched page is freshly read before any write. Patches own only
@@ -138,6 +159,8 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
+    /// Returns [`Error::BluetoothControlActive`] before I/O if the patch
+    /// would disable the current Bluetooth connection.
     /// Returns [`Error::McpUnsupportedSchemaTarget`] before entering MCP if
     /// the connected radio does not report the exact model and one of the
     /// CAT firmware identities qualified for the generated offsets.
@@ -155,6 +178,7 @@ impl<T: Transport> Radio<T> {
             return Ok(Vec::new());
         }
 
+        self.check_menu_bluetooth(patches)?;
         self.verify_mcp_schema_target().await?;
 
         self.modify_memory_pages(&pages, |page, data| {
@@ -186,10 +210,7 @@ impl<T: Transport> Radio<T> {
         fields: &[&MenuField],
     ) -> Result<MenuFieldSnapshot, Error> {
         if fields.is_empty() {
-            return Ok(MenuFieldSnapshot {
-                image: vec![0; programming::TOTAL_SIZE],
-                pages: Vec::new(),
-            });
+            return MenuFieldSnapshot::from_pages(Vec::new());
         }
 
         self.verify_mcp_schema_target().await?;
@@ -215,6 +236,8 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
+    /// Returns [`Error::BluetoothControlActive`] before I/O if the patch
+    /// would disable the current Bluetooth connection.
     /// Returns [`Error::McpUnsupportedSchemaTarget`] before MCP entry for an
     /// unqualified radio, [`Error::McpSnapshotPageMissing`] when a patched
     /// page was never read into the snapshot, and
@@ -231,6 +254,7 @@ impl<T: Transport> Radio<T> {
             return Ok(Vec::new());
         }
 
+        self.check_menu_bluetooth(patches)?;
         self.verify_mcp_schema_target().await?;
 
         let mut exchanges = Vec::with_capacity(pages.len());
@@ -289,6 +313,80 @@ mod tests {
     use kenwood_transport::MockTransport;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn sparse_decode_matches_full_image_for_every_catalog_field() -> TestResult {
+        let image = include_bytes!("../../tests/fixtures/memory_dump.bin");
+        let mut pages = Vec::new();
+        for (index, page) in image
+            .as_chunks::<{ programming::PAGE_SIZE }>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            pages.push((programming::McpPage::new(u16::try_from(index)?)?, *page));
+        }
+        let snapshot = MenuFieldSnapshot::from_pages(pages)?;
+        for field in crate::memory::MCP_D75_MENU_FIELDS {
+            assert_eq!(
+                snapshot.value(field),
+                field.read(image),
+                "{}",
+                field.descriptor.name
+            );
+            assert_eq!(
+                snapshot.stored_value(field),
+                field.read_stored(image),
+                "{}",
+                field.descriptor.name
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_page_order_and_uniqueness() -> TestResult {
+        let first = programming::McpPage::new(0x10)?;
+        let second = programming::McpPage::new(0x11)?;
+        let on = [1; programming::PAGE_SIZE];
+        let off = [0; programming::PAGE_SIZE];
+        let duplicate =
+            MenuFieldSnapshot::from_pages(vec![(first, on), (second, on), (first, off)]);
+        assert!(
+            matches!(duplicate, Err(Error::McpSnapshotDuplicatePage { page }) if page == first),
+            "{duplicate:?}"
+        );
+        let snapshot = MenuFieldSnapshot::from_pages(vec![(second, off), (first, on)])?;
+        assert_eq!(snapshot.pages(), &[(first, on), (second, off)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bluetooth_shutdown_is_refused_before_batch_io() -> TestResult {
+        use crate::radio::tests::BluetoothMock;
+        let bluetooth = menu_field("radio.BluetoothOnOff").ok_or("missing Bluetooth field")?;
+        let mut planner = PatchPlanner::new();
+        bluetooth.plan_value(&mut planner, FieldValue::Bool(false))?;
+        let patches = planner.finish()?;
+        let page = bluetooth.descriptor.page()?;
+        let snapshot = MenuFieldSnapshot::from_pages(vec![(page, [1; programming::PAGE_SIZE])])?;
+        let mut radio = Radio::new(BluetoothMock(MockTransport::new()));
+        let direct = radio.apply_menu_patches_via_mcp(&patches).await;
+        let guarded = radio
+            .compare_exchange_menu_patches(&patches, &snapshot)
+            .await;
+        assert!(
+            matches!(direct, Err(Error::BluetoothControlActive)),
+            "{direct:?}"
+        );
+        assert!(
+            matches!(guarded, Err(Error::BluetoothControlActive)),
+            "{guarded:?}"
+        );
+        assert!(radio.transport.0.writes().is_empty(), "unexpected I/O");
+        radio.transport.0.assert_complete();
+        Ok(())
+    }
 
     /// Build one MCP `W` response frame for a full page.
     fn build_w_response(page: u16, data: &[u8; programming::PAGE_SIZE]) -> Vec<u8> {

@@ -58,7 +58,7 @@ async fn dropped_link_fails_command_and_reconnect_restores() -> TestResult {
 
     let mut radio = Radio::new(mock);
     let watch = radio.link_state();
-    assert_eq!(*watch.borrow(), LinkState::Up);
+    assert_eq!(*watch.borrow(), LinkState::Unverified);
 
     // Fail-fast: the in-flight command errors and is never replayed.
     let r = radio.get_firmware_version().await;

@@ -69,7 +69,7 @@ cargo test -p <package> --doc                            # doctests; nextest nev
 - Two crates ship `examples/monitor.rs` (thd75, aprs-is) and collide in the shared target directory: always `cargo run -p <crate> --example monitor`, never `./target/debug/examples/monitor`.
 - `-E 'test(<substring>)'` matches test names (module path included), never binary names: an integration binary whose tests lack the substring is skipped silently, so check the `N tests run` count or use `binary(<target>)`.
 - Run `cargo fmt --all` once at the end of an edit batch: a mid-batch format rewrites anchors and forces every later edit to re-read its file.
-- `cargo fmt --all` does not reach the standalone fuzz workspaces (`tmd750/fuzz`, `dstar-gateway-core/fuzz`): run `cargo fmt` inside one after editing a target. A new target also needs its `[[bin]]` in that `fuzz/Cargo.toml` and a row in `.github/workflows/fuzz.yml`, whose matrix lists every target CI runs.
+- Run `cargo fmt` inside each edited standalone fuzz workspace (`thd75/fuzz`, `tmd750/fuzz`, `dstar-gateway-core/fuzz`). A new target also needs its `[[bin]]` in that `fuzz/Cargo.toml` and a row in `.github/workflows/fuzz.yml`, whose matrix lists every target CI runs.
 
 ## Workspace boundaries
 

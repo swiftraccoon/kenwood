@@ -25,7 +25,7 @@ const BT_BAUD: NonZeroU32 = NonZeroU32::new(9600).unwrap();
 ///
 /// Port naming by platform:
 /// - Linux: `/dev/ttyACM*` (USB), `/dev/rfcomm*` (BT)
-/// - macOS: `/dev/cu.usbmodem*` (USB), `/dev/cu.TH-D75` (BT)
+/// - macOS: `/dev/cu.usbmodem*` (USB). Use native `BluetoothTransport` for SPP.
 /// - Windows: `COM*` for both
 #[derive(Debug)]
 pub struct SerialTransport {
@@ -263,9 +263,9 @@ impl SerialTransport {
 
     /// Open a serial port by path.
     ///
-    /// Bluetooth SPP ports are auto-detected by name and configured with
-    /// 9600 baud and RTS/CTS flow control. USB ports use
-    /// [`Self::DEFAULT_BAUD`] with no flow control.
+    /// Names matching [`Self::is_bluetooth_port`] use 9600 baud and RTS/CTS
+    /// flow control. Other paths use [`Self::DEFAULT_BAUD`] without flow
+    /// control. Use [`Self::open_bluetooth`] for Bluetooth COM ports.
     ///
     /// # Errors
     ///
@@ -278,9 +278,9 @@ impl SerialTransport {
 
     /// Open a serial port with an explicit USB baud rate.
     ///
-    /// `baud` applies to USB/physical serial endpoints. Bluetooth SPP ports
-    /// remain auto-detected and always use 9600 baud with RTS/CTS flow control,
-    /// regardless of the requested USB rate.
+    /// Names matching [`Self::is_bluetooth_port`] use 9600 baud with RTS/CTS.
+    /// All other paths use `baud`. Use [`Self::open_bluetooth`] for Bluetooth
+    /// ports with opaque names such as `COM7`.
     ///
     /// # Errors
     ///
@@ -309,7 +309,7 @@ impl SerialTransport {
         Self::open_classified(path, Self::DEFAULT_BAUD, true)
     }
 
-    fn open_classified(
+    pub(super) fn open_classified(
         path: &str,
         requested_baud: NonZeroU32,
         is_bluetooth: bool,
@@ -337,9 +337,10 @@ impl SerialTransport {
         })
     }
 
-    /// Discover TH-D75 radios connected via USB.
+    /// Discover candidate TH-D75 USB endpoints.
     ///
-    /// Filters available serial ports by VID:PID `2166:9023`.
+    /// Filters available serial ports by VID:PID `2166:9023`. The firmware
+    /// loader can enumerate with this ID. Verify CAT before control.
     ///
     /// # Errors
     ///
@@ -370,7 +371,7 @@ impl SerialTransport {
         Ok(matching)
     }
 
-    /// Discover TH-D75 radios available via Bluetooth SPP.
+    /// Discover candidate Bluetooth serial endpoints, including other models.
     ///
     /// Looks for serial ports matching known BT naming patterns.
     ///
@@ -401,6 +402,10 @@ impl SerialTransport {
 }
 
 impl Transport for SerialTransport {
+    fn uses_bluetooth(&self) -> bool {
+        self.is_bluetooth
+    }
+
     fn set_baud_rate(&mut self, baud: NonZeroU32) -> Result<(), TransportError> {
         self.endpoint.set_baud_rate(baud)?;
         self.baud = baud;

@@ -174,7 +174,7 @@ impl<T: Transport> RadioLinkRecovery<T> {
     /// Drive reconnect attempts until the link is restored or the
     /// attempt budget is spent.
     ///
-    /// A no-op when the link is already up. Emits [`LinkEvent::Lost`]
+    /// A no-op until a link failure is observed. Emits [`LinkEvent::Lost`]
     /// once, then per attempt a [`LinkEvent::Reconnecting`] followed by
     /// the backoff sleep and a [`Radio::reconnect`]. Success resets the
     /// policy and emits [`LinkEvent::Restored`]; exhausting the budget
@@ -189,7 +189,7 @@ impl<T: Transport> RadioLinkRecovery<T> {
     ///
     /// The final reconnect error when every allowed attempt failed.
     pub async fn recover(&mut self) -> Result<(), Error> {
-        if *self.radio.link_state().borrow() == LinkState::Up {
+        if *self.radio.link_state().borrow() != LinkState::Down {
             return Ok(());
         }
         self.emit(LinkEvent::Lost);

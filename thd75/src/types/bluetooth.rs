@@ -7,8 +7,17 @@
 //! - **SPP** (Serial Port Profile): serial data for CAT control, APRS apps,
 //!   MCP-D75, and Reflector Terminal Mode.
 //!
-//! HFP (Hands-Free Profile) and BLE (Bluetooth Low Energy) are **not**
-//! supported. The radio only works with HSP + SPP compatible devices.
+//! The measured TH-D75 running `1.03.AZM` advertised a Headset Audio Gateway
+//! (UUID `0x1112`, RFCOMM channel 1) and one Serial Port (UUID `0x1101`,
+//! channel 2). Generic Audio (`0x1203`) is an audio service class.
+//! The controller reported LE capability, but the running host did not
+//! report LE support. No GATT control service was observed.
+//!
+//! A Linux host without a saved bond connected to channel 2 and read the
+//! model and Band A frequency. Pairing and encryption occurred during the
+//! connection. The macOS helper selects an already paired device.
+//! `BT 1` describes power only. Check the serial connection independently
+//! with [`crate::Radio::identify`].
 //!
 //! # Hardware (per service manual §2.1.8.9, Fig.12)
 //!
@@ -50,5 +59,3 @@
 //! Per User Manual Chapter 28 (specifications): Bluetooth output power
 //! is -6 to +4 dBm, carrier frequency drift ±25 kHz (one slot),
 //! ±40 kHz (three/five slot).
-//!
-//! This module is intentionally empty pending hardware capture data.

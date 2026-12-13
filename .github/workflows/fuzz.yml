@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'dstar-gateway-core/**'
+      - 'thd75/**'
       - 'tmd750/**'
       - '.github/workflows/fuzz.yml'
   workflow_dispatch:
@@ -34,6 +35,10 @@ jobs:
           - { crate: dstar-gateway-core, target: header_decode }
           - { crate: dstar-gateway-core, target: slow_data_descramble }
           - { crate: dstar-gateway-core, target: dprs_parse }
+          - { crate: thd75, target: cat_parse_line }
+          - { crate: thd75, target: mcp_page_response }
+          - { crate: thd75, target: stored_channel_from_bytes }
+          - { crate: thd75, target: d75_parse }
           - { crate: tmd750, target: cat_parse_line }
           - { crate: tmd750, target: mcp_header_decode }
           - { crate: tmd750, target: d750_parse }

@@ -57,16 +57,16 @@ The radio uses DIFFERENT encodings for the same field depending on context:
 
 ## AI mode (Auto Information)
 
-- `AI 1` makes the radio push BY/FQ/MD/SQ changes unsolicited; `execute()` matches response mnemonics and routes unsolicited frames to the broadcast channel.
+- With `AI 1`, use BY/FQ/MD notifications and read SQ explicitly when needed. Unsolicited SQ is unverified. `execute()` routes unsolicited frames during commands. Drive `CatMonitor::next_event` to receive them while idle.
 - SM and BY must NOT be polled: the firmware returns spurious spikes on Band B. Use AI-pushed BY as the gate (squelch open, poll SM once; squelch closed, report zero).
 
 ## Bluetooth SPP
 
-- 9600 baud, 8N1, RTS/CTS, auto-detected by `SerialTransport::open`.
+- Bluetooth serial uses 9600 baud, 8N1, RTS/CTS. Keep the discovery preset or call `SerialTransport::open_bluetooth` for opaque COM ports. The name alone cannot identify their interface.
 - Menu 983 KISS must match the interface that will carry KISS. Selecting USB frees Bluetooth SPP for simultaneous CAT; selecting Bluetooth requires CAT control to move elsewhere before KISS entry.
 - Native macOS Bluetooth runs in an isolated helper process that owns IOBluetooth and its run loop, so callers need no main thread and no CFRunLoop FFI. Closing the transport closes its RFCOMM channel and waits for the channel-closed callback; it does not tear down the shared baseband connection.
 - Close the live transport before reconnecting: SPP has one live owner and the helper must finish releasing the channel first. This is ordinary ownership, not persistent macOS Bluetooth state, so do not prescribe daemon restarts or settle delays.
-- The `/dev/cu.TH-D75` node exists but does not work; always use `BluetoothTransport`. BT pairing is menu-only (Menu 934) and cannot be triggered over CAT.
+- On macOS use `BluetoothTransport` instead of `/dev/cu.TH-D75`. Stock CAT has no pairing command. Menu 934 starts PC pairing. Qualified Azimuth automation can request that menu over USB. Never automate passkey confirmation.
 
 ## MCP memory and programming protocol
 
@@ -99,7 +99,7 @@ The radio uses DIFFERENT encodings for the same field depending on context:
 4. Wire fields [7]-[12] map to byte[10] bits: tone(7), ctcss(8), dcs(9), cross(10), reverse(11), shift(12); field [12] combines split and direction (0 simplex, 1 +, 2 -, 4 split).
 5. `ToneCode` admits indices 0-49 for the CTCSS table and 50 for the 1,750 Hz burst. Preserve that distinction when displaying tones.
 6. `SerialTransport::open`/`open_with_baud` check `Handle::try_current` and return a typed `TransportError::Open`; the underlying serial open would still panic without a reactor, so callers on plain threads keep the `rt.enter()` guard.
-7. Charge-only USB-C cables charge the radio but never enumerate, so discovery silently falls back to Bluetooth. "Connected via bluetooth" with a USB cable attached is the tell.
+7. Charge-only USB-C cables charge the radio without enumerating. Check which endpoint opened, since discovery can fall back to Bluetooth.
 8. USB charging desenses 2 m packet RX; never validate RX while charging.
 
 ## KISS TNC and APRS glue

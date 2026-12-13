@@ -1,13 +1,16 @@
 //! Connect and control the radio via Bluetooth SPP.
 //!
-//! Uses native `IOBluetooth` RFCOMM on macOS and a serial RFCOMM port
-//! on Linux or Windows. The radio must be paired first via Menu 934.
+//! Uses native RFCOMM on macOS or Linux and supports serial RFCOMM ports
+//! on Linux and Windows. Use Menu 934 for PC pairing.
 //!
 //! Usage:
 //! ```text
 //! # macOS: optionally pass an exact paired-device name or address
 //! cargo run -p kenwood-thd75 --example bluetooth
 //! cargo run -p kenwood-thd75 --example bluetooth -- TH-D75
+//!
+//! # Linux: pass an exact paired address for a direct socket
+//! cargo run -p kenwood-thd75 --example bluetooth -- 00:11:22:33:44:55
 //!
 //! # Linux/Windows: pass the RFCOMM serial port
 //! cargo run -p kenwood-thd75 --example bluetooth -- /dev/rfcomm0
@@ -76,10 +79,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
         })?;
 
+    #[cfg(target_os = "linux")]
+    if let Ok(address) = port.parse() {
+        let transport = kenwood_thd75::EitherTransport::connect_rfcomm(address).await?;
+        return inspect_radio(transport).await;
+    }
     println!("Connecting via Bluetooth SPP on {port}...");
-    println!("(Radio must be paired via Menu 934 first.)\n");
-
-    let transport = SerialTransport::open(&port)?;
+    let transport = SerialTransport::open_bluetooth(&port)?;
     inspect_radio(transport).await
 }
 
@@ -123,8 +129,7 @@ async fn inspect_radio<T: Transport>(transport: T) -> Result<(), Box<dyn std::er
     for band in [Band::A, Band::B] {
         let freq = radio.get_frequency(band).await?;
         let mode = radio.get_operating_mode(band).await?;
-        let smeter = radio.get_smeter(band).await?;
-        println!("Band {band}: {freq} {mode} S={smeter:02}");
+        println!("Band {band}: {freq} {mode}");
     }
 
     // Check Bluetooth state (should be on since we are connected via BT).

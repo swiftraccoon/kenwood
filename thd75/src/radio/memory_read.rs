@@ -308,6 +308,7 @@ impl<T: Transport> Radio<T> {
         target: MemoryReadTarget,
     ) -> Result<MemoryReader<'_, T>, Error> {
         self.attest_memory_read(target).await?;
+        self.record_cat_response();
         Ok(MemoryReader {
             radio: self,
             target,

@@ -13,18 +13,18 @@
 //! anchor values are also pinned against the retained physical-radio MCP
 //! image in `tests/fixtures/memory_dump.bin`.
 //!
-//! The My Position records at `0x1120..0x11C0` and selector at `0x11C0`
-//! remain opaque because the retained image does not settle their hemisphere
-//! polarity or selector semantics. No GPS waypoint-storage offset
+//! The My Position records at `0x1120..0x11C0` remain opaque because the
+//! retained image does not settle hemisphere polarity. The selector at
+//! `0x11C0` preserves the numeric choice. No GPS waypoint-storage offset
 //! has been verified; the retained image identifies `0x4D000` as paired-device
 //! data, not a waypoint index.
 
-use crate::types::GpsRadioMode;
 use crate::types::aprs::PositionAmbiguity;
 use crate::types::gps::{
     GpsBatterySaver, GpsSettings, NmeaSentences, TrackDistanceHundredths, TrackIntervalSeconds,
     TrackLogSettings, TrackRecordMethod,
 };
+use crate::types::{GpsRadioMode, MyPositionSelection};
 
 /// First byte written by the official `GpsMenuData` serializer.
 const GPS_MENU_OFFSET: usize = 0x1100;
@@ -67,6 +67,9 @@ const GPS_TRACK_INTERVAL_OFFSET: usize = 0x1110;
 
 /// `gps.Distance` (little-endian u16 hundredths, 1-999).
 const GPS_TRACK_DISTANCE_OFFSET: usize = 0x1112;
+
+/// `gps.MyPositionSelect` (one byte, 0-5).
+const MY_POSITION_SELECT_OFFSET: usize = 0x11C0;
 
 /// An invalid or unavailable value in the GPS region of an MCP image.
 ///
@@ -169,7 +172,7 @@ impl std::error::Error for GpsValueError {}
 
 /// Read-only access to verified GPS settings fields.
 ///
-/// My Position records, their selector, and waypoint storage intentionally
+/// My Position records and waypoint storage intentionally
 /// have no typed accessors until their semantics are independently verified.
 #[derive(Debug)]
 pub struct GpsAccess<'a> {
@@ -271,6 +274,22 @@ impl<'a> GpsAccess<'a> {
             offset: GPS_POSITION_AMBIGUITY_OFFSET,
             value,
             detail: "expected 0..=4",
+        })
+    }
+
+    /// Read the numeric My Position selection shared with CAT `MS`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpsValueError::MissingRange`] for a missing byte or
+    /// [`GpsValueError::InvalidByte`] for a selection outside `0..=5`.
+    pub fn my_position_selection(&self) -> Result<MyPositionSelection, GpsValueError> {
+        let value = self.byte("gps.MyPositionSelect", MY_POSITION_SELECT_OFFSET)?;
+        MyPositionSelection::try_from(value).map_err(|_| GpsValueError::InvalidByte {
+            setting: "gps.MyPositionSelect",
+            offset: MY_POSITION_SELECT_OFFSET,
+            value,
+            detail: "expected 0..=5",
         })
     }
 
@@ -429,6 +448,24 @@ mod tests {
     }
 
     #[test]
+    fn stored_position_selection_preserves_all_choices() -> TestResult {
+        let mut image = valid_image()?;
+        for value in 0..=u8::MAX {
+            set_byte(&mut image, 0x11C0, value)?;
+            let observed = GpsAccess::new(&image).my_position_selection();
+            if value <= 5 {
+                assert_eq!(observed?.as_raw(), value);
+            } else {
+                assert!(
+                    matches!(observed, Err(GpsValueError::InvalidByte { .. })),
+                    "{observed:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn gps_menu_region_uses_official_literal_span() -> TestResult {
         let mut image = valid_image()?;
         set_byte(&mut image, 0x1100, 0xA1)?;
@@ -501,6 +538,11 @@ mod tests {
                 CodecSpec::Byte { min: 0, max: 5 },
             ),
             ("gps.PcOutput", GPS_PC_OUTPUT_OFFSET, CodecSpec::Bool),
+            (
+                "gps.MyPositionSelect",
+                MY_POSITION_SELECT_OFFSET,
+                CodecSpec::Byte { min: 0, max: 5 },
+            ),
             ("gps.TrackLog", GPS_TRACK_LOG_OFFSET, CodecSpec::Bool),
             (
                 "gps.RecodeMethod",

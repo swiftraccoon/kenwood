@@ -175,8 +175,17 @@ impl FieldDescriptor {
     }
 
     fn decode(self, image: &[u8], domain: ValueDomain) -> Result<DecodedFieldValue, SchemaError> {
-        let menu_field = self.validate_catalog_descriptor()?;
         let bytes = read_range(image, self.name, self.offset, self.codec.encoded_len())?;
+        self.decode_bytes(bytes, domain)
+    }
+
+    /// Decode exactly the field's storage bytes under its original catalog identity.
+    pub(crate) fn decode_bytes(
+        self,
+        bytes: &[u8],
+        domain: ValueDomain,
+    ) -> Result<DecodedFieldValue, SchemaError> {
+        let menu_field = self.validate_catalog_descriptor()?;
         let decoded = self
             .codec
             .decode(

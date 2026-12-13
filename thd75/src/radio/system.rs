@@ -2,8 +2,7 @@
 //! backlight, band presentation, Bluetooth, attenuator, and auto-info.
 //!
 //! The `set_*_via_mcp` methods write registry-verified MCP cells for
-//! settings whose CAT write is rejected or stubbed (beep, beep volume,
-//! VOX, Bluetooth).
+//! beep, beep volume, VOX and Bluetooth.
 
 use crate::error::{Error, ProtocolError};
 use crate::protocol::programming;
@@ -173,7 +172,8 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Get the Bluetooth enabled state (BT read).
+    /// Read Bluetooth power (`BT`). Pairing and serial service availability
+    /// require separate checks.
     ///
     /// # Errors
     ///
@@ -190,12 +190,22 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Set the Bluetooth enabled state (BT write).
+    fn check_bluetooth_power(&self, enabled: bool) -> Result<(), Error> {
+        if !enabled && self.transport.uses_bluetooth() {
+            return Err(Error::BluetoothControlActive);
+        }
+        Ok(())
+    }
+
+    /// Set Bluetooth power (`BT`). Use a USB connection to turn it off.
+    /// Custom Bluetooth transports must implement [`Transport::uses_bluetooth`].
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns [`Error::BluetoothControlActive`] before writing if a known
+    /// Bluetooth link would be disabled. Otherwise returns the CAT exchange error.
     pub async fn set_bluetooth(&mut self, enabled: bool) -> Result<(), Error> {
+        self.check_bluetooth_power(enabled)?;
         tracing::info!(enabled, "setting Bluetooth state");
         let response = self.execute(Command::SetBluetooth { enabled }).await?;
         match response {
@@ -271,10 +281,8 @@ impl<T: Transport> Radio<T> {
     /// verified on hardware. SQ is not in that wrapper set and has no
     /// committed raw push capture.
     ///
-    /// `execute` routes unsolicited frames it encounters to
-    /// the broadcast channel returned by [`subscribe`](Self::subscribe).
-    /// `Radio` does not yet own an idle background reader, so that subscription
-    /// is not an always-on event stream while no command is executing.
+    /// Command exchanges route unsolicited frames to [`Self::subscribe`].
+    /// Use [`Self::monitor`] to receive frames between exchanges.
     ///
     /// # Wire format
     ///
@@ -531,11 +539,14 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns an error if entering programming mode, reading or writing the
-    /// setting page, verifying the write, exiting, or reconnecting fails.
+    /// Returns [`Error::BluetoothControlActive`] before entering programming
+    /// mode if a known Bluetooth link would be disabled. Otherwise reports
+    /// failures entering MCP, reading, writing or verifying the settings page,
+    /// exiting, or reconnecting.
     pub async fn set_bluetooth_via_mcp(&mut self, enabled: bool) -> Result<(), Error> {
         use super::mcp_offsets;
 
+        self.check_bluetooth_power(enabled)?;
         tracing::info!(
             enabled,
             offset = mcp_offsets::BLUETOOTH,

@@ -38,7 +38,10 @@ pub mod memory_read;
 pub mod menu;
 #[cfg(feature = "dstar")]
 pub mod mmdvm_session;
+pub mod monitor;
 pub mod packet;
+#[cfg(target_os = "macos")]
+pub mod pairing;
 pub mod programming;
 pub mod raw_protocol_session;
 mod recovery;
@@ -121,17 +124,16 @@ pub struct RadioInfo {
     pub model: RadioModel,
 }
 
-/// Whether the CAT link is currently believed healthy.
-///
-/// Flips to [`LinkState::Down`] when a command surfaces a transport
-/// error, and back to [`LinkState::Up`] after a successful
-/// [`Radio::reconnect`]. Observe transitions via
-/// [`Radio::link_state`].
+/// Observed link health. Use [`Radio::cat_recovery_required`] separately
+/// before attempting CAT across an interrupted exchange or binary session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkState {
-    /// Commands are being answered.
+    /// The transport is open. No successful CAT response has been observed.
+    Unverified,
+    /// A successful CAT response, recovery or binary exchange established framing.
+    /// Call [`Radio::identify`] to verify the model.
     Up,
-    /// A transport error was observed; call [`Radio::reconnect`].
+    /// An exchange failed or recovery is in progress.
     Down,
 }
 
@@ -230,6 +232,7 @@ impl Drop for CatExchangeGuard {
 /// exact write and read-back behavior has not been qualified.
 pub struct Radio<T: Transport> {
     pub(crate) transport: T,
+    health: diagnostics::LinkHealth,
     pub(crate) codec: Codec,
     pub(crate) notifications: tokio::sync::broadcast::Sender<Response>,
     pub(crate) timeout: Duration,
@@ -310,10 +313,11 @@ impl<T: Transport> Radio<T> {
     /// before exposing the returned value.
     fn from_transport(transport: T) -> Self {
         let (tx, _rx) = tokio::sync::broadcast::channel(64);
-        let (link_tx, _link_rx) = tokio::sync::watch::channel(LinkState::Up);
+        let (link_tx, _link_rx) = tokio::sync::watch::channel(LinkState::Unverified);
         Self {
             transport,
             codec: Codec::new(),
+            health: diagnostics::LinkHealth::default(),
             notifications: tx,
             timeout: DEFAULT_TIMEOUT,
             firmware_version: None,
@@ -543,8 +547,9 @@ impl<T: Transport> Radio<T> {
     /// Subscribe to auto-info notifications.
     ///
     /// When auto-info is enabled (`set_auto_info(true)`), the radio pushes
-    /// unsolicited status updates. Command-driven reads route them through a
-    /// 64-entry broadcast channel; there is no background reader. A subscriber
+    /// unsolicited status updates. Command exchanges and [`Self::monitor`]
+    /// route updates through a 64-entry broadcast channel. Subscribing alone
+    /// starts no background reader. A subscriber
     /// that falls behind receives [`tokio::sync::broadcast::error::RecvError::Lagged`].
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Response> {
         self.notifications.subscribe()
@@ -627,6 +632,10 @@ impl<T: Transport> Radio<T> {
     /// After a successful response, mode state is automatically updated
     /// when VM commands are observed.
     ///
+    /// Frames buffered before dispatch are routed to subscribers first.
+    /// A partial frame has one command timeout to complete before the
+    /// separate write and reply deadlines begin.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::CommandRejected`] if the radio replies with `?`.
@@ -636,7 +645,6 @@ impl<T: Transport> Radio<T> {
     /// Returns [`Error::Protocol`] if the response cannot be parsed.
     pub(crate) async fn execute(&mut self, cmd: Command) -> Result<Response, Error> {
         let cmd_name = command_name(&cmd);
-        let timeout_dur = self.timeout;
         tracing::debug!(cmd = %cmd_name, "executing command");
 
         // 0. Refuse CAT while an interrupted MCP session may have left
@@ -696,11 +704,22 @@ impl<T: Transport> Radio<T> {
                 return Err(error);
             }
             self.desynced = false;
+        } else {
+            self.finish_idle_frames().await?;
         }
 
         // 2. Serialize command to wire format.
         let wire = protocol::serialize(&cmd);
+        let start = tokio::time::Instant::now();
+        let result = self.exchange(&cmd, &wire).await;
+        self.health
+            .record_exchange(start.elapsed(), result.as_ref().err());
+        result
+    }
 
+    async fn exchange(&mut self, cmd: &Command, wire: &[u8]) -> Result<Response, Error> {
+        let cmd_name = command_name(cmd);
+        let timeout_dur = self.timeout;
         // 3. Write to transport, bounded by the command timeout: a
         //    dying link can wedge inside a blocking platform write
         //    (macOS IOBluetooth `writeSync:` against a rebooting radio
@@ -713,7 +732,7 @@ impl<T: Transport> Radio<T> {
         // outer timeout, select, or task abort would otherwise leave.
         self.cat_state = CatState::RecoveryRequired;
         let mut exchange_guard = CatExchangeGuard::new(self.link_state_tx.clone());
-        match tokio::time::timeout(timeout_dur, self.transport.write(&wire)).await {
+        match tokio::time::timeout(timeout_dur, self.transport.write(wire)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 let _ = self.link_state_tx.send_replace(LinkState::Down);
@@ -734,7 +753,7 @@ impl<T: Transport> Radio<T> {
         //    notifications may arrive interleaved with command responses.
         //    Match the frame's mnemonic to the command we sent; route
         //    mismatches to the notification broadcast channel.
-        let result = tokio::time::timeout(timeout_dur, self.read_matched_response(&cmd)).await;
+        let result = tokio::time::timeout(timeout_dur, self.read_matched_response(cmd)).await;
 
         match result {
             Ok(inner) => {
@@ -767,10 +786,7 @@ impl<T: Transport> Radio<T> {
                 }
                 // 4. Track mode changes only from the exact VM response that
                 //    completed this command.
-                self.track_tuning_mode_from_response(&inner);
-                if let Ok(Response::FirmwareVersion { version }) = &inner {
-                    self.firmware_version = Some(version.clone());
-                }
+                self.record_response(&inner);
                 inner
             }
             Err(_elapsed) => {
@@ -785,6 +801,41 @@ impl<T: Transport> Radio<T> {
         }
     }
 
+    fn record_cat_response(&self) {
+        let _changed = self.link_state_tx.send_if_modified(|state| {
+            if *state != LinkState::Unverified {
+                return false;
+            }
+            *state = LinkState::Up;
+            true
+        });
+    }
+
+    /// Feed one nonempty transport read into the shared CAT framing buffer.
+    async fn read_cat_chunk(&mut self) -> Result<(), Error> {
+        let mut buf = [0u8; 1024];
+        let n = self
+            .transport
+            .read(&mut buf)
+            .await
+            .map_err(Error::Transport)?;
+        if n == 0 {
+            return Err(Error::Transport(TransportError::Disconnected(
+                std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "connection closed"),
+            )));
+        }
+        let chunk = buf.get(..n).ok_or_else(|| {
+            Error::Transport(TransportError::Read(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "transport reported {n} bytes for a {}-byte CAT response buffer",
+                    buf.len()
+                ),
+            )))
+        })?;
+        self.codec.feed(chunk).map_err(Error::Protocol)
+    }
+
     /// Read frames until one answers `cmd`.
     ///
     /// `?`/`N` are always taken as answers to the in-flight command.
@@ -795,29 +846,8 @@ impl<T: Transport> Radio<T> {
     async fn read_matched_response(&mut self, cmd: &Command) -> Result<Response, Error> {
         let cmd_name = command_name(cmd);
         let expected_mnemonic = cmd_name;
-        let mut buf = [0u8; 1024];
         loop {
-            let n = self
-                .transport
-                .read(&mut buf)
-                .await
-                .map_err(Error::Transport)?;
-            if n == 0 {
-                tracing::error!(cmd = %cmd_name, "transport disconnected during read");
-                return Err(Error::Transport(TransportError::Disconnected(
-                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "connection closed"),
-                )));
-            }
-            let chunk = buf.get(..n).ok_or_else(|| {
-                Error::Transport(TransportError::Read(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "transport reported {n} bytes for a {}-byte CAT response buffer",
-                        buf.len()
-                    ),
-                )))
-            })?;
-            self.codec.feed(chunk).map_err(Error::Protocol)?;
+            self.read_cat_chunk().await?;
             while let Some(frame) = self.codec.next_frame() {
                 // Frames are CR-terminated ASCII: "MNEMONIC PAYLOAD\r"
                 // e.g. "FQ 0,0145520000\r", "BY 1,1\r", "?\r", "N\r".
@@ -880,11 +910,8 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Drain frames the radio sent while no command was in flight,
-    /// typically a late response arriving after its command already
-    /// timed out. Parseable frames are rerouted to the notification
-    /// channel; `?`/`N` and garbage are dropped, since they cannot be
-    /// attributed to any command.
+    /// Drain to a quiet window and route all parseable frames, including
+    /// unattributed `?` and `N`, to the notification channel.
     async fn drain_stale_input(&mut self) -> Result<(), Error> {
         let mut buf = [0u8; 1024];
         loop {
@@ -932,21 +959,7 @@ impl<T: Transport> Radio<T> {
                 Err(_elapsed) => break,
             }
         }
-        while let Some(frame) = self.codec.next_frame() {
-            match protocol::parse(&frame) {
-                Ok(stale) => {
-                    tracing::warn!(
-                        frame = ?frame,
-                        "rerouting stale response received after a timeout"
-                    );
-                    drop(self.notifications.send(stale));
-                }
-                Err(e) => {
-                    tracing::debug!(error = %e, "dropping stale unparseable frame");
-                }
-            }
-        }
-        Ok(())
+        self.finish_idle_frames().await
     }
 
     /// Returns the cached tuning mode for a band, if known.
@@ -976,11 +989,14 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Update cached tuning-mode state from an exactly correlated response.
-    fn track_tuning_mode_from_response(&mut self, response: &Result<Response, Error>) {
-        // Only track on successful VM responses.
-        if let Ok(Response::TuningMode { band, mode }) = response {
-            self.update_cached_tuning_mode(*band, *mode);
+    /// Update the link and cached state only on successful correlated responses.
+    fn record_response(&mut self, response: &Result<Response, Error>) {
+        let Ok(response) = response else { return };
+        self.record_cat_response();
+        match response {
+            Response::TuningMode { band, mode } => self.update_cached_tuning_mode(*band, *mode),
+            Response::FirmwareVersion { version } => self.firmware_version = Some(version.clone()),
+            _ => {}
         }
     }
 
@@ -1064,9 +1080,9 @@ impl<T: Transport> Radio<T> {
 
     /// Watch link-health transitions.
     ///
-    /// The receiver observes [`LinkState::Down`] when a command
-    /// surfaces a transport error and [`LinkState::Up`] again after a
-    /// successful [`Radio::reconnect`].
+    /// The initial value is [`LinkState::Unverified`]. A successful CAT
+    /// reply moves it to [`LinkState::Up`]. An interrupted command marks
+    /// the link [`LinkState::Down`] until recovery succeeds.
     #[must_use]
     pub fn link_state(&self) -> tokio::sync::watch::Receiver<LinkState> {
         self.link_state_tx.subscribe()
@@ -1108,6 +1124,7 @@ impl<T: Transport> Radio<T> {
         if self.mcp_phase != McpPhase::Inactive {
             return Err(Error::McpInterrupted);
         }
+        self.health.reconnects = self.health.reconnects.saturating_add(1);
         // Keep the public stream poisoned across every await. The private
         // identity exchanges below are the only operations allowed to bypass
         // this gate. Cancellation cannot expose an in-flight identity reply to
@@ -1157,6 +1174,7 @@ impl<T: Transport> Radio<T> {
             self.set_gps_sentences(sentences).await?;
         }
         let _ = self.link_state_tx.send_replace(LinkState::Up);
+        self.health.restored = self.health.restored.saturating_add(1);
         tracing::info!("radio link restored");
         Ok(())
     }
@@ -1184,6 +1202,53 @@ mod tests {
     use std::time::Duration;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    pub(super) struct BluetoothMock(pub(super) MockTransport);
+
+    impl Transport for BluetoothMock {
+        fn uses_bluetooth(&self) -> bool {
+            true
+        }
+
+        async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
+            self.0.write(data).await
+        }
+
+        async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+            self.0.read(buf).await
+        }
+
+        async fn close(&mut self) -> Result<(), TransportError> {
+            self.0.close().await
+        }
+
+        async fn reopen(&mut self) -> Result<(), TransportError> {
+            self.0.reopen().await
+        }
+    }
+
+    #[tokio::test]
+    async fn active_bluetooth_refuses_cat_and_mcp_shutdown_before_io() -> TestResult {
+        let mut mock = MockTransport::new();
+        mock.expect(b"BT 1\r", b"BT 1\r");
+        let mut radio = Radio::new(BluetoothMock(mock));
+        let cat = radio.set_bluetooth(false).await;
+        assert!(matches!(cat, Err(Error::BluetoothControlActive)), "{cat:?}");
+        let mcp = radio.set_bluetooth_via_mcp(false).await;
+        assert!(matches!(mcp, Err(Error::BluetoothControlActive)), "{mcp:?}");
+        assert!(
+            radio.transport.0.writes().is_empty(),
+            "shutdown reached the wire"
+        );
+        radio.set_bluetooth(true).await?;
+        radio.transport.0.assert_complete();
+        let mut usb = MockTransport::new();
+        usb.expect(b"BT 0\r", b"BT 0\r");
+        let mut radio = Radio::new(usb);
+        radio.set_bluetooth(false).await?;
+        radio.transport.assert_complete();
+        Ok(())
+    }
 
     struct InvalidReadCountTransport;
 
@@ -1464,7 +1529,7 @@ mod tests {
             "the not-available error must carry the refused mnemonic: {result:?}"
         );
         assert_eq!(radio.cat_state, CatState::Ready);
-        assert_eq!(*radio.link_state().borrow(), LinkState::Up);
+        assert_eq!(*radio.link_state().borrow(), LinkState::Unverified);
         Ok(())
     }
 
@@ -1625,9 +1690,20 @@ mod tests {
         let blocked = radio.execute(Command::GetSquelch { band: Band::A }).await;
         assert!(matches!(blocked, Err(Error::CatRecoveryRequired)));
         assert_eq!(*radio.link_state().borrow(), LinkState::Down);
+        let timed_out = radio.link_health();
+        assert_eq!(
+            timed_out.exchanges, 1,
+            "blocked requests never reached the wire"
+        );
+        assert_eq!(timed_out.timeouts, 1);
+        assert_eq!(timed_out.last_latency, Some(radio.timeout));
 
         radio.reconnect().await?;
         let second = radio.execute(Command::GetSquelch { band: Band::A }).await?;
+        let restored = radio.link_health();
+        assert_eq!((restored.exchanges, restored.errors), (2, 1));
+        assert_eq!((restored.reconnects, restored.restored), (1, 1));
+        assert_eq!(restored.max_latency, timed_out.last_latency);
         let Response::Squelch { level, .. } = second else {
             return Err(format!("expected Squelch, got {second:?}").into());
         };

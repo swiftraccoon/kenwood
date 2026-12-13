@@ -106,6 +106,25 @@ impl NormalizedBounds {
     }
 }
 
+/// Whether the intersection covers at least 70% of the smaller text box.
+#[must_use]
+pub fn bounds_substantially_overlap(left: &NormalizedBounds, right: &NormalizedBounds) -> bool {
+    left.coverage_by(*right).max(right.coverage_by(*left)) >= 0.70
+}
+
+/// Return the first OCR reading only if all others overlap its physical locus.
+/// Empty input and competing locations yield `None`.
+#[must_use]
+pub fn unique_physical_text_locus<'a>(
+    observations: &[&'a TextObservation],
+) -> Option<&'a TextObservation> {
+    let first = *observations.first()?;
+    observations
+        .iter()
+        .all(|observation| bounds_substantially_overlap(&observation.bounds(), &first.bounds()))
+        .then_some(first)
+}
+
 /// Why normalized screen bounds could not be constructed.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

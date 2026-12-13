@@ -1,16 +1,11 @@
 //! Sans-io radio-state monitor over AI push notifications.
 //!
-//! With `AI 1` enabled the radio pushes `BY`/`FQ`/`MD`/`SQ` changes
-//! unsolicited. Consumers were each hand-rolling the same fold: keep a
-//! per-band snapshot current from those pushes, and apply the BY-gate
-//! S-meter policy (`SM` must never be polled blind; a fresh reading is
-//! warranted only when the squelch opens, and a closed squelch means a
-//! zero meter). [`StateMonitor`] owns that fold and that policy without
-//! performing any I/O: feed it every broadcast [`Response`] via
-//! [`StateMonitor::apply`], service the returned [`StateChange`] (the
-//! only one needing radio I/O is [`StateChange::BecameBusy`], answered
-//! with [`StateMonitor::apply_smeter`]), and read coherent snapshots
-//! via [`StateMonitor::band`].
+//! [`StateMonitor::apply`] updates a per-band snapshot from typed responses.
+//! With auto-information enabled, a pushed `BY` transition to busy calls for
+//! one `SM` read. Report the reading through [`StateMonitor::apply_smeter`].
+//! A closed squelch holds the meter at zero. Supply `SQ` from a typed
+//! squelch read when needed. Unsolicited `SQ` is unverified.
+//! Use [`Radio::monitor`](super::Radio::monitor) to drive idle CAT reads.
 
 use crate::protocol::Response;
 use crate::types::{Band, Frequency, OperatingMode, SMeterReading, SquelchLevel};
@@ -26,13 +21,12 @@ pub struct BandState {
     pub frequency: Option<Frequency>,
     /// Operating mode, from pushed `MD`.
     pub mode: Option<OperatingMode>,
-    /// Squelch level, from pushed `SQ`.
+    /// Squelch level from an `SQ` response.
     pub squelch: Option<SquelchLevel>,
     /// Channel-busy state, from pushed `BY`.
     pub busy: Option<bool>,
-    /// S-meter reading: pushed `SM`, a serviced
-    /// [`StateChange::BecameBusy`] read, or the zero the BY-gate
-    /// applies when the squelch closes.
+    /// S-meter reading from `SM`, zero while closed and unknown on opening
+    /// until a new reading arrives.
     pub s_meter: Option<SMeterReading>,
 }
 
@@ -125,9 +119,9 @@ impl StateMonitor {
 
     /// Fold one broadcast response into the snapshot.
     ///
-    /// Returns what changed, or `None` for responses that carry no
-    /// monitored state. Feed every message from
-    /// [`Radio::subscribe`](crate::radio::Radio::subscribe) here.
+    /// Repeated busy states and meter readings while closed return `None`,
+    /// as do responses without monitored state. After a notification gap,
+    /// replace this monitor with [`Self::new`] before applying further data.
     pub const fn apply(&mut self, response: &Response) -> Option<StateChange> {
         match *response {
             Response::Frequency { band, frequency } => {
@@ -143,6 +137,9 @@ impl StateMonitor {
                 Some(StateChange::Squelch { band })
             }
             Response::Smeter { band, level } => {
+                if matches!(self.band(band).busy, Some(false)) {
+                    return None;
+                }
                 self.band_mut(band).s_meter = Some(level);
                 Some(StateChange::SMeter { band })
             }
@@ -154,6 +151,7 @@ impl StateMonitor {
                 }
                 state.busy = Some(busy);
                 if busy {
+                    state.s_meter = None;
                     Some(StateChange::BecameBusy { band })
                 } else {
                     // Closed squelch means a zero meter with no poll.
@@ -166,9 +164,12 @@ impl StateMonitor {
     }
 
     /// Record the `SM` reading taken to service a
-    /// [`StateChange::BecameBusy`].
+    /// [`StateChange::BecameBusy`]. A late result is ignored if the
+    /// band has since closed or its busy state is unknown.
     pub const fn apply_smeter(&mut self, band: Band, reading: SMeterReading) {
-        self.band_mut(band).s_meter = Some(reading);
+        if matches!(self.band(band).busy, Some(true)) {
+            self.band_mut(band).s_meter = Some(reading);
+        }
     }
 }
 
@@ -180,6 +181,25 @@ mod tests {
     use super::{StateChange, StateMonitor};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn idle_band_ignores_late_readings_until_the_next_open() -> TestResult {
+        let mut monitor = StateMonitor::new();
+        let band = Band::B;
+        let level = SMeterReading::new(4)?;
+        monitor.apply_smeter(band, level);
+        assert_eq!(monitor.band(band).s_meter, None);
+        let _opened = monitor.apply(&Response::Busy { band, busy: true });
+        let _closed = monitor.apply(&Response::Busy { band, busy: false });
+        assert_eq!(monitor.apply(&Response::Smeter { band, level }), None);
+        monitor.apply_smeter(band, level);
+        assert_eq!(monitor.band(band).s_meter, Some(SMeterReading::ZERO));
+        let _reopened = monitor.apply(&Response::Busy { band, busy: true });
+        assert_eq!(monitor.band(band).s_meter, None);
+        monitor.apply_smeter(band, level);
+        assert_eq!(monitor.band(band).s_meter, Some(level));
+        Ok(())
+    }
 
     #[test]
     fn busy_open_requests_smeter_and_close_zeroes_it() -> TestResult {

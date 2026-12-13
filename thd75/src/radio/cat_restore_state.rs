@@ -17,6 +17,7 @@ use super::{BinaryProtocolProof, CatState, LinkState, McpPhase, McpWireBoundary,
 /// the CAT stream desynchronized so the required CAT-restoration probe drains
 /// binary residue before ordinary commands resume.
 pub(super) struct CatRestoreState {
+    health: super::diagnostics::LinkHealth,
     codec: Codec,
     notifications: tokio::sync::broadcast::Sender<Response>,
     timeout: Duration,
@@ -63,6 +64,7 @@ impl<T: Transport> Radio<T> {
 
         let Self {
             transport,
+            health,
             codec,
             notifications,
             timeout,
@@ -88,6 +90,7 @@ impl<T: Transport> Radio<T> {
         Ok((
             transport,
             CatRestoreState {
+                health,
                 codec,
                 notifications,
                 timeout,
@@ -122,6 +125,7 @@ impl CatRestoreState {
 
         Radio {
             transport,
+            health: self.health,
             codec,
             notifications: self.notifications,
             timeout: self.timeout,

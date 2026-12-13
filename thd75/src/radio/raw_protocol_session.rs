@@ -121,6 +121,10 @@ impl<T: Transport> RawProtocolSession<T> {
 }
 
 impl<T: Transport> Transport for RawProtocolSession<T> {
+    fn uses_bluetooth(&self) -> bool {
+        self.transport.uses_bluetooth()
+    }
+
     async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
         self.transport.write(data).await
     }

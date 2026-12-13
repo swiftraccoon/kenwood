@@ -184,6 +184,10 @@ impl BluetoothTransport {
 }
 
 impl Transport for BluetoothTransport {
+    fn uses_bluetooth(&self) -> bool {
+        self.inner.uses_bluetooth()
+    }
+
     async fn write(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
         self.inner.write(bytes).await
     }

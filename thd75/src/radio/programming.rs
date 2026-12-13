@@ -36,6 +36,12 @@
 //! The last 2 pages (1953-1954) contain factory calibration data and are
 //! **never** written by this library. Attempts to write these pages return
 //! [`Error::McpWriteProtected`].
+//!
+//! A known Bluetooth connection requires the Bluetooth power byte to remain
+//! enabled. Complete replacement buffers are checked before MCP entry.
+//! Callback edits are checked after reading the pages and before the first
+//! write. A refusal returns [`Error::BluetoothControlActive`] or the enclosing
+//! transaction error, and the usual MCP exit rules apply.
 
 use std::num::NonZeroU32;
 
@@ -46,7 +52,7 @@ use crate::types::{
 };
 use kenwood_transport::{Transport, TransportError};
 
-use super::{McpPhase, McpWireBoundary, Radio};
+use super::{McpPhase, McpWireBoundary, Radio, mcp_offsets};
 
 pub use crate::protocol::programming::{McpPage, WritableMcpPage};
 
@@ -384,6 +390,10 @@ impl McpPageExchangeOperationError {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum McpPageExchangeError {
+    /// A replacement would disable the Bluetooth control link before recovery.
+    #[error("use USB control to turn Bluetooth off")]
+    BluetoothControlActive,
+
     /// The request named one page more than once.
     #[error("duplicate MCP compare-and-exchange page 0x{page:04X}")]
     DuplicatePage {
@@ -460,14 +470,14 @@ impl McpPageExchangeError {
                 possibly_written_pages,
                 ..
             } => possibly_written_pages,
-            Self::DuplicatePage { .. } | Self::Entry { .. } => &[],
+            Self::BluetoothControlActive | Self::DuplicatePage { .. } | Self::Entry { .. } => &[],
         }
     }
 
     /// Whether this transaction failure contains a lost physical link.
     pub(crate) fn is_link_lost(&self) -> bool {
         match self {
-            Self::DuplicatePage { .. } => false,
+            Self::BluetoothControlActive | Self::DuplicatePage { .. } => false,
             Self::Entry { source } => source.is_link_lost(),
             Self::Operation { operation, .. } => operation.is_link_lost(),
             Self::Cleanup { cleanup, .. } => cleanup.is_link_lost(),
@@ -480,7 +490,7 @@ impl McpPageExchangeError {
     /// Whether this transaction failure contains a poisoned protocol boundary.
     pub(crate) fn requires_recovery(&self) -> bool {
         match self {
-            Self::DuplicatePage { .. } => false,
+            Self::BluetoothControlActive | Self::DuplicatePage { .. } => false,
             Self::Entry { source } => source.requires_recovery(),
             Self::Operation { operation, .. } => operation.requires_recovery(),
             Self::Cleanup { cleanup, .. } => cleanup.requires_recovery(),
@@ -744,6 +754,23 @@ impl<T: Transport> Radio<T> {
             .await
     }
 
+    fn check_bluetooth_bytes(
+        &self,
+        first_page: WritableMcpPage,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        let start = usize::from(first_page.as_raw()) * programming::PAGE_SIZE;
+        if let Some(value) = mcp_offsets::BLUETOOTH
+            .checked_sub(start)
+            .and_then(|index| bytes.get(index))
+            && *value != 1
+            && self.transport.uses_bluetooth()
+        {
+            return Err(Error::BluetoothControlActive);
+        }
+        Ok(())
+    }
+
     /// Write a complete memory image with a progress callback.
     ///
     /// The callback receives `(current_page, total_pages)` after each
@@ -773,6 +800,7 @@ impl<T: Transport> Radio<T> {
             });
         }
 
+        self.check_bluetooth_bytes(WritableMcpPage::new(0)?, image)?;
         self.begin_full_image_operation()?;
 
         // Struct-held so an interrupted session can restore it (see
@@ -1022,6 +1050,7 @@ impl<T: Transport> Radio<T> {
             });
         }
 
+        self.check_bluetooth_bytes(start_page, data)?;
         self.enter_programming_mode().await?;
 
         let result = self.write_pages_raw(start_page, data, &mut |_, _| {}).await;
@@ -1058,7 +1087,9 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`McpPageExchangeError::DuplicatePage`] before any I/O. A
+    /// Returns [`McpPageExchangeError::DuplicatePage`] for repeated pages or
+    /// [`McpPageExchangeError::BluetoothControlActive`] for a replacement
+    /// that would disable the current Bluetooth connection before any I/O. A
     /// live-byte mismatch is reported only after all requested pages have been
     /// read and causes zero writes. After a successful MCP entry, exit is
     /// always attempted, including read, mismatch, write, and verification
@@ -1073,6 +1104,10 @@ impl<T: Transport> Radio<T> {
             let page = exchange.page;
             if !distinct_pages.insert(page) {
                 return Err(McpPageExchangeError::DuplicatePage { page });
+            }
+            if exchange.expected != exchange.replacement {
+                self.check_bluetooth_bytes(page, &exchange.replacement)
+                    .map_err(|_| McpPageExchangeError::BluetoothControlActive)?;
             }
         }
 
@@ -1202,6 +1237,7 @@ impl<T: Transport> Radio<T> {
         page: WritableMcpPage,
         data: &[u8; programming::PAGE_SIZE],
     ) -> Result<(), Error> {
+        self.check_bluetooth_bytes(page, data)?;
         self.enter_programming_mode().await?;
 
         let result = self.write_single_page(page, data).await;
@@ -1229,6 +1265,7 @@ impl<T: Transport> Radio<T> {
         page: WritableMcpPage,
         data: &[u8; programming::PAGE_SIZE],
     ) -> Result<(), Error> {
+        self.check_bluetooth_bytes(page, data)?;
         self.enter_programming_mode().await?;
 
         let result = self.write_single_page_unverified(page, data).await;
@@ -1299,8 +1336,11 @@ impl<T: Transport> Radio<T> {
                 page_data.push((page, original, original));
             }
 
-            for (page, _, modified) in &mut page_data {
+            for (page, original, modified) in &mut page_data {
                 modify(*page, modified);
+                if original != modified {
+                    self.check_bluetooth_bytes(*page, modified)?;
+                }
             }
 
             let mut changed_pages = Vec::new();
@@ -1414,8 +1454,11 @@ impl<T: Transport> Radio<T> {
                 page_data.push((page, original, original));
             }
 
-            for (page, _, modified) in &mut page_data {
+            for (page, original, modified) in &mut page_data {
                 modify(*page, modified)?;
+                if original != modified {
+                    self.check_bluetooth_bytes(*page, modified)?;
+                }
             }
 
             let mut changed = false;
@@ -2642,6 +2685,7 @@ impl<T: Transport> Radio<T> {
         data: &[u8; programming::PAGE_SIZE],
     ) -> Result<(), Error> {
         self.require_mcp_page_boundary()?;
+        self.check_bluetooth_bytes(page, data)?;
         let cmd = programming::build_write_command(page, data);
 
         tracing::debug!(page = page.as_raw(), "writing page");
@@ -2769,6 +2813,88 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
     type BoxErr = Box<dyn std::error::Error>;
+
+    #[tokio::test(start_paused = true)]
+    async fn bluetooth_page_buffers_are_checked_before_entry_and_in_session() -> TestResult {
+        use crate::radio::tests::BluetoothMock;
+        let mut mock = MockTransport::new();
+        mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
+        mock.expect(&[programming::EXIT], &[programming::ACK]);
+        mock.expect_reopen(Ok(()));
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        let mut radio = Radio::new(BluetoothMock(mock));
+        let page = WritableMcpPage::new(0x10)?;
+        let off = [0; programming::PAGE_SIZE];
+        let on = [1; programming::PAGE_SIZE];
+        let change = McpPageExchange::new(page, on, off);
+        let result = radio.compare_exchange_memory_pages(&[change]).await;
+        assert!(
+            matches!(result, Err(McpPageExchangeError::BluetoothControlActive)),
+            "{result:?}"
+        );
+        let data = [0; 2 * programming::PAGE_SIZE];
+        let first = WritableMcpPage::new(0x0f)?;
+        let image = vec![0; programming::TOTAL_SIZE];
+        for result in [
+            radio.write_memory_pages(first, &data).await,
+            radio.write_memory_image(&image).await,
+            radio.write_page(page, &off).await,
+            radio.write_page_unverified(page, &off).await,
+        ] {
+            assert!(
+                matches!(result, Err(Error::BluetoothControlActive)),
+                "{result:?}"
+            );
+        }
+        assert!(
+            radio.transport.0.writes().is_empty(),
+            "preflight reached the wire"
+        );
+        let mut session = radio.enter_mcp().await?;
+        let verified = session.write_page(page, &off).await;
+        let unchecked = session.write_page_unverified(page, &off).await;
+        assert!(
+            matches!(verified, Err(Error::BluetoothControlActive)),
+            "{verified:?}"
+        );
+        assert!(
+            matches!(unchecked, Err(Error::BluetoothControlActive)),
+            "{unchecked:?}"
+        );
+        session.exit().await?;
+        radio.transport.0.assert_complete();
+        radio.transport.0.assert_reopen_script_complete();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bluetooth_page_callback_refusal_precedes_every_write() -> TestResult {
+        use crate::radio::tests::BluetoothMock;
+        let pages = [WritableMcpPage::new(0x0f)?, WritableMcpPage::new(0x10)?];
+        let mut mock = MockTransport::new();
+        mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
+        for page in pages {
+            mock.expect(
+                &programming::build_read_command(page.page()),
+                build_w_response(page.as_raw(), &[1; programming::PAGE_SIZE])?,
+            );
+            mock.expect(&[programming::ACK], &[programming::ACK]);
+        }
+        mock.expect(&[programming::EXIT], &[programming::ACK]);
+        mock.expect_reopen(Ok(()));
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        let mut radio = Radio::new(BluetoothMock(mock));
+        let result = radio
+            .modify_memory_pages(&pages, |_, bytes| bytes.fill(0))
+            .await;
+        assert!(
+            matches!(result, Err(Error::BluetoothControlActive)),
+            "{result:?}"
+        );
+        radio.transport.0.assert_complete();
+        radio.transport.0.assert_reopen_script_complete();
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn retained_mcp_session_refuses_every_page_method_after_interruption() -> TestResult {

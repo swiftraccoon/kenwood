@@ -23,9 +23,11 @@
 #[cfg(target_os = "macos")]
 pub use bluetooth::BluetoothTransport;
 pub use either::EitherTransport;
+pub use endpoint::{SerialEndpoint, SerialSelectionError};
 pub use serial::SerialTransport;
 
 #[cfg(target_os = "macos")]
 pub mod bluetooth;
 pub mod either;
+mod endpoint;
 pub mod serial;

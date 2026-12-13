@@ -7,6 +7,66 @@
 
 use super::{SCREEN_HEIGHT, SCREEN_WIDTH, ScreenFrame};
 
+/// English category labels used to recognize the V1.03 top-level Menu.
+pub const TOP_MENU_CATEGORY_LABELS: [&str; 11] = [
+    "TX/RX",
+    "MEM",
+    "Audio File",
+    "GPS",
+    "APRS",
+    "Digital",
+    "FM Broadcasting",
+    "FM Radio",
+    "SD Card",
+    "microSD",
+    "Configuration",
+];
+
+/// Volatile full-width rows of the V1.03 dual-band operating screen, half-open.
+pub const HOME_MASK_EXCLUDED_ROWS: [(usize, usize); 3] = [(0, 20), (31, 45), (131, 145)];
+/// Volatile meter rectangle as left, top, width and height in LCD pixels.
+pub const HOME_MASK_SIGNAL_METER_RECT: (usize, usize, usize, usize) = (0, 90, 151, 11);
+/// Pixel count remaining after masking volatile rows and the meter.
+pub const HOME_MASK_INCLUDED_PIXELS: usize = 30_019;
+
+/// Stable V1.03 dual-band home pixels in row-major little-endian RGB565.
+/// Verify the home layout and frequency labels independently before comparing.
+#[must_use]
+pub fn masked_home_bytes(frame: &ScreenFrame) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(HOME_MASK_INCLUDED_PIXELS * 2);
+    let (left, top, width, height) = HOME_MASK_SIGNAL_METER_RECT;
+    for (y, row) in frame
+        .rgb565_le()
+        .as_chunks::<{ SCREEN_WIDTH * 2 }>()
+        .0
+        .iter()
+        .enumerate()
+    {
+        if HOME_MASK_EXCLUDED_ROWS
+            .iter()
+            .any(|(start, end)| (*start..*end).contains(&y))
+        {
+            continue;
+        }
+        for (x, pixel) in row.as_chunks::<2>().0.iter().enumerate() {
+            if !(top..top + height).contains(&y) || !(left..left + width).contains(&x) {
+                bytes.extend_from_slice(pixel);
+            }
+        }
+    }
+    bytes
+}
+
+/// Whether an authenticated menu route contains private values in its display.
+/// Redact the selected text and body even if OCR misses the page title.
+#[must_use]
+pub const fn requires_menu_redaction(route: crate::radio::automation::GuardedDecimalRoute) -> bool {
+    matches!(
+        route.digits(),
+        [5, 1, 6] | [6, 5, 1] | [9, 3, 4 | 5] | [9, 4, 6]
+    )
+}
+
 /// Exact RGB565 value used by V1.03 for a selected menu row.
 ///
 /// Converting this value with [`ScreenFrame::to_rgb888`] yields

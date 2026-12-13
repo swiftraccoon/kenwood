@@ -116,6 +116,9 @@ path = "workspace-policy"
 manifest = "dstar-gateway-core/fuzz/Cargo.toml"
 
 [[fuzz]]
+manifest = "thd75/fuzz/Cargo.toml"
+
+[[fuzz]]
 manifest = "tmd750/fuzz/Cargo.toml"
 
 [[deviations]]

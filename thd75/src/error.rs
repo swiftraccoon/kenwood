@@ -228,6 +228,11 @@ pub enum Error {
         readback: Box<Self>,
     },
 
+    /// The selected control link depends on Bluetooth. The library refused
+    /// to disable it before sending the affected write.
+    #[error("use USB control to turn Bluetooth off")]
+    BluetoothControlActive,
+
     /// A high-level CAT operation is unavailable because this firmware
     /// repurposes the command mnemonic for a different protocol.
     #[error("CAT command {command} is unavailable on firmware {firmware}")]
@@ -609,6 +614,13 @@ pub enum Error {
         /// The original write or verification failure.
         #[source]
         source: Box<Self>,
+    },
+
+    /// Two copies of a page were supplied for one menu snapshot.
+    #[error("duplicate MCP snapshot page 0x{page:04X}")]
+    McpSnapshotDuplicatePage {
+        /// Page supplied more than once.
+        page: McpPage,
     },
 
     /// A menu-patch compare-exchange referenced a page absent from the

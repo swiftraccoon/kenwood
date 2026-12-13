@@ -19,6 +19,7 @@
 //! | Band state (power level, attenuator, dual band) | `0x0359`, `0x035C`, `0x0396` | Hardware verified (registry has no field below `0x1000`) |
 //! | Radio menu block | `0x1000`-`0x10DF` | MCP-D75 registry |
 //! | APRS lock bits | `0x120A` | MCP-D75 registry (`aprs.*`) |
+//! | Packet rate and beacon method | `0x120C`, `0x136A` | MCP-D75 registry (`aprs.*`) |
 //! | DV EMR volume | `0x1A03` | MCP-D75 registry (`dv.*`) |
 //!
 //! Two registry cells are shared bit bytes: the key-lock configuration
@@ -38,7 +39,10 @@ use crate::types::settings::{
     RepeaterCallKey, ScanRestartDelay, SpeedDistanceUnit, SsbHighCut, StoredFrontPanelPfAssignment,
     TemperatureUnit, TransmitTimeout, VoiceAnnounceMode, VoiceGuideSpeed,
 };
-use crate::types::{BandMode, CoordinateFormat, GridSquareFormat, PowerLevel, VoxDelay, VoxGain};
+use crate::types::{
+    BandMode, BeaconMode, CoordinateFormat, GridSquareFormat, PacketDataRate, PowerLevel, VoxDelay,
+    VoxGain,
+};
 
 /// An invalid or unavailable value in the settings region of an MCP image.
 ///
@@ -231,6 +235,10 @@ const VOLUME_LOCK_OFFSET: usize = 0x1087;
 /// Shared bit byte for the APRS key-lock checkbox set: `aprs.Frequency`
 /// (bit `0x01`), `aprs.Ptt` (bit `0x02`), `aprs.AprsKey` (bit `0x04`).
 const APRS_LOCK_OFFSET: usize = 0x120A;
+/// Packet rate stored in `aprs.TncDataSpeed`.
+const PACKET_DATA_RATE_OFFSET: usize = 0x120C;
+/// Beacon trigger stored in `aprs.BeaconTxMethod`.
+const BEACON_MODE_OFFSET: usize = 0x136A;
 /// Bit owned by `aprs.Frequency` within `0x120A`.
 const APRS_LOCK_FREQUENCY_MASK: u8 = 0x01;
 /// Bit owned by `aprs.Ptt` within `0x120A`.
@@ -1007,6 +1015,28 @@ impl<'a> SettingsAccess<'a> {
     /// Returns [`SettingsValueError`] if the byte is missing or is not 0 or 1.
     pub fn volume_lock(&self) -> Result<bool, SettingsValueError> {
         self.setting_bool("radio.VolumeLockOnOff", VOLUME_LOCK_OFFSET)
+    }
+
+    /// Read the stored APRS beacon trigger shared with CAT `PT`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettingsValueError`] for an absent byte or a value outside `0..=3`.
+    pub fn beacon_mode(&self) -> Result<BeaconMode, SettingsValueError> {
+        self.setting_value("aprs.BeaconTxMethod", BEACON_MODE_OFFSET, "must be 0-3")
+    }
+
+    /// Read the stored APRS packet rate shared with CAT `AS`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettingsValueError`] for an absent byte or a value outside `0..=1`.
+    pub fn packet_data_rate(&self) -> Result<PacketDataRate, SettingsValueError> {
+        self.setting_value(
+            "aprs.TncDataSpeed",
+            PACKET_DATA_RATE_OFFSET,
+            "must be 0 or 1",
+        )
     }
 
     /// Read the APRS-lock frequency bit (`aprs.Frequency`).
@@ -2094,6 +2124,25 @@ mod tests {
     use kenwood_schema::CodecSpec;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn stored_aprs_rate_and_trigger_decode_independently() -> TestResult {
+        let mut image = vec![0; TOTAL_SIZE];
+        for value in 0..=u8::MAX {
+            set_byte(&mut image, 0x120C, value)?;
+            set_byte(&mut image, 0x136A, !value)?;
+            let settings = SettingsAccess::new(&image);
+            assert_eq!(
+                settings.packet_data_rate().ok(),
+                PacketDataRate::try_from(value).ok()
+            );
+            assert_eq!(
+                settings.beacon_mode().ok(),
+                BeaconMode::try_from(!value).ok()
+            );
+        }
+        Ok(())
+    }
 
     /// Write a single byte into a mutable slice, returning an error if the offset is out of range.
     /// Used by tests instead of direct `slice[idx] = val` (banned by workspace `indexing_slicing`).
@@ -3353,6 +3402,16 @@ mod tests {
             ExpectedCodec::FixedString {
                 len: POWER_ON_MESSAGE_SIZE,
             },
+        ),
+        (
+            PACKET_DATA_RATE_OFFSET,
+            "aprs.TncDataSpeed",
+            ExpectedCodec::Byte { min: 0, max: 1 },
+        ),
+        (
+            BEACON_MODE_OFFSET,
+            "aprs.BeaconTxMethod",
+            ExpectedCodec::Byte { min: 0, max: 3 },
         ),
         (
             APRS_LOCK_OFFSET,

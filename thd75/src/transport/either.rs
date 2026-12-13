@@ -12,8 +12,11 @@ use crate::transport::bluetooth::BluetoothTransport;
 /// programmed mock transport used by integration tests.
 #[derive(Debug)]
 pub enum EitherTransport {
-    /// USB CDC ACM serial.
+    /// USB CDC ACM or Bluetooth serial port.
     Serial(SerialTransport),
+    /// Linux Bluetooth Classic socket.
+    #[cfg(target_os = "linux")]
+    Rfcomm(kenwood_transport::bluetooth::RfcommTransport),
     /// Native macOS `IOBluetooth` RFCOMM.
     #[cfg(target_os = "macos")]
     Bluetooth(BluetoothTransport),
@@ -21,10 +24,52 @@ pub enum EitherTransport {
     Mock(MockTransport),
 }
 
+impl EitherTransport {
+    /// Connect to the TH-D75 serial service on RFCOMM channel 2.
+    ///
+    /// Opening and reopening each have a 20-second deadline. If Linux reports
+    /// a busy socket, wait one second and try the same address and channel
+    /// once more within that deadline. Cancellation releases the pending
+    /// socket. Verify CAT identity before control.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::RfcommConnect`] on a socket error or timeout.
+    ///
+    /// # Panics
+    ///
+    /// Requires a Tokio runtime with time and I/O enabled.
+    #[cfg(target_os = "linux")]
+    pub async fn connect_rfcomm(
+        mut address: kenwood_transport::bluetooth::BluetoothAddress,
+    ) -> Result<Self, TransportError> {
+        use kenwood_transport::bluetooth::{RfcommChannel, RfcommTransport};
+        let channel = RfcommChannel::new(2)?;
+        open_rfcomm(&mut address, async |peer| {
+            RfcommTransport::connect(peer.clone(), channel).await
+        })
+        .await
+        .map(Self::Rfcomm)
+    }
+}
+
 impl Transport for EitherTransport {
+    fn uses_bluetooth(&self) -> bool {
+        match self {
+            Self::Serial(port) => port.uses_bluetooth(),
+            Self::Mock(mock) => mock.uses_bluetooth(),
+            #[cfg(target_os = "macos")]
+            Self::Bluetooth(native) => native.uses_bluetooth(),
+            #[cfg(target_os = "linux")]
+            Self::Rfcomm(socket) => socket.uses_bluetooth(),
+        }
+    }
+
     fn set_baud_rate(&mut self, baud: NonZeroU32) -> Result<(), TransportError> {
         match self {
             Self::Serial(s) => s.set_baud_rate(baud),
+            #[cfg(target_os = "linux")]
+            Self::Rfcomm(_) => Ok(()),
             #[cfg(target_os = "macos")]
             Self::Bluetooth(_) => Ok(()), // BT has fixed baud
             Self::Mock(m) => m.set_baud_rate(baud),
@@ -34,6 +79,8 @@ impl Transport for EitherTransport {
     async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
         match self {
             Self::Serial(s) => s.write(data).await,
+            #[cfg(target_os = "linux")]
+            Self::Rfcomm(b) => b.write(data).await,
             #[cfg(target_os = "macos")]
             Self::Bluetooth(b) => b.write(data).await,
             Self::Mock(m) => m.write(data).await,
@@ -43,6 +90,8 @@ impl Transport for EitherTransport {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
         match self {
             Self::Serial(s) => s.read(buf).await,
+            #[cfg(target_os = "linux")]
+            Self::Rfcomm(b) => b.read(buf).await,
             #[cfg(target_os = "macos")]
             Self::Bluetooth(b) => b.read(buf).await,
             Self::Mock(m) => m.read(buf).await,
@@ -52,6 +101,8 @@ impl Transport for EitherTransport {
     async fn close(&mut self) -> Result<(), TransportError> {
         match self {
             Self::Serial(s) => s.close().await,
+            #[cfg(target_os = "linux")]
+            Self::Rfcomm(b) => b.close().await,
             #[cfg(target_os = "macos")]
             Self::Bluetooth(b) => b.close().await,
             Self::Mock(m) => m.close().await,
@@ -61,9 +112,126 @@ impl Transport for EitherTransport {
     async fn reopen(&mut self) -> Result<(), TransportError> {
         match self {
             Self::Serial(s) => s.reopen().await,
+            #[cfg(target_os = "linux")]
+            Self::Rfcomm(b) => open_rfcomm(b, Transport::reopen).await,
             #[cfg(target_os = "macos")]
             Self::Bluetooth(b) => b.reopen().await,
             Self::Mock(m) => m.reopen().await,
         }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+async fn open_rfcomm<S, T>(
+    target: &mut S,
+    mut open: impl AsyncFnMut(&mut S) -> Result<T, TransportError>,
+) -> Result<T, TransportError> {
+    use std::io::ErrorKind;
+    use std::time::Duration;
+
+    use tokio::time::sleep;
+
+    let attempts = async {
+        match open(target).await {
+            Err(TransportError::RfcommConnect(error))
+                if error.kind() == ErrorKind::ResourceBusy =>
+            {
+                sleep(Duration::from_secs(1)).await;
+                open(target).await
+            }
+            other => other,
+        }
+    };
+    // The deadline wins even when the retry delay ends on the same tick.
+    tokio::select! {
+        biased;
+        () = sleep(Duration::from_secs(20)) => Err(TransportError::RfcommConnect(ErrorKind::TimedOut.into())),
+        result = attempts => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+    use std::time::Duration;
+
+    use tokio::time::{Instant, sleep};
+
+    use super::{TransportError, open_rfcomm};
+
+    fn busy() -> TransportError {
+        TransportError::RfcommConnect(ErrorKind::ResourceBusy.into())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_channel_gets_one_delayed_retry() -> Result<(), Box<dyn std::error::Error>> {
+        let mut attempts = 0;
+        let start = Instant::now();
+        open_rfcomm(&mut attempts, async |count| {
+            *count += 1;
+            if *count == 1 { Err(busy()) } else { Ok(()) }
+        })
+        .await?;
+        assert_eq!(attempts, 2, "missed the retry");
+        assert_eq!(start.elapsed(), Duration::from_secs(1), "incorrect delay");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistent_busy_and_other_failures_stop_opening() {
+        for (kind, limit) in [
+            (ErrorKind::ResourceBusy, 2),
+            (ErrorKind::PermissionDenied, 1),
+        ] {
+            let mut attempts = 0;
+            let result = open_rfcomm(&mut attempts, async |count| {
+                *count += 1;
+                Err::<(), _>(TransportError::RfcommConnect(kind.into()))
+            })
+            .await;
+            assert_eq!(attempts, limit, "wrong attempt count for {kind:?}");
+            assert!(
+                matches!(&result, Err(TransportError::RfcommConnect(e)) if e.kind() == kind),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_and_delay_share_the_open_deadline() {
+        for (first, expected) in [(18, 2), (19, 1)] {
+            let start = Instant::now();
+            let mut attempts = 0;
+            let result = open_rfcomm(&mut attempts, async |count| {
+                *count += 1;
+                sleep(Duration::from_secs(first)).await;
+                Err::<(), _>(busy())
+            })
+            .await;
+            assert!(
+                matches!(&result, Err(TransportError::RfcommConnect(e)) if e.kind() == ErrorKind::TimedOut),
+                "{result:?}"
+            );
+            assert_eq!(attempts, expected, "started a late connection");
+            assert_eq!(start.elapsed(), Duration::from_secs(20), "deadline changed");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_during_delay_does_not_open_another_socket() {
+        let mut attempts = 0;
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            open_rfcomm(&mut attempts, async |count| {
+                *count += 1;
+                Err::<(), _>(busy())
+            }),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "open finished before cancellation: {result:?}"
+        );
+        assert_eq!(attempts, 1, "another open escaped cancellation");
     }
 }

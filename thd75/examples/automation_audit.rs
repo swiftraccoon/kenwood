@@ -135,10 +135,15 @@ mod macos {
     use kenwood_thd75::screen::SCREEN_WIDTH;
     use kenwood_thd75::screen::ScreenFrame;
     use kenwood_thd75::screen::ui::{
-        CheckboxState, selected_text, v103_checkbox_state, v103_selected_checkbox,
+        CheckboxState, HOME_MASK_EXCLUDED_ROWS, HOME_MASK_INCLUDED_PIXELS,
+        HOME_MASK_SIGNAL_METER_RECT, TOP_MENU_CATEGORY_LABELS, masked_home_bytes,
+        requires_menu_redaction, selected_text, v103_checkbox_state, v103_selected_checkbox,
         v103_selection_bands,
     };
-    use kenwood_thd75::screen::vision::{NormalizedBounds, TextObservation, require_unique_text};
+    use kenwood_thd75::screen::vision::{
+        NormalizedBounds, TextObservation, bounds_substantially_overlap, require_unique_text,
+        unique_physical_text_locus,
+    };
     use kenwood_thd75::transport::{BluetoothTransport, EitherTransport, SerialTransport};
     use kenwood_thd75::types::{
         Band, BandMode, ChannelMode, ShiftDirection, StoredChannel, TuningMode,
@@ -176,9 +181,6 @@ mod macos {
     const MENU_134_BAND_B_RX_RANGE_HZ: std::ops::RangeInclusive<u32> = 100_000..=523_995_000;
     const CONFIGURATION_SNAPSHOT_SCOPE: &str = "exact-final-byte-equality-of-350-full-pages-spanned-by-400-MCP_D75_MENU_FIELDS-descriptors; excludes-1605-other-MCP-pages-and-all-non-MCP-transient-or-volatile-state";
     const HOME_MASK_ID: &str = "th-d75-v1.03-dual-band-home-v1";
-    const HOME_MASK_EXCLUDED_ROWS: [(usize, usize); 3] = [(0, 20), (31, 45), (131, 145)];
-    const HOME_MASK_SIGNAL_METER_RECT: (usize, usize, usize, usize) = (0, 90, 151, 11);
-    const HOME_MASK_INCLUDED_PIXELS: usize = 30_019;
     const HOME_MASK_EXCLUDED_PIXELS: usize = 13_181;
     const SHA256_ROUND_CONSTANTS: [u32; 64] = [
         0x428a_2f98,
@@ -372,19 +374,6 @@ mod macos {
         "NAVITRA",
         "1-Way",
         "Others",
-    ];
-    const TOP_MENU_CATEGORY_LABELS: [&str; 11] = [
-        "TX/RX",
-        "MEM",
-        "Audio File",
-        "GPS",
-        "APRS",
-        "Digital",
-        "FM Broadcasting",
-        "FM Radio",
-        "SD Card",
-        "microSD",
-        "Configuration",
     ];
     const FRONT_PF_ASSIGNMENTS: &[&str] = &[
         "Recording",
@@ -5541,7 +5530,9 @@ mod macos {
         // plaintext JSONL. This may conservatively redact harmless gate/row
         // captures made while auditing the same entry; the internal OCR and
         // framebuffer evidence remain unchanged for validation.
-        let redact_private_value = matches!(menu_number, Some("516" | "651" | "935" | "946"));
+        let redact_private_value = menu_number.is_some_and(|number| {
+            direct_access_route(number).map_or(true, requires_menu_redaction)
+        });
         Ok((
             journal_selected_text(selected, redact_private_value)?,
             journal_observations(observations, redact_private_value)?,
@@ -6680,16 +6671,6 @@ mod macos {
             "marker_center_y": marker_center,
             "maximum_alignment_error_pixels": 10,
         }))
-    }
-
-    fn unique_physical_text_locus<'observation>(
-        observations: &[&'observation TextObservation],
-    ) -> Option<&'observation TextObservation> {
-        let first = *observations.first()?;
-        observations
-            .iter()
-            .all(|observation| bounds_substantially_overlap(&observation.bounds(), &first.bounds()))
-            .then_some(first)
     }
 
     fn body_observations(screen: &CapturedScreen) -> Vec<&TextObservation> {
@@ -8026,29 +8007,6 @@ mod macos {
             && !baseline_has_disallowed_home_layout(screen)
     }
 
-    fn masked_home_bytes(frame: &ScreenFrame) -> Vec<u8> {
-        let row_bytes = SCREEN_WIDTH * 2;
-        let mut bytes = Vec::with_capacity(HOME_MASK_INCLUDED_PIXELS * 2);
-        for (y, row) in frame.rgb565_le().chunks_exact(row_bytes).enumerate() {
-            for (x, pixel) in row.as_chunks::<2>().0.iter().enumerate() {
-                if !home_pixel_is_masked(x, y) {
-                    bytes.extend_from_slice(pixel);
-                }
-            }
-        }
-        bytes
-    }
-
-    fn home_pixel_is_masked(x: usize, y: usize) -> bool {
-        let full_width_volatile_row = HOME_MASK_EXCLUDED_ROWS
-            .iter()
-            .any(|(top, bottom)| (*top..*bottom).contains(&y));
-        let (meter_x, meter_y, meter_width, meter_height) = HOME_MASK_SIGNAL_METER_RECT;
-        let signal_meter = (meter_x..meter_x.saturating_add(meter_width)).contains(&x)
-            && (meter_y..meter_y.saturating_add(meter_height)).contains(&y);
-        full_width_volatile_row || signal_meter
-    }
-
     fn home_frequency_anchors(screen: &CapturedScreen) -> Vec<HomeTextAnchor> {
         let mut anchors = screen
             .observations
@@ -8316,17 +8274,6 @@ mod macos {
             canonical_text(observation.text()) == "menu"
                 || bounds_substantially_overlap(&observation.bounds(), &menu_title.bounds())
         })
-    }
-
-    fn bounds_substantially_overlap(left: &NormalizedBounds, right: &NormalizedBounds) -> bool {
-        let overlap_width = ((left.x() + left.width()).min(right.x() + right.width())
-            - left.x().max(right.x()))
-        .max(0.0);
-        let overlap_height = ((left.y() + left.height()).min(right.y() + right.height())
-            - left.y().max(right.y()))
-        .max(0.0);
-        let smaller_area = (left.width() * left.height()).min(right.width() * right.height());
-        smaller_area > 0.0 && overlap_width * overlap_height / smaller_area >= 0.70
     }
 
     fn require_top_level_menu(screen: &CapturedScreen) -> AuditResult<()> {
@@ -11296,7 +11243,7 @@ mod macos {
             );
             assert!(!encoded.contains("\"123\""));
 
-            for menu_number in ["516", "651", "935", "946"] {
+            for menu_number in ["516", "651", "934", "935", "946"] {
                 let (journal_selected, journal_observations, redacted) =
                     journal_screen_text(Some(menu_number), &selected, std::slice::from_ref(&code))?;
                 assert!(
