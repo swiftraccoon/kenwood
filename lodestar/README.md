@@ -17,8 +17,13 @@ and Mac (native macOS 26+).
   Drivers** after installing, then plug the radio in with a
   data-capable USB-C cable. Reflectors also work with no radio at all
   (TX/RX over IP).
-- **iPhone** is out of scope: Apple offers no public path from iPhone
-  to a non-MFi USB-C or Bluetooth Classic SPP accessory.
+- **iPhone** has no verified Lodestar radio-control transport. On an
+  iPhone 17 Pro running iOS 27.3 the system discovered a TH-D75 running
+  `1.03.AZM` during Menu 934, but the app received no serial connection.
+
+For Mac pairing, enable Bluetooth in Menu 930, select Menu 934, then
+start pairing on the Mac during the 60-second countdown. Menu 932 searches
+for headsets. Select the paired radio in Lodestar to check connectivity.
 
 With the radio in Reflector Terminal mode and a reflector linked, the
 relay starts automatically and bridges voice both ways. If the radio is

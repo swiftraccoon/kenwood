@@ -32,8 +32,8 @@ unit tests (`RailState`-style), and that is the only automated layout-test layer
 
 ## Platform scope (do not relitigate without a new Apple document)
 
-- iPhone has no **control** path to the TH-D75: Bluetooth Classic SPP is MFi-gated (Core Bluetooth is BLE/GATT only, never RFCOMM), USB-C CDC matching succeeds but every `IOServiceOpen` returns `kIOReturnNotPermitted`, and the radio has no MFi chip. `IORegistryEntryGetPath` still works, so presence detection is possible where communication is not.
-- The iPhone USB **audio** path is open and hardware-verified: the radio enumerates as USB audio input "ADC stream IN" and iOS routes recording from it. Audio-only RX features would work; CAT and relay cannot.
+- Lodestar has no verified iPhone control path. An iPhone 17 Pro on iOS 27.3 discovered the TH-D75 running `1.03.AZM` in Menu 934 without a serial connection to the app. Earlier USB CDC tests matched the device but returned `kIOReturnNotPermitted` on open. Require a successful CAT exchange before reporting control.
+- The iPhone USB **audio** path is independent of control. The radio enumerated as USB audio input "ADC stream IN" and iOS routed recording from it.
 - Mac Catalyst is dropped: `IOBluetoothDevice` is unavailable there, so RFCOMM cannot run.
 - Pre-M iPads have the same restriction as iPhone and degrade to reflector-only.
 - **Never query audio formats through a temporary `AVAudioEngine`**: `AVAudioEngine().inputNode.inputFormat(forBus: 0)` is a use-after-free (ARC frees the engine once `.inputNode` returns; the back-pointer is unretained) and crashes in `AVAudioIONodeImpl::AUI()`. Derive formats from the activated `AVAudioSession` instead. A long-lived dormant engine is also wrong: its inputNode format does not track route changes and dealloc races config-change callbacks.
