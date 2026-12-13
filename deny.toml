@@ -16,6 +16,8 @@ targets = [
 [advisories]
 version = 2
 ignore = [
+  # Remove when chrono maintenance resumes or both consumers migrate.
+  { id = "RUSTSEC-2026-0543", reason = "Pulsar and Stargazer use chrono 0.4 for clock and serialized timestamps. No compatible release resolves the maintenance advisory." },
   # Askama's derive macro uses basic-toml to parse its TOML configuration
   # while compiling UniFFI. No patched release or compatible replacement exists.
   # Remove when a compatible UniFFI/Askama update replaces this dependency.
@@ -121,6 +123,11 @@ skip = [
 
   { crate = "windows-sys@0.52" },
 
+  # anstyle-query and anstyle-wincon use the 0.101 bindings. Remove
+  # these entries when the remaining Windows integrations catch up.
+  { crate = "windows-sys@0.101" },
+  { crate = "windows-link@0.101" },
+
   # ─────────────────────────────────────────────────────────────────────
   # sextant egui + cpal + winit transitive graph
   # ─────────────────────────────────────────────────────────────────────
@@ -152,10 +159,6 @@ skip = [
   { crate = "objc2-app-kit@0.2" },
   { crate = "objc2-foundation@0.2" },
   { crate = "block2@0.5" },
-
-  # ahash and wezterm-blob-leases use getrandom 0.3; tempfile and
-  # jobserver use 0.4. Drop when the older consumers update.
-  { crate = "getrandom@0.3" },
 
   # ratatui uses itertools 0.14 while egui uses 0.15. Drop when the
   # terminal UI stack updates its requirement.

@@ -6,6 +6,10 @@
 
 [advisories]
 ignore = [
+  # Pulsar and Stargazer use chrono 0.4 for clock and serialized timestamps.
+  # No compatible release resolves the maintenance advisory. Remove this
+  # exception when the dependency is replaced or maintenance resumes.
+  "RUSTSEC-2026-0543",
   # RUSTSEC-2026-0374: basic-toml is unmaintained, with no patched release.
   # Askama's derive macro uses it while compiling UniFFI binding templates.
   # A compatible UniFFI/Askama update does not remove it. Remove this entry
