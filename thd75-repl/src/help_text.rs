@@ -300,7 +300,10 @@ Example: dualband
 Example: dualband on";
 
 const BT_HELP: &str = "bt: Read or set the Bluetooth state.
-Syntax: bt [on or off]
+Syntax: bt [on, off, or pairing]
+Use USB for off or pairing. Pairing requires macOS and qualified 1.03.AZM.
+Verify Menu 991 navigation first. Start on the English top-level Menu.
+Confirm passkeys manually. Stock firmware uses Menu 934.
 Example: bt
 Example: bt off";
 

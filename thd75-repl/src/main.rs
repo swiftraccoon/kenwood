@@ -157,6 +157,10 @@ struct Cli {
     #[arg(long, value_enum, requires = "port")]
     port_interface: Option<PortInterface>,
 
+    /// Inspect CAT identity, firmware, Bluetooth and TNC, then close without recovery.
+    #[arg(long, conflicts_with_all = ["script", "command", "exit_terminal_mode", "set_gateway_off"])]
+    diagnose: bool,
+
     /// Baud rate for serial connection.
     #[arg(short, long, default_value = "115200")]
     baud: NonZeroU32,
@@ -449,7 +453,7 @@ fn reserve_log_file(
     ))
 }
 
-/// Open a real hardware transport (USB serial or macOS Bluetooth)
+/// Open a serial or native Bluetooth connection
 /// and return it alongside a fresh tokio runtime.
 ///
 /// Discovery runs with the runtime's reactor active so serial descriptor
@@ -674,7 +678,7 @@ fn run_main() -> AppResult<()> {
         let mock = thd75_repl::mock_scenarios::build(scenario).ok_or_else(|| {
             format!(
                 "Unknown mock scenario: {scenario}. Known: simple, empty, startup, \
-                 mmdvm, mmdvm_takeover, aprs."
+                 mmdvm, mmdvm_takeover, diagnose, aprs."
             )
         })?;
         let rt = tokio::runtime::Runtime::new()?;
@@ -709,6 +713,10 @@ fn run_main() -> AppResult<()> {
 
     aprintln!("{}", thd75_repl::output::connected_via(&label));
 
+    if cli.diagnose {
+        return finish_output(rt.block_on(diagnose(transport, endpoint_interface)));
+    }
+
     // `--set-gateway-off`: clear the DV Gateway flag and exit, without
     // entering the interactive loop. Runs over whatever port answered
     // (use USB when Bluetooth is busy in terminal mode).
@@ -726,6 +734,7 @@ fn run_main() -> AppResult<()> {
         run_repl(
             transport,
             ReplOptions {
+                endpoint_interface,
                 initial_command,
                 script,
                 script_mode: in_script_mode,
@@ -734,6 +743,52 @@ fn run_main() -> AppResult<()> {
         ),
     );
     finish_output(result)
+}
+
+async fn diagnose<T: kenwood_transport::Transport>(
+    transport: T,
+    interface: transport::EndpointInterface,
+) -> AppResult<()> {
+    use kenwood_thd75::radio::diagnostics::FirmwareCapabilities;
+    let mut radio = Radio::new(transport);
+    let result = radio.inspect_cat().await.map_err(Into::into);
+    let closed = radio.disconnect().await.map_err(Into::into);
+    let report = finish_with_cleanup(result, closed)?;
+    let profile = FirmwareCapabilities::from_identity(&report.firmware).profile();
+    let name = match profile {
+        FirmwareProfile::StandardCat => "Standard CAT",
+        FirmwareProfile::AzimuthAutomation => "Azimuth, automation ABI unchecked",
+        FirmwareProfile::Unknown => "Unknown",
+    };
+    match interface {
+        transport::EndpointInterface::Known(value) => aprintln!("Interface: {value}"),
+        transport::EndpointInterface::UnspecifiedExplicitPort => {
+            aprintln!("Interface: unspecified serial");
+        }
+    }
+    aprintln!("Model: {}", report.model);
+    aprintln!("Firmware: {} ({name})", report.firmware);
+    aprintln!(
+        "Serial identity: verified. Model code: {}",
+        report.identity.model_code()
+    );
+    let availability = |supported| if supported { "available" } else { "blocked" };
+    aprintln!(
+        "Stock GM: {}. Stock GW: {}.",
+        availability(profile.supports_bare_gps_mode()),
+        availability(profile.supports_bare_gateway())
+    );
+    aprintln!(
+        "{}",
+        thd75_repl::output::bluetooth(report.bluetooth_enabled)
+    );
+    aprintln!(
+        "TNC: {}. Data on {}.",
+        report.tnc.mode,
+        report.tnc.data_band
+    );
+    aprintln!("CAT inspection completed. Port closed.");
+    Ok(())
 }
 
 /// Read one line with rustyline without blocking the async radio tasks.
@@ -1142,6 +1197,7 @@ fn install_process_interrupt_task(critical_slot: CriticalSignalSlot) -> std::io:
 /// Each state owns the radio transport exclusively.
 #[derive(Debug)]
 struct ReplOptions {
+    endpoint_interface: transport::EndpointInterface,
     initial_command: Option<String>,
     script: Option<thd75_repl::script::Script>,
     script_mode: bool,
@@ -1156,6 +1212,7 @@ struct ReplOptions {
 )]
 async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult<()> {
     let ReplOptions {
+        endpoint_interface,
         initial_command,
         script,
         script_mode: in_script_mode,
@@ -1490,7 +1547,8 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
         // Mode-specific dispatch.
         state = match state {
             ReplState::Cat(mut radio) => {
-                if let Err(error) = dispatch_cat(&mut radio, &cmd, &parts).await {
+                if let Err(error) = dispatch_cat(&mut radio, &cmd, &parts, endpoint_interface).await
+                {
                     return finish_with_cleanup(
                         Err(error),
                         shutdown_state(ReplState::Cat(radio)).await,
@@ -1603,6 +1661,7 @@ async fn dispatch_cat(
     radio: &mut Radio<EitherTransport>,
     cmd: &str,
     parts: &[&str],
+    interface: transport::EndpointInterface,
 ) -> AppResult<()> {
     let args = parts.get(1..).unwrap_or(&[]);
     match cmd {
@@ -1616,7 +1675,7 @@ async fn dispatch_cat(
         "battery" | "bat" => commands::battery(radio).await,
         "lock" => commands::lock(radio, args),
         "dualband" | "dual" => commands::dual_band(radio, args).await,
-        "bluetooth" | "bt" => commands::bluetooth(radio, args).await,
+        "bluetooth" | "bt" => commands::bluetooth(radio, args, interface).await?,
         "vox" => commands::vox(radio, args).await,
         "fm" => commands::fm_radio(radio, args).await,
         "attenuator" | "att" => commands::attenuator(radio, args).await,

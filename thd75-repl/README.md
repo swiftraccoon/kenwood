@@ -12,10 +12,29 @@ thd75-repl --port /dev/cu.usbmodem1234 --baud 115200
 thd75-repl --port 00-11-22-33-44-55 --port-interface bluetooth
 ```
 
-Initial discovery prefers USB, then Bluetooth. An explicit `--port-interface`
+Initial discovery prefers USB, then Bluetooth. Multiple distinct serial
+matches require an explicit selection. An explicit `--port-interface`
 disambiguates an opaque serial path. Baud rates are nonzero; serial Bluetooth
 uses the model library's preset. Native macOS Bluetooth requires an exact
 paired address so reconnecting retains the selected physical radio.
+
+On Linux, an exact address such as `--port 00-11-22-33-44-55` uses a direct
+RFCOMM channel 2 socket with the system's pairing policy. Opening waits for
+the kernel to confirm the connection. A busy socket permits one retry after
+one second within the same 20-second deadline. Serial RFCOMM ports also work.
+
+Use `thd75-repl --diagnose` for read-only inspection. It checks model,
+firmware, serial identity, Bluetooth power and TNC routing, then closes.
+It stops at the first error without attempting packet recovery. The USB
+loader also matches the radio USB ID. Silence alone cannot identify a mode.
+
+Use USB control for `bt off`. For PC pairing, enable Menu 930 and open
+Menu 934. The experimental macOS command `bt pairing` requires USB,
+`1.03.AZM`, and a verified Menu 991 round trip on that display. Start
+at the English top-level Menu. The command requests Menu 934 once, checks
+the countdown and monitors the screen for up to 90 seconds plus the last
+capture. Confirm a matching passkey manually and return to the original
+Menu to verify restoration. Recognition is unverified on hardware.
 
 CAT startup reads the model, firmware and AE serial identity before command
 dispatch. Later CAT recovery compares the retained serial/model identity before

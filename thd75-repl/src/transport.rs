@@ -3,12 +3,14 @@
 //! Initial discovery prefers USB, then Bluetooth. Reopening a session must
 //! retain its selected physical identity instead of repeating discovery.
 //! macOS Bluetooth uses the process-isolated native RFCOMM transport;
-//! Linux/Windows use enumerated serial SPP endpoints.
+//! Linux accepts exact RFCOMM addresses. Linux and Windows support serial SPP.
 
 use std::num::NonZeroU32;
 
-use kenwood_thd75::transport::{EitherTransport, SerialTransport};
+use kenwood_thd75::transport::{EitherTransport, SerialEndpoint, SerialTransport};
 use kenwood_thd75::types::PcOutputInterface;
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+use kenwood_transport::bluetooth::BluetoothAddress;
 
 #[derive(Debug)]
 enum OpenError {
@@ -24,7 +26,7 @@ enum OpenError {
     },
     #[cfg(any(target_os = "macos", test))]
     UnpairedBluetooth {
-        address: ExactBluetoothAddress,
+        address: BluetoothAddress,
         options: String,
     },
     #[cfg(target_os = "macos")]
@@ -140,11 +142,10 @@ pub(crate) fn discover_and_open(
 
     // Auto-discover: USB first.
     let usb_ports = SerialTransport::discover_usb()?;
-    if let Some(info) = usb_ports.first() {
-        let path = info.port_name.clone();
-        let transport = SerialTransport::open_with_baud(&path, baud)?;
+    if let Some(port) = SerialEndpoint::unique(usb_ports, PcOutputInterface::Usb)? {
+        let transport = port.open(baud)?;
         return Ok(OpenedTransport {
-            label: path,
+            label: port.path().to_owned(),
             transport: EitherTransport::Serial(transport),
             endpoint_interface: EndpointInterface::Known(PcOutputInterface::Usb),
         });
@@ -161,6 +162,17 @@ fn open_explicit(
     explicit_interface: Option<PcOutputInterface>,
 ) -> super::AppResult<OpenedTransport> {
     let endpoint_interface = resolve_explicit_interface(path, explicit_interface)?;
+
+    #[cfg(target_os = "linux")]
+    if let Ok(address) = path.parse::<BluetoothAddress>() {
+        let transport = tokio::runtime::Handle::try_current()?
+            .block_on(EitherTransport::connect_rfcomm(address))?;
+        return Ok(OpenedTransport {
+            label: format!("bluetooth:{path}"),
+            transport,
+            endpoint_interface,
+        });
+    }
 
     // On macOS, explicit Bluetooth selection must resolve to one exact paired
     // address before native IOBluetooth opens RFCOMM.
@@ -185,7 +197,18 @@ fn resolve_explicit_interface(
     path: &str,
     explicit_interface: Option<PcOutputInterface>,
 ) -> Result<EndpointInterface, OpenError> {
-    let inferred_interface = infer_explicit_serial_interface(path);
+    reconcile_interface(
+        path,
+        infer_explicit_serial_interface(path),
+        explicit_interface,
+    )
+}
+
+fn reconcile_interface(
+    path: &str,
+    inferred_interface: EndpointInterface,
+    explicit_interface: Option<PcOutputInterface>,
+) -> Result<EndpointInterface, OpenError> {
     match (inferred_interface, explicit_interface) {
         (EndpointInterface::Known(inferred), Some(explicit)) if inferred != explicit => {
             Err(OpenError::InterfaceConflict {
@@ -207,20 +230,27 @@ fn resolve_explicit_interface(
 /// Infer only from enumerator-backed identity or an unambiguous platform path.
 /// A generic explicit path stays unknown instead of silently becoming USB.
 fn infer_explicit_serial_interface(path: &str) -> EndpointInterface {
-    #[cfg(target_os = "macos")]
-    if ExactBluetoothAddress::new(path).is_some() {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if path.parse::<BluetoothAddress>().is_ok() {
         return EndpointInterface::Known(PcOutputInterface::Bluetooth);
     }
     if SerialTransport::is_bluetooth_port(path) {
         return EndpointInterface::Known(PcOutputInterface::Bluetooth);
     }
+    let matches_path = |name: &str| {
+        if cfg!(windows) {
+            name.eq_ignore_ascii_case(path)
+        } else {
+            name == path
+        }
+    };
     if SerialTransport::discover_usb()
-        .is_ok_and(|ports| ports.iter().any(|port| port.port_name == path))
+        .is_ok_and(|ports| ports.iter().any(|port| matches_path(&port.port_name)))
     {
         return EndpointInterface::Known(PcOutputInterface::Usb);
     }
     if SerialTransport::discover_bluetooth()
-        .is_ok_and(|ports| ports.iter().any(|port| port.port_name == path))
+        .is_ok_and(|ports| ports.iter().any(|port| matches_path(&port.port_name)))
     {
         return EndpointInterface::Known(PcOutputInterface::Bluetooth);
     }
@@ -235,7 +265,7 @@ fn infer_explicit_serial_interface(path: &str) -> EndpointInterface {
 /// paired-device inventory, then hand that exact record to the native helper.
 #[cfg(target_os = "macos")]
 fn open_explicit_bluetooth(selector: &str) -> super::AppResult<OpenedTransport> {
-    if ExactBluetoothAddress::new(selector).is_none() {
+    if selector.parse::<BluetoothAddress>().is_err() {
         return Err(OpenError::InvalidBluetoothSelector {
             selector: selector.to_owned(),
         }
@@ -274,7 +304,7 @@ fn resolve_exact_paired_device_index(
     devices: &[(&str, &str)],
 ) -> Result<usize, OpenError> {
     let options = paired_bluetooth_options(devices);
-    let Some(address) = ExactBluetoothAddress::new(selector) else {
+    let Ok(address) = selector.parse::<BluetoothAddress>() else {
         return Err(OpenError::InvalidBluetoothSelector {
             selector: selector.to_owned(),
         });
@@ -297,60 +327,17 @@ fn paired_bluetooth_options(devices: &[(&str, &str)]) -> String {
     format!("Paired devices: {}.", choices.join(", "))
 }
 
-#[cfg(any(target_os = "macos", test))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ExactBluetoothAddress(String);
-
-#[cfg(any(target_os = "macos", test))]
-impl ExactBluetoothAddress {
-    fn new(address: &str) -> Option<Self> {
-        let bytes = address.as_bytes();
-        if bytes.len() != 17 {
-            return None;
-        }
-        let separator = *bytes.get(2)?;
-        if !matches!(separator, b'-' | b':') {
-            return None;
-        }
-        let mut canonical = String::with_capacity(17);
-        for (index, byte) in bytes.iter().copied().enumerate() {
-            if matches!(index, 2 | 5 | 8 | 11 | 14) {
-                if byte != separator {
-                    return None;
-                }
-                canonical.push('-');
-            } else if byte.is_ascii_hexdigit() {
-                canonical.push(char::from(byte.to_ascii_uppercase()));
-            } else {
-                return None;
-            }
-        }
-        Some(Self(canonical))
-    }
-
-    fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-impl std::fmt::Display for ExactBluetoothAddress {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// Open a Bluetooth connection using native `IOBluetooth` RFCOMM.
 ///
 /// `_baud` is ignored: the native macOS RFCOMM path negotiates its own
-/// line parameters. A single attempt is made. The transport never tears down
+/// line parameters. The model owns retry policy. The transport never tears down
 /// an already-connected Bluetooth baseband as a cleanup strategy; an SPP
 /// channel owned by another process simply makes this open fail.
 #[cfg(target_os = "macos")]
 fn open_bluetooth(_baud: NonZeroU32) -> super::AppResult<OpenedTransport> {
     let bt = kenwood_thd75::BluetoothTransport::open(None).map_err(OpenError::Bluetooth)?;
     Ok(OpenedTransport {
-        label: "bluetooth:TH-D75".into(),
+        label: format!("bluetooth:{}", bt.address()),
         transport: EitherTransport::Bluetooth(bt),
         endpoint_interface: EndpointInterface::Known(PcOutputInterface::Bluetooth),
     })
@@ -358,17 +345,14 @@ fn open_bluetooth(_baud: NonZeroU32) -> super::AppResult<OpenedTransport> {
 
 /// Open a Bluetooth connection via serial BT SPP port discovery.
 ///
-/// On Linux/Windows there is no native `IOBluetooth` equivalent, so this
-/// enumerates serial ports that look like Bluetooth TH-D75 pairings and
-/// open the first one at the requested baud rate.
+/// Refuse multiple serial candidates before opening a port.
 #[cfg(not(target_os = "macos"))]
-fn open_bluetooth(_baud: NonZeroU32) -> super::AppResult<OpenedTransport> {
+fn open_bluetooth(baud: NonZeroU32) -> super::AppResult<OpenedTransport> {
     let bt_ports = SerialTransport::discover_bluetooth()?;
-    if let Some(info) = bt_ports.first() {
-        let path = info.port_name.clone();
-        let transport = SerialTransport::open_bluetooth(&path)?;
+    if let Some(port) = SerialEndpoint::unique(bt_ports, PcOutputInterface::Bluetooth)? {
+        let transport = port.open(baud)?;
         return Ok(OpenedTransport {
-            label: path,
+            label: port.path().to_owned(),
             transport: EitherTransport::Serial(transport),
             endpoint_interface: EndpointInterface::Known(PcOutputInterface::Bluetooth),
         });
@@ -395,7 +379,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn exact_bluetooth_address_proves_the_interface_without_an_override()
     -> super::super::AppResult<()> {
@@ -403,7 +387,7 @@ mod tests {
         assert_eq!(
             interface,
             EndpointInterface::Known(PcOutputInterface::Bluetooth),
-            "an exact Bluetooth address is self-identifying on macOS"
+            "an exact Bluetooth address identifies a native connection"
         );
         Ok(())
     }
@@ -451,7 +435,7 @@ mod tests {
     fn malformed_bluetooth_addresses_are_never_partially_normalized() {
         for selector in ["00-11:22-33-44-55", "00-11-22-33-44", "GG-11-22-33-44-55"] {
             assert!(
-                ExactBluetoothAddress::new(selector).is_none(),
+                selector.parse::<BluetoothAddress>().is_err(),
                 "malformed selector was accepted: {selector}"
             );
         }
@@ -472,8 +456,9 @@ mod tests {
 
     #[test]
     fn explicit_interface_qualifies_an_opaque_path() -> super::super::AppResult<()> {
-        let interface = resolve_explicit_interface(
-            "opaque-port-that-cannot-exist",
+        let interface = reconcile_interface(
+            "COM7",
+            EndpointInterface::UnspecifiedExplicitPort,
             Some(PcOutputInterface::Bluetooth),
         )?;
         assert_eq!(
@@ -486,7 +471,8 @@ mod tests {
 
     #[test]
     fn opaque_explicit_path_remains_unspecified_without_override() -> super::super::AppResult<()> {
-        let interface = resolve_explicit_interface("opaque-port-that-cannot-exist", None)?;
+        let interface =
+            reconcile_interface("COM7", EndpointInterface::UnspecifiedExplicitPort, None)?;
         assert_eq!(
             interface,
             EndpointInterface::UnspecifiedExplicitPort,

@@ -90,12 +90,17 @@ async fn invalid_supplied_bands_never_fall_back_to_a_radio_exchange() -> TestRes
 }
 
 #[tokio::test]
-async fn malformed_setter_values_never_turn_into_reads() -> TestResult {
+async fn malformed_setters_and_bluetooth_self_disconnect_send_nothing() -> crate::AppResult<()> {
     let writes = Arc::new(Mutex::new(Vec::new()));
     let mut radio = Radio::new(RecordingTransport {
         writes: writes.clone(),
     });
-    bluetooth(&mut radio, &["invalid"]).await;
+    let bluetooth_port = crate::transport::EndpointInterface::Known(
+        kenwood_thd75::types::PcOutputInterface::Bluetooth,
+    );
+    bluetooth(&mut radio, &["invalid"], bluetooth_port).await?;
+    bluetooth(&mut radio, &["off"], bluetooth_port).await?;
+    bluetooth(&mut radio, &["pairing"], bluetooth_port).await?;
     dual_band(&mut radio, &["invalid"]).await;
     fm_radio(&mut radio, &["invalid"]).await;
     attenuator(&mut radio, &["a", "invalid"]).await;

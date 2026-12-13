@@ -283,13 +283,42 @@ pub(crate) fn lock<T: Transport>(_radio: &mut Radio<T>, _args: &[&str]) {
     );
 }
 
-/// Read or set Bluetooth state. Args: `[on|off]`.
-pub(crate) async fn bluetooth<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
+/// Read or set Bluetooth power, or request the guarded PC pairing menu.
+pub(crate) async fn bluetooth<T: Transport>(
+    radio: &mut Radio<T>,
+    args: &[&str],
+    interface: crate::transport::EndpointInterface,
+) -> crate::AppResult<()> {
+    let usb = interface
+        == crate::transport::EndpointInterface::Known(kenwood_thd75::types::PcOutputInterface::Usb);
+    if let [arg] = args
+        && arg.eq_ignore_ascii_case("pairing")
+    {
+        if !usb {
+            aprintln!("Use a USB control port for pairing.");
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        return monitor_pairing(radio).await;
+        #[cfg(not(target_os = "macos"))]
+        {
+            aprintln!("Use Menu 934 on the radio. Screen verification requires macOS.");
+            return Ok(());
+        }
+    }
+    if args.len() > 1 {
+        aprintln!("Use bt, bt on, bt off, or bt pairing.");
+        return Ok(());
+    }
     if let Some(token) = args.first() {
         let Some(val) = parse_bool(token) else {
             aprintln!("Error: invalid Bluetooth state {token:?}. Use on or off.");
-            return;
+            return Ok(());
         };
+        if !val && !usb {
+            aprintln!("Use a USB control port to turn Bluetooth off.");
+            return Ok(());
+        }
         match radio.set_bluetooth(val).await {
             Ok(()) => aprintln!("{}", thd75_repl::output::bluetooth(val)),
             Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
@@ -300,6 +329,64 @@ pub(crate) async fn bluetooth<T: Transport>(radio: &mut Radio<T>, args: &[&str])
             Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
         }
     }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn monitor_pairing<T: Transport>(radio: &mut Radio<T>) -> crate::AppResult<()> {
+    use kenwood_thd75::radio::pairing::PairingDisplay;
+    if radio.cached_firmware_profile() != Some(kenwood_thd75::FirmwareProfile::AzimuthAutomation) {
+        aprintln!("Use Menu 934 on the radio. Guarded pairing requires 1.03.AZM.");
+        return Ok(());
+    }
+    if !radio.get_bluetooth().await? {
+        aprintln!("Bluetooth is off. Enable Menu 930 before pairing.");
+        return Ok(());
+    }
+    let mut session = radio.qualify_automation().await?;
+    aprintln!(
+        "Verified automation ABI {}.",
+        session
+            .capabilities()
+            .verified_automation()
+            .ok_or("No automation ABI")?
+            .version()
+    );
+    let mut window = session.enter_bluetooth_pairing_mode().await?;
+    aprintln!(
+        "Pairing mode has {} seconds left. Confirm the passkey manually.",
+        window.initial_countdown().remaining().as_secs()
+    );
+    let start = tokio::time::Instant::now();
+    let mut last = PairingDisplay::Waiting(window.initial_countdown());
+    while start.elapsed() < std::time::Duration::from_secs(90) {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let display = window.observe().await?;
+        if display == last {
+            continue;
+        }
+        last = display;
+        match display {
+            PairingDisplay::Waiting(time) => {
+                aprintln!("Pairing has {} seconds left.", time.remaining().as_secs());
+            }
+            PairingDisplay::Completed => {
+                aprintln!("Pairing screen reports completion. Return to the original Menu.");
+            }
+            PairingDisplay::Expired => {
+                aprintln!("Pairing window expired. Return to the original Menu.");
+            }
+            PairingDisplay::CheckRadio => {
+                aprintln!("Check the radio. Confirm only a matching passkey.");
+            }
+            PairingDisplay::Restored => {
+                aprintln!("Original Menu restored.");
+                return Ok(());
+            }
+        }
+    }
+    aprintln!("Original Menu not verified. Check the radio.");
+    Ok(())
 }
 
 /// Read or set the attenuator on a band. Args: `[a|b] [on|off]`.

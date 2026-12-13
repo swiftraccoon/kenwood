@@ -24,10 +24,20 @@ use kenwood_transport::MockTransport;
 /// followed by valid MMDVM replies, selecting the binary connection guard), and
 /// `"mmdvm_takeover"` (CAT preparation succeeds before the radio switches to
 /// persistent MMDVM during startup qualification), `"startup"` (CAT identity
-/// followed by idle input) and `"aprs"` (APRS entry and transmit commands).
+/// followed by idle input), `"diagnose"` (read-only inspection) and
+/// `"aprs"` (APRS entry and transmit commands).
 #[must_use]
 pub fn build(name: &str) -> Option<MockTransport> {
     match name {
+        "diagnose" => {
+            let mut mock = MockTransport::new();
+            mock.expect(b"ID\r", b"ID TH-D75\r");
+            mock.expect(b"FV\r", b"FV 1.03.AZM\r");
+            mock.expect(b"AE\r", b"AE SYN00001,K01\r");
+            mock.expect(b"BT\r", b"BT 1\r");
+            mock.expect(b"TN\r", b"TN 0,1\r");
+            Some(mock)
+        }
         "simple" => Some(simple_scenario()),
         "empty" => Some(MockTransport::new()),
         "mmdvm" => Some(mmdvm_scenario()),

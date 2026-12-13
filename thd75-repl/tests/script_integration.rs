@@ -73,6 +73,30 @@ fn run_with_script_args(
 }
 
 #[test]
+fn diagnosis_closes_without_recovery_or_serial_disclosure() -> TestResult {
+    let result = Command::new(env!("CARGO_BIN_EXE_thd75-repl"))
+        .args(["--mock-radio", "diagnose", "--diagnose"])
+        .output()?;
+    let report = String::from_utf8(result.stdout)?;
+    assert!(result.status.success(), "{:?}", result.stderr);
+    assert!(
+        report.contains("1.03.AZM") && report.contains("Port closed"),
+        "{report}"
+    );
+    assert!(!report.contains("SYN00001"), "serial leaked");
+    assert!(lint::check_output(&report).is_ok(), "{report}");
+    let failed = Command::new(env!("CARGO_BIN_EXE_thd75-repl"))
+        .args(["--mock-radio", "empty", "--diagnose"])
+        .output()?;
+    let error = String::from_utf8(failed.stderr)?;
+    assert!(
+        !failed.status.success() && error.contains("ID model check failed"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cat_basics_script_lints_clean() -> TestResult {
     let (ok, stdout, stderr) = run_with_script("cat_basics.txt", "simple")?;
     assert!(

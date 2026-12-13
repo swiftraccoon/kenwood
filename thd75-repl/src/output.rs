@@ -582,10 +582,10 @@ pub fn startup_banner(version: &str) -> String {
     format!("Kenwood TH-D75 accessible radio control, version {version}.")
 }
 
-/// `Connected via {path}.`
+/// The transport opened. Model and protocol checks follow separately.
 #[must_use]
 pub fn connected_via(path: &str) -> String {
-    format!("Connected via {path}.")
+    format!("Opened {path}.")
 }
 
 /// `Goodbye.`
@@ -1115,7 +1115,7 @@ mod tests {
     fn connected_via_format() {
         assert_eq!(
             connected_via("/dev/cu.usbmodem1234"),
-            "Connected via /dev/cu.usbmodem1234."
+            "Opened /dev/cu.usbmodem1234."
         );
     }
 

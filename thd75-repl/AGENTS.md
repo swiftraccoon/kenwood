@@ -18,6 +18,8 @@ cargo test -p thd75-repl --features testing --doc
 ## Connection and mode boundaries
 
 - Initial discovery may select an endpoint. Reconnect uses the retained `Radio`; never repeat discovery during a mode transition.
+- `--diagnose` sends only ID, FV, AE, BT and TN reads. Never run the exit preamble or a binary probe in this path.
+- Require USB control for `bt off` and `bt pairing`. Pairing leaves passkey decisions to the operator.
 - CAT startup observes AE serial/model identity before dispatch. Preserve that checked identity through mode ownership and require it again before recovered CAT use or cached streaming restoration.
 - Native macOS Bluetooth accepts an exact paired address, never a display name or a `cu.*` path as physical identity.
 - `--port-interface {usb|bluetooth}` requires a concrete `--port`; reject conflicting enumerator metadata before opening.
