@@ -984,7 +984,7 @@ fn float_to_i16(input: &[f32; FRAME_SAMPLES]) -> [i16; FRAME_SAMPLES] {
     // FRAME_SAMPLES (160) is divisible by 4, no scalar tail needed.
     let mut i = 0;
     while i + 4 <= FRAME_SAMPLES {
-        let chunk = f32x4::new([
+        let chunk = f32x4::from([
             input.get(i).copied().unwrap_or(0.0),
             input.get(i + 1).copied().unwrap_or(0.0),
             input.get(i + 2).copied().unwrap_or(0.0),
