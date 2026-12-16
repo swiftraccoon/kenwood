@@ -10,7 +10,7 @@ publish = false
 readme = "README.md"
 repository = "https://github.com/swiftraccoon/kenwood"
 rust-version = "1.99"
-description = "Accessible SSB/CW/AM listener for the Kenwood TH-D75 USB IF stream"
+description = "Accessible D-STAR voice and Kenwood TH-D75 USB IF listener"
 
 [lib]
 name = "thd75_listen"
@@ -21,16 +21,22 @@ name = "thd75-listen"
 path = "src/main.rs"
 
 [dependencies]
+dstar-gateway = { path = "../dstar-gateway" }
+dstar-gateway-core = { path = "../dstar-gateway-core" }
 if-dsp = { path = "../if-dsp" }
 kenwood-thd75 = { path = "../thd75" }
+mbelib-rs = { path = "../mbelib-rs" }
+mmdvm = { path = "../mmdvm", features = ["dstar"] }
 # Matches sextant's cpal pin: two cpal majors cannot coexist (the
 # alsa-sys `links = "alsa"` value must be unique in the graph).
 cpal = "0.18.2"
 rustyline = "19.0.0"
-tokio = { version = "1.54.1", features = ["rt", "time"] }
+tokio = { version = "1.54.1", features = ["net", "rt", "time"] }
 
 [dev-dependencies]
+kenwood-transport = { path = "../kenwood-transport" }
 thd75-repl = { path = "../thd75-repl" }
+tokio = { version = "1.54.1", features = ["test-util"] }
 
 [lints]
 workspace = true

@@ -1,13 +1,100 @@
 # thd75-listen
 
-Experimental accessible SSB/CW/AM demodulator for the Kenwood TH-D75's
-IF-over-USB-audio stream. The TH-D75 can present its 12 kHz IF as a USB
-sound-card input, and this tool contains the capture, demodulation, playback,
-prompt, and state-restoration pipeline. Tuning uses the radio's UP/DW commands
-with a frequency readback after every step; direct FO/FQ frequency writes
-remain unavailable in [`kenwood-thd75`](https://github.com/swiftraccoon/kenwood/tree/main/thd75).
+Listen to D-STAR speech from a REF reflector, a recording or a TH-D75
+Bluetooth Terminal. The USB IF listener demodulates SSB, CW and AM and
+reads back the frequency after each UP/DW tuning step.
 
-## How it works
+## D-STAR playback
+
+All three D-STAR inputs write callsigns and status to standard error.
+Pipe standard output to a local speaker or headphones through a player
+configured for 8000 Hz, mono, signed 16-bit little-endian PCM. Output to
+an interactive terminal is refused. Each decoded AMBE frame produces
+320 bytes of audio. Silent intervals between calls produce no samples.
+Live inputs stop with an error if the 25-frame output queue fills.
+
+### Incoming reflector calls
+
+Browse the `DPlus` directory with `--dstar-list <callsign> [prefix]`.
+This authenticates the supplied callsign and prints matching reflector
+names and UDP addresses. The optional prefix is `REF` followed by zero
+to three digits. It defaults to `REF`.
+
+```sh
+cargo run -p thd75-listen -- --dstar-list "$CALLSIGN" REF03
+```
+
+Use `--dstar-ref <host:port> <callsign> <module> <seconds>`. Set `REF_PEER`
+to the reflector hostname or IP address with its UDP port, normally 20001.
+Enclose IPv6 addresses in brackets. Supply your registered D-STAR callsign
+in `CALLSIGN` (up to seven characters). Choose one uppercase module letter.
+This example listens to module C for 60 seconds through ALSA on Linux.
+
+```sh
+cargo run -p thd75-listen -- --dstar-ref "$REF_PEER" "$CALLSIGN" C 60 | aplay -q -t raw -r 8000 -c 1 -f S16_LE
+```
+
+The listener selects the first resolved address, authenticates your
+callsign with `auth.dstargateway.org:20001` over TCP, and opens a `DPlus`
+session with the requested UDP peer. The window of 1 through 65535 seconds
+starts after the link succeeds. The client exchanges link, keepalive and
+unlink messages. It opens no radio and sends no voice, headers or slow data.
+Let the window finish to complete the unlink handshake.
+
+Append `--controls` to accept commands from standard input during a
+reflector session. Enter `volume 50` to halve the PCM amplitude, `mute`
+to output silence, or `unmute` to resume at the selected level. Volume
+accepts 0 through 100 and starts at 100. Enter `history` to review the
+last 20 calls or `stop` to unlink early. End of input leaves the timed
+session running. The listener reports the number of filtered headers
+separately from the number of calls played.
+
+Append `--history` to any D-STAR playback command for the last 20 calls
+and their decoded frame counts on standard error. The history stays in
+memory until the command ends.
+
+Only a header carrying `REFnnn X` in RPT1 or RPT2 starts playback, where
+`nnn` is a three-digit number and `X` is the requested module. Other stream
+IDs and immediately repeated sequence numbers are skipped. A sequence gap
+resets the decoder before the next sample. An invalid index, end of call
+or inactivity timeout stops playback until another matching header.
+
+### Local recordings
+
+Use `--dstar-file <path>` to play one call offline. The input starts with
+a 41-byte D-STAR radio header including its two-byte CRC, followed by
+one or more nine-byte AMBE frames in order. Omit transport framing and
+slow data. A bad header checksum or incomplete frame fails playback.
+Complete frames preceding a truncated final frame may already have played.
+
+```sh
+cargo run -p thd75-listen -- --dstar-file call.bin | aplay -q -t raw -r 8000 -c 1 -f S16_LE
+```
+
+### Bluetooth Terminal input
+
+Start with a paired TH-D75 in Reflector Terminal mode (Menu 650) with
+Bluetooth selected for Menu 985. Keep USB available to restore the radio.
+Use `--dstar-bt <peer> <seconds>` for a receive window of 1 to 65535
+seconds after modem setup. Supply the paired address on Linux or the
+paired device name on macOS. This path plays modem input from the radio.
+For incoming reflector calls use `--dstar-ref`.
+
+For Linux with ALSA, set `PEER` to the paired address and `SPEAKERS`
+to the playback device.
+
+```sh
+cargo run -p thd75-listen -- --dstar-bt "$PEER" 60 | aplay -D "$SPEAKERS" -t raw -r 8000 -c 1 -f S16_LE
+```
+
+The listener requires a CAT timeout followed by a positive modem probe,
+the TH-D75 protocol and identity, and idle D-STAR status. Automatic echo
+is disabled. No reflector connection is opened. Each header starts a
+fresh AMBE decoder.
+Loss or end of transmission stops decoding until another header arrives.
+Closing the listener leaves Menu 650 set.
+
+## IF over USB
 
 - Tunes and configures the radio over the USB CDC serial interface through
   [`kenwood-thd75`](https://github.com/swiftraccoon/kenwood/tree/main/thd75). Startup and interactive retunes use bounded,

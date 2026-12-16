@@ -1,4 +1,4 @@
-//! Accessible SSB/CW/AM demodulator for the TH-D75 IF-over-USB stream.
+//! Accessible TH-D75 IF demodulator and D-STAR voice listener.
 //!
 //! Contains the CAT setup, 12 kHz `ADC stream IN` capture, `if-dsp`
 //! demodulation, playback, and accessible prompt pipeline. Startup and the
@@ -18,6 +18,8 @@
 //!   and checks engagement through CAT readback; `restore_if_tap` restores
 //!   the saved tuning step before walking the original frequency, and reports
 //!   per-step failures.
+
+mod dstar;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -196,6 +198,18 @@ fn parse_args() -> Result<CliArgs, String> {
 }
 
 fn main() -> std::process::ExitCode {
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("--dstar-bt" | "--dstar-ref" | "--dstar-file" | "--dstar-list")
+    ) {
+        return match dstar::run(std::env::args().skip(1)) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{}", output::error(error));
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     println!("{}", output::banner(env!("CARGO_PKG_VERSION")));
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
