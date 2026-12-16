@@ -44,6 +44,16 @@ pub trait Transport: Send + Sync {
         false
     }
 
+    /// Whether the serial endpoint was identified as a USB device.
+    ///
+    /// Return `true` only for a known USB serial connection. The default
+    /// covers other and unidentified endpoints, including opaque serial
+    /// paths. Wrappers should forward the underlying value. Callers must
+    /// verify the attached device's identity separately after reopening.
+    fn uses_usb_serial(&self) -> bool {
+        false
+    }
+
     /// Submit all supplied bytes according to the backend's completion contract.
     ///
     /// Linux RFCOMM completes socket submission. Serial completes its write
