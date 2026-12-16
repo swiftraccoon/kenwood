@@ -8,16 +8,11 @@ private let log = Logger(subsystem: "org.swiftraccoon.lodestar", category: "mcp"
 
 /// Runs the binary MCP programming protocol over any `RadioTransport`.
 ///
-/// The orchestration mirrors thd75's `Radio::enter_programming_mode` /
-/// `read_single_page` / `write_single_page` / `exit_programming_mode`
-/// sequence exactly, with the same 10 ms post-write delays and ACK
-/// exchange. All protocol bytes are produced/parsed by the Rust side
-/// (`lodestar-core::mcp`); this type only sequences them.
-///
-/// **Important:** Every firmware-offset flow first proves the exact
-/// supported target (`ID TH-D75` plus a schema-qualified `FV` identity). Once entry wire traffic
-/// starts, this actor owns cleanup: every exit attempt is one-shot, the
-/// transport is closed, and the session becomes terminal.
+/// Each session verifies the CAT model and firmware, sends a single
+/// programming request and checks the complete acknowledgement before
+/// sending any binary command. The session may send an exit byte only
+/// after confirmed entry or a fully acknowledged page exchange. Partial
+/// exchanges close the transport without sending any more bytes.
 public actor McpSession {
     public let transport: RadioTransport
 
@@ -26,6 +21,7 @@ public actor McpSession {
         case qualifying
         case entering
         case active
+        case exchangingPage
         case exitSent
         case terminal
     }
@@ -34,7 +30,6 @@ public actor McpSession {
     private var operationInFlight = false
     private var exclusiveFlowInProgress = false
     private var exitAcknowledged = false
-    private var mcpDesynchronized = false
     private let pageReadTimeoutSeconds: Double
     private let catTimeoutSeconds: Double
 
@@ -56,12 +51,14 @@ public actor McpSession {
 
     // MARK: - Primitive steps
 
-    /// Prove the exact Rust-exported MCP-D75 schema target, then send
-    /// `0M PROGRAM\r`.
+    /// Check the MCP-D75 schema target and send the 11-byte `0M PROGRAM\r` request.
     ///
-    /// The `FV` response is the last completed transaction before the
-    /// MCP entry write. The phase becomes `entering` before that write so
-    /// an ambiguous write/cancellation can never be mistaken for safe CAT.
+    /// The host waits 5 ms after the firmware reply before sending the request.
+    /// The write and reply each have a five-second deadline. The reply must
+    /// be exactly `0M\r`, which may span reads. After the final byte the host
+    /// waits 50 ms for the mode change before permitting page or exit traffic.
+    /// Failure or cancellation during entry or this wait closes the transport
+    /// without sending an exit byte.
     public func enterProgramming() async throws {
         try requireNoExclusiveFlow(operation: "enter programming mode")
         try await enterProgrammingOwned()
@@ -72,6 +69,8 @@ public actor McpSession {
         phase = .qualifying
         do {
             try await qualifyFirmwareOffsetTarget()
+            try await Task.sleep(for: .milliseconds(5))
+            try Task.checkCancellation()
         } catch {
             if isCompletedQualificationRejection(error) {
                 // The radio returned complete typed CAT lines and no MCP byte
@@ -96,13 +95,13 @@ public actor McpSession {
                 operation: "MCP entry",
                 timeoutNanoseconds: 5_000_000_000
             )
-            try await Task.sleep(nanoseconds: 10_000_000)
 
             let expected = Array("0M\r".utf8)
             var buffer: [UInt8] = []
             let deadline = ContinuousClock.now.advanced(by: .seconds(5))
 
-            while !contains(buffer, expected) {
+            while buffer != expected {
+                try Task.checkCancellation()
                 if ContinuousClock.now >= deadline {
                     log.error("MCP enter: timeout; received so far: \(Self.hex(buffer))")
                     throw McpOrchestratorError.enterTimeout(receivedSoFar: buffer)
@@ -112,27 +111,30 @@ public actor McpSession {
                 ) else {
                     continue
                 }
-                if chunk.isEmpty {
-                    try await Task.sleep(nanoseconds: 50_000_000)
-                    continue
-                }
+                try Task.checkCancellation()
                 buffer.append(contentsOf: chunk)
-                if buffer.count > 20 {
+                guard !chunk.isEmpty, expected.starts(with: buffer) else {
                     log.error("MCP enter: unexpected reply: \(Self.hex(buffer))")
                     throw McpOrchestratorError.enterUnexpectedReply(received: buffer)
                 }
             }
+            // The reply can precede the transition to binary mode. Keep
+            // both page and exit commands blocked throughout the wait.
+            try await Task.sleep(for: .milliseconds(50))
+            try Task.checkCancellation()
             operationInFlight = false
             phase = .active
             log.info("MCP enter: confirmed")
         } catch {
-            mcpDesynchronized = true
             operationInFlight = false
             throw await terminateAfterOperationFailure(error)
         }
     }
 
     /// Read one 256-byte page and require its echoed address to match.
+    ///
+    /// Retry once after an acknowledged stale address. A partial frame or
+    /// unconfirmed acknowledgement closes the transport without an exit byte.
     public func readPage(_ page: UInt16) async throws -> Data {
         try requireNoExclusiveFlow(operation: "read MCP page")
         return try await readPageOwned(page)
@@ -152,6 +154,10 @@ public actor McpSession {
     }
 
     /// Write one page, require ACK, then verify all 256 bytes by read-back.
+    ///
+    /// An incomplete write or read-back exchange closes the transport
+    /// without an exit byte. A fully acknowledged read-back mismatch still
+    /// permits a single exit attempt.
     public func writePage(_ page: UInt16, data: Data) async throws {
         try requireNoExclusiveFlow(operation: "write MCP page")
         try await writePageOwned(page, data: data)
@@ -159,12 +165,11 @@ public actor McpSession {
 
     private func writePageOwned(_ page: UInt16, data: Data) async throws {
         try beginActiveOperation("write MCP page")
-        var writeWireStarted = false
         do {
             log.info("MCP write page 0x\(String(page, radix: 16, uppercase: true))")
 
             let cmd = try McpPage(page: page, data: data).writeCommand()
-            writeWireStarted = true
+            phase = .exchangingPage
             try await writeWithDeadline(
                 Array(cmd),
                 operation: "MCP page write",
@@ -178,6 +183,7 @@ public actor McpSession {
                 log.error("MCP write: bad ACK 0x\(String(got, radix: 16))")
                 throw McpOrchestratorError.badWriteAck(actual: got)
             }
+            phase = .active
 
             let verified = try await readPageWithRetry(page)
             let expectedBytes = [UInt8](data)
@@ -202,16 +208,13 @@ public actor McpSession {
             log.info("MCP write page 0x\(String(page, radix: 16, uppercase: true)) verified")
             operationInFlight = false
         } catch {
-            if writeWireStarted && !Self.isKnownAlignedFailure(error) {
-                mcpDesynchronized = true
-            }
             let terminalError = await terminateAfterOperationFailure(error)
             operationInFlight = false
             throw terminalError
         }
     }
 
-    /// Send exactly one `E`, require `0x06`, close, and terminalize.
+    /// From an idle, active session send one `E`, require `0x06` and close.
     public func exitProgramming() async throws {
         try requireNoExclusiveFlow(operation: "exit programming mode")
         try await exitProgrammingOwned()
@@ -241,7 +244,7 @@ public actor McpSession {
         switch phase {
         case .inactive:
             return false
-        case .qualifying, .entering, .active, .exitSent, .terminal:
+        case .qualifying, .entering, .active, .exchangingPage, .exitSent, .terminal:
             return true
         }
     }
@@ -408,31 +411,18 @@ public actor McpSession {
     private func readPageWithRetry(_ page: UInt16) async throws -> Data {
         do {
             return try await readPageAttempt(page)
-        } catch {
-            guard Self.isRetryablePageRead(error) else {
-                // Any other failure after R may leave a partial frame or
-                // delayed ACK. It is not safe to retry or trust a later
-                // 0x06 as proof of E.
-                mcpDesynchronized = true
-                throw error
-            }
+        } catch McpOrchestratorError.pageEchoMismatch where phase == .active {
             log.warning(
-                "MCP read page 0x\(String(page, radix: 16, uppercase: true)) returned a fully ACKed stale page; retrying once: \(error.displayMessage)"
+                "MCP read page 0x\(String(page, radix: 16, uppercase: true)) returned a stale page. Retrying once."
             )
-            do {
-                return try await readPageAttempt(page)
-            } catch {
-                if !Self.isRetryablePageRead(error) {
-                    mcpDesynchronized = true
-                }
-                throw error
-            }
+            return try await readPageAttempt(page)
         }
     }
 
     private func readPageAttempt(_ page: UInt16) async throws -> Data {
         log.info("MCP read page 0x\(String(page, radix: 16, uppercase: true))")
 
+        phase = .exchangingPage
         try await writeWithDeadline(
             Array(buildReadPageCmd(page: page)),
             operation: "MCP page read request",
@@ -459,13 +449,11 @@ public actor McpSession {
             let ack = try await readExact(count: 1, timeoutSeconds: 1)
             guard let actual = ack.first, actual == 0x06 else {
                 let got = ack.first ?? 0
-                mcpDesynchronized = true
                 throw McpOrchestratorError.badPageReadAck(
                     page: parsed.page(), actual: got
                 )
             }
         } catch {
-            mcpDesynchronized = true
             if let error = error as? McpOrchestratorError,
                case .badPageReadAck = error {
                 throw error
@@ -475,6 +463,7 @@ public actor McpSession {
             )
         }
 
+        phase = .active
         guard parsed.page() == page else {
             throw McpOrchestratorError.pageEchoMismatch(
                 requested: page, actual: parsed.page()
@@ -486,13 +475,7 @@ public actor McpSession {
     }
 
     private func sendExitOnce() async throws {
-        guard phase == .active || phase == .entering else {
-            throw McpOrchestratorError.invalidPhase(
-                operation: "send MCP exit",
-                expected: "active or entering",
-                actual: phase.rawValue
-            )
-        }
+        try requirePhase(.active, operation: "send MCP exit")
 
         // This transition happens before the awaited write. From here
         // onward an ambiguous transport result must never trigger a
@@ -514,11 +497,6 @@ public actor McpSession {
                 log.error("MCP exit: bad ACK 0x\(String(got, radix: 16))")
                 throw McpOrchestratorError.badExitAck(actual: got)
             }
-            if mcpDesynchronized {
-                throw McpOrchestratorError.exitNotProved(
-                    detail: "a prior page exchange was desynchronized, so this ACK may be stale"
-                )
-            }
             exitAcknowledged = true
             log.info("MCP exit ACKed")
         } catch let error as McpOrchestratorError {
@@ -536,8 +514,19 @@ public actor McpSession {
     private func terminateAfterOperationFailure(_ operation: Error) async -> Error {
         guard phase != .inactive else { return operation }
 
+        if phase == .entering {
+            phase = .terminal
+            await transport.close()
+            return McpOrchestratorError.entryUnconfirmed(detail: operation.displayMessage)
+        }
+        if phase == .exchangingPage {
+            phase = .terminal
+            await transport.close()
+            return McpOrchestratorError.pageExchangeUnconfirmed(detail: operation.displayMessage)
+        }
+
         var cleanupError: Error?
-        if phase == .active || phase == .entering {
+        if phase == .active {
             do {
                 try await sendExitOnce()
             } catch {
@@ -562,7 +551,7 @@ public actor McpSession {
     }
 
     private func finishHighLevelFailure(_ error: Error) async -> Error {
-        if phase == .entering || phase == .active || phase == .exitSent {
+        if phase == .entering || phase == .active || phase == .exchangingPage || phase == .exitSent {
             return await terminateAfterOperationFailure(error)
         }
         if phase == .terminal {
@@ -582,10 +571,10 @@ public actor McpSession {
     }
 
     private func beginActiveOperation(_ operation: String) throws {
-        try requirePhase(.active, operation: operation)
         guard !operationInFlight else {
             throw McpOrchestratorError.operationInProgress(operation: operation)
         }
+        try requirePhase(.active, operation: operation)
         operationInFlight = true
     }
 
@@ -604,34 +593,13 @@ public actor McpSession {
         exclusiveFlowInProgress = true
     }
 
-    private static func isRetryablePageRead(_ error: Error) -> Bool {
-        guard let error = error as? McpOrchestratorError else { return false }
-        switch error {
-        case .pageEchoMismatch:
-            return true
-        default:
-            return false
-        }
-    }
-
-    private static func isKnownAlignedFailure(_ error: Error) -> Bool {
-        guard let error = error as? McpOrchestratorError else { return false }
-        switch error {
-        case .pageEchoMismatch,
-             .writeVerificationMismatch,
-             .writeVerificationLengthMismatch:
-            return true
-        default:
-            return false
-        }
-    }
-
     private func readExact(count: Int, timeoutSeconds: Double) async throws -> Data {
         var buffer = Data()
         buffer.reserveCapacity(count)
         let deadline = ContinuousClock.now.advanced(by: .seconds(timeoutSeconds))
 
         while buffer.count < count {
+            try Task.checkCancellation()
             if ContinuousClock.now >= deadline {
                 log.error(
                     "MCP readExact: timeout after \(timeoutSeconds)s, got \(buffer.count)/\(count) bytes: \(Self.hex(Array(buffer)))"
@@ -690,15 +658,6 @@ public actor McpSession {
         }
     }
 
-    private func contains(_ haystack: [UInt8], _ needle: [UInt8]) -> Bool {
-        guard haystack.count >= needle.count else { return false }
-        let end = haystack.count - needle.count
-        for i in 0...end where Array(haystack[i..<(i + needle.count)]) == needle {
-            return true
-        }
-        return false
-    }
-
     private static func hex(_ bytes: [UInt8]) -> String {
         bytes.map { String(format: "%02x", $0) }.joined(separator: " ")
     }
@@ -734,6 +693,10 @@ public enum McpOrchestratorError: Error, Equatable, Sendable {
     case enterTimeout(receivedSoFar: [UInt8])
     /// Received something other than `0M\r` during entry.
     case enterUnexpectedReply(received: [UInt8])
+    /// Entry or the following wait failed. The transport closed without sending an exit byte.
+    case entryUnconfirmed(detail: String)
+    /// A page exchange ended before the radio acknowledged it. The transport closed without an exit byte.
+    case pageExchangeUnconfirmed(detail: String)
     /// Expected `count` bytes, only got `got` before the timeout.
     case readTimeout(expected: Int, got: Int)
     /// A page response echoed a different address than the request.
@@ -795,6 +758,12 @@ extension McpOrchestratorError: LocalizedError {
             return "MCP entry timed out after receiving \(received.count) byte(s)."
         case .enterUnexpectedReply(let received):
             return "MCP entry returned an unexpected \(received.count)-byte reply."
+        case .entryUnconfirmed(let detail):
+            return "\(detail) Entry is unconfirmed. The link closed without sending an exit byte. "
+                + "Please power-cycle the radio before retrying."
+        case .pageExchangeUnconfirmed(let detail):
+            return "\(detail) The page exchange is incomplete. The link closed without sending an exit byte. "
+                + "Please power-cycle the radio before retrying."
         case .readTimeout(let expected, let got):
             return "MCP read timed out: expected \(expected) byte(s), got \(got)."
         case .pageEchoMismatch(let requested, let actual):

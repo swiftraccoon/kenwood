@@ -359,6 +359,20 @@ final class McpSessionTests: XCTestCase {
         Array(try McpPage(page: page, data: Data(data)).writeCommand())
     }
 
+    private func assertClosedWithoutExit(
+        _ session: McpSession,
+        over mock: MockRadioTransport,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async {
+        let writes = await mock.writtenBytes()
+        let proved = await session.exitWasProved()
+        let state = await mock.state
+        XCTAssertFalse(writes.contains([UInt8(ascii: "E")]), file: file, line: line)
+        XCTAssertFalse(proved, file: file, line: line)
+        XCTAssertEqual(state, .disconnected, file: file, line: line)
+    }
+
     private func assertReflectorTerminalModeUpdate(
         selecting interface: PcOutputInterface,
         from storedInterface: UInt8,
@@ -650,7 +664,9 @@ final class McpSessionTests: XCTestCase {
             XCTAssertEqual(possiblyWrittenPages, [interfacePage, modePage])
             XCTAssertEqual(verifiedWrittenPages, [interfacePage])
             XCTAssertTrue(error.localizedDescription.contains("0x10, 0x1C"))
+            XCTAssertTrue(error.localizedDescription.contains("power-cycle"))
         }
+        await assertClosedWithoutExit(session, over: mock)
     }
 
     func testEntryRequiresExactTypedIdAndFirmwareImmediatelyBeforeMcp() async throws {
@@ -667,9 +683,97 @@ final class McpSessionTests: XCTestCase {
             [
                 Array("ID\r".utf8),
                 Array("FV\r".utf8),
-                Array(buildEnterCmd()),
+                Array("0M PROGRAM\r".utf8),
             ]
         )
+    }
+
+    func testEntryPacesAfterFirmwareAndWaitsForTheFinalAcknowledgementByte() async throws {
+        let mock = MockRadioTransport()
+        try await mock.open()
+        await mock.script(response: [], for: Array("FV\r".utf8))
+        await mock.script(response: Array("0M".utf8), for: Array(buildEnterCmd()))
+        await mock.script(response: [0x06], for: Array("E".utf8))
+
+        let session = McpSession(transport: mock)
+        let entry = Task {
+            try await session.enterProgramming()
+            return ContinuousClock.now
+        }
+        defer { entry.cancel() }
+        try await waitForWrite("FV\r", over: mock)
+        let firmware = ContinuousClock.now
+        await mock.push(Array("FV 1.03.AZM\r".utf8))
+        try await waitForWrite("0M PROGRAM\r", over: mock)
+        XCTAssertGreaterThanOrEqual(firmware.duration(to: .now), .milliseconds(5))
+
+        // Hold the final CR past any delay measured from the write or first read.
+        try await Task.sleep(for: .milliseconds(60))
+        let lastByte = ContinuousClock.now
+        await mock.push([0x0D])
+        let ready = try await entry.value
+        XCTAssertGreaterThanOrEqual(lastByte.duration(to: ready), .milliseconds(50))
+        try await session.exitProgramming()
+        let written = await mock.writtenBytes()
+        XCTAssertEqual(written, [
+            Array("ID\r".utf8), Array("FV\r".utf8),
+            Array("0M PROGRAM\r".utf8), Array("E".utf8),
+        ])
+    }
+
+    private func waitForWrite(_ command: String, over mock: MockRadioTransport) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+        while await mock.writtenBytes().last != Array(command.utf8) {
+            guard ContinuousClock.now < deadline else {
+                throw McpOrchestratorError.writeTimeout(operation: command)
+            }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+    }
+
+    func testCancellationWhileSettlingClosesWithoutExit() async throws {
+        let mock = MockRadioTransport()
+        try await mock.open()
+        let session = McpSession(transport: mock)
+        let entry = Task { try await session.enterProgramming() }
+        defer { entry.cancel() }
+        try await waitForWrite("0M PROGRAM\r", over: mock)
+        await mock.push(Array("0M\r".utf8))
+        try await Task.sleep(for: .milliseconds(20))
+        entry.cancel()
+        do {
+            try await entry.value
+            XCTFail("cancelled settling must not leave a usable session")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("power-cycle"))
+        }
+        await assertClosedWithoutExit(session, over: mock)
+    }
+
+    func testUnconfirmedEntryClosesWithoutPageOrExitTraffic() async throws {
+        for reply in ["?\r", "?\r0M\r", "\r0M\r", "0M\r?", "0M\r0M\r"] {
+            let mock = MockRadioTransport()
+            try await mock.open()
+            await mock.script(response: Array(reply.utf8), for: Array(buildEnterCmd()))
+            await mock.script(response: [0x06], for: Array("E".utf8))
+            let session = McpSession(transport: mock)
+
+            do {
+                try await session.enterProgramming()
+                XCTFail("accepted malformed entry reply \(reply.debugDescription)")
+            } catch let error as McpOrchestratorError {
+                guard case .entryUnconfirmed = error else {
+                    XCTFail("unexpected error \(error)")
+                    continue
+                }
+                XCTAssertTrue(error.localizedDescription.contains("power-cycle"))
+            }
+            await assertClosedWithoutExit(session, over: mock)
+            let written = await mock.writtenBytes()
+            XCTAssertEqual(written, [
+                Array("ID\r".utf8), Array("FV\r".utf8), Array("0M PROGRAM\r".utf8),
+            ])
+        }
     }
 
     func testEntryRejectsWrongFirmwareBeforeMcpWireTraffic() async throws {
@@ -921,7 +1025,7 @@ final class McpSessionTests: XCTestCase {
         )
     }
 
-    func testPartialPageTimeoutIsNeverRetriedAndExitAckIsNotTrusted() async throws {
+    func testPartialPageTimeoutClosesWithoutRetryOrExit() async throws {
         let mock = MockRadioTransport()
         try await mock.open()
         let session = McpSession(
@@ -949,12 +1053,11 @@ final class McpSessionTests: XCTestCase {
 
         let writes = await mock.writtenBytes()
         XCTAssertEqual(writes.filter { $0 == request }.count, 1)
-        XCTAssertEqual(writes.filter { $0 == [UInt8(ascii: "E")] }.count, 1)
-        let proved = await session.exitWasProved()
-        XCTAssertFalse(proved, "an ACK after a desynchronized frame may be stale")
+        XCTAssertEqual(writes.last, request)
+        await assertClosedWithoutExit(session, over: mock)
     }
 
-    func testDelayedPageAckCannotBeMistakenForExitProof() async throws {
+    func testMalformedPageWithTrailingAckClosesWithoutExit() async throws {
         let mock = MockRadioTransport()
         try await mock.open()
         let session = McpSession(transport: mock)
@@ -979,15 +1082,58 @@ final class McpSessionTests: XCTestCase {
         }
 
         let writes = await mock.writtenBytes()
-        XCTAssertEqual(
-            writes.filter { $0 == [UInt8(ascii: "E")] }.count,
-            1
+        XCTAssertEqual(writes.last, Array(buildReadPageCmd(page: page)))
+        await assertClosedWithoutExit(session, over: mock)
+    }
+
+    func testBadPageAckOnRetryClosesWithoutExit() async throws {
+        let mock = MockRadioTransport()
+        try await mock.open()
+        let session = McpSession(transport: mock)
+        try await enter(session, over: mock)
+        let request = Array(buildReadPageCmd(page: 0x001C))
+        let data = [UInt8](repeating: 0x77, count: 256)
+        await mock.scriptSequence(
+            responses: [try pageFrame(0x001B, data: data), try pageFrame(0x001C, data: data)],
+            for: request
         )
+        await mock.scriptSequence(responses: [[0x06], [0x15]], for: [0x06])
+        await mock.script(response: [0x06], for: [UInt8(ascii: "E")])
+
+        do {
+            _ = try await session.readPage(0x001C)
+            XCTFail("unacknowledged retry must fail")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("power-cycle"))
+        }
+        let writes = await mock.writtenBytes()
+        XCTAssertEqual(Array(writes.suffix(4)), [request, [0x06], request, [0x06]])
+        await assertClosedWithoutExit(session, over: mock)
+    }
+
+    func testTwoAcknowledgedStalePagesAllowExactlyOneExit() async throws {
+        let mock = MockRadioTransport()
+        try await mock.open()
+        let session = McpSession(transport: mock)
+        try await enter(session, over: mock)
+        let request = Array(buildReadPageCmd(page: 0x001C))
+        let stale = try pageFrame(0x001B, data: [UInt8](repeating: 0x77, count: 256))
+        await mock.scriptSequence(responses: [stale, stale], for: request)
+        await mock.scriptSequence(responses: [[0x06], [0x06]], for: [0x06])
+        await mock.script(response: [0x06], for: [UInt8(ascii: "E")])
+
+        do {
+            _ = try await session.readPage(0x001C)
+            XCTFail("stale data must not be returned")
+        } catch let error as McpOrchestratorError {
+            XCTAssertEqual(error, .pageEchoMismatch(requested: 0x001C, actual: 0x001B))
+        }
+        let writes = await mock.writtenBytes()
+        XCTAssertEqual(Array(writes.dropFirst(3)), [
+            request, [0x06], request, [0x06], [UInt8(ascii: "E")],
+        ])
         let proved = await session.exitWasProved()
-        XCTAssertFalse(
-            proved,
-            "a stale page ACK queued ahead of E must not prove MCP exit"
-        )
+        XCTAssertTrue(proved)
     }
 
     func testWritePageReadsBackAndRejectsAnyByteMismatch() async throws {
