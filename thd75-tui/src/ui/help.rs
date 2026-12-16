@@ -4,8 +4,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
-pub(crate) fn render(frame: &mut Frame<'_>) {
-    let area = centered_rect(60, 70, frame.area());
+pub(crate) fn render(frame: &mut Frame<'_>, offline: bool) {
+    let area = centered_rect(80, 80, frame.area());
 
     // Clear the area behind the popup
     frame.render_widget(Clear, area);
@@ -15,8 +15,26 @@ pub(crate) fn render(frame: &mut Frame<'_>) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan));
 
+    if offline {
+        let lines = vec![
+            header("Read-only snapshot"),
+            binding("c / S / m", "Channels / settings / comparison"),
+            binding("j / k", "Next / previous row"),
+            binding("g / G", "First / last channel"),
+            binding("/", "Find name, number, MHz or mode"),
+            binding("Enter / Esc", "Keep / clear search"),
+            binding("o", "Order by number, MHz, name or group"),
+            binding("x", "Toggle repeated frequency/mode pairs"),
+            binding("?", "Close help"),
+            binding("q / Ctrl-C", "Quit"),
+        ];
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+        return;
+    }
+
     let lines = vec![
         header("Navigation"),
+        binding("h", "Live dashboard"),
         binding("Tab / Shift-Tab", "Cycle pane focus"),
         binding("1-4", "Jump to pane (BandA/B/Main/Detail)"),
         binding("c/s/S/a/d/g/m/F", "Switch view"),
@@ -25,11 +43,13 @@ pub(crate) fn render(frame: &mut Frame<'_>) {
         binding("j/k", "Navigate"),
         binding("g / G", "First / last"),
         binding("Enter", "Tune target band"),
-        binding("e", "Inspect available channel actions"),
-        binding("/", "Search by name"),
+        binding("e / :", "Edit selection / channel operations and recovery"),
+        binding("/", "Find name, number, MHz or mode"),
+        binding("o / x", "Cycle order / duplicate pairs"),
         binding("Esc", "Clear filter"),
         Line::from(""),
         header("Band Pane"),
+        binding("f / R", "Enter MHz / restore direct tune"),
         binding("k/j", "Step freq up/down"),
         binding("p", "Cycle power (H/M/L/EL)"),
         binding("t", "Toggle attenuator"),
@@ -40,18 +60,18 @@ pub(crate) fn render(frame: &mut Frame<'_>) {
         binding("+ / -", "Adjust value"),
         Line::from(""),
         header("APRS"),
-        binding("a", "Toggle APRS; automatic RF replies"),
-        Line::from("    Query replies require a local position."),
+        binding("a", "Toggle APRS with automatic replies off"),
+        binding("z", "Map and history from APRS or GPS"),
         binding("j/k", "Navigate station list"),
         binding("M", "Compose message to station"),
-        binding("b", "Report unavailable local position"),
+        binding("b", "Review one public RF position report"),
         Line::from(""),
         header("GPS"),
         binding("g", "Toggle GPS on/off (on GPS panel)"),
         binding("p", "Toggle PC output (on GPS panel)"),
         Line::from(""),
         header("D-STAR"),
-        binding("d", "Show modem profile availability"),
+        binding("d", "Show Terminal modem check instructions"),
         binding("C", "Set CQ (URCALL = CQCQCQ)"),
         binding("u", "Set URCALL (prompt)"),
         binding("r", "Prepare reflector link (prompt)"),
@@ -62,6 +82,7 @@ pub(crate) fn render(frame: &mut Frame<'_>) {
         binding("f", "Show FM control availability"),
         Line::from(""),
         header("MCP"),
+        binding("j/k", "Browse --compare differences"),
         binding("r", "Read memory from radio"),
         binding("S", "Edit settings with live page comparison"),
         Line::from(""),

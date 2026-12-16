@@ -2,6 +2,7 @@
 
 use std::io::{self, BufRead, Write};
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 
 use clap::Parser;
 use kenwood_thd75::LinkDiagnosis;
@@ -11,8 +12,12 @@ use ratatui::backend::CrosstermBackend;
 use crate::app::App;
 
 mod app;
+mod backup;
 mod cache;
+mod editor;
 mod event;
+mod journal;
+mod position;
 mod radio_task;
 mod settings_edit;
 mod terminal;
@@ -34,6 +39,12 @@ struct Cli {
     /// Offer a retry after a diagnosed Terminal-mode connection failure.
     #[arg(long)]
     exit_terminal_mode: bool,
+    /// Browse an MCP image or SD card .d75 file without opening a radio.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["port", "baud", "exit_terminal_mode"])]
+    offline: Option<PathBuf>,
+    /// Compare the displayed snapshot with an MCP image or .d75 file in the MCP panel.
+    #[arg(long, value_name = "FILE")]
+    compare: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -82,8 +93,15 @@ impl std::fmt::Display for RunFailure {
 }
 impl std::error::Error for RunFailure {}
 
-fn init_logging() {
-    if std::env::var_os("RUST_LOG").is_some() {
+impl Cli {
+    /// A backup may be the log path or an alias of it.
+    const fn allows_file_logging(&self) -> bool {
+        self.offline.is_none() && self.compare.is_none()
+    }
+}
+
+fn init_logging(cli: &Cli) {
+    if cli.allows_file_logging() && std::env::var_os("RUST_LOG").is_some() {
         match std::fs::File::create("thd75-tui.log") {
             Ok(file) => {
                 if let Err(error) = tracing_subscriber::fmt()
@@ -102,7 +120,7 @@ fn init_logging() {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    init_logging();
+    init_logging(&cli);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -168,6 +186,12 @@ async fn run_app(
     cli: &Cli,
     retry: Option<radio_task::Endpoint>,
 ) -> Result<RunOutcome, Box<RunFailure>> {
+    let comparison = cli.compare.as_deref().map(load_input).transpose()?;
+    let (events, commands) = event::EventHandler::new();
+    if let Some(path) = &cli.offline {
+        let app = App::offline(path, load_input(path)?);
+        return run_dashboard(app, events, None, comparison).await;
+    }
     let request = retry.map_or_else(
         || radio_task::ConnectionRequest::Discover {
             port: cli.port.clone(),
@@ -176,8 +200,7 @@ async fn run_app(
         radio_task::ConnectionRequest::Retained,
     );
     let baud = cli.baud;
-    let transport = tokio::task::spawn_blocking(move || request.open()).await;
-    let (path, transport) = match transport {
+    let (path, transport) = match tokio::task::spawn_blocking(move || request.open()).await {
         Ok(Ok(transport)) => transport,
         Ok(Err(error)) => {
             return Ok(RunOutcome::ConnectFailed(Box::new(
@@ -191,14 +214,40 @@ async fn run_app(
             }));
         }
     };
-    let (mut events, commands) = event::EventHandler::new();
-    let (path, mut worker) =
+    let (path, worker) =
         match radio_task::spawn_with_transport(path, baud, transport, events.sender(), commands)
             .await
         {
             Ok(connected) => connected,
             Err(error) => return Ok(RunOutcome::ConnectFailed(error)),
         };
+    let mut app = App::new(path);
+    if let Some(backup) = &cli.compare {
+        app.protect_backup(backup);
+    }
+    app.connected = true;
+    app.cmd_tx = Some(events.command_sender());
+    run_dashboard(app, events, Some(worker), comparison).await
+}
+
+fn load_input(path: &std::path::Path) -> Result<kenwood_thd75::MemoryImage, Box<RunFailure>> {
+    backup::load(path).map_err(|error| {
+        Box::new(RunFailure {
+            operation: Some(format!("Cannot load {}: {error}", path.display()).into()),
+            ..RunFailure::default()
+        })
+    })
+}
+
+async fn run_dashboard(
+    mut app: App,
+    mut events: event::EventHandler,
+    worker: Option<radio_task::RadioWorker>,
+    comparison: Option<kenwood_thd75::MemoryImage>,
+) -> Result<RunOutcome, Box<RunFailure>> {
+    if let Some(backup) = comparison {
+        app.compare(backup);
+    }
     let mut failure = RunFailure::default();
     let mut session = terminal::TerminalSession::default();
     match session.enter() {
@@ -206,13 +255,14 @@ async fn run_app(
             let result = async {
                 let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
                 events.start_input()?;
-                let mut app = App::new(path);
-                app.connected = true;
-                app.cmd_tx = Some(events.command_sender());
                 let _frame = terminal.draw(|frame| ui::render(&app, frame))?;
                 loop {
                     let redraw = apply_ui_message(&mut app, events.next().await)?;
-                    if app.should_quit || worker.is_finished() {
+                    if app.should_quit
+                        || worker
+                            .as_ref()
+                            .is_some_and(radio_task::RadioWorker::is_finished)
+                    {
                         break;
                     }
                     if redraw {
@@ -228,12 +278,16 @@ async fn run_app(
         }
         Err(errors) => failure.terminal = errors,
     }
-    worker.request_stop();
+    if let Some(worker) = &worker {
+        worker.request_stop();
+    }
     failure.keyboard = events.shutdown().err();
-    match worker.shutdown().await {
-        Ok(completion) if !completion.is_clean() => failure.radio = Some(completion),
-        Ok(_) => {}
-        Err(error) => failure.join = Some(error),
+    if let Some(mut worker) = worker {
+        match worker.shutdown().await {
+            Ok(completion) if !completion.is_clean() => failure.radio = Some(completion),
+            Ok(_) => {}
+            Err(error) => failure.join = Some(error),
+        }
     }
     failure.terminal.extend(session.restore());
     if failure.is_empty() {
@@ -248,6 +302,38 @@ mod tests {
     use clap::Parser;
 
     use super::{Cli, apply_ui_message, guide_terminal_mode_exit};
+
+    #[test]
+    fn offline_inputs_exclude_connection_options() -> Result<(), Box<dyn std::error::Error>> {
+        let inputs = [
+            "thd75-tui",
+            "--offline",
+            "mine.bin",
+            "--compare",
+            "saved.d75",
+        ];
+        let cli = Cli::try_parse_from(inputs)?;
+        assert!(
+            !cli.allows_file_logging(),
+            "log creation could truncate an input"
+        );
+        for option in ["--offline", "--compare"] {
+            let single = Cli::try_parse_from(["thd75-tui", option, "thd75-tui.log"])?;
+            assert!(!single.allows_file_logging(), "log enabled for {option}");
+        }
+        assert!(
+            cli.offline.is_some() && cli.compare.is_some(),
+            "missing input"
+        );
+        for option in ["--port=COM7", "--baud=9600", "--exit-terminal-mode"] {
+            assert!(
+                Cli::try_parse_from(inputs.into_iter().chain([option])).is_err(),
+                "offline mode accepted {option}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn terminal_input_failure_is_a_session_error() -> Result<(), Box<dyn std::error::Error>> {
         let mut app = crate::app::App::with_cache_path(String::new(), None);

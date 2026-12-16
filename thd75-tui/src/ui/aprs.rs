@@ -62,7 +62,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, list_area: Rect, detail_a
 fn render_live(app: &App, frame: &mut Frame<'_>, list_area: Rect, detail_area: Rect) {
     // --- Left pane: station list ---
     let station_count = app.aprs_stations.len();
-    let title = format!(" APRS Stations ({station_count} heard) ");
+    let title = format!(" APRS ({station_count})  [z] Map  [b] Beacon ");
 
     let block = Block::default()
         .title(title)
@@ -169,6 +169,16 @@ fn render_live(app: &App, frame: &mut Frame<'_>, list_area: Rect, detail_area: R
                     format!("{} {}", fmt_lat(lat), fmt_lon(lon)),
                     Color::White,
                 ));
+                if let Some(origin) = app.positions.local.front()
+                    && let Some(point) = crate::position::Point::station(station)
+                {
+                    let label = if app.positions.fresh().is_some() {
+                        "From GPS"
+                    } else {
+                        "From last fix"
+                    };
+                    detail_lines.push(kv_line(label, origin.point.label(point), Color::Cyan));
+                }
             }
             _ => {
                 detail_lines.push(kv_line("Position", "Unknown".into(), Color::DarkGray));
@@ -288,10 +298,10 @@ fn render_stored_settings(app: &App, frame: &mut Frame<'_>, list_area: Rect, det
                 Line::from(" Press [m] then [r] to read from radio."),
                 Line::from(""),
                 Line::from(Span::styled(
-                    " [a] Start APRS; automatic RF ACKs enabled.",
+                    " [a] Start APRS. Auto replies off.",
                     Style::default().fg(Color::Cyan),
                 )),
-                Line::from(" Automatic query replies need a local position."),
+                Line::from(" [z] Map and position history"),
             ])
             .block(block),
             list_area,
@@ -331,10 +341,10 @@ fn render_stored_settings(app: &App, frame: &mut Frame<'_>, list_area: Rect, det
         ),
         Line::from(""),
         Line::from(Span::styled(
-            " [a] Start APRS; automatic RF ACKs enabled.",
+            " [a] Start APRS. Auto replies off.",
             Style::default().fg(Color::Cyan),
         )),
-        Line::from(" Automatic query replies need a local position."),
+        Line::from(" [z] Map and position history"),
     ];
 
     frame.render_widget(Paragraph::new(lines).block(block), list_area);

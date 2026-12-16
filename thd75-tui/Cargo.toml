@@ -22,6 +22,9 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }
+
 # KNOWN DIVERGENCE FROM WORKSPACE (this block replaces, never merges with,
 # the workspace `[lints.rust]`):
 # - `unsafe_code` matches the workspace `forbid`; this binary contains no

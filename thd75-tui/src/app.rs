@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use kenwood_thd75::error::ValidationError;
-use kenwood_thd75::memory::{MemoryError, MemoryImage};
+use kenwood_thd75::memory::backup::{ChannelOrder, ChannelQuery};
+use kenwood_thd75::memory::{ChannelEntry, MemoryError, MemoryImage};
 use kenwood_thd75::types::{
     AfGainLevel, AltitudeRainUnit, AmHighCut, AutoMuteReturnDelay, AutoPowerOff, BacklightControl,
     BacklightTimer, BandMode, BatteryLevel, BatterySaverInterval, BeaconMode, BeatShift,
@@ -15,6 +16,7 @@ use kenwood_thd75::types::{
     VoxGain,
 };
 
+use crate::editor::{Action, Prompt, Sheet, Target};
 use crate::settings_edit::SettingsEdit;
 
 /// Maximum station rows retained by the dashboard independently of the client.
@@ -668,6 +670,8 @@ impl Pane {
 /// Which view is shown in the main pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MainView {
+    /// Read-only overview of the current radio and packet session.
+    Dashboard,
     Channels,
     /// CAT settings: instant, no disconnect.
     SettingsCat,
@@ -679,41 +683,6 @@ pub(crate) enum MainView {
     Mcp,
     /// FM broadcast radio control (76-108 MHz WFM on Band B).
     FmRadio,
-}
-
-/// Which field is selected in channel edit mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ChannelEditField {
-    Name,
-    OperatingMode,
-    ToneMode,
-    ToneFreq,
-    Duplex,
-    Offset,
-}
-
-impl ChannelEditField {
-    pub(crate) const fn next(self) -> Self {
-        match self {
-            Self::Name => Self::OperatingMode,
-            Self::OperatingMode => Self::ToneMode,
-            Self::ToneMode => Self::ToneFreq,
-            Self::ToneFreq => Self::Duplex,
-            Self::Duplex => Self::Offset,
-            Self::Offset => Self::Name,
-        }
-    }
-
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Name => "Name",
-            Self::OperatingMode => "Mode",
-            Self::ToneMode => "Tone Mode",
-            Self::ToneFreq => "Tone Freq",
-            Self::Duplex => "Duplex",
-            Self::Offset => "Offset",
-        }
-    }
 }
 
 /// Input mode for the UI.
@@ -755,11 +724,15 @@ pub(crate) struct RadioState {
     pub firmware_version: Option<kenwood_thd75::FirmwareIdentity>,
     pub radio_type: String,
     pub gps_settings: Option<GpsSettings>,
+    /// Parsed GGA and RMC frames, including reports without a fix.
+    pub gps_reports: Option<u64>,
     /// Validated, nonempty NMEA sentence selection.
     pub gps_sentences: Option<NmeaSentences>,
     /// GPS/Radio operating mode (GM read).
     pub gps_mode: Option<kenwood_thd75::types::GpsRadioMode>,
     pub beacon_mode: Option<BeaconMode>,
+    /// The radio's CAT-reported TNC state, independent of the host packet client.
+    pub tnc: Option<kenwood_thd75::types::TncState>,
     pub fine_step: Option<kenwood_thd75::types::FineStep>,
     pub filter_width_ssb: Option<kenwood_thd75::types::FilterWidthIndex>,
     pub filter_width_cw: Option<kenwood_thd75::types::FilterWidthIndex>,
@@ -785,6 +758,16 @@ pub(crate) enum AprsMode {
     Inactive,
     /// APRS mode active: `AprsClient` is running in the radio task.
     Active,
+}
+
+/// Packets received during the current or most recent KISS session.
+/// Multiple decoded events can arise from a single AX.25 frame.
+#[derive(Debug)]
+pub(crate) struct PacketActivity {
+    pub band: TncDataBand,
+    pub local: Option<kenwood_thd75::Ax25Address>,
+    pub received: u64,
+    pub latest: Option<(kenwood_thd75::Ax25Address, Instant)>,
 }
 
 /// Tracking state for a sent APRS message.
@@ -860,10 +843,20 @@ pub(crate) enum McpState {
 /// All events that can flow into the update loop.
 #[derive(Debug)]
 pub(crate) enum Message {
+    GpsFix(Option<kenwood_thd75::radio::live_gps::LiveGpsFix>),
+    Completed {
+        action: Box<Action>,
+        result: Result<String, String>,
+    },
     /// Scheduler wakeup for observing retained worker completion.
     Tick,
     Key(crossterm::event::KeyEvent),
     RadioUpdate(RadioState),
+    /// One changed field from the active CAT monitor.
+    Pushed(kenwood_thd75::StateChange, kenwood_thd75::BandState),
+    /// A new stream or notification gap invalidated the prior observations.
+    StreamReset,
+    LinkHealth(kenwood_thd75::LinkHealth),
     RadioError(crate::radio_task::RadioFailure),
     /// Typed backend discovery/open failure during a replacement attempt.
     ConnectionError(std::sync::Arc<crate::radio_task::OpenFailure>),
@@ -882,7 +875,8 @@ pub(crate) enum Message {
         reason: crate::event::CommandRejection,
     },
     Disconnected,
-    Reconnected,
+    /// The replacement endpoint passed the retained identity checks.
+    Reconnected(String),
     McpProgress {
         page: u16,
         total: u16,
@@ -892,7 +886,15 @@ pub(crate) enum Message {
     McpSettingApplied(Box<SettingsEdit>),
     McpError(crate::radio_task::McpFailure),
     /// The radio task has entered APRS mode successfully.
-    AprsStarted,
+    AprsStarted {
+        band: TncDataBand,
+        local: Option<kenwood_thd75::Ax25Address>,
+    },
+    /// One decoded AX.25 packet captured by the active KISS client.
+    PacketReceived {
+        source: kenwood_thd75::Ax25Address,
+        received: Instant,
+    },
     /// The radio task has exited APRS mode.
     AprsStopped,
     /// APRS did not return a radio with proved ordinary CAT control.
@@ -920,6 +922,13 @@ pub(crate) struct App {
     /// user's real cache file.
     pub cache_path: Option<PathBuf>,
     pub connected: bool,
+    pub offline: bool,
+    pub link_health: Option<kenwood_thd75::LinkHealth>,
+    /// Successful connection replacements in this dashboard process.
+    pub replacements: u64,
+    /// When the most recent complete CAT observation pass reached the UI.
+    pub last_poll: Option<Instant>,
+    last_age_update: Instant,
     pub port_path: String,
     pub state: RadioState,
     pub focus: Pane,
@@ -936,12 +945,15 @@ pub(crate) struct App {
     pub settings_mcp_index: usize,
     /// Active search filter for channel list (empty = show all).
     pub search_filter: String,
+    pub channel_query: ChannelQuery,
+    pub comparison: Option<crate::backup::Comparison>,
     /// Which band receives channel recalls and step/mode changes.
     pub target_band: kenwood_thd75::types::Band,
     /// Sender for commands to the radio background task.
     pub cmd_tx: Option<crate::event::CommandSender>,
     /// APRS mode state.
     pub aprs_mode: AprsMode,
+    pub packet_activity: Option<PacketActivity>,
     /// Cached APRS stations, sorted by last heard (most recent first).
     pub aprs_stations: Vec<AprsStationCache>,
     /// Tracked sent APRS messages.
@@ -954,12 +966,10 @@ pub(crate) struct App {
     pub dstar_urcall_input: Option<String>,
     /// D-STAR reflector input buffer (when prompting).
     pub dstar_reflector_input: Option<String>,
-    /// Channel edit mode is active.
-    pub channel_edit_mode: bool,
-    /// Which field is selected in channel edit mode.
-    pub channel_edit_field: ChannelEditField,
-    /// Text buffer for the currently edited field.
-    pub channel_edit_buffer: String,
+    pub sheet: Option<Sheet>,
+    pub positions: crate::position::Positions,
+    pub show_map: bool,
+    pub history_offset: usize,
     /// FM radio status (true = on). Tracked locally since FR is write-only.
     pub fm_radio_on: Option<bool>,
 }
@@ -974,32 +984,86 @@ impl App {
         }
     }
 
-    /// Returns the list of used channel numbers, filtered by `search_filter`.
-    pub(crate) fn filtered_channels(&self) -> Result<Vec<RegularChannel>, MemoryError> {
+    /// Open a private snapshot with no cache destination or command sender.
+    pub(crate) fn offline(path: &Path, image: MemoryImage) -> Self {
+        let mut app = Self::with_cache_path(path.display().to_string(), None);
+        app.offline = true;
+        app.main_view = MainView::Channels;
+        app.focus = Pane::Main;
+        app.mcp = McpState::Loaded {
+            image,
+            requires_refresh: false,
+        };
+        app
+    }
+
+    /// Keep an already loaded cache available for browsing when its path
+    /// resolves to the comparison input. Uncertain identity disables writes.
+    pub(crate) fn protect_backup(&mut self, backup: &Path) {
+        let Some(cache) = self.cache_path.as_ref() else {
+            return;
+        };
+        let distinct = match cache.canonicalize() {
+            Ok(target) => backup.canonicalize().is_ok_and(|path| path != target),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        if !distinct {
+            self.cache_path = None;
+            self.status_message =
+                Some("Cache may be the comparison file. Disk cache writes disabled.".into());
+        }
+    }
+
+    /// Compare against a separate, read-only image in the MCP panel.
+    pub(crate) fn compare(&mut self, backup: MemoryImage) {
+        self.comparison = Some(crate::backup::Comparison::new(
+            backup,
+            self.confirmed_image(),
+        ));
+        self.main_view = MainView::Mcp;
+        self.focus = Pane::Main;
+    }
+
+    fn refresh_comparison(&mut self) {
+        if let Some(mut comparison) = self.comparison.take() {
+            comparison.refresh(self.confirmed_image());
+            self.comparison = Some(comparison);
+        }
+    }
+
+    /// Apply duplicate detection to all programmed slots, then narrow by text.
+    pub(crate) fn matching_channels(&self) -> Result<Vec<ChannelEntry>, MemoryError> {
         if let Some(image) = self.confirmed_image() {
             let channels = image.channels();
             let filter = self.search_filter.to_uppercase();
-            let mut filtered = Vec::new();
-            for channel in RegularChannel::all() {
-                if !channels.is_used(channel)? {
-                    continue;
-                }
-                let entry = channels.get(channel)?;
-                if filter.is_empty()
+            let mut filtered = channels.search(&self.channel_query)?;
+            filtered.retain(|entry| {
+                let channel = entry.number();
+                filter.is_empty()
                     || entry.name().as_str().to_uppercase().contains(&filter)
                     || channel.to_string().contains(&filter)
-                {
-                    filtered.push(channel);
-                }
-            }
+                    || format!("{:03}", channel.as_raw()) == filter
+                    || entry.programmed().is_some_and(|record| {
+                        format!("{:.6}", record.receive_frequency.as_mhz()).starts_with(&filter)
+                            || record.mode.to_string().to_uppercase().contains(&filter)
+                    })
+            });
             Ok(filtered)
         } else {
             Ok(Vec::new())
         }
     }
 
+    pub(crate) fn filtered_channels(&self) -> Result<Vec<RegularChannel>, MemoryError> {
+        Ok(self
+            .matching_channels()?
+            .iter()
+            .map(ChannelEntry::number)
+            .collect())
+    }
+
     fn used_channel_count(&self) -> usize {
-        self.filtered_channels()
+        self.matching_channels()
             .map_or(0, |channels| channels.len())
     }
 
@@ -1048,10 +1112,15 @@ impl App {
         Self {
             cache_path: cache.map(Path::to_path_buf),
             connected: false,
+            offline: false,
+            link_health: None,
+            replacements: 0,
+            last_poll: None,
+            last_age_update: Instant::now(),
             port_path,
             state: RadioState::default(),
             focus: Pane::BandA,
-            main_view: MainView::Channels,
+            main_view: MainView::Dashboard,
             input_mode: InputMode::Normal,
             mcp,
             should_quit: false,
@@ -1061,18 +1130,22 @@ impl App {
             settings_cat_index: 0,
             settings_mcp_index: 0,
             search_filter: String::new(),
+            channel_query: ChannelQuery::default(),
+            comparison: None,
             target_band: kenwood_thd75::types::Band::A,
             cmd_tx: None,
             aprs_mode: AprsMode::Inactive,
+            packet_activity: None,
             aprs_stations: Vec::new(),
             aprs_messages: Vec::new(),
             aprs_station_index: 0,
             aprs_compose: None,
             dstar_urcall_input: None,
             dstar_reflector_input: None,
-            channel_edit_mode: false,
-            channel_edit_field: ChannelEditField::Name,
-            channel_edit_buffer: String::new(),
+            sheet: None,
+            positions: crate::position::Positions::default(),
+            show_map: false,
+            history_offset: 0,
             fm_radio_on: None,
         }
     }
@@ -1084,16 +1157,41 @@ impl App {
     )]
     pub(crate) fn update(&mut self, msg: Message) -> bool {
         match msg {
-            Message::Tick => false,
+            Message::Tick => self.refresh_ages(Instant::now()),
             Message::Quit => {
                 self.should_quit = true;
                 true
             }
             Message::Key(key) => self.handle_key(key),
-            Message::RadioUpdate(mut state) => {
-                state.firmware_version = self.state.firmware_version.take();
-                state.radio_type = std::mem::take(&mut self.state.radio_type);
-                self.state = state;
+            Message::GpsFix(fix) => {
+                self.positions.observe(fix);
+                true
+            }
+            Message::Completed { action, result } => {
+                self.finish_review(*action, result);
+                true
+            }
+            Message::Pushed(change, snapshot) => {
+                self.apply_push(change, snapshot);
+                true
+            }
+            Message::StreamReset => {
+                for band in [&mut self.state.band_a, &mut self.state.band_b] {
+                    band.busy = None;
+                    band.s_meter = None;
+                    band.frequency = None;
+                    band.mode = None;
+                    band.squelch = None;
+                }
+                true
+            }
+            Message::LinkHealth(health) => {
+                self.link_health = Some(health);
+                true
+            }
+            Message::RadioUpdate(state) => {
+                self.replace_observations(state);
+                self.last_poll = Some(Instant::now());
                 self.connected = true;
                 true
             }
@@ -1123,7 +1221,9 @@ impl App {
                 true
             }
             Message::CommandRejected { command, reason } => {
-                if let crate::event::RadioCommand::ApplySetting(rejected) = command {
+                if matches!(command, crate::event::RadioCommand::Reviewed(_)) {
+                    self.sheet = Some(Sheet::explain(reason));
+                } else if let crate::event::RadioCommand::ApplySetting(rejected) = command {
                     let previous = std::mem::replace(&mut self.mcp, McpState::Idle);
                     self.mcp = match previous {
                         McpState::Writing { image, edit, .. } if edit == rejected => {
@@ -1151,13 +1251,15 @@ impl App {
                 true
             }
             Message::Disconnected => {
-                self.connected = false;
-                self.state = RadioState::default();
+                self.clear_connection();
                 self.status_message = Some("Disconnected, reconnecting...".into());
                 true
             }
-            Message::Reconnected => {
+            Message::Reconnected(path) => {
                 self.connected = true;
+                self.port_path = path;
+                self.replacements = self.replacements.saturating_add(1);
+                self.link_health = None;
                 self.status_message = Some("Reconnected".into());
                 true
             }
@@ -1190,6 +1292,8 @@ impl App {
                             requires_refresh: false,
                         };
                         self.status_message = Some(format!("MCP read complete; {cache}"));
+                        self.channel_list_index = 0;
+                        self.refresh_comparison();
                     }
                     Err(e) => {
                         let previous = std::mem::replace(&mut self.mcp, McpState::Idle);
@@ -1222,6 +1326,7 @@ impl App {
                             };
                             self.status_message =
                                 Some(format!("Setting write verified; CAT restored; {cache}"));
+                            self.refresh_comparison();
                         }
                         Err(error) => {
                             self.mcp = McpState::Loaded {
@@ -1260,19 +1365,38 @@ impl App {
                 self.status_message = Some(format!("MCP error: {err}"));
                 true
             }
-            Message::AprsStarted => {
+            Message::AprsStarted { band, local } => {
+                self.replace_observations(RadioState::default());
+                self.last_poll = None;
                 self.aprs_mode = AprsMode::Active;
+                self.packet_activity = Some(PacketActivity {
+                    band,
+                    local,
+                    received: 0,
+                    latest: None,
+                });
                 self.status_message = Some("APRS mode active".into());
                 true
             }
+            Message::PacketReceived { source, received } => {
+                if self.aprs_mode == AprsMode::Active
+                    && let Some(activity) = &mut self.packet_activity
+                {
+                    activity.received = activity.received.saturating_add(1);
+                    activity.latest = Some((source, received));
+                    return true;
+                }
+                false
+            }
             Message::AprsStopped => {
+                self.positions.observe(None);
+                self.sheet = None;
                 self.aprs_mode = AprsMode::Inactive;
                 self.status_message = Some("APRS mode stopped, CAT polling resumed".into());
                 true
             }
             Message::AprsRecoveryFailed(error) => {
-                self.aprs_mode = AprsMode::Inactive;
-                self.connected = false;
+                self.clear_connection();
                 self.status_message = Some(format!(
                     "APRS session ended without usable CAT control: {error}; reconnecting..."
                 ));
@@ -1301,6 +1425,117 @@ impl App {
         }
     }
 
+    fn finish_review(&mut self, action: Action, result: Result<String, String>) {
+        let verified = result.is_ok();
+        let mut lines = vec![match result {
+            Ok(message) => message,
+            Err(error) => format!("Operation failed. {error}"),
+        }];
+        if action.changes_memory() {
+            if let McpState::Loaded {
+                image,
+                requires_refresh,
+            } = &mut self.mcp
+            {
+                *requires_refresh = true;
+                if verified && let Action::Channels(plan) = action {
+                    let mut updated = image.clone();
+                    match plan.apply_to_image(&mut updated) {
+                        Ok(()) => {
+                            *image = updated;
+                            *requires_refresh = false;
+                        }
+                        Err(error) => lines.push(format!("Local image is stale. {error}")),
+                    }
+                }
+            }
+            match &self.mcp {
+                McpState::Loaded {
+                    image,
+                    requires_refresh: false,
+                } => {
+                    lines.push(self.cache_image(image));
+                    self.channel_list_index = 0;
+                    self.refresh_comparison();
+                }
+                _ => lines.push("Refresh memory with m then r before editing.".to_owned()),
+            }
+        }
+        self.sheet = Some(Sheet::report(lines));
+    }
+
+    fn replace_observations(&mut self, mut state: RadioState) {
+        state.firmware_version = self.state.firmware_version.take();
+        state.radio_type = std::mem::take(&mut self.state.radio_type);
+        self.state = state;
+    }
+
+    fn clear_connection(&mut self) {
+        self.positions.observe(None);
+        if !matches!(self.sheet, Some(Sheet::Review { action: None, .. })) {
+            self.sheet = None;
+        }
+        self.connected = false;
+        self.aprs_mode = AprsMode::Inactive;
+        self.last_poll = None;
+        self.link_health = None;
+        self.state = RadioState::default();
+    }
+
+    /// Redraw elapsed times at most once per second between radio events.
+    fn refresh_ages(&mut self, now: Instant) -> bool {
+        let visible = match self.main_view {
+            MainView::Dashboard => {
+                self.last_poll.is_some()
+                    || self
+                        .packet_activity
+                        .as_ref()
+                        .is_some_and(|activity| activity.latest.is_some())
+            }
+            MainView::Aprs | MainView::Gps => true,
+            _ => false,
+        };
+        if visible
+            && now
+                .saturating_duration_since(self.last_age_update)
+                .as_secs()
+                > 0
+        {
+            self.last_age_update = now;
+            return true;
+        }
+        false
+    }
+
+    /// Apply just the changed field. Other fields may have newer polled values.
+    const fn apply_push(
+        &mut self,
+        change: kenwood_thd75::StateChange,
+        snapshot: kenwood_thd75::BandState,
+    ) {
+        use kenwood_thd75::StateChange;
+        match change {
+            StateChange::Frequency { band } => self.band_mut(band).frequency = snapshot.frequency,
+            StateChange::Mode { band } => self.band_mut(band).mode = snapshot.mode,
+            StateChange::Squelch { band } => self.band_mut(band).squelch = snapshot.squelch,
+            StateChange::BecameBusy { band }
+            | StateChange::BecameIdle { band }
+            | StateChange::SMeter { band } => {
+                let state = self.band_mut(band);
+                state.busy = snapshot.busy;
+                state.s_meter = snapshot.s_meter;
+            }
+            _ => {}
+        }
+    }
+
+    const fn band_mut(&mut self, band: kenwood_thd75::types::Band) -> &mut BandState {
+        match band {
+            kenwood_thd75::types::Band::A => &mut self.state.band_a,
+            kenwood_thd75::types::Band::B => &mut self.state.band_b,
+        }
+    }
+
     #[expect(
         clippy::cognitive_complexity,
         clippy::too_many_lines,
@@ -1312,6 +1547,19 @@ impl App {
         // Ctrl-C always quits regardless of mode
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
+            return true;
+        }
+
+        if let Some(sheet) = self.sheet.take() {
+            self.sheet = sheet.key(self, key.code);
+            return true;
+        }
+        if self.show_help {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
+                self.show_help = false;
+            } else if key.code == KeyCode::Char('q') {
+                self.should_quit = true;
+            }
             return true;
         }
 
@@ -1462,43 +1710,22 @@ impl App {
             return true;
         }
 
-        // Handle channel edit mode
-        if self.channel_edit_mode {
-            match key.code {
-                KeyCode::Esc => {
-                    self.channel_edit_mode = false;
-                    self.channel_edit_buffer.clear();
-                    self.status_message = Some("Edit cancelled".into());
-                }
-                KeyCode::Tab => {
-                    self.channel_edit_field = self.channel_edit_field.next();
-                    self.channel_edit_buffer.clear();
-                    self.status_message = Some(format!(
-                        "Editing: {} (type value, Enter to apply)",
-                        self.channel_edit_field.label()
-                    ));
-                }
-                KeyCode::Backspace => {
-                    let _ = self.channel_edit_buffer.pop();
-                }
-                KeyCode::Char(c) => {
-                    if self.channel_edit_buffer.len().saturating_add(c.len_utf8()) <= INPUT_CAPACITY
-                    {
-                        self.channel_edit_buffer.push(c);
-                    }
-                }
-                KeyCode::Enter => {
-                    let field = self.channel_edit_field;
-                    let buf = self.channel_edit_buffer.clone();
-                    self.apply_channel_edit(field, &buf);
-                    self.channel_edit_buffer.clear();
-                }
-                _ => {}
-            }
+        // --- Normal mode ---
+
+        if self.offline
+            && !matches!(
+                key.code,
+                KeyCode::Char(
+                    'q' | '?' | 'c' | 'S' | 'm' | '/' | 'o' | 'x' | 'g' | 'G' | 'j' | 'k'
+                ) | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Esc
+            )
+        {
+            self.status_message =
+                Some("Offline browsing only. Use c, S or m to change views.".into());
             return true;
         }
-
-        // --- Normal mode ---
 
         match key.code {
             KeyCode::Char('q') => {
@@ -1547,6 +1774,11 @@ impl App {
                 self.focus = Pane::Detail;
                 true
             }
+            KeyCode::Char('h') => {
+                self.main_view = MainView::Dashboard;
+                self.focus = Pane::Main;
+                true
+            }
             KeyCode::Char('c') => {
                 self.main_view = MainView::Channels;
                 self.focus = Pane::Main;
@@ -1562,24 +1794,56 @@ impl App {
                 self.focus = Pane::Main;
                 true
             }
-            // Channel edit mode: press 'e' on channel detail pane
-            KeyCode::Char('e')
-                if self.main_view == MainView::Channels
-                    && matches!(self.focus, Pane::Main | Pane::Detail)
-                    && matches!(self.mcp, McpState::Loaded { .. }) =>
+            KeyCode::Char('e') if self.main_view == MainView::Channels => {
+                let prefix = self
+                    .filtered_channels()
+                    .ok()
+                    .and_then(|slots| slots.get(self.channel_list_index).copied())
+                    .map_or_else(|| "create ".to_owned(), |number| format!("edit {number} "));
+                self.sheet = Some(Sheet::input(Prompt::Channels, prefix));
+                true
+            }
+            KeyCode::Char(':') => {
+                self.sheet = Some(Sheet::input(Prompt::Channels, String::new()));
+                true
+            }
+            KeyCode::Char('f') if matches!(self.focus, Pane::BandA | Pane::BandB) => {
+                use kenwood_thd75::types::Band;
+                let band = if self.focus == Pane::BandA {
+                    Band::A
+                } else {
+                    Band::B
+                };
+                self.sheet = Some(Sheet::input(Prompt::Frequency(band), String::new()));
+                true
+            }
+            KeyCode::Char('R') => {
+                self.sheet = Some(
+                    crate::journal::review(Target::Tune, false).unwrap_or_else(Sheet::explain),
+                );
+                true
+            }
+            KeyCode::Char('z') if matches!(self.main_view, MainView::Gps | MainView::Aprs) => {
+                self.show_map = !self.show_map;
+                self.history_offset = 0;
+                self.focus = Pane::Main;
+                true
+            }
+            KeyCode::PageDown | KeyCode::PageUp
+                if self.show_map && matches!(self.main_view, MainView::Gps | MainView::Aprs) =>
             {
-                match self.filtered_channels() {
-                    Ok(used) if used.get(self.channel_list_index).is_some() => {
-                        self.channel_edit_mode = true;
-                        self.channel_edit_field = ChannelEditField::Name;
-                        self.channel_edit_buffer.clear();
-                        self.status_message = Some("Channel actions: Tab=select, Enter=inspect or queue live mode, Esc=close".into());
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        self.status_message = Some(format!("Channel data unavailable: {error}"));
-                    }
-                }
+                let count = if self.main_view == MainView::Gps {
+                    self.positions.local.len()
+                } else {
+                    self.positions.stations.len()
+                };
+                self.history_offset = if key.code == KeyCode::PageDown {
+                    self.history_offset
+                        .saturating_add(1)
+                        .min(count.saturating_sub(1))
+                } else {
+                    self.history_offset.saturating_sub(1)
+                };
                 true
             }
             // FM Radio panel
@@ -1625,6 +1889,22 @@ impl App {
                 true
             }
             // Channel search
+            KeyCode::Char('o' | 'x')
+                if self.focus == Pane::Main && self.main_view == MainView::Channels =>
+            {
+                if key.code == KeyCode::Char('o') {
+                    self.channel_query.order = match self.channel_query.order {
+                        ChannelOrder::Number => ChannelOrder::Frequency,
+                        ChannelOrder::Frequency => ChannelOrder::Name,
+                        ChannelOrder::Name => ChannelOrder::Group,
+                        ChannelOrder::Group => ChannelOrder::Number,
+                    };
+                } else {
+                    self.channel_query.duplicates_only = !self.channel_query.duplicates_only;
+                }
+                self.channel_list_index = 0;
+                true
+            }
             KeyCode::Char('/')
                 if self.focus == Pane::Main && self.main_view == MainView::Channels =>
             {
@@ -1639,7 +1919,7 @@ impl App {
                 } else if self.main_view == MainView::Channels {
                     // Jump to first channel in channel list.
                     self.channel_list_index = 0;
-                } else {
+                } else if !self.offline {
                     // Switch to GPS view from any other panel.
                     self.main_view = MainView::Gps;
                 }
@@ -1653,6 +1933,19 @@ impl App {
             }
             KeyCode::Char('G') if self.focus == Pane::Main => {
                 self.channel_list_index = self.used_channel_count().saturating_sub(1);
+                true
+            }
+            KeyCode::Char('j' | 'k') | KeyCode::Up | KeyCode::Down
+                if self.show_map && matches!(self.main_view, MainView::Gps | MainView::Aprs) =>
+            {
+                self.aprs_station_index = if matches!(key.code, KeyCode::Char('j') | KeyCode::Down)
+                {
+                    self.aprs_station_index
+                        .saturating_add(1)
+                        .min(self.aprs_stations.len().saturating_sub(1))
+                } else {
+                    self.aprs_station_index.saturating_sub(1)
+                };
                 true
             }
             KeyCode::Char('j') | KeyCode::Down => {
@@ -1678,7 +1971,18 @@ impl App {
                             self.aprs_station_index =
                                 self.aprs_station_index.saturating_add(1).min(max);
                         }
-                        MainView::Dstar | MainView::Gps | MainView::Mcp | MainView::FmRadio => {}
+                        MainView::Mcp => {
+                            if let Some(diff) = &mut self.comparison {
+                                diff.selected = diff
+                                    .selected
+                                    .saturating_add(1)
+                                    .min(diff.rows.len().saturating_sub(1));
+                            }
+                        }
+                        MainView::Dashboard
+                        | MainView::Dstar
+                        | MainView::Gps
+                        | MainView::FmRadio => {}
                     },
                     Pane::BandA => {
                         self.queue_radio_command(
@@ -1711,7 +2015,15 @@ impl App {
                         MainView::Aprs => {
                             self.aprs_station_index = self.aprs_station_index.saturating_sub(1);
                         }
-                        MainView::Dstar | MainView::Gps | MainView::Mcp | MainView::FmRadio => {}
+                        MainView::Mcp => {
+                            if let Some(diff) = &mut self.comparison {
+                                diff.selected = diff.selected.saturating_sub(1);
+                            }
+                        }
+                        MainView::Dashboard
+                        | MainView::Dstar
+                        | MainView::Gps
+                        | MainView::FmRadio => {}
                     },
                     Pane::BandA => {
                         self.queue_radio_command(
@@ -1877,6 +2189,7 @@ impl App {
             // APRS: compose message to selected station
             KeyCode::Char('M')
                 if self.main_view == MainView::Aprs
+                    && !self.show_map
                     && self.focus == Pane::Main
                     && self.aprs_mode == AprsMode::Active
                     && !self.aprs_stations.is_empty() =>
@@ -1890,8 +2203,8 @@ impl App {
                     && self.focus == Pane::Main
                     && self.aprs_mode == AprsMode::Active =>
             {
-                self.status_message =
-                    Some("Manual beacon unavailable: no validated live local position".into());
+                self.sheet =
+                    Some(crate::position::Beacon::preview(self).unwrap_or_else(Sheet::explain));
                 true
             }
             KeyCode::Char('r') if self.main_view == MainView::Mcp => {
@@ -3018,6 +3331,8 @@ impl App {
             }
             AprsEvent::PositionReceived { source, position } => {
                 let source = source.to_string();
+                self.positions
+                    .record(source.clone(), position.latitude(), position.longitude());
                 // Build a minimal cache entry from position data.
                 let known = self.aprs_stations.iter().any(|s| s.callsign == source);
                 if known {
@@ -3181,70 +3496,15 @@ impl App {
     }
 
     fn show_dstar_availability(&mut self) {
-        self.status_message = Some(match kenwood_thd75::DstarGateway::<kenwood_thd75::transport::EitherTransport>::wire_configuration() {
-            Err(error) => format!("D-STAR modem monitor unavailable: {error}"),
-            Ok(_configuration) => "D-STAR modem monitoring is unavailable in this dashboard".to_owned(),
-        });
+        self.status_message = Some(
+            "D-STAR CAT controls only. Check an active Terminal connection with thd75-repl."
+                .to_owned(),
+        );
     }
 
     fn toggle_fm_radio(&mut self) {
         self.status_message =
             Some("FM controls are unavailable in this dashboard; use the radio controls".into());
-    }
-
-    /// Apply an available live control from the channel detail buffer.
-    ///
-    /// Mode changes affect the live band. Stored fields remain read-only.
-    fn apply_channel_edit(&mut self, field: ChannelEditField, buf: &str) {
-        if buf.is_empty() {
-            self.status_message = Some("No value entered".into());
-            return;
-        }
-
-        let used = match self.filtered_channels() {
-            Ok(used) => used,
-            Err(error) => {
-                self.status_message = Some(format!("Channel data unavailable: {error}"));
-                return;
-            }
-        };
-        let Some(&ch_num) = used.get(self.channel_list_index) else {
-            self.status_message = Some("No channel selected".into());
-            return;
-        };
-
-        match field {
-            ChannelEditField::Name => {
-                self.status_message =
-                    Some(format!("Ch {ch_num}: stored name editing is unavailable"));
-            }
-            ChannelEditField::OperatingMode => {
-                use kenwood_thd75::types::OperatingMode;
-                match buf.parse::<OperatingMode>() {
-                    Ok(mode) => {
-                        self.queue_radio_command(
-                            crate::event::RadioCommand::SetOperatingMode {
-                                band: self.target_band,
-                                mode,
-                            },
-                            &format!("Live band {} mode change to {mode}", self.target_band),
-                        );
-                    }
-                    Err(error) => {
-                        self.status_message = Some(format!("Invalid operating mode: {error}"));
-                    }
-                }
-            }
-            ChannelEditField::ToneMode
-            | ChannelEditField::ToneFreq
-            | ChannelEditField::Duplex
-            | ChannelEditField::Offset => {
-                self.status_message = Some(format!(
-                    "Ch {ch_num}: stored {} editing is unavailable",
-                    field.label()
-                ));
-            }
-        }
     }
 
     fn toggle_aprs_mode(&mut self) {
@@ -3264,11 +3524,17 @@ impl App {
                     kenwood_thd75::types::Band::A => TncDataBand::A,
                     kenwood_thd75::types::Band::B => TncDataBand::B,
                 };
-                let config = match kenwood_thd75::AprsClientConfig::new(
+                let config = match kenwood_thd75::AprsClientConfig::builder(
                     callsign.address().clone(),
                     data_band,
                 ) {
-                    Ok(config) => Box::new(config),
+                    Ok(builder) => Box::new(
+                        builder
+                            .auto_ack(false)
+                            .auto_query_response(false)
+                            .digipeater_path(kenwood_thd75::DigipeaterPath::empty())
+                            .build(),
+                    ),
                     Err(error) => {
                         self.status_message = Some(format!(
                             "Cannot enter APRS mode with the configured station identity: {error}"
@@ -3308,23 +3574,17 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn unsupported_modem_profile_never_queues_terminal_entry() -> TestResult {
+    fn modem_status_points_to_the_repl_without_queuing_terminal_entry() -> TestResult {
         let (mut app, mut commands) = command_app();
         app.show_dstar_availability();
         assert!(
             commands.try_recv().is_err(),
-            "unsupported modem profile queued radio I/O"
+            "showing modem availability queued radio I/O"
         );
-        let status = app
-            .status_message
-            .ok_or("missing unsupported-profile status")?;
-        let expected=kenwood_thd75::DstarGateway::<kenwood_thd75::transport::EitherTransport>::wire_configuration();
-        let Err(error) = expected else {
-            return Err("Kenwood profile unexpectedly supported".into());
-        };
+        let status = app.status_message.ok_or("missing modem status")?;
         assert!(
-            status.contains(&error.to_string()),
-            "profile refusal was hidden: {status}"
+            status.contains("thd75-repl") && status.contains("active Terminal"),
+            "missing Terminal connection guidance: {status}"
         );
         Ok(())
     }
@@ -3795,7 +4055,7 @@ mod tests {
         assert!(app.update(Message::Disconnected));
         assert!(!app.connected, "Disconnected clears the connected flag");
 
-        assert!(app.update(Message::Reconnected));
+        assert!(app.update(Message::Reconnected("replacement".into())));
         assert!(app.connected, "Reconnected sets it again");
     }
 
@@ -3803,7 +4063,10 @@ mod tests {
     fn mode_recovery_failures_never_claim_that_cat_polling_resumed() {
         let mut app = App::with_cache_path(String::new(), None);
         app.connected = true;
-        assert!(app.update(Message::AprsStarted));
+        assert!(app.update(Message::AprsStarted {
+            band: TncDataBand::A,
+            local: None
+        }));
         assert!(app.update(Message::AprsRecoveryFailed("identity proof failed".into())));
         assert_eq!(app.aprs_mode, AprsMode::Inactive);
         assert!(!app.connected);
@@ -4064,7 +4327,7 @@ mod tests {
     }
 
     #[test]
-    fn band_panes_do_not_offer_arbitrary_frequency_entry() {
+    fn band_panes_offer_frequency_preview_without_dispatch() {
         let (mut app, mut rx) = command_app();
 
         for pane in [Pane::BandA, Pane::BandB] {
@@ -4073,8 +4336,13 @@ mod tests {
             assert_eq!(
                 app.input_mode,
                 InputMode::Normal,
-                "lowercase f must not open an unsupported frequency editor on {pane:?}"
+                "search should remain closed on {pane:?}"
             );
+            assert!(
+                matches!(app.sheet, Some(super::Sheet::Input { .. })),
+                "no tuner on {pane:?}"
+            );
+            press(&mut app, KeyCode::Esc);
             assert!(
                 rx.try_recv().is_err(),
                 "lowercase f must not send a radio command on {pane:?}"
@@ -4111,6 +4379,16 @@ mod tests {
                 let source = config.source().ok_or("expected a station identity")?;
                 assert_eq!(source.to_string(), "KQ4NIT-9");
                 assert_eq!(config.data_band(), TncDataBand::B);
+                assert!(!config.auto_ack(), "automatic RF ACK enabled");
+                assert!(
+                    !config.auto_query_response(),
+                    "position query replies enabled"
+                );
+                assert_eq!(config.auto_query_position(), None);
+                assert_eq!(
+                    config.digipeater_path(),
+                    &kenwood_thd75::DigipeaterPath::empty()
+                );
                 assert_eq!(
                     app.status_message.as_deref(),
                     Some("APRS start on Band B: queued")

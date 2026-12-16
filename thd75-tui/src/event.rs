@@ -19,6 +19,8 @@ const COMMAND_CAPACITY: usize = 32;
 /// Commands sent from the app to the radio task.
 #[derive(Debug, Clone)]
 pub(crate) enum RadioCommand {
+    /// Exactly the immutable operation confirmed in the review panel.
+    Reviewed(Box<crate::editor::Action>),
     /// Trigger a full MCP memory read from the radio.
     ReadMemory,
     /// Tune the given band to a regular memory channel.

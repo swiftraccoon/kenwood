@@ -4,17 +4,48 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
+use kenwood_thd75::memory::{ChannelEntry, MemoryError};
 use kenwood_thd75::types::{ChannelTransmitValue, CrossToneType, ShiftDirection, ToneMode};
 
-use crate::app::{App, ChannelEditField, InputMode, Pane};
+use crate::app::{App, InputMode, Pane};
 
-pub(crate) fn render_list(app: &App, frame: &mut Frame<'_>, area: Rect) {
+/// Decode and order each snapshot once for both panes.
+pub(crate) fn render(app: &App, frame: &mut Frame<'_>, list_area: Rect, detail_area: Rect) {
+    let matches = app.matching_channels();
+    let used = matches.as_deref();
+    render_list(app, frame, list_area, used);
+    render_detail(
+        app,
+        frame,
+        detail_area,
+        used.ok()
+            .and_then(|entries| entries.get(app.channel_list_index)),
+    );
+}
+
+fn render_list(
+    app: &App,
+    frame: &mut Frame<'_>,
+    area: Rect,
+    matches: Result<&[ChannelEntry], &MemoryError>,
+) {
     let title = if let InputMode::Search(ref buf) = app.input_mode {
         format!(" Search: {buf}▎ ")
-    } else if !app.search_filter.is_empty() {
-        format!(" Channels [filter: {}] ", app.search_filter)
     } else {
-        " Channels ".to_string()
+        let duplicates = if app.channel_query.duplicates_only {
+            " • duplicates"
+        } else {
+            ""
+        };
+        let filter = if app.search_filter.is_empty() {
+            String::new()
+        } else {
+            format!(" • {}", app.search_filter)
+        };
+        format!(
+            " Channels • {:?}{duplicates}{filter} ",
+            app.channel_query.order
+        )
     };
 
     let block = Block::default()
@@ -22,9 +53,8 @@ pub(crate) fn render_list(app: &App, frame: &mut Frame<'_>, area: Rect) {
         .borders(Borders::ALL)
         .border_style(super::border_style(app, Pane::Main));
 
-    if let Some(image) = app.confirmed_image() {
-        let channels = image.channels();
-        let used = match app.filtered_channels() {
+    if app.confirmed_image().is_some() {
+        let used = match matches {
             Ok(used) => used,
             Err(error) => {
                 let message = format!(" Channel data error:\n {error}");
@@ -32,30 +62,23 @@ pub(crate) fn render_list(app: &App, frame: &mut Frame<'_>, area: Rect) {
                 return;
             }
         };
-        let items = used
-            .iter()
-            .map(|&i| {
-                let entry = channels.get(i)?;
-                let name = entry.name().to_string();
-                let freq = entry.programmed().map_or_else(
-                    || "empty".to_owned(),
-                    |channel| format!("{:.3}", channel.receive_frequency.as_mhz()),
-                );
-                Ok(ListItem::new(Line::from(vec![
-                    Span::styled(format!("{i:>4}: "), Style::default().fg(Color::DarkGray)),
-                    Span::styled(format!("{name:<12}"), Style::default().fg(Color::White)),
-                    Span::styled(format!(" {freq}"), Style::default().fg(Color::Cyan)),
-                ])))
-            })
-            .collect::<Result<Vec<ListItem<'_>>, kenwood_thd75::memory::MemoryError>>();
-        let items = match items {
-            Ok(items) => items,
-            Err(error) => {
-                let message = format!(" Channel data error:\n {error}");
-                frame.render_widget(Paragraph::new(message).block(block), area);
-                return;
-            }
-        };
+        if used.is_empty() {
+            frame.render_widget(Paragraph::new(" No matching channels").block(block), area);
+            return;
+        }
+        let items = used.iter().map(|entry| {
+            let i = entry.number().as_raw();
+            let name = entry.name().to_string();
+            let freq = entry.programmed().map_or_else(
+                || "empty".to_owned(),
+                |channel| format!("{:.6} {}", channel.receive_frequency.as_mhz(), channel.mode),
+            );
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{i:03}  "), Style::default().fg(Color::DarkGray)),
+                Span::styled(format!("{name:<12}"), Style::default().fg(Color::White)),
+                Span::styled(format!(" {freq}"), Style::default().fg(Color::Cyan)),
+            ]))
+        });
 
         let mut list_state = ListState::default();
         list_state.select(Some(
@@ -85,32 +108,16 @@ pub(crate) fn render_list(app: &App, frame: &mut Frame<'_>, area: Rect) {
               shift, tone, CTCSS, DCS, etc.) inline as Ratatui spans. Splitting per-field \
               helpers would obscure the channel memory layout that this view visualizes."
 )]
-pub(crate) fn render_detail(app: &App, frame: &mut Frame<'_>, area: Rect) {
+fn render_detail(app: &App, frame: &mut Frame<'_>, area: Rect, selected: Option<&ChannelEntry>) {
     let block = Block::default()
         .title(" Detail ")
         .borders(Borders::ALL)
         .border_style(super::border_style(app, Pane::Detail));
 
     match app.confirmed_image() {
-        Some(image) => {
-            let channels = image.channels();
-            let used = match app.filtered_channels() {
-                Ok(used) => used,
-                Err(error) => {
-                    let message = format!(" Channel data error:\n {error}");
-                    frame.render_widget(Paragraph::new(message).block(block), area);
-                    return;
-                }
-            };
-            if let Some(&ch_num) = used.get(app.channel_list_index) {
-                let entry = match channels.get(ch_num) {
-                    Ok(entry) => entry,
-                    Err(error) => {
-                        let message = format!(" Channel data error:\n {error}");
-                        frame.render_widget(Paragraph::new(message).block(block), area);
-                        return;
-                    }
-                };
+        Some(_) => {
+            if let Some(entry) = selected {
+                let ch_num = entry.number();
                 let Some(channel) = entry.programmed() else {
                     frame.render_widget(Paragraph::new(" Empty channel slot").block(block), area);
                     return;
@@ -156,6 +163,11 @@ pub(crate) fn render_detail(app: &App, frame: &mut Frame<'_>, area: Rect) {
                     Line::from(vec![
                         Span::styled("  Channel: ", Style::default().fg(Color::DarkGray)),
                         Span::styled(format!("{ch_num}"), Style::default().fg(Color::White)),
+                        Span::styled("   Group: ", Style::default().fg(Color::DarkGray)),
+                        Span::raw(entry.flag().group().map_or_else(
+                            || "Unavailable".into(),
+                            |group| group.as_raw().to_string(),
+                        )),
                     ]),
                     Line::from(vec![
                         Span::styled("  Name:    ", Style::default().fg(Color::DarkGray)),
@@ -192,59 +204,12 @@ pub(crate) fn render_detail(app: &App, frame: &mut Frame<'_>, area: Rect) {
                 ];
 
                 lines.push(Line::from(""));
-                if app.channel_edit_mode {
-                    lines.push(Line::from(Span::styled(
-                        "  ── Channel Actions ──",
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    )));
-
-                    let fields = [
-                        ChannelEditField::Name,
-                        ChannelEditField::OperatingMode,
-                        ChannelEditField::ToneMode,
-                        ChannelEditField::ToneFreq,
-                        ChannelEditField::Duplex,
-                        ChannelEditField::Offset,
-                    ];
-                    for field in fields {
-                        let marker = if field == app.channel_edit_field {
-                            "\u{25b8} "
-                        } else {
-                            "  "
-                        };
-                        let color = if field == app.channel_edit_field {
-                            Color::Cyan
-                        } else {
-                            Color::DarkGray
-                        };
-                        lines.push(Line::from(Span::styled(
-                            format!("  {marker}{:<12}", field.label()),
-                            Style::default().fg(color),
-                        )));
-                    }
-
-                    if !app.channel_edit_buffer.is_empty() {
-                        lines.push(Line::from(""));
-                        lines.push(Line::from(vec![
-                            Span::styled("  Input: ", Style::default().fg(Color::DarkGray)),
-                            Span::styled(
-                                format!("{}\u{258e}", app.channel_edit_buffer),
-                                Style::default().fg(Color::White),
-                            ),
-                        ]));
-                    }
-
-                    lines.push(Line::from(""));
-                    lines.push(Line::from(Span::styled(
-                        "  Tab=next action  Enter=inspect/live mode  Esc=close",
-                        Style::default().fg(Color::DarkGray),
-                    )));
+                if app.offline {
+                    lines.push(Line::from("  [/] Search  [o] Order  [x] Duplicates"));
                 } else {
                     lines.push(Line::from(vec![Span::styled(
                         format!(
-                            "  [Enter] Tune Band {}  [e] Actions",
+                            "  [Enter] Tune {}  [e] Edit  [:] Bulk",
                             if app.target_band == kenwood_thd75::types::Band::B {
                                 "B"
                             } else {

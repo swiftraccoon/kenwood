@@ -250,6 +250,79 @@ mod tests {
     }
 
     #[test]
+    fn comparison_input_is_never_replaced_by_a_cache_update()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::app::{App, Message};
+        let directory = TestDirectory::new()?;
+        let path = directory.0.join("mcp.bin");
+        let image = vec![0; TOTAL_SIZE];
+        std::fs::write(&path, &image)?;
+        #[cfg(unix)]
+        let alias = directory.0.join("alias.bin");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&path, &alias)?;
+        #[cfg(not(unix))]
+        let alias = directory.0.join(".").join("mcp.bin");
+        for input in [&path, &alias] {
+            let mut app = App::with_cache_path(String::new(), Some(&path));
+            app.protect_backup(input);
+            assert!(
+                app.confirmed_image().is_some(),
+                "initial cache was discarded"
+            );
+            assert!(app.update(Message::McpReadComplete(vec![1; TOTAL_SIZE])));
+            assert!(
+                std::fs::read(input)? == image,
+                "cache update overwrote the backup"
+            );
+        }
+        let other = directory.0.join("other.bin");
+        std::fs::write(&other, &image)?;
+        let mut app = App::with_cache_path(String::new(), Some(&path));
+        app.protect_backup(&other);
+        assert!(app.update(Message::McpReadComplete(vec![2; TOTAL_SIZE])));
+        assert!(
+            std::fs::read(path)? == vec![2; TOTAL_SIZE],
+            "distinct cache stopped updating"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dashboard_inputs_accept_complete_mcp_and_sd_images_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::backup;
+        use kenwood_thd75::memory::ChannelEntry;
+        use kenwood_thd75::sdcard::config::{ConfigFileModel, ConfigHeader, RadioConfig};
+        let directory = TestDirectory::new()?;
+        let path = directory.0.join("backup.bin");
+        let sd = directory.0.join("backup.D75");
+        let mut image = MemoryImage::from_raw(vec![0; TOTAL_SIZE])?;
+        for number in kenwood_thd75::RegularChannel::all() {
+            image.channels_mut().set(&ChannelEntry::empty(number))?;
+        }
+        std::fs::write(&path, image.as_raw())?;
+        assert_eq!(backup::load(&path)?.as_raw(), image.as_raw());
+        std::fs::write(&sd, image.as_raw())?;
+        assert!(
+            backup::load(&sd).is_err(),
+            "truncated SD file became a raw backup"
+        );
+        let header = ConfigHeader::new(ConfigFileModel::ThD75A, [1, 2, 3, 4]);
+        let config = RadioConfig::new(header, image)?;
+        let mut bytes = config.to_bytes();
+        std::fs::write(&sd, &bytes)?;
+        assert_eq!(backup::load(&sd)?.as_raw(), config.memory_image().as_raw());
+        bytes.push(0);
+        std::fs::write(&sd, bytes)?;
+        assert!(
+            backup::load(&sd).is_err(),
+            "oversized SD input was truncated"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn bounded_read_rejects_oversized_and_malformed_cache() -> Result<(), Box<dyn std::error::Error>>
     {
         let directory = TestDirectory::new()?;

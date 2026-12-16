@@ -6,6 +6,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
+use kenwood_thd75::protocol::Response;
 use kenwood_thd75::radio::LinkState;
 use kenwood_thd75::transport::{
     EitherTransport, SerialEndpoint, SerialSelectionError, SerialTransport,
@@ -13,11 +14,15 @@ use kenwood_thd75::transport::{
 use kenwood_thd75::types::{
     Band, DvGatewayMode, GpsRadioMode, PcOutputInterface, SerialInformation,
 };
-use kenwood_thd75::{Error, FirmwareProfile, LinkDiagnosis, Radio, StateMonitor};
+use kenwood_thd75::{
+    CatMonitor, Error, FirmwareProfile, LinkDiagnosis, MonitorEvent, MonitorSubscription, Radio,
+    StateChange,
+};
 use kenwood_transport::{Transport, TransportError};
 use tokio::sync::{mpsc, watch};
 
 use crate::app::{BandState, Message, RadioState};
+use crate::editor::Action;
 use crate::event::{CommandRejection, RadioCommand};
 
 /// Interval between complete CAT observation passes.
@@ -401,6 +406,25 @@ fn open_serial(path: &str, baud: NonZeroU32) -> Result<(String, EitherTransport)
         .map_err(OpenFailure::Transport)
 }
 
+/// Retain pushes from the first identity exchange, including a busy transition
+/// before the auto-information acknowledgement. Identity checks still precede
+/// every command that changes a setting.
+struct ObservedRadio<T: Transport> {
+    radio: Radio<T>,
+    subscription: MonitorSubscription,
+}
+
+impl<T: Transport> ObservedRadio<T> {
+    fn new(transport: T) -> Self {
+        let mut radio = Radio::new(transport);
+        let subscription = radio.monitor().pause();
+        Self {
+            radio,
+            subscription,
+        }
+    }
+}
+
 /// Prove CAT identity and retain the task before enabling UI keyboard input.
 pub(crate) async fn spawn_with_transport(
     path: String,
@@ -410,7 +434,10 @@ pub(crate) async fn spawn_with_transport(
     cmd_rx: mpsc::Receiver<RadioCommand>,
 ) -> Result<(String, RadioWorker), Box<ConnectFailure>> {
     let endpoint = Endpoint::from_transport(&path, baud, &transport);
-    let mut radio = Radio::new(transport);
+    let ObservedRadio {
+        mut radio,
+        subscription,
+    } = ObservedRadio::new(transport);
     if let Err(error) = radio.identify().await {
         let diagnosis = radio.probe_silent_link().await;
         let release = radio.disconnect().await.err();
@@ -455,7 +482,10 @@ pub(crate) async fn spawn_with_transport(
         stop: stopped,
     };
     let task = tokio::spawn(run_radio(
-        radio,
+        ObservedRadio {
+            radio,
+            subscription,
+        },
         inputs,
         |endpoint, serial, tx, mut stop| async move {
             reconnect(&endpoint, &serial, &tx, &mut stop).await
@@ -486,7 +516,7 @@ struct WorkerInputs {
 }
 
 async fn run_radio<T, F, Fut>(
-    radio: Radio<T>,
+    observed: ObservedRadio<T>,
     inputs: WorkerInputs,
     mut replace: F,
 ) -> WorkerCompletion
@@ -499,7 +529,7 @@ where
             watch::Receiver<bool>,
         ) -> Fut
         + Send,
-    Fut: Future<Output = Result<Option<Radio<T>>, Box<WorkerCompletion>>> + Send,
+    Fut: Future<Output = Result<Option<ObservedRadio<T>>, Box<WorkerCompletion>>> + Send,
 {
     let WorkerInputs {
         endpoint,
@@ -508,10 +538,14 @@ where
         mut commands,
         mut stop,
     } = inputs;
-    let mut radio = radio;
+    let ObservedRadio {
+        mut radio,
+        mut subscription,
+    } = observed;
     let mut completion = WorkerCompletion::default();
     loop {
         let action = run_cat(
+            subscription,
             &mut radio,
             endpoint.interface(),
             &tx,
@@ -533,6 +567,7 @@ where
                     let _send = tx.send(Message::RadioError(RadioFailure(Arc::new(error))));
                 }
                 if !reconnect_required_after_mcp(&radio) {
+                    subscription = radio.monitor().pause();
                     continue;
                 }
             }
@@ -547,8 +582,8 @@ where
         }
         match replace(endpoint.clone(), serial.clone(), tx.clone(), stop.clone()).await {
             Ok(Some(replacement)) => {
-                radio = replacement;
-                let _send = tx.send(Message::Reconnected);
+                radio = replacement.radio;
+                subscription = replacement.subscription;
             }
             Ok(None) => return completion,
             Err(failure) => return *failure,
@@ -565,6 +600,7 @@ enum CatExit {
 }
 
 async fn run_cat<T: Transport>(
+    mut subscription: MonitorSubscription,
     radio: &mut Radio<T>,
     interface: PcOutputInterface,
     tx: &mpsc::UnboundedSender<Message>,
@@ -587,77 +623,226 @@ async fn run_cat<T: Transport>(
         firmware_version,
         radio_type,
     });
-    let mut monitor = StateMonitor::new();
-    let mut notifications = radio.subscribe();
     let mut poll = tokio::time::interval(POLL_INTERVAL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut health = None;
+    let mut previous_fix = None;
     loop {
+        let fix = radio.live_gps_fix();
+        if fix != previous_fix {
+            let _send = tx.send(Message::GpsFix(fix));
+            previous_fix = fix;
+        }
+        let current = radio.link_health();
+        if health != Some(current) {
+            let _send = tx.send(Message::LinkHealth(current));
+            health = Some(current);
+        }
         if *stop.borrow() || commands.is_closed() || tx.is_closed() {
             return CatExit::Stop;
         }
         if reconnect_required_after_mcp(radio) {
             return CatExit::Reconnect(Error::CatRecoveryRequired);
         }
-        tokio::select! {
+        let mut monitor = radio.resume_monitor(subscription);
+        // An opening may arrive during an ordinary command, an entire poll
+        // or an idle read. Only idle reads may be interrupted by the select.
+        if let Err(error) = monitor.sample_pending().await {
+            let _send = tx.send(Message::RadioError(RadioFailure(Arc::new(error))));
+            subscription = monitor.pause();
+            continue;
+        }
+        let command = tokio::select! {
             biased;
             () = stopped(stop) => return CatExit::Stop,
-            command = commands.recv() => {
-                let Some(command) = command else { return CatExit::Stop; };
-                match command {
-                    RadioCommand::SetBluetooth(false) if interface == PcOutputInterface::Bluetooth => {
-                        let _send = tx.send(Message::Status("Use USB control to turn Bluetooth off.".to_owned()));
-                    }
-                    RadioCommand::EnterAprs { config } => return CatExit::Aprs(config),
-                    RadioCommand::ReadMemory => {
-                        let progress = tx.clone();
-                        match radio.read_memory_image_with_progress(move |page,total| { let _send = progress.send(Message::McpProgress {page,total}); }).await {
-                            Ok(bytes) => { let _send = tx.send(Message::McpReadComplete(bytes)); }
-                            Err(error) => { let _send = tx.send(Message::McpError(McpFailure::Read(Arc::new(error)))); }
-                        }
-                        notifications = radio.subscribe();
-                        monitor = StateMonitor::new();
-                    }
-                    RadioCommand::ApplySetting(edit) => {
-                        let result = match radio.verify_mcp_schema_target().await {
-                            Ok(()) => radio.compare_exchange_memory_pages(std::slice::from_ref(edit.exchange())).await.map_err(|error| McpFailure::Write(Arc::new(error))),
-                            Err(error) => Err(McpFailure::Preflight(Arc::new(error))),
-                        };
-                        match result {
-                            Ok(_) => { let _send = tx.send(Message::McpSettingApplied(edit)); }
-                            Err(error) => { let _send = tx.send(Message::McpError(error)); }
-                        }
-                        notifications = radio.subscribe();
-                        monitor = StateMonitor::new();
-                    }
-                    command @ (RadioCommand::ExitAprs | RadioCommand::SendAprsMessage {..}) => {
-                        let _send = tx.send(Message::CommandRejected { command, reason: CommandRejection::WrongMode });
-                    }
-                    command => match execute_cat(radio, command).await {
-                        Ok(()) => { let _send = tx.send(Message::Status("CAT command completed".to_owned())); }
-                        Err(error) => { let _send = tx.send(Message::RadioError(RadioFailure(Arc::new(error)))); }
-                    }
-                }
-            }
-            notification = notifications.recv() => {
-                if matches!(notification,Err(tokio::sync::broadcast::error::RecvError::Closed)) { return CatExit::Reconnect(Error::CatRecoveryRequired); }
-                if let Ok(notification) = notification
-                    && let Some(kenwood_thd75::StateChange::BecameBusy { band }) = monitor.apply(&notification) {
-                    match radio.get_smeter(band).await {
-                        Ok(level) => monitor.apply_smeter(band, level),
-                        Err(error) => { let _send = tx.send(Message::RadioError(RadioFailure(Arc::new(error)))); }
-                    }
-                }
-            }
-            _instant = poll.tick() => {
-                match poll_once(radio, profile, &monitor).await {
-                    Ok(state) => { if tx.send(Message::RadioUpdate(state)).is_err() { return CatExit::Stop; } }
+            command = commands.recv() => match command {
+                Some(command) => Some(command),
+                None => return CatExit::Stop,
+            },
+            event = monitor.next_event() => {
+                let event = match event {
+                    Ok(event) => event,
                     Err(error) => return CatExit::Reconnect(error),
+                };
+                if !publish_event(&monitor, &event, tx) {
+                    return CatExit::Stop;
+                }
+                subscription = monitor.pause();
+                continue;
+            }
+            _instant = poll.tick() => None,
+        };
+        subscription = monitor.pause();
+        if let Some(command) = command {
+            if let Some(exit) =
+                dispatch_command(radio, &mut subscription, interface, tx, command).await
+            {
+                return exit;
+            }
+        } else {
+            match poll_once(radio, profile, subscription, tx).await {
+                Ok((state, paused)) => {
+                    subscription = paused;
+                    if tx.send(Message::RadioUpdate(state)).is_err() {
+                        return CatExit::Stop;
+                    }
+                }
+                Err(error) => {
+                    let _send = tx.send(Message::LinkHealth(radio.link_health()));
+                    return CatExit::Reconnect(error);
                 }
             }
         }
-        if reconnect_required_after_mcp(radio) {
-            return CatExit::Reconnect(Error::CatRecoveryRequired);
+    }
+}
+
+async fn dispatch_command<T: Transport>(
+    radio: &mut Radio<T>,
+    subscription: &mut MonitorSubscription,
+    interface: PcOutputInterface,
+    tx: &mpsc::UnboundedSender<Message>,
+    command: RadioCommand,
+) -> Option<CatExit> {
+    if matches!(
+        command,
+        RadioCommand::ReadMemory | RadioCommand::ApplySetting(_) | RadioCommand::EnterAprs { .. }
+    ) {
+        let _send = tx.send(Message::StreamReset);
+    }
+    match command {
+        RadioCommand::SetBluetooth(false) if interface == PcOutputInterface::Bluetooth => {
+            let _send = tx.send(Message::Status(
+                "Use USB control to turn Bluetooth off.".to_owned(),
+            ));
         }
+        RadioCommand::EnterAprs { config } => return Some(CatExit::Aprs(config)),
+        RadioCommand::Reviewed(action) => {
+            if matches!(&*action, Action::Journal(review) if review.is_local()) {
+                let result = crate::journal::execute(radio, &action)
+                    .await
+                    .map_err(|error| error.to_string());
+                let _send = tx.send(Message::Completed { action, result });
+                return None;
+            }
+            let _send = tx.send(Message::StreamReset);
+            let (result, restore) = reviewed(radio, &action).await;
+            let _send = tx.send(Message::Completed { action, result });
+            if let Err(error) = restore {
+                return Some(CatExit::Reconnect(error));
+            }
+            *subscription = radio.monitor().pause();
+        }
+        RadioCommand::ReadMemory => {
+            let progress = tx.clone();
+            match radio
+                .read_memory_image_with_progress(move |page, total| {
+                    let _send = progress.send(Message::McpProgress { page, total });
+                })
+                .await
+            {
+                Ok(bytes) => {
+                    let _send = tx.send(Message::McpReadComplete(bytes));
+                }
+                Err(error) => {
+                    let _send = tx.send(Message::McpError(McpFailure::Read(Arc::new(error))));
+                }
+            }
+            *subscription = radio.monitor().pause();
+        }
+        RadioCommand::ApplySetting(edit) => {
+            let result = match radio.verify_mcp_schema_target().await {
+                Ok(()) => radio
+                    .compare_exchange_memory_pages(std::slice::from_ref(edit.exchange()))
+                    .await
+                    .map_err(|error| McpFailure::Write(Arc::new(error))),
+                Err(error) => Err(McpFailure::Preflight(Arc::new(error))),
+            };
+            match result {
+                Ok(_) => {
+                    let _send = tx.send(Message::McpSettingApplied(edit));
+                }
+                Err(error) => {
+                    let _send = tx.send(Message::McpError(error));
+                }
+            }
+            *subscription = radio.monitor().pause();
+        }
+        command @ (RadioCommand::ExitAprs | RadioCommand::SendAprsMessage { .. }) => {
+            let _send = tx.send(Message::CommandRejected {
+                command,
+                reason: CommandRejection::WrongMode,
+            });
+        }
+        command => match execute_cat(radio, command).await {
+            Ok(()) => {
+                let _send = tx.send(Message::Status("CAT command completed".to_owned()));
+            }
+            Err(error) => {
+                let _send = tx.send(Message::RadioError(RadioFailure(Arc::new(error))));
+            }
+        },
+    }
+    None
+}
+
+/// Direct tuning requires AI off. The dashboard owns AI while connected.
+/// Keep the operation outcome separate from a later AI restoration failure.
+async fn reviewed<T: Transport>(
+    radio: &mut Radio<T>,
+    action: &Action,
+) -> (Result<String, String>, Result<(), Error>) {
+    if matches!(action, Action::Beacon(_)) {
+        return (
+            Err("APRS session closed. Position withheld.".into()),
+            Ok(()),
+        );
+    }
+    let result = match radio.disable_auto_info_after_monitor().await {
+        Ok(()) => crate::journal::execute(radio, action)
+            .await
+            .map_err(|error| error.to_string()),
+        Err(error) => Err(format!("Cannot pause auto-information. {error}")),
+    };
+    let restore = if reconnect_required_after_mcp(radio) {
+        Err(Error::CatRecoveryRequired)
+    } else {
+        radio.set_auto_info(true).await
+    };
+    (result, restore)
+}
+
+/// Send only observations from the current stream. A gap discards both bands.
+fn publish_event<T: Transport>(
+    monitor: &CatMonitor<'_, T>,
+    event: &MonitorEvent,
+    tx: &mpsc::UnboundedSender<Message>,
+) -> bool {
+    match event {
+        MonitorEvent::Notification {
+            change: Some(change),
+            ..
+        } => {
+            let (StateChange::Frequency { band }
+            | StateChange::Mode { band }
+            | StateChange::Squelch { band }
+            | StateChange::BecameBusy { band }
+            | StateChange::BecameIdle { band }
+            | StateChange::SMeter { band }) = change
+            else {
+                return true;
+            };
+            tx.send(Message::Pushed(*change, *monitor.band(*band)))
+                .is_ok()
+        }
+        MonitorEvent::Lagged { missed } => {
+            tx.send(Message::StreamReset).is_ok()
+                && tx
+                    .send(Message::Status(format!(
+                        "Missed {missed} CAT notifications. Waiting for fresh observations."
+                    )))
+                    .is_ok()
+        }
+        _ => true,
     }
 }
 
@@ -699,6 +884,7 @@ async fn execute_cat<T: Transport>(
         RadioCommand::PrepareReflectorUnlink => radio.prepare_reflector_unlink().await?,
         RadioCommand::SetCQ => radio.set_cq().await?,
         RadioCommand::ReadMemory
+        | RadioCommand::Reviewed(_)
         | RadioCommand::ApplySetting(_)
         | RadioCommand::EnterAprs { .. }
         | RadioCommand::ExitAprs
@@ -724,7 +910,7 @@ async fn reconnect(
     serial: &SerialInformation,
     tx: &mpsc::UnboundedSender<Message>,
     stop: &mut watch::Receiver<bool>,
-) -> Result<Option<Radio<EitherTransport>>, Box<WorkerCompletion>> {
+) -> Result<Option<ObservedRadio<EitherTransport>>, Box<WorkerCompletion>> {
     loop {
         if *stop.borrow() || tx.is_closed() {
             return Ok(None);
@@ -752,9 +938,9 @@ async fn reconnect(
             if *stop.borrow() || tx.is_closed() {
                 return Ok(None);
             }
-            let opened = tokio::task::spawn_blocking(move || open_endpoint(candidate)).await;
-            let transport = match opened {
-                Ok(Ok(transport)) => transport,
+            let opened = tokio::task::spawn_blocking(move || open_retry(candidate)).await;
+            let (path, transport) = match opened {
+                Ok(Ok(opened)) => opened,
                 Ok(Err(error)) => {
                     if error.prevents_replacement() {
                         return Err(Box::new(WorkerCompletion {
@@ -772,7 +958,10 @@ async fn reconnect(
                     }));
                 }
             };
-            let mut radio = Radio::new(transport);
+            let ObservedRadio {
+                mut radio,
+                subscription,
+            } = ObservedRadio::new(transport);
             let qualification = if *stop.borrow() {
                 Ok(false)
             } else {
@@ -792,7 +981,11 @@ async fn reconnect(
                         let _send = tx.send(Message::RadioError(RadioFailure(Arc::new(error))));
                         continue;
                     }
-                    return Ok(Some(radio));
+                    let _send = tx.send(Message::Reconnected(path));
+                    return Ok(Some(ObservedRadio {
+                        radio,
+                        subscription,
+                    }));
                 }
                 Ok(_) => {
                     let _send = tx.send(Message::Status(
@@ -879,11 +1072,12 @@ macro_rules! observation {
 async fn poll_once<T: Transport>(
     radio: &mut Radio<T>,
     profile: Option<FirmwareProfile>,
-    monitor: &StateMonitor,
-) -> Result<RadioState, Error> {
+    subscription: MonitorSubscription,
+    tx: &mpsc::UnboundedSender<Message>,
+) -> Result<(RadioState, MonitorSubscription), Error> {
+    let mut a = poll_band(radio, Band::A, &subscription).await?;
+    let mut b = poll_band(radio, Band::B, &subscription).await?;
     let mut state = RadioState {
-        band_a: poll_band(radio, Band::A).await?,
-        band_b: poll_band(radio, Band::B).await?,
         battery_level: observation!(radio, radio.get_battery_level()),
         band_mode: observation!(radio, radio.get_band_mode()),
         bluetooth: observation!(radio, radio.get_bluetooth()),
@@ -893,6 +1087,7 @@ async fn poll_once<T: Transport>(
         af_gain: observation!(radio, radio.get_af_gain()),
         gps_settings: observation!(radio, radio.get_gps_settings()),
         gps_sentences: observation!(radio, radio.get_gps_sentences()),
+        tnc: observation!(radio, radio.get_tnc_mode()),
         beacon_mode: observation!(radio, radio.get_beacon_mode()),
         fine_step: observation!(radio, radio.get_fine_step()),
         filter_width_ssb: observation!(
@@ -916,21 +1111,112 @@ async fn poll_once<T: Transport>(
     };
     (state.gps_mode, state.dstar_gateway_mode) =
         poll_collision_sensitive_state(radio, profile).await?;
-    state.band_a.s_meter = monitor.band(Band::A).s_meter;
-    state.band_a.busy = monitor.band(Band::A).busy;
-    state.band_b.s_meter = monitor.band(Band::B).s_meter;
-    state.band_b.busy = monitor.band(Band::B).busy;
-    Ok(state)
+    let paused = reconcile_poll(radio, subscription, &mut a, &mut b, tx).await?;
+    state.gps_reports = Some(radio.gps_report_count());
+    state.band_a = a.state;
+    state.band_b = b.state;
+    Ok((state, paused))
 }
-async fn poll_band<T: Transport>(radio: &mut Radio<T>, band: Band) -> Result<BandState, Error> {
-    Ok(BandState {
-        frequency: observation!(radio, radio.get_frequency(band)),
-        squelch: observation!(radio, radio.get_squelch(band)),
-        mode: observation!(radio, radio.get_operating_mode(band)),
+
+/// Each reply follows exactly this many already queued notifications.
+struct BandPoll {
+    state: BandState,
+    before_frequency: usize,
+    before_squelch: usize,
+    before_mode: usize,
+}
+
+/// Drain notifications routed during the poll before publishing the snapshot.
+/// Later pushes replace earlier replies. A gap invalidates only observations
+/// that preceded the last lost frame.
+async fn reconcile_poll<T: Transport>(
+    radio: &mut Radio<T>,
+    subscription: MonitorSubscription,
+    a: &mut BandPoll,
+    b: &mut BandPoll,
+    tx: &mpsc::UnboundedSender<Message>,
+) -> Result<MonitorSubscription, Error> {
+    let queued = subscription.queued_notifications();
+    let mut monitor = radio.resume_monitor(subscription);
+    let mut index = 0usize;
+    while index < queued {
+        match monitor.next_event().await? {
+            MonitorEvent::Lagged { missed } => {
+                index = index.saturating_add(usize::try_from(missed).unwrap_or(usize::MAX));
+                for poll in [&mut *a, &mut *b] {
+                    if index > poll.before_frequency {
+                        poll.state.frequency = None;
+                    }
+                    if index > poll.before_squelch {
+                        poll.state.squelch = None;
+                    }
+                    if index > poll.before_mode {
+                        poll.state.mode = None;
+                    }
+                }
+                let _send = tx.send(Message::Status(format!(
+                    "Missed {missed} CAT notifications during polling."
+                )));
+            }
+            MonitorEvent::Notification { response, .. } => {
+                index = index.saturating_add(1);
+                let poll = match response {
+                    Response::Frequency { band, .. }
+                    | Response::Squelch { band, .. }
+                    | Response::OperatingMode { band, .. } => match band {
+                        Band::A => &mut *a,
+                        Band::B => &mut *b,
+                    },
+                    _ => continue,
+                };
+                match response {
+                    Response::Frequency { frequency, .. } if index > poll.before_frequency => {
+                        poll.state.frequency = Some(frequency);
+                    }
+                    Response::Squelch { level, .. } if index > poll.before_squelch => {
+                        poll.state.squelch = Some(level);
+                    }
+                    Response::OperatingMode { mode, .. } if index > poll.before_mode => {
+                        poll.state.mode = Some(mode);
+                    }
+                    _ => {}
+                }
+            }
+            _ => break,
+        }
+    }
+    for (band, poll) in [(Band::A, a), (Band::B, b)] {
+        poll.state.s_meter = monitor.band(band).s_meter;
+        poll.state.busy = monitor.band(band).busy;
+    }
+    Ok(monitor.pause())
+}
+
+async fn poll_band<T: Transport>(
+    radio: &mut Radio<T>,
+    band: Band,
+    subscription: &MonitorSubscription,
+) -> Result<BandPoll, Error> {
+    let frequency = observation!(radio, radio.get_frequency(band));
+    let before_frequency = subscription.queued_notifications();
+    let squelch = observation!(radio, radio.get_squelch(band));
+    let before_squelch = subscription.queued_notifications();
+    let mode = observation!(radio, radio.get_operating_mode(band));
+    let before_mode = subscription.queued_notifications();
+    let state = BandState {
+        frequency,
+        squelch,
+        mode,
         power_level: observation!(radio, radio.get_power_level(band)),
         attenuator: observation!(radio, radio.get_attenuator(band)),
         step_size: observation!(radio, radio.get_step_size(band)),
         ..BandState::default()
+    };
+    Ok(BandPoll {
+        state,
+        before_frequency,
+        before_squelch,
+        before_mode,
     })
 }
 async fn read_firmware_profile<T: Transport>(
@@ -967,6 +1253,9 @@ async fn enter_aprs_session<T: Transport>(
     commands: &mut mpsc::Receiver<RadioCommand>,
     stop: &mut watch::Receiver<bool>,
 ) -> (Radio<T>, Vec<Error>) {
+    let band = config.data_band();
+    let local = config.source().cloned();
+    let fix = radio.live_gps_fix();
     let mut client = match kenwood_thd75::AprsClient::start(radio, config).await {
         Ok(client) => client,
         Err(failure) => {
@@ -975,9 +1264,10 @@ async fn enter_aprs_session<T: Transport>(
             return (radio, vec![error]);
         }
     };
-    let _send = tx.send(Message::AprsStarted);
+    let _send = tx.send(Message::GpsFix(fix));
+    let _send = tx.send(Message::AprsStarted { band, local });
     let mut errors = Vec::new();
-    if let Err(error) = run_aprs_loop(&mut client, tx, commands, stop).await {
+    if let Err(error) = run_aprs_loop(&mut client, fix, tx, commands, stop).await {
         errors.push(error);
     }
     let desynced = match client.stop().await {
@@ -1007,6 +1297,7 @@ async fn enter_aprs_session<T: Transport>(
 }
 async fn run_aprs_loop<T: Transport>(
     client: &mut kenwood_thd75::AprsClient<T>,
+    fix: Option<kenwood_thd75::radio::live_gps::LiveGpsFix>,
     tx: &mpsc::UnboundedSender<Message>,
     commands: &mut mpsc::Receiver<RadioCommand>,
     stop: &mut watch::Receiver<bool>,
@@ -1020,20 +1311,40 @@ async fn run_aprs_loop<T: Transport>(
             () = stopped(stop) => return Ok(()),
             command = commands.recv() => match command {
                 None | Some(RadioCommand::ExitAprs) => return Ok(()),
+                Some(RadioCommand::Reviewed(action)) => {
+                    let result = match &*action {
+                        Action::Beacon(request) => request.send(client, fix).await.map_err(|error| error.to_string()),
+                        _ => Err(CommandRejection::WrongMode.to_string()),
+                    };
+                    let _send = tx.send(Message::Completed { action, result });
+                }
                 Some(RadioCommand::SendAprsMessage {addressee,text}) => match client.queue_message(&addressee,&text) {
                     Ok(message_id) => { let _send = tx.send(Message::AprsMessageQueued {addressee,text,message_id}); }
                     Err(error) => { let _send = tx.send(Message::RadioError(RadioFailure(Arc::new(error)))); }
                 },
                 Some(command) => { let _send = tx.send(Message::CommandRejected {command,reason:CommandRejection::WrongMode}); }
             },
-            event = client.next_event() => match event {
-                Ok(Some(event)) => { if tx.send(Message::AprsEvent(Box::new(event))).is_err() { return Ok(()); } }
-                Ok(None) | Err(Error::Timeout(_)) => {},
-                Err(error) => return Err(error),
+            event = client.next_event() => {
+                // One RF packet can produce several client events. Timers can
+                // produce events without receiving a packet at all.
+                if let Some(packet) = client.take_last_rf_packet() {
+                    let _send = tx.send(Message::PacketReceived {
+                        source: packet.header.source,
+                        received: std::time::Instant::now(),
+                    });
+                }
+                match event {
+                    Ok(Some(event)) => { if tx.send(Message::AprsEvent(Box::new(event))).is_err() { return Ok(()); } }
+                    Ok(None) | Err(Error::Timeout(_)) => {},
+                    Err(error) => return Err(error),
+                }
             },
         }
     }
 }
+
+#[cfg(test)]
+mod dashboard_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1086,7 +1397,7 @@ mod tests {
         for fail in [false, true] {
             let closes = Arc::new(AtomicUsize::new(0));
             let writes = Arc::new(AtomicUsize::new(0));
-            let radio = Radio::new(CloseProbe {
+            let radio = ObservedRadio::new(CloseProbe {
                 closes: Arc::clone(&closes),
                 writes: Arc::clone(&writes),
                 fail,
@@ -1171,6 +1482,227 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_preserves_busy_before_the_auto_info_reply()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut mock = MockTransport::new();
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"AE\r", b"AE C3C10368,K01\r");
+        mock.expect(b"AI 1\r", b"BY 0,1\rAI 1\r");
+        mock.expect(b"FV\r", b"FV 1.03\r");
+        mock.expect(b"TY\r", b"TY K,2\r");
+        mock.expect(b"SM 0\r", b"SM 0,0004\r");
+        let ObservedRadio {
+            mut radio,
+            subscription,
+        } = ObservedRadio::new(mock);
+        assert!(
+            qualify_replacement(&mut radio, &fixture_identity()?).await?,
+            "unexpected identity"
+        );
+        radio.set_auto_info(true).await?;
+        let (messages, mut receiver) = mpsc::unbounded_channel();
+        let (_stop, mut stopped_rx) = watch::channel(false);
+        let (_commands, mut commands) = mpsc::channel(1);
+        let exit = run_cat(
+            subscription,
+            &mut radio,
+            PcOutputInterface::Usb,
+            &messages,
+            &mut commands,
+            &mut stopped_rx,
+        )
+        .await;
+        assert!(
+            matches!(exit, CatExit::Reconnect(Error::Transport(_))),
+            "idle disconnect ignored"
+        );
+        let mut app = crate::app::App::with_cache_path(String::new(), None);
+        while let Ok(message) = receiver.try_recv() {
+            let _redraw = app.update(message);
+        }
+        assert_eq!(app.state.band_a.busy, Some(true));
+        assert_eq!(
+            app.state.band_a.s_meter,
+            Some(kenwood_thd75::types::SMeterReading::new(4)?)
+        );
+        assert_eq!(radio.link_health().exchanges, 6);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn poll_merges_pushes_in_reply_order_before_a_relative_edit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use kenwood_thd75::types::{Frequency, OperatingMode, SquelchLevel};
+        let mut mock = MockTransport::new();
+        mock.expect(b"FQ 0\r", b"SQ 1,02\rMD 1,1\rFQ 0,0145000000\r");
+        mock.expect(b"SQ 0\r", b"FQ 0,0145750000\rSQ 0,01\r");
+        mock.expect(b"MD 0\r", b"MD 0,0\r");
+        mock.expect(b"PC 0\r", b"FQ 1,0430000000\rN\r");
+        mock.expect(b"RA 0\r", b"N\r");
+        mock.expect(b"SF 0\r", b"N\r");
+        mock.expect(b"FQ 1\r", b"BY 1,1\rFQ 1,0431500000\r");
+        mock.expect(b"SQ 1\r", b"SQ 1,04\r");
+        mock.expect(b"MD 1\r", b"SQ 0,03\rMD 1,2\r");
+        mock.expect(b"PC 1\r", b"N\r");
+        mock.expect(b"RA 1\r", b"N\r");
+        mock.expect(b"SF 1\r", b"MD 0,1\rN\r");
+        mock.expect(b"SM 1\r", b"SM 1,0003\r");
+        let ObservedRadio {
+            mut radio,
+            subscription,
+        } = ObservedRadio::new(mock);
+        let (messages, _receiver) = mpsc::unbounded_channel();
+        let mut a = poll_band(&mut radio, Band::A, &subscription).await?;
+        let mut b = poll_band(&mut radio, Band::B, &subscription).await?;
+        let paused = reconcile_poll(&mut radio, subscription, &mut a, &mut b, &messages).await?;
+        assert_eq!(
+            paused.queued_notifications(),
+            0,
+            "pending push can overwrite the poll"
+        );
+        assert_eq!(a.state.frequency, Some(Frequency::new(145_750_000)));
+        assert_eq!(a.state.mode, Some(OperatingMode::Dv));
+        assert_eq!(a.state.squelch, Some(SquelchLevel::new(3)?));
+        assert_eq!(b.state.frequency, Some(Frequency::new(431_500_000)));
+        assert_eq!(b.state.mode, Some(OperatingMode::Am));
+        assert_eq!(b.state.squelch, Some(SquelchLevel::new(4)?));
+        assert_eq!(b.state.busy, Some(true));
+        let mut monitor = radio.resume_monitor(paused);
+        monitor.sample_pending().await?;
+        let _event = monitor.next_event().await?;
+        assert_eq!(
+            monitor.band(Band::B).s_meter,
+            Some(kenwood_thd75::types::SMeterReading::new(3)?)
+        );
+        let (commands, mut receiver) = crate::event::command_channel(messages);
+        let mut app = crate::app::App::with_cache_path(String::new(), None);
+        app.cmd_tx = Some(commands);
+        app.focus = crate::app::Pane::BandB;
+        assert!(app.update(Message::RadioUpdate(RadioState {
+            band_a: a.state,
+            band_b: b.state,
+            ..RadioState::default()
+        })));
+        assert!(app.update(Message::Key(KeyEvent::new(
+            KeyCode::Char(']'),
+            KeyModifiers::NONE
+        ))));
+        let RadioCommand::SetSquelch { band, level } = receiver.try_recv()? else {
+            return Err("relative adjustment did not queue a squelch edit".into());
+        };
+        assert_eq!((band, level), (Band::B, SquelchLevel::new(5)?));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn poll_gap_discards_older_fields_but_keeps_newer_replies()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kenwood_thd75::types::{Frequency, OperatingMode, SquelchLevel};
+        let mut mock = MockTransport::new();
+        let mut burst = b"BY 1,0\r".repeat(65);
+        burst.extend_from_slice(b"ID TH-D75\r");
+        mock.expect(b"ID\r", burst);
+        let ObservedRadio {
+            mut radio,
+            subscription,
+        } = ObservedRadio::new(mock);
+        let _model = radio.identify().await?;
+        let poll = || BandPoll {
+            state: BandState {
+                frequency: Some(Frequency::new(145_500_000)),
+                squelch: Some(SquelchLevel::OPEN),
+                mode: Some(OperatingMode::Fm),
+                ..BandState::default()
+            },
+            before_frequency: 0,
+            before_squelch: 1,
+            before_mode: 65,
+        };
+        let (mut a, mut b) = (poll(), poll());
+        let (messages, mut feedback) = mpsc::unbounded_channel();
+        let paused = reconcile_poll(&mut radio, subscription, &mut a, &mut b, &messages).await?;
+        assert_eq!(paused.queued_notifications(), 0);
+        assert_eq!(radio.link_health().missed_notifications, 1);
+        assert!(
+            matches!(feedback.try_recv()?, Message::Status(_)),
+            "gap not reported"
+        );
+        assert_eq!(b.state.busy, Some(false));
+        for observation in [a.state, b.state] {
+            assert_eq!(observation.frequency, None);
+            assert_eq!(observation.squelch, Some(SquelchLevel::OPEN));
+            assert_eq!(observation.mode, Some(OperatingMode::Fm));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_monitor_cancels_superseded_samples_and_reports_gaps()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut mock = MockTransport::new();
+        mock.expect(b"FV\r", b"FV 1.03\r");
+        let mut burst = b"BY 0,1\r".repeat(65);
+        burst.extend_from_slice(b"TY K,2\rBY 0,0\rFQ 0,0145500000\rBY 1,1\r");
+        mock.expect(b"TY\r", burst);
+        mock.expect(b"SM 1\r", b"SM 1,0003\r");
+        let mut radio = Radio::new(mock);
+        let (messages, mut receiver) = mpsc::unbounded_channel();
+        let (_stop, mut stopped_rx) = watch::channel(false);
+        let (_commands, mut commands) = mpsc::channel(1);
+        let exit = run_cat(
+            radio.monitor().pause(),
+            &mut radio,
+            PcOutputInterface::Usb,
+            &messages,
+            &mut commands,
+            &mut stopped_rx,
+        )
+        .await;
+        assert!(
+            matches!(exit, CatExit::Reconnect(Error::Transport(_))),
+            "idle read failure did not reconnect"
+        );
+        let mut app = crate::app::App::with_cache_path(String::new(), None);
+        app.state.band_b.busy = Some(false);
+        let mut saw_reset = false;
+        while let Ok(message) = receiver.try_recv() {
+            let reset = matches!(message, Message::StreamReset);
+            let _redraw = app.update(message);
+            if reset {
+                saw_reset = true;
+                assert_eq!(app.state.band_b.busy, None, "pre-gap state leaked");
+            }
+        }
+        assert!(
+            saw_reset,
+            "the overflowing CAT subscription kept stale data"
+        );
+        assert_eq!(
+            app.state.band_a.frequency,
+            Some(kenwood_thd75::types::Frequency::new(145_500_000))
+        );
+        assert_eq!(app.state.band_a.busy, Some(false));
+        assert_eq!(
+            app.state.band_a.s_meter,
+            Some(kenwood_thd75::types::SMeterReading::ZERO)
+        );
+        assert_eq!(app.state.band_b.busy, Some(true));
+        assert_eq!(
+            app.state.band_b.s_meter,
+            Some(kenwood_thd75::types::SMeterReading::new(3)?)
+        );
+        let health = app.link_health.ok_or("missing CAT health")?;
+        assert_eq!(health.missed_notifications, 1);
+        assert_eq!(
+            health.exchanges, 3,
+            "the closed band must not issue an SM read"
+        );
+        assert_eq!(health.errors, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cancelled_or_closed_command_stream_starts_no_cat_reads()
     -> Result<(), Box<dyn std::error::Error>> {
         let (messages, _receiver) = mpsc::unbounded_channel();
@@ -1180,6 +1712,7 @@ mod tests {
         assert!(
             matches!(
                 run_cat(
+                    radio.monitor().pause(),
                     &mut radio,
                     PcOutputInterface::Usb,
                     &messages,
@@ -1196,6 +1729,7 @@ mod tests {
         assert!(
             matches!(
                 run_cat(
+                    radio.monitor().pause(),
                     &mut radio,
                     PcOutputInterface::Usb,
                     &messages,
@@ -1330,7 +1864,8 @@ mod tests {
         }
         mock.expect(b"ID\r", b"ID TH-D75\r");
         let mut radio = Radio::new(mock);
-        let band = poll_band(&mut radio, Band::A).await?;
+        let subscription = radio.monitor().pause();
+        let band = poll_band(&mut radio, Band::A, &subscription).await?.state;
         assert!(
             band.frequency.is_none()
                 && band.squelch.is_none()

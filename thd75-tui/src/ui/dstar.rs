@@ -83,10 +83,10 @@ fn render_actions(app: &App, frame: &mut Frame<'_>, area: Rect) {
         Line::from(" [r] Prepare reflector link URCALL"),
         Line::from(" [U] Prepare reflector unlink URCALL"),
         Line::from(" [u] Enter URCALL"),
-        Line::from(" [d] Show modem availability"),
+        Line::from(" [d] Show modem check instructions"),
         Line::from(""),
-        Line::from(" Modem monitoring requires a supported"),
-        Line::from(" Kenwood wire-configuration profile."),
+        Line::from(" In thd75-repl on an active Terminal"),
+        Line::from(" connection, use dstar start MYCALL."),
         Line::from(" No reflector connection is opened."),
     ];
     if let Some(image) = app.confirmed_image() {

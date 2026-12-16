@@ -21,14 +21,18 @@ Terminal dashboard with one retained radio task and one joined keyboard reader.
   live page before writing and commit the local snapshot only after verified
   completion. Keep the prior image and require refresh after uncertain writes.
   Do not restore blind full-image or raw-byte write commands.
-- The Kenwood MMDVM wire profile is unsupported. Preserve the pure
-  `UnsupportedProfile` refusal before Terminal entry or modem writes; never
-  substitute a generic firmware profile. D-STAR CAT preparation remains usable.
+- Keep D-STAR preparation in CAT. Direct users with an active Terminal
+  connection to the REPL for modem status. Showing availability must
+  never queue Terminal entry or a configuration write.
 - Use model `ALL`, `MIN`, `MAX` and checked constructors for setting domains.
   Unsupported stored values must remain visible or return an error, never be
   coerced into a menu value.
-- Direct frequency and persisted per-channel editing remain unavailable while
-  their model writers are quarantined. Do not claim a prepared reflector URCALL
+- Use verified UP/DW steps or the journaled, profile-checked direct VFO
+  APIs with AI off. Restore AI separately and reset the monitor subscription.
+  Never recover or discard a different journal from the preview.
+- Keep the KISS entry fix separate from automatic responses. Check freshness,
+  source and band again before the confirmed single RF report. Disable
+  automatic acknowledgements and query replies. Do not claim a prepared reflector URCALL
   was transmitted, a queued APRS message was sent, or an unknown FM state is Off.
 - Hardware-free tests use injected terminal operations, keyboard polling,
   scripted transports and temporary cache directories. No test may open a live

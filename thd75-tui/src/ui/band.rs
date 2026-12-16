@@ -15,8 +15,8 @@ use crate::app::{App, BandState, Pane};
 /// panes.
 pub(crate) fn render(app: &App, frame: &mut Frame<'_>, area: Rect, pane: Pane) {
     let (title, band) = match pane {
-        Pane::BandA => (" Band A ", &app.state.band_a),
-        Pane::BandB => (" Band B ", &app.state.band_b),
+        Pane::BandA => (" Band A  [f] MHz  [R] Restore ", &app.state.band_a),
+        Pane::BandB => (" Band B  [f] MHz  [R] Restore ", &app.state.band_b),
         _ => return,
     };
 
@@ -25,51 +25,55 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, area: Rect, pane: Pane) {
         .borders(Borders::ALL)
         .border_style(super::border_style(app, pane));
 
-    frame.render_widget(Paragraph::new(band_lines(band)).block(block), area);
+    frame.render_widget(
+        Paragraph::new(band_lines(band, area.width)).block(block),
+        area,
+    );
 }
 
 /// Show the latest observations, marking every missing value unavailable.
-fn band_lines(band: &BandState) -> Vec<Line<'static>> {
+fn band_lines(band: &BandState, width: u16) -> Vec<Line<'static>> {
     let freq = band.frequency.map_or_else(
         || "Unavailable".to_owned(),
         |frequency| format!("{:.6} MHz", frequency.as_mhz()),
     );
-    let freq_line = Line::from(Span::styled(
-        format!("  {freq}"),
-        Style::default()
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    ));
-
     let busy_span = match band.busy {
         Some(true) => Span::styled(" RX ", Style::default().fg(Color::Black).bg(Color::Green)),
         Some(false) => Span::raw("Idle"),
+        None if width < 38 => Span::styled("RX ?", Style::default().fg(Color::DarkGray)),
         None => Span::styled("RX: unavailable", Style::default().fg(Color::DarkGray)),
     };
+    let freq_line = Line::from(vec![
+        Span::styled(
+            format!(" {freq}  "),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        busy_span,
+    ]);
 
+    let missing = if width < 40 { "?" } else { "Unavailable" };
     let mode_line = Line::from(vec![
+        Span::raw(" "),
+        Span::styled(
+            band.squelch
+                .map_or_else(|| format!("SQ {missing}"), |level| level.to_string()),
+            Style::default().fg(Color::Yellow),
+        ),
         Span::styled(
             format!(
                 "  {}  ",
                 band.mode
-                    .map_or_else(|| "Unavailable".to_owned(), |mode| mode.to_string())
+                    .map_or_else(|| missing.to_owned(), |mode| mode.to_string())
             ),
             Style::default().fg(Color::Cyan),
         ),
         Span::styled("Pwr:", Style::default().fg(Color::DarkGray)),
         Span::styled(
-            band.power_level.map_or("Unavailable", power_label),
+            band.power_level.map_or(missing, power_label),
             Style::default().fg(Color::Yellow),
         ),
-        Span::raw("  "),
-        Span::styled("Sq:", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            band.squelch
-                .map_or_else(|| "Unavailable".to_owned(), |squelch| squelch.to_string()),
-            Style::default().fg(Color::Yellow),
-        ),
-        Span::raw("  "),
-        busy_span,
     ]);
 
     let s_meter_line = band.s_meter.map_or_else(

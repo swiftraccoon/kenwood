@@ -69,7 +69,11 @@ pub(crate) fn render_mcp(app: &App, frame: &mut Frame<'_>, list_area: Rect, deta
         detail_area,
         &rows,
         app.settings_mcp_index,
-        " Settings (MCP, verified updates) [Enter: toggle, +/-: adjust] ",
+        if app.offline {
+            " Settings (MCP, read-only) "
+        } else {
+            " Settings (MCP, verified updates) [Enter: toggle, +/-: adjust] "
+        },
     );
 }
 
@@ -96,7 +100,11 @@ fn render_settings_list(
         .border_style(super::border_style(app, Pane::Main));
 
     let detail_block = Block::default()
-        .title(" Radio Info (live) ")
+        .title(if app.offline {
+            " Offline "
+        } else {
+            " Radio Info (live) "
+        })
         .borders(Borders::ALL)
         .border_style(super::border_style(app, Pane::Detail));
 
@@ -136,7 +144,11 @@ fn render_settings_list(
                 }
 
                 let (val, color) = get_row_value(app, row);
-                let hint = if row.is_numeric() { " [+/-]" } else { "" };
+                let hint = if !app.offline && row.is_numeric() {
+                    " [+/-]"
+                } else {
+                    ""
+                };
                 let selected_marker = if idx == selected_index {
                     "\u{25b8} "
                 } else {
@@ -169,6 +181,12 @@ fn render_settings_list(
     );
 
     frame.render_stateful_widget(list, list_area, &mut list_state);
+
+    if app.offline {
+        let text = " Read-only MCP snapshot\n\n [j/k] Select a setting\n [c] Browse channels\n [m] Compare backups";
+        frame.render_widget(Paragraph::new(text).block(detail_block), detail_area);
+        return;
+    }
 
     // Right pane: live radio state from CAT commands (read-only display)
     let s = &app.state;
