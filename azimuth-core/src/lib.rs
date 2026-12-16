@@ -20,6 +20,7 @@ pub use automation::{
     SettingApplyPhase, SettingApplyReport, SettingChangeOutcome, SettingChangeResult,
     SettingReadResult, SettingValueRecord,
 };
+pub use backup::{BackupChannel, BackupKind, BackupReview, BackupReviewError, inspect_backup};
 pub use bluetooth_link::{
     BluetoothByteTransport, BluetoothDeviceDiscovery, BluetoothLinkError, BluetoothLinkTarget,
     BluetoothPairedDevice, discover_paired_bluetooth_devices,
@@ -30,6 +31,14 @@ pub use catalog::{
     SettingStorageTransform, SettingTextEncoding, SettingValue, SettingValueKind,
     SettingWritePolicy, decode_setting_display_value, encode_setting_display_value,
     setting_catalog, validate_setting_changes,
+};
+pub use changes::{ChangeDecision, ChangeDetails, ChangeKind, ChangeResult, PendingChange};
+pub use dashboard::{DashboardBand, DashboardPosition, DashboardSession, DashboardSnapshot};
+pub use editor::{
+    DirectoryCorrection, DirectoryDifference, DirectoryFields, DirectoryPlacement, DirectoryRow,
+    GroupLabel, GroupLabelDifference, MemoryBatch, MemoryBook, MemoryChoice, MemoryDifference,
+    MemoryField, MemoryForm, MemoryMove, MemoryOrder, MemoryPreview, MemorySelection,
+    RepeaterDirectory, memory_choices,
 };
 pub use identifiers::{IdentifierError, ScreenLeaseId, SettingSnapshotId};
 pub use if_dsp::{
@@ -42,26 +51,40 @@ pub use terminal_mode::{
     DvGatewayUsbRoutingOperation, DvGatewayUsbRoutingOutcome, DvGatewayUsbRoutingResult,
     RecoveryOperationFailure, validate_bluetooth_recovery_helper,
 };
-pub use transport::{ByteTransport, ByteTransportError};
+pub use transport::{ByteTransport, ByteTransportError, RadioConnection};
+pub use tuning::{VfoAction, VfoBand, VfoReport};
 
 #[forbid(unsafe_code)]
 mod aprs;
 #[forbid(unsafe_code)]
 mod automation;
 #[forbid(unsafe_code)]
+mod backup;
+#[forbid(unsafe_code)]
 mod bluetooth_link;
 #[forbid(unsafe_code)]
 mod catalog;
+#[forbid(unsafe_code)]
+mod changes;
+#[forbid(unsafe_code)]
+mod dashboard;
+#[forbid(unsafe_code)]
+mod editor;
 #[forbid(unsafe_code)]
 mod identifiers;
 #[forbid(unsafe_code)]
 mod if_dsp;
 #[forbid(unsafe_code)]
 mod if_dsp_radio;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod script;
 #[forbid(unsafe_code)]
 mod terminal_mode;
 #[forbid(unsafe_code)]
 mod transport;
+#[forbid(unsafe_code)]
+mod tuning;
 
 uniffi::setup_scaffolding!();
 

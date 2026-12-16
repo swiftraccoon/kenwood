@@ -30,6 +30,9 @@ use crate::aprs::{
     AprsOperationalSnapshot, AprsSessionConfig, AprsSessionStatus, AprsStartAuthority,
 };
 use crate::catalog::{SettingChange, SettingValue, build_patch_plan, validate_changes};
+use crate::changes::{self, ChangeDecision, ChangeFiles, ChangeKind, ChangeResult, PendingChange};
+use crate::dashboard::DashboardSession;
+use crate::editor::{MemoryBook, MemoryPreview, MemoryRequest};
 use crate::identifiers::{ScreenLeaseId, SettingSnapshotId};
 use crate::if_dsp_radio::{
     EngageIfDspError, IF_CENTER_HZ, SavedIfDspRadioState, engage_if_dsp_session,
@@ -41,6 +44,7 @@ use crate::terminal_mode::{
     recover_aprs_current_mode_over_cat,
 };
 use crate::transport::{ByteTransport, SwiftByteTransport};
+use crate::tuning::{VfoAction, VfoReport, VfoRequest, VfoState};
 
 /// Exact automation ABI record proved when a controller connects.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -410,6 +414,30 @@ pub enum SettingApplyPhase {
 /// Clear errors surfaced across the Swift boundary.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum AutomationError {
+    /// A pending change could not be inspected, restored or accepted.
+    #[error("Recovery file: {detail}")]
+    Journal {
+        /// Storage, verification or radio failure.
+        detail: String,
+    },
+    /// A live CAT dashboard request failed or blocked a conflicting operation.
+    #[error("Live dashboard: {detail}")]
+    Dashboard {
+        /// Failure or required action before retrying.
+        detail: String,
+    },
+    /// An invalid memory candidate, changed radio or failed page exchange.
+    #[error("Memory operation failed: {detail}")]
+    ChannelOperation {
+        /// Candidate validation error, channel conflict or transfer details.
+        detail: String,
+    },
+    /// An invalid frequency, incompatible radio state or failed VFO exchange.
+    #[error("VFO operation failed: {detail}")]
+    VfoOperation {
+        /// Validation, readback or radio error.
+        detail: String,
+    },
     /// USB transport setup or I/O failed.
     #[error("USB transport failed: {detail}")]
     UsbTransport {
@@ -597,6 +625,7 @@ pub enum AutomationError {
 /// screen lease, or interleave MCP writes with guarded input.
 #[derive(uniffi::Object)]
 pub struct AutomationController {
+    files: ChangeFiles,
     commands: mpsc::Sender<ControllerCommand>,
     abi: AutomationAbiRecord,
     aprs: Arc<Mutex<AprsActivityStore>>,
@@ -1010,6 +1039,132 @@ impl AutomationController {
         response.await.map_err(response_lost)?
     }
 
+    /// Run an exclusive CAT dashboard until [`DashboardSession::stop`].
+    ///
+    /// Create a fresh session and retain it to read [`DashboardSession::snapshot`].
+    /// The actor saves auto information, enabling it only when needed. It
+    /// refreshes both bands and radio status at startup and every 15 seconds.
+    /// Signal strength follows pushed squelch transitions. No BY or SM timer
+    /// runs. Screen leases expire. Competing operations are refused.
+    ///
+    /// Stopping, cancellation and shutdown let the actor finish any active
+    /// command and restore temporary auto information. Await completion before
+    /// reusing the controller. Shutdown skips automation requalification.
+    ///
+    /// # Errors
+    ///
+    /// Active APRS or IF capture refuses startup. Returns
+    /// [`AutomationError::Dashboard`] on a reused session or observation
+    /// failure. An unverified restoration closes the connection and reports
+    /// [`AutomationError::AutomationRestoration`].
+    pub async fn monitor_dashboard(
+        self: Arc<Self>,
+        session: Arc<DashboardSession>,
+    ) -> Result<(), AutomationError> {
+        session.claim()?;
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .send(ControllerCommand::Dashboard { session, reply })
+            .await
+            .map_err(|_| AutomationError::ControllerClosed)?;
+        response.await.map_err(response_lost)?
+    }
+
+    /// Inspect the authenticated radio's local recovery files without radio I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns a journal error if a file cannot be read and validated.
+    pub fn pending_changes(&self) -> Result<Vec<Arc<PendingChange>>, AutomationError> {
+        self.files.pending()
+    }
+
+    /// Resolve a reviewed journal. Keeping removes only the file. Restoration
+    /// checks the radio and current state and can restart the radio. Await
+    /// completion before issuing further operations.
+    ///
+    /// # Errors
+    ///
+    /// Returns a journal error for a changed file, wrong radio, unsupported
+    /// current state or failed recovery. APRS, IF and monitoring block this
+    /// command. Loss of automation closes the controller.
+    pub async fn resolve_change(
+        self: Arc<Self>,
+        change: Arc<PendingChange>,
+        decision: ChangeDecision,
+    ) -> Result<ChangeResult, AutomationError> {
+        change.verify(self.files.file(change.kind()))?;
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .send(ControllerCommand::Resolve {
+                change,
+                decision,
+                reply,
+            })
+            .await
+            .map_err(|_| AutomationError::ControllerClosed)?;
+        response.await.map_err(response_lost)?
+    }
+
+    /// Read all regular memories or apply the exact reviewed preview.
+    ///
+    /// Pass `None` for a sparse read. A preview binds the target serial and
+    /// the complete pages to compare before any write. Successful writes
+    /// return a book with a reverse preview for explicit rollback. Both
+    /// directions read back each changed page. The returned book retains
+    /// the original snapshot outside the reviewed slots.
+    ///
+    /// Wait for completion. Once queued, cancellation may leave changes on
+    /// the radio. A programming exit can restart the radio. Settings snapshots
+    /// and screen leases expire. No retry or rollback runs automatically.
+    ///
+    /// # Errors
+    ///
+    /// Refuses operations while IF capture or APRS owns the session. Returns
+    /// [`AutomationError::ChannelOperation`] for a changed serial, transfer
+    /// failure or stale page, and [`AutomationError::AutomationRestoration`]
+    /// if CAT cannot resume.
+    pub async fn program_memories(
+        self: Arc<Self>,
+        preview: Option<Arc<MemoryPreview>>,
+    ) -> Result<Arc<MemoryBook>, AutomationError> {
+        let request = MemoryRequest::checked(self.abi.radio_serial_number(), preview)?;
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .send(ControllerCommand::Memory { request, reply })
+            .await
+            .map_err(|_| AutomationError::ControllerClosed)?;
+        response.await.map_err(response_lost)?
+    }
+
+    /// Inspect, change or restore the selected VFO and report CAT counters.
+    ///
+    /// Direct changes journal the selected VFO before a write. The separate
+    /// Band B 223 MHz request permits USB programming. Restoration checks the
+    /// last changed record and radio identity with [`Radio::restore_direct_tune`].
+    /// Requalification invalidates prior screen leases. A change or restore
+    /// also retires the settings snapshot. The controller never changes bands
+    /// or packet mode to satisfy a request. Pending journals survive closing.
+    ///
+    /// Cancellation after queueing may leave a change in effect. The actor
+    /// completes accepted commands and requalifies automation before replying.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AutomationError::VfoOperation`] for invalid MHz, a missing or
+    /// stale restore point, an incompatible profile or radio failure. Active
+    /// IF capture and KISS refuse the command. Requalification errors close
+    /// the controller and report [`AutomationError::AutomationRestoration`].
+    pub async fn vfo(self: Arc<Self>, action: VfoAction) -> Result<VfoReport, AutomationError> {
+        let request = VfoRequest::try_from(action)?;
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .send(ControllerCommand::Vfo { request, reply })
+            .await
+            .map_err(|_| AutomationError::ControllerClosed)?;
+        response.await.map_err(response_lost)?
+    }
+
     /// Resolve authoritative live setting values in one sparse MCP session.
     ///
     /// `None` reads all non-blob settings. `Some(ids)` reads only those
@@ -1087,6 +1242,8 @@ impl AutomationController {
     /// CAT firmware identity `1.03.AZM`, patched hooks, complete V1.03.AZM runtime,
     /// ABI, aperture bounds, and stable metadata. It then runs the missing-snapshot
     /// refusal canary before returning the controller.
+    /// Pass an absolute private application support directory for the
+    /// serial-specific memory and tuning journals.
     ///
     /// # Errors
     ///
@@ -1094,7 +1251,16 @@ impl AutomationController {
     /// [`AutomationError::UsbTransport`] without a controller if any proof or I/O
     /// step fails.
     #[uniffi::constructor]
-    pub async fn connect(transport: Arc<dyn ByteTransport>) -> Result<Arc<Self>, AutomationError> {
+    pub async fn connect(
+        transport: Arc<dyn ByteTransport>,
+        recovery_directory: String,
+    ) -> Result<Arc<Self>, AutomationError> {
+        let directory = std::path::PathBuf::from(recovery_directory);
+        if !directory.is_absolute() {
+            return Err(changes::failure(
+                "Use a private application support directory.",
+            ));
+        }
         let (commands, receiver) = mpsc::channel(8);
         let (ready, readiness) = oneshot::channel();
         let aprs = Arc::new(Mutex::new(AprsActivityStore::default()));
@@ -1104,10 +1270,13 @@ impl AutomationController {
             receiver,
             ready,
             aprs.clone(),
+            directory.clone(),
         )));
 
         let abi = readiness.await.map_err(response_lost)??;
+        let serial = SerialNumber::new(abi.radio_serial_number()).map_err(changes::failure)?;
         Ok(Arc::new(Self {
+            files: ChangeFiles::new(&directory, &serial),
             commands,
             abi,
             aprs,
@@ -1119,6 +1288,23 @@ impl AutomationController {
 
 #[derive(Debug)]
 enum ControllerCommand {
+    Resolve {
+        change: Arc<PendingChange>,
+        decision: ChangeDecision,
+        reply: oneshot::Sender<Result<ChangeResult, AutomationError>>,
+    },
+    Dashboard {
+        session: Arc<DashboardSession>,
+        reply: oneshot::Sender<Result<(), AutomationError>>,
+    },
+    Memory {
+        request: MemoryRequest,
+        reply: oneshot::Sender<Result<Arc<MemoryBook>, AutomationError>>,
+    },
+    Vfo {
+        request: VfoRequest,
+        reply: oneshot::Sender<Result<VfoReport, AutomationError>>,
+    },
     Capture {
         reply: oneshot::Sender<Result<RemoteScreenFrame, AutomationError>>,
     },
@@ -1187,6 +1373,22 @@ enum ControllerCommand {
 
 #[derive(Debug)]
 enum ActorBreak {
+    Resolve {
+        change: Arc<PendingChange>,
+        reply: oneshot::Sender<Result<ChangeResult, AutomationError>>,
+    },
+    Dashboard {
+        session: Arc<DashboardSession>,
+        reply: oneshot::Sender<Result<(), AutomationError>>,
+    },
+    Memory {
+        request: MemoryRequest,
+        reply: oneshot::Sender<Result<Arc<MemoryBook>, AutomationError>>,
+    },
+    Vfo {
+        request: VfoRequest,
+        reply: oneshot::Sender<Result<VfoReport, AutomationError>>,
+    },
     ReadSettings {
         setting_ids: Option<Vec<String>>,
         reply: oneshot::Sender<Result<SettingReadResult, AutomationError>>,
@@ -1225,6 +1427,22 @@ enum ActorBreak {
 
 #[derive(Debug)]
 enum DeferredReply {
+    Resolve {
+        reply: oneshot::Sender<Result<ChangeResult, AutomationError>>,
+        result: Result<ChangeResult, AutomationError>,
+    },
+    Dashboard {
+        reply: oneshot::Sender<Result<(), AutomationError>>,
+        result: Result<(), AutomationError>,
+    },
+    Memory {
+        reply: oneshot::Sender<Result<Arc<MemoryBook>, AutomationError>>,
+        result: Result<Arc<MemoryBook>, AutomationError>,
+    },
+    Vfo {
+        reply: oneshot::Sender<Result<VfoReport, AutomationError>>,
+        result: Result<VfoReport, AutomationError>,
+    },
     Read {
         reply: oneshot::Sender<Result<SettingReadResult, AutomationError>>,
         result: SettingReadResult,
@@ -1246,6 +1464,10 @@ enum DeferredReply {
 impl DeferredReply {
     fn complete(self, aprs: &Mutex<AprsActivityStore>) {
         match self {
+            Self::Resolve { reply, result } => drop(reply.send(result)),
+            Self::Dashboard { reply, result } => drop(reply.send(result)),
+            Self::Memory { reply, result } => drop(reply.send(result)),
+            Self::Vfo { reply, result } => drop(reply.send(result)),
             Self::Read { reply, result } => {
                 drop(reply.send(Ok(result)));
             }
@@ -1276,6 +1498,46 @@ impl DeferredReply {
 
     fn fail(self, detail: String, aprs: &Mutex<AprsActivityStore>) {
         match self {
+            Self::Resolve { reply, result } => {
+                let detail = match result {
+                    Ok(outcome) => format!("Recovery verified ({outcome:?}). {detail}"),
+                    Err(error) => format!("{error}. {detail}"),
+                };
+                drop(reply.send(Err(AutomationError::AutomationRestoration {
+                    operation: "Recovery".to_owned(),
+                    detail,
+                })));
+            }
+            Self::Dashboard { reply, result } => {
+                let detail = match result {
+                    Ok(()) => detail,
+                    Err(error) => format!("{error}. {detail}"),
+                };
+                drop(reply.send(Err(AutomationError::AutomationRestoration {
+                    operation: "Live dashboard".to_owned(),
+                    detail,
+                })));
+            }
+            Self::Memory { reply, result } => {
+                let detail = match result {
+                    Ok(_) => format!("Memory transfer verified. {detail}"),
+                    Err(error) => format!("{error}. {detail}"),
+                };
+                drop(reply.send(Err(AutomationError::AutomationRestoration {
+                    operation: "Memory request".to_owned(),
+                    detail,
+                })));
+            }
+            Self::Vfo { reply, result } => {
+                let detail = match result {
+                    Ok(_) => detail,
+                    Err(error) => format!("{error}. Automation could not resume. {detail}"),
+                };
+                drop(reply.send(Err(AutomationError::AutomationRestoration {
+                    operation: "VFO request".to_owned(),
+                    detail,
+                })));
+            }
             Self::Read { reply, .. } => {
                 drop(reply.send(Err(AutomationError::AutomationRestoration {
                     operation: "setting read".to_owned(),
@@ -1614,9 +1876,20 @@ async fn run_controller(
     mut receiver: mpsc::Receiver<ControllerCommand>,
     ready: oneshot::Sender<Result<AutomationAbiRecord, AutomationError>>,
     aprs: Arc<Mutex<AprsActivityStore>>,
+    directory: std::path::PathBuf,
 ) {
     let mut radio = Radio::new(transport);
+    let serial = match verify_radio_serial_identity(&mut radio).await {
+        Ok(serial) => serial,
+        Err(detail) => {
+            drop(ready.send(Err(AutomationError::AutomationQualification { detail })));
+            drop(radio.disconnect().await);
+            return;
+        }
+    };
+    let files = ChangeFiles::new(&directory, &serial);
     let mut initial_ready = Some(ready);
+    let mut vfo = VfoState::default();
     let mut deferred_reply: Option<DeferredReply> = None;
     let mut settings_snapshot: Option<SettingsSnapshot> = None;
     let mut if_dsp_session: Option<ActiveIfDspSession> = None;
@@ -1634,15 +1907,9 @@ async fn run_controller(
         } else {
             Ok(())
         };
-        let initial_serial_identity = if initial_ready.is_some() {
-            verify_radio_serial_identity(&mut radio).await.map(Some)
-        } else {
-            Ok(None)
-        };
-        let qualification = match (cat_synchronization, &initial_serial_identity) {
-            (Ok(()), Ok(_)) => qualify_automation(&mut radio).await,
-            (Err(detail), _) => Err(detail),
-            (_, Err(detail)) => Err(detail.clone()),
+        let qualification = match cat_synchronization {
+            Ok(()) => qualify_automation(&mut radio).await,
+            Err(detail) => Err(detail),
         };
         let mut session = match qualification {
             Ok(session) => session,
@@ -1671,18 +1938,10 @@ async fn run_controller(
         };
 
         if let Some(reply) = initial_ready.take() {
-            let readiness = match initial_serial_identity {
-                Ok(Some(radio_serial_number)) => Ok(AutomationAbiRecord::qualified(
-                    session.abi(),
-                    radio_serial_number,
-                )),
-                Ok(None) => Err(AutomationError::AutomationQualification {
-                    detail: "CAT serial identity was not retained during initial qualification"
-                        .to_owned(),
-                }),
-                Err(detail) => Err(AutomationError::AutomationQualification { detail }),
-            };
-            drop(reply.send(readiness));
+            drop(reply.send(Ok(AutomationAbiRecord::qualified(
+                session.abi(),
+                serial.to_string(),
+            ))));
         }
         if let Some(reply) = deferred_reply.take() {
             reply.complete(&aprs);
@@ -1699,6 +1958,74 @@ async fn run_controller(
         .await;
 
         match reason {
+            ActorBreak::Dashboard { session, mut reply } => {
+                match dashboard_loop(&mut radio, &mut receiver, &session, &mut reply).await {
+                    DashboardExit::Resume(result) => {
+                        if matches!(result, Err(AutomationError::AutomationRestoration { .. })) {
+                            drop(radio.disconnect().await);
+                            drop(reply.send(result));
+                            return;
+                        }
+                        let pending = DeferredReply::Dashboard { reply, result };
+                        if radio.cat_recovery_required() {
+                            pending.fail("Reconnect before using the radio.".to_owned(), &aprs);
+                            drop(radio.disconnect().await);
+                            return;
+                        }
+                        deferred_reply = Some(pending);
+                    }
+                    DashboardExit::Close { shutdown, result } => {
+                        let closed =
+                            radio
+                                .disconnect()
+                                .await
+                                .map_err(|error| AutomationError::Shutdown {
+                                    detail: error.to_string(),
+                                });
+                        if let Some(shutdown) = shutdown {
+                            drop(shutdown.send(result.clone().and(closed)));
+                        }
+                        drop(reply.send(result));
+                        return;
+                    }
+                }
+            }
+            ActorBreak::Resolve { change, reply } => {
+                let result = change.restore(&mut radio).await;
+                if change.kind() == ChangeKind::Tuning {
+                    vfo = VfoState::default();
+                }
+                let pending = DeferredReply::Resolve { reply, result };
+                if radio.cat_recovery_required() {
+                    pending.fail("Reconnect before continuing.".to_owned(), &aprs);
+                    drop(radio.disconnect().await);
+                    return;
+                }
+                deferred_reply = Some(pending);
+            }
+            ActorBreak::Memory { request, reply } => {
+                let result = request.execute(&mut radio, &files.channels).await;
+                let pending = DeferredReply::Memory { reply, result };
+                if radio.cat_recovery_required() {
+                    pending.fail(
+                        "Restore the radio connection before continuing.".to_owned(),
+                        &aprs,
+                    );
+                    drop(radio.disconnect().await);
+                    return;
+                }
+                deferred_reply = Some(pending);
+            }
+            ActorBreak::Vfo { request, reply } => {
+                let result = vfo.execute(request, &mut radio, &files.tuning).await;
+                let pending = DeferredReply::Vfo { reply, result };
+                if radio.cat_recovery_required() {
+                    pending.fail("Reconnect before using the radio.".to_owned(), &aprs);
+                    drop(radio.disconnect().await);
+                    return;
+                }
+                deferred_reply = Some(pending);
+            }
             ActorBreak::ReadSettings { setting_ids, reply } => {
                 match read_settings(
                     &mut radio,
@@ -1958,11 +2285,11 @@ async fn qualify_automation(
 
 async fn verify_radio_serial_identity(
     radio: &mut Radio<SwiftByteTransport>,
-) -> Result<String, String> {
+) -> Result<SerialNumber, String> {
     radio
         .get_serial_information()
         .await
-        .map(|information| information.into_parts().0.to_string())
+        .map(|information| information.into_parts().0)
         .map_err(|error| format!("CAT serial identity failed: {error}"))
 }
 
@@ -2003,6 +2330,50 @@ async fn automation_loop(
     while let Some(command) = receiver.recv().await {
         let if_dsp_active = if_dsp_session.is_some();
         match command {
+            ControllerCommand::Resolve {
+                change,
+                decision,
+                reply,
+            } => {
+                if if_dsp_active {
+                    drop(reply.send(Err(AutomationError::IfDspModeActive)));
+                } else if !reply.is_closed() {
+                    if decision == ChangeDecision::Keep {
+                        drop(reply.send(change.discard()));
+                    } else {
+                        *settings_snapshot = None;
+                        return ActorBreak::Resolve { change, reply };
+                    }
+                }
+            }
+            ControllerCommand::Dashboard { session, reply } => {
+                if if_dsp_active {
+                    drop(reply.send(Err(AutomationError::IfDspModeActive)));
+                } else if !reply.is_closed() {
+                    return ActorBreak::Dashboard { session, reply };
+                }
+            }
+            ControllerCommand::Memory { request, reply } => {
+                if if_dsp_active {
+                    drop(reply.send(Err(AutomationError::IfDspModeActive)));
+                    continue;
+                }
+                if reply.is_closed() {
+                    continue;
+                }
+                *settings_snapshot = None;
+                return ActorBreak::Memory { request, reply };
+            }
+            ControllerCommand::Vfo { request, reply } => {
+                if if_dsp_active {
+                    drop(reply.send(Err(AutomationError::IfDspModeActive)));
+                    continue;
+                }
+                if !matches!(request, VfoRequest::Read) {
+                    *settings_snapshot = None;
+                }
+                return ActorBreak::Vfo { request, reply };
+            }
             ControllerCommand::Capture { reply } => {
                 if if_dsp_active {
                     drop(reply.send(Err(AutomationError::IfDspModeActive)));
@@ -2241,6 +2612,81 @@ async fn automation_loop(
     ActorBreak::SenderClosed
 }
 
+enum DashboardExit {
+    Resume(Result<(), AutomationError>),
+    Close {
+        shutdown: Option<oneshot::Sender<Result<(), AutomationError>>>,
+        result: Result<(), AutomationError>,
+    },
+}
+
+/// Keep the dashboard future alive through cancellation and shutdown. A
+/// cancelled idle read is safe, but an in-flight command must finish.
+async fn dashboard_loop<T: RadioTransport>(
+    radio: &mut Radio<T>,
+    receiver: &mut mpsc::Receiver<ControllerCommand>,
+    session: &DashboardSession,
+    reply: &mut oneshot::Sender<Result<(), AutomationError>>,
+) -> DashboardExit {
+    let run = session.run(radio);
+    tokio::pin!(run);
+    loop {
+        let command = tokio::select! {
+            result = &mut run => return DashboardExit::Resume(result),
+            () = reply.closed() => {
+                session.stop();
+                return DashboardExit::Resume(run.await);
+            }
+            command = receiver.recv() => command,
+        };
+        let Some(command) = command else {
+            session.stop();
+            return DashboardExit::Close {
+                shutdown: None,
+                result: run.await,
+            };
+        };
+        let detail = "Stop the live dashboard before using other radio controls.".to_owned();
+        let error = AutomationError::Dashboard {
+            detail: detail.clone(),
+        };
+        match command {
+            ControllerCommand::Shutdown { reply: shutdown } => {
+                session.stop();
+                return DashboardExit::Close {
+                    shutdown,
+                    result: run.await,
+                };
+            }
+            ControllerCommand::Dashboard { reply, .. } => drop(reply.send(Err(error))),
+            ControllerCommand::Resolve { reply, .. } => drop(reply.send(Err(error))),
+            ControllerCommand::Capture { reply } => drop(reply.send(Err(error))),
+            ControllerCommand::GuardedTap { reply, .. } => drop(reply.send(Err(error))),
+            ControllerCommand::Memory { reply, .. } => drop(reply.send(Err(error))),
+            ControllerCommand::Vfo { reply, .. } => drop(reply.send(Err(error))),
+            ControllerCommand::ReadSettings { reply, .. } => drop(reply.send(Err(error))),
+            ControllerCommand::ApplySettings { reply, .. } => drop(reply.send(Err(error))),
+            ControllerCommand::StartAprs { reply, .. } | ControllerCommand::StopAprs { reply } => {
+                drop(reply.send(Err(error)));
+            }
+            ControllerCommand::SendAprsMessage { reply, .. }
+            | ControllerCommand::SendAprsPosition { reply, .. } => drop(reply.send(Err(error))),
+            ControllerCommand::PrepareIfDsp { reply }
+            | ControllerCommand::RetuneIfDsp { reply, .. }
+            | ControllerCommand::RestoreIfDsp { reply } => drop(reply.send(Err(error))),
+            ControllerCommand::IfDspStatus { reply } => {
+                let _sent = reply.send(IfDspRadioStatus::inactive());
+            }
+            ControllerCommand::DisableDvGateway { reply, .. } => {
+                drop(reply.send(Err(DvGatewayCatDisableError::RadioQualification { detail })));
+            }
+            ControllerCommand::RecoverAprsCurrentMode { reply, .. } => drop(reply.send(Err(
+                AprsCurrentModeRecoveryError::RadioQualification { detail },
+            ))),
+        }
+    }
+}
+
 #[derive(Debug)]
 enum AprsBreak {
     Stop {
@@ -2295,6 +2741,18 @@ async fn aprs_loop(
                         drop(reply.send(Err(AutomationError::AprsModeActive)));
                     }
                     ControllerCommand::GuardedTap { reply, .. } => {
+                        drop(reply.send(Err(AutomationError::AprsModeActive)));
+                    }
+                    ControllerCommand::Dashboard { reply, .. } => {
+                        drop(reply.send(Err(AutomationError::AprsModeActive)));
+                    }
+                    ControllerCommand::Resolve { reply, .. } => {
+                        drop(reply.send(Err(AutomationError::AprsModeActive)));
+                    }
+                    ControllerCommand::Memory { reply, .. } => {
+                        drop(reply.send(Err(AutomationError::AprsModeActive)));
+                    }
+                    ControllerCommand::Vfo { reply, .. } => {
                         drop(reply.send(Err(AutomationError::AprsModeActive)));
                     }
                     ControllerCommand::ReadSettings { reply, .. } => {
@@ -3044,10 +3502,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dashboard_rejects_capture_and_restores_ai_on_cancel_or_shutdown() -> TestResult {
+        for close in [false, true] {
+            let mut mock = crate::dashboard::tests::until_stopped();
+            let session = DashboardSession::new();
+            let (mut reply, result) = oneshot::channel();
+            let mut waiting = Some(result);
+            let (commands, mut receiver) = mpsc::channel(1);
+            let mut radio = Radio::new(crate::script::Script(&mut mock));
+            let control = async {
+                while session.snapshot().is_none() {
+                    tokio::task::yield_now().await;
+                }
+                let (reply, capture) = oneshot::channel();
+                commands.send(ControllerCommand::Capture { reply }).await?;
+                assert!(matches!(
+                    capture.await?,
+                    Err(AutomationError::Dashboard { .. })
+                ));
+                if close {
+                    commands
+                        .send(ControllerCommand::Shutdown { reply: None })
+                        .await?;
+                } else {
+                    drop(waiting.take());
+                }
+                Ok::<(), Box<dyn std::error::Error>>(())
+            };
+            let (exit, requests) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(
+                    dashboard_loop(&mut radio, &mut receiver, &session, &mut reply),
+                    control
+                )
+            })
+            .await?;
+            requests?;
+            assert!(matches!(
+                (close, exit),
+                (true, DashboardExit::Close { result: Ok(()), .. })
+                    | (false, DashboardExit::Resume(Ok(())))
+            ));
+            mock.assert_complete();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vfo_restoration_failure_preserves_the_operation_error() -> TestResult {
+        let (commands, mut receiver) = mpsc::channel(1);
+        let controller = Arc::new(AutomationController {
+            commands,
+            files: ChangeFiles::new(&std::env::temp_dir(), &SerialNumber::new("SYN00001")?),
+            abi: AutomationAbiRecord::qualified(AutomationAbi::SUPPORTED, "SYN00001".to_owned()),
+            aprs: Arc::new(Mutex::new(AprsActivityStore::default())),
+            dv_gateway_disable_cancellation: Arc::new(RecoveryCancellation::default()),
+            aprs_current_mode_recovery_cancellation: Arc::new(RecoveryCancellation::default()),
+        });
+        let operation = controller.clone().vfo(VfoAction::Restore);
+        tokio::pin!(operation);
+        let command = tokio::select! {
+            command = receiver.recv() => command,
+            result = &mut operation => return Err(format!("early VFO reply {result:?}").into()),
+        };
+        let Some(ControllerCommand::Vfo {
+            request: VfoRequest::Restore,
+            reply,
+        }) = command
+        else {
+            return Err("expected a restore request".into());
+        };
+        let deferred = DeferredReply::Vfo {
+            reply,
+            result: Err(AutomationError::VfoOperation {
+                detail: "Readback mismatch".to_owned(),
+            }),
+        };
+        deferred.fail("No CAT response".to_owned(), &controller.aprs);
+        let result = operation.await;
+        assert!(
+            matches!(&result, Err(AutomationError::AutomationRestoration { detail, .. })
+                if detail.contains("Readback mismatch") && detail.contains("No CAT response")),
+            "{result:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn invalid_aprs_candidates_are_rejected_before_entering_the_actor_queue() -> TestResult {
         let (commands, mut receiver) = mpsc::channel(8);
         let controller = Arc::new(AutomationController {
             commands,
+            files: ChangeFiles::new(&std::env::temp_dir(), &SerialNumber::new("C3C10368")?),
             abi: AutomationAbiRecord::qualified(AutomationAbi::SUPPORTED, "C3C10368".to_owned()),
             aprs: Arc::new(Mutex::new(AprsActivityStore::default())),
             dv_gateway_disable_cancellation: Arc::new(RecoveryCancellation::default()),

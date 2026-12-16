@@ -2478,6 +2478,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ByteTransport for UnusedByteTransport {
+        fn connection(&self) -> crate::RadioConnection {
+            crate::RadioConnection::Unknown
+        }
+
         async fn write(&self, _bytes: Vec<u8>) -> Result<(), ByteTransportError> {
             Err(ByteTransportError::Platform {
                 message: "unused test transport was written".to_owned(),

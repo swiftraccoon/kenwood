@@ -11,6 +11,11 @@ proved USB serial identity. Rust owns the protocol stream and exposes:
 - exact CAT identity `1.03.AZM`, automation-runtime qualification, and a refusal
   canary before control starts;
 - authenticated 240x180 screen capture in RGB565LE and display-ready RGBA8888;
+- selected-band frequency reads, direct tuning with explicit restoration,
+  and a snapshot of CAT error, timeout and reconnect counters;
+- offline MCP and SD card channel review with shared-frequency flags;
+- sparse reads and guarded programming of regular memories, including
+  selected `RepeaterBook` imports, corrections and rollback;
 - one-use screen leases for guarded front-panel taps, followed by mandatory
   post-tap recapture;
 - all 400 MCP-D75 setting records from the authoritative generated
@@ -41,7 +46,109 @@ Stopping IF-DSP attempts to restore the saved radio state, and automation
 resumes only after that succeeds. APRS message transmission is a one-shot
 operation with no retry or acknowledgement correlation. IF-DSP retuning and
 frequency restoration use a bounded sequence of individually read-back-
-verified UP/DW steps; direct FO/FQ frequency writes remain quarantined.
+verified UP/DW steps.
+
+## Backup review and direct tuning
+
+`inspect_backup` decodes a raw MCP image or a complete `.d75` file in memory.
+Use `BackupKind::Configuration` for files named `.d75` so a truncated file
+cannot be mistaken for a raw image. A shared frequency means at least two
+programmed slots have the same receive frequency and mode. Check the shift,
+tone and group before deciding which channels to keep.
+
+```rust,no_run
+use azimuth_core::{BackupKind, inspect_backup};
+
+let image = std::fs::read("memory.bin")?;
+let review = inspect_backup(BackupKind::Image, image)?;
+for channel in review.channels.iter().filter(|row| row.shared_frequency) {
+    println!("{} {} {}", channel.number, channel.name, channel.signaling);
+}
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+`AutomationController::vfo` uses the connected interface reported by
+`ByteTransport::connection`. Use `VfoAction::Read` to see the selected band
+and its frequency, then `VfoAction::Tune` with that band and a decimal
+MHz value. The model checks the radio and full VFO record before and
+after any frequency write. It leaves the band, mode and auto-information
+settings alone. `VfoAction::Restore` checks the radio identity and last
+tuned record again. IF capture and APRS reserve the connection.
+
+Use the separate `VfoAction::TuneUsb223` and `VfoAction::RestoreUsb223`
+only after confirming USB programming. On K01 firmware `1.03.AZM` these
+operate on the selected Band B DV simplex VFO in single display with
+reverse off, 20 kHz steps and both frequencies from 223.000 to 223.060 MHz.
+The driver checks the battery and page 7, can temporarily select DV and
+verifies restoration of the saved mode. Keep a backup before using this
+operation. A USB reset can occur during both tuning and restoration.
+
+Each read samples the battery and returns cumulative counters, including
+monitor queue losses and last and maximum typed CAT exchange latency in
+microseconds. Poll only while CAT control is available. A read leaves
+auto information unchanged.
+
+## Live dashboard
+
+Pass a fresh `DashboardSession` to `AutomationController::monitor_dashboard`.
+Read `DashboardSession::snapshot` for the latest observations without issuing
+radio commands. The controller reads both frequencies, modes and squelch
+thresholds, display settings, battery, GPS settings, position source, packet
+mode and beacon control at startup and every 15 seconds. A refused field
+remains unavailable. With the receiver and PC output enabled, match the
+PC output interface to the control connection and select GGA and RMC.
+`DashboardSnapshot::gps_reports` counts valid reports even without a
+position. `DashboardSession::position` returns a decoded
+NMEA fix less than ten seconds old. The monitor never enables GPS output,
+selects sentences or sends position packets.
+
+The monitor uses auto-information pushes for updates. The squelch gate is
+unknown until a `BY` notification. An opening permits one `SM` sample, and a
+close clears the meter to S0. The monitor never polls either command.
+Call `DashboardSession::stop` and await the controller operation before
+resuming other controls. If auto information was off at startup, shutdown
+restores it before releasing the connection. Restoration failure closes
+the controller.
+
+## Regular memory programming
+
+Pass `None` to `AutomationController::program_memories` to read the flag,
+record and name pages covering slots 0 through 999, plus the 30 group
+labels in the same sparse transfer. `MemoryBook::memories`
+returns programmed slots. For a new channel use `MemoryBook::new_memory`
+and fill in the receive MHz. Present the permitted codes from
+`memory_choices` for each picker. Preview an edit, copy or deletion
+against the immutable snapshot. `MemoryBook::preview_batch` validates
+multiple edits, moves, swaps, sorting, duplicate removals, deletions and
+group renames. Include both `MemoryPreview::group_differences` and
+`MemoryPreview::differences` in a review.
+
+`MemoryBook::repeaters` takes an eleven-column UTF-8 `RepeaterBook` CSV.
+Map selected physical line numbers to empty slots for import. Corrections
+require unique FM matches by call and output. Select the input, specified
+tones or both per channel.
+
+Show `MemoryPreview::differences` and `MemoryPreview::write_count` before
+passing that same preview to `program_memories`. The actor checks the
+radio identity, compares all affected pages and verifies each write by
+readback. Review and apply the returned book's `rollback_preview` to undo
+the batch. The reverse preview requires the same radio and page contents.
+No rollback runs on disconnect. A partial failure can leave changes on
+the radio. Recover the connection before inspecting the journal.
+
+## Pending changes
+
+Give `AutomationController::connect` an absolute private directory. The
+controller stores one memory journal and one tuning journal per radio.
+A pending journal blocks a replacement of the same kind. It persists
+through a disconnect, fresh read or app restart. Present the details of
+each `AutomationController::pending_changes` entry before passing that
+entry to `AutomationController::resolve_change`. `ChangeDecision::Keep`
+removes only the local record. If `ChangeDetails::ready` is false,
+preflight stopped before a write and only removal is available.
+`ChangeDecision::Restore` checks the live
+radio and recorded states before reversing changes. A mismatched state
+requires inspection against a backup. Recovery never runs automatically.
 
 ## Setting change safety
 
@@ -167,8 +274,11 @@ struct CaptureCompletion {
     close: Result<(), AutomationError>,
 }
 
-async fn capture(transport: Arc<dyn ByteTransport>) -> Result<CaptureCompletion, AutomationError> {
-    let controller = AutomationController::connect(transport).await?;
+async fn capture(
+    transport: Arc<dyn ByteTransport>,
+    recovery_directory: String,
+) -> Result<CaptureCompletion, AutomationError> {
+    let controller = AutomationController::connect(transport, recovery_directory).await?;
     let capture = controller.clone().capture_screen().await;
     let close = controller.close().await;
     Ok(CaptureCompletion { capture, close })

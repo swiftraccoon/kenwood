@@ -25,6 +25,6 @@ cargo nextest run -p azimuth-core
 - Foreign configuration records are editable candidates. Validate the complete candidate before queueing work; retain checked identities, KISS timing values and route enums through execution.
 - Screen and settings tokens use checked nonzero foreign lifting. Controller tokens stop at exhaustion; never wrap or reuse a token. Exhausted APRS journal receipts use sequence zero and stay outside retained history.
 - `IfDspProcessor` accepts finite 48 kHz mono PCM within `-1..=1`; reject a complete invalid block before changing filter history or counters.
-- IF-DSP retuning steps with read-back-verified UP/DW; direct FO/FQ writes stay quarantined, as in `kenwood-thd75`.
+- IF-DSP retuning uses UP/DW with readback after each step. The model's `direct_tune` requires USB audio output and cannot be used during IF capture.
 - On macOS the native Bluetooth helper is the separately signed `AzimuthBluetoothHelper` beside the app executable (`bundled_bluetooth_helper_executable`), never `current_exe()`: a child of the sandboxed app may carry only the sandbox and inherit entitlements.
 - Lint divergence, forced by UniFFI scaffolding: no `unsafe_code` rule (hand-written source has no unsafe), no `unused_qualifications`, and `missing_const_for_fn` allowed. UniFFI gotchas are owned by `lodestar-core/AGENTS.md`.

@@ -1,4 +1,4 @@
-//! Adapter from Swift's USB byte stream to the TH-D75 transport trait.
+//! Adapter from Swift's USB or Bluetooth byte stream to the TH-D75 transport trait.
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -6,10 +6,21 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use kenwood_transport::{Transport, TransportError};
 
-/// Error returned by the Swift USB implementation.
+/// Physical interface of the open transport, independent of CAT identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum RadioConnection {
+    /// No identified open serial interface.
+    Unknown,
+    /// The selected USB serial interface.
+    Usb,
+    /// The selected Bluetooth serial service.
+    Bluetooth,
+}
+
+/// Error returned by the Swift serial transport.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum ByteTransportError {
-    /// A platform USB operation failed.
+    /// A platform serial operation failed.
     #[error("{message}")]
     Platform {
         /// Human-readable platform error with enough detail for diagnostics.
@@ -39,16 +50,19 @@ pub enum ByteTransportError {
 #[uniffi::export(rust, foreign)]
 #[async_trait]
 pub trait ByteTransport: Send + Sync + std::fmt::Debug {
-    /// Write every byte to the radio's USB CDC stream.
+    /// Identify the selected physical interface. Unknown links cannot tune directly.
+    fn connection(&self) -> RadioConnection;
+
+    /// Write every byte to the radio's selected serial stream.
     async fn write(&self, bytes: Vec<u8>) -> Result<(), ByteTransportError>;
 
-    /// Read no more than `max_length` bytes from the USB CDC stream.
+    /// Read no more than `max_length` bytes from the selected serial stream.
     async fn read(&self, max_length: u32) -> Result<Vec<u8>, ByteTransportError>;
 
-    /// Close the current USB connection.
+    /// Close the current connection.
     async fn close(&self) -> Result<(), ByteTransportError>;
 
-    /// Reopen the same USB device after the radio re-enumerates.
+    /// Reopen the same serial endpoint after a radio restart.
     async fn reopen(&self) -> Result<(), ByteTransportError>;
 
     /// Set the CDC baud rate used by the current radio mode.
@@ -92,6 +106,14 @@ impl std::fmt::Debug for SwiftByteTransport {
 }
 
 impl Transport for SwiftByteTransport {
+    fn uses_usb_serial(&self) -> bool {
+        self.inner.connection() == RadioConnection::Usb
+    }
+
+    fn uses_bluetooth(&self) -> bool {
+        self.inner.connection() == RadioConnection::Bluetooth
+    }
+
     async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
         if data.is_empty() {
             return Ok(());
@@ -157,6 +179,7 @@ mod tests {
 
     #[derive(Debug)]
     struct TestTransport {
+        kind: RadioConnection,
         reads: Mutex<VecDeque<Vec<u8>>>,
         writes: Mutex<Vec<Vec<u8>>>,
     }
@@ -164,6 +187,7 @@ mod tests {
     impl TestTransport {
         fn new(reads: Vec<Vec<u8>>) -> Self {
             Self {
+                kind: RadioConnection::Unknown,
                 reads: Mutex::new(reads.into()),
                 writes: Mutex::new(Vec::new()),
             }
@@ -172,6 +196,10 @@ mod tests {
 
     #[async_trait]
     impl ByteTransport for TestTransport {
+        fn connection(&self) -> RadioConnection {
+            self.kind
+        }
+
         async fn write(&self, bytes: Vec<u8>) -> Result<(), ByteTransportError> {
             self.writes
                 .lock()
@@ -203,6 +231,23 @@ mod tests {
 
         fn set_baud_rate(&self, _baud: u32) -> Result<(), ByteTransportError> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn adapter_classifies_only_the_selected_interface() {
+        for (kind, usb, bluetooth) in [
+            (RadioConnection::Unknown, false, false),
+            (RadioConnection::Usb, true, false),
+            (RadioConnection::Bluetooth, false, true),
+        ] {
+            let transport = TestTransport {
+                kind,
+                ..TestTransport::new(Vec::new())
+            };
+            let adapter = SwiftByteTransport::new(Arc::new(transport));
+            assert_eq!(adapter.uses_usb_serial(), usb);
+            assert_eq!(adapter.uses_bluetooth(), bluetooth);
         }
     }
 
