@@ -212,7 +212,7 @@ fn mock_modify_page_sequence(
     original: &[u8; 256],
     expected: &[u8; 256],
 ) -> Result<(), BoxErr> {
-    mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+    mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
     let read_cmd = programming::build_read_command(programming::McpPage::new(page)?);
     mock.expect(&read_cmd, &build_w_response(page, original)?);
     mock.expect(&[programming::ACK], &[programming::ACK]);

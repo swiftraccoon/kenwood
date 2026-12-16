@@ -37,6 +37,76 @@ fn entry(
 }
 
 #[test]
+fn page_changes_include_hidden_vfo_bytes_and_read_only_pages() -> TestResult {
+    let original = blank_image()?;
+    let mut current = original.clone();
+    assert_eq!(original.page_changes(&current).count(), 0);
+    current.write_region(0x639, &[0x40])?;
+    assert!(
+        original.menu_changes(&current)?.is_empty(),
+        "saved VFO outside the menu"
+    );
+    assert!(
+        original.channel_changes(&current)?.is_empty(),
+        "regular channels unchanged"
+    );
+    assert_eq!(original.backup_delta(&current)?.pages, 1);
+    current.write_region(0x6ff, &[0x12, 0x34])?;
+    *current
+        .as_raw_mut()
+        .last_mut()
+        .ok_or("missing factory page")? = 1;
+    let changes: Vec<_> = original
+        .page_changes(&current)
+        .map(|change| {
+            (
+                change.page().as_raw(),
+                change.first_offset(),
+                change.changed_bytes(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            (6, 0x639, 2),
+            (7, 0x700, 1),
+            (McpPage::MAX, TOTAL_SIZE - 1, 1)
+        ]
+    );
+    assert!(
+        current
+            .page_changes(&original)
+            .eq(original.page_changes(&current)),
+        "symmetric page summary"
+    );
+    Ok(())
+}
+
+#[test]
+fn backup_extension_requires_a_complete_configuration() -> TestResult {
+    use crate::sdcard::config::{ConfigFileModel, ConfigHeader};
+
+    let raw = blank_image()?;
+    let header = ConfigHeader::new(ConfigFileModel::ThD75A, [0; 4]);
+    let mut sd = RadioConfig::new(header, raw.clone())?.to_bytes();
+    let binary = Path::new("memory.bin");
+    let config = Path::new("saved.D75");
+    let from_raw = MemoryImage::from_backup_bytes(binary, raw.clone().into_raw())?;
+    assert_eq!(from_raw.as_raw(), raw.as_raw());
+    for path in [binary, config] {
+        let decoded = MemoryImage::from_backup_bytes(path, sd.clone())?;
+        assert_eq!(decoded.as_raw(), raw.as_raw());
+    }
+    sd.truncate(TOTAL_SIZE);
+    assert!(
+        MemoryImage::from_backup_bytes(config, sd).is_err(),
+        "truncated SD file"
+    );
+    Ok(())
+}
+
+#[test]
 fn backup_changes_retain_full_records_and_skip_unused_bytes() -> TestResult {
     let mut first = blank_image()?;
     let original = entry(0, "Park", 145_000_000, ChannelMode::Fm, 0)?;
@@ -175,6 +245,51 @@ fn backup_diff_and_plan_preserve_unselected_bits_and_off_menu_values() -> TestRe
         ),
         "{result:?}"
     );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn selective_restore_round_trip_verifies_each_page_and_retains_identity() -> TestResult {
+    let field = menu_field("radio.Beep").ok_or("beep field")?;
+    let page = WritableMcpPage::new(0x10)?;
+    let mut original = [0; PAGE_SIZE];
+    original[0x72] = 3;
+    let mut changed = original;
+    changed[0x71] = 1;
+    let read = programming::build_read_command(page.page());
+    let mut mock = MockTransport::new();
+    mock.expect(b"AE\r", b"AE SYN00001,K01\r");
+    for (before, after) in [(&original, &changed), (&changed, &original)] {
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"FV\r", b"FV 1.03.AZM\r");
+        mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
+        mock.expect(&read, programming::build_write_command(page, before));
+        mock.expect(&[programming::ACK], &[programming::ACK]);
+        let write = programming::build_write_command(page, after);
+        mock.expect(&write, &[programming::ACK]);
+        mock.expect(&read, &write);
+        mock.expect(&[programming::ACK], &[programming::ACK]);
+        mock.expect(&[programming::EXIT], &[programming::ACK]);
+        mock.expect_reopen(Ok(()));
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"AE\r", b"AE SYN00001,K01\r");
+    }
+    let mut radio = Radio::new(mock);
+    let _identity = radio.get_serial_information().await?;
+    let mut image = blank_image()?;
+    image.write_region(0x1000, &original)?;
+    let mut backup = image.clone();
+    backup.write_region(0x1071, &[1, 6])?;
+    let initial = image.clone();
+    for source in [&backup, &initial] {
+        let snapshot = image.menu_snapshot(&[field])?;
+        let plan = MenuRestore::plan(&snapshot, source, &[field])?;
+        image.apply_menu_patches(plan.patches())?;
+        assert_eq!(plan.apply(&mut radio).await?, [page]);
+    }
+    assert_eq!(image.as_raw(), initial.as_raw());
+    radio.transport.assert_complete();
+    radio.transport.assert_reopen_script_complete();
     Ok(())
 }
 

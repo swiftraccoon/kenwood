@@ -40,11 +40,14 @@ pub use settings::{SettingsAccess, SettingsValueError, SettingsWriter};
 
 pub mod aprs;
 pub mod backup;
+pub mod channel_plan;
 pub mod channels;
 pub mod dstar;
 pub mod gps;
 pub mod menu_fields;
 mod menu_patch;
+pub mod profiles;
+pub mod repeaterbook;
 pub mod schema;
 pub mod settings;
 

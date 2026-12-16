@@ -82,14 +82,10 @@ async fn monitor(
     let enabled = radio.get_auto_info().await?;
     println!("Connected to {}. Press Ctrl+C to stop.", info.model);
     let result = listen(radio.monitor(), enabled, stop).await;
-    if !enabled {
-        if radio.cat_recovery_required() {
-            eprintln!("CAT recovery required. Check auto-information after reconnecting.");
-        } else if let Err(error) = radio.set_auto_info(false).await {
-            eprintln!("Could not restore auto-information: {error}");
-            result?;
-            return Err(error.into());
-        }
+    if !enabled && let Err(error) = radio.disable_auto_info_after_monitor().await {
+        eprintln!("Could not restore auto-information: {error}");
+        result?;
+        return Err(error.into());
     }
     result
 }

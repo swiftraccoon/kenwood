@@ -60,9 +60,39 @@ pub enum MonitorEvent {
 #[derive(Debug)]
 pub struct CatMonitor<'a, T: Transport> {
     radio: &'a mut Radio<T>,
+    subscription: MonitorSubscription,
+}
+
+/// A paused [`CatMonitor`] with its queue, last observations and pending meter reads.
+///
+/// Commands on the radio continue to queue notifications. No reads run in
+/// the background. Resume with [`Radio::resume_monitor`] or drop to unsubscribe.
+#[derive(Debug)]
+pub struct MonitorSubscription {
     notifications: Receiver<Response>,
     state: StateMonitor,
     pending: HashSet<Band>,
+    reconnects: u64,
+}
+
+impl MonitorSubscription {
+    /// Count notifications published since the last delivery, including
+    /// any overwritten entries the next lag event will report as missed.
+    ///
+    /// Record this after a command to distinguish notifications received
+    /// before its reply from later updates. Each notification consumes one
+    /// entry and a lag event skips its reported number of entries.
+    #[must_use]
+    pub fn queued_notifications(&self) -> usize {
+        self.notifications.len()
+    }
+
+    /// Latest observation at the time of the pause. Queued updates take
+    /// effect when the resumed monitor delivers them.
+    #[must_use]
+    pub const fn band(&self, band: Band) -> &BandState {
+        self.state.band(band)
+    }
 }
 
 impl<T: Transport> Radio<T> {
@@ -73,11 +103,72 @@ impl<T: Transport> Radio<T> {
     /// No background task runs when the monitor is idle.
     pub fn monitor(&mut self) -> CatMonitor<'_, T> {
         CatMonitor {
-            notifications: self.subscribe(),
+            subscription: MonitorSubscription {
+                notifications: self.subscribe(),
+                state: StateMonitor::new(),
+                pending: HashSet::new(),
+                reconnects: self.health.reconnects,
+            },
             radio: self,
-            state: StateMonitor::new(),
-            pending: HashSet::new(),
         }
+    }
+
+    /// Resume delivery after commands issued during a [pause](CatMonitor::pause).
+    ///
+    /// A different notification channel or a reconnect attempt starts a
+    /// fresh monitor, discarding stale events and pending meter reads.
+    /// Drop a subscription when leaving CAT or changing streaming settings.
+    /// If commands overran the queue, the next event reports the gap.
+    pub fn resume_monitor(&mut self, subscription: MonitorSubscription) -> CatMonitor<'_, T> {
+        if subscription.reconnects != self.health.reconnects
+            || !subscription.notifications.same_channel(&self.subscribe())
+        {
+            return self.monitor();
+        }
+        CatMonitor {
+            radio: self,
+            subscription,
+        }
+    }
+
+    /// Restore a previously disabled auto-information setting after monitoring.
+    ///
+    /// Call this only if auto-information was off before the monitor started.
+    /// Finish any partial idle frame within one command timeout. If this
+    /// fails or a failed CAT exchange already requires recovery, reopen once
+    /// and verify the model and retained serial identity. The first setting
+    /// sent after that proof is `AI 0`. Cached streaming settings are not
+    /// replayed. A failed disable command is never retried.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::RecoveryIdentityRequired`] if recovery is needed
+    /// without a prior [`Radio::get_serial_information`] read. Propagates
+    /// transport, identity, protocol state and [`Radio::set_auto_info`]
+    /// errors. An error can leave auto-information enabled.
+    pub async fn disable_auto_info_after_monitor(&mut self) -> Result<(), Error> {
+        if self.mcp_phase != McpPhase::Inactive {
+            return Err(Error::McpInterrupted);
+        }
+        self.require_unpoisoned_gm_stream()?;
+        if self.cat_state == CatState::Ready
+            && !self.desynced
+            && let Err(error) = self.finish_idle_frames().await
+        {
+            tracing::debug!(%error, "idle frame incomplete at monitor shutdown");
+        }
+        let recovering = self.cat_state == CatState::RecoveryRequired;
+        if recovering {
+            if self.serial_information.is_none() {
+                return Err(Error::RecoveryIdentityRequired);
+            }
+            self.reopen_and_identify().await?;
+        }
+        self.set_auto_info(false).await?;
+        if recovering {
+            self.health.restored = self.health.restored.saturating_add(1);
+        }
+        Ok(())
     }
 
     /// A frame that began before dispatch cannot answer the new command.
@@ -103,6 +194,9 @@ impl<T: Transport> Radio<T> {
 
     fn publish_buffered(&mut self) -> bool {
         while let Some(frame) = self.codec.next_frame() {
+            if self.live_gps.consume(&frame) {
+                continue;
+            }
             match protocol::parse(&frame) {
                 Ok(response) => {
                     drop(self.notifications.send(response));
@@ -131,10 +225,24 @@ impl<T: Transport> Radio<T> {
 }
 
 impl<T: Transport> CatMonitor<'_, T> {
+    /// Read the latest unexpired GPS fix without starting another CAT read.
+    /// Poll [`Self::next_event`] to consume NMEA between notifications.
+    #[must_use]
+    pub fn live_gps_fix(&self) -> Option<super::live_gps::LiveGpsFix> {
+        self.radio.live_gps_fix()
+    }
+
+    /// Release the radio for commands while retaining the subscription.
+    /// This performs no I/O and leaves the auto-information setting unchanged.
+    #[must_use]
+    pub fn pause(self) -> MonitorSubscription {
+        self.subscription
+    }
+
     /// Latest observed state for this band. A gap resets all fields to unknown.
     #[must_use]
     pub const fn band(&self, band: Band) -> &BandState {
-        self.state.band(band)
+        self.subscription.band(band)
     }
 
     /// Enable auto-information while retaining notifications that arrive
@@ -171,15 +279,15 @@ impl<T: Transport> CatMonitor<'_, T> {
         }
         self.radio.require_cat_ready()?;
         loop {
-            match self.notifications.try_recv() {
+            match self.subscription.notifications.try_recv() {
                 Ok(response) => {
-                    let change = self.state.apply(&response);
+                    let change = self.subscription.state.apply(&response);
                     match change {
                         Some(StateChange::BecameBusy { band }) => {
-                            let _new = self.pending.insert(band);
+                            let _new = self.subscription.pending.insert(band);
                         }
                         Some(StateChange::BecameIdle { band } | StateChange::SMeter { band }) => {
-                            let _removed = self.pending.remove(&band);
+                            let _removed = self.subscription.pending.remove(&band);
                         }
                         _ => {}
                     }
@@ -187,8 +295,8 @@ impl<T: Transport> CatMonitor<'_, T> {
                 }
                 Err(TryRecvError::Lagged(missed)) => {
                     self.radio.health.record_lag(missed);
-                    self.state = StateMonitor::new();
-                    self.pending.clear();
+                    self.subscription.state = StateMonitor::new();
+                    self.subscription.pending.clear();
                     return Ok(MonitorEvent::Lagged { missed });
                 }
                 Err(TryRecvError::Closed) => unreachable!("the borrowed radio owns the sender"),
@@ -214,14 +322,17 @@ impl<T: Transport> CatMonitor<'_, T> {
     /// Writing and reading each have one command timeout. Cancellation
     /// after the write begins blocks CAT until recovery.
     pub async fn sample_pending(&mut self) -> Result<(), Error> {
-        if self.pending.is_empty()
-            || !self.notifications.is_empty()
+        if self.subscription.pending.is_empty()
+            || !self.subscription.notifications.is_empty()
             || self.radio.publish_buffered()
             || !self.radio.codec.is_empty()
         {
             return Ok(());
         }
-        if let Some(band) = Band::ALL.into_iter().find(|band| self.pending.remove(band)) {
+        if let Some(band) = Band::ALL
+            .into_iter()
+            .find(|band| self.subscription.pending.remove(band))
+        {
             let level = self.radio.get_smeter(band).await?;
             drop(
                 self.radio
@@ -245,6 +356,123 @@ mod tests {
     use crate::types::SMeterReading;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_reopens_on_a_truncated_push_without_replaying_streaming() -> TestResult {
+        for same_radio in [true, false] {
+            let mut mock = MockTransport::new();
+            mock.expect(b"AE\r", b"AE SYN00001,K01\r");
+            mock.expect(b"AI 1\r", b"AI 1\rBY 1,");
+            mock.pend_when_empty();
+            mock.expect_reopen(Ok(()));
+            mock.expect(b"ID\r", b"ID TH-D75\r");
+            if same_radio {
+                mock.expect(b"AE\r", b"AE SYN00001,K01\r");
+                mock.expect(b"AI 0\r", b"AI 0\r");
+            } else {
+                mock.expect(b"AE\r", b"AE SYN00002,K01\r");
+            }
+            let mut radio = Radio::new(mock);
+            let _identity = radio.get_serial_information().await?;
+            radio.monitor().enable_auto_info().await?;
+            let result = radio.disable_auto_info_after_monitor().await;
+            if same_radio {
+                result?;
+                assert!(
+                    !radio.auto_info_enabled,
+                    "temporary setting must be cleared"
+                );
+                assert_eq!(radio.link_health().restored, 1);
+            } else {
+                assert!(
+                    matches!(result, Err(Error::RadioIdentityMismatch { .. })),
+                    "{result:?}"
+                );
+                assert!(
+                    radio.cat_recovery_required(),
+                    "unverified link must stay blocked"
+                );
+                assert_eq!(radio.link_health().restored, 0);
+            }
+            radio.transport.assert_complete();
+            radio.transport.assert_reopen_script_complete();
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_requires_prior_identity_after_link_loss() {
+        let mut mock = MockTransport::new();
+        mock.queue_read(b"");
+        let mut radio = Radio::new(mock);
+        let event = radio.monitor().next_event().await;
+        assert!(event.is_err(), "{event:?}");
+        let result = radio.disable_auto_info_after_monitor().await;
+        assert!(
+            matches!(result, Err(Error::RecoveryIdentityRequired)),
+            "{result:?}"
+        );
+        assert!(
+            radio.transport.writes().is_empty(),
+            "no identity for recovery"
+        );
+        radio.transport.assert_complete();
+        radio.transport.assert_reopen_script_complete();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pause_retains_updates_and_pending_samples_across_commands() -> TestResult {
+        let mut mock = MockTransport::new();
+        mock.queue_read(b"BY 1,1\r");
+        mock.expect(b"ID\r", b"BY 0,0\rID TH-D75\r");
+        mock.expect(b"SM 1\r", b"SM 1,0003\r");
+        let mut radio = Radio::new(mock);
+        let mut monitor = radio.monitor();
+        let _opening = monitor.next_event().await?;
+        let paused = monitor.pause();
+        assert_eq!(paused.band(Band::B).busy, Some(true));
+        assert_eq!(paused.queued_notifications(), 0);
+        let _model = radio.identify().await?;
+        assert_eq!(paused.queued_notifications(), 1);
+        let mut monitor = radio.resume_monitor(paused);
+        monitor.sample_pending().await?;
+        let _close = monitor.next_event().await?;
+        assert_eq!(monitor.band(Band::A).busy, Some(false));
+        monitor.sample_pending().await?;
+        let _sample = monitor.next_event().await?;
+        assert_eq!(monitor.band(Band::B).s_meter, Some(SMeterReading::new(3)?));
+        radio.transport.assert_complete();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pause_discards_observations_on_other_radios_and_reconnects() -> TestResult {
+        for same_radio in [false, true] {
+            let mut mock = MockTransport::new();
+            mock.queue_read(b"BY 1,1\r");
+            if same_radio {
+                mock.expect_reopen(Ok(()));
+                mock.expect(b"ID\r", b"ID TH-D75\r");
+            }
+            let mut first = Radio::new(mock);
+            let mut other = Radio::new(MockTransport::new());
+            let mut monitor = first.monitor();
+            let _opening = monitor.next_event().await?;
+            let paused = monitor.pause();
+            let radio = if same_radio {
+                first.reconnect().await?;
+                &mut first
+            } else {
+                &mut other
+            };
+            let mut resumed = radio.resume_monitor(paused);
+            assert_eq!(resumed.band(Band::B), &BandState::default());
+            resumed.sample_pending().await?;
+            first.transport.assert_complete();
+            other.transport.assert_complete();
+        }
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn handoff_routes_buffered_and_partial_frequency_before_command() -> TestResult {
@@ -391,6 +619,9 @@ mod tests {
         assert_eq!(monitor.band(Band::A).busy, Some(true));
         assert_eq!(monitor.band(Band::B).busy, Some(false));
         monitor.enable_auto_info().await?;
+        let paused = monitor.pause();
+        assert_eq!(paused.queued_notifications(), 65);
+        let mut monitor = radio.resume_monitor(paused);
         let gap = monitor.next_event().await?;
         assert!(matches!(gap, MonitorEvent::Lagged { missed: 1 }), "{gap:?}");
         for band in Band::ALL {

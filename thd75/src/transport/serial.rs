@@ -8,10 +8,15 @@
 //! identity through [`crate::Radio::identify`] before control.
 //!
 //! Byte I/O and descriptor ownership belong to `kenwood-transport`. This
-//! wrapper retains the selected path, line preset and USB identity so a reopen
-//! cannot silently choose another enumerated radio.
+//! wrapper retains the selected path, line preset and USB identity. On Linux
+//! a direct `/dev/ttyACM*` endpoint without a USB serial number follows its
+//! canonical USB interface in sysfs across tty renumbering. A different
+//! radio can occupy the same socket. Read [`crate::Radio::get_serial_information`]
+//! before a reconnect to check the radio's serial and model code on return.
 
 use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use kenwood_transport::serial::{
     CloseMode, FlowControl, LineState, SerialOptions, SerialTransport as SerialEndpoint,
@@ -22,6 +27,16 @@ use kenwood_transport::{Transport, TransportError};
 const BT_BAUD: NonZeroU32 = NonZeroU32::new(9600).unwrap();
 
 /// Serial port transport for USB CDC ACM and Bluetooth SPP connections.
+///
+/// On Linux a newly authorized TH-D75 USB CDC interface can lose the
+/// first identity query on firmware `1.03.AZM`. If the first write on
+/// a newly opened USB endpoint with a unique reopen identity is `ID\r`,
+/// the transport waits 200 ms, closes for 500 ms and reopens the same
+/// USB interface before sending the query once. Include these delays in
+/// the write timeout. This preparation applies only before the first I/O. An
+/// explicit reopen uses the caller's existing recovery procedure.
+/// A shared serial number keeps the selected descriptor open for the
+/// first query and prevents later identity-based reopens.
 ///
 /// Port naming by platform:
 /// - Linux: `/dev/ttyACM*` (USB), `/dev/rfcomm*` (BT)
@@ -43,30 +58,66 @@ pub struct SerialTransport {
     /// Stable USB identity captured from enumeration. Reopen uses this
     /// instead of selecting the first radio with the same VID/PID.
     usb_identity: Option<UsbReopenIdentity>,
+    /// Linux USB startup applies only before a fresh connection carries data.
+    first_usb_write: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct UsbReopenIdentity {
-    serial_number: Option<String>,
-    alias_key: String,
-    serial_unique_at_open: bool,
-    stable_path_anchor: Option<String>,
+enum UsbReopenIdentity {
+    SerialNumber {
+        number: String,
+        unique_at_open: bool,
+    },
+    StablePath(String),
+    Node(UsbNode),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UsbNode {
+    Alias(String),
+    Interface(PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct UsbCandidate {
     path: String,
     serial_number: Option<String>,
+    node: Option<UsbNode>,
+}
+
+/// The tty index can change on USB reset or be reused by another radio.
+/// If sysfs cannot identify an ACM interface, keep the candidate available
+/// only for selection by serial number or an explicit stable path.
+fn usb_node(path: &str, tty_class: Option<&Path>) -> Option<UsbNode> {
+    let device = Path::new(path);
+    if let Some(root) = tty_class
+        && device.parent() == Some(Path::new("/dev"))
+        && let Some(name) = device.file_name()?.to_str()
+        && name.starts_with("ttyACM")
+    {
+        return root
+            .join(name)
+            .join("device")
+            .canonicalize()
+            .ok()
+            .map(UsbNode::Interface);
+    }
+    Some(UsbNode::Alias(usb_alias_key(path)))
 }
 
 fn usb_candidates(discovered: &[tokio_serial::SerialPortInfo]) -> Vec<UsbCandidate> {
+    let tty_class = cfg!(target_os = "linux").then_some(Path::new("/sys/class/tty"));
     discovered
         .iter()
         .filter_map(|port| {
             if let tokio_serial::SerialPortType::UsbPort(info) = &port.port_type {
                 Some(UsbCandidate {
+                    node: usb_node(&port.port_name, tty_class),
                     path: port.port_name.clone(),
-                    serial_number: info.serial_number.clone(),
+                    serial_number: info
+                        .serial_number
+                        .clone()
+                        .filter(|number| !number.is_empty()),
                 })
             } else {
                 None
@@ -101,25 +152,49 @@ fn capture_usb_identity(
                 .iter()
                 .find(|candidate| same_serial_endpoint(&candidate.path, selected_path))
         })?;
-    let serial_unique_at_open = selected
-        .serial_number
-        .as_deref()
-        .is_none_or(|serial_number| {
-            let mut alias_keys = candidates
-                .iter()
-                .filter(|candidate| candidate.serial_number.as_deref() == Some(serial_number))
-                .map(|candidate| usb_alias_key(&candidate.path))
-                .collect::<Vec<_>>();
-            alias_keys.sort_unstable();
-            alias_keys.dedup();
-            alias_keys.len() == 1
+    if let Some(number) = &selected.serial_number {
+        let key = physical_usb_key(selected);
+        let unique_at_open = candidates
+            .iter()
+            .filter(|candidate| candidate.serial_number == selected.serial_number)
+            .all(|candidate| physical_usb_key(candidate) == key);
+        return Some(UsbReopenIdentity::SerialNumber {
+            number: number.clone(),
+            unique_at_open,
         });
-    Some(UsbReopenIdentity {
-        serial_number: selected.serial_number.clone(),
-        alias_key: usb_alias_key(&selected.path),
-        serial_unique_at_open,
-        stable_path_anchor: (selected.path != selected_path).then(|| selected_path.to_owned()),
-    })
+    }
+    if selected.path != selected_path {
+        return Some(UsbReopenIdentity::StablePath(selected_path.to_owned()));
+    }
+    let node = selected.node.as_ref()?;
+    if matches!(node, UsbNode::Interface(_))
+        && candidates.iter().any(|candidate| {
+            candidate.node.as_ref() == Some(node) && candidate.path != selected.path
+        })
+    {
+        return None;
+    }
+    Some(UsbReopenIdentity::Node(node.clone()))
+}
+
+impl UsbReopenIdentity {
+    /// A serial shared by different devices at the initial open cannot
+    /// select the original radio, even if only one device remains later.
+    const fn can_reopen(&self) -> bool {
+        match self {
+            Self::SerialNumber { unique_at_open, .. } => *unique_at_open,
+            Self::StablePath(_) | Self::Node(_) => true,
+        }
+    }
+
+    /// Discovery and opening are separate operations. Verify the identity
+    /// captured by the new handle before replacing the original anchor.
+    fn matches_opened(&self, path: &str, fresh: Option<&Self>) -> bool {
+        match self {
+            Self::StablePath(alias) => same_serial_endpoint(path, alias),
+            Self::SerialNumber { .. } | Self::Node(_) => fresh == Some(self),
+        }
+    }
 }
 
 /// Compare an enumerated device node with the path the caller opened.
@@ -165,26 +240,28 @@ fn select_usb_reopen_path(
     identity: &UsbReopenIdentity,
     stored_path: &str,
 ) -> Result<String, String> {
-    if identity.serial_number.is_some() && !identity.serial_unique_at_open {
+    if !identity.can_reopen() {
         return Err("the selected USB serial number is shared by multiple devices".to_string());
     }
 
     let matching = candidates
         .iter()
-        .filter(|candidate| {
-            identity.serial_number.as_deref().map_or_else(
-                || {
-                    identity.stable_path_anchor.as_deref().map_or_else(
-                        || usb_alias_key(&candidate.path) == identity.alias_key,
-                        |stable_path| same_serial_endpoint(&candidate.path, stable_path),
-                    )
-                },
-                |serial_number| candidate.serial_number.as_deref() == Some(serial_number),
-            )
+        .filter(|candidate| match identity {
+            UsbReopenIdentity::SerialNumber { number, .. } => {
+                candidate.serial_number.as_ref() == Some(number)
+            }
+            UsbReopenIdentity::StablePath(alias) => same_serial_endpoint(&candidate.path, alias),
+            UsbReopenIdentity::Node(node) => {
+                candidate.serial_number.is_none() && candidate.node.as_ref() == Some(node)
+            }
         })
         .collect::<Vec<_>>();
 
-    if identity.serial_number.is_some() {
+    if matches!(identity, UsbReopenIdentity::Node(UsbNode::Interface(_))) && matching.len() > 1 {
+        return Err("multiple tty nodes reported the selected radio's USB interface".to_owned());
+    }
+
+    if matches!(identity, UsbReopenIdentity::SerialNumber { .. }) {
         let mut matching_keys = matching
             .iter()
             .map(|candidate| physical_usb_key(candidate))
@@ -333,6 +410,10 @@ impl SerialTransport {
             is_bluetooth,
             path: path.to_owned(),
             baud: options.baud,
+            first_usb_write: cfg!(target_os = "linux")
+                && usb_identity
+                    .as_ref()
+                    .is_some_and(UsbReopenIdentity::can_reopen),
             usb_identity,
         })
     }
@@ -401,9 +482,29 @@ impl SerialTransport {
     }
 }
 
+/// Prepare the first descriptor without sending CAT bytes. Consuming
+/// the flag before the wait keeps cancellation from repeating the cycle.
+async fn prepare_identity<T: Transport>(
+    transport: &mut T,
+    first_usb_write: bool,
+    data: &[u8],
+) -> Result<(), TransportError> {
+    if first_usb_write && data == b"ID\r" {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        transport.close().await?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        transport.reopen().await?;
+    }
+    Ok(())
+}
+
 impl Transport for SerialTransport {
     fn uses_bluetooth(&self) -> bool {
         self.is_bluetooth
+    }
+
+    fn uses_usb_serial(&self) -> bool {
+        self.usb_identity.is_some()
     }
 
     fn set_baud_rate(&mut self, baud: NonZeroU32) -> Result<(), TransportError> {
@@ -413,14 +514,19 @@ impl Transport for SerialTransport {
     }
 
     async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        let first = std::mem::take(&mut self.first_usb_write);
+        prepare_identity(self, first, data).await?;
         self.endpoint.write(data).await
     }
 
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
-        self.endpoint.read(buf).await
+        let read = self.endpoint.read(buf).await?;
+        self.first_usb_write = false;
+        Ok(read)
     }
 
     async fn close(&mut self) -> Result<(), TransportError> {
+        self.first_usb_write = false;
         self.endpoint.close().await
     }
 
@@ -459,13 +565,7 @@ impl Transport for SerialTransport {
         let mut fresh =
             open_replacement(&path, self.baud, self.is_bluetooth, Self::open_classified)?;
         if let Some(identity) = original_identity {
-            if identity.serial_number.is_some()
-                && fresh
-                    .usb_identity
-                    .as_ref()
-                    .and_then(|fresh_identity| fresh_identity.serial_number.as_ref())
-                    != identity.serial_number.as_ref()
-            {
+            if !identity.matches_opened(&path, fresh.usb_identity.as_ref()) {
                 return Err(TransportError::Open {
                     path,
                     source: std::io::Error::new(
@@ -480,6 +580,7 @@ impl Transport for SerialTransport {
         // /dev/serial/by-id/...) as the anchor for every later reopen even
         // though this attempt opened the enumerator's current tty node.
         fresh.path = reopen_anchor;
+        fresh.first_usb_write = false;
         *self = fresh;
         Ok(())
     }
@@ -488,6 +589,112 @@ impl Transport for SerialTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kenwood_transport::MockTransport;
+    use tokio::time::Instant;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum DescriptorEvent {
+        Close(Instant),
+        Reopen(Instant),
+    }
+
+    #[derive(Default)]
+    struct TimedUsb {
+        script: MockTransport,
+        events: Vec<DescriptorEvent>,
+        fail_close: bool,
+    }
+
+    impl Transport for TimedUsb {
+        async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
+            self.script.write(data).await
+        }
+
+        async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+            self.script.read(buf).await
+        }
+
+        async fn close(&mut self) -> Result<(), TransportError> {
+            self.events.push(DescriptorEvent::Close(Instant::now()));
+            if self.fail_close {
+                return Err(TransportError::Disconnected(std::io::Error::other(
+                    "interface disappeared",
+                )));
+            }
+            self.script.close().await
+        }
+
+        async fn reopen(&mut self) -> Result<(), TransportError> {
+            self.events.push(DescriptorEvent::Reopen(Instant::now()));
+            self.script.reopen().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_first_usb_identity_prepares_a_second_descriptor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut mock = TimedUsb::default();
+        mock.script.expect_reopen(Ok(()));
+        let start = Instant::now();
+        prepare_identity(&mut mock, false, b"ID\r").await?;
+        prepare_identity(&mut mock, true, b"FV\r").await?;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(mock.events.is_empty(), "unexpected descriptor change");
+        prepare_identity(&mut mock, true, b"ID\r").await?;
+        assert_eq!(start.elapsed(), Duration::from_millis(700));
+        assert_eq!(
+            mock.events,
+            [
+                DescriptorEvent::Close(start + Duration::from_millis(200)),
+                DescriptorEvent::Reopen(start + Duration::from_millis(700)),
+            ]
+        );
+        assert!(
+            mock.script.writes().is_empty(),
+            "preparation sent radio bytes"
+        );
+        mock.script.assert_reopen_script_complete();
+        mock.script.assert_complete();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_usb_close_stops_before_reopen() {
+        let mut mock = TimedUsb {
+            fail_close: true,
+            ..TimedUsb::default()
+        };
+        let start = Instant::now();
+        let result = prepare_identity(&mut mock, true, b"ID\r").await;
+        assert!(
+            matches!(result, Err(TransportError::Disconnected(_))),
+            "{result:?}"
+        );
+        assert_eq!(start.elapsed(), Duration::from_millis(200));
+        assert_eq!(mock.events, [DescriptorEvent::Close(Instant::now())]);
+        assert!(
+            mock.script.writes().is_empty(),
+            "failed close sent radio bytes"
+        );
+        mock.script.assert_reopen_script_complete();
+        mock.script.assert_complete();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_usb_reopen_propagates_before_identity() {
+        let mut mock = MockTransport::new();
+        mock.expect_reopen(Err(TransportError::Disconnected(std::io::Error::other(
+            "interface changed",
+        ))));
+        let result = prepare_identity(&mut mock, true, b"ID\r").await;
+        assert!(
+            matches!(result, Err(TransportError::Disconnected(_))),
+            "{result:?}"
+        );
+        assert!(mock.writes().is_empty(), "failed reopen sent radio bytes");
+        mock.assert_reopen_script_complete();
+        mock.assert_complete();
+    }
 
     #[test]
     fn constants_match_the_model_presets() {
@@ -598,9 +805,90 @@ mod tests {
 
     fn usb_candidate(path: &str, serial_number: Option<&str>) -> UsbCandidate {
         UsbCandidate {
+            node: usb_node(path, None),
             path: path.to_owned(),
             serial_number: serial_number.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn linux_reopen_follows_the_usb_interface_across_acm_renumbering()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let on_port = |path: &str, interface: &str| UsbCandidate {
+            path: path.to_owned(),
+            serial_number: None,
+            node: Some(UsbNode::Interface(PathBuf::from(interface))),
+        };
+        let original = on_port("/dev/ttyACM0", "/sys/devices/usb1/1-1/1-1:1.0");
+        let moved = on_port("/dev/ttyACM1", "/sys/devices/usb1/1-1/1-1:1.0");
+        let reused = on_port("/dev/ttyACM0", "/sys/devices/usb1/1-2/1-2:1.0");
+        let sibling = on_port("/dev/ttyACM0", "/sys/devices/usb1/1-1/1-1:1.1");
+        let missing = UsbCandidate {
+            node: None,
+            ..original.clone()
+        };
+        let identity = capture_usb_identity(std::slice::from_ref(&original), &original.path)
+            .ok_or("missing original USB interface")?;
+        let candidates = [reused.clone(), moved.clone()];
+        let selected = select_usb_reopen_path(&candidates, &identity, &original.path)?;
+        assert_eq!(selected, moved.path);
+        let fresh = capture_usb_identity(&candidates, &selected);
+        assert!(
+            identity.matches_opened(&selected, fresh.as_ref()),
+            "renumbered interface"
+        );
+        for candidate in [reused, sibling, missing] {
+            let found = std::slice::from_ref(&candidate);
+            assert!(
+                select_usb_reopen_path(found, &identity, &original.path).is_err(),
+                "a reused node must not substitute for its original interface"
+            );
+            let changed = capture_usb_identity(found, &candidate.path);
+            assert!(
+                !identity.matches_opened(&candidate.path, changed.as_ref()),
+                "interface changed or disappeared during open"
+            );
+        }
+        let ambiguous = [original, moved];
+        assert!(
+            select_usb_reopen_path(&ambiguous, &identity, &selected).is_err(),
+            "duplicate interface"
+        );
+        assert!(
+            capture_usb_identity(&ambiguous, &selected).is_none(),
+            "ambiguous after open"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_acm_key_resolves_the_sysfs_device_symlink() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("kenwood-thd75-tty-{}-{unique}", std::process::id()));
+        let interface = root.join("usb1/1-1/1-1:1.0");
+        std::fs::create_dir_all(&interface)?;
+        let expected = UsbNode::Interface(interface.canonicalize()?);
+        let first = root.join("ttyACM0");
+        let second = root.join("ttyACM1");
+        std::fs::create_dir(&first)?;
+        std::fs::create_dir(&second)?;
+        symlink(&interface, first.join("device"))?;
+        symlink("../usb1/1-1/1-1:1.0", second.join("device"))?;
+        let initial = usb_node("/dev/ttyACM0", Some(&root));
+        let replacement = usb_node("/dev/ttyACM1", Some(&root));
+        std::fs::remove_file(second.join("device"))?;
+        let missing = usb_node("/dev/ttyACM1", Some(&root));
+        std::fs::remove_dir_all(&root)?;
+        assert_eq!(initial, Some(expected));
+        assert_eq!(replacement, initial);
+        assert_eq!(missing, None);
+        Ok(())
     }
 
     #[test]
@@ -659,8 +947,10 @@ mod tests {
         let opened = vec![usb_candidate(&first_node, None)];
         let identity = capture_usb_identity(&opened, &stable_alias)
             .ok_or("stable serial alias did not capture USB identity")?;
-        assert_eq!(identity.alias_key, first_node);
-        assert_eq!(identity.stable_path_anchor.as_deref(), Some(&*stable_alias));
+        assert_eq!(
+            identity,
+            UsbReopenIdentity::StablePath(stable_alias.clone())
+        );
 
         std::fs::remove_file(&stable_alias)?;
         symlink(&second_node, &stable_alias)?;
@@ -807,8 +1097,18 @@ mod tests {
             return;
         };
         assert!(
-            !identity.serial_unique_at_open,
+            matches!(
+                identity,
+                UsbReopenIdentity::SerialNumber {
+                    unique_at_open: false,
+                    ..
+                }
+            ),
             "duplicate serial was incorrectly qualified at initial open"
+        );
+        assert!(
+            !identity.can_reopen(),
+            "first ID must keep the explicitly selected port open"
         );
         let duplicates = vec![
             usb_candidate("/dev/cu.usbmodem202", Some("duplicate")),

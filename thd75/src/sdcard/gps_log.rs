@@ -896,7 +896,7 @@ pub fn parse(data: &[u8]) -> Result<GpsLog, SdCardError> {
 }
 
 fn parse_record(line_number: usize, line: &str) -> GpsLogRecord {
-    match parse_raw_sentence(line).and_then(parse_modeled_sentence) {
+    match parse_sentence(line) {
         Ok(sentence) => GpsLogRecord::Sentence(sentence),
         Err(error) => GpsLogRecord::Rejected(RejectedNmeaLine {
             line_number,
@@ -904,6 +904,10 @@ fn parse_record(line_number: usize, line: &str) -> GpsLogRecord {
             error,
         }),
     }
+}
+
+pub(crate) fn parse_sentence(line: &str) -> Result<GpsLogSentence, NmeaLineError> {
+    parse_raw_sentence(line).and_then(parse_modeled_sentence)
 }
 
 fn parse_raw_sentence(line: &str) -> Result<RawNmeaSentence, NmeaLineError> {

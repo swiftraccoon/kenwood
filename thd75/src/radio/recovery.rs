@@ -126,6 +126,7 @@ impl<T: Transport> Radio<T> {
         // therefore leaves ordinary CAT unavailable.
         self.cat_state = CatState::RecoveryRequired;
         self.desynced = true;
+        self.live_gps.clear();
         self.codec.clear();
         let _previous = self.link_state_tx.send_replace(LinkState::Down);
 

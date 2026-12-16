@@ -12,6 +12,11 @@
 //! 57600 baud after entry crashes the radio into MCP error mode; faster
 //! transfer modes are not exposed.
 //!
+//! The driver waits 50 ms after the complete `0M\r` reply before sending
+//! binary commands. A wire timeout reports the current operation through
+//! [`Error::McpTimeout`], including the received byte count for an incomplete
+//! entry reply or page. A partial exchange is never retried.
+//!
 //! # Warning
 //!
 //! Entering programming mode makes the radio stop responding to normal
@@ -45,7 +50,7 @@
 
 use std::num::NonZeroU32;
 
-use crate::error::{Error, ProtocolError};
+use crate::error::{Error, McpTransfer, ProtocolError};
 use crate::protocol::programming;
 use crate::types::{
     ChannelDisplayName, RegularChannel, StoredChannelData, StoredChannelFlag, StoredChannelSlot,
@@ -98,6 +103,11 @@ impl McpWriteProgress {
 /// The `0M PROGRAM\r` entry command is always sent at 9600 baud.
 /// The binary transfer phase also remains at this baud rate.
 const PROGRAMMING_BAUD: NonZeroU32 = NonZeroU32::new(9600).unwrap();
+
+/// Host margin for the switch from CAT to the binary command parser.
+/// Measure from the end of the acknowledgement, which can arrive much
+/// later than the entry write. The firmware minimum is unknown.
+const MCP_ENTRY_SETTLE: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Additional settle time before reconnecting after a programming-mode
 /// exit. The radio drops and re-enumerates USB when it leaves MCP mode;
@@ -279,6 +289,34 @@ pub struct McpPageExchange {
     replacement: [u8; programming::PAGE_SIZE],
 }
 
+/// Which repeated page addresses the compare phase may accept.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageSequence {
+    /// Each page appears once, in caller order.
+    Distinct,
+    /// A flag page may retire old slots before publishing new ones.
+    ChannelFlags,
+}
+
+fn confirm_exchange_journal(
+    journal: Option<&std::fs::File>,
+    exchanges: &[McpPageExchange],
+) -> Result<(), McpPageExchangeOperationError> {
+    if let Some(file) = journal
+        && let Some(first) = exchanges
+            .iter()
+            .find(|step| step.expected != step.replacement)
+    {
+        crate::recovery::RecoveryJournal::confirm_comparison(file).map_err(|source| {
+            McpPageExchangeOperationError::Journal {
+                page: first.page,
+                source,
+            }
+        })?;
+    }
+    Ok(())
+}
+
 impl McpPageExchange {
     /// Construct one guarded page replacement.
     #[must_use]
@@ -317,6 +355,15 @@ impl McpPageExchange {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum McpPageExchangeOperationError {
+    /// The journal could not confirm the comparison before the first write.
+    #[error("could not sync the recovery journal before writing MCP page 0x{page:04X}: {source}")]
+    Journal {
+        /// First changed page. No write was issued.
+        page: WritableMcpPage,
+        /// Storage failure during journal confirmation.
+        #[source]
+        source: std::io::Error,
+    },
     /// A page could not be read during the compare phase.
     #[error("could not read MCP page 0x{page:04X} for comparison: {source}")]
     Read {
@@ -360,6 +407,7 @@ impl McpPageExchangeOperationError {
     pub const fn page(&self) -> WritableMcpPage {
         match self {
             Self::Read { page, .. }
+            | Self::Journal { page, .. }
             | Self::CompareMismatch { page, .. }
             | Self::Write { page, .. } => *page,
         }
@@ -368,14 +416,14 @@ impl McpPageExchangeOperationError {
     fn is_link_lost(&self) -> bool {
         match self {
             Self::Read { source, .. } | Self::Write { source, .. } => source.is_link_lost(),
-            Self::CompareMismatch { .. } => false,
+            Self::CompareMismatch { .. } | Self::Journal { .. } => false,
         }
     }
 
     fn requires_recovery(&self) -> bool {
         match self {
             Self::Read { source, .. } | Self::Write { source, .. } => source.requires_recovery(),
-            Self::CompareMismatch { .. } => false,
+            Self::CompareMismatch { .. } | Self::Journal { .. } => false,
         }
     }
 }
@@ -588,6 +636,9 @@ const FULL_DUMP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12
 
 impl<T: Transport> Radio<T> {
     /// Enter MCP programming mode and borrow this radio exclusively.
+    ///
+    /// Waits 50 ms after the exact `0M\r` reply before returning. Cancellation
+    /// during this wait preserves the deadline for exit during recovery.
     ///
     /// The returned [`McpSession`] is the only public surface for performing
     /// multiple page operations inside one programming-mode transition. Its
@@ -1099,11 +1150,44 @@ impl<T: Transport> Radio<T> {
         &mut self,
         exchanges: &[McpPageExchange],
     ) -> Result<Vec<WritableMcpPage>, McpPageExchangeError> {
-        let mut distinct_pages = std::collections::HashSet::with_capacity(exchanges.len());
+        self.compare_exchange_page_sequence(exchanges, PageSequence::Distinct)
+            .await
+    }
+
+    /// Compare each page once, then verify each replacement in sequence.
+    /// A second write to a channel flag page must expect the exact bytes
+    /// verified by the first write. Both appear in the progress report.
+    pub(crate) async fn compare_exchange_page_sequence(
+        &mut self,
+        exchanges: &[McpPageExchange],
+        sequence: PageSequence,
+    ) -> Result<Vec<WritableMcpPage>, McpPageExchangeError> {
+        self.compare_exchange_with_journal(exchanges, sequence, None)
+            .await
+    }
+
+    /// Confirm an optional locked channel journal after all comparisons,
+    /// before the first changed page. Failure follows normal MCP cleanup.
+    pub(crate) async fn compare_exchange_with_journal(
+        &mut self,
+        exchanges: &[McpPageExchange],
+        sequence: PageSequence,
+        journal: Option<&std::fs::File>,
+    ) -> Result<Vec<WritableMcpPage>, McpPageExchangeError> {
+        let mut previous = std::collections::HashMap::with_capacity(exchanges.len());
+        let mut comparisons = Vec::with_capacity(exchanges.len());
         for exchange in exchanges {
             let page = exchange.page;
-            if !distinct_pages.insert(page) {
-                return Err(McpPageExchangeError::DuplicatePage { page });
+            if let Some(prior) = previous.insert(page, exchange.replacement()) {
+                if sequence != PageSequence::ChannelFlags
+                    || !(programming::CHANNEL_FLAGS_START..=programming::CHANNEL_FLAGS_END)
+                        .contains(&page.as_raw())
+                    || prior != exchange.expected()
+                {
+                    return Err(McpPageExchangeError::DuplicatePage { page });
+                }
+            } else {
+                comparisons.push(exchange);
             }
             if exchange.expected != exchange.replacement {
                 self.check_bluetooth_bytes(page, &exchange.replacement)
@@ -1125,8 +1209,8 @@ impl<T: Transport> Radio<T> {
         let operation: Result<Vec<WritableMcpPage>, McpPageExchangeOperationError> = async {
             // Complete every read before checking expectations. A stale page
             // anywhere in the request therefore gates every write.
-            let mut live_pages = Vec::with_capacity(exchanges.len());
-            for exchange in exchanges {
+            let mut live_pages = Vec::with_capacity(comparisons.len());
+            for exchange in &comparisons {
                 let page = exchange.page;
                 let live = self.read_single_page(page.page()).await.map_err(|source| {
                     McpPageExchangeOperationError::Read {
@@ -1137,7 +1221,7 @@ impl<T: Transport> Radio<T> {
                 live_pages.push(live);
             }
 
-            for (exchange, live) in exchanges.iter().zip(&live_pages) {
+            for (exchange, live) in comparisons.iter().zip(&live_pages) {
                 if let Some((offset, (&expected, &actual))) = exchange
                     .expected
                     .iter()
@@ -1153,6 +1237,8 @@ impl<T: Transport> Radio<T> {
                     });
                 }
             }
+
+            confirm_exchange_journal(journal, exchanges)?;
 
             for exchange in exchanges {
                 if exchange.expected == exchange.replacement {
@@ -2021,11 +2107,10 @@ impl<T: Transport> Radio<T> {
 
     /// Enter programming mode (`0M PROGRAM`).
     ///
-    /// Switches to 9600 baud and sends the `0M PROGRAM` entry command.
-    /// The command is carriage-return prefixed so a stale partial
-    /// command in the radio's input buffer cannot corrupt the handshake.
-    /// The radio responds with `0M\r` and enters MCP mode. The session
-    /// stays at 9600 baud for all subsequent R/W/ACK exchanges.
+    /// Drains stale input, switches to 9600 baud and sends a single
+    /// `0M PROGRAM\r` line. The entire reply must be `0M\r`, possibly
+    /// split across reads. The session stays at 9600 baud for all
+    /// subsequent R/W/ACK exchanges.
     ///
     /// The radio stops responding to normal CAT commands and displays
     /// "PROG MCP" until [`exit_programming_mode`](Self::exit_programming_mode)
@@ -2062,9 +2147,9 @@ impl<T: Transport> Radio<T> {
 
         tracing::info!("entering programming mode at 9600 baud");
 
-        // Queued AI pushes / NMEA sentences would land ahead of the
-        // radio's `0M\r` acknowledgement and blow the small entry
-        // window, so drain them first.
+        // Entry is the final CAT command. Drain any notifications received
+        // during the inter-command wait before changing framing.
+        self.wait_for_cat_spacing().await;
         self.drain_stale_input().await?;
 
         // Switching the host baud is synchronous and cannot have put the
@@ -2085,11 +2170,11 @@ impl<T: Transport> Radio<T> {
                 self.transport.write(programming::ENTER_PROGRAMMING),
             )
             .await
-            .map_err(|_| Error::Timeout(self.timeout))?
+            .map_err(|_| Error::McpTimeout {
+                transfer: McpTransfer::EntryWrite,
+                timeout: self.timeout,
+            })?
             .map_err(Error::Transport)?;
-
-            // 10ms delay after write.
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
             // Read response -- expect "0M\r" (3 bytes).
             let mut buf = [0u8; 64];
@@ -2117,10 +2202,10 @@ impl<T: Transport> Radio<T> {
                         )))
                     })?;
                     received.extend_from_slice(chunk);
-                    if received == b"0M\r" {
+                    if received == programming::ENTER_RESPONSE {
                         return Ok(());
                     }
-                    if !b"0M\r".starts_with(&received) {
+                    if !programming::ENTER_RESPONSE.starts_with(&received) {
                         return Err(Error::Protocol(ProtocolError::UnexpectedResponse {
                             expected: "0M\\r".to_string(),
                             actual: received.clone(),
@@ -2131,12 +2216,18 @@ impl<T: Transport> Radio<T> {
             .await
             {
                 Ok(inner) => inner,
-                Err(_elapsed) => Err(Error::Timeout(self.timeout)),
+                Err(_elapsed) => Err(Error::McpTimeout {
+                    transfer: McpTransfer::EntryReply {
+                        received: received.len(),
+                    },
+                    timeout: self.timeout,
+                }),
             }?;
 
+            self.mcp_wire_boundary =
+                McpWireBoundary::Switching(tokio::time::Instant::now() + MCP_ENTRY_SETTLE);
+            self.settle_mcp_entry().await;
             tracing::info!("programming mode entered, staying at {PROGRAMMING_BAUD} baud");
-
-            self.mcp_wire_boundary = McpWireBoundary::Quiescent;
 
             Ok(())
         }
@@ -2152,6 +2243,14 @@ impl<T: Transport> Radio<T> {
                 let cleanup = self.exit_programming_mode().await;
                 self.finish_mcp_operation::<()>(Err(entry_error), cleanup)
             }
+        }
+    }
+
+    /// Wait out any remaining entry interval, including after cancellation.
+    async fn settle_mcp_entry(&mut self) {
+        if let McpWireBoundary::Switching(deadline) = self.mcp_wire_boundary {
+            tokio::time::sleep_until(deadline).await;
+            self.mcp_wire_boundary = McpWireBoundary::Quiescent;
         }
     }
 
@@ -2245,6 +2344,7 @@ impl<T: Transport> Radio<T> {
         if self.mcp_phase == McpPhase::ExitSent {
             return Err(Error::McpExitAlreadySent);
         }
+        self.settle_mcp_entry().await;
 
         // Set this before polling the transport write. From this point on,
         // recovery must conservatively assume that E reached the radio.
@@ -2256,13 +2356,19 @@ impl<T: Transport> Radio<T> {
             self.transport.write(&[programming::EXIT]),
         )
         .await
-        .map_err(|_| Error::Timeout(MCP_EXIT_ACK_TIMEOUT))?
+        .map_err(|_| Error::McpTimeout {
+            transfer: McpTransfer::ExitWrite,
+            timeout: MCP_EXIT_ACK_TIMEOUT,
+        })?
         .map_err(Error::Transport)?;
 
         let mut ack = [0u8; 1];
         let read_result = tokio::time::timeout(MCP_EXIT_ACK_TIMEOUT, self.transport.read(&mut ack))
             .await
-            .map_err(|_| Error::Timeout(MCP_EXIT_ACK_TIMEOUT))?;
+            .map_err(|_| Error::McpTimeout {
+                transfer: McpTransfer::ExitReply,
+                timeout: MCP_EXIT_ACK_TIMEOUT,
+            })?;
 
         let count = read_result.map_err(Error::Transport)?;
         if count == 0 {
@@ -2540,7 +2646,10 @@ impl<T: Transport> Radio<T> {
         self.mcp_wire_boundary = McpWireBoundary::Ambiguous;
         tokio::time::timeout(self.timeout, self.transport.write(&cmd))
             .await
-            .map_err(|_| Error::Timeout(self.timeout))?
+            .map_err(|_| Error::McpTimeout {
+                transfer: McpTransfer::ReadRequest(page),
+                timeout: self.timeout,
+            })?
             .map_err(Error::Transport)?;
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
@@ -2583,7 +2692,13 @@ impl<T: Transport> Radio<T> {
             Ok(())
         })
         .await
-        .map_err(|_| Error::Timeout(self.timeout))?;
+        .map_err(|_| Error::McpTimeout {
+            transfer: McpTransfer::PageReply {
+                page,
+                received: received.len(),
+            },
+            timeout: self.timeout,
+        })?;
         result?;
 
         // Parse: W(1) + addr(4) + data(256).
@@ -2615,14 +2730,20 @@ impl<T: Transport> Radio<T> {
             self.transport.write(&[programming::ACK]),
         )
         .await
-        .map_err(|_| Error::Timeout(MCP_PAGE_ACK_TIMEOUT))?
+        .map_err(|_| Error::McpTimeout {
+            transfer: McpTransfer::ReadAckWrite(answered_page),
+            timeout: MCP_PAGE_ACK_TIMEOUT,
+        })?
         .map_err(Error::Transport)?;
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
         let mut ack_buf = [0u8; 1];
         let count = tokio::time::timeout(MCP_PAGE_ACK_TIMEOUT, self.transport.read(&mut ack_buf))
             .await
-            .map_err(|_| Error::Timeout(MCP_PAGE_ACK_TIMEOUT))?
+            .map_err(|_| Error::McpTimeout {
+                transfer: McpTransfer::ReadAckReply(answered_page),
+                timeout: MCP_PAGE_ACK_TIMEOUT,
+            })?
             .map_err(Error::Transport)?;
         if count == 0 {
             return Err(Error::Transport(TransportError::Disconnected(
@@ -2694,7 +2815,10 @@ impl<T: Transport> Radio<T> {
         self.mcp_wire_boundary = McpWireBoundary::Ambiguous;
         tokio::time::timeout(self.timeout, self.transport.write(&cmd))
             .await
-            .map_err(|_| Error::Timeout(self.timeout))?
+            .map_err(|_| Error::McpTimeout {
+                transfer: McpTransfer::PageWrite(page),
+                timeout: self.timeout,
+            })?
             .map_err(Error::Transport)?;
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
@@ -2723,7 +2847,10 @@ impl<T: Transport> Radio<T> {
             Ok(())
         })
         .await
-        .map_err(|_| Error::Timeout(self.timeout))?;
+        .map_err(|_| Error::McpTimeout {
+            transfer: McpTransfer::WriteAckReply(page),
+            timeout: self.timeout,
+        })?;
         result?;
 
         if ack_buf[0] != programming::ACK {
@@ -2799,7 +2926,7 @@ mod tests {
         McpPage, McpPageExchange, McpPageExchangeError, McpPageExchangeOperationError,
         WritableMcpPage,
     };
-    use crate::error::{Error, ProtocolError};
+    use crate::error::{Error, McpTransfer, ProtocolError};
     use crate::protocol::programming;
     use crate::protocol::{Command, Response};
     use crate::radio::{
@@ -2813,6 +2940,10 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
     type BoxErr = Box<dyn std::error::Error>;
+
+    fn expect_entry(mock: &mut MockTransport) {
+        mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn bluetooth_page_buffers_are_checked_before_entry_and_in_session() -> TestResult {
@@ -2919,7 +3050,10 @@ mod tests {
                 } else {
                     assert!(matches!(
                         session.read_page(page.page()).await,
-                        Err(Error::Timeout(_))
+                        Err(Error::McpTimeout {
+                            transfer: McpTransfer::PageReply { page: requested, received: 0 },
+                            ..
+                        }) if requested == page.page()
                     ));
                 }
                 assert!(matches!(
@@ -2948,14 +3082,127 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn programming_entry_observes_cat_spacing_before_taking_the_stream() -> TestResult {
+        let mut mock = MockTransport::new();
+        mock.expect(b"FV\r", b"FV 1.03.AZM\r");
+        let mut radio = Radio::new(mock);
+        let _version = radio.get_firmware_version().await?;
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(4),
+            radio.enter_programming_mode(),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "entry must still be waiting for the CAT gap"
+        );
+        assert_eq!(radio.mcp_phase, McpPhase::Inactive);
+        assert_eq!(radio.transport.writes(), [b"FV\r".to_vec()]);
+        radio.transport.assert_complete();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn programming_entry_starts_the_settle_interval_at_the_reply() -> TestResult {
+        let mut mock = MockTransport::new();
+        mock.expect_reads(b"0M PROGRAM\r", []);
+        mock.queue_read_delayed(b"0M\r", std::time::Duration::from_millis(700));
+        mock.expect(b"E", &[programming::ACK]);
+        mock.expect_reopen(Ok(()));
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        let mut radio = Radio::new(mock);
+
+        let start = tokio::time::Instant::now();
+        let session = radio.enter_mcp().await?;
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(750),
+            "a slow reply must still leave 50 ms before page access"
+        );
+        session.exit().await?;
+        radio.transport.assert_complete();
+        radio.transport.assert_reopen_script_complete();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn programming_entry_cancellation_keeps_the_first_page_and_exit_waiting() -> TestResult {
+        let mut mock = MockTransport::new();
+        expect_entry(&mut mock);
+        mock.expect(b"E", &[programming::ACK]);
+        mock.expect_reopen(Ok(()));
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        let mut radio = Radio::new(mock);
+        let early = std::time::Duration::from_millis(20);
+        let read = tokio::time::timeout(early, radio.read_page(McpPage::new(0x10)?)).await;
+        assert!(read.is_err(), "page request overtook the entry wait");
+        let recovery = tokio::time::timeout(early, radio.recover_from_interrupted_mcp()).await;
+        assert!(recovery.is_err(), "recovery skipped the remaining wait");
+        assert_eq!(radio.transport.writes(), [b"0M PROGRAM\r".to_vec()]);
+        radio.recover_from_interrupted_mcp().await?;
+        radio.transport.assert_complete();
+        radio.transport.assert_reopen_script_complete();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn programming_entry_timeout_reports_reply_progress_without_exit() -> TestResult {
+        let mut mock = MockTransport::new();
+        mock.expect_partial_then_hang(b"0M PROGRAM\r", b"0M");
+        let mut radio = Radio::new(mock);
+        let result = radio.enter_mcp().await.map(|_| ());
+        assert!(
+            matches!(&result, Err(Error::McpOperationAndCleanupFailed { operation, cleanup })
+                if matches!(operation.as_ref(), Error::McpTimeout {
+                    transfer: McpTransfer::EntryReply { received: 2 }, ..
+                }) && operation.is_link_lost() && operation.requires_recovery()
+                    && matches!(cleanup.as_ref(), Error::McpCleanupNotProved { .. })),
+            "missing entry reply context: {result:?}"
+        );
+        assert_eq!(radio.transport.writes(), [b"0M PROGRAM\r".to_vec()]);
+        radio.transport.assert_complete();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn programming_entry_sends_one_line_and_accepts_a_split_acknowledgement() -> TestResult {
+        let mut mock = MockTransport::new();
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"FV\r", b"FV 1.03.AZM\r");
+        mock.expect_reads(b"0M PROGRAM\r", [b"0".to_vec(), b"M\r".to_vec()]);
+        mock.expect(b"E", &[programming::ACK]);
+        mock.expect_reopen(Ok(()));
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        let mut radio = Radio::new(mock);
+        radio.verify_mcp_schema_target().await?;
+        radio.enter_mcp().await?.exit().await?;
+        radio.transport.assert_complete();
+        radio.transport.assert_reopen_script_complete();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn programming_entry_requires_the_exact_acknowledgement_frame() -> TestResult {
-        for reply in [b"junk0M\r".as_slice(), b"0M\rjunk", b"\r0M\r"] {
+        for reply in [
+            b"junk0M\r".as_slice(),
+            b"0M\rjunk",
+            b"\r0M\r",
+            b"?\r",
+            b"?\r0M\r",
+        ] {
             let mut mock = MockTransport::new();
             mock.expect(programming::ENTER_PROGRAMMING, reply);
             let mut radio = Radio::new(mock);
+            let result = radio.enter_mcp().await.map(|_| ());
             assert!(
-                radio.enter_mcp().await.is_err(),
-                "entry accepted surrounding bytes: {reply:?}"
+                matches!(&result, Err(Error::McpOperationAndCleanupFailed { operation, cleanup })
+                    if matches!(operation.as_ref(), Error::Protocol(ProtocolError::UnexpectedResponse { actual, .. }) if actual == reply)
+                    && matches!(cleanup.as_ref(), Error::McpCleanupNotProved { cleanup }
+                        if matches!(cleanup.as_ref(), Error::McpWireBoundaryUnproved))),
+                "unexpected entry outcome for {reply:?}: {result:?}"
+            );
+            assert!(
+                radio.cat_recovery_required(),
+                "entry left the stream ambiguous"
             );
             assert_eq!(
                 radio.transport.writes(),
@@ -3129,7 +3376,7 @@ mod tests {
             let original = [0; programming::PAGE_SIZE];
             let replacement = [1; programming::PAGE_SIZE];
             let mut mock = MockTransport::new();
-            mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+            expect_entry(&mut mock);
             if modify {
                 for page in [first, second] {
                     mock.expect(
@@ -3184,7 +3431,7 @@ mod tests {
         let page = WritableMcpPage::new(0x10)?;
         let data = [0x42; programming::PAGE_SIZE];
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
         expect_verified_write(&mut mock, page, &data)?;
         mock.expect(b"E", &[0x15]);
         mock.expect_reopen(Ok(()));
@@ -3263,8 +3510,7 @@ mod tests {
         // enter -> 63 page R/W/ACK loops -> exit.
         let mut mock = MockTransport::new();
 
-        // Enter programming mode (no baud switch, no sync byte).
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         // First page (256): has real names in slots 0-3.
         let first_page_data = build_name_page(&["ForestCityPD", "RPT1", "", "NOAA WX"])?;
@@ -3310,7 +3556,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn page_read_rejects_mismatched_address_and_retries() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let page: u16 = 0x0020;
         let cmd = programming::build_read_command(McpPage::new(page)?);
@@ -3342,7 +3588,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn persistent_page_mismatch_errors_and_still_exits() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let page: u16 = 0x0020;
         let cmd = programming::build_read_command(McpPage::new(page)?);
@@ -3376,7 +3622,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn partial_page_timeout_is_not_retried_before_cleanup() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let page: u16 = 0x0020;
         let cmd = programming::build_read_command(McpPage::new(page)?);
@@ -3398,7 +3644,9 @@ mod tests {
             matches!(
                 &result,
                 Err(Error::McpOperationAndCleanupFailed { operation, cleanup })
-                    if matches!(operation.as_ref(), Error::Timeout(timeout) if *timeout == page_timeout)
+                    if matches!(operation.as_ref(), Error::McpTimeout {
+                        transfer: McpTransfer::PageReply { page: requested, received: 32 }, timeout
+                    } if *timeout == page_timeout && requested.as_raw() == page)
                         && matches!(
                             cleanup.as_ref(),
                             Error::McpCleanupNotProved { cleanup }
@@ -3421,7 +3669,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn page_read_does_not_discard_bytes_after_the_w_frame() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let page: u16 = 0x0020;
         let command = programming::build_read_command(McpPage::new(page)?);
@@ -3457,7 +3705,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn wrong_page_is_not_retried_without_completed_ack_handshake() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let requested_page: u16 = 0x0020;
         let answered_page: u16 = 0x0021;
@@ -3498,7 +3746,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn interrupted_mcp_poisons_cat_until_recovered() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
         // The first page read never completes, so the caller's timeout
         // cancels the whole dump future mid-transfer.
         let cmd = programming::build_read_command(McpPage::new(0)?);
@@ -3723,7 +3971,8 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(Error::Timeout(timeout)) if timeout == super::MCP_EXIT_ACK_TIMEOUT
+                Err(Error::McpTimeout { transfer: McpTransfer::ExitWrite, timeout })
+                    if timeout == super::MCP_EXIT_ACK_TIMEOUT
             ),
             "wedged raw exit write must time out explicitly: {result:?}"
         );
@@ -3791,7 +4040,8 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(Error::Timeout(timeout)) if timeout == super::MCP_EXIT_ACK_TIMEOUT
+                Err(Error::McpTimeout { transfer: McpTransfer::ExitReply, timeout })
+                    if timeout == super::MCP_EXIT_ACK_TIMEOUT
             ),
             "missing detached-exit ACK must time out explicitly: {result:?}"
         );
@@ -3853,7 +4103,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn sparse_read_reports_operation_and_ambiguous_boundary_cleanup() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let page = McpPage::new(0x0010)?;
         let read = programming::build_read_command(page);
@@ -3897,7 +4147,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn operation_and_exit_ack_failures_are_both_retained_after_cat_proof() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let page = McpPage::new(0x0010)?;
         let read = programming::build_read_command(page);
@@ -3949,7 +4199,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn failed_entry_closes_without_sending_an_unframed_exit() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"not-an-mcp-entry-acknowledgement");
+        mock.expect(
+            programming::ENTER_PROGRAMMING,
+            b"not-an-mcp-entry-acknowledgement",
+        );
 
         let mut radio = Radio::new(mock);
         let result = radio.read_page(McpPage::new(0)?).await;
@@ -3985,10 +4238,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn entry_drains_stale_noise_before_handshake() -> TestResult {
         let mut mock = MockTransport::new();
-        // Stale AI/NMEA noise queued on the line from before the MCP
-        // session: more than the entry parser's tolerance window.
+        // Pending NMEA belongs to the previous CAT stream.
         mock.queue_read(b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*47\r\n");
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        mock.expect(b"0M PROGRAM\r", b"0M\r");
 
         let page: u16 = 0x0020;
         let cmd = programming::build_read_command(McpPage::new(page)?);
@@ -4007,7 +4259,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn read_all_channels_pairs_flags_and_preserves_empty_records() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let mut flag_pages =
             vec![[0xFF; programming::PAGE_SIZE]; usize::from(DATA_BACKED_CHANNEL_FLAG_PAGE_COUNT)];
@@ -4093,7 +4345,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn read_all_channels_rejects_corrupt_record() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let mut flag_pages =
             vec![[0xFF; programming::PAGE_SIZE]; usize::from(DATA_BACKED_CHANNEL_FLAG_PAGE_COUNT)];
@@ -4131,8 +4383,7 @@ mod tests {
     async fn read_single_page_round_trip() -> TestResult {
         let mut mock = MockTransport::new();
 
-        // Enter.
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         // Read page 0x0020.
         let page: u16 = 0x0020;
@@ -4159,7 +4410,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn sparse_page_read_sorts_deduplicates_and_reports_progress() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let low_page = McpPage::new(0x0010)?;
         let high_page = McpPage::new(programming::TOTAL_PAGES - 1)?;
@@ -4242,7 +4493,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn sparse_page_read_exits_after_read_failure() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let page = 0x0010;
         let read = programming::build_read_command(McpPage::new(page)?);
@@ -4270,8 +4521,7 @@ mod tests {
     async fn write_single_page_round_trip() -> TestResult {
         let mut mock = MockTransport::new();
 
-        // Enter.
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         // Write page 0x0100.
         let page = WritableMcpPage::new(0x0100)?;
@@ -4297,7 +4547,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn modify_memory_pages_reads_all_and_writes_only_changed_pages() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let low_page = WritableMcpPage::new(0x0010)?;
         let high_page = WritableMcpPage::new(0x0152)?;
@@ -4367,7 +4617,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn detached_multi_page_modify_writes_ascending_then_skips_reconnect() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let low_page = WritableMcpPage::new(0x0010)?;
         let high_page = WritableMcpPage::new(0x001C)?;
@@ -4431,7 +4681,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn detached_multi_page_modify_unchanged_restores_cat() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let page = WritableMcpPage::new(0x001C)?;
         let original = [0x5A; programming::PAGE_SIZE];
@@ -4506,7 +4756,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn detached_multi_page_read_failure_writes_nothing_and_restores_cat() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let low_page = WritableMcpPage::new(0x0010)?;
         let high_page = WritableMcpPage::new(0x001C)?;
@@ -4563,7 +4813,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn detached_multi_page_partial_write_failure_restores_cat() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let low_page = WritableMcpPage::new(0x0010)?;
         let high_page = WritableMcpPage::new(0x001C)?;
@@ -4645,7 +4895,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn detached_multi_page_second_verify_mismatch_reports_partial_progress() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let low_page = WritableMcpPage::new(0x0010)?;
         let high_page = WritableMcpPage::new(0x001C)?;
@@ -4727,7 +4977,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn detached_multi_page_exit_failure_reports_all_verified_writes() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let low_page = WritableMcpPage::new(0x0010)?;
         let high_page = WritableMcpPage::new(0x001C)?;
@@ -4823,7 +5073,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn modify_memory_pages_closes_after_ambiguous_read_failure() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let page = 0x0010;
         let read = programming::build_read_command(McpPage::new(page)?);
@@ -4865,7 +5115,7 @@ mod tests {
         // Hardware captures contain both `1.03` and `1.03.000`; this
         // exercises the extended exact identity through the live gate.
         mock.expect(b"FV\r", b"FV 1.03.000\r");
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         // radio.Beep (Bool at 0x1071, page 0x10) and gps.MyPositionSelect
         // (Byte at 0x11C0, page 0x11) both change, so the plan spans two
@@ -4984,7 +5234,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn modify_memory_page_detached_skips_reconnect() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         // Read-modify-write of one page (verified by read-back), as
         // the terminal-mode enable flow performs it.
@@ -5021,7 +5271,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn detached_modify_rejects_nonzero_w_offset_before_patch_or_ack() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let page = WritableMcpPage::new(0x001C)?;
         let read_cmd = programming::build_read_command(page.page());
@@ -5071,7 +5321,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn detached_operation_failure_does_not_trust_stale_ack_as_exit_proof() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let page = WritableMcpPage::new(0x001C)?;
         let read_cmd = programming::build_read_command(page.page());
@@ -5097,7 +5347,9 @@ mod tests {
         match result {
             Err(Error::McpOperationAndCleanupFailed { operation, cleanup }) => {
                 assert!(
-                    matches!(&*operation, Error::Timeout(timeout) if *timeout == page_timeout),
+                    matches!(&*operation, Error::McpTimeout {
+                        transfer: McpTransfer::PageReply { page: requested, received: 32 }, timeout
+                    } if *timeout == page_timeout && *requested == page.page()),
                     "partial page failure was not retained: {operation:?}"
                 );
                 assert!(
@@ -5129,7 +5381,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn page_exchange_preserves_caller_read_and_write_order() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         // Deliberately neither ascending nor descending. The third exchange
         // is unchanged: it must still be read and compared in position, but
@@ -5188,7 +5440,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn page_exchange_reads_all_pages_then_mismatch_causes_zero_writes() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let pages = [
             WritableMcpPage::new(0x0010)?,
@@ -5276,7 +5528,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn page_exchange_write_failure_reports_ordered_possible_writes_and_exits() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let first_page = WritableMcpPage::new(0x0012)?;
         let second_page = WritableMcpPage::new(0x0010)?;
@@ -5358,7 +5610,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn page_exchange_readback_failure_reports_possible_write_and_exits() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let page = WritableMcpPage::new(0x0010)?;
         let expected = [0x11; programming::PAGE_SIZE];
@@ -5418,7 +5670,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn page_exchange_retains_compare_and_exit_failures() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let page = WritableMcpPage::new(0x0010)?;
         let expected = [0x11; programming::PAGE_SIZE];
@@ -5476,7 +5728,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn write_page_verify_mismatch_is_typed() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let page = WritableMcpPage::new(0x0100)?;
         let page_data = [0xCDu8; 256];
@@ -5516,7 +5768,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn write_page_unverified_skips_readback() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         let page = WritableMcpPage::new(0x0100)?;
         let page_data = [0xCDu8; 256];
@@ -5555,8 +5807,7 @@ mod tests {
     async fn read_memory_pages_small_range() -> TestResult {
         let mut mock = MockTransport::new();
 
-        // Enter.
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         // Read 2 pages starting at 0x0040.
         for i in 0..2u16 {
@@ -5729,8 +5980,7 @@ mod tests {
     async fn read_channel_flags_sequence() -> TestResult {
         let mut mock = MockTransport::new();
 
-        // Enter.
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         // Channel flags span pages 0x0020 through 0x0032 (19 pages).
         let page_count = programming::CHANNEL_FLAGS_END - programming::CHANNEL_FLAGS_START + 1;
@@ -5790,8 +6040,7 @@ mod tests {
     async fn progress_callback_invoked() -> TestResult {
         let mut mock = MockTransport::new();
 
-        // Enter.
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         // Read 3 pages.
         for i in 0..3u16 {
@@ -5833,8 +6082,7 @@ mod tests {
         let mut expected_data = original_data.clone();
         set_byte(&mut expected_data, byte_index, 0x01)?;
 
-        // Enter programming mode.
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         // Read page.
         let read_cmd = programming::build_read_command(page.page());
@@ -5889,8 +6137,7 @@ mod tests {
         let name = ChannelDisplayName::new("TestCh")?;
         write_slice(&mut expected_data, offset, name.as_str().as_bytes())?;
 
-        // Enter programming mode.
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
 
         // Read page.
         let read_cmd = programming::build_read_command(McpPage::new(page)?);
@@ -5945,7 +6192,7 @@ mod tests {
         let mut expected_data = original_data.clone();
         write_slice(&mut expected_data, 0, full_width_name.as_str().as_bytes())?;
 
-        mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+        expect_entry(&mut mock);
         let read_cmd = programming::build_read_command(McpPage::new(page)?);
         mock.expect(&read_cmd, &build_w_response(page, &original_data)?);
         mock.expect(&[programming::ACK], &[programming::ACK]);

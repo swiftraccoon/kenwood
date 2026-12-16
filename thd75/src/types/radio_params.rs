@@ -735,12 +735,11 @@ impl From<BeaconMode> for u8 {
 // MyPositionSelection (0-5)
 // ---------------------------------------------------------------------------
 
-/// Selected APRS/GPS "My Position" entry (0-5).
+/// Selected APRS position source in CAT `MS` order.
 ///
-/// This is the validated value read and written by the `MS` CAT command and
-/// stored in the MCP `gps.MyPositionSelect` byte at `0x11C0`. It deliberately
-/// preserves the numeric selection instead of assigning unverified names to
-/// the six firmware values.
+/// CAT uses 0 for GPS and 1 through 5 for saved positions. MCP stores the
+/// saved positions at indices 0 through 4 and GPS at index 5. Use
+/// [`Self::from_mcp_byte`] and [`Self::as_mcp_byte`] at the image boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MyPositionSelection(u8);
 
@@ -748,7 +747,7 @@ impl MyPositionSelection {
     /// Number of valid selection values (0-5).
     pub const COUNT: u8 = 6;
 
-    /// Creates a validated My Position selection.
+    /// Creates a selection from a CAT `MS` value.
     ///
     /// # Errors
     ///
@@ -765,7 +764,33 @@ impl MyPositionSelection {
         }
     }
 
-    /// Returns the CAT/MCP numeric value.
+    /// Decode the `gps.MyPositionSelect` byte at MCP offset `0x11C0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::SettingOutOfRange`] for a byte greater than 5.
+    pub const fn from_mcp_byte(value: u8) -> Result<Self, ValidationError> {
+        match value {
+            0..=4 => Ok(Self(value + 1)),
+            5 => Ok(Self(0)),
+            _ => Err(ValidationError::SettingOutOfRange {
+                name: "gps.MyPositionSelect",
+                value,
+                detail: "expected a saved position index (0-4) or GPS (5)",
+            }),
+        }
+    }
+
+    /// Encode the position source for MCP storage.
+    #[must_use]
+    pub const fn as_mcp_byte(self) -> u8 {
+        match self.0 {
+            0 => 5,
+            position => position - 1,
+        }
+    }
+
+    /// Returns the CAT `MS` value.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
@@ -1089,8 +1114,8 @@ impl From<DvGatewayMode> for u8 {
 /// The second field of TN is the TNC data band (0=A, 1=B).
 ///
 /// The official TH-D75 grammar establishes values 0 through 2 for ordinary
-/// CAT, APRS, and KISS. Firmware 1.03.AZM adds exact value 3 for
-/// MMDVM/Reflector Terminal operation.
+/// CAT, APRS, and KISS. The codec also represents a transient MMDVM
+/// request. Acceptance of that request on `1.03.AZM` is unverified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TncMode {
     /// TNC off: no packet mode active, plain CAT operation (index 0).
@@ -1108,9 +1133,7 @@ pub enum TncMode {
     /// The built-in TNC has 4 KB TX and RX buffers and supports only
     /// KISS mode (no Command mode or Converse mode).
     Kiss = 2,
-    /// Firmware 1.03.AZM MMDVM/Reflector Terminal extension (index 3).
-    /// Uses MMDVM serial commands via USB or Bluetooth.
-    /// See Operating Tips §4.5.
+    /// Transient MMDVM request or echo (index 3).
     Mmdvm = 3,
 }
 

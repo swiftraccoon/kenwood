@@ -41,18 +41,65 @@ use crate::protocol::programming::{McpPage, WritableMcpPage};
 use kenwood_transport::TransportError;
 use thiserror::Error;
 
+/// The wire operation in progress when an MCP deadline expired.
+///
+/// Reply counts include only bytes returned by the transport. A timed-out
+/// write may have sent any prefix of the request, including the entire frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+#[non_exhaustive]
+pub enum McpTransfer {
+    /// Sending the programming command.
+    #[error("sending the MCP entry command")]
+    EntryWrite,
+    /// Waiting for the complete three-byte programming acknowledgement.
+    #[error("waiting for the MCP entry reply ({received}/3 bytes received)")]
+    EntryReply {
+        /// Length of the matching prefix of `0M\r`.
+        received: usize,
+    },
+    /// Sending a five-byte page read request.
+    #[error("requesting MCP page 0x{0:04X}")]
+    ReadRequest(McpPage),
+    /// Receiving a page header and its 256-byte payload.
+    #[error("receiving MCP page 0x{page:04X} ({received}/261 bytes received)")]
+    PageReply {
+        /// Page requested by the host.
+        page: McpPage,
+        /// Bytes received, including the header.
+        received: usize,
+    },
+    /// Sending the host acknowledgement of the returned page.
+    #[error("acknowledging MCP page 0x{0:04X}")]
+    ReadAckWrite(McpPage),
+    /// Waiting for the radio acknowledgement of the completed page read.
+    #[error("waiting for the read ACK for MCP page 0x{0:04X}")]
+    ReadAckReply(McpPage),
+    /// Sending a 261-byte page write.
+    #[error("writing MCP page 0x{0:04X}")]
+    PageWrite(WritableMcpPage),
+    /// Waiting for the radio acknowledgement of the page write.
+    #[error("waiting for the write ACK for MCP page 0x{0:04X}")]
+    WriteAckReply(WritableMcpPage),
+    /// Sending the one-shot exit byte.
+    #[error("sending the MCP exit command")]
+    ExitWrite,
+    /// Waiting for the radio acknowledgement of the exit byte.
+    #[error("waiting for the MCP exit ACK")]
+    ExitReply,
+}
+
 /// Top-level error type for all radio operations.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// Transient Terminal entry has no verified CAT command for this model.
+    #[cfg(feature = "dstar")]
+    #[error("transient Terminal entry is unavailable, use an active D-STAR gateway connection")]
+    TransientMmdvmUnsupported,
     /// The shared D-STAR modem runtime failed during a model-owned lifecycle.
     #[cfg(feature = "dstar")]
     #[error(transparent)]
     Dstar(#[from] ::mmdvm::dstar::DstarError),
-    /// The selected modem wire-configuration profile is unsupported or invalid.
-    #[cfg(feature = "dstar")]
-    #[error(transparent)]
-    MmdvmConfiguration(#[from] ::mmdvm::ConfigurationError),
     /// The modem task failed while shutting down, retaining its loss summary.
     #[cfg(feature = "dstar")]
     #[error(transparent)]
@@ -246,6 +293,16 @@ pub enum Error {
     /// A command timed out waiting for a response.
     #[error("command timed out after {0:?}")]
     Timeout(Duration),
+
+    /// One MCP wire operation exceeded its deadline. The session cannot
+    /// issue another page command. Inspect the cleanup result before reuse.
+    #[error("timed out after {timeout:?} while {transfer}")]
+    McpTimeout {
+        /// Operation and any partial reply count, without memory contents.
+        transfer: McpTransfer,
+        /// Deadline for this operation, excluding earlier transfers.
+        timeout: Duration,
+    },
 
     /// A CAT exchange or binary-mode transition ended at an uncertain boundary.
     ///
@@ -554,6 +611,10 @@ pub enum Error {
         actual: crate::types::UsbAudioOutput,
     },
 
+    /// Stepping Band B in DV through 223 MHz can reload the saved FM mode.
+    #[error("use the USB saved-mode check for Band B DV from 223.000 through 223.060 MHz")]
+    RetuneNeedsModeCheck,
+
     /// A stepped retune target is not a whole number of tuning steps away.
     #[error(
         "retune target {target} is not a whole number of {step} steps from {current}; \
@@ -669,7 +730,7 @@ impl Error {
     #[must_use]
     pub fn is_link_lost(&self) -> bool {
         match self {
-            Self::Transport(_) | Self::Timeout(_) => true,
+            Self::Transport(_) | Self::Timeout(_) | Self::McpTimeout { .. } => true,
             #[cfg(feature = "dstar")]
             Self::MmdvmShutdown(_) | Self::MmdvmPumpRecovery { .. } => true,
             #[cfg(feature = "dstar")]

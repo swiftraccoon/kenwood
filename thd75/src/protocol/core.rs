@@ -83,7 +83,7 @@ fn parse_pc(payload: &str) -> Result<Response, ProtocolError> {
 
 /// Parse a VM tuning-mode response: "band,mode".
 ///
-/// Tuning mode values: 0 = VFO, 1 = Memory, 2 = Call, 3 = WX.
+/// `VM` reports VFO (0), memory (1), call (2) or D-STAR repeater (3).
 fn parse_vm(payload: &str) -> Result<Response, ProtocolError> {
     let [band_str, mode_str] = split_exact::<2>(payload, "VM")?;
     let band_val = decimal_u8(band_str, "VM", "band")?;

@@ -1,14 +1,19 @@
-//! High-level memory-recall APIs.
+//! Direct VFO tuning, verified stepping and memory recall.
 //!
-//! Memory recall handles tuning-mode switching automatically. The crate
-//! deliberately exposes no arbitrary-frequency writer: the complete FO
-//! record's write and read-back behavior is not verified on hardware.
+//! [`Radio::direct_tune`] leaves the active band selected and checks the
+//! complete VFO record. [`Radio::step_tune`] selects the target band and
+//! verifies each step. Memory recall switches tuning mode as needed.
 
 use crate::error::{Error, ProtocolError};
-use crate::types::{Band, ChannelDisplayName, Frequency, RegularChannel, StepSize, TuningMode};
+use crate::types::{
+    Band, ChannelDisplayName, Frequency, OperatingMode, RegularChannel, StepSize, TuningMode,
+};
 use kenwood_transport::Transport;
 
 use super::Radio;
+
+mod direct;
+pub use direct::{DirectTuneError, DirectTuneReceipt};
 
 /// Upper bound on successful UP/DW frequency steps in one verified walk.
 pub const MAX_RETUNE_STEPS: u32 = 1_000;
@@ -49,20 +54,18 @@ impl<T: Transport> Radio<T> {
     /// Step the band's VFO to `target` with individually verified UP/DW
     /// steps.
     ///
-    /// This is an ACTION composite: it selects `band` as the active band
-    /// when necessary (UP/DW act on the active band), requires that band to
-    /// be in VFO tuning mode (so a selected memory, call, or DR repeater
-    /// channel is never changed), and then walks to the target one step at a
-    /// time.
-    /// Every step is verified by a frequency readback before the next step
-    /// is sent. On hardware, the radio acknowledges rapid consecutive step
-    /// commands but can swallow all
-    /// except the last, so a fire-and-forget burst lands short; the verified
-    /// walk retries a swallowed step and fails closed after
-    /// [`MAX_RETUNE_STALLS`] consecutive steps with no movement.
+    /// Checks the tuning mode, frequency and required step count before
+    /// selecting an inactive band. UP/DW act on the active band, so the
+    /// method checks the selected VFO again before stepping. A band already
+    /// at the target is still selected.
     ///
-    /// Direct FQ/FO frequency writes remain quarantined; this walk is built
-    /// entirely from the qualified UP/DW stepping commands.
+    /// Reads the frequency after every step and retries an acknowledged
+    /// step that left the frequency unchanged. The walk stops after
+    /// [`MAX_RETUNE_STALLS`] consecutive steps with no movement.
+    /// For Band B DV at 223 MHz use [`Self::direct_tune_223`] to preserve
+    /// the saved mode. Elsewhere this operation verifies frequency only.
+    /// Errors and cancellation leave any band change and completed steps
+    /// in effect.
     ///
     /// Returns the verified frequency.
     ///
@@ -92,10 +95,45 @@ impl<T: Transport> Radio<T> {
     /// number of tuning steps away, [`Error::RetuneSpanTooLarge`] beyond
     /// [`MAX_RETUNE_STEPS`] steps, and [`Error::RetuneNotVerified`] when the
     /// walk stalls or moves without verified progress toward the target.
+    /// Returns [`Error::RetuneNeedsModeCheck`] before stepping Band B in
+    /// DV across any part of the 223.000 through 223.060 MHz interval.
     pub async fn step_tune(&mut self, band: Band, target: Frequency) -> Result<Frequency, Error> {
         if self.get_band().await? != band {
+            let current = self.vfo_frequency(band).await?;
+            if current != target {
+                let step = self.get_step_size(band).await?;
+                preflight_walk(current, target, step)?;
+                self.check_walk_mode(band, current, target).await?;
+            }
             self.set_band(band).await?;
         }
+        let current = self.vfo_frequency(band).await?;
+        if current == target {
+            return Ok(current);
+        }
+        let step = self.get_step_size(band).await?;
+        self.check_walk_mode(band, current, target).await?;
+        self.verified_step_walk(band, current, target, step).await
+    }
+
+    async fn check_walk_mode(
+        &mut self,
+        band: Band,
+        current: Frequency,
+        target: Frequency,
+    ) -> Result<(), Error> {
+        if band == Band::B
+            && current.min(target).as_hz() <= 223_060_000
+            && current.max(target).as_hz() >= 223_000_000
+            && self.get_operating_mode(band).await? == OperatingMode::Dv
+        {
+            return Err(Error::RetuneNeedsModeCheck);
+        }
+        Ok(())
+    }
+
+    /// Read the frequency only after verifying that the band is in VFO mode.
+    async fn vfo_frequency(&mut self, band: Band) -> Result<Frequency, Error> {
         let tuning_mode = self.get_tuning_mode(band).await?;
         if tuning_mode != TuningMode::Vfo {
             return Err(Error::VfoTuningRequired {
@@ -103,13 +141,7 @@ impl<T: Transport> Radio<T> {
                 current: tuning_mode,
             });
         }
-        let current = self.get_frequency(band).await?;
-        if current == target {
-            return Ok(current);
-        }
-        let step = self.get_step_size(band).await?;
-        preflight_walk(current, target, step)?;
-        self.verified_step_walk(band, current, target, step).await
+        self.get_frequency(band).await
     }
 
     /// The shared verified walk: one step, one readback, stall and progress
@@ -164,33 +196,29 @@ impl<T: Transport> Radio<T> {
 
     /// Tune a band to a memory channel by number.
     ///
-    /// Automatically switches to memory mode if needed and recalls
-    /// the channel. Verifies the channel is populated by reading it
-    /// first.
+    /// Reads the channel record (ME) and checks the live tuning mode (VM)
+    /// before recalling the channel (MR). If needed, the method switches
+    /// the band to memory mode. That change remains in effect if recall
+    /// fails or the caller cancels the operation.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::EmptyMemoryChannel`] if the channel is empty. Returns
-    /// transport/protocol errors on communication failure.
+    /// Returns [`Error::EmptyMemoryChannel`] if the record reports a receive
+    /// frequency of zero. Propagates errors from the channel read, mode
+    /// check, mode change and recall.
     pub async fn tune_channel(&mut self, band: Band, channel: RegularChannel) -> Result<(), Error> {
         tracing::info!(?band, %channel, "tuning to memory channel");
 
-        // Verify the channel exists and is populated by trying to read
-        // it. Recalling an empty channel would leave the radio in an
-        // unusable state; the documented contract is an error.
         let ch_data = self.get_regular_channel_record(channel).await?;
         if ch_data.channel.receive_frequency.as_hz() == 0 {
             tracing::warn!(%channel, "channel is empty (frequency is 0 Hz)");
             return Err(Error::EmptyMemoryChannel { channel });
         }
 
-        // Ensure memory mode.
-        self.ensure_tuning_mode(band, TuningMode::Memory).await?;
-
-        // Recall the channel.
-        self.recall_channel(band, channel).await?;
-
-        Ok(())
+        if self.get_tuning_mode(band).await? != TuningMode::Memory {
+            self.set_tuning_mode(band, TuningMode::Memory).await?;
+        }
+        self.recall_channel(band, channel).await
     }
 
     /// Find a memory channel number by its display name.
@@ -246,35 +274,6 @@ impl<T: Transport> Radio<T> {
         // which receiver band should recall the matching regular channel.
         Ok(channel)
     }
-
-    /// Ensure a band is in the specified mode, switching if necessary.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if querying or setting the mode fails.
-    async fn ensure_tuning_mode(&mut self, band: Band, target: TuningMode) -> Result<(), Error> {
-        // Check the cached tuning mode first.
-        let current = self.cached_tuning_mode(band);
-        if current == Some(target) {
-            tracing::debug!(?band, ?target, "already in target mode");
-            return Ok(());
-        }
-
-        // If unknown, query the radio.
-        if current.is_none() {
-            let actual = self.get_tuning_mode(band).await?;
-            if actual == target {
-                tracing::debug!(?band, ?target, "queried mode matches target");
-                return Ok(());
-            }
-        }
-
-        // Switch mode.
-        tracing::info!(?band, ?target, "switching band mode");
-        self.set_tuning_mode(band, target).await?;
-
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -285,43 +284,61 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[tokio::test]
-    async fn tune_channel_switches_to_memory_mode() -> TestResult {
+    async fn tune_channel_switches_after_cached_memory_mode_changes_to_vfo() -> TestResult {
         let mut mock = MockTransport::new();
-        // get_regular_channel_record: ME read to verify channel is populated
+        mock.expect(b"VM 0\r", b"VM 0,1\r");
         mock.expect(
             b"ME 021\r",
             b"ME 021,0146520000,0000600000,5,0,0,0,0,0,0,0,0,0,0,0,08,08,000,0,,0,00,0\r",
         );
-        // ensure_mode: query VM -> VFO (0), need to switch
         mock.expect(b"VM 0\r", b"VM 0,0\r");
-        // ensure_mode: switch to memory mode (1)
         mock.expect(b"VM 0,1\r", b"VM 0,1\r");
-        // recall_channel: MR action
         mock.expect(b"MR 0,021\r", b"MR 0,021\r");
 
         let mut radio = Radio::new(mock);
+        assert_eq!(radio.get_tuning_mode(Band::A).await?, TuningMode::Memory);
         radio
             .tune_channel(Band::A, RegularChannel::new(21)?)
             .await?;
+        radio.transport.assert_complete();
         Ok(())
     }
 
     #[tokio::test]
-    async fn tune_channel_already_in_memory_mode() -> TestResult {
+    async fn tune_channel_skips_mode_write_after_cached_vfo_changes_to_memory() -> TestResult {
         let mut mock = MockTransport::new();
-        // get_regular_channel_record: ME read to verify channel is populated
+        mock.expect(b"VM 0\r", b"VM 0,0\r");
         mock.expect(
             b"ME 005\r",
             b"ME 005,0440000000,0005000000,5,2,0,0,0,0,0,0,0,0,0,0,08,08,000,0,,0,00,0\r",
         );
-        // ensure_mode: query VM -> already Memory (1)
         mock.expect(b"VM 0\r", b"VM 0,1\r");
-        // recall_channel: MR action
         mock.expect(b"MR 0,005\r", b"MR 0,005\r");
 
         let mut radio = Radio::new(mock);
+        assert_eq!(radio.get_tuning_mode(Band::A).await?, TuningMode::Vfo);
         radio.tune_channel(Band::A, RegularChannel::new(5)?).await?;
+        radio.transport.assert_complete();
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn dv_walk_at_223_stops_before_selection_or_motion() {
+        for selected in [b"BC 0\r", b"BC 1\r"] {
+            let mut mock = MockTransport::new();
+            mock.expect(b"BC\r", selected);
+            mock.expect(b"VM 1\r", b"VM 1,0\r");
+            mock.expect(b"FQ 1\r", b"FQ 1,0223020000\r");
+            mock.expect(b"SF 1\r", b"SF 1,7\r");
+            mock.expect(b"MD 1\r", b"MD 1,1\r");
+            let mut radio = Radio::new(mock);
+            let result = radio.step_tune(Band::B, Frequency::new(223_040_000)).await;
+            assert!(
+                matches!(result, Err(Error::RetuneNeedsModeCheck)),
+                "{result:?}"
+            );
+            radio.transport.assert_complete();
+        }
     }
 
     #[tokio::test]
@@ -344,10 +361,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn step_tune_switches_the_active_band_first() -> TestResult {
-        use crate::types::Frequency;
+    async fn step_tune_selects_and_checks_an_already_tuned_band() -> TestResult {
         let mut mock = MockTransport::new();
         mock.expect(b"BC\r", b"BC 0\r");
+        mock.expect(b"VM 1\r", b"VM 1,0\r");
+        mock.expect(b"FQ 1\r", b"FQ 1,0145000000\r");
         mock.expect(b"BC 1\r", b"BC 1\r");
         mock.expect(b"VM 1\r", b"VM 1,0\r");
         mock.expect(b"FQ 1\r", b"FQ 1,0145000000\r");
@@ -360,11 +378,57 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn step_tune_refuses_non_vfo_tuning_before_any_step() -> TestResult {
-        use crate::types::Frequency;
+    fn inactive_vfo() -> MockTransport {
         let mut mock = MockTransport::new();
-        mock.expect(b"BC\r", b"BC 1\r");
+        mock.expect(b"BC\r", b"BC 0\r");
+        mock.expect(b"VM 1\r", b"VM 1,0\r");
+        mock.expect(b"FQ 1\r", b"FQ 1,0145000000\r");
+        mock.expect(b"SF 1\r", b"SF 1,0\r");
+        mock
+    }
+
+    #[tokio::test]
+    async fn step_tune_rechecks_the_start_frequency_after_selecting_a_band() -> TestResult {
+        let mut mock = inactive_vfo();
+        mock.expect(b"BC 1\r", b"BC 1\r");
+        mock.expect(b"VM 1\r", b"VM 1,0\r");
+        mock.expect(b"FQ 1\r", b"FQ 1,0145010000\r");
+        mock.expect(b"SF 1\r", b"SF 1,0\r");
+        mock.expect(b"DW\r", b"DW\r");
+        mock.expect(b"FQ 1\r", b"FQ 1,0145005000\r");
+        let mut radio = Radio::new(mock);
+        let target = Frequency::new(145_005_000);
+        assert_eq!(radio.step_tune(Band::B, target).await?, target);
+        radio.transport.assert_complete();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn step_tune_rejects_an_off_step_target_before_switching() {
+        let mut radio = Radio::new(inactive_vfo());
+        let result = radio.step_tune(Band::B, Frequency::new(145_000_001)).await;
+        assert!(
+            matches!(result, Err(Error::RetuneOffStep { .. })),
+            "{result:?}"
+        );
+        radio.transport.assert_complete();
+    }
+
+    #[tokio::test]
+    async fn step_tune_rejects_an_oversized_walk_before_switching() {
+        let mut radio = Radio::new(inactive_vfo());
+        let result = radio.step_tune(Band::B, Frequency::new(150_005_000)).await;
+        assert!(
+            matches!(result, Err(Error::RetuneSpanTooLarge { .. })),
+            "{result:?}"
+        );
+        radio.transport.assert_complete();
+    }
+
+    #[tokio::test]
+    async fn step_tune_refuses_non_vfo_tuning_before_switching_bands() {
+        let mut mock = MockTransport::new();
+        mock.expect(b"BC\r", b"BC 0\r");
         mock.expect(b"VM 1\r", b"VM 1,1\r");
         let mut radio = Radio::new(mock);
         let result = radio.step_tune(Band::B, Frequency::new(145_000_000)).await;
@@ -379,7 +443,6 @@ mod tests {
             "memory tuning mode must refuse stepped tuning: {result:?}"
         );
         radio.transport.assert_complete();
-        Ok(())
     }
 
     #[tokio::test]

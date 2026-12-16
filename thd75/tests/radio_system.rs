@@ -76,7 +76,7 @@ fn mock_modify_page_sequence(
     expected: &[u8; 256],
 ) -> Result<(), BoxErr> {
     // Enter programming mode.
-    mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+    mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
 
     // Read page.
     let read_cmd = programming::build_read_command(programming::McpPage::new(page)?);

@@ -3,12 +3,14 @@
 //! [`DstarGateway`] retains CAT state and model entry/exit policy. Framing,
 //! initialization, event processing, voice and slow data live in
 //! [`mmdvm::dstar`]. Voice operations delegate to that runtime while keeping
-//! its transport paired with the CAT state needed to restore the radio. Call
-//! `stop` to reclaim the radio; a transient gateway then requires
-//! [`DesyncedRadio::restore`] before any further CAT command.
+//! its transport paired with the saved radio state. Call `stop` to reclaim
+//! the connection in persistent binary mode.
 //!
-//! The Kenwood configuration layout is unverified. Both startup methods return
-//! [`mmdvm::ConfigurationError::UnsupportedProfile`] before radio I/O.
+//! Persistent startup requires a protocol 1 version reply with the exact
+//! description `TH-D75 RTM1.00` before writing the fixed seven-byte
+//! `SET_CONFIG` payload. Its ACK must arrive before `SET_MODE(Dstar)`.
+//! To receive without automatic echo playback, pass a configuration built
+//! with [`DstarModemConfig::without_automatic_echo`].
 
 use std::marker::PhantomData;
 use std::time::Duration;
@@ -17,7 +19,7 @@ use dstar_gateway_core::{DstarHeader, VoiceFrame};
 use kenwood_transport::{StreamAdapter, Transport};
 use mmdvm::core::ModemStatus;
 use mmdvm::dstar::{DstarError, DstarEvent, DstarModem, DstarModemConfig, DstarStatusReflector};
-use mmdvm::{AsyncModem, ConfigurationError, ConfigurationProfile, DstarConfiguration};
+use mmdvm::{AsyncModem, DstarConfiguration};
 
 use crate::Error;
 use crate::radio::mmdvm_session::{
@@ -26,21 +28,21 @@ use crate::radio::mmdvm_session::{
 use crate::radio::{DesyncedRadio, Radio};
 use crate::types::TncDataBand;
 
+/// The startup error paired with the original radio when it can be reclaimed.
+pub type StartupFailure<T> = Box<(Option<Radio<T>>, Error)>;
+
 /// A shared D-STAR modem plus the TH-D75 state needed to stop it safely.
 ///
-/// A transient gateway enters and exits through the selected TNC data band.
-/// A persistent gateway requires a connection that already carries binary-mode
-/// proof and never sends the transient ASCII exit.
+/// [`DstarGateway::start_gateway_mode`] requires a connection that already
+/// carries binary-mode proof. Transient CAT startup is unsupported.
 ///
 /// ```
 /// use kenwood_thd75::DstarGateway;
 /// use kenwood_transport::MockTransport;
-/// use mmdvm::{ConfigurationError, ConfigurationProfile};
+/// use mmdvm::core::ProtocolVersion;
 ///
-/// assert!(matches!(DstarGateway::<MockTransport>::wire_configuration(),
-///     Err(ConfigurationError::UnsupportedProfile {
-///         profile: ConfigurationProfile::KenwoodTerminal
-///     })));
+/// let profile = DstarGateway::<MockTransport>::wire_configuration();
+/// assert_eq!(profile.protocol(), ProtocolVersion::V1);
 /// ```
 pub struct DstarGateway<T: Transport + Unpin + 'static, Lifecycle = TransientMmdvm> {
     modem: DstarModem<StreamAdapter<T>>,
@@ -57,56 +59,24 @@ impl<T: Transport + Unpin + 'static, Lifecycle> std::fmt::Debug for DstarGateway
 }
 
 impl<T: Transport + Unpin + 'static> DstarGateway<T> {
-    /// Enter transient MMDVM on `data_band`, then initialize D-STAR.
+    /// Request transient D-STAR operation over CAT.
     ///
-    /// The shared configuration carries no radio band. `data_band` selects the
-    /// band sent in `TN 3,x` and is retained for the matching `TN 0,x` exit.
+    /// The fixed modem profile applies only to an already-established
+    /// Terminal connection. Use [`DstarGateway::start_gateway_mode`] there.
     ///
     /// # Errors
     ///
-    /// Returns a boxed pair of the optional radio and error. Entry failure
-    /// retains the original radio. Initialization failure
-    /// attempts transient exit and returns an unproven radio if cleanup
-    /// succeeds. Failed rollback returns no radio and preserves both causes.
-    pub async fn start(
+    /// Returns [`Error::TransientMmdvmUnsupported`] and the unchanged radio
+    /// without sending a TNC command or starting a modem.
+    pub fn start(
         radio: Radio<T>,
-        data_band: TncDataBand,
-        config: DstarModemConfig,
-    ) -> Result<Self, Box<(Option<Radio<T>>, Error)>> {
-        let wire_config = match Self::wire_configuration() {
-            Ok(config) => config,
-            Err(error) => return Err(Box::new((Some(radio), error.into()))),
-        };
-        let session = match radio.enter_mmdvm(data_band).await {
-            Ok(session) => session,
-            Err(failure) => {
-                let (radio, error) = *failure;
-                return Err(Box::new((Some(radio), error)));
-            }
-        };
-        match Self::build_from_session(session, config, wire_config).await {
-            Ok(gateway) => Ok(gateway),
-            Err(failure) => {
-                let (restore, modem, init_error) = *failure;
-                match restore.exit_and_rebuild(modem).await {
-                    Ok(completed) => {
-                        let (radio, summary) = completed.into_parts();
-                        Err(Box::new((
-                            Some(radio.into_radio_unproven()),
-                            Error::DstarStartup {
-                                initialization: Box::new(init_error),
-                                cleanup: None,
-                                shutdown: Some(summary),
-                            },
-                        )))
-                    }
-                    Err(exit_error) => Err(Box::new((
-                        None,
-                        startup_cleanup_error(init_error, exit_error),
-                    ))),
-                }
-            }
-        }
+        _data_band: TncDataBand,
+        _config: DstarModemConfig,
+    ) -> std::future::Ready<Result<Self, StartupFailure<T>>> {
+        std::future::ready(Err(Box::new((
+            Some(radio),
+            Error::TransientMmdvmUnsupported,
+        ))))
     }
 
     /// Stop transient MMDVM and return the radio with CAT recovery required.
@@ -136,11 +106,7 @@ impl<T: Transport + Unpin + 'static> DstarGateway<T, PersistentMmdvm> {
     pub async fn start_gateway_mode(
         radio: Radio<T>,
         config: DstarModemConfig,
-    ) -> Result<Self, Box<(Option<Radio<T>>, Error)>> {
-        let wire_config = match Self::wire_configuration() {
-            Ok(config) => config,
-            Err(error) => return Err(Box::new((Some(radio), error.into()))),
-        };
+    ) -> Result<Self, StartupFailure<T>> {
         let session = match radio.into_mmdvm_session() {
             Ok(session) => session,
             Err(failure) => {
@@ -148,7 +114,7 @@ impl<T: Transport + Unpin + 'static> DstarGateway<T, PersistentMmdvm> {
                 return Err(Box::new((Some(radio), error)));
             }
         };
-        match Self::build_from_session(session, config, wire_config).await {
+        match Self::build_from_session(session, config).await {
             Ok(gateway) => Ok(gateway),
             Err(failure) => {
                 let (restore, modem, init_error) = *failure;
@@ -190,16 +156,13 @@ impl<T: Transport + Unpin + 'static> DstarGateway<T, PersistentMmdvm> {
 }
 
 impl<T: Transport + Unpin + 'static, Lifecycle> DstarGateway<T, Lifecycle> {
-    /// Check the Kenwood wire profile before changing any radio mode.
+    /// The fixed [TH-D75 Terminal layout](DstarConfiguration::th_d75_terminal).
     ///
-    /// # Errors
-    ///
-    /// Returns [`ConfigurationError::UnsupportedProfile`] for the currently
-    /// unverified [`ConfigurationProfile::KenwoodTerminal`] layout.
-    pub const fn wire_configuration() -> Result<DstarConfiguration, ConfigurationError> {
-        Err(ConfigurationError::UnsupportedProfile {
-            profile: ConfigurationProfile::KenwoodTerminal,
-        })
+    /// Startup verifies the binary version reply on the current connection
+    /// before sending any configuration bytes.
+    #[must_use]
+    pub const fn wire_configuration() -> DstarConfiguration {
+        DstarConfiguration::th_d75_terminal()
     }
 
     /// Inspect shared modem configuration and receive state.
@@ -343,10 +306,9 @@ impl<T: Transport + Unpin + 'static, Lifecycle> DstarGateway<T, Lifecycle> {
     async fn build_from_session(
         session: MmdvmSession<T, Lifecycle>,
         config: DstarModemConfig,
-        wire_config: DstarConfiguration,
     ) -> Result<Self, Box<(MmdvmRadioRestore<T>, AsyncModem<StreamAdapter<T>>, Error)>> {
         let (modem, restore) = session.into_parts();
-        match DstarModem::initialize(modem, config, wire_config).await {
+        match DstarModem::initialize(modem, config, Self::wire_configuration()).await {
             Ok(modem) => Ok(Self {
                 modem,
                 restore,
@@ -381,9 +343,19 @@ mod tests {
         radio
     }
 
+    fn expect_terminal_start(mock: &mut MockTransport) {
+        mock.pend_when_empty();
+        mock.expect(b"\xe0\x03\x00", b"\xe0\x12\x00\x01TH-D75 RTM1.00");
+        mock.expect(b"\xe0\x03\x01", &[]);
+        mock.expect(
+            b"\xe0\x0a\x02\x00\x01\x00\x00\x80\x80\x00",
+            b"\xe0\x04\x70\x02",
+        );
+        mock.expect(b"\xe0\x04\x03\x01", b"\xe0\x04\x70\x03");
+    }
+
     #[tokio::test]
-    async fn persistent_start_rejects_the_unverified_profile_before_conversion_or_io() -> TestResult
-    {
+    async fn persistent_start_requires_binary_proof_before_io() -> TestResult {
         let radio = Radio::new(MockTransport::new());
         let Err(failure) =
             DstarGateway::start_gateway_mode(radio, DstarModemConfig::new("N0CALL")?).await
@@ -392,28 +364,84 @@ mod tests {
         };
         let (radio, error) = *failure;
         let radio = radio.ok_or("conversion refusal did not retain the radio")?;
-        assert!(
-            matches!(
-                error,
-                Error::MmdvmConfiguration(ConfigurationError::UnsupportedProfile {
-                    profile: ConfigurationProfile::KenwoodTerminal
-                })
-            ),
-            "{error:?}"
-        );
+        assert!(matches!(error, Error::BinaryModeNotProven), "{error:?}");
         assert_eq!(radio.cat_state, CatState::Ready);
         assert_eq!(radio.transport.writes(), Vec::<Vec<u8>>::new());
         radio.transport.assert_complete();
         Ok(())
     }
 
-    #[tokio::test]
-    async fn persistent_profile_refusal_retains_the_original_binary_proof() -> TestResult {
-        let Err(failure) = DstarGateway::start_gateway_mode(
-            binary_radio(MockTransport::new()),
-            DstarModemConfig::new("N0CALL")?,
+    #[tokio::test(start_paused = true)]
+    async fn persistent_gateway_checks_the_version_configures_and_polls_without_cat() -> TestResult
+    {
+        use dstar_gateway_core::{Callsign, HeaderFlags, Suffix};
+
+        let mut mock = MockTransport::new();
+        mock.expect(b"\xe0\x03\x00", b"\xe0\x12\x00\x01TH-D75 RTM1.00");
+        expect_terminal_start(&mut mock);
+        // An inbound echo command arrives while status is pending. There
+        // must be no outbound header, voice or EOT, even during shutdown.
+        let echo = DstarHeader {
+            flags: HeaderFlags::NONE,
+            rpt2: Callsign::from_wire_bytes(*b"DIRECT  "),
+            rpt1: Callsign::from_wire_bytes(*b"DIRECT  "),
+            ur_call: Callsign::from_wire_bytes(*b"       E"),
+            my_call: Callsign::from_wire_bytes(*b"W1AW    "),
+            my_suffix: Suffix::EMPTY,
+        };
+        let mut incoming = vec![0xe0, 44, 0x10];
+        incoming.extend_from_slice(&echo.encode());
+        incoming.extend_from_slice(&[0xe0, 15, 0x11]);
+        incoming.extend_from_slice(&[0x55; 12]);
+        incoming.extend_from_slice(&[0xe0, 3, 0x13]);
+        incoming.extend_from_slice(b"\xe0\x0a\x01\x01\x01\x00\x7f\x00\x00\x00");
+        mock.expect(b"\xe0\x03\x01", incoming);
+        let mut radio = Radio::new(mock);
+        assert_eq!(
+            radio.probe_silent_link().await,
+            crate::LinkDiagnosis::MmdvmMode
+        );
+        let mut gateway = DstarGateway::start_gateway_mode(
+            radio,
+            DstarModemConfig::new("N0CALL")?.without_automatic_echo(),
         )
         .await
+        .map_err(|failure| failure.1)?;
+        let status = gateway.poll_status().await?;
+        assert_eq!(status.mode, mmdvm::core::ModemMode::Dstar);
+        assert_eq!(status.dstar_space, 127);
+        assert!(!status.tx(), "radio must report idle transmit state");
+        assert_eq!(
+            gateway.modem().last_heard().len(),
+            1,
+            "echo header received"
+        );
+        assert!(!gateway.modem().is_receiving(), "EOT consumed");
+        let (radio, summary) = gateway.stop().await?.into_parts();
+        assert_eq!(summary.dropped_frames(), Some(0));
+        assert_eq!(
+            radio.transport.writes().len(),
+            6,
+            "probe, startup and status only"
+        );
+        assert_eq!(
+            radio.cat_state,
+            CatState::BinaryProven(BinaryProtocolProof::Mmdvm { data_band: None })
+        );
+        radio.transport.assert_complete();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistent_foreign_model_refusal_retains_binary_proof_without_configuring()
+    -> TestResult {
+        let mut mock = MockTransport::new();
+        mock.pend_when_empty();
+        mock.expect(b"\xe0\x03\x00", b"\xe0\x13\x00\x01TM-D750 RTM1.00");
+        mock.expect(b"\xe0\x03\x01", &[]);
+        let Err(failure) =
+            DstarGateway::start_gateway_mode(binary_radio(mock), DstarModemConfig::new("N0CALL")?)
+                .await
         else {
             return Err("profile refusal did not return its binary radio".into());
         };
@@ -422,9 +450,10 @@ mod tests {
         assert!(
             matches!(
                 error,
-                Error::MmdvmConfiguration(ConfigurationError::UnsupportedProfile {
-                    profile: ConfigurationProfile::KenwoodTerminal
-                })
+                Error::DstarStartup {ref initialization, cleanup: None, shutdown: Some(_)}
+                    if matches!(**initialization, Error::Dstar(DstarError::Shell(
+                        mmdvm::ShellError::ConfigurationProfileMismatch
+                    )))
             ),
             "{error:?}"
         );
@@ -432,35 +461,65 @@ mod tests {
             radio.cat_state,
             CatState::BinaryProven(BinaryProtocolProof::Mmdvm { data_band: None })
         );
-        assert_eq!(radio.transport.writes(), Vec::<Vec<u8>>::new());
+        assert_eq!(radio.transport.writes().len(), 2, "only version and status");
         radio.transport.assert_complete();
         Ok(())
     }
 
-    #[tokio::test]
-    async fn transient_profile_refusal_sends_no_tnc_mode_command() -> TestResult {
+    #[tokio::test(start_paused = true)]
+    async fn transient_start_preserves_cat_without_tnc_entry() -> TestResult {
         let Err(failure) = DstarGateway::start(
             Radio::new(MockTransport::new()),
             TncDataBand::B,
-            DstarModemConfig::new("N0CALL")?,
+            DstarModemConfig::new("N0CALL")?.without_automatic_echo(),
         )
         .await
         else {
-            return Err("unsupported transient profile did not preserve the radio".into());
+            return Err("unverified transient entry succeeded".into());
         };
         let (radio, error) = *failure;
-        let radio = radio.ok_or("profile refusal did not retain the transient radio")?;
         assert!(
-            matches!(
-                error,
-                Error::MmdvmConfiguration(ConfigurationError::UnsupportedProfile {
-                    profile: ConfigurationProfile::KenwoodTerminal
-                })
+            matches!(error, Error::TransientMmdvmUnsupported),
+            "{error:?}"
+        );
+        let radio = radio.ok_or("transient refusal must preserve radio")?;
+        assert_eq!(radio.cat_state, CatState::Ready);
+        assert!(radio.transport.writes().is_empty(), "no TNC entry");
+        radio.transport.assert_complete();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistent_configuration_nak_exits_without_sending_set_mode() -> TestResult {
+        let mut mock = MockTransport::new();
+        mock.pend_when_empty();
+        mock.expect(b"\xe0\x03\x00", b"\xe0\x12\x00\x01TH-D75 RTM1.00");
+        mock.expect(b"\xe0\x03\x01", &[]);
+        mock.expect(
+            b"\xe0\x0a\x02\x00\x01\x00\x00\x80\x80\x00",
+            b"\xe0\x05\x7f\x02\x02",
+        );
+        let Err(failure) =
+            DstarGateway::start_gateway_mode(binary_radio(mock), DstarModemConfig::new("N0CALL")?)
+                .await
+        else {
+            return Err("configuration NAK unexpectedly allowed startup".into());
+        };
+        let (radio, error) = *failure;
+        assert!(
+            matches!(error,
+                Error::DstarStartup { ref initialization, cleanup: None, shutdown: Some(_) }
+                if matches!(**initialization, Error::Dstar(DstarError::Shell(mmdvm::ShellError::Nak {
+                    command: mmdvm::core::Command::SET_CONFIG, ..
+                })))
             ),
             "{error:?}"
         );
-        assert_eq!(radio.cat_state, CatState::Ready);
-        assert_eq!(radio.transport.writes(), Vec::<Vec<u8>>::new());
+        let radio = radio.ok_or("a clean rollback must return the radio")?;
+        assert_eq!(
+            radio.cat_state,
+            CatState::BinaryProven(BinaryProtocolProof::Mmdvm { data_band: None })
+        );
         radio.transport.assert_complete();
         Ok(())
     }

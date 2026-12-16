@@ -90,6 +90,10 @@ name = "identify"
 test = true
 
 [[example]]
+name = "link_regression"
+test = true
+
+[[example]]
 name = "mcp_menu"
 test = true
 

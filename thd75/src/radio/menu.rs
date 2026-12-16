@@ -21,12 +21,12 @@ use super::{Radio, mcp_offsets};
 
 /// Sparse MCP snapshot covering a chosen set of menu fields.
 ///
-/// Produced by [`Radio::read_menu_snapshot`]. Field values decode on demand
-/// from the fetched pages, and the raw pages double as the expected bytes
-/// for a stale-safe [`Radio::compare_exchange_menu_patches`] write.
+/// [`Radio::read_menu_snapshot`] and [`crate::MemoryImage::menu_snapshot`]
+/// copy complete pages. Field values decode on demand, and the raw pages
+/// serve as the expected bytes for [`Radio::compare_exchange_menu_patches`].
 #[derive(Debug)]
 pub struct MenuFieldSnapshot {
-    /// The fetched pages, ascending, exactly as read from the radio.
+    /// Complete source pages in ascending address order.
     pages: Vec<(McpPage, [u8; programming::PAGE_SIZE])>,
 }
 
@@ -109,7 +109,7 @@ impl MenuFieldSnapshot {
         descriptor.decode_bytes(&bytes, domain)
     }
 
-    /// The fetched pages, ascending, exactly as read from the radio.
+    /// Complete source pages in ascending address order.
     #[must_use]
     pub fn pages(&self) -> &[(McpPage, [u8; programming::PAGE_SIZE])] {
         &self.pages
@@ -123,6 +123,40 @@ impl MenuFieldSnapshot {
             .binary_search_by_key(&page, |(read, _)| *read)
             .ok()?;
         self.pages.get(index).map(|(_, data)| data)
+    }
+}
+
+fn menu_pages(fields: &[&MenuField]) -> Result<Vec<McpPage>, SchemaError> {
+    let mut pages = Vec::new();
+    for field in fields {
+        pages.extend(field.descriptor.pages()?);
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    Ok(pages)
+}
+
+impl crate::MemoryImage {
+    /// Copy every complete page spanned by the selected menu fields.
+    ///
+    /// Repeated and overlapping fields share one copy of each page. An empty
+    /// selection produces an empty snapshot. The snapshot retains its bytes
+    /// across later edits to this image. Use it to preview a
+    /// [`MenuRestore`](crate::memory::backup::MenuRestore) offline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Schema`] if a field extends outside the image.
+    pub fn menu_snapshot(&self, fields: &[&MenuField]) -> Result<MenuFieldSnapshot, Error> {
+        let (data, _) = self.as_raw().as_chunks::<{ programming::PAGE_SIZE }>();
+        let mut pages = Vec::new();
+        for page in menu_pages(fields)? {
+            let bytes = data
+                .get(usize::from(page.as_raw()))
+                .unwrap_or_else(|| unreachable!("validated page in a complete memory image"));
+            pages.push((page, *bytes));
+        }
+        Ok(MenuFieldSnapshot { pages })
     }
 }
 
@@ -213,12 +247,8 @@ impl<T: Transport> Radio<T> {
             return MenuFieldSnapshot::from_pages(Vec::new());
         }
 
+        let span = menu_pages(fields)?;
         self.verify_mcp_schema_target().await?;
-
-        let mut span: Vec<McpPage> = Vec::new();
-        for field in fields {
-            span.extend(field.descriptor.pages()?);
-        }
         let pages = self.read_sparse_memory_pages(&span).await?;
         MenuFieldSnapshot::from_pages(pages)
     }
@@ -313,6 +343,27 @@ mod tests {
     use kenwood_transport::MockTransport;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn offline_snapshot_owns_only_selected_complete_pages() -> TestResult {
+        let beep = menu_field("radio.Beep").ok_or("missing beep field")?;
+        let volume = menu_field("radio.BeepVolume").ok_or("missing volume field")?;
+        let bitmap = menu_field("radio.PoweronBitmap").ok_or("missing bitmap")?;
+        let data = include_bytes!("../../tests/fixtures/memory_dump.bin");
+        let mut image = crate::MemoryImage::from_raw(data.to_vec())?;
+        assert!(
+            image.menu_snapshot(&[])?.pages().is_empty(),
+            "empty selection"
+        );
+        let snapshot = image.menu_snapshot(&[bitmap, beep, volume, beep])?;
+        image.as_raw_mut().fill(0);
+        assert_eq!(snapshot.pages().len(), bitmap.descriptor.pages()?.len() + 1);
+        let first = snapshot.pages().first().ok_or("missing page")?;
+        assert_eq!(first.0, programming::McpPage::new(0x10)?);
+        assert_eq!(Some(first.1.as_slice()), data.get(0x1000..0x1100));
+        assert_eq!(snapshot.stored_value(bitmap)?, bitmap.read_stored(data)?);
+        Ok(())
+    }
 
     #[test]
     fn sparse_decode_matches_full_image_for_every_catalog_field() -> TestResult {

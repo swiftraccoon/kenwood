@@ -1,8 +1,8 @@
 //! TH-D75 ownership and mode restoration around a shared D-STAR modem.
 //!
-//! [`DstarGateway`] either enters MMDVM transiently over CAT (`TN 3,x`, exited
-//! with the matching `TN 0,x`) or takes over a connection that already carries
-//! persistent binary-mode proof, which it never exits with an ASCII command.
+//! [`DstarGateway::start_gateway_mode`] takes over a connection with
+//! persistent binary-mode proof. Stopping the gateway preserves that proof
+//! without sending an ASCII command. Transient CAT startup is unsupported.
 //! Voice operations delegate to [`mmdvm::dstar`]; `DstarGateway::modem` borrows
 //! the runtime read-only, so it cannot be swapped away from the CAT state
 //! needed to restore the radio. Call `stop` to release the radio. Shared

@@ -116,7 +116,11 @@ impl<T: Transport> Radio<T> {
 
     /// Set the step size for a band (SF write).
     ///
-    /// Firmware-verified: SF = Step Size. `SF band,step\r` (band 0-1, step 0-11).
+    /// On K01 `1.03.AZM` over USB, changing Band B's receive step at
+    /// 145.240 MHz to 5, 10 or 20 kHz stored 0, 4 or 7 respectively at
+    /// image offset `0x730`. At 180.750 MHz, 25 and 50 kHz stored 8
+    /// and 10 at `0x734`. The transmit step stayed at 5 and 50 kHz
+    /// respectively. Restore the original step to preserve those bytes.
     ///
     /// # Errors
     ///

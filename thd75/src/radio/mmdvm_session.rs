@@ -1,6 +1,6 @@
 //! MMDVM session management for the TH-D75.
 //!
-//! When the radio enters MMDVM mode (via `TN 3,x`), the serial port switches
+//! When the radio enters MMDVM mode, the serial port switches
 //! from ASCII CAT commands to binary MMDVM framing. CAT commands cannot be
 //! used until MMDVM mode is exited. The [`MmdvmSession`] type enforces this
 //! at the type level: creating one consumes the [`Radio`], and exiting
@@ -25,25 +25,22 @@
 //! ```rust,no_run
 //! # use kenwood_thd75::radio::Radio;
 //! # use kenwood_thd75::transport::SerialTransport;
-//! # use kenwood_thd75::types::TncDataBand;
+//! # use kenwood_thd75::LinkDiagnosis;
 //! # async fn example() -> Result<(), kenwood_thd75::error::Error> {
 //! let transport = SerialTransport::open("/dev/cu.usbmodem1234")?;
-//! let radio = Radio::new(transport);
+//! let mut radio = Radio::new(transport);
 //!
-//! // Enter MMDVM mode (consumes the Radio).
-//! let session = radio.enter_mmdvm(TncDataBand::B).await.map_err(|failure| failure.1)?;
+//! // This port is already in Terminal mode and silent on CAT.
+//! if radio.probe_silent_link().await != LinkDiagnosis::MmdvmMode {
+//!     return Err(kenwood_thd75::Error::BinaryModeNotProven);
+//! }
+//! let session = radio.into_mmdvm_session().map_err(|failure| failure.1)?;
 //!
 //! // Inspect session.modem() while the runtime remains paired with this radio.
 //!
-//! // Exit MMDVM mode; the desynchronized radio must be restored (or
-//! // taken explicitly unproven) before ordinary CAT commands.
-//! let radio = session
-//!     .exit()
-//!     .await?
-//!     .into_radio()
-//!     .restore()
-//!     .await
-//!     .map_err(|failure| failure.1)?;
+//! // Stop the modem while keeping the radio in Terminal mode.
+//! let radio = session.shutdown().await?.into_radio();
+//! radio.disconnect().await?;
 //! # Ok(())
 //! # }
 //! ```
@@ -174,9 +171,11 @@ impl<T: Transport + Unpin + 'static> Radio<T> {
 
     /// Enter MMDVM mode, consuming this [`Radio`] and returning an [`MmdvmSession`].
     ///
-    /// Sends the `TN 3,x` CAT command to switch the TNC to MMDVM mode at the
-    /// specified TNC data band. After this call, the serial port speaks MMDVM
-    /// binary framing. Use [`MmdvmSession::exit`] to return to CAT mode.
+    /// Sends the experimental `TN 3,x` CAT command for the specified TNC
+    /// data band and requires an exact echo. Acceptance on `1.03.AZM` is
+    /// unverified. For an active Terminal connection use
+    /// [`Radio::into_mmdvm_session`] instead. A successful transient
+    /// session uses [`MmdvmSession::exit`] to return to CAT mode.
     ///
     /// # Errors
     ///

@@ -6,20 +6,17 @@
 //!
 //! # Offset provenance
 //!
-//! Every menu-setting offset in this module is taken from the MCP-D75
-//! field registry ([`MCP_D75_MENU_FIELDS`](super::MCP_D75_MENU_FIELDS),
-//! generated from Kenwood's official MCP-D75 serializers) and
-//! cross-checked against a memory dump read from a physical TH-D75
-//! (`tests/memory_golden.rs`). A unit test in this file pins each
-//! offset constant to its registry field so the two layers cannot
-//! drift apart.
+//! The MCP-D75 field registry ([`MCP_D75_MENU_FIELDS`](super::MCP_D75_MENU_FIELDS))
+//! supplies the menu offsets and codecs. Tests bind the offset constants to
+//! their registry fields and check selected values against a physical TH-D75
+//! memory dump (`tests/memory_golden.rs`).
 //!
 //! | Region | Offsets | Source |
 //! |--------|---------|--------|
 //! | Band state (power level, attenuator, dual band) | `0x0359`, `0x035C`, `0x0396` | Hardware verified (registry has no field below `0x1000`) |
 //! | Radio menu block | `0x1000`-`0x10DF` | MCP-D75 registry |
 //! | APRS lock bits | `0x120A` | MCP-D75 registry (`aprs.*`) |
-//! | Packet rate and beacon method | `0x120C`, `0x136A` | MCP-D75 registry (`aprs.*`) |
+//! | TNC, waypoint output, status text, beacon control and packet path | `0x120C`-`0x141C` | MCP-D75 registry (`aprs.*`) |
 //! | DV EMR volume | `0x1A03` | MCP-D75 registry (`dv.*`) |
 //!
 //! Two registry cells are shared bit bytes: the key-lock configuration
@@ -28,6 +25,11 @@
 
 use crate::error::ValidationError;
 use crate::protocol::programming;
+use crate::types::aprs::{
+    BeaconControl, BeaconInterval, DcdSense, NewNPacketPath, Others1PacketPath, Others2PacketPath,
+    Others3PacketPath, PacketPath, PacketPathAbbreviation, RegionPacketPath, RelayPacketPath,
+    StatusTextSlot, StoredSmartBeaconingSettings, StoredStatusText, TxDelay, WaypointSettings,
+};
 use crate::types::cw::CwPitch;
 use crate::types::dstar::EmrVolume;
 use crate::types::dtmf::DtmfPause;
@@ -43,6 +45,58 @@ use crate::types::{
     BandMode, BeaconMode, CoordinateFormat, GridSquareFormat, PacketDataRate, PowerLevel, VoxDelay,
     VoxGain,
 };
+use kenwood_schema::DecodedFieldValue;
+
+/// Failure to decode a typed setting through the generated MCP-D75 menu registry.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum StoredMenuError {
+    /// The image lacks the field or violates its storage codec or menu domain.
+    #[error(transparent)]
+    Schema(#[from] super::SchemaError),
+    /// The stored value cannot be represented by the requested radio type.
+    #[error("invalid stored setting {field}: {source}")]
+    InvalidValue {
+        /// Name of the setting in the generated registry.
+        field: String,
+        /// Domain rule that rejected the decoded value.
+        source: ValidationError,
+    },
+    /// The registry lacks the expected field, representation or menu choice.
+    #[error("unexpected MCP-D75 menu definition for {field}")]
+    RegistryMismatch {
+        /// Name of the setting expected by the reader.
+        field: String,
+    },
+}
+
+/// Decode a field using its registered codec and the full writable menu domain.
+pub(super) fn stored_menu_value(
+    image: &[u8],
+    field: &str,
+) -> Result<DecodedFieldValue, StoredMenuError> {
+    let entry = super::menu_field(field).ok_or_else(|| StoredMenuError::RegistryMismatch {
+        field: field.to_owned(),
+    })?;
+    Ok(entry.read(image)?)
+}
+
+/// Validate fixed-width storage before applying a radio-specific text constructor.
+pub(super) fn stored_menu_text<T>(
+    image: &[u8],
+    field: &str,
+    parse: fn(&str) -> Result<T, ValidationError>,
+) -> Result<T, StoredMenuError> {
+    let DecodedFieldValue::Text(text) = stored_menu_value(image, field)? else {
+        return Err(StoredMenuError::RegistryMismatch {
+            field: field.to_owned(),
+        });
+    };
+    parse(&text).map_err(|source| StoredMenuError::InvalidValue {
+        field: field.to_owned(),
+        source,
+    })
+}
 
 /// An invalid or unavailable value in the settings region of an MCP image.
 ///
@@ -1024,6 +1078,170 @@ impl<'a> SettingsAccess<'a> {
     /// Returns [`SettingsValueError`] for an absent byte or a value outside `0..=3`.
     pub fn beacon_mode(&self) -> Result<BeaconMode, SettingsValueError> {
         self.setting_value("aprs.BeaconTxMethod", BEACON_MODE_OFFSET, "must be 0-3")
+    }
+
+    fn menu_byte(&self, field: &str) -> Result<u8, StoredMenuError> {
+        if let DecodedFieldValue::Unsigned(value) = stored_menu_value(self.image, field)?
+            && let Ok(byte) = u8::try_from(value)
+        {
+            return Ok(byte);
+        }
+        Err(StoredMenuError::RegistryMismatch {
+            field: field.to_owned(),
+        })
+    }
+
+    fn menu_choice<T: TryFrom<u8, Error = ValidationError>>(
+        &self,
+        field: &str,
+    ) -> Result<T, StoredMenuError> {
+        T::try_from(self.menu_byte(field)?).map_err(|source| StoredMenuError::InvalidValue {
+            field: field.to_owned(),
+            source,
+        })
+    }
+
+    fn menu_flag(&self, field: &str) -> Result<bool, StoredMenuError> {
+        match stored_menu_value(self.image, field)? {
+            DecodedFieldValue::Bool(flag) => Ok(flag),
+            _ => Err(StoredMenuError::RegistryMismatch {
+                field: field.to_owned(),
+            }),
+        }
+    }
+
+    /// Read the initial APRS beacon interval (Menu 511) independently of the trigger.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoredMenuError`] for a missing byte or an index outside `0..=9`.
+    pub fn beacon_interval(&self) -> Result<BeaconInterval, StoredMenuError> {
+        self.menu_choice("aprs.BeaconTxInterval")
+    }
+
+    /// Read the APRS beacon trigger, initial interval, decay and proportional pathing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoredMenuError`] for a missing or unknown choice or a flag other than 0 or 1.
+    pub fn beacon_control(&self) -> Result<BeaconControl, StoredMenuError> {
+        Ok(BeaconControl {
+            method: self.menu_choice("aprs.BeaconTxMethod")?,
+            initial_interval: self.beacon_interval()?,
+            decay: self.menu_flag("aprs.BeaconTxDecay")?,
+            proportional_pathing: self.menu_flag("aprs.BeaconTxProportion")?,
+        })
+    }
+
+    /// Read the seven stored `SmartBeaconing` parameters and their Menu 970 speed unit.
+    ///
+    /// The slow rate is in minutes. The fast rate and turn time are in seconds.
+    /// Each field is validated independently before any host-side unit conversion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoredMenuError`] if the unit or a parameter is missing or out of range.
+    pub fn smart_beaconing(&self) -> Result<StoredSmartBeaconingSettings, StoredMenuError> {
+        Ok(StoredSmartBeaconingSettings {
+            speed_distance_unit: self.menu_choice("radio.SpeedDistance")?,
+            low_speed: self.menu_choice("aprs.LowSpeedSpeed")?,
+            high_speed: self.menu_choice("aprs.HiSpeedSpeed")?,
+            slow_rate: self.menu_choice("aprs.SlowRateTime")?,
+            fast_rate: self.menu_choice("aprs.FastRateTime")?,
+            turn_angle: self.menu_choice("aprs.TurnAngleDeg")?,
+            turn_slope: self.menu_choice("aprs.TurnSlopeDegSpeed")?,
+            turn_time: self.menu_choice("aprs.TurnTimeTime")?,
+        })
+    }
+
+    /// Read the selected Menu 504 packet path, skipping all inactive path fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoredMenuError`] for an unavailable or unknown selection, a
+    /// malformed flag or hop count, or invalid text or padding in the selected path.
+    pub fn packet_path(&self) -> Result<PacketPath, StoredMenuError> {
+        let field = "aprs.PacketPathType";
+        match self.menu_byte(field)? {
+            0 => Ok(PacketPath::NewN(NewNPacketPath::new(
+                self.menu_flag("aprs.PacketPathNewNWide11")?,
+                self.menu_choice("aprs.PacketPathNewNHops")?,
+            ))),
+            1 => Ok(PacketPath::Relay(RelayPacketPath::new(
+                self.menu_flag("aprs.PacketPathRelayRelay")?,
+                self.menu_choice("aprs.PacketPathRelayHops")?,
+            ))),
+            2 => Ok(PacketPath::Region(RegionPacketPath::new(
+                stored_menu_text(
+                    self.image,
+                    "aprs.PacketPathAbbr",
+                    PacketPathAbbreviation::new,
+                )?,
+                self.menu_choice("aprs.PacketPathRegionHops")?,
+            ))),
+            3 => stored_menu_text(self.image, "aprs.PacketPathOthers", Others1PacketPath::new)
+                .map(PacketPath::Others1),
+            4 => stored_menu_text(self.image, "aprs.PacketPathOthers2", Others2PacketPath::new)
+                .map(PacketPath::Others2),
+            5 => stored_menu_text(self.image, "aprs.PacketPathOthers3", Others3PacketPath::new)
+                .map(PacketPath::Others3),
+            _ => Err(StoredMenuError::RegistryMismatch {
+                field: field.to_owned(),
+            }),
+        }
+    }
+
+    /// Read the zero-based selection among the five APRS status texts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoredMenuError`] for a missing selector or an index outside `0..=4`.
+    pub fn status_text_slot(&self) -> Result<StatusTextSlot, StoredMenuError> {
+        self.menu_choice("aprs.StatusTextSelect")
+    }
+
+    /// Read one APRS status text independently of the current selection.
+    ///
+    /// Spaces are preserved up to the 42-byte field width.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoredMenuError`] for a truncated field, non-printable or
+    /// non-ASCII text, or nonzero bytes after NUL padding begins.
+    pub fn status_text(&self, slot: StatusTextSlot) -> Result<StoredStatusText, StoredMenuError> {
+        let field = format!("aprs.StatusTextList[{}].StatusText", slot.as_raw());
+        stored_menu_text(self.image, &field, StoredStatusText::new)
+    }
+
+    /// Read the APRS waypoint output format, name length and output filter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoredMenuError`] for missing or unrecognized menu choices.
+    pub fn waypoint_settings(&self) -> Result<WaypointSettings, StoredMenuError> {
+        Ok(WaypointSettings::new(
+            self.menu_choice("aprs.WaypointFormat")?,
+            self.menu_choice("aprs.WaypointLength")?,
+            self.menu_choice("aprs.WaypointOutput")?,
+        ))
+    }
+
+    /// Read the stored APRS data carrier detect setting (Menu 507).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoredMenuError`] for a missing byte or an index outside `0..=2`.
+    pub fn dcd_sense(&self) -> Result<DcdSense, StoredMenuError> {
+        self.menu_choice("aprs.TncDcdSense")
+    }
+
+    /// Read the stored APRS transmit delay (Menu 508) from its menu index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoredMenuError`] for a missing byte or an index outside `0..=7`.
+    pub fn tx_delay(&self) -> Result<TxDelay, StoredMenuError> {
+        self.menu_choice("aprs.TncTxDelay")
     }
 
     /// Read the stored APRS packet rate shared with CAT `AS`.
@@ -2119,11 +2337,236 @@ impl<'a> SettingsWriter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::SchemaError;
     use crate::memory::menu_fields::{MCP_D75_MENU_FIELDS, menu_field};
     use crate::protocol::programming::TOTAL_SIZE;
+    use crate::types::aprs::{PacketPathHops, WaypointFormat, WaypointNameLength, WaypointOutput};
     use kenwood_schema::CodecSpec;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn stored_aprs_controls_match_retained_image() -> TestResult {
+        let settings = SettingsAccess::new(include_bytes!("../../tests/fixtures/memory_dump.bin"));
+        assert_eq!(settings.beacon_control()?, BeaconControl::factory_default());
+        assert_eq!(settings.packet_path()?, PacketPath::factory_default());
+        assert_eq!(settings.dcd_sense()?, DcdSense::Busy);
+        assert_eq!(settings.tx_delay()?, TxDelay::Ms100);
+        assert_eq!(
+            settings.waypoint_settings()?,
+            WaypointSettings::new(
+                WaypointFormat::Nmea,
+                WaypointNameLength::Characters6,
+                WaypointOutput::All
+            )
+        );
+        assert_eq!(
+            settings.smart_beaconing()?,
+            StoredSmartBeaconingSettings::factory_default(SpeedDistanceUnit::MilesPerHour)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stored_aprs_beacon_interval_and_flags_are_independent() -> TestResult {
+        let mut image = vec![0; 0x136E];
+        write_slice(&mut image, 0x136A, &[3, 9, 0, 1])?;
+        assert_eq!(
+            SettingsAccess::new(&image).beacon_control()?,
+            BeaconControl {
+                method: BeaconMode::SmartBeaconing,
+                initial_interval: BeaconInterval::Min60,
+                decay: false,
+                proportional_pathing: true,
+            }
+        );
+        for (offset, invalid) in [(0x136A, 4), (0x136B, 10), (0x136C, 2), (0x136D, 2)] {
+            set_byte(&mut image, offset, invalid)?;
+            let result = SettingsAccess::new(&image).beacon_control();
+            assert!(
+                matches!(result, Err(StoredMenuError::Schema(_))),
+                "{offset:#x}: {result:?}"
+            );
+            set_byte(&mut image, offset, 0)?;
+        }
+        for (value, seconds) in (0..).zip([12, 30, 60, 120, 180, 300, 600, 1200, 1800, 3600]) {
+            set_byte(&mut image, 0x136B, value)?;
+            assert_eq!(
+                SettingsAccess::new(&image).beacon_interval()?.as_seconds(),
+                seconds
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stored_aprs_smart_beaconing_preserves_units_and_rejects_each_bad_field() -> TestResult {
+        let mut image = vec![0xFF; 0x1375];
+        set_byte(&mut image, 0x1088, 2)?;
+        write_slice(&mut image, 0x136E, &[3, 88, 97, 11, 42, 255, 179])?;
+        let params = SettingsAccess::new(&image).smart_beaconing()?;
+        assert_eq!(params.speed_distance_unit, SpeedDistanceUnit::Knots);
+        assert_eq!(u8::from(params.low_speed), 3);
+        assert_eq!(u8::from(params.high_speed), 88);
+        assert_eq!(u8::from(params.slow_rate), 97);
+        assert_eq!(u8::from(params.fast_rate), 11);
+        assert_eq!(u8::from(params.turn_angle), 42);
+        assert_eq!(u8::from(params.turn_slope), 255);
+        assert_eq!(u8::from(params.turn_time), 179);
+        for (offset, invalid) in [
+            (0x1088, 3),
+            (0x136E, 31),
+            (0x136F, 91),
+            (0x1370, 0),
+            (0x1371, 9),
+            (0x1372, 4),
+            (0x1373, 0),
+            (0x1374, 181),
+        ] {
+            let prior = get_byte(&image, offset)?;
+            set_byte(&mut image, offset, invalid)?;
+            let result = SettingsAccess::new(&image).smart_beaconing();
+            assert!(
+                matches!(result, Err(StoredMenuError::Schema(_))),
+                "{offset:#x}: {result:?}"
+            );
+            set_byte(&mut image, offset, prior)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stored_aprs_packet_path_reads_only_the_selected_variant() -> TestResult {
+        let mut image = vec![0xFF; 0x141D];
+        write_slice(&mut image, 0x1375, &[0, 1, 7])?;
+        assert_eq!(
+            SettingsAccess::new(&image).packet_path()?,
+            PacketPath::NewN(NewNPacketPath::new(true, PacketPathHops::new(7)?))
+        );
+        set_byte(&mut image, 0x1377, 8)?;
+        assert!(
+            SettingsAccess::new(&image).packet_path().is_err(),
+            "eight hops"
+        );
+        set_byte(&mut image, 0x1375, 1)?;
+        write_slice(&mut image, 0x1378, &[0, 4])?;
+        assert_eq!(
+            SettingsAccess::new(&image).packet_path()?,
+            PacketPath::Relay(RelayPacketPath::new(false, PacketPathHops::new(4)?))
+        );
+        set_byte(&mut image, 0x1375, 2)?;
+        write_slice(&mut image, 0x137A, b"TEST\0\x03")?;
+        assert_eq!(
+            SettingsAccess::new(&image).packet_path()?,
+            PacketPath::Region(RegionPacketPath::new(
+                PacketPathAbbreviation::new("TEST")?,
+                PacketPathHops::new(3)?
+            ))
+        );
+        for (selector, offset, width, expected) in [
+            (
+                3,
+                0x1380,
+                79,
+                PacketPath::Others1(Others1PacketPath::new(&"X".repeat(79))?),
+            ),
+            (
+                4,
+                0x13CF,
+                29,
+                PacketPath::Others2(Others2PacketPath::new(&"X".repeat(29))?),
+            ),
+            (
+                5,
+                0x1400,
+                29,
+                PacketPath::Others3(Others3PacketPath::new(&"X".repeat(29))?),
+            ),
+        ] {
+            set_byte(&mut image, 0x1375, selector)?;
+            write_slice(&mut image, offset, &vec![b'X'; width])?;
+            assert_eq!(SettingsAccess::new(&image).packet_path()?, expected);
+            set_byte(&mut image, offset, 0)?;
+            assert!(
+                SettingsAccess::new(&image).packet_path().is_err(),
+                "text after NUL"
+            );
+        }
+        set_byte(&mut image, 0x1375, 6)?;
+        assert!(
+            SettingsAccess::new(&image).packet_path().is_err(),
+            "unknown path"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stored_aprs_status_text_checks_each_slot_and_preserves_spaces() -> TestResult {
+        let mut image = vec![0; 0x132A];
+        for (index, offset) in (0..).zip([0x1230, 0x1260, 0x1290, 0x12C0, 0x1300]) {
+            let slot = StatusTextSlot::new(index)?;
+            set_byte(&mut image, 0x122F, index)?;
+            let text = format!("{index:42}");
+            write_slice(&mut image, offset, text.as_bytes())?;
+            let settings = SettingsAccess::new(&image);
+            assert_eq!(settings.status_text_slot()?, slot);
+            assert_eq!(settings.status_text(slot)?.as_str(), text);
+        }
+        set_byte(&mut image, 0x122F, 5)?;
+        let slot = StatusTextSlot::new(4)?;
+        set_byte(&mut image, 0x1300, 0x1F)?;
+        let settings = SettingsAccess::new(&image);
+        assert!(settings.status_text_slot().is_err(), "sixth status slot");
+        let result = settings.status_text(slot);
+        assert!(
+            matches!(result, Err(StoredMenuError::InvalidValue { .. })),
+            "{result:?}"
+        );
+        let short = image.get(..0x1329).ok_or("truncation")?;
+        let result = SettingsAccess::new(short).status_text(slot);
+        assert!(
+            matches!(
+                result,
+                Err(StoredMenuError::Schema(SchemaError::OutOfBounds { .. }))
+            ),
+            "{result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stored_aprs_tnc_and_waypoints_validate_each_menu_choice() -> TestResult {
+        let mut image = vec![0xFF; 0x1216];
+        set_byte(&mut image, 0x120D, 1)?;
+        set_byte(&mut image, 0x120F, 6)?;
+        write_slice(&mut image, 0x1213, &[2, 9, 1])?;
+        let settings = SettingsAccess::new(&image);
+        assert_eq!(settings.dcd_sense()?, DcdSense::DetectData);
+        assert_eq!(settings.tx_delay()?, TxDelay::Ms750);
+        assert_eq!(
+            settings.waypoint_settings()?,
+            WaypointSettings::new(
+                WaypointFormat::Kenwood,
+                WaypointNameLength::Characters9,
+                WaypointOutput::Local
+            )
+        );
+        set_byte(&mut image, 0x120D, 3)?;
+        set_byte(&mut image, 0x120F, 8)?;
+        let settings = SettingsAccess::new(&image);
+        assert!(settings.dcd_sense().is_err(), "unknown DCD choice");
+        assert!(settings.tx_delay().is_err(), "unknown TX delay");
+        for (offset, invalid) in [(0x1213, 3), (0x1214, 5), (0x1215, 3)] {
+            let prior = get_byte(&image, offset)?;
+            set_byte(&mut image, offset, invalid)?;
+            assert!(
+                SettingsAccess::new(&image).waypoint_settings().is_err(),
+                "{offset:#x}"
+            );
+            set_byte(&mut image, offset, prior)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn stored_aprs_rate_and_trigger_decode_independently() -> TestResult {

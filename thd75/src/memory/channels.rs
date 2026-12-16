@@ -25,8 +25,8 @@ use crate::protocol::programming::{
     MEMGROUP_COUNT, NAME_ENTRY_SIZE, PAGE_SIZE,
 };
 use crate::types::{
-    ChannelDisplayName, MemoryChannelBand, MemoryGroup, RegularChannel, StoredChannel,
-    StoredChannelData, StoredChannelFlag,
+    ChannelDisplayName, ChannelMode, Frequency, MemoryChannelBand, MemoryGroup, RegularChannel,
+    StoredChannel, StoredChannelData, StoredChannelFlag,
 };
 
 use super::MemoryError;
@@ -120,10 +120,63 @@ impl ChannelEntry {
         self.number
     }
 
+    /// Relocate a programmed slot without re-encoding its flag or payload.
+    pub(super) const fn at(mut self, number: RegularChannel) -> Self {
+        self.number = number;
+        self
+    }
+
+    /// The two fields shared by every member of a duplicate set.
+    pub(super) fn duplicate_key(&self) -> Option<(Frequency, ChannelMode)> {
+        self.programmed()
+            .map(|record| (record.receive_frequency, record.mode))
+    }
+
     /// Return the validated 16-byte display name.
     #[must_use]
     pub const fn name(&self) -> &ChannelDisplayName {
         &self.name
+    }
+
+    /// Replace the display name, preserving every flag and tuning field.
+    ///
+    /// Use [`ChannelPlan::edit`](super::channel_plan::ChannelPlan::edit) to
+    /// compare the current slot and apply the change to the radio.
+    #[must_use]
+    pub fn with_name(mut self, name: ChannelDisplayName) -> Self {
+        self.name = name;
+        self
+    }
+
+    /// Retain unidentified flag bits while replacing the decoded fields.
+    pub(super) const fn with_flag_bits(mut self, original: StoredChannelFlag) -> Self {
+        self.flag = self.flag.preserving_opaque_bits(original);
+        self
+    }
+
+    /// Build an edit from the replacement's known fields and the current
+    /// programmed slot's opaque bits.
+    pub(super) fn preserving_opaque_bits(&self, original: &Self) -> Result<Self, MemoryError> {
+        let (Some(mut channel), Some(before)) = (self.programmed().cloned(), original.programmed())
+        else {
+            return Err(MemoryError::InvalidChannelEntry {
+                channel: self.number,
+                detail: "editing requires two programmed entries".into(),
+            });
+        };
+        channel.preserve_opaque_bits(before);
+        let data = StoredChannelData::new_programmed(channel).map_err(|error| {
+            MemoryError::InvalidChannelEntry {
+                channel: self.number,
+                detail: error.to_string(),
+            }
+        })?;
+        Ok(Self {
+            number: self.number,
+            name: self.name.clone(),
+            data,
+            flag: self.flag.preserving_opaque_bits(original.flag),
+        })
     }
 
     /// Return the decoded record when this slot is programmed.

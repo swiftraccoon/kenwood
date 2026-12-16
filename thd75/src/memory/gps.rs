@@ -13,18 +13,21 @@
 //! anchor values are also pinned against the retained physical-radio MCP
 //! image in `tests/fixtures/memory_dump.bin`.
 //!
-//! The My Position records at `0x1120..0x11C0` remain opaque because the
-//! retained image does not settle hemisphere polarity. The selector at
-//! `0x11C0` preserves the numeric choice. No GPS waypoint-storage offset
-//! has been verified; the retained image identifies `0x4D000` as paired-device
-//! data, not a waypoint index.
+//! The My Position records at `0x1120..0x11C0` expose names and altitudes.
+//! Their coordinates remain opaque because the retained image does not
+//! settle hemisphere polarity. The selector at `0x11C0` is translated into
+//! CAT `MS` order. GPS waypoint storage is unverified. The retained image identifies
+//! `0x4D000` as paired-device data.
 
+use super::settings::{StoredMenuError, stored_menu_text, stored_menu_value};
 use crate::types::aprs::PositionAmbiguity;
 use crate::types::gps::{
-    GpsBatterySaver, GpsSettings, NmeaSentences, TrackDistanceHundredths, TrackIntervalSeconds,
-    TrackLogSettings, TrackRecordMethod,
+    GpsBatterySaver, GpsSettings, MyPositionSlot, NmeaSentences, PositionAltitudeMeters,
+    PositionName, TrackDistanceHundredths, TrackIntervalSeconds, TrackLogSettings,
+    TrackRecordMethod,
 };
 use crate::types::{GpsRadioMode, MyPositionSelection};
+use kenwood_schema::DecodedFieldValue;
 
 /// First byte written by the official `GpsMenuData` serializer.
 const GPS_MENU_OFFSET: usize = 0x1100;
@@ -68,7 +71,7 @@ const GPS_TRACK_INTERVAL_OFFSET: usize = 0x1110;
 /// `gps.Distance` (little-endian u16 hundredths, 1-999).
 const GPS_TRACK_DISTANCE_OFFSET: usize = 0x1112;
 
-/// `gps.MyPositionSelect` (one byte, 0-5).
+/// `gps.MyPositionSelect` (one byte, saved positions 0-4 or GPS 5).
 const MY_POSITION_SELECT_OFFSET: usize = 0x11C0;
 
 /// An invalid or unavailable value in the GPS region of an MCP image.
@@ -111,9 +114,6 @@ pub enum GpsValueError {
         detail: &'static str,
     },
     /// A stored little-endian signed value was outside its domain.
-    ///
-    /// This form is reserved for future verified GPS fields whose storage is
-    /// signed; the quarantined My Position records are not decoded today.
     InvalidI32 {
         /// Registry setting name.
         setting: &'static str,
@@ -171,9 +171,6 @@ impl std::fmt::Display for GpsValueError {
 impl std::error::Error for GpsValueError {}
 
 /// Read-only access to verified GPS settings fields.
-///
-/// My Position records and waypoint storage intentionally
-/// have no typed accessors until their semantics are independently verified.
 #[derive(Debug)]
 pub struct GpsAccess<'a> {
     image: &'a [u8],
@@ -277,7 +274,7 @@ impl<'a> GpsAccess<'a> {
         })
     }
 
-    /// Read the numeric My Position selection shared with CAT `MS`.
+    /// Read the stored position source and translate it into CAT `MS` order.
     ///
     /// # Errors
     ///
@@ -285,12 +282,47 @@ impl<'a> GpsAccess<'a> {
     /// [`GpsValueError::InvalidByte`] for a selection outside `0..=5`.
     pub fn my_position_selection(&self) -> Result<MyPositionSelection, GpsValueError> {
         let value = self.byte("gps.MyPositionSelect", MY_POSITION_SELECT_OFFSET)?;
-        MyPositionSelection::try_from(value).map_err(|_| GpsValueError::InvalidByte {
+        MyPositionSelection::from_mcp_byte(value).map_err(|_| GpsValueError::InvalidByte {
             setting: "gps.MyPositionSelect",
             offset: MY_POSITION_SELECT_OFFSET,
             value,
             detail: "expected 0..=5",
         })
+    }
+
+    /// Read one stored My Position name by record index, preserving spaces.
+    ///
+    /// The eight-byte field accepts printable ASCII and trailing NUL padding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoredMenuError`] for an incomplete field, invalid text or malformed padding.
+    pub fn my_position_name(&self, slot: MyPositionSlot) -> Result<PositionName, StoredMenuError> {
+        let field = format!("gps.MyPositionList[{}].Name", slot.index());
+        stored_menu_text(self.image, &field, PositionName::new)
+    }
+
+    /// Read a My Position altitude in whole metres by record index.
+    ///
+    /// The four-byte signed little-endian field is independent of the
+    /// coordinate flags, name, selector and display units.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoredMenuError`] for an incomplete field or an altitude outside
+    /// `-500..=15000` metres.
+    pub fn my_position_altitude(
+        &self,
+        slot: MyPositionSlot,
+    ) -> Result<PositionAltitudeMeters, StoredMenuError> {
+        let field = format!("gps.MyPositionList[{}].Altitude", slot.index());
+        if let DecodedFieldValue::Signed(value) = stored_menu_value(self.image, &field)?
+            && let Ok(meters) = i32::try_from(value)
+        {
+            return PositionAltitudeMeters::new(meters)
+                .map_err(|source| StoredMenuError::InvalidValue { field, source });
+        }
+        Err(StoredMenuError::RegistryMismatch { field })
     }
 
     /// Read the nonempty NMEA sentence selection (`gps.Sentence_*`).
@@ -411,6 +443,77 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
     type BoxErr = Box<dyn std::error::Error>;
 
+    #[test]
+    fn stored_position_names_and_signed_altitudes_ignore_coordinates_and_selector() -> TestResult {
+        let mut image = vec![0xFF; GPS_MENU_END];
+        for (index, meters) in (0..).zip([-500_i32, -1, 0, 513, 15_000]) {
+            let slot = MyPositionSlot::try_from(index)?;
+            let base = 0x1120 + usize::from(index) * 0x20;
+            let name = format!("P{index}      ");
+            image
+                .get_mut(base..base + 4)
+                .ok_or("altitude")?
+                .copy_from_slice(&meters.to_le_bytes());
+            image
+                .get_mut(base + 14..base + 22)
+                .ok_or("name")?
+                .copy_from_slice(name.as_bytes());
+            let gps = GpsAccess::new(&image);
+            assert_eq!(gps.my_position_name(slot)?.as_str(), name);
+            assert_eq!(gps.my_position_altitude(slot)?.as_meters(), meters);
+            assert_eq!(u8::from(slot), index);
+        }
+        assert!(MyPositionSlot::new(5).is_err(), "no sixth record");
+        assert!(MyPositionSlot::new(u8::MAX).is_err(), "invalid record");
+        Ok(())
+    }
+
+    #[test]
+    fn stored_position_rejects_invalid_fields_independently() -> TestResult {
+        let mut image = vec![0; 0x1136];
+        let slot = MyPositionSlot::new(0)?;
+        write_position_name(&mut image, *b"Home  \0\0")?;
+        for meters in [-501_i32, 15_001, i32::MIN, i32::MAX] {
+            image
+                .get_mut(0x1120..0x1124)
+                .ok_or("altitude")?
+                .copy_from_slice(&meters.to_le_bytes());
+            let gps = GpsAccess::new(&image);
+            let result = gps.my_position_altitude(slot);
+            assert!(
+                matches!(result, Err(StoredMenuError::Schema(_))),
+                "{meters}: {result:?}"
+            );
+            assert_eq!(gps.my_position_name(slot)?.as_str(), "Home  ");
+        }
+        image.get_mut(0x1120..0x1124).ok_or("altitude")?.fill(0);
+        for bytes in [*b"X\0Y\0\0\0\0\0", *b"\n       ", *b"\xFF       "] {
+            write_position_name(&mut image, bytes)?;
+            let gps = GpsAccess::new(&image);
+            let result = gps.my_position_name(slot);
+            assert!(
+                matches!(result, Err(StoredMenuError::Schema(_))),
+                "{result:?}"
+            );
+            assert_eq!(gps.my_position_altitude(slot)?.as_meters(), 0);
+        }
+        let short = GpsAccess::new(image.get(..0x1123).ok_or("truncation")?);
+        assert!(
+            short.my_position_altitude(slot).is_err(),
+            "truncated altitude"
+        );
+        assert!(short.my_position_name(slot).is_err(), "missing name");
+        Ok(())
+    }
+
+    fn write_position_name(image: &mut [u8], name: [u8; 8]) -> TestResult {
+        image
+            .get_mut(0x112E..0x1136)
+            .ok_or("name")?
+            .copy_from_slice(&name);
+        Ok(())
+    }
+
     fn set_byte(image: &mut [u8], offset: usize, value: u8) -> Result<(), BoxErr> {
         let image_len = image.len();
         *image
@@ -448,19 +551,21 @@ mod tests {
     }
 
     #[test]
-    fn stored_position_selection_preserves_all_choices() -> TestResult {
+    fn stored_position_selection_translates_all_slots_to_cat_order() -> TestResult {
         let mut image = valid_image()?;
-        for value in 0..=u8::MAX {
+        for (stored, cat) in [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 0)] {
+            set_byte(&mut image, 0x11C0, stored)?;
+            let selected = GpsAccess::new(&image).my_position_selection()?;
+            assert_eq!(selected.as_raw(), cat, "MCP selector {stored}");
+            assert_eq!(selected.as_mcp_byte(), stored, "CAT selector {cat}");
+        }
+        for value in 6..=u8::MAX {
             set_byte(&mut image, 0x11C0, value)?;
             let observed = GpsAccess::new(&image).my_position_selection();
-            if value <= 5 {
-                assert_eq!(observed?.as_raw(), value);
-            } else {
-                assert!(
-                    matches!(observed, Err(GpsValueError::InvalidByte { .. })),
-                    "{observed:?}"
-                );
-            }
+            assert!(
+                matches!(observed, Err(GpsValueError::InvalidByte { .. })),
+                "{observed:?}"
+            );
         }
         Ok(())
     }

@@ -16,21 +16,18 @@
 //! for IF/Detect output. A band scope can be driven via a third-party PC
 //! application using the BS command.
 //!
-//! # FQ vs FO
+//! # Frequency commands
 //!
-//! The D75 has two frequency-related command pairs:
-//!
-//! - **FQ** (read-only): returns exactly the band and its ten-digit frequency. It does not
-//!   carry a step-size or full channel record.
-//! - **FO** (read-only in this library): returns the full 20-field CAT channel record. A write
-//!   API remains unavailable until every field and its readback behavior have been qualified.
+//! `FQ` carries a band and a ten-digit frequency in hertz. The short write
+//! in [`Radio::direct_tune`] verifies the result with both `FQ` and `FO`.
+//! The library uses `FO` only to read the complete CAT channel record.
 //!
 //! # VFO mode requirement
 //!
 //! Band-indexed write commands generally require the target band to be in VFO mode. If the band
-//! is in Memory, Call, or WX mode, the radio may reject the write. Use
-//! [`set_tuning_mode`](Radio::set_tuning_mode) explicitly. Frequency tuning remains
-//! unavailable while the complete FO write record is under qualification.
+//! is in memory, call or D-STAR repeater mode, the radio may reject the write. Use
+//! [`set_tuning_mode`](Radio::set_tuning_mode) explicitly. Both
+//! [`Radio::direct_tune`] and [`Radio::step_tune`] check the live tuning mode.
 //!
 //! # Tone and offset configuration
 //!
@@ -151,6 +148,14 @@ impl<T: Transport> Radio<T> {
     ///
     /// See the [`OperatingMode`] type for valid values. Note that the MD command uses a
     /// different encoding than FO/ME commands; [`OperatingMode`] handles this mapping.
+    ///
+    /// On K01 `1.03.AZM` over USB, selecting the current mode again can
+    /// change the saved Band B mode even when the VFO reads identically.
+    /// Selecting DV at 145.240, 223.020 and 446.000 MHz set the respective
+    /// image offsets `0x731`, `0x739` and `0x749` to 1. Selecting FM at
+    /// those frequencies restored 0. Selecting upper sideband at 446.000
+    /// MHz set `0x749` to 4. Avoid redundant selections when
+    /// preserving a memory image.
     ///
     /// # Errors
     ///
@@ -558,7 +563,7 @@ impl<T: Transport> Radio<T> {
 
     /// Get the tuning mode for a band (VM read).
     ///
-    /// Returns a mode index: 0 = VFO, 1 = Memory, 2 = Call, 3 = WX.
+    /// Returns VFO (0), memory (1), call (2) or D-STAR repeater (3).
     ///
     /// # Errors
     ///
@@ -577,7 +582,7 @@ impl<T: Transport> Radio<T> {
 
     /// Set the tuning mode for a band (VM write).
     ///
-    /// Tuning mode values: 0 = VFO, 1 = Memory, 2 = Call, 3 = WX.
+    /// `VM` selects VFO (0), memory (1), call (2) or D-STAR repeater (3).
     ///
     /// # Errors
     ///

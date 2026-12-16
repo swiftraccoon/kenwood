@@ -49,6 +49,10 @@ impl<T: Transport> Transport for WireTrace<T> {
         self.inner.uses_bluetooth()
     }
 
+    fn uses_usb_serial(&self) -> bool {
+        self.inner.uses_usb_serial()
+    }
+
     fn write(&mut self, data: &[u8]) -> impl Future<Output = Result<(), TransportError>> + Send {
         println!("TX {:?}", String::from_utf8_lossy(data));
         self.inner.write(data)

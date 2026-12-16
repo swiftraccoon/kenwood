@@ -472,6 +472,55 @@ impl From<TrackDistanceHundredths> for u16 {
 // My Position
 // ---------------------------------------------------------------------------
 
+/// Zero-based record index in the five-entry MCP My Position list.
+///
+/// The numeric [`crate::types::MyPositionSelection`] selector has six
+/// choices and is independent of this storage index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MyPositionSlot(u8);
+
+impl MyPositionSlot {
+    /// Number of My Position records in the memory image.
+    pub const COUNT: u8 = 5;
+
+    /// Create a record index in storage order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::SettingOutOfRange`] for indices outside `0..=4`.
+    pub const fn new(index: u8) -> Result<Self, ValidationError> {
+        if index < Self::COUNT {
+            Ok(Self(index))
+        } else {
+            Err(ValidationError::SettingOutOfRange {
+                name: "My Position slot",
+                value: index,
+                detail: "must be 0-4",
+            })
+        }
+    }
+
+    /// Return the zero-based index into the stored records.
+    #[must_use]
+    pub const fn index(self) -> u8 {
+        self.0
+    }
+}
+
+impl TryFrom<u8> for MyPositionSlot {
+    type Error = ValidationError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<MyPositionSlot> for u8 {
+    fn from(slot: MyPositionSlot) -> Self {
+        slot.index()
+    }
+}
+
 /// One of the radio's five stored "My Position" values.
 ///
 /// The TH-D75 provides 5 "My Position" slots ("My Position 1" through

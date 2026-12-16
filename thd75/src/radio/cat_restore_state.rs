@@ -65,6 +65,7 @@ impl<T: Transport> Radio<T> {
         let Self {
             transport,
             health,
+            live_gps: _,
             codec,
             notifications,
             timeout,
@@ -126,6 +127,7 @@ impl CatRestoreState {
         Radio {
             transport,
             health: self.health,
+            live_gps: super::live_gps::FixCache::default(),
             codec,
             notifications: self.notifications,
             timeout: self.timeout,

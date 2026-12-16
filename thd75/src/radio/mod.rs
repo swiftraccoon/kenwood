@@ -32,6 +32,7 @@ pub mod gps;
 pub mod if_tap;
 #[cfg(feature = "aprs")]
 pub mod kiss_session;
+pub mod live_gps;
 mod mcp_offsets;
 pub mod memory;
 pub mod memory_read;
@@ -55,6 +56,22 @@ pub mod tuning;
 
 /// Default timeout for command execution (5 seconds).
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Policy for a silent identity query on a freshly opened connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReopenPolicy {
+    SingleAttempt,
+    RetrySilentUsb,
+}
+
+impl ReopenPolicy {
+    const HOST: Self = if cfg!(target_os = "linux") {
+        Self::RetrySilentUsb
+    } else {
+        Self::SingleAttempt
+    };
+}
+
 /// Complete wall-clock budget for a read-only exact CAT identity fast path.
 const CAT_IDENTITY_FAST_PATH_LIMIT: Duration = Duration::from_secs(2);
 
@@ -155,6 +172,9 @@ pub(crate) enum McpWireBoundary {
     /// No MCP command, response, or ACK handshake is partially in flight.
     #[default]
     Quiescent,
+    /// Entry was acknowledged. Page and exit traffic must wait until this
+    /// deadline even if the caller cancels and starts recovery.
+    Switching(tokio::time::Instant),
     /// A command or handshake was polled but did not reach its exact terminal
     /// response; sending another byte could corrupt the radio's parser.
     Ambiguous,
@@ -233,6 +253,7 @@ impl Drop for CatExchangeGuard {
 pub struct Radio<T: Transport> {
     pub(crate) transport: T,
     health: diagnostics::LinkHealth,
+    live_gps: live_gps::FixCache,
     pub(crate) codec: Codec,
     pub(crate) notifications: tokio::sync::broadcast::Sender<Response>,
     pub(crate) timeout: Duration,
@@ -318,6 +339,7 @@ impl<T: Transport> Radio<T> {
             transport,
             codec: Codec::new(),
             health: diagnostics::LinkHealth::default(),
+            live_gps: live_gps::FixCache::default(),
             notifications: tx,
             timeout: DEFAULT_TIMEOUT,
             firmware_version: None,
@@ -422,6 +444,7 @@ impl<T: Transport> Radio<T> {
         // owner is retained for binary diagnosis.
         self.cat_state = CatState::RecoveryRequired;
         self.desynced = true;
+        self.live_gps.clear();
         self.codec.clear();
         self.last_cmd_time = None;
         let _previous = self.link_state_tx.send_replace(LinkState::Down);
@@ -617,6 +640,17 @@ impl<T: Transport> Radio<T> {
         }
     }
 
+    /// Keep at least five milliseconds between the previous CAT write and
+    /// the next one, including strict identity checks and MCP entry.
+    async fn wait_for_cat_spacing(&self) {
+        if let Some(last) = self.last_cmd_time {
+            let spacing = Duration::from_millis(5);
+            if last.elapsed() < spacing {
+                tokio::time::sleep_until(last + spacing).await;
+            }
+        }
+    }
+
     /// Execute one typed CAT command and return its correlated response.
     ///
     /// This is the shared implementation boundary for the radio module's
@@ -687,12 +721,7 @@ impl<T: Transport> Radio<T> {
         }
 
         // 1. Enforce the observed 5 ms minimum inter-command spacing.
-        if let Some(last) = self.last_cmd_time {
-            let elapsed = last.elapsed();
-            if elapsed < Duration::from_millis(5) {
-                tokio::time::sleep(Duration::from_millis(5).saturating_sub(elapsed)).await;
-            }
-        }
+        self.wait_for_cat_spacing().await;
 
         // 1.5. After a timeout, the previous command's response may
         //      still arrive late. Drain and reroute it BEFORE sending
@@ -849,6 +878,9 @@ impl<T: Transport> Radio<T> {
         loop {
             self.read_cat_chunk().await?;
             while let Some(frame) = self.codec.next_frame() {
+                if self.live_gps.consume(&frame) {
+                    continue;
+                }
                 // Frames are CR-terminated ASCII: "MNEMONIC PAYLOAD\r"
                 // e.g. "FQ 0,0145520000\r", "BY 1,1\r", "?\r", "N\r".
                 // Extract the 2-letter mnemonic before the space.
@@ -996,6 +1028,9 @@ impl<T: Transport> Radio<T> {
         match response {
             Response::TuningMode { band, mode } => self.update_cached_tuning_mode(*band, *mode),
             Response::FirmwareVersion { version } => self.firmware_version = Some(version.clone()),
+            Response::GpsSettings { settings } if !settings.enabled() || !settings.pc_output() => {
+                self.live_gps.clear();
+            }
             _ => {}
         }
     }
@@ -1098,8 +1133,16 @@ impl<T: Transport> Radio<T> {
     /// streaming state is restored only after that AE comparison succeeds.
     /// A handle without an observed AE identity can reconnect when no cached
     /// streaming state needs restoration; that path checks only the model.
-    /// In-flight commands are never replayed: whatever failed
-    /// stays failed, and the caller decides what to re-issue.
+    ///
+    /// On Linux USB serial with a retained AE identity, a completed `ID`
+    /// write followed by zero bytes through the reply deadline permits
+    /// up to two further attempts. Each has a four-second deadline. It
+    /// closes the transport for 500 ms, reopens it and requires 500 ms of
+    /// silence before sending `ID`. The reply deadline is the configured
+    /// timeout capped at two seconds. An exact `ID TH-D75\r` reply must
+    /// be followed by another 500 ms of silence before the AE check.
+    /// A partial reply, failed write or uncertain MCP boundary prevents
+    /// further attempts. No interrupted user command is replayed.
     ///
     /// # Errors
     ///
@@ -1120,11 +1163,16 @@ impl<T: Transport> Radio<T> {
     /// clear its programming-mode poison at the exact point identity is
     /// proved, before any optional AI/GPS state is re-applied.
     async fn reopen_and_identify(&mut self) -> Result<(), Error> {
+        self.reopen_and_identify_with(ReopenPolicy::HOST).await
+    }
+
+    async fn reopen_and_identify_with(&mut self, policy: ReopenPolicy) -> Result<(), Error> {
         tracing::info!("reconnecting radio link");
         if self.mcp_phase != McpPhase::Inactive {
             return Err(Error::McpInterrupted);
         }
         self.health.reconnects = self.health.reconnects.saturating_add(1);
+        self.live_gps.clear();
         // Keep the public stream poisoned across every await. The private
         // identity exchanges below are the only operations allowed to bypass
         // this gate. Cancellation cannot expose an in-flight identity reply to
@@ -1147,7 +1195,7 @@ impl<T: Transport> Radio<T> {
         self.desynced = false;
         self.last_cmd_time = None;
 
-        self.prove_reopened_thd75_identity().await?;
+        self.prove_reopened_thd75_identity(policy).await?;
         self.prove_retained_serial_information().await?;
         self.require_restore_identity()?;
 

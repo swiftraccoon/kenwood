@@ -4,6 +4,10 @@
 //! can include callsigns, positions and other private settings. No command
 //! opens a radio or updates either input file.
 //!
+//! `diff` emits and flushes all changed pages before decoding settings,
+//! groups and channels. If decoding fails, stdout retains those JSON Lines
+//! and the command returns the decoding error with a nonzero exit status.
+//!
 //! ```text
 //! cargo run -p kenwood-thd75 --example backup -- diff before.bin after.d75
 //! cargo run -p kenwood-thd75 --example backup -- preview current.bin backup.bin radio.Beep
@@ -20,9 +24,8 @@ use kenwood_schema::DecodedFieldValue;
 use kenwood_thd75::MemoryImage;
 use kenwood_thd75::memory::backup::{ChannelOrder, ChannelQuery, MenuChange, MenuRestore};
 use kenwood_thd75::memory::{ChannelEntry, MenuField, menu_field};
-use kenwood_thd75::protocol::programming::{PAGE_SIZE, TOTAL_SIZE};
-use kenwood_thd75::radio::menu::MenuFieldSnapshot;
-use kenwood_thd75::sdcard::config::{HEADER_SIZE, RadioConfig};
+use kenwood_thd75::protocol::programming::TOTAL_SIZE;
+use kenwood_thd75::sdcard::config::HEADER_SIZE;
 use kenwood_thd75::types::{
     ChannelDisplayName, ChannelMode, Frequency, MemoryChannelBand, MemoryGroup,
 };
@@ -54,14 +57,7 @@ fn load(path: &Path) -> Result<MemoryImage, Failure> {
     let _size = std::fs::File::open(path)?
         .take(u64::try_from(HEADER_SIZE + TOTAL_SIZE + 1)?)
         .read_to_end(&mut bytes)?;
-    if bytes.len() == TOTAL_SIZE
-        && !path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("d75"))
-    {
-        return Ok(MemoryImage::from_raw(bytes)?);
-    }
-    Ok(RadioConfig::from_bytes(&bytes)?.into_memory_image())
+    Ok(MemoryImage::from_backup_bytes(path, bytes)?)
 }
 
 fn parse_query(options: &[OsString]) -> Result<ChannelQuery, Failure> {
@@ -174,6 +170,15 @@ fn write_menu(output: &mut impl Write, changes: &[MenuChange]) -> io::Result<()>
 }
 
 fn diff(output: &mut impl Write, before: &MemoryImage, after: &MemoryImage) -> Result<(), Failure> {
+    for change in before.page_changes(after) {
+        let line = json!({
+            "page": change.page().as_raw(),
+            "first_offset": change.first_offset(),
+            "changed_bytes": change.changed_bytes(),
+        });
+        writeln!(output, "{line}")?;
+    }
+    output.flush()?;
     let menu = before.menu_changes(after)?;
     let groups = before.group_name_changes(after)?;
     let channels = before.channel_changes(after)?;
@@ -203,20 +208,12 @@ fn preview(
     names: &[OsString],
 ) -> Result<(), Failure> {
     let mut fields = Vec::new();
-    let mut pages = BTreeSet::new();
     for name in names {
         let name = name.to_str().ok_or(USAGE)?;
         let field = menu_field(name).ok_or_else(|| format!("unknown menu setting {name:?}"))?;
-        pages.extend(field.descriptor.pages()?);
         fields.push(field);
     }
-    let mut expected = Vec::new();
-    let (data, _) = current.as_raw().as_chunks::<PAGE_SIZE>();
-    for page in pages {
-        let bytes = data.get(usize::from(page.as_raw())).ok_or("missing page")?;
-        expected.push((page, *bytes));
-    }
-    let snapshot = MenuFieldSnapshot::from_pages(expected)?;
+    let snapshot = current.menu_snapshot(&fields)?;
     let plan = MenuRestore::plan(&snapshot, backup, &fields)?;
     write_menu(output, plan.changes())?;
     Ok(())
@@ -268,6 +265,44 @@ mod tests {
         ] {
             assert!(parse_query(&args.map(OsString::from)).is_err(), "{args:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn diff_flushes_page_records_before_returning_a_typed_decode_error() -> Result<(), Failure> {
+        use kenwood_schema::CodecError;
+        use kenwood_thd75::memory::SchemaError;
+
+        let before = MemoryImage::from_raw(vec![0; TOTAL_SIZE])?;
+        let mut after = before.clone();
+        after.write_region(0x639, &[0x40])?;
+        after.write_region(0x1071, &[2])?;
+        let mut output = io::BufWriter::new(Vec::new());
+        let result = diff(&mut output, &before, &after);
+        assert!(
+            matches!(
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(|error| error.downcast_ref::<SchemaError>()),
+                Some(SchemaError::Codec {
+                    field: "radio.Beep",
+                    source: CodecError::NonCanonicalBoolean { value: 2 },
+                })
+            ),
+            "{result:?}"
+        );
+        let pages = std::str::from_utf8(output.get_ref())?
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            pages,
+            [
+                json!({"page": 6, "first_offset": 0x639, "changed_bytes": 1}),
+                json!({"page": 16, "first_offset": 0x1071, "changed_bytes": 1}),
+            ]
+        );
         Ok(())
     }
 

@@ -48,9 +48,15 @@ type BoxErr = Box<dyn std::error::Error>;
 
 const SPEC_ENV: &str = "THD75_KI4LAX_SPEC";
 
-/// Protocol transitions owned by dedicated state machines rather than the
-/// generic CAT command API.
-const SPECIALIZED_MNEMONICS: &[&str] = &["0M"];
+/// Ordinary command inventory for the TH-D75. The programming transition
+/// `0M` belongs to the MCP engine. The driver omits the service operations
+/// `0E` and `0G`, unresolved `US` and write-only scan resume `SR`.
+const CAT_INVENTORY: &[&str] = &[
+    "AE", "AG", "AI", "AS", "BC", "BE", "BL", "BS", "BT", "BY", "CS", "DC", "DL", "DS", "DW", "FO",
+    "FQ", "FR", "FS", "FT", "FV", "GM", "GP", "GS", "GW", "ID", "IO", "LC", "MD", "ME", "MR", "MS",
+    "PC", "PS", "PT", "RA", "RT", "RX", "SD", "SF", "SH", "SM", "SQ", "TN", "TX", "TY", "UP", "VD",
+    "VG", "VM", "VX",
+];
 
 /// Require an explicit path for an external-spec audit run.
 fn require_spec_path(path: Option<&std::ffi::OsStr>) -> Result<&std::ffi::OsStr, BoxErr> {
@@ -159,6 +165,7 @@ fn our_mnemonics() -> Result<Vec<&'static str>, BoxErr> {
         command_name(&Command::GetBeaconMode),                  // PT
         command_name(&Command::GetMyPositionSelection),         // MS
         command_name(&Command::GetAprsCallsign),                // CS
+        command_name(&Command::TransmitAprsBeacon),             // BE
         command_name(&Command::GetDstarSlot),                   // DS
         command_name(&Command::GetGateway),                     // GW
         command_name(&Command::GetGpsSettings),                 // GP
@@ -171,12 +178,12 @@ fn our_mnemonics() -> Result<Vec<&'static str>, BoxErr> {
 }
 
 // ============================================================================
-// Mnemonic coverage: every PDF command should exist in our code
+// Check the complete difference in both directions, including the SR conflict.
 // ============================================================================
 
 #[test]
 #[ignore = "requires the external fixture configured by THD75_KI4LAX_SPEC"]
-fn all_spec_mnemonics_implemented() -> TestResult {
+fn only_the_conflicting_reset_claim_lacks_a_cat_command() -> TestResult {
     let spec = load_spec()?;
     let commands = spec
         .get("commands")
@@ -184,37 +191,40 @@ fn all_spec_mnemonics_implemented() -> TestResult {
         .ok_or("spec.commands is missing or not an object")?;
     let ours = our_mnemonics()?;
 
-    let mut missing = Vec::new();
-    for mnemonic in commands.keys() {
-        if !ours.contains(&mnemonic.as_str()) && !SPECIALIZED_MNEMONICS.contains(&mnemonic.as_str())
-        {
-            missing.push(mnemonic.clone());
-        }
-    }
-
-    // The established TH-D75 contracts resolve the FS/SF naming discrepancy:
-    // SF = Step Size (band-indexed, 0-11), FS = Fine Step (bare read, 0-3).
-    // the implementation preserves those distinct domains.
-    let documented_conflicts: &[&str] = &[];
-    let real_missing: Vec<&String> = missing
-        .iter()
-        .filter(|m| !documented_conflicts.contains(&m.as_str()))
+    let missing: Vec<_> = commands
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !ours.contains(name))
         .collect();
-
-    assert!(
-        real_missing.is_empty(),
-        "KI4LAX spec commands missing from our code: {real_missing:?}\n\
-         Our mnemonics: {ours:?}"
+    assert_eq!(
+        missing,
+        ["SR"],
+        "review any change to the external command set"
+    );
+    let sr = commands.get("SR").ok_or("missing SR entry")?;
+    assert_eq!(
+        sr.get("name").and_then(serde_json::Value::as_str),
+        Some("Radio Reset"),
+        "reassess the disputed SR meaning"
+    );
+    assert_eq!(
+        sr.get("write").and_then(serde_json::Value::as_str),
+        Some("SR A"),
+        "reassess the disputed SR syntax"
     );
     Ok(())
 }
 
 #[test]
-fn all_our_mnemonics_are_valid() -> TestResult {
-    // Verify every entry in our_mnemonics() is a real 2-char string
-    for m in our_mnemonics()? {
-        assert_eq!(m.len(), 2, "Invalid mnemonic: {m:?}");
-    }
+fn ordinary_cat_inventory_is_complete_and_has_no_duplicates() -> TestResult {
+    let mut names = our_mnemonics()?;
+    names.sort_unstable();
+    assert_eq!(names, CAT_INVENTORY, "ordinary CAT command coverage");
+    assert_eq!(
+        protocol::programming::ENTER_PROGRAMMING,
+        b"0M PROGRAM\r",
+        "dedicated programming transition"
+    );
     Ok(())
 }
 
@@ -232,15 +242,16 @@ fn document_commands_beyond_spec() -> TestResult {
         .ok_or("spec.commands is missing or not an object")?;
     let ours = our_mnemonics()?;
 
-    let extra: Vec<&&str> = ours
-        .iter()
-        .filter(|m| !commands.contains_key(**m))
+    let mut extra: Vec<_> = ours
+        .into_iter()
+        .filter(|m| !commands.contains_key(*m))
         .collect();
 
     // These established commands are absent from the external fixture. This
     // list must be kept up to date: any NEW
     // undocumented command added should be reviewed.
-    let expected_extra = vec![
+    let mut expected_extra = [
+        "BE", // APRS beacon action
         "PS", // Power status
         "VD", // VOX delay
         "VG", // VOX gain
@@ -255,12 +266,12 @@ fn document_commands_beyond_spec() -> TestResult {
         "LC", // LCD backlight control
     ];
 
-    for m in &extra {
-        assert!(
-            expected_extra.contains(m),
-            "New undocumented command {m}: add to expected_extra or document in spec"
-        );
-    }
+    extra.sort_unstable();
+    expected_extra.sort_unstable();
+    assert_eq!(
+        extra, expected_extra,
+        "review changes to commands absent from the reference"
+    );
     Ok(())
 }
 

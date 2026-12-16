@@ -55,6 +55,13 @@ pub(super) fn correlate(command: &Command, response: &Response) -> ResponseCorre
                 ..
             } if response_band == band
         )),
+        Command::SetFrequency { change } => exact_if(matches!(
+            response,
+            Response::Frequency {
+                band: response_band,
+                frequency: response_frequency,
+            } if *response_band == change.band() && *response_frequency == change.target()
+        )),
         Command::GetFrequencyFull { band } => exact_if(matches!(
             response,
             Response::FrequencyFull {

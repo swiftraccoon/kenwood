@@ -16,7 +16,7 @@ use std::io;
 use crate::error::{Error, ProtocolError};
 use kenwood_transport::{Transport, TransportError};
 
-use super::{McpPhase, Radio};
+use super::{McpPhase, Radio, ReopenPolicy};
 
 /// A transport whose bytes are intentionally outside the typed CAT protocol.
 ///
@@ -107,7 +107,10 @@ impl<T: Transport> RawProtocolSession<T> {
         }
 
         let mut radio = Radio::from_transport(self.transport);
-        match radio.prove_reopened_thd75_identity().await {
+        match radio
+            .prove_reopened_thd75_identity(ReopenPolicy::SingleAttempt)
+            .await
+        {
             Ok(()) => Ok(radio),
             Err(error) => Err(Box::new((Self::from_failed_radio(radio), error))),
         }
@@ -123,6 +126,10 @@ impl<T: Transport> RawProtocolSession<T> {
 impl<T: Transport> Transport for RawProtocolSession<T> {
     fn uses_bluetooth(&self) -> bool {
         self.transport.uses_bluetooth()
+    }
+
+    fn uses_usb_serial(&self) -> bool {
+        self.transport.uses_usb_serial()
     }
 
     async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {

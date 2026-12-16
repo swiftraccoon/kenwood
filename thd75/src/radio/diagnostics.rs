@@ -13,10 +13,38 @@ use kenwood_transport::Transport;
 
 use super::FirmwareProfile;
 use super::automation::{AutomationAbi, AutomationSession};
-use super::{BinaryProtocolProof, CatState, LinkState, McpPhase, Radio};
+use super::{BinaryProtocolProof, CatState, LinkState, McpPhase, McpWireBoundary, Radio};
 use crate::types::{
-    FirmwareIdentity, RadioModel, SerialInformation, TncDataBand, TncMode, TncState,
+    BatteryLevel, FirmwareIdentity, RadioModel, SerialInformation, TncDataBand, TncMode, TncState,
 };
+
+/// Budget for USB re-enumeration, transport reopen and strict CAT identity.
+const BATTERY_RECOVERY_LIMIT: Duration = Duration::from_secs(20);
+
+/// Allow a disconnected USB endpoint to reappear before selecting its identity.
+const BATTERY_USB_SETTLE: Duration = Duration::from_secs(5);
+
+fn battery_link_lost(error: &kenwood_transport::TransportError, usb: bool) -> bool {
+    use kenwood_transport::TransportError;
+    use std::io::ErrorKind;
+
+    let source = match error {
+        TransportError::Disconnected(_) => return true,
+        TransportError::Read(source) | TransportError::Write(source) => source,
+        _ => return false,
+    };
+    // Linux tty drivers may report EIO, ENXIO or ENODEV on a removed
+    // USB endpoint. These errno values apply only to Linux USB serial.
+    (cfg!(target_os = "linux") && usb && matches!(source.raw_os_error(), Some(5 | 6 | 19)))
+        || matches!(
+            source.kind(),
+            ErrorKind::BrokenPipe
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::ConnectionReset
+                | ErrorKind::NotConnected
+                | ErrorKind::UnexpectedEof
+        )
+}
 
 /// Cumulative counters for one [`Radio`], retained across reconnects and
 /// exclusive sessions. Counters saturate at [`u64::MAX`].
@@ -236,6 +264,67 @@ impl<T: Transport> Radio<T> {
         self.health
     }
 
+    /// Read the battery with one identity-checked recovery on a lost CAT link.
+    ///
+    /// The first `BL` uses [`Self::get_battery_level`]. Recovery requires a
+    /// previously observed [`Self::get_serial_information`] identity, a clean
+    /// CAT boundary and a transport identifying USB serial or Bluetooth.
+    /// Only a disconnection with no buffered frame permits recovery. A
+    /// timeout, rejected query, partial frame, unresolved programming session
+    /// or cached AI/GPS setting that would need replay prevents it.
+    ///
+    /// USB waits five seconds for re-enumeration. Bluetooth proceeds directly.
+    /// The wait and one [`Self::reconnect`] call share a 20-second deadline,
+    /// including any silent Linux USB identity checks. After exact model and
+    /// serial verification, issue one fresh `BL`. Both battery reads retain
+    /// their normal command deadlines. No setting is written.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original battery error when recovery is ineligible.
+    /// Otherwise returns the reconnect or final read error, including
+    /// [`crate::Error::RadioIdentityMismatch`] for a replacement radio or
+    /// [`crate::Error::Timeout`] if the reconnect deadline expires.
+    /// Cancellation during recovery leaves CAT blocked.
+    pub async fn get_battery_level_reconnecting(&mut self) -> Result<BatteryLevel, crate::Error> {
+        if self.mcp_phase != McpPhase::Inactive
+            || self.mcp_wire_boundary != McpWireBoundary::Quiescent
+            || self.mcp_saved_timeout.is_some()
+            || self.mcp_pending_exit_error.is_some()
+        {
+            return Err(crate::Error::McpInterrupted);
+        }
+        self.require_cat_ready()?;
+        let usb = self.transport.uses_usb_serial();
+        let eligible = usb != self.transport.uses_bluetooth()
+            && self.serial_information.is_some()
+            && *self.link_state_tx.borrow() == LinkState::Up
+            && !self.desynced
+            && self.codec.is_empty();
+        let sample = self.get_battery_level().await;
+        let Err(crate::Error::Transport(error)) = &sample else {
+            return sample;
+        };
+        if !eligible
+            || !battery_link_lost(error, usb)
+            || !self.codec.is_empty()
+            || self.auto_info_enabled
+            || self.gps_settings.is_some()
+            || self.gps_sentences.is_some()
+        {
+            return sample;
+        }
+        tokio::time::timeout(BATTERY_RECOVERY_LIMIT, async {
+            if usb {
+                tokio::time::sleep(BATTERY_USB_SETTLE).await;
+            }
+            self.reconnect().await
+        })
+        .await
+        .map_err(|_| crate::Error::Timeout(BATTERY_RECOVERY_LIMIT))??;
+        self.get_battery_level().await
+    }
+
     /// Read `ID`, `FV`, `AE`, `BT` and `TN` in order. Retains firmware and
     /// serial identity. Sends no recovery, binary probe or mode change.
     ///
@@ -298,6 +387,7 @@ impl<T: Transport> Radio<T> {
         // controller that appears safe for another CAT command.
         self.cat_state = CatState::RecoveryRequired;
         self.desynced = true;
+        self.live_gps.clear();
         self.codec.clear();
         let _previous = self.link_state_tx.send_replace(LinkState::Down);
 
@@ -349,6 +439,7 @@ impl<T: Transport> Radio<T> {
 
         self.cat_state = CatState::RecoveryRequired;
         self.desynced = true;
+        self.live_gps.clear();
         self.codec.clear();
         self.last_cmd_time = None;
         self.firmware_version = None;
@@ -375,6 +466,222 @@ mod tests {
     const MMDVM_GET_VERSION_PROBE: [u8; 3] = [0xE0, 0x03, 0x00];
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    mod battery_recovery {
+        use super::*;
+        use crate::Error;
+        use crate::radio::tests::BluetoothMock;
+        use kenwood_transport::TransportError;
+        use tokio::time::Instant;
+
+        const AE: &[u8] = b"AE SYN00001,K01\r";
+
+        struct Usb(MockTransport);
+
+        impl Transport for Usb {
+            fn uses_usb_serial(&self) -> bool {
+                true
+            }
+
+            async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
+                self.0.write(data).await
+            }
+
+            async fn read(&mut self, data: &mut [u8]) -> Result<usize, TransportError> {
+                self.0.read(data).await
+            }
+
+            async fn close(&mut self) -> Result<(), TransportError> {
+                self.0.close().await
+            }
+
+            async fn reopen(&mut self) -> Result<(), TransportError> {
+                self.0.reopen().await
+            }
+        }
+
+        fn interrupted() -> MockTransport {
+            let mut mock = MockTransport::new();
+            mock.expect(b"AE\r", AE);
+            mock.expect_eof(b"BL\r");
+            mock
+        }
+
+        fn reconnect(mock: &mut MockTransport, identity: &[u8]) {
+            mock.expect_reopen(Ok(()));
+            mock.expect(b"ID\r", b"ID TH-D75\r");
+            mock.expect(b"AE\r", identity);
+        }
+
+        fn complete(mock: &MockTransport) {
+            mock.assert_reopen_script_complete();
+            mock.assert_complete();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn usb_waits_for_reenumeration_and_requires_both_identity_replies() -> TestResult {
+            let mut mock = interrupted();
+            reconnect(&mut mock, AE);
+            mock.expect(b"BL\r", b"BL 3\r");
+            let mut radio = Radio::new(Usb(mock));
+            let _identity = radio.get_serial_information().await?;
+            let start = Instant::now();
+            assert_eq!(
+                radio.get_battery_level_reconnecting().await?,
+                BatteryLevel::Full
+            );
+            assert!(
+                (Duration::from_secs(5)..Duration::from_secs(6)).contains(&start.elapsed()),
+                "{:?}",
+                start.elapsed()
+            );
+            assert_eq!(radio.link_health().reconnects, 1);
+            assert_eq!(radio.link_health().restored, 1);
+            assert_eq!(radio.link_health().errors, 1);
+            assert_eq!(*radio.link_state().borrow(), LinkState::Up);
+            assert_eq!(radio.transport.0.writes().len(), 5);
+            complete(&radio.transport.0);
+            Ok(())
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn bluetooth_skips_usb_delay_and_stops_after_second_loss() -> TestResult {
+            let mut mock = interrupted();
+            reconnect(&mut mock, AE);
+            mock.expect_eof(b"BL\r");
+            let mut radio = Radio::new(BluetoothMock(mock));
+            let _identity = radio.get_serial_information().await?;
+            let start = Instant::now();
+            let sample = radio.get_battery_level_reconnecting().await;
+            assert!(
+                matches!(
+                    sample,
+                    Err(Error::Transport(TransportError::Disconnected(_)))
+                ),
+                "{sample:?}"
+            );
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "Bluetooth slept for USB"
+            );
+            assert_eq!(radio.link_health().reconnects, 1);
+            assert!(radio.cat_recovery_required(), "second loss allowed CAT");
+            complete(&radio.transport.0);
+            Ok(())
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_changed_identity_stops_before_the_second_battery_read() -> TestResult {
+            let mut mock = interrupted();
+            reconnect(&mut mock, b"AE SYN00002,K01\r");
+            let mut radio = Radio::new(BluetoothMock(mock));
+            let _identity = radio.get_serial_information().await?;
+            let sample = radio.get_battery_level_reconnecting().await;
+            assert!(
+                matches!(sample, Err(Error::RadioIdentityMismatch { .. })),
+                "{sample:?}"
+            );
+            assert_eq!(radio.link_health().restored, 0);
+            assert!(radio.cat_recovery_required(), "identity drift allowed CAT");
+            assert_eq!(radio.transport.0.writes().len(), 4);
+            complete(&radio.transport.0);
+            Ok(())
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn recovery_budget_includes_the_usb_wait_and_poison_survives_timeout() -> TestResult {
+            let mut mock = interrupted();
+            mock.expect_reopen(Ok(()));
+            mock.expect_hang(b"ID\r");
+            let mut radio = Radio::new(Usb(mock));
+            radio.set_timeout(Duration::from_secs(120));
+            let _identity = radio.get_serial_information().await?;
+            let start = Instant::now();
+            let result = radio.get_battery_level_reconnecting().await;
+            assert!(
+                matches!(result, Err(Error::Timeout(d)) if d == Duration::from_secs(20)),
+                "{result:?}"
+            );
+            assert!(
+                (Duration::from_secs(20)..Duration::from_secs(21)).contains(&start.elapsed()),
+                "{:?}",
+                start.elapsed()
+            );
+            assert!(radio.cat_recovery_required(), "timeout allowed CAT");
+            complete(&radio.transport.0);
+            Ok(())
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn missing_identity_streaming_and_partial_or_timed_out_reads_never_reconnect()
+        -> TestResult {
+            let mut unpinned = MockTransport::new();
+            unpinned.expect_eof(b"BL\r");
+            let mut radio = Radio::new(Usb(unpinned));
+            assert!(
+                radio.get_battery_level_reconnecting().await.is_err(),
+                "missing identity"
+            );
+            assert_eq!(radio.link_health().reconnects, 0);
+            complete(&radio.transport.0);
+
+            let mut partial = MockTransport::new();
+            partial.expect(b"AE\r", AE);
+            partial.expect_reads(b"BL\r", [b"BL ".to_vec(), Vec::new()]);
+            let mut silent = MockTransport::new();
+            silent.expect(b"AE\r", AE);
+            silent.expect_hang(b"BL\r");
+            for (script, streaming) in [(interrupted(), true), (partial, false), (silent, false)] {
+                let mut radio = Radio::new(Usb(script));
+                let _identity = radio.get_serial_information().await?;
+                radio.auto_info_enabled = streaming;
+                let result = radio.get_battery_level_reconnecting().await;
+                assert!(result.is_err(), "{result:?}");
+                assert_eq!(radio.link_health().reconnects, 0);
+                assert_eq!(radio.transport.0.writes().len(), 2);
+                complete(&radio.transport.0);
+            }
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn binary_and_ambiguous_boundaries_block_even_the_first_query() {
+            let mut radio = Radio::new(Usb(MockTransport::new()));
+            radio.cat_state =
+                CatState::BinaryProven(BinaryProtocolProof::Mmdvm { data_band: None });
+            let binary = radio.get_battery_level_reconnecting().await;
+            assert!(
+                matches!(binary, Err(Error::CatRecoveryRequired)),
+                "{binary:?}"
+            );
+            radio.cat_state = CatState::Ready;
+            radio.mcp_wire_boundary = McpWireBoundary::Ambiguous;
+            let ambiguous = radio.get_battery_level_reconnecting().await;
+            assert!(
+                matches!(ambiguous, Err(Error::McpInterrupted)),
+                "{ambiguous:?}"
+            );
+            assert!(radio.transport.0.writes().is_empty(), "unexpected CAT");
+            complete(&radio.transport.0);
+        }
+
+        #[test]
+        fn only_known_link_loss_errors_permit_recovery() {
+            let reset = TransportError::Read(std::io::ErrorKind::ConnectionReset.into());
+            let other = TransportError::Write(std::io::Error::other("unclassified"));
+            assert!(battery_link_lost(&reset, false), "connection reset");
+            assert!(!battery_link_lost(&other, true), "ordinary write error");
+            #[cfg(target_os = "linux")]
+            {
+                let removed = TransportError::Write(std::io::Error::from_raw_os_error(5));
+                assert!(
+                    battery_link_lost(&removed, true),
+                    "removed Linux USB endpoint"
+                );
+                assert!(!battery_link_lost(&removed, false), "non-USB EIO");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn inspection_requires_answers_and_never_recovers() -> TestResult {

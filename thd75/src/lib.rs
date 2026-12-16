@@ -24,7 +24,7 @@ pub use radio::if_tap::{
     IfTapConfig, IfTapEnterError, IfTapRestoreReport, IfTapRestoreStep, IfTapSavedState,
     IfTapSession,
 };
-pub use radio::monitor::{CatMonitor, MonitorEvent};
+pub use radio::monitor::{CatMonitor, MonitorEvent, MonitorSubscription};
 pub use radio::programming::{McpPage, McpSession, McpWriteProgress, WritableMcpPage};
 pub use radio::state_monitor::{BandState, StateChange, StateMonitor};
 pub use radio::terminal_mode::{TerminalModeTransition, TerminalModeTransitionError};
@@ -107,6 +107,7 @@ pub mod error;
 pub mod memory;
 pub mod protocol;
 pub mod radio;
+pub mod recovery;
 pub mod screen;
 pub mod sdcard;
 pub mod session;

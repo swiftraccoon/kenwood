@@ -331,6 +331,16 @@ impl StoredChannelFlag {
         }
     }
 
+    /// Carry the unassigned bits of a programmed flag through a typed edit.
+    pub(crate) const fn preserving_opaque_bits(mut self, original: Self) -> Self {
+        self.wire[0] =
+            (self.wire[0] & Self::BAND_CODE_MASK) | (original.wire[0] & !Self::BAND_CODE_MASK);
+        self.wire[1] = (self.wire[1] & Self::SCAN_LOCKOUT_MASK)
+            | (original.wire[1] & !Self::SCAN_LOCKOUT_MASK);
+        self.wire[3] = original.wire[3];
+        self
+    }
+
     /// Return the exact bytes read from, or to be written to, the radio.
     #[must_use]
     pub const fn to_wire_bytes(self) -> [u8; Self::WIRE_SIZE] {
@@ -1087,6 +1097,13 @@ pub struct StoredChannel {
 impl StoredChannel {
     /// Size of one packed stored record.
     pub const BYTE_SIZE: usize = 40;
+
+    /// Keep unidentified bits from a programmed slot when editing its settings.
+    pub(crate) const fn preserve_opaque_bits(&mut self, original: &Self) {
+        self.unidentified_code_bits = original.unidentified_code_bits;
+        self.byte_0e_bits_3_to_2 = original.byte_0e_bits_3_to_2;
+        self.cross_tone = CrossToneField((self.cross_tone.0 & 3) | (original.cross_tone.0 & !3));
+    }
 
     /// Validate the receive-frequency marker for a programmed slot.
     ///

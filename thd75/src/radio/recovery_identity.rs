@@ -74,12 +74,308 @@ impl<T: Transport> Radio<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::radio::McpPhase;
+    use crate::radio::{McpPhase, McpWireBoundary, ReopenPolicy};
     use crate::types::{GpsSettings, NmeaSentences};
     use kenwood_transport::{MockTransport, TransportError};
     use std::time::Duration;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[derive(Default)]
+    struct UsbLink {
+        script: MockTransport,
+        opens: usize,
+        closes: usize,
+        stall_id_write_on_open: Option<usize>,
+    }
+
+    impl Transport for UsbLink {
+        fn uses_usb_serial(&self) -> bool {
+            true
+        }
+
+        async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
+            if self.stall_id_write_on_open == Some(self.opens) && data == b"ID\r" {
+                return std::future::pending().await;
+            }
+            self.script.write(data).await
+        }
+
+        async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+            self.script.read(buf).await
+        }
+
+        async fn close(&mut self) -> Result<(), TransportError> {
+            self.closes += 1;
+            self.script.close().await
+        }
+
+        async fn reopen(&mut self) -> Result<(), TransportError> {
+            self.opens += 1;
+            self.script.reopen().await
+        }
+    }
+
+    impl UsbLink {
+        fn assert_complete(&self, attempts: usize) {
+            assert_eq!(self.closes, attempts);
+            assert_eq!(self.opens, attempts);
+            self.script.assert_complete();
+            self.script.assert_reopen_script_complete();
+        }
+    }
+
+    fn usb_radio() -> Radio<UsbLink> {
+        let mut link = UsbLink::default();
+        link.script.pend_when_empty();
+        link.script.expect(b"AE\r", b"AE SYN00001,K01\r");
+        link.script.expect_reopen(Ok(()));
+        let mut radio = Radio::new(link);
+        radio.set_timeout(Duration::from_millis(50));
+        radio
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_usb_id_reopens_and_checks_ae_before_restore() -> TestResult {
+        let mut radio = usb_radio();
+        let _first = radio.get_serial_information().await?;
+        radio.auto_info_enabled = true;
+        let mock = &mut radio.transport.script;
+        mock.expect_hang(b"ID\r");
+        mock.expect_reopen(Ok(()));
+        mock.expect_reads(b"ID\r", [b"ID TH-".to_vec(), b"D75\r".to_vec()]);
+        mock.expect(b"AE\r", b"AE SYN00001,K01\r");
+        mock.expect(b"AI 1\r", b"AI 1\r");
+
+        let start = tokio::time::Instant::now();
+        radio
+            .reopen_and_identify_with(ReopenPolicy::RetrySilentUsb)
+            .await?;
+        assert!(
+            start.elapsed() >= Duration::from_millis(1550),
+            "missing settle or quiet interval"
+        );
+        radio.restore_state_after_reconnect().await?;
+        assert_eq!(*radio.link_state().borrow(), LinkState::Up);
+        radio.transport.assert_complete(2);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_usb_id_limits_extra_wait_with_a_long_command_timeout() -> TestResult {
+        let mut radio = usb_radio();
+        let _first = radio.get_serial_information().await?;
+        radio.set_timeout(Duration::from_secs(120));
+        let mock = &mut radio.transport.script;
+        mock.expect_hang(b"ID\r");
+        mock.expect_reopen(Ok(()));
+        mock.expect_hang(b"ID\r");
+        mock.expect_reopen(Ok(()));
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"AE\r", b"AE SYN00001,K01\r");
+        let start = tokio::time::Instant::now();
+        radio
+            .reopen_and_identify_with(ReopenPolicy::RetrySilentUsb)
+            .await?;
+        let elapsed = start.elapsed();
+        assert!(
+            (Duration::from_millis(124_500)..=Duration::from_secs(128)).contains(&elapsed),
+            "{elapsed:?}"
+        );
+        radio.transport.assert_complete(3);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_usb_id_retries_only_on_the_linux_host() -> TestResult {
+        let mut radio = usb_radio();
+        let _first = radio.get_serial_information().await?;
+        radio.transport.script.expect_hang(b"ID\r");
+        if cfg!(target_os = "linux") {
+            radio.transport.script.expect_reopen(Ok(()));
+            radio.transport.script.expect(b"ID\r", b"ID TH-D75\r");
+            radio.transport.script.expect(b"AE\r", b"AE SYN00001,K01\r");
+            radio.reconnect().await?;
+            radio.transport.assert_complete(2);
+        } else {
+            let result = radio.reconnect().await;
+            assert!(matches!(result, Err(Error::Timeout(_))), "{result:?}");
+            radio.transport.assert_complete(1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_usb_id_policy_skips_unidentified_transports() -> TestResult {
+        let mut transport = MockTransport::new();
+        transport.expect(b"AE\r", b"AE SYN00001,K01\r");
+        transport.expect_reopen(Ok(()));
+        transport.expect_hang(b"ID\r");
+        let mut radio = Radio::new(transport);
+        let _first = radio.get_serial_information().await?;
+        let result = radio
+            .reopen_and_identify_with(ReopenPolicy::RetrySilentUsb)
+            .await;
+        assert!(matches!(result, Err(Error::Timeout(_))), "{result:?}");
+        assert_only_identity_writes(&radio, &[b"AE\r", b"ID\r"]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_usb_id_refuses_a_changed_radio_and_repeated_silence() -> TestResult {
+        for wrong_radio in [false, true] {
+            let mut radio = usb_radio();
+            let first = radio.get_serial_information().await?;
+            radio.auto_info_enabled = true;
+            let mock = &mut radio.transport.script;
+            mock.expect_hang(b"ID\r");
+            mock.expect_reopen(Ok(()));
+            if wrong_radio {
+                mock.expect(b"ID\r", b"ID TH-D75\r");
+                mock.expect(b"AE\r", b"AE SYN00002,K01\r");
+            } else {
+                mock.expect_hang(b"ID\r");
+                mock.expect_reopen(Ok(()));
+                mock.expect_hang(b"ID\r");
+            }
+            let result = radio
+                .reopen_and_identify_with(ReopenPolicy::RetrySilentUsb)
+                .await;
+            if wrong_radio {
+                assert!(
+                    matches!(result, Err(Error::RadioIdentityMismatch { .. })),
+                    "{result:?}"
+                );
+            } else {
+                assert!(matches!(result, Err(Error::Timeout(_))), "{result:?}");
+            }
+            assert_eq!(radio.serial_information.as_ref(), Some(&first));
+            assert!(radio.cat_recovery_required());
+            assert_eq!(*radio.link_state().borrow(), LinkState::Down);
+            radio
+                .transport
+                .assert_complete(if wrong_radio { 2 } else { 3 });
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_usb_id_requires_a_pinned_identity_and_confirmed_boundary() -> TestResult {
+        let mut unpinned = Radio::new(UsbLink::default());
+        unpinned.transport.script.expect_reopen(Ok(()));
+        unpinned.transport.script.expect_hang(b"ID\r");
+        let result = unpinned
+            .reopen_and_identify_with(ReopenPolicy::RetrySilentUsb)
+            .await;
+        assert!(matches!(result, Err(Error::Timeout(_))), "{result:?}");
+        assert!(unpinned.cat_recovery_required());
+        unpinned.transport.assert_complete(1);
+
+        let mut radio = usb_radio();
+        let _first = radio.get_serial_information().await?;
+        radio.mcp_wire_boundary = McpWireBoundary::Ambiguous;
+        radio.transport.script.expect_hang(b"ID\r");
+        let result = radio
+            .reopen_and_identify_with(ReopenPolicy::RetrySilentUsb)
+            .await;
+        assert!(matches!(result, Err(Error::Timeout(_))), "{result:?}");
+        assert!(radio.cat_recovery_required());
+        radio.transport.assert_complete(1);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_usb_id_excludes_partial_replies_and_write_timeouts() -> TestResult {
+        for stall_write in [true, false] {
+            let mut radio = usb_radio();
+            let _first = radio.get_serial_information().await?;
+            radio.transport.stall_id_write_on_open = stall_write.then_some(1);
+            if !stall_write {
+                radio
+                    .transport
+                    .script
+                    .expect_partial_then_hang(b"ID\r", b"ID TH-");
+            }
+            let result = radio
+                .reopen_and_identify_with(ReopenPolicy::RetrySilentUsb)
+                .await;
+            assert!(matches!(result, Err(Error::Timeout(_))), "{result:?}");
+            assert!(radio.cat_recovery_required());
+            radio.transport.assert_complete(1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_usb_id_caps_a_stalled_retry_and_stops_on_partial_reply() -> TestResult {
+        for stall_write in [false, true] {
+            let mut radio = usb_radio();
+            let _first = radio.get_serial_information().await?;
+            radio.set_timeout(Duration::from_secs(120));
+            radio.transport.stall_id_write_on_open = stall_write.then_some(2);
+            let mock = &mut radio.transport.script;
+            mock.expect_hang(b"ID\r");
+            mock.expect_reopen(Ok(()));
+            if !stall_write {
+                mock.expect_partial_then_hang(b"ID\r", b"ID TH-");
+            }
+            let start = tokio::time::Instant::now();
+            let result = radio
+                .reopen_and_identify_with(ReopenPolicy::RetrySilentUsb)
+                .await;
+            let limit = Duration::from_secs(if stall_write { 4 } else { 2 });
+            assert!(
+                matches!(result, Err(Error::Timeout(found)) if found == limit),
+                "{result:?}"
+            );
+            assert!(
+                start.elapsed() <= Duration::from_secs(124),
+                "USB retry exceeded its deadline"
+            );
+            assert!(radio.cat_recovery_required());
+            radio.transport.assert_complete(2);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_usb_id_rejects_a_second_reply_during_isolation() -> TestResult {
+        let mut radio = usb_radio();
+        let _first = radio.get_serial_information().await?;
+        let mock = &mut radio.transport.script;
+        mock.expect_hang(b"ID\r");
+        mock.expect_reopen(Ok(()));
+        mock.expect_reads(b"ID\r", [b"ID TH-D75\r".to_vec(), b"ID TH-D75\r".to_vec()]);
+        let result = radio
+            .reopen_and_identify_with(ReopenPolicy::RetrySilentUsb)
+            .await;
+        assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+        assert!(radio.cat_recovery_required());
+        radio.transport.assert_complete(2);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_usb_id_cancellation_before_second_query_keeps_cat_blocked() -> TestResult {
+        let mut radio = usb_radio();
+        let _first = radio.get_serial_information().await?;
+        radio.transport.script.expect_hang(b"ID\r");
+        radio.transport.script.expect_reopen(Ok(()));
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(700),
+            radio.reopen_and_identify_with(ReopenPolicy::RetrySilentUsb),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "expected to cancel during the pre-ID quiet interval"
+        );
+        assert!(radio.cat_recovery_required());
+        assert_eq!(*radio.link_state().borrow(), LinkState::Down);
+        assert_eq!(radio.transport.script.writes(), [b"AE\r", b"ID\r"]);
+        radio.transport.assert_complete(2);
+        Ok(())
+    }
 
     fn cache_streaming_state(radio: &mut Radio<MockTransport>) {
         radio.auto_info_enabled = true;

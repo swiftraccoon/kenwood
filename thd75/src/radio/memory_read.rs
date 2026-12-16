@@ -14,11 +14,19 @@ use crate::types::{MemoryReadOffset, MemoryReadTarget, ReadLen};
 use crate::verify::StateSnapshot;
 use kenwood_transport::{Transport, TransportError};
 
-use super::{LinkState, McpPhase, Radio};
+use super::{LinkState, McpPhase, McpWireBoundary, Radio, ReopenPolicy};
 
 const EXPECTED_MODEL_FRAME: &[u8] = b"ID TH-D75\r";
 const EXPECTED_FIRMWARE_FRAME: &[u8] = b"FV 1.03\r";
 const GM_QUIET_WINDOW: Duration = Duration::from_millis(500);
+/// Extra USB opens permitted after a silent identity query.
+const USB_ID_RETRIES: usize = 2;
+/// Time with the old USB descriptor closed before each new attempt.
+const USB_CLOSED_INTERVAL: Duration = Duration::from_millis(500);
+/// Maximum reply wait for an extra USB identity query.
+const USB_ID_REPLY_LIMIT: Duration = Duration::from_secs(2);
+/// Deadline for each additional USB close, reopen, quiet checks and query.
+const USB_ID_ATTEMPT_LIMIT: Duration = Duration::from_secs(4);
 const MAX_GM_FRAME_LEN: usize = 523;
 
 #[derive(Debug, Clone, Copy)]
@@ -287,8 +295,63 @@ impl<T: Transport> Radio<T> {
     /// Prove that a freshly reopened transport returned one exact TH-D75
     /// identity frame. This deliberately bypasses the public GM poison gate
     /// while leaving the poison set until the caller observes success.
-    pub(super) async fn prove_reopened_thd75_identity(&mut self) -> Result<(), Error> {
-        self.strict_expect(b"ID\r", EXPECTED_MODEL_FRAME).await
+    pub(super) async fn prove_reopened_thd75_identity(
+        &mut self,
+        policy: ReopenPolicy,
+    ) -> Result<(), Error> {
+        if let Some(actual) = self
+            .strict_cat_reply(b"ID\r", EXPECTED_MODEL_FRAME.len(), self.timeout)
+            .await?
+        {
+            return Self::check_strict_reply(actual, EXPECTED_MODEL_FRAME);
+        }
+
+        if policy != ReopenPolicy::RetrySilentUsb
+            || !self.transport.uses_usb_serial()
+            || self.transport.uses_bluetooth()
+            || self.serial_information.is_none()
+            || self.mcp_wire_boundary != McpWireBoundary::Quiescent
+            || self.mcp_pending_exit_error.is_some()
+        {
+            return Err(Error::Timeout(self.timeout));
+        }
+
+        // Only an isolated identity check may follow the silent read.
+        // The caller still checks the retained AE identity before restoring
+        // streaming state or allowing ordinary CAT commands.
+        let reply_timeout = self.timeout.min(USB_ID_REPLY_LIMIT);
+        for retry in 1..=USB_ID_RETRIES {
+            tracing::warn!(
+                retry,
+                "silent USB identity query, reopening for isolated CAT proof"
+            );
+            let attempt = self.retry_usb_identity(reply_timeout);
+            if tokio::time::timeout(USB_ID_ATTEMPT_LIMIT, attempt)
+                .await
+                .map_err(|_| Error::Timeout(USB_ID_ATTEMPT_LIMIT))??
+            {
+                return Ok(());
+            }
+        }
+        Err(Error::Timeout(reply_timeout))
+    }
+
+    /// Return false only for a successful write with no reply bytes.
+    async fn retry_usb_identity(&mut self, reply_timeout: Duration) -> Result<bool, Error> {
+        self.close_transport().await?;
+        tokio::time::sleep(USB_CLOSED_INTERVAL).await;
+        self.transport.reopen().await.map_err(Error::Transport)?;
+        self.last_cmd_time = None;
+        self.require_strict_quiet().await?;
+        let Some(actual) = self
+            .strict_cat_reply(b"ID\r", EXPECTED_MODEL_FRAME.len(), reply_timeout)
+            .await?
+        else {
+            return Ok(false);
+        };
+        Self::check_strict_reply(actual, EXPECTED_MODEL_FRAME)?;
+        self.require_strict_quiet().await?;
+        Ok(true)
     }
 
     /// Attests one exact V1.03 patch target and returns its exclusive reader.
@@ -574,6 +637,10 @@ impl<T: Transport> Radio<T> {
         expected: &[u8],
     ) -> Result<(), Error> {
         let actual = self.strict_cat_exchange(request, expected.len()).await?;
+        Self::check_strict_reply(actual, expected)
+    }
+
+    fn check_strict_reply(actual: Vec<u8>, expected: &[u8]) -> Result<(), Error> {
         if actual == expected {
             Ok(())
         } else {
@@ -589,18 +656,26 @@ impl<T: Transport> Radio<T> {
         request: &[u8],
         max_frame_len: usize,
     ) -> Result<Vec<u8>, Error> {
+        self.strict_cat_reply(request, max_frame_len, self.timeout)
+            .await?
+            .ok_or(Error::Timeout(self.timeout))
+    }
+
+    /// Return `None` only after a completed write and a reply deadline
+    /// with zero bytes received. Write and partial reply timeouts are errors.
+    async fn strict_cat_reply(
+        &mut self,
+        request: &[u8],
+        max_frame_len: usize,
+        reply_timeout: Duration,
+    ) -> Result<Option<Vec<u8>>, Error> {
         if !self.codec.is_empty() {
             return Err(Self::strict_protocol_error(
                 "an empty CAT codec during strict exchange",
                 b"buffered CAT bytes".to_vec(),
             ));
         }
-        if let Some(last) = self.last_cmd_time {
-            let elapsed = last.elapsed();
-            if elapsed < Duration::from_millis(5) {
-                tokio::time::sleep(Duration::from_millis(5).saturating_sub(elapsed)).await;
-            }
-        }
+        self.wait_for_cat_spacing().await;
 
         match tokio::time::timeout(self.timeout, self.transport.write(request)).await {
             Ok(Ok(())) => {}
@@ -615,22 +690,30 @@ impl<T: Transport> Radio<T> {
         }
         self.last_cmd_time = Some(tokio::time::Instant::now());
 
-        let result =
-            tokio::time::timeout(self.timeout, self.read_one_strict_frame(max_frame_len)).await;
+        let mut frame = Vec::new();
+        let result = tokio::time::timeout(
+            reply_timeout,
+            self.read_one_strict_frame(&mut frame, max_frame_len),
+        )
+        .await;
         match result {
-            Ok(Ok(frame)) => Ok(frame),
+            Ok(Ok(())) => Ok(Some(frame)),
             Ok(Err(error)) => {
                 if matches!(error, Error::Transport(_)) {
                     let _previous = self.link_state_tx.send_replace(LinkState::Down);
                 }
                 Err(error)
             }
-            Err(_elapsed) => Err(Error::Timeout(self.timeout)),
+            Err(_elapsed) if frame.is_empty() => Ok(None),
+            Err(_elapsed) => Err(Error::Timeout(reply_timeout)),
         }
     }
 
-    async fn read_one_strict_frame(&mut self, max_frame_len: usize) -> Result<Vec<u8>, Error> {
-        let mut frame = Vec::new();
+    async fn read_one_strict_frame(
+        &mut self,
+        frame: &mut Vec<u8>,
+        max_frame_len: usize,
+    ) -> Result<(), Error> {
         let mut buffer = [0_u8; 1024];
         loop {
             let count = self
@@ -663,16 +746,16 @@ impl<T: Transport> Radio<T> {
                 if frame.len() > max_frame_len {
                     return Err(Self::strict_protocol_error(
                         "a response inside its strict length limit",
-                        frame,
+                        std::mem::take(frame),
                     ));
                 }
-                return Ok(frame);
+                return Ok(());
             }
             frame.extend_from_slice(chunk);
             if frame.len() >= max_frame_len {
                 return Err(Self::strict_protocol_error(
                     "a terminated response inside its strict length limit",
-                    frame,
+                    std::mem::take(frame),
                 ));
             }
         }

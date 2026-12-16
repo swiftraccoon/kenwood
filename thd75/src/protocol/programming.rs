@@ -14,20 +14,18 @@
 //! # Safety
 //!
 //! Entering programming mode makes the radio stop responding to normal
-//! CAT commands. Always exit programming mode when done.
+//! CAT commands. Exit only at a complete exchange boundary. If the
+//! driver reports an unproved boundary, power cycle before reconnecting.
 
 use crate::error::{Error, ProtocolError, ValidationError};
 use crate::types::{ChannelDisplayName, StoredChannelFlag};
 
-/// Command to enter MCP programming mode (ASCII).
+/// The 11-byte ASCII command to enter MCP programming mode at 9600 baud.
 ///
-/// The leading carriage return terminates any stale, unterminated
-/// command sitting in the radio's CAT line buffer, for example an
-/// MMDVM-detection probe (`E0 03 00`) sent just before, so it cannot
-/// be prepended to `0M PROGRAM` and corrupt the handshake. This mirrors
-/// the `\r`-prefixed preamble `Radio::connect_with_tnc_exit` uses; the radio
-/// treats the empty leading line as a no-op.
-pub const ENTER_PROGRAMMING: &[u8] = b"\r0M PROGRAM\r";
+/// Send one line at a clean CAT boundary. On firmware `1.03.AZM` over
+/// USB CDC and Bluetooth RFCOMM, a leading carriage return sends an
+/// empty command and elicits a separate `?\r` reply.
+pub const ENTER_PROGRAMMING: &[u8] = b"0M PROGRAM\r";
 
 /// Expected response when entering programming mode (ASCII).
 pub const ENTER_RESPONSE: &[u8] = b"0M\r";
@@ -66,6 +64,11 @@ pub const MAX_WRITABLE_PAGE: u16 = TOTAL_PAGES - FACTORY_CAL_PAGES - 1; // 0x07A
 pub struct McpPage(u16);
 
 impl McpPage {
+    /// Every physical page in ascending order, including read-only pages.
+    pub(crate) fn all() -> impl ExactSizeIterator<Item = Self> {
+        (0..TOTAL_PAGES).map(Self)
+    }
+
     /// First physical MCP page.
     pub const MIN: u16 = 0;
 
@@ -769,25 +772,10 @@ mod tests {
 
     #[test]
     fn constants_consistent() {
-        assert_eq!(ENTER_PROGRAMMING, b"\r0M PROGRAM\r");
+        assert_eq!(ENTER_PROGRAMMING, b"0M PROGRAM\r");
         assert_eq!(ENTER_RESPONSE, b"0M\r");
         assert_eq!(ACK, 0x06);
         assert_eq!(EXIT, b'E');
-    }
-
-    #[test]
-    fn enter_programming_leads_with_cr_to_flush_stale_input() {
-        // The leading CR terminates any unterminated fragment left in
-        // the radio's CAT line buffer (e.g. an MMDVM-detection probe)
-        // so it cannot be prepended to `0M PROGRAM` and corrupt entry.
-        assert!(
-            ENTER_PROGRAMMING.starts_with(b"\r"),
-            "ENTER_PROGRAMMING must lead with a flushing CR: {ENTER_PROGRAMMING:?}"
-        );
-        assert!(
-            ENTER_PROGRAMMING.ends_with(b"0M PROGRAM\r"),
-            "ENTER_PROGRAMMING must still carry the 0M PROGRAM command"
-        );
     }
 
     #[test]

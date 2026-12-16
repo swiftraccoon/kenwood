@@ -27,9 +27,11 @@ pub enum EitherTransport {
 impl EitherTransport {
     /// Connect to the TH-D75 serial service on RFCOMM channel 2.
     ///
-    /// Opening and reopening each have a 20-second deadline. If Linux reports
-    /// a busy socket, wait one second and try the same address and channel
-    /// once more within that deadline. Cancellation releases the pending
+    /// Initial connection has a 20-second deadline and allows one retry
+    /// after one second on a busy socket. On reopen, the previous channel
+    /// can remain busy after a radio reset. Retry that socket error at
+    /// one-second intervals within a 30-second deadline. Both paths keep
+    /// the address and channel fixed. Cancellation releases the pending
     /// socket. Verify CAT identity before control.
     ///
     /// # Errors
@@ -45,7 +47,7 @@ impl EitherTransport {
     ) -> Result<Self, TransportError> {
         use kenwood_transport::bluetooth::{RfcommChannel, RfcommTransport};
         let channel = RfcommChannel::new(2)?;
-        open_rfcomm(&mut address, async |peer| {
+        open_rfcomm(&mut address, RfcommOpen::Initial, async |peer| {
             RfcommTransport::connect(peer.clone(), channel).await
         })
         .await
@@ -63,6 +65,10 @@ impl Transport for EitherTransport {
             #[cfg(target_os = "linux")]
             Self::Rfcomm(socket) => socket.uses_bluetooth(),
         }
+    }
+
+    fn uses_usb_serial(&self) -> bool {
+        matches!(self, Self::Serial(port) if port.uses_usb_serial())
     }
 
     fn set_baud_rate(&mut self, baud: NonZeroU32) -> Result<(), TransportError> {
@@ -113,7 +119,7 @@ impl Transport for EitherTransport {
         match self {
             Self::Serial(s) => s.reopen().await,
             #[cfg(target_os = "linux")]
-            Self::Rfcomm(b) => open_rfcomm(b, Transport::reopen).await,
+            Self::Rfcomm(b) => open_rfcomm(b, RfcommOpen::Reopen, Transport::reopen).await,
             #[cfg(target_os = "macos")]
             Self::Bluetooth(b) => b.reopen().await,
             Self::Mock(m) => m.reopen().await,
@@ -122,8 +128,16 @@ impl Transport for EitherTransport {
 }
 
 #[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy)]
+enum RfcommOpen {
+    Initial,
+    Reopen,
+}
+
+#[cfg(any(target_os = "linux", test))]
 async fn open_rfcomm<S, T>(
     target: &mut S,
+    policy: RfcommOpen,
     mut open: impl AsyncFnMut(&mut S) -> Result<T, TransportError>,
 ) -> Result<T, TransportError> {
     use std::io::ErrorKind;
@@ -132,20 +146,28 @@ async fn open_rfcomm<S, T>(
     use tokio::time::sleep;
 
     let attempts = async {
-        match open(target).await {
-            Err(TransportError::RfcommConnect(error))
-                if error.kind() == ErrorKind::ResourceBusy =>
-            {
-                sleep(Duration::from_secs(1)).await;
-                open(target).await
+        let mut first = true;
+        loop {
+            match open(target).await {
+                Err(TransportError::RfcommConnect(error))
+                    if error.kind() == ErrorKind::ResourceBusy
+                        && (first || matches!(policy, RfcommOpen::Reopen)) =>
+                {
+                    first = false;
+                    sleep(Duration::from_secs(1)).await;
+                }
+                other => return other,
             }
-            other => other,
         }
+    };
+    let deadline = match policy {
+        RfcommOpen::Initial => Duration::from_secs(20),
+        RfcommOpen::Reopen => Duration::from_secs(30),
     };
     // The deadline wins even when the retry delay ends on the same tick.
     tokio::select! {
         biased;
-        () = sleep(Duration::from_secs(20)) => Err(TransportError::RfcommConnect(ErrorKind::TimedOut.into())),
+        () = sleep(deadline) => Err(TransportError::RfcommConnect(ErrorKind::TimedOut.into())),
         result = attempts => result,
     }
 }
@@ -157,7 +179,7 @@ mod tests {
 
     use tokio::time::{Instant, sleep};
 
-    use super::{TransportError, open_rfcomm};
+    use super::{RfcommOpen, TransportError, open_rfcomm};
 
     fn busy() -> TransportError {
         TransportError::RfcommConnect(ErrorKind::ResourceBusy.into())
@@ -167,7 +189,7 @@ mod tests {
     async fn busy_channel_gets_one_delayed_retry() -> Result<(), Box<dyn std::error::Error>> {
         let mut attempts = 0;
         let start = Instant::now();
-        open_rfcomm(&mut attempts, async |count| {
+        open_rfcomm(&mut attempts, RfcommOpen::Initial, async |count| {
             *count += 1;
             if *count == 1 { Err(busy()) } else { Ok(()) }
         })
@@ -184,7 +206,7 @@ mod tests {
             (ErrorKind::PermissionDenied, 1),
         ] {
             let mut attempts = 0;
-            let result = open_rfcomm(&mut attempts, async |count| {
+            let result = open_rfcomm(&mut attempts, RfcommOpen::Initial, async |count| {
                 *count += 1;
                 Err::<(), _>(TransportError::RfcommConnect(kind.into()))
             })
@@ -202,7 +224,7 @@ mod tests {
         for (first, expected) in [(18, 2), (19, 1)] {
             let start = Instant::now();
             let mut attempts = 0;
-            let result = open_rfcomm(&mut attempts, async |count| {
+            let result = open_rfcomm(&mut attempts, RfcommOpen::Initial, async |count| {
                 *count += 1;
                 sleep(Duration::from_secs(first)).await;
                 Err::<(), _>(busy())
@@ -218,11 +240,50 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn reopen_waits_for_the_previous_channel_to_clear()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut attempts = 0;
+        let start = Instant::now();
+        open_rfcomm(&mut attempts, RfcommOpen::Reopen, async |count| {
+            *count += 1;
+            if *count <= 12 { Err(busy()) } else { Ok(()) }
+        })
+        .await?;
+        assert_eq!(attempts, 13);
+        assert_eq!(start.elapsed(), Duration::from_secs(12));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reopen_bounds_persistent_busy_and_propagates_other_failures() {
+        for (kind, expected, count) in [
+            (ErrorKind::ResourceBusy, ErrorKind::TimedOut, 30),
+            (
+                ErrorKind::ConnectionRefused,
+                ErrorKind::ConnectionRefused,
+                1,
+            ),
+        ] {
+            let mut attempts = 0;
+            let result = open_rfcomm(&mut attempts, RfcommOpen::Reopen, async |n| {
+                *n += 1;
+                Err::<(), _>(TransportError::RfcommConnect(kind.into()))
+            })
+            .await;
+            assert!(
+                matches!(&result, Err(TransportError::RfcommConnect(e)) if e.kind() == expected),
+                "{result:?}"
+            );
+            assert_eq!(attempts, count);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn cancellation_during_delay_does_not_open_another_socket() {
         let mut attempts = 0;
         let result = tokio::time::timeout(
             Duration::from_millis(500),
-            open_rfcomm(&mut attempts, async |count| {
+            open_rfcomm(&mut attempts, RfcommOpen::Reopen, async |count| {
                 *count += 1;
                 Err::<(), _>(busy())
             }),

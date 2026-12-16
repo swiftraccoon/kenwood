@@ -26,6 +26,7 @@ use crate::types::{
 };
 
 pub use codec::Codec;
+pub use frequency::VfoFrequencyChange;
 
 mod aprs;
 mod bluetooth;
@@ -34,6 +35,7 @@ mod control;
 mod core;
 mod dstar;
 mod fields;
+pub(crate) mod frequency;
 mod gps;
 mod memory;
 pub mod memread;
@@ -60,6 +62,15 @@ pub enum Command {
     GetFrequency {
         /// Target band.
         band: Band,
+    },
+    /// Request a VFO frequency using only the band and ten decimal digits.
+    ///
+    /// [`Radio::direct_tune`](crate::radio::Radio::direct_tune) constructs
+    /// this command after checking the radio and current VFO settings.
+    #[non_exhaustive]
+    SetFrequency {
+        /// Band and target checked against the current VFO record.
+        change: VfoFrequencyChange,
     },
     /// Get full frequency and settings (FO read).
     ///
@@ -99,7 +110,7 @@ pub enum Command {
     },
     /// Get tuning mode (VM read).
     ///
-    /// Tuning mode values: 0 = VFO, 1 = Memory, 2 = Call, 3 = WX.
+    /// `VM` reports VFO (0), memory (1), call (2) or D-STAR repeater (3).
     /// Works in any tuning mode. The response is used to update the
     /// [`Radio`](crate::radio::Radio) cached tuning-mode state.
     GetTuningMode {
@@ -108,11 +119,11 @@ pub enum Command {
     },
     /// Set tuning mode (VM write).
     ///
-    /// Tuning mode values: 0 = VFO, 1 = Memory, 2 = Call, 3 = WX.
+    /// `VM` selects VFO (0), memory (1), call (2) or D-STAR repeater (3).
     /// This is an ACTION command that changes the radio's tuning mode.
     /// Prefer [`Radio::tune_channel`](crate::radio::Radio::tune_channel) for
-    /// qualified memory recall. Direct frequency tuning is quarantined until
-    /// exact FO write/readback behavior is qualified.
+    /// memory recall and [`Radio::direct_tune`](crate::radio::Radio::direct_tune)
+    /// for direct VFO tuning.
     SetTuningMode {
         /// Target band.
         band: Band,
@@ -365,17 +376,13 @@ pub enum Command {
     /// Hardware readback confirms that TN returns TNC mode data (for example,
     /// `TN 0,0`).
     ///
-    /// The official TH-D75 grammar defines modes 0 through 2. Firmware
-    /// 1.03.AZM adds exact mode 3 for MMDVM/Reflector Terminal operation;
-    /// its second field remains the typed TNC data band.
+    /// See [`TncMode`] for the supported wire values.
     GetTncMode,
     /// Set TNC mode (TN write).
     ///
     /// Wire format: `TN mode,data_band\r`.
     ///
-    /// The official TH-D75 grammar defines modes 0 through 2. Firmware
-    /// 1.03.AZM adds exact mode 3 for MMDVM/Reflector Terminal operation;
-    /// its second field remains the typed TNC data band.
+    /// See [`TncMode`] for the supported wire values.
     SetTncMode {
         /// TNC operating mode (APRS/NAVITRA/KISS/MMDVM).
         mode: TncMode,
@@ -610,7 +617,7 @@ pub enum Response {
     },
     /// Tuning-mode response (VM).
     ///
-    /// Tuning mode values: 0 = VFO, 1 = Memory, 2 = Call, 3 = WX.
+    /// `VM` reports VFO (0), memory (1), call (2) or D-STAR repeater (3).
     TuningMode {
         /// Band the mode is for.
         band: Band,
@@ -775,9 +782,7 @@ pub enum Response {
     /// Hardware-verified: bare `TN\r` returns `TN mode,data_band`.
     /// Example: `TN 0,0`.
     ///
-    /// The official TH-D75 grammar defines modes 0 through 2. Firmware
-    /// 1.03.AZM adds exact mode 3 for MMDVM/Reflector Terminal operation;
-    /// its second field remains the typed TNC data band.
+    /// See [`TncMode`] for the supported wire values.
     TncMode {
         /// TNC operating mode.
         mode: TncMode,
@@ -938,7 +943,7 @@ pub enum Response {
 #[must_use]
 pub const fn command_name(cmd: &Command) -> &'static str {
     match cmd {
-        Command::GetFrequency { .. } => "FQ",
+        Command::GetFrequency { .. } | Command::SetFrequency { .. } => "FQ",
         Command::GetFrequencyFull { .. } => "FO",
         Command::GetFirmwareVersion => "FV",
         Command::GetPowerStatus => "PS",
@@ -1012,6 +1017,13 @@ pub fn serialize(cmd: &Command) -> Vec<u8> {
         // Core
         Command::GetFrequency { band } => {
             format!("FQ {}", u8::from(*band))
+        }
+        Command::SetFrequency { change } => {
+            format!(
+                "FQ {},{}",
+                u8::from(change.band()),
+                change.target().to_wire_string()
+            )
         }
         Command::GetFrequencyFull { band } => {
             format!("FO {}", u8::from(*band))

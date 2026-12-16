@@ -239,7 +239,7 @@ async fn mcp_exit_reconnects_and_cat_works() -> TestResult {
     let page: u16 = 0x0020;
     let mut mock = MockTransport::new();
     // Enter programming mode, read one page, ACK, exit.
-    mock.expect(b"\r0M PROGRAM\r", b"0M\r");
+    mock.expect(b"0M PROGRAM\r", b"0M\r");
     let cmd = programming::build_read_command(McpPage::new(page)?);
     mock.expect(&cmd, &build_w_response(page, &[0x5Au8; 256])?);
     mock.expect(&[programming::ACK], &[programming::ACK]);
