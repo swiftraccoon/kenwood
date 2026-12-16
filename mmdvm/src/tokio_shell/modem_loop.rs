@@ -77,6 +77,13 @@ enum PendingConfiguration {
     Written(oneshot::Sender<Result<(), ShellError>>),
 }
 
+/// Version information used to select the status and configuration layouts.
+#[derive(Clone, Copy)]
+struct ConfirmedVersion {
+    protocol: ProtocolVersion,
+    th_d75: bool,
+}
+
 /// Main tokio task driving a single MMDVM modem.
 pub(crate) struct ModemLoop<T: Transport> {
     transport: T,
@@ -85,7 +92,7 @@ pub(crate) struct ModemLoop<T: Transport> {
     event_tx: broadcast::Sender<Event>,
     tx_queue: TxQueue,
     dstar_space: u8,
-    protocol_version: Option<ProtocolVersion>,
+    version: Option<ConfirmedVersion>,
     shutting_down: bool,
     /// Deadline for the shutdown TX flush, set when the `Shutdown`
     /// command arrives; the loop force-exits once it passes.
@@ -111,7 +118,7 @@ impl<T: Transport> ModemLoop<T> {
             event_tx,
             tx_queue: TxQueue::new(),
             dstar_space: 0,
-            protocol_version: None,
+            version: None,
             shutting_down: false,
             flush_deadline: None,
             pending_set_mode: None,
@@ -389,20 +396,22 @@ impl<T: Transport> ModemLoop<T> {
         };
         if reply.is_closed() || Instant::now() >= deadline {
             let _send_result = reply.send(Err(ShellError::ResponseTimeout));
-        } else if let Some(got) = self.protocol_version {
+        } else if let Some(version) = self.version {
             let expected = configuration.protocol();
-            if expected == got {
+            if expected != version.protocol {
+                let _send_result = reply.send(Err(ShellError::ConfigurationProtocolMismatch {
+                    expected,
+                    got: version.protocol,
+                }));
+            } else if configuration.requires_th_d75() != version.th_d75 {
+                let _send_result = reply.send(Err(ShellError::ConfigurationProfileMismatch));
+            } else {
                 let frame = MmdvmFrame::with_payload(
                     Command::SET_CONFIG,
                     configuration.payload().to_vec(),
                 )?;
                 let reply = self.write_for_request(&frame, reply).await?;
                 self.pending_configuration = Some(PendingConfiguration::Written(reply));
-            } else {
-                let _send_result = reply.send(Err(ShellError::ConfigurationProtocolMismatch {
-                    expected,
-                    got,
-                }));
             }
         } else {
             self.pending_configuration = Some(PendingConfiguration::WaitingVersion {
@@ -559,10 +568,15 @@ impl<T: Transport> ModemLoop<T> {
 
     /// Handle a `GET_VERSION` response payload.
     fn handle_version(&mut self, payload: &[u8]) {
+        self.dstar_space = 0;
+        self.version = None;
         match VersionResponse::parse(payload) {
             Ok(v) => {
-                self.protocol_version = Some(v.protocol());
-                self.dstar_space = 0;
+                // Compare the original bytes before any text normalization.
+                self.version = Some(ConfirmedVersion {
+                    protocol: v.protocol(),
+                    th_d75: payload == b"\x01TH-D75 RTM1.00",
+                });
                 self.emit_event(Event::Version(v));
             }
             Err(e) => self.protocol_violation(Command::GET_VERSION, &e.to_string()),
@@ -571,14 +585,14 @@ impl<T: Transport> ModemLoop<T> {
 
     /// Handle a `GET_STATUS` response payload.
     fn handle_status(&mut self, payload: &[u8]) {
-        let Some(protocol) = self.protocol_version else {
+        let Some(version) = self.version else {
             self.protocol_violation(
                 Command::GET_STATUS,
                 "status arrived before a supported version response",
             );
             return;
         };
-        let parsed = match protocol {
+        let parsed = match version.protocol {
             ProtocolVersion::V1 => ModemStatus::parse_v1(payload),
             ProtocolVersion::V2 => ModemStatus::parse_v2(payload),
             _ => {
@@ -796,6 +810,51 @@ mod tests {
                 .await
                 .is_err(),
             "neither unconfirmed nor mismatched configuration may write even a prefix"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn th_d75_layout_requires_exact_version_bytes_in_both_directions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (transport, mut peer) = tokio::io::duplex(128);
+        let (_commands, receiver) = mpsc::channel(1);
+        let (sender, _events) = broadcast::channel(8);
+        let mut modem = ModemLoop::new(transport, receiver, sender);
+        let terminal = DstarConfiguration::th_d75_terminal();
+        let public = configuration(ConfigurationProfile::MmdvmV1)?;
+        for (version, selected) in [
+            (b"\x01TEST".as_slice(), terminal),
+            (b"\x01TM-D750 RTM1.00", terminal),
+            (b"\x01TH-D75 RTM1.01", terminal),
+            (b"\x01TH-D75 RTM1.00\0", terminal),
+            (b"\x01TH-D75 RTM1.00", public),
+        ] {
+            modem.handle_version(version);
+            let (reply, response) = oneshot::channel();
+            modem
+                .apply_command(Request::ConfigureDstar {
+                    configuration: selected,
+                    deadline: Instant::now() + Duration::from_secs(2),
+                    reply,
+                })
+                .await?;
+            modem.dispatch_configuration().await?;
+            let response = tokio::time::timeout(Duration::from_millis(1), response).await;
+            assert!(
+                matches!(
+                    response,
+                    Ok(Ok(Err(ShellError::ConfigurationProfileMismatch)))
+                ),
+                "unexpected configuration result for {version:?}: {response:?}"
+            );
+        }
+        let mut byte = [0_u8; 1];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), peer.read(&mut byte))
+                .await
+                .is_err(),
+            "layout mismatches must leave the stream untouched"
         );
         Ok(())
     }

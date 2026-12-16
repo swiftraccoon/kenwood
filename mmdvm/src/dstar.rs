@@ -5,20 +5,20 @@
 //! underlying [`AsyncModem`] owns periodic status polling and FIFO-based
 //! transmit pacing. Reflector networking is a separate concern.
 //!
-//! An exact inbound URCALL echo command records at most
+//! By default an exact inbound URCALL echo command records at most
 //! [`MAX_ECHO_RECORDING_FRAMES`] voice frames. A clean end-of-transmission
 //! automatically queues playback through the same modem TX path. An oversized
 //! recording is discarded entirely and reported as
 //! [`DstarEvent::EchoRecordingAborted`]; a truncated prefix is never replayed.
-//! This runtime is therefore not a receive-only interface.
+//! [`DstarModemConfig::without_automatic_echo`] disables both recording
+//! and automatic playback. Explicit transmit methods remain available.
 //!
 //! Endpoint selection, protocol diagnosis, radio mode entry, and restoration
 //! belong to the caller. This module never sends CAT commands or reopens a
 //! transport. Initialization failure returns the original modem handle, and
 //! [`DstarModem::into_modem`] hands it back for explicit shutdown and recovery.
-//! Initialization requires an explicit public MMDVM configuration layout and a
-//! matching version response. Construct that configuration before mode entry;
-//! the Kenwood Terminal profile currently returns an unsupported-profile error.
+//! Initialization requires an explicit configuration layout and a matching
+//! version response. Construct the configuration before mode entry.
 //!
 //! ```rust,no_run
 //! use mmdvm::{
@@ -111,13 +111,15 @@ pub struct DstarModemConfig {
     /// Validated MY suffix, space-padded when encoded on the wire.
     /// Default: empty.
     suffix: Suffix,
+    /// Record and play back an exact inbound URCALL echo request.
+    automatic_echo: bool,
     /// Maximum last-heard entries to keep. Oldest entries are evicted
     /// when this limit is reached. Default: 100.
     pub max_last_heard: usize,
 }
 
 impl DstarModemConfig {
-    /// Construct a transmit identity with an empty suffix and 100-entry history.
+    /// Construct a transmit identity with automatic echo enabled.
     ///
     /// - Suffix: empty (encoded as four spaces)
     /// - Max last-heard: 100 entries
@@ -131,8 +133,19 @@ impl DstarModemConfig {
         Ok(Self {
             callsign: Callsign::try_from_str(callsign)?,
             suffix: Suffix::EMPTY,
+            automatic_echo: true,
             max_last_heard: DEFAULT_MAX_LAST_HEARD,
         })
+    }
+
+    /// Disable recording and transmission in response to inbound echo commands.
+    ///
+    /// Event dispatch and status polling still report normal voice events.
+    /// Explicit transmit methods remain available.
+    #[must_use]
+    pub const fn without_automatic_echo(mut self) -> Self {
+        self.automatic_echo = false;
+        self
     }
 
     /// Replace the suffix while preserving validated identity.
@@ -593,7 +606,7 @@ impl<S> std::fmt::Debug for DstarModem<S> {
 impl<S: Transport + 'static> DstarModem<S> {
     /// Initialize D-STAR on a modem whose binary protocol is already proved.
     ///
-    /// Confirms the selected `wire_config` version, sends D-STAR-only
+    /// Confirms the selected `wire_config` version and profile, sends D-STAR-only
     /// `SetConfig`, awaits its matching ACK, then issues
     /// correlated `SetMode(Dstar)`. Neither CAT commands nor mode restoration
     /// are part of this operation.
@@ -912,6 +925,9 @@ impl<S: Transport + 'static> DstarModem<S> {
         match &action {
             UrCallAction::Cq | UrCallAction::Callsign(_) => {}
             UrCallAction::Echo => {
+                if !self.config.automatic_echo {
+                    return;
+                }
                 self.echo_active = true;
                 self.echo_header = Some(header);
                 if self.echo_frames.capacity() < MAX_ECHO_RECORDING_FRAMES {
@@ -1798,6 +1814,27 @@ mod tests {
             runtime.next_event().await?,
             Some(DstarEvent::StationHeard(_))
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabled_echo_keeps_voice_events_without_recording_or_playback()
+    -> Result<(), BoxTestErr> {
+        let mut runtime = started_gateway(&[]).await?;
+        runtime.config = test_config()?.without_automatic_echo();
+        runtime.handle_voice_start(test_header("W1AW", *b"       E")?);
+        runtime.handle_voice_data(VoiceFrame {
+            ambe: [0x55; 9],
+            slow_data: [0x11; 3],
+        });
+        assert!(runtime.is_receiving(), "the echo stream is still received");
+        assert!(!runtime.echo_active, "echo cannot start recording");
+        assert!(runtime.echo_frames.is_empty(), "no frames may be replayed");
+        assert!(
+            matches!(runtime.on_eot().await?, Some(DstarEvent::VoiceEnd)),
+            "ordinary voice end"
+        );
+        let _shutdown = runtime.into_modem().shutdown().await?;
         Ok(())
     }
 

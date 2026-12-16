@@ -1,11 +1,11 @@
-//! Versioned D-STAR-only configuration for the public MMDVM protocol.
+//! Versioned D-STAR-only configuration for MMDVM and TH-D75 Terminal mode.
 //!
-//! The layouts follow `MMDVMHost/Modem.cpp:setConfig1` and `setConfig2` at
+//! The public layouts follow `MMDVMHost/Modem.cpp:setConfig1` and `setConfig2` at
 //! commit `be804801ac33f5b5d93278a2ad1507db0c269023`. They select simplex,
 //! non-inverted D-STAR operation, start in Idle, disable other modes, use
 //! neutral DC offsets, and leave reserved bytes zero. Callers supply their
-//! measured receive level, transmit level, and key-up delay. Selecting a
-//! layout establishes its encoding, not compatibility with a radio firmware.
+//! measured receive level, transmit level, and key-up delay. The TH-D75
+//! Terminal profile has a separate, fixed seven-byte payload.
 
 use std::fmt;
 
@@ -18,9 +18,10 @@ pub enum ConfigurationProfile {
     MmdvmV1,
     /// Public MMDVM protocol version 2, with a 37-byte configuration payload.
     MmdvmV2,
-    /// Kenwood Terminal configuration, for which no verified layout is provided.
+    /// Unspecified Kenwood Terminal model.
     ///
     /// [`DstarConfiguration::new`] rejects this profile before any I/O.
+    /// For the TH-D75 use [`DstarConfiguration::th_d75_terminal`].
     KenwoodTerminal,
 }
 
@@ -190,9 +191,22 @@ pub struct DstarConfiguration(Layout);
 enum Layout {
     V1([u8; 23]),
     V2([u8; 37]),
+    ThD75Terminal,
 }
 
 impl DstarConfiguration {
+    /// Fixed D-STAR configuration for the TH-D75 Terminal endpoint.
+    ///
+    /// Requires the exact protocol 1 `GET_VERSION` payload
+    /// `01 54 48 2D 44 37 35 20 52 54 4D 31 2E 30 30` (description
+    /// `TH-D75 RTM1.00`). The seven-byte `SET_CONFIG` payload selects
+    /// D-STAR in its second byte. No user-supplied levels or delay apply.
+    /// The caller must establish Terminal mode before opening the modem.
+    #[must_use]
+    pub const fn th_d75_terminal() -> Self {
+        Self(Layout::ThD75Terminal)
+    }
+
     /// Encode a verified public layout with caller-supplied signal settings.
     ///
     /// # Errors
@@ -239,15 +253,20 @@ impl DstarConfiguration {
     #[must_use]
     pub const fn protocol(self) -> ProtocolVersion {
         match self.0 {
-            Layout::V1(_) => ProtocolVersion::V1,
+            Layout::V1(_) | Layout::ThD75Terminal => ProtocolVersion::V1,
             Layout::V2(_) => ProtocolVersion::V2,
         }
+    }
+
+    pub(super) const fn requires_th_d75(self) -> bool {
+        matches!(self.0, Layout::ThD75Terminal)
     }
 
     pub(crate) const fn payload(&self) -> &[u8] {
         match &self.0 {
             Layout::V1(payload) => payload,
             Layout::V2(payload) => payload,
+            Layout::ThD75Terminal => &[0, 1, 0, 0, 128, 128, 0],
         }
     }
 }

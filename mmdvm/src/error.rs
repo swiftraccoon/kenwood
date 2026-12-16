@@ -53,6 +53,9 @@ pub enum ShellError {
         /// Supported protocol reported by the modem.
         got: ProtocolVersion,
     },
+    /// The modem and the configuration disagree on the TH-D75 Terminal profile.
+    #[error("modem description does not match the selected D-STAR configuration")]
+    ConfigurationProfileMismatch,
     /// A raw submission uses a command reserved for a correlated operation.
     #[error("command 0x{command:02X} requires its typed modem operation")]
     ReservedCommand {

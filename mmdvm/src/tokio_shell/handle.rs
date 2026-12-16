@@ -61,10 +61,10 @@ impl<T> fmt::Debug for AsyncModem<T> {
 }
 
 impl<T: Transport + 'static> AsyncModem<T> {
-    /// Configure a public MMDVM D-STAR layout and await its matching ACK.
+    /// Configure a D-STAR layout and await its matching ACK.
     ///
     /// One two-second deadline covers submission, the startup version response,
-    /// and the configuration reply. The selected version must match that
+    /// and the configuration reply. The selected version and profile must match that
     /// response before any configuration bytes are written. An unwritten
     /// request is discarded after cancellation or timeout. Once written, its
     /// reservation survives cancellation and blocks another configuration until
@@ -73,7 +73,9 @@ impl<T: Transport + 'static> AsyncModem<T> {
     /// # Errors
     ///
     /// Returns [`ShellError::ConfigurationProtocolMismatch`] before writing for
-    /// a different confirmed version, [`ShellError::ConfigurationPending`] for
+    /// a different confirmed version or [`ShellError::ConfigurationProfileMismatch`]
+    /// if only one of the modem and configuration selects the TH-D75 layout.
+    /// Returns [`ShellError::ConfigurationPending`] for
     /// an unresolved configuration, [`ShellError::ResponseTimeout`] at the total
     /// deadline, or the typed NAK, I/O, or closed-session error.
     pub async fn configure_dstar(

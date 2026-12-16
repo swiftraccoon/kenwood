@@ -130,10 +130,11 @@ ASCII, and commas are rejected instead of truncated or repaired. The callsign
 and suffix getters return fixed-width protocol values. Receive events preserve
 opaque wire bytes independently of this transmit-configuration validation.
 
-Also construct `DstarConfiguration` with an explicit `ConfigurationProfile`,
-checked `TxDelay` in ten-millisecond units, and `SignalLevel` receive/transmit
-settings before mode entry. Pass the prepared `AsyncModem`, identity, and wire
-configuration to `DstarModem::initialize`. It waits for a matching version,
+For a public MMDVM layout, construct `DstarConfiguration` with an explicit
+`ConfigurationProfile`, checked `TxDelay` in ten-millisecond units, and
+`SignalLevel` receive/transmit settings before mode entry. For TH-D75 Terminal
+mode use `DstarConfiguration::th_d75_terminal()`. Pass the prepared `AsyncModem`,
+identity, and wire configuration to `DstarModem::initialize`. It waits for a matching version,
 sends D-STAR-only `SetConfig`, waits for its matching ACK, then sends correlated
 `SetMode(Dstar)`. Initialization failure returns the
 original modem handle alongside a typed `DstarError`. `into_modem` returns the
@@ -145,7 +146,7 @@ Important operating boundaries:
 - `DstarModem::next_event` returning `Ok(None)` means a quiet poll interval, not EOF.
   Closed or failed modem tasks return errors; dropped event-ring entries
   remain explicit discontinuities.
-- An exact inbound URCALL echo command records voice until an observed stream
+- By default an exact inbound URCALL echo command records voice until an observed stream
   boundary, up to `MAX_ECHO_RECORDING_FRAMES` (3,000 frames, 36,000 voice-payload
   bytes, or 60 seconds at nominal cadence). This is a frame-count bound, not
   a wall-clock timeout. The next frame discards the entire recording and emits
@@ -154,7 +155,9 @@ Important operating boundaries:
   EOT within the limit automatically queues playback; an oversized recording
   never replays a truncated prefix. The recording limit does not reserve TX
   capacity: playback can fail with a typed queue error after a prefix was
-  submitted. This runtime is not receive-only.
+  submitted. `DstarModemConfig::without_automatic_echo()` disables recording
+  and automatic playback during both event dispatch and status polling.
+  Explicit transmit methods remain available.
 - One two-second absolute `poll_status` deadline covers request submission,
   all received events, and dispatch, including automatic echo playback.
   Continuing voice traffic cannot extend the total wait. Unrelated events
@@ -178,9 +181,16 @@ select simplex, normal signal polarity, D-STAR only, initial Idle mode, neutral
 DC offsets, zero levels for disabled modes, and zero reserved fields. Signal
 levels and key-up delay are explicit caller inputs. Matching a reported version
 does not establish that a particular radio firmware implements either layout.
-`ConfigurationProfile::KenwoodTerminal` returns
-`ConfigurationError::UnsupportedProfile` during construction, before I/O; no
-verified Kenwood configuration layout is supplied.
+
+`DstarConfiguration::th_d75_terminal()` selects the fixed seven-byte
+`SET_CONFIG` payload `00 01 00 00 80 80 00`. It requires protocol 1 and
+the exact description bytes `TH-D75 RTM1.00`, including case and spacing,
+with no trailing padding. A different description rejects this layout.
+The matching endpoint also rejects a public layout. Both mismatches return
+`ShellError::ConfigurationProfileMismatch` before the configuration write.
+The model-specific caller establishes Terminal mode and manages restoration.
+The generic `ConfigurationProfile::KenwoodTerminal` returns
+`ConfigurationError::UnsupportedProfile` during construction, before I/O.
 
 `configure_dstar` uses one two-second deadline for submission, version
 confirmation, write, and ACK waiting. A version mismatch fails before any
