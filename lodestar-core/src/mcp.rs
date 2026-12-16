@@ -13,8 +13,8 @@
 //!
 //! # Protocol summary
 //!
-//! - **Entry:** send `\r0M PROGRAM\r` at 9600 baud. The leading carriage
-//!   return terminates stale CAT bytes; the radio replies `0M\r`.
+//! - **Entry:** send `0M PROGRAM\r` as one CAT line at 9600 baud.
+//!   Require exactly `0M\r` before sending any binary command.
 //! - **Read:** `R` + 2-byte BE page + `0x00 0x00` (5 bytes).
 //!   Radio replies with a full `W` write frame (261 bytes) plus a
 //!   trailing `ACK` (`0x06`).
@@ -35,11 +35,11 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-/// Command to enter programming mode. Send at 9600 baud.
+/// Single CAT command to enter programming mode at 9600 baud.
 ///
-/// The leading carriage return terminates any stale, unterminated CAT
-/// bytes before the firmware sees `0M PROGRAM`.
-pub const ENTER_PROGRAMMING_CMD: &[u8] = b"\r0M PROGRAM\r";
+/// Send after a complete CAT reply. A leading carriage return would
+/// introduce a second request before the programming command.
+pub const ENTER_PROGRAMMING_CMD: &[u8] = b"0M PROGRAM\r";
 
 /// Expected radio reply to [`ENTER_PROGRAMMING_CMD`].
 pub const ENTER_RESPONSE: &[u8] = b"0M\r";
@@ -242,7 +242,7 @@ pub fn byte_of(offset: u16) -> u8 {
     (offset & 0xFF) as u8
 }
 
-/// Build the 12-byte `\r0M PROGRAM\r` command.
+/// Build the 11-byte `0M PROGRAM\r` command.
 #[must_use]
 #[uniffi::export]
 pub fn build_enter_cmd() -> Vec<u8> {
@@ -400,9 +400,9 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn enter_cmd_is_fixed_string() {
+    fn enter_cmd_is_one_cr_terminated_cat_line() {
         assert_eq!(build_enter_cmd(), ENTER_PROGRAMMING_CMD);
-        assert_eq!(build_enter_cmd(), b"\r0M PROGRAM\r");
+        assert_eq!(build_enter_cmd(), b"0M PROGRAM\r");
     }
 
     #[test]

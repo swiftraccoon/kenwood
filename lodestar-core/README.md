@@ -70,6 +70,12 @@ Dropping the last handle signals shutdown without waiting or observing errors.
 formats. Generated transmit indices wrap modulo 21. Raw receive bytes remain
 observations and are validated before use in a new transmission.
 
+After the native MCP session checks the CAT model and firmware, it sends
+`0M PROGRAM\r` as one 11-byte command. It accepts exactly `0M\r`, including
+when the reply spans reads. The host waits 50 ms after the last reply byte
+before allowing page or exit commands. An interrupted entry or incomplete
+page exchange closes the transport without sending an exit byte.
+
 MCP page objects retain exactly 256 bytes and expose immutable copies. Reading
 can observe any 16-bit address; `write_command` refuses addresses above the
 writable region. Parsing decodes the first 261-byte page and ignores trailing
