@@ -333,6 +333,320 @@ final class AzimuthBluetoothHelperPackagingTests: XCTestCase {
 
 @MainActor
 final class AzimuthLiveRadioControllerTests: XCTestCase {
+    func testRepeaterPlacementUsesFileOrderAndSkipsExistingMemories() throws {
+        let book = IntegrationTestMemoryBook(noHandle: .init())
+        let snapshot = try RadioMemorySnapshot(book: book)
+        let csv = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: csv) }
+        try Data("FM rows".utf8).write(to: csv)
+        let source = try RadioRepeaterImport(url: csv, snapshot: snapshot)
+        XCTAssertEqual(try source.destinations(for: [9, 3], startingAt: 0), [3: 0, 9: 2])
+        XCTAssertEqual(try source.destinations(for: [9, 3], startingAt: 1), [3: 2, 9: 3])
+        XCTAssertThrowsError(try source.destinations(for: [9, 3], startingAt: 999))
+        XCTAssertEqual(source.differences.first?.choices, [.skip, .input, .tone, .both])
+        let _ = try source.reviewImport([9, 3], startingAt: 0)
+        let _ = try source.reviewCorrections([1: .input, 2: .skip])
+        XCTAssertEqual(book.source.assigned, [
+            DirectoryPlacement(line: 3, number: 0), DirectoryPlacement(line: 9, number: 2)
+        ])
+        XCTAssertEqual(book.source.correctionsSent, [DirectoryCorrection(number: 1, fields: .input)])
+        try Data([0xFF, 0xC0]).write(to: csv)
+        XCTAssertThrowsError(try RadioRepeaterImport(url: csv, snapshot: snapshot))
+    }
+
+    func testTuningGuidanceUsesBandAndExclusiveUpperBounds() {
+        let vhf = RadioVFOPoint(band: .b, frequencyHz: 145_100_000).tuningHint
+        XCTAssertTrue(vhf.contains("FM RX 5, 10 or 20 kHz"))
+        XCTAssertTrue(vhf.contains("DV RX 5 or 10 kHz"))
+        XCTAssertTrue(RadioVFOPoint(band: .b, frequencyHz: 174_000_000).tuningHint.contains("25 or 50"))
+        XCTAssertFalse(RadioVFOPoint(band: .b, frequencyHz: 216_000_000).tuningHint.contains("25 or 50"))
+        XCTAssertTrue(RadioVFOPoint(band: .b, frequencyHz: 180_750_000).tuningHint.contains("50 kHz"))
+        XCTAssertTrue(RadioVFOPoint(band: .a, frequencyHz: 445_012_500).tuningHint.contains("12.5"))
+        XCTAssertFalse(RadioVFOPoint(band: .b, frequencyHz: 445_012_500).tuningHint.contains("12.5"))
+        XCTAssertTrue(RadioVFOPoint(band: .a, frequencyHz: 223_900_000).tuningHint.contains("20 kHz"))
+        XCTAssertFalse(RadioVFOPoint(band: .a, frequencyHz: 223_920_000).tuningHint.contains("20 kHz"))
+        XCTAssertFalse(RadioVFOPoint(band: .b, frequencyHz: 223_900_000).tuningHint.contains("20 kHz"))
+        XCTAssertTrue(RadioVFOPoint(band: .b, frequencyHz: 223_060_000).needsUSB223)
+        XCTAssertFalse(RadioVFOPoint(band: .b, frequencyHz: 223_060_001).needsUSB223)
+        XCTAssertFalse(RadioVFOPoint(band: .a, frequencyHz: 223_000_000).needsUSB223)
+        XCTAssertEqual(RadioVFORequest.tuneUSB223(mhz: "223.04").coreAction, .tuneUsb223(mhz: "223.04"))
+        XCTAssertEqual(RadioVFORequest.restoreUSB223.coreAction, .restoreUsb223)
+    }
+
+    func testMemoryBatchPreservesMovesLabelsAndSelectedFields() throws {
+        let book = IntegrationTestMemoryBook(noHandle: .init())
+        let snapshot = try RadioMemorySnapshot(book: book)
+        XCTAssertThrowsError(try snapshot.batch(.move, slots: [1], destinations: [1: "1000"]))
+        XCTAssertThrowsError(try snapshot.batch(.duplicates, slots: [1], keeper: 2))
+        XCTAssertThrowsError(try snapshot.batch(.edit, slots: [1, 2]))
+        XCTAssertNil(book.lastBatch)
+        let swap = try snapshot.batch(.move, slots: [16, 1], destinations: [1: "16", 16: "1"])
+        XCTAssertEqual(swap.snapshotID, snapshot.id)
+        XCTAssertEqual(book.lastBatch, .move(moves: [
+            MemoryMove(source: 1, destination: 16), MemoryMove(source: 16, destination: 1)
+        ]))
+        _ = try snapshot.batch(.duplicates, slots: [16, 12, 5], keeper: 12)
+        XCTAssertEqual(book.lastBatch, .resolveDuplicates(keep: 12, remove: [5, 16]))
+        _ = try snapshot.batch(.rename, slots: [], labels: [0: "Local", 1: "Hills"])
+        XCTAssertEqual(book.lastBatch, .renameGroups(labels: [GroupLabel(group: 1, name: "Hills")]))
+        var setting = try XCTUnwrap(snapshot.channels.first?.settings.first)
+        setting.value = 1
+        _ = try snapshot.batch(.edit, slots: [1], settings: [setting])
+        var expected = IntegrationTestMemoryBook.row
+        expected.selections = [MemorySelection(field: .mode, value: 1)]
+        XCTAssertEqual(book.lastBatch, .edit(entries: [expected]))
+    }
+
+    func testReconnectLoadsJournalAndRejectsAnEarlierReview() async throws {
+        let core = IntegrationTestCore()
+        core.addTuningChange()
+        let controller = try makeController(transport: IntegrationTestTransport(), core: core)
+        try await controller.connect()
+        let stale = try XCTUnwrap(controller.currentState.pendingChanges.first)
+        XCTAssertEqual(stale.pages, [7])
+        XCTAssertTrue(stale.ready)
+        XCTAssertTrue(stale.label.contains("223.060000"))
+        await controller.disconnect()
+        try await controller.connect()
+        do {
+            _ = try await controller.resolve(stale, decision: .restore)
+            XCTFail("The previous connection's reviewed ticket must expire")
+        } catch {
+            XCTAssertEqual(try core.pendingChanges().count, 1)
+        }
+        let current = try XCTUnwrap(controller.currentState.pendingChanges.first)
+        _ = try await controller.resolve(current, decision: .keep)
+        XCTAssertTrue(controller.currentState.pendingChanges.isEmpty)
+        XCTAssertEqual(core.decisions, [.keep])
+        await controller.disconnect()
+    }
+
+    func testSavedModeRecoveryRequiresUSBAndAReviewedTicket() async throws {
+        let core = IntegrationTestCore()
+        core.addTuningChange()
+        let bluetooth = try makeController(transport: IntegrationTestTransport(connectionKind: .bluetooth), core: core)
+        try await bluetooth.connect()
+        let pending = try XCTUnwrap(bluetooth.currentState.pendingChanges.first)
+        do {
+            _ = try await bluetooth.resolve(pending, decision: .restore)
+            XCTFail("Saved-mode recovery needs the USB programming connection")
+        } catch {
+            XCTAssertTrue(core.decisions.isEmpty)
+        }
+        await bluetooth.disconnect()
+
+        let usb = try makeController(transport: IntegrationTestTransport(connectionKind: .usb), core: core)
+        try await usb.connect()
+        let reviewed = try XCTUnwrap(usb.currentState.pendingChanges.first)
+        _ = try await usb.resolve(reviewed, decision: .restore)
+        XCTAssertEqual(core.decisions, [.restore])
+        XCTAssertNil(usb.currentState.vfo)
+        XCTAssertTrue(usb.currentState.pendingChanges.isEmpty)
+        await usb.disconnect()
+    }
+
+    func testDashboardUsesGateForSignalAndKeepsUnavailableValuesDistinct() {
+        var value = DashboardBand(
+            frequencyHz: nil, mode: nil, squelch: nil, busy: nil, meter: "S5"
+        )
+        XCTAssertEqual(RadioDashboardBand(value).gate, .unknown)
+        XCTAssertNil(RadioDashboardBand(value).gate.signal)
+        XCTAssertEqual(RadioDashboardBand(value).frequency, "Unavailable")
+        value.frequencyHz = 445_012_500
+        value.busy = false
+        XCTAssertEqual(RadioDashboardBand(value).gate.signal, "S0")
+        XCTAssertEqual(RadioDashboardBand(value).frequency, "445.012500 MHz")
+        value.busy = true
+        XCTAssertEqual(RadioDashboardBand(value).gate.signal, "S5")
+        value.meter = nil
+        XCTAssertEqual(RadioDashboardBand(value).gate, .open(meter: nil))
+        XCTAssertNil(RadioDashboardBand(value).gate.signal)
+    }
+
+    func testDashboardRetainsControlUntilRouteChangeFinishesRestoration() async throws {
+        let core = IntegrationTestCore()
+        let session = IntegrationTestDashboard(noHandle: .init())
+        let controller = try AzimuthLiveRadioController(
+            transport: IntegrationTestTransport(),
+            connectCore: { _ in core },
+            makeDashboard: { session },
+            prepareRadioForAutomation: { _ in .cat }
+        )
+        try await controller.connect()
+        let model = AzimuthSceneModel(
+            radioController: controller,
+            catalogProvider: PreviewRadioSettingCatalogProvider(),
+            assistantPlanner: OnDeviceAssistantPlanner()
+        )
+        model.startDashboard()
+        try await waitUntil { core.dashboardIsRunning && model.dashboardPhase == .monitoring }
+        XCTAssertEqual(model.dashboardReading?.bandA.frequencyHz, 146_900_000)
+        XCTAssertEqual(model.dashboardReading?.bandB.gate.signal, "S7")
+        XCTAssertEqual(model.dashboardReading?.selected, .b)
+        XCTAssertEqual(model.dashboardReading?.gpsOutput, true)
+        XCTAssertEqual(model.dashboardReading?.gpsReports, 5)
+        XCTAssertEqual(model.radioTrack.candidate?.longitude, -71.0589)
+        XCTAssertNil(model.dashboardReading?.battery)
+        XCTAssertEqual(model.dashboardReading?.missedNotifications, 2)
+        XCTAssertEqual(model.dashboardReading?.maxLatencyUS, 450)
+        XCTAssertFalse(session.stopRequested)
+        XCTAssertFalse(model.canOperateRadioTools)
+        do {
+            try await controller.performVFO(.read)
+            XCTFail("Dashboard released the CAT link before stopping")
+        } catch {
+            XCTAssertTrue(core.vfoActions.isEmpty)
+        }
+        model.route = .settings
+        XCTAssertEqual(model.dashboardPhase, .restoring)
+        XCTAssertTrue(model.isRadioOperationInFlight)
+        try await waitUntil { session.stopRequested }
+        core.completeDashboard()
+        try await waitUntil { model.dashboardPhase == .inactive }
+        XCTAssertNil(model.operationError)
+        XCTAssertNil(model.dashboardReading)
+        XCTAssertEqual(model.radioTrack.history.last?.latitude, 42.3601)
+        model.clearRadioTrack()
+        XCTAssertNil(model.radioTrack.candidate)
+        XCTAssertTrue(model.radioTrack.history.isEmpty)
+        try await controller.performVFO(.read)
+        XCTAssertEqual(core.vfoActions, [.read])
+        await controller.disconnect()
+    }
+
+    func testDashboardBackgroundWaitsForRestorationBeforeClosingTransport() async throws {
+        let core = IntegrationTestCore()
+        let controller = try makeController(transport: IntegrationTestTransport(), core: core)
+        try await controller.connect()
+        let model = AzimuthSceneModel(
+            radioController: controller,
+            catalogProvider: PreviewRadioSettingCatalogProvider(),
+            assistantPlanner: OnDeviceAssistantPlanner()
+        )
+        model.startDashboard()
+        try await waitUntil { core.dashboardIsRunning }
+        let background = model.handleScenePhaseBackground()
+        try await waitUntil { model.dashboardPhase == .restoring }
+        XCTAssertEqual(core.closeCallCount, 0)
+        core.completeDashboard()
+        await background.value
+        XCTAssertEqual(core.closeCallCount, 1)
+        XCTAssertEqual(model.dashboardPhase, .inactive)
+        XCTAssertEqual(model.radioState.connection, .disconnected)
+    }
+
+    func testDashboardRestorationFailureIsVisibleEvenAfterStop() async throws {
+        let core = IntegrationTestCore()
+        let controller = try makeController(transport: IntegrationTestTransport(), core: core)
+        try await controller.connect()
+        let model = AzimuthSceneModel(
+            radioController: controller,
+            catalogProvider: PreviewRadioSettingCatalogProvider(),
+            assistantPlanner: OnDeviceAssistantPlanner()
+        )
+        model.startDashboard()
+        try await waitUntil { core.dashboardIsRunning }
+        model.stopDashboard()
+        core.completeDashboard(error: AutomationError.AutomationRestoration(
+            operation: "Live dashboard", detail: "Auto information may still be enabled."
+        ))
+        try await waitUntil { model.dashboardPhase == .inactive }
+        XCTAssertFalse(model.radioState.connection.isConnected)
+        XCTAssertTrue(model.operationError?.contains("Auto information") == true)
+        XCTAssertEqual(core.closeCallCount, 1)
+    }
+
+    func testMemoryReadRetiresSettingsAndRejectsReviewAfterReread() async throws {
+        let core = IntegrationTestCore()
+        let controller = try makeController(transport: IntegrationTestTransport(), core: core)
+        try await controller.connect()
+        try await controller.refreshSettings()
+        try await controller.performVFO(.read)
+        try await controller.programMemories(nil)
+        let state = controller.currentState
+        XCTAssertNil(state.vfo)
+        XCTAssertFalse(state.capabilities.settingWrite.isAvailable)
+        XCTAssertTrue(state.settingValues.isEmpty)
+        let snapshot = try XCTUnwrap(state.memories)
+        XCTAssertEqual(snapshot.channels.map(\.id), [1])
+        XCTAssertFalse(snapshot.vacant.contains(1))
+        let review = try snapshot.delete(1)
+        XCTAssertEqual(review.changes.first?.action, "Delete")
+        XCTAssertEqual(review.writeCount, 3)
+        XCTAssertEqual(core.memoryCallCount, 1)
+        try await controller.programMemories(nil)
+        do {
+            try await controller.programMemories(review)
+            XCTFail("The old review must expire when a new snapshot arrives")
+        } catch RadioControllerError.capabilityUnavailable {}
+        XCTAssertEqual(core.memoryCallCount, 2)
+        let refreshed = try XCTUnwrap(controller.currentState.memories)
+        try await controller.programMemories(refreshed.delete(1))
+        XCTAssertEqual(core.memoryCallCount, 3)
+        await controller.disconnect()
+        XCTAssertNil(controller.currentState.memories)
+    }
+
+    func testVFORequiresReadAndRetiresSettingsBeforeTune() async throws {
+        let transport = IntegrationTestTransport(connectionKind: .bluetooth)
+        XCTAssertEqual(AzimuthCoreByteTransport(radioTransport: transport).connection(), .bluetooth)
+        let core = IntegrationTestCore()
+        let controller = try makeController(transport: transport, core: core)
+        try await controller.connect()
+        try await controller.refreshSettings()
+        do {
+            try await controller.performVFO(.tune(band: .b, mhz: "145.245"))
+            XCTFail("Tuning needs a reading on this connection")
+        } catch RadioControllerError.capabilityUnavailable {}
+        XCTAssertTrue(core.vfoActions.isEmpty)
+
+        try await controller.performVFO(.read)
+        XCTAssertEqual(controller.currentState.vfo?.selected.frequencyHz, 145_240_000)
+        XCTAssertEqual(controller.currentState.vfo?.battery, "Full")
+        XCTAssertEqual(controller.currentState.vfo?.missedNotifications, 4)
+        XCTAssertEqual(controller.currentState.vfo?.lastLatencyUS, 100)
+        XCTAssertEqual(controller.currentState.vfo?.maxLatencyUS, 250)
+        XCTAssertTrue(controller.currentState.capabilities.settingWrite.isAvailable)
+        do {
+            try await controller.performVFO(.tune(band: .a, mhz: "146.905"))
+            XCTFail("The selected band changed")
+        } catch RadioControllerError.capabilityUnavailable {}
+        try await controller.performVFO(.tune(band: .b, mhz: "145.245"))
+        let tuned = try XCTUnwrap(controller.currentState.vfo)
+        XCTAssertEqual(tuned.selected.label, "B · 145.245000 MHz")
+        XCTAssertEqual(tuned.restore?.frequencyHz, 145_240_000)
+        XCTAssertEqual(tuned.exchanges, 73)
+        XCTAssertEqual(tuned.timeouts, 1)
+        XCTAssertFalse(controller.currentState.capabilities.settingWrite.isAvailable)
+        XCTAssertTrue(controller.currentState.settingValues.isEmpty)
+        try await controller.performVFO(.restore)
+        XCTAssertEqual(controller.currentState.vfo?.selected.frequencyHz, 145_240_000)
+        XCTAssertNil(controller.currentState.vfo?.restore)
+        XCTAssertEqual(core.vfoActions, [.read, .tune(band: .b, mhz: "145.245"), .restore])
+        XCTAssertEqual(core.settingReadCallCount, 1)
+        await controller.disconnect()
+        XCTAssertNil(controller.currentState.vfo)
+    }
+
+    func testVFOLosesConnectionWhenAutomationCannotResume() async throws {
+        let transport = IntegrationTestTransport()
+        XCTAssertEqual(AzimuthCoreByteTransport(radioTransport: transport).connection(), .usb)
+        let core = IntegrationTestCore()
+        let controller = try makeController(transport: transport, core: core)
+        try await controller.connect()
+        try await controller.performVFO(.read)
+        core.failVFORequalification()
+        do {
+            try await controller.performVFO(.tune(band: .b, mhz: "145.245"))
+            XCTFail("Lost automation must close the connection")
+        } catch RadioControllerError.operationFailed(let message) {
+            XCTAssertTrue(message.contains("VFO request"))
+        }
+        XCTAssertFalse(controller.currentState.connection.isConnected)
+        XCTAssertNil(controller.currentState.vfo)
+        XCTAssertEqual(core.closeCallCount, 1)
+    }
+
     func testConnectDoesNotReadSettingsOrEnableWritesWithoutLiveSnapshot() async throws {
         let transport = IntegrationTestTransport()
         let core = IntegrationTestCore()
@@ -1943,6 +2257,11 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         try await controller.startAPRS(configuration)
 
         XCTAssertEqual(controller.currentAPRSState.status.phase, .active)
+        do {
+            try await controller.performVFO(.read)
+            XCTFail("VFO requests must wait for APRS restoration")
+        } catch RadioControllerError.capabilityUnavailable {}
+        XCTAssertTrue(core.vfoActions.isEmpty)
         XCTAssertEqual(
             controller.currentAPRSState.status.configuration?.stationCallsign,
             "N0CALL-7"
@@ -1951,6 +2270,11 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         XCTAssertFalse(controller.currentState.capabilities.screenStreaming.isAvailable)
 
         let settingsBeforeStop = core.settingReadCallCount
+        do {
+            try await controller.programMemories(nil)
+            XCTFail("APRS must exclude memory programming")
+        } catch RadioControllerError.capabilityUnavailable {}
+        XCTAssertEqual(core.memoryCallCount, 0)
         let capturesBeforeStop = core.screenCaptureCallCount
         let stopTask = Task { try await controller.stopAPRS() }
         try await waitUntil { core.stopAprsCallCount == 1 }
@@ -2880,6 +3204,23 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             accuracy: 0.000_1
         )
         XCTAssertEqual(merged.latestSequence, 42)
+        var journal = merged
+        journal.activities.append(AzimuthCoreAPRSAdapter.activity(
+            IntegrationTestCore.aprsActivity(
+                sequence: 43, rawAx25: Data(), direction: .system, kind: .session
+            )
+        ))
+        XCTAssertEqual(journal.latestSessionPacket?.sequence, 42)
+        let station = APRSStation(
+            callsign: "N0CALL-7", lastHeard: Date(), packetCount: 2,
+            latitude: nil, longitude: nil, speedKnots: nil, courseDegrees: nil, path: [], latestSummary: ""
+        )
+        journal.activities.append(AzimuthCoreAPRSAdapter.activity(
+            IntegrationTestCore.aprsActivity(sequence: 44, rawAx25: Data(), direction: .tx)
+        ))
+        XCTAssertEqual(journal.positionHistory(for: station).map(\.sequence), [41, 42])
+        journal.status.sessionID = 10
+        XCTAssertNil(journal.latestSessionPacket)
     }
 
     private func makeController(
@@ -3903,7 +4244,120 @@ private final class IntegrationBluetoothMMDVMUSBTransport:
     }
 }
 
+private final class IntegrationTestDashboard: DashboardSession, @unchecked Sendable {
+    override func position() -> DashboardPosition? {
+        DashboardPosition(
+            latitude: 42.3601, longitude: -71.0589, speedKnots: nil, altitudeMeters: 50,
+            courseDegrees: nil, satellites: 8, quality: 1, ageMs: 200
+        )
+    }
+    private let lock = NSLock()
+    private var stopped = false
+
+    var stopRequested: Bool { lock.withLock { stopped } }
+
+    override func stop() { lock.withLock { stopped = true } }
+
+    override func snapshot() -> DashboardSnapshot? {
+        DashboardSnapshot(
+            bandA: DashboardBand(frequencyHz: 146_900_000, mode: "DV", squelch: 2, busy: nil, meter: nil),
+            bandB: DashboardBand(frequencyHz: 145_240_000, mode: "FM", squelch: 3, busy: true, meter: "S7"),
+            selected: .b, display: "Dual", battery: nil, gpsEnabled: true, gpsOutput: true, gpsReports: 5,
+            positionSource: "GPS", packetMode: "Off", beacon: "Manual", temporaryAi: true,
+            refreshes: 1, notifications: 3, exchanges: 42, errors: 1, timeouts: 1,
+            reconnects: 1, restored: 1, missedNotifications: 2, lastLatencyUs: 250, maxLatencyUs: 450
+        )
+    }
+}
+
+private final class IntegrationTestMemoryBook: MemoryBook, @unchecked Sendable {
+    private let lock = NSLock()
+    private var batchValue: MemoryBatch?
+    var lastBatch: MemoryBatch? { lock.withLock { batchValue } }
+    override func previewBatch(batch: MemoryBatch) throws -> MemoryPreview {
+        lock.withLock { batchValue = batch }
+        return IntegrationTestMemoryPreview(noHandle: .init())
+    }
+    override func groupLabels() throws -> [GroupLabel] { [GroupLabel(group: 0, name: "Local")] }
+    let source = IntegrationTestRepeaters(noHandle: .init())
+
+    override func repeaters(csv: String) throws -> RepeaterDirectory { source }
+
+    static let row = MemoryForm(
+        number: 1, name: "Ridge", receiveMhz: "145.100000", transmitMhz: "0.600000",
+        urCall: "CQCQCQ", rpt1: "", rpt2: "",
+        selections: [MemorySelection(field: .mode, value: 0)]
+    )
+
+    override func memories() throws -> [MemoryForm] { [Self.row] }
+    override func rollbackPreview() -> MemoryPreview? { nil }
+    override func previewDelete(number: UInt16) throws -> MemoryPreview {
+        IntegrationTestMemoryPreview(noHandle: .init())
+    }
+}
+
+private final class IntegrationTestRepeaters: RepeaterDirectory, @unchecked Sendable {
+    private let lock = NSLock()
+    private var placements: [DirectoryPlacement] = []
+    private var changes: [DirectoryCorrection] = []
+    var assigned: [DirectoryPlacement] { lock.withLock { placements.sorted { $0.line < $1.line } } }
+    var correctionsSent: [DirectoryCorrection] { lock.withLock { changes } }
+
+    override func rows() -> [DirectoryRow] {
+        [UInt64(3), 9].map {
+            DirectoryRow(line: $0, call: "W1AW", place: "Hill", output: "145.100000",
+                         input: "144.500000", tones: "100 / CSQ", modes: "FM", importable: true)
+        }
+    }
+
+    override func corrections() throws -> [DirectoryDifference] {
+        [DirectoryDifference(number: 1, line: 3, input: "144.600000", tones: "CSQ / CSQ",
+                             inputDiffers: true, toneDiffers: true)]
+    }
+
+    override func previewImport(selected: [DirectoryPlacement]) throws -> MemoryPreview {
+        lock.withLock { placements = selected }
+        return IntegrationTestMemoryPreview(noHandle: .init())
+    }
+
+    override func previewCorrections(selected: [DirectoryCorrection]) throws -> MemoryPreview {
+        lock.withLock { changes = selected }
+        return IntegrationTestMemoryPreview(noHandle: .init())
+    }
+}
+
+private final class IntegrationTestMemoryPreview: MemoryPreview, @unchecked Sendable {
+    override func groupDifferences() -> [GroupLabelDifference] { [] }
+    override func differences() throws -> [MemoryDifference] {
+        [MemoryDifference(number: 1, before: IntegrationTestMemoryBook.row, after: nil)]
+    }
+
+    override func writeCount() -> UInt32 { 3 }
+}
+
+private final class IntegrationTestChange: PendingChange, @unchecked Sendable {
+    override func details() -> ChangeDetails {
+        ChangeDetails(serial: "C3C10368", kind: .tuning, pages: [7], ready: true, band: .b,
+                      originalHz: 223_000_000, targetHz: 223_060_000)
+    }
+}
+
 private final class IntegrationTestCore: AutomationControllerProtocol, @unchecked Sendable {
+    private var changeTickets: [PendingChange] = []
+    private var reviewed: [ChangeDecision] = []
+    var decisions: [ChangeDecision] { lock.withLock { reviewed } }
+    func addTuningChange() {
+        lock.withLock { changeTickets.append(IntegrationTestChange(noHandle: .init())) }
+    }
+    func pendingChanges() throws -> [PendingChange] { lock.withLock { changeTickets } }
+    func resolveChange(change: PendingChange, decision: ChangeDecision) async throws -> ChangeResult {
+        try lock.withLock {
+            guard changeTickets.first === change else { throw AutomationError.Journal(detail: "No pending change") }
+            reviewed.append(decision)
+            changeTickets.removeAll()
+            return decision == .keep ? .kept : .restored
+        }
+    }
     private let lock = NSLock()
     private var lease: UInt64 = 0
     private var beep = true
@@ -3912,6 +4366,10 @@ private final class IntegrationTestCore: AutomationControllerProtocol, @unchecke
     private var guardedLease: UInt64?
     private var leasePresentedToTap: UInt64?
     private var settingReadCalls = 0
+    private var vfoCalls: [VfoAction] = []
+    private var pendingDashboard: CheckedContinuation<Void, Error>?
+    private var memoryCalls = 0
+    private var vfoRequalificationFails = false
     private var screenCaptureCalls = 0
     private var aprsStopCalls = 0
     private var aprsStartCalls = 0
@@ -3953,6 +4411,54 @@ private final class IntegrationTestCore: AutomationControllerProtocol, @unchecke
     var lastGuardedLease: UInt64? { lock.withLock { guardedLease } }
     var lastLeasePresentedToTap: UInt64? { lock.withLock { leasePresentedToTap } }
     var settingReadCallCount: Int { lock.withLock { settingReadCalls } }
+    var vfoActions: [VfoAction] { lock.withLock { vfoCalls } }
+    var memoryCallCount: Int { lock.withLock { memoryCalls } }
+    var dashboardIsRunning: Bool { lock.withLock { pendingDashboard != nil } }
+
+    func monitorDashboard(session: DashboardSession) async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            lock.withLock { pendingDashboard = continuation }
+        }
+    }
+
+    func completeDashboard(error: Error? = nil) {
+        let continuation = lock.withLock {
+            defer { pendingDashboard = nil }
+            return pendingDashboard
+        }
+        if let error {
+            continuation?.resume(throwing: error)
+        } else {
+            continuation?.resume()
+        }
+    }
+
+    func programMemories(preview: MemoryPreview?) async throws -> MemoryBook {
+        lock.withLock { memoryCalls += 1 }
+        return IntegrationTestMemoryBook(noHandle: .init())
+    }
+
+    func failVFORequalification() {
+        lock.withLock { vfoRequalificationFails = true }
+    }
+
+    func vfo(action: VfoAction) async throws -> VfoReport {
+        try lock.withLock {
+            vfoCalls.append(action)
+            if vfoRequalificationFails {
+                throw AutomationError.AutomationRestoration(operation: "VFO request", detail: "lost")
+            }
+            let tuned = action == .tune(band: .b, mhz: "145.245")
+            return VfoReport(
+                band: .b, frequencyHz: tuned ? 145_245_000 : 145_240_000,
+                restoreBand: tuned ? .b : nil, restoreHz: tuned ? 145_240_000 : nil,
+                exchanges: 73, errors: 2, timeouts: 1, reconnects: 3, restored: 3,
+                battery: action == .read ? "Full" : nil, missedNotifications: 4,
+                lastLatencyUs: 100, maxLatencyUs: 250
+            )
+        }
+    }
+
     var screenCaptureCallCount: Int { lock.withLock { screenCaptureCalls } }
     var stopAprsCallCount: Int { lock.withLock { aprsStopCalls } }
     var startAprsCallCount: Int { lock.withLock { aprsStartCalls } }

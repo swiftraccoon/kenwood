@@ -163,6 +163,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
     private let coreTransport: AzimuthCoreByteTransport
     private let schema: AzimuthCoreSettingSchema
     private let connectCore: CoreConnector
+    private let makeDashboard: @Sendable () -> DashboardSession
     private let prepareRadioForAutomation: RadioModePreflight
     private let proveRadioCATWithoutPacketModeRecovery: RadioModePreflight
     private let authorizeBluetoothRecovery: BluetoothRecoveryAuthorization
@@ -178,6 +179,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
     private let aprsUpdateContinuation: AsyncStream<APRSOperationalState>.Continuation
 
     private var core: (any AutomationControllerProtocol)?
+    private var dashboard: DashboardSession?
     private var settingSnapshotID: UInt64?
     private var pollingTask: Task<Void, Never>?
     private var aprsPollingTask: Task<Void, Never>?
@@ -315,8 +317,16 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
         transport: any AzimuthRadioTransport,
         records: [SettingRecord]? = nil,
         connectCore: @escaping CoreConnector = { transport in
-            try await AutomationController.connect(transport: transport)
+            let base = try FileManager.default.url(
+                for: .applicationSupportDirectory, in: .userDomainMask,
+                appropriateFor: nil, create: true
+            )
+            return try await AutomationController.connect(
+                transport: transport,
+                recoveryDirectory: base.appendingPathComponent("Azimuth/Recovery", isDirectory: true).path
+            )
         },
+        makeDashboard: @escaping @Sendable () -> DashboardSession = { DashboardSession() },
         prepareRadioForAutomation: @escaping RadioModePreflight = { transport in
             try await AzimuthRadioModePreflight(transport: transport).prepareForAutomation()
         },
@@ -375,6 +385,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
         coreTransport = AzimuthCoreByteTransport(radioTransport: transport)
         schema = try AzimuthCoreSettingSchema(records: records)
         self.connectCore = connectCore
+        self.makeDashboard = makeDashboard
         self.prepareRadioForAutomation = prepareRadioForAutomation
         self.proveRadioCATWithoutPacketModeRecovery =
             proveRadioCATWithoutPacketModeRecovery
@@ -632,6 +643,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
             )
             connectedState.telemetry.firmware = "V1.03.AZM"
             connectedState.telemetry.operatingMode = "Automation ABI \(abi.version)"
+            inspectChanges(connectedCore, state: &connectedState)
             publish(connectedState)
 
             connectionStage = "initial screen refresh"
@@ -1364,6 +1376,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
         azimuthRadioCoreLog.notice("[Azimuth Radio] Disconnect started")
         disconnectInProgress = true
         defer { disconnectInProgress = false }
+        dashboard?.stop()
         sessionEpoch &+= 1
         ifDSPUSBHandoffGeneration &+= 1
         aprsRecoveryGeneration &+= 1
@@ -1502,7 +1515,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
             try requireEpoch(context.epoch)
             try installSettings(read)
             setSettingCapabilities(.available, .available)
-            await recaptureAfterSettings(core: context.core, epoch: context.epoch)
+            await recaptureAfterOperation(core: context.core, epoch: context.epoch)
             await refreshCurrentIFDSPUSBInputProof(
                 core: context.core,
                 epoch: context.epoch
@@ -1525,6 +1538,245 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
                 )
             }
             throw RadioControllerError.operationFailed(Self.describe(error))
+        }
+    }
+
+    private func inspectChanges(_ controller: any AutomationControllerProtocol, state: inout RadioWorkspaceState) {
+        do {
+            state.pendingChanges = try controller.pendingChanges().map(RadioPendingChange.init)
+            state.recoveryError = nil
+        } catch {
+            state.pendingChanges = []
+            state.recoveryError = Self.describe(error)
+        }
+    }
+
+    private func refreshChanges(_ context: ConnectedContext) {
+        guard context.epoch == sessionEpoch, currentState.connection.isConnected else { return }
+        var state = currentState
+        inspectChanges(context.core, state: &state)
+        publish(state)
+    }
+
+    func resolve(_ change: RadioPendingChange, decision: RadioChangeDecision) async throws -> String {
+        let context = try beginConnectedOperation("change recovery")
+        defer {
+            refreshChanges(context)
+            endConnectedOperation("change recovery")
+        }
+        await settleCapture()
+        try requireEpoch(context.epoch)
+        guard change.serial == currentRadioSerialNumber, currentState.pendingChanges.contains(change) else {
+            throw RadioControllerError.operationFailed("The recovery record changed. Review it again.")
+        }
+        if decision == .restore {
+            guard change.ready else {
+                throw RadioControllerError.capabilityUnavailable("Preflight stopped before writing. Verify the settings and remove the record.")
+            }
+            if change.isTuning && !change.pages.isEmpty && transport.device.connectionKind != .usb {
+                throw RadioControllerError.capabilityUnavailable("Connect over USB to restore Band B at 223 MHz.")
+            }
+            invalidateSettingsSnapshot(writeReason: "Refresh settings after recovery before writing.")
+            currentIFDSPUSBInputProof = nil
+        }
+        do {
+            let result = try await context.core.resolveChange(
+                change: change.ticket, decision: decision == .restore ? .restore : .keep
+            )
+            try requireEpoch(context.epoch)
+            var state = currentState
+            if change.isTuning {
+                state.vfo = nil
+            } else if decision == .keep {
+                state.memories = try state.memories?.withoutRollback()
+            } else {
+                state.memories = nil
+            }
+            publish(state)
+            if decision == .restore {
+                await recaptureAfterOperation(core: context.core, epoch: context.epoch)
+                await refreshCurrentIFDSPUSBInputProof(core: context.core, epoch: context.epoch)
+                try requireEpoch(context.epoch)
+            }
+            switch result {
+            case .kept: return "Kept the current settings and removed the recovery record."
+            case .unchanged: return "The original settings were already in place."
+            case .restored: return "Restored and verified the original settings."
+            }
+        } catch {
+            try requireEpoch(context.epoch)
+            let message = Self.describe(error)
+            switch error {
+            case AutomationError.AutomationRestoration, AutomationError.ControllerClosed,
+                 AutomationError.UsbTransport, AutomationError.Internal:
+                await transitionToLostConnection(message: message, epoch: context.epoch)
+            default:
+                var state = currentState
+                if change.isTuning { state.vfo = nil } else { state.memories = nil }
+                publish(state)
+            }
+            throw RadioControllerError.operationFailed(message)
+        }
+    }
+
+    func programMemories(_ review: RadioMemoryReview?) async throws {
+        let context = try beginConnectedOperation("memory programming")
+        defer {
+            refreshChanges(context)
+            endConnectedOperation("memory programming")
+        }
+        await settleCapture()
+        try requireEpoch(context.epoch)
+        if let review, currentState.memories?.id != review.snapshotID {
+            throw RadioControllerError.capabilityUnavailable("Review the change against the latest memories.")
+        }
+        invalidateSettingsSnapshot(writeReason: "Read settings after memory programming before writing.")
+        currentIFDSPUSBInputProof = nil
+        do {
+            let book = try await context.core.programMemories(preview: review?.plan)
+            try requireEpoch(context.epoch)
+            let snapshot = try RadioMemorySnapshot(book: book)
+            var state = currentState
+            state.memories = snapshot
+            publish(state)
+            await recaptureAfterOperation(core: context.core, epoch: context.epoch)
+            await refreshCurrentIFDSPUSBInputProof(core: context.core, epoch: context.epoch)
+            try requireEpoch(context.epoch)
+        } catch {
+            try requireEpoch(context.epoch)
+            let message = Self.describe(error)
+            switch error {
+            case AutomationError.AutomationRestoration, AutomationError.ControllerClosed,
+                 AutomationError.UsbTransport, AutomationError.Internal:
+                await transitionToLostConnection(message: message, epoch: context.epoch)
+            default:
+                var state = currentState
+                state.memories = nil
+                publish(state)
+            }
+            throw RadioControllerError.operationFailed(message)
+        }
+    }
+
+    func monitorDashboard(
+        onUpdate: @escaping @MainActor @Sendable (RadioDashboardReading) -> Void
+    ) async throws {
+        let context = try beginConnectedOperation("live dashboard")
+        defer { endConnectedOperation("live dashboard") }
+        await settleCapture()
+        try requireEpoch(context.epoch)
+        try Task.checkCancellation()
+        let session = makeDashboard()
+        dashboard = session
+        // This task only reads the last local snapshot. Rust owns both
+        // the pushed observations and the slower CAT status refresh.
+        let updates = Task { @MainActor [weak self] in
+            var previous: DashboardSnapshot?
+            var lastPosition: DashboardPosition?
+            while !Task.isCancelled, self?.sessionEpoch == context.epoch {
+                let sampled = ContinuousClock.now
+                let fix = session.position()
+                if let reading = session.snapshot(), reading != previous || lastPosition != fix {
+                    previous = reading
+                    lastPosition = fix
+                    let position = fix.flatMap { RadioPosition($0, sampledAt: sampled) }
+                    onUpdate(RadioDashboardReading(reading, position: position))
+                }
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            }
+        }
+        defer {
+            updates.cancel()
+            if dashboard === session { dashboard = nil }
+        }
+        // Cancellation requests a stop. Keep the foreign call alive until
+        // the actor has restored auto information and qualified automation.
+        let worker = Task { try await context.core.monitorDashboard(session: session) }
+        do {
+            try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: {
+                session.stop()
+            }
+            updates.cancel()
+            try requireEpoch(context.epoch)
+            if !Task.isCancelled {
+                await recaptureAfterOperation(core: context.core, epoch: context.epoch)
+            }
+        } catch {
+            updates.cancel()
+            try requireEpoch(context.epoch)
+            let message = Self.describe(error)
+            switch error {
+            case AutomationError.AutomationRestoration, AutomationError.ControllerClosed,
+                 AutomationError.UsbTransport, AutomationError.Internal:
+                await transitionToLostConnection(message: message, epoch: context.epoch)
+            case AutomationError.Dashboard where Task.isCancelled && session.snapshot() == nil:
+                return
+            default:
+                break
+            }
+            throw RadioControllerError.operationFailed(message)
+        }
+    }
+
+    func performVFO(_ request: RadioVFORequest) async throws {
+        let context = try beginConnectedOperation("VFO control")
+        defer {
+            refreshChanges(context)
+            endConnectedOperation("VFO control")
+        }
+        await settleCapture()
+        try requireEpoch(context.epoch)
+
+        if request != .read {
+            guard let reading = currentState.vfo else {
+                throw RadioControllerError.capabilityUnavailable("Read the VFO before tuning.")
+            }
+            switch request {
+            case .tuneUSB223 where !reading.selected.needsUSB223:
+                throw RadioControllerError.capabilityUnavailable("Read Band B at 223 MHz first.")
+            case .restoreUSB223 where reading.restore?.needsUSB223 != true || !reading.selected.needsUSB223:
+                throw RadioControllerError.capabilityUnavailable("Read the tuned Band B frequency first.")
+            case .tune(let band, _) where band != reading.selected.band:
+                throw RadioControllerError.capabilityUnavailable("Read the selected band again.")
+            case .restore where reading.restore?.band != reading.selected.band:
+                throw RadioControllerError.capabilityUnavailable("Read the band with the saved frequency.")
+            default:
+                break
+            }
+            if request.requiresProgramming {
+                guard transport.device.connectionKind == .usb else {
+                    throw RadioControllerError.capabilityUnavailable("Connect over USB to tune Band B at 223 MHz.")
+                }
+                currentIFDSPUSBInputProof = nil
+            }
+            invalidateSettingsSnapshot(writeReason: "Refresh settings after tuning before writing.")
+        }
+        do {
+            let report = try await context.core.vfo(action: request.coreAction)
+            try requireEpoch(context.epoch)
+            var state = currentState
+            state.vfo = RadioVFOReading(report)
+            publish(state)
+            await recaptureAfterOperation(core: context.core, epoch: context.epoch)
+            if request.requiresProgramming {
+                await refreshCurrentIFDSPUSBInputProof(core: context.core, epoch: context.epoch)
+                try requireEpoch(context.epoch)
+            }
+        } catch {
+            try requireEpoch(context.epoch)
+            let message = Self.describe(error)
+            switch error {
+            case AutomationError.AutomationRestoration, AutomationError.ControllerClosed,
+                 AutomationError.UsbTransport, AutomationError.Internal:
+                await transitionToLostConnection(message: message, epoch: context.epoch)
+            default:
+                var state = currentState
+                state.vfo = nil
+                publish(state)
+            }
+            throw RadioControllerError.operationFailed(message)
         }
     }
 
@@ -1668,7 +1920,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
                     currentSettingID: nil
                 )
             )
-            await recaptureAfterSettings(core: context.core, epoch: context.epoch)
+            await recaptureAfterOperation(core: context.core, epoch: context.epoch)
             await refreshCurrentIFDSPUSBInputProof(
                 core: context.core,
                 epoch: context.epoch
@@ -2574,6 +2826,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
 
     private func publishCATUnavailableForIFDSP(mode: String, reason: String) {
         var state = currentState
+        state.vfo = nil
         let unavailable = RadioCapabilityState.unavailable(reason: reason)
         state.capabilities = RadioCapabilities(
             screenStreaming: unavailable,
@@ -3276,7 +3529,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
         return false
     }
 
-    private func recaptureAfterSettings(
+    private func recaptureAfterOperation(
         core: any AutomationControllerProtocol,
         epoch: UInt64
     ) async {
@@ -3284,7 +3537,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
             _ = try await captureFresh(core: core, epoch: epoch)
         } catch {
             azimuthRadioCoreLog.error(
-                "[Azimuth Core] Post-settings screen refresh failed type=\(azimuthRadioErrorIdentity(error), privacy: .public) detail=\(error.localizedDescription, privacy: .private)"
+                "[Azimuth Core] Screen refresh failed type=\(azimuthRadioErrorIdentity(error), privacy: .public) detail=\(error.localizedDescription, privacy: .private)"
             )
             await handleScreenFailure(error, epoch: epoch)
         }
@@ -3308,7 +3561,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
                 )
             }
         }
-        await recaptureAfterSettings(core: core, epoch: epoch)
+        await recaptureAfterOperation(core: core, epoch: epoch)
         await refreshCurrentIFDSPUSBInputProof(core: core, epoch: epoch)
     }
 
@@ -3530,6 +3783,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
         _ write: RadioCapabilityState
     ) {
         var state = currentState
+        if write == .preparing { state.vfo = nil }
         state.capabilities.settingRead = read
         state.capabilities.settingWrite = write
         publish(state)
@@ -3538,6 +3792,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
     private func invalidateSettingsSnapshot(writeReason: String) {
         settingSnapshotID = nil
         var state = currentState
+        state.vfo = nil
         state.settingValues = [:]
         state.capabilities.settingWrite = .unavailable(reason: writeReason)
         publish(state)
@@ -3638,6 +3893,10 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
 
     private static func describe(_ error: Error) -> String {
         switch error {
+        case AutomationError.Journal(let detail): return detail
+        case AutomationError.Dashboard(let detail): return detail
+        case AutomationError.VfoOperation(let detail): return detail
+        case AutomationError.ChannelOperation(let detail): return detail
         case AutomationError.UsbTransport(let detail): return "Radio transport failed: \(detail)"
         case AutomationError.AutomationQualification(let detail):
             return "Automation qualification failed: \(detail)"

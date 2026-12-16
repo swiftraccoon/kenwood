@@ -29,6 +29,13 @@ final class AzimuthCoreByteTransport: ByteTransport, @unchecked Sendable {
         self.radioTransport = radioTransport
     }
 
+    func connection() -> RadioConnection {
+        switch radioTransport.device.connectionKind {
+        case .usb: .usb
+        case .bluetooth: .bluetooth
+        }
+    }
+
     func write(bytes: Data) async throws {
         guard !bytes.isEmpty else { return }
         let operation = takeOperationID()

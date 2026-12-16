@@ -14,6 +14,7 @@ struct APRSWorkspace: View {
     var body: some View {
         APRSOperationsWorkspace(
             state: model.aprsState,
+            radioTrack: model.radioTrack,
             configuration: $configuration,
             settingDefinitions: model.catalog.filtered(query: "", group: .aprs),
             settingValues: model.radioState.settingValues,
@@ -97,6 +98,7 @@ struct APRSWorkspace: View {
 /// in a labelled button and transmission gets a second explicit confirmation.
 struct APRSOperationsWorkspace: View {
     let state: APRSOperationalState
+    var radioTrack = RadioTrack()
     @Binding var configuration: APRSSessionConfiguration
     let settingDefinitions: [RadioSettingDefinition]
     let settingValues: [String: ProposedSettingValue]
@@ -112,6 +114,7 @@ struct APRSOperationsWorkspace: View {
     @State private var searchText = ""
     @State private var selectedActivity: APRSActivity?
     @State private var selectedStation: APRSStation?
+    @State private var showTrack = false
     @State private var showsStartConfirmation = false
     @State private var transmitSheet: APRSTransmitSheet?
     @State private var isPerformingLifecycleOperation = false
@@ -179,8 +182,14 @@ struct APRSOperationsWorkspace: View {
                 .presentationDetents([.medium, .large])
         }
         .sheet(item: $selectedStation) { station in
-            NavigationStack { APRSStationDetail(station: station) }
-                .presentationDetents([.medium, .large])
+            NavigationStack {
+                APRSStationDetail(
+                    station: state.stations.first { $0.id == station.id } ?? station,
+                    history: state.positionHistory(for: station),
+                    reference: radioTrack.history.last
+                )
+            }
+            .presentationDetents([.medium, .large])
         }
         .sheet(item: $transmitSheet) { sheet in
             NavigationStack {
@@ -188,7 +197,7 @@ struct APRSOperationsWorkspace: View {
                 case .message:
                     APRSMessageTransmitView(send: sendMessage)
                 case .position:
-                    APRSPositionTransmitView(send: sendPosition)
+                    APRSPositionTransmitView(send: sendPosition, radioFix: radioTrack.candidate)
                 }
             }
         }
@@ -521,8 +530,13 @@ struct APRSOperationsWorkspace: View {
                         .foregroundStyle(.secondary)
                 }
 
-                if !mappedStations.isEmpty {
-                    APRSStationMap(stations: mappedStations) { station in
+                if let reference = radioTrack.history.last {
+                    Text("Distances and bearings from the TH-D75 fix at \(reference.received.formatted()).")
+                        .font(.caption)
+                    Toggle("Show my last fix and track on the map", isOn: $showTrack)
+                }
+                if !mappedStations.isEmpty || (showTrack && !radioTrack.history.isEmpty) {
+                    APRSStationMap(stations: mappedStations, track: showTrack ? radioTrack.history : []) { station in
                         selectedStation = station
                     }
                 }
@@ -535,7 +549,7 @@ struct APRSOperationsWorkspace: View {
                             Button {
                                 selectedStation = station
                             } label: {
-                                APRSStationRow(station: station)
+                                APRSStationRow(station: station, reference: radioTrack.history.last)
                             }
                             .buttonStyle(.plain)
 
@@ -1265,15 +1279,15 @@ private struct APRSActivityRow: View {
     }
 }
 
-/// A map of positions decoded from real received packets. There is no user
-/// location request and no placeholder annotation; an empty station set means
-/// this view is not created.
+/// Received stations with an optional track from the radio's GPS receiver.
 private struct APRSStationMap: View {
     let stations: [APRSStation]
+    let track: [RadioPosition]
     let select: (APRSStation) -> Void
 
     var body: some View {
         Map {
+            RadioTrackOverlay(points: track)
             ForEach(stations) { station in
                 if let coordinate = station.coordinate {
                     Annotation(station.callsign, coordinate: coordinate, anchor: .bottom) {
@@ -1312,6 +1326,7 @@ private struct APRSStationMap: View {
 
 private struct APRSStationRow: View {
     let station: APRSStation
+    let reference: RadioPosition?
 
     var body: some View {
         HStack(alignment: .top, spacing: 11) {
@@ -1335,6 +1350,10 @@ private struct APRSStationRow: View {
                 Text(station.latestSummary)
                     .font(.callout)
                     .lineLimit(2)
+                if let path = reference?.path(to: station) {
+                    Label(path.label, systemImage: "location.north.line")
+                        .font(.callout.monospacedDigit())
+                }
                 HStack(spacing: 12) {
                     if let latitude = station.latitude, let longitude = station.longitude {
                         Label(
@@ -1479,6 +1498,8 @@ private struct APRSActivityDetail: View {
 private struct APRSStationDetail: View {
     @Environment(\.dismiss) private var dismiss
     let station: APRSStation
+    let history: [APRSActivity]
+    let reference: RadioPosition?
 
     var body: some View {
         List {
@@ -1500,6 +1521,9 @@ private struct APRSStationDetail: View {
 
             if let latitude = station.latitude, let longitude = station.longitude {
                 Section("Latest position") {
+                    if let reference, let path = reference.path(to: station) {
+                        LabeledContent("From TH-D75 at \(reference.received.formatted())", value: path.label)
+                    }
                     LabeledContent("Latitude", value: String(format: "%.6f°", latitude))
                     LabeledContent("Longitude", value: String(format: "%.6f°", longitude))
                     if let speed = station.speedKnots {
@@ -1507,6 +1531,33 @@ private struct APRSStationDetail: View {
                     }
                     if let course = station.courseDegrees {
                         LabeledContent("Course", value: "\(course)°")
+                    }
+                }
+            }
+            if !history.isEmpty {
+                Section("Received positions") {
+                    if history.count > 1 {
+                        Map {
+                            MapPolyline(coordinates: history.compactMap { point in
+                                guard let lat = point.latitude, let lon = point.longitude else { return nil }
+                                return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+                            })
+                            .stroke(AzimuthPalette.signal, lineWidth: 3)
+                            if let coordinate = station.coordinate {
+                                Marker(station.callsign, coordinate: coordinate)
+                            }
+                        }
+                        .frame(height: 240)
+                    }
+                    ForEach(history.reversed()) { entry in
+                        if let lat = entry.latitude, let lon = entry.longitude {
+                            LabeledContent {
+                                Text(String(format: "%.6f°, %.6f°", lat, lon))
+                            } label: {
+                                Text(entry.timestamp, style: .time)
+                            }
+                            .font(.caption.monospacedDigit())
+                        }
                     }
                 }
             }
@@ -1619,7 +1670,9 @@ private struct APRSMessageTransmitView: View {
 private struct APRSPositionTransmitView: View {
     @Environment(\.dismiss) private var dismiss
     let send: @MainActor (Double, Double, String) async throws -> APRSActivity
+    let radioFix: RadioPosition?
 
+    @State private var selectedFix: RadioPosition?
     @State private var latitude = ""
     @State private var longitude = ""
     @State private var comment = ""
@@ -1629,9 +1682,26 @@ private struct APRSPositionTransmitView: View {
 
     var body: some View {
         Form {
-            Section("Manual position") {
-                TextField("Latitude (−90…90)", text: $latitude)
-                TextField("Longitude (−180…180)", text: $longitude)
+            Section("Position source") {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    if let selectedFix {
+                        Text("TH-D75 · \(selectedFix.coordinates)").monospacedDigit()
+                        if parsedPosition == nil {
+                            Text("This fix expired or was cleared. Acquire another fix or enter coordinates manually.")
+                                .foregroundStyle(AzimuthPalette.caution)
+                        }
+                        Button("Use manual coordinates") { self.selectedFix = nil }
+                    } else if let radioFix, radioFix.isFresh() {
+                        Button("Use TH-D75 fix · \(radioFix.coordinates)") { selectedFix = radioFix }
+                    } else {
+                        Text("For a radio position, acquire a fix in Live dashboard before starting KISS. A fix expires after 10 seconds.")
+                            .font(.caption)
+                    }
+                }
+                if selectedFix == nil {
+                    TextField("Latitude (−90…90)", text: $latitude)
+                    TextField("Longitude (−180…180)", text: $longitude)
+                }
                 TextField("Comment (optional)", text: $comment, axis: .vertical)
                     .lineLimit(2...4)
                 if let commentError = APRSTransmitValidator.positionTextError(comment) {
@@ -1643,8 +1713,8 @@ private struct APRSPositionTransmitView: View {
 
             Section {
                 Label(
-                    "Coordinates are transmitted exactly as entered. Azimuth does not substitute a device or radio GPS fix here.",
-                    systemImage: "location.slash.fill"
+                    "Your coordinates will be public. Verify the position before sending.",
+                    systemImage: "location.fill"
                 )
                 Label(
                     "This sends one RF packet with no automatic repeat or delivery guarantee.",
@@ -1687,13 +1757,16 @@ private struct APRSPositionTransmitView: View {
     }
 
     private var parsedPosition: (latitude: Double, longitude: Double)? {
-        APRSTransmitValidator.position(latitude: latitude, longitude: longitude)
+        if let selectedFix {
+            return APRSTransmitValidator.radioPosition(selectedFix, current: radioFix)
+        }
+        return APRSTransmitValidator.position(latitude: latitude, longitude: longitude)
     }
 
     private var positionConfirmationText: String {
         guard let parsedPosition else { return "The coordinates are invalid." }
         return String(
-            format: "Transmit %.6f°, %.6f° once? Verify these manual coordinates before keying RF.",
+            format: "Transmit %.6f°, %.6f° once? Verify the coordinates before keying RF.",
             parsedPosition.latitude,
             parsedPosition.longitude
         )
@@ -1708,6 +1781,10 @@ private struct APRSPositionTransmitView: View {
 
     @MainActor
     private func performSend() async {
+        if selectedFix != nil && parsedPosition == nil {
+            errorMessage = "This GPS fix expired or was cleared. Acquire another fix before sending."
+            return
+        }
         guard !isSending,
               let position = parsedPosition,
               APRSTransmitValidator.positionTextError(comment) == nil else { return }
@@ -1723,6 +1800,13 @@ private struct APRSPositionTransmitView: View {
 }
 
 enum APRSTransmitValidator {
+    static func radioPosition(
+        _ selection: RadioPosition, current: RadioPosition?, now: ContinuousClock.Instant = .now
+    ) -> (latitude: Double, longitude: Double)? {
+        guard current == selection, selection.isFresh(at: now) else { return nil }
+        return (selection.latitude, selection.longitude)
+    }
+
     /// APRS message text is at most 67 bytes in the protocol implementation.
     static let maximumMessageBytes = 67
     /// Uncompressed position text has 43 bytes after the symbol code.

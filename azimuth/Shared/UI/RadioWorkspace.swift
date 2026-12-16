@@ -47,12 +47,18 @@ struct RadioWorkspace: View {
                 }
                 #endif
 
-                radioConsole
+                if model.dashboardPhase == .inactive { RadioRecoveryPanel() }
+                RadioDashboardPanel()
+                if model.dashboardPhase == .inactive {
+                    radioConsole
+                    RadioToolsPanel()
+                }
             }
             .azimuthContentColumn(maxWidth: AzimuthLayout.workspaceWidth)
         }
         .azimuthPage()
         .accessibilityIdentifier("azimuth.page.radio")
+        .onDisappear { model.stopDashboard() }
         .toolbar { connectionToolbar }
         .alert(
             "Radio operation",
@@ -433,17 +439,12 @@ struct RadioWorkspace: View {
                 alignment: .leading,
                 spacing: AzimuthLayout.cardSpacing
             ) {
-                AzimuthMetric(
-                    label: "Primary",
-                    value: model.radioState.telemetry.primaryFrequency ?? "–"
-                )
+                if let reading = model.radioState.vfo {
+                    AzimuthMetric(label: "Last VFO read", value: reading.selected.label)
+                }
                 AzimuthMetric(
                     label: "Mode",
                     value: model.radioState.telemetry.operatingMode ?? "–"
-                )
-                AzimuthMetric(
-                    label: "Band",
-                    value: model.radioState.telemetry.activeBand ?? "–"
                 )
                 AzimuthMetric(
                     label: "Firmware",

@@ -365,10 +365,12 @@ final class AzimuthGeneratedBluetoothRadioBridgeTests: XCTestCase {
         XCTAssertEqual(core.openCallCount, 2)
     }
 
+    @MainActor
     func testAlreadyCancelledAuthorizationSkipsNativeOpenAndLeavesReopenClean() async throws {
         let core = AzimuthGeneratedBluetoothCoreMock()
         let link = AzimuthGeneratedBluetoothByteLink(core: core)
-        let openTask = Task {
+        // The task cannot start until this test yields after cancellation.
+        let openTask = Task { @MainActor in
             try await link.open()
         }
         openTask.cancel()

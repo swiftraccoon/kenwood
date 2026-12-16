@@ -69,6 +69,7 @@ private final class AzimuthUSBConnectionGeneration: @unchecked Sendable {
 public actor AzimuthUSBSerialTransport: AzimuthRadioTransport {
     public let device: AzimuthRadioDevice
     private let link: any AzimuthUSBSerialLink
+    private let waitForRetry: @Sendable (ContinuousClock.Instant) async throws -> Void
 
     private var currentState: AzimuthRadioTransportState = .disconnected
     private let stateContinuation: AsyncStream<AzimuthRadioTransportState>.Continuation
@@ -86,15 +87,28 @@ public actor AzimuthUSBSerialTransport: AzimuthRadioTransport {
 
     /// 20 retries at 10 ms gives bounded, 200 ms backpressure tolerance.
     private static let backpressureRetries = 20
-    private static let backpressureDelayNanoseconds: UInt64 = 10_000_000
+    private static let backpressureDelay: Duration = .milliseconds(10)
     private static let maximumLoggedDextEntries = 16
 
     public init(
         device: AzimuthRadioDevice = .thD75USBC,
         link: any AzimuthUSBSerialLink
     ) {
+        self.init(device: device, link: link) { deadline in
+            try await Task.sleep(until: deadline, clock: .continuous)
+        }
+    }
+
+    /// The wait suspends a transient open or write until its retry deadline.
+    /// The caller rechecks the connection generation after each suspension.
+    init(
+        device: AzimuthRadioDevice = .thD75USBC,
+        link: any AzimuthUSBSerialLink,
+        waitForRetry: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void
+    ) {
         self.device = device
         self.link = link
+        self.waitForRetry = waitForRetry
         var continuation: AsyncStream<AzimuthRadioTransportState>.Continuation!
         stateStream = AsyncStream { continuation = $0 }
         stateContinuation = continuation
@@ -235,10 +249,7 @@ public actor AzimuthUSBSerialTransport: AzimuthRadioTransport {
                     let retryAt = ContinuousClock.now.advanced(
                         by: .nanoseconds(Int64(azimuthUSBServicePollNanoseconds))
                     )
-                    try await Task.sleep(
-                        until: min(retryAt, registrationDeadline),
-                        clock: .continuous
-                    )
+                    try await waitForRetry(min(retryAt, registrationDeadline))
                     try ensureOpenIsCurrent(generation)
                     guard ContinuousClock.now < registrationDeadline else {
                         throw error
@@ -413,7 +424,7 @@ public actor AzimuthUSBSerialTransport: AzimuthRadioTransport {
                         reason: "USB transmit queue stayed full for 200 ms"
                     )
                 }
-                try await Task.sleep(nanoseconds: Self.backpressureDelayNanoseconds)
+                try await waitForRetry(ContinuousClock.now.advanced(by: Self.backpressureDelay))
                 try ensureWriteIsCurrent(generation)
             } catch {
                 let reason = Self.describe(error)

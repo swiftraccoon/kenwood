@@ -279,6 +279,22 @@ private final class AzimuthMockUSBLink: AzimuthUSBSerialLink, @unchecked Sendabl
     }
 }
 
+/// Keep a rejected USB operation suspended until the replacement link is open.
+private struct USBRetryPause: Sendable {
+    let entered = XCTestExpectation(description: "USB operation waiting to retry")
+    private let release = AsyncStream<Void>.makeStream()
+
+    func wait() async {
+        entered.fulfill()
+        var iterator = release.stream.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+
+    func resume() {
+        release.continuation.finish()
+    }
+}
+
 final class AzimuthUSBSerialTransportTests: XCTestCase {
     func testOpenWaitsForDelayedServiceRegistration() async throws {
         let link = AzimuthMockUSBLink()
@@ -397,21 +413,26 @@ final class AzimuthUSBSerialTransportTests: XCTestCase {
 
     func testCloseDuringTransientSessionRetryCannotClobberReopenedLink() async throws {
         let link = AzimuthMockUSBLink()
-        link.serviceRegistrationWaitNanoseconds = 400_000_000
+        link.serviceRegistrationWaitNanoseconds = 5_000_000_000
         link.failNextOpen(
             with: .openFailed(code: Int32(bitPattern: 0xE00002C0))
         )
-        let transport = AzimuthUSBSerialTransport(link: link)
+        let pause = USBRetryPause()
+        let transport = AzimuthUSBSerialTransport(link: link) { _ in await pause.wait() }
         let staleOpen = Task { try await transport.open() }
-
-        for _ in 0..<1_000 {
-            if link.openAttemptCount >= 1 { break }
-            await Task.yield()
+        defer {
+            staleOpen.cancel()
+            pause.resume()
+        }
+        guard await XCTWaiter.fulfillment(of: [pause.entered], timeout: 2) == .completed else {
+            return XCTFail("the interrupted open never reached its retry")
         }
         XCTAssertEqual(link.openAttemptCount, 1)
+        XCTAssertEqual(link.closeCount, 1)
 
         await transport.close()
         try await transport.open()
+        pause.resume()
 
         do {
             try await staleOpen.value
@@ -422,6 +443,7 @@ final class AzimuthUSBSerialTransportTests: XCTestCase {
             XCTFail("unexpected stale-open error: \(error)")
         }
 
+        XCTAssertEqual(link.openAttemptCount, 2)
         XCTAssertEqual(link.openCount, 1)
         XCTAssertEqual(link.closeCount, 2)
         let connectedState = await transport.state
@@ -568,19 +590,23 @@ final class AzimuthUSBSerialTransportTests: XCTestCase {
 
     func testBackpressuredWriteCannotCrossCloseAndReopenGeneration() async throws {
         let link = AzimuthMockUSBLink()
-        link.backpressureResponses = 20
-        let transport = AzimuthUSBSerialTransport(link: link)
+        link.backpressureResponses = 1
+        let pause = USBRetryPause()
+        let transport = AzimuthUSBSerialTransport(link: link) { _ in await pause.wait() }
         try await transport.open()
         let staleWrite = Task { try await transport.write([0x41]) }
-
-        for _ in 0..<1_000 {
-            if link.writeAttemptCount >= 1 { break }
-            await Task.yield()
+        defer {
+            staleWrite.cancel()
+            pause.resume()
         }
-        XCTAssertGreaterThanOrEqual(link.writeAttemptCount, 1)
+        guard await XCTWaiter.fulfillment(of: [pause.entered], timeout: 2) == .completed else {
+            return XCTFail("the interrupted write never reached its retry")
+        }
+        XCTAssertEqual(link.writeAttemptCount, 1)
 
         await transport.close()
         try await transport.open()
+        pause.resume()
 
         do {
             try await staleWrite.value
@@ -591,8 +617,8 @@ final class AzimuthUSBSerialTransportTests: XCTestCase {
             XCTFail("unexpected stale-write error: \(error)")
         }
 
+        XCTAssertEqual(link.writeAttemptCount, 1)
         XCTAssertEqual(link.writes, [])
-        link.backpressureResponses = 0
         try await transport.write([0x42])
         XCTAssertEqual(link.writes, [[0x42]])
         await transport.close()

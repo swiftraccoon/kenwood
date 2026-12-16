@@ -207,11 +207,6 @@ struct RadioScreenFrame: Equatable, Sendable {
 struct RadioTelemetry: Equatable, Sendable {
     var firmware: String?
     var operatingMode: String?
-    var activeBand: String?
-    var primaryFrequency: String?
-    var secondaryFrequency: String?
-    var signalStrength: Double?
-    var batteryFraction: Double?
 
     static let unavailable = RadioTelemetry()
 }
@@ -223,6 +218,10 @@ struct RadioWorkspaceState: Equatable, Sendable {
     var telemetry: RadioTelemetry
     var settingValues: [String: ProposedSettingValue]
     var lastScreenError: String?
+    var vfo: RadioVFOReading?
+    var pendingChanges: [RadioPendingChange] = []
+    var recoveryError: String?
+    var memories: RadioMemorySnapshot?
 
     static let disconnected = RadioWorkspaceState(
         connection: .disconnected,
@@ -545,6 +544,13 @@ protocol RadioControlling: AnyObject {
     func disconnect() async
     func refreshScreen() async throws
     func refreshSettings() async throws
+    /// Cancel the task to request a stop. Await it before resuming control.
+    func monitorDashboard(
+        onUpdate: @escaping @MainActor @Sendable (RadioDashboardReading) -> Void
+    ) async throws
+    func performVFO(_ request: RadioVFORequest) async throws
+    func resolve(_ change: RadioPendingChange, decision: RadioChangeDecision) async throws -> String
+    func programMemories(_ review: RadioMemoryReview?) async throws
     func press(_ key: RadioFrontPanelKey) async throws
     func applySettings(
         _ changes: [ValidatedRadioSettingChange],
@@ -560,6 +566,24 @@ extension RadioControlling {
     var automaticIFDSPDVGatewayRecoveryAvailable: Bool { false }
     var currentRadioSerialNumber: String? { nil }
     var currentIFDSPUSBInputProof: IFDSPUSBInputProof? { nil }
+
+    func monitorDashboard(
+        onUpdate: @escaping @MainActor @Sendable (RadioDashboardReading) -> Void
+    ) async throws {
+        throw RadioControllerError.capabilityUnavailable("The dashboard requires a live TH-D75.")
+    }
+
+    func performVFO(_ request: RadioVFORequest) async throws {
+        throw RadioControllerError.capabilityUnavailable("VFO control requires a live TH-D75.")
+    }
+
+    func resolve(_ change: RadioPendingChange, decision: RadioChangeDecision) async throws -> String {
+        throw RadioControllerError.capabilityUnavailable("Recovery requires the matching TH-D75.")
+    }
+
+    func programMemories(_ review: RadioMemoryReview?) async throws {
+        throw RadioControllerError.capabilityUnavailable("Memory programming requires a live TH-D75.")
+    }
 
     func restoreCATFromUSBMMDVM() async throws {
         throw RadioControllerError.capabilityUnavailable(

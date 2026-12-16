@@ -63,12 +63,35 @@ Kenwood TH-D75.
 
 - **Radio at a distance.** Show the V1.03.AZM-authenticated 240×180 LCD and
   route every virtual key through the firmware's one-use full-frame guard.
+- **Monitor both bands.** In Radio, choose Start in Live dashboard. Watch
+  frequencies, modes, squelch thresholds and signal readings. Review battery,
+  GPS fixes and APRS settings alongside CAT errors and latency. Choose Stop
+  to return to the remote display.
+- **Read and tune the selected VFO.** In Radio, choose Read VFO to see the
+  band, frequency, battery and CAT counters. Enter the target in MHz and
+  choose Tune.
+  Azimuth checks the radio before and after a direct `FQ` change. Restore
+  checks the same radio and tuning record before returning to the previous
+  frequency. Stop APRS and IF analysis before tuning. Restore the previous
+  frequency or keep the current settings before tuning again.
+- **Edit regular memories.** Open Radio memories, choose Read memories
+  and keep the control link connected through the radio restart. Create
+  an empty slot or select a channel to edit, copy or delete. Review the
+  exact field changes and confirm before writing. Use Batch to edit selected
+  fields, move or swap channels, sort numbered slots, resolve duplicates,
+  delete channels or rename groups. The review includes changed group names.
+- **Review a backup offline.** Choose Open backup in Radio to read a raw
+  500,480-byte MCP image or a complete 500,736-byte `.d75` configuration.
+  Check the D-STAR repeater count and APRS settings. Search programmed
+  channels by name, number or MHz. The shared-frequency filter groups
+  channels by receive frequency and mode so you can compare tones, shifts
+  and groups. Opening the file requires no connected radio.
 - **APRS operations.** Own the KISS session, configure packet parameters,
   continuously drain and decode received AX.25, and retain counters, a packet
   journal, heard stations, a map, and the raw frames. A blank callsign keeps
-  the session receive-only. Message and manual-position transmission are
-  explicit, confirmed, one-shot operations; periodic SmartBeaconing and message
-  acknowledgement retry/correlation are not implemented.
+  the session receive-only. Message and position transmission require explicit
+  confirmation for each packet. There is no periodic beaconing or automatic
+  message retry.
 - **Physical IF analysis.** On iPadOS and macOS, save and read-back-verify the
   radio state, reserve Band B, and capture the real 48 kHz mono `ADC stream IN`
   feed at the current VFO frequency. On macOS, CAT `AE` proves the radio, and
@@ -78,8 +101,8 @@ Kenwood TH-D75.
   default input, a display-name match, or a sole generic USB device. USB, LSB,
   CW, and AM processing drives the spectrum, waterfall, passband, level,
   clipping, and capture-loss views. Bounded retuning uses individually
-  read-back-verified UP/DW steps and restores the original frequency; direct
-  FO/FQ writes remain quarantined. Demodulated audio playback remains disabled
+  read-back-verified UP/DW steps and restores the original frequency.
+  Demodulated audio playback remains disabled
   until a safe non-radio output route is verified.
 - **Every setting, understandable.** Present the complete 400-record MCP
   catalog with search, direct radio menu numbers where defined, official option
@@ -120,7 +143,97 @@ Kenwood TH-D75.
   while USB-C carries MMDVM, so the app explains the manual recovery instead of
   presenting a false automatic option.
 
+## Importing repeaters
+
+Read memories first, then choose RepeaterBook CSV and select a local UTF-8
+export of up to 8 MiB. The eleven columns in order are output frequency,
+input frequency, offset, uplink tone, downlink tone, call, location, county,
+state, modes and digital access.
+
+- **Import new** assigns the selected FM rows to empty channels in file order,
+  starting at the chosen slot. Search by call, place or output MHz. Review
+  the assigned numbers and signaling before applying the batch.
+- **Correct existing** shows differences for unique FM matches by call and
+  output frequency. Choose input, tone or both for each memory. Unselected
+  rows and unspecified tone directions retain their settings.
+
+Every batch compares all affected pages before its first write and verifies
+each replacement by reading it back. A neighboring edit can invalidate the
+batch. Interrupted writes can leave partial changes. Follow the reported
+recovery instructions and read fresh memories before planning more changes.
+Review rollback shows the reverse changes on the current memory snapshot.
+Rollback checks the same radio and current pages again.
+
+## Recovering a change
+
+Azimuth keeps separate memory and tuning records for each radio in its
+private Application Support directory. A pending record blocks another
+change of the same kind. A fresh read, disconnect or restart preserves it.
+Reconnect to the same radio and open Change recovery in Radio.
+
+- **Review restore** checks the radio and recorded state before reversing
+  recognized changes. Leave the controls idle and stay connected. Check
+  unexpected settings against a backup before proceeding.
+- **Keep current settings** removes the local record and ends rollback.
+  Check the radio first, especially after an interruption. If comparison
+  stopped before writing, only this option is available.
+
+## GPS and APRS positions
+
+Enable GPS and PC output on the TH-D75. Set the PC output interface to
+match the control link and select GGA and RMC. Live dashboard counts valid
+sentences, including those without a fix. A current fix shows coordinates
+and the available quality, satellite, altitude, speed and course values.
+Azimuth retains up to 120 recent fixes in memory until Clear track or
+disconnect. Map display of your track is opt-in.
+
+Stop the dashboard and open APRS. Heard stations shows distances and
+initial true bearings from the last recorded fix, with its timestamp.
+Open a station to inspect its received positions from the packet journal.
+KISS owns the link during APRS operation, so CAT GPS updates pause.
+For a one-shot report, enter coordinates manually or explicitly select
+the latest TH-D75 fix. The selected fix must still be under ten seconds
+old when you confirm. An expired or cleared selection blocks transmission.
+Position packets disclose your coordinates to other stations.
+
 ## Safety contract
+
+Direct tuning requires a K01 radio on 1.03.AZM, VFO mode, manual beaconing
+and USB audio. Keep tone, fine tuning, TNC and auto information off.
+Both frequencies must lie on the receive step grid within a single interval.
+The upper endpoint is excluded except for Band B at 223.060 MHz. Keep
+the front panel idle during tuning.
+
+| Band | MHz | Mode | Shift | Reverse | RX step (kHz) | TX step (kHz) |
+|------|-----|------|-------|---------|---------------|---------------|
+| A | 146.600–147 | DV | Simplex | On | 5 | 5 |
+| A | 222–223.920 | FM or DV | Simplex | Off | 20 | 20 |
+| A | 445–447 | FM or DV | Simplex | Off | 12.5 or 25 | 25 |
+| B | 145.100–145.500 | FM | Minus | Off | 5, 10 or 20 | 5 |
+| B | 145.100–145.500 | DV | Minus | Off | 5 or 10 | 5 |
+| B | 174–216 | FM | Simplex | Off | 25 or 50 | 50 |
+| B | 223.000–223.060 | DV | Simplex | Off | 20 | 20 |
+| B | 445–447 | FM or DV | Simplex | Off | 5 | 5 |
+
+For Band B at 223 MHz use USB and single-band display. Back up the radio
+before confirming USB programming. This operation checks saved mode on
+page 7, can temporarily select DV and verifies restoration. Keep USB
+attached through any radio restart.
+
+Live dashboard pauses remote controls and temporarily enables auto
+information if needed. It takes the first squelch state from a radio
+notification, samples signal once per opening and clears the reading to S0
+at closure. Until the first notification the gate and signal are unknown.
+The dashboard refreshes radio status every 15 seconds. Refused readings
+appear as unavailable. GPS reports update independently of this interval.
+
+The dashboard displays the last KISS session's activity while CAT owns
+the link. During a KISS session the Radio view shows live packet counts
+and the most recent packet instead. CAT health covers typed exchanges
+across the connection. Missed notifications count monitor queue overflows.
+Keep the radio connected while stopping so Azimuth can restore the prior
+auto-information state and verify control. Leaving Radio or moving the app
+out of the foreground also requests a stop.
 
 The model cannot touch the radio. It proposes catalog setting identifiers and
 typed values only. Azimuth validates them against the live catalog and retained

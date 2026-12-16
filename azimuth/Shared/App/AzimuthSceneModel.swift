@@ -92,8 +92,15 @@ enum RadioConnectionActivity: Equatable, Sendable {
 @Observable
 @MainActor
 final class AzimuthSceneModel {
-    var route: AzimuthRoute = .radio
-    private(set) var radioState: RadioWorkspaceState
+    var route: AzimuthRoute = .radio {
+        didSet { if route != .radio { stopDashboard() } }
+    }
+    private(set) var radioState: RadioWorkspaceState {
+        didSet {
+            if !radioState.connection.isConnected { radioTrack = RadioTrack() }
+        }
+    }
+    private(set) var radioTrack = RadioTrack()
     private(set) var radioEndpoints: [RadioEndpoint]
     private(set) var selectedRadioEndpointID: String?
     private(set) var radioEndpointRefreshState: RadioEndpointRefreshState
@@ -102,6 +109,8 @@ final class AzimuthSceneModel {
     private(set) var catalog: RadioSettingCatalog
     private(set) var catalogLoadState: CatalogLoadState
     private(set) var isRadioOperationInFlight = false
+    private(set) var dashboardPhase: RadioDashboardPhase = .inactive
+    private(set) var dashboardReading: RadioDashboardReading?
     private(set) var radioConnectionActivity: RadioConnectionActivity?
     private(set) var assistantWorkflow: AssistantWorkflowState = .idle
     private(set) var manualSettingApplyState: ManualSettingApplyState = .idle
@@ -125,6 +134,7 @@ final class AzimuthSceneModel {
     @ObservationIgnored private let ifDSPStream: any IFDSPLiveStreaming
     @ObservationIgnored private let ifDSPModeController: any IFDSPModeControlling
     @ObservationIgnored private var radioUpdatesTask: Task<Void, Never>?
+    @ObservationIgnored private var dashboardTask: Task<Void, Never>?
     @ObservationIgnored private var radioEndpointRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var radioEndpointRefreshSequence: UInt64 = 0
     @ObservationIgnored private var userSelectedRadioEndpointID: String?
@@ -189,6 +199,8 @@ final class AzimuthSceneModel {
             assistantPlanner: OnDeviceAssistantPlanner()
         )
     }
+
+    deinit { dashboardTask?.cancel() }
 
     var assistantAvailability: AssistantAvailability {
         assistantPlanner.availability
@@ -933,6 +945,8 @@ final class AzimuthSceneModel {
     }
 
     func disconnectRadio() async {
+        stopDashboard()
+        await dashboardTask?.value
         guard !isRadioOperationInFlight, !isIFDSPOperationInFlight else { return }
         catRecoveryAlert = nil
         ifDSPDVGatewayRecoveryAlert = nil
@@ -1360,6 +1374,93 @@ final class AzimuthSceneModel {
         }
     }
 
+    var canOperateRadioTools: Bool {
+        !sceneIsBackgrounded && radioState.connection.isConnected && radioState.capabilities.frontPanelControl.isAvailable
+            && !isRadioOperationInFlight && !isIFDSPOperationInFlight && !isAPRSOperationInFlight
+            && !ifDSPModeState.reservesRadioState && !aprsState.status.phase.ownsSerialLink
+    }
+
+    func startDashboard() {
+        guard route == .radio, canOperateRadioTools, dashboardPhase == .inactive else { return }
+        isRadioOperationInFlight = true
+        operationError = nil
+        dashboardPhase = .starting
+        radioTrack.observe(nil)
+        dashboardTask = Task { @MainActor [weak self, radioController] in
+            defer { self?.finishDashboard() }
+            guard !Task.isCancelled else { return }
+            do {
+                try await radioController.monitorDashboard { [weak self] reading in
+                    guard let self, dashboardPhase == .starting || dashboardPhase == .monitoring else { return }
+                    dashboardReading = reading
+                    radioTrack.observe(reading.position)
+                    dashboardPhase = .monitoring
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                self?.operationError = error.localizedDescription
+            }
+        }
+    }
+
+    private func finishDashboard() {
+        dashboardTask = nil
+        dashboardReading = nil
+        dashboardPhase = .inactive
+        radioState = radioController.currentState
+        isRadioOperationInFlight = false
+    }
+
+    func clearRadioTrack() {
+        radioTrack = RadioTrack()
+    }
+
+    func stopDashboard() {
+        guard dashboardPhase == .starting || dashboardPhase == .monitoring else { return }
+        dashboardPhase = .restoring
+        dashboardTask?.cancel()
+    }
+
+    func programMemories(_ review: RadioMemoryReview?) async throws {
+        guard canOperateRadioTools else {
+            throw RadioControllerError.capabilityUnavailable("Wait for radio control to become available.")
+        }
+        isRadioOperationInFlight = true
+        defer {
+            radioState = radioController.currentState
+            isRadioOperationInFlight = false
+        }
+        try await radioController.programMemories(review)
+    }
+
+    func resolve(_ change: RadioPendingChange, decision: RadioChangeDecision) async throws -> String {
+        guard canOperateRadioTools else {
+            throw RadioControllerError.capabilityUnavailable("Wait for radio control to become available.")
+        }
+        isRadioOperationInFlight = true
+        defer {
+            radioState = radioController.currentState
+            isRadioOperationInFlight = false
+        }
+        return try await radioController.resolve(change, decision: decision)
+    }
+
+    func performVFO(_ request: RadioVFORequest) async {
+        guard canOperateRadioTools else { return }
+        isRadioOperationInFlight = true
+        operationError = nil
+        defer {
+            radioState = radioController.currentState
+            isRadioOperationInFlight = false
+        }
+        do {
+            try await radioController.performVFO(request)
+        } catch {
+            operationError = error.localizedDescription
+        }
+    }
+
     func press(_ key: RadioFrontPanelKey) async {
         guard !isRadioOperationInFlight else { return }
         isRadioOperationInFlight = true
@@ -1698,10 +1799,11 @@ final class AzimuthSceneModel {
     private func suspendRadioForBackground() async {
         guard !sceneIsBackgrounded else { return }
         sceneIsBackgrounded = true
-
         let stateBeforeSuspension = radioController.currentState
         reconnectRadioAfterBackground = stateBeforeSuspension.connection.isConnected
             && !hasUserRadioOperationInFlight
+        stopDashboard()
+        await dashboardTask?.value
 
         if let restorationError = await stopIFDSPStreamAndRestoreRadio() {
             operationError = restorationError
