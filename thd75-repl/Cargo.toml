@@ -29,6 +29,7 @@ aprs-is = { path = "../aprs-is" }
 clap = { version = "4.6.7", features = ["derive"] }
 dirs-next = "2.0.0"
 dstar-gateway-core = { path = "../dstar-gateway-core" }
+kenwood-schema = { path = "../kenwood-schema" }
 kenwood-thd75 = { path = "../thd75" }
 kenwood-transport = { path = "../kenwood-transport", default-features = false }
 mmdvm = { path = "../mmdvm", features = ["dstar"] }
@@ -49,6 +50,7 @@ version = "1.54.1"
 
 [dev-dependencies]
 proptest = "1.12.0"
+tokio = { version = "1.54.1", features = ["test-util"] }
 
 [target.'cfg(target_os = "macos")'.dependencies.kenwood-transport]
 default-features = false

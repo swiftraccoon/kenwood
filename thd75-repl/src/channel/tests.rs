@@ -1,0 +1,489 @@
+//! Channel previews, verified MCP writes and explicit reversal.
+
+use super::*;
+use crate::programming_script::{AE, Script, begin, exit, identify, read, write, write_command};
+
+use kenwood_thd75::WritableMcpPage;
+use kenwood_thd75::protocol::programming::{ACK, PAGE_SIZE, TOTAL_SIZE};
+use kenwood_thd75::types::{
+    ChannelDisplayName, Frequency, MemoryChannelBand, MemoryGroup, StoredChannel,
+};
+use kenwood_transport::MockTransport;
+
+fn blank() -> AppResult<MemoryImage> {
+    let mut image = MemoryImage::from_raw(vec![0; TOTAL_SIZE])?;
+    let mut writer = image.channels_mut();
+    for slot in RegularChannel::all() {
+        writer.set(&ChannelEntry::empty(slot))?;
+    }
+    Ok(image)
+}
+
+fn creation() -> AppResult<(Editor, MemoryImage, MemoryImage)> {
+    let before = blank()?;
+    let mut record = StoredChannel::from_bytes(&[0; StoredChannel::BYTE_SIZE])?;
+    record.receive_frequency = Frequency::new(145_000_000);
+    let entry = ChannelEntry::new_programmed(
+        number("0")?,
+        ChannelDisplayName::new("LOCAL")?,
+        record,
+        MemoryChannelBand::Vhf,
+        MemoryGroup::new(0)?,
+        false,
+    )?;
+    let mut after = before.clone();
+    after.channels_mut().set(&entry)?;
+    let editor = Editor {
+        image: Some(before.clone()),
+        pending: Some(ChannelPlan::create(&before, &entry)?),
+        ..Editor::simulated()
+    };
+    Ok((editor, before, after))
+}
+
+fn slot_pages() -> AppResult<[WritableMcpPage; 3]> {
+    Ok([
+        WritableMcpPage::new(0x40)?,
+        WritableMcpPage::new(0x100)?,
+        WritableMcpPage::new(0x20)?,
+    ])
+}
+
+#[tokio::test]
+async fn snapshot_requires_the_retained_identity_before_reading_or_creating_a_file() -> AppResult<()>
+{
+    let path = std::env::temp_dir().join(format!("thd75-identity-{}.bin", std::process::id()));
+    assert!(!path.try_exists()?, "test path already in use");
+    let mut mock = MockTransport::new();
+    mock.expect(b"AE\r", AE);
+    identify(&mut mock, b"AE SYN00002,K01\r");
+    let (script, mut radio) = Script::radio(mock);
+    let _identity = radio.get_serial_information().await?;
+    let signals = ProcessSignalRouter::disconnected_for_test();
+    let mut editor = Editor::default();
+    let args = ["snapshot", path.to_str().ok_or("test path is UTF-8")?];
+    let result = editor.run(&mut radio, &args, &signals).await;
+    assert!(result.is_err(), "mismatched identity must stop the session");
+    assert!(
+        !path.try_exists()?,
+        "snapshot file created before identity proof"
+    );
+    assert!(
+        radio.cat_recovery_required(),
+        "identity mismatch left the connection usable"
+    );
+    script.complete().await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn apply_and_rollback_require_the_same_radio_and_consume_the_preview() -> AppResult<()> {
+    let (mut editor, before, after) = creation()?;
+    let pages = slot_pages()?;
+    let mut mock = MockTransport::new();
+    begin(&mut mock, &before, &pages)?;
+    write(&mut mock, &after, &pages)?;
+    exit(&mut mock);
+    let reverse = pages.into_iter().rev().collect::<Vec<_>>();
+    let [data, names, flags] = pages;
+    begin(&mut mock, &after, &[flags, data, names])?;
+    exit(&mut mock);
+    begin(&mut mock, &after, &reverse)?;
+    write(&mut mock, &before, &reverse)?;
+    exit(&mut mock);
+    let (script, mut radio) = Script::radio(mock);
+    let signals = ProcessSignalRouter::disconnected_for_test();
+    editor.run(&mut radio, &["preview"], &signals).await?;
+    editor.run(&mut radio, &["apply"], &signals).await?;
+    assert_eq!(editor.current()?.as_raw(), after.as_raw());
+    assert!(
+        editor.apply(&mut radio).await.is_err(),
+        "preview was replayable"
+    );
+    let mut other = MockTransport::new();
+    identify(&mut other, b"AE SYN00002,K01\r");
+    let (other_script, mut other_radio) = Script::radio(other);
+    assert!(
+        editor.rollback(&mut other_radio).await.is_err(),
+        "wrong radio accepted"
+    );
+    other_script.complete().await;
+    editor.run(&mut radio, &["rollback"], &signals).await?;
+    assert_eq!(editor.current()?.as_raw(), before.as_raw());
+    assert!(
+        editor.rollback(&mut radio).await.is_err(),
+        "rollback was replayable"
+    );
+    script.complete().await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn partial_write_requires_a_consistent_snapshot_before_rollback() -> AppResult<()> {
+    let (mut editor, before, after) = creation()?;
+    let [data, names, flags] = slot_pages()?;
+    let mut partial = before.clone();
+    partial.write_region(
+        0x4000,
+        after.read_region(0x4000, PAGE_SIZE).ok_or("data page")?,
+    )?;
+    let mut mock = MockTransport::new();
+    begin(&mut mock, &before, &[data, names, flags])?;
+    write(&mut mock, &after, &[data])?;
+    mock.expect(write_command(&after, names)?, &[ACK]);
+    read(&mut mock, &before, names)?;
+    exit(&mut mock);
+    begin(&mut mock, &partial, &[flags, data, names])?;
+    exit(&mut mock);
+    begin(&mut mock, &partial, &[data, flags, names])?;
+    write(&mut mock, &before, &[data])?;
+    exit(&mut mock);
+    let (script, mut radio) = Script::radio(mock);
+    assert!(
+        editor.apply(&mut radio).await.is_err(),
+        "failed readback accepted"
+    );
+    assert!(editor.current().is_err(), "partial image kept as current");
+    assert!(
+        editor.rollback(&mut radio).await.is_err(),
+        "rollback guessed an outcome"
+    );
+    assert!(editor.recover(after).is_err(), "unwritten flags accepted");
+    editor.recover(partial)?;
+    editor.rollback(&mut radio).await?;
+    assert_eq!(editor.current()?.as_raw(), before.as_raw());
+    script.complete().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_replacements_cancel_previous_previews_before_io() -> AppResult<()> {
+    let (mut editor, before, _) = creation()?;
+    let (script, mut radio) = Script::radio(MockTransport::new());
+    assert!(editor.offline(&["delete", "1000"]).is_err(), "out of range");
+    assert!(editor.pending.is_none(), "stale preview retained");
+    assert!(
+        editor.apply(&mut radio).await.is_err(),
+        "missing preview applied"
+    );
+    assert_eq!(editor.current()?.as_raw(), before.as_raw());
+    script.complete().await;
+    Ok(())
+}
+
+#[test]
+fn typed_edits_preserve_other_settings_and_require_an_unoccupied_destination() -> AppResult<()> {
+    use kenwood_thd75::types::{
+        ChannelMode, CrossToneType, DigitalSquelchType, FineStep, ShiftDirection, StepSize,
+        ToneMode,
+    };
+
+    let mut image = blank()?;
+    let slot = number("999")?;
+    let create = [
+        "create",
+        "999",
+        "hz=145100000",
+        "band=vhf",
+        "name=City%20Park",
+        "group=29",
+        "lockout=on",
+        "mode=dv",
+        "shift=minus",
+        "offset=600000",
+        "rx-step=6250",
+        "tx-step=12500",
+        "fine=on",
+        "fine-step=500",
+        "reverse=on",
+        "signaling=cross",
+        "tone=88.5",
+        "ctcss=100.0",
+        "dcs=D023",
+        "cross=d/c",
+        "digital=code",
+        "code=42",
+        "ur=CQCQCQ",
+        "rpt1=W1AW%20%20%20B",
+        "rpt2=W1AW%20%20%20G",
+    ];
+    let plan = preview(&image, &create)?.ok_or("creation")?;
+    assert!(
+        !image.channels().is_used(slot)?,
+        "preview modified the image"
+    );
+    plan.apply_to_image(&mut image)?;
+    assert!(preview(&image, &create).is_err(), "occupied destination");
+    let entry = image.channels().get(slot)?;
+    assert_eq!(entry.name().as_str(), "City Park");
+    assert_eq!(entry.flag().scan_lockout(), Some(true));
+    assert_eq!(entry.flag().group(), Some(MemoryGroup::new(29)?));
+    let record = entry.programmed().ok_or("programmed slot")?;
+    assert_eq!(record.mode, ChannelMode::Dv);
+    assert_eq!(record.receive_frequency.as_hz(), 145_100_000);
+    assert_eq!(record.transmit_offset_or_frequency.as_hz(), 600_000);
+    assert_eq!(record.shift, ShiftDirection::Minus);
+    assert_eq!(record.receive_step, StepSize::Hz6250);
+    assert_eq!(record.transmit_step, StepSize::Hz12500);
+    assert_eq!(record.fine_step, FineStep::Hz500);
+    assert!(record.fine_tuning && record.reverse, "tuning switches lost");
+    assert_eq!(record.tone_mode, ToneMode::CrossTone);
+    assert_eq!(record.cross_tone.tone_type(), CrossToneType::DcsCtcss);
+    assert_eq!(record.tone_code.as_raw(), 8);
+    assert_eq!(record.ctcss_code.as_raw(), 12);
+    assert_eq!(record.dcs_code.code_value(), 23);
+    assert_eq!(record.digital_squelch, DigitalSquelchType::CodeSquelch);
+    assert_eq!(record.digital_squelch_code.as_raw(), 42);
+    assert_eq!(record.rpt1.as_str(), "W1AW   B");
+    assert_eq!(record.rpt2.as_str(), "W1AW   G");
+    let plan = preview(&image, &["edit", "999", "tx=145800000"])?.ok_or("split")?;
+    plan.apply_to_image(&mut image)?;
+    let mut expected = record.clone();
+    expected.split = true;
+    expected.shift = ShiftDirection::Simplex;
+    expected.transmit_offset_or_frequency = Frequency::new(145_800_000);
+    assert_eq!(image.channels().get(slot)?.programmed(), Some(&expected));
+    let copy = preview(&image, &["copy", "999", "2"])?.ok_or("copy")?;
+    copy.apply_to_image(&mut image)?;
+    let delete = preview(&image, &["delete", "999"])?.ok_or("delete")?;
+    delete.apply_to_image(&mut image)?;
+    assert!(!image.channels().is_used(slot)?, "deletion failed");
+    assert_eq!(
+        image.channels().get(number("2")?)?.programmed(),
+        Some(&expected)
+    );
+    Ok(())
+}
+
+#[test]
+fn reject_invalid_fields_and_conflicting_transmit_settings() -> AppResult<()> {
+    let (_, _, image) = creation()?;
+    for fields in [
+        &["edit", "0"][..],
+        &["create", "1", "band=vhf"],
+        &["create", "1", "hz=145000000"],
+        &["create", "1", "band=vhf", "hz=0"],
+        &["edit", "0", "tx=145000000", "shift=plus"],
+        &["edit", "0", "tx=145000000", "offset=0"],
+        &["edit", "0", "name=one", "name=two"],
+        &["edit", "0", "group=30"],
+        &["edit", "0", "lockout=maybe"],
+        &["edit", "0", "unknown=value"],
+        &["edit", "0", "rx-step=6000"],
+        &["edit", "0", "ctcss=1750"],
+        &["edit", "0", "tone=D023"],
+        &["edit", "0", "dcs=100.0"],
+        &["delete", "0", "1"],
+        &["copy", "0", "0"],
+    ] {
+        assert!(preview(&image, fields).is_err(), "accepted {fields:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn batch_import_and_selective_corrections_preserve_the_other_fields() -> AppResult<()> {
+    use kenwood_thd75::memory::repeaterbook::RepeaterBook;
+    use kenwood_thd75::types::{ShiftDirection, ToneMode};
+
+    let book = RepeaterBook::parse(concat!(
+        "Output Freq,Input Freq,Offset,Uplink Tone,Downlink Tone,Call,",
+        "Location,County,State,Modes,Digital Access\n",
+        "145.1,144.5,-,100.0,,W1AW,Example,,,FM,\n",
+        "443,448,+,88.5,CSQ,W2AW,Example,,,FM,\n"
+    ))?;
+    let mut image = blank()?;
+    let import = repeater::import(&image, &book, &["2=5", "3=7"])?;
+    assert_eq!(import.changes().len(), 2);
+    assert!(
+        repeater::import(&image, &book, &["2=5", "3=5"]).is_err(),
+        "duplicate slot"
+    );
+    import.apply_to_image(&mut image)?;
+    assert!(
+        repeater::import(&image, &book, &["2=5"]).is_err(),
+        "occupied slot"
+    );
+    let five = number("5")?;
+    let seven = number("7")?;
+    for slot in [five, seven] {
+        let plan = fields::edit(
+            &image,
+            slot,
+            &["shift=simplex", "offset=0", "signaling=off"],
+        )?;
+        plan.apply_to_image(&mut image)?;
+    }
+    let plan = repeater::correct(&image, &book, &["5=input", "7=tone"])?;
+    plan.apply_to_image(&mut image)?;
+    let first = image.channels().get(five)?;
+    let second = image.channels().get(seven)?;
+    let a = first.programmed().ok_or("first channel")?;
+    let b = second.programmed().ok_or("second channel")?;
+    assert_eq!(a.shift, ShiftDirection::Minus);
+    assert_eq!(a.transmit_offset_or_frequency.as_hz(), 600_000);
+    assert_eq!(a.tone_mode, ToneMode::Off);
+    assert_eq!(b.shift, ShiftDirection::Simplex);
+    assert_eq!(b.tone_mode, ToneMode::Tone);
+    assert_eq!(b.tone_code.as_raw(), 8);
+    assert!(
+        repeater::correct(&image, &book, &["5=all"]).is_err(),
+        "unknown fields"
+    );
+    assert!(
+        repeater::correct(&image, &book, &["5=tone", "5=input"]).is_err(),
+        "duplicate"
+    );
+    let both = repeater::correct(&image, &book, &["5=both", "7=both"])?;
+    both.apply_to_image(&mut image)?;
+    assert!(
+        book.compare(&image)?
+            .iter()
+            .all(|c| !c.input_differs() && !c.tone_differs()),
+        "differences remain"
+    );
+    Ok(())
+}
+
+fn apply_preview(image: &mut MemoryImage, args: &[&str]) -> AppResult<()> {
+    preview(image, args)?
+        .ok_or("missing batch preview")?
+        .apply_to_image(image)?;
+    Ok(())
+}
+
+#[test]
+fn management_commands_preview_only_the_explicit_slot_selection() -> AppResult<()> {
+    let mut image = creation()?.2;
+    apply_preview(&mut image, &["move", "0", "7"])?;
+    assert!(
+        !image.channels().is_used(number("0")?)?,
+        "move vacates the source"
+    );
+    apply_preview(&mut image, &["copy", "7", "8"])?;
+    apply_preview(&mut image, &["copy", "7", "11"])?;
+    apply_preview(&mut image, &["edit", "7", "name=ZULU"])?;
+    apply_preview(&mut image, &["reorder", "7=8", "8=11", "11=7"])?;
+    assert_eq!(image.channels().name(number("8")?)?.as_str(), "ZULU");
+    apply_preview(&mut image, &["sort", "name", "7-8,11"])?;
+    assert_eq!(image.channels().name(number("11")?)?.as_str(), "ZULU");
+    apply_preview(&mut image, &["bulk", "7-8", "11", "group=29", "lockout=on"])?;
+    for slot in ["7", "8", "11"] {
+        let flag = image.channels().flag(number(slot)?)?;
+        assert_eq!(flag.group(), Some(MemoryGroup::new(29)?));
+        assert_eq!(flag.scan_lockout(), Some(true));
+    }
+    assert!(
+        preview(&image, &["duplicates"])?.is_none(),
+        "listing cannot arm writes"
+    );
+    apply_preview(&mut image, &["resolve", "keep", "8", "remove", "7"])?;
+    assert_eq!(image.channels().count()?, 2);
+    assert!(image.channels().is_used(number("8")?)?, "keeper retained");
+    assert!(
+        image.channels().is_used(number("11")?)?,
+        "unselected duplicate retained"
+    );
+    apply_preview(&mut image, &["delete", "8,11"])?;
+    assert_eq!(image.channels().count()?, 0);
+    Ok(())
+}
+
+#[test]
+fn malformed_batches_disarm_prior_previews_without_changing_the_image() -> AppResult<()> {
+    let original = creation()?.2;
+    let mut editor = Editor {
+        image: Some(original.clone()),
+        ..Editor::default()
+    };
+    for args in [
+        &["move", "0", "1000"][..],
+        &["reorder", "0=1", "0=3"],
+        &["bulk", "0", "1", "lockout=on"],
+        &["bulk", "0", "lockout=no"],
+        &["bulk", "0", "group=30"],
+        &["bulk", "group=1"],
+        &["delete", "0-1,1"],
+        &["delete", "0,0"],
+        &["delete", "1-0"],
+        &["delete", "0,"],
+        &["sort", "bad", "0"],
+        &["group", "0=one", "0=two"],
+        &["group", "30=bad"],
+        &["resolve", "keep", "0", "remove", "0"],
+        &["resolve", "keep", "0", "remove"],
+    ] {
+        editor.offline(&["move", "0", "42"])?;
+        assert!(editor.pending.is_some(), "valid preview missing");
+        assert!(editor.offline(args).is_err(), "{args:?}");
+        assert!(editor.pending.is_none(), "stale write after {args:?}");
+        assert_eq!(editor.current()?.as_raw(), original.as_raw());
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn group_only_preview_can_apply_and_rollback_the_exact_name_page() -> AppResult<()> {
+    let before = blank()?;
+    let mut after = before.clone();
+    let group = MemoryGroup::new(29)?;
+    after
+        .channels_mut()
+        .set_group_name(group, &ChannelDisplayName::new("City Park")?)?;
+    let mut editor = Editor {
+        image: Some(before.clone()),
+        ..Editor::simulated()
+    };
+    let page = [WritableMcpPage::new(0x149)?];
+    let mut mock = MockTransport::new();
+    begin(&mut mock, &before, &page)?;
+    write(&mut mock, &after, &page)?;
+    exit(&mut mock);
+    begin(&mut mock, &after, &page)?;
+    exit(&mut mock);
+    begin(&mut mock, &after, &page)?;
+    write(&mut mock, &before, &page)?;
+    exit(&mut mock);
+    let (script, mut radio) = Script::radio(mock);
+    editor.offline(&["groups"])?;
+    assert!(editor.pending.is_none(), "listing groups armed a write");
+    editor.offline(&["group", "29=City%20Park"])?;
+    editor.offline(&["preview"])?;
+    assert_eq!(editor.current()?.as_raw(), before.as_raw());
+    editor.apply(&mut radio).await?;
+    assert_eq!(editor.current()?.as_raw(), after.as_raw());
+    editor.undo = None;
+    editor.journal.reviewed = None;
+    assert!(
+        editor.rollback(&mut radio).await.is_err(),
+        "unreviewed restart wrote pages"
+    );
+    editor.offline(&["journal"])?;
+    editor.rollback(&mut radio).await?;
+    assert!(editor.current().is_err(), "stale image after restart");
+    script.complete().await;
+    apply_preview(&mut after, &["group", "29="])?;
+    assert_eq!(after.as_raw(), before.as_raw());
+    Ok(())
+}
+
+#[test]
+fn archive_name_uses_a_new_utc_stamped_raw_file_in_the_requested_directory() -> AppResult<()> {
+    let directory = std::env::temp_dir();
+    let path = backup::archive_path(&directory)?;
+    assert_eq!(path.parent(), Some(directory.as_path()));
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("archive file name")?;
+    assert!(
+        filename.starts_with("TH-D75-") && filename.ends_with("Z.bin"),
+        "{filename}"
+    );
+    assert!(!path.try_exists()?, "choosing a name created a file");
+    assert!(
+        backup::archive_path(&path).is_err(),
+        "missing directory accepted"
+    );
+    Ok(())
+}

@@ -1,0 +1,9 @@
+health watch
+health watch 0
+health watch 1 0
+health watch 1 1 extra
+health watch 1 2
+quiet
+health watch 1
+freq
+quit

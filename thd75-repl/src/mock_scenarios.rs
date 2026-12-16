@@ -11,8 +11,8 @@
 //!
 //! ## Coverage
 //!
-//! CAT, APRS and positive binary-mode diagnosis use deterministic transport
-//! scripts. No mock supplies an unverified Kenwood modem configuration.
+//! CAT, APRS, binary-mode diagnosis and TH-D75 Terminal modem checks use
+//! deterministic transport scripts.
 
 use kenwood_transport::MockTransport;
 
@@ -23,8 +23,12 @@ use kenwood_transport::MockTransport;
 /// (empty mock that rejects every write), `"mmdvm"` (failed CAT identification
 /// followed by valid MMDVM replies, selecting the binary connection guard), and
 /// `"mmdvm_takeover"` (CAT preparation succeeds before the radio switches to
-/// persistent MMDVM during startup qualification), `"startup"` (CAT identity
-/// followed by idle input), `"diagnose"` (read-only inspection) and
+/// persistent MMDVM during startup qualification), `"dstar"` (TH-D75
+/// Terminal check), `"dstar_idle"` (mode ACK without a change),
+/// `"dstar_foreign"` (foreign modem), `"startup"` (CAT identity
+/// followed by idle input), `"monitor"` (one Band B opening, meter and
+/// auto-information restoration), `"battery"` (two samples and a failed
+/// read), `"diagnose"` (read-only inspection) and
 /// `"aprs"` (APRS entry and transmit commands).
 #[must_use]
 pub fn build(name: &str) -> Option<MockTransport> {
@@ -42,10 +46,57 @@ pub fn build(name: &str) -> Option<MockTransport> {
         "empty" => Some(MockTransport::new()),
         "mmdvm" => Some(mmdvm_scenario()),
         "mmdvm_takeover" => Some(mmdvm_takeover_scenario()),
+        "dstar" | "dstar_idle" => {
+            let mut mock = dstar_probe(b"\xe0\x12\x00\x01TH-D75 RTM1.00");
+            mock.expect(
+                b"\xe0\x0a\x02\x00\x01\x00\x00\x80\x80\x00",
+                b"\xe0\x04\x70\x02",
+            );
+            mock.expect(b"\xe0\x04\x03\x01", b"\xe0\x04\x70\x03");
+            let status = if name == "dstar_idle" {
+                b"\xe0\x0a\x01\x01\x00\x00\x00\x00\x00\x00"
+            } else {
+                b"\xe0\x0a\x01\x01\x01\x00\x7f\x00\x00\x00"
+            };
+            mock.expect(b"\xe0\x03\x01", status);
+            mock.expect(b"\xe0\x03\x01", status);
+            Some(mock)
+        }
+        "dstar_foreign" => Some(dstar_probe(b"\xe0\x0e\x00\x01MMDVM 2018")),
         "startup" => Some(startup_scenario()),
+        "monitor" => {
+            let mut mock = startup_scenario();
+            mock.expect(b"AI\r", b"AI 0\r");
+            mock.expect(b"AI 1\r", b"AI 1\rBY 1,1\r");
+            mock.expect(b"SM 1\r", b"SM 1,0003\r");
+            mock.expect(b"AI 0\r", b"AI 0\r");
+            mock.expect(b"FQ 0\r", b"FQ 0,0145000000\r");
+            Some(mock)
+        }
+        "battery" => {
+            let mut mock = startup_scenario();
+            mock.expect(b"BL\r", b"BL 3\r");
+            mock.expect(b"BL\r", b"BL 4\r");
+            mock.expect(b"BL\r", b"?\r");
+            mock.expect(b"FQ 0\r", b"FQ 0,0145000000\r");
+            Some(mock)
+        }
         "aprs" => Some(aprs_scenario()),
         _ => None,
     }
+}
+
+/// A scripted check probes after a failed CAT read, skipping the packet
+/// recovery preamble. Modem startup then requests version and status.
+fn dstar_probe(version: &[u8]) -> MockTransport {
+    let mut mock = MockTransport::new();
+    mock.pend_when_empty();
+    mock.expect(b"ID\r", b"?\r");
+    mock.expect(b"\xe0\x03\x00", version);
+    mock.expect(b"\xe0\x03\x00", version);
+    // Before SET_MODE the modem still reports Idle.
+    mock.expect(b"\xe0\x03\x01", b"\xe0\x0a\x01\x01\x00\x00\x00\x00\x00\x00");
+    mock
 }
 
 /// CAT startup with model, firmware and serial identity, then idle input.

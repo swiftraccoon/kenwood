@@ -8,7 +8,7 @@
 //! lint over every entry.
 //!
 //! Mode help covers CAT commands, APRS commands and the binary-only connection
-//! guard. Kenwood D-STAR startup is rejected before connection discovery.
+//! guard. The D-STAR modem check runs on persistent Terminal connections.
 
 /// The names of every command that has a detailed help entry. Used by
 /// `help all` to iterate and by the lint test to assert coverage.
@@ -24,6 +24,8 @@ pub const ALL_COMMANDS: &[&str] = &[
     "beaconmode",
     "att",
     "meter",
+    "monitor",
+    "health",
     "lock",
     "dualband",
     "band",
@@ -38,6 +40,7 @@ pub const ALL_COMMANDS: &[&str] = &[
     "recall",
     "channel",
     "channels",
+    "profile",
     "step",
     "gps",
     "urcall",
@@ -72,6 +75,8 @@ pub fn for_command(cmd: &str) -> Option<&'static str> {
         "beaconmode" => Some(BEACONMODE_HELP),
         "att" | "attenuator" => Some(ATT_HELP),
         "meter" | "smeter" => Some(METER_HELP),
+        "monitor" => Some(MONITOR_HELP),
+        "health" => Some(HEALTH_HELP),
         "lock" => Some(LOCK_HELP),
         "dualband" | "dual" => Some(DUALBAND_HELP),
         "band" => Some(BAND_HELP),
@@ -86,6 +91,7 @@ pub fn for_command(cmd: &str) -> Option<&'static str> {
         "recall" => Some(RECALL_HELP),
         "ch" | "channel" => Some(CHANNEL_HELP),
         "channels" => Some(CHANNELS_HELP),
+        "profile" => Some(PROFILE_HELP),
         "step" => Some(STEP_HELP),
         "gps" => Some(GPS_HELP),
         "urcall" | "ur" => Some(URCALL_HELP),
@@ -123,6 +129,8 @@ squelch: Squelch level on band A (or: squelch b)
 power: Transmit power on band A (or: power b)
 att (attenuator): Attenuator on or off (or: att b)
 meter: Signal strength meter, S0 to S9 (or: meter b)
+monitor: Follow CAT updates until Ctrl-C (or: monitor 10 for ten seconds)
+health: Link statistics, or health watch 5 for battery and link samples
 lock: Unavailable; no verified CAT key-lock operation
 dualband: Dual band display on or off
 bt (bluetooth): Bluetooth on or off
@@ -150,8 +158,11 @@ tune a 146.520: Step band A's VFO to 146.520 megahertz
 recall a 5: Recall memory channel 5 on band A
 -- Memory channels --
 ch 5: Read memory channel 5
+channel: Preview and apply memory changes. See help channel
 channels: List programmed channels, default 0 through 19
 channels 0 100: List programmed channels 0 through 99
+-- Operating profiles --
+Use profile list for saved slots and help profile for settings and recovery
 -- D-STAR digital voice --
 urcall: Read destination callsign (D-STAR your-call field)
 urcall W1AW: Set destination callsign
@@ -159,19 +170,20 @@ cq: Set destination to CQ CQ CQ (general call)
 reflector REF030 C: Set a reflector-link request destination
 unreflector: Set the reflector-unlink request destination
 -- GPS --
+gps fix: Read position, quality, satellites, altitude, speed and course
 gps on on: Set GPS receiver on, PC output on
 gps off off: Set GPS receiver off, PC output off
 -- APRS packet radio mode --
 aprs start MYCALL b 7: Enter APRS on TNC Band B with callsign and SSID
--- D-STAR gateway availability --
-dstar start MYCALL: Rejected; no verified Kenwood modem configuration";
+-- D-STAR gateway --
+dstar start MYCALL: Requires an existing Terminal connection";
 
 /// Help shown when startup proved MMDVM framing but no gateway session is
 /// active yet. Framing alone does not identify the Menu 650 mode.
 pub const MMDVM_MODE_HELP: &str = "The selected radio link speaks DV Gateway/MMDVM.
 CAT commands are unavailable on this link.
-D-STAR startup is unavailable without a verified Kenwood configuration.
-help dstar: Show detailed D-STAR startup help
+dstar start MYCALL: Check the TH-D75 Terminal modem without transmitting
+help dstar: Show detailed D-STAR modem help
 quit: Exit without changing the radio setting
 To restore CAT, set Menu 650 (DV Gateway) to Off and restart.";
 
@@ -268,6 +280,27 @@ Example: meter
 Example: meter b
 Related commands: squelch, status";
 
+const MONITOR_HELP: &str = "monitor: Follow live radio updates.
+CAT syntax: monitor [positive whole seconds]
+Example: monitor 30
+The CAT monitor temporarily enables auto-information for both bands.
+It reads the meter once when needed after a squelch opening.
+APRS syntax: monitor
+Press Ctrl-C to stop. Use quiet to suppress recurring details.";
+
+const HEALTH_HELP: &str = "health: Show link statistics or follow battery and link changes.
+Syntax: health
+Syntax: health watch <interval seconds> [duration seconds]
+Example: health watch 5 60
+Plain health uses local counters. Watch reads the battery immediately,
+then at the specified interval. Use positive whole seconds.
+One lost link can reconnect after checking the same radio identity.
+USB waits 5 seconds. Recovery has a 20-second deadline including that wait.
+Partial replies and timeouts stop the watch without reconnecting.
+Press Ctrl-C to stop. Quiet mode shows errors and the final summary.
+Reports CAT timings, failures, timeouts, reconnects and missed updates.
+Counters include startup and persist through reconnects.";
+
 const LOCK_HELP: &str = "lock: Key lock is unavailable through verified CAT operations.
 The LC mnemonic controls LCD backlight mode, not key lock.
 Use the radio menu for key-lock configuration.
@@ -337,24 +370,98 @@ Example: down
 Example: down b
 Related commands: up, step, tune";
 
-const TUNE_HELP: &str = "tune: Step a band's VFO to a frequency.
-Walks with verified up and down steps; every step is read back.
-The band must be in VFO mode; the target must sit on the tuning step.
-Direct FO/FQ frequency writes remain unavailable.
-Syntax: tune [a or b] [frequency in megahertz]
-Example: tune a 146.520
-Example: tune b 446.000
-Related commands: freq, up, down, step, recall";
+const TUNE_HELP: &str = "tune changes a VFO frequency in megahertz.
+tune a 146.520 selects band A and verifies each step to the target.
+tune b 446.000 does the same for band B. Use whole steps in VFO mode.
+Add direct for one verified frequency write when a change is needed.
+Example: tune a 146.905 direct
+Use the same receive grid and range for both frequencies.
+Ranges in megahertz exclude the upper end. RX/TX steps are in kilohertz.
+A 146.600 to 147: DV simplex, reverse on, 5/5
+A 222 to 223.920: FM or DV simplex, reverse off, 20/20
+A 445 to 447: FM or DV simplex, reverse off, 12.5/25 or 25/25
+B 145.100 to 145.500: FM or DV minus shift, reverse off, 5/5 or 10/5
+B 145.100 to 145.500: FM minus shift, reverse off, 20/5
+B 174 to 216: FM simplex, reverse off, 25/50 or 50/50
+B 445 to 447: FM or DV simplex, reverse off, 5/5
+Direct tuning requires K01 firmware 1.03.AZM over USB serial or Bluetooth.
+Select the target band in VFO mode with single or dual display.
+Turn off tone, fine tuning, TNC and auto information.
+Use manual beaconing and USB audio. The full channel is checked after tuning.
+For Band B DV on USB use tune b 223.040 dv-mcp with a fresh backup.
+Use single display and 20/20 steps from 223.000 through 223.060.
+This reads page 7 and can temporarily change and restore the saved mode.
+Allow USB to reconnect after each programming session.
+tune journal reviews a pending direct change, including after a restart.
+tune restore checks the radio and VFO before restoring the original settings.
+tune accept keeps current settings and removes the journal.
+Resolve a pending change before another direct tune.";
 
 const RECALL_HELP: &str = "recall: Recall a memory channel on a band.
 Syntax: recall [a or b] [channel number]
 Example: recall a 5
 Related commands: channel, channels";
 
-const CHANNEL_HELP: &str = "channel: Read a single memory channel by number.
-Syntax: ch [channel number]
-Example: ch 5
+const CHANNEL_HELP: &str = "channel: Read live memories or edit a channel image.
+Use ch 5 for a live read. The editor accepts regular channels 0 to 999.
+channel snapshot new.bin reads the radio and saves a new raw backup.
+channel archive backups saves a timestamped file in an existing directory.
+channel history backups 42 lists backups and tracks optional channel 42.
+channel load current.bin loads a local raw or .d75 backup.
+channel show 5 displays the loaded channel.
+Each change previews one operation and replaces the previous preview.
+channel create 42 hz=145100000 band=vhf name=LOCAL
+channel edit 42 shift=minus offset=600000 signaling=tone tone=100
+channel copy 42 43
+channel move 42 43 moves a programmed slot to a vacant slot.
+channel reorder 42=43 43=42 swaps slots. Supply every move together.
+channel sort name 42-46 80 sorts selected slots by name, frequency or group.
+channel bulk 42-46 80 group=3 lockout=on edits programmed slots together.
+channel groups lists labels and membership counts.
+channel group 2=City%20Park 3= renames group 2 and clears label 3.
+channel group-restore saved.d75 2 3 restores only the selected labels.
+channel duplicates lists sets sharing receive frequency and mode.
+channel resolve keep 42 remove 43 44 clears only the listed duplicates.
+channel delete 42
+channel restore saved.d75 42 43
+Fields use key=value. Use %20 for spaces and %25 for a percent sign.
+Use hertz for hz, offset, tx, rx-step, tx-step, fine-step, tone and ctcss.
+Use tx for split or offset with shift simplex, minus, plus or minus7.6.
+Bands are vhf, uhf, 220 and 50. Group numbers run from 0 through 29.
+Use on or off for lockout, reverse and fine. Set mode by name.
+Signaling options are off, tone, ctcss, dcs and cross.
+Use dcs=D023 or cross=d/o, t/d, d/c or t/c as appropriate.
+D-STAR fields are ur, rpt1, rpt2, digital (off, code, call) and code.
+channel rows local.csv lists RepeaterBook records with CSV line numbers.
+channel compare local.csv compares the loaded FM memories.
+channel import local.csv 2=42 3=43 maps CSV lines to empty memories.
+channel correct local.csv 42=input 43=tone 44=both selects changes.
+channel preview repeats the preview. channel discard clears it.
+channel apply writes and verifies the pending changes on the radio.
+channel journal reviews a saved change, including after a restart.
+channel rollback restores original pages after checking the radio.
+channel accept keeps current settings and removes the journal.
+channel recover fresh.bin checks a partial write before rollback.
+Keep the original backup. Exiting discards previews and keeps journals.
 Related commands: channels, recall";
+
+const PROFILE_HELP: &str = "Save and restore selected operating settings.
+Choose home, mobile, travel or emergency. Save a backup first.
+profile list shows the slots. profile fields lists available settings.
+profile save home reads all supported settings from the radio.
+profile save mobile beep beep-volume saves only the named settings.
+profile import travel saved.d75 reads a backup instead.
+profile inspect home shows saved values. Save and import need an empty slot.
+After inspection, use profile replace home to overwrite from the radio
+or profile replace home from saved.d75 to overwrite from a backup.
+Add field names to import or replace to limit the saved settings.
+profile compare home travel compares two saved profiles.
+profile diff home compares the radio. Add a backup path to compare offline.
+profile preview home shows proposed changes on this radio.
+profile apply home writes and verifies the preview. profile discard cancels.
+profile journal reviews a pending change, including after a restart.
+profile rollback restores checked originals. profile accept keeps changes.
+Each profile command clears your previous review. Exit keeps the journal.";
 
 const CHANNELS_HELP: &str = "channels: List programmed memory channels in a range.
 Syntax: channels [start] [end]
@@ -370,7 +477,10 @@ Index maps: 7=20, 8=25, 9=30, 10=50, 11=100 kilohertz.
 Example: step a 5
 Related commands: up, down";
 
-const GPS_HELP: &str = "gps: Set the GPS receiver and PC output settings.
+const GPS_HELP: &str = "gps: Read position or set GPS receiver and PC output.
+Syntax: gps fix
+Listen for up to two seconds on the current PC output interface.
+Coordinates are included in output history. No position is transmitted.
 Syntax: gps [on or off] [on or off]
 First argument controls the GPS receiver.
 Second argument controls PC serial output of NMEA sentences.
@@ -407,11 +517,12 @@ Example: aprs start W1AW b 7
 The required a or b value selects the TNC data band, not packet speed.
 Related commands: beacon, msg, position";
 
-const DSTAR_HELP: &str =
-    "dstar: Check startup arguments and report unsupported Kenwood configuration.
-Syntax: dstar start <callsign> [reflector]
-No verified Kenwood modem configuration is available.
-Startup rejects before discovery, Terminal activation or radio writes.
+const DSTAR_HELP: &str = "dstar: Check an existing TH-D75 Terminal connection.
+Syntax: dstar start <callsign>
+The modem must report protocol 1 and TH-D75 RTM1.00.
+The check polls twice, checks the second status for D-STAR and stops.
+It sends no voice, disables automatic echo and leaves Menu 650 unchanged.
+Reflector links are unavailable.
 Use --exit-terminal-mode to guide manual return to CAT on a binary link.";
 
 const LAST_HELP: &str = "last: Re-announce previous output lines.

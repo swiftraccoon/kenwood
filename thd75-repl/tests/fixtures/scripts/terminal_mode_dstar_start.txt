@@ -1,3 +1,4 @@
-# Kenwood startup rejects this command before mock construction or discovery.
-# The unverified modem profile cannot initialize a gateway.
+# The modem check releases the persistent binary connection back to the REPL.
 dstar start KQ4NIT
+# The CAT guard must still intercept this command.
+mode b

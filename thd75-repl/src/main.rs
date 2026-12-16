@@ -16,8 +16,8 @@
 //!   TNC mode and APRS events (stations heard, messages) are announced
 //!   as they arrive. Exit with `aprs stop`.
 //! - **MMDVM ready**: A proved binary connection has no CAT access.
-//!   Kenwood D-STAR startup is rejected before connection discovery because
-//!   its modem configuration layout is unverified.
+//!   `dstar start` checks the TH-D75 Terminal modem and reclaims the
+//!   connection after two bounded status polls with automatic echo disabled.
 
 // proptest is a dev-dependency used by the library's unit tests; the bin
 // target's test build links dev-deps too. Acknowledge it so
@@ -34,7 +34,7 @@ use thd75_repl::aprintln;
 
 use aprs_is::{IgateMessaging, LoginState};
 use clap::{Parser, ValueEnum};
-use dstar_gateway_core::{Module, RoutingCallsign};
+use dstar_gateway_core::RoutingCallsign;
 use kenwood_thd75::LinkDiagnosis;
 use kenwood_thd75::memory::{
     MCP_D75_SCHEMA_FIRMWARE, MCP_D75_SCHEMA_FIRMWARE_IDENTITIES, is_supported_mcp_d75_schema_target,
@@ -47,13 +47,20 @@ use kenwood_thd75::{
     DigipeaterConfig, DirectMessageAddressee, IGateRfLocality, IGateToRfConfig, MessageText,
     ObjectReport, PositionReport, ReportState, StatusText,
 };
-use kenwood_thd75::{DstarGateway, PersistentMmdvm};
-use kenwood_thd75::{FirmwareProfile, Radio};
+use kenwood_thd75::{DstarGateway, FirmwareProfile, PersistentMmdvm, Radio};
+use mmdvm::core::{ModemMode, ModemStatus};
 use mmdvm::dstar::DstarModemConfig;
 
+mod backup;
+mod cat_monitor;
+mod channel;
 mod commands;
+mod journal;
 #[cfg(test)]
 mod process_tests;
+mod profile;
+#[cfg(test)]
+mod programming_script;
 mod transport;
 
 static PROCESS_SIGNAL_EXIT_CODE: AtomicI32 = AtomicI32::new(0);
@@ -114,11 +121,24 @@ impl LogLevel {
     }
 }
 
-/// Subcommands that bypass the interactive REPL entirely.
-///
-/// `check` runs the sample output self-check and exits without opening a radio.
+/// Offline commands that run before radio discovery and script loading.
 #[derive(clap::Subcommand, Debug)]
 enum Subcommand {
+    /// Compare backups, preview settings or find regular channels offline.
+    #[command(subcommand)]
+    Backup(backup::Command),
+
+    /// Manage local operating profiles before radio discovery.
+    ///
+    /// Use list, fields, inspect NAME, import NAME IMAGE [FIELD...],
+    /// diff NAME IMAGE, compare NAME NAME, or journal.
+    /// Select home, mobile, travel or emergency.
+    Profile {
+        /// Offline operation and arguments, for example import home saved.d75.
+        #[arg(required = true)]
+        operation: Vec<String>,
+    },
+
     /// Run the accessibility output self-check and print a report.
     ///
     /// Evaluates eight line rules on named sample strings and identifies six
@@ -614,6 +634,31 @@ fn configure_process_options(cli: &Cli) -> bool {
     in_script_mode
 }
 
+fn run_offline(cli: &Cli, command: &Subcommand) -> AppResult<()> {
+    match command {
+        Subcommand::Backup(_) | Subcommand::Profile { .. }
+            if cli.script.is_some()
+                || cli.diagnose
+                || cli.exit_terminal_mode
+                || cli.set_gateway_off =>
+        {
+            Err("Use backup or profile separately from scripts and radio operations.".into())
+        }
+        Subcommand::Backup(action) => action.run(),
+        Subcommand::Profile { operation } => {
+            let args = operation.iter().map(String::as_str).collect::<Vec<_>>();
+            profile::offline(&args)
+        }
+        Subcommand::Check => {
+            if thd75_repl::check::run() == 0 {
+                Ok(())
+            } else {
+                Err("sample output failed the evaluated accessibility rules".into())
+            }
+        }
+    }
+}
+
 fn run_main() -> AppResult<()> {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -626,16 +671,8 @@ fn run_main() -> AppResult<()> {
 
     let in_script_mode = configure_process_options(&cli);
 
-    // Subcommands bypass the REPL loop entirely. `check` runs a
-    // hardware-free accessibility self-check and exits.
-    if matches!(&cli.command_mode, Some(Subcommand::Check)) {
-        let status = thd75_repl::check::run();
-        let result = if status == 0 {
-            Ok(())
-        } else {
-            Err("sample output failed the evaluated accessibility rules".into())
-        };
-        return finish_output(result);
+    if let Some(command) = &cli.command_mode {
+        return finish_output(run_offline(&cli, command));
     }
 
     let initial_command = (!cli.command.is_empty()).then(|| cli.command.join(" "));
@@ -644,13 +681,15 @@ fn run_main() -> AppResult<()> {
         .as_deref()
         .map(thd75_repl::script::Script::from_path)
         .transpose()?;
-    if let Some(command) = initial_command.as_deref() {
-        preflight_startup_command(command)?;
+    let mut terminal_check = false;
+    for command in initial_command
+        .iter()
+        .chain(script.iter().flat_map(thd75_repl::script::Script::commands))
+    {
+        terminal_check |= preflight_startup_command(command)?;
     }
-    if let Some(script) = &script {
-        for command in script.commands() {
-            preflight_startup_command(command)?;
-        }
+    if terminal_check && (cli.exit_terminal_mode || cli.set_gateway_off) {
+        return Err(DstarStartError::ConflictingExit.into());
     }
 
     // Configure logging before anything else so the file captures
@@ -678,7 +717,7 @@ fn run_main() -> AppResult<()> {
         let mock = thd75_repl::mock_scenarios::build(scenario).ok_or_else(|| {
             format!(
                 "Unknown mock scenario: {scenario}. Known: simple, empty, startup, \
-                 mmdvm, mmdvm_takeover, diagnose, aprs."
+                 mmdvm, mmdvm_takeover, dstar, dstar_foreign, diagnose, monitor, battery, aprs."
             )
         })?;
         let rt = tokio::runtime::Runtime::new()?;
@@ -738,6 +777,7 @@ fn run_main() -> AppResult<()> {
                 initial_command,
                 script,
                 script_mode: in_script_mode,
+                terminal_check,
                 exit_terminal_mode: cli.exit_terminal_mode,
             },
         ),
@@ -895,8 +935,7 @@ enum ReplState {
     Aprs(Box<AprsClient<EitherTransport>>),
 }
 
-/// Catchable process signals routed to the one operation that currently owns
-/// a partially applied persistent radio change.
+/// Catchable signals routed to the active radio operation during cleanup.
 #[derive(Copy, Clone, Debug)]
 enum ProcessSignal {
     Interrupt,
@@ -922,7 +961,7 @@ impl ProcessSignal {
     }
 }
 
-/// Process-lifetime signal owner with a scoped route for critical MCP work.
+/// Process-lifetime signal owner with scoped routes for MCP and CAT monitoring.
 ///
 /// Tokio retains ownership of an OS signal after the first listener is
 /// installed. Keeping these listeners alive for the whole REPL prevents a
@@ -934,8 +973,15 @@ struct ProcessSignalRouter {
     interrupt_installed: std::sync::atomic::AtomicBool,
 }
 
-type CriticalSignalSlot =
-    std::sync::Arc<std::sync::Mutex<Option<tokio::sync::mpsc::Sender<ProcessSignal>>>>;
+type CriticalSignalSlot = std::sync::Arc<std::sync::Mutex<Option<SignalRoute>>>;
+
+/// Monitor interrupts return to the prompt. A separate channel keeps a
+/// concurrent termination or hangup available through setting restoration.
+#[derive(Debug)]
+struct SignalRoute {
+    sender: tokio::sync::mpsc::Sender<ProcessSignal>,
+    monitor_stop: Option<tokio::sync::mpsc::Sender<()>>,
+}
 
 #[derive(Debug)]
 enum SignalError {
@@ -991,6 +1037,13 @@ impl ProcessSignalRouter {
     }
 
     fn begin_critical(&self) -> Result<CriticalSignalGuard, SignalError> {
+        self.begin_operation(None)
+    }
+
+    fn begin_operation(
+        &self,
+        monitor_stop: Option<tokio::sync::mpsc::Sender<()>>,
+    ) -> Result<CriticalSignalGuard, SignalError> {
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
         let mut slot = self
             .critical_slot
@@ -999,7 +1052,10 @@ impl ProcessSignalRouter {
         if slot.is_some() {
             return Err(SignalError::OperationActive);
         }
-        *slot = Some(sender.clone());
+        *slot = Some(SignalRoute {
+            sender: sender.clone(),
+            monitor_stop,
+        });
         drop(slot);
 
         if self
@@ -1012,7 +1068,7 @@ impl ProcessSignalRouter {
             if let Ok(mut slot) = self.critical_slot.lock()
                 && slot
                     .as_ref()
-                    .is_some_and(|active| active.same_channel(&sender))
+                    .is_some_and(|active| active.sender.same_channel(&sender))
             {
                 drop(slot.take());
             }
@@ -1034,6 +1090,28 @@ struct CriticalSignalGuard {
 }
 
 impl CriticalSignalGuard {
+    /// Keep the command, signal and output errors. An uncertain binary exit
+    /// ends the session before another command can reach the radio.
+    fn finish_programming(
+        self,
+        radio: &Radio<impl kenwood_transport::Transport>,
+        result: AppResult<()>,
+    ) -> AppResult<()> {
+        let signal = self.finish().map_err(Into::into);
+        if radio.cat_recovery_required() {
+            aprintln!("Warning: Radio state requires recovery. Ending the session.");
+            let result = result.and(Err("Inspect the radio before reconnecting.".into()));
+            return finish_output(finish_with_cleanup(result, signal));
+        }
+        if signal.is_err() {
+            return finish_output(finish_with_cleanup(result, signal));
+        }
+        if let Err(error) = result {
+            aprintln!("{}", thd75_repl::output::error(error));
+        }
+        finish_output(Ok(()))
+    }
+
     async fn recv(&mut self) -> Result<ProcessSignal, SignalError> {
         self.receiver.recv().await.ok_or(SignalError::RouterStopped)
     }
@@ -1078,9 +1156,15 @@ fn route_process_signal(signal: ProcessSignal, critical_slot: &CriticalSignalSlo
         .lock()
         .ok()
         .and_then(|slot| {
-            slot.as_ref().map(|sender| {
+            slot.as_ref().map(|route| {
+                if matches!(signal, ProcessSignal::Interrupt)
+                    && let Some(stop) = &route.monitor_stop
+                {
+                    let _stopped = stop.try_send(());
+                    return true;
+                }
                 let delivered = matches!(
-                    sender.try_send(signal),
+                    route.sender.try_send(signal),
                     Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_))
                 );
                 if delivered {
@@ -1201,6 +1285,7 @@ struct ReplOptions {
     initial_command: Option<String>,
     script: Option<thd75_repl::script::Script>,
     script_mode: bool,
+    terminal_check: bool,
     exit_terminal_mode: bool,
 }
 
@@ -1211,20 +1296,21 @@ struct ReplOptions {
               and handles command input, recovery and explicit shutdown in the same state match."
 )]
 async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult<()> {
+    let mut editors = editors(&transport);
     let ReplOptions {
         endpoint_interface,
         initial_command,
         script,
         script_mode: in_script_mode,
+        terminal_check,
         exit_terminal_mode,
     } = options;
 
     let mut radio = Radio::new(transport);
 
-    // Install one process-lifetime signal owner before any radio I/O. Scoped
-    // MCP transitions subscribe to it; outside those transitions, TERM/HUP
-    // retain their normal process-termination behavior.
-    let _process_signals = match ProcessSignalRouter::install() {
+    // Route signals during CAT monitoring and MCP transitions. Outside
+    // these operations, TERM and HUP retain their process-exit behavior.
+    let process_signals = match ProcessSignalRouter::install() {
         Ok(signals) => signals,
         Err(error) => {
             return finish_with_cleanup(
@@ -1238,11 +1324,23 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
     // the bounded packet-mode fallback still cannot prove CAT, retain this
     // exact transport owner long enough to distinguish persistent MMDVM from
     // an unresponsive link.
-    let cat_ready = match radio.prepare_cat_or_retain_for_diagnosis().await {
-        Ok(()) => true,
-        Err(error) => {
-            tracing::debug!(%error, "CAT preparation failed; checking for a persistent binary owner");
-            false
+    let cat_ready = if terminal_check {
+        // A scripted modem check must never run the packet-mode exit
+        // preamble. A responding CAT endpoint is the wrong interface.
+        if radio.identify().await.is_ok() {
+            return finish_with_cleanup(
+                Err(DstarStartError::RequiresTerminal.into()),
+                radio.disconnect().await.map_err(Into::into),
+            );
+        }
+        false
+    } else {
+        match radio.prepare_cat_or_retain_for_diagnosis().await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::debug!(%error, "CAT preparation failed; checking for a persistent binary owner");
+                false
+            }
         }
     };
 
@@ -1315,9 +1413,7 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
                 // Reflector Terminal from Access Point mode.
                 aprintln!("Radio is in DV Gateway/MMDVM mode.");
                 aprintln!("CAT commands like freq, mode, and status do not work in this mode.");
-                aprintln!(
-                    "Kenwood D-STAR initialization is unavailable: no verified wire profile."
-                );
+                aprintln!("Use dstar start MYCALL to check the TH-D75 Terminal modem.");
                 aprintln!("Set Menu No. 650 to Off, then restart or use --exit-terminal-mode.");
                 ReplState::Mmdvm(Box::new(radio))
             }
@@ -1520,14 +1616,19 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
                 continue;
             }
             "dstar" => {
-                let result = if parts.get(1) == Some(&"start") {
-                    preflight_dstar_start(parts.get(2..).unwrap_or(&[]))
-                } else {
-                    Err(DstarStartError::Usage)
+                let config = match parse_dstar_command(&parts) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        aprintln!("Error: {error}");
+                        continue;
+                    }
                 };
-                if let Err(error) = result {
-                    aprintln!("Error: {error}");
-                }
+                let ReplState::Mmdvm(radio) = state else {
+                    aprintln!("Error: {}", DstarStartError::RequiresTerminal);
+                    continue;
+                };
+                let radio = check_dstar_modem(*radio, config, &process_signals).await?;
+                state = ReplState::Mmdvm(Box::new(radio));
                 continue;
             }
             _ => {}
@@ -1535,19 +1636,24 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
 
         // An MMDVM-ready owner has positive binary framing proof, not CAT
         // ownership. Keep ordinary radio and APRS commands away from it.
-        if matches!(&state, ReplState::Mmdvm(_)) && cmd != "dstar" {
+        if matches!(&state, ReplState::Mmdvm(_)) {
             aprintln!("{}", LinkDiagnosis::MmdvmMode.guidance());
             aprintln!("Restart with --exit-terminal-mode to return to CAT control.");
-            aprintln!(
-                "D-STAR startup is unavailable for the unverified Kenwood configuration profile."
-            );
             continue;
         }
 
         // Mode-specific dispatch.
         state = match state {
             ReplState::Cat(mut radio) => {
-                if let Err(error) = dispatch_cat(&mut radio, &cmd, &parts, endpoint_interface).await
+                if let Err(error) = dispatch_cat(
+                    &mut radio,
+                    &cmd,
+                    &parts,
+                    endpoint_interface,
+                    &process_signals,
+                    &mut editors,
+                )
+                .await
                 {
                     return finish_with_cleanup(
                         Err(error),
@@ -1650,6 +1756,27 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
 // CAT mode dispatch
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct Editors {
+    tuning: journal::Journal,
+    channels: channel::Editor,
+    profiles: profile::Editor,
+}
+
+fn editors(transport: &EitherTransport) -> Editors {
+    #[cfg(feature = "testing")]
+    if matches!(transport, EitherTransport::Mock(_)) {
+        return Editors {
+            tuning: journal::Journal::simulated(),
+            channels: channel::Editor::simulated(),
+            profiles: profile::Editor::simulated(),
+        };
+    }
+    #[cfg(not(feature = "testing"))]
+    let _ = transport;
+    Editors::default()
+}
+
 /// Dispatch a command in CAT mode to the appropriate handler function.
 #[expect(
     clippy::cognitive_complexity,
@@ -1662,7 +1789,14 @@ async fn dispatch_cat(
     cmd: &str,
     parts: &[&str],
     interface: transport::EndpointInterface,
+    signals: &ProcessSignalRouter,
+    editors: &mut Editors,
 ) -> AppResult<()> {
+    let Editors {
+        tuning,
+        channels,
+        profiles,
+    } = editors;
     let args = parts.get(1..).unwrap_or(&[]);
     match cmd {
         "id" | "identify" => commands::identify(radio).await,
@@ -1682,11 +1816,30 @@ async fn dispatch_cat(
         "step" => commands::step_size(radio, args).await,
         "up" => commands::step_up(radio, args).await,
         "down" => commands::step_down(radio, args).await,
+        "channel" if !matches!(args, [slot] if slot.parse::<u16>().is_ok()) => {
+            channels.run(radio, args, signals).await?;
+        }
         "channel" | "ch" => commands::channel(radio, args).await,
         "channels" => commands::channels(radio, args).await,
-        "tune" => commands::tune(radio, args).await,
+        "profile" => profiles.run(radio, args, signals).await?,
+        "tune"
+            if matches!(args, [_, _, method] if method.eq_ignore_ascii_case("dv-mcp") || method.eq_ignore_ascii_case("direct"))
+                || matches!(args, [action] if action.eq_ignore_ascii_case("restore")) =>
+        {
+            let guard = signals.begin_critical()?;
+            commands::tune(radio, args, tuning).await;
+            let completed = if radio.cat_recovery_required() {
+                Err("Check the radio and the saved mode before reconnecting.".into())
+            } else {
+                Ok(())
+            };
+            finish_with_cleanup(completed, guard.finish().map_err(Into::into))?;
+        }
+        "tune" => commands::tune(radio, args, tuning).await,
         "recall" => commands::recall(radio, args).await,
         "meter" | "smeter" => commands::smeter(radio, args).await,
+        "health" => cat_monitor::diagnostics(radio, args, signals).await?,
+        "monitor" => cat_monitor::run(radio, args, signals).await?,
         "vfo" => commands::vfo(radio, args).await,
         "clock" | "time" => commands::clock(radio).await,
         "gps" => commands::gps(radio, args).await,
@@ -1854,6 +2007,7 @@ async fn dispatch_aprs(
             Ok(None) => aprintln!("No APRS activity."),
             Err(e) => return Err(e.into()),
         },
+        "monitor" if parts.len() != 1 => aprintln!("Usage: monitor"),
         "monitor" => {
             aprintln!("Monitoring APRS. Press Ctrl-C to stop.");
             run_aprs_monitor(client).await?;
@@ -2817,7 +2971,7 @@ impl std::fmt::Display for GatewayTargetError {
 impl std::error::Error for GatewayTargetError {}
 
 /// Validate all D-STAR startup input before any radio operation can occur.
-fn parse_dstar_start(args: &[&str]) -> Result<(), DstarStartError> {
+fn parse_dstar_start(args: &[&str]) -> Result<DstarModemConfig, DstarStartError> {
     let Some(raw_callsign) = args.first() else {
         return Err(DstarStartError::Usage);
     };
@@ -2825,42 +2979,36 @@ fn parse_dstar_start(args: &[&str]) -> Result<(), DstarStartError> {
         return Err(DstarStartError::Usage);
     }
 
-    // Callsigns are upper-case on D-STAR headers and DPlus authentication.
+    // Validate the station identity even though the check sends no voice.
     let callsign = raw_callsign.to_ascii_uppercase();
     let modem_config = DstarModemConfig::new(&callsign).map_err(DstarStartError::Identity)?;
     let _routing =
         RoutingCallsign::try_from(modem_config.callsign()).map_err(DstarStartError::Routing)?;
-    let _link = args
-        .get(1)
-        .map(|reflector| reflector.to_ascii_uppercase())
-        .as_deref()
-        .map(parse_link_arg)
-        .transpose()?;
-
-    Ok(())
+    if args.len() == 2 {
+        return Err(DstarStartError::ReflectorUnsupported);
+    }
+    Ok(modem_config.without_automatic_echo())
 }
 
-/// Reject an unsupported Kenwood modem profile before discovery or radio I/O.
-fn preflight_dstar_start(args: &[&str]) -> Result<(), DstarStartError> {
-    parse_dstar_start(args)?;
-    let _configuration = DstarGateway::<EitherTransport, PersistentMmdvm>::wire_configuration()
-        .map_err(DstarStartError::Configuration)?;
-    Err(DstarStartError::RuntimeUnavailable)
+/// Use the same grammar for interactive input and startup validation.
+fn parse_dstar_command(parts: &[&str]) -> Result<DstarModemConfig, DstarStartError> {
+    match parts {
+        [_, action, args @ ..] if action.eq_ignore_ascii_case("start") => parse_dstar_start(args),
+        _ => Err(DstarStartError::Usage),
+    }
 }
 
-/// Check known unsupported startup operations before opening a connection.
-fn preflight_startup_command(command: &str) -> Result<(), DstarStartError> {
+/// Return whether this command needs a persistent binary connection.
+fn preflight_startup_command(command: &str) -> Result<bool, DstarStartError> {
     let parts: Vec<_> = command.split_whitespace().collect();
     if parts
         .first()
         .is_some_and(|word| word.eq_ignore_ascii_case("dstar"))
-        && parts
-            .get(1)
-            .is_some_and(|word| word.eq_ignore_ascii_case("start"))
     {
-        preflight_dstar_start(parts.get(2..).unwrap_or(&[]))?;
+        let _config = parse_dstar_command(&parts)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 #[derive(Debug)]
@@ -2868,22 +3016,26 @@ enum DstarStartError {
     Usage,
     Identity(mmdvm::dstar::DstarConfigError),
     Routing(dstar_gateway_core::TypeError),
-    ReflectorSyntax,
-    ReflectorName(dstar_gateway_core::hosts::HostNameError),
-    Configuration(mmdvm::ConfigurationError),
-    RuntimeUnavailable,
+    ReflectorUnsupported,
+    RequiresTerminal,
+    ConflictingExit,
 }
 
 impl std::fmt::Display for DstarStartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Usage => f.write_str("usage: dstar start <callsign> [reflector]"),
+            Self::Usage => f.write_str("usage: dstar start <callsign>"),
             Self::Identity(error) => write!(f, "invalid station callsign: {error}"),
-            Self::Routing(error) => write!(f, "invalid routing identity or module: {error}"),
-            Self::ReflectorSyntax => f.write_str("invalid reflector; use REF030C or B:REF030C"),
-            Self::ReflectorName(error) => write!(f, "invalid reflector name: {error}"),
-            Self::Configuration(error) => write!(f, "D-STAR startup unavailable: {error}"),
-            Self::RuntimeUnavailable => f.write_str("this binary has no Kenwood D-STAR runtime"),
+            Self::Routing(error) => write!(f, "invalid routing identity: {error}"),
+            Self::ReflectorUnsupported => f.write_str(
+                "reflector links are unsupported. Use dstar start <callsign> for a modem check.",
+            ),
+            Self::RequiresTerminal => {
+                f.write_str("dstar start requires an existing TH-D75 Terminal connection.")
+            }
+            Self::ConflictingExit => {
+                f.write_str("run the modem check separately from a gateway exit.")
+            }
         }
     }
 }
@@ -2893,47 +3045,93 @@ impl std::error::Error for DstarStartError {
         match self {
             Self::Identity(error) => Some(error),
             Self::Routing(error) => Some(error),
-            Self::ReflectorName(error) => Some(error),
-            Self::Configuration(error) => Some(error),
-            Self::Usage | Self::ReflectorSyntax | Self::RuntimeUnavailable => None,
+            Self::Usage
+            | Self::ReflectorUnsupported
+            | Self::RequiresTerminal
+            | Self::ConflictingExit => None,
         }
     }
 }
 
-/// Validate reflector routing identity and optional local-module prefix.
-fn parse_link_arg(s: &str) -> Result<(), DstarStartError> {
-    let (local_prefix, refl_str) = if let Some((left, right)) = s.split_once(':') {
-        (Some(left), right)
-    } else {
-        (None, s)
-    };
-    let name_end = refl_str
-        .len()
-        .checked_sub(1)
-        .ok_or(DstarStartError::ReflectorSyntax)?;
-    let name = refl_str
-        .get(..name_end)
-        .filter(|name| !name.is_empty())
-        .ok_or(DstarStartError::ReflectorSyntax)?;
-    let module = refl_str
-        .get(name_end..)
-        .and_then(|value| value.chars().next())
-        .ok_or(DstarStartError::ReflectorSyntax)?;
-    let _catalog_name =
-        dstar_gateway_core::hosts::HostName::new(name).map_err(DstarStartError::ReflectorName)?;
-    let _routing = RoutingCallsign::new(name).map_err(DstarStartError::Routing)?;
-    let _reflector_module = Module::try_from_char(module).map_err(DstarStartError::Routing)?;
-    if let Some(prefix) = local_prefix {
-        if prefix.len() != 1 {
-            return Err(DstarStartError::ReflectorSyntax);
-        }
-        let module = prefix
-            .chars()
-            .next()
-            .ok_or(DstarStartError::ReflectorSyntax)?;
-        let _local_module = Module::try_from_char(module).map_err(DstarStartError::Routing)?;
+/// The startup `GET_STATUS` reply can still be queued when `SET_MODE` completes.
+/// Consume one status before checking the next reported mode.
+async fn confirm_dstar_mode(
+    gateway: &mut DstarGateway<EitherTransport, PersistentMmdvm>,
+) -> AppResult<ModemStatus> {
+    let _initial = gateway.poll_status().await?;
+    let status = gateway.poll_status().await?;
+    if status.mode != ModemMode::Dstar {
+        return Err(format!(
+            "modem reported {} and did not confirm D-STAR mode",
+            status.mode
+        )
+        .into());
     }
-    Ok(())
+    Ok(status)
+}
+
+/// Run one bounded modem check, then retain the binary connection on success.
+///
+/// Signals are reported after the pending operation and shutdown complete.
+/// Any failure closes a recovered radio before returning to the caller.
+async fn check_dstar_modem(
+    radio: Radio<EitherTransport>,
+    config: DstarModemConfig,
+    signals: &ProcessSignalRouter,
+) -> AppResult<Radio<EitherTransport>> {
+    let critical = match signals.begin_critical() {
+        Ok(guard) => guard,
+        Err(error) => {
+            return finish_with_cleanup(
+                Err(error.into()),
+                radio.disconnect().await.map_err(Into::into),
+            );
+        }
+    };
+    let (radio, operation) = match DstarGateway::start_gateway_mode(radio, config).await {
+        Err(failure) => {
+            let (radio, error) = *failure;
+            (radio, Err(error.into()))
+        }
+        Ok(mut gateway) => {
+            let status = confirm_dstar_mode(&mut gateway).await;
+            match gateway.stop().await {
+                Ok(completed) => {
+                    let (radio, summary) = completed.into_parts();
+                    let stopped = match summary.dropped_frames() {
+                        Some(0) => Ok(()),
+                        Some(count) => {
+                            Err(format!("modem dropped {count} frames at shutdown").into())
+                        }
+                        None => Err("modem shutdown could not verify the frame count".into()),
+                    };
+                    (Some(radio), finish_with_cleanup(status, stopped))
+                }
+                Err(error) => (None, finish_with_cleanup(status, Err(error.into()))),
+            }
+        }
+    };
+    let result = finish_with_cleanup(operation, critical.finish().map_err(Into::into));
+    match result {
+        Ok(status) => {
+            let radio = radio.ok_or("modem shutdown lost the connection")?;
+            aprintln!(
+                "TH-D75 modem check complete. Mode {}, transmit {}, D-STAR slots {}.",
+                status.mode,
+                if status.tx() { "active" } else { "idle" },
+                status.dstar_space
+            );
+            aprintln!("Modem stopped. The binary connection remains open.");
+            Ok(radio)
+        }
+        Err(error) => {
+            let cleanup = match radio {
+                Some(radio) => radio.disconnect().await.map_err(Into::into),
+                None => Ok(()),
+            };
+            finish_with_cleanup(Err(error), cleanup)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3016,9 +3214,21 @@ mod dstar_start_tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn startup_uses_one_validated_identity_for_modem_and_network() -> TestResult {
-        parse_dstar_start(&["n0call", "ref030c"])?;
-        parse_dstar_start(&["n0call", "b:ref030c"])?;
+    fn startup_validates_the_modem_identity_and_disables_automatic_echo() -> TestResult {
+        let config = parse_dstar_start(&["n0call"])?;
+        assert_eq!(
+            config,
+            super::DstarModemConfig::new("N0CALL")?.without_automatic_echo()
+        );
+        for reflector in ["ref030c", "b:ref030c"] {
+            assert!(
+                matches!(
+                    parse_dstar_start(&["n0call", reflector]),
+                    Err(super::DstarStartError::ReflectorUnsupported)
+                ),
+                "a reflector would change the requested check"
+            );
+        }
         Ok(())
     }
 
@@ -3131,6 +3341,30 @@ mod gateway_off_tests {
         response.extend_from_slice(&[b'W', page_hi, page_lo, 0, 0]);
         response.extend_from_slice(data);
         response
+    }
+
+    #[tokio::test]
+    async fn monitor_interrupt_returns_to_prompt_but_termination_requests_exit() -> TestResult {
+        let _test_lock = SIGNAL_TEST_LOCK.lock().await;
+        PROCESS_SIGNAL_EXIT_CODE.store(0, Ordering::Release);
+        let signals = ProcessSignalRouter::disconnected_for_test();
+        let (stop, mut interruptions) = tokio::sync::mpsc::channel(1);
+        let guard = signals.begin_operation(Some(stop))?;
+        route_process_signal(ProcessSignal::Interrupt, &signals.critical_slot);
+        assert_eq!(interruptions.try_recv(), Ok(()));
+        assert_eq!(PROCESS_SIGNAL_EXIT_CODE.load(Ordering::Acquire), 0);
+        route_process_signal(ProcessSignal::Terminate, &signals.critical_slot);
+        let finished = guard.finish();
+        let exit_code = PROCESS_SIGNAL_EXIT_CODE.swap(0, Ordering::AcqRel);
+        assert!(
+            matches!(
+                finished,
+                Err(super::SignalError::Received(ProcessSignal::Terminate))
+            ),
+            "{finished:?}"
+        );
+        assert_eq!(exit_code, 143);
+        Ok(())
     }
 
     #[tokio::test]

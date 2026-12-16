@@ -1,0 +1,6 @@
+health
+monitor 0
+monitor 1
+health
+freq
+quit

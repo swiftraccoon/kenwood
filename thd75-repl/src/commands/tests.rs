@@ -1,8 +1,8 @@
-//! Argument rejection through the actual CAT command handlers.
+//! Argument rejection and direct tuning through the CAT command handlers.
 
 use std::sync::{Arc, Mutex};
 
-use kenwood_transport::TransportError;
+use kenwood_transport::{MockTransport, TransportError};
 
 use super::*;
 
@@ -76,7 +76,12 @@ async fn invalid_supplied_bands_never_fall_back_to_a_radio_exchange() -> TestRes
     step_size(&mut radio, &["invalid", "5"]).await;
     step_up(&mut radio, &["invalid"]).await;
     step_down(&mut radio, &["invalid"]).await;
-    tune(&mut radio, &["invalid", "146.520"]).await;
+    tune(
+        &mut radio,
+        &["invalid", "146.520"],
+        &mut Journal::simulated(),
+    )
+    .await;
     recall(&mut radio, &["invalid", "5"]).await;
 
     assert!(
@@ -86,6 +91,280 @@ async fn invalid_supplied_bands_never_fall_back_to_a_radio_exchange() -> TestRes
             .is_empty(),
         "an invalid supplied band must not cause any CAT write"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn tune_invalid_arguments_and_empty_restore_send_nothing() -> TestResult {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let mut radio = Radio::new(RecordingTransport {
+        writes: writes.clone(),
+    });
+    let mut saved = Journal::simulated();
+    for args in [
+        &[][..],
+        &["b"],
+        &["restore"],
+        &["restore", "extra"],
+        &["b", "145.245", "dirct"],
+        &["b", "145.245", "direct", "extra"],
+        &["b", "bad", "direct"],
+        &["invalid", "145.245", "direct"],
+        &["a", "145.245", "direct"],
+        &["b", "145.241", "direct"],
+        &["a", "223.040", "dv-mcp"],
+        &["b", "223.030", "dv-mcp"],
+        &["b", "223.040", "dv-mcp", "extra"],
+    ] {
+        tune(&mut radio, args, &mut saved).await;
+    }
+    assert!(saved.reviewed.is_none(), "unexpected direct tune receipt");
+    assert!(
+        writes
+            .lock()
+            .map_err(|_| "write record lock poisoned")?
+            .is_empty(),
+        "invalid tune and empty restore must not access the radio"
+    );
+    Ok(())
+}
+
+struct UsbScript(MockTransport);
+
+#[tokio::test]
+async fn gps_fix_combines_measured_sentences_before_the_settings_reply() -> TestResult {
+    let mut wire = String::new();
+    for body in [
+        "GPGGA,120000,0100.000,S,00200.000,W,1,08,1.0,12.5,M,1.0,M,,",
+        "GNRMC,120000,A,0100.000,S,00200.000,W,3.5,180,010126,,,A",
+    ] {
+        use std::fmt::Write as _;
+        let checksum = body.bytes().fold(0, |a, b| a ^ b);
+        write!(wire, "${body}*{checksum:02X}\r\n")?;
+    }
+    let mut mock = MockTransport::new();
+    mock.expect(b"GP\r", format!("{wire}GP 1,1\r").into_bytes());
+    let mut radio = Radio::new(UsbScript(mock));
+    let report = gps_fix(&mut radio).await?;
+    assert_eq!(
+        report,
+        "Latitude -1.00000, longitude -2.00000 degrees\nQuality 1, satellites 8\nAltitude 12.5 meters, speed 3.5 knots, course 180.0 degrees true"
+    );
+    radio.disconnect().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn gps_fix_preserves_disabled_output_and_distinguishes_void_reports() -> TestResult {
+    let mut mock = MockTransport::new();
+    mock.expect(b"GP\r", b"GP 1,0\r");
+    let body = "GPRMC,120000,V,,,,,,,010126,,,N";
+    let checksum = body.bytes().fold(0, |a, b| a ^ b);
+    mock.expect(
+        b"GP\r",
+        format!("${body}*{checksum:02X}\r\nGP 1,1\r").into_bytes(),
+    );
+    let mut radio = Radio::new(UsbScript(mock));
+    assert_eq!(gps_fix(&mut radio).await?, "GPS: on, PC output: off");
+    assert_eq!(
+        gps_fix(&mut radio).await?,
+        "GPS reports received. No position fix."
+    );
+    radio.disconnect().await?;
+    Ok(())
+}
+
+impl Transport for UsbScript {
+    fn uses_usb_serial(&self) -> bool {
+        true
+    }
+
+    async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        self.0.write(data).await
+    }
+
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+        self.0.read(buf).await
+    }
+
+    async fn close(&mut self) -> Result<(), TransportError> {
+        self.0.assert_complete();
+        self.0.close().await
+    }
+}
+
+fn direct_settings(mock: &mut MockTransport) {
+    mock.expect(b"ID\r", b"ID TH-D75\r");
+    mock.expect(b"FV\r", b"FV 1.03.AZM\r");
+    mock.expect(b"AE\r", b"AE SYN00001,K01\r");
+    mock.expect(b"TN\r", b"TN 0,0\r");
+    mock.expect(b"PT\r", b"PT 0\r");
+    mock.expect(b"AI\r", b"AI 0\r");
+    mock.expect(b"IO\r", b"IO 0\r");
+}
+
+fn snapshot(mock: &mut MockTransport, hz: &str) {
+    direct_settings(mock);
+    mock.expect(b"DL\r", b"DL 1\r");
+    mock.expect(b"BC\r", b"BC 1\r");
+    mock.expect(b"VM 0\r", b"VM 0,3\r");
+    mock.expect(b"VM 1\r", b"VM 1,0\r");
+    mock.expect(b"MD 1\r", b"MD 1,0\r");
+    mock.expect(b"SF 1\r", b"SF 1,0\r");
+    mock.expect(b"FT\r", b"FT 0\r");
+    mock.expect(b"FQ 1\r", format!("FQ 1,{hz}\r").into_bytes());
+    mock.expect(
+        b"FO 1\r",
+        format!("FO 1,{hz},0003000000,0,0,0,0,0,0,0,0,0,0,2,08,08,000,0,CQCQCQ,0,00\r")
+            .into_bytes(),
+    );
+}
+
+fn change(mock: &mut MockTransport, from: &str, to: &str) {
+    snapshot(mock, from);
+    let frame = format!("FQ 1,{to}\r").into_bytes();
+    mock.expect(frame.as_slice(), frame.as_slice());
+    snapshot(mock, to);
+}
+
+#[tokio::test]
+async fn tune_a_retains_the_selected_dv_band_through_restore() -> TestResult {
+    let mut mock = MockTransport::new();
+    for (start, target) in [("0146900000", "0146905000"), ("0146905000", "0146900000")] {
+        for hz in [start, target] {
+            if hz == target {
+                let frame = format!("FQ 0,{target}\r").into_bytes();
+                mock.expect(frame.as_slice(), frame.as_slice());
+            }
+            direct_settings(&mut mock);
+            mock.expect(b"DL\r", b"DL 0\r");
+            mock.expect(b"BC\r", b"BC 0\r");
+            mock.expect(b"VM 1\r", b"VM 1,0\r");
+            mock.expect(b"VM 0\r", b"VM 0,0\r");
+            mock.expect(b"MD 0\r", b"MD 0,1\r");
+            mock.expect(b"SF 0\r", b"SF 0,0\r");
+            mock.expect(b"FT\r", b"FT 0\r");
+            mock.expect(b"FQ 0\r", format!("FQ 0,{hz}\r").into_bytes());
+            mock.expect(
+                b"FO 0\r",
+                format!("FO 0,{hz},0005000000,0,0,1,0,0,0,0,0,0,1,0,08,08,000,0,CQCQCQ,0,00\r")
+                    .into_bytes(),
+            );
+        }
+    }
+    let mut radio = Radio::new(UsbScript(mock));
+    let mut saved = Journal::simulated();
+    tune(&mut radio, &["a", "146.905", "direct"], &mut saved).await;
+    let receipt = saved
+        .reviewed
+        .as_ref()
+        .ok_or("missing Band A direct change")?;
+    assert_eq!(
+        receipt.tune,
+        Some((
+            Band::A,
+            Frequency::new(146_900_000),
+            Frequency::new(146_905_000)
+        ))
+    );
+    saved.reviewed = None;
+    tune(&mut radio, &["restore"], &mut saved).await;
+    tune(&mut radio, &["journal"], &mut saved).await;
+    tune(&mut radio, &["restore"], &mut saved).await;
+    assert!(
+        saved.reviewed.is_none(),
+        "Band A restore must consume the saved change"
+    );
+    assert!(!radio.cat_recovery_required(), "unexpected CAT exchange");
+    radio.disconnect().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn tune_requires_resolution_of_a_pending_change_and_retains_failed_restore() -> TestResult {
+    let mut mock = MockTransport::new();
+    change(&mut mock, "0145240000", "0145245000");
+    snapshot(&mut mock, "0145245000");
+    mock.expect(b"FQ 1,0145240000\r", b"N\r");
+    change(&mut mock, "0145245000", "0145240000");
+    let mut radio = Radio::new(UsbScript(mock));
+    let mut saved = Journal::simulated();
+    tune(&mut radio, &["b", "145.245", "direct"], &mut saved).await;
+    let first = saved
+        .reviewed
+        .clone()
+        .ok_or("expected a saved direct change")?;
+    assert_eq!(
+        first.tune,
+        Some((
+            Band::B,
+            Frequency::new(145_240_000),
+            Frequency::new(145_245_000)
+        ))
+    );
+    for args in [
+        &["b", "145.245", "direct"][..],
+        &["b", "145.250", "direct"],
+        &["restore"],
+    ] {
+        tune(&mut radio, args, &mut saved).await;
+        assert_eq!(
+            saved.reviewed.as_ref(),
+            Some(&first),
+            "lost saved change after {args:?}"
+        );
+    }
+    tune(&mut radio, &["restore"], &mut saved).await;
+    assert!(
+        saved.reviewed.is_none(),
+        "successful restore must consume the saved change"
+    );
+    assert!(!radio.cat_recovery_required(), "unexpected CAT exchange");
+    radio.disconnect().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn tune_steps_by_default_and_accepts_existing_journal_before_another_direct_write()
+-> TestResult {
+    let mut mock = MockTransport::new();
+    change(&mut mock, "0145240000", "0145245000");
+    mock.expect(b"BC\r", b"BC 1\r");
+    mock.expect(b"VM 1\r", b"VM 1,0\r");
+    mock.expect(b"FQ 1\r", b"FQ 1,0145245000\r");
+    mock.expect(b"SF 1\r", b"SF 1,0\r");
+    mock.expect(b"UP\r", b"UP\r");
+    mock.expect(b"FQ 1\r", b"FQ 1,0145250000\r");
+    change(&mut mock, "0145250000", "0145255000");
+    let mut radio = Radio::new(UsbScript(mock));
+    let mut saved = Journal::simulated();
+    tune(&mut radio, &["b", "145.245", "direct"], &mut saved).await;
+    tune(&mut radio, &["b", "145.250"], &mut saved).await;
+    let first = saved
+        .reviewed
+        .as_ref()
+        .ok_or("stepping cleared the direct change")?;
+    assert_eq!(
+        first.tune.map(|tune| tune.2),
+        Some(Frequency::new(145_245_000))
+    );
+    tune(&mut radio, &["accept"], &mut saved).await;
+    tune(&mut radio, &["B", "145.255", "DIRECT"], &mut saved).await;
+    let latest = saved
+        .reviewed
+        .as_ref()
+        .ok_or("expected a new saved change")?;
+    assert_eq!(
+        latest.tune,
+        Some((
+            Band::B,
+            Frequency::new(145_250_000),
+            Frequency::new(145_255_000)
+        ))
+    );
+    tune(&mut radio, &["accept"], &mut saved).await;
+    assert!(!radio.cat_recovery_required(), "unexpected CAT exchange");
+    radio.disconnect().await?;
     Ok(())
 }
 

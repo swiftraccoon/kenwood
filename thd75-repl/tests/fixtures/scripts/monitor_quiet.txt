@@ -1,0 +1,4 @@
+quiet
+monitor 1
+freq
+quit

@@ -11,6 +11,7 @@ use aprs_is as _;
 use clap as _;
 use dirs_next as _;
 use dstar_gateway_core as _;
+use kenwood_schema as _;
 use kenwood_thd75 as _;
 use kenwood_transport as _;
 use mmdvm as _;

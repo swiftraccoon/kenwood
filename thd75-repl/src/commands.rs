@@ -11,7 +11,9 @@
 //! destination is not a reflector acknowledgement. These software rules carry
 //! no accessibility certification or hardware-compatibility claim.
 
+use crate::journal::Journal;
 use kenwood_thd75::Radio;
+use kenwood_thd75::recovery::RecoveryKind;
 use kenwood_thd75::types::{
     Band, BandMode, DstarCallsign, DstarSuffix, Frequency, GpsSettings, Module, OperatingMode,
     ReflectorCallsign, RegularChannel, UsbAudioOutput,
@@ -453,24 +455,47 @@ pub(crate) async fn step_down<T: Transport>(radio: &mut Radio<T>, args: &[&str])
 // Tuning
 // ---------------------------------------------------------------------------
 
-/// Parse a direct-frequency request and report the current frequency.
-///
-/// Step-tune a band's VFO with individually verified UP/DW steps.
-/// Args: `<a|b> <mhz>`. Direct FO/FQ frequency writes remain quarantined.
-pub(crate) async fn tune<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
-    if args.len() < 2 {
-        aprintln!("Usage: tune <a or b> <frequency in megahertz>");
-        aprintln!("Example: tune a 146.520");
-        return;
-    }
+enum DirectMethod {
+    Cat,
+    DvMcp,
+}
+
+/// Step by default. Journal a direct change before the first setting write.
+pub(crate) async fn tune<T: Transport>(radio: &mut Radio<T>, args: &[&str], journal: &mut Journal) {
+    let kind = RecoveryKind::DirectTune;
+    let (freq_str, method) = match args {
+        [action] => {
+            let result = match action.to_ascii_lowercase().as_str() {
+                "restore" => journal.restore(kind, radio).await,
+                "accept" => journal.accept(kind),
+                "journal" => journal.review(kind),
+                _ => Err("Use tune journal, tune restore or tune accept.".into()),
+            };
+            if let Err(error) = result {
+                aprintln!("{}", thd75_repl::output::error(error));
+            }
+            return;
+        }
+        [_, frequency] => (*frequency, None),
+        [_, frequency, method] if method.eq_ignore_ascii_case("direct") => {
+            (*frequency, Some(DirectMethod::Cat))
+        }
+        [band, frequency, method]
+            if band.eq_ignore_ascii_case("b") && method.eq_ignore_ascii_case("dv-mcp") =>
+        {
+            (*frequency, Some(DirectMethod::DvMcp))
+        }
+        _ => {
+            aprintln!(
+                "Use tune <a or b> <megahertz> [direct], tune b <megahertz> dv-mcp or tune restore."
+            );
+            return;
+        }
+    };
 
     let Some(band) = parse_band(args.first()) else {
         return;
     };
-    let Some(&freq_str) = args.get(1) else {
-        return;
-    };
-
     let target = match Frequency::from_mhz_str(freq_str) {
         Ok(target) => target,
         Err(e) => {
@@ -478,6 +503,44 @@ pub(crate) async fn tune<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
             return;
         }
     };
+
+    if let Some(method) = method {
+        let file = match journal.file(kind) {
+            Ok(file) => file,
+            Err(error) => {
+                aprintln!("{}", thd75_repl::output::error(error));
+                return;
+            }
+        };
+        let result = match method {
+            DirectMethod::Cat => radio.direct_tune_journaled(band, target, &file).await,
+            DirectMethod::DvMcp => radio.direct_tune_223_journaled(target, &file).await,
+        };
+        match result {
+            Ok(receipt) if receipt.original().receive_frequency == receipt.target() => {
+                aprintln!(
+                    "Already tuned to {} on band {band}.",
+                    thd75_repl::output::freq_mhz(target)
+                );
+            }
+            Ok(_) => {
+                aprintln!(
+                    "Tuned band {band} to {}.",
+                    thd75_repl::output::freq_mhz(target)
+                );
+                if let Err(error) = journal.review(kind) {
+                    aprintln!("{}", thd75_repl::output::error(error));
+                }
+            }
+            Err(error) => {
+                aprintln!("{}", thd75_repl::output::error(error));
+                if file.path().exists() {
+                    aprintln!("Use tune journal to review the pending change.");
+                }
+            }
+        }
+        return;
+    }
 
     match radio.step_tune(band, target).await {
         Ok(landed) => aprintln!(
@@ -958,10 +1021,17 @@ pub(crate) async fn recall<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
 // GPS settings
 // ---------------------------------------------------------------------------
 
-/// Set GPS receiver and PC output settings. Args: `<on|off> <on|off>`.
-/// First argument controls the GPS receiver, second controls PC serial output.
+/// Read the latest measured fix or set the GPS receiver and PC output.
 pub(crate) async fn gps<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
-    if args.len() < 2 {
+    if args == ["fix"] {
+        match gps_fix(radio).await {
+            Ok(report) => aprintln!("{report}"),
+            Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+        }
+        return;
+    }
+    if args.len() != 2 {
+        aprintln!("Usage: gps fix");
         aprintln!("Usage: gps <on|off> <on|off>");
         aprintln!("  First argument: GPS receiver on or off");
         aprintln!("  Second argument: PC output on or off");
@@ -984,6 +1054,46 @@ pub(crate) async fn gps<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
         Ok(()) => aprintln!("{}", thd75_repl::output::gps_settings(settings)),
         Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
     }
+}
+
+/// Check GP and listen for up to two seconds without changing output routing.
+async fn gps_fix<T: Transport>(radio: &mut Radio<T>) -> Result<String, kenwood_thd75::Error> {
+    let reports = radio.gps_report_count();
+    let settings = radio.get_gps_settings().await?;
+    if !settings.enabled() || !settings.pc_output() {
+        return Ok(thd75_repl::output::gps_settings(settings));
+    }
+    if radio.gps_report_count() == reports {
+        let mut monitor = radio.monitor();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            let Ok(event) = tokio::time::timeout_at(deadline, monitor.next_event()).await else {
+                break;
+            };
+            let _event = event?;
+        }
+    }
+    let Some(fix) = radio.live_gps_fix() else {
+        return Ok(if radio.gps_report_count() == reports {
+            "No GPS reports. Check the PC output interface and GGA or RMC selection.".into()
+        } else {
+            "GPS reports received. No position fix.".into()
+        });
+    };
+    let quantity = |value: Option<f64>, unit: &str| {
+        value.map_or_else(|| "unknown".to_owned(), |v| format!("{v:.1} {unit}"))
+    };
+    let count = |value: Option<u8>| value.map_or_else(|| "unknown".to_owned(), |v| v.to_string());
+    Ok(format!(
+        "Latitude {:.5}, longitude {:.5} degrees\nQuality {}, satellites {}\nAltitude {}, speed {}, course {}",
+        fix.latitude_degrees(),
+        fix.longitude_degrees(),
+        count(fix.quality()),
+        count(fix.satellites()),
+        quantity(fix.altitude_meters(), "meters"),
+        quantity(fix.speed_knots(), "knots"),
+        quantity(fix.course_degrees(), "degrees true")
+    ))
 }
 
 // ---------------------------------------------------------------------------
