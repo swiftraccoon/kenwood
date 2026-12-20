@@ -1,16 +1,21 @@
-//! Sparse menu coverage and protocol-order tests using synthetic transports.
+//! Tests of the fields, the order of the pages and the traffic, with synthetic
+//! transports.
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use super::*;
+use crate::Radio;
 use crate::error::McpError;
+use crate::memory::configuration::fixture;
 use crate::memory::{
-    FieldDescriptor, MCP_D750_MENU_FIELDS, MenuValueError, PatchPlanner, SLOT_TERM, menu_field,
+    FieldDescriptor, MCP_D750_MENU_FIELDS, MenuValueError, NotRead, PatchPlanner, PatchSet,
+    menu_field,
 };
-use crate::protocol::mcp::{ACK, Header};
-use crate::{Radio, Region};
-use kenwood_schema::{CodecSpec, Endian, FieldCodec, FieldValue};
+use crate::protocol::mcp::{ACK, Header, PagePatch};
+use crate::radio::programming::PageReplacement;
+use crate::types::{Address, PROFILE_STRIDE};
+use kenwood_schema::{ChoiceError, CodecSpec, DecodedFieldValue, Endian, FieldCodec, FieldValue};
 use kenwood_transport::MockTransport;
 
 type TestError = Box<dyn std::error::Error>;
@@ -24,24 +29,51 @@ fn page(address: u32, len: usize) -> Result<Page, TestError> {
     Ok(Page::new(Address::new(address)?, len)?)
 }
 
-const fn cross_page_field(base: u32, per_slot: bool) -> MenuField {
+/// What was read of a radio: these pages, with these bytes.
+fn memory(pages: Vec<(Page, Vec<u8>)>) -> Result<Configuration, TestError> {
+    Ok(Configuration::from_pages(fixture::identity()?, pages)?)
+}
+
+/// The value of `selection` in `memory`.
+fn value(
+    memory: &Configuration,
+    selection: ScopedMenuField<'_>,
+) -> Result<DecodedFieldValue, SchemaError> {
+    memory.field(&selection.field().descriptor, selection.profile())
+}
+
+/// `memory` after `patches`.
+fn patched(memory: &Configuration, patches: &PatchSet) -> Result<Configuration, TestError> {
+    let mut changed = memory.clone();
+    patches.apply(&mut changed)?;
+    Ok(changed)
+}
+
+/// What `patches` do to each page that they name, a page that stays as it is
+/// included.
+fn exchanges(
+    memory: &Configuration,
+    patches: &PatchSet,
+) -> Result<Vec<PageReplacement>, TestError> {
+    let pages = patches.pages().iter().map(PagePatch::page);
+    Ok(memory.guarded_replacements(&patched(memory, patches)?, pages)?)
+}
+
+const fn cross_page_field(base: u32, stride: Option<u32>) -> MenuField {
     MenuField {
         menu: "test",
         enum_type: None,
-        descriptor: FieldDescriptor::with_terms(
-            "test.CrossPage",
+        descriptor: FieldDescriptor {
+            name: "test.CrossPage",
             base,
-            if per_slot { &[SLOT_TERM] } else { &[] },
-            match FieldCodec::new(CodecSpec::Unsigned {
+            stride,
+            codec: FieldCodec::constant(CodecSpec::Unsigned {
                 width: 4,
                 endian: Endian::Little,
                 min: 0,
                 max: 0xFFFF_FFFF,
-            }) {
-                Ok(codec) => codec,
-                Err(_) => unreachable!(),
-            },
-        ),
+            }),
+        },
         options: &[],
         allowed_values: &[],
         storage_transform: None,
@@ -73,50 +105,50 @@ fn queue_verified_write(mock: &mut MockTransport, replacement: &PageReplacement)
 }
 
 #[test]
-fn registry_scopes_require_explicit_slots_and_resolve_canonical_scalar_pages() -> TestResult {
+fn a_field_needs_a_profile_exactly_when_each_has_its_own_value() -> TestResult {
     let canonical: BTreeSet<_> = regions::menu_regions()
         .into_iter()
         .flat_map(Region::pages)
         .map(|page| (page.address().as_u32(), page.len()))
         .collect();
     for field in MCP_D750_MENU_FIELDS.iter().filter(|field| !field.is_blob) {
-        let scopes = if field.descriptor.is_per_slot() {
+        let scopes = if field.descriptor.is_per_profile() {
             assert!(
                 matches!(
                     ScopedMenuField::new(field, None),
-                    Err(SchemaError::SlotRequired { .. })
+                    Err(SchemaError::ProfileRequired { .. })
                 ),
                 "{} must not default to PM Off",
                 field.descriptor.name
             );
-            SlotIndex::all().map(Some).to_vec()
+            Profile::ALL.map(Some).to_vec()
         } else {
             assert!(
                 matches!(
-                    ScopedMenuField::new(field, Some(SlotIndex::new(0)?)),
-                    Err(SchemaError::UnexpectedSlot { .. })
+                    ScopedMenuField::new(field, Some(Profile::PmOff)),
+                    Err(SchemaError::UnexpectedProfile { .. })
                 ),
-                "{} must reject an irrelevant slot",
+                "{} must reject an irrelevant profile",
                 field.descriptor.name
             );
             vec![None]
         };
-        for slot in scopes {
-            let selection = ScopedMenuField::new(field, slot)?;
+        for profile in scopes {
+            let selection = ScopedMenuField::new(field, profile)?;
             assert_eq!(
                 selection.field(),
                 field,
                 "scope must retain the exact descriptor"
             );
             assert_eq!(
-                selection.slot(),
-                slot,
-                "scope must retain the explicit slot"
+                selection.profile(),
+                profile,
+                "scope must retain the profile"
             );
-            let pages = selection.pages()?;
+            let pages = selection.pages();
             let first = pages.first().ok_or("scalar field must occupy a page")?;
             let last = pages.last().ok_or("scalar field must occupy a page")?;
-            let start = field.descriptor.address(slot)?;
+            let start = field.descriptor.address(profile)?;
             let end = start.as_usize() + field.descriptor.codec.encoded_len();
             assert!(
                 first.region().contains(start),
@@ -151,26 +183,27 @@ fn registry_scopes_require_explicit_slots_and_resolve_canonical_scalar_pages() -
 }
 
 #[test]
-fn bitmap_slots_resolve_separate_read_only_spans() -> TestResult {
+fn each_profile_has_its_own_picture_pages() -> TestResult {
     let bitmap = field("radio.PoweronBitmap")?;
-    for slot in SlotIndex::all() {
-        let pages = ScopedMenuField::new(bitmap, Some(slot))?.pages()?;
+    for profile in Profile::ALL {
+        let pages = ScopedMenuField::new(bitmap, Some(profile))?.pages();
         assert_eq!(
             pages.len(),
             1_000,
-            "each explicit bitmap slot has 256,000 bytes"
+            "each profile's picture field has 256,000 bytes"
         );
-        let start = 393_216 + u32::from(slot.index()) * 256_000;
+        let start = 393_216 + u32::from(profile.index()) * 256_000;
         for (index, page) in pages.iter().enumerate() {
             assert_eq!(
                 page.address().as_u32(),
                 start + u32::try_from(index)? * 256,
-                "bitmap pages must stay in their own slot and transfer order"
+                "a picture's pages must stay in their profile and in transfer order"
             );
             assert_eq!(page.len(), 256, "bitmap transfer units are full pages");
-            assert!(
-                !regions::is_writable_page(*page),
-                "bitmap read coverage must not grant write authority"
+            assert_eq!(
+                regions::is_writable_page(*page),
+                index < 600,
+                "only the pages that hold the picture are writable"
             );
         }
     }
@@ -178,110 +211,57 @@ fn bitmap_slots_resolve_separate_read_only_spans() -> TestResult {
 }
 
 #[test]
-fn sparse_snapshots_reject_partial_duplicate_noncanonical_and_gap_coverage() -> TestResult {
+fn a_value_on_two_pages_needs_both() -> TestResult {
     let first = page(327_936, 256)?;
     let second = page(328_192, 256)?;
-    let field = cross_page_field(328_190, true);
-    let selection = ScopedMenuField::new(&field, Some(SlotIndex::new(0)?))?;
-    let partial = MenuFieldSnapshot::from_pages(vec![(first, vec![0; 256])])?;
-    assert!(
-        matches!(
-            partial.value(selection),
-            Err(SchemaError::SnapshotPageMissing {
-                address: 328_192,
-                len: 256,
-                ..
-            })
-        ),
-        "zero-filled decode storage must never stand in for an unread second page"
-    );
-    assert!(
-        partial.page(page(327_936, 128)?).is_none(),
-        "a captured whole page is not a separately captured fragment"
-    );
-    for len in [0, 255, 257] {
-        assert!(
-            matches!(MenuFieldSnapshot::from_pages(vec![(first, vec![0; len])]), Err(SchemaError::SnapshotPageLength { expected: 256, actual, .. }) if actual == len),
-            "captured bytes must fill the declared canonical page exactly"
-        );
-    }
-    assert!(
-        matches!(
-            MenuFieldSnapshot::from_pages(vec![
-                (first, vec![0; 256]),
-                (second, vec![0; 256]),
-                (first, vec![0; 256])
-            ]),
-            Err(SchemaError::DuplicateSnapshotPage { address: 327_936 })
-        ),
-        "even identical nonadjacent duplicate claims must be refused"
-    );
-    for (address, len) in [(48, 8), (512, 128), (513, 255), (327_680, 256)] {
-        assert!(
-            matches!(
-                MenuFieldSnapshot::from_pages(vec![(page(address, len)?, vec![0; len])]),
-                Err(SchemaError::SnapshotPageNotCanonical { .. })
-            ),
-            "unknown ranges and partial or shifted pages must not become coverage"
-        );
-    }
-    let gap = cross_page_field(46, false);
-    assert!(
-        matches!(
-            ScopedMenuField::new(&gap, None)?.pages(),
-            Err(SchemaError::SnapshotPageNotCanonical { address: 48, .. })
-        ),
-        "a descriptor crossing a transfer gap must fail before reading"
-    );
-    let complete =
-        MenuFieldSnapshot::from_pages(vec![(second, vec![2; 256]), (first, vec![1; 256])])?;
+    let field = cross_page_field(328_190, Some(PROFILE_STRIDE));
+    let selection = ScopedMenuField::new(&field, Some(Profile::PmOff))?;
+    let source = NotRead {
+        region: Region::new(328_190, 328_194)?,
+    };
     assert_eq!(
-        complete.pages().first().map(|(page, _)| *page),
-        Some(first),
-        "sparse input must be sorted without filling absent pages"
+        value(&memory(vec![(first, vec![0; 256])])?, selection),
+        Err(SchemaError::NotRead {
+            field: "test.CrossPage",
+            source,
+        }),
+        "the second page was not read"
     );
+    let both = memory(vec![(second, vec![2; 256]), (first, vec![1; 256])])?;
     assert_eq!(
-        complete.value(selection)?,
+        value(&both, selection)?,
         DecodedFieldValue::Unsigned(0x0202_0101),
-        "a scalar spanning two captured pages must decode in storage byte order"
-    );
-    let fragment = page(327_681, 255)?;
-    assert_eq!(
-        MenuFieldSnapshot::from_pages(vec![(fragment, vec![7; 255])])?.page(fragment),
-        Some(&[7; 255][..]),
-        "nonaligned canonical fragments must remain admissible"
+        "a scalar spanning two pages must decode in storage byte order"
     );
     Ok(())
 }
 
 #[test]
 fn planning_preserves_shared_bits_unrelated_pages_and_immutable_source() -> TestResult {
-    let slot = Some(SlotIndex::new(0)?);
+    let profile = Some(Profile::PmOff);
     let fm = field("radio.TxEqualizerFmNfm")?;
     let dv = field("radio.TxEqualizerDv")?;
-    let selected = ScopedMenuField::new(fm, slot)?;
-    let target = *selected
-        .pages()?
-        .first()
-        .ok_or("equalizer must occupy a page")?;
+    let selected = ScopedMenuField::new(fm, profile)?;
+    let pages = selected.pages();
+    let target = *pages.first().ok_or("equalizer must occupy a page")?;
     let other = page(8, 40)?;
-    let snapshot = MenuFieldSnapshot::from_pages(vec![
+    let snapshot = memory(vec![
         (target, vec![0xA5; target.len()]),
         (other, vec![0x5A; other.len()]),
     ])?;
     let original = snapshot.clone();
     let mut planner = PatchPlanner::new();
-    let _planned = planner.set_menu(fm, slot, FieldValue::Bool(true))?;
-    let _planned = planner.set_menu(dv, slot, FieldValue::Bool(false))?;
+    let _planned = planner.set_menu(fm, profile, FieldValue::Bool(true))?;
+    let _planned = planner.set_menu(dv, profile, FieldValue::Bool(false))?;
     let patches = planner.finish()?;
-    let changes = snapshot.plan_exchanges(&patches)?;
+    let changes = exchanges(&snapshot, &patches)?;
     assert_eq!(
         changes.len(),
         1,
         "shared-byte edits must merge into one whole-page exchange"
     );
     let change = changes.first().ok_or("merged change must exist")?;
-    let offset = fm.descriptor.address(slot)?.as_usize() - target.address().as_usize();
+    let offset = fm.descriptor.address(profile)?.as_usize() - target.address().as_usize();
     for (index, (&before, &after)) in change
         .expected()
         .iter()
@@ -298,23 +278,23 @@ fn planning_preserves_shared_bits_unrelated_pages_and_immutable_source() -> Test
             "only the two owned bits may change at byte {index}"
         );
     }
-    let preview = snapshot.patched(&patches)?;
+    let preview = patched(&snapshot, &patches)?;
     assert_eq!(
         snapshot, original,
         "planning and preview must never mutate their source snapshot"
     );
     assert_eq!(
-        preview.page(other),
-        original.page(other),
+        preview.bytes(other.region())?,
+        original.bytes(other.region())?,
         "preview must retain unrelated captured pages byte-for-byte"
     );
     assert_eq!(
-        preview.value(selected)?,
+        value(&preview, selected)?,
         DecodedFieldValue::Bool(true),
         "preview must decode the planned FM bit"
     );
     assert_eq!(
-        preview.value(ScopedMenuField::new(dv, slot)?)?,
+        value(&preview, ScopedMenuField::new(dv, profile)?)?,
         DecodedFieldValue::Bool(false),
         "preview must decode the independent DV bit"
     );
@@ -325,20 +305,21 @@ fn planning_preserves_shared_bits_unrelated_pages_and_immutable_source() -> Test
 fn unknown_stored_enum_is_readable_but_not_a_new_menu_choice() -> TestResult {
     let field = field("radio.RepeaterMode")?;
     let selection = ScopedMenuField::new(field, None)?;
-    let target = *selection
-        .pages()?
-        .first()
-        .ok_or("repeater mode must occupy a page")?;
-    let snapshot = MenuFieldSnapshot::from_pages(vec![(target, vec![255; target.len()])])?;
+    let pages = selection.pages();
+    let target = *pages.first().ok_or("repeater mode must occupy a page")?;
+    let snapshot = memory(vec![(target, vec![255; target.len()])])?;
     assert_eq!(
-        snapshot.value(selection)?,
+        value(&snapshot, selection)?,
         DecodedFieldValue::Unsigned(255),
         "unknown stored choices must survive diagnostic reads without a substituted default"
     );
     assert!(
         matches!(
             field.parse_value("255"),
-            Err(MenuValueError::Schema(SchemaError::DisallowedValue { .. }))
+            Err(MenuValueError::Schema(SchemaError::Choice {
+                source: ChoiceError::DisallowedValue { value: 255 },
+                ..
+            }))
         ),
         "readable unknown values must not bypass writable menu-domain admission"
     );
@@ -346,10 +327,10 @@ fn unknown_stored_enum_is_readable_but_not_a_new_menu_choice() -> TestResult {
 }
 
 #[tokio::test]
-async fn reading_cross_page_fields_deduplicates_and_orders_two_pm_slots() -> TestResult {
-    let field = cross_page_field(328_190, true);
-    let slot0 = ScopedMenuField::new(&field, Some(SlotIndex::new(0)?))?;
-    let slot1 = ScopedMenuField::new(&field, Some(SlotIndex::new(1)?))?;
+async fn reading_cross_page_fields_deduplicates_and_orders_two_profiles() -> TestResult {
+    let field = cross_page_field(328_190, Some(PROFILE_STRIDE));
+    let off = ScopedMenuField::new(&field, Some(Profile::PmOff))?;
+    let pm1 = ScopedMenuField::new(&field, Some(Profile::Pm1))?;
     let expected = [
         page(327_936, 256)?,
         page(328_192, 256)?,
@@ -369,24 +350,24 @@ async fn reading_cross_page_fields_deduplicates_and_orders_two_pm_slots() -> Tes
     let mut session = radio.enter_mcp().await?;
     let mut progress = Vec::new();
     let snapshot = session
-        .read_menu_snapshot(&[slot1, slot0, slot1, slot0], |event| progress.push(event))
+        .read_fields(&[pm1, off, pm1, off], |event| progress.push(event))
         .await?;
     assert_eq!(
-        snapshot
-            .pages()
-            .iter()
-            .map(|(page, _)| *page)
-            .collect::<Vec<_>>(),
-        expected,
+        snapshot.identity(),
+        &fixture::identity()?,
+        "the pages belong to the radio that said what it is"
+    );
+    assert!(
+        snapshot.pages().map(|(page, _)| page).eq(expected),
         "repeated selections must read each complete page once in address order"
     );
     assert_eq!(
-        snapshot.value(slot0)?,
+        value(&snapshot, off)?,
         DecodedFieldValue::Unsigned(0x0202_0101),
         "PM Off must decode only its own captured pages"
     );
     assert_eq!(
-        snapshot.value(slot1)?,
+        value(&snapshot, pm1)?,
         DecodedFieldValue::Unsigned(0x0404_0303),
         "PM1 must decode only its own captured pages"
     );
@@ -407,55 +388,35 @@ async fn reading_cross_page_fields_deduplicates_and_orders_two_pm_slots() -> Tes
 }
 
 #[tokio::test]
-async fn missing_snapshot_and_late_invalid_selection_fail_before_page_traffic() -> TestResult {
+async fn a_page_that_the_radio_refuses_fails_before_page_traffic() -> TestResult {
     let fm = field("radio.TxEqualizerFmNfm")?;
-    let selection = ScopedMenuField::new(fm, Some(SlotIndex::new(0)?))?;
-    let gap = cross_page_field(46, false);
-    let mut planner = PatchPlanner::new();
-    let _planned = planner.set_menu(fm, selection.slot(), FieldValue::Bool(true))?;
-    let patches = planner.finish()?;
-    let empty = MenuFieldSnapshot::from_pages(Vec::new())?;
-    assert!(
-        matches!(
-            empty.plan_exchanges(&patches),
-            Err(Error::Schema(SchemaError::SnapshotPageMissing {
-                field: "menu patch",
-                ..
-            }))
-        ),
-        "missing patch coverage must fail before any page plan exists"
-    );
+    let selection = ScopedMenuField::new(fm, Some(Profile::PmOff))?;
+    let refused = cross_page_field(420, None);
     let mut mock = entry_mock();
     mock.expect(b"E", &[ACK]);
     let mut radio = Radio::new(mock);
     let mut session = radio.enter_mcp().await?;
     let callbacks = Cell::new(0);
     let result = session
-        .read_menu_snapshot(&[selection, ScopedMenuField::new(&gap, None)?], |_| {
+        .read_fields(&[selection, ScopedMenuField::new(&refused, None)?], |_| {
             callbacks.set(callbacks.get() + 1);
         })
         .await;
     assert!(
         matches!(
             result,
-            Err(Error::Schema(SchemaError::SnapshotPageNotCanonical {
-                address: 48,
-                ..
-            }))
+            Err(Error::Mcp(McpError::PageNotReadable { address: 420, .. }))
         ),
-        "all field spans must be validated before reading even the first valid selection"
+        "all fields must be checked before reading even the first of them"
     );
     assert_eq!(
         callbacks.get(),
         0,
         "invalid requests must emit neither intent nor progress"
     );
-    assert!(
-        session
-            .read_menu_snapshot(&[], |_| {})
-            .await?
-            .pages()
-            .is_empty(),
+    assert_eq!(
+        session.read_fields(&[], |_| {}).await?.pages().len(),
+        0,
         "empty valid reads must remain traffic-free"
     );
     session.exit().await?;
@@ -463,31 +424,27 @@ async fn missing_snapshot_and_late_invalid_selection_fail_before_page_traffic() 
     Ok(())
 }
 
-fn two_slot_patch(second_value: bool) -> Result<(MenuFieldSnapshot, PatchSet), TestError> {
+/// The pages of one bit in two profiles, all bytes zero, and what sets it in
+/// the first and to `second_value` in the other.
+fn two_profile_patch(second_value: bool) -> Result<(Configuration, PatchSet), TestError> {
     let field = field("radio.TxEqualizerFmNfm")?;
     let mut pages = Vec::new();
     let mut planner = PatchPlanner::new();
-    for (slot, value) in [
-        (SlotIndex::new(0)?, true),
-        (SlotIndex::new(1)?, second_value),
-    ] {
-        let selection = ScopedMenuField::new(field, Some(slot))?;
-        let page = *selection
-            .pages()?
-            .first()
-            .ok_or("equalizer must occupy a page")?;
+    for (profile, value) in [(Profile::PmOff, true), (Profile::Pm1, second_value)] {
+        let selected = ScopedMenuField::new(field, Some(profile))?.pages();
+        let page = *selected.first().ok_or("equalizer must occupy a page")?;
         pages.push((page, vec![0; page.len()]));
-        let _planned = planner.set_menu(field, Some(slot), FieldValue::Bool(value))?;
+        let _planned = planner.set_menu(field, Some(profile), FieldValue::Bool(value))?;
     }
-    Ok((MenuFieldSnapshot::from_pages(pages)?, planner.finish()?))
+    Ok((memory(pages)?, planner.finish()?))
 }
 
 #[tokio::test]
 async fn menu_batch_compares_every_page_before_writing_and_skips_noops() -> TestResult {
-    let (snapshot, patches) = two_slot_patch(false)?;
-    let exchanges = snapshot.plan_exchanges(&patches)?;
+    let (snapshot, patches) = two_profile_patch(false)?;
+    let exchanges = exchanges(&snapshot, &patches)?;
     let [changed, unchanged] = exchanges.as_slice() else {
-        return Err("two PM slots must produce two page plans".into());
+        return Err("two profiles must produce two page plans".into());
     };
     assert!(
         !changed.is_noop() && unchanged.is_noop(),
@@ -505,7 +462,7 @@ async fn menu_batch_compares_every_page_before_writing_and_skips_noops() -> Test
     let mut progress = Vec::new();
     let report = session
         .compare_exchange_pages(
-            &snapshot.plan_exchanges(&patches)?,
+            &exchanges,
             |change| {
                 intents.push(change.clone());
                 Ok(())
@@ -558,10 +515,10 @@ async fn menu_batch_compares_every_page_before_writing_and_skips_noops() -> Test
 
 #[tokio::test]
 async fn stale_later_page_prevents_every_write_in_the_menu_batch() -> TestResult {
-    let (snapshot, patches) = two_slot_patch(true)?;
-    let changes = snapshot.plan_exchanges(&patches)?;
+    let (snapshot, patches) = two_profile_patch(true)?;
+    let changes = exchanges(&snapshot, &patches)?;
     let [first, second] = changes.as_slice() else {
-        return Err("two PM slots must produce two page plans".into());
+        return Err("two profiles must produce two page plans".into());
     };
     let mut stale = second.expected().to_vec();
     *stale
@@ -576,7 +533,7 @@ async fn stale_later_page_prevents_every_write_in_the_menu_batch() -> TestResult
     let mut called = false;
     let result = session
         .compare_exchange_pages(
-            &snapshot.plan_exchanges(&patches)?,
+            &changes,
             |_| {
                 called = true;
                 Ok(())
@@ -618,24 +575,19 @@ async fn stale_later_page_prevents_every_write_in_the_menu_batch() -> TestResult
 #[tokio::test]
 async fn uncertain_read_refuses_even_an_empty_menu_request_without_more_traffic() -> TestResult {
     let selection = ScopedMenuField::new(field("radio.RepeaterMode")?, None)?;
-    let target = *selection
-        .pages()?
-        .first()
-        .ok_or("repeater mode must occupy a page")?;
+    let pages = selection.pages();
+    let target = *pages.first().ok_or("repeater mode must occupy a page")?;
     let mut mock = entry_mock();
     mock.expect(&Header::read_request(target), &[0; 5]);
     let mut radio = Radio::new(mock);
     let mut session = radio.enter_mcp().await?;
     assert!(
-        session
-            .read_menu_snapshot(&[selection], |_| {})
-            .await
-            .is_err(),
+        session.read_fields(&[selection], |_| {}).await.is_err(),
         "invalid read header must fail the exchange"
     );
     assert!(
         matches!(
-            session.read_menu_snapshot(&[], |_| {}).await,
+            session.read_fields(&[], |_| {}).await,
             Err(Error::Mcp(McpError::RecoveryRequired))
         ),
         "empty selection must not conceal recovery-required session state"

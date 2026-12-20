@@ -1,118 +1,111 @@
-//! Fixed-scope, read-only probes of the MCP transport lifecycle.
+//! Trying out programming mode.
 //!
-//! A probe reads only the two fixed fragments named below and acknowledges
-//! exit; it sends no memory-write, fill, or RF command.
+//! A probe enters programming mode, reads 295 bytes and leaves it again. It
+//! shows within seconds whether a connection can carry a
+//! [backup](super::backup).
+//!
+//! ```rust,no_run
+//! use kenwood_tmd750::{McpProbeOutcome, Radio};
+//! use kenwood_transport::Transport;
+//!
+//! async fn probe<T: Transport>(radio: &mut Radio<T>) {
+//!     let report = radio.probe_mcp(|| false).await;
+//!     match report.outcome {
+//!         McpProbeOutcome::AwaitingCatVerification => println!("programming mode works"),
+//!         McpProbeOutcome::Cancelled => println!("stopped"),
+//!         McpProbeOutcome::Failed { stage, error } => {
+//!             println!("{stage:?} failed: {error}; end of programming mode: {:?}", report.exit);
+//!         }
+//!     }
+//! }
+//! ```
 
 use super::{Identity, Radio};
 use crate::error::Error;
 use crate::types::{DvGatewayMode, Page, Region};
 use kenwood_transport::Transport;
 
-/// A step in the fixed MCP probe sequence.
+/// The steps of a probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpProbeStage {
-    /// Fresh CAT model, firmware, and radio-type proof before entry.
+    /// Asking which radio it is.
     Identity,
-    /// Fresh Gateway query and required Off comparison before entry.
+    /// Reading DV Gateway Mode.
     Gateway,
-    /// Programming-mode entry and its exact expected response.
+    /// Entering programming mode.
     Entry,
-    /// The 40-byte global fragment at address 8.
+    /// Reading 40 bytes from address 8.
     GlobalRead,
-    /// The 255-byte PM-off fragment at address 327681.
-    SlotRead,
-    /// Programming-mode exit and its acknowledgment.
+    /// Reading 255 bytes from address 327,681, where the settings of PM Off begin.
+    ProfileRead,
+    /// Leaving programming mode.
     Exit,
 }
 
-/// Whether programming mode was exited during a probe.
+/// How programming mode ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpProbeExit {
-    /// Programming-mode entry was not attempted.
+    /// It was not entered.
     NotEntered,
-    /// Entry or a page exchange failed; no speculative exit bytes were sent.
-    ///
-    /// Stop using the connection and restore the radio to normal operation
-    /// before opening a fresh connection. The radio's current mode is unknown.
+    /// An exchange was not completed, so the end was not sent. Turn the radio off
+    /// and on.
     RecoveryRequired,
-    /// Exit was attempted but its complete success could not be established.
-    ///
-    /// No subsequent CAT commands or baud changes were sent.
+    /// The end was sent but not acknowledged. Turn the radio off and on.
     NotAcknowledged,
-    /// The radio acknowledged exit.
-    ///
-    /// The old handle is retired without further I/O: the caller closes and
-    /// drops it, then verifies identity on a fresh connection.
+    /// The radio acknowledged its end, and starts again.
     Acknowledged,
 }
 
-/// One acknowledged fragment: the exact page requested and the bytes returned.
+/// A page that was read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpProbeSegment {
-    /// Exact address and length requested.
+    /// Its address and length.
     pub page: Page,
-    /// Bytes returned by the radio, expanding a uniform-fill response if used.
+    /// Its bytes.
     pub data: Vec<u8>,
 }
 
-/// Completion, cooperative cancellation, or the first failed probe step.
+/// How a probe ended.
 #[derive(Debug)]
 pub enum McpProbeOutcome {
-    /// Both fragments were read and exit succeeded; CAT was not attempted.
-    ///
-    /// Returned by [`Radio::probe_mcp`]. The caller closes this transport before
-    /// verifying identity on a fresh connection.
+    /// Both parts were read, and programming mode was left. The radio starts again
+    /// now.
     AwaitingCatVerification,
-    /// The caller requested cancellation at a complete exchange boundary.
-    ///
-    /// If programming mode had been entered, exit still completed. The caller
-    /// releases the original handle; any further CAT verification needs a fresh
-    /// connection. A cleanup failure is [`Self::Failed`] instead.
+    /// The caller stopped it. If programming mode had been entered, it was left
+    /// properly.
     Cancelled,
-    /// The probe stopped at a failed step, retaining earlier observations.
+    /// A step failed. The report has what was read before.
     Failed {
-        /// Step that failed.
+        /// The step.
         stage: McpProbeStage,
-        /// Original typed failure, including its error source chain.
+        /// Why.
         error: Error,
     },
 }
 
-/// The wire exchanges of a fixed-scope MCP probe, including incomplete runs.
-///
-/// It contains only the two fragments listed below, so it is not a configuration
-/// backup. Raw wire capture belongs in a transport wrapper, so that rejected or
-/// incomplete replies are preserved even when this report is not returned.
+/// What a probe has read, and how it ended.
 #[derive(Debug)]
 pub struct McpProbeReport {
-    /// Identity proven immediately before programming-mode entry, if reached.
+    /// The radio, if it answered.
     pub identity: Option<Identity>,
-    /// Accepted programming-entry reply, without its carriage return.
-    ///
-    /// Unexpected replies remain in the entry error and raw wire transcript;
-    /// this field is populated only after the entry reply has been accepted.
+    /// What the radio answered when it entered programming mode, without the
+    /// carriage return.
     pub entry_reply: Option<Vec<u8>>,
-    /// Fragments whose payload and complete ACK exchange were validated.
+    /// The parts that were read.
     pub segments: Vec<McpProbeSegment>,
-    /// Exit disposition, independent of whether all fragments were read.
+    /// How programming mode ended.
     pub exit: McpProbeExit,
-    /// Overall result; a completed read with failed cleanup is a failure.
+    /// How the probe ended.
     pub outcome: McpProbeOutcome,
 }
 
-/// A fixed read-only MCP probe guarded by an additional Gateway-Off check.
-///
-/// The Gateway value comes from this session's pre-entry CAT query, so it
-/// describes the radio before entry, not after exit. After an acknowledged
-/// exit the caller retires this transport and verifies a fresh connection.
+/// What [`Radio::probe_mcp_gateway_off_until_exit`] has read.
 #[derive(Debug)]
 pub struct McpGatewayOffProbeReport {
-    /// The fixed fragments, original identity, entry, exit, and first failure.
+    /// The probe.
     pub probe: McpProbeReport,
-    /// Actual pre-entry Gateway reply, including a rejected non-Off value.
-    ///
-    /// Absent when identity, cancellation, or the Gateway exchange prevented
-    /// obtaining a valid reply. No Gateway setter is sent.
+    /// DV Gateway Mode before the probe, also when that is why programming mode was
+    /// not entered.
     pub gateway_mode: Option<DvGatewayMode>,
 }
 
@@ -133,32 +126,18 @@ impl McpProbeReport {
 }
 
 impl<T: Transport> Radio<T> {
-    /// Read two fixed MCP fragments and acknowledge exit without post-exit CAT.
+    /// Enter programming mode, read two small parts of the memory, and leave it
+    /// again.
     ///
-    /// Reads exactly `8..48` and `327681..327936`, using the official transfer
-    /// boundaries. Sends identity, entry, read requests, protocol ACKs, and exit;
-    /// never sends memory-write, fill, or RF-transmit commands. Every failure
-    /// preserves earlier completed observations without inventing gap bytes.
+    /// The parts are the addresses `8..48` and `327681..327936`. Nothing is
+    /// written. Afterwards this connection has ended: take it back with
+    /// [`Self::into_transport`], close it, and open a new one when [the radio is
+    /// ready](super::readiness).
     ///
-    /// The exit ACK retires this handle. The official program closes its
-    /// transfer handle at that point, and on firmware 1.02 over main-unit USB
-    /// the serial endpoint re-enumerates shortly afterwards, invalidating the
-    /// old handle. This method leaves handle release and fresh-connection
-    /// identity proof to the caller: it never closes, reopens, enumerates, or
-    /// selects a transport, performs no baud-rate change after the ACK, and
-    /// blocks further protocol access on this handle.
-    ///
-    /// Success returns [`McpProbeOutcome::AwaitingCatVerification`]: the report
-    /// holds the original identity, both acknowledged fragments, and the exit
-    /// disposition. CAT readiness on this handle is not tested.
-    ///
-    /// # Cancellation
-    ///
-    /// Await the future to completion and request cancellation through the
-    /// callback. A synchronized session is exited before returning; no CAT is
-    /// sent on this connection, even during cleanup. Close the transport before
-    /// any subsequent operation. After an incomplete exchange, restore normal
-    /// radio operation before opening another connection.
+    /// `should_cancel` is asked before each step; when it returns `true`,
+    /// programming mode is left and no more is read. After a part that failed,
+    /// nothing more is sent. Await this to its end: when the future is dropped
+    /// halfway, the radio has to be turned off and on.
     pub async fn probe_mcp(&mut self, mut should_cancel: impl FnMut() -> bool) -> McpProbeReport {
         let mut report = McpProbeReport::pending();
         if should_cancel() {
@@ -176,27 +155,12 @@ impl<T: Transport> Radio<T> {
         report
     }
 
-    /// Guard a fixed detached MCP read with exact identity and Gateway Off.
+    /// [`Self::probe_mcp`] for a radio that can be written.
     ///
-    /// Identifies the radio once, requires an identity in
-    /// [`super::WRITE_TARGETS`] ([`Error::UnsupportedWriteTarget`] otherwise),
-    /// then requires a fresh `GW 0` before entering MCP. Any other Gateway
-    /// value refuses entry. Reads only `8..48` and `327681..327936`; no
-    /// settings write, fill, or RF request is sent.
-    ///
-    /// An acknowledged exit leaves the old handle blocked. Close and drop its
-    /// transport before any fresh CAT verification. This method never opens,
-    /// closes, reopens, retries, or selects a transport. Success is
-    /// [`McpProbeOutcome::AwaitingCatVerification`]; the Gateway value in the
-    /// report is the pre-entry observation.
-    ///
-    /// # Cancellation
-    ///
-    /// Await the future to completion. Cancellation is checked before identity,
-    /// between identity and Gateway, after Gateway, and between complete reads.
-    /// An entered, synchronized session still exits; an incomplete entry, read,
-    /// or ACK permits no speculative exit or other protocol command. The caller
-    /// must release the handle and assess recovery before further radio access.
+    /// The radio has to be one of [`WRITE_TARGETS`](super::WRITE_TARGETS), and DV
+    /// Gateway Mode (Menu 650) has to be off. Otherwise programming mode is not
+    /// entered, and the report has [`Error::UnsupportedWriteTarget`] or
+    /// [`Error::GatewayNotOff`].
     pub async fn probe_mcp_gateway_off_until_exit(
         &mut self,
         mut should_cancel: impl FnMut() -> bool,
@@ -283,7 +247,10 @@ impl<T: Transport> Radio<T> {
         report.exit = McpProbeExit::RecoveryRequired;
         for (stage, region) in [
             (McpProbeStage::GlobalRead, Region::const_new(8, 48)),
-            (McpProbeStage::SlotRead, Region::const_new(327_681, 327_936)),
+            (
+                McpProbeStage::ProfileRead,
+                Region::const_new(327_681, 327_936),
+            ),
         ] {
             if should_cancel() {
                 report.outcome = McpProbeOutcome::Cancelled;

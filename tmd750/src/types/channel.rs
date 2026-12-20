@@ -1,63 +1,80 @@
-//! Channel records carried by `FO` (a band's current settings) and `ME`
-//! (a stored memory channel).
+//! What a band is tuned to (`FO`), and what a memory channel holds (`ME`).
 //!
-//! The 18 shared fields were read from firmware 1.02 in VFO, Memory and DR
-//! tuning modes on both bands; the two fields `ME` adds were written and read
-//! back on stored channels, and the same channels' image records matched.
+//! This stores the frequency of band A, with all that belongs to it, as channel
+//! 40:
+//!
+//! ```rust,no_run
+//! use kenwood_tmd750::types::{Band, CatMemoryChannelRecord, MemoryChannelAddress};
+//! use kenwood_tmd750::{Error, Radio};
+//! use kenwood_transport::Transport;
+//!
+//! async fn keep<T: Transport>(radio: &mut Radio<T>) -> Result<(), Error> {
+//!     let tuned = radio.get_channel_record(Band::A).await?;
+//!     let channel = CatMemoryChannelRecord::from_channel(tuned, false);
+//!     radio.write_memory_channel(MemoryChannelAddress::regular(40)?, channel).await?;
+//!     Ok(())
+//! }
+//! ```
 
 use std::fmt;
 
 use crate::types::{
-    CrossToneField, DcsCode, DigitalCode, DigitalSquelch, Frequency, OperatingMode, ShiftDirection,
-    StepSize, ToneCode, ToneMode, TransmitSetting, UrCallsign,
+    CrossTone, CrossToneField, DcsCode, DigitalCode, DigitalSquelch, Frequency, OperatingMode,
+    ShiftDirection, StepSize, ToneCode, ToneMode, TransmitSetting, UrCallsign,
 };
 
-/// Number of comma-separated fields after the band or channel selector.
+/// How many fields a [`CatChannelRecord`] has in a command.
 pub const CHANNEL_FIELD_COUNT: usize = 18;
 
-/// The 18 channel fields shared by `FO` and `ME`, in wire order.
+/// A frequency with all that belongs to it: what a band is tuned to, or what a
+/// memory channel holds.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CatChannelRecord {
-    /// Receive frequency.
+    /// Where it receives.
     pub receive_frequency: Frequency,
-    /// Repeater offset, or the transmit frequency of a split channel.
+    /// Where it transmits: at an offset, or on a frequency of its own (split).
     pub transmit: TransmitSetting,
-    /// Receive tuning step.
+    /// The step for tuning.
     pub receive_step: StepSize,
-    /// Transmit tuning step; equal to the receive step on a VFO record.
+    /// The step for the transmit frequency. For a band it is the same as the one
+    /// for tuning.
     pub transmit_step: StepSize,
-    /// Demodulation mode.
+    /// The mode.
     pub mode: OperatingMode,
-    /// The single active tone-signaling function.
+    /// Which of the tones and codes below are in use.
     pub tone_mode: ToneMode,
-    /// Whether reverse (listening on the transmit frequency) is on.
+    /// Whether reverse is on. The band then receives where it would transmit, and
+    /// the other way round.
     pub reverse: bool,
-    /// Offset direction.
+    /// On which side the offset is.
     pub shift: ShiftDirection,
-    /// Transmit tone table index.
+    /// The tone that is sent with [`ToneMode::Tone`], and with a cross tone that
+    /// begins with one.
     pub tone_code: ToneCode,
-    /// Receive CTCSS table index.
+    /// The tone that is sent and needed with [`ToneMode::Ctcss`], and needed with a
+    /// cross tone that ends with CTCSS.
     pub ctcss_code: ToneCode,
-    /// DCS table index.
+    /// The code that is sent and needed with [`ToneMode::Dcs`], and sent or needed
+    /// with a cross tone that names DCS.
     pub dcs_code: DcsCode,
-    /// The cross-tone field, retained exactly.
+    /// What is sent and needed with [`ToneMode::CrossTone`].
     pub cross_tone: CrossToneField,
-    /// D-STAR destination callsign.
+    /// The callsign that a D-STAR transmission is addressed to.
     pub ur_call: UrCallsign,
-    /// D-STAR digital squelch type.
+    /// The kind of squelch for D-STAR.
     pub digital_squelch: DigitalSquelch,
-    /// D-STAR digital code.
+    /// The code for [`DigitalSquelch::Code`].
     pub digital_code: DigitalCode,
 }
 
 impl CatChannelRecord {
-    /// The 18 fields in wire order, comma separated.
+    /// The 18 fields for a command, separated by commas.
     #[must_use]
     pub fn to_wire_fields(&self) -> String {
         self.wire_fields().join(",")
     }
 
-    /// The 18 fields in wire order.
+    /// The 18 fields for a command.
     #[must_use]
     pub fn wire_fields(&self) -> [String; CHANNEL_FIELD_COUNT] {
         let [tone, ctcss, dcs, cross] = self.tone_mode.to_flags();
@@ -84,51 +101,72 @@ impl CatChannelRecord {
     }
 }
 
+/// What the band is set to, such as
+/// `145.190000 MHz FM, offset -0.600000 MHz, step 5 kHz, CTCSS 88.5 Hz`.
 impl fmt::Display for CatChannelRecord {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{} {} {} step {}",
-            self.receive_frequency, self.mode, self.shift, self.receive_step
-        )?;
-        match self.transmit {
-            TransmitSetting::Offset(offset) if self.shift != ShiftDirection::Simplex => {
-                write!(formatter, " offset {offset}")?;
+        write!(formatter, "{} {}", self.receive_frequency, self.mode)?;
+        match (self.transmit, self.shift) {
+            (TransmitSetting::Split(frequency), _) => {
+                write!(formatter, ", split, transmits on {frequency}")?;
             }
-            TransmitSetting::Split(frequency) => write!(formatter, " split TX {frequency}")?,
-            TransmitSetting::Offset(_) => {}
+            (TransmitSetting::Offset(_), ShiftDirection::Simplex) => {
+                formatter.write_str(", simplex")?;
+            }
+            (TransmitSetting::Offset(offset), direction) => {
+                write!(formatter, ", offset {direction}{offset}")?;
+            }
         }
+        write!(formatter, ", step {}", self.receive_step)?;
         match self.tone_mode {
             ToneMode::Off => {}
-            ToneMode::Tone => write!(formatter, " tone {}", self.tone_code)?,
-            ToneMode::Ctcss => write!(formatter, " CTCSS {}", self.ctcss_code)?,
-            ToneMode::Dcs => write!(formatter, " DCS {}", self.dcs_code)?,
-            ToneMode::CrossTone => write!(formatter, " cross tone {}", self.cross_tone)?,
+            ToneMode::Tone => write!(formatter, ", tone {}", self.tone_code)?,
+            ToneMode::Ctcss => write!(formatter, ", CTCSS {}", self.ctcss_code)?,
+            ToneMode::Dcs => write!(formatter, ", DCS {}", self.dcs_code)?,
+            ToneMode::CrossTone => self.write_cross_tone(formatter)?,
         }
         if self.reverse {
-            formatter.write_str(" reverse")?;
+            formatter.write_str(", reverse")?;
         }
         Ok(())
     }
 }
 
-/// A stored memory channel as `ME` reports and accepts it: the shared record
-/// with the split flag inserted after the reverse flag and the scan lockout
-/// flag appended.
+impl CatChannelRecord {
+    /// Write what a cross tone sends and what opens the squelch.
+    fn write_cross_tone(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (tone, ctcss, dcs) = (self.tone_code, self.ctcss_code, self.dcs_code);
+        match self.cross_tone.combination() {
+            Some(CrossTone::DcsOff) => write!(formatter, ", cross tone sends DCS {dcs}"),
+            Some(CrossTone::ToneDcs) => {
+                write!(formatter, ", cross tone sends {tone}, opens on DCS {dcs}")
+            }
+            Some(CrossTone::DcsCtcss) => {
+                write!(formatter, ", cross tone sends DCS {dcs}, opens on {ctcss}")
+            }
+            Some(CrossTone::ToneCtcss) => {
+                write!(formatter, ", cross tone sends {tone}, opens on {ctcss}")
+            }
+            None => write!(formatter, ", cross tone {}", self.cross_tone),
+        }
+    }
+}
+
+/// A memory channel, without its name (`ME`).
+///
+/// In the command, the split flag follows the reverse flag, and the lockout is
+/// the last field.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CatMemoryChannelRecord {
-    /// The shared channel fields.
+    /// The frequency with all that belongs to it.
     pub channel: CatChannelRecord,
-    /// Whether memory scan skips the channel.
+    /// Whether a scan of the memory channels skips this one.
     pub scan_lockout: bool,
 }
 
 impl CatMemoryChannelRecord {
-    /// A memory record holding `channel`, as [`Radio::get_channel_record`]
-    /// reports a band's current settings, with the split flag set exactly when
-    /// its transmit field is a [`TransmitSetting::Split`] frequency.
-    ///
-    /// [`Radio::get_channel_record`]: crate::Radio::get_channel_record
+    /// A memory channel with this frequency. `scan_lockout` says whether a scan
+    /// skips it.
     #[must_use]
     pub const fn from_channel(channel: CatChannelRecord, scan_lockout: bool) -> Self {
         Self {
@@ -137,13 +175,14 @@ impl CatMemoryChannelRecord {
         }
     }
 
-    /// Whether the transmit field is an independent split frequency.
+    /// Whether the channel transmits on a frequency of its own.
     #[must_use]
     pub const fn split(&self) -> bool {
         matches!(self.channel.transmit, TransmitSetting::Split(_))
     }
 
-    /// The 20 fields after the address in `ME` wire order, comma separated.
+    /// The 20 fields that follow the number of the channel in a command, separated
+    /// by commas.
     #[must_use]
     pub fn to_wire_fields(&self) -> String {
         let shared = self.channel.wire_fields();
@@ -224,13 +263,13 @@ mod tests {
         let mut record = repeater()?;
         assert_eq!(
             record.to_string(),
-            "145.190000 MHz FM - step 5 kHz offset 0.600000 MHz"
+            "145.190000 MHz FM, offset -0.600000 MHz, step 5 kHz"
         );
         record.tone_mode = ToneMode::Ctcss;
         record.reverse = true;
         assert_eq!(
             record.to_string(),
-            "145.190000 MHz FM - step 5 kHz offset 0.600000 MHz CTCSS 88.5 Hz reverse"
+            "145.190000 MHz FM, offset -0.600000 MHz, step 5 kHz, CTCSS 88.5 Hz, reverse"
         );
         record.shift = ShiftDirection::Simplex;
         record.transmit = TransmitSetting::Split(Frequency::new(446_000_000)?);
@@ -238,8 +277,38 @@ mod tests {
         record.reverse = false;
         assert_eq!(
             record.to_string(),
-            "145.190000 MHz FM simplex step 5 kHz split TX 446.000000 MHz"
+            "145.190000 MHz FM, split, transmits on 446.000000 MHz, step 5 kHz"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn display_says_what_a_cross_tone_sends_and_requires() -> TestResult {
+        let mut record = repeater()?;
+        record.tone_mode = ToneMode::CrossTone;
+        record.ctcss_code = ToneCode::new(12)?;
+        for (field, expected) in [
+            (CrossTone::DcsOff.into(), "cross tone sends DCS D023"),
+            (
+                CrossTone::ToneDcs.into(),
+                "cross tone sends 88.5 Hz, opens on DCS D023",
+            ),
+            (
+                CrossTone::DcsCtcss.into(),
+                "cross tone sends DCS D023, opens on 100.0 Hz",
+            ),
+            (
+                CrossTone::ToneCtcss.into(),
+                "cross tone sends 88.5 Hz, opens on 100.0 Hz",
+            ),
+            (CrossToneField::new(8)?, "cross tone 8"),
+        ] {
+            record.cross_tone = field;
+            assert_eq!(
+                record.to_string(),
+                format!("145.190000 MHz FM, offset -0.600000 MHz, step 5 kHz, {expected}")
+            );
+        }
         Ok(())
     }
 }

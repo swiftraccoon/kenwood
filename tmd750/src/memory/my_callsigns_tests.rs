@@ -1,20 +1,7 @@
 use super::*;
-use crate::types::{IMAGE_LENGTH, SLOT_STRIDE};
+use crate::memory::configuration::fixture::{filled, standard};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-/// An erased image with the bytes of `writes` placed at their addresses.
-fn image(writes: &[(u32, &[u8])]) -> Result<MemoryImage, Box<dyn std::error::Error>> {
-    let mut bytes = vec![0xFF; IMAGE_LENGTH];
-    for (address, data) in writes {
-        let start = usize::try_from(*address)?;
-        bytes
-            .get_mut(start..start + data.len())
-            .ok_or("write outside the image")?
-            .copy_from_slice(data);
-    }
-    Ok(MemoryImage::from_bytes(bytes)?)
-}
 
 /// Six entries' bytes: `first` and `second`, then four unset entries.
 fn list_bytes(first: &[u8; 12], second: &[u8; 12]) -> Vec<u8> {
@@ -25,11 +12,23 @@ fn list_bytes(first: &[u8; 12], second: &[u8; 12]) -> Vec<u8> {
     bytes
 }
 
+/// The memory with `selected` and `entries` in the list of `profile`, and
+/// `0xFF` everywhere else.
+fn holding(
+    profile: Profile,
+    selected: u8,
+    entries: &[u8],
+) -> Result<Configuration, Box<dyn std::error::Error>> {
+    let mut memory = standard(0xFF)?;
+    memory.put(0x5_0003 + profile.offset(), &[selected])?;
+    memory.put(0x5_0004 + profile.offset(), entries)?;
+    Ok(memory)
+}
+
 #[test]
 fn decodes_each_entry_and_the_zero_based_selection() -> TestResult {
     let entries = list_bytes(b"KQ4NIT\0\0HOME", b"N0CALL\0\0\0\0\0\0");
-    let image = image(&[(0x5_0003, &[1]), (0x5_0004, &entries)])?;
-    let list = MyCallsignList::read(&image, SlotIndex::new(0)?)?;
+    let list = MyCallsignList::read(&holding(Profile::PmOff, 1, &entries)?, Profile::PmOff)?;
     assert_eq!(
         list.entry(DstarSlot::new(1)?),
         &DstarCallsignEntry::new(
@@ -55,19 +54,19 @@ fn decodes_each_entry_and_the_zero_based_selection() -> TestResult {
         assert_eq!(list.entry(slot), &DstarCallsignEntry::empty(slot));
     }
     assert_eq!(list.selected(), DstarSlot::new(2)?);
-    assert_eq!(list.entries().len(), 6);
+    let slots = list.entries().each_ref().map(|entry| entry.slot.as_raw());
+    assert_eq!(slots, [1, 2, 3, 4, 5, 6]);
     Ok(())
 }
 
 #[test]
-fn each_pm_slot_reads_its_own_copy_one_stride_further() -> TestResult {
+fn each_profile_has_its_own_list() -> TestResult {
     let entries = list_bytes(b"W1AW\0\0\0\0\0\0\0\0", &[0; 12]);
-    let offset = 3 * SLOT_STRIDE;
-    let image = image(&[(0x5_0003 + offset, &[0]), (0x5_0004 + offset, &entries)])?;
-    let list = MyCallsignList::read(&image, SlotIndex::new(3)?)?;
+    let memory = holding(Profile::Pm3, 0, &entries)?;
+    let list = MyCallsignList::read(&memory, Profile::Pm3)?;
     assert_eq!(list.entry(DstarSlot::new(1)?).callsign(), "W1AW");
     assert!(
-        MyCallsignList::read(&image, SlotIndex::new(0)?).is_err(),
+        MyCallsignList::read(&memory, Profile::PmOff).is_err(),
         "PM Off's erased list is not decoded from PM3's bytes"
     );
     Ok(())
@@ -75,46 +74,50 @@ fn each_pm_slot_reads_its_own_copy_one_stride_further() -> TestResult {
 
 #[test]
 fn erased_padded_or_unsendable_text_and_an_out_of_range_selection_are_refused() -> TestResult {
-    for first in [
+    for second in [
         *b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF",
         *b"AB\0C\0\0\0\0\0\0\0\0",
         *b"KQ4,NIT\0\0\0\0\0",
         *b"KQ4NIT\0\0H\0M\0",
     ] {
-        let entries = list_bytes(&first, &[0; 12]);
-        let image = image(&[(0x5_0003, &[0]), (0x5_0004, &entries)])?;
-        let result = MyCallsignList::read(&image, SlotIndex::new(0)?);
+        let memory = holding(Profile::PmOff, 0, &list_bytes(&[0; 12], &second))?;
+        let result = MyCallsignList::read(&memory, Profile::PmOff);
         assert!(
-            matches!(result, Err(ValidationError::InvalidCallsignText { .. })),
-            "{first:?}: {result:?}"
+            matches!(
+                &result,
+                Err(MyCallsignError::Entry { slot, source: ValidationError::InvalidCallsignText { .. } })
+                    if slot.as_raw() == 2
+            ),
+            "{second:?}: {result:?}"
         );
     }
-    let entries = list_bytes(&[0; 12], &[0; 12]);
-    let image = image(&[(0x5_0003, &[6]), (0x5_0004, &entries)])?;
-    let result = MyCallsignList::read(&image, SlotIndex::new(0)?);
-    assert!(
-        matches!(
-            result,
-            Err(ValidationError::SettingOutOfRange {
-                value: 6,
-                max: 5,
-                ..
-            })
-        ),
-        "{result:?}"
-    );
+    for selected in [6, 0xFF] {
+        let memory = holding(Profile::PmOff, selected, &[0; 72])?;
+        assert_eq!(
+            MyCallsignList::read(&memory, Profile::PmOff),
+            Err(MyCallsignError::Selection { stored: selected })
+        );
+    }
     Ok(())
 }
 
 #[test]
 fn the_region_spans_the_selection_and_six_entries() -> TestResult {
+    let pm_off = Region::new(0x5_0003, 0x5_0004 + 72)?;
+    assert_eq!(MyCallsignList::regions(Profile::PmOff), [pm_off]);
     assert_eq!(
-        MyCallsignList::region(SlotIndex::new(0)?)?,
-        Region::new(0x5_0003, 0x5_0004 + 72)?
+        MyCallsignList::regions(Profile::Pm5),
+        [pm_off.offset_by(Profile::Pm5.offset())?]
+    );
+    let memory = filled(&MyCallsignList::regions(Profile::Pm5), 0)?;
+    assert_eq!(
+        MyCallsignList::read(&memory, Profile::Pm5)?.selected(),
+        DstarSlot::new(1)?,
+        "nothing else has to be read"
     );
     assert_eq!(
-        MyCallsignList::region(SlotIndex::new(5)?)?,
-        Region::new(0x5_0003, 0x5_0004 + 72)?.offset_by(5 * SLOT_STRIDE)?
+        MyCallsignList::read(&memory, Profile::PmOff),
+        Err(MyCallsignError::NotRead(NotRead { region: pm_off }))
     );
     Ok(())
 }

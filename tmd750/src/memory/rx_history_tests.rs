@@ -1,8 +1,7 @@
 use super::*;
-use crate::file::{ConfigHeader, STARTUP_SCREEN_START};
+use crate::file::{D750File, D750Header, D750Layout};
+use crate::memory::configuration::fixture::{filled, standard, whole};
 use crate::protocol::mcp::regions::menu_regions;
-use crate::radio::Identity;
-use crate::types::{FirmwareIdentity, IMAGE_LENGTH, Page, RadioModel, RadioType};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type Fixture<T> = Result<T, Box<dyn std::error::Error>>;
@@ -101,37 +100,16 @@ fn positions(
     Ok(table)
 }
 
-/// An image holding `history` and `positions` at their addresses and `5A`
-/// elsewhere.
-fn image(history: &[u8], positions: &[u8]) -> Fixture<MemoryImage> {
-    let mut image = vec![0x5A; IMAGE_LENGTH];
-    for (address, table) in [
-        (RX_HISTORY_ADDRESS, history),
-        (RX_POSITION_ADDRESS, positions),
-    ] {
-        let start = address as usize;
-        image
-            .get_mut(start..start + table.len())
-            .ok_or("the table inside the image")?
-            .copy_from_slice(table);
-    }
-    Ok(MemoryImage::from_bytes(image)?)
-}
-
-/// An image holding `records`, the no-position form for each, and `carried`.
+/// A memory with `records`, the no-position form for each, and `carried`, and
+/// `5A` in every other byte.
 fn stored(
     records: &[(u8, [u8; RX_HISTORY_RECORD_SIZE])],
     carried: &[(u8, [u8; RX_POSITION_RECORD_SIZE])],
-) -> Fixture<MemoryImage> {
-    image(&table(records)?, &positions(records, carried)?)
-}
-
-fn identity() -> Fixture<Identity> {
-    Ok(Identity {
-        model: RadioModel::TmD750,
-        firmware: FirmwareIdentity::new("1.02")?,
-        radio_type: RadioType::new("K,2,1")?,
-    })
+) -> Fixture<Configuration> {
+    let mut memory = whole(0x5A)?;
+    memory.put(0x2_0000, &table(records)?)?;
+    memory.put(0x2_3400, &positions(records, carried)?)?;
+    Ok(memory)
 }
 
 #[test]
@@ -343,72 +321,40 @@ fn both_file_layouts_hold_the_history() -> TestResult {
         expected.position(RxHistorySlot::new(16)?).is_some(),
         "the position is read from the file"
     );
-    let radio_type = RadioType::new("K,2,1")?;
-    for header in [
-        ConfigHeader::for_radio_export(&radio_type, &FirmwareIdentity::new("1.02")?)?,
-        ConfigHeader::for_mcp_d750(&radio_type)?,
-    ] {
-        let mut file_image = stored(&records, &carried)?.into_bytes();
-        file_image.truncate(header.layout().image_bytes());
-        let file = RadioConfig::new(header, file_image)?;
+    for layout in [D750Layout::Radio, D750Layout::Program] {
+        let memory = stored(&records, &carried)?;
+        let header = D750Header::new(layout, memory.identity())?;
+        let bytes = memory.stored(0, layout.image_size())?;
+        let file = D750File::new(header, bytes.to_vec())?;
         assert_eq!(
-            RxHistory::from_d750(&file)?,
+            RxHistory::read(&Configuration::from_d750(&file)?)?,
             expected,
-            "the {:?} layout holds the history",
-            file.layout()
+            "{layout:?}: the file holds the history"
         );
     }
     Ok(())
 }
 
-/// The pages of `region` holding `table`.
-fn pages(region: Region, table: &[u8]) -> Fixture<Vec<(Page, Vec<u8>)>> {
-    region
-        .pages()
-        .into_iter()
-        .map(|page| {
-            let start = (page.address().as_u32() - region.start()) as usize;
-            Ok((
-                page,
-                table
-                    .get(start..start + page.len())
-                    .ok_or("a page")?
-                    .to_vec(),
-            ))
-        })
-        .collect()
-}
-
 #[test]
-fn a_capture_must_hold_the_history_and_its_positions() -> TestResult {
-    let standard: Vec<(Page, Vec<u8>)> = menu_regions()
-        .into_iter()
-        .flat_map(Region::pages)
-        .map(|page| (page, vec![0x42; page.len()]))
-        .collect();
-    let backup = Configuration::from_pages(identity()?, standard.clone())?;
+fn the_history_and_its_positions_have_to_be_read() -> TestResult {
+    let [calls, positions_of_calls] = [
+        Region::new(0x2_0000, 0x2_3200)?,
+        Region::new(0x2_3400, 0x2_4D00)?,
+    ];
+    assert_eq!(RxHistory::regions(), [calls, positions_of_calls]);
     assert_eq!(
-        RxHistory::from_configuration(&backup),
-        Err(RxHistoryError::Uncovered {
-            start: 0x2_0000,
-            end: 0x2_3200
-        }),
+        RxHistory::read(&standard(0x42)?),
+        Err(RxHistoryError::NotRead(NotRead { region: calls })),
         "a standard backup does not hold the history"
     );
     let records = [(5, bytes(MESSAGE)?)];
-    let history_pages = pages(RX_HISTORY_REGION, &table(&records)?)?;
-    let position_pages = pages(
-        RX_POSITION_REGION,
+    let mut memory = filled(&RxHistory::regions(), 0)?;
+    memory.put(0x2_0000, &table(&records)?)?;
+    memory.put(
+        0x2_3400,
         &positions(&records, &[(5, position_bytes(POSITION)?)])?,
     )?;
-    let radio = identity()?;
-    let capture = |history: &[(Page, Vec<u8>)], positions: &[(Page, Vec<u8>)]| {
-        Configuration::from_pages(
-            radio.clone(),
-            standard.iter().chain(history).chain(positions).cloned(),
-        )
-    };
-    let history = RxHistory::from_configuration(&capture(&history_pages, &position_pages)?)?;
+    let history = RxHistory::read(&memory)?;
     assert_eq!(
         history
             .iter()
@@ -423,21 +369,16 @@ fn a_capture_must_hold_the_history_and_its_positions() -> TestResult {
         Some("JN47FE")
     );
     assert_eq!(
-        RxHistory::from_configuration(&capture(&history_pages, &[])?),
-        Err(RxHistoryError::Uncovered {
-            start: 0x2_3400,
-            end: 0x2_4D00
-        }),
+        RxHistory::read(&filled(&[calls], 0)?),
+        Err(RxHistoryError::NotRead(NotRead {
+            region: positions_of_calls
+        })),
         "the position table must be read too"
     );
-    assert!(
-        matches!(
-            RxHistory::from_configuration(&capture(
-                history_pages.get(1..).ok_or("pages")?,
-                &position_pages
-            )?),
-            Err(RxHistoryError::Uncovered { .. })
-        ),
+    let most_of_them = Region::new(calls.start() + 256, calls.end())?;
+    assert_eq!(
+        RxHistory::read(&filled(&[most_of_them, positions_of_calls], 0)?),
+        Err(RxHistoryError::NotRead(NotRead { region: calls })),
         "every byte of the history must be read"
     );
     Ok(())
@@ -449,39 +390,30 @@ fn slots_and_the_regions_bound_the_tables() -> TestResult {
         RxHistorySlot::new(100),
         Err(RxHistoryError::SlotOutOfRange { index: 100 })
     );
-    assert_eq!(RxHistorySlot::new(0)?.address(), RX_HISTORY_ADDRESS);
-    assert_eq!(RxHistorySlot::new(99)?.address(), 0x2_3180);
     assert_eq!(
         RxHistorySlot::try_from(42)?.to_string(),
         "RX history slot 42"
     );
     assert_eq!(u8::from(RxHistorySlot::new(7)?), 7);
-    assert_eq!(RX_HISTORY_REGION.start(), RX_HISTORY_ADDRESS);
     assert_eq!(
-        RX_HISTORY_REGION.len(),
-        u32::from(RX_HISTORY_CAPACITY) * RECORD_SIZE_U32,
+        CALLS.len() as usize,
+        usize::from(RX_HISTORY_CAPACITY) * RX_HISTORY_RECORD_SIZE,
         "the region spans every slot"
     );
     assert_eq!(
-        TABLE_SIZE,
-        usize::from(RX_HISTORY_CAPACITY) * RX_HISTORY_RECORD_SIZE
-    );
-    assert_eq!(RX_POSITION_REGION.start(), RX_POSITION_ADDRESS);
-    assert_eq!(
-        POSITION_TABLE_SIZE,
+        POSITIONS.len() as usize,
         usize::from(RX_HISTORY_CAPACITY) * RX_POSITION_RECORD_SIZE,
         "the position table holds one record per slot"
     );
-    assert_eq!(RX_POSITION_REGION.len() as usize, POSITION_TABLE_SIZE);
     assert!(
-        RX_HISTORY_REGION.end() <= RX_POSITION_REGION.start(),
+        CALLS.end() <= POSITIONS.start(),
         "the tables do not overlap"
     );
     assert!(
-        RX_POSITION_REGION.end() as usize <= STARTUP_SCREEN_START,
-        "the short file layout holds both tables"
+        POSITIONS.end() as usize <= D750Layout::Radio.image_size(),
+        "a file of the radio holds both tables"
     );
-    for table in [RX_HISTORY_REGION, RX_POSITION_REGION] {
+    for table in [CALLS, POSITIONS] {
         assert!(
             menu_regions()
                 .iter()

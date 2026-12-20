@@ -1,9 +1,12 @@
-//! One stored repeater or hotspot record and its field types.
+//! A stored repeater or hotspot, and the types of its fields.
 
 use std::fmt;
 
+use checked_newtype::{checked_integer_traits, forward_formats};
+
 use super::{REPEATER_RECORD_SIZE, REPEATER_TEXT_SIZE, RepeaterListError};
 use crate::memory::StoredText;
+use crate::memory::chain::{self, Linked};
 use crate::types::{
     Coordinate, Latitude, LatitudeHemisphere, Longitude, LongitudeHemisphere, StoredCallsign,
 };
@@ -28,33 +31,35 @@ const REGION: usize = 70;
 const COUNTRY: usize = 71;
 const GROUP: usize = 72;
 const STATE: usize = 75;
-const PREVIOUS: usize = 76;
-const NEXT: usize = 78;
+const LINKS: usize = 76;
 
 const CALLSIGN_SIZE: usize = 8;
 const SOUTH: u8 = 0x04;
 const WEST: u8 = 0x08;
 const EMPTY_SLOT: u8 = 0x10;
+const TH_D74A: u8 = 0x08;
+const TH_D74E: u8 = 0x04;
+const TH_D74: u8 = 0x02;
 const NO_INDEX: u8 = 0xFF;
 const NO_GROUP: u16 = 0xFFFF;
-const NO_LINK: u16 = 0xFFFF;
 const MAX_QUARTER_HOURS: u8 = 112;
 
-/// A frequency or frequency offset of a record in hertz.
+/// The frequency or offset of a repeater.
 ///
-/// Catalog entries span bands outside the receiver's range (29 MHz to
-/// 1.3 GHz were stored), so this is not a [`crate::types::Frequency`].
+/// Kenwood's list has repeaters from 29 MHz to 1.3 GHz, and the radio does not
+/// receive all of these. So this is no [`Frequency`](crate::types::Frequency).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RepeaterFrequency(u32);
 
 checked_integer_traits!(RepeaterFrequency, u32, hertz, RepeaterListError);
 
 impl RepeaterFrequency {
-    /// Accept any value below `u32::MAX`, the value of an empty slot.
+    /// A frequency in hertz.
     ///
     /// # Errors
     ///
-    /// Returns [`RepeaterListError::FieldOutOfRange`] for `u32::MAX`.
+    /// Returns [`RepeaterListError::FieldOutOfRange`] for `u32::MAX`, which
+    /// stands for an empty slot.
     pub const fn new(hertz: u32) -> Result<Self, RepeaterListError> {
         if hertz == u32::MAX {
             Err(RepeaterListError::FieldOutOfRange {
@@ -67,13 +72,14 @@ impl RepeaterFrequency {
         }
     }
 
-    /// Parse an unsigned decimal megahertz value with at most six fractional
-    /// digits, such as `448.375` or `1291`.
+    /// The frequency that a text gives in megahertz, such as `448.375` or
+    /// `1291`.
     ///
     /// # Errors
     ///
-    /// Returns [`RepeaterListError::InvalidMegahertzText`] for any other shape
-    /// or a value beyond `u32::MAX` hertz, and the error of [`Self::new`].
+    /// Returns [`RepeaterListError::InvalidMegahertzText`] for another text,
+    /// one with more than six decimals, and one above `u32::MAX` hertz, and the
+    /// error of [`Self::new`].
     pub fn from_mhz_str(text: &str) -> Result<Self, RepeaterListError> {
         let hertz = crate::types::frequency::megahertz_text_hz(text).ok_or_else(|| {
             RepeaterListError::InvalidMegahertzText {
@@ -83,7 +89,7 @@ impl RepeaterFrequency {
         Self::new(hertz)
     }
 
-    /// The value in hertz.
+    /// The frequency in hertz.
     #[must_use]
     pub const fn hertz(self) -> u32 {
         self.0
@@ -91,7 +97,7 @@ impl RepeaterFrequency {
 }
 
 impl fmt::Display for RepeaterFrequency {
-    /// Megahertz with six fractional digits, for example `434.320000 MHz`.
+    /// Writes megahertz with six decimals, such as `434.320000 MHz`.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
@@ -102,19 +108,19 @@ impl fmt::Display for RepeaterFrequency {
     }
 }
 
-/// Record byte 67: the direction of the repeater's input from its output.
+/// On which side of its own frequency a repeater listens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RepeaterShift {
-    /// `1`: the input is below the output.
+    /// Below it.
     Minus,
-    /// `2`: the input is above the output.
+    /// Above it.
     Plus,
-    /// Any other stored value, retained exactly.
+    /// A stored value without a known meaning.
     Unnamed(UnnamedRepeaterShift),
 }
 
 unnamed_wire_value!(
-    /// A repeater shift byte other than Minus (`1`) or Plus (`2`).
+    /// A stored shift that is neither 1 (minus) nor 2 (plus).
     UnnamedRepeaterShift, [1..=2]
 );
 
@@ -148,19 +154,19 @@ impl fmt::Display for RepeaterShift {
     }
 }
 
-/// Record byte 65: how exact the stored position is.
+/// How good the position of a repeater is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PositionAccuracy {
-    /// `1`: the catalog's `Approx.` position.
+    /// `Approx.` in Kenwood's list.
     Approximate,
-    /// `2`: the catalog's `Exact` position.
+    /// `Exact` in Kenwood's list.
     Exact,
-    /// Any other stored value, retained exactly.
+    /// A stored value without a known meaning.
     Unnamed(UnnamedPositionAccuracy),
 }
 
 unnamed_wire_value!(
-    /// A position-accuracy byte other than Approximate (`1`) or Exact (`2`).
+    /// A stored accuracy that is neither 1 (approximate) nor 2 (exact).
     UnnamedPositionAccuracy, [1..=2]
 );
 
@@ -194,11 +200,10 @@ impl fmt::Display for PositionAccuracy {
     }
 }
 
-/// A record's position: latitude bytes 56 to 59, longitude bytes 60 to 63,
-/// bit `0x04` (south) and bit `0x08` (west) of byte 64, and accuracy byte 65.
+/// Where a repeater is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RepeaterPosition {
-    /// How exact the position is.
+    /// How good the position is.
     pub accuracy: PositionAccuracy,
     /// The latitude.
     pub latitude: Latitude,
@@ -206,12 +211,23 @@ pub struct RepeaterPosition {
     pub longitude: Longitude,
 }
 
-/// Record byte 66: the repeater's UTC offset, stored as quarter hours from
-/// UTC−14:00 (`92` is UTC+09:00).
+/// The models that take the repeater, with the names of their columns in the
+/// repeater list of a microSD card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct RepeaterModels {
+    /// The column `TH-D74A`.
+    pub th_d74a: bool,
+    /// The column `TH-D74E`.
+    pub th_d74e: bool,
+    /// The column `TH-D74`.
+    pub th_d74: bool,
+}
+
+/// The time zone of a repeater, in quarters of an hour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UtcOffset(u8);
 
-integer_formats!(UtcOffset, minutes);
+forward_formats!(UtcOffset, minutes: Binary, Octal, LowerHex, UpperHex);
 
 impl TryFrom<i16> for UtcOffset {
     type Error = RepeaterListError;
@@ -227,12 +243,12 @@ impl From<UtcOffset> for i16 {
 }
 
 impl UtcOffset {
-    /// Validate an offset in minutes east of UTC.
+    /// The time zone that is this many minutes east of UTC.
     ///
     /// # Errors
     ///
     /// Returns [`RepeaterListError::UtcOffsetOutOfRange`] unless `minutes` is
-    /// a multiple of 15 from −840 to 840.
+    /// a multiple of 15 from -840 to 840.
     pub fn from_minutes(minutes: i16) -> Result<Self, RepeaterListError> {
         let refused = || RepeaterListError::UtcOffsetOutOfRange { minutes };
         if minutes % 15 != 0 {
@@ -254,7 +270,7 @@ impl UtcOffset {
         Ok(Self(quarter_hours))
     }
 
-    /// Minutes east of UTC, −840 to 840.
+    /// The minutes east of UTC, -840 to 840.
     #[must_use]
     pub fn minutes(self) -> i16 {
         i16::from(self.0) * 15 - 840
@@ -262,7 +278,7 @@ impl UtcOffset {
 }
 
 impl fmt::Display for UtcOffset {
-    /// `+09:00` or `-03:30`.
+    /// Writes hours and minutes, such as `+09:00` or `-03:30`.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let minutes = self.minutes();
         let sign = if minutes < 0 { '-' } else { '+' };
@@ -278,22 +294,22 @@ impl fmt::Display for UtcOffset {
 
 macro_rules! table_index {
     ($name:ident, $raw:ty, $count:literal, $field:literal, $table:literal) => {
-        #[doc = concat!("An index into the ", $table, " name table, below ", $count, ".")]
+        #[doc = concat!("The number of a ", $table, ", counted from 0; there are ", $count, ".")]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name($raw);
 
         checked_integer_traits!($name, $raw, get, RepeaterListError);
 
         impl $name {
-            /// Entries in the table.
+            /// How many there are.
             pub const COUNT: $raw = $count;
 
-            /// Validate an index.
+            /// The one with this number, counted from 0.
             ///
             /// # Errors
             ///
-            /// Returns [`RepeaterListError::FieldOutOfRange`] at or past
-            /// [`Self::COUNT`].
+            /// Returns [`RepeaterListError::FieldOutOfRange`] from
+            /// [`Self::COUNT`] on.
             pub const fn new(index: $raw) -> Result<Self, RepeaterListError> {
                 if index < Self::COUNT {
                     Ok(Self(index))
@@ -306,7 +322,7 @@ macro_rules! table_index {
                 }
             }
 
-            /// The index.
+            /// The number.
             #[must_use]
             pub const fn get(self) -> $raw {
                 self.0
@@ -315,42 +331,40 @@ macro_rules! table_index {
     };
 }
 
-table_index!(RegionIndex, u8, 6, "region index", "world-region");
+table_index!(RegionIndex, u8, 6, "region index", "world region");
 table_index!(CountryIndex, u8, 150, "country index", "country");
 table_index!(GroupIndex, u16, 300, "group index", "group");
 
-/// One populated record slot, held as its 80 stored bytes.
-///
-/// [`Self::from_bytes`] validates every field it decodes, so the accessors
-/// cannot fail; each setter rewrites only its own field's bytes.
+/// A repeater or a hotspot. A change keeps every byte that has no known
+/// meaning.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RepeaterRecord {
     bytes: [u8; REPEATER_RECORD_SIZE],
 }
 
 impl RepeaterRecord {
-    /// Decode one stored slot; `None` when bit `0x10` of byte 75 marks it
-    /// empty.
+    /// The record that a slot stores, or `None` for an empty slot.
     ///
     /// # Errors
     ///
-    /// Returns [`RepeaterListError::Text`] or
-    /// [`RepeaterListError::MalformedCallsign`] for a text field that is not
-    /// a stored form, and [`RepeaterListError::FieldOutOfRange`] for a
-    /// frequency or offset of `FFFFFFFF`, a coordinate, UTC offset or table
-    /// index outside its domain.
+    /// Returns [`RepeaterListError::Text`] and
+    /// [`RepeaterListError::MalformedCallsign`] for a name or callsign without
+    /// its stored form, [`RepeaterListError::Position`] for a position that is
+    /// no place on the earth, and [`RepeaterListError::FieldOutOfRange`] for a
+    /// frequency or offset of `u32::MAX` hertz, and for a time zone, region,
+    /// country or group that does not exist.
     pub fn from_bytes(
         bytes: [u8; REPEATER_RECORD_SIZE],
     ) -> Result<Option<Self>, RepeaterListError> {
         let record = Self { bytes };
-        if record.byte(STATE) & EMPTY_SLOT != 0 {
+        if is_empty_slot(&bytes) {
             return Ok(None);
         }
         for offset in [NAME, SUB_NAME] {
             let _text = StoredText::from_bytes(record.text_field(offset))?;
         }
         for offset in [CALLSIGN, GATEWAY] {
-            validate_callsign(record.callsign_field(offset))?;
+            check_callsign(record.callsign_field(offset))?;
         }
         for offset in [FREQUENCY, OFFSET] {
             let _frequency = RepeaterFrequency::new(record.word(offset))?;
@@ -378,55 +392,57 @@ impl RepeaterRecord {
         Ok(Some(record))
     }
 
-    /// The stored bytes, including every byte without a field accessor.
+    /// The bytes that its slot stores, the unknown ones too. In a record of a
+    /// [`RepeaterList`](super::RepeaterList) the slots before and after it are
+    /// `0xFFFF`, because the list knows the order.
     #[must_use]
     pub const fn to_bytes(&self) -> [u8; REPEATER_RECORD_SIZE] {
         self.bytes
     }
 
-    /// The name, bytes 0 to 15.
+    /// The name.
     #[must_use]
     pub fn name(&self) -> StoredText<REPEATER_TEXT_SIZE> {
         StoredText::validated(self.text_field(NAME))
     }
 
-    /// The sub-name, bytes 16 to 31.
+    /// The sub name.
     #[must_use]
     pub fn sub_name(&self) -> StoredText<REPEATER_TEXT_SIZE> {
         StoredText::validated(self.text_field(SUB_NAME))
     }
 
-    /// The repeater callsign with its module letter, bytes 32 to 39.
+    /// The callsign of the repeater with its module, such as `W1AW   B`.
     #[must_use]
     pub fn callsign(&self) -> StoredCallsign {
         StoredCallsign::from_bytes(self.callsign_field(CALLSIGN))
     }
 
-    /// The gateway callsign, bytes 40 to 47; empty when all NUL.
+    /// The callsign of the gateway, which can be empty.
     #[must_use]
     pub fn gateway(&self) -> StoredCallsign {
         StoredCallsign::from_bytes(self.callsign_field(GATEWAY))
     }
 
-    /// The output frequency, bytes 48 to 51 little-endian.
+    /// The frequency on which the repeater transmits.
     #[must_use]
     pub fn frequency(&self) -> RepeaterFrequency {
         RepeaterFrequency(self.word(FREQUENCY))
     }
 
-    /// The input offset, bytes 52 to 55 little-endian.
+    /// How far away from it the repeater listens.
     #[must_use]
     pub fn offset(&self) -> RepeaterFrequency {
         RepeaterFrequency(self.word(OFFSET))
     }
 
-    /// The offset direction.
+    /// On which side of it the repeater listens.
     #[must_use]
     pub fn shift(&self) -> RepeaterShift {
         RepeaterShift::from(self.byte(SHIFT))
     }
 
-    /// The stored position.
+    /// Where the repeater is.
     #[must_use]
     pub fn position(&self) -> RepeaterPosition {
         let hemispheres = self.byte(HEMISPHERES);
@@ -437,13 +453,13 @@ impl RepeaterRecord {
         }
     }
 
-    /// The UTC offset.
+    /// The time zone.
     #[must_use]
     pub fn utc_offset(&self) -> UtcOffset {
         UtcOffset(self.byte(ZONE))
     }
 
-    /// The world region, byte 70; `None` when it stores `FF`.
+    /// The world region, if it has one.
     #[must_use]
     pub fn region(&self) -> Option<RegionIndex> {
         Some(self.byte(REGION))
@@ -451,7 +467,7 @@ impl RepeaterRecord {
             .map(RegionIndex)
     }
 
-    /// The country, byte 71; `None` when it stores `FF`.
+    /// The country, if it has one.
     #[must_use]
     pub fn country(&self) -> Option<CountryIndex> {
         Some(self.byte(COUNTRY))
@@ -459,8 +475,7 @@ impl RepeaterRecord {
             .map(CountryIndex)
     }
 
-    /// The group, bytes 72 and 73 little-endian; `None` when they store
-    /// `FFFF`.
+    /// The group, if it has one.
     #[must_use]
     pub fn group(&self) -> Option<GroupIndex> {
         Some(self.half_word(GROUP))
@@ -468,70 +483,67 @@ impl RepeaterRecord {
             .map(GroupIndex)
     }
 
-    /// The slot number of the previous record in the list, bytes 76 and 77;
-    /// `None` for the first record.
+    /// The models that take the repeater.
     #[must_use]
-    pub fn previous(&self) -> Option<u16> {
-        Some(self.half_word(PREVIOUS)).filter(|&raw| raw != NO_LINK)
+    pub fn models(&self) -> RepeaterModels {
+        let state = self.byte(STATE);
+        RepeaterModels {
+            th_d74a: state & TH_D74A != 0,
+            th_d74e: state & TH_D74E != 0,
+            th_d74: state & TH_D74 != 0,
+        }
     }
 
-    /// The slot number of the next record in the list, bytes 78 and 79;
-    /// `None` for the last record.
-    #[must_use]
-    pub fn next(&self) -> Option<u16> {
-        Some(self.half_word(NEXT)).filter(|&raw| raw != NO_LINK)
-    }
-
-    /// Replace the name.
+    /// Change the name.
     pub fn set_name(&mut self, name: StoredText<REPEATER_TEXT_SIZE>) {
         self.put(NAME, name.as_bytes());
     }
 
-    /// Replace the sub-name.
+    /// Change the sub name.
     pub fn set_sub_name(&mut self, sub_name: StoredText<REPEATER_TEXT_SIZE>) {
         self.put(SUB_NAME, sub_name.as_bytes());
     }
 
-    /// Replace the repeater callsign.
+    /// Change the callsign of the repeater.
     ///
     /// # Errors
     ///
-    /// Returns [`RepeaterListError::MalformedCallsign`], leaving the record
-    /// unchanged, unless the bytes are graphic ASCII or space followed by NUL
-    /// padding.
+    /// Returns [`RepeaterListError::MalformedCallsign`] for a callsign that is
+    /// not graphic ASCII and spaces, filled with NUL. The record then stays as
+    /// it was.
     pub fn set_callsign(&mut self, callsign: StoredCallsign) -> Result<(), RepeaterListError> {
-        validate_callsign(*callsign.as_bytes())?;
+        check_callsign(*callsign.as_bytes())?;
         self.put(CALLSIGN, callsign.as_bytes());
         Ok(())
     }
 
-    /// Replace the gateway callsign.
+    /// Change the callsign of the gateway.
     ///
     /// # Errors
     ///
     /// As [`Self::set_callsign`].
     pub fn set_gateway(&mut self, gateway: StoredCallsign) -> Result<(), RepeaterListError> {
-        validate_callsign(*gateway.as_bytes())?;
+        check_callsign(*gateway.as_bytes())?;
         self.put(GATEWAY, gateway.as_bytes());
         Ok(())
     }
 
-    /// Replace the output frequency.
+    /// Change the frequency on which the repeater transmits.
     pub fn set_frequency(&mut self, frequency: RepeaterFrequency) {
         self.put(FREQUENCY, &frequency.0.to_le_bytes());
     }
 
-    /// Replace the input offset.
+    /// Change how far away from it the repeater listens.
     pub fn set_offset(&mut self, offset: RepeaterFrequency) {
         self.put(OFFSET, &offset.0.to_le_bytes());
     }
 
-    /// Replace the offset direction.
+    /// Change on which side of it the repeater listens.
     pub fn set_shift(&mut self, shift: RepeaterShift) {
         self.put(SHIFT, &[u8::from(shift)]);
     }
 
-    /// Replace the position; the other bits of byte 64 are kept.
+    /// Change where the repeater is.
     pub fn set_position(&mut self, position: RepeaterPosition) {
         let mut hemispheres = self.byte(HEMISPHERES) & !(SOUTH | WEST);
         if position.latitude.hemisphere() == LatitudeHemisphere::South {
@@ -545,22 +557,22 @@ impl RepeaterRecord {
         self.put(HEMISPHERES, &[hemispheres, u8::from(position.accuracy)]);
     }
 
-    /// Replace the UTC offset.
+    /// Change the time zone.
     pub fn set_utc_offset(&mut self, offset: UtcOffset) {
         self.put(ZONE, &[offset.0]);
     }
 
-    /// Replace the world region; `None` stores `FF`.
+    /// Change the world region.
     pub fn set_region(&mut self, region: Option<RegionIndex>) {
         self.put(REGION, &[region.map_or(NO_INDEX, RegionIndex::get)]);
     }
 
-    /// Replace the country; `None` stores `FF`.
+    /// Change the country.
     pub fn set_country(&mut self, country: Option<CountryIndex>) {
         self.put(COUNTRY, &[country.map_or(NO_INDEX, CountryIndex::get)]);
     }
 
-    /// Replace the group; `None` stores `FFFF`.
+    /// Change the group.
     pub fn set_group(&mut self, group: Option<GroupIndex>) {
         self.put(
             GROUP,
@@ -568,10 +580,19 @@ impl RepeaterRecord {
         );
     }
 
-    /// Replace the links; `None` stores `FFFF`.
-    pub(super) fn set_links(&mut self, previous: Option<u16>, next: Option<u16>) {
-        self.put(PREVIOUS, &previous.unwrap_or(NO_LINK).to_le_bytes());
-        self.put(NEXT, &next.unwrap_or(NO_LINK).to_le_bytes());
+    /// Change the models that take the repeater.
+    pub fn set_models(&mut self, models: RepeaterModels) {
+        let mut state = self.byte(STATE) & !(TH_D74A | TH_D74E | TH_D74);
+        for (on, bit) in [
+            (models.th_d74a, TH_D74A),
+            (models.th_d74e, TH_D74E),
+            (models.th_d74, TH_D74),
+        ] {
+            if on {
+                state |= bit;
+            }
+        }
+        self.put(STATE, &[state]);
     }
 
     fn byte(&self, offset: usize) -> u8 {
@@ -609,8 +630,25 @@ impl RepeaterRecord {
     }
 }
 
-/// Graphic ASCII or space, then NUL padding.
-fn validate_callsign(field: [u8; CALLSIGN_SIZE]) -> Result<(), RepeaterListError> {
+impl Linked for RepeaterRecord {
+    fn links(&self) -> [Option<u16>; 2] {
+        chain::pair_from(self.field(LINKS))
+    }
+
+    fn set_links(&mut self, links: [Option<u16>; 2]) {
+        self.put(LINKS, &chain::pair_bytes(links));
+    }
+}
+
+/// Whether a slot is marked as empty.
+pub(super) fn is_empty_slot(stored: &[u8; REPEATER_RECORD_SIZE]) -> bool {
+    stored
+        .get(STATE)
+        .is_some_and(|state| state & EMPTY_SLOT != 0)
+}
+
+/// Refuse what is not graphic ASCII and spaces, filled with NUL.
+fn check_callsign(field: [u8; CALLSIGN_SIZE]) -> Result<(), RepeaterListError> {
     if StoredCallsign::from_bytes(field).is_padded_text() {
         Ok(())
     } else {
@@ -618,7 +656,8 @@ fn validate_callsign(field: [u8; CALLSIGN_SIZE]) -> Result<(), RepeaterListError
     }
 }
 
-/// Validate a stored table index unless it is the all-ones "no entry" value.
+/// The region, country or group with a stored number, unless it is the one that
+/// stands for none.
 fn index<R: PartialEq + Copy, T>(
     raw: R,
     none: R,

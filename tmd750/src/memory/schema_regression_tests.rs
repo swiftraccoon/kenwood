@@ -1,6 +1,7 @@
-//! Public schema invariants, including rejected-operation atomicity.
+//! What the schema refuses, and that a plan then stays as it was.
 
 use super::*;
+use crate::memory::configuration::fixture::{filled, standard, whole};
 use crate::memory::menu_field;
 use kenwood_schema::{CodecSpec, Endian, StringEncoding};
 
@@ -23,25 +24,20 @@ fn model_decoding_keeps_stored_domains_nonzero_booleans_and_first_terminators() 
             padding: b' ',
         })?,
     );
-    let mut image = [0; 16];
-    *image.get_mut(8).ok_or("number byte")? = 255;
-    *image.get_mut(9).ok_or("boolean byte")? = 7;
-    image
-        .get_mut(10..15)
-        .ok_or("text span")?
-        .copy_from_slice(b"A \xFFBC");
-    assert_eq!(number.read(&image, None)?, DecodedFieldValue::Unsigned(255));
-    assert_eq!(flag.read(&image, None)?, DecodedFieldValue::Bool(true));
+    let mut memory = filled(&[Region::new(8, 48)?], 0)?;
+    memory.put(8, b"\xFF\x07A \xFFBC")?;
     assert_eq!(
-        text.read(&image, None)?,
+        memory.field(&number, None)?,
+        DecodedFieldValue::Unsigned(255)
+    );
+    assert_eq!(memory.field(&flag, None)?, DecodedFieldValue::Bool(true));
+    assert_eq!(
+        memory.field(&text, None)?,
         DecodedFieldValue::Text("A".to_owned())
     );
-    image
-        .get_mut(10..15)
-        .ok_or("text span")?
-        .copy_from_slice(b"B\0\xFFCD");
+    memory.put(10, b"B\0\xFFCD")?;
     assert_eq!(
-        text.read(&image, None)?,
+        memory.field(&text, None)?,
         DecodedFieldValue::Text("B".to_owned())
     );
     assert!(number.encode(FieldValue::Unsigned(255)).is_err());
@@ -65,47 +61,30 @@ fn scalar_types_are_shared_without_converting_or_weakening_model_metadata() -> T
 }
 
 #[test]
-fn registered_bitmap_round_trips_offline_in_the_last_pm_slot() -> TestResult {
+fn registered_bitmap_round_trips_offline_in_the_last_profile() -> TestResult {
     let field = menu_field("radio.PoweronBitmap").ok_or("registered bitmap")?;
-    let slot = Some(SlotIndex::new(5)?);
+    let profile = Some(Profile::Pm5);
     let bytes: Vec<u8> = (0..256_000)
         .map(|index| u8::try_from(index % 251))
         .collect::<Result<_, _>>()?;
-    let mut image = crate::memory::MemoryImage::blank();
-    image.set(&field.descriptor, slot, FieldValue::Bytes(&bytes))?;
-    let start = field.descriptor.address(slot)?.as_usize();
-    let end = start + field.descriptor.codec.encoded_len();
+    let mut memory = whole(0xFF)?;
+    memory.set_field(&field.descriptor, profile, FieldValue::Bytes(&bytes))?;
+    let region = field.descriptor.region(profile)?;
     assert_eq!(
-        end, 1_929_216,
-        "last bitmap slot must retain its exact stride and length"
+        region.end(),
+        1_929_216,
+        "PM5's picture must keep its place and length"
     );
     assert_eq!(
-        field.descriptor.read(image.as_bytes(), slot)?,
+        memory.field(&field.descriptor, profile)?,
         DecodedFieldValue::Bytes(bytes.clone()),
-        "registered binary storage must remain available for offline image editing"
+        "a picture is read as bytes"
     );
+    let mut expected = whole(0xFF)?;
+    expected.put(region.start(), &bytes)?;
     assert_eq!(
-        image.as_bytes().get(start..end),
-        Some(bytes.as_slice()),
-        "offline encoding must preserve every bitmap byte"
-    );
-    assert!(
-        image
-            .as_bytes()
-            .get(..start)
-            .ok_or("bitmap prefix")?
-            .iter()
-            .all(|byte| *byte == 0xFF),
-        "offline bitmap encoding must not modify the preceding image"
-    );
-    assert!(
-        image
-            .as_bytes()
-            .get(end..)
-            .ok_or("bitmap suffix")?
-            .iter()
-            .all(|byte| *byte == 0xFF),
-        "offline bitmap encoding must not modify the trailing image"
+        memory, expected,
+        "the picture changes and no byte around it does"
     );
     Ok(())
 }
@@ -118,13 +97,13 @@ fn every_planner_entry_retains_registered_blob_rejection() -> TestResult {
         ..*field
     };
     let bytes = vec![0xA5; field.descriptor.codec.encoded_len()];
-    let slot = Some(SlotIndex::new(5)?);
+    let profile = Some(Profile::Pm5);
     for metadata in [None, Some(field), Some(&weakened)] {
         let mut planner = PatchPlanner::new();
         let result = if let Some(selected) = metadata {
-            planner.set_menu(selected, slot, FieldValue::Bytes(&bytes))
+            planner.set_menu(selected, profile, FieldValue::Bytes(&bytes))
         } else {
-            planner.set(&field.descriptor, slot, FieldValue::Bytes(&bytes))
+            planner.set(&field.descriptor, profile, FieldValue::Bytes(&bytes))
         };
         assert!(
             matches!(
@@ -133,7 +112,7 @@ fn every_planner_entry_retains_registered_blob_rejection() -> TestResult {
                     field: "radio.PoweronBitmap"
                 })
             ),
-            "offline blob encoding must not grant scalar-planner admission"
+            "a picture is no value of a menu field"
         );
         assert!(
             planner.finish()?.is_empty(),
@@ -155,7 +134,7 @@ fn oversized_field_lengths_return_an_error_without_overflow() -> TestResult {
         "huge byte length must fail before address addition"
     );
     assert!(
-        field.read(&[], None).is_err(),
+        standard(0)?.field(&field, None).is_err(),
         "huge byte length must not panic while reading"
     );
     Ok(())
@@ -195,10 +174,10 @@ fn every_supported_integer_width_round_trips_its_extreme_values() -> TestResult 
                 (signed, FieldValue::Signed(minimum)),
                 (signed, FieldValue::Signed(maximum)),
             ] {
-                let mut image = crate::memory::MemoryImage::blank();
-                image.set(&field, None, value)?;
+                let mut memory = filled(&[Region::new(8, 48)?], 0xFF)?;
+                memory.set_field(&field, None, value)?;
                 assert_eq!(
-                    field.read(image.as_bytes(), None)?.as_field_value(),
+                    memory.field(&field, None)?.as_field_value(),
                     value,
                     "{width}-byte {endian:?} storage must not truncate extreme values"
                 );
@@ -225,19 +204,17 @@ fn every_contiguous_bitfield_shape_preserves_neighbor_bits() -> TestResult {
                 })?,
             );
             for value in [0, u64::from(maximum)] {
-                let mut image = [0xA5; 16];
-                for patch in field.encode(FieldValue::Unsigned(value))? {
-                    let byte = image.get_mut(8 + patch.offset()).ok_or("bitfield byte")?;
-                    *byte = patch.apply(*byte);
-                }
+                let mut memory = filled(&[Region::new(8, 48)?], 0xA5)?;
+                memory.set_field(&field, None, FieldValue::Unsigned(value))?;
                 assert_eq!(
-                    field.read(&image, None)?,
+                    memory.field(&field, None)?,
                     DecodedFieldValue::Unsigned(value),
                     "contiguous mask {mask:#04X}, shift {shift} must round-trip both extrema"
                 );
+                let bits = u8::try_from(value)? << shift;
                 assert_eq!(
-                    image.get(8).copied().ok_or("bitfield byte")? & !mask,
-                    0xA5 & !mask,
+                    memory.stored(8, 2)?,
+                    [(0xA5 & !mask) | bits, 0xA5],
                     "mask {mask:#04X} must preserve every neighboring bit"
                 );
             }
@@ -289,11 +266,11 @@ fn direct_text_encoding_rejects_storage_terminators() -> TestResult {
 #[test]
 fn direct_descriptor_planning_cannot_bypass_registered_domains() -> TestResult {
     let field = menu_field("aprs.ObjectList[0].ObjectTable").ok_or("object table field")?;
-    let slot = Some(SlotIndex::new(0)?);
+    let profile = Some(Profile::PmOff);
     let mut planner = PatchPlanner::new();
     assert!(
         planner
-            .set(&field.descriptor, slot, FieldValue::Unsigned(58))
+            .set(&field.descriptor, profile, FieldValue::Unsigned(58))
             .is_err(),
         "raw descriptor planning must enforce the registered finite domain"
     );
@@ -308,7 +285,7 @@ fn direct_descriptor_planning_cannot_bypass_registered_domains() -> TestResult {
         "a registered name cannot authorize altered descriptor metadata"
     );
     assert!(
-        altered.read(&vec![0; IMAGE_LENGTH], slot).is_err(),
+        standard(0)?.field(&altered, profile).is_err(),
         "a registered name cannot decode using altered descriptor metadata"
     );
     let weakened = crate::memory::MenuField {
@@ -318,7 +295,7 @@ fn direct_descriptor_planning_cannot_bypass_registered_domains() -> TestResult {
     let mut planner = PatchPlanner::new();
     assert!(
         planner
-            .set_menu(&weakened, slot, FieldValue::Unsigned(58))
+            .set_menu(&weakened, profile, FieldValue::Unsigned(58))
             .is_err(),
         "mutable menu metadata must not weaken the compiled descriptor domain"
     );
@@ -373,9 +350,9 @@ fn identical_repeated_assignments_are_idempotent() -> TestResult {
     let _planned = planner.set(&alias, None, FieldValue::Bool(true))?;
     let _planned = planner.set(&neighboring, None, FieldValue::Bool(false))?;
     let patches = planner.finish()?;
-    let mut image = vec![0xFE; 48];
-    patches.apply_to_image(&mut image)?;
-    assert_eq!(image.get(8), Some(&0xFD));
+    let mut memory = filled(&[Region::new(8, 48)?], 0xFE)?;
+    patches.apply(&mut memory)?;
+    assert_eq!(memory.stored(8, 1)?, [0xFD]);
     assert_eq!(patches.len(), 1);
     assert_eq!(
         patches.pages().first().ok_or("planned page")?.bytes().len(),
@@ -409,13 +386,13 @@ fn a_late_conflict_leaves_exactly_the_prior_plan() -> TestResult {
     assert_eq!(
         planner.finish()?,
         expected.finish()?,
-        "failed assignment must preserve the exact prior plan"
+        "a refused value leaves the plan as it was"
     );
     Ok(())
 }
 
 #[test]
-fn image_application_rejects_missing_pages_before_any_mutation() -> TestResult {
+fn patches_change_nothing_unless_every_page_was_read() -> TestResult {
     let mut planner = PatchPlanner::new();
     for address in [8, 56] {
         let field = FieldDescriptor::new(
@@ -426,15 +403,90 @@ fn image_application_rejects_missing_pages_before_any_mutation() -> TestResult {
         let _planned = planner.set(&field, None, FieldValue::Unsigned(7))?;
     }
     let patches = planner.finish()?;
-    let mut image = vec![0; 48];
-    assert!(
-        patches.apply_to_image(&mut image).is_err(),
-        "absent second page must be reported"
-    );
+    let mut memory = filled(&[Region::new(8, 48)?], 0)?;
+    let before = memory.clone();
     assert_eq!(
-        image,
-        vec![0; 48],
-        "failed image application must not modify earlier pages"
+        patches.apply(&mut memory),
+        Err(NotRead {
+            region: Region::new(56, 256)?
+        }),
+        "the second page was not read"
     );
+    assert_eq!(memory, before, "the first page stays as it was");
+    Ok(())
+}
+
+/// The field, and a radio that holds `stored` in it in PM Off.
+fn aprs_callsign(
+    stored: [u8; 9],
+) -> Result<(&'static FieldDescriptor, Configuration), Box<dyn std::error::Error>> {
+    let field = &menu_field(APRS_CALLSIGN).ok_or("field")?.descriptor;
+    let mut memory = standard(0)?;
+    memory.put(field.region(Some(Profile::PmOff))?.start(), &stored)?;
+    Ok((field, memory))
+}
+
+#[test]
+fn an_aprs_callsign_is_read_with_its_ssid_wherever_the_ssid_is_stored() -> TestResult {
+    for (stored, callsign) in [
+        (*b"K9ABC\0-15", "K9ABC-15"),
+        (*b"K9ABC-15\0", "K9ABC-15"),
+        (*b"W1AW\0\0-9\0", "W1AW-9"),
+        (*b"W1AW-9\0\0\0", "W1AW-9"),
+        (*b"N0CALL-9\0", "N0CALL-9"),
+        (*b"NOCALL\0\0\0", "NOCALL"),
+        (*b"W1AW\0\0\0\0\0", "W1AW"),
+        (*b"\0\0\0\0\0\0\0\0\0", ""),
+    ] {
+        let (field, memory) = aprs_callsign(stored)?;
+        assert_eq!(
+            memory.field(field, Some(Profile::PmOff))?,
+            DecodedFieldValue::Text(callsign.to_owned()),
+            "{stored:02x?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_aprs_callsign_is_written_the_way_the_radio_stores_it() -> TestResult {
+    let (field, blank) = aprs_callsign(*b"NOCALL\0\0\0")?;
+    for (callsign, stored) in [
+        ("K9ABC-15", b"K9ABC\0-15"),
+        ("W1AW-9", b"W1AW\0\0-9\0"),
+        ("A-1", b"A\0\0\0\0\0-1\0"),
+        ("N0CALL-9", b"N0CALL-9\0"),
+        ("AB1CDE-15", b"AB1CDE-15"),
+        ("W1AW", b"W1AW\0\0\0\0\0"),
+    ] {
+        let mut planner = PatchPlanner::new();
+        let _planned = planner.set(field, Some(Profile::PmOff), FieldValue::Text(callsign))?;
+        let mut memory = blank.clone();
+        planner.finish()?.apply(&mut memory)?;
+        assert_eq!(
+            memory.bytes(field.region(Some(Profile::PmOff))?)?,
+            stored,
+            "{callsign}"
+        );
+        assert_eq!(
+            memory.field(field, Some(Profile::PmOff))?,
+            DecodedFieldValue::Text(callsign.to_owned())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn text_that_is_no_callsign_is_not_written_as_one() -> TestResult {
+    let (field, _memory) = aprs_callsign([0; 9])?;
+    for text in ["", "n0call", "N0CALL-0", "N0CALL-16", "AB-1234", "TOOLONG"] {
+        assert_eq!(
+            field.encode(FieldValue::Text(text)),
+            Err(SchemaError::InvalidCallsign {
+                field: APRS_CALLSIGN
+            }),
+            "{text}"
+        );
+    }
     Ok(())
 }

@@ -3,9 +3,17 @@
 //! No device, file, network, or settings write is used; every byte and every
 //! fresh connection here is scripted.
 
+use ax25_codec as _;
+use checked_newtype as _;
+use durable_file as _;
+use encoding_rs as _;
+use kenwood_card as _;
 use kenwood_schema as _;
+use kiss_link as _;
+use kiss_tnc as _;
 use mcp_d75_extract as _;
 use mmdvm as _;
+use nmea_codec as _;
 use proptest as _;
 use tokio_serial as _;
 use tracing as _;
@@ -13,8 +21,9 @@ use tracing as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use kenwood_tmd750::memory::Configuration;
 use kenwood_tmd750::protocol::mcp::{ACK, ENTER, EXIT, Header};
-use kenwood_tmd750::radio::{McpJournal, RegionImage};
+use kenwood_tmd750::radio::McpJournal;
 use kenwood_tmd750::{DvGatewayMode, Error, McpError, ProtocolError, Radio, Region};
 use kenwood_transport::{MockTransport, Transport, TransportError};
 
@@ -123,7 +132,7 @@ enum ExitOutcome {
 
 #[derive(Debug)]
 struct McpRead {
-    operation: Result<RegionImage, ReadFailure>,
+    operation: Result<Configuration, ReadFailure>,
     exit: ExitOutcome,
     journal: McpJournal,
 }
@@ -155,12 +164,12 @@ async fn read_fragment<T: Transport>(
         .read_regions(&[region], |_| {})
         .await
         .map_err(ReadFailure::from)
-        .and_then(|image| {
-            if image
+        .and_then(|memory| {
+            if memory
                 .bytes(region)
-                .is_some_and(|bytes| bytes.iter().all(|byte| *byte == expected))
+                .is_ok_and(|bytes| bytes.iter().all(|byte| *byte == expected))
             {
-                Ok(image)
+                Ok(memory)
             } else {
                 // A host comparison can fail after a fully acknowledged read.
                 Err(ReadFailure::ContentMismatch { expected })
@@ -225,27 +234,21 @@ async fn complete_mcp_lifecycle() -> ExampleResult {
         closed.operation.journal.possibly_written.is_empty(),
         "a read-only session must not report possibly written pages"
     );
-    let image = closed.operation.operation?;
-    assert!(image.covers(region), "the completed page must be covered");
+    let memory = closed.operation.operation?;
     assert_eq!(
-        image.bytes(region),
-        Some([0x2A; 40].as_slice()),
-        "covered bytes must equal the received payload"
+        memory.bytes(region)?,
+        [0x2A; 40],
+        "the configuration holds the received bytes"
+    );
+    assert!(
+        memory.regions().eq([region]),
+        "the configuration holds nothing that was not read"
     );
     let gap = Region::new(48, 56)?;
     assert!(
-        image.bytes(gap).is_none(),
-        "unread gaps are not observations"
+        memory.bytes(gap).is_err(),
+        "bytes that were not read are an error"
     );
-    let coverage = image.covered().to_vec();
-    let storage = image.into_memory_image(&[region])?;
-    assert_eq!(coverage, [region], "coverage must exclude unread gaps");
-    assert_eq!(
-        storage.as_bytes().get(48..56),
-        Some([0; 8].as_slice()),
-        "unread storage contains synthetic zeroes, not observations"
-    );
-    // Full-sized storage retained synthetic zeroes, not a complete backup.
 
     // A fresh connection is a separate transport: the retired handle is never
     // rewrapped or reopened. A live caller selects the endpoint explicitly.

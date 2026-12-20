@@ -1,74 +1,70 @@
-//! The VFO memory of a PM slot: each band's current VFO record and the VFO
-//! band it tunes, the record each of the ten VFO bands keeps, and their
-//! programmable VFO limits.
+//! The VFO memory of a profile: the frequency that each band is tuned to in VFO
+//! mode, the one that each VFO band was tuned to last, and the limits of the
+//! VFO bands (Menu 100).
 //!
-//! At slot 0's addresses, [`SlotIndex::offset`] higher for another slot: band
-//! A's current record at `0x50100` and band B's at `0x50128`, 40-byte channel
-//! records ([`StoredChannel`]); the [`VfoBand::index`] each band has selected
-//! at `0x50154` and `0x50164`; the ten VFO band records at
-//! [`VfoBand::record_address`], each a channel record followed by eight bytes
-//! kept unchanged; and the ten limit pairs at [`VfoBand::limits_address`]:
-//! the lower limit and the first frequency above the upper limit,
-//! little-endian hertz in whole megahertz; then band B's step segment table
-//! at [`StepSegment::address`], a receive step and a mode byte per segment.
-//! All of it lies inside the standard backup schedule. Tuning by frequency
-//! also reads the slot's Auto Repeater Offset menu setting
-//! (`radio.AutoOffset`).
+//! Band A has four VFO bands and band B has six. Each of them keeps a record: a
+//! frequency with its mode, step, shift and tones. Tuning to a frequency in
+//! another VFO band goes on from the record of that VFO band.
 //!
-//! On firmware 1.02 (type `K,2,1`) with PM Off active, slot 0's current record
-//! and selected VFO band record of each band equaled that band's `FO` record.
-//! A tune of band B written over the operation-panel USB changed only the
-//! frequency bytes of those two records, and `FO` reported the new frequency
-//! after the session. Setting a VFO frequency with `FQ` stored the records
-//! [`VfoMemory::frequency_record`] computes: within the selected VFO band it
-//! changed only the receive frequency, the receive step when band B entered
-//! another step segment, and the shift under Auto Repeater Offset; into
-//! another VFO band it took that band's stored record. After `SF` selected
-//! 12.5 kHz on band B at 223.020 MHz, entering 300.000 MHz and then 223.020
-//! MHz tuned 223.0125 MHz with the 12.5 kHz step: the segment kept the
-//! selected step and the entry rounded down to it. The radio wrote the
-//! current record into the selected VFO band's record no later than its next
-//! programming-mode entry, so tuning away first left the earlier record.
+//! ```
+//! use kenwood_tmd750::memory::Configuration;
+//! use kenwood_tmd750::memory::vfo::VfoMemory;
+//! use kenwood_tmd750::types::{Band, Frequency, Profile};
+//!
+//! fn retune_band_b(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
+//!     let mut vfo = VfoMemory::read(memory, Profile::PmOff)?;
+//!     vfo.tune_frequency(Band::B, Frequency::from_mhz_str("446.1")?)?;
+//!     vfo.store(memory)?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! The radio copies the record in use to that of its VFO band when it enters
+//! programming mode, at the latest. A VFO band that was left before that can
+//! still have an earlier record.
+//!
+//! # Stored format
+//!
+//! The addresses of PM Off; those of another profile are
+//! [`Profile::offset`] higher:
+//!
+//! | Address | Bytes | Field |
+//! |---|---|---|
+//! | `0x50100` | 40 | record in use of band A, a [`StoredChannel`] |
+//! | `0x50128` | 40 | record in use of band B |
+//! | `0x50154` | 1 | VFO band of band A, 0 to 3 |
+//! | `0x50164` | 1 | VFO band of band B, 4 to 9 |
+//! | `0x50200` | 4 × 48 | records of band A's VFO bands |
+//! | `0x50300` | 5 × 48 | records of band B's first five VFO bands |
+//! | `0x50400` | 48 | record of band B's last VFO band |
+//! | `0x50488` | 10 × 8 | limits of the VFO bands |
+//! | `0x504DA` | 17 × 2 | the steps of band B, one for each [`StepSegment`] |
+//!
+//! The VFO bands are in the order of [`VfoBand::ALL`]. The record of one has 40
+//! bytes, a [`StoredChannel`], and eight more without a known meaning, which
+//! are kept. Limits are two numbers in hertz, little-endian and in whole
+//! megahertz: the lower limit, and the first frequency above the upper limit. A
+//! step is followed by a byte for the mode, which is kept.
 
 use std::fmt;
 
-use crate::error::{SchemaError, SettingName, ValidationError};
-use crate::memory::chain;
-use crate::memory::{MemoryImage, MenuFieldId};
-use crate::radio::programming::PageReplacement;
+use checked_newtype::checked_integer_traits;
+
+use super::{Configuration, MenuFieldId, NotRead};
+use crate::error::{SettingName, ValidationError};
 use crate::types::{
-    Band, CHANNEL_RECORD_SIZE, Frequency, OperatingMode, ShiftDirection, SlotIndex, StepSize,
-    StoredChannel,
+    Band, Frequency, OperatingMode, Profile, Region, ShiftDirection, StepSize, StoredChannel,
 };
-use kenwood_schema::DecodedFieldValue;
 
 #[cfg(test)]
 #[path = "vfo_tests.rs"]
 mod tests;
 
-/// Slot 0 address of band A's current VFO record.
-const CURRENT_A: u32 = 0x5_0100;
-/// Slot 0 address of band B's current VFO record.
-const CURRENT_B: u32 = 0x5_0128;
-/// Slot 0 address of the VFO band band A has selected.
-const SELECTED_A: u32 = 0x5_0154;
-/// Slot 0 address of the VFO band band B has selected.
-const SELECTED_B: u32 = 0x5_0164;
-/// Slot 0 address of the first VFO band record.
-const RECORDS: u32 = 0x5_0200;
-/// Slot 0 address of the first limit pair.
-const LIMITS: u32 = 0x5_0488;
-/// Bytes of the four whole pages from [`CURRENT_A`] that hold every VFO
-/// field.
-const SPAN: u32 = 0x400;
-/// Slot 0 address of the band B step segment table.
-const SEGMENTS: u32 = 0x5_04DA;
-/// Bytes of one VFO band record: a channel record and eight bytes kept
-/// unchanged.
-pub const VFO_BAND_RECORD_SIZE: usize = 48;
+/// Everything but the setting Auto Repeater Offset.
+const VFO: Region = Region::const_new(0x5_0100, 0x5_04FC);
 
-/// The band B step segments in stored order, in whole megahertz: the lower
-/// bound and the first megahertz above the segment.
+/// The segments of band B in their stored order, in whole megahertz: where one
+/// begins, and the first megahertz above it.
 const SEGMENT_RANGES_MHZ: [(u16, u16); 17] = [
     (108, 136),
     (136, 144),
@@ -89,9 +85,9 @@ const SEGMENT_RANGES_MHZ: [(u16, u16); 17] = [
     (470, 524),
 ];
 
-/// The TM-D750A Auto Repeater Offset plan of the User Manual: receive ranges
-/// in hertz, lower bound included and upper bound excluded, and their shift.
-/// Every other frequency is simplex.
+/// Where the TM-D750A shifts by itself, from the User Manual: the first
+/// frequency in hertz, the first one above, and the shift. Other frequencies
+/// are simplex.
 const TYPE_K_OFFSETS: [(u32, u32, ShiftDirection); 8] = [
     (145_100_000, 145_500_000, ShiftDirection::Minus),
     (146_000_000, 146_400_000, ShiftDirection::Plus),
@@ -103,7 +99,7 @@ const TYPE_K_OFFSETS: [(u32, u32, ShiftDirection); 8] = [
     (447_000_000, 450_000_000, ShiftDirection::Minus),
 ];
 
-/// The shift the type `K` Auto Repeater Offset plan gives `frequency`.
+/// The shift that the setting Auto Repeater Offset gives a TM-D750A.
 fn type_k_shift(frequency: Frequency) -> ShiftDirection {
     let hz = frequency.as_hz();
     TYPE_K_OFFSETS
@@ -112,41 +108,19 @@ fn type_k_shift(frequency: Frequency) -> ShiftDirection {
         .map_or(ShiftDirection::Simplex, |(_, _, shift)| *shift)
 }
 
-/// A band B frequency segment with its own stored receive step: selecting a
-/// step there stores it, and tuning band B by frequency into another segment
-/// takes that segment's step.
+/// A range of frequencies for which band B remembers a step.
 ///
-/// The ranges are the official program's list for type `K`, lower bound
-/// included and upper bound excluded; entries 7 to 12 all cover 225 to 410
-/// MHz, and [`StepSegment::of`] takes the first.
+/// The radio remembers the step that is selected in a segment, and takes it
+/// again when band B is tuned to a frequency there from another segment. These
+/// are the segments that the official program knows for radio type `K`. Six of
+/// them, 7 to 12, have the same range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StepSegment(u8);
 
-integer_formats!(StepSegment, index);
-
-impl TryFrom<u8> for StepSegment {
-    type Error = ValidationError;
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        if value < 17 {
-            Ok(Self(value))
-        } else {
-            Err(ValidationError::SettingOutOfRange {
-                setting: SettingName::StepSegment,
-                value: u64::from(value),
-                max: 16,
-            })
-        }
-    }
-}
-
-impl From<StepSegment> for u8 {
-    fn from(value: StepSegment) -> Self {
-        value.index()
-    }
-}
+checked_integer_traits!(StepSegment, u8, index, ValidationError);
 
 impl StepSegment {
-    /// The segments in stored order.
+    /// All of them, in their stored order.
     pub const ALL: [Self; 17] = [
         Self(0),
         Self(1),
@@ -166,8 +140,27 @@ impl StepSegment {
         Self(15),
         Self(16),
     ];
+    /// The number of the last one.
+    pub const MAX: u8 = 16;
 
-    /// The first segment holding `frequency`.
+    /// The segment with this number, counted from 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::SettingOutOfRange`] above [`Self::MAX`].
+    pub const fn new(index: u8) -> Result<Self, ValidationError> {
+        if index <= Self::MAX {
+            Ok(Self(index))
+        } else {
+            Err(ValidationError::SettingOutOfRange {
+                setting: SettingName::StepSegment,
+                value: index as u64,
+                max: Self::MAX as u64,
+            })
+        }
+    }
+
+    /// The segment of a frequency, the first if there are several.
     #[must_use]
     pub fn of(frequency: Frequency) -> Self {
         let mhz = frequency.as_hz() / 1_000_000;
@@ -180,14 +173,13 @@ impl StepSegment {
             .unwrap_or_else(|| unreachable!("the segments cover every Frequency"))
     }
 
-    /// The stored index, 0 to 16.
+    /// The number, 0 to 16.
     #[must_use]
     pub const fn index(self) -> u8 {
         self.0
     }
 
-    /// The range in whole megahertz: the lower bound and the first megahertz
-    /// above the segment.
+    /// Where it begins and the first megahertz above it.
     #[must_use]
     pub fn range_mhz(self) -> (u16, u16) {
         SEGMENT_RANGES_MHZ
@@ -196,19 +188,16 @@ impl StepSegment {
             .unwrap_or_else(|| unreachable!("one range per segment"))
     }
 
-    /// Image address of the segment's step byte in `slot`; its mode byte
-    /// follows.
-    #[must_use]
-    pub const fn address(self, slot: SlotIndex) -> u32 {
-        SEGMENTS + 2 * self.0 as u32 + slot.offset()
+    /// Its step and mode in `profile`.
+    const fn region(self, profile: Profile) -> Region {
+        at(profile, 0x5_04DA + 2 * self.0 as u32, 2)
     }
 }
 
-/// One of the ten VFO bands, four on band A and six on band B.
+/// One of the ranges that the radio divides a band into.
 ///
-/// The ranges are the default programmable VFO limits the tested radio
-/// stored, lower bound included and upper bound excluded; a VFO band record
-/// and its limits stay inside its range.
+/// They are the limits that a radio of type `K` has before anybody changes
+/// them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VfoBand {
     /// Band A, 108 to 136 MHz.
@@ -234,7 +223,7 @@ pub enum VfoBand {
 }
 
 impl VfoBand {
-    /// The VFO bands in stored order.
+    /// All ten, in their stored order.
     pub const ALL: [Self; 10] = [
         Self::A118,
         Self::A144,
@@ -248,7 +237,7 @@ impl VfoBand {
         Self::BUhf,
     ];
 
-    /// The band the VFO band belongs to.
+    /// The band that it belongs to.
     #[must_use]
     pub const fn band(self) -> Band {
         match self {
@@ -259,9 +248,8 @@ impl VfoBand {
         }
     }
 
-    /// The stored index, 0 to 9.
-    #[must_use]
-    pub const fn index(self) -> u8 {
+    /// The number that stands for it.
+    const fn index(self) -> u8 {
         match self {
             Self::A118 => 0,
             Self::A144 => 1,
@@ -276,26 +264,12 @@ impl VfoBand {
         }
     }
 
-    /// The VFO band of a stored index.
-    #[must_use]
-    pub const fn from_index(index: u8) -> Option<Self> {
-        match index {
-            0 => Some(Self::A118),
-            1 => Some(Self::A144),
-            2 => Some(Self::A220),
-            3 => Some(Self::A430),
-            4 => Some(Self::B118),
-            5 => Some(Self::B144),
-            6 => Some(Self::BVhf),
-            7 => Some(Self::B200And300),
-            8 => Some(Self::B430),
-            9 => Some(Self::BUhf),
-            _ => None,
-        }
+    /// The VFO band for which this number stands.
+    fn from_index(index: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|band| band.index() == index)
     }
 
-    /// The range in whole megahertz: the lower bound and the first megahertz
-    /// above the band.
+    /// Where it begins and the first megahertz above it.
     #[must_use]
     pub const fn range_mhz(self) -> (u16, u16) {
         match self {
@@ -309,29 +283,26 @@ impl VfoBand {
         }
     }
 
-    /// Image address of the VFO band record in `slot`: five records to a
-    /// page, band B's from a new page.
-    #[must_use]
-    pub const fn record_address(self, slot: SlotIndex) -> u32 {
-        let offset = match self {
-            Self::A118 => 0,
-            Self::A144 => 48,
-            Self::A220 => 96,
-            Self::A430 => 144,
-            Self::B118 => 256,
-            Self::B144 => 304,
-            Self::BVhf => 352,
-            Self::B200And300 => 400,
-            Self::B430 => 448,
-            Self::BUhf => 512,
+    /// Its record in `profile`.
+    const fn record(self, profile: Profile) -> Region {
+        let address = match self {
+            Self::A118 => 0x5_0200,
+            Self::A144 => 0x5_0230,
+            Self::A220 => 0x5_0260,
+            Self::A430 => 0x5_0290,
+            Self::B118 => 0x5_0300,
+            Self::B144 => 0x5_0330,
+            Self::BVhf => 0x5_0360,
+            Self::B200And300 => 0x5_0390,
+            Self::B430 => 0x5_03C0,
+            Self::BUhf => 0x5_0400,
         };
-        RECORDS + offset + slot.offset()
+        at(profile, address, 40)
     }
 
-    /// Image address of the limit pair in `slot`.
-    #[must_use]
-    pub const fn limits_address(self, slot: SlotIndex) -> u32 {
-        LIMITS + 8 * self.index() as u32 + slot.offset()
+    /// Its limits in `profile`.
+    const fn limits(self, profile: Profile) -> Region {
+        at(profile, 0x5_0488 + 8 * self.index() as u32, 8)
     }
 }
 
@@ -352,8 +323,8 @@ impl fmt::Display for VfoBand {
     }
 }
 
-/// The programmable VFO limits of a VFO band, in whole megahertz: tuning
-/// stays from the lower limit to the end of the upper limit's megahertz.
+/// The limits of a VFO band in whole megahertz. The upper one is the last
+/// megahertz that belongs to the band.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VfoLimits {
     lower_mhz: u16,
@@ -361,13 +332,12 @@ pub struct VfoLimits {
 }
 
 impl VfoLimits {
-    /// Validate limits for `band`.
+    /// The limits of `band` from `lower_mhz` to `upper_mhz`.
     ///
     /// # Errors
     ///
-    /// Returns [`VfoError::InvalidLimits`] unless the band's range lower
-    /// bound is at most `lower_mhz`, `lower_mhz` is at most `upper_mhz`, and
-    /// `upper_mhz` lies below the range's upper bound.
+    /// Returns [`VfoError::InvalidLimits`] when the lower limit is above the
+    /// upper one, or one of them lies outside [`VfoBand::range_mhz`].
     pub const fn new(band: VfoBand, lower_mhz: u16, upper_mhz: u16) -> Result<Self, VfoError> {
         let (minimum, end) = band.range_mhz();
         if minimum <= lower_mhz && lower_mhz <= upper_mhz && upper_mhz < end {
@@ -390,21 +360,20 @@ impl VfoLimits {
         self.lower_mhz
     }
 
-    /// The upper limit, its whole megahertz included.
+    /// The upper limit.
     #[must_use]
     pub const fn upper_mhz(self) -> u16 {
         self.upper_mhz
     }
 
-    /// Whether `frequency` lies inside the limits.
+    /// Whether `frequency` lies between the limits.
     #[must_use]
     pub const fn contains(self, frequency: Frequency) -> bool {
         let hz = frequency.as_hz();
         hz >= self.lower_mhz as u32 * 1_000_000 && hz < (self.upper_mhz as u32 + 1) * 1_000_000
     }
 
-    /// The stored form: the lower limit and the first hertz past the upper
-    /// limit, little-endian.
+    /// The bytes that store them.
     const fn to_bytes(self) -> [u8; 8] {
         let lower = (self.lower_mhz as u32 * 1_000_000).to_le_bytes();
         let end = ((self.upper_mhz as u32 + 1) * 1_000_000).to_le_bytes();
@@ -413,7 +382,7 @@ impl VfoLimits {
         ]
     }
 
-    /// Decode the stored pair of `band`.
+    /// The limits that these bytes store for `band`.
     fn from_bytes(band: VfoBand, bytes: [u8; 8]) -> Result<Self, VfoError> {
         let [
             lower_0,
@@ -437,7 +406,7 @@ impl VfoLimits {
     }
 }
 
-/// One VFO band's stored record and limits.
+/// What a VFO band keeps: its record and its limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VfoBandMemory {
     band: VfoBand,
@@ -446,29 +415,29 @@ pub struct VfoBandMemory {
 }
 
 impl VfoBandMemory {
-    /// The VFO band.
+    /// Which VFO band it is.
     #[must_use]
     pub const fn band(&self) -> VfoBand {
         self.band
     }
 
-    /// The record the VFO band keeps.
+    /// The record.
     #[must_use]
     pub const fn record(&self) -> &StoredChannel {
         &self.record
     }
 
-    /// The programmable VFO limits.
+    /// The limits.
     #[must_use]
     pub const fn limits(&self) -> VfoLimits {
         self.limits
     }
 }
 
-/// The VFO memory of one PM slot.
+/// The VFO memory of one profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VfoMemory {
-    slot: SlotIndex,
+    profile: Profile,
     current_a: StoredChannel,
     current_b: StoredChannel,
     selected_a: VfoBand,
@@ -479,23 +448,32 @@ pub struct VfoMemory {
 }
 
 impl VfoMemory {
-    /// Decode the VFO memory of `slot`.
+    /// Where the VFO memory of `profile` is, and its setting Auto Repeater
+    /// Offset (Menu 141).
+    #[must_use]
+    pub fn regions(profile: Profile) -> Vec<Region> {
+        vec![
+            at(profile, VFO.start(), VFO.len()),
+            auto_repeater_offset(profile),
+        ]
+    }
+
+    /// Read the VFO memory of `profile`.
     ///
     /// # Errors
     ///
-    /// Returns [`VfoError::Record`] for a record [`StoredChannel::from_bytes`]
-    /// refuses, [`VfoError::Selection`] for a selected index that names no
-    /// VFO band of its band, [`VfoError::MalformedLimits`] for a limit pair
-    /// that is not whole megahertz inside its VFO band's range, and
-    /// [`VfoError::AutoOffset`] when the Auto Repeater Offset setting does not
-    /// decode.
-    pub fn read(image: &MemoryImage, slot: SlotIndex) -> Result<Self, VfoError> {
-        let record = |address: u32, what: VfoRecord| {
-            StoredChannel::from_bytes(&chain::stored_field::<CHANNEL_RECORD_SIZE>(image, address))
+    /// Returns [`VfoError::NotRead`] when it was not read,
+    /// [`VfoError::Record`] for a record that [`StoredChannel::from_bytes`]
+    /// refuses, [`VfoError::Selection`] when a band has selected a VFO band that
+    /// it does not have, and [`VfoError::MalformedLimits`] for limits that
+    /// [`VfoLimits::new`] refuses or that are not in whole megahertz.
+    pub fn read(memory: &Configuration, profile: Profile) -> Result<Self, VfoError> {
+        let record = |region: Region, what: VfoRecord| {
+            StoredChannel::from_bytes(&memory.array(region)?)
                 .map_err(|source| VfoError::Record { what, source })
         };
-        let selected = |address: u32, band: Band| {
-            let [index] = chain::stored_field::<1>(image, address);
+        let selected = |band: Band| {
+            let [index] = memory.array(selection(profile, band))?;
             VfoBand::from_index(index)
                 .filter(|selected| selected.band() == band)
                 .ok_or(VfoError::Selection { band, index })
@@ -504,41 +482,37 @@ impl VfoMemory {
         for band in VfoBand::ALL {
             bands.push(VfoBandMemory {
                 band,
-                record: record(band.record_address(slot), VfoRecord::Band(band))?,
-                limits: VfoLimits::from_bytes(
-                    band,
-                    chain::stored_field::<8>(image, band.limits_address(slot)),
-                )?,
+                record: record(band.record(profile), VfoRecord::Band(band))?,
+                limits: VfoLimits::from_bytes(band, memory.array(band.limits(profile))?)?,
             });
         }
+        let mut segments = [[0; 2]; StepSegment::ALL.len()];
+        for (stored, segment) in segments.iter_mut().zip(StepSegment::ALL) {
+            *stored = memory.array(segment.region(profile))?;
+        }
+        let [auto_offset] = memory.array(auto_repeater_offset(profile))?;
         Ok(Self {
-            slot,
-            current_a: record(CURRENT_A + slot.offset(), VfoRecord::Current(Band::A))?,
-            current_b: record(CURRENT_B + slot.offset(), VfoRecord::Current(Band::B))?,
-            selected_a: selected(SELECTED_A + slot.offset(), Band::A)?,
-            selected_b: selected(SELECTED_B + slot.offset(), Band::B)?,
+            profile,
+            current_a: record(current(profile, Band::A), VfoRecord::Current(Band::A))?,
+            current_b: record(current(profile, Band::B), VfoRecord::Current(Band::B))?,
+            selected_a: selected(Band::A)?,
+            selected_b: selected(Band::B)?,
             bands: bands
                 .try_into()
                 .unwrap_or_else(|_| unreachable!("one memory per VFO band")),
-            segments: StepSegment::ALL
-                .map(|segment| chain::stored_field::<2>(image, segment.address(slot))),
-            auto_offset: matches!(
-                image
-                    .slot(slot)
-                    .read(&MenuFieldId::RADIO_AUTO_OFFSET.field().descriptor)
-                    .map_err(|source| VfoError::AutoOffset { source })?,
-                DecodedFieldValue::Bool(true)
-            ),
+            segments,
+            auto_offset: auto_offset != 0,
         })
     }
 
-    /// The slot.
+    /// The profile that it belongs to.
     #[must_use]
-    pub const fn slot(&self) -> SlotIndex {
-        self.slot
+    pub const fn profile(&self) -> Profile {
+        self.profile
     }
 
-    /// The current VFO record of `band`.
+    /// The record that `band` uses in VFO mode. While PM Off is in use, the CAT
+    /// command `FO` reports its records.
     #[must_use]
     pub const fn current(&self, band: Band) -> &StoredChannel {
         match band {
@@ -547,7 +521,7 @@ impl VfoMemory {
         }
     }
 
-    /// The VFO band `band` has selected.
+    /// The VFO band that `band` is tuned to.
     #[must_use]
     pub const fn selected(&self, band: Band) -> VfoBand {
         match band {
@@ -556,7 +530,7 @@ impl VfoMemory {
         }
     }
 
-    /// The stored record and limits of `band`.
+    /// What a VFO band keeps.
     #[must_use]
     pub fn band(&self, band: VfoBand) -> &VfoBandMemory {
         self.bands
@@ -564,44 +538,44 @@ impl VfoMemory {
             .unwrap_or_else(|| unreachable!("one memory per VFO band, in index order"))
     }
 
-    /// Every VFO band's record and limits, in stored order.
+    /// What each VFO band keeps, in the order of [`VfoBand::ALL`].
     pub fn bands(&self) -> impl Iterator<Item = &VfoBandMemory> {
         self.bands.iter()
     }
 
-    /// The receive step band B's `segment` stores, or `None` when its stored
-    /// byte names no step.
+    /// The step that band B remembers for `segment`, or `None` when the stored
+    /// number stands for none.
     #[must_use]
     pub fn segment_step(&self, segment: StepSegment) -> Option<StepSize> {
         let [step, _mode] = self.segments.get(usize::from(segment.0)).copied()?;
         StepSize::try_from(step).ok()
     }
 
-    /// Whether the slot's Auto Repeater Offset (`radio.AutoOffset`) is on.
+    /// Whether the setting Auto Repeater Offset is on in this profile.
     #[must_use]
     pub const fn auto_repeater_offset(&self) -> bool {
         self.auto_offset
     }
 
-    /// The VFO band and record `band` holds after its frequency is set to
-    /// `frequency` alone, as `FQ` sets it in VFO mode.
+    /// What `band` would use after somebody enters a frequency on the radio, or
+    /// sends it with the CAT command `FQ`: the VFO band and the record.
     ///
-    /// The record starts as the current record when the VFO band of `band`
-    /// whose limits hold `frequency` is the selected one, and as that VFO
-    /// band's stored record otherwise. On band B, a frequency in another
-    /// [`StepSegment`] than the starting record's takes that segment's stored
-    /// receive step; the transmit step is kept. The receive frequency is
-    /// `frequency` rounded down to a multiple of the receive step, kept as
-    /// given with the 8.33 kHz step. With [`Self::auto_repeater_offset`] on, a
-    /// record without reverse, split or DV mode takes the shift of the
-    /// TM-D750A Auto Repeater Offset plan in the User Manual; its offset and
-    /// tone fields are kept.
+    /// 1. The record in use goes on when its VFO band holds the frequency.
+    ///    Otherwise the record of the VFO band that holds it does.
+    /// 2. Band B takes the step of the frequency's [`StepSegment`] if the record
+    ///    was in another segment.
+    /// 3. The frequency is rounded down to a multiple of the step, except for
+    ///    the step of 8.33 kHz.
+    /// 4. With [`Self::auto_repeater_offset`], the shift is the one that the
+    ///    User Manual gives for the TM-D750A, unless the record is in DV mode,
+    ///    reversed, or has a frequency of its own for transmitting.
+    ///
+    /// Everything else in the record stays.
     ///
     /// # Errors
     ///
-    /// Returns [`VfoError::OutsideLimits`] when no VFO band of `band` admits
-    /// `frequency`, or the rounded frequency falls outside that VFO band's
-    /// limits.
+    /// Returns [`VfoError::OutsideLimits`] when no VFO band of `band` holds the
+    /// frequency, or the rounded one.
     pub fn frequency_record(
         &self,
         band: Band,
@@ -643,12 +617,13 @@ impl VfoMemory {
         Ok((target, record))
     }
 
-    /// Set `band`'s frequency to `frequency` alone: store the record of
-    /// [`Self::frequency_record`] with [`Self::tune`].
+    /// Tune `band` to a frequency, as [`Self::frequency_record`] says. Returns
+    /// its new VFO band.
     ///
     /// # Errors
     ///
-    /// Returns the [`Self::frequency_record`] errors.
+    /// Returns the error of [`Self::frequency_record`]; the memory then stays as
+    /// it was.
     pub fn tune_frequency(
         &mut self,
         band: Band,
@@ -658,16 +633,14 @@ impl VfoMemory {
         self.tune(band, record)
     }
 
-    /// Store `record` as `band`'s current record and as the record of the
-    /// VFO band of `band` whose limits contain its frequency, and select that
-    /// VFO band: what an `FO` write of the whole record does. On band B the
-    /// record's receive step also becomes its [`StepSegment`]'s stored step,
-    /// as the radio stores a step selected in that segment.
+    /// Let `band` use `record`, as the CAT command `FO` does. Returns its new
+    /// VFO band, which keeps the record too. Band B also remembers the step for
+    /// the [`StepSegment`] of the frequency.
     ///
     /// # Errors
     ///
-    /// Returns [`VfoError::OutsideLimits`] when no VFO band of `band`
-    /// admits the record's receive frequency.
+    /// Returns [`VfoError::OutsideLimits`] when no VFO band of `band` holds the
+    /// receive frequency; the memory then stays as it was.
     pub fn tune(&mut self, band: Band, record: StoredChannel) -> Result<VfoBand, VfoError> {
         let selected = self.vfo_band_for(band, record.receive_frequency)?;
         if band == Band::B {
@@ -687,14 +660,14 @@ impl VfoMemory {
         Ok(selected)
     }
 
-    /// Store `record` as `band`'s record, and as its band's current record
-    /// when `band` is the selected VFO band. On band B the record's receive
-    /// step also becomes its [`StepSegment`]'s stored step.
+    /// Let a VFO band keep `record`. If its band is tuned to this VFO band, it
+    /// uses the record at once. Band B also remembers the step for the
+    /// [`StepSegment`] of the frequency.
     ///
     /// # Errors
     ///
-    /// Returns [`VfoError::OutsideLimits`] when `band`'s limits leave out the
-    /// record's receive frequency.
+    /// Returns [`VfoError::OutsideLimits`] when the receive frequency lies
+    /// outside the limits of the VFO band; the memory then stays as it was.
     pub fn set_band_record(
         &mut self,
         band: VfoBand,
@@ -719,13 +692,14 @@ impl VfoMemory {
         Ok(())
     }
 
-    /// Set the programmable VFO limits of `band`.
+    /// Change the limits of a VFO band.
     ///
     /// # Errors
     ///
-    /// Returns the [`VfoLimits::new`] errors, and [`VfoError::LimitsExcludeRecord`]
-    /// when the limits leave out the VFO band's stored record or, for a
-    /// selected VFO band, the current record.
+    /// Returns the error of [`VfoLimits::new`], and
+    /// [`VfoError::LimitsExcludeRecord`] when the frequency that the VFO band
+    /// keeps, or that its band is tuned to there, lies outside the new limits.
+    /// The memory then stays as it was.
     pub fn set_limits(
         &mut self,
         band: VfoBand,
@@ -742,44 +716,41 @@ impl VfoMemory {
         Ok(())
     }
 
-    /// The writes of the slot's VFO pages whose bytes change, keeping every
-    /// other byte, the bytes after each VFO band record included, as `image`
-    /// holds it.
-    ///
-    /// Apply them with [`crate::radio::McpSession::compare_exchange_pages`],
-    /// which compares each page with a fresh read before writing.
+    /// Store the VFO memory in place of the one that `memory` holds for the same
+    /// profile.
     ///
     /// # Errors
     ///
-    /// Returns the [`PageReplacement::new`] errors.
-    pub fn page_replacements(
-        &self,
-        image: &MemoryImage,
-    ) -> Result<Vec<PageReplacement>, crate::Error> {
-        let start = CURRENT_A + self.slot.offset();
-        let mut span = chain::stored_bytes(image, start, SPAN);
-        let mut put = |address: u32, bytes: &[u8]| chain::put(&mut span, address - start, bytes);
-        put(CURRENT_A + self.slot.offset(), &self.current_a.to_bytes());
-        put(CURRENT_B + self.slot.offset(), &self.current_b.to_bytes());
-        put(SELECTED_A + self.slot.offset(), &[self.selected_a.index()]);
-        put(SELECTED_B + self.slot.offset(), &[self.selected_b.index()]);
-        for memory in &self.bands {
-            put(
-                memory.band.record_address(self.slot),
-                &memory.record.to_bytes(),
-            );
-            put(
-                memory.band.limits_address(self.slot),
-                &memory.limits.to_bytes(),
-            );
+    /// Returns [`VfoError::NotRead`] when `memory` does not hold it; `memory`
+    /// then stays as it was.
+    pub fn store(&self, memory: &mut Configuration) -> Result<(), VfoError> {
+        let profile = self.profile;
+        memory.require(&[at(profile, VFO.start(), VFO.len())])?;
+        let mut put = |region: Region, bytes: &[u8]| {
+            memory
+                .bytes_mut(region)
+                .map(|stored| stored.copy_from_slice(bytes))
+        };
+        for band in [Band::A, Band::B] {
+            put(current(profile, band), &self.current(band).to_bytes())?;
+            put(selection(profile, band), &[self.selected(band).index()])?;
+        }
+        for VfoBandMemory {
+            band,
+            record,
+            limits,
+        } in &self.bands
+        {
+            put(band.record(profile), &record.to_bytes())?;
+            put(band.limits(profile), &limits.to_bytes())?;
         }
         for (segment, bytes) in StepSegment::ALL.into_iter().zip(&self.segments) {
-            put(segment.address(self.slot), bytes);
+            put(segment.region(profile), bytes)?;
         }
-        chain::changed_pages(image, start, &span)
+        Ok(())
     }
 
-    /// Store `record`'s receive step as the step of its band B step segment.
+    /// Remember the step of `record` for the segment of its frequency.
     fn remember_step(&mut self, record: &StoredChannel) {
         let segment = StepSegment::of(record.receive_frequency);
         if let Some([step, _mode]) = self.segments.get_mut(usize::from(segment.0)) {
@@ -787,7 +758,7 @@ impl VfoMemory {
         }
     }
 
-    /// The VFO band of `band` whose limits contain `frequency`.
+    /// The VFO band of `band` that holds `frequency`.
     fn vfo_band_for(&self, band: Band, frequency: Frequency) -> Result<VfoBand, VfoError> {
         self.bands
             .iter()
@@ -806,12 +777,42 @@ impl VfoMemory {
     }
 }
 
-/// Which stored VFO record a [`VfoError::Record`] names.
+/// The `len` bytes at `address`, which is an address of PM Off, in `profile`.
+const fn at(profile: Profile, address: u32, len: u32) -> Region {
+    let start = address + profile.offset();
+    Region::const_new(start, start + len)
+}
+
+/// The record that `band` uses.
+const fn current(profile: Profile, band: Band) -> Region {
+    match band {
+        Band::A => at(profile, 0x5_0100, 40),
+        Band::B => at(profile, 0x5_0128, 40),
+    }
+}
+
+/// The VFO band that `band` is tuned to.
+const fn selection(profile: Profile, band: Band) -> Region {
+    match band {
+        Band::A => at(profile, 0x5_0154, 1),
+        Band::B => at(profile, 0x5_0164, 1),
+    }
+}
+
+/// The setting Auto Repeater Offset, zero for off.
+fn auto_repeater_offset(profile: Profile) -> Region {
+    let field = &MenuFieldId::RADIO_AUTO_OFFSET.field().descriptor;
+    field
+        .region(Some(profile))
+        .unwrap_or_else(|_| unreachable!("a profile was given"))
+}
+
+/// The record that a [`VfoError::Record`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VfoRecord {
-    /// A band's current record.
+    /// The one that a band uses.
     Current(Band),
-    /// A VFO band's record.
+    /// The one that a VFO band keeps.
     Band(VfoBand),
 }
 
@@ -824,64 +825,62 @@ impl fmt::Display for VfoRecord {
     }
 }
 
-/// VFO memory the library refuses.
+/// Why the VFO memory cannot be read or changed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum VfoError {
-    /// A stored record did not decode.
+    /// The VFO memory of the profile was not read from the radio.
+    #[error("the VFO memory was not read: {0}")]
+    NotRead(#[from] NotRead),
+    /// A stored record cannot be read.
     #[error("{what}: {source}")]
     Record {
         /// The record.
         what: VfoRecord,
-        /// The decoding error.
+        /// What is wrong with it.
         source: ValidationError,
     },
-    /// A selected index names no VFO band of its band.
+    /// A band is tuned to a VFO band that it does not have.
     #[error("band {band}'s selected VFO band index {index} names none of its VFO bands")]
     Selection {
         /// The band.
         band: Band,
-        /// The stored index.
+        /// The stored number of the VFO band.
         index: u8,
     },
-    /// A stored limit pair is not whole megahertz inside its VFO band.
+    /// Stored limits are not in whole megahertz, reversed, or outside the VFO
+    /// band.
     #[error("{band} limits {lower}..{end} Hz are not whole megahertz inside the band")]
     MalformedLimits {
         /// The VFO band.
         band: VfoBand,
         /// The stored lower limit in hertz.
         lower: u32,
-        /// The stored end in hertz.
+        /// The first frequency above the stored upper limit, in hertz.
         end: u32,
     },
-    /// Limits fall outside the VFO band's range or are reversed.
+    /// New limits are reversed or outside the VFO band.
     #[error("{band} limits {lower_mhz} to {upper_mhz} MHz are reversed or outside the band")]
     InvalidLimits {
         /// The VFO band.
         band: VfoBand,
-        /// The requested lower limit.
+        /// The lower limit.
         lower_mhz: u16,
-        /// The requested upper limit.
+        /// The upper limit.
         upper_mhz: u16,
     },
-    /// No VFO band of the band admits the frequency.
-    #[error("no VFO band of band {band} admits {hz} Hz")]
+    /// The frequency lies outside the limits of every VFO band of the band.
+    #[error("no VFO band of band {band} holds {hz} Hz")]
     OutsideLimits {
         /// The band.
         band: Band,
         /// The receive frequency in hertz.
         hz: u32,
     },
-    /// New limits leave out a record the VFO band holds.
+    /// A frequency that the VFO band holds lies outside its new limits.
     #[error("the new {band} limits leave out a stored VFO record")]
     LimitsExcludeRecord {
         /// The VFO band.
         band: VfoBand,
-    },
-    /// The slot's Auto Repeater Offset setting did not decode.
-    #[error("the Auto Repeater Offset setting: {source}")]
-    AutoOffset {
-        /// The decoding error.
-        source: SchemaError,
     },
 }

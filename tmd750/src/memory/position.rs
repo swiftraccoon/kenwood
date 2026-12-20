@@ -1,67 +1,84 @@
-//! The GPS position memory: up to one hundred stored positions, each a name,
-//! a UTC time, a latitude and longitude, an altitude and an APRS symbol, in
-//! the order an index page lists them.
+//! The GPS position memory: up to a hundred places, each with a name, a time,
+//! a latitude and longitude, an altitude and an APRS symbol.
 //!
-//! The records are 32 bytes each from `0x4C000`; the index page from
-//! `0x4CF00` names the record slot of each position in order, `0xFF` where
-//! none is listed. Standard backups omit both regions
-//! ([`crate::protocol::mcp::regions::POSITION_MEMORY`]);
-//! [`crate::radio::Radio::backup_mcp_with_position_memory_until_exit`] reads
-//! them after the standard configuration. The layout follows the official
-//! program's position-memory transfer, which writes the positions to slots 0
-//! onward in order and lists them in the same order.
+//! A standard backup does not hold it; it is one of the
+//! [extras](crate::radio::backup::BackupExtra) that a backup can take. How the
+//! radio shows a position that a program stored is unverified.
 //!
-//! On firmware 1.02, type `K,2,1`, a radio with no positions held every
-//! record as nine NUL bytes then `0xFF`, the 128 bytes after the records and
-//! the whole index page `0xFF`. A position written over the operation-panel
-//! USB read back in a fresh session, changing only its record and index
-//! byte, and removing it restored every byte of both regions. How the radio
-//! displays a written position and the unit of its altitude are not
-//! established.
+//! ```
+//! use kenwood_tmd750::memory::Configuration;
+//! use kenwood_tmd750::memory::StoredText;
+//! use kenwood_tmd750::memory::position::PositionMemory;
+//!
+//! fn rename_the_first(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
+//!     let mut positions = PositionMemory::read(memory)?;
+//!     if let Some(first) = positions.get_mut(0) {
+//!         first.name = StoredText::new("HOME")?;
+//!     }
+//!     positions.store(memory)?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! # Stored format
+//!
+//! | Address | Bytes | Field |
+//! |---|---|---|
+//! | `0x4C000` | 100 × 32 | 100 slots |
+//! | `0x4CC80` | 128 | no known meaning, kept |
+//! | `0x4CF00` | 100 | the slots of the positions, in the order of the list; `0xFF` for none |
+//! | `0x4CF64` | 156 | no known meaning, kept |
+//!
+//! A slot:
+//!
+//! | Offset | Bytes | Field |
+//! |---|---|---|
+//! | 0 | 9 | name, a [`StoredText`] |
+//! | 9 | 6 | time in UTC: years since 2000, month, day, hour, minute, second |
+//! | 15 | 1 | bits 0 and 1: whether the GPS receiver had a position; bit 2: south; bit 3: west; bits 4 to 7: unknown |
+//! | 16 | 4 | latitude: degrees, minutes, ten-thousandths of a minute (two bytes) |
+//! | 20 | 4 | longitude in the same form |
+//! | 24 | 4 | altitude in meters, signed |
+//! | 28 | 2 | APRS symbol: table, code |
+//! | 30 | 2 | unknown |
+//!
+//! Numbers are little-endian. An empty slot has nine NUL bytes and then `0xFF`.
+//! The official program stores the first position in slot 0, the second in slot
+//! 1 and so on, and so does [`PositionMemory::store`].
 
 use std::fmt;
 
-use crate::error::{Error, ValidationError};
-use crate::memory::{MemoryImage, StoredText, StoredTextError};
-use crate::protocol::mcp::regions;
-use crate::radio::programming::PageReplacement;
+use super::{Configuration, NotRead, StoredText, StoredTextError};
+use crate::error::ValidationError;
+use crate::protocol::mcp::regions::POSITION_MEMORY;
 use crate::types::{
-    Address, Coordinate, Latitude, LatitudeHemisphere, Longitude, LongitudeHemisphere, Page,
+    Coordinate, Latitude, LatitudeHemisphere, Longitude, LongitudeHemisphere, Region,
 };
 
 #[cfg(test)]
 #[path = "position_tests.rs"]
 mod tests;
 
-/// Positions the memory holds.
+/// The positions that the memory has room for.
 pub const POSITION_MEMORY_ENTRIES: usize = 100;
-/// Bytes of one stored position.
+/// The bytes of a stored position.
 pub const POSITION_RECORD_SIZE: usize = 32;
-/// Bytes of a position name.
+/// The bytes of the name of a position.
 pub const POSITION_NAME_SIZE: usize = 9;
 
-/// Image address of slot 0's record.
-const RECORDS: usize = 0x4_C000;
-/// Image address of the index page.
-const INDEX: usize = 0x4_CF00;
-/// An index byte that lists no slot, and the year byte of an empty record.
+const SLOTS: Region = Region::const_new(0x4_C000, 0x4_CC80);
+/// The slots in the order of the list.
+const ORDER: Region = Region::const_new(0x4_CF00, 0x4_CF64);
+/// Stands for no slot in [`ORDER`], and for an empty slot in the year.
 const NONE: u8 = 0xFF;
-/// Record bytes 15 bits 4 to 7 as the official program leaves them when it
-/// writes a position into an empty slot.
+/// What the official program puts in the unknown bits of byte 15.
 const PROGRAM_FLAG_BITS: u8 = 0xF;
-/// The record of an empty slot.
-const EMPTY_RECORD: [u8; POSITION_RECORD_SIZE] = [
+const EMPTY_SLOT: [u8; POSITION_RECORD_SIZE] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
 ];
 
-/// Image address of `slot`'s record.
-const fn record_address(slot: usize) -> usize {
-    RECORDS + POSITION_RECORD_SIZE * slot
-}
-
-/// A UTC time from 2000 through 2099, to the second: record bytes 9 to 14,
-/// the year as years since 2000.
+/// A time in UTC, in the years 2000 to 2099.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PositionTime {
     year: u8,
@@ -73,13 +90,12 @@ pub struct PositionTime {
 }
 
 impl PositionTime {
-    /// Validate a calendar time.
+    /// This second of this day.
     ///
     /// # Errors
     ///
-    /// Returns [`PositionMemoryError::InvalidTime`] for a year outside 2000
-    /// to 2099, a day the month does not have, or an hour, minute or second
-    /// outside the day.
+    /// Returns [`PositionMemoryError::InvalidTime`] for another year than 2000
+    /// to 2099, and for a day or a time of day that does not exist.
     pub fn new(
         year: u16,
         month: u8,
@@ -189,11 +205,7 @@ impl fmt::Display for PositionTime {
     }
 }
 
-/// An APRS symbol: the table identifier and the symbol code, each a graphic
-/// ASCII byte.
-///
-/// A position memory record stores it in bytes 28 and 29, a received
-/// position ([`crate::memory::rx_history::RxPosition`]) in bytes 50 and 51.
+/// An APRS symbol: the character of its table and that of the symbol in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PositionSymbol {
     table: u8,
@@ -201,18 +213,18 @@ pub struct PositionSymbol {
 }
 
 impl PositionSymbol {
-    /// The official program's symbol for a new position: table `\`, code `K`.
+    /// `\K`, which the official program gives to a new position.
     pub const PROGRAM_DEFAULT: Self = Self {
         table: b'\\',
         code: b'K',
     };
 
-    /// Validate the two bytes.
+    /// The symbol with these two characters.
     ///
     /// # Errors
     ///
-    /// Returns [`PositionMemoryError::InvalidSymbol`] unless both are
-    /// graphic ASCII (`0x21` to `0x7E`).
+    /// Returns [`PositionMemoryError::InvalidSymbol`] unless both are among
+    /// `!` to `~`.
     pub const fn new(table: u8, code: u8) -> Result<Self, PositionMemoryError> {
         if table.is_ascii_graphic() && code.is_ascii_graphic() {
             Ok(Self { table, code })
@@ -221,13 +233,13 @@ impl PositionSymbol {
         }
     }
 
-    /// The table identifier.
+    /// The character of the table.
     #[must_use]
     pub const fn table(self) -> u8 {
         self.table
     }
 
-    /// The symbol code.
+    /// The character of the symbol in its table.
     #[must_use]
     pub const fn code(self) -> u8 {
         self.code
@@ -246,42 +258,41 @@ impl fmt::Display for PositionSymbol {
 }
 
 packed_byte!(
-    /// The two raw GPS-fix bits of a stored position (`0..=3`).
+    /// Whether the GPS receiver had a position (`0..=3`). The official program
+    /// stores 0 for a position that was typed in.
     GpsFixBits, 3
 );
 packed_byte!(
-    /// The raw high nibble of stored position byte 15 (`0..=15`).
+    /// The unknown bits beside it (`0..=15`).
     PositionFlagBits, 15
 );
 
-/// One stored position.
+/// A position.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredPosition {
-    /// The name, record bytes 0 to 8.
+    /// The name.
     pub name: StoredText<POSITION_NAME_SIZE>,
     /// When the position was stored.
     pub time: PositionTime,
-    /// Record byte 15 bits 0 and 1, raw: the official program's GPS-valid
-    /// field, which it sets to 0 for a position entered by hand.
+    /// Whether the GPS receiver had a position.
     pub gps_fix: GpsFixBits,
-    /// Record byte 15 bits 4 to 7, raw.
+    /// Bits 4 to 7 of byte 15, whose meaning is unknown.
     pub flag_bits: PositionFlagBits,
-    /// The latitude: bytes 16 to 19, south in byte 15 bit 2.
+    /// The latitude.
     pub latitude: Latitude,
-    /// The longitude: bytes 20 to 23, west in byte 15 bit 3.
+    /// The longitude.
     pub longitude: Longitude,
-    /// Record bytes 24 to 27, a little-endian `i32`; the official program
-    /// bounds it to -500 through 15000.
+    /// The altitude in meters. The official program takes -500 to 15,000.
     pub altitude: i32,
     /// The APRS symbol.
     pub symbol: PositionSymbol,
-    /// Record bytes 30 and 31, raw.
+    /// Bytes 30 and 31, whose meaning is unknown.
     pub reserved: [u8; 2],
 }
 
 impl StoredPosition {
-    /// A position as the official program stores a new one: GPS-valid field
-    /// 0, byte 15 bits 4 to 7 set and bytes 30 and 31 `0xFF`.
+    /// A position with what the official program puts in the other fields when
+    /// somebody types a position in.
     #[must_use]
     pub const fn new(
         name: StoredText<POSITION_NAME_SIZE>,
@@ -304,12 +315,15 @@ impl StoredPosition {
         }
     }
 
-    /// Decode a record.
+    /// The position that these bytes store.
     ///
     /// # Errors
     ///
-    /// Returns the [`PositionMemoryError`] of the first field outside its
-    /// domain.
+    /// Returns [`PositionMemoryError::Name`],
+    /// [`PositionMemoryError::InvalidTime`],
+    /// [`PositionMemoryError::Coordinate`] or
+    /// [`PositionMemoryError::InvalidSymbol`] for the first field that has no
+    /// valid value.
     pub fn from_bytes(bytes: [u8; POSITION_RECORD_SIZE]) -> Result<Self, PositionMemoryError> {
         let [flags] = field(&bytes, 15);
         let [table, code] = field(&bytes, 28);
@@ -328,7 +342,7 @@ impl StoredPosition {
         })
     }
 
-    /// Encode every stored field without truncating its bits.
+    /// The bytes that store it.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; POSITION_RECORD_SIZE] {
         let mut bytes = [0; POSITION_RECORD_SIZE];
@@ -358,7 +372,7 @@ impl StoredPosition {
     }
 }
 
-/// `N` bytes of `record` from `start`.
+/// The `N` bytes of `record` from `start` on.
 fn field<const N: usize>(record: &[u8; POSITION_RECORD_SIZE], start: usize) -> [u8; N] {
     let mut field = [0; N];
     for (destination, source) in field.iter_mut().zip(record.iter().skip(start)) {
@@ -367,7 +381,7 @@ fn field<const N: usize>(record: &[u8; POSITION_RECORD_SIZE], start: usize) -> [
     field
 }
 
-/// A stored angle, validated.
+/// The same angle, if there is one with these numbers.
 const fn validated(coordinate: Coordinate) -> Result<Coordinate, ValidationError> {
     Coordinate::new(
         coordinate.degrees(),
@@ -376,14 +390,54 @@ const fn validated(coordinate: Coordinate) -> Result<Coordinate, ValidationError
     )
 }
 
-/// The position memory: its positions in index order.
+/// The positions in the order of the list. The default is an empty list.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PositionMemory {
     entries: Vec<StoredPosition>,
 }
 
 impl PositionMemory {
-    /// Hold `entries` in order.
+    /// Where the positions are in the memory.
+    #[must_use]
+    pub fn regions() -> Vec<Region> {
+        POSITION_MEMORY.to_vec()
+    }
+
+    /// Read the positions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PositionMemoryError::NotRead`] when they were not read,
+    /// [`PositionMemoryError::SlotOutOfRange`],
+    /// [`PositionMemoryError::DuplicateSlot`] or
+    /// [`PositionMemoryError::EmptySlotListed`] when the stored order names a
+    /// slot that does not exist, that it named before or that is empty, and the
+    /// errors of [`StoredPosition::from_bytes`].
+    pub fn read(memory: &Configuration) -> Result<Self, PositionMemoryError> {
+        let (slots, _none) = memory.bytes(SLOTS)?.as_chunks();
+        let mut seen = [false; POSITION_MEMORY_ENTRIES];
+        let mut entries = Vec::new();
+        for &slot in memory.bytes(ORDER)? {
+            if slot == NONE {
+                continue;
+            }
+            let place = usize::from(slot);
+            let (record, seen) = slots
+                .get(place)
+                .zip(seen.get_mut(place))
+                .ok_or(PositionMemoryError::SlotOutOfRange { slot })?;
+            if std::mem::replace(seen, true) {
+                return Err(PositionMemoryError::DuplicateSlot { slot });
+            }
+            if record.get(9) == Some(&NONE) {
+                return Err(PositionMemoryError::EmptySlotListed { slot });
+            }
+            entries.push(StoredPosition::from_bytes(*record)?);
+        }
+        Ok(Self { entries })
+    }
+
+    /// A list of these positions in this order.
     ///
     /// # Errors
     ///
@@ -396,181 +450,139 @@ impl PositionMemory {
         Ok(Self { entries })
     }
 
-    /// Decode the positions the index page lists, skipping `0xFF` bytes.
-    ///
-    /// The caller checks that `image` holds both
-    /// [`crate::protocol::mcp::regions::POSITION_MEMORY`] regions.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PositionMemoryError::SlotOutOfRange`] or
-    /// [`PositionMemoryError::DuplicateSlot`] for an index byte naming no
-    /// slot or one slot twice, [`PositionMemoryError::EmptySlotListed`] for
-    /// a listed slot holding no position, and the [`StoredPosition::from_bytes`]
-    /// errors.
-    pub fn read(image: &MemoryImage) -> Result<Self, PositionMemoryError> {
-        let bytes = image.as_bytes();
-        let index = bytes
-            .get(INDEX..INDEX + POSITION_MEMORY_ENTRIES)
-            .unwrap_or_default();
-        let mut listed = [false; POSITION_MEMORY_ENTRIES];
-        let mut entries = Vec::new();
-        for slot in index.iter().copied().filter(|slot| *slot != NONE) {
-            let seen = listed
-                .get_mut(usize::from(slot))
-                .ok_or(PositionMemoryError::SlotOutOfRange { slot })?;
-            if *seen {
-                return Err(PositionMemoryError::DuplicateSlot { slot });
-            }
-            *seen = true;
-            let start = record_address(usize::from(slot));
-            let record: [u8; POSITION_RECORD_SIZE] = bytes
-                .get(start..start + POSITION_RECORD_SIZE)
-                .and_then(|run| run.try_into().ok())
-                .ok_or(PositionMemoryError::SlotOutOfRange { slot })?;
-            if record.get(9) == Some(&NONE) {
-                return Err(PositionMemoryError::EmptySlotListed { slot });
-            }
-            entries.push(StoredPosition::from_bytes(record)?);
-        }
-        Ok(Self { entries })
-    }
-
-    /// The positions, in index order.
+    /// How many positions there are.
     #[must_use]
-    pub fn entries(&self) -> &[StoredPosition] {
-        &self.entries
+    pub const fn len(&self) -> usize {
+        self.entries.len()
     }
 
-    /// Append a position.
+    /// Whether there are none.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The positions in the order of the list.
+    pub fn iter(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &StoredPosition> + ExactSizeIterator + Clone {
+        self.entries.iter()
+    }
+
+    /// The position with this number, counted from 0.
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&StoredPosition> {
+        self.entries.get(index)
+    }
+
+    /// The position with this number, counted from 0, to change it.
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut StoredPosition> {
+        self.entries.get_mut(index)
+    }
+
+    /// Add a position at the end of the list.
     ///
     /// # Errors
     ///
-    /// Returns [`PositionMemoryError::Full`] when the memory holds
-    /// [`POSITION_MEMORY_ENTRIES`] positions.
+    /// Returns [`PositionMemoryError::Full`] for a full list, which stays as it
+    /// was.
     pub fn push(&mut self, entry: StoredPosition) -> Result<(), PositionMemoryError> {
-        if self.entries.len() >= POSITION_MEMORY_ENTRIES {
+        self.insert(self.len(), entry)
+    }
+
+    /// Add a position in front of the one with this number, counted from 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PositionMemoryError::Full`] for a full list and
+    /// [`PositionMemoryError::NoEntry`] for a number past the end. The list then
+    /// stays as it was.
+    pub fn insert(
+        &mut self,
+        index: usize,
+        entry: StoredPosition,
+    ) -> Result<(), PositionMemoryError> {
+        if self.len() >= POSITION_MEMORY_ENTRIES {
             return Err(PositionMemoryError::Full);
         }
-        self.entries.push(entry);
+        if index > self.len() {
+            return Err(PositionMemoryError::NoEntry { index });
+        }
+        self.entries.insert(index, entry);
         Ok(())
     }
 
-    /// Remove and return the position at `index`.
+    /// Take out the position with this number, counted from 0.
     ///
     /// # Errors
     ///
     /// Returns [`PositionMemoryError::NoEntry`] past the last position.
     pub fn remove(&mut self, index: usize) -> Result<StoredPosition, PositionMemoryError> {
-        if index >= self.entries.len() {
+        if index >= self.len() {
             return Err(PositionMemoryError::NoEntry { index });
         }
         Ok(self.entries.remove(index))
     }
 
-    /// The writes of the record and index pages whose bytes change: position
-    /// `n` in slot `n` and listed `n`-th, every other slot holding the empty
-    /// record and every other index byte `0xFF`. The 128 bytes after the
-    /// records and the index page's last 156 bytes keep `image`'s.
-    ///
-    /// Apply them with [`crate::radio::McpSession::compare_exchange_pages`],
-    /// which compares each page with a fresh read before writing.
+    /// Store the positions in place of those that `memory` holds.
     ///
     /// # Errors
     ///
-    /// Returns the [`PageReplacement::new`] errors.
-    pub fn page_replacements(&self, image: &MemoryImage) -> Result<Vec<PageReplacement>, Error> {
-        let mut fields: Vec<(usize, Vec<u8>)> = (0..POSITION_MEMORY_ENTRIES)
-            .map(|slot| {
-                let record = self
-                    .entries
-                    .get(slot)
-                    .map_or(EMPTY_RECORD, StoredPosition::to_bytes);
-                (record_address(slot), record.to_vec())
-            })
-            .collect();
-        let mut index = vec![NONE; POSITION_MEMORY_ENTRIES];
-        for (listed, slot) in index.iter_mut().zip(0_u8..).take(self.entries.len()) {
-            *listed = slot;
+    /// Returns [`PositionMemoryError::NotRead`] when `memory` does not hold
+    /// them; it then stays as it was.
+    pub fn store(&self, memory: &mut Configuration) -> Result<(), PositionMemoryError> {
+        memory.require(&[SLOTS, ORDER])?;
+        let mut entries = self.entries.iter();
+        let (slots, _none) = memory.bytes_mut(SLOTS)?.as_chunks_mut();
+        for slot in slots {
+            *slot = entries.next().map_or(EMPTY_SLOT, StoredPosition::to_bytes);
         }
-        fields.push((INDEX, index));
-        let mut replacements = Vec::new();
-        for page in pages() {
-            let start = page.address().as_usize();
-            let expected = image
-                .as_bytes()
-                .get(start..start + page.len())
-                .unwrap_or_default();
-            let mut replacement = expected.to_vec();
-            for (address, bytes) in &fields {
-                if let Some(offset) = address.checked_sub(start)
-                    && let Some(target) = replacement.get_mut(offset..offset + bytes.len())
-                {
-                    target.copy_from_slice(bytes);
-                }
-            }
-            if replacement != expected {
-                replacements.push(PageReplacement::new(page, expected, &replacement)?);
-            }
+        for (place, slot) in memory.bytes_mut(ORDER)?.iter_mut().zip(0_u8..) {
+            *place = if usize::from(slot) < self.len() {
+                slot
+            } else {
+                NONE
+            };
         }
-        Ok(replacements)
+        Ok(())
     }
 }
 
-/// Every writable page of the record area and the index page, in address
-/// order.
-fn pages() -> Vec<Page> {
-    let mut pages = Vec::new();
-    let mut address = RECORDS;
-    while address < record_address(POSITION_MEMORY_ENTRIES) {
-        if let Some(page) = writable_page(address) {
-            address = page.address().as_usize() + page.len();
-            pages.push(page);
-        } else {
-            break;
-        }
-    }
-    pages.extend(writable_page(INDEX));
-    pages
-}
-
-/// The writable page holding image address `address`.
-fn writable_page(address: usize) -> Option<Page> {
-    let address = Address::new(u32::try_from(address).ok()?).ok()?;
-    regions::writable_page_for(address)
-}
-
-/// How a position memory fails to decode or to take an edit.
+/// Why the positions cannot be read or changed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum PositionMemoryError {
-    /// The memory already holds [`POSITION_MEMORY_ENTRIES`] positions.
+    /// The positions were not read from the radio.
+    #[error("the position memory was not read: {0}")]
+    NotRead(#[from] NotRead),
+    /// The memory has room for [`POSITION_MEMORY_ENTRIES`] positions.
     #[error("the position memory holds at most {POSITION_MEMORY_ENTRIES} positions")]
     Full,
-    /// An edit names a position past the last one.
+    /// The list has no position with this number.
     #[error("there is no position {index}")]
     NoEntry {
-        /// The position requested.
+        /// The number that was asked for, counted from 0.
         index: usize,
     },
-    /// An index byte names a slot past the last one.
+    /// The stored order names a slot that does not exist.
     #[error("the position index lists slot {slot}, outside the {POSITION_MEMORY_ENTRIES} slots")]
     SlotOutOfRange {
-        /// The index byte.
+        /// The slot.
         slot: u8,
     },
-    /// The index lists one slot twice.
+    /// The stored order names a slot twice.
     #[error("position slot {slot} is listed twice in the index")]
     DuplicateSlot {
         /// The slot.
         slot: u8,
     },
-    /// The index lists a slot whose year byte marks it empty.
+    /// The stored order names an empty slot.
     #[error("position slot {slot} is empty but listed in the index")]
     EmptySlotListed {
         /// The slot.
         slot: u8,
     },
-    /// A stored or requested time is not a calendar time from 2000 to 2099.
+    /// There is no such time, or it is not in the years 2000 to 2099.
     #[error(
         "{year}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} is not a valid position time"
     )]
@@ -588,18 +600,18 @@ pub enum PositionMemoryError {
         /// The second.
         second: u8,
     },
-    /// A symbol byte is not graphic ASCII.
+    /// One of the characters of a symbol is not among `!` to `~`.
     #[error("symbol bytes {table:#04X} {code:#04X} are not graphic ASCII")]
     InvalidSymbol {
-        /// The table byte.
+        /// The character of the table.
         table: u8,
-        /// The code byte.
+        /// The character of the symbol.
         code: u8,
     },
-    /// A name is not in the stored text form.
+    /// A name has no stored form, or its bytes are none.
     #[error(transparent)]
     Name(#[from] StoredTextError),
-    /// A coordinate is outside its domain.
+    /// A latitude or longitude is no place on the earth.
     #[error(transparent)]
     Coordinate(#[from] ValidationError),
 }

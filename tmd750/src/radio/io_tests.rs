@@ -1,10 +1,24 @@
-//! Deterministic tests of reply buffering, stale-line handling, write
-//! deadlines, and cancellation.
+//! Tests of reading replies: lines that answer another command, time limits,
+//! and futures that are dropped.
 
+use kenwood_transport::{MockTransport, TransportError};
+
+use super::receive::Wait;
 use super::*;
 use crate::AckStage;
+use crate::status::fixture::Bench;
+use crate::types::TuningMode;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+/// The next line that is a reply, for `operation`.
+async fn reply_line(
+    radio: &mut Radio<TestTransport>,
+    operation: TimeoutOperation,
+) -> Result<Vec<u8>, Error> {
+    let mut wait = Wait::new(operation, radio.timeout());
+    radio.reply_line(&mut wait).await
+}
 
 #[derive(Debug, Clone, Copy)]
 enum WriteBehavior {
@@ -12,8 +26,8 @@ enum WriteBehavior {
     Pending,
 }
 
-/// A transport whose chunks either are readable immediately (`released`
-/// unset) or become readable one per write, as a radio's replies do.
+/// A connection whose chunks can all be read at once or, with
+/// `release_per_write`, one after each write, like the replies of a radio.
 #[derive(Debug)]
 struct TestTransport {
     chunks: VecDeque<Vec<u8>>,
@@ -38,7 +52,7 @@ impl TestTransport {
         }
     }
 
-    /// One chunk becomes readable per completed write.
+    /// One chunk can be read after each write.
     fn replying(chunks: impl IntoIterator<Item = Vec<u8>>) -> Self {
         let mut transport = Self::new(chunks);
         transport.release_per_write = true;
@@ -139,6 +153,27 @@ async fn commands_after_a_rejection_discard_the_repeated_reply() -> TestResult {
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_repeated_reply_without_an_end_is_not_a_part_of_the_next_one() -> TestResult {
+    let mut transport = MockTransport::new();
+    transport.expect(b"FQ 0\r", b"?\r");
+    transport.expect(b"FQ 0\r", b"FQ 0,0145190000\rFQ 0,01");
+    transport.expect(b"FQ 0\r", b"FQ 0,0145195000\r");
+    transport.pend_when_empty();
+    let mut radio = Radio::new(transport);
+    let rejected = radio.get_frequency(Band::A).await;
+    assert!(
+        matches!(
+            rejected,
+            Err(Error::Protocol(ProtocolError::Rejected { .. }))
+        ),
+        "{rejected:?}"
+    );
+    assert_eq!(radio.get_frequency(Band::A).await?.as_hz(), 145_190_000);
+    assert_eq!(radio.get_frequency(Band::A).await?.as_hz(), 145_195_000);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_stale_line_of_another_command_is_skipped_within_one_reply() -> TestResult {
     let transport = TestTransport::replying([b"GP 1,0\rFQ 0,0145190000\r".to_vec()]);
@@ -155,16 +190,22 @@ async fn leftover_bytes_from_an_earlier_connection_user_are_skipped() -> TestRes
     let mut radio = Radio::new(transport);
     let frequency = radio.get_frequency(Band::A).await?;
     assert_eq!(frequency.as_hz(), 145_190_000);
-    let transport = TestTransport::replying([b"\r\r\r\r".to_vec()]);
-    let mut radio = Radio::new(transport);
-    let result = radio.get_frequency(Band::A).await;
-    assert!(
-        matches!(
-            result,
-            Err(Error::Protocol(ProtocolError::EmptyLine { .. }))
-        ),
-        "{result:?}"
+    let empty_lines = [
+        b"\r\n\r".repeat(MAX_STALE_LINES + 1),
+        b"FQ 0,0145190000\r".to_vec(),
+    ];
+    let transport = TestTransport::replying([empty_lines.concat()]);
+    let frequency = Radio::new(transport).get_frequency(Band::A).await?;
+    assert_eq!(
+        frequency.as_hz(),
+        145_190_000,
+        "an empty line does not count"
     );
+    let unreadable = b"\xFF\xFE\rSM 0,x\rVMX\xFF\rVM 0,0\r".to_vec();
+    let tuning = Radio::new(TestTransport::replying([unreadable]))
+        .get_tuning_mode(Band::A)
+        .await?;
+    assert_eq!(tuning, TuningMode::Vfo);
     Ok(())
 }
 
@@ -233,7 +274,7 @@ async fn cat_and_binary_reads_share_one_lossless_receive_buffer() -> TestResult 
         TestTransport::new([b"0M\rW\x00\x00\x38\x04\xAA\xBB\xCC\xDD\x06GW 0\r".to_vec()]);
     let mut radio = Radio::new(transport);
     assert_eq!(
-        radio.read_line(TimeoutOperation::ProgrammingEntry).await?,
+        reply_line(&mut radio, TimeoutOperation::ProgrammingEntry).await?,
         b"0M"
     );
     assert_eq!(
@@ -251,9 +292,7 @@ async fn cat_and_binary_reads_share_one_lossless_receive_buffer() -> TestResult 
         b"\x06"
     );
     assert_eq!(
-        radio
-            .read_line(TimeoutOperation::Command(CommandName::Gw))
-            .await?,
+        reply_line(&mut radio, TimeoutOperation::Command(CommandName::Gw)).await?,
         b"GW 0"
     );
     assert_eq!(radio.into_transport().reads, 1);
@@ -280,15 +319,13 @@ async fn cancellation_retains_partial_cat_and_binary_input() -> TestResult {
     let mut radio = Radio::new(TestTransport::new([b"ID ".to_vec()]));
     let interrupted = tokio::time::timeout(
         Duration::from_millis(1),
-        radio.read_line(TimeoutOperation::Command(CommandName::Id)),
+        reply_line(&mut radio, TimeoutOperation::Command(CommandName::Id)),
     )
     .await;
     assert!(interrupted.is_err());
     radio.transport.chunks.push_back(b"TM-D750\r".to_vec());
     assert_eq!(
-        radio
-            .read_line(TimeoutOperation::Command(CommandName::Id))
-            .await?,
+        reply_line(&mut radio, TimeoutOperation::Command(CommandName::Id)).await?,
         b"ID TM-D750"
     );
 
@@ -313,8 +350,7 @@ async fn cat_line_limit_accepts_the_boundary_and_rejects_longer_input() -> TestR
     boundary.push(b'\r');
     let mut radio = Radio::new(TestTransport::new([boundary]));
     assert_eq!(
-        radio
-            .read_line(TimeoutOperation::Command(CommandName::Id))
+        reply_line(&mut radio, TimeoutOperation::Command(CommandName::Id))
             .await?
             .len(),
         MAX_CAT_LINE_BYTES
@@ -326,9 +362,7 @@ async fn cat_line_limit_accepts_the_boundary_and_rejects_longer_input() -> TestR
             oversized.push(b'\r');
         }
         let mut radio = Radio::new(TestTransport::new([oversized]));
-        let result = radio
-            .read_line(TimeoutOperation::Command(CommandName::Id))
-            .await;
+        let result = reply_line(&mut radio, TimeoutOperation::Command(CommandName::Id)).await;
         assert!(
             matches!(
                 result,
@@ -410,8 +444,90 @@ async fn complete_rejection_replies_leave_the_cat_boundary_ready() -> TestResult
     Ok(())
 }
 
-/// Replies released one per write, each only after its own hold, as the
-/// radio holds the first reply on a Bluetooth connection.
+#[tokio::test]
+async fn a_read_with_an_unknown_value_fails_alone() -> TestResult {
+    for unknown in [b"VM 0,9\r".as_slice(), b"VM 0\r", b"VM\r", b"VM 0,\xFF\r"] {
+        let transport = TestTransport::replying([unknown.to_vec(), b"GW 0\r".to_vec()]);
+        let mut radio = Radio::new(transport);
+        let result = radio.get_tuning_mode(Band::A).await;
+        assert!(
+            matches!(
+                result,
+                Err(Error::Protocol(
+                    ProtocolError::FieldParse {
+                        command: CommandName::Vm,
+                        ..
+                    } | ProtocolError::FieldCount {
+                        command: CommandName::Vm,
+                        ..
+                    } | ProtocolError::NonAsciiLine { .. }
+                ))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(radio.get_dv_gateway_mode().await?, DvGatewayMode::Off);
+        assert_eq!(radio.transport.writes.len(), 2);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn other_undecodable_replies_block_the_connection() -> TestResult {
+    let other_command = b"SM 0,x\r".as_slice();
+    let longer_mnemonic = b"VMX\xFF\r".as_slice();
+    for unknown in [other_command, longer_mnemonic] {
+        let transport = TestTransport::replying([unknown.to_vec(), b"GW 0\r".to_vec()]);
+        let mut radio = Radio::new(transport);
+        let result = radio.get_tuning_mode(Band::A).await;
+        assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+        let blocked = radio.get_dv_gateway_mode().await;
+        assert!(
+            matches!(blocked, Err(Error::Mcp(McpError::RecoveryRequired))),
+            "{blocked:?}"
+        );
+        assert_eq!(radio.transport.writes, [b"VM 0\r".to_vec()]);
+    }
+    let transport = TestTransport::replying([b"ID TH-D75\r".to_vec(), b"GW 0\r".to_vec()]);
+    let mut radio = Radio::new(transport);
+    let other_radio = radio.identify().await;
+    assert!(
+        matches!(
+            other_radio,
+            Err(Error::Protocol(ProtocolError::UnexpectedIdentity { .. }))
+        ),
+        "{other_radio:?}"
+    );
+    let blocked = radio.get_dv_gateway_mode().await;
+    assert!(
+        matches!(blocked, Err(Error::Mcp(McpError::RecoveryRequired))),
+        "nothing more is sent to another radio: {blocked:?}"
+    );
+    let transport = TestTransport::replying([
+        b"ID TM-D750\r".to_vec(),
+        b"FV 1.02\r".to_vec(),
+        b"TY K,2,1\r".to_vec(),
+        b"VM 0,9\r".to_vec(),
+        b"GW 0\r".to_vec(),
+    ]);
+    let mut radio = Radio::new(transport);
+    let write = radio.set_tuning_mode(Band::A, TuningMode::Vfo).await;
+    assert!(
+        matches!(
+            write,
+            Err(Error::Protocol(ProtocolError::FieldParse { .. }))
+        ),
+        "{write:?}"
+    );
+    let blocked = radio.get_dv_gateway_mode().await;
+    assert!(
+        matches!(blocked, Err(Error::Mcp(McpError::RecoveryRequired))),
+        "a write whose acknowledgement is unknown leaves the radio's state open: {blocked:?}"
+    );
+    Ok(())
+}
+
+/// A connection with one reply to each write, which comes after a time of its
+/// own, like the first reply of a radio over Bluetooth.
 #[derive(Debug)]
 struct HeldTransport {
     replies: VecDeque<(Duration, Vec<u8>)>,
@@ -452,8 +568,8 @@ impl Transport for HeldTransport {
     }
 }
 
-/// Regular reply deadline of the held-reply tests; every hold is several times
-/// longer, and the next-reply deadline several times longer again.
+/// How long a reply may take in the tests of late replies. The late ones take
+/// several times as long.
 const SHORT_DEADLINE: Duration = Duration::from_millis(50);
 const HOLD: Duration = Duration::from_millis(300);
 
@@ -582,5 +698,50 @@ fn the_post_exit_first_reply_deadline_reaches_the_exit_bound_but_never_the_floor
             "{since_exit:?} after the exit acknowledgment"
         );
     }
+    Ok(())
+}
+
+/// The deadline ends the wait for a reply and not one that is coming in: here
+/// its second and last piece arrives after the deadline.
+#[tokio::test(start_paused = true)]
+async fn a_reply_that_is_coming_in_is_read_to_its_end() -> TestResult {
+    for (late, complete) in [(90, true), (110, false)] {
+        let bench = Bench::new();
+        bench.show("SM 0", ["SM 0,5"]);
+        let second_piece = DEFAULT_TIMEOUT + Duration::from_millis(late);
+        bench.deliver(second_piece / 2, 4);
+        let reading = bench.connect().get_smeter(Band::A).await;
+        if complete {
+            assert_eq!(reading?.as_raw(), 5);
+        } else {
+            assert!(
+                matches!(
+                    reading,
+                    Err(Error::Timeout {
+                        timeout: DEFAULT_TIMEOUT,
+                        ..
+                    })
+                ),
+                "{reading:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A line that goes on and on is cut off by its length.
+#[tokio::test(start_paused = true)]
+async fn an_endless_reply_ends() -> TestResult {
+    let bench = Bench::new();
+    bench.show("SM 0", [&format!("SM 0,{}", "5".repeat(4000))]);
+    bench.deliver(Duration::from_millis(50), 1);
+    let reading = bench.connect().get_smeter(Band::A).await;
+    assert!(
+        matches!(
+            reading,
+            Err(Error::Protocol(ProtocolError::CatLineTooLong { .. }))
+        ),
+        "{reading:?}"
+    );
     Ok(())
 }

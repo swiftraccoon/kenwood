@@ -149,7 +149,7 @@ fn required_page_follows_the_sixteen_name_grid_inside_the_writable_region() -> T
         assert_eq!(page.address().as_usize(), start, "channel {index} page");
         assert_eq!(page.len(), PAGE_SIZE, "channel {index} page length");
         assert_eq!(
-            channel.name_address() - page.address().as_usize(),
+            name_region(channel.index()).start() - page.address().as_u32(),
             offset,
             "channel {index} offset"
         );

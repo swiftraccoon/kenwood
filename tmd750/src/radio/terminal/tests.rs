@@ -1,4 +1,5 @@
-//! Exact scope, reversible images, and shared MCP boundary regressions.
+//! Tests of the plans for Reflector Terminal: which bytes they change, and that
+//! they can be undone.
 
 use std::io;
 use std::sync::Arc;
@@ -9,80 +10,101 @@ use kenwood_transport::{MockTransport, Transport, TransportError};
 
 use super::*;
 use crate::error::McpError;
+use crate::memory::configuration::fixture::{filled, identity};
 use crate::protocol::mcp::{ACK, Header};
 use crate::radio::{Progress, Radio};
-use crate::types::{FirmwareIdentity, RadioModel, RadioType};
+use crate::types::{Address, FirmwareIdentity, RadioType};
 
 type TestError = Box<dyn std::error::Error>;
 type TestResult = Result<(), TestError>;
 
-fn identity() -> Result<Identity, TestError> {
-    Ok(Identity {
-        model: RadioModel::TmD750,
-        firmware: FirmwareIdentity::new("1.02")?,
-        radio_type: RadioType::new("K,2,1")?,
-    })
-}
-
-fn fixture(slot: u8, route: u8, before: u8, subtype: u8) -> Result<MenuFieldSnapshot, TestError> {
-    let offset = SlotIndex::new(slot)?.offset();
-    let mut pages = vec![
-        (Page::new(Address::new(8)?, 40)?, vec![0xA5; 40]),
-        (Page::new(Address::new(323_584)?, 256)?, vec![0xA5; 256]),
-        (
-            Page::new(Address::new(328_960 + offset)?, 256)?,
-            vec![0xA5; 256],
-        ),
-        (
-            Page::new(Address::new(331_776 + offset)?, 256)?,
-            vec![0xA5; 256],
-        ),
+/// The four pages that a plan for `profile` relies on.
+fn fixture(
+    profile: Profile,
+    route: u8,
+    before: u8,
+    subtype: u8,
+) -> Result<Configuration, TestError> {
+    let offset = profile.offset();
+    let regions = [
+        Region::new(8, 48)?,
+        Region::new(323_584, 323_840)?,
+        Region::new(328_960 + offset, 329_216 + offset)?,
+        Region::new(331_776 + offset, 332_032 + offset)?,
     ];
+    let mut memory = filled(&regions, 0xA5)?;
     for (address, value) in [
         (10, 0),
-        (323_593, slot),
+        (323_593, profile.index()),
         (329_031 + offset, 0),
         (329_037 + offset, route),
         (331_776 + offset, before),
         (331_778 + offset, subtype),
     ] {
-        change(&mut pages, address, value)?;
+        memory.put(address, &[value])?;
     }
-    Ok(MenuFieldSnapshot::from_pages(pages)?)
+    Ok(memory)
 }
 
-fn change(pages: &mut [(Page, Vec<u8>)], address: u32, value: u8) -> TestResult {
-    let (page, bytes) = pages
-        .iter_mut()
-        .find(|(page, _)| (page.address().as_u32()..page.end()).contains(&address))
-        .ok_or("fixture change must fall within one complete page")?;
-    let offset = usize::try_from(address - page.address().as_u32())?;
-    *bytes.get_mut(offset).ok_or("fixture byte missing")? = value;
-    Ok(())
+const GATEWAY_PAGE_BASE: u32 = 333_824;
+const GATEWAY_CALLSIGN_OFFSET: u32 = 0x41;
+const GATEWAY_REPEATER_SERVER_OFFSET: u32 = 0x49;
+
+/// [`fixture`] with the page of the Gateway callsign and repeater server.
+fn gateway_fixture(
+    profile: Profile,
+    route: u8,
+    before: u8,
+    subtype: u8,
+    callsign: &str,
+    server: &str,
+) -> Result<Configuration, TestError> {
+    let guards = fixture(profile, route, before, subtype)?;
+    let guards = guards.pages().map(|(page, bytes)| (page, bytes.to_vec()));
+    let start = GATEWAY_PAGE_BASE + profile.offset();
+    let texts = (Page::new(Address::new(start)?, 256)?, vec![0xA5; 256]);
+    let mut memory = Configuration::from_pages(identity()?, guards.chain([texts]))?;
+    memory.put(start + GATEWAY_CALLSIGN_OFFSET, &padded(callsign, 8))?;
+    memory.put(start + GATEWAY_REPEATER_SERVER_OFFSET, &padded(server, 64))?;
+    Ok(memory)
+}
+
+/// `text` as the memory holds it in a field of `len` bytes.
+fn padded(text: &str, len: usize) -> Vec<u8> {
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.resize(len, 0);
+    bytes
+}
+
+/// `memory` without the page at `address`.
+fn without(memory: &Configuration, address: u32) -> Result<Configuration, TestError> {
+    let kept = memory
+        .pages()
+        .filter(|(page, _)| page.address().as_u32() != address)
+        .map(|(page, bytes)| (page, bytes.to_vec()));
+    Ok(Configuration::from_pages(identity()?, kept)?)
 }
 
 fn entry_plan() -> Result<TerminalPlan, TestError> {
     Ok(TerminalPlan::new(
-        &identity()?,
-        &fixture(0, 1, 0, 1)?,
+        &fixture(Profile::PmOff, 1, 0, 1)?,
         TerminalTarget::ReflectorTerminal,
     )?)
 }
 
 #[test]
-fn every_slot_and_route_preserve_full_guards_and_change_only_gateway_and_subtype() -> TestResult {
-    for slot in 0..6 {
+fn every_profile_and_route_keep_the_guards_and_change_only_gateway_and_subtype() -> TestResult {
+    for profile in Profile::ALL {
         for (raw_route, route) in [
             (0, TerminalGatewayRoute::MainUnit),
             (1, TerminalGatewayRoute::ControlPanel),
             (2, TerminalGatewayRoute::Bluetooth),
         ] {
-            let snapshot = fixture(slot, raw_route, 0, 1)?;
+            let snapshot = fixture(profile, raw_route, 0, 1)?;
             let original = snapshot.clone();
-            let plan =
-                TerminalPlan::new(&identity()?, &snapshot, TerminalTarget::ReflectorTerminal)?;
+            let plan = TerminalPlan::new(&snapshot, TerminalTarget::ReflectorTerminal)?;
             assert_eq!(plan.identity(), &identity()?);
-            assert_eq!(plan.slot(), SlotIndex::new(slot)?);
+            assert_eq!(plan.profile(), profile);
             assert_eq!(plan.route(), route);
             assert_eq!(plan.before(), DvGatewayMode::Off);
             assert_eq!(plan.target(), TerminalTarget::ReflectorTerminal);
@@ -91,31 +113,15 @@ fn every_slot_and_route_preserve_full_guards_and_change_only_gateway_and_subtype
                 snapshot, original,
                 "planning must not mutate captured pages"
             );
-            let mut changed = Vec::new();
             for replacement in plan.replacements() {
                 assert_eq!(
-                    snapshot.page(replacement.page()),
-                    Some(replacement.expected())
+                    snapshot.bytes(replacement.page().region())?,
+                    replacement.expected()
                 );
-                assert_eq!(replacement.expected().len(), replacement.page().len());
                 assert_eq!(replacement.replacement().len(), replacement.page().len());
-                for (offset, (before, after)) in replacement
-                    .expected()
-                    .iter()
-                    .zip(replacement.replacement())
-                    .enumerate()
-                {
-                    if before != after {
-                        changed.push((
-                            replacement.page().address().as_u32() + u32::try_from(offset)?,
-                            *before,
-                            *after,
-                        ));
-                    }
-                }
             }
-            let base = 331_776 + SlotIndex::new(slot)?.offset();
-            assert_eq!(changed, [(base, 0, 2), (base + 2, 1, 0)]);
+            let base = 331_776 + profile.offset();
+            assert_eq!(changed_bytes(&plan)?, [(base, 0, 2), (base + 2, 1, 0)]);
         }
     }
     Ok(())
@@ -149,20 +155,19 @@ fn selected_route_entry_changes_only_route_gateway_and_subtype_in_every_pm() -> 
         (1, TerminalGatewayRoute::ControlPanel),
         (2, TerminalGatewayRoute::Bluetooth),
     ];
-    for slot in 0..6 {
-        let offset = SlotIndex::new(slot)?.offset();
+    for profile in Profile::ALL {
+        let offset = profile.offset();
         for (before_raw, before) in routes {
             for (target_raw, target) in routes {
-                let snapshot = fixture(slot, before_raw, 0, 1)?;
+                let snapshot = fixture(profile, before_raw, 0, 1)?;
                 let original = snapshot.clone();
-                let plan = TerminalPlan::for_route(&identity()?, &snapshot, target)?;
+                let plan = TerminalPlan::for_route(&snapshot, target)?;
                 assert_eq!(plan.route(), before);
                 assert_eq!(plan.target_route(), target);
                 assert_eq!(plan.replacements().len(), 4);
                 assert_eq!(snapshot, original, "planning cannot alter its source");
                 for page in plan.replacements() {
-                    assert_eq!(snapshot.page(page.page()), Some(page.expected()));
-                    assert_eq!(page.expected().len(), page.page().len());
+                    assert_eq!(snapshot.bytes(page.page().region())?, page.expected());
                     assert_eq!(page.replacement().len(), page.page().len());
                 }
                 let mut expected = Vec::new();
@@ -179,7 +184,7 @@ fn selected_route_entry_changes_only_route_gateway_and_subtype_in_every_pm() -> 
 
 #[test]
 fn selected_route_exact_restoration_roundtrips_all_modes_subtypes_and_pms() -> TestResult {
-    for slot in 0..6 {
+    for profile in Profile::ALL {
         for before_route in 0..3 {
             for destination in [
                 TerminalGatewayRoute::MainUnit,
@@ -187,12 +192,12 @@ fn selected_route_exact_restoration_roundtrips_all_modes_subtypes_and_pms() -> T
                 TerminalGatewayRoute::Bluetooth,
             ] {
                 for (gateway, subtype) in [(0, 0), (0, 1), (2, 0)] {
-                    let snapshot = fixture(slot, before_route, gateway, subtype)?;
-                    let forward = TerminalPlan::for_route(&identity()?, &snapshot, destination)?;
+                    let snapshot = fixture(profile, before_route, gateway, subtype)?;
+                    let forward = TerminalPlan::for_route(&snapshot, destination)?;
                     let reverse = forward.restoration()?;
                     assert_eq!(reverse.route(), forward.target_route());
                     assert_eq!(reverse.target_route(), forward.route());
-                    assert_eq!(reverse.slot(), forward.slot());
+                    assert_eq!(reverse.profile(), forward.profile());
                     assert_eq!(reverse.replacements().len(), forward.replacements().len());
                     for (original, restored) in
                         forward.replacements().iter().zip(reverse.replacements())
@@ -211,13 +216,13 @@ fn selected_route_exact_restoration_roundtrips_all_modes_subtypes_and_pms() -> T
 
 #[test]
 fn selected_satisfied_route_keeps_all_guards_without_writes() -> TestResult {
-    for slot in 0..6 {
+    for profile in Profile::ALL {
         for (raw, route) in [
             (0, TerminalGatewayRoute::MainUnit),
             (1, TerminalGatewayRoute::ControlPanel),
             (2, TerminalGatewayRoute::Bluetooth),
         ] {
-            let plan = TerminalPlan::for_route(&identity()?, &fixture(slot, raw, 2, 0)?, route)?;
+            let plan = TerminalPlan::for_route(&fixture(profile, raw, 2, 0)?, route)?;
             assert_eq!(plan.replacements().len(), 4);
             assert!(plan.replacements().iter().all(PageReplacement::is_noop));
             assert_eq!(plan.restoration()?, plan);
@@ -228,11 +233,10 @@ fn selected_satisfied_route_keeps_all_guards_without_writes() -> TestResult {
 
 #[test]
 fn selected_route_never_replaces_an_unknown_captured_route_with_a_default() -> TestResult {
-    for slot in 0..6 {
+    for profile in Profile::ALL {
         for raw in [3, 255] {
             let result = TerminalPlan::for_route(
-                &identity()?,
-                &fixture(slot, raw, 0, 0)?,
+                &fixture(profile, raw, 0, 0)?,
                 TerminalGatewayRoute::Bluetooth,
             );
             assert!(
@@ -251,13 +255,25 @@ fn required_capture_pages_are_exact_canonical_unique_and_cover_every_pm() -> Tes
         .map(|page| (page.address().as_u32(), page.len()))
         .collect();
     let mut expected = vec![(8, 40), (323_584, 256)];
-    for slot in 0..6 {
-        let offset = SlotIndex::new(slot)?.offset();
-        expected.extend([(328_960 + offset, 256), (331_776 + offset, 256)]);
-        let plan = TerminalPlan::for_route(
-            &identity()?,
-            &fixture(slot, 0, 0, 1)?,
+    let gateway = TerminalGatewayIdentity::new("W1AW   Z", "gw.example.com")?;
+    for profile in Profile::ALL {
+        let offset = profile.offset();
+        expected.extend([
+            (328_960 + offset, 256),
+            (331_776 + offset, 256),
+            (GATEWAY_PAGE_BASE + offset, 256),
+        ]);
+        let plan =
+            TerminalPlan::for_route(&fixture(profile, 0, 0, 1)?, TerminalGatewayRoute::Bluetooth)?;
+        assert!(
+            plan.replacements()
+                .iter()
+                .all(|page| pages.contains(&page.page()))
+        );
+        let plan = TerminalPlan::with_gateway(
+            &gateway_fixture(profile, 0, 0, 1, "OLD     ", "old.example.com")?,
             TerminalGatewayRoute::Bluetooth,
+            &gateway,
         )?;
         assert!(
             plan.replacements()
@@ -266,11 +282,146 @@ fn required_capture_pages_are_exact_canonical_unique_and_cover_every_pm() -> Tes
         );
     }
     assert_eq!(observed, expected);
-    let captured = pages
-        .into_iter()
-        .map(|page| (page, vec![0; page.len()]))
-        .collect();
-    let _canonical = MenuFieldSnapshot::from_pages(captured)?;
+    let captured = pages.into_iter().map(|page| (page, vec![0; page.len()]));
+    let _separate = Configuration::from_pages(identity()?, captured)?;
+    Ok(())
+}
+
+#[test]
+fn gateway_identity_validates_text_through_registry_fields() -> TestResult {
+    let valid = TerminalGatewayIdentity::new("W1AW   Z", "gw.example.com:1234/Path-1")?;
+    assert_eq!(valid.callsign(), "W1AW   Z");
+    assert_eq!(valid.repeater_server(), "gw.example.com:1234/Path-1");
+    for callsign in ["", "        ", "W1AW   z", "W1AW   !", "W1AW   Z1", "é"] {
+        assert!(
+            matches!(
+                TerminalGatewayIdentity::new(callsign, "gw.example.com"),
+                Err(TerminalPlanError::InvalidGatewayCallsign { field })
+                    if field == GATEWAY_CALLSIGN_FIELD
+            ),
+            "callsign {callsign:?} must be rejected"
+        );
+    }
+    for server in [
+        String::new(),
+        " ".to_owned(),
+        "a".repeat(65),
+        "gw.example.com\n".to_owned(),
+        "gw.example.com\t".to_owned(),
+        "gw.example.com/é".to_owned(),
+    ] {
+        assert!(
+            matches!(
+                TerminalGatewayIdentity::new("W1AW   Z", &server),
+                Err(TerminalPlanError::InvalidGatewayRepeaterServer { field })
+                    if field == GATEWAY_REPEATER_SERVER_FIELD
+            ),
+            "server {server:?} must be rejected"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn with_gateway_changes_only_route_gateway_subtype_callsign_and_server() -> TestResult {
+    let gateway = TerminalGatewayIdentity::new("W1AW   Z", "gw.example.com")?;
+    for profile in Profile::ALL {
+        let offset = profile.offset();
+        let snapshot = gateway_fixture(profile, 1, 0, 1, "OLD     ", "old.example.com")?;
+        let original = snapshot.clone();
+        let plan =
+            TerminalPlan::with_gateway(&snapshot, TerminalGatewayRoute::Bluetooth, &gateway)?;
+        assert_eq!(plan.target(), TerminalTarget::ReflectorTerminal);
+        assert_eq!(plan.route(), TerminalGatewayRoute::ControlPanel);
+        assert_eq!(plan.target_route(), TerminalGatewayRoute::Bluetooth);
+        assert_eq!(plan.replacements().len(), 5);
+        assert_eq!(snapshot, original, "planning cannot alter its source");
+        let gateway_page = Page::new(Address::new(GATEWAY_PAGE_BASE + offset)?, 256)?;
+        let replacement = plan
+            .replacements()
+            .iter()
+            .find(|page| page.page() == gateway_page)
+            .ok_or("gateway page replacement required")?;
+        assert_eq!(
+            replacement.expected().get(0x41..0x49),
+            Some(&b"OLD     "[..])
+        );
+        assert_eq!(
+            replacement.replacement().get(0x41..0x49),
+            Some(&b"W1AW   Z"[..])
+        );
+        let old_server = padded("old.example.com", 64);
+        let new_server = padded("gw.example.com", 64);
+        assert_eq!(
+            replacement.expected().get(0x49..0x89),
+            Some(&old_server[..])
+        );
+        assert_eq!(
+            replacement.replacement().get(0x49..0x89),
+            Some(&new_server[..])
+        );
+        let changed: Vec<_> = changed_bytes(&plan)?
+            .into_iter()
+            .filter(|(address, _, _)| {
+                !(GATEWAY_PAGE_BASE + offset..GATEWAY_PAGE_BASE + offset + 256).contains(address)
+            })
+            .collect();
+        assert_eq!(
+            changed,
+            [
+                (329_037 + offset, 1, 2),
+                (331_776 + offset, 0, 2),
+                (331_778 + offset, 1, 0),
+            ]
+        );
+        let reverse = plan.restoration()?;
+        assert_eq!(reverse.replacements().len(), 5);
+        let restored = reverse
+            .replacements()
+            .iter()
+            .find(|page| page.page() == gateway_page)
+            .ok_or("gateway page restoration required")?;
+        assert_eq!(restored.expected().get(0x41..0x49), Some(&b"W1AW   Z"[..]));
+        assert_eq!(
+            restored.replacement().get(0x41..0x49),
+            Some(&b"OLD     "[..])
+        );
+        assert_eq!(restored.expected().get(0x49..0x89), Some(&new_server[..]));
+        assert_eq!(
+            restored.replacement().get(0x49..0x89),
+            Some(&old_server[..])
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn with_gateway_requires_gateway_text_page_coverage() -> TestResult {
+    let gateway = TerminalGatewayIdentity::new("W1AW   Z", "gw.example.com")?;
+    for profile in Profile::ALL {
+        let offset = profile.offset();
+        let result = TerminalPlan::with_gateway(
+            &fixture(profile, 1, 0, 1)?,
+            TerminalGatewayRoute::ControlPanel,
+            &gateway,
+        );
+        assert!(matches!(
+            result,
+            Err(TerminalPlanError::Configuration(ConfigurationError::NotRead(missing)))
+                if missing.region.start() == GATEWAY_PAGE_BASE + offset
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn satisfied_gateway_plan_keeps_all_guards_without_writes() -> TestResult {
+    let gateway = TerminalGatewayIdentity::new("W1AW   Z", "gw.example.com")?;
+    let snapshot = gateway_fixture(Profile::Pm4, 2, 2, 0, "W1AW   Z", "gw.example.com")?;
+    let plan = TerminalPlan::with_gateway(&snapshot, TerminalGatewayRoute::Bluetooth, &gateway)?;
+    assert_eq!(plan.replacements().len(), 5);
+    assert!(plan.replacements().iter().all(PageReplacement::is_noop));
+    assert_eq!(plan.restoration()?, plan);
     Ok(())
 }
 
@@ -281,11 +432,11 @@ fn direct_off_preserves_subtype_and_satisfied_targets_keep_all_noop_guards() -> 
         (0, 1, TerminalTarget::Off),
         (2, 0, TerminalTarget::ReflectorTerminal),
     ] {
-        let plan = TerminalPlan::new(&identity()?, &fixture(0, 1, before, subtype)?, target)?;
+        let plan = TerminalPlan::new(&fixture(Profile::PmOff, 1, before, subtype)?, target)?;
         assert_eq!(plan.replacements().len(), 4);
         assert!(plan.replacements().iter().all(PageReplacement::is_noop));
     }
-    let plan = TerminalPlan::new(&identity()?, &fixture(5, 2, 2, 0)?, TerminalTarget::Off)?;
+    let plan = TerminalPlan::new(&fixture(Profile::Pm5, 2, 2, 0)?, TerminalTarget::Off)?;
     let changed = plan
         .replacements()
         .iter()
@@ -304,7 +455,7 @@ fn exact_reverse_restores_original_off_subtype_and_inverts_every_full_image() ->
     let forward = entry_plan()?;
     let reverse = forward.restoration()?;
     assert_eq!(reverse.identity(), forward.identity());
-    assert_eq!(reverse.slot(), forward.slot());
+    assert_eq!(reverse.profile(), forward.profile());
     assert_eq!(reverse.route(), forward.route());
     assert_eq!(reverse.before(), DvGatewayMode::Terminal);
     assert_eq!(reverse.target(), TerminalTarget::Off);
@@ -328,7 +479,7 @@ fn restoration_revalidates_complete_unique_expected_guards() -> TestResult {
         let mut incomplete = original.clone();
         let removed = incomplete.replacements.remove(omitted);
         assert!(
-            matches!(incomplete.restoration(), Err(TerminalPlanError::Schema(SchemaError::SnapshotPageMissing { address, .. })) if address == removed.page().address().as_u32())
+            matches!(incomplete.restoration(), Err(TerminalPlanError::Schema(SchemaError::NotRead { source, .. })) if removed.page().region().contains_region(source.region))
         );
     }
     let mut duplicate = original.clone();
@@ -339,22 +490,23 @@ fn restoration_revalidates_complete_unique_expected_guards() -> TestResult {
     duplicate.replacements.push(repeated.clone());
     assert!(matches!(
         duplicate.restoration(),
-        Err(TerminalPlanError::Schema(
-            SchemaError::DuplicateSnapshotPage { address: 8 }
-        ))
+        Err(TerminalPlanError::Configuration(ConfigurationError::PageOverlap { page }))
+            if page == repeated.page()
     ));
     Ok(())
 }
 
 #[test]
 fn identities_domains_and_all_missing_guard_pages_are_typed_refusals() -> TestResult {
-    let snapshot = fixture(0, 1, 0, 1)?;
+    let snapshot = fixture(Profile::PmOff, 1, 0, 1)?;
     for (firmware, radio_type) in [("1.00", "K,2,1"), ("1.03", "K,2,1"), ("1.02", "J,2,1")] {
         let mut supplied = identity()?;
         supplied.firmware = FirmwareIdentity::new(firmware)?;
         supplied.radio_type = RadioType::new(radio_type)?;
+        let pages = snapshot.pages().map(|(page, bytes)| (page, bytes.to_vec()));
+        let other = Configuration::from_pages(supplied.clone(), pages)?;
         assert!(
-            matches!(TerminalPlan::new(&supplied, &snapshot, TerminalTarget::Off), Err(TerminalPlanError::UnsupportedIdentity { actual }) if actual == supplied)
+            matches!(TerminalPlan::new(&other, TerminalTarget::Off), Err(TerminalPlanError::UnsupportedIdentity { actual }) if actual == supplied)
         );
     }
     for (address, values, name) in [
@@ -365,37 +517,30 @@ fn identities_domains_and_all_missing_guard_pages_are_typed_refusals() -> TestRe
         (331_778, &[2, 255][..], SUBTYPE_FIELD),
     ] {
         for &value in values {
-            let mut pages = snapshot.pages().to_vec();
-            change(&mut pages, address, value)?;
-            let altered = MenuFieldSnapshot::from_pages(pages)?;
+            let mut altered = snapshot.clone();
+            altered.put(address, &[value])?;
             assert!(
-                matches!(TerminalPlan::new(&identity()?, &altered, TerminalTarget::Off), Err(TerminalPlanError::GuardValue { field, actual }) if field == name && actual == u64::from(value))
+                matches!(TerminalPlan::new(&altered, TerminalTarget::Off), Err(TerminalPlanError::GuardValue { field, actual }) if field == name && actual == u64::from(value))
             );
         }
     }
     assert!(matches!(
-        TerminalPlan::new(&identity()?, &fixture(0, 1, 2, 1)?, TerminalTarget::Off),
+        TerminalPlan::new(&fixture(Profile::PmOff, 1, 2, 1)?, TerminalTarget::Off),
         Err(TerminalPlanError::GuardValue {
             field: SUBTYPE_FIELD,
             actual: 1
         })
     ));
-    let mut pages = snapshot.pages().to_vec();
-    change(&mut pages, 10, 1)?;
+    let mut altered = snapshot.clone();
+    altered.put(10, &[1])?;
     assert!(matches!(
-        TerminalPlan::new(
-            &identity()?,
-            &MenuFieldSnapshot::from_pages(pages)?,
-            TerminalTarget::Off
-        ),
+        TerminalPlan::new(&altered, TerminalTarget::Off),
         Err(TerminalPlanError::MemoryFormat { actual: 1 })
     ));
-    for omitted in 0..snapshot.pages().len() {
-        let mut pages = snapshot.pages().to_vec();
-        let (page, _) = pages.remove(omitted);
-        let incomplete = MenuFieldSnapshot::from_pages(pages)?;
+    for (page, _) in snapshot.pages() {
+        let incomplete = without(&snapshot, page.address().as_u32())?;
         assert!(
-            matches!(TerminalPlan::new(&identity()?, &incomplete, TerminalTarget::Off), Err(TerminalPlanError::Schema(SchemaError::SnapshotPageMissing { address, .. })) if address == page.address().as_u32())
+            matches!(TerminalPlan::new(&incomplete, TerminalTarget::Off), Err(TerminalPlanError::Schema(SchemaError::NotRead { source, .. })) if page.region().contains_region(source.region))
         );
     }
     Ok(())
@@ -457,8 +602,7 @@ impl Transport for IntentTransport {
 async fn both_directions_use_all_guard_comparisons_intent_readback_and_retired_exit() -> TestResult
 {
     let selected = TerminalPlan::for_route(
-        &identity()?,
-        &fixture(0, 1, 0, 1)?,
+        &fixture(Profile::PmOff, 1, 0, 1)?,
         TerminalGatewayRoute::Bluetooth,
     )?;
     exercise_exchange_directions(&entry_plan()?, 1).await?;
@@ -617,8 +761,7 @@ async fn failed_journal_callback_sends_no_write_and_preserves_ready_exit() -> Te
 #[tokio::test]
 async fn satisfied_terminal_plan_compares_all_guards_without_intent_or_writes() -> TestResult {
     let plan = TerminalPlan::new(
-        &identity()?,
-        &fixture(4, 2, 2, 0)?,
+        &fixture(Profile::Pm4, 2, 2, 0)?,
         TerminalTarget::ReflectorTerminal,
     )?;
     let mut mock = ready("1.02");

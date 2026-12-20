@@ -1,0 +1,452 @@
+//! Everything a radio is set to, read from it or from a saved file.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::LazyLock;
+
+use kenwood_schema::DecodedFieldValue;
+
+use super::Setting;
+use super::change::{Change, InvalidValue};
+use super::kind::Field;
+use super::numbers::SpeedDistance;
+use super::value::Value;
+use crate::error::{FileError, debug_is_message};
+use crate::file::D750File;
+use crate::memory::channels::flag_region;
+use crate::memory::{Configuration, ConfigurationError, NotRead};
+use crate::protocol::mcp::regions::pages_holding;
+use crate::radio::Identity;
+use crate::radio::programming::PageReplacement;
+use crate::types::{Page, PhysicalChannel, Profile, Region, StoredChannelFlag};
+
+#[cfg(test)]
+mod tests;
+
+/// The byte that names the layout of the memory.
+pub(super) const MEMORY_FORMAT: Region = Region::const_new(10, 11);
+
+/// Every page that a [`Settings`] reads, in address order.
+static PAGES: LazyLock<Vec<Page>> = LazyLock::new(|| {
+    let mut regions = vec![MEMORY_FORMAT, priority_flag()];
+    for setting in Setting::ALL {
+        for profile in Profile::ALL {
+            regions.extend(places(*setting, profile).map(|(region, _)| region));
+        }
+    }
+    pages_holding(&regions)
+});
+
+/// The bytes in which `profile` stores `setting`, each run with the bits of its
+/// bytes that belong to the setting.
+pub(super) fn places(setting: Setting, profile: Profile) -> impl Iterator<Item = (Region, u8)> {
+    let fields = setting.spec().kind.fields().iter();
+    fields.map(move |field| (place(field, profile), field.mask()))
+}
+
+/// The bytes that say whether the channel that Priority Scan watches is stored.
+pub(super) const fn priority_flag() -> Region {
+    flag_region(PhysicalChannel::PRIORITY.index())
+}
+
+/// The byte that holds the number of the profile in use.
+fn profile_in_use() -> Region {
+    let [select] = Setting::ActiveProfile.spec().kind.fields() else {
+        unreachable!("the profile in use is one field")
+    };
+    place(select, Profile::PmOff)
+}
+
+/// The bytes in which `profile` stores `field`.
+fn place(field: Field, profile: Profile) -> Region {
+    field
+        .region(Some(profile))
+        .unwrap_or_else(|_| unreachable!("the table holds fields of the memory"))
+}
+
+/// Everything a radio is set to: each [`Setting`] in each [`Profile`].
+///
+/// It comes from a radio or, with [`Self::from_d750`], from a file that the
+/// radio or the official program saved:
+///
+/// ```no_run
+/// use kenwood_tmd750::{Profile, Setting, Settings};
+///
+/// let settings = Settings::from_d750(&std::fs::read("radio.d750")?)?;
+/// if settings.get(Setting::Beep).is_on() {
+///     println!("Beep volume: {}", settings.get(Setting::BeepVolume));
+/// }
+/// println!(
+///     "Beep volume in PM1: {}",
+///     settings.get_in(Setting::BeepVolume, Profile::Pm1)
+/// );
+/// for (setting, value) in settings.iter() {
+///     println!("{setting}: {value}");
+/// }
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    configuration: Configuration,
+    active: Profile,
+}
+
+impl Settings {
+    /// Take the settings from memory that was read from a radio.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettingsError::NotRead`] unless every page of
+    /// [`Self::pages`] was read, [`SettingsError::MemoryFormat`] for a layout
+    /// this crate does not know and [`SettingsError::ActiveProfile`] when the
+    /// profile in use is none of the six.
+    pub fn new(configuration: Configuration) -> Result<Self, SettingsError> {
+        for page in Self::pages() {
+            let _read = configuration.bytes(page.region())?;
+        }
+        let [format] = configuration.array(MEMORY_FORMAT)?;
+        if format != 0 {
+            return Err(SettingsError::MemoryFormat { stored: format });
+        }
+        let [stored] = configuration.array(profile_in_use())?;
+        let active =
+            Profile::try_from(stored).map_err(|_| SettingsError::ActiveProfile { stored })?;
+        Ok(Self {
+            configuration,
+            active,
+        })
+    }
+
+    /// Take the settings from the bytes of a `.d750` file, saved by the radio
+    /// (Menu 800) or by the official program.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettingsError::File`] for bytes that are no `.d750` file, and
+    /// the errors of [`Self::new`].
+    pub fn from_d750(file: &[u8]) -> Result<Self, SettingsError> {
+        Self::new(Configuration::from_d750(&D750File::from_bytes(file)?)?)
+    }
+
+    /// The profile in use, from the first of these pages that tells it.
+    pub(crate) fn profile_in_use(pages: &[(Page, Vec<u8>)]) -> Option<Profile> {
+        let address = profile_in_use().start();
+        pages.iter().find_map(|(page, bytes)| {
+            let place = address.checked_sub(page.address().as_u32())?;
+            Profile::try_from(*bytes.get(place as usize)?).ok()
+        })
+    }
+
+    /// The pages of a radio's memory that hold the settings, in address order.
+    #[must_use]
+    pub fn pages() -> &'static [Page] {
+        &PAGES
+    }
+
+    /// The value of `setting` in the profile in use.
+    #[must_use]
+    pub fn get(&self, setting: Setting) -> Value {
+        self.get_in(setting, self.active)
+    }
+
+    /// The value of `setting` in `profile`. A setting that holds one value for
+    /// the whole radio is the same in each.
+    #[must_use]
+    pub fn get_in(&self, setting: Setting, profile: Profile) -> Value {
+        setting
+            .spec()
+            .kind
+            .show(&self.stored(setting, profile), self.units(profile))
+    }
+
+    /// Every setting with its value in the profile in use, in the order of
+    /// [`Setting::ALL`].
+    pub fn iter(&self) -> impl Iterator<Item = (Setting, Value)> {
+        Setting::ALL
+            .iter()
+            .map(|setting| (*setting, self.get(*setting)))
+    }
+
+    /// The profile in use.
+    #[must_use]
+    pub const fn active_profile(&self) -> Profile {
+        self.active
+    }
+
+    /// The radio, or the file's note of it, that the settings came from.
+    #[must_use]
+    pub const fn identity(&self) -> &Identity {
+        self.configuration.identity()
+    }
+
+    /// The memory that the settings were taken from.
+    #[must_use]
+    pub const fn configuration(&self) -> &Configuration {
+        &self.configuration
+    }
+
+    /// The settings that hold another value in `later`, in any profile.
+    ///
+    /// It compares what is stored: another unit in Menu 970 is one difference,
+    /// not one for each distance that is then shown in that unit.
+    #[must_use]
+    pub fn differences(&self, later: &Self) -> Vec<Difference> {
+        let mut differences = Vec::new();
+        for setting in Setting::ALL {
+            let scopes: &[Option<Profile>] = if setting.is_per_profile() {
+                &Profile::ALL.map(Some)
+            } else {
+                &[None]
+            };
+            for scope in scopes {
+                let profile = scope.unwrap_or(self.active);
+                if self.stored(*setting, profile) != later.stored(*setting, profile) {
+                    differences.push(Difference::between(self, later, *setting, *scope));
+                }
+            }
+        }
+        differences
+    }
+
+    /// The units that Menu 970 selects in `profile`.
+    pub(super) fn units(&self, profile: Profile) -> Option<SpeedDistance> {
+        match self.stored(Setting::SpeedDistanceUnits, profile).as_slice() {
+            [DecodedFieldValue::Unsigned(code)] => {
+                SpeedDistance::from_code(i32::try_from(*code).ok()?)
+            }
+            _ => None,
+        }
+    }
+
+    /// One value for each field of `setting`.
+    pub(super) fn stored(&self, setting: Setting, profile: Profile) -> Vec<DecodedFieldValue> {
+        setting
+            .spec()
+            .kind
+            .fields()
+            .iter()
+            .map(|field| self.read(field, profile))
+            .collect()
+    }
+
+    /// Read `field`. Only text can be stored in a way its codec refuses; it is
+    /// then shown up to its end, with a mark for each byte that is no text.
+    fn read(&self, field: Field, profile: Profile) -> DecodedFieldValue {
+        let stored = self.bytes(place(field, profile));
+        field.decode(stored).unwrap_or_else(|_| {
+            let bytes = stored.iter().copied();
+            let text: Vec<u8> = bytes.take_while(|byte| !matches!(byte, 0 | 0xFF)).collect();
+            DecodedFieldValue::Text(String::from_utf8_lossy(&text).into_owned())
+        })
+    }
+
+    /// Bytes of a setting, or of what [`Self::pages`] holds beside them.
+    fn bytes(&self, region: Region) -> &[u8] {
+        self.configuration
+            .bytes(region)
+            .unwrap_or_else(|_| unreachable!("the pages of all settings were read"))
+    }
+
+    /// The settings after `replacements` were written.
+    pub(crate) fn with_pages(&self, replacements: &[PageReplacement]) -> Self {
+        let mut configuration = self.configuration.clone();
+        for written in replacements {
+            if let Ok(page) = configuration.bytes_mut(written.page().region()) {
+                page.copy_from_slice(written.replacement());
+            }
+        }
+        Self::new(configuration)
+            .unwrap_or_else(|_| unreachable!("the pages, the layout and the profile stay"))
+    }
+
+    /// The memory of `wanted`, with the values of these settings wherever a
+    /// [`Change`] to the value of `wanted` needs permission.
+    pub(crate) fn hold_back(&self, wanted: &Self) -> Configuration {
+        let mut target = wanted.configuration.clone();
+        for setting in Setting::ALL {
+            if setting.spec().gate.is_none() {
+                continue;
+            }
+            for profile in Profile::ALL {
+                let value = wanted.get_in(*setting, profile);
+                if setting.spec().effect(&value).is_none() {
+                    continue;
+                }
+                for (region, mask) in places(*setting, profile) {
+                    let bytes = target
+                        .bytes_mut(region)
+                        .unwrap_or_else(|_| unreachable!("the pages of all settings were read"));
+                    for (byte, held) in bytes.iter_mut().zip(self.bytes(region)) {
+                        *byte = (*byte & !mask) | (held & mask);
+                    }
+                }
+            }
+        }
+        target
+    }
+
+    /// Whether `later` differs in more than the settings.
+    pub(crate) fn differs_beyond_settings(&self, later: &Self) -> bool {
+        let mut settings: BTreeMap<u32, u8> = BTreeMap::new();
+        for setting in Setting::ALL {
+            for profile in Profile::ALL {
+                for (region, mask) in places(*setting, profile) {
+                    for address in region.start()..region.end() {
+                        *settings.entry(address).or_default() |= mask;
+                    }
+                }
+            }
+        }
+        self.configuration.pages().any(|(page, before)| {
+            let after = later.configuration.bytes(page.region()).unwrap_or_default();
+            (page.address().as_u32()..)
+                .zip(before.iter().zip(after))
+                .any(|(address, (before, after))| {
+                    let mask = settings.get(&address).copied().unwrap_or_default();
+                    (before ^ after) & !mask != 0
+                })
+        })
+    }
+
+    /// Whether the channel that Priority Scan watches is stored.
+    pub(super) fn has_priority_channel(&self) -> bool {
+        let flag = self.configuration.array(priority_flag());
+        flag.is_ok_and(|flag| {
+            StoredChannelFlag::from_bytes(flag).is_ok_and(StoredChannelFlag::is_programmed)
+        })
+    }
+}
+
+/// A setting that holds another value than before.
+///
+/// Its `Display` writes `Menu 921 Beep Volume: Level 5 -> Level 3`, and names
+/// the profile when it is not the one in use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Difference {
+    setting: Setting,
+    profile: Option<Profile>,
+    before: Value,
+    after: Value,
+}
+
+impl Difference {
+    /// The difference in the profile in use, or in a setting that holds one
+    /// value for the whole radio.
+    pub(super) const fn new(setting: Setting, before: Value, after: Value) -> Self {
+        Self {
+            setting,
+            profile: None,
+            before,
+            after,
+        }
+    }
+
+    /// What `setting` holds in `before` and in `after`. The scope is `None` for
+    /// a setting that holds one value for the whole radio.
+    pub(super) fn between(
+        before: &Settings,
+        after: &Settings,
+        setting: Setting,
+        scope: Option<Profile>,
+    ) -> Self {
+        let place = scope.unwrap_or(before.active);
+        Self {
+            setting,
+            profile: scope.filter(|profile| [before.active, after.active] != [*profile; 2]),
+            before: before.get_in(setting, place),
+            after: after.get_in(setting, place),
+        }
+    }
+
+    /// The setting.
+    #[must_use]
+    pub const fn setting(&self) -> Setting {
+        self.setting
+    }
+
+    /// The profile it changed in. `None` stands for the profile in use, and for
+    /// a setting that holds one value for the whole radio.
+    #[must_use]
+    pub const fn profile(&self) -> Option<Profile> {
+        self.profile
+    }
+
+    /// The value it held.
+    #[must_use]
+    pub const fn before(&self) -> &Value {
+        &self.before
+    }
+
+    /// The value it holds now.
+    #[must_use]
+    pub const fn after(&self) -> &Value {
+        &self.after
+    }
+
+    /// The change that gives the setting the later value in the same profile.
+    /// `None` when that value is [not recognized](Value::is_recognized).
+    #[must_use]
+    pub fn to_change(&self) -> Option<Change> {
+        self.change().ok()
+    }
+
+    /// [`Self::to_change`], or what the setting accepts instead.
+    pub(super) fn change(&self) -> Result<Change, InvalidValue> {
+        if !self.after.is_recognized() {
+            return Err(InvalidValue(self.setting));
+        }
+        let change = self.setting.to(&self.after)?;
+        Ok(match self.profile {
+            Some(profile) => change.in_profile(profile),
+            None => change,
+        })
+    }
+
+    /// ` in PM1`, or nothing for the profile in use.
+    pub(super) fn place(&self) -> String {
+        self.profile
+            .map_or_else(String::new, |profile| format!(" in {profile}"))
+    }
+}
+
+impl fmt::Display for Difference {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{}{}: {} -> {}",
+            self.setting,
+            self.place(),
+            self.before.quoted(),
+            self.after.quoted()
+        )
+    }
+}
+
+debug_is_message!(SettingsError);
+
+/// Memory that the settings cannot be taken from.
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SettingsError {
+    /// The bytes are no `.d750` file.
+    #[error(transparent)]
+    File(#[from] FileError),
+    /// The header of the file does not say which radio it belongs to.
+    #[error(transparent)]
+    Configuration(#[from] ConfigurationError),
+    /// A page that holds settings was not read.
+    #[error(transparent)]
+    NotRead(#[from] NotRead),
+    /// The memory is laid out in a way this crate does not know.
+    #[error("the memory has layout {stored}; this library knows layout 0")]
+    MemoryFormat {
+        /// The stored layout.
+        stored: u8,
+    },
+    /// The profile in use is none of the six.
+    #[error("the profile in use is stored as {stored}; PM Off and PM1 to PM5 are 0 to 5")]
+    ActiveProfile {
+        /// The stored number.
+        stored: u8,
+    },
+}

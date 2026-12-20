@@ -1,8 +1,16 @@
 //! Fixed-scope MCP probe behavior, including partial captures and cancellation.
 
+use ax25_codec as _;
+use checked_newtype as _;
+use durable_file as _;
+use encoding_rs as _;
+use kenwood_card as _;
 use kenwood_schema as _;
+use kiss_link as _;
+use kiss_tnc as _;
 use mcp_d75_extract as _;
 use mmdvm as _;
+use nmea_codec as _;
 use proptest as _;
 use thiserror as _;
 use tokio_serial as _;
@@ -30,12 +38,12 @@ fn global_page() -> Result<Page, Box<dyn std::error::Error>> {
         .ok_or_else(|| "missing global page".into())
 }
 
-fn slot_page() -> Result<Page, Box<dyn std::error::Error>> {
+fn profile_page() -> Result<Page, Box<dyn std::error::Error>> {
     Region::new(327_681, 327_936)?
         .pages()
         .first()
         .copied()
-        .ok_or_else(|| "missing slot page".into())
+        .ok_or_else(|| "missing profile page".into())
 }
 
 fn read(mock: &mut MockTransport, page: Page, value: u8) {
@@ -51,7 +59,7 @@ async fn probe_reads_only_two_official_fragments_and_requires_fresh_cat() -> Tes
     identity(&mut mock, b"FV 1.02\r");
     mock.expect(ENTER, b"0M\r");
     read(&mut mock, global_page()?, 0xA5);
-    read(&mut mock, slot_page()?, 0x5A);
+    read(&mut mock, profile_page()?, 0x5A);
     mock.expect(&[EXIT], &[ACK]);
     let mut radio = Radio::new(mock);
     let report = radio.probe_mcp(|| false).await;
@@ -70,9 +78,9 @@ async fn probe_reads_only_two_official_fragments_and_requires_fresh_cat() -> Tes
     let global = report.segments.first().ok_or("missing global segment")?;
     assert_eq!(global.page, global_page()?);
     assert_eq!(global.data, vec![0xA5; 40]);
-    let slot = report.segments.get(1).ok_or("missing slot segment")?;
-    assert_eq!(slot.page, slot_page()?);
-    assert_eq!(slot.data, vec![0x5A; 255]);
+    let profile = report.segments.get(1).ok_or("missing profile segment")?;
+    assert_eq!(profile.page, profile_page()?);
+    assert_eq!(profile.data, vec![0x5A; 255]);
     radio.into_transport().assert_complete();
     Ok(())
 }
@@ -137,14 +145,14 @@ async fn malformed_second_reply_preserves_first_segment_without_blind_exit() -> 
     identity(&mut mock, b"FV 1.02\r");
     mock.expect(ENTER, b"0M\r");
     read(&mut mock, global_page()?, 0x42);
-    mock.expect(&Header::read_request(slot_page()?), b"W\0\0\0\0");
+    mock.expect(&Header::read_request(profile_page()?), b"W\0\0\0\0");
     let mut radio = Radio::new(mock);
     let report = radio.probe_mcp(|| false).await;
     assert!(
         matches!(
             report.outcome,
             McpProbeOutcome::Failed {
-                stage: McpProbeStage::SlotRead,
+                stage: McpProbeStage::ProfileRead,
                 ..
             }
         ),
@@ -210,7 +218,7 @@ async fn exit_failure_is_not_reported_as_completed_or_followed_by_cat() -> TestR
     identity(&mut mock, b"FV 1.02\r");
     mock.expect(ENTER, b"0M\r");
     read(&mut mock, global_page()?, 0);
-    read(&mut mock, slot_page()?, 0);
+    read(&mut mock, profile_page()?, 0);
     mock.expect(&[EXIT], b"N");
     let mut radio = Radio::new(mock);
     let report = radio.probe_mcp(|| false).await;
@@ -236,7 +244,7 @@ async fn fresh_identity_is_a_separate_observation_after_probe_exit() -> TestResu
     identity(&mut mock, b"FV 1.02\r");
     mock.expect(ENTER, b"0M\r");
     read(&mut mock, global_page()?, 0);
-    read(&mut mock, slot_page()?, 0);
+    read(&mut mock, profile_page()?, 0);
     mock.expect(&[EXIT], &[ACK]);
     let mut radio = Radio::new(mock);
     let report = radio.probe_mcp(|| false).await;

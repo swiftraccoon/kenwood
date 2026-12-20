@@ -1,39 +1,49 @@
-//! The six-entry D-STAR MY callsign list (`DC`) and its selection (`DS`) of
-//! one Programmable-Memory slot, decoded from a captured image.
-//!
-//! The list lies outside the generated registry. With PM Off active on
-//! firmware 1.02, `DC` slot N was stored 12 × (N − 1) bytes past
-//! [`MY_CALLSIGN_LIST_ADDRESS`]: eight callsign bytes, then four memo bytes,
-//! each NUL padded; [`MY_CALLSIGN_SELECTION_ADDRESS`] holds the selected slot
-//! counted from zero. Each other PM slot keeps its list at
-//! the same offsets one [`SLOT_STRIDE`] per slot further on. This is the list
-//! of ordinary DV operation, not the DV Gateway MY list of the
-//! [`super::TextSetting::DvGatewayMyCallsign1`] family; write it over CAT
-//! with [`crate::Radio::set_dstar_callsign`] and
-//! [`crate::Radio::set_dstar_slot`].
-//!
-//! [`SLOT_STRIDE`]: crate::types::SLOT_STRIDE
+//! The own callsigns for D-STAR of one profile.
 
-use crate::error::{SettingName, ValidationError};
-use crate::memory::MemoryImage;
-use crate::types::{DstarCallsignEntry, DstarCallsignText, DstarSlot, Region, SlotIndex};
+use super::{Configuration, NotRead};
+use crate::error::ValidationError;
+use crate::types::{DstarCallsignEntry, DstarCallsignText, DstarSlot, Profile, Region};
 
 #[cfg(test)]
 #[path = "my_callsigns_tests.rs"]
 mod tests;
 
-/// Address of PM Off's selection byte.
-pub const MY_CALLSIGN_SELECTION_ADDRESS: u32 = 0x5_0003;
-/// Address of PM Off's first entry.
-pub const MY_CALLSIGN_LIST_ADDRESS: u32 = 0x5_0004;
-/// Bytes per entry: the callsign, then the memo.
-pub const MY_CALLSIGN_ENTRY_SIZE: u32 = 12;
+/// Where PM Off keeps the number of the selected entry.
+pub(crate) const MY_CALLSIGN_SELECTION_ADDRESS: u32 = 0x5_0003;
+/// Where PM Off keeps its first entry.
+pub(crate) const MY_CALLSIGN_LIST_ADDRESS: u32 = 0x5_0004;
+/// The bytes of an entry: the callsign, then the memo.
+pub(crate) const MY_CALLSIGN_ENTRY_SIZE: u32 = 12;
 
-const ENTRY_COUNT: u32 = 6;
+const ENTRY_SIZE: usize = 12;
 const CALLSIGN_SIZE: usize = DstarCallsignEntry::MAX_CALLSIGN_LEN;
-const SELECTION_MAX: u8 = DstarSlot::MAX - DstarSlot::MIN;
+/// The selection and the entries of PM Off.
+const REGION: Region = Region::const_new(
+    MY_CALLSIGN_SELECTION_ADDRESS,
+    MY_CALLSIGN_LIST_ADDRESS + 6 * MY_CALLSIGN_ENTRY_SIZE,
+);
 
-/// The decoded list and selection of one PM slot.
+/// The six own callsigns for D-STAR (Menu 610) of a profile, each with a memo
+/// of four characters, and which of them the radio uses.
+///
+/// The settings from [`Setting::DvMyCallsign`] on hold the same, and
+/// [`Radio::set_dstar_callsign`] and [`Radio::set_dstar_slot`] change them
+/// without programming mode. The callsigns of the DV Gateway (Menu 651) are
+/// another list.
+///
+/// # Stored format
+///
+/// The addresses are those of PM Off; every other profile has its list
+/// [`Profile::offset`] bytes further on.
+///
+/// | Address | Bytes | Field |
+/// |---|---|---|
+/// | `0x50003` | 1 | the entry in use, counted from 0 |
+/// | `0x50004` | 6 × 12 | the entries: callsign (8), memo (4), each filled with NUL |
+///
+/// [`Setting::DvMyCallsign`]: crate::settings::Setting::DvMyCallsign
+/// [`Radio::set_dstar_callsign`]: crate::Radio::set_dstar_callsign
+/// [`Radio::set_dstar_slot`]: crate::Radio::set_dstar_slot
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MyCallsignList {
     entries: [DstarCallsignEntry; 6],
@@ -41,73 +51,48 @@ pub struct MyCallsignList {
 }
 
 impl MyCallsignList {
-    /// The image bytes the list of `slot` occupies: the selection byte and
-    /// the six entries.
-    ///
-    /// # Errors
-    ///
-    /// Never fails for the fixed layout; the `Result` is the region
-    /// constructor's.
-    pub const fn region(slot: SlotIndex) -> Result<Region, ValidationError> {
-        let start = MY_CALLSIGN_SELECTION_ADDRESS + slot.offset();
-        Region::new(
-            start,
-            MY_CALLSIGN_LIST_ADDRESS + slot.offset() + ENTRY_COUNT * MY_CALLSIGN_ENTRY_SIZE,
-        )
+    /// Where the list of `profile` is in the memory.
+    #[must_use]
+    pub fn regions(profile: Profile) -> Vec<Region> {
+        vec![region(profile)]
     }
 
-    /// Decode the list of `slot` from `image`.
-    ///
-    /// A field is its text followed only by NUL padding.
+    /// Read the list of `profile`.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::InvalidCallsignText`] for a field whose
-    /// bytes are not text then padding (erased `0xFF` bytes included) or
-    /// whose text [`DstarCallsignEntry::new`] refuses, and
-    /// [`ValidationError::SettingOutOfRange`] for a selection byte above 5.
-    pub fn read(image: &MemoryImage, slot: SlotIndex) -> Result<Self, ValidationError> {
-        let region = Self::region(slot)?;
-        let bytes = image
-            .as_bytes()
-            .get(region.start() as usize..region.end() as usize)
-            .unwrap_or_default();
-        let Some((&selection, entries)) = bytes.split_first() else {
-            return Err(ValidationError::ImageLength {
-                actual: image.as_bytes().len(),
-                expected: crate::types::IMAGE_LENGTH,
-            });
+    /// Returns [`MyCallsignError::NotRead`] when the list was not read,
+    /// [`MyCallsignError::Entry`] for an entry that no command could have
+    /// stored, and [`MyCallsignError::Selection`] when none of the six is
+    /// selected.
+    pub fn read(memory: &Configuration, profile: Profile) -> Result<Self, MyCallsignError> {
+        let [stored, entries @ ..] = memory.bytes(region(profile))? else {
+            unreachable!("the region has bytes")
         };
-        if selection > SELECTION_MAX {
-            return Err(ValidationError::SettingOutOfRange {
-                setting: SettingName::MyCallsignSelection,
-                value: u64::from(selection),
-                max: u64::from(SELECTION_MAX),
-            });
+        let selected = DstarSlot::new(stored.saturating_add(DstarSlot::MIN))
+            .map_err(|_| MyCallsignError::Selection { stored: *stored })?;
+        let mut list = Self {
+            entries: [1, 2, 3, 4, 5, 6].map(|slot| DstarCallsignEntry::empty(slot_of(slot))),
+            selected,
+        };
+        let (stored, _none) = entries.as_chunks::<ENTRY_SIZE>();
+        for (entry, stored) in list.entries.iter_mut().zip(stored) {
+            let (callsign, memo) = stored.split_at(CALLSIGN_SIZE);
+            let slot = entry.slot;
+            *entry = padded_text(callsign)
+                .and_then(|callsign| {
+                    let memo = padded_text(memo)?;
+                    DstarCallsignEntry::new(
+                        slot,
+                        DstarCallsignText {
+                            callsign: callsign.into(),
+                            memo: memo.into(),
+                        },
+                    )
+                })
+                .map_err(|source| MyCallsignError::Entry { slot, source })?;
         }
-        let mut decoded = Vec::with_capacity(ENTRY_COUNT as usize);
-        for (number, entry) in (DstarSlot::MIN..=DstarSlot::MAX)
-            .zip(entries.as_chunks::<{ MY_CALLSIGN_ENTRY_SIZE as usize }>().0)
-        {
-            let (callsign, memo) = entry.split_at(CALLSIGN_SIZE);
-            decoded.push(DstarCallsignEntry::new(
-                DstarSlot::new(number)?,
-                DstarCallsignText {
-                    callsign: padded_text(callsign)?.into(),
-                    memo: padded_text(memo)?.into(),
-                },
-            )?);
-        }
-        let entries = <[DstarCallsignEntry; 6]>::try_from(decoded).map_err(|_decoded| {
-            ValidationError::ImageLength {
-                actual: image.as_bytes().len(),
-                expected: crate::types::IMAGE_LENGTH,
-            }
-        })?;
-        Ok(Self {
-            entries,
-            selected: DstarSlot::new(selection + DstarSlot::MIN)?,
-        })
+        Ok(list)
     }
 
     /// The six entries, slot 1 first.
@@ -130,15 +115,48 @@ impl MyCallsignList {
         }
     }
 
-    /// The selected slot.
+    /// The slot whose callsign the radio uses.
     #[must_use]
     pub const fn selected(&self) -> DstarSlot {
         self.selected
     }
 }
 
-/// The text of a NUL-padded field.
-fn padded_text(field: &[u8]) -> Result<String, ValidationError> {
+/// Why the own callsigns cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum MyCallsignError {
+    /// The list was not read from the radio.
+    #[error("the own callsigns were not read: {0}")]
+    NotRead(#[from] NotRead),
+    /// An entry holds bytes that no command could have stored.
+    #[error("{slot}: {source}")]
+    Entry {
+        /// The slot.
+        slot: DstarSlot,
+        /// What is wrong with it.
+        #[source]
+        source: ValidationError,
+    },
+    /// The selected entry is none of the six.
+    #[error("entry {stored} of the own callsigns, counted from 0, is selected; the last one is 5")]
+    Selection {
+        /// The stored number, counted from 0.
+        stored: u8,
+    },
+}
+
+const fn region(profile: Profile) -> Region {
+    let offset = profile.offset();
+    Region::const_new(REGION.start() + offset, REGION.end() + offset)
+}
+
+fn slot_of(number: u8) -> DstarSlot {
+    DstarSlot::new(number).unwrap_or_else(|_| unreachable!("the slots are 1 to 6"))
+}
+
+/// The text of a field that is filled with NUL.
+fn padded_text(field: &[u8]) -> Result<&str, ValidationError> {
     let length = field
         .iter()
         .position(|&byte| byte == 0)
@@ -149,7 +167,7 @@ fn padded_text(field: &[u8]) -> Result<String, ValidationError> {
             text: String::from_utf8_lossy(field).into_owned(),
         });
     }
-    String::from_utf8(text.to_vec()).map_err(|_| ValidationError::InvalidCallsignText {
+    std::str::from_utf8(text).map_err(|_| ValidationError::InvalidCallsignText {
         text: String::from_utf8_lossy(field).into_owned(),
     })
 }

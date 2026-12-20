@@ -1,360 +1,513 @@
-//! Byte-level comparison of complete, explicitly covered standard configurations.
-//!
-//! These types borrow captured page payloads. They perform no I/O, allocate no
-//! dense image, and interpret no setting; capture provenance is the caller's.
+//! What was read of a radio's memory, and the radio it belongs to.
 
-use crate::error::ValidationError;
-use crate::protocol::mcp::regions::menu_regions;
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::fmt;
+use std::ops::Range;
+
+use kenwood_schema::{DecodedFieldValue, FieldValue};
+
+use super::access_point::AccessPointList;
+use super::bluetooth::PairedDeviceList;
+use super::position::PositionMemory;
+use super::rx_history::RxHistory;
+use super::schema::FieldDescriptor;
+use super::startup_picture::StartupPicture;
+use crate::error::{SchemaError, ValidationError};
+use crate::file::D750File;
+use crate::protocol::mcp::regions::{menu_regions, pages_holding, writable_page_for};
 use crate::radio::Identity;
-use crate::types::{Address, Page, Region};
+use crate::radio::backup::McpBackupReport;
+use crate::radio::programming::PageReplacement;
+use crate::types::{Address, Page, Profile, Region};
 
+pub use diff::{ChangedByte, ChangedPage, ConfigurationDiff};
+
+mod diff;
 #[cfg(test)]
-#[path = "configuration_tests.rs"]
+pub(crate) mod fixture;
+#[cfg(test)]
 mod tests;
 
-/// A rejected element of the persisted captured-configuration format.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum ConfigurationFormatError {
-    /// Input ended before the next complete field.
-    #[error("the input ends early")]
-    UnexpectedEnd,
-    /// The format signature differs from `TMD750CF`.
-    #[error("the input is not a stored TM-D750 configuration")]
-    WrongMagic,
-    /// The stored format version is unsupported.
-    #[error("the format version is not 1")]
-    UnsupportedVersion,
-    /// A decoded page has an invalid complete image span.
-    #[error("a page lies outside the image: {0}")]
-    InvalidPage(#[source] ValidationError),
-    /// A stored page length is outside 1..=256 bytes.
-    #[error("a page length is outside 1 to 256")]
-    InvalidPageLength,
-    /// Bytes follow the declared final page.
-    #[error("bytes follow the last page")]
-    TrailingBytes,
-    /// A stored identity violates its model-specific text domain.
-    #[error("an identity string is invalid: {0}")]
-    InvalidIdentity(#[source] ValidationError),
-    /// A stored identity is not valid UTF-8.
-    #[error("an identity string is not UTF-8: {0}")]
-    InvalidUtf8(#[source] std::str::Utf8Error),
-    /// Input exceeds the largest possible nonoverlapping captured image.
-    #[error("stored configuration contains {length} bytes; maximum is {maximum}")]
-    TooLong {
-        /// Actual input byte count.
-        length: usize,
-        /// Largest supported container byte count.
-        maximum: usize,
-    },
-}
-
-/// A malformed standard configuration or an incompatible comparison target.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum ConfigurationError {
-    /// Input ended before the next canonical page was supplied.
-    #[error("standard configuration is missing page {index}: expected {expected:?}")]
-    MissingPage {
-        /// Zero-based position in the canonical transfer schedule.
-        index: usize,
-        /// Page that should occupy this position.
-        expected: Page,
-    },
-    /// A page's address or declared length disagrees with its canonical position.
-    #[error("standard configuration page {index} is {actual:?}; expected {expected:?}")]
-    UnexpectedPage {
-        /// Zero-based position of the rejected page.
-        index: usize,
-        /// Canonical page at this position.
-        expected: Page,
-        /// Supplied page, including its declared length.
-        actual: Page,
-    },
-    /// Input continued beyond the complete standard schedule.
-    #[error("standard configuration has an extra page at position {index}: {actual:?}")]
-    ExtraPage {
-        /// Zero-based position of the first extra page.
-        index: usize,
-        /// First unexpected trailing page.
-        actual: Page,
-    },
-    /// Supplied bytes do not exactly fill their declared canonical page.
-    #[error("standard configuration page {index} ({page:?}) contains {actual} bytes")]
-    PageLength {
-        /// Zero-based position of the malformed payload.
-        index: usize,
-        /// Canonical page whose complete payload is required.
-        page: Page,
-        /// Actual supplied byte count.
-        actual: usize,
-    },
-    /// Model, exact firmware string, or complete radio-type payload differs.
-    #[error("standard configuration identities differ: before {before:?}; after {after:?}")]
-    IdentityMismatch {
-        /// Complete identity attached to the earlier bytes.
-        before: Identity,
-        /// Complete identity attached to the later bytes.
-        after: Identity,
-    },
-    /// A computed changed-byte address failed the image's address validation.
-    #[error("invalid changed-byte address: {0}")]
-    InvalidAddress(#[from] ValidationError),
-    /// A backup report that never identified the radio.
-    #[error("the capture has no identity")]
-    NoIdentity,
-    /// A captured page overlapping another.
-    #[error("captured page {page:?} overlaps another page")]
-    PageOverlap {
-        /// Supplied page overlapping an earlier supplied page.
-        page: Page,
-    },
-    /// A requested range includes a byte that was never read.
-    #[error("bytes {start}..{end} were not all read")]
-    Uncovered {
-        /// First byte of the requested range.
-        start: u32,
-        /// End of the requested range.
-        end: u32,
-    },
-    /// Stored configuration bytes that are not the persisted form.
-    #[error(transparent)]
-    Format(#[from] ConfigurationFormatError),
-    /// Radio-type text cannot fit the stored format's one-byte length prefix.
-    #[error("radio-type text is {length} bytes; stored capture maximum is 255")]
-    RadioTypeTooLong {
-        /// Actual radio-type text byte count.
-        length: usize,
-    },
-    /// Stored configuration bytes whose CRC-32 differs from the stored one.
-    #[error("stored configuration CRC-32 is {stated:08X}, computed {computed:08X}")]
-    Checksum {
-        /// The CRC-32 in the input.
-        stated: u32,
-        /// The CRC-32 of the bytes before it.
-        computed: u32,
-    },
-    /// The menu snapshot of the standard pages failed.
-    #[error(transparent)]
-    Schema(#[from] crate::error::SchemaError),
-}
-
-/// Borrowed bytes covering exactly the standard global and per-slot schedule.
+/// What was read of a TM-D750's memory, and the radio it belongs to.
 ///
-/// Construction validates every page's order, address, declared length, and
-/// complete payload. The startup-screen region is outside that schedule, so its
-/// pages are rejected.
-#[derive(Debug)]
-pub struct StandardConfiguration<'a> {
-    identity: &'a Identity,
-    pages: Vec<(Page, &'a [u8])>,
+/// The memory has 1,929,472 bytes, and hardly a program reads them all: a
+/// configuration holds the pages that were read and knows which those are.
+/// Every reader of this crate takes one, and says so when bytes that it needs
+/// were not read.
+///
+/// `Debug` shows no byte, because the memory holds passwords.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Configuration {
+    identity: Identity,
+    /// Whether it comes from a file. The firmware of the identity can then be
+    /// the version of the official program.
+    from_file: bool,
+    pages: Vec<Page>,
+    parts: Vec<Part>,
 }
 
-impl<'a> StandardConfiguration<'a> {
-    /// Validate borrowed page payloads against the exact standard transfer order.
-    ///
-    /// The accepted order is [`menu_regions`] followed by each [`Region::pages`]
-    /// sequence. No sorting, deduplication, partial coverage, or gap filling is
-    /// performed. At most the complete schedule and one extra item are consumed,
-    /// so an excessive iterator cannot make this method retain unbounded input.
-    /// Identity is retained exactly; any TM-D750 identity is accepted.
+/// Bytes that follow one another without a gap.
+#[derive(Clone, PartialEq, Eq)]
+struct Part {
+    region: Region,
+    bytes: Vec<u8>,
+}
+
+impl Part {
+    /// Where the bytes of `region` are, unless it begins before this part.
+    fn place(&self, region: Region) -> Option<Range<usize>> {
+        let start = region.start().checked_sub(self.region.start())? as usize;
+        Some(start..start + region.len() as usize)
+    }
+}
+
+impl Configuration {
+    /// Put together the pages that were read from a radio, in any order.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigurationError::MissingPage`],
-    /// [`ConfigurationError::UnexpectedPage`], [`ConfigurationError::ExtraPage`],
-    /// or [`ConfigurationError::PageLength`] at the first invalid input item.
-    pub fn new(
-        identity: &'a Identity,
-        pages: impl IntoIterator<Item = (Page, &'a [u8])>,
+    /// Returns [`ConfigurationError::PageLength`] for bytes that do not fill
+    /// their page and [`ConfigurationError::PageOverlap`] for a page that
+    /// holds a byte of another one.
+    pub fn from_pages(
+        identity: Identity,
+        pages: impl IntoIterator<Item = (Page, Vec<u8>)>,
     ) -> Result<Self, ConfigurationError> {
-        let mut input = pages.into_iter();
-        let mut captured = Vec::new();
-        for (index, expected) in menu_regions()
-            .into_iter()
-            .flat_map(Region::pages)
-            .enumerate()
-        {
-            let (actual, data) = input
-                .next()
-                .ok_or(ConfigurationError::MissingPage { index, expected })?;
-            if actual != expected {
-                return Err(ConfigurationError::UnexpectedPage {
-                    index,
-                    expected,
-                    actual,
-                });
-            }
-            if data.len() != expected.len() {
+        let mut ordered: BTreeMap<u32, (Page, Vec<u8>)> = BTreeMap::new();
+        for (page, bytes) in pages {
+            if bytes.len() != page.len() {
                 return Err(ConfigurationError::PageLength {
-                    index,
-                    page: expected,
-                    actual: data.len(),
+                    page,
+                    actual: bytes.len(),
                 });
             }
-            captured.push((actual, data));
+            let start = page.address().as_u32();
+            let before = ordered.range(..page.end()).next_back();
+            if before.is_some_and(|(_, (before, _))| before.end() > start) {
+                return Err(ConfigurationError::PageOverlap { page });
+            }
+            let _none = ordered.insert(start, (page, bytes));
         }
-        if let Some((actual, _)) = input.next() {
-            return Err(ConfigurationError::ExtraPage {
-                index: captured.len(),
-                actual,
-            });
+        let mut parts: Vec<Part> = Vec::new();
+        let mut read = Vec::with_capacity(ordered.len());
+        for (page, bytes) in ordered.into_values() {
+            read.push(page);
+            match parts.last_mut() {
+                Some(part) if part.region.end() == page.address().as_u32() => {
+                    part.region = Region::const_new(part.region.start(), page.end());
+                    part.bytes.extend_from_slice(&bytes);
+                }
+                _ => parts.push(Part {
+                    region: page.region(),
+                    bytes,
+                }),
+            }
         }
         Ok(Self {
             identity,
-            pages: captured,
+            from_file: false,
+            pages: read,
+            parts,
         })
     }
 
-    /// Complete caller-supplied identity associated with these borrowed bytes.
-    #[must_use]
-    pub const fn identity(&self) -> &Identity {
-        self.identity
-    }
-}
-
-/// One byte address whose value differs between the two configurations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChangedByte {
-    address: Address,
-    before: u8,
-    after: u8,
-}
-
-impl ChangedByte {
-    /// Absolute address in the explicitly covered standard configuration.
-    #[must_use]
-    pub const fn address(self) -> Address {
-        self.address
-    }
-
-    /// Byte in the earlier configuration.
-    #[must_use]
-    pub const fn before(self) -> u8 {
-        self.before
-    }
-
-    /// Byte in the later configuration.
-    #[must_use]
-    pub const fn after(self) -> u8 {
-        self.after
-    }
-}
-
-/// A canonical page containing at least one changed byte.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChangedPage {
-    page: Page,
-    changes: Vec<ChangedByte>,
-}
-
-impl ChangedPage {
-    /// Complete canonical transfer unit containing these changes.
-    #[must_use]
-    pub const fn page(&self) -> Page {
-        self.page
-    }
-
-    /// Only changed bytes, in ascending absolute-address order within the page.
-    #[must_use]
-    pub fn changes(&self) -> &[ChangedByte] {
-        &self.changes
-    }
-
-    fn between(page: Page, before: &[u8], after: &[u8]) -> Result<Self, ConfigurationError> {
-        let mut changes = Vec::new();
-        for (address, (&before, &after)) in
-            (page.address().as_u32()..page.end()).zip(before.iter().zip(after))
-        {
-            if before != after {
-                changes.push(ChangedByte {
-                    address: Address::new(address)?,
-                    before,
-                    after,
-                });
-            }
-        }
-        Ok(Self { page, changes })
-    }
-}
-
-/// Deterministic byte differences between two complete standard configurations.
-///
-/// Only changed pages and bytes are retained; unchanged bytes and gaps are not
-/// copied into the result. Comparison covers the standard transfer schedule
-/// only, not the entire memory image, and reports byte addresses without naming
-/// the settings they belong to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StandardConfigurationDiff {
-    compared_pages: usize,
-    compared_bytes: usize,
-    changed_bytes: usize,
-    pages: Vec<ChangedPage>,
-}
-
-impl StandardConfigurationDiff {
-    /// Compare every supplied standard byte after requiring full identity equality.
-    ///
-    /// Pages follow the canonical transfer order; changes within each page are
-    /// ordered by absolute address. The result owns its small change records,
-    /// not the borrowed source payloads.
+    /// Take the pages of a backup, with the position memory and the start-up
+    /// pictures if it holds them.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigurationError::IdentityMismatch`] before comparison when
-    /// any identity component differs. Address validation failures are retained
-    /// as [`ConfigurationError::InvalidAddress`]; valid canonical pages already
-    /// ensure that every compared byte lies inside the image.
-    pub fn between(
-        before: &StandardConfiguration<'_>,
-        after: &StandardConfiguration<'_>,
-    ) -> Result<Self, ConfigurationError> {
-        if before.identity != after.identity {
-            return Err(ConfigurationError::IdentityMismatch {
-                before: before.identity.clone(),
-                after: after.identity.clone(),
-            });
-        }
-        let mut result = Self {
-            compared_pages: 0,
-            compared_bytes: 0,
-            changed_bytes: 0,
-            pages: Vec::new(),
-        };
-        for ((page, before), (_, after)) in before.pages.iter().zip(&after.pages) {
-            result.compared_pages += 1;
-            result.compared_bytes += page.len();
-            let changed = ChangedPage::between(*page, before, after)?;
-            result.changed_bytes += changed.changes.len();
-            if !changed.changes.is_empty() {
-                result.pages.push(changed);
+    /// Returns [`ConfigurationError::NoIdentity`] for a backup that ended
+    /// before the radio said what it is, and the errors of
+    /// [`Self::from_pages`].
+    pub fn from_backup(report: &McpBackupReport) -> Result<Self, ConfigurationError> {
+        let identity = report
+            .identity
+            .clone()
+            .ok_or(ConfigurationError::NoIdentity)?;
+        Self::from_pages(
+            identity,
+            report
+                .segments
+                .iter()
+                .chain(&report.position_memory)
+                .chain(&report.startup_pictures)
+                .map(|segment| (segment.page, segment.data.clone())),
+        )
+    }
+
+    /// Take what a `.d750` file holds.
+    ///
+    /// The radio is the one that the header names ([`D750Header::identity`]).
+    ///
+    /// A file does not say which of its bytes were read from a radio. What a
+    /// standard backup reads counts as read. The paired Bluetooth devices, the
+    /// access points, the position memory, the history of received D-STAR calls
+    /// and the start-up picture of a profile count as read if the file reaches
+    /// that far and holds more than one value there, because whoever writes a
+    /// file fills what was not read with a single value. A list without a paired
+    /// device can look like that, too.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigurationError::FileHeader`] when the header names no
+    /// version or no type of a radio.
+    ///
+    /// [`D750Header::identity`]: crate::file::D750Header::identity
+    pub fn from_d750(file: &D750File) -> Result<Self, ConfigurationError> {
+        let identity = file.header().identity();
+        let image = file.image_bytes();
+        let stored = |region: Region| image.get(region.start() as usize..region.end() as usize);
+        let mut regions = menu_regions();
+        let pictures = Profile::ALL.map(StartupPicture::regions);
+        let others = [
+            PairedDeviceList::regions(),
+            AccessPointList::regions(),
+            PositionMemory::regions(),
+            RxHistory::regions(),
+        ];
+        for others in others.into_iter().chain(pictures) {
+            let bytes: Option<Vec<&[u8]>> = others.iter().map(|region| stored(*region)).collect();
+            if bytes.is_some_and(|bytes| holds_more_than_a_fill(&bytes)) {
+                regions.extend(others);
             }
         }
-        Ok(result)
+        let pages = pages_holding(&regions).into_iter().map(|page| {
+            let bytes = stored(page.region())
+                .unwrap_or_else(|| unreachable!("every file holds the standard regions"));
+            (page, bytes.to_vec())
+        });
+        let read = Self::from_pages(identity.map_err(ConfigurationError::FileHeader)?, pages)?;
+        Ok(Self {
+            from_file: true,
+            ..read
+        })
     }
 
-    /// Number of complete canonical pages compared, including unchanged pages.
-    #[must_use]
-    pub const fn compared_pages(&self) -> usize {
-        self.compared_pages
+    /// Put these bytes into a `.d750` file, as far as it reaches. What was not
+    /// read stays as it is in the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigurationError::FileHeader`] and
+    /// [`ConfigurationError::IdentityMismatch`] when the file names no radio
+    /// or another one. Its version is not compared.
+    pub fn store(&self, file: &mut D750File) -> Result<(), ConfigurationError> {
+        let identity = file.header().identity();
+        let identity = identity.map_err(ConfigurationError::FileHeader)?;
+        self.check_same_radio(&identity, false)?;
+        file.put(self);
+        Ok(())
     }
 
-    /// Number of explicitly covered bytes compared, excluding every unread gap.
+    /// The radio that the bytes belong to.
     #[must_use]
-    pub const fn compared_bytes(&self) -> usize {
-        self.compared_bytes
+    pub const fn identity(&self) -> &Identity {
+        &self.identity
     }
 
-    /// Total differing bytes across the retained changed pages.
-    #[must_use]
-    pub const fn changed_bytes(&self) -> usize {
-        self.changed_bytes
+    /// The pages that were read, in address order, each with its bytes.
+    pub fn pages(&self) -> impl ExactSizeIterator<Item = (Page, &[u8])> {
+        self.pages.iter().map(|page| {
+            let bytes = self.bytes(page.region());
+            let bytes = bytes.unwrap_or_else(|_| unreachable!("the page was read"));
+            (*page, bytes)
+        })
     }
 
-    /// Only pages with changes, in canonical standard transfer order.
-    #[must_use]
-    pub fn pages(&self) -> &[ChangedPage] {
-        &self.pages
+    /// The regions that were read, in address order. Pages that follow one
+    /// another are one region.
+    pub fn regions(&self) -> impl ExactSizeIterator<Item = Region> {
+        self.parts.iter().map(|part| part.region)
     }
+
+    /// Whether every byte of `region` was read.
+    #[must_use]
+    pub fn covers(&self, region: Region) -> bool {
+        self.bytes(region).is_ok()
+    }
+
+    /// Whether everything that a standard backup reads was read.
+    #[must_use]
+    pub fn is_standard(&self) -> bool {
+        menu_regions().into_iter().all(|region| self.covers(region))
+    }
+
+    /// The bytes of `region`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotRead`] unless every byte of it was read.
+    pub fn bytes(&self, region: Region) -> Result<&[u8], NotRead> {
+        self.parts
+            .iter()
+            .find_map(|part| part.bytes.get(part.place(region)?))
+            .ok_or(NotRead { region })
+    }
+
+    /// The bytes of `region`, to change them.
+    ///
+    /// Nothing checks what is put there: the lists and [`Self::set_field`]
+    /// know what the radio accepts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotRead`] unless every byte of it was read.
+    pub fn bytes_mut(&mut self, region: Region) -> Result<&mut [u8], NotRead> {
+        self.parts
+            .iter_mut()
+            .find_map(|part| {
+                let place = part.place(region)?;
+                part.bytes.get_mut(place)
+            })
+            .ok_or(NotRead { region })
+    }
+
+    /// The `N` bytes of `region`.
+    pub(crate) fn array<const N: usize>(&self, region: Region) -> Result<[u8; N], NotRead> {
+        let bytes = self.bytes(region)?.try_into();
+        Ok(bytes.unwrap_or_else(|_| unreachable!("the region has {N} bytes")))
+    }
+
+    /// Fail unless every byte of `regions` was read. A list that is stored in
+    /// more than one place asks this first, so that nothing is stored if one
+    /// is missing.
+    pub(crate) fn require(&self, regions: &[Region]) -> Result<(), NotRead> {
+        for region in regions {
+            let _read = self.bytes(*region)?;
+        }
+        Ok(())
+    }
+
+    /// The value of a menu field. `profile` is `None` for a field that all
+    /// profiles share, or any profile.
+    ///
+    /// A number that the menu does not offer is returned as it is. A boolean
+    /// is true for every byte but zero, and a text ends at its first NUL or
+    /// padding byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchemaError::ProfileRequired`] when a field with a value for
+    /// each profile gets none, [`SchemaError::NotRead`] when it was not read,
+    /// and [`SchemaError::Codec`] for text that its encoding does not allow.
+    pub fn field(
+        &self,
+        field: &FieldDescriptor,
+        profile: Option<Profile>,
+    ) -> Result<DecodedFieldValue, SchemaError> {
+        let stored = self
+            .bytes(field.region(profile)?)
+            .map_err(|source| field.not_read(source))?;
+        field.decode(stored)
+    }
+
+    /// Give a menu field another value.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`FieldDescriptor::encode`] for a value that the
+    /// menu does not offer, [`SchemaError::ProfileRequired`] when a field with
+    /// a value for each profile gets none, and [`SchemaError::NotRead`] when
+    /// it was not read. The configuration then stays as it was.
+    pub fn set_field(
+        &mut self,
+        field: &FieldDescriptor,
+        profile: Option<Profile>,
+        value: FieldValue<'_>,
+    ) -> Result<(), SchemaError> {
+        let changes = field.encode(value)?;
+        let stored = self
+            .bytes_mut(field.region(profile)?)
+            .map_err(|source| field.not_read(source))?;
+        for change in changes {
+            if let Some(byte) = stored.get_mut(change.offset()) {
+                *byte = change.apply(*byte);
+            }
+        }
+        Ok(())
+    }
+
+    /// Compare what a standard backup reads with a later configuration of the
+    /// same radio, byte by byte.
+    ///
+    /// After a write that ended with an error, a new backup compared with the
+    /// one from before tells what the radio took. Do not repeat the write to
+    /// find out.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigurationError::IdentityMismatch`] for another radio, and
+    /// for other firmware unless one of the two comes from a file. Returns
+    /// [`ConfigurationError::NotRead`] unless both
+    /// [are standard](Self::is_standard).
+    pub fn diff(&self, later: &Self) -> Result<ConfigurationDiff, ConfigurationError> {
+        self.check_same(later)?;
+        ConfigurationDiff::between(self, later)
+    }
+
+    /// The pages to write, in address order, so that a radio that holds these
+    /// bytes holds those of `changed`.
+    ///
+    /// Each has these bytes as [`PageReplacement::expected`], which
+    /// [`McpSession::compare_exchange_pages`](crate::radio::McpSession::compare_exchange_pages)
+    /// compares with the radio before it writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigurationError::IdentityMismatch`] as [`Self::diff`] does,
+    /// [`ConfigurationError::NotRead`] when one of the two holds bytes that the
+    /// other does not hold, or not the whole page of a byte that differs, and
+    /// [`ConfigurationError::NotWritable`] for a byte that differs and that no
+    /// program writes.
+    pub fn replacements(&self, changed: &Self) -> Result<Vec<PageReplacement>, ConfigurationError> {
+        self.check_same(changed)?;
+        for region in changed.regions() {
+            let _read = self.bytes(region)?;
+        }
+        let mut replacements = Vec::new();
+        for part in &self.parts {
+            let changed_bytes = changed.bytes(part.region)?;
+            let mut place = 0;
+            while let Some(same) = first_difference(&part.bytes, changed_bytes, place) {
+                let offset = u32::try_from(place + same)
+                    .unwrap_or_else(|_| unreachable!("addresses fit u32"));
+                let address = part.region.start() + offset;
+                let page = Address::new(address)
+                    .ok()
+                    .and_then(writable_page_for)
+                    .ok_or(ConfigurationError::NotWritable { address })?;
+                replacements.push(self.replacement(changed, page)?);
+                place = (page.end() - part.region.start()) as usize;
+            }
+        }
+        Ok(replacements)
+    }
+
+    /// [`Self::replacements`] and, among them, each of the pages `relied_on`,
+    /// the ones that stay as they are too: the radio is asked about those
+    /// before anything is written.
+    pub(crate) fn guarded_replacements(
+        &self,
+        changed: &Self,
+        relied_on: impl IntoIterator<Item = Page>,
+    ) -> Result<Vec<PageReplacement>, ConfigurationError> {
+        let mut replacements: BTreeMap<Address, PageReplacement> = self
+            .replacements(changed)?
+            .into_iter()
+            .map(|replacement| (replacement.page().address(), replacement))
+            .collect();
+        for page in relied_on {
+            if let Entry::Vacant(place) = replacements.entry(page.address()) {
+                let _same = place.insert(self.replacement(changed, page)?);
+            }
+        }
+        Ok(replacements.into_values().collect())
+    }
+
+    /// What turns `page` into that of `changed`.
+    fn replacement(&self, changed: &Self, page: Page) -> Result<PageReplacement, NotRead> {
+        let region = page.region();
+        Ok(
+            PageReplacement::new(page, self.bytes(region)?, changed.bytes(region)?)
+                .unwrap_or_else(|_| unreachable!("a whole page that can be written")),
+        )
+    }
+
+    /// Refuse a configuration of another radio. The firmware has to be the
+    /// same if both were read from a radio.
+    pub(crate) fn check_same(&self, other: &Self) -> Result<(), ConfigurationError> {
+        self.check_same_radio(&other.identity, !self.from_file && !other.from_file)
+    }
+
+    fn check_same_radio(&self, other: &Identity, firmware: bool) -> Result<(), ConfigurationError> {
+        let same = self.identity.model == other.model
+            && self.identity.radio_type == other.radio_type
+            && (!firmware || self.identity.firmware == other.firmware);
+        if same {
+            Ok(())
+        } else {
+            Err(ConfigurationError::IdentityMismatch {
+                before: self.identity.clone(),
+                after: other.clone(),
+            })
+        }
+    }
+}
+
+impl fmt::Debug for Configuration {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Configuration")
+            .field("identity", &self.identity)
+            .field("regions", &self.regions().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+/// How far after `place` the first byte is that differs.
+fn first_difference(before: &[u8], after: &[u8], place: usize) -> Option<usize> {
+    let before = before.get(place..)?;
+    let after = after.get(place..)?;
+    before.iter().zip(after).position(|(old, new)| old != new)
+}
+
+/// Whether `parts` hold two different values.
+fn holds_more_than_a_fill(parts: &[&[u8]]) -> bool {
+    let mut bytes = parts.iter().copied().flatten();
+    let first = bytes.next();
+    bytes.any(|byte| Some(byte) != first)
+}
+
+/// Bytes that were asked for and not read from the radio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("bytes {}..{} were not all read", region.start(), region.end())]
+pub struct NotRead {
+    /// The bytes that were asked for.
+    pub region: Region,
+}
+
+/// Why pages, a backup or a file make no [`Configuration`], or why two of them
+/// cannot be compared.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConfigurationError {
+    /// The bytes given for a page do not fill it.
+    #[error("page {page:?} was given {actual} bytes")]
+    PageLength {
+        /// The page.
+        page: Page,
+        /// How many bytes were given.
+        actual: usize,
+    },
+    /// A page holds a byte that another one holds too.
+    #[error("page {page:?} overlaps another page")]
+    PageOverlap {
+        /// The page given last.
+        page: Page,
+    },
+    /// The backup does not say which radio it was read from.
+    #[error("the backup does not say which radio it was read from")]
+    NoIdentity,
+    /// The header of a `.d750` file names no version or no type of a radio.
+    #[error("the file does not say which radio it belongs to: {0}")]
+    FileHeader(#[source] ValidationError),
+    /// The two configurations, or the configuration and the file, belong to
+    /// different radios, or were read with different firmware.
+    #[error("the configurations are of different radios: {before} and {after}")]
+    IdentityMismatch {
+        /// The radio of the first.
+        before: Identity,
+        /// The radio of the other.
+        after: Identity,
+    },
+    /// Bytes that are needed were not read.
+    #[error(transparent)]
+    NotRead(#[from] NotRead),
+    /// A byte was changed that no program writes.
+    #[error("byte {address} lies outside the regions that can be written")]
+    NotWritable {
+        /// Its address.
+        address: u32,
+    },
 }

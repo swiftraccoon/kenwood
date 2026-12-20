@@ -1,6 +1,6 @@
-//! One entry and one restoration pass over a mock connection: the exact wire
-//! schedule, that each write is preceded by its recorded intent, and the
-//! journal records and outcome each pass produces.
+//! Tests of the session that enters Reflector Terminal and of the one that
+//! leaves it: what goes over the connection, that each page is recorded before
+//! it is written, and what is reported.
 
 use std::io;
 use std::num::NonZeroU32;
@@ -10,30 +10,19 @@ use std::sync::{Arc, Mutex};
 use kenwood_transport::{MockTransport, TransportError};
 
 use super::*;
+use crate::memory::configuration::fixture::{identity, standard};
 use crate::protocol::mcp::{ACK, Header};
-use crate::types::{Address, FirmwareIdentity, Page, RadioModel, RadioType, Region};
+use crate::types::{Address, Page, Region};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn identity() -> Result<Identity, Box<dyn std::error::Error>> {
-    Ok(Identity {
-        model: RadioModel::TmD750,
-        firmware: FirmwareIdentity::new("1.02")?,
-        radio_type: RadioType::new("K,2,1")?,
-    })
-}
-
-/// A backup snapshot filled with a sentinel byte, with the guard bytes set.
+/// Pages full of one byte, but with the settings that a plan depends on.
 fn configuration(
     gateway: u8,
     route: u8,
     subtype: u8,
-) -> Result<MenuFieldSnapshot, Box<dyn std::error::Error>> {
-    let mut pages: Vec<(Page, Vec<u8>)> = regions::menu_regions()
-        .into_iter()
-        .flat_map(Region::pages)
-        .map(|page| (page, vec![0xA5; page.len()]))
-        .collect();
+) -> Result<Configuration, Box<dyn std::error::Error>> {
+    let mut memory = standard(0xA5)?;
     for (address, value) in [
         (10, 0),
         (323_593, 0),
@@ -42,14 +31,9 @@ fn configuration(
         (331_776, gateway),
         (331_778, subtype),
     ] {
-        let (page, bytes) = pages
-            .iter_mut()
-            .find(|(page, _)| (page.address().as_u32()..page.end()).contains(&address))
-            .ok_or("configuration guard page missing")?;
-        let offset = usize::try_from(address - page.address().as_u32())?;
-        *bytes.get_mut(offset).ok_or("guard byte missing")? = value;
+        memory.put(address, &[value])?;
     }
-    Ok(MenuFieldSnapshot::from_pages(pages)?)
+    Ok(memory)
 }
 
 fn cat(gateway: u8) -> MockTransport {
@@ -72,9 +56,9 @@ fn read(mock: &mut MockTransport, page: Page, bytes: &[u8]) {
     mock.expect(&[ACK], &[ACK]);
 }
 
-fn backup(mock: &mut MockTransport, snapshot: &MenuFieldSnapshot) {
+fn backup(mock: &mut MockTransport, snapshot: &Configuration) {
     for (page, bytes) in snapshot.pages() {
-        read(mock, *page, bytes);
+        read(mock, page, bytes);
     }
 }
 
@@ -91,14 +75,14 @@ fn changes(mock: &mut MockTransport, plan: &TerminalPlan) {
     }
 }
 
-/// One entry against a snapshot, with the whole wire schedule scripted.
+/// Everything that goes over the connection when Reflector Terminal is entered.
 fn entry_wire(
     gateway: u8,
     route: u8,
     subtype: u8,
 ) -> Result<(MockTransport, TerminalPlan), Box<dyn std::error::Error>> {
     let snapshot = configuration(gateway, route, subtype)?;
-    let plan = TerminalPlan::for_route(&identity()?, &snapshot, TerminalGatewayRoute::Bluetooth)?;
+    let plan = TerminalPlan::for_route(&snapshot, TerminalGatewayRoute::Bluetooth)?;
     let mut mock = cat(gateway);
     mock.expect(b"0M PROGRAM\r", b"0M\r");
     backup(&mut mock, &snapshot);
@@ -125,7 +109,7 @@ enum Event {
 
 type Log = Arc<Mutex<Vec<Event>>>;
 
-/// Records write frames onto the shared log so intents and writes interleave.
+/// Puts the pages that are written into the same log as the journal's records.
 struct LoggingTransport {
     mock: MockTransport,
     log: Log,
@@ -155,7 +139,7 @@ impl Transport for LoggingTransport {
     }
 }
 
-/// When a journal record fails, which one.
+/// Which record of the journal fails.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum JournalFault {
     #[default]
@@ -201,7 +185,7 @@ impl LogJournal {
 }
 
 impl TerminalJournal for LogJournal {
-    fn backup(&mut self, _identity: &Identity, snapshot: &MenuFieldSnapshot) -> io::Result<()> {
+    fn backup(&mut self, snapshot: &Configuration) -> io::Result<()> {
         self.refuse(JournalFault::Backup)?;
         self.push(Event::Backup(snapshot.pages().len()))
     }
@@ -276,8 +260,7 @@ async fn run(
     Ok((result, events, journal))
 }
 
-/// Assert every recorded intent immediately precedes its page write, and count
-/// the intents.
+/// Check that each page is written directly after its record, and count them.
 fn intents_precede_writes(events: &[Event]) -> Result<usize, Box<dyn std::error::Error>> {
     let mut intents = 0;
     let mut index = 0;
@@ -379,16 +362,16 @@ async fn cancellation_before_entry_writes_nothing_and_records_no_checkpoint() ->
     Ok(())
 }
 
-/// Sets the cancellation flag as soon as the first intent is recorded, so the
-/// bounded transaction must still finish and exit.
+/// Stops the session with the first record of a page, when it has to go on to
+/// its end.
 struct CancelJournal {
     inner: LogJournal,
     cancelled: Arc<AtomicBool>,
 }
 
 impl TerminalJournal for CancelJournal {
-    fn backup(&mut self, identity: &Identity, snapshot: &MenuFieldSnapshot) -> io::Result<()> {
-        self.inner.backup(identity, snapshot)
+    fn backup(&mut self, snapshot: &Configuration) -> io::Result<()> {
+        self.inner.backup(snapshot)
     }
     fn planned(&mut self, plan: &TerminalPlan) -> io::Result<()> {
         self.inner.planned(plan)
@@ -449,7 +432,7 @@ async fn cancellation_after_the_first_write_completes_the_transaction_and_exit()
 #[tokio::test]
 async fn missing_write_ack_retains_intent_and_forbids_exit() -> TestResult {
     let snapshot = configuration(0, 1, 1)?;
-    let plan = TerminalPlan::for_route(&identity()?, &snapshot, TerminalGatewayRoute::Bluetooth)?;
+    let plan = TerminalPlan::for_route(&snapshot, TerminalGatewayRoute::Bluetooth)?;
     let changed = plan
         .replacements()
         .iter()
@@ -476,7 +459,6 @@ async fn missing_write_ack_retains_intent_and_forbids_exit() -> TestResult {
     assert!(error.checkpoint.is_none());
     assert!(journal.write_started);
     assert!(!journal.exit_acknowledged);
-    // The intent for the changed page was recorded before its write frame.
     assert_eq!(intents_precede_writes(&events)?, 1);
     assert!(matches!(
         events.last(),
@@ -491,7 +473,7 @@ async fn missing_write_ack_retains_intent_and_forbids_exit() -> TestResult {
 #[tokio::test]
 async fn fresh_guard_conflict_after_backup_refuses_all_writes_but_still_exits() -> TestResult {
     let snapshot = configuration(0, 1, 1)?;
-    let plan = TerminalPlan::for_route(&identity()?, &snapshot, TerminalGatewayRoute::Bluetooth)?;
+    let plan = TerminalPlan::for_route(&snapshot, TerminalGatewayRoute::Bluetooth)?;
     let mut mock = cat(0);
     mock.expect(b"0M PROGRAM\r", b"0M\r");
     backup(&mut mock, &snapshot);
@@ -531,7 +513,7 @@ async fn fresh_guard_conflict_after_backup_refuses_all_writes_but_still_exits() 
 #[tokio::test]
 async fn already_satisfied_terminal_backs_up_and_compares_without_writes() -> TestResult {
     let snapshot = configuration(2, 2, 0)?;
-    let plan = TerminalPlan::for_route(&identity()?, &snapshot, TerminalGatewayRoute::Bluetooth)?;
+    let plan = TerminalPlan::for_route(&snapshot, TerminalGatewayRoute::Bluetooth)?;
     let mut mock = cat(2);
     mock.expect(b"0M PROGRAM\r", b"0M\r");
     backup(&mut mock, &snapshot);
@@ -600,11 +582,8 @@ async fn changed_firmware_refuses_before_entry() -> TestResult {
 
 #[tokio::test]
 async fn restoration_compares_the_exact_inverse_without_a_second_backup() -> TestResult {
-    let forward = TerminalPlan::for_route(
-        &identity()?,
-        &configuration(0, 1, 1)?,
-        TerminalGatewayRoute::Bluetooth,
-    )?;
+    let forward =
+        TerminalPlan::for_route(&configuration(0, 1, 1)?, TerminalGatewayRoute::Bluetooth)?;
     let restore = forward.restoration()?;
     let mut mock = cat(2);
     mock.expect(b"0M PROGRAM\r", b"0M\r");
@@ -653,13 +632,10 @@ async fn restoration_compares_the_exact_inverse_without_a_second_backup() -> Tes
 
 #[tokio::test]
 async fn inconsistent_restoration_admission_fails_before_identity() -> TestResult {
-    let restore = TerminalPlan::for_route(
-        &identity()?,
-        &configuration(0, 1, 1)?,
-        TerminalGatewayRoute::Bluetooth,
-    )?
-    .restoration()?;
-    // Gateway Off does not match the restoration plan's before-Terminal.
+    let restore =
+        TerminalPlan::for_route(&configuration(0, 1, 1)?, TerminalGatewayRoute::Bluetooth)?
+            .restoration()?;
+    // The plan expects Terminal Mode.
     let (result, events, _journal) = run(
         MockTransport::new(),
         DvGatewayMode::Off,

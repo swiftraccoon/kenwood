@@ -1,0 +1,1856 @@
+//! The table of settings: what each is called, means, accepts and where the
+//! radio stores it.
+//!
+//! One row defines one setting, or several that differ only in their number:
+//!
+//! ```text
+//! /// What the setting does, for the documentation and `Setting::description`.
+//! Variant "Label" FIELD => "menu" kind(rule) default "value" needs gate for "value";
+//! ```
+//!
+//! `FIELD` names a field of the generated registry, `(own FIELD)` one of
+//! [`own`]. The menu is `none` for a setting without a number.
+
+use kenwood_schema::CodecSpec;
+
+use super::angle::Axis;
+use super::change::Effect;
+use super::choices::Choices;
+use super::kind::{AddressRule, Field, Kind};
+use super::labels;
+use super::menu::{Menu, Section};
+use super::numbers::{Numbers, Unit};
+use super::text::{Form, Text};
+use super::value::Value;
+use crate::memory::MenuFieldId;
+
+#[cfg(test)]
+mod tests;
+
+/// What [`Setting`] knows about one setting.
+#[derive(Debug)]
+pub(super) struct Spec {
+    pub(super) name: &'static str,
+    pub(super) label: &'static str,
+    pub(super) menu: Option<Menu>,
+    pub(super) section: Section,
+    pub(super) description: &'static str,
+    pub(super) default: Option<&'static str>,
+    pub(super) gate: Option<Gate>,
+    pub(super) kind: Kind,
+}
+
+impl Spec {
+    /// What the radio does with `value` that a change has to allow.
+    pub(super) fn effect(&self, value: &Value) -> Option<Effect> {
+        let gate = self.gate?;
+        gate.values.contains(&value.as_str()).then_some(gate.effect)
+    }
+}
+
+/// Values that a change has to be allowed to set.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Gate {
+    pub(super) effect: Effect,
+    pub(super) values: &'static [&'static str],
+}
+
+/// Fields the radio stores outside the generated registry.
+mod own {
+    use kenwood_schema::{CodecSpec, FieldCodec, StringEncoding};
+
+    use crate::memory::{
+        FieldDescriptor, MY_CALLSIGN_ENTRY_SIZE, MY_CALLSIGN_LIST_ADDRESS,
+        MY_CALLSIGN_SELECTION_ADDRESS,
+    };
+    use crate::types::PROFILE_STRIDE;
+
+    const fn per_profile(name: &'static str, base: u32, spec: CodecSpec) -> FieldDescriptor {
+        FieldDescriptor::per_profile(name, base, PROFILE_STRIDE, FieldCodec::constant(spec))
+    }
+
+    const fn text(len: usize) -> CodecSpec {
+        CodecSpec::FixedString {
+            len,
+            encoding: StringEncoding::Utf8,
+            padding: 0,
+        }
+    }
+
+    /// The callsign and the memo of each entry of the D-STAR callsign list.
+    macro_rules! callsigns {
+        ($($callsign:ident $memo:ident $index:literal;)+) => {
+            $(
+                pub(super) const $callsign: FieldDescriptor = per_profile(
+                    concat!("dv.MyCallsignList[", $index, "].MyCallsign"),
+                    MY_CALLSIGN_LIST_ADDRESS + $index * MY_CALLSIGN_ENTRY_SIZE,
+                    text(8),
+                );
+                pub(super) const $memo: FieldDescriptor = per_profile(
+                    concat!("dv.MyCallsignList[", $index, "].Memo"),
+                    MY_CALLSIGN_LIST_ADDRESS + $index * MY_CALLSIGN_ENTRY_SIZE + 8,
+                    text(4),
+                );
+            )+
+        };
+    }
+
+    callsigns! {
+        MY_CALLSIGN_1 MY_CALLSIGN_1_MEMO 0;
+        MY_CALLSIGN_2 MY_CALLSIGN_2_MEMO 1;
+        MY_CALLSIGN_3 MY_CALLSIGN_3_MEMO 2;
+        MY_CALLSIGN_4 MY_CALLSIGN_4_MEMO 3;
+        MY_CALLSIGN_5 MY_CALLSIGN_5_MEMO 4;
+        MY_CALLSIGN_6 MY_CALLSIGN_6_MEMO 5;
+    }
+
+    pub(super) const MY_CALLSIGN_SELECT: FieldDescriptor = per_profile(
+        "dv.MyCallsignSelect",
+        MY_CALLSIGN_SELECTION_ADDRESS,
+        CodecSpec::Byte { min: 0, max: 5 },
+    );
+    pub(super) const CUSTOM_STARTUP_SCREEN: FieldDescriptor =
+        per_profile("radio.CustomStartupScreen", 0x5_0002, CodecSpec::Bool);
+    pub(super) const MOVING_SPEED: FieldDescriptor = FieldDescriptor::new(
+        "aprs.MovingSpeed",
+        14,
+        FieldCodec::constant(CodecSpec::Byte { min: 1, max: 100 }),
+    );
+    pub(super) const STOPPED_SPEED: FieldDescriptor = FieldDescriptor::new(
+        "aprs.StoppedSpeed",
+        15,
+        FieldCodec::constant(CodecSpec::Byte { min: 0, max: 99 }),
+    );
+}
+
+/// A list of words, stored as numbers from the lowest the field holds.
+const fn choice(field: Field, words: &'static [&'static str]) -> Kind {
+    let first = match field.codec.spec() {
+        CodecSpec::Byte { min, .. } => min,
+        _ => 0,
+    };
+    Kind::Choice(field, Choices::new(words, first))
+}
+
+/// Where a setting is stored.
+macro_rules! field {
+    ((own $name:ident)) => {
+        &own::$name
+    };
+    ($name:ident) => {
+        &MenuFieldId::$name.field().descriptor
+    };
+}
+
+/// The four parts of an angle: degrees, minutes, their fraction, direction.
+macro_rules! angle {
+    ($axis:ident ($degrees:ident $minutes:ident $fraction:ident $direction:ident)) => {
+        Kind::Angle(
+            Axis::$axis,
+            [
+                field!($degrees),
+                field!($minutes),
+                field!($fraction),
+                field!($direction),
+            ],
+        )
+    };
+}
+
+/// How a setting is stored and typed.
+macro_rules! kind {
+    ((switch) $field:tt) => {
+        Kind::Switch(field!($field))
+    };
+    ((choice($words:ident)) $field:tt) => {
+        choice(field!($field), labels::$words)
+    };
+    ((level($count:literal)) $field:tt) => {
+        choice(field!($field), labels::levels($count))
+    };
+    ((group_link) $field:tt) => {
+        Kind::Choice(
+            field!($field),
+            Choices::new(labels::GROUPS, 0).with_extra(255, "Not Linked"),
+        )
+    };
+    ((number($first:literal ..= $last:literal)) $field:tt) => {
+        Kind::Number(field!($field), Numbers::whole($first, $last, None))
+    };
+    ((number($first:literal ..= $last:literal, $unit:literal)) $field:tt) => {
+        Kind::Number(
+            field!($field),
+            Numbers::whole($first, $last, Some(Unit::Fixed($unit))),
+        )
+    };
+    ((decibels($highest:literal)) $field:tt) => {
+        Kind::Number(field!($field), Numbers::decibels($highest))
+    };
+    ((speed($first:literal ..= $last:literal)) $field:tt) => {
+        Kind::Number(
+            field!($field),
+            Numbers::whole($first, $last, Some(Unit::Speed)),
+        )
+    };
+    ((track_distance) $field:tt) => {
+        Kind::Number(
+            field!($field),
+            Numbers::multiples(1, 999, 10, Unit::Distance),
+        )
+    };
+    ((distance_limit) $field:tt) => {
+        Kind::Number(
+            field!($field),
+            Numbers::multiples(1, 250, 10_000, Unit::Distance).with_word(0, "Off"),
+        )
+    };
+    ((text($form:ident $(($limit:literal))?, $shortest:literal ..= $longest:literal, $about:literal)) $field:tt) => {
+        Kind::Text(
+            field!($field),
+            Text::new(Form::$form $(($limit))?, $shortest, $longest, $about),
+        )
+    };
+    ((address($rule:ident)) $field:tt) => {
+        Kind::Address(field!($field), AddressRule::$rule)
+    };
+    ((latitude) $fields:tt) => {
+        angle!(Latitude $fields)
+    };
+    ((longitude) $fields:tt) => {
+        angle!(Longitude $fields)
+    };
+    ((icon) ($table:ident $symbol:ident)) => {
+        Kind::Icon([field!($table), field!($symbol)])
+    };
+    ((time_zone) $field:tt) => {
+        Kind::TimeZone(field!($field))
+    };
+}
+
+/// What a setting accepts, for its documentation.
+macro_rules! accepted_text {
+    ((switch)) => {
+        "`On` or `Off`"
+    };
+    ((choice($words:ident))) => {
+        label_text!($words)
+    };
+    ((level($count:literal))) => {
+        concat!("`Level 1` to `Level ", $count, "`")
+    };
+    ((group_link)) => {
+        "`Not Linked` or `Group 0` to `Group 29`"
+    };
+    ((number($first:literal ..= $last:literal $(, $unit:literal)?))) => {
+        concat!($first, " to ", $last $(, " ", $unit)?)
+    };
+    ((decibels($highest:literal))) => {
+        concat!("-9 to +", $highest, " dB")
+    };
+    ((speed($first:literal ..= $last:literal))) => {
+        concat!($first, " to ", $last, " in the unit of Menu 970")
+    };
+    ((track_distance)) => {
+        "0.01 to 9.99 in the unit of Menu 970"
+    };
+    ((distance_limit)) => {
+        "`Off` or 10 to 2500 in steps of 10, in the unit of Menu 970"
+    };
+    ((text($form:ident $(($limit:literal))?, $shortest:literal ..= $longest:literal, $about:literal))) => {
+        $about
+    };
+    ((address(Mask))) => {
+        "a subnet mask"
+    };
+    ((address($rule:ident))) => {
+        "an IPv4 address"
+    };
+    ((latitude)) => {
+        "a latitude such as `N 35°41.97'` or `-35.6995`"
+    };
+    ((longitude)) => {
+        "a longitude such as `W 120°30.5'` or `-120.5083`"
+    };
+    ((icon)) => {
+        "a name of [`Icon::ALL`](crate::settings::Icon::ALL) or an icon's two characters"
+    };
+    ((time_zone)) => {
+        "`UTC-14:00` to `UTC+14:00` in steps of 15 minutes"
+    };
+}
+
+macro_rules! menu {
+    (none) => {
+        None
+    };
+    ($number:literal) => {
+        Some(Menu::numbered($number))
+    };
+}
+
+macro_rules! menu_text {
+    (none $label:literal) => {
+        concat!("Without a menu number: `", $label, "`.")
+    };
+    ($number:literal $label:literal) => {
+        concat!("Menu ", $number, " `", $label, "`.")
+    };
+}
+
+macro_rules! default {
+    (()) => {
+        None
+    };
+    (($value:literal)) => {
+        Some($value)
+    };
+}
+
+macro_rules! default_text {
+    (()) => {
+        ""
+    };
+    (("")) => {
+        " Factory default: empty."
+    };
+    (($value:literal)) => {
+        concat!(" Factory default: `", $value, "`.")
+    };
+}
+
+macro_rules! gate {
+    (()) => {
+        None
+    };
+    ((allow_transmit $($value:literal)+)) => {
+        Some(Gate {
+            effect: Effect::Transmits,
+            values: &[$($value),+],
+        })
+    };
+    ((allow_disconnect $($value:literal)+)) => {
+        Some(Gate {
+            effect: Effect::Disconnects,
+            values: &[$($value),+],
+        })
+    };
+}
+
+macro_rules! gate_text {
+    (()) => {
+        ""
+    };
+    (($method:ident $first:literal $($value:literal)*)) => {
+        concat!(
+            " Needs [`Change::", stringify!($method), "`](crate::settings::Change::",
+            stringify!($method), ") for `", $first, "`" $(, ", `", $value, "`")*, "."
+        )
+    };
+}
+
+macro_rules! about {
+    (($($line:literal)+)) => {
+        concat!($($line),+)
+    };
+}
+
+/// Define [`Setting`] from the table.
+///
+/// The first arm folds each row's shared parts into one token tree each, so
+/// that the second can repeat them for every setting of the row.
+macro_rules! settings {
+    ($([$section:ident] $(
+        $(#[doc = $about:literal])+
+        $($name:ident $label:literal $field:tt),+
+        => $menu:tt $kind:ident $(($($rule:tt)*))? $(default $default:tt)?
+        $(needs $permission:ident for $($gated:literal)+)?;
+    )+)+) => {
+        settings! { @ $($(
+            $section ($($about)+) $menu ($kind $(($($rule)*))?)
+            ($($default)?) ($($permission $($gated)+)?)
+            $($name $label $field),+;
+        )+)+ }
+    };
+    (@ $(
+        $section:ident $about:tt $menu:tt $kind:tt $default:tt $gate:tt
+        $($name:ident $label:literal $field:tt),+;
+    )+) => {
+        /// One setting of the radio.
+        ///
+        /// Each variant's documentation says what the setting does, which menu
+        /// it is on, what it accepts and what a new radio holds.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[non_exhaustive]
+        pub enum Setting {
+            $($(
+                #[doc = concat!(
+                    about!($about), "\n\n", menu_text!($menu $label), " Accepts ",
+                    accepted_text!($kind), ".", default_text!($default), gate_text!($gate),
+                )]
+                $name,
+            )+)+
+        }
+
+        impl Setting {
+            /// Every setting, in the order of the radio's menu; those without a
+            /// menu number follow the ones they belong with.
+            pub const ALL: &'static [Self] = &[$($(Self::$name,)+)+];
+
+            pub(super) const fn spec(self) -> &'static Spec {
+                match self {
+                    $($(Self::$name => const { &Spec {
+                        name: stringify!($name),
+                        label: $label,
+                        menu: menu!($menu),
+                        section: Section::$section,
+                        description: about!($about).trim_ascii(),
+                        default: default!($default),
+                        gate: gate!($gate),
+                        kind: kind!($kind $field),
+                    } },)+)+
+                }
+            }
+        }
+    };
+}
+
+settings! {
+    [TxRx]
+
+    /// Shifts the radio's own clock a little, to move a beat it causes off the
+    /// receive frequency.
+    BeatShift "Beat Shift" RADIO_BEAT_SHIFT
+        => "101" choice(BEAT_SHIFT_TYPES) default "Type 1";
+
+    /// Opens the band's squelch when the S-meter reaches the squelch level,
+    /// instead of by the noise. This helps in noisy places.
+    SMeterSquelchA "S-Meter Squelch A Band" RADIO_SMETER_SQUELCH_ABAND,
+    SMeterSquelchB "S-Meter Squelch B Band" RADIO_SMETER_SQUELCH_BBAND
+        => "103" switch default "Off";
+
+    /// How long the S-meter squelch of either band stays open after the signal
+    /// drops below its level, so that a fluttering signal does not chop the
+    /// audio.
+    SMeterSquelchHangupTime "S-Meter Squelch Hangup Time" RADIO_SMETER_SQUELCH_HANGUP_TIME
+        => "104" choice(SMETER_HANGUP_TIMES) default "Off";
+
+    /// How long Mute keeps the other band quiet after the transmit band's
+    /// squelch closes or a transmission ends.
+    MuteHangupTime "Mute Hangup Time" RADIO_MUTE_HANGUP_TIME
+        => "105" choice(MUTE_HANGUP_TIMES) default "Off";
+
+    /// What the MONITOR key does. SQL Off opens the squelch and ignores CTCSS
+    /// and DCS, CTCSS/DCS Off only ignores CTCSS and DCS. MONITOR has to be
+    /// assigned to a PF key.
+    MonitorType "Monitor Type" RADIO_MONITOR_TYPE
+        => "106" choice(MONITOR_TYPES) default "SQL Off";
+
+    /// Watches band B for the 1050 Hz tone that NOAA sends before a weather
+    /// warning; use band A for APRS and D-STAR meanwhile. Only on the TM-D750A.
+    /// It cannot be on together with Priority Scan.
+    WxAlert "WX Alert" RADIO_WX_ALERT
+        => "107" switch default "Off";
+
+    /// Blocks every transmission: PTT, VOX, the DATA connector and beacons.
+    TxInhibit "TX Inhibit" RADIO_TX_INHIBIT
+        => "110" switch default "Off" needs allow_transmit for "Off";
+
+    /// Ends a transmission that lasts longer than this. It cannot be turned
+    /// off.
+    TimeOutTimer "Time-out Timer" RADIO_TIME_OUT_TIMER
+        => "111" choice(TIME_OUT_TIMES) default "10.0 min";
+
+    /// How sensitive the microphone input is.
+    MicSensitivity "Microphone Sensitivity" RADIO_MIC_SENSITIVITY
+        => "112" choice(HIGH_MEDIUM_LOW) default "Medium";
+
+    /// Flashes the backlight and beeps every 10 seconds while the radio
+    /// transmits.
+    TxNotification "TX Notification" RADIO_TX_NOTIFICATION
+        => "113" switch default "Off";
+
+    /// The highest audio frequency heard in AM. A lower one removes more noise.
+    AmHighCut "AM High Cut" RADIO_AM_HIGH_CUT
+        => "120" choice(AM_HIGH_CUTS) default "6.0 kHz";
+
+    /// When a scan that stopped on a signal goes on: after a time, when the
+    /// signal is gone, or never (Seek).
+    ScanResume "Scan Resume" RADIO_SCAN_RESUME_ANALOG
+        => "130" choice(SCAN_RESUMES) default "Time";
+
+    /// When a scan in DV or DR mode that stopped on a signal goes on: after a
+    /// time, when the signal is gone, or never (Seek).
+    ScanResumeDigital "Scan Resume (Digital)" RADIO_SCAN_RESUME_DIGITAL
+        => "131" choice(SCAN_RESUMES) default "Seek";
+
+    /// How long a scan that resumes by Time stays on a signal.
+    ScanTimeRestart "Scan Time Restart" RADIO_TIME_RESTART
+        => "132" number(1 ..= 10, "sec") default "5 sec";
+
+    /// How long a signal has to be gone before a scan that resumes by Carrier
+    /// goes on.
+    ScanCarrierRestart "Scan Carrier Restart" RADIO_CARRIER_RESTART
+        => "133" number(1 ..= 10, "sec") default "2 sec";
+
+    /// Checks the priority channel every 3 seconds and stays on it while it is
+    /// busy. The channel Pri has to be stored first. It cannot be on together
+    /// with WX Alert.
+    PriorityScan "Priority Scan" RADIO_PRIORITY_SCAN
+        => "134" switch default "Off";
+
+    /// Brightens the display for about 2 seconds when a scan stops on a signal,
+    /// provided that Auto Brightness is on.
+    ScanAutoBacklight "Scan Auto Backlight" RADIO_SCAN_AUTO_BACKLIGHT
+        => "135" switch default "Off";
+
+    /// How many channels around the center frequency the visual scan shows.
+    VisualScan "Visual Scan" RADIO_VISUAL_SCAN
+        => "136" choice(VISUAL_SCANS) default "Mode3: 57 ch";
+
+    /// How long the radio waits before it scans the weather channels by itself.
+    /// Only on the TM-D750A.
+    AutoWeatherScan "Auto Weather Scan" RADIO_AUTO_WEATHER_SCAN
+        => "137" choice(WEATHER_SCAN_TIMES) default "Off";
+
+    /// Selects the repeater shift that belongs to the frequency tuned in VFO
+    /// mode.
+    AutoOffset "Auto Offset" RADIO_AUTO_OFFSET
+        => "141" switch default "On";
+
+    /// Keeps transmitting for 2 seconds after the 1750 Hz tone key is released.
+    TxHold1750Hz "1750Hz TX Hold" RADIO_TX_HOLD_1750_HZ
+        => "142" switch default "Off";
+
+    /// Transmits when a sound arrives, without PTT. On (AF) listens to the
+    /// microphone and USB audio, On (Data) to USB audio and the DATA connector.
+    /// Any sound keys the radio, so connect a headset first.
+    Vox "VOX" RADIO_VOX
+        => "150" choice(VOX_MODES) default "Off"
+        needs allow_transmit for "On (AF)" "On (Data)";
+
+    /// How easily a sound starts a VOX transmission: 9 reacts to a quiet voice,
+    /// 0 to nothing.
+    VoxGain "VOX Gain" RADIO_VOX_GAIN
+        => "151" number(0 ..= 9) default "4";
+
+    /// How long VOX goes on transmitting after the sound ends.
+    VoxDelay "VOX Delay" RADIO_VOX_DELAY
+        => "152" choice(VOX_DELAYS) default "500 ms";
+
+    /// Lets VOX transmit while the band is receiving a signal.
+    VoxTxOnBusy "VOX TX on Busy" RADIO_VOX_TX_ON_BUSY
+        => "153" switch default "Off" needs allow_transmit for "On";
+
+    /// How fast a stored DTMF code is sent. A smaller value is faster.
+    DtmfEncodeSpeed "DTMF Encode Speed" RADIO_DTMF_SPEED
+        => "160" choice(DTMF_SPEEDS) default "100 ms";
+
+    /// How long a pause in a stored DTMF code lasts.
+    DtmfPauseTime "DTMF Pause Time" RADIO_DTMF_PAUSE_TIME
+        => "161" choice(DTMF_PAUSES) default "500 ms";
+
+    /// Keeps transmitting for 2 seconds after PTT or a DTMF key is released, so
+    /// that more digits can be sent.
+    DtmfTxHold "DTMF TX Hold" RADIO_DTMF_TX_HOLD
+        => "162" switch default "Off";
+
+    /// Writes each contact to a file on the microSD card.
+    QsoLog "QSO Log" RADIO_QSO_LOG
+        => "170" switch default "Off";
+
+    /// Which band the radio transmits on while it works as a repeater: the one
+    /// that is not receiving, or always the same. Only on the TM-D750A.
+    RepeaterMode "Repeater Mode" RADIO_REPEATER_MODE
+        => none choice(REPEATER_MODES)
+        needs allow_transmit for "Cross Band" "Locked TX:A Band" "Locked TX:B Band";
+
+    /// Keeps a repeater transmitting for about half a second after the received
+    /// signal ends. Only on the TM-D750A.
+    RepeaterTxHold "Repeater TX Hold" RADIO_REPEATER_TX_HOLD
+        => none switch needs allow_transmit for "On";
+
+    /// The callsign that a repeater sends in Morse code to identify itself. Only
+    /// on the TM-D750A.
+    RepeaterId "Repeater ID" RADIO_REPEATER_ID
+        => none text(Printable, 0 ..= 12, "at most 12 characters");
+
+    /// Identifies the repeater every 10 minutes, in Morse code or with a voice
+    /// message. Only on the TM-D750A.
+    RepeaterIdTx "Repeater ID TX" RADIO_REPEATER_ID_TX
+        => none choice(REPEATER_ID_MODES)
+        needs allow_transmit for "On (Morse)" "On (Voice)";
+
+    /// The voice message sent when Repeater ID TX is On (Voice). Only on the
+    /// TM-D750A.
+    RepeaterIdVoice "Repeater ID Voice" RADIO_REPEATER_ID_VOICE
+        => none choice(VOICE_MESSAGES);
+
+    [Memory]
+
+    /// Whether every memory channel can be recalled and scanned, or only those
+    /// in the frequency band that VFO mode is on.
+    RecallMethod "Memory Recall Method" RADIO_RECALL_METHOD
+        => "202" choice(RECALL_METHODS) default "All Bands";
+
+    /// A memory group that a group scan joins to the other linked groups. The
+    /// same group may be linked more than once.
+    GroupLink1 "Group Link 1" RADIO_GROUP_LINK_0,
+    GroupLink2 "Group Link 2" RADIO_GROUP_LINK_1,
+    GroupLink3 "Group Link 3" RADIO_GROUP_LINK_2,
+    GroupLink4 "Group Link 4" RADIO_GROUP_LINK_3,
+    GroupLink5 "Group Link 5" RADIO_GROUP_LINK_4,
+    GroupLink6 "Group Link 6" RADIO_GROUP_LINK_5,
+    GroupLink7 "Group Link 7" RADIO_GROUP_LINK_6,
+    GroupLink8 "Group Link 8" RADIO_GROUP_LINK_7,
+    GroupLink9 "Group Link 9" RADIO_GROUP_LINK_8,
+    GroupLink10 "Group Link 10" RADIO_GROUP_LINK_9,
+    GroupLink11 "Group Link 11" RADIO_GROUP_LINK_10,
+    GroupLink12 "Group Link 12" RADIO_GROUP_LINK_11,
+    GroupLink13 "Group Link 13" RADIO_GROUP_LINK_12,
+    GroupLink14 "Group Link 14" RADIO_GROUP_LINK_13,
+    GroupLink15 "Group Link 15" RADIO_GROUP_LINK_14,
+    GroupLink16 "Group Link 16" RADIO_GROUP_LINK_15,
+    GroupLink17 "Group Link 17" RADIO_GROUP_LINK_16,
+    GroupLink18 "Group Link 18" RADIO_GROUP_LINK_17,
+    GroupLink19 "Group Link 19" RADIO_GROUP_LINK_18,
+    GroupLink20 "Group Link 20" RADIO_GROUP_LINK_19,
+    GroupLink21 "Group Link 21" RADIO_GROUP_LINK_20,
+    GroupLink22 "Group Link 22" RADIO_GROUP_LINK_21,
+    GroupLink23 "Group Link 23" RADIO_GROUP_LINK_22,
+    GroupLink24 "Group Link 24" RADIO_GROUP_LINK_23,
+    GroupLink25 "Group Link 25" RADIO_GROUP_LINK_24,
+    GroupLink26 "Group Link 26" RADIO_GROUP_LINK_25,
+    GroupLink27 "Group Link 27" RADIO_GROUP_LINK_26,
+    GroupLink28 "Group Link 28" RADIO_GROUP_LINK_27,
+    GroupLink29 "Group Link 29" RADIO_GROUP_LINK_28,
+    GroupLink30 "Group Link 30" RADIO_GROUP_LINK_29
+        => "203" group_link default "Not Linked";
+
+    /// Keeps changes made at the radio in the active profile when another is
+    /// recalled or the radio is turned off. While it is off, such changes are
+    /// lost. PM Off has no such choice.
+    PmAutoStore "Auto PM Store" PM_PM_AUTO_STORE
+        => "240" switch default "On";
+
+    /// The programmable memory (PM) profile in use. Each profile holds its own
+    /// copy of most settings. Selecting one this way has not been tested on a
+    /// radio.
+    ActiveProfile "Active Profile" PM_PM_SELECT
+        => none choice(PROFILES);
+
+    /// The name the radio shows for this profile.
+    Profile1Name "PM1 Name" PM_PM_NAME_1,
+    Profile2Name "PM2 Name" PM_PM_NAME_2,
+    Profile3Name "PM3 Name" PM_PM_NAME_3,
+    Profile4Name "PM4 Name" PM_PM_NAME_4,
+    Profile5Name "PM5 Name" PM_PM_NAME_5
+        => none text(Printable, 0 ..= 16, "at most 16 characters");
+
+    [AudioFile]
+
+    /// The band whose audio is recorded, or both in one file.
+    RecordingBand "Recording Band" RADIO_RECORDING_BAND
+        => "302" choice(RECORDING_BANDS) default "A/B Band";
+
+    /// Whether a recording goes on in the same file, or starts a new one at each
+    /// change between receiving, transmitting and silence.
+    RecordingFileStorage "Recording File Storage" RADIO_RECORDING_FILE_STORAGE
+        => "303" choice(RECORDING_STORAGES) default "Continuous";
+
+    /// Plays a voice message at the radio while it is transmitted.
+    VoiceMessageTxMonitor "Voice Message TX Monitor" RADIO_TX_MONITOR
+        => "311" switch default "On";
+
+    /// The voice message sent as the automatic reply to a D-STAR call when Menu
+    /// 61A is On (Voice).
+    VoiceMessageDigitalAutoReply "Digital Auto Reply Voice Message" RADIO_DIGITAL_AUTO_REPLY
+        => "312" choice(DIGITAL_AUTO_REPLIES) default "Off";
+
+    [Gps]
+
+    /// Turns on the GPS receiver in the radio.
+    BuiltInGps "Built-in GPS" GPS_BUILT_IN_GPS
+        => "400" switch default "On";
+
+    /// The position sent as this station's: the one GPS receives, or a stored
+    /// one.
+    MyPosition "My Position" GPS_MY_POSITION_SELECT
+        => "401" choice(MY_POSITIONS) default "GPS";
+
+    /// The name of this stored position.
+    MyPosition1Name "My Position 1 Name" GPS_MY_POSITION_LIST_0_NAME,
+    MyPosition2Name "My Position 2 Name" GPS_MY_POSITION_LIST_1_NAME,
+    MyPosition3Name "My Position 3 Name" GPS_MY_POSITION_LIST_2_NAME,
+    MyPosition4Name "My Position 4 Name" GPS_MY_POSITION_LIST_3_NAME,
+    MyPosition5Name "My Position 5 Name" GPS_MY_POSITION_LIST_4_NAME
+        => "401" text(Printable, 0 ..= 8, "at most 8 characters") default "";
+
+    /// The latitude of this stored position.
+    MyPosition1Latitude "My Position 1 Latitude" (
+        GPS_MY_POSITION_LIST_0_LATITUDE_DEGREE GPS_MY_POSITION_LIST_0_LATITUDE_MINUTE
+        GPS_MY_POSITION_LIST_0_LATITUDE_SECOND_ENCODED GPS_MY_POSITION_LIST_0_NORTH_SOUTH
+    ),
+    MyPosition2Latitude "My Position 2 Latitude" (
+        GPS_MY_POSITION_LIST_1_LATITUDE_DEGREE GPS_MY_POSITION_LIST_1_LATITUDE_MINUTE
+        GPS_MY_POSITION_LIST_1_LATITUDE_SECOND_ENCODED GPS_MY_POSITION_LIST_1_NORTH_SOUTH
+    ),
+    MyPosition3Latitude "My Position 3 Latitude" (
+        GPS_MY_POSITION_LIST_2_LATITUDE_DEGREE GPS_MY_POSITION_LIST_2_LATITUDE_MINUTE
+        GPS_MY_POSITION_LIST_2_LATITUDE_SECOND_ENCODED GPS_MY_POSITION_LIST_2_NORTH_SOUTH
+    ),
+    MyPosition4Latitude "My Position 4 Latitude" (
+        GPS_MY_POSITION_LIST_3_LATITUDE_DEGREE GPS_MY_POSITION_LIST_3_LATITUDE_MINUTE
+        GPS_MY_POSITION_LIST_3_LATITUDE_SECOND_ENCODED GPS_MY_POSITION_LIST_3_NORTH_SOUTH
+    ),
+    MyPosition5Latitude "My Position 5 Latitude" (
+        GPS_MY_POSITION_LIST_4_LATITUDE_DEGREE GPS_MY_POSITION_LIST_4_LATITUDE_MINUTE
+        GPS_MY_POSITION_LIST_4_LATITUDE_SECOND_ENCODED GPS_MY_POSITION_LIST_4_NORTH_SOUTH
+    )
+        => "401" latitude default "N 0°00.0000'";
+
+    /// The longitude of this stored position.
+    MyPosition1Longitude "My Position 1 Longitude" (
+        GPS_MY_POSITION_LIST_0_LONGITUDE_DEGREE GPS_MY_POSITION_LIST_0_LONGITUDE_MINUTE
+        GPS_MY_POSITION_LIST_0_LONGITUDE_SECOND_ENCODED GPS_MY_POSITION_LIST_0_EAST_WEST
+    ),
+    MyPosition2Longitude "My Position 2 Longitude" (
+        GPS_MY_POSITION_LIST_1_LONGITUDE_DEGREE GPS_MY_POSITION_LIST_1_LONGITUDE_MINUTE
+        GPS_MY_POSITION_LIST_1_LONGITUDE_SECOND_ENCODED GPS_MY_POSITION_LIST_1_EAST_WEST
+    ),
+    MyPosition3Longitude "My Position 3 Longitude" (
+        GPS_MY_POSITION_LIST_2_LONGITUDE_DEGREE GPS_MY_POSITION_LIST_2_LONGITUDE_MINUTE
+        GPS_MY_POSITION_LIST_2_LONGITUDE_SECOND_ENCODED GPS_MY_POSITION_LIST_2_EAST_WEST
+    ),
+    MyPosition4Longitude "My Position 4 Longitude" (
+        GPS_MY_POSITION_LIST_3_LONGITUDE_DEGREE GPS_MY_POSITION_LIST_3_LONGITUDE_MINUTE
+        GPS_MY_POSITION_LIST_3_LONGITUDE_SECOND_ENCODED GPS_MY_POSITION_LIST_3_EAST_WEST
+    ),
+    MyPosition5Longitude "My Position 5 Longitude" (
+        GPS_MY_POSITION_LIST_4_LONGITUDE_DEGREE GPS_MY_POSITION_LIST_4_LONGITUDE_MINUTE
+        GPS_MY_POSITION_LIST_4_LONGITUDE_SECOND_ENCODED GPS_MY_POSITION_LIST_4_EAST_WEST
+    )
+        => "401" longitude default "W 0°00.0000'";
+
+    /// The altitude of this stored position. The radio stores meters and shows
+    /// feet when Menu 971 selects them; a value typed in ft is converted.
+    MyPosition1Altitude "My Position 1 Altitude" GPS_MY_POSITION_LIST_0_ALTITUDE,
+    MyPosition2Altitude "My Position 2 Altitude" GPS_MY_POSITION_LIST_1_ALTITUDE,
+    MyPosition3Altitude "My Position 3 Altitude" GPS_MY_POSITION_LIST_2_ALTITUDE,
+    MyPosition4Altitude "My Position 4 Altitude" GPS_MY_POSITION_LIST_3_ALTITUDE,
+    MyPosition5Altitude "My Position 5 Altitude" GPS_MY_POSITION_LIST_4_ALTITUDE
+        => "401" number(-500 ..= 15000, "m") default "0 m";
+
+    /// How many digits of the position are left out when it is sent, to hide the
+    /// exact place.
+    PositionAmbiguity "Position Ambiguity" GPS_POSITION_AMBIGUITY
+        => "402" choice(AMBIGUITIES) default "Off";
+
+    /// Sends the sentences of the built-in GPS receiver to a computer, through
+    /// the port of Menu 982.
+    GpsPcOutput "GPS PC Output" GPS_PC_OUTPUT
+        => "403" switch default "Off";
+
+    /// Which satellites the sentences for a computer or the microSD card report.
+    GpsSatelliteInfoOutput "GPS Satellite Info Output" GPS_SAT_INFO_OUTPUT
+        => "404" choice(SATELLITE_SYSTEMS) default "GPS/QZSS/Galileo";
+
+    /// Includes the time, position, altitude and quality of the fix (GGA) in the
+    /// GPS output and the track log. At least one sentence has to stay on.
+    GpsSentenceGga "GPS Sentence GGA" GPS_SENTENCE_GPGGA
+        => "405" switch default "On";
+
+    /// Includes the position and time (GLL) in the GPS output and the track log.
+    GpsSentenceGll "GPS Sentence GLL" GPS_SENTENCE_GPGLL
+        => "405" switch default "Off";
+
+    /// Includes the satellites in use and the precision (GSA) in the GPS output
+    /// and the track log.
+    GpsSentenceGsa "GPS Sentence GSA" GPS_SENTENCE_GPGSA
+        => "405" switch default "Off";
+
+    /// Includes the satellites in view (GSV) in the GPS output and the track
+    /// log.
+    GpsSentenceGsv "GPS Sentence GSV" GPS_SENTENCE_GPGSV
+        => "405" switch default "Off";
+
+    /// Includes the date, time, position, speed and course (RMC) in the GPS
+    /// output and the track log.
+    GpsSentenceRmc "GPS Sentence RMC" GPS_SENTENCE_GPRMC
+        => "405" switch default "On";
+
+    /// Includes the course and speed (VTG) in the GPS output and the track log.
+    GpsSentenceVtg "GPS Sentence VTG" GPS_SENTENCE_GPVTG
+        => "405" switch default "Off";
+
+    /// Corrects GPS positions with the signals of WAAS, EGNOS and MSAS
+    /// satellites.
+    Sbas "SBAS" GPS_SBAS
+        => "406" switch default "On";
+
+    /// Records the way traveled on the microSD card. It needs the built-in GPS.
+    TrackLog "Track Log" GPS_TRACK_LOG
+        => "410" switch default "Off";
+
+    /// When the track log records a point: after a time, after a distance, or
+    /// with each APRS beacon.
+    TrackLogRecordMethod "Track Log Record Method" GPS_RECODE_METHOD
+        => "412" choice(RECORD_METHODS) default "Time";
+
+    /// The time between two points of a track log that records by Time.
+    TrackLogInterval "Track Log Interval" GPS_INTERVAL
+        => "413" number(2 ..= 1800, "sec") default "10 sec";
+
+    /// The distance between two points of a track log that records by Distance.
+    TrackLogDistance "Track Log Distance" GPS_DISTANCE
+        => "414" track_distance default "0.01";
+
+    /// The speed of the GPS port. An NMEA receiver uses 4800 bps.
+    GpsPortBaudRate "GPS Port Baud Rate" GPS_GPS_PORT_BAUD_RATE
+        => "420" choice(GPS_PORT_SPEEDS) default "4800 bps";
+
+    /// What is connected to the GPS port: a GPS receiver, whose position is then
+    /// used, or a weather station of the named maker.
+    GpsPortInput "GPS Port Input" GPS_GPS_PORT_INPUT
+        => "421" choice(GPS_PORT_INPUTS) default "Off";
+
+    /// What the GPS port sends: received stations as waypoints, or differential
+    /// GPS corrections.
+    GpsPortOutput "GPS Port Output" GPS_GPS_PORT_OUTPUT
+        => "422" choice(GPS_PORT_OUTPUTS) default "Off";
+
+    [Aprs]
+
+    /// The callsign that this station sends in APRS, with its SSID. NOCALL sends
+    /// neither positions nor messages.
+    AprsMyCallsign "APRS My Callsign" APRS_MY_CALLSIGN
+        => "500" text(Callsign, 1 ..= 9, "a callsign such as N0CALL or N0CALL-9") default "NOCALL";
+
+    /// The symbol that other stations see for this one.
+    AprsIcon "APRS Icon" (APRS_ICON_TABLE_OVERLAY APRS_ICON_SYMBOL)
+        => "501" icon default "Car (/>)";
+
+    /// The comment sent with each position. EMERGENCY! sounds an alarm at every
+    /// station that receives it, and some of them may call the police or the fire
+    /// department: use it only when rescue is needed.
+    AprsPositionComment "APRS Position Comment" APRS_POSITION_COMMENT
+        => "502" choice(POSITION_COMMENTS) default "In Service"
+        needs allow_transmit for "EMERGENCY!";
+
+    /// Which of the five status texts is sent.
+    AprsStatusText "APRS Status Text" APRS_STATUS_TEXT_SELECT
+        => "503" choice(STATUS_TEXTS) default "Status Text 1";
+
+    /// A status text, sent with beacons while it is the selected one.
+    AprsStatusText1 "APRS Status Text 1" APRS_STATUS_TEXT_LIST_0_STATUS_TEXT,
+    AprsStatusText2 "APRS Status Text 2" APRS_STATUS_TEXT_LIST_1_STATUS_TEXT,
+    AprsStatusText3 "APRS Status Text 3" APRS_STATUS_TEXT_LIST_2_STATUS_TEXT,
+    AprsStatusText4 "APRS Status Text 4" APRS_STATUS_TEXT_LIST_3_STATUS_TEXT,
+    AprsStatusText5 "APRS Status Text 5" APRS_STATUS_TEXT_LIST_4_STATUS_TEXT
+        => "503" text(Printable, 0 ..= 42, "at most 42 characters") default "";
+
+    /// How often this status text is sent: 1/4 puts it in every fourth beacon.
+    AprsStatusText1TxRate "APRS Status Text 1 TX Rate" APRS_STATUS_TEXT_LIST_0_TX_RATE,
+    AprsStatusText2TxRate "APRS Status Text 2 TX Rate" APRS_STATUS_TEXT_LIST_1_TX_RATE,
+    AprsStatusText3TxRate "APRS Status Text 3 TX Rate" APRS_STATUS_TEXT_LIST_2_TX_RATE,
+    AprsStatusText4TxRate "APRS Status Text 4 TX Rate" APRS_STATUS_TEXT_LIST_3_TX_RATE,
+    AprsStatusText5TxRate "APRS Status Text 5 TX Rate" APRS_STATUS_TEXT_LIST_4_TX_RATE
+        => "503" choice(STATUS_TEXT_RATES) default "1/4";
+
+    /// Which packet path is used. The path says which digipeaters may relay a
+    /// packet. New-N is the method recommended worldwide.
+    AprsPacketPath "APRS Packet Path" APRS_PACKET_PATH_TYPE
+        => "504" choice(PACKET_PATHS) default "New-N";
+
+    /// Starts the New-N path with WIDE1-1, which nearby fill-in digipeaters
+    /// answer.
+    AprsPacketPathNewNWide1 "APRS New-N Path WIDE1-1" APRS_PACKET_PATH_NEW_NWIDE_11
+        => "504" switch default "On";
+
+    /// How many times a packet on the New-N path may be relayed. Each further hop
+    /// occupies the channel over a much wider area.
+    AprsPacketPathNewNHops "APRS New-N Path Total Hops" APRS_PACKET_PATH_NEW_NHOPS
+        => "504" number(0 ..= 7) default "2";
+
+    /// Starts the Relay path with RELAY. The hops that remain use TRACE.
+    AprsPacketPathRelay "APRS Relay Path RELAY" APRS_PACKET_PATH_RELAY_RELAY
+        => "504" switch default "On";
+
+    /// How many times a packet on the Relay path may be relayed.
+    AprsPacketPathRelayHops "APRS Relay Path Total Hops" APRS_PACKET_PATH_RELAY_HOPS
+        => "504" number(0 ..= 7) default "2";
+
+    /// The abbreviation that the digipeaters of a region answer to, for the
+    /// Region path.
+    AprsPacketPathRegion "APRS Region Path Abbreviation" APRS_PACKET_PATH_ABBR
+        => "504" text(Letters, 0 ..= 5, "at most 5 letters and digits") default "";
+
+    /// How many times a packet on the Region path may be relayed.
+    AprsPacketPathRegionHops "APRS Region Path Total Hops" APRS_PACKET_PATH_REGION_HOPS
+        => "504" number(0 ..= 7) default "2";
+
+    /// A path written out in full. An empty one sends packets that no station
+    /// relays.
+    AprsPacketPathOthers1 "APRS Others1 Path" APRS_PACKET_PATH_OTHERS
+        => "504" text(Path(8), 0 ..= 79, "at most 8 callsigns or aliases, separated by commas") default "";
+
+    /// A path written out in full, in at most 29 characters. An empty one sends
+    /// packets that no station relays.
+    AprsPacketPathOthers2 "APRS Others2 Path" APRS_PACKET_PATH_OTHERS_2,
+    AprsPacketPathOthers3 "APRS Others3 Path" APRS_PACKET_PATH_OTHERS_3
+        => "504" text(Path(8), 0 ..= 29, "callsigns or aliases, separated by commas, in at most 29 characters") default "";
+
+    /// The packet speed of the built-in TNC. It has to match the APRS network.
+    AprsDataSpeed "APRS Data Speed" APRS_TNC_DATA_SPEED
+        => "505" choice(DATA_SPEEDS) default "1200 bps";
+
+    /// The band that receives and sends APRS packets.
+    AprsDataBand "APRS Data Band" APRS_TNC_DATA_BAND
+        => "506" choice(BANDS) default "A Band";
+
+    /// Tunes the data band to the stored APRS channel when APRS is turned on.
+    AprsAutoChannel "APRS Auto Channel Setting" APRS_AUTO_CH_SETTING
+        => "507" switch default "Off";
+
+    /// What makes the built-in TNC wait before it transmits: any signal on the
+    /// data band, packet data at its own speed, or nothing.
+    AprsDcdSense "APRS DCD Sense" APRS_TNC_DCD_SENSE
+        => "508" choice(DCD_SENSES) default "Busy";
+
+    /// How long flags are sent ahead of the data. Use the shortest time with
+    /// which other stations still receive the packets.
+    AprsTxDelay "APRS TX Delay" APRS_TNC_TX_DELAY
+        => "509" choice(TX_DELAYS) default "200 ms";
+
+    /// Keeps the frequency, tone and mode of the data band from being changed at
+    /// the radio while APRS is on.
+    AprsLockFrequency "APRS Lock Frequency" APRS_FREQUENCY
+        => "50A" switch default "Off";
+
+    /// Keeps PTT from transmitting on the data band while APRS is on.
+    AprsLockPtt "APRS Lock PTT" APRS_PTT
+        => "50A" switch default "Off";
+
+    /// Keeps the APRS key from ending APRS mode.
+    AprsLockAprsKey "APRS Lock APRS Key" APRS_APRS_KEY
+        => "50A" switch default "Off";
+
+    /// What sends a beacon: the BCON key, the release of PTT, a fixed interval,
+    /// or the speed and course of the vehicle.
+    AprsBeaconMethod "APRS Beacon Method" APRS_BEACON_TX_METHOD
+        => "510" choice(BEACON_METHODS) default "Auto"
+        needs allow_transmit for "Auto" "SmartBeaconing";
+
+    /// The time between beacons with the method Auto, and the shortest time
+    /// between them with the method PTT.
+    AprsBeaconInterval "APRS Beacon Initial Interval" APRS_BEACON_TX_INTERVAL
+        => "511" choice(BEACON_INTERVALS) default "1 min";
+
+    /// Sends automatic beacons less and less often while the position does not
+    /// change, down to one in 32 minutes.
+    AprsBeaconDecay "APRS Beacon Decay Algorithm" APRS_BEACON_TX_DECAY
+        => "512" switch default "On";
+
+    /// The speed at or below which this station counts as stopped for the decay
+    /// algorithm. It has to be lower than the moving speed. Only the official
+    /// program and this library can change it.
+    AprsStoppedSpeed "APRS Stopped Speed" (own STOPPED_SPEED)
+        => none number(0 ..= 99, "knots");
+
+    /// Changes the path from beacon to beacon, so that only some are relayed
+    /// far.
+    AprsBeaconProportionalPathing "APRS Beacon Proportional Pathing" APRS_BEACON_TX_PROPORTION
+        => "513" switch default "On";
+
+    /// The speed at or above which this station counts as moving for
+    /// proportional pathing. It has to be higher than the stopped speed. Only the
+    /// official program and this library can change it.
+    AprsMovingSpeed "APRS Moving Speed" (own MOVING_SPEED)
+        => none number(1 ..= 100, "knots");
+
+    /// Includes this station's speed in its beacons.
+    AprsBeaconSpeed "APRS Beacon Speed" APRS_BEACON_SPEED_OFF
+        => "514" switch default "On";
+
+    /// Includes this station's altitude in its beacons.
+    AprsBeaconAltitude "APRS Beacon Altitude" APRS_BEACON_ALTITUDE_OFF
+        => "515" switch default "Off";
+
+    /// Which of the three objects is sent.
+    AprsObject "APRS Object" APRS_OBJECT_USED_NO
+        => "516" choice(OBJECTS) default "Object1";
+
+    /// The name under which other stations list this object.
+    AprsObject1Name "APRS Object 1 Name" APRS_OBJECT_LIST_0_NAME,
+    AprsObject2Name "APRS Object 2 Name" APRS_OBJECT_LIST_1_NAME,
+    AprsObject3Name "APRS Object 3 Name" APRS_OBJECT_LIST_2_NAME
+        => "516" text(Printable, 0 ..= 9, "at most 9 characters") default "";
+
+    /// Whether the object is announced or withdrawn (Killed). An object carries
+    /// a time, an item does not.
+    AprsObject1Type "APRS Object 1 Type" APRS_OBJECT_LIST_0_OBJECT_TX_FORMAT,
+    AprsObject2Type "APRS Object 2 Type" APRS_OBJECT_LIST_1_OBJECT_TX_FORMAT,
+    AprsObject3Type "APRS Object 3 Type" APRS_OBJECT_LIST_2_OBJECT_TX_FORMAT
+        => "516" choice(OBJECT_TYPES) default "Live Object";
+
+    /// How the object is repeated once it is started with the OBJ key: Off sends
+    /// nothing, Temp. stops after five ever longer pauses, Auto goes on.
+    AprsObject1Method "APRS Object 1 Method" APRS_OBJECT_LIST_0_OBJECT_TX_INTERVAL,
+    AprsObject2Method "APRS Object 2 Method" APRS_OBJECT_LIST_1_OBJECT_TX_INTERVAL,
+    AprsObject3Method "APRS Object 3 Method" APRS_OBJECT_LIST_2_OBJECT_TX_INTERVAL
+        => "516" choice(OBJECT_METHODS) default "Temp."
+        needs allow_transmit for "Temp." "Auto (15min)" "Auto (30min)" "Auto (60min)";
+
+    /// The latitude of this object.
+    AprsObject1Latitude "APRS Object 1 Latitude" (
+        APRS_OBJECT_LIST_0_LATITUDE_DEGREE APRS_OBJECT_LIST_0_LATITUDE_MINUTE
+        APRS_OBJECT_LIST_0_LATITUDE_SECOND_ENCODED APRS_OBJECT_LIST_0_NORTH_SOUTH
+    ),
+    AprsObject2Latitude "APRS Object 2 Latitude" (
+        APRS_OBJECT_LIST_1_LATITUDE_DEGREE APRS_OBJECT_LIST_1_LATITUDE_MINUTE
+        APRS_OBJECT_LIST_1_LATITUDE_SECOND_ENCODED APRS_OBJECT_LIST_1_NORTH_SOUTH
+    ),
+    AprsObject3Latitude "APRS Object 3 Latitude" (
+        APRS_OBJECT_LIST_2_LATITUDE_DEGREE APRS_OBJECT_LIST_2_LATITUDE_MINUTE
+        APRS_OBJECT_LIST_2_LATITUDE_SECOND_ENCODED APRS_OBJECT_LIST_2_NORTH_SOUTH
+    )
+        => "516" latitude default "N 0°00.0000'";
+
+    /// The longitude of this object.
+    AprsObject1Longitude "APRS Object 1 Longitude" (
+        APRS_OBJECT_LIST_0_LONGITUDE_DEGREE APRS_OBJECT_LIST_0_LONGITUDE_MINUTE
+        APRS_OBJECT_LIST_0_LONGITUDE_SECOND_ENCODED APRS_OBJECT_LIST_0_EAST_WEST
+    ),
+    AprsObject2Longitude "APRS Object 2 Longitude" (
+        APRS_OBJECT_LIST_1_LONGITUDE_DEGREE APRS_OBJECT_LIST_1_LONGITUDE_MINUTE
+        APRS_OBJECT_LIST_1_LONGITUDE_SECOND_ENCODED APRS_OBJECT_LIST_1_EAST_WEST
+    ),
+    AprsObject3Longitude "APRS Object 3 Longitude" (
+        APRS_OBJECT_LIST_2_LONGITUDE_DEGREE APRS_OBJECT_LIST_2_LONGITUDE_MINUTE
+        APRS_OBJECT_LIST_2_LONGITUDE_SECOND_ENCODED APRS_OBJECT_LIST_2_EAST_WEST
+    )
+        => "516" longitude default "W 0°00.0000'";
+
+    /// The symbol that other stations see for this object.
+    AprsObject1Icon "APRS Object 1 Icon" (
+        APRS_OBJECT_LIST_0_OBJECT_TABLE APRS_OBJECT_LIST_0_OBJECT_SYMBOL
+    ),
+    AprsObject2Icon "APRS Object 2 Icon" (
+        APRS_OBJECT_LIST_1_OBJECT_TABLE APRS_OBJECT_LIST_1_OBJECT_SYMBOL
+    ),
+    AprsObject3Icon "APRS Object 3 Icon" (
+        APRS_OBJECT_LIST_2_OBJECT_TABLE APRS_OBJECT_LIST_2_OBJECT_SYMBOL
+    )
+        => "516" icon default "Eyeball (/E)";
+
+    /// The comment sent with this object.
+    AprsObject1Comment "APRS Object 1 Comment" APRS_OBJECT_LIST_0_OBJECT_COMMENT,
+    AprsObject2Comment "APRS Object 2 Comment" APRS_OBJECT_LIST_1_OBJECT_COMMENT,
+    AprsObject3Comment "APRS Object 3 Comment" APRS_OBJECT_LIST_2_OBJECT_COMMENT
+        => "516" text(Printable, 0 ..= 42, "at most 42 characters") default "";
+
+    /// Sends the readings of a weather station that is connected to the GPS port
+    /// and selected in Menu 421.
+    AprsWeatherTx "APRS Weather TX" APRS_WEATHER_TX
+        => "517" switch default "Off" needs allow_transmit for "On";
+
+    /// The time between two weather reports.
+    AprsWeatherTxInterval "APRS Weather TX Interval" APRS_WEATHER_TX_INTERVAL
+        => "518" choice(WEATHER_INTERVALS) default "5 min";
+
+    /// Starts the status text with the frequency of the voice band, so that
+    /// others can call there.
+    AprsQsyInStatus "APRS QSY Info in Status" APRS_QSY_IN_STATUS
+        => "520" switch default "Off";
+
+    /// Adds the tone and the FM width of the voice band to its frequency.
+    AprsQsyToneNarrow "APRS QSY Tone/Narrow" APRS_QSY_TONE_NARROW
+        => "521" switch default "Off";
+
+    /// Adds the shift and the offset of the voice band to its frequency.
+    AprsQsyShiftOffset "APRS QSY Shift/Offset" APRS_QSY_SHIFT_OFFSET
+        => "522" switch default "Off";
+
+    /// Ignores the voice frequency that a station farther away than this sends.
+    AprsQsyLimitDistance "APRS QSY Limit Distance" APRS_QSY_LIMIT
+        => "523" distance_limit default "Off";
+
+    /// The speed below which smart beaconing sends beacons at the slow rate of
+    /// Menu 531.
+    AprsSmartBeaconingLowSpeed "SmartBeaconing Low Speed" APRS_LOW_SPEED_SPEED
+        => "530" speed(2 ..= 30) default "5";
+
+    /// The speed above which smart beaconing sends beacons at the fast rate of
+    /// Menu 532.
+    AprsSmartBeaconingHighSpeed "SmartBeaconing High Speed" APRS_HI_SPEED_SPEED
+        => "530" speed(2 ..= 90) default "70";
+
+    /// The time between smart beacons below the low speed.
+    AprsSmartBeaconingSlowRate "SmartBeaconing Slow Rate" APRS_SLOW_RATE_TIME
+        => "531" number(1 ..= 100, "min") default "30 min";
+
+    /// The time between smart beacons above the high speed on a straight road.
+    AprsSmartBeaconingFastRate "SmartBeaconing Fast Rate" APRS_FAST_RATE_TIME
+        => "532" number(10 ..= 180, "sec") default "120 sec";
+
+    /// The smallest change of course that sends a smart beacon.
+    AprsSmartBeaconingTurnAngle "SmartBeaconing Turn Angle" APRS_TURN_ANGLE_DEG
+        => "533" number(5 ..= 90, "deg") default "28 deg";
+
+    /// Asks for sharper turns at low speed: ten times this number, divided by
+    /// the speed, is added to the turn angle in degrees.
+    AprsSmartBeaconingTurnSlope "SmartBeaconing Turn Slope" APRS_TURN_SLOPE_DEG_SPEED
+        => "534" number(1 ..= 255) default "26";
+
+    /// The shortest time between a smart beacon and the next one that a turn
+    /// sends.
+    AprsSmartBeaconingTurnTime "SmartBeaconing Turn Time" APRS_TURN_TIME_TIME
+        => "535" number(5 ..= 180, "sec") default "60 sec";
+
+    /// The sentence in which waypoints are sent to a GPS receiver or a computer:
+    /// NMEA is the standard one.
+    AprsWaypointFormat "APRS Waypoint Format" APRS_WAYPOINT_FORMAT
+        => "540" choice(WAYPOINT_FORMATS) default "NMEA";
+
+    /// How many characters of a callsign name a waypoint.
+    AprsWaypointLength "APRS Waypoint Length" APRS_WAYPOINT_LENGTH
+        => "541" choice(WAYPOINT_LENGTHS) default "6-Char";
+
+    /// Which stations are sent as waypoints: all, those within the position
+    /// limit, or those that pass the packet filter.
+    AprsWaypointOutput "APRS Waypoint Output" APRS_WAYPOINT_OUTPUT
+        => "542" choice(WAYPOINT_OUTPUTS) default "All";
+
+    /// Ignores stations farther away than this.
+    AprsPositionLimit "APRS Position Limit" APRS_FILTER_POSITION_LIMIT
+        => "550" distance_limit default "Off";
+
+    /// Receives packets from stations of this type.
+    AprsFilterWeather "APRS Filter Weather" APRS_FILTER_TYPE_WEATHER,
+    AprsFilterDigipeater "APRS Filter Digipeater" APRS_FILTER_TYPE_DIGIPEATER,
+    AprsFilterMobile "APRS Filter Mobile" APRS_FILTER_TYPE_MOBILE,
+    AprsFilterObject "APRS Filter Object/Item" APRS_FILTER_TYPE_OBJECT,
+    AprsFilterNavitra "APRS Filter NAVITRA" APRS_FILTER_TYPE_NAVITRA,
+    AprsFilterOneWay "APRS Filter 1-Way" APRS_FILTER_TYPE_1_WAY,
+    AprsFilterOthers "APRS Filter Others" APRS_FILTER_TYPE_OTHERS
+        => "551" switch default "On";
+
+    /// A phrase that can be pasted into an APRS message.
+    AprsUserPhrase1 "APRS User Phrase 1" APRS_USER_PHRASE_LIST_0_USER_PHRASE,
+    AprsUserPhrase2 "APRS User Phrase 2" APRS_USER_PHRASE_LIST_1_USER_PHRASE,
+    AprsUserPhrase3 "APRS User Phrase 3" APRS_USER_PHRASE_LIST_2_USER_PHRASE,
+    AprsUserPhrase4 "APRS User Phrase 4" APRS_USER_PHRASE_LIST_3_USER_PHRASE,
+    AprsUserPhrase5 "APRS User Phrase 5" APRS_USER_PHRASE_LIST_4_USER_PHRASE,
+    AprsUserPhrase6 "APRS User Phrase 6" APRS_USER_PHRASE_LIST_5_USER_PHRASE,
+    AprsUserPhrase7 "APRS User Phrase 7" APRS_USER_PHRASE_LIST_6_USER_PHRASE,
+    AprsUserPhrase8 "APRS User Phrase 8" APRS_USER_PHRASE_LIST_7_USER_PHRASE,
+    AprsUserPhrase9 "APRS User Phrase 9" APRS_USER_PHRASE_LIST_8_USER_PHRASE,
+    AprsUserPhrase10 "APRS User Phrase 10" APRS_USER_PHRASE_LIST_9_USER_PHRASE,
+    AprsUserPhrase11 "APRS User Phrase 11" APRS_USER_PHRASE_LIST_10_USER_PHRASE,
+    AprsUserPhrase12 "APRS User Phrase 12" APRS_USER_PHRASE_LIST_11_USER_PHRASE,
+    AprsUserPhrase13 "APRS User Phrase 13" APRS_USER_PHRASE_LIST_12_USER_PHRASE,
+    AprsUserPhrase14 "APRS User Phrase 14" APRS_USER_PHRASE_LIST_13_USER_PHRASE,
+    AprsUserPhrase15 "APRS User Phrase 15" APRS_USER_PHRASE_LIST_14_USER_PHRASE,
+    AprsUserPhrase16 "APRS User Phrase 16" APRS_USER_PHRASE_LIST_15_USER_PHRASE,
+    AprsUserPhrase17 "APRS User Phrase 17" APRS_USER_PHRASE_LIST_16_USER_PHRASE,
+    AprsUserPhrase18 "APRS User Phrase 18" APRS_USER_PHRASE_LIST_17_USER_PHRASE,
+    AprsUserPhrase19 "APRS User Phrase 19" APRS_USER_PHRASE_LIST_18_USER_PHRASE,
+    AprsUserPhrase20 "APRS User Phrase 20" APRS_USER_PHRASE_LIST_19_USER_PHRASE
+        => "560" text(Printable, 0 ..= 32, "at most 32 characters") default "";
+
+    /// Answers each APRS message to this station with the text of Menu 564.
+    AprsAutoReply "APRS Auto Reply" APRS_AUTO_REPLY_ON_OFF
+        => "561" switch default "Off" needs allow_transmit for "On";
+
+    /// Whose messages are answered: one callsign, every callsign that starts
+    /// with the letters before an asterisk, or everyone.
+    AprsAutoReplyTo "APRS Auto Reply To" APRS_AUTO_REPLY_TARGET_CALL
+        => "562" text(Recipient, 1 ..= 9, "a callsign, the start of one followed by an asterisk, or an asterisk") default "*";
+
+    /// How long the radio waits before it answers. Using the radio meanwhile
+    /// cancels the answer.
+    AprsAutoReplyDelay "APRS Auto Reply Delay Time" APRS_AUTO_REPLY_DELAY_TIME
+        => "563" choice(REPLY_DELAYS) default "10 sec";
+
+    /// The text of the automatic answer.
+    AprsAutoReplyMessage "APRS Auto Reply Message Text" APRS_AUTO_REPLY_MESSAGE
+        => "564" text(Printable, 0 ..= 50, "at most 50 characters") default "";
+
+    /// Which received packets beep, even while the key beep is off. Mine is
+    /// messages to this station and its own packets relayed back.
+    AprsRxBeep "APRS RX Beep" APRS_RX_BEEP_TYPE
+        => "570" choice(RX_BEEPS) default "All";
+
+    /// Beeps when a beacon or a message is sent automatically.
+    AprsTxBeep "APRS TX Beep" APRS_TX_BEEP_ON_OFF
+        => "571" switch default "On";
+
+    /// The station whose messages sound a special tone. The SSID has to match.
+    AprsSpecialCall "APRS Special Call" APRS_SPECIAL_CALL
+        => "572" text(Callsign, 0 ..= 9, "a callsign such as N0CALL-9, or nothing") default "";
+
+    /// How much of the screen a received packet takes: a line, all of it for new
+    /// packets, or all of it for every packet.
+    AprsDisplayArea "APRS Display Area" APRS_INTERRUPT_DISPLAY_AREA
+        => "573" choice(DISPLAY_AREAS) default "Entire Always";
+
+    /// How long a received packet stays on the screen. Infinite waits for a key.
+    AprsInterruptTime "APRS Interrupt Time" APRS_INTERRUPT_DISPLAY_TIME
+        => "574" choice(INTERRUPT_TIMES) default "10 sec";
+
+    /// Reads out the sender and the text of each message to this station.
+    AprsVoice "APRS Voice" APRS_APRS_VOICE
+        => "575" switch default "Off";
+
+    /// Relays packets whose path asks for this station by its callsign.
+    AprsDigipeat "APRS Digipeat (My Call)" APRS_DIGIPEAT_MY_CALLSIGN
+        => "580" switch default "Off" needs allow_transmit for "On";
+
+    /// How long the digipeater ignores a packet that it has already received.
+    AprsUiCheck "APRS UIcheck" APRS_UICHECK
+        => "581" number(0 ..= 250, "sec") default "28 sec";
+
+    /// Relays packets whose path asks for one of the aliases of Menu 583, and
+    /// puts this station's callsign in its place.
+    AprsUiDigipeat "APRS UIdigipeat" APRS_UIDIGIPEAT
+        => "582" switch default "Off" needs allow_transmit for "On";
+
+    /// The aliases that Menu 582 answers to. Without one it answers to this
+    /// station's callsign.
+    AprsUiDigipeatAliases "APRS UIdigi Aliases" APRS_UIDIGI_ALIASES
+        => "583" text(Path(4), 0 ..= 39, "at most 4 callsigns or aliases, separated by commas") default "";
+
+    /// Relays packets whose path counts hops under the alias of Menu 585, such
+    /// as CA3-3, without recording who relayed them. Meant for regional paths.
+    AprsUiFlood "APRS UIflood" APRS_UIFLOOD
+        => "584" switch default "Off" needs allow_transmit for "On";
+
+    /// The alias that Menu 584 answers to, without its digits.
+    AprsUiFloodAlias "APRS UIflood Alias" APRS_UIFLOOD_ALIASES
+        => "585" text(Letters, 0 ..= 5, "at most 5 letters and digits") default "";
+
+    /// Whether Menu 584 puts this station's callsign into the path: only when no
+    /// other is there (First), always (ID) or never (NOID).
+    AprsUiFloodSubstitution "APRS UIflood Substitution" APRS_UIFLOOD_SUBSTITUTION
+        => "586" choice(SUBSTITUTIONS) default "First";
+
+    /// Relays packets whose path counts hops under the alias of Menu 588, such
+    /// as WIDE2-1, and records this station's callsign in the path.
+    AprsUiTrace "APRS UItrace" APRS_UITRACE
+        => "587" switch default "Off" needs allow_transmit for "On";
+
+    /// The alias that Menu 587 answers to, without its digits.
+    AprsUiTraceAlias "APRS UItrace Alias" APRS_UITRACE_ALIASES
+        => "588" text(Alias, 1 ..= 5, "1 to 5 letters, digits, commas and hyphens") default "TEMP";
+
+    /// What goes to a computer through the port of Menu 983: the packets as
+    /// received, or waypoints.
+    AprsPcOutput "APRS PC Output" APRS_PC_OUTPUT
+        => "590" choice(PACKET_OUTPUTS) default "Off";
+
+    /// The destination name of messages, objects and weather reports. Altnet
+    /// restricts reception to stations that use the same one, and needs an
+    /// address.
+    AprsNetwork "APRS Network" APRS_NETWORK_TYPE
+        => "591" choice(NETWORKS) default "APRS (APK103)";
+
+    /// The destination name used when the network is Altnet.
+    AprsAltnetAddress "APRS Altnet Address" APRS_ALTNET_ADDRESS
+        => "591" text(Letters, 0 ..= 6, "at most 6 letters and digits") default "";
+
+    /// Sends packets with a tone that tells others this station is in range. RX
+    /// Only listens for the tone without sending it.
+    AprsVoiceAlert "APRS Voice Alert" APRS_VOICE_ALERT_ON_OFF
+        => "592" choice(VOICE_ALERTS) default "Off";
+
+    /// The tone of the voice alert. Both stations need the same one.
+    AprsVoiceAlertFrequency "APRS Voice Alert Frequency" APRS_VOICE_ALERT_TONE_NO
+        => "593" choice(CTCSS_TONES) default "100.0 Hz";
+
+    /// The message groups whose messages are received. Messages to this
+    /// station's callsign always are.
+    AprsMessageGroups "APRS Message Group Code" APRS_MESSAGE_GROUP
+        => "594" text(CodesOrStar(9), 0 ..= 59, "at most 6 codes of 9 characters, separated by commas") default "ALL,QST,CQ,KWD";
+
+    /// The bulletin groups whose bulletins are received.
+    AprsBulletinGroups "APRS Bulletin Group Code" APRS_BULLETIN_GROUP
+        => "595" text(Codes(5), 0 ..= 35, "at most 6 codes of 5 characters, separated by commas") default "";
+
+    [Digital]
+
+    /// Which of the six callsigns is sent in DV and DR mode.
+    DvMyCallsign "DV My Callsign" (own MY_CALLSIGN_SELECT)
+        => "610" choice(CALLSIGN_SLOTS) default "Callsign 1";
+
+    /// An own callsign for DV and DR mode.
+    DvMyCallsign1 "DV My Callsign 1" (own MY_CALLSIGN_1),
+    DvMyCallsign2 "DV My Callsign 2" (own MY_CALLSIGN_2),
+    DvMyCallsign3 "DV My Callsign 3" (own MY_CALLSIGN_3),
+    DvMyCallsign4 "DV My Callsign 4" (own MY_CALLSIGN_4),
+    DvMyCallsign5 "DV My Callsign 5" (own MY_CALLSIGN_5),
+    DvMyCallsign6 "DV My Callsign 6" (own MY_CALLSIGN_6)
+        => "610" text(DstarCallsign, 0 ..= 8, "at most 8 letters, digits, spaces and slashes") default "";
+
+    /// The memo that follows this callsign after a slash, such as the radio's
+    /// name.
+    DvMyCallsign1Memo "DV My Callsign 1 Memo" (own MY_CALLSIGN_1_MEMO),
+    DvMyCallsign2Memo "DV My Callsign 2 Memo" (own MY_CALLSIGN_2_MEMO),
+    DvMyCallsign3Memo "DV My Callsign 3 Memo" (own MY_CALLSIGN_3_MEMO),
+    DvMyCallsign4Memo "DV My Callsign 4 Memo" (own MY_CALLSIGN_4_MEMO),
+    DvMyCallsign5Memo "DV My Callsign 5 Memo" (own MY_CALLSIGN_5_MEMO),
+    DvMyCallsign6Memo "DV My Callsign 6 Memo" (own MY_CALLSIGN_6_MEMO)
+        => "610" text(Memo, 0 ..= 4, "at most 4 characters, none a comma") default "";
+
+    /// The message sent along with voice in DV and DR mode.
+    DvTxMessage "DV TX Message" DV_MY_DV_MESSAGE_SELECT
+        => "611" choice(TX_MESSAGES) default "Off";
+
+    /// A message that can be selected to be sent along with voice.
+    DvTxMessage1 "DV TX Message 1" DV_MY_DV_MESSAGE_LIST_0_MY_DV_MESSAGE,
+    DvTxMessage2 "DV TX Message 2" DV_MY_DV_MESSAGE_LIST_1_MY_DV_MESSAGE,
+    DvTxMessage3 "DV TX Message 3" DV_MY_DV_MESSAGE_LIST_2_MY_DV_MESSAGE,
+    DvTxMessage4 "DV TX Message 4" DV_MY_DV_MESSAGE_LIST_3_MY_DV_MESSAGE,
+    DvTxMessage5 "DV TX Message 5" DV_MY_DV_MESSAGE_LIST_4_MY_DV_MESSAGE
+        => "611" text(Printable, 0 ..= 20, "at most 20 characters") default "";
+
+    /// Answers a call when PTT is pressed while the caller is shown, without
+    /// changing the settings for later transmissions.
+    DvDirectReply "DV Direct Reply" DV_DIRECT_REPLY_TX_RX
+        => "612" switch default "On";
+
+    /// How long the radio waits before the automatic reply of Menu 61A.
+    DvAutoReplyTiming "DV Auto Reply Timing" DV_AUTO_REPLY_TIMING_TX_RX
+        => "613" choice(REPLY_TIMES) default "Immediate";
+
+    /// How long the radio waits after fast data before it receives again.
+    DvDataTxEndTiming "DV Data TX End Timing" DV_DATA_TX_END_TIMING_TX_RX
+        => "614" choice(DATA_END_TIMES) default "Off";
+
+    /// The lowest volume at which an EMR call is heard. Such a call is meant for
+    /// urgent messages and opens the squelch of every radio that receives it.
+    DvEmrVolume "DV EMR Volume Level" DV_EMR_VOLUME_LEVEL_TX_RX
+        => "615" level(50) default "Level 25";
+
+    /// Follows received digital signals that are slightly off frequency.
+    DvRxAfc "DV RX AFC" DV_RX_AFC_TX_RX
+        => "616" switch default "On";
+
+    /// Switches from DV to FM when an FM signal arrives. It does nothing in DR
+    /// mode.
+    DvFmAutoDetect "DV FM Auto Detect" DV_FM_AUTO_DET_ON_DV_TX_RX
+        => "617" switch default "Off";
+
+    /// Which received digital data goes to a computer: all, what the digital
+    /// squelch lets through, or what arrives in data mode.
+    DvDataFrameOutput "DV Data Frame Output" DV_DATA_FRAME_OUTPUT_TX_RX
+        => "618" choice(DATA_FRAME_OUTPUTS) default "All";
+
+    /// Answers a call to this station by itself: without voice, or with the
+    /// voice message of Menu 312.
+    DvAutoReply "DV Auto Reply" DV_AUTO_REPLY
+        => "61A" choice(DV_AUTO_REPLIES) default "Off"
+        needs allow_transmit for "On" "On (Voice)";
+
+    /// Sends this station's position along with voice.
+    DvGpsInfoInFrame "DV GPS Info in Frame" DV_GPS_INFO_IN_FRAME_GPS_DATA_TX
+        => "630" switch default "Off";
+
+    /// Includes the time, position, altitude and quality of the fix (GGA) in the
+    /// position sent with voice. One to four sentences can be on.
+    DvGpsSentenceGga "DV GPS Sentence GGA" DV_SENTENCE_GPS_DATA_TX_GPGGA
+        => "631" switch default "On";
+
+    /// Includes the position and time (GLL) in the position sent with voice.
+    DvGpsSentenceGll "DV GPS Sentence GLL" DV_SENTENCE_GPS_DATA_TX_GPGLL
+        => "631" switch default "Off";
+
+    /// Includes the satellites in use and the precision (GSA) in the position
+    /// sent with voice, provided that My Position is GPS.
+    DvGpsSentenceGsa "DV GPS Sentence GSA" DV_SENTENCE_GPS_DATA_TX_GPGSA
+        => "631" switch default "Off";
+
+    /// Includes the satellites in view (GSV) in the position sent with voice,
+    /// provided that My Position is GPS.
+    DvGpsSentenceGsv "DV GPS Sentence GSV" DV_SENTENCE_GPS_DATA_TX_GPGSV
+        => "631" switch default "Off";
+
+    /// Includes the date, time, position, speed and course (RMC) in the position
+    /// sent with voice.
+    DvGpsSentenceRmc "DV GPS Sentence RMC" DV_SENTENCE_GPS_DATA_TX_GPRMC
+        => "631" switch default "On";
+
+    /// Includes the course and speed (VTG) in the position sent with voice,
+    /// provided that My Position is GPS.
+    DvGpsSentenceVtg "DV GPS Sentence VTG" DV_SENTENCE_GPS_DATA_TX_GPVTG
+        => "631" switch default "Off";
+
+    /// Sends the position with voice in the APRS format, with the callsign, icon
+    /// and status text of APRS. No other sentence is sent then.
+    DvGpsSentenceAprs "DV GPS Sentence APRS" DV_SENTENCE_GPS_DATA_TX_APRS
+        => "631" switch default "Off";
+
+    /// Transmits the position from GPS at this interval, without PTT. Meant for
+    /// DV mode only: leave it off in DR mode.
+    DvGpsAutoTx "DV GPS Auto TX" DV_AUTO_TX_GPS_DATA_TX
+        => "632" choice(GPS_AUTO_TIMES) default "Off"
+        needs allow_transmit for "0.2 min" "0.5 min" "1 min" "2 min" "3 min" "5 min" "10 min"
+            "20 min" "30 min" "60 min";
+
+    /// For which received calls the caller is shown in a window: none, all,
+    /// those that the digital squelch lets through, or those to this station.
+    DvDisplayMethod "DV RX Display Method" DV_DISPLAY_METHOD_RX_NOTIFICATION
+        => "640" choice(DISPLAY_METHODS) default "All";
+
+    /// How much of the screen the caller takes while one band is shown.
+    DvSingleDisplaySize "DV RX Single Display Size" DV_SINGLE_DISPLAY_SIZE_RX_NOTIFICATION
+        => "641" choice(DISPLAY_SIZES) default "Entire Display";
+
+    /// How much of the screen the caller takes while two bands are shown.
+    DvDualDisplaySize "DV RX Dual Display Size" DV_DUAL_DISPLAY_SIZE_RX_NOTIFICATION
+        => "642" choice(DISPLAY_SIZES) default "Entire Display";
+
+    /// How long the caller stays on the screen after the call ends.
+    DvDisplayHoldTime "DV RX Display Hold Time" DV_DISPLAY_HOLD_TIME_RX_NOTIFICATION
+        => "643" choice(HOLD_TIMES) default "10 sec";
+
+    /// For which received calls the callsign is read out. A kerchunk is a call
+    /// shorter than two seconds, or in DR mode the repeater's answer to one that
+    /// this station sent.
+    DvCallsignAnnounce "DV Callsign Announce" DV_CALLSIGN_ANNOUNCE_RX_NOTIFICATION
+        => "644" choice(CALLSIGN_ANNOUNCES) default "Off";
+
+    /// Beeps when a received call ends.
+    DvStandbyBeep "DV Standby Beep" DV_STANDBY_BEEP_RX_NOTIFICATION
+        => "645" switch default "Off";
+
+    /// Whether D-STAR runs over the internet instead of over the air: by the
+    /// radio itself (Direct Mode) or through a connected computer (Terminal
+    /// Mode). A change can only turn it off, and only in a profile that is not in
+    /// use: nothing is written in programming mode while the profile in use has it
+    /// on.
+    DvGatewayMode "DV Gateway Mode" DV_DV_GATEWAY_MODE_DV_GATEWAY
+        => "650" choice(GATEWAY_MODES) default "Off";
+
+    /// Which of the six callsigns is sent in Direct Mode and Terminal Mode.
+    DvGatewayMyCallsign "DV Gateway My Callsign" DV_MY_CALLSIGN_SELECT_DV_GATEWAY
+        => "651" choice(CALLSIGN_SLOTS) default "Callsign 1";
+
+    /// An own callsign for Direct Mode and Terminal Mode.
+    DvGatewayMyCallsign1 "DV Gateway My Callsign 1"
+        DV_MY_CALLSIGN_DV_GATEWAY_LIST_0_MY_CALLSIGN_DV_GATEWAY,
+    DvGatewayMyCallsign2 "DV Gateway My Callsign 2"
+        DV_MY_CALLSIGN_DV_GATEWAY_LIST_1_MY_CALLSIGN_DV_GATEWAY,
+    DvGatewayMyCallsign3 "DV Gateway My Callsign 3"
+        DV_MY_CALLSIGN_DV_GATEWAY_LIST_2_MY_CALLSIGN_DV_GATEWAY,
+    DvGatewayMyCallsign4 "DV Gateway My Callsign 4"
+        DV_MY_CALLSIGN_DV_GATEWAY_LIST_3_MY_CALLSIGN_DV_GATEWAY,
+    DvGatewayMyCallsign5 "DV Gateway My Callsign 5"
+        DV_MY_CALLSIGN_DV_GATEWAY_LIST_4_MY_CALLSIGN_DV_GATEWAY,
+    DvGatewayMyCallsign6 "DV Gateway My Callsign 6"
+        DV_MY_CALLSIGN_DV_GATEWAY_LIST_5_MY_CALLSIGN_DV_GATEWAY
+        => "651" text(GatewayOwnCallsign, 0 ..= 8, "a callsign, which a letter other than G, I or S may follow in the eighth place") default "";
+
+    /// The memo that follows this callsign after a slash.
+    DvGatewayMyCallsign1Memo "DV Gateway My Callsign 1 Memo"
+        DV_MY_CALLSIGN_DV_GATEWAY_LIST_0_MEMO_DV_GATEWAY,
+    DvGatewayMyCallsign2Memo "DV Gateway My Callsign 2 Memo"
+        DV_MY_CALLSIGN_DV_GATEWAY_LIST_1_MEMO_DV_GATEWAY,
+    DvGatewayMyCallsign3Memo "DV Gateway My Callsign 3 Memo"
+        DV_MY_CALLSIGN_DV_GATEWAY_LIST_2_MEMO_DV_GATEWAY,
+    DvGatewayMyCallsign4Memo "DV Gateway My Callsign 4 Memo"
+        DV_MY_CALLSIGN_DV_GATEWAY_LIST_3_MEMO_DV_GATEWAY,
+    DvGatewayMyCallsign5Memo "DV Gateway My Callsign 5 Memo"
+        DV_MY_CALLSIGN_DV_GATEWAY_LIST_4_MEMO_DV_GATEWAY,
+    DvGatewayMyCallsign6Memo "DV Gateway My Callsign 6 Memo"
+        DV_MY_CALLSIGN_DV_GATEWAY_LIST_5_MEMO_DV_GATEWAY
+        => "651" text(Memo, 0 ..= 4, "at most 4 characters, none a comma") default "";
+
+    /// The callsign of this radio as a gateway in Direct Mode: the first seven
+    /// characters of the callsign of Menu 651 and a letter that differs from the
+    /// one there.
+    DvGatewayCallsign "DV Gateway Callsign" DV_GATEWAY_CALLSIGN
+        => "660" text(GatewayCallsign, 0 ..= 8, "a callsign with a letter other than G, I or S in the eighth place") default "";
+
+    /// The gateway repeater where the gateway callsign is registered.
+    DvGatewayRepeaterServer "DV Gateway Repeater Server" DV_GATEWAY_REPEATER_SERVER
+        => "661" text(Server, 0 ..= 64, "a host name or address of at most 64 characters") default "";
+
+    /// The gateway network that Direct Mode uses. Global is right outside Japan.
+    DvGatewayType "DV Gateway Type" DV_GATEWAY_TYPE
+        => "662" choice(GATEWAY_TYPES) default "Global";
+
+    /// Lets replies pass a router whose ports cannot be opened. Leave it off
+    /// unless Direct Mode does not work without it.
+    DvGatewayUdpHolePunch "DV Gateway UDP Hole Punch" DV_UDP_HOLE_PUNCH
+        => "663" switch default "Off";
+
+    /// Where the list of reflector addresses comes from: the internet, or a file
+    /// on the microSD card.
+    DvGatewayReflectorHosts "DV Gateway Reflector Hosts" DV_REFLECTOR_HOSTS_UPDATE_METHOD
+        => "664" choice(HOST_UPDATES) default "Auto Update";
+
+    /// The entry of the reflector list addresses in use. The radio holds one.
+    ReflectorHostsUrlSelect "Reflector Hosts URL Number" DV_REFLECTOR_HOSTS_SELECT
+        => none choice(ONLY_ENTRY) default "1";
+
+    /// The web address from which the radio downloads its list of XLX
+    /// reflectors.
+    ReflectorHostsUrl "Reflector Hosts URL" DV_REFLECTOR_HOSTS_URL_LIST_0_URL
+        => none text(Url, 1 ..= 96, "a web address of at most 96 characters")
+        default "https://www.kenwood.com/jp/products/amateur/mobile/image/xlx_hostfile.txt";
+
+    /// The entry of the host list addresses in use. The radio holds one.
+    AutoUpdateUrlSelect "Auto Update URL Number" DV_AUTO_UPDATE_URL_SELECT
+        => none choice(ONLY_ENTRY) default "1";
+
+    /// The web address from which the radio downloads its list of D-Plus hosts.
+    AutoUpdateUrl "Auto Update URL" DV_AUTO_UPDATE_URL_LIST_0_URL
+        => none text(Url, 1 ..= 96, "a web address of at most 96 characters")
+        default "https://www.kenwood.com/jp/products/amateur/mobile/image/DPlus_Hosts.txt";
+
+    /// Whether Terminal Mode works with a reflector or with a repeater. The
+    /// repeater one always uses the USB port of the panel.
+    DvGatewayTerminalMode "DV Gateway TERM Mode Select" DV_SELECT_TERMINAL_MODE
+        => "670" choice(TERMINAL_MODES) default "Reflector TERM Mode";
+
+    /// The first repeater callsign sent in Terminal Mode. DIRECT is right unless
+    /// an application asks for another.
+    DvGatewayRpt1 "DV Gateway RPT1" DV_RPT_1_DV_GATEWAY
+        => "671" text(DstarCallsign, 1 ..= 8, "1 to 8 letters, digits, spaces and slashes") default "DIRECT";
+
+    /// The second repeater callsign sent in Terminal Mode. DIRECT is right unless
+    /// an application asks for another.
+    DvGatewayRpt2 "DV Gateway RPT2" DV_RPT_2_DV_GATEWAY
+        => "672" text(DstarCallsign, 1 ..= 8, "1 to 8 letters, digits, spaces and slashes") default "DIRECT";
+
+    /// The name of this radio in Terminal Mode.
+    DvGatewayDeviceName "DV Gateway Device Name" DV_DEVICE_NAME_DV_GATEWAY
+        => "673" text(Printable, 1 ..= 16, "1 to 16 characters") default "TM-D750";
+
+    /// How long the radio listens to a distant repeater in Japan before the
+    /// Repeater Monitor turns itself off. It has no effect elsewhere.
+    RepeaterMonitorTimer "Repeater Monitor Timer" DV_REPEATER_MONITOR_TIMER
+        => "680" choice(MONITOR_TIMES) default "10 min";
+
+    /// Where the list of repeater addresses comes from: the internet, or a file
+    /// on the microSD card.
+    RepeaterMonitorHosts "Repeater Monitor Hosts" DV_REPEATER_HOSTS
+        => "681" choice(HOST_UPDATES) default "Auto Update";
+
+    [IpNetwork]
+
+    /// Gets the radio's address, subnet mask, gateway and DNS servers from the
+    /// network. The five menus that follow count only while it is off.
+    IpDhcp "DHCP" IPNET_DHCP
+        => "700" switch default "On";
+
+    /// The radio's own address while DHCP is off.
+    IpAddress "IP Address" IPNET_IP_ADDRESS
+        => "701" address(Host) default "192.168.0.1";
+
+    /// The mask of the radio's network while DHCP is off.
+    IpSubnetMask "Subnet Mask" IPNET_SUBNET_MASK
+        => "702" address(Mask) default "255.255.255.0";
+
+    /// The address of the router while DHCP is off. 0.0.0.0 is none.
+    IpDefaultGateway "Default Gateway" IPNET_DEFAULT_GATEWAY
+        => "703" address(HostOrNone) default "0.0.0.0";
+
+    /// The first name server while DHCP is off. 0.0.0.0 is none.
+    IpPrimaryDns "Primary DNS Server" IPNET_PRIMARY_DNS_SERVER
+        => "704" address(HostOrNone) default "0.0.0.0";
+
+    /// The second name server while DHCP is off. 0.0.0.0 is none.
+    IpSecondaryDns "Secondary DNS Server" IPNET_SECONDARY_DNS_SERVER
+        => "705" address(HostOrNone) default "0.0.0.0";
+
+    /// Turns on the wireless LAN.
+    Wlan "WLAN" IPNET_WIRELESS_LAN
+        => "710" switch default "Off";
+
+    [Configuration]
+
+    /// How bright the display, the keys and the control rings are.
+    LcdBrightness "LCD Brightness" RADIO_LCD_BRIGHTNESS
+        => "900" level(8) default "Level 8";
+
+    /// Raises the brightness by two levels for about 5 seconds when the radio is
+    /// used or transmits.
+    AutoBrightness "Auto Brightness" RADIO_AUTO_BRIGHTNESS
+        => "901" switch default "Off";
+
+    /// The text shown for a moment when the radio is turned on.
+    PowerOnMessage "Power-on Message" RADIO_POWER_ON_MESSAGE
+        => "902" text(Printable, 0 ..= 16, "at most 16 characters");
+
+    /// Shows the picture stored in the radio when it is turned on, instead of
+    /// the built-in one.
+    CustomStartupScreen "Custom Start-up Screen" (own CUSTOM_STARTUP_SCREEN)
+        => none switch default "Off";
+
+    /// What fills the rest of the screen while only one band is shown. GPS needs
+    /// the built-in GPS.
+    SingleBandDisplay "Single Band Display" RADIO_SINGLE_BAND_DISPLAY
+        => "903" choice(SINGLE_BAND_DISPLAYS) default "Date";
+
+    /// The shape of the S-meter and the power meter.
+    MeterType "Meter Type" RADIO_METER_TYPE
+        => "904" choice(METER_TYPES) default "Type 1";
+
+    /// The background color of the display.
+    BackgroundColor "Background Color" RADIO_BACKGROUND_COLOR
+        => "905" choice(BACKGROUND_COLORS) default "Black";
+
+    /// Raises the brightness by two levels for 5 seconds when a received packet
+    /// or D-STAR call is shown.
+    InfoBacklight "Info Backlight" RADIO_INFO_BACKLIGHT
+        => "906" switch default "On";
+
+    /// Applies the levels of Menu 912 to received audio.
+    RxEqualizer "RX Equalizer" RADIO_RX_EQUALIZER
+        => "910" switch default "Off";
+
+    /// Applies the levels of Menu 911 to FM transmissions.
+    TxEqualizerFm "TX Equalizer (FM, NFM)" RADIO_TX_EQUALIZER_FM_NFM
+        => "910" switch default "Off";
+
+    /// Applies the levels of Menu 911 to digital voice transmissions.
+    TxEqualizerDv "TX Equalizer (DV)" RADIO_TX_EQUALIZER_DV
+        => "910" switch default "Off";
+
+    /// The level of transmitted audio around this frequency.
+    TxEqualizer400Hz "TX EQ Level 0.4 kHz" RADIO_TX_EQ_LEVEL_04,
+    TxEqualizer800Hz "TX EQ Level 0.8 kHz" RADIO_TX_EQ_LEVEL_08,
+    TxEqualizer1600Hz "TX EQ Level 1.6 kHz" RADIO_TX_EQ_LEVEL_16,
+    TxEqualizer3200Hz "TX EQ Level 3.2 kHz" RADIO_TX_EQ_LEVEL_32
+        => "911" decibels(3) default "0 dB";
+
+    /// The level of received audio around this frequency.
+    RxEqualizer400Hz "RX EQ Level 0.4 kHz" RADIO_RX_EQ_LEVEL_04,
+    RxEqualizer800Hz "RX EQ Level 0.8 kHz" RADIO_RX_EQ_LEVEL_08,
+    RxEqualizer1600Hz "RX EQ Level 1.6 kHz" RADIO_RX_EQ_LEVEL_16,
+    RxEqualizer3200Hz "RX EQ Level 3.2 kHz" RADIO_RX_EQ_LEVEL_32
+        => "912" decibels(9) default "0 dB";
+
+    /// The level of received audio around 6.4 kHz. It does nothing in DV and DR
+    /// mode, whose audio ends at 4 kHz.
+    RxEqualizer6400Hz "RX EQ Level 6.4 kHz" RADIO_RX_EQ_LEVEL_64
+        => "912" decibels(9) default "0 dB";
+
+    /// The level of received audio sent to a computer over USB.
+    UsbAudioOutputLevel "USB Audio Output Level" RADIO_USB_AUDIO_OUT_LEVEL
+        => "913" level(7) default "Level 7";
+
+    /// Which band is heard where. With two external speakers, Mode1 puts band A
+    /// on SP1 and band B on SP2. With one on SP2, band A stays on the internal
+    /// speaker. Mode2 exchanges the bands.
+    ExternalSpeaker "External Speaker" RADIO_EXTERNAL_SPEAKER
+        => "914" choice(SPEAKER_MODES) default "Mode1";
+
+    /// Beeps when a key is pressed. The warnings of the time-out timer and of
+    /// Auto Power Off sound in any case.
+    Beep "Beep" RADIO_BEEP
+        => "920" switch default "On";
+
+    /// How loud the beeps are. A higher level is louder.
+    BeepVolume "Beep Volume" RADIO_BEEP_VOLUME
+        => "921" level(7) default "Level 5";
+
+    /// Reads out what the radio shows: at a press of a VOICE key (Manual), or
+    /// also at each change (Auto1). Auto2 says a memory channel's name instead of
+    /// its frequency. Menu 942 makes the power key a VOICE key.
+    VoiceGuidance "Voice Guidance" RADIO_VOICE_ANNOUNCE
+        => "922" choice(VOICE_GUIDANCES) default "Off";
+
+    /// How loud the voice guidance is. A higher level is louder.
+    VoiceGuidanceVolume "Voice Guidance Volume" RADIO_VOICE_ANNOUNCE_VOLUME
+        => "923" level(7) default "Level 5";
+
+    /// How fast the voice guidance speaks.
+    VoiceGuidanceSpeed "Voice Guidance Speed" RADIO_VOICE_GUIDANCE_SPEED
+        => "924" choice(GUIDANCE_SPEEDS) default "Speed 1";
+
+    /// How the letters of a callsign are read out: as letters, as phonetic
+    /// words, or as phonetic words in the suffix only.
+    CallsignReadout "Callsign Readout" RADIO_CALLSIGN_READOUT
+        => "925" choice(CALLSIGN_READOUTS) default "Standard";
+
+    /// Turns on Bluetooth.
+    Bluetooth "Bluetooth" RADIO_BLUETOOTH_ON_OFF
+        => "930" switch default "Off";
+
+    /// The name under which other Bluetooth devices find the radio.
+    BluetoothDeviceName "Bluetooth Device Name" RADIO_BLUETOOTH_DEVICE_NAME
+        => "935" text(Printable, 1 ..= 19, "1 to 19 characters") default "TM-D750";
+
+    /// Connects to the headset used last when the radio is turned on. It does
+    /// not connect to a computer.
+    BluetoothAutoConnect "Bluetooth Auto Connect" RADIO_BLUETOOTH_AUTO_CONNECT
+        => "936" switch default "On";
+
+    /// What the PF1 key of the panel does.
+    Pf1Key "PF1 Key" RADIO_PF_1_PF_KEY
+        => "940" choice(PANEL_KEYS) default "BAND";
+
+    /// What the PF2 key of the panel does.
+    Pf2Key "PF2 Key" RADIO_PF_2_PF_KEY
+        => "941" choice(PANEL_KEYS) default "CTRL";
+
+    /// Whether the power key also reads out what the radio shows when it is
+    /// pressed.
+    PowerKey "Power Key" RADIO_POWER_KEY
+        => "942" choice(POWER_KEYS);
+
+    /// What the PF1 key of the microphone does.
+    MicPf1Key "PF1 (Mic) Key" RADIO_PF_1_MIC
+        => "943" choice(MICROPHONE_KEYS) default "A/B";
+
+    /// What the PF2 key of the microphone does.
+    MicPf2Key "PF2 (Mic) Key" RADIO_PF_2_MIC
+        => "944" choice(MICROPHONE_KEYS) default "MR";
+
+    /// What the PF3 key of the microphone does.
+    MicPf3Key "PF3 (Mic) Key" RADIO_PF_3_MIC
+        => "945" choice(MICROPHONE_KEYS) default "VFO";
+
+    /// What the PF4 key of the microphone does.
+    MicPf4Key "PF4 (Mic) Key" RADIO_PF_4_MIC
+        => "946" choice(MICROPHONE_KEYS) default "CALL";
+
+    /// How long after a character is entered the cursor moves on by itself.
+    CursorShift "Cursor Shift" RADIO_CURSOR_SHIFT
+        => "947" choice(CURSOR_SHIFTS) default "Off";
+
+    /// The three digits that another station sends in DTMF tones to control this
+    /// radio. Only on the TM-D750A.
+    RemoteControlCode "Secret Access Code" RADIO_REMOTE_CONTOROL_CODE
+        => none text(Digits, 3 ..= 3, "3 digits");
+
+    /// Transmits a confirmation when another station controls this radio by
+    /// DTMF tones. Only on the TM-D750A.
+    RemoteAnswerBack "Remote Answer Back" RADIO_REMOTE_ANSWER_BACK
+        => none switch default "On" needs allow_transmit for "On";
+
+    /// The difference between local time and UTC.
+    TimeZone "Time Zone" RADIO_TIME_ZONE
+        => "950" time_zone;
+
+    /// Sets the clock from the time server of Menu 952 when the radio is turned
+    /// on and every 24 hours after that. It needs the wireless LAN.
+    NtpAutoCorrection "NTP Auto Correction" RADIO_AUTO_CORRECTION
+        => "951" switch default "Off";
+
+    /// The time server that sets the clock.
+    NtpServer "NTP Server Address" RADIO_NTP_SERVER_ADDRESS
+        => "952" text(Server, 1 ..= 50, "a host name or address of at most 50 characters") default "time.nist.gov";
+
+    /// Makes the key lock block the keys of the panel. The controls, the power key
+    /// and the microphone still work. At least one lock type has to stay on.
+    LockKeys "Keys Lock Type: Key Lock" RADIO_KEY_LOCK_TYPE_KEY_LOCK
+        => "960" switch default "On";
+
+    /// Makes the key lock block changes of the frequency and the channel.
+    LockFrequency "Keys Lock Type: Frequency Lock" RADIO_KEY_LOCK_TYPE_FREQUENCY_LOCK
+        => "960" switch default "On";
+
+    /// Keeps the keypad from sending DTMF tones during a transmission.
+    DtmfKeysLock "DTMF Keys Lock" RADIO_DTMF_KEYS
+        => "961" switch default "Off";
+
+    /// Locks the PF keys of the microphone.
+    MicKeysLock "Mic Keys Lock" RADIO_MIC_KEYS
+        => "962" switch default "Off";
+
+    /// The units of speeds and distances. A new TM-D750A uses miles and a new
+    /// TM-D750E kilometers.
+    SpeedDistanceUnits "Speed, Distance Units" RADIO_SPEED_DISTANCE
+        => "970" choice(SPEED_DISTANCE_UNITS);
+
+    /// The units of altitudes and rainfall. A new TM-D750A uses feet and inches
+    /// and a new TM-D750E meters and millimeters.
+    AltitudeRainUnits "Altitude, Rain Units" RADIO_ALTITUDE_RAIN
+        => "971" choice(ALTITUDE_RAIN_UNITS);
+
+    /// The unit of temperatures. A new TM-D750A uses Fahrenheit and a new
+    /// TM-D750E Celsius.
+    TemperatureUnit "Temperature Unit" RADIO_TEMPERATURE
+        => "972" choice(TEMPERATURE_UNITS);
+
+    /// Whether positions are shown in degrees and minutes, or in degrees, minutes
+    /// and seconds.
+    LatitudeLongitudeFormat "Latitude, Longitude Format" RADIO_LATITUDE_LONGITUDE
+        => "973" choice(LATITUDE_FORMATS) default "dd°mm.mm'";
+
+    /// How grid squares are shown: as amateurs use them, or as search and rescue
+    /// teams in the USA do, in the older (CONV) or the newer (CELL) form.
+    GridSquareFormat "Grid Square Format" RADIO_GRID_SQUARE_FORMAT
+        => "974" choice(GRID_FORMATS) default "Maidenhead Grid";
+
+    /// What the radio is to a computer on USB: a serial port with audio, or a
+    /// drive with the files of the microSD card. As a drive it neither receives
+    /// nor transmits nor takes commands. To go back, turn the radio off, unplug
+    /// the USB cables, turn it on and select COM+AF In/Out in Menu 980.
+    UsbFunction "USB Function" RADIO_USB_FUNCTION
+        => "980" choice(USB_FUNCTIONS) default "COM+AF In/Out"
+        needs allow_disconnect for "Mass Storage";
+
+    /// What USB audio on the main unit carries: received audio, or audio to and
+    /// from the external data band.
+    UsbAudioInOut "USB Audio In/Out" RADIO_USB_AUDIO_IN_OUT
+        => "981" choice(USB_AUDIO_MODES) default "Off";
+
+    /// The port on which GPS sentences go to a computer. While DV Gateway Mode is
+    /// on, none are sent on the port of Menu 986.
+    GpsOutputInterface "PC Output: GPS" RADIO_PC_OUTPUT_INTERFACE_GPS
+        => "982" choice(INTERFACES) default "USB (Main Unit)";
+
+    /// The port on which APRS packets and waypoints go to a computer.
+    AprsOutputInterface "PC Output: APRS" RADIO_PC_OUTPUT_INTERFACE_APRS
+        => "983" choice(INTERFACES) default "USB (Main Unit)";
+
+    /// The port that a computer uses in KISS mode.
+    KissInterface "KISS Interface" RADIO_KISS_MODE_INTERFACE
+        => "984" choice(INTERFACES) default "USB (Main Unit)";
+
+    /// The port that a computer uses for data in DV and DR mode.
+    DvInterface "DV/DR Interface" RADIO_DIGITAL_MODE_INTERFACE
+        => "985" choice(INTERFACES) default "USB (Main Unit)";
+
+    /// The port that a computer uses in Terminal Mode. The radio takes no other
+    /// commands there while the mode is on.
+    DvGatewayInterface "DV Gateway Interface" RADIO_DV_GATEWAY_INTERFACE
+        => "986" choice(INTERFACES) default "USB (Panel)";
+
+    /// The band that a device on the DATA connector receives and sends on.
+    ExternalDataBand "External Data Band" RADIO_EXTERNAL_DATA_BAND
+        => "987" choice(BANDS) default "B Band";
+
+    /// The packet speed of a device on the DATA connector.
+    ExternalDataSpeed "External Data Speed" RADIO_EXTERNAL_DATA_SPEED
+        => "988" choice(DATA_SPEEDS) default "1200 bps";
+
+    /// What activates the SQLC pin of the DATA connector. Busy ignores CTCSS and
+    /// DCS, SQL waits for a match.
+    SqlcOutputSource "SQLC Output Source" RADIO_SQC_OUTPUT_SOURCE
+        => "989" choice(SQUELCH_SOURCES) default "Busy or TX";
+
+    /// The level of the SQLC pin of the DATA connector while it is active.
+    SqlcOutputLogic "SQLC Output Logic" RADIO_SQC_OUTPUT_LOGIC
+        => none choice(HIGH_LOW) default "High";
+
+    /// The level of received audio at the DATA connector.
+    AfOutputLevel "AF Output Level" RADIO_PR_1_PIN_OUTPUT_LEVEL
+        => none number(1 ..= 9) default "9";
+
+    /// How strongly audio at the DATA connector modulates the transmitter.
+    DataInputSensitivity "Data Input Sensitivity" RADIO_PKD_PIN_INPUT_SENSITIVITY
+        => none number(1 ..= 7) default "6";
+
+    /// The language of the radio's menus.
+    Language "Language" RADIO_LANGUAGE
+        => "990" choice(LANGUAGES) default "English";
+
+    /// Turns the radio off after this time without use, except during a scan. A
+    /// tone warns one minute before.
+    AutoPowerOff "Auto Power Off" RADIO_AUTO_POWER_OFF
+        => "991" choice(AUTO_OFF_TIMES) default "Off";
+}

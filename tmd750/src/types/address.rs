@@ -1,34 +1,41 @@
-//! Addresses, regions, pages, and Programmable-Memory slots of the image.
+//! Places in the memory of the radio, which programming mode reads and writes.
+//!
+//! ```
+//! use kenwood_tmd750::types::Region;
+//!
+//! let region = Region::new(8, 600)?;
+//! let lengths: Vec<usize> = region.pages().iter().map(|page| page.len()).collect();
+//! assert_eq!(lengths, [256, 256, 80]);
+//! # Ok::<(), kenwood_tmd750::ValidationError>(())
+//! ```
+
+use checked_newtype::checked_integer_traits;
 
 use crate::error::ValidationError;
 
-/// Bytes in the TM-D750 memory image.
+/// The length of the memory in bytes.
 pub const IMAGE_LENGTH: usize = 1_929_472;
-/// [`IMAGE_LENGTH`] as an address bound.
+/// [`IMAGE_LENGTH`] as a `u32`, like an address.
 pub const IMAGE_LENGTH_U32: u32 = 1_929_472;
-/// Largest page the MCP transfer moves at once.
+/// The most bytes that one request of programming mode transfers.
 pub const PAGE_SIZE: usize = 256;
-/// [`PAGE_SIZE`] for address arithmetic.
+/// [`PAGE_SIZE`] as a `u32`, like an address.
 pub const PAGE_SIZE_U32: u32 = 256;
-/// [`PAGE_SIZE`] as a page length bound.
+/// [`PAGE_SIZE`] as a `u16`, like the length of a [`Page`].
 const PAGE_SIZE_U16: u16 = 256;
-/// Programmable-Memory slots (PM off plus PM1 to PM5).
-pub const SLOT_COUNT: u8 = 6;
-/// Bytes between one slot's menu block and the next.
-pub const SLOT_STRIDE: u32 = 8192;
 
-/// A byte address inside the image.
+/// An address in the memory, below [`IMAGE_LENGTH`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Address(u32);
 
-checked_integer_traits!(Address, u32, as_u32);
+checked_integer_traits!(Address, u32, as_u32, ValidationError);
 
 impl Address {
-    /// Validate an address below [`IMAGE_LENGTH`].
+    /// Check an address.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::AddressOutOfRange`] at or past the image end.
+    /// Returns [`ValidationError::AddressOutOfRange`] from [`IMAGE_LENGTH`] on.
     pub const fn new(value: u32) -> Result<Self, ValidationError> {
         if value < IMAGE_LENGTH_U32 {
             Ok(Self(value))
@@ -40,23 +47,24 @@ impl Address {
         }
     }
 
-    /// The raw address.
+    /// The address as a number.
     #[must_use]
     pub const fn as_u32(self) -> u32 {
         self.0
     }
 
-    /// The raw address as an image index.
+    /// The address as an index.
     #[must_use]
     pub const fn as_usize(self) -> usize {
         self.0 as usize
     }
 
-    /// This address plus `offset`, still inside the image.
+    /// The address `offset` bytes further on.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::AddressOutOfRange`] when the sum leaves the image.
+    /// Returns [`ValidationError::AddressOutOfRange`] when that is outside the
+    /// memory.
     pub const fn checked_add(self, offset: u32) -> Result<Self, ValidationError> {
         match self.0.checked_add(offset) {
             Some(sum) => Self::new(sum),
@@ -68,7 +76,8 @@ impl Address {
     }
 }
 
-/// A half-open byte range `start..end` inside the image.
+/// The part of the memory from `start` up to, but not including, `end`. It has
+/// at least one byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Region {
     start: u32,
@@ -76,11 +85,12 @@ pub struct Region {
 }
 
 impl Region {
-    /// Validate a non-empty range inside the image.
+    /// Check a region.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::InvalidRegion`] when `start >= end` or `end > IMAGE_LENGTH`.
+    /// Returns [`ValidationError::InvalidRegion`] when it is empty or goes beyond
+    /// the memory.
     pub const fn new(start: u32, end: u32) -> Result<Self, ValidationError> {
         if start < end && end <= IMAGE_LENGTH_U32 {
             Ok(Self { start, end })
@@ -93,12 +103,11 @@ impl Region {
         }
     }
 
-    /// A region checked at compile time; used for the pinned region tables.
+    /// A region made of constants. In a `const`, a wrong one does not compile.
     ///
     /// # Panics
     ///
-    /// Panics (at compile time when used in a `const`) if `start >= end` or
-    /// `end` exceeds [`IMAGE_LENGTH_U32`].
+    /// Panics when the region is empty or goes beyond the memory.
     #[must_use]
     pub const fn const_new(start: u32, end: u32) -> Self {
         assert!(
@@ -108,47 +117,53 @@ impl Region {
         Self { start, end }
     }
 
-    /// First byte.
+    /// The address of the first byte.
     #[must_use]
     pub const fn start(self) -> u32 {
         self.start
     }
 
-    /// One past the last byte.
+    /// The address after the last byte.
     #[must_use]
     pub const fn end(self) -> u32 {
         self.end
     }
 
-    /// Byte count.
+    /// The number of bytes.
     #[must_use]
     pub const fn len(self) -> u32 {
         self.end - self.start
     }
 
-    /// Whether the region is empty (never, by construction).
+    /// Always `false`, because a region has at least one byte.
     #[must_use]
     pub const fn is_empty(self) -> bool {
         false
     }
 
-    /// Whether `address` lies inside.
+    /// Whether `address` is in the region.
     #[must_use]
     pub const fn contains(self, address: Address) -> bool {
         self.start <= address.0 && address.0 < self.end
     }
 
-    /// Whether `other` lies entirely inside.
+    /// Whether all of `other` is in the region.
     #[must_use]
     pub const fn contains_region(self, other: Self) -> bool {
         self.start <= other.start && other.end <= self.end
     }
 
-    /// This region shifted by `offset` bytes.
+    /// Whether the two regions have a byte in common.
+    #[must_use]
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+
+    /// The region of the same length `offset` bytes further on.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::InvalidRegion`] when the shifted range leaves the image.
+    /// Returns [`ValidationError::InvalidRegion`] when it goes beyond the memory.
     pub const fn offset_by(self, offset: u32) -> Result<Self, ValidationError> {
         match (self.start.checked_add(offset), self.end.checked_add(offset)) {
             (Some(start), Some(end)) => Self::new(start, end),
@@ -160,7 +175,8 @@ impl Region {
         }
     }
 
-    /// The pages the transfer walks: 256 bytes each from `start`, then the remainder.
+    /// The pages of the region: [`PAGE_SIZE`] bytes each from its start, and the
+    /// last one with what is left.
     #[must_use]
     pub fn pages(self) -> Vec<Page> {
         let mut pages = Vec::new();
@@ -177,7 +193,8 @@ impl Region {
     }
 }
 
-/// One transfer unit: up to 256 bytes at an address.
+/// What one request of programming mode reads or writes: 1 to 256 bytes at an
+/// address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Page {
     address: Address,
@@ -185,12 +202,26 @@ pub struct Page {
 }
 
 impl Page {
-    /// Validate a page of `len` bytes (1..=256) that stays inside the image.
+    /// A page made of constants, which is checked when it is compiled.
+    pub(crate) const fn const_new(address: u32, len: u16) -> Self {
+        assert!(
+            len > 0 && len as u32 <= PAGE_SIZE_U32,
+            "page length must be 1..=256"
+        );
+        let region = Region::const_new(address, address + len as u32);
+        Self {
+            address: Address(region.start),
+            len,
+        }
+    }
+
+    /// Check a page of `len` bytes.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::InvalidPageLength`] for a length outside 1..=256
-    /// and [`ValidationError::AddressOutOfRange`] when the page leaves the image.
+    /// Returns [`ValidationError::InvalidPageLength`] for a length outside 1 to
+    /// 256, and [`ValidationError::AddressOutOfRange`] when the page goes beyond
+    /// the memory.
     pub fn new(address: Address, len: usize) -> Result<Self, ValidationError> {
         let bounded = u16::try_from(len)
             .ok()
@@ -208,79 +239,37 @@ impl Page {
         }
     }
 
-    /// First byte.
+    /// The address of the first byte.
     #[must_use]
     pub const fn address(self) -> Address {
         self.address
     }
 
-    /// Byte count (1..=256).
+    /// The number of bytes, 1 to 256.
     #[must_use]
     pub const fn len(self) -> usize {
         self.len as usize
     }
 
-    /// Whether the page is empty (never, by construction).
+    /// Always `false`, because a page has at least one byte.
     #[must_use]
     pub const fn is_empty(self) -> bool {
         false
     }
 
-    /// One past the last byte.
+    /// The address after the last byte.
     #[must_use]
     pub const fn end(self) -> u32 {
         self.address.0 + self.len as u32
     }
 
-    /// The region this page covers.
+    /// The page as a region.
     #[must_use]
     pub const fn region(self) -> Region {
         Region {
             start: self.address.0,
             end: self.end(),
         }
-    }
-}
-
-/// A Programmable-Memory slot index, `0..SLOT_COUNT`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SlotIndex(u8);
-
-checked_integer_traits!(SlotIndex, u8, index);
-
-impl SlotIndex {
-    /// Validate a slot index.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError::SlotOutOfRange`] at or past [`SLOT_COUNT`].
-    pub const fn new(slot: u8) -> Result<Self, ValidationError> {
-        if slot < SLOT_COUNT {
-            Ok(Self(slot))
-        } else {
-            Err(ValidationError::SlotOutOfRange {
-                slot,
-                count: SLOT_COUNT,
-            })
-        }
-    }
-
-    /// Every slot in order.
-    #[must_use]
-    pub const fn all() -> [Self; SLOT_COUNT as usize] {
-        [Self(0), Self(1), Self(2), Self(3), Self(4), Self(5)]
-    }
-
-    /// The raw index.
-    #[must_use]
-    pub const fn index(self) -> u8 {
-        self.0
-    }
-
-    /// Bytes this slot's menu block sits past slot 0's.
-    #[must_use]
-    pub const fn offset(self) -> u32 {
-        SLOT_STRIDE * self.0 as u32
     }
 }
 
@@ -318,7 +307,6 @@ mod tests {
         assert_eq!(format!("{address:#08x}"), format!("{:#08x}", 42_u32));
         assert_eq!(format!("{address:>8X}"), format!("{:>8X}", 42_u32));
         assert!(Address::try_from(IMAGE_LENGTH_U32).is_err());
-        assert!(SlotIndex::try_from(SLOT_COUNT).is_err());
         Ok(())
     }
 
@@ -353,7 +341,7 @@ mod tests {
     }
 
     #[test]
-    fn pages_and_slots_are_bounded() -> TestResult {
+    fn pages_are_bounded() -> TestResult {
         let page = Page::new(Address::new(0)?, 256)?;
         assert_eq!(page.end(), 256);
         assert_eq!(page.region(), Region::new(0, 256)?);
@@ -370,16 +358,6 @@ mod tests {
             matches!(past, Err(ValidationError::AddressOutOfRange { .. })),
             "{past:?}"
         );
-        assert_eq!(SlotIndex::new(5)?.offset(), 40_960);
-        let slot = SlotIndex::new(6);
-        assert!(
-            matches!(
-                slot,
-                Err(ValidationError::SlotOutOfRange { slot: 6, count: 6 })
-            ),
-            "{slot:?}"
-        );
-        assert_eq!(SlotIndex::all().len(), 6);
         Ok(())
     }
 }

@@ -1,5 +1,5 @@
-//! Startup and restoration over fake control and modem hosts: the Bluetooth
-//! entry path, the active control-endpoint path, and restoration state.
+//! Tests of entering Reflector Terminal over either connection, and of putting
+//! the old settings back.
 
 use std::collections::VecDeque;
 use std::io;
@@ -10,26 +10,19 @@ use std::sync::{Arc, Mutex};
 use kenwood_transport::{MockTransport, Transport, TransportError};
 
 use super::*;
-use crate::protocol::mcp::{ACK, Header, regions};
-use crate::radio::menu::MenuFieldSnapshot;
+use crate::memory::Configuration;
+use crate::memory::configuration::fixture::{identity, standard};
+use crate::protocol::mcp::{ACK, Header};
 use crate::radio::programming::{McpJournal, PageReplacement};
 use crate::radio::readiness::{SETTLE_QUIET, SettleOutcome};
 use crate::radio::terminal::session::TerminalPhase;
 use crate::transport::{DEFAULT_BAUD, KENWOOD_VID, TMD750_PANEL_PID};
-use crate::types::{FirmwareIdentity, Page, RadioModel, RadioType, Region};
+use crate::types::Page;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const VERSION: &[u8] = b"\xE0\x0E\x00\x01MMDVM 2018";
 const GET_VERSION: &[u8] = b"\xE0\x03\x00";
-
-fn identity() -> Result<Identity, Box<dyn std::error::Error>> {
-    Ok(Identity {
-        model: RadioModel::TmD750,
-        firmware: FirmwareIdentity::new("1.02")?,
-        radio_type: RadioType::new("K,2,1")?,
-    })
-}
 
 fn endpoint() -> SerialCandidate {
     SerialCandidate {
@@ -43,12 +36,8 @@ fn configuration(
     gateway: u8,
     route: u8,
     subtype: u8,
-) -> Result<MenuFieldSnapshot, Box<dyn std::error::Error>> {
-    let mut pages: Vec<(Page, Vec<u8>)> = regions::menu_regions()
-        .into_iter()
-        .flat_map(Region::pages)
-        .map(|page| (page, vec![0xA5; page.len()]))
-        .collect();
+) -> Result<Configuration, Box<dyn std::error::Error>> {
+    let mut memory = standard(0xA5)?;
     for (address, value) in [
         (10, 0),
         (323_593, 0),
@@ -57,14 +46,9 @@ fn configuration(
         (331_776, gateway),
         (331_778, subtype),
     ] {
-        let (page, bytes) = pages
-            .iter_mut()
-            .find(|(page, _)| (page.address().as_u32()..page.end()).contains(&address))
-            .ok_or("configuration guard page missing")?;
-        let offset = usize::try_from(address - page.address().as_u32())?;
-        *bytes.get_mut(offset).ok_or("guard byte missing")? = value;
+        memory.put(address, &[value])?;
     }
-    Ok(MenuFieldSnapshot::from_pages(pages)?)
+    Ok(memory)
 }
 
 fn cat(gateway: u8) -> MockTransport {
@@ -84,8 +68,8 @@ fn identity_only() -> MockTransport {
     mock
 }
 
-/// [`cat`] with the `ID` reply held for `hold`, as a Bluetooth connection
-/// opened soon after another one closed holds its first reply.
+/// [`cat`] with a first reply that comes after `hold`, as over a Bluetooth
+/// connection that is opened soon after another one.
 fn held_cat(gateway: u8, hold: std::time::Duration) -> MockTransport {
     let mut mock = MockTransport::new();
     mock.expect_reads(b"ID\r", []);
@@ -109,14 +93,14 @@ fn read(mock: &mut MockTransport, page: Page, bytes: &[u8]) {
 
 fn program_into(
     mock: &mut MockTransport,
-    snapshot: &MenuFieldSnapshot,
+    snapshot: &Configuration,
     plan: &TerminalPlan,
     backup: bool,
 ) {
     mock.expect(b"0M PROGRAM\r", b"0M\r");
     if backup {
         for (page, bytes) in snapshot.pages() {
-            read(mock, *page, bytes);
+            read(mock, page, bytes);
         }
     }
     for page in plan.replacements() {
@@ -180,7 +164,7 @@ struct FakeControl {
     log: Log,
     elapsed: std::time::Duration,
     enumerations: usize,
-    /// Enumerations after this many omit the endpoint.
+    /// After how many looks the port is away.
     absent_after: Option<usize>,
     fail_close_tag: Option<&'static str>,
 }
@@ -326,7 +310,7 @@ struct RecordingJournal {
 }
 
 impl TerminalJournal for RecordingJournal {
-    fn backup(&mut self, _identity: &Identity, _snapshot: &MenuFieldSnapshot) -> io::Result<()> {
+    fn backup(&mut self, _snapshot: &Configuration) -> io::Result<()> {
         self.backups += 1;
         Ok(())
     }
@@ -363,8 +347,7 @@ fn lifecycle() -> TerminalLifecycle {
 #[tokio::test]
 async fn bluetooth_entry_writes_over_the_modem_then_proves_and_restores() -> TestResult {
     let snapshot = configuration(0, 1, 1)?;
-    let forward =
-        TerminalPlan::for_route(&identity()?, &snapshot, TerminalGatewayRoute::Bluetooth)?;
+    let forward = TerminalPlan::for_route(&snapshot, TerminalGatewayRoute::Bluetooth)?;
     let restore = forward.restoration()?;
     let log: Log = Arc::default();
 
@@ -459,8 +442,7 @@ async fn bluetooth_entry_writes_over_the_modem_then_proves_and_restores() -> Tes
 #[tokio::test]
 async fn a_bluetooth_modem_link_may_hold_its_first_reply_past_the_regular_deadline() -> TestResult {
     let snapshot = configuration(0, 1, 1)?;
-    let forward =
-        TerminalPlan::for_route(&identity()?, &snapshot, TerminalGatewayRoute::Bluetooth)?;
+    let forward = TerminalPlan::for_route(&snapshot, TerminalGatewayRoute::Bluetooth)?;
     let log: Log = Arc::default();
     let hold = crate::radio::DEFAULT_TIMEOUT.saturating_add(std::time::Duration::from_millis(200));
     let mut bluetooth = held_cat(0, hold);
@@ -493,8 +475,7 @@ async fn a_bluetooth_modem_link_may_hold_its_first_reply_past_the_regular_deadli
 #[tokio::test]
 async fn active_route_writes_over_control_and_leaves_the_modem_link_untouched() -> TestResult {
     let snapshot = configuration(2, 1, 0)?;
-    let forward =
-        TerminalPlan::for_route(&identity()?, &snapshot, TerminalGatewayRoute::Bluetooth)?;
+    let forward = TerminalPlan::for_route(&snapshot, TerminalGatewayRoute::Bluetooth)?;
     let restore = forward.restoration()?;
     let log: Log = Arc::default();
 
@@ -647,8 +628,7 @@ async fn unsupported_identity_stops_before_opening_the_modem() -> TestResult {
 #[tokio::test]
 async fn finish_without_release_blocks_restoration_and_sends_no_traffic() -> TestResult {
     let snapshot = configuration(0, 1, 1)?;
-    let forward =
-        TerminalPlan::for_route(&identity()?, &snapshot, TerminalGatewayRoute::Bluetooth)?;
+    let forward = TerminalPlan::for_route(&snapshot, TerminalGatewayRoute::Bluetooth)?;
     let log: Log = Arc::default();
     let mut recovery = TerminalRecovery {
         control_endpoint: endpoint(),
@@ -692,12 +672,11 @@ async fn nothing_owed_finishes_verified_without_traffic() -> TestResult {
     Ok(())
 }
 
-/// A recovery owing the reverse of the Bluetooth entry from Gateway Off.
+/// What is left to do after Reflector Terminal was entered over Bluetooth.
 fn owed_recovery()
--> Result<(MenuFieldSnapshot, TerminalPlan, TerminalRecovery), Box<dyn std::error::Error>> {
+-> Result<(Configuration, TerminalPlan, TerminalRecovery), Box<dyn std::error::Error>> {
     let snapshot = configuration(0, 1, 1)?;
-    let forward =
-        TerminalPlan::for_route(&identity()?, &snapshot, TerminalGatewayRoute::Bluetooth)?;
+    let forward = TerminalPlan::for_route(&snapshot, TerminalGatewayRoute::Bluetooth)?;
     let restore = forward.restoration()?;
     let recovery = TerminalRecovery {
         control_endpoint: endpoint(),
@@ -783,8 +762,7 @@ async fn an_unsettled_control_endpoint_leaves_restoration_owed_without_programmi
 async fn a_failed_entry_checkpoint_keeps_the_reverse_plan_on_both_routes() -> TestResult {
     for gateway in [0, 2] {
         let snapshot = configuration(gateway, 1, 0)?;
-        let forward =
-            TerminalPlan::for_route(&identity()?, &snapshot, TerminalGatewayRoute::Bluetooth)?;
+        let forward = TerminalPlan::for_route(&snapshot, TerminalGatewayRoute::Bluetooth)?;
         let reverse = forward.restoration()?;
         let log: Log = Arc::default();
         let mut programming = cat(gateway);
@@ -839,8 +817,7 @@ async fn a_failed_entry_checkpoint_keeps_the_reverse_plan_on_both_routes() -> Te
 #[tokio::test]
 async fn a_failed_active_entry_close_retains_restoration_and_prevents_release() -> TestResult {
     let snapshot = configuration(2, 1, 0)?;
-    let forward =
-        TerminalPlan::for_route(&identity()?, &snapshot, TerminalGatewayRoute::Bluetooth)?;
+    let forward = TerminalPlan::for_route(&snapshot, TerminalGatewayRoute::Bluetooth)?;
     let log: Log = Arc::default();
     let mut programming = cat(2);
     program_into(&mut programming, &snapshot, &forward, true);

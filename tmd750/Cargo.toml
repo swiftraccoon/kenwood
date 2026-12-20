@@ -10,15 +10,27 @@ publish = false
 readme = "README.md"
 repository = "https://github.com/swiftraccoon/kenwood"
 rust-version = "1.99"
-description = "Async Rust library for the Kenwood TM-D750: identity, MCP region programming, and manifest-driven menu fields per Programmable-Memory slot"
+description = "Async Rust library for the Kenwood TM-D750: settings by menu number and name, CAT control, memory channels, backup and restore, D-STAR and microSD files"
 
 [dependencies]
+# The packets that the radio passes on.
+ax25-codec = { path = "../ax25-codec" }
+checked-newtype = { path = "../checked-newtype" }
+# The backup that is saved before a write.
+durable-file = { path = "../durable-file" }
+encoding_rs = "0.8.42"
+kenwood-card = { path = "../kenwood-card" }
 kenwood-schema = { path = "../kenwood-schema" }
 kenwood-transport = { path = "../kenwood-transport", default-features = false, features = [
     "serial",
 ] }
+# KISS mode: the link that sends and receives the packets, and its frames.
+kiss-link = { path = "../kiss-link" }
+kiss-tnc = { path = "../kiss-tnc" }
 # Bounded MMDVM GET_VERSION probing on the modem link after Terminal entry.
 mmdvm = { path = "../mmdvm", default-features = false, features = ["probe"] }
+# The data of the GPS receiver and the waypoints that the radio sends.
+nmea-codec = { path = "../nmea-codec" }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "macros", "time"] }
 tokio-serial = "5.5.0"
@@ -29,6 +41,8 @@ tracing = "0.1.44"
 mcp-d75-extract = { path = "../mcp-d75-extract" }
 # Property-based round trips of the value types, CAT echoes and codecs.
 proptest = "1.12.0"
+# A clock that tests move, for deadlines and pauses.
+tokio = { version = "1.54.1", features = ["test-util"] }
 
 [lints]
 workspace = true

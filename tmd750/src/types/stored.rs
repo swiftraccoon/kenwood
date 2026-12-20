@@ -1,88 +1,67 @@
-//! Memory channels as the radio stores them: the 40-byte channel record, its
-//! four-byte flag record and its 16-byte name.
+//! What the memory holds for a channel: a record of 40 bytes
+//! ([`StoredChannel`]), four bytes of flags ([`StoredChannelFlag`]) and a name of
+//! 16 bytes ([`ChannelName`]).
 //!
-//! The three tables sit at fixed image addresses and are indexed by one
-//! physical channel number. The layouts below were read back from firmware
-//! 1.02 after channels were written over CAT with every tone mode, both
-//! shift directions, split, reverse and lockout set, and from the radio's own
-//! APRS channel; a field marked raw is retained exactly because no observed
-//! record fixes its meaning.
+//! [`Channels`](crate::memory::Channels) reads and changes channels with these
+//! types, and [`channels`](crate::memory::channels) says where they are in the
+//! memory. Bits whose meaning is unknown are kept as they were read. Commands
+//! carry channels in another form, a [`CatMemoryChannelRecord`].
 
 use std::fmt;
+
+use checked_newtype::{checked_integer_traits, forward_formats};
 
 use crate::error::{SettingName, ValidationError};
 use crate::types::{
     CatChannelRecord, CatMemoryChannelRecord, CrossToneField, CurrentMemorySelector, DcsCode,
-    DigitalCode, DigitalSquelch, Frequency, MemoryChannelAddress, OperatingMode, ShiftDirection,
-    StepSize, ToneCode, ToneMode, TransmitSetting, UrCallsign,
+    DigitalCode, DigitalSquelch, Frequency, MemoryChannelAddress, OperatingMode, ProgramScanIndex,
+    ShiftDirection, StepSize, ToneCode, ToneMode, TransmitSetting, UrCallsign,
 };
 
-/// Image address of the flag table: four bytes per physical channel.
-pub const CHANNEL_FLAGS_OFFSET: usize = 0x2000;
-/// Image address of the channel records: six 40-byte records per 256-byte page.
-pub const CHANNEL_DATA_OFFSET: usize = 0x4000;
-/// Image address of the name table: 16 bytes per physical channel.
-pub const CHANNEL_NAMES_OFFSET: usize = 0x10000;
-/// Bytes in one stored channel record.
+/// How many bytes the record of a channel has.
 pub const CHANNEL_RECORD_SIZE: usize = 40;
-/// The record bytes of an empty slot on firmware 1.02: fifteen `0xFF` bytes,
-/// URCALL `CQCQCQ`, RPT1 and RPT2 `DIRECT`, and digital code zero.
-///
-/// Every unprogrammed regular, program scan and priority slot of a standard
-/// backup holds them, and a CAT clear writes them.
-pub const EMPTY_CHANNEL_RECORD: [u8; CHANNEL_RECORD_SIZE] = *b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFFCQCQCQ\0\0DIRECT\0\0DIRECT\0\0\0";
-/// Channel records in one 256-byte page; the last 16 bytes are unused.
-pub const CHANNELS_PER_PAGE: usize = 6;
-/// Bytes in one flag record.
+/// The record of an empty channel: fifteen bytes of `0xFF`, then `CQCQCQ`,
+/// `DIRECT` and `DIRECT`, and the digital code 0. The command `ME` writes the
+/// same when it clears a channel.
+pub(crate) const EMPTY_CHANNEL_RECORD: [u8; CHANNEL_RECORD_SIZE] = *b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFFCQCQCQ\0\0DIRECT\0\0DIRECT\0\0\0";
+/// How many bytes the flags of a channel have.
 pub const FLAG_RECORD_SIZE: usize = 4;
-/// Bytes in one channel name.
+/// How many bytes the name of a channel has.
 pub const CHANNEL_NAME_SIZE: usize = 16;
-/// Physical channels: 1,000 regular, 100 program scan, priority and APRS.
+/// How many channels a [`PhysicalChannel`] can be: 1,000 memory channels, 100
+/// limits for Program Scan, the priority channel and the APRS channel.
 pub const PHYSICAL_CHANNEL_COUNT: u16 = 1102;
 
-/// Image address of the flag record at table index `index`.
-pub(crate) const fn flag_address_at(index: u16) -> usize {
-    CHANNEL_FLAGS_OFFSET + FLAG_RECORD_SIZE * index as usize
-}
-
-/// Image address of the channel record at table index `index`.
-pub(crate) const fn data_address_at(index: u16) -> usize {
-    let index = index as usize;
-    CHANNEL_DATA_OFFSET
-        + 256 * (index / CHANNELS_PER_PAGE)
-        + CHANNEL_RECORD_SIZE * (index % CHANNELS_PER_PAGE)
-}
-
-/// Image address of the name at name-table index `index`.
-pub(crate) const fn name_address_at(index: u16) -> usize {
-    CHANNEL_NAMES_OFFSET + CHANNEL_NAME_SIZE * index as usize
-}
-
-/// Zero-based position of a channel in the three tables.
+/// Where a channel is in the tables of the memory, counted from 0.
 ///
-/// Regular channels occupy 0 through 999. Program scan limits follow in
-/// pairs, `L0`, `U0`, `L1`, `U1` and so on (`L5` was stored at 1010 and `U5`
-/// at 1011). The priority channel is 1100 and the APRS frequency channel
-/// 1101; only the APRS channel was found stored on the bench radio.
+/// | Place | Channel |
+/// |---|---|
+/// | 0 to 999 | the regular channels |
+/// | 1000 to 1099 | the limits of the program scan, in pairs: `L00`, `U00`, `L01`, `U01`, … |
+/// | 1100 | the channel of the priority scan |
+/// | 1101 | the APRS channel |
+///
+/// The weather channels and the CALL channels come after these;
+/// [`channels`](crate::memory::channels) has types of their own for them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PhysicalChannel(u16);
 
-checked_integer_traits!(PhysicalChannel, u16, index);
+checked_integer_traits!(PhysicalChannel, u16, index, ValidationError);
 
 impl PhysicalChannel {
-    /// First program scan slot, `L0`.
+    /// The number of the first limit for Program Scan, `L00`.
     pub const FIRST_PROGRAM_SCAN: u16 = 1000;
-    /// The priority scan channel.
+    /// The priority channel.
     pub const PRIORITY: Self = Self(1100);
-    /// The APRS frequency channel.
+    /// The APRS channel.
     pub const APRS: Self = Self(1101);
 
-    /// Validate an index.
+    /// The channel with this number.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] at or above
-    /// [`PHYSICAL_CHANNEL_COUNT`].
+    /// Returns [`ValidationError::SettingOutOfRange`] from
+    /// [`PHYSICAL_CHANNEL_COUNT`] on.
     pub const fn new(index: u16) -> Result<Self, ValidationError> {
         if index >= PHYSICAL_CHANNEL_COUNT {
             Err(ValidationError::SettingOutOfRange {
@@ -95,22 +74,7 @@ impl PhysicalChannel {
         }
     }
 
-    /// The slot of a CAT memory address.
-    #[must_use]
-    pub const fn from_address(address: MemoryChannelAddress) -> Self {
-        match address {
-            MemoryChannelAddress::Regular(channel) => Self(channel.get()),
-            MemoryChannelAddress::ProgramScanLower(pair) => {
-                Self(Self::FIRST_PROGRAM_SCAN + 2 * pair.get() as u16)
-            }
-            MemoryChannelAddress::ProgramScanUpper(pair) => {
-                Self(Self::FIRST_PROGRAM_SCAN + 2 * pair.get() as u16 + 1)
-            }
-            MemoryChannelAddress::Priority => Self::PRIORITY,
-        }
-    }
-
-    /// The channel as `MR` reports it.
+    /// The channel as the command `MR` names it.
     #[must_use]
     pub fn selector(self) -> CurrentMemorySelector {
         match self.0 {
@@ -138,33 +102,27 @@ impl PhysicalChannel {
         }
     }
 
-    /// The index.
+    /// The number.
     #[must_use]
     pub const fn index(self) -> u16 {
         self.0
     }
 
-    /// Image address of the flag record.
-    #[must_use]
-    pub const fn flag_address(self) -> usize {
-        flag_address_at(self.0)
-    }
-
-    /// Image address of the channel record.
-    #[must_use]
-    pub const fn data_address(self) -> usize {
-        data_address_at(self.0)
-    }
-
-    /// Image address of the name.
-    #[must_use]
-    pub const fn name_address(self) -> usize {
-        name_address_at(self.0)
-    }
-
-    /// Every physical channel in index order.
+    /// All of them, in order.
     pub fn all() -> impl Iterator<Item = Self> {
         (0..PHYSICAL_CHANNEL_COUNT).map(Self)
+    }
+}
+
+impl From<MemoryChannelAddress> for PhysicalChannel {
+    fn from(address: MemoryChannelAddress) -> Self {
+        let limit = |pair: ProgramScanIndex| Self::FIRST_PROGRAM_SCAN + 2 * u16::from(pair.get());
+        match address {
+            MemoryChannelAddress::Regular(channel) => Self(channel.get()),
+            MemoryChannelAddress::ProgramScanLower(pair) => Self(limit(pair)),
+            MemoryChannelAddress::ProgramScanUpper(pair) => Self(limit(pair) + 1),
+            MemoryChannelAddress::Priority => Self::PRIORITY,
+        }
     }
 }
 
@@ -174,30 +132,28 @@ impl fmt::Display for PhysicalChannel {
     }
 }
 
-/// An eight-byte D-STAR callsign field of a stored channel, repeater record
-/// or callsign list entry, NUL padded.
-///
-/// Empty channel records and the CAT writer store `DIRECT` in both repeater
-/// fields of a channel.
+/// A D-STAR callsign as the radio stores it in a channel, a repeater or an
+/// entry of the callsign list: eight bytes, filled up with zeros.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StoredCallsign([u8; 8]);
 
 impl StoredCallsign {
-    /// The stored `DIRECT` repeater value.
+    /// `DIRECT`, which stands for no repeater. Empty channels and those that the
+    /// command `ME` stores have it as RPT1 and RPT2.
     pub const DIRECT: Self = Self(*b"DIRECT\0\0");
 
-    /// Retain eight bytes exactly.
+    /// The callsign with these stored bytes.
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 8]) -> Self {
         Self(bytes)
     }
 
-    /// Store text with NUL padding.
+    /// The callsign with this text.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::InvalidCallsignText`] for more than eight
-    /// bytes or a byte that is not graphic ASCII or space.
+    /// Returns [`ValidationError::InvalidCallsignText`] for a text with more than
+    /// eight characters, or with one that is not printable ASCII.
     pub fn new(text: &str) -> Result<Self, ValidationError> {
         if text.len() > 8
             || !text
@@ -216,21 +172,25 @@ impl StoredCallsign {
         Ok(Self(bytes))
     }
 
-    /// The eight stored bytes.
+    /// The stored bytes.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 8] {
         &self.0
     }
 
-    /// The text before the first NUL, lossily decoded.
+    /// The text up to the first zero, with U+FFFD for what is not UTF-8. A
+    /// callsign that was never stored, `0xFF` in every byte, has no text.
     #[must_use]
     pub fn text(&self) -> String {
+        if self.0 == [0xFF; 8] {
+            return String::new();
+        }
         let end = self.0.iter().position(|&byte| byte == 0).unwrap_or(8);
         String::from_utf8_lossy(self.0.get(..end).unwrap_or_default()).into_owned()
     }
 
-    /// Whether the bytes are graphic ASCII or space followed only by NUL
-    /// padding, the form [`Self::new`] stores.
+    /// Whether the bytes are such as [`Self::new`] makes: printable ASCII, then
+    /// only zeros.
     pub(crate) fn is_padded_text(self) -> bool {
         let end = self.0.iter().position(|&byte| byte == 0).unwrap_or(8);
         let (text, padding) = self.0.split_at(end);
@@ -246,18 +206,19 @@ impl fmt::Display for StoredCallsign {
     }
 }
 
-/// The two-bit route field of a stored record (byte 14, bits 3:2), retained
-/// exactly: CAT-written records carried `3`, the radio's APRS channel `0`.
+/// Two bits of a stored channel, `0` to `3`, whose meaning is unknown.
+///
+/// The command `ME` stores 3. The radio's APRS channel has 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RouteField(u8);
 
-checked_integer_traits!(RouteField, u8, as_raw);
+checked_integer_traits!(RouteField, u8, as_raw, ValidationError);
 
 impl RouteField {
-    /// Highest value.
+    /// The highest value.
     pub const MAX: u8 = 3;
 
-    /// Validate a two-bit value.
+    /// The two bits with this value.
     ///
     /// # Errors
     ///
@@ -274,7 +235,7 @@ impl RouteField {
         }
     }
 
-    /// The value.
+    /// The value, 0 to 3.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
@@ -282,19 +243,21 @@ impl RouteField {
 }
 
 packed_byte!(
-    /// The three raw low bits of stored channel byte 9 (`0..=7`).
+    /// Three bits of a stored channel, `0` to `7`, whose meaning is unknown.
     ChannelModeBits, 7
 );
 
-/// A demodulation mode retained in the stored channel's four-bit field.
+/// The mode of a stored channel, which has four bits for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StoredMode(OperatingMode);
 
 impl StoredMode {
-    /// Retain a mode whose complete wire value fits `0..=15`.
+    /// The mode for a stored channel.
     ///
     /// # Errors
-    /// Returns [`ValidationError::PackedValueOutOfRange`] for a wider value.
+    ///
+    /// Returns [`ValidationError::PackedValueOutOfRange`] for a mode with a
+    /// number above 15.
     pub fn new(mode: OperatingMode) -> Result<Self, ValidationError> {
         let value = u8::from(mode);
         if value <= 15 {
@@ -304,13 +267,13 @@ impl StoredMode {
         }
     }
 
-    /// The retained named or unnamed demodulation mode.
+    /// The mode.
     #[must_use]
     pub const fn mode(self) -> OperatingMode {
         self.0
     }
 
-    /// The complete four-bit field.
+    /// Its number, `0` to `15`.
     #[must_use]
     pub fn get(self) -> u8 {
         u8::from(self.0)
@@ -343,96 +306,98 @@ impl From<StoredMode> for u8 {
     }
 }
 
-impl fmt::Display for StoredMode {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, formatter)
-    }
-}
+forward_formats!(StoredMode, get: Binary, Octal, LowerHex, UpperHex);
+forward_formats!(StoredMode, mode: Display);
 
-integer_formats!(StoredMode, get);
-
-/// One 40-byte channel record, decoded losslessly.
+/// The record of a channel: what it receives and transmits.
 ///
-/// Byte layout, little-endian hertz for the two frequencies:
+/// The radio stores it in 40 bytes. The two frequencies are in hertz, with the
+/// lowest byte first:
 ///
-/// | Bytes | Field |
-/// | --- | --- |
-/// | 0..4 | receive frequency |
-/// | 4..8 | offset, or the transmit frequency when split is set |
-/// | 8 | receive step (high nibble), transmit step (low nibble) |
-/// | 9 | mode (high nibble), bit 3 raw, bits 2:0 raw |
-/// | 10 | tone mode nibble (8 tone, 4 CTCSS, 2 DCS, 1 cross tone), bit 3 reverse, bit 2 split, bits 1:0 shift |
-/// | 11, 12, 13 | tone, CTCSS and DCS table indexes |
-/// | 14 | cross tone (high nibble), route (bits 3:2), digital squelch (bits 1:0) |
-/// | 15..23, 23..31, 31..39 | URCALL, RPT1, RPT2 |
-/// | 39 | digital code |
+/// | Byte | Bits | Field |
+/// |---|---|---|
+/// | 0 to 3 | | receive frequency |
+/// | 4 to 7 | | offset, or the transmit frequency with split on |
+/// | 8 | 7 to 4 | step for receiving |
+/// | 8 | 3 to 0 | step for transmitting |
+/// | 9 | 7 to 4 | mode |
+/// | 9 | 3 | [`mode_flag`](Self::mode_flag) |
+/// | 9 | 2 to 0 | [`mode_low_bits`](Self::mode_low_bits) |
+/// | 10 | 7 to 4 | tone mode: 8 tone, 4 CTCSS, 2 DCS, 1 cross tone |
+/// | 10 | 3 | reverse |
+/// | 10 | 2 | split |
+/// | 10 | 1 to 0 | shift |
+/// | 11 | | number of the tone |
+/// | 12 | | number of the CTCSS tone |
+/// | 13 | | number of the DCS code |
+/// | 14 | 7 to 4 | cross tone |
+/// | 14 | 3 to 2 | [`route`](Self::route) |
+/// | 14 | 1 to 0 | digital squelch |
+/// | 15 to 22 | | URCALL |
+/// | 23 to 30 | | RPT1 |
+/// | 31 to 38 | | RPT2 |
+/// | 39 | | digital code |
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StoredChannel {
-    /// Receive frequency.
+    /// The frequency for receiving.
     pub receive_frequency: Frequency,
-    /// Offset or split transmit frequency.
+    /// The offset, or the frequency for transmitting with split on.
     pub transmit: TransmitSetting,
-    /// Receive tuning step.
+    /// The tuning step for receiving.
     pub receive_step: StepSize,
-    /// Transmit tuning step.
+    /// The tuning step for transmitting.
     pub transmit_step: StepSize,
-    /// Demodulation mode.
+    /// The mode.
     pub mode: StoredMode,
-    /// Byte 9 bit 3, raw: set on the DV and AM records the CAT writer stored,
-    /// clear on FM records, on the radio's APRS channel and on the CALL and
-    /// weather records, DV included.
+    /// A bit whose meaning is unknown. The command `ME` sets it in DV and AM
+    /// channels and clears it in FM ones. It is clear in the APRS channel, the
+    /// weather channels and the CALL channels, those for DV included.
     pub mode_flag: bool,
-    /// Byte 9 bits 2:0, raw: zero in the records the CAT writer stored and in
-    /// the APRS channel, one in the CALL and weather records.
+    /// Three bits whose meaning is unknown: 0 in the channels that the command
+    /// `ME` stores and in the APRS channel, 1 in the weather and CALL channels.
     pub mode_low_bits: ChannelModeBits,
-    /// The single active tone function.
+    /// Which of the tones and codes below is in use.
     pub tone_mode: ToneMode,
-    /// Reverse.
+    /// Whether the frequencies for receiving and transmitting are exchanged.
     pub reverse: bool,
-    /// Offset direction.
+    /// The direction of the offset.
     pub shift: ShiftDirection,
-    /// Transmit tone table index.
+    /// The tone, as in [`CatChannelRecord::tone_code`].
     pub tone_code: ToneCode,
-    /// Receive CTCSS table index.
+    /// The CTCSS tone, as in [`CatChannelRecord::ctcss_code`].
     pub ctcss_code: ToneCode,
-    /// DCS table index.
+    /// The DCS code, as in [`CatChannelRecord::dcs_code`].
     pub dcs_code: DcsCode,
-    /// Cross tone field.
+    /// The cross tone, as in [`CatChannelRecord::cross_tone`].
     pub cross_tone: CrossToneField,
-    /// Route field, raw.
+    /// Two bits whose meaning is unknown.
     pub route: RouteField,
-    /// D-STAR destination callsign.
+    /// The callsign that a D-STAR transmission is addressed to (URCALL).
     pub ur_call: StoredCallsign,
-    /// D-STAR first repeater.
+    /// The D-STAR repeater that receives the transmission (RPT1).
     pub rpt1: StoredCallsign,
-    /// D-STAR second repeater.
+    /// The D-STAR repeater or gateway that passes it on (RPT2).
     pub rpt2: StoredCallsign,
-    /// D-STAR digital squelch type.
+    /// What the D-STAR squelch compares.
     pub digital_squelch: DigitalSquelch,
-    /// D-STAR digital code.
+    /// The code for [`DigitalSquelch::Code`].
     pub digital_code: DigitalCode,
 }
 
 impl StoredChannel {
-    /// Whether bytes 4..8 contain an independent transmit frequency.
+    /// Whether the channel has a frequency of its own for transmitting.
     #[must_use]
     pub const fn split(&self) -> bool {
         matches!(self.transmit, TransmitSetting::Split(_))
     }
 
-    /// Decode one record.
+    /// The channel with this stored record.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::StoredChannelLength`] for any other length,
-    /// and the field type's error for an out-of-domain value.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ValidationError> {
-        let record: &[u8; CHANNEL_RECORD_SIZE] =
-            bytes
-                .try_into()
-                .map_err(|_| ValidationError::StoredChannelLength {
-                    actual: bytes.len(),
-                })?;
+    /// Returns the error of the type concerned for a value that it does not take,
+    /// such as the frequency of an empty channel.
+    pub fn from_bytes(record: &[u8; CHANNEL_RECORD_SIZE]) -> Result<Self, ValidationError> {
         let word = |offset: usize| -> u32 {
             let mut value = [0; 4];
             value.copy_from_slice(record.get(offset..offset + 4).unwrap_or_default());
@@ -482,7 +447,7 @@ impl StoredChannel {
         })
     }
 
-    /// Encode the record.
+    /// The record that the radio stores.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; CHANNEL_RECORD_SIZE] {
         let mut bytes = [0; CHANNEL_RECORD_SIZE];
@@ -540,13 +505,13 @@ impl StoredChannel {
         bytes
     }
 
-    /// The fields `FO` and `ME` carry, without the repeater callsigns and
-    /// the route field.
+    /// The channel as the commands `FO` and `ME` have it: without its repeaters
+    /// and the bits of unknown meaning.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::InvalidCallsignText`] when the stored URCALL
-    /// holds a byte the CAT field cannot carry.
+    /// Returns [`ValidationError::InvalidCallsignText`] for a URCALL with a
+    /// character that no command can send.
     pub fn cat_record(&self) -> Result<CatChannelRecord, ValidationError> {
         Ok(CatChannelRecord {
             receive_frequency: self.receive_frequency,
@@ -561,21 +526,23 @@ impl StoredChannel {
             ctcss_code: self.ctcss_code,
             dcs_code: self.dcs_code,
             cross_tone: self.cross_tone,
-            ur_call: UrCallsign::try_from(self.ur_call.text())?,
+            ur_call: UrCallsign::from_wire_str(&self.ur_call.text())?,
             digital_squelch: self.digital_squelch,
             digital_code: self.digital_code,
         })
     }
 
-    /// The stored record a CAT memory record produces when the radio stores
-    /// it: `DIRECT` repeaters, route `3`, and the mode flag set for every mode
-    /// except FM, as the CAT writer stored them on firmware 1.02.
+    /// The channel that the command `ME` stores for `record`, as a radio with
+    /// firmware 1.02 does it.
+    ///
+    /// Its repeaters are [`StoredCallsign::DIRECT`], [`Self::route`] is 3,
+    /// [`Self::mode_flag`] is set for every mode but FM, and an empty URCALL
+    /// becomes `CQCQCQ`.
     ///
     /// # Errors
     ///
-    /// Returns the callsign error of [`StoredCallsign::new`] or
-    /// [`ValidationError::PackedValueOutOfRange`] when a CAT mode exceeds
-    /// the stored four-bit field.
+    /// Returns [`ValidationError::PackedValueOutOfRange`] for a mode above 15,
+    /// and the errors of [`StoredCallsign::new`].
     pub fn from_cat_record(record: &CatMemoryChannelRecord) -> Result<Self, ValidationError> {
         let channel = &record.channel;
         Ok(Self {
@@ -594,7 +561,7 @@ impl StoredChannel {
             dcs_code: channel.dcs_code,
             cross_tone: channel.cross_tone,
             route: RouteField(3),
-            ur_call: StoredCallsign::new(channel.ur_call.as_str())?,
+            ur_call: StoredCallsign::new(channel.ur_call.kept().as_str())?,
             rpt1: StoredCallsign::DIRECT,
             rpt2: StoredCallsign::DIRECT,
             digital_squelch: channel.digital_squelch,
@@ -603,14 +570,13 @@ impl StoredChannel {
     }
 }
 
-/// The band code in flag byte zero of a stored channel.
+/// The part of the radio's range in which a stored channel receives.
 ///
-/// `0xFF` marks an empty slot. On firmware 1.02 a CAT store sets the code of
-/// the receive frequency's segment, whichever band stored the channel; the
-/// code is not a bit field:
+/// Channels that the command `ME` stored on firmware 1.02 have these codes.
+/// Each range includes its lower end and excludes its upper one:
 ///
 /// | Receive frequency | Code |
-/// | --- | --- |
+/// |---|---|
 /// | 108 to 136 MHz | `0x04` |
 /// | 136 to 174 MHz | `0x05` |
 /// | 174 to 216 MHz | `0x06` |
@@ -619,22 +585,18 @@ impl StoredChannel {
 /// | 410 to 470 MHz | `0x08` |
 /// | 470 to 524 MHz | `0x09` |
 ///
-/// Each segment holds its lower edge and ends below its upper one; every
-/// edge was stored at the edge and 5 kHz below it. The radio's own
-/// 144.390 MHz APRS channel, the weather channels and the VHF CALL channels
-/// hold `0x01`, the 220 MHz CALL channels `0x02` and the UHF CALL channels
-/// `0x03`, so a decoded code is retained exactly; [`Self::for_frequency`]
-/// gives the code a CAT store sets.
+/// The APRS channel, the weather channels and the CALL channels for VHF have
+/// `0x01`, those for 220 MHz `0x02`, and those for UHF `0x03`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BandCode(u8);
 
-checked_integer_traits!(BandCode, u8, as_raw);
+checked_integer_traits!(BandCode, u8, as_raw, ValidationError);
 
 impl BandCode {
-    /// The empty-slot marker.
+    /// What an empty channel has in place of a code.
     pub const EMPTY: u8 = 0xFF;
 
-    /// The upper edge of each segment below 470 MHz, in hertz, with its code.
+    /// The end of each range below 470 MHz, in hertz, with its code.
     const SEGMENT_ENDS: [(u32, u8); 6] = [
         (136_000_000, 0x04),
         (174_000_000, 0x05),
@@ -644,8 +606,8 @@ impl BandCode {
         (470_000_000, 0x08),
     ];
 
-    /// The code a CAT store sets for a channel receiving on `frequency`,
-    /// from the segment table above; `0x09` from 470 MHz.
+    /// The code that the command `ME` stores for a channel that receives on
+    /// `frequency`.
     #[must_use]
     pub fn for_frequency(frequency: Frequency) -> Self {
         let hz = frequency.as_hz();
@@ -657,11 +619,11 @@ impl BandCode {
         )
     }
 
-    /// Retain a stored value other than the empty marker.
+    /// The code with this number.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] for `0xFF`.
+    /// Returns [`ValidationError::SettingOutOfRange`] for [`Self::EMPTY`].
     pub const fn new(value: u8) -> Result<Self, ValidationError> {
         if value == Self::EMPTY {
             Err(ValidationError::SettingOutOfRange {
@@ -674,25 +636,34 @@ impl BandCode {
         }
     }
 
-    /// The byte.
+    /// The number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-/// The four-byte flag record of a physical channel.
+/// The flags of a channel, four bytes:
 ///
-/// Byte 0 is the band code or `0xFF` for an empty slot, byte 1 the scan
-/// lockout, byte 2 the group and byte 3 is raw (`0xFF` on empty slots and
-/// the radio's APRS channel, `0x00` after a CAT write and on the weather
-/// channels). A regular slot holds its number's hundreds digit as its group,
-/// empty or stored, and a CAT write resets it to that digit;
-/// [`crate::memory::channels::ChannelGroupPlan`] assigns any group 0 to 29.
-/// Program scan slots read 30 while empty and 10 after a CAT write;
-/// the priority channel reads 31, the weather channels 32 and the APRS
-/// channel 35. A CALL channel's flag holds `0xFF` in the lockout byte, so
-/// [`crate::memory::channels::CallChannelEntry`] keeps it raw.
+/// | Byte | Field | Values |
+/// |---|---|---|
+/// | 0 | code of the range | a [`BandCode`], or `0xFF` for an empty channel |
+/// | 1 | lockout | 0 or 1 |
+/// | 2 | group | see below |
+/// | 3 | unknown | 0 in a weather channel and in one that the command `ME` stored, `0xFF` in the APRS channel and in an empty one |
+///
+/// | Channels | Group |
+/// |---|---|
+/// | 000 to 999 | 0 to 29; the first of their three digits in an empty channel and in one that the command `ME` stored |
+/// | the limits for Program Scan | 30 when empty, and 10 when the command `ME` stored them |
+/// | the priority channel | 31 |
+/// | the weather channels | 32 |
+/// | the APRS channel | 35 |
+///
+/// [`Channels::set_group`](crate::memory::Channels::set_group) changes the
+/// group of a memory channel. A CALL channel has `0xFF` as byte 1, so it has a
+/// type of its own,
+/// [`CallChannelEntry`](crate::memory::channels::CallChannelEntry).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StoredChannelFlag {
     band: Option<BandCode>,
@@ -702,21 +673,14 @@ pub struct StoredChannelFlag {
 }
 
 impl StoredChannelFlag {
-    /// Decode one flag record.
+    /// The flags with these stored bytes.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::StoredChannelLength`] for any other length
-    /// and [`ValidationError::SettingOutOfRange`] for a lockout byte other
-    /// than `0` or `1`.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ValidationError> {
-        let record: &[u8; FLAG_RECORD_SIZE] =
-            bytes
-                .try_into()
-                .map_err(|_| ValidationError::StoredChannelLength {
-                    actual: bytes.len(),
-                })?;
-        let [band, lockout, group, trailing] = *record;
+    /// Returns [`ValidationError::SettingOutOfRange`] for a lockout other than 0
+    /// and 1.
+    pub fn from_bytes(bytes: [u8; FLAG_RECORD_SIZE]) -> Result<Self, ValidationError> {
+        let [band, lockout, group, trailing] = bytes;
         let scan_lockout = match lockout {
             0 => false,
             1 => true,
@@ -736,7 +700,7 @@ impl StoredChannelFlag {
         })
     }
 
-    /// Encode the record.
+    /// The stored bytes.
     #[must_use]
     pub const fn to_bytes(self) -> [u8; FLAG_RECORD_SIZE] {
         let band = match self.band {
@@ -746,58 +710,60 @@ impl StoredChannelFlag {
         [band, self.scan_lockout as u8, self.group, self.trailing]
     }
 
-    /// Whether the slot holds a channel.
+    /// Whether a channel is stored.
     #[must_use]
     pub const fn is_programmed(self) -> bool {
         self.band.is_some()
     }
 
-    /// The band code of a stored channel.
+    /// The code of its range, or `None` for an empty channel.
     #[must_use]
     pub const fn band(self) -> Option<BandCode> {
         self.band
     }
 
-    /// Whether memory scan skips the channel.
+    /// Whether the memory scan skips the channel.
     #[must_use]
     pub const fn scan_lockout(self) -> bool {
         self.scan_lockout
     }
 
-    /// The group byte.
+    /// The number of the group.
     #[must_use]
     pub const fn group(self) -> u8 {
         self.group
     }
 
-    /// Byte 3, raw.
+    /// The last byte, whose meaning is unknown.
     #[must_use]
     pub const fn trailing(self) -> u8 {
         self.trailing
     }
 }
 
-/// A 16-byte channel name, NUL padded.
+/// The name of a channel or of a memory group: 16 bytes, filled up with zeros.
 ///
-/// The radio's APRS channel stores `APRS Channel`; a channel written over
-/// CAT has an all-zero name.
+/// The command `ME` keeps the name of a channel that it stores and erases that of
+/// one that it clears. No command reads or changes a name. The radio's APRS
+/// channel is named `APRS Channel`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ChannelName([u8; CHANNEL_NAME_SIZE]);
 
 impl ChannelName {
-    /// Retain the bytes exactly.
+    /// The name with these stored bytes.
     #[must_use]
     pub const fn from_bytes(bytes: [u8; CHANNEL_NAME_SIZE]) -> Self {
         Self(bytes)
     }
 
-    /// The bytes.
+    /// The stored bytes.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; CHANNEL_NAME_SIZE] {
         &self.0
     }
 
-    /// The text before the first NUL, lossily decoded.
+    /// The text up to the first zero, with U+FFFD for what is not UTF-8. It is
+    /// empty for a channel without a name.
     #[must_use]
     pub fn text(&self) -> String {
         let end = self
@@ -815,98 +781,72 @@ impl fmt::Display for ChannelName {
     }
 }
 
-/// One physical channel with its three stored records.
-///
-/// An empty slot keeps its record bytes undecoded: the radio stores
-/// `0xFF` frequencies with `CQCQCQ` and `DIRECT` defaults there.
+/// A channel, stored or empty, with its flags and its name, from
+/// [`Channels::entry`](crate::memory::Channels::entry).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredChannelEntry {
-    index: PhysicalChannel,
+    channel: PhysicalChannel,
     flag: StoredChannelFlag,
+    record: Option<StoredChannel>,
     name: ChannelName,
-    channel: Option<StoredChannel>,
-    raw_record: [u8; CHANNEL_RECORD_SIZE],
 }
 
 impl StoredChannelEntry {
-    /// Decode the flag, record and name of one slot.
-    ///
-    /// The record is decoded only when the flag marks the slot programmed.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`StoredChannelFlag::from_bytes`] and, for a
-    /// programmed slot, [`StoredChannel::from_bytes`].
-    pub fn from_records(
-        index: PhysicalChannel,
-        flag: &[u8],
-        record: &[u8],
-        name: &[u8],
+    /// Read what the memory holds for `channel`. The record of an empty one is not
+    /// examined.
+    pub(crate) fn from_records(
+        channel: PhysicalChannel,
+        flag: [u8; FLAG_RECORD_SIZE],
+        record: &[u8; CHANNEL_RECORD_SIZE],
+        name: [u8; CHANNEL_NAME_SIZE],
     ) -> Result<Self, ValidationError> {
         let flag = StoredChannelFlag::from_bytes(flag)?;
-        let raw_record: [u8; CHANNEL_RECORD_SIZE] =
-            record
-                .try_into()
-                .map_err(|_| ValidationError::StoredChannelLength {
-                    actual: record.len(),
-                })?;
-        let name: [u8; CHANNEL_NAME_SIZE] = name
-            .try_into()
-            .map_err(|_| ValidationError::StoredChannelLength { actual: name.len() })?;
-        let channel = if flag.is_programmed() {
-            Some(StoredChannel::from_bytes(&raw_record)?)
-        } else {
-            None
-        };
+        let record = flag
+            .is_programmed()
+            .then(|| StoredChannel::from_bytes(record))
+            .transpose()?;
         Ok(Self {
-            index,
-            flag,
-            name: ChannelName::from_bytes(name),
             channel,
-            raw_record,
+            flag,
+            record,
+            name: ChannelName::from_bytes(name),
         })
     }
 
-    /// The slot.
+    /// Which channel it is.
     #[must_use]
-    pub const fn index(&self) -> PhysicalChannel {
-        self.index
+    pub const fn channel(&self) -> PhysicalChannel {
+        self.channel
     }
 
-    /// The flag record.
+    /// The flags.
     #[must_use]
     pub const fn flag(&self) -> StoredChannelFlag {
         self.flag
     }
 
-    /// The name.
+    /// What it holds, or `None` for an empty channel.
+    #[must_use]
+    pub const fn record(&self) -> Option<&StoredChannel> {
+        self.record.as_ref()
+    }
+
+    /// Its name.
     #[must_use]
     pub const fn name(&self) -> ChannelName {
         self.name
-    }
-
-    /// The decoded record of a programmed slot.
-    #[must_use]
-    pub const fn channel(&self) -> Option<&StoredChannel> {
-        self.channel.as_ref()
-    }
-
-    /// The 40 record bytes, decoded or not.
-    #[must_use]
-    pub const fn raw_record(&self) -> &[u8; CHANNEL_RECORD_SIZE] {
-        &self.raw_record
     }
 }
 
 impl fmt::Display for StoredChannelEntry {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.channel {
-            Some(channel) => {
+        match &self.record {
+            Some(record) => {
                 let name = self.name.text();
                 write!(
                     formatter,
                     "{}: {} {}",
-                    self.index, channel.receive_frequency, channel.mode
+                    self.channel, record.receive_frequency, record.mode
                 )?;
                 if !name.is_empty() {
                     write!(formatter, " \"{name}\"")?;
@@ -916,7 +856,7 @@ impl fmt::Display for StoredChannelEntry {
                 }
                 Ok(())
             }
-            None => write!(formatter, "{}: empty", self.index),
+            None => write!(formatter, "{}: empty", self.channel),
         }
     }
 }
@@ -927,8 +867,8 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    /// Records read back from firmware 1.02 after CAT writes (`ME`), with the
-    /// CAT record that produced each one.
+    /// Channels that a radio with firmware 1.02 has stored on a command (`ME`):
+    /// what the command carried, the record and the flags.
     const OBSERVED: [(&str, [u8; 40], [u8; 4]); 5] = [
         (
             "995,0121500000,0000000000,6,6,2,0,0,0,1,0,0,0,00,00,000,5,CQCQCQ,0,00,0",
@@ -977,7 +917,7 @@ mod tests {
         ),
     ];
 
-    /// The radio's own APRS channel at physical index 1101.
+    /// The APRS channel of the radio.
     const APRS_RECORD: [u8; 40] = [
         0x70, 0x37, 0x9B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -1000,12 +940,21 @@ mod tests {
             assert_eq!(StoredChannel::from_cat_record(&cat)?, stored, "{payload}");
             assert_eq!(stored.cat_record()?, cat.channel, "{payload}");
             assert_eq!(stored.split(), cat.split(), "{payload}");
-            let flag = StoredChannelFlag::from_bytes(&flag_bytes)?;
+            let flag = StoredChannelFlag::from_bytes(flag_bytes)?;
             assert_eq!(flag.to_bytes(), flag_bytes);
             assert!(flag.is_programmed());
             assert_eq!(flag.scan_lockout(), cat.scan_lockout, "{payload}");
             assert_eq!(flag.group(), 9);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_destination_is_stored_as_the_general_call() -> TestResult {
+        let [(payload, bytes, _flag), ..] = OBSERVED;
+        let sent = cat_record(&payload.replace("CQCQCQ", ""))?;
+        assert_eq!(sent.channel.ur_call.as_str(), "", "nothing was sent");
+        assert_eq!(StoredChannel::from_cat_record(&sent)?.to_bytes(), bytes);
         Ok(())
     }
 
@@ -1042,11 +991,11 @@ mod tests {
     fn the_aprs_channel_decodes_as_the_radio_reports_it() -> TestResult {
         let entry = StoredChannelEntry::from_records(
             PhysicalChannel::APRS,
-            &APRS_FLAG,
+            APRS_FLAG,
             &APRS_RECORD,
-            &APRS_NAME,
+            APRS_NAME,
         )?;
-        let channel = entry.channel().ok_or("APRS channel is programmed")?;
+        let channel = entry.record().ok_or("APRS channel is programmed")?;
         assert_eq!(channel.receive_frequency.as_hz(), 144_390_000);
         assert_eq!(channel.receive_step, StepSize::Hz12500);
         assert_eq!(channel.transmit_step, StepSize::Hz1000);
@@ -1067,8 +1016,8 @@ mod tests {
         Ok(())
     }
 
-    /// Receive frequencies stored over CAT on firmware 1.02 and the band code
-    /// the radio set for each: every segment edge and 5 kHz below it.
+    /// Receive frequencies and the band codes that a radio with firmware 1.02 has
+    /// written for them, at both sides of every limit.
     const SURVEYED_BAND_CODES: [(u32, u8); 22] = [
         (108_000_000, 0x04),
         (118_000_000, 0x04),
@@ -1107,18 +1056,17 @@ mod tests {
     }
 
     #[test]
-    fn empty_slots_keep_their_bytes_undecoded() -> TestResult {
+    fn the_record_of_an_empty_slot_is_not_decoded() -> TestResult {
         let mut record = [0xFF; 40];
         record[15..].copy_from_slice(b"CQCQCQ\0\0DIRECT\0\0DIRECT\0\0\0");
         assert_eq!(record, EMPTY_CHANNEL_RECORD);
         let entry = StoredChannelEntry::from_records(
             PhysicalChannel::new(0)?,
-            &[0xFF, 0x00, 0x00, 0xFF],
+            [0xFF, 0x00, 0x00, 0xFF],
             &record,
-            &[0; 16],
+            [0; 16],
         )?;
-        assert!(entry.channel().is_none());
-        assert_eq!(entry.raw_record(), &record);
+        assert!(entry.record().is_none());
         assert!(!entry.flag().is_programmed());
         assert_eq!(entry.to_string(), "000: empty");
         assert!(
@@ -1131,29 +1079,26 @@ mod tests {
     #[test]
     fn physical_indexes_follow_the_observed_slot_order() -> TestResult {
         assert_eq!(
-            PhysicalChannel::from_address(MemoryChannelAddress::program_scan_lower(5)?).index(),
+            PhysicalChannel::from(MemoryChannelAddress::program_scan_lower(5)?).index(),
             1010
         );
         assert_eq!(
-            PhysicalChannel::from_address(MemoryChannelAddress::program_scan_upper(5)?).index(),
+            PhysicalChannel::from(MemoryChannelAddress::program_scan_upper(5)?).index(),
             1011
         );
         assert_eq!(
-            PhysicalChannel::from_address(MemoryChannelAddress::Priority).index(),
+            PhysicalChannel::from(MemoryChannelAddress::Priority).index(),
             1100
         );
         assert_eq!(PhysicalChannel::APRS.index(), 1101);
         assert!(PhysicalChannel::new(1102).is_err());
-        assert_eq!(PhysicalChannel::new(999)?.data_address(), 0xE678);
-        assert_eq!(PhysicalChannel::new(998)?.flag_address(), 0x2F98);
-        assert_eq!(PhysicalChannel::APRS.name_address(), 0x144D0);
-        assert_eq!(PhysicalChannel::APRS.data_address(), 0xF778);
         for index in PhysicalChannel::all() {
             match index.selector() {
                 CurrentMemorySelector::Address(address) => {
-                    assert_eq!(PhysicalChannel::from_address(address), index);
+                    assert_eq!(PhysicalChannel::from(address), index);
                 }
                 CurrentMemorySelector::Aprs => assert_eq!(index, PhysicalChannel::APRS),
+                other => return Err(format!("{index:?} is named {other:?}").into()),
             }
         }
         assert_eq!(PhysicalChannel::new(1011)?.to_string(), "U05");
@@ -1165,13 +1110,18 @@ mod tests {
     fn stored_callsigns_pad_with_nul_and_bound_their_length() -> TestResult {
         assert_eq!(StoredCallsign::new("W1AW")?.as_bytes(), b"W1AW\0\0\0\0");
         assert_eq!(StoredCallsign::DIRECT.text(), "DIRECT");
+        assert_eq!(StoredCallsign::from_bytes([0xFF; 8]).text(), "");
+        assert_eq!(
+            StoredCallsign::from_bytes(*b"\xFFW1AW\0\0\0").text(),
+            "\u{fffd}W1AW",
+            "only fully erased storage reads as empty"
+        );
         assert!(StoredCallsign::new("W1AW/XYZ9").is_err());
         assert!(StoredCallsign::new("W1\rAW").is_err());
         assert!(RouteField::new(4).is_err());
         assert!(BandCode::new(0xFF).is_err());
-        let bad_lockout = StoredChannelFlag::from_bytes(&[0x05, 0x02, 0x09, 0x00]);
+        let bad_lockout = StoredChannelFlag::from_bytes([0x05, 0x02, 0x09, 0x00]);
         assert!(bad_lockout.is_err());
-        assert!(StoredChannelFlag::from_bytes(&[0x05, 0x00, 0x09]).is_err());
         Ok(())
     }
 }

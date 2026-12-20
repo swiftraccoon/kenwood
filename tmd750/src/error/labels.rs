@@ -1,6 +1,6 @@
-//! Closed command, field and exchange labels used by typed failures.
+//! The names that errors have for commands, values, settings and steps.
 
-// Each label has one diagnostic spelling shared by its value and Display.
+// Each name has one spelling, which `as_str` returns and `Display` writes.
 macro_rules! labels {
     ($(#[$doc:meta])* $name:ident { $($(#[$variant_doc:meta])* $variant:ident => $label:literal,)* }) => {
         $(#[$doc])*
@@ -10,7 +10,7 @@ macro_rules! labels {
         }
 
         impl $name {
-            /// Stable label used in diagnostic output.
+            /// The name as messages have it.
             #[must_use]
             pub const fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $label,)* }
@@ -26,327 +26,341 @@ macro_rules! labels {
 }
 
 labels! {
-    /// A known command whose reply or exchange failed.
+    /// A command, in an error.
     CommandName {
-        /// Radio identity.
+        /// The model.
         Id => "ID",
-        /// Firmware identity.
+        /// The firmware version.
         Fv => "FV",
-        /// Radio type.
+        /// The type of the radio.
         Ty => "TY",
-        /// Serial information.
+        /// The serial number.
         Ae => "AE",
-        /// Power state.
+        /// Whether the radio is switched on.
         Ps => "PS",
-        /// Real-time clock.
+        /// The clock.
         Rt => "RT",
-        /// Operating mode.
+        /// The mode of a band.
         Md => "MD",
-        /// DV Gateway mode.
+        /// DV Gateway Mode.
         Gw => "GW",
-        /// Frequency.
+        /// The frequency of a band.
         Fq => "FQ",
-        /// VFO channel record.
+        /// What a band is tuned to, with all that belongs to it.
         Fo => "FO",
-        /// Power level.
+        /// The transmit power of a band.
         Pc => "PC",
-        /// Tuning mode.
+        /// Whether a band is in VFO, Memory, CALL or DR mode.
         Vm => "VM",
-        /// Squelch level.
+        /// The squelch level of a band.
         Sq => "SQ",
-        /// Signal-meter reading.
+        /// The signal strength of a band.
         Sm => "SM",
-        /// Busy state.
+        /// Whether the squelch of a band is open.
         By => "BY",
-        /// Attenuator state.
+        /// The attenuator of a band.
         Ra => "RA",
-        /// Step size.
+        /// The step size of a band.
         Sf => "SF",
-        /// AM high-cut filter.
+        /// The highest audio frequency in AM.
         Sh => "SH",
-        /// Frequency step up.
+        /// One step up.
         Up => "UP",
-        /// Frequency step down.
+        /// One step down.
         Dw => "DW",
-        /// Selected memory channel.
+        /// The channel that a band is on.
         Mr => "MR",
-        /// Memory channel record.
+        /// A stored channel.
         Me => "ME",
-        /// D-STAR callsign entry.
+        /// One of the six callsigns MY for D-STAR.
         Dc => "DC",
-        /// Band roles.
+        /// The control band and the PTT band.
         Bc => "BC",
-        /// Band display.
+        /// Whether the panel shows both bands.
         Dl => "DL",
-        /// D-STAR callsign slot.
+        /// Which of the six callsigns MY is in use.
         Ds => "DS",
-        /// Backlight control.
+        /// The light of the panel.
         Lc => "LC",
-        /// My Position selection.
+        /// The position that APRS transmits.
         Ms => "MS",
-        /// Packet data rate.
+        /// The speed of packet data for APRS.
         As => "AS",
-        /// Beacon method.
+        /// What makes the radio transmit an APRS beacon.
         Pt => "PT",
-        /// TNC mode and data band.
+        /// What the TNC does.
         Tn => "TN",
-        /// VOX delay.
+        /// The VOX delay.
         Vd => "VD",
-        /// VOX gain.
+        /// The VOX gain.
         Vg => "VG",
-        /// VOX state.
+        /// Whether VOX is on.
         Vx => "VX",
-        /// GPS state and PC output.
+        /// Whether the GPS receiver is on.
         Gp => "GP",
-        /// GPS sentence selection.
+        /// The sentences of the GPS receiver.
         Gs => "GS",
-        /// Bluetooth state.
+        /// Whether Bluetooth is on.
         Bt => "BT",
-        /// APRS callsign.
+        /// Whether the microSD card can be used.
+        Sd => "SD",
+        /// The callsign that APRS transmits.
         Cs => "CS",
-        /// Transmitter key-up.
+        /// Begin to transmit.
         Tx => "TX",
-        /// Transmitter release.
+        /// Stop transmitting.
         Rx => "RX",
-        /// APRS beacon transmission.
+        /// Transmit an APRS beacon.
         Be => "BE",
-        /// Five-byte programming header.
+        /// The band of the DATA connector.
+        Eb => "EB",
+        /// The speed of the DATA connector.
+        Es => "ES",
+        /// The volume of a band.
+        Ag => "AG",
+        /// Reset the radio.
+        Sr => "SR",
+        /// A line that the caller has written.
+        Raw => "raw",
+        /// The first five bytes of an answer in programming mode.
         McpHeader => "MCP header",
     }
 }
 
 labels! {
-    /// A known component of a parsed command reply.
+    /// A value in a reply, in an error.
     ReplyField {
-        /// Band index.
+        /// The band.
         Band => "band",
-        /// Operating, tuning or gateway mode.
+        /// The mode, the tuning mode or DV Gateway Mode.
         Mode => "mode",
-        /// Level value.
+        /// The power, the squelch level or the volume.
         Level => "level",
-        /// Firmware version.
+        /// The firmware version.
         Version => "version",
-        /// Radio-type payload.
+        /// The type of the radio.
         RadioType => "radio_type",
-        /// Serial information.
+        /// The serial number.
         SerialInformation => "serial_information",
-        /// Power state.
+        /// Whether the radio is switched on.
         Power => "power",
-        /// Clock components.
+        /// The date and the time.
         Clock => "clock",
-        /// Frequency in hertz.
+        /// The frequency.
         Frequency => "frequency",
-        /// Receive frequency.
+        /// The receive frequency.
         ReceiveFrequency => "receive_frequency",
-        /// Transmit offset or split frequency.
+        /// The offset, or the transmit frequency.
         Transmit => "transmit",
-        /// Receive step.
+        /// The step size for receiving.
         ReceiveStep => "receive_step",
-        /// Transmit step.
+        /// The step size for transmitting.
         TransmitStep => "transmit_step",
-        /// Tone flag.
+        /// The flag for the tone.
         Tone => "tone",
-        /// CTCSS flag.
+        /// The flag for CTCSS.
         Ctcss => "ctcss",
-        /// DCS flag.
+        /// The flag for DCS.
         Dcs => "dcs",
-        /// Combined tone mode.
+        /// The four flags for tones together.
         ToneMode => "tone_mode",
-        /// Cross-tone selection.
+        /// The flag for the cross tone, or its kind.
         CrossTone => "cross_tone",
-        /// Reverse state.
+        /// The flag for reverse.
         Reverse => "reverse",
-        /// Repeater shift.
+        /// The direction of the shift.
         Shift => "shift",
-        /// Tone table code.
+        /// The number of the tone.
         ToneCode => "tone_code",
-        /// CTCSS table code.
+        /// The number of the CTCSS tone.
         CtcssCode => "ctcss_code",
-        /// DCS table code.
+        /// The number of the DCS code.
         DcsCode => "dcs_code",
-        /// UR callsign.
+        /// The callsign URCALL.
         UrCall => "ur_call",
-        /// Digital squelch selection.
+        /// The kind of digital squelch.
         DigitalSquelch => "digital_squelch",
-        /// Digital code.
+        /// The digital code.
         DigitalCode => "digital_code",
-        /// Logical channel or absolute page address.
+        /// The channel, or the address of a page.
         Address => "address",
-        /// Split flag.
+        /// The flag for split.
         Split => "split",
-        /// Scan lockout flag.
+        /// The flag for scan lockout.
         ScanLockout => "scan_lockout",
-        /// Signal-meter reading.
+        /// The signal strength.
         Reading => "reading",
-        /// Busy state.
+        /// Whether the squelch is open.
         Busy => "busy",
-        /// Enabled state.
+        /// Whether something is on.
         Enabled => "enabled",
-        /// Frequency step.
+        /// The step size.
         Step => "step",
-        /// Filter index.
+        /// The first value of `SH`, which is always 0.
         Filter => "filter",
-        /// High-cut selection.
+        /// The highest audio frequency.
         Cut => "cut",
-        /// Complete acknowledgement payload.
+        /// All that follows the command.
         Payload => "payload",
-        /// Current memory selector.
+        /// The channel that the band is on.
         Selector => "selector",
-        /// D-STAR slot.
+        /// Which of the six callsigns MY it is.
         Slot => "slot",
-        /// Callsign text.
+        /// The callsign.
         Callsign => "callsign",
-        /// Display selection.
+        /// Whether both bands are shown.
         Display => "display",
-        /// Backlight control.
+        /// The setting for the light.
         Control => "control",
-        /// Position selection.
+        /// Which position it is.
         Selection => "selection",
-        /// Packet data rate.
+        /// The speed.
         Rate => "rate",
-        /// Beacon method.
+        /// What makes the radio transmit a beacon.
         Method => "method",
-        /// VOX delay.
+        /// The VOX delay.
         Delay => "delay",
-        /// VOX gain.
+        /// The VOX gain.
         Gain => "gain",
-        /// VOX state.
+        /// Whether VOX is on.
         State => "state",
-        /// GPS state.
+        /// Whether the GPS receiver is on.
         Gps => "gps",
-        /// GPS PC output.
+        /// Whether its data goes to the computer.
         PcOutput => "pc_output",
-        /// GGA selection.
+        /// The flag for `GGA`.
         Gga => "gga",
-        /// GLL selection.
+        /// The flag for `GLL`.
         Gll => "gll",
-        /// GSA selection.
+        /// The flag for `GSA`.
         Gsa => "gsa",
-        /// GSV selection.
+        /// The flag for `GSV`.
         Gsv => "gsv",
-        /// RMC selection.
+        /// The flag for `RMC`.
         Rmc => "rmc",
-        /// VTG selection.
+        /// The flag for `VTG`.
         Vtg => "vtg",
-        /// Complete programming page.
+        /// A page of the memory.
         Page => "page",
     }
 }
 
 labels! {
-    /// A bounded setting whose numeric constructor rejected a value.
+    /// A setting whose number is outside its range, in an error.
     SettingName {
-        /// Regular channel number.
+        /// The number of a regular channel.
         MemoryChannel => "memory channel",
-        /// Program-scan pair index.
+        /// The number of a pair of limits for the program scan.
         ProgramScanIndex => "program scan index",
-        /// Memory group number.
+        /// The number of a memory group.
         MemoryGroup => "memory group",
-        /// Weather channel number.
+        /// The number of a weather channel.
         WeatherChannel => "weather channel",
-        /// VFO step segment.
+        /// The number of a frequency range of band B with a step size of its own.
         StepSegment => "step segment",
-        /// Terminal MY callsign index.
+        /// The number of a callsign MY for Terminal Mode.
         TerminalMyCallsignIndex => "Terminal MY callsign index",
-        /// Selected MY callsign entry.
-        MyCallsignSelection => "MY callsign selection",
-        /// RF power level.
+        /// The transmit power.
         PowerLevel => "power level",
-        /// Squelch level.
+        /// The squelch level.
         SquelchLevel => "squelch level",
-        /// AM high-cut setting.
+        /// The highest audio frequency in AM.
         AmHighCut => "AM high cut",
-        /// VOX delay.
+        /// The volume.
+        VolumeLevel => "volume level",
+        /// The VOX delay.
         VoxDelay => "VOX delay",
-        /// VOX gain.
+        /// The VOX gain.
         VoxGain => "VOX gain",
-        /// Backlight control.
+        /// The setting for the light of the panel.
         BacklightControl => "backlight control",
-        /// Single/dual band display.
+        /// Whether the panel shows both bands.
         BandDisplay => "band display",
-        /// My Position selection.
+        /// The position that APRS transmits.
         MyPositionSelection => "my position selection",
-        /// D-STAR MY callsign slot.
+        /// Which of the six callsigns MY for D-STAR it is.
         DstarCallsignSlot => "D-STAR callsign slot",
-        /// Packet data rate.
+        /// The speed of packet data.
         PacketDataRate => "packet data rate",
-        /// Beacon method.
+        /// What makes the radio transmit a beacon.
         BeaconMethod => "beacon method",
-        /// Gregorian clock year.
+        /// The year.
         ClockYear => "clock year",
-        /// Gregorian clock month.
+        /// The month.
         ClockMonth => "clock month",
-        /// Gregorian clock day.
+        /// The day.
         ClockDay => "clock day",
-        /// Clock hour.
+        /// The hour.
         ClockHour => "clock hour",
-        /// Clock minute.
+        /// The minute.
         ClockMinute => "clock minute",
-        /// Clock second.
+        /// The second.
         ClockSecond => "clock second",
-        /// VFO/memory/DR tuning mode.
+        /// The tuning mode: VFO, Memory, CALL or DR.
         TuningMode => "tuning mode",
-        /// Repeater shift direction.
+        /// The direction of the shift.
         ShiftDirection => "shift direction",
-        /// Physical memory-table index.
+        /// The place of a channel in the memory.
         PhysicalChannel => "physical channel",
-        /// Stored route field.
+        /// The number for the D-STAR route of a stored channel.
         RouteField => "route field",
-        /// Stored band code.
+        /// The band code of a stored channel.
         BandCode => "band code",
-        /// Stored scan lockout flag.
+        /// The flag for scan lockout.
         ScanLockout => "scan lockout flag",
-        /// Tone table index.
+        /// The number of a tone.
         ToneCode => "tone code",
-        /// DCS table index.
+        /// The number of a DCS code.
         DcsCode => "DCS code",
-        /// Cross-tone field.
+        /// The kind of cross tone.
         CrossTone => "cross tone field",
-        /// Digital squelch selection.
+        /// The kind of digital squelch.
         DigitalSquelch => "digital squelch",
-        /// Digital code.
+        /// The digital code.
         DigitalCode => "digital code",
-        /// Coordinate minute component.
+        /// The minutes of a position.
         PositionMinutes => "position minutes",
-        /// Coordinate fractional minute component.
+        /// The fraction of the minutes of a position.
         PositionMinuteFraction => "position minute fraction",
-        /// Latitude degree component.
+        /// The degrees of a latitude.
         LatitudeDegrees => "latitude degrees",
-        /// Longitude degree component.
+        /// The degrees of a longitude.
         LongitudeDegrees => "longitude degrees",
     }
 }
 
 labels! {
-    /// The exchange stage awaiting a programming acknowledgement.
+    /// What the radio confirms in programming mode, in an error.
     AckStage {
-        /// End of programming mode.
+        /// The end of programming mode.
         Exit => "MCP exit",
-        /// Completion of a page read.
+        /// A page that was read.
         PageRead => "MCP page read",
-        /// Completion of a page write.
+        /// A page that was written.
         PageWrite => "MCP page write",
-        /// Completion of a guarded fixed-text page write.
+        /// A page that was filled with one byte.
+        PageFill => "MCP page fill",
+        /// A page that was written for a [text field](crate::radio::text_field_update).
         TextFieldWrite => "text field page write",
     }
 }
 
-/// A bounded I/O operation whose deadline elapsed.
+/// What took too long, in an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TimeoutOperation {
-    /// A known CAT command's complete reply allowance.
+    /// The reply to a command.
     Command(CommandName),
-    /// Writing a complete transport buffer.
+    /// Sending bytes.
     SerialWrite,
-    /// Programming-mode entry reply.
+    /// The reply to the command that begins programming mode.
     ProgrammingEntry,
-    /// A five-byte programming response header.
+    /// The first five bytes of the answer with a page.
     McpReadHeader,
-    /// A programming page payload.
+    /// The bytes of a page.
     McpPageData,
-    /// One uniform-fill byte.
+    /// The one byte that stands for a whole page.
     McpFillByte,
-    /// A programming acknowledgement.
+    /// The byte that confirms something.
     Acknowledgement(AckStage),
 }
 
@@ -365,62 +379,68 @@ impl std::fmt::Display for TimeoutOperation {
 }
 
 labels! {
-    /// A programming operation whose partial progress is retained on failure.
+    /// What was written when it failed, in an error.
     McpWriteOperation {
-        /// Whole-page guarded compare-and-exchange.
+        /// Pages, by
+        /// [`McpSession::compare_exchange_pages`](crate::radio::McpSession::compare_exchange_pages)
+        /// or one of its forms for a plan.
         CompareExchange => "page compare-and-exchange",
     }
 }
 
-/// A rejected field's original parser error or fixed grammar rule.
+impl super::ProtocolError {
+    /// Whether the radio refused a request in programming mode with
+    /// [`NAK`](crate::protocol::mcp::NAK).
+    #[must_use]
+    pub const fn is_nak(&self) -> bool {
+        matches!(self, Self::MissingAck { byte, .. } if *byte == crate::protocol::mcp::NAK)
+    }
+}
+
+/// What is wrong with a value in a reply.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ReplyFieldError {
-    /// An unsigned integer parser rejected the field.
+    /// It is no number, or one that is too large.
     #[error("{0}")]
     Integer(#[from] std::num::ParseIntError),
-    /// A model value rejected the parsed field.
+    /// Its type does not take it.
     #[error("{0}")]
     Validation(#[from] super::ValidationError),
-    /// The decimal spelling had a sign or unnecessary leading zero.
+    /// It is a number with a sign or with leading zeros.
     #[error("noncanonical decimal value {value:?}")]
     NoncanonicalDecimal {
-        /// Rejected text.
+        /// The text.
         value: String,
     },
-    /// A fixed-width decimal had another width or a nondigit byte.
+    /// It is not a number with the right count of digits.
     #[error("expected exactly {width} decimal digits, got {value:?}")]
     DecimalWidth {
-        /// Required byte count.
+        /// How many digits it must have.
         width: usize,
-        /// Rejected text.
+        /// The text.
         value: String,
     },
-    /// A boolean field was neither `0` nor `1`.
+    /// It is neither `0` nor `1`.
     #[error("expected 0 or 1, got {value:?}")]
     Boolean {
-        /// Rejected text.
+        /// The text.
         value: String,
     },
-    /// The AM filter selector was not the supported index `0`.
+    /// The first value of `SH` is not `0`.
     #[error("expected filter index 0, got {value:?}")]
     FilterIndex {
-        /// Rejected text.
+        /// The text.
         value: String,
     },
-    /// A bare acknowledgement carried a payload.
+    /// The reply has a value, but this command has none.
     #[error("expected a bare acknowledgement, got {value:?}")]
     UnexpectedPayload {
-        /// Rejected complete payload.
+        /// The value.
         value: String,
     },
-    /// A `TX` acknowledgement did not contain `1`.
-    #[error("expected transmitter acknowledgement 1, got {value:?}")]
-    TransmitPayload {
-        /// Rejected complete payload.
-        value: String,
-    },
-    /// The transmit component and split flag describe different storage forms.
+    /// A channel has the flag for split and an offset, or a transmit frequency
+    /// without the flag.
     #[error("transmit field and split flag disagree")]
     SplitConflict,
 }

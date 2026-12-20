@@ -1,8 +1,23 @@
-//! Validated value types with no I/O.
+//! The values of the radio: frequencies, modes, levels, callsigns, channels.
+//!
+//! A value that the radio cannot have is refused when it is made:
+//!
+//! ```
+//! use kenwood_tmd750::types::{Frequency, SquelchLevel};
+//!
+//! let frequency = Frequency::from_mhz_str("146.520")?;
+//! assert_eq!(frequency.to_string(), "146.520000 MHz");
+//! assert!(SquelchLevel::new(32).is_err());
+//! # Ok::<(), kenwood_tmd750::ValidationError>(())
+//! ```
+//!
+//! Some types have a variant `Unnamed`. It holds what the radio reports and
+//! this crate has no name for.
+//!
+//! What these types say about the radio holds for firmware 1.02.
 
 pub use address::{
-    Address, IMAGE_LENGTH, IMAGE_LENGTH_U32, PAGE_SIZE, PAGE_SIZE_U32, Page, Region, SLOT_COUNT,
-    SLOT_STRIDE, SlotIndex,
+    Address, IMAGE_LENGTH, IMAGE_LENGTH_U32, PAGE_SIZE, PAGE_SIZE_U32, Page, Region,
 };
 pub use channel::{CHANNEL_FIELD_COUNT, CatChannelRecord, CatMemoryChannelRecord};
 pub use coordinate::{Coordinate, Latitude, LatitudeHemisphere, Longitude, LongitudeHemisphere};
@@ -11,26 +26,26 @@ pub use identity::{FirmwareIdentity, RadioModel, RadioType};
 pub use mode::{
     Band, DvGatewayMode, OperatingMode, SelectableMode, UnnamedDvGatewayMode, UnnamedOperatingMode,
 };
+pub use profile::{PROFILE_STRIDE, Profile, UnknownProfile};
 pub use settings::{
     AmHighCut, AprsCallsign, BacklightControl, BandDisplay, BeaconMethod, ClockComponents,
     DstarCallsignEntry, DstarCallsignText, DstarSlot, GpsSettings, MyPositionSelection,
     NmeaSentence, NmeaSentenceIter, NmeaSentences, PacketDataRate, PowerLevel, RealTimeClock,
-    SMeterReading, SelectableTncMode, SerialInformation, SquelchLevel, TncMode, TncState,
-    UnnamedTncMode, UnnamedVoxMode, VoxDelay, VoxGain, VoxMode,
+    ResetKind, SMeterReading, SelectableTncMode, SelectableVoxMode, SerialInformation,
+    SquelchLevel, TncMode, TncState, UnnamedTncMode, UnnamedVoxMode, VolumeLevel, VoxDelay,
+    VoxGain, VoxMode,
 };
 pub use signaling::{
-    CrossToneField, DCS_CODES, DcsCode, DigitalCode, DigitalSquelch, TONE_FREQUENCIES_DECIHERTZ,
-    ToneCode, ToneMode, UrCallsign,
+    CrossTone, CrossToneField, DcsCode, DigitalCode, DigitalSquelch, ToneCode, ToneMode, UrCallsign,
 };
 pub use stored::{
-    BandCode, CHANNEL_DATA_OFFSET, CHANNEL_FLAGS_OFFSET, CHANNEL_NAME_SIZE, CHANNEL_NAMES_OFFSET,
-    CHANNEL_RECORD_SIZE, CHANNELS_PER_PAGE, ChannelModeBits, ChannelName, EMPTY_CHANNEL_RECORD,
+    BandCode, CHANNEL_NAME_SIZE, CHANNEL_RECORD_SIZE, ChannelModeBits, ChannelName,
     FLAG_RECORD_SIZE, PHYSICAL_CHANNEL_COUNT, PhysicalChannel, RouteField, StoredCallsign,
     StoredChannel, StoredChannelEntry, StoredChannelFlag, StoredMode,
 };
 pub use tuning::{
     BandControl, CurrentMemorySelector, MemoryChannelAddress, ProgramScanIndex, RegularChannel,
-    ShiftDirection, TuningMode,
+    ShiftDirection, TuningMode, UnnamedChannel, WeatherChannel,
 };
 
 pub mod address;
@@ -39,6 +54,7 @@ pub mod coordinate;
 pub mod frequency;
 pub mod identity;
 pub mod mode;
+pub mod profile;
 pub mod settings;
 pub mod signaling;
 pub mod stored;

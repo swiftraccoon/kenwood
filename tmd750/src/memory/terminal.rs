@@ -1,36 +1,32 @@
-//! Offline interpretation of the settings relevant to Reflector Terminal mode.
-//!
-//! This adapter performs no I/O and produces no patch. Every value and finding
-//! describes the supplied image bytes; the radio's current state is never
-//! consulted.
+//! The settings of Reflector Terminal Mode.
 
 use std::fmt;
 
-use super::{FieldDescriptor, MemoryImage, menu_field};
-use crate::error::{SchemaError, SettingName};
-use crate::types::SlotIndex;
+use checked_newtype::checked_integer_traits;
+
+use super::{Configuration, FieldDescriptor, menu_field};
+use crate::error::{SchemaError, SettingName, ValidationError};
+use crate::types::{Profile, Region};
 use kenwood_schema::{CodecSpec, DecodedFieldValue, FieldCodec, StringEncoding};
 
 #[cfg(test)]
 #[path = "terminal_tests.rs"]
 mod tests;
 
-// The image-format marker is not a menu setting and has no generated menu entry.
+/// The format of the memory. It is no setting, so the registry does not have
+/// it.
 const FORMAT: FieldDescriptor = FieldDescriptor::new(
     "format.Version",
     10,
-    match FieldCodec::new(CodecSpec::Byte { min: 0, max: 0 }) {
-        Ok(codec) => codec,
-        Err(_) => unreachable!(),
-    },
+    FieldCodec::constant(CodecSpec::Byte { min: 0, max: 0 }),
 );
 
-/// USB connector requested for an offline Reflector Terminal comparison.
+/// A USB port of the radio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalUsbRoute {
-    /// Main-unit USB connector.
+    /// The one of the main unit.
     MainUnit,
-    /// Control-panel USB connector.
+    /// The one of the panel.
     ControlPanel,
 }
 
@@ -43,12 +39,12 @@ impl fmt::Display for TerminalUsbRoute {
     }
 }
 
-/// Captured Menu 980 USB function.
+/// What the radio is to a computer on USB (Menu 980).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalUsbFunction {
-    /// Virtual serial interface; USB audio is available on the main unit only.
+    /// A serial port. The one of the main unit has audio, too.
     ComAndAudio,
-    /// Mass-storage function, not the serial interface requested here.
+    /// A drive with the files of the microSD card.
     MassStorage,
 }
 
@@ -61,14 +57,14 @@ impl fmt::Display for TerminalUsbFunction {
     }
 }
 
-/// Captured Menu 986 DV Gateway interface.
+/// The port that a computer uses in Terminal Mode (Menu 986).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalGatewayRoute {
-    /// Main-unit USB connector.
+    /// The USB port of the main unit.
     MainUnit,
-    /// Control-panel USB connector.
+    /// The USB port of the panel.
     ControlPanel,
-    /// Bluetooth interface.
+    /// Bluetooth.
     Bluetooth,
 }
 
@@ -92,14 +88,14 @@ impl fmt::Display for TerminalGatewayRoute {
     }
 }
 
-/// Captured Menu 650 DV Gateway mode.
+/// Whether DV Gateway is on (Menu 650).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalGatewayMode {
-    /// DV Gateway was stored as Off.
+    /// It is off.
     Off,
-    /// DV Gateway was stored as Direct Mode.
+    /// Direct Mode is on.
     Direct,
-    /// DV Gateway was stored as Terminal Mode.
+    /// Terminal Mode is on.
     Terminal,
 }
 
@@ -113,12 +109,12 @@ impl fmt::Display for TerminalGatewayMode {
     }
 }
 
-/// Captured Menu 670 Terminal subtype.
+/// What Terminal Mode works with (Menu 670).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalMode {
-    /// Reflector Terminal mode.
+    /// A reflector.
     Reflector,
-    /// Repeater Terminal mode.
+    /// A repeater.
     Repeater,
 }
 
@@ -131,35 +127,35 @@ impl fmt::Display for TerminalMode {
     }
 }
 
-/// Index within one PM slot's six Menu 651 MY entries, not a PM slot index.
+/// Which of the six own callsigns for DV Gateway is selected (Menu 651),
+/// counted from 0. It is displayed as the radio counts, from 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TerminalMyCallsignIndex(u8);
 
-integer_formats!(TerminalMyCallsignIndex, index);
+checked_integer_traits!(TerminalMyCallsignIndex, u8, index, ValidationError);
 
-impl TryFrom<u8> for TerminalMyCallsignIndex {
-    type Error = crate::ValidationError;
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        if value < 6 {
-            Ok(Self(value))
+impl TerminalMyCallsignIndex {
+    /// The number of the last one.
+    pub const MAX: u8 = 5;
+
+    /// The callsign with this number, counted from 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::SettingOutOfRange`] above [`Self::MAX`].
+    pub const fn new(index: u8) -> Result<Self, ValidationError> {
+        if index <= Self::MAX {
+            Ok(Self(index))
         } else {
-            Err(crate::ValidationError::SettingOutOfRange {
+            Err(ValidationError::SettingOutOfRange {
                 setting: SettingName::TerminalMyCallsignIndex,
-                value: u64::from(value),
-                max: 5,
+                value: index as u64,
+                max: Self::MAX as u64,
             })
         }
     }
-}
 
-impl From<TerminalMyCallsignIndex> for u8 {
-    fn from(value: TerminalMyCallsignIndex) -> Self {
-        value.index()
-    }
-}
-
-impl TerminalMyCallsignIndex {
-    /// Zero-based index, always in `0..6`.
+    /// The number, counted from 0.
     #[must_use]
     pub const fn index(self) -> u8 {
         self.0
@@ -172,22 +168,28 @@ impl fmt::Display for TerminalMyCallsignIndex {
     }
 }
 
-/// A stored setting that blocks Reflector Terminal use or warrants review.
+/// A setting that stands in the way of Reflector Terminal Mode, or may do so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalFinding {
-    /// The selected MY entry is empty or contains only spaces.
+    /// The selected own callsign (Menu 651) is empty, or has only spaces.
     MissingMyCallsign,
-    /// The MY entry lacks the manual's recommended eighth-position letter.
+    /// The selected own callsign does not have a letter other than G, I and S in
+    /// the eighth place, as the radio's manual recommends.
     MyCallsignSuffixNeedsReview,
-    /// The stored gateway route differs from the requested USB connector.
+    /// The gateway callsign (Menu 660) is empty, or has only spaces.
+    MissingGatewayCallsign,
+    /// The gateway repeater server (Menu 661) is empty, or has only spaces.
+    MissingGatewayRepeaterServer,
+    /// The computer would have to use another port (Menu 986) than the one that
+    /// was asked for.
     RouteMismatch,
-    /// Menu 980 selects mass storage instead of serial communication.
+    /// The radio is a drive on USB, not a serial port (Menu 980).
     MassStorage,
-    /// Menu 670 selects Repeater instead of Reflector Terminal.
+    /// Terminal Mode works with a repeater, not with a reflector (Menu 670).
     WrongTerminalMode,
-    /// The requested PM slot was not the captured active PM selection.
-    DifferentCapturedActivePm,
-    /// Menu 650 was captured as Direct or Terminal, not Off.
+    /// Another profile was in use.
+    ProfileNotInUse,
+    /// Direct Mode or Terminal Mode was on already (Menu 650).
     GatewayAlreadyActive,
 }
 
@@ -198,10 +200,12 @@ impl fmt::Display for TerminalFinding {
             Self::MyCallsignSuffixNeedsReview => {
                 "Menu 651 MY callsign suffix needs operator review"
             }
+            Self::MissingGatewayCallsign => "Menu 660 Gateway callsign is empty",
+            Self::MissingGatewayRepeaterServer => "Menu 661 Gateway repeater server is empty",
             Self::RouteMismatch => "Menu 986 differs from the requested USB connector",
             Self::MassStorage => "Menu 980 selects Mass Storage, not serial communication",
             Self::WrongTerminalMode => "Menu 670 selects Repeater, not Reflector Terminal",
-            Self::DifferentCapturedActivePm => "requested PM differs from captured active PM",
+            Self::ProfileNotInUse => "the requested profile was not the one in use",
             Self::GatewayAlreadyActive => {
                 "Menu 650 was captured as active; current mode is unknown"
             }
@@ -209,57 +213,87 @@ impl fmt::Display for TerminalFinding {
     }
 }
 
-/// Typed interpretation of historical Reflector Terminal settings.
+/// The settings of Reflector Terminal Mode in a profile, and what stands in
+/// the way of using it.
 ///
-/// The caller supplies image coverage. For sparse captures, cover every
-/// [`Self::required_fields`] descriptor with actual captured bytes before
-/// constructing a dense image; a filled gap decodes as though it had been
-/// read.
+/// ```
+/// use kenwood_tmd750::Profile;
+/// use kenwood_tmd750::memory::{
+///     Configuration, ReflectorTerminalPreflight, TerminalPreflightError, TerminalUsbRoute,
+/// };
+///
+/// fn print_problems(memory: &Configuration) -> Result<(), TerminalPreflightError> {
+///     let port = TerminalUsbRoute::MainUnit;
+///     let settings = ReflectorTerminalPreflight::read(memory, Profile::PmOff, port)?;
+///     for finding in &settings.findings {
+///         println!("{finding}");
+///     }
+///     Ok(())
+/// }
+/// ```
+///
+/// [`TerminalLifecycle`](crate::TerminalLifecycle) turns the mode on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReflectorTerminalPreflight {
-    /// Requested zero-based PM slot: 0 is PM Off; 1–5 are PM 1–5.
-    pub slot: SlotIndex,
-    /// Active PM selection read from the image.
-    pub captured_active_slot: SlotIndex,
-    /// Requested connector used only for the offline comparison.
+    /// The profile whose settings these are.
+    pub profile: Profile,
+    /// The profile that was in use.
+    pub active_profile: Profile,
+    /// The USB port that was asked for.
     pub desired_route: TerminalUsbRoute,
-    /// Supported image format marker; successful decoding always returns zero.
+    /// The format of the memory. It is 0, the only one that is known.
     pub format_version: u8,
-    /// Captured Menu 980 value in the requested PM slot.
+    /// What the radio is to a computer on USB (Menu 980).
     pub usb_function: TerminalUsbFunction,
-    /// Captured Menu 986 value in the requested PM slot.
+    /// The port that a computer uses (Menu 986).
     pub gateway_route: TerminalGatewayRoute,
-    /// Captured Menu 650 value.
+    /// Whether DV Gateway was on (Menu 650).
     pub gateway_mode: TerminalGatewayMode,
-    /// Captured Menu 670 value in the requested PM slot.
+    /// What Terminal Mode works with (Menu 670).
     pub terminal_mode: TerminalMode,
-    /// Index within the requested PM slot's six MY entries, not a PM slot index.
+    /// Which of the six own callsigns is selected (Menu 651).
     pub selected_my_callsign: TerminalMyCallsignIndex,
-    /// Selected MY text, preserving spaces and removing trailing NUL padding only.
+    /// That callsign, with its spaces.
     pub my_callsign: String,
-    /// Captured Menu 671 text; no route value is substituted automatically.
+    /// The first repeater callsign (Menu 671), with its spaces.
     pub rpt1: String,
-    /// Captured Menu 672 text; no route value is substituted automatically.
+    /// The second repeater callsign (Menu 672), with its spaces.
     pub rpt2: String,
-    /// Findings in the fixed order of the checks that produce them.
+    /// The gateway callsign (Menu 660), with its spaces.
+    pub gateway_callsign: String,
+    /// The gateway repeater server (Menu 661).
+    pub gateway_repeater_server: String,
+    /// What stands in the way, in the order of [`TerminalFinding`].
     pub findings: Vec<TerminalFinding>,
 }
 
 impl ReflectorTerminalPreflight {
-    /// Every descriptor required to interpret any selected MY entry.
-    ///
-    /// Includes all six MY strings because their selector is itself captured
-    /// data. Resolve each descriptor with `Some(slot)`; the global format and PM
-    /// selector are unchanged by that argument. Memo fields are not read.
+    /// Where the settings of `profile` are in the memory.
+    #[must_use]
+    pub fn regions(profile: Profile) -> Vec<Region> {
+        let fields = Self::required_fields()
+            .unwrap_or_else(|_| unreachable!("the registry holds each of the settings"));
+        let regions = fields.iter().map(|field| field.region(Some(profile)));
+        regions
+            .map(|region| region.unwrap_or_else(|_| unreachable!("a field is in the memory")))
+            .collect()
+    }
+
+    /// The fields that [`Self::read`] needs. All six own callsigns are among
+    /// them, because any of them can be selected.
     ///
     /// # Errors
     ///
-    /// Returns an error if a required generated field is missing or its storage
-    /// shape no longer matches this adapter. All menu addresses come from the
-    /// generated registry; only the non-menu image-format marker is separate.
+    /// Returns [`TerminalPreflightError::RegistryField`] if the registry does
+    /// not have a field in the form that is expected.
     pub fn required_fields() -> Result<Vec<&'static FieldDescriptor>, TerminalPreflightError> {
         let mut result = vec![&FORMAT];
-        for field in Field::SCALARS.into_iter().chain([Field::Rpt1, Field::Rpt2]) {
+        for field in Field::SCALARS.into_iter().chain([
+            Field::Rpt1,
+            Field::Rpt2,
+            Field::GatewayCallsign,
+            Field::GatewayRepeaterServer,
+        ]) {
             result.push(field.descriptor()?);
         }
         for index in 0..6 {
@@ -268,60 +302,67 @@ impl ReflectorTerminalPreflight {
         Ok(result)
     }
 
-    /// Interpret the Terminal settings of `slot` and compare them with
-    /// `desired_route`.
+    /// Read the settings of `profile`, and find what does not go with a computer
+    /// at `desired_route`.
     ///
     /// # Errors
     ///
-    /// Rejects an unknown image format or scalar, a changed registry shape,
-    /// invalid UTF-8, or unsupported text spelling.
+    /// Returns [`TerminalPreflightError::FieldDecode`] for a setting that was
+    /// not read, [`TerminalPreflightError::UnsupportedFormatVersion`] for a
+    /// memory of another format, [`TerminalPreflightError::UnknownScalar`] for a
+    /// number that stands for no choice, and
+    /// [`TerminalPreflightError::InvalidUtf8`] or
+    /// [`TerminalPreflightError::UnsafeText`] for a text that the radio would
+    /// not take.
     pub fn read(
-        image: &MemoryImage,
-        slot: SlotIndex,
+        memory: &Configuration,
+        profile: Profile,
         desired_route: TerminalUsbRoute,
     ) -> Result<Self, TerminalPreflightError> {
-        let format_version = read_byte(&FORMAT, "image format", image, slot)?;
+        let format_version = read_byte(&FORMAT, "the memory format", memory, profile)?;
         if format_version != 0 {
             return Err(TerminalPreflightError::UnsupportedFormatVersion {
                 actual: format_version,
             });
         }
-        let active = Field::ActivePm.byte(image, slot)?;
-        let captured_active_slot =
-            SlotIndex::new(active).map_err(|_| Field::ActivePm.unknown(active))?;
-        let usb_function = match Field::UsbFunction.byte(image, slot)? {
+        let active = Field::ActivePm.byte(memory, profile)?;
+        let active_profile =
+            Profile::try_from(active).map_err(|_| Field::ActivePm.unknown(active))?;
+        let usb_function = match Field::UsbFunction.byte(memory, profile)? {
             0 => TerminalUsbFunction::ComAndAudio,
             1 => TerminalUsbFunction::MassStorage,
             value => return Err(Field::UsbFunction.unknown(value)),
         };
-        let gateway_route = match Field::GatewayRoute.byte(image, slot)? {
+        let gateway_route = match Field::GatewayRoute.byte(memory, profile)? {
             0 => TerminalGatewayRoute::MainUnit,
             1 => TerminalGatewayRoute::ControlPanel,
             2 => TerminalGatewayRoute::Bluetooth,
             value => return Err(Field::GatewayRoute.unknown(value)),
         };
-        let gateway_mode = match Field::GatewayMode.byte(image, slot)? {
+        let gateway_mode = match Field::GatewayMode.byte(memory, profile)? {
             0 => TerminalGatewayMode::Off,
             1 => TerminalGatewayMode::Direct,
             2 => TerminalGatewayMode::Terminal,
             value => return Err(Field::GatewayMode.unknown(value)),
         };
-        let terminal_mode = match Field::TerminalMode.byte(image, slot)? {
+        let terminal_mode = match Field::TerminalMode.byte(memory, profile)? {
             0 => TerminalMode::Reflector,
             1 => TerminalMode::Repeater,
             value => return Err(Field::TerminalMode.unknown(value)),
         };
-        let index = Field::MySelection.byte(image, slot)?;
+        let index = Field::MySelection.byte(memory, profile)?;
         if index >= 6 {
             return Err(Field::MySelection.unknown(index));
         }
         let selected_my_callsign = TerminalMyCallsignIndex(index);
-        let my_callsign = Field::MyCallsign(index).text(image, slot)?;
-        let rpt1 = Field::Rpt1.text(image, slot)?;
-        let rpt2 = Field::Rpt2.text(image, slot)?;
+        let my_callsign = Field::MyCallsign(index).text(memory, profile)?;
+        let rpt1 = Field::Rpt1.text(memory, profile)?;
+        let rpt2 = Field::Rpt2.text(memory, profile)?;
+        let gateway_callsign = Field::GatewayCallsign.text(memory, profile)?;
+        let gateway_repeater_server = Field::GatewayRepeaterServer.text(memory, profile)?;
         let mut result = Self {
-            slot,
-            captured_active_slot,
+            profile,
+            active_profile,
             desired_route,
             format_version,
             usb_function,
@@ -332,6 +373,8 @@ impl ReflectorTerminalPreflight {
             my_callsign,
             rpt1,
             rpt2,
+            gateway_callsign,
+            gateway_repeater_server,
             findings: Vec::new(),
         };
         result.findings = result.compare();
@@ -347,6 +390,16 @@ impl ReflectorTerminalPreflight {
         }) {
             findings.push(TerminalFinding::MyCallsignSuffixNeedsReview);
         }
+        if self.gateway_callsign.bytes().all(|byte| byte == b' ') {
+            findings.push(TerminalFinding::MissingGatewayCallsign);
+        }
+        if self
+            .gateway_repeater_server
+            .bytes()
+            .all(|byte| byte == b' ')
+        {
+            findings.push(TerminalFinding::MissingGatewayRepeaterServer);
+        }
         if !self.gateway_route.matches(self.desired_route) {
             findings.push(TerminalFinding::RouteMismatch);
         }
@@ -356,8 +409,8 @@ impl ReflectorTerminalPreflight {
         if self.terminal_mode != TerminalMode::Reflector {
             findings.push(TerminalFinding::WrongTerminalMode);
         }
-        if self.slot != self.captured_active_slot {
-            findings.push(TerminalFinding::DifferentCapturedActivePm);
+        if self.profile != self.active_profile {
+            findings.push(TerminalFinding::ProfileNotInUse);
         }
         if self.gateway_mode != TerminalGatewayMode::Off {
             findings.push(TerminalFinding::GatewayAlreadyActive);
@@ -366,57 +419,57 @@ impl ReflectorTerminalPreflight {
     }
 }
 
-/// Failure to interpret historical Terminal settings.
+/// Why the settings of Reflector Terminal Mode cannot be read.
 ///
-/// [`fmt::Display`] uses menu labels; the underlying schema error stays
-/// available through [`std::error::Error::source`].
+/// `field` is the number and name of the menu. The name in the registry is in
+/// the [source](std::error::Error::source).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum TerminalPreflightError {
-    /// The image-format marker is not the supported zero value.
-    #[error("unsupported captured image format {actual}")]
+    /// The memory has a format that this crate does not know.
+    #[error("the memory has the unknown format {actual}")]
     UnsupportedFormatVersion {
-        /// Exact captured byte.
+        /// The format.
         actual: u8,
     },
-    /// A menu selector has no supported typed interpretation.
-    #[error("{field} has unknown captured value {value}")]
+    /// The stored number stands for no choice of the menu.
+    #[error("{field} has the unknown value {value}")]
     UnknownScalar {
-        /// Stable menu or PM label, not an internal member name.
+        /// The setting.
         field: &'static str,
-        /// Exact captured byte, preserved without normalization.
+        /// The number.
         value: u8,
     },
-    /// A required generated field is absent or changed storage shape.
+    /// The registry does not have the field in the form that is expected.
     #[error("{field} does not have a supported registry descriptor")]
     RegistryField {
-        /// Stable menu or PM label.
+        /// The setting.
         field: &'static str,
     },
-    /// A descriptor could not be addressed or decoded.
-    #[error("{field} could not be decoded from the supplied image")]
+    /// The setting was not read.
+    #[error("{field} could not be read")]
     FieldDecode {
-        /// Stable menu or PM label.
+        /// The setting.
         field: &'static str,
-        /// Original address or codec error.
+        /// Which bytes are missing.
         #[source]
         source: SchemaError,
     },
-    /// Stored text is not valid UTF-8.
+    /// The stored text is not UTF-8.
     #[error("{field} contains invalid UTF-8")]
     InvalidUtf8 {
-        /// Stable menu label.
+        /// The setting.
         field: &'static str,
-        /// Exact decoding failure.
+        /// What is wrong with the bytes.
         #[source]
         source: std::str::Utf8Error,
     },
-    /// Text contains something other than uppercase ASCII, digits, or spaces.
+    /// The stored text has a character that the setting does not take.
     #[error("{field} contains unsupported character {character:?}")]
     UnsafeText {
-        /// Stable menu label.
+        /// The setting.
         field: &'static str,
-        /// Exact rejected character; no replacement decoding is performed.
+        /// The character.
         character: char,
     },
 }
@@ -432,6 +485,8 @@ enum Field {
     MyCallsign(u8),
     Rpt1,
     Rpt2,
+    GatewayCallsign,
+    GatewayRepeaterServer,
 }
 
 impl Field {
@@ -446,7 +501,7 @@ impl Field {
 
     const fn label(self) -> &'static str {
         match self {
-            Self::ActivePm => "captured active PM",
+            Self::ActivePm => "the profile in use",
             Self::UsbFunction => "Menu 980 USB function",
             Self::GatewayRoute => "Menu 986 DV Gateway interface",
             Self::GatewayMode => "Menu 650 DV Gateway mode",
@@ -455,6 +510,8 @@ impl Field {
             Self::MyCallsign(_) => "Menu 651 MY callsign",
             Self::Rpt1 => "Menu 671 RPT1",
             Self::Rpt2 => "Menu 672 RPT2",
+            Self::GatewayCallsign => "Menu 660 Gateway callsign",
+            Self::GatewayRepeaterServer => "Menu 661 Gateway repeater server",
         }
     }
 
@@ -475,12 +532,14 @@ impl Field {
             Self::MyCallsign(value) => return Err(Self::MySelection.unknown(value)),
             Self::Rpt1 => "dv.RPT1DvGateway",
             Self::Rpt2 => "dv.RPT2DvGateway",
+            Self::GatewayCallsign => "dv.GatewayCallsign",
+            Self::GatewayRepeaterServer => "dv.GatewayRepeaterServer",
         };
         let field = menu_field(name).ok_or_else(|| self.registry_error())?;
         let descriptor = &field.descriptor;
-        let expected_slot = !matches!(self, Self::ActivePm);
+        let expected_per_profile = !matches!(self, Self::ActivePm);
         let expected_codec = match self {
-            Self::MyCallsign(_) | Self::Rpt1 | Self::Rpt2 => matches!(
+            Self::MyCallsign(_) | Self::Rpt1 | Self::Rpt2 | Self::GatewayCallsign => matches!(
                 descriptor.codec.spec(),
                 CodecSpec::FixedString {
                     len: 8,
@@ -488,9 +547,17 @@ impl Field {
                     padding: 0,
                 }
             ),
+            Self::GatewayRepeaterServer => matches!(
+                descriptor.codec.spec(),
+                CodecSpec::FixedString {
+                    len: 64,
+                    encoding: StringEncoding::Utf8,
+                    padding: 0,
+                }
+            ),
             _ => matches!(descriptor.codec.spec(), CodecSpec::Byte { .. }),
         };
-        if field.is_blob || descriptor.is_per_slot() != expected_slot || !expected_codec {
+        if field.is_blob || descriptor.is_per_profile() != expected_per_profile || !expected_codec {
             return Err(self.registry_error());
         }
         Ok(descriptor)
@@ -509,30 +576,26 @@ impl Field {
         }
     }
 
-    fn byte(self, image: &MemoryImage, slot: SlotIndex) -> Result<u8, TerminalPreflightError> {
-        read_byte(self.descriptor()?, self.label(), image, slot)
+    fn byte(self, memory: &Configuration, profile: Profile) -> Result<u8, TerminalPreflightError> {
+        read_byte(self.descriptor()?, self.label(), memory, profile)
     }
 
-    fn text(self, image: &MemoryImage, slot: SlotIndex) -> Result<String, TerminalPreflightError> {
+    fn text(
+        self,
+        memory: &Configuration,
+        profile: Profile,
+    ) -> Result<String, TerminalPreflightError> {
         let descriptor = self.descriptor()?;
-        let address = descriptor.address(Some(slot)).map_err(|source| {
-            TerminalPreflightError::FieldDecode {
+        let bytes = descriptor
+            .region(Some(profile))
+            .and_then(|region| {
+                memory
+                    .bytes(region)
+                    .map_err(|source| descriptor.not_read(source))
+            })
+            .map_err(|source| TerminalPreflightError::FieldDecode {
                 field: self.label(),
                 source,
-            }
-        })?;
-        let start = address.as_usize();
-        let bytes = image
-            .as_bytes()
-            .get(start..start + descriptor.codec.encoded_len())
-            .ok_or_else(|| TerminalPreflightError::FieldDecode {
-                field: self.label(),
-                source: SchemaError::OutOfBounds {
-                    field: descriptor.name,
-                    address: u64::from(address.as_u32()),
-                    len: descriptor.codec.encoded_len(),
-                    image_length: image.as_bytes().len(),
-                },
             })?;
         let end = bytes
             .iter()
@@ -545,9 +608,7 @@ impl Field {
                 source,
             }
         })?;
-        if let Some(character) = text.chars().find(|character| {
-            !character.is_ascii_uppercase() && !character.is_ascii_digit() && *character != ' '
-        }) {
+        if let Some(character) = text.chars().find(|character| !self.accepts(*character)) {
             return Err(TerminalPreflightError::UnsafeText {
                 field: self.label(),
                 character,
@@ -555,15 +616,22 @@ impl Field {
         }
         Ok(text.to_owned())
     }
+
+    const fn accepts(self, character: char) -> bool {
+        match self {
+            Self::GatewayRepeaterServer => character.is_ascii_graphic() || character == ' ',
+            _ => character.is_ascii_uppercase() || character.is_ascii_digit() || character == ' ',
+        }
+    }
 }
 
 fn read_byte(
     descriptor: &FieldDescriptor,
     label: &'static str,
-    image: &MemoryImage,
-    slot: SlotIndex,
+    memory: &Configuration,
+    profile: Profile,
 ) -> Result<u8, TerminalPreflightError> {
-    let value = image.slot(slot).read(descriptor).map_err(|source| {
+    let value = memory.field(descriptor, Some(profile)).map_err(|source| {
         TerminalPreflightError::FieldDecode {
             field: label,
             source,

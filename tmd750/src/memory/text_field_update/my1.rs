@@ -1,15 +1,16 @@
-//! The MY1 callsign of PM Off: eight NUL-padded bytes in the DV Gateway page,
-//! guarded by the PM control page, stored and observed Gateway Off, and MY1
-//! selected.
+//! The first own callsign for DV Gateway in PM Off: eight bytes, filled up with
+//! zeros.
+
+use checked_newtype::checked_string_traits;
 
 use super::{
     GuardKind, GuardPolicy, PmOffGatewayGuards as Guards, TextField, TextFieldUpdate,
     TextFieldUpdateError, TextValue, check_identity, complete_page, replace_field, sealed,
 };
-use crate::memory::{FieldDescriptor, MenuField, SLOT_TERM, menu_field};
+use crate::memory::{FieldDescriptor, MenuField, menu_field};
 use crate::protocol::mcp::regions::writable_page_for;
 use crate::radio::Identity;
-use crate::types::{DvGatewayMode, PAGE_SIZE, Page, SlotIndex};
+use crate::types::{DvGatewayMode, PAGE_SIZE, PROFILE_STRIDE, Page, Profile};
 use kenwood_schema::{CodecSpec, FieldCodec, FieldValue, StringEncoding};
 
 #[cfg(test)]
@@ -23,21 +24,21 @@ const TARGET_ADDRESS: u32 = 331_776;
 const CONTROL_ADDRESS: u32 = 323_584;
 const RULE: &str = "1 to 8 uppercase ASCII letters, digits, or spaces, including a letter or digit";
 
-/// Exact MY1 storage text: one to eight uppercase ASCII letters, digits, or spaces.
+/// An own callsign for DV Gateway: one to eight capital letters, digits and
+/// spaces, at least one of them no space. The spaces are kept.
 ///
-/// At least one letter or digit is required. Leading, trailing, and interior
-/// spaces are preserved. This validates storage syntax only.
+/// Whether a station has such a callsign is not checked.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct My1Callsign(String);
 
 impl My1Callsign {
-    /// Validate MY1 text without normalization, truncation, or replacement.
+    /// The callsign with this text.
     ///
     /// # Errors
     ///
-    /// Returns [`TextFieldUpdateError::InvalidText`] for an empty or oversized
-    /// value, missing alphanumeric content, or any unsupported byte.
-    /// Lowercase, slashes, Unicode, controls, and embedded NUL are rejected.
+    /// Returns [`TextFieldUpdateError::InvalidText`] for a text that is empty,
+    /// too long or only of spaces, and for any other character: also a small
+    /// letter and `/`.
     pub fn new(value: &str) -> Result<Self, TextFieldUpdateError> {
         Self::validate(value)?;
         Ok(Self(value.to_owned()))
@@ -59,52 +60,14 @@ impl My1Callsign {
         Ok(())
     }
 
-    /// The exact validated bytes as text, including every space.
+    /// The text, with its spaces.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-impl AsRef<str> for My1Callsign {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl std::str::FromStr for My1Callsign {
-    type Err = TextFieldUpdateError;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::new(value)
-    }
-}
-
-impl TryFrom<&str> for My1Callsign {
-    type Error = TextFieldUpdateError;
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl TryFrom<String> for My1Callsign {
-    type Error = TextFieldUpdateError;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::validate(&value)?;
-        Ok(Self(value))
-    }
-}
-
-impl From<My1Callsign> for String {
-    fn from(value: My1Callsign) -> Self {
-        value.0
-    }
-}
-
-impl std::fmt::Display for My1Callsign {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
+checked_string_traits!(My1Callsign, TextFieldUpdateError);
 
 impl sealed::Sealed for My1Callsign {}
 
@@ -114,8 +77,8 @@ impl TextValue for My1Callsign {
     }
 }
 
-/// The PM control page captured with the target page and required unchanged
-/// in both sessions.
+/// The page that says which profile is in use. It must stay as it was while the
+/// callsign is changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlPage {
     spec: Page,
@@ -123,40 +86,40 @@ pub struct ControlPage {
 }
 
 impl ControlPage {
-    /// The complete control-page address and length.
+    /// Where the page is.
     #[must_use]
     pub const fn spec(&self) -> Page {
         self.spec
     }
 
-    /// The complete unchanged control-page bytes.
+    /// Its bytes when the update was prepared.
     #[must_use]
     pub const fn bytes(&self) -> &[u8; PAGE_SIZE] {
         &self.bytes
     }
 }
 
-/// The guard policy of the PM Off MY1 field: the control page unchanged and
-/// Gateway Off in every session, observed again on each fresh post-exit
-/// connection.
+/// The [`GuardPolicy`] for the callsign of DV Gateway: PM Off is in use, and DV
+/// Gateway is off, before each session and after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PmOffGatewayGuards;
 
-/// Fresh facts of a [`PmOffGatewayGuards`] session.
+/// What [`PmOffGatewayGuards`] needs from a session.
 #[derive(Debug, Clone, Copy)]
 pub struct PmOffGatewayFresh<'a> {
-    /// Actual fresh pre-entry Gateway observation; must be Off.
+    /// The mode of DV Gateway that the radio reported before programming mode.
+    /// It has to be off.
     pub gateway_mode: DvGatewayMode,
-    /// Complete unchanged control page, including the PM-Off selector.
+    /// The [`ControlPage`] as it was read in the session.
     pub control_page: &'a [u8],
 }
 
-/// Post-exit facts of a [`PmOffGatewayGuards`] session.
+/// What [`PmOffGatewayGuards`] needs from the connection after a session.
 #[derive(Debug, Clone, Copy)]
 pub struct PmOffGatewayFinal<'a> {
-    /// Actual identity observed on the separate post-exit CAT connection.
+    /// What the radio said it is.
     pub identity: &'a Identity,
-    /// Actual Gateway state on that fresh connection; must be Off.
+    /// The mode of DV Gateway that it reported. It has to be off.
     pub gateway_mode: DvGatewayMode,
 }
 
@@ -207,36 +170,39 @@ fn gateway_off(gateway: DvGatewayMode) -> Result<(), TextFieldUpdateError> {
 }
 
 impl TextFieldUpdate<My1Callsign, Guards> {
-    /// Resolve the sole target page after validating all target/control descriptors.
+    /// The page that holds the callsign.
     ///
     /// # Errors
     ///
-    /// Returns [`TextFieldUpdateError::UnsupportedDescriptor`] on layout drift.
+    /// Returns [`TextFieldUpdateError::UnsupportedDescriptor`] if the registry
+    /// does not have the settings where they are expected.
     pub fn required_page() -> Result<Page, TextFieldUpdateError> {
         Descriptors::load()?.pages().map(|(target, _)| target)
     }
 
-    /// Resolve the complete immutable control page after all descriptor checks.
+    /// The page that says which profile is in use, the [`ControlPage`].
     ///
     /// # Errors
     ///
-    /// Returns [`TextFieldUpdateError::UnsupportedDescriptor`] on layout drift.
+    /// Returns [`TextFieldUpdateError::UnsupportedDescriptor`] if the registry
+    /// does not have the settings where they are expected.
     pub fn required_control_page() -> Result<Page, TextFieldUpdateError> {
         Descriptors::load()?.pages().map(|(_, control)| control)
     }
 
-    /// Prepare one persistent text update from complete observed capture pages.
+    /// Plan to replace the callsign `expected_current` by `desired`.
     ///
-    /// `expected_current: None` requires exactly eight NUL bytes, not spaces or
-    /// erased bytes. A supplied current value requires its exact NUL-padded
-    /// encoding. `desired: None` clears the field to eight NUL bytes, the
-    /// stored form of an empty MY1; a no-op, both values `None` or equal, is
-    /// rejected.
+    /// `target_page` holds the bytes of [`Self::required_page`], and
+    /// `control_page` those of [`Self::required_control_page`]. `None` stands
+    /// for no callsign, eight zeros in the memory: as `desired` it clears the
+    /// callsign.
     ///
     /// # Errors
     ///
-    /// Rejects identity or descriptor drift, incomplete pages, active PM or
-    /// Gateway, another MY selection, a current-value mismatch, or no change.
+    /// Returns an error if the radio is none that this crate writes to, a page
+    /// has not 256 bytes, a profile other than PM Off is in use, DV Gateway is
+    /// on, another own callsign is selected, the page holds another callsign
+    /// than the expected one, or nothing would change.
     pub fn prepare(
         identity: &Identity,
         target_page: &[u8],
@@ -294,19 +260,20 @@ impl TextFieldUpdate<My1Callsign, Guards> {
         ))
     }
 
-    /// The complete immutable control-page address and length.
+    /// Where the [`ControlPage`] is.
     #[must_use]
     pub const fn control_page_spec(&self) -> Page {
         self.guards.spec
     }
 
-    /// Complete unchanged control-page bytes required in both sessions.
+    /// The bytes that the [`ControlPage`] must have in both sessions.
     #[must_use]
     pub const fn control_page(&self) -> &[u8; PAGE_SIZE] {
         &self.guards.bytes
     }
 }
 
+/// A setting as the update expects it in the registry, and its page.
 #[derive(Clone, Copy)]
 struct FieldPin {
     descriptor: FieldDescriptor,
@@ -316,46 +283,37 @@ struct FieldPin {
 }
 
 const CALLSIGN: FieldPin = FieldPin {
-    descriptor: FieldDescriptor::with_terms(
+    descriptor: FieldDescriptor::per_profile(
         FIELD_NAME,
         331_784,
-        &[SLOT_TERM],
-        match FieldCodec::new(CodecSpec::FixedString {
+        PROFILE_STRIDE,
+        FieldCodec::constant(CodecSpec::FixedString {
             len: FIELD_LENGTH,
             encoding: StringEncoding::Utf8,
             padding: 0,
-        }) {
-            Ok(codec) => codec,
-            Err(_) => unreachable!(),
-        },
+        }),
     ),
     menu: "dv",
     options: None,
     page_address: TARGET_ADDRESS,
 };
 const GATEWAY: FieldPin = FieldPin {
-    descriptor: FieldDescriptor::with_terms(
+    descriptor: FieldDescriptor::per_profile(
         "dv.DvGatewayModeDvGateway",
         TARGET_ADDRESS,
-        &[SLOT_TERM],
-        match FieldCodec::new(CodecSpec::Byte { min: 0, max: 2 }) {
-            Ok(codec) => codec,
-            Err(_) => unreachable!(),
-        },
+        PROFILE_STRIDE,
+        FieldCodec::constant(CodecSpec::Byte { min: 0, max: 2 }),
     ),
     menu: "dv",
     options: Some(3),
     page_address: TARGET_ADDRESS,
 };
 const MY_SELECTION: FieldPin = FieldPin {
-    descriptor: FieldDescriptor::with_terms(
+    descriptor: FieldDescriptor::per_profile(
         "dv.MyCallsignSelectDvGateway",
         331_777,
-        &[SLOT_TERM],
-        match FieldCodec::new(CodecSpec::Byte { min: 0, max: 255 }) {
-            Ok(codec) => codec,
-            Err(_) => unreachable!(),
-        },
+        PROFILE_STRIDE,
+        FieldCodec::constant(CodecSpec::Byte { min: 0, max: 255 }),
     ),
     menu: "dv",
     options: None,
@@ -365,17 +323,14 @@ const PM_SELECTION: FieldPin = FieldPin {
     descriptor: FieldDescriptor::new(
         "pm.PmSelect",
         323_593,
-        match FieldCodec::new(CodecSpec::Byte { min: 0, max: 6 }) {
-            Ok(codec) => codec,
-            Err(_) => unreachable!(),
-        },
+        FieldCodec::constant(CodecSpec::Byte { min: 0, max: 6 }),
     ),
     menu: "pm",
     options: Some(7),
     page_address: CONTROL_ADDRESS,
 };
 
-/// The four registry descriptors the MY1 update pins.
+/// The settings that the update reads.
 struct Descriptors<'a> {
     callsign: &'a MenuField,
     gateway: &'a MenuField,
@@ -431,14 +386,9 @@ fn supported_page(field: &MenuField, pin: FieldPin) -> Result<Page, TextFieldUpd
     {
         return Err(TextFieldUpdateError::UnsupportedDescriptor);
     }
-    let slot = if pin.descriptor.is_per_slot() {
-        Some(SlotIndex::new(0).map_err(|_| TextFieldUpdateError::UnsupportedDescriptor)?)
-    } else {
-        None
-    };
     let address = field
         .descriptor
-        .address(slot)
+        .address(Some(Profile::PmOff))
         .map_err(|_| TextFieldUpdateError::UnsupportedDescriptor)?;
     let page = writable_page_for(address)
         .filter(|page| page.address().as_u32() == pin.page_address && page.len() == PAGE_SIZE)
@@ -480,8 +430,7 @@ fn validate_stored_guards(
     Ok(())
 }
 
-/// The stored field of an optional callsign; `None` is the all-NUL field of an
-/// empty MY1.
+/// The stored form of a callsign, or of none.
 fn encode_field(
     field: &MenuField,
     callsign: Option<&My1Callsign>,

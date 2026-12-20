@@ -1,6 +1,6 @@
-//! MMDVM acquisition over in-memory transports: reusing the original
-//! connection, closing before each reopen, the window and close budgets, and
-//! the cancellation and truncated-reply paths.
+//! Tests of waiting for the modem: the first connection is used again, each one
+//! is closed before the next is opened, and time limits, stops and half replies
+//! end it.
 
 use std::collections::VecDeque;
 use std::io;
@@ -225,7 +225,7 @@ impl ModemHost for FakeHost {
     }
 }
 
-/// A host whose scripted wait sets the cancellation flag before returning.
+/// A host that is stopped during its wait.
 struct CancellingHost {
     inner: FakeHost,
     cancelled: Arc<AtomicBool>,

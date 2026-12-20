@@ -1,35 +1,30 @@
-//! Private single-frame writes for the closed, bounded text targets: the PM1
-//! name page, the PM Off MY1 page, and the channel name-table pages.
+//! Writing one of the pages that hold the name of PM1, the callsign MY1 of PM
+//! Off, or the names of channels.
 
 use super::Radio;
 use crate::error::{AckStage, Error, ProtocolError, TimeoutOperation};
+use crate::memory::channels::name_region;
 use crate::protocol::mcp::{ACK, Header};
-use crate::types::{
-    Address, CHANNEL_NAME_SIZE, CHANNEL_NAMES_OFFSET, PAGE_SIZE, PHYSICAL_CHANNEL_COUNT, Page,
-};
+use crate::types::{Address, PAGE_SIZE, PAGE_SIZE_U32, PHYSICAL_CHANNEL_COUNT, Page};
 use kenwood_transport::Transport;
 
-/// The pages this private frame writer can reach.
+/// The pages that can be written here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FixedTextTarget {
     Pm1,
     My1,
-    /// One complete page of the channel name table, admitted by
-    /// [`Self::channel_names`].
+    /// A page of the table with the names of the channels. [`Self::channel_names`]
+    /// checks that it is one.
     ChannelNames(Page),
 }
 
 impl FixedTextTarget {
-    /// Admit one complete 256-byte page on the channel name-table grid, from
-    /// the page holding channel 0 through the page holding the last physical
-    /// channel; any other page is refused.
+    /// `page`, if it is one of the pages of 256 bytes that hold the names of the
+    /// channels.
     pub(super) fn channel_names(page: Page) -> Option<Self> {
-        let start = page.address().as_usize();
-        let table_len = CHANNEL_NAME_SIZE * usize::from(PHYSICAL_CHANNEL_COUNT);
-        let last_page_start = CHANNEL_NAMES_OFFSET + (table_len - 1) / PAGE_SIZE * PAGE_SIZE;
-        let on_grid = start >= CHANNEL_NAMES_OFFSET
-            && start <= last_page_start
-            && (start - CHANNEL_NAMES_OFFSET).is_multiple_of(PAGE_SIZE);
+        let start = page.address().as_u32();
+        let names = name_region(0).start()..name_region(PHYSICAL_CHANNEL_COUNT - 1).end();
+        let on_grid = names.contains(&start) && start.is_multiple_of(PAGE_SIZE_U32);
         (on_grid && page.len() == PAGE_SIZE).then_some(Self::ChannelNames(page))
     }
 
@@ -44,10 +39,11 @@ impl FixedTextTarget {
 }
 
 impl<T: Transport> Radio<T> {
-    /// Send one fixed target's frame after its driver has checked the exact
-    /// identity, whole-page baseline, guards, and recorded intent.
+    /// Write a page. The caller has checked the radio and the old bytes, and has
+    /// kept a record.
     ///
-    /// An interrupted write or a missing ACK leaves the handle uncertain.
+    /// When writing is interrupted or not acknowledged, the connection takes
+    /// nothing more.
     pub(super) async fn write_fixed_text_frame(
         &mut self,
         target: FixedTextTarget,

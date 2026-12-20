@@ -1,56 +1,64 @@
-//! MCP programming-mode framing and the address regions the official
-//! program transfers.
+//! The requests of programming mode, and the parts of the memory.
 //!
-//! Every page moves under a five-byte header: a command byte, a 24-bit
-//! big-endian address, and a length byte in which 0 means 256. A read
-//! request (`R`) is answered with a header whose command is `W` (data
-//! follows) or `Z` (one fill byte follows: the whole page is that byte);
-//! both sides then exchange `0x06`. A write (`W`) carries its data after
-//! the header and is acknowledged with `0x06`. `Z` from the host fills a
-//! range and is recorded here but unused.
+//! In programming mode the radio hands over its memory in pages of 1 to 256
+//! bytes:
+//!
+//! | To | The program sends | The radio answers |
+//! |---|---|---|
+//! | begin | [`ENTER`] | [`ENTER_RESPONSE`] and a carriage return |
+//! | read a page | a [`Header`] with `R` | a header with `W` for the same page, then its bytes |
+//! | confirm what was read | [`ACK`] | [`ACK`] |
+//! | write a page | a header with `W`, then the bytes | [`ACK`] |
+//! | fill a page with one byte | a header with `Z`, then the byte | [`ACK`] |
+//! | end | [`EXIT`] | [`ACK`] |
+//!
+//! The radio answers a request with [`NAK`] if it does not know the first byte,
+//! if the length is wrong, or if it refuses the page. The protocol also has an
+//! answer to `R` with `Z` and one byte, for a page whose bytes are all equal.
+//! Firmware 1.02 does not send it, but
+//! [`McpSession`](crate::radio::McpSession) takes it.
 
 use std::collections::BTreeMap;
 
 use crate::error::{CommandName, ProtocolError, ReplyField, SchemaError};
 use crate::types::{Address, PAGE_SIZE, Page};
 
-/// Baud rate of the whole programming session.
+/// The speed of the port in programming mode, the same as for commands.
 pub const BAUD: std::num::NonZeroU32 = std::num::NonZeroU32::new(9600).unwrap();
-/// Programming-mode entry sent by the official program, without a leading CR.
+/// The command that begins programming mode.
 pub const ENTER: &[u8] = b"0M PROGRAM\r";
-/// Exact reply line the official program requires after [`ENTER`].
-///
-/// This excludes the carriage-return terminator. Any other reply fails entry.
+/// The reply to [`ENTER`], without its carriage return.
 pub const ENTER_RESPONSE: &[u8] = b"0M";
-/// Exit byte.
+/// The byte that ends programming mode.
 pub const EXIT: u8 = b'E';
-/// Acknowledge byte exchanged after each page and after exit.
+/// The byte that confirms a page or the end.
 pub const ACK: u8 = 0x06;
-/// Host read request command byte.
+/// The byte that refuses a request, such as one to read a page of
+/// [`regions::REFUSED`].
+pub const NAK: u8 = 0x15;
+/// The first byte of a request to read a page.
 pub const READ: u8 = b'R';
-/// Write command byte (host writes; the radio also uses it to prefix read data).
+/// The first byte of a request to write a page, and of the answer to a read.
 pub const WRITE: u8 = b'W';
-/// Fill command byte (host fills; the radio also uses it to report a uniform page).
+/// The first byte of a request to fill a page with one byte, and of an answer
+/// that has one byte for a whole page.
 pub const FILL: u8 = b'Z';
-/// Header length in bytes.
+/// The length of a [`Header`] in bytes.
 pub const HEADER_LEN: usize = 5;
 
-/// One command supported by the five-byte MCP page header.
-///
-/// Framing only. Which operations and regions a session accepts is decided by
-/// the radio programming layer, not by this enum.
+/// The first byte of a [`Header`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderCommand {
-    /// Host read request (`R`).
+    /// `R`: the program wants the page.
     Read,
-    /// Host write request or radio data response (`W`).
+    /// `W`: the bytes of the page follow.
     Write,
-    /// Uniform-fill header (`Z`); high-level host fill is not exposed.
+    /// `Z`: one byte follows, and every byte of the page has its value.
     Fill,
 }
 
 impl HeaderCommand {
-    /// Exact command byte, without any terminator or payload.
+    /// The byte itself.
     #[must_use]
     pub const fn as_byte(self) -> u8 {
         match self {
@@ -80,23 +88,16 @@ impl From<HeaderCommand> for u8 {
     }
 }
 
-/// A supported command and one validated, in-image transfer page.
+/// The five bytes before a page: what to do, the address in three bytes with
+/// the highest first, and the length in one byte, in which 0 stands for 256.
 ///
-/// Private fields prevent constructing an unchecked length or command.
-/// [`Page::new`] admits only lengths `1..=256` whose complete address span is
-/// inside the image. Writable-region policy and session readiness are enforced
-/// elsewhere, in the radio programming layer.
-///
-/// ```rust
+/// ```
 /// use kenwood_tmd750::protocol::mcp::{Header, HeaderCommand};
 /// use kenwood_tmd750::{Address, Page};
 ///
-/// let address = Address::new(8)?;
-/// assert!(Page::new(address, 0).is_err());
-/// assert!(Page::new(address, 257).is_err());
-/// let page = Page::new(address, 256)?;
+/// let page = Page::new(Address::new(512)?, 256)?;
 /// let header = Header::new(HeaderCommand::Read, page);
-/// assert_eq!(header.encode(), [b'R', 0, 0, 8, 0]);
+/// assert_eq!(header.encode(), [b'R', 0, 2, 0, 0]);
 /// assert_eq!(Header::decode(&header.encode())?, header);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -107,28 +108,25 @@ pub struct Header {
 }
 
 impl Header {
-    /// Construct a header from validated framing components, without I/O.
+    /// A header for `page`.
     #[must_use]
     pub const fn new(command: HeaderCommand, page: Page) -> Self {
         Self { command, page }
     }
 
-    /// The supported command carried by this header.
+    /// Its first byte.
     #[must_use]
     pub const fn command(self) -> HeaderCommand {
         self.command
     }
 
-    /// Complete validated address span and byte count.
+    /// The page that it is about.
     #[must_use]
     pub const fn page(self) -> Page {
         self.page
     }
 
-    /// Encode as `command, address[23:16], address[15:8], address[7:0], len (256 as 0)`.
-    ///
-    /// Validation is retained by construction, so encoding cannot truncate an
-    /// out-of-domain address or silently reinterpret an invalid length.
+    /// The five bytes to send.
     #[must_use]
     pub const fn encode(self) -> [u8; HEADER_LEN] {
         let [_, high, middle, low] = self.page.address().as_u32().to_be_bytes();
@@ -137,17 +135,13 @@ impl Header {
         [self.command.as_byte(), high, middle, low, len]
     }
 
-    /// Decode and validate an exact header, interpreting length byte zero as 256.
-    ///
-    /// Both host-request and radio-response command forms are accepted here.
-    /// The session checks the expected response command, address and length
-    /// separately before reading its payload.
+    /// Read the five bytes of a request or of an answer.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtocolError::UnknownHeaderCommand`] for a command byte other
-    /// than `R`, `W`, or `Z`, and [`ProtocolError::FieldParse`] when the
-    /// start address or complete page extends outside the image.
+    /// Returns [`ProtocolError::UnknownHeaderCommand`] when the first byte is not
+    /// `R`, `W` or `Z`, and [`ProtocolError::FieldParse`] when the page reaches
+    /// beyond the end of the memory.
     pub fn decode(bytes: &[u8; HEADER_LEN]) -> Result<Self, ProtocolError> {
         let [command, high, middle, low, len] = *bytes;
         let command = HeaderCommand::try_from(command)?;
@@ -169,16 +163,22 @@ impl Header {
         })?;
         Ok(Self::new(command, page))
     }
-    /// Encode the header for reading one complete `page`.
+    /// The five bytes that ask for `page`.
     #[must_use]
     pub const fn read_request(page: Page) -> [u8; HEADER_LEN] {
         Self::new(HeaderCommand::Read, page).encode()
     }
 
-    /// Encode the header for writing `page`; its data follows on the wire.
+    /// The five bytes that go before the new bytes of `page`.
     #[must_use]
     pub const fn write_request(page: Page) -> [u8; HEADER_LEN] {
         Self::new(HeaderCommand::Write, page).encode()
+    }
+
+    /// The five bytes that go before the byte that fills `page`.
+    #[must_use]
+    pub const fn fill_request(page: Page) -> [u8; HEADER_LEN] {
+        Self::new(HeaderCommand::Fill, page).encode()
     }
 }
 
@@ -195,7 +195,7 @@ impl TryFrom<[u8; HEADER_LEN]> for Header {
     }
 }
 
-/// One masked byte update inside a page.
+/// New values for some bits of one byte in a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BytePatch {
     offset: u8,
@@ -204,15 +204,13 @@ pub struct BytePatch {
 }
 
 impl BytePatch {
-    /// Construct one nonempty, already-masked bit assignment.
-    ///
-    /// The containing [`PagePatch`] additionally checks the offset against its
-    /// page length. Construction is pure and performs no I/O.
+    /// Give the bits of `mask` the values that they have in `value`, in the byte at
+    /// `offset` of a page.
     ///
     /// # Errors
     ///
-    /// Returns [`SchemaError::InvalidBytePatch`] for a zero mask or value bits
-    /// outside the declared mask; input bits are never silently discarded.
+    /// Returns [`SchemaError::InvalidBytePatch`] when `mask` is 0, or `value` has a
+    /// bit that `mask` does not have.
     pub const fn new(offset: u8, mask: u8, value: u8) -> Result<Self, SchemaError> {
         if mask == 0 || value & !mask != 0 {
             Err(SchemaError::InvalidBytePatch { offset, mask })
@@ -225,29 +223,40 @@ impl BytePatch {
         }
     }
 
-    /// Offset inside the containing page.
+    /// The place of the byte in its page.
     #[must_use]
     pub const fn offset(self) -> u8 {
         self.offset
     }
 
-    /// Nonzero set of bits owned by this assignment.
+    /// The bits that change.
     #[must_use]
     pub const fn mask(self) -> u8 {
         self.mask
     }
 
-    /// Desired bits, already positioned within [`Self::mask`].
+    /// The new values of these bits. All others are 0.
     #[must_use]
     pub const fn value(self) -> u8 {
         self.value
     }
 }
 
-/// Nonempty, disjoint masked updates within one complete transfer page.
+/// New values for some bits of a page. All other bits keep theirs.
 ///
-/// Construction validates shape only. The programming layer independently
-/// enforces the applicable writable-region and firmware policies.
+/// ```
+/// use kenwood_tmd750::protocol::mcp::{BytePatch, PagePatch};
+/// use kenwood_tmd750::{Address, Page};
+///
+/// let page = Page::new(Address::new(512)?, 256)?;
+/// let patch = PagePatch::new(page, vec![BytePatch::new(3, 0x0F, 0x05)?])?;
+///
+/// let mut bytes = [0xF0; 256];
+/// patch.apply(&mut bytes)?;
+/// assert_eq!(bytes[3], 0xF5);
+/// assert!(patch.is_applied(&bytes)?);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PagePatch {
     page: Page,
@@ -255,14 +264,14 @@ pub struct PagePatch {
 }
 
 impl PagePatch {
-    /// Validate all bit claims and coalesce distinct bits at the same offset.
-    ///
-    /// Claims are retained in ascending offset order. Repeating any owned bit,
-    /// even with the same desired value, is rejected rather than overwritten.
+    /// Put the changes for `page` together. Several for the same byte become one.
     ///
     /// # Errors
     ///
-    /// Rejects an empty patch, offsets outside the page, and overlapping claims.
+    /// Returns [`SchemaError::EmptyPagePatch`] when there is no change,
+    /// [`SchemaError::PatchOffsetOutOfBounds`] for a byte that is not in the page,
+    /// and [`SchemaError::OverlappingPatchBits`] when two changes name the same
+    /// bit, even with the same value.
     pub fn new(page: Page, bytes: Vec<BytePatch>) -> Result<Self, SchemaError> {
         if bytes.is_empty() {
             return Err(SchemaError::EmptyPagePatch {
@@ -297,24 +306,24 @@ impl PagePatch {
         })
     }
 
-    /// Complete transfer page containing every bit claim.
+    /// The page.
     #[must_use]
     pub const fn page(&self) -> Page {
         self.page
     }
 
-    /// Validated, coalesced byte updates in ascending offset order.
+    /// The changes in the order of their bytes, one for each byte.
     #[must_use]
     pub fn bytes(&self) -> &[BytePatch] {
         &self.bytes
     }
 
-    /// Apply every update to an exact complete page buffer.
+    /// Make the changes in `data`, the bytes of the page.
     ///
     /// # Errors
     ///
-    /// Returns [`SchemaError::PatchBufferLength`] before changing any byte when
-    /// the buffer does not exactly match this page's length.
+    /// Returns [`SchemaError::PatchBufferLength`] when `data` does not have the
+    /// length of the page. Nothing is changed then.
     pub fn apply(&self, data: &mut [u8]) -> Result<(), SchemaError> {
         self.validate_buffer(data)?;
         let actual = data.len();
@@ -327,11 +336,12 @@ impl PagePatch {
         Ok(())
     }
 
-    /// Whether an exact complete page buffer carries every update.
+    /// Whether `data`, the bytes of the page, has all the new values.
     ///
     /// # Errors
     ///
-    /// Returns [`SchemaError::PatchBufferLength`] for missing or excess bytes.
+    /// Returns [`SchemaError::PatchBufferLength`] when `data` does not have the
+    /// length of the page.
     pub fn is_applied(&self, data: &[u8]) -> Result<bool, SchemaError> {
         self.validate_buffer(data)?;
         Ok(self.bytes.iter().all(|patch| {
@@ -357,11 +367,23 @@ impl PagePatch {
     }
 }
 
-/// The address regions the official program transfers.
+/// The parts of the memory.
+///
+/// | Part | What it has | In a [backup](crate::radio::backup) |
+/// |---|---|---|
+/// | [`GLOBAL_SETTINGS`](regions::GLOBAL_SETTINGS) | the settings that all profiles share, the channels and the lists | always |
+/// | [`profile_menu`](regions::profile_menu) | the settings of one profile | always |
+/// | [`POSITION_MEMORY`](regions::POSITION_MEMORY) | the stored positions | on request |
+/// | [`startup_picture`](regions::startup_picture) | the start-up picture of one profile | on request |
+/// | [`PAIRED_DEVICE_LIST`](regions::PAIRED_DEVICE_LIST) | the paired Bluetooth devices | never |
+/// | [`ACCESS_POINT_LIST`](regions::ACCESS_POINT_LIST) | the WLAN access points | never |
+///
+/// Kenwood's program MCP-D750 transfers the first four, but not the last two.
+/// This crate reads and writes them all.
 pub mod regions {
-    use crate::types::{Address, PAGE_SIZE_U32, Page, Region, SLOT_STRIDE, SlotIndex};
+    use crate::types::{Address, PAGE_SIZE_U32, Page, Profile, Region};
 
-    /// Global settings, transferred by every read and write.
+    /// The settings that all profiles share, the channels and the lists.
     pub const GLOBAL_SETTINGS: [Region; 9] = [
         Region::const_new(8, 48),
         Region::const_new(56, 256),
@@ -374,56 +396,120 @@ pub mod regions {
         Region::const_new(320_512, 327_424),
     ];
 
-    /// Slot 0's menu blocks; later slots add `SLOT_STRIDE` per index.
-    const SLOT_MENU_BASE: [Region; 4] = [
+    /// The smallest page of [`GLOBAL_SETTINGS`], which costs the least time to
+    /// read.
+    pub(crate) const SMALLEST_PAGE: Page = Page::const_new(480, 32);
+
+    /// The settings of PM Off.
+    const PROFILE_MENU_BASE: [Region; 4] = [
         Region::const_new(327_681, 327_936),
         Region::const_new(327_936, 332_032),
         Region::const_new(332_800, 332_928),
         Region::const_new(333_824, 335_360),
     ];
 
-    /// Startup-screen bitmap, read only when explicitly selected.
+    /// The paired Bluetooth devices, `0x51200..0x51400`: ten records of 36 bytes,
+    /// from the start of the region.
+    pub const PAIRED_DEVICE_LIST: Region = Region::const_new(0x5_1200, 0x5_1400);
+
+    /// The WLAN access points, `0x51480..0x51800`: seven records of 128 bytes.
+    pub const ACCESS_POINT_LIST: Region = Region::const_new(0x5_1480, 0x5_1800);
+
+    /// Three copies of the address from which the radio loads its list of
+    /// reflectors, `0x51a00..0x51d00`.
     ///
-    /// Standard backups omit it, and scalar menu patches cannot write it.
+    /// Each has 96 bytes, from `0x51a01`, `0x51b01` and `0x51c01` on. The region
+    /// lies within the [`profile_menu`] of PM Off, so a backup has it.
+    pub const REFLECTOR_HOSTS_URL_COPIES: Region = Region::const_new(0x5_1a00, 0x5_1d00);
+
+    /// What the radio keeps by itself: the paired devices, the access points, and
+    /// the addresses of the list of reflectors.
+    pub const RADIO_OWNED: [Region; 3] = [
+        PAIRED_DEVICE_LIST,
+        ACCESS_POINT_LIST,
+        REFLECTOR_HOSTS_URL_COPIES,
+    ];
+
+    /// The two ranges that the radio refuses to read.
+    ///
+    /// It answers a request for a page that touches one of them with
+    /// [`NAK`](super::NAK). After that it answers nothing more, not even
+    /// [`EXIT`](super::EXIT), until it is turned off and on.
+    /// [`McpSession::read_page`](crate::radio::McpSession::read_page) returns an
+    /// error for such a page and sends nothing.
+    pub const REFUSED: [Region; 2] = [
+        Region::const_new(416, 480),
+        Region::const_new(1_929_216, 1_929_472),
+    ];
+
+    /// The start-up pictures of all profiles: 256,000 bytes for each, which begin
+    /// with the [`startup_picture`].
     pub const STARTUP_BITMAP: Region = Region::const_new(393_216, 1_929_216);
 
-    /// The GPS position memory: 100 records of 32 bytes, then a 256-byte page.
-    ///
-    /// The official program transfers it in a separate position-memory read
-    /// and write, and standard backups omit it. On firmware 1.02 a session
-    /// reading only these regions returned every page and exited normally.
+    /// The bytes for each profile in [`STARTUP_BITMAP`].
+    const STARTUP_BITMAP_STRIDE: u32 = 256_000;
+    /// The start-up picture of PM Off.
+    const STARTUP_PICTURE_BASE: Region = Region::const_new(393_216, 546_816);
+
+    /// The stored positions: 100 records of 32 bytes, then a page that says which
+    /// records are in use and in which order.
     pub const POSITION_MEMORY: [Region; 2] = [
         Region::const_new(311_296, 314_624),
         Region::const_new(315_136, 315_392),
     ];
 
-    /// The four menu blocks of `slot`.
+    /// The settings of `profile`.
     #[must_use]
-    pub fn slot_menu(slot: SlotIndex) -> [Region; 4] {
-        let shift = u32::from(slot.index()) * SLOT_STRIDE;
-        SLOT_MENU_BASE.map(|region| region.offset_by(shift).unwrap_or(region))
+    pub fn profile_menu(profile: Profile) -> [Region; 4] {
+        PROFILE_MENU_BASE.map(|region| region.offset_by(profile.offset()).unwrap_or(region))
     }
 
-    /// Every region the menu slice reads: global settings, then each slot.
+    /// The picture that the radio can show when it is turned on with the settings
+    /// of `profile`: 320 by 240 pixels of two bytes, which
+    /// [`StartupPicture`](crate::StartupPicture) reads and writes.
+    ///
+    /// The other 102,400 bytes of the profile in [`STARTUP_BITMAP`] are not in
+    /// [`writable_regions`].
+    #[must_use]
+    pub fn startup_picture(profile: Profile) -> Region {
+        STARTUP_PICTURE_BASE
+            .offset_by(u32::from(profile.index()) * STARTUP_BITMAP_STRIDE)
+            .unwrap_or(STARTUP_PICTURE_BASE)
+    }
+
+    /// What every backup has: [`GLOBAL_SETTINGS`], then the [`profile_menu`] of
+    /// each profile.
     #[must_use]
     pub fn menu_regions() -> Vec<Region> {
         let mut regions = GLOBAL_SETTINGS.to_vec();
-        for slot in SlotIndex::all() {
-            regions.extend(slot_menu(slot));
-        }
+        regions.extend(Profile::ALL.into_iter().flat_map(profile_menu));
         regions
     }
 
-    /// Every region this slice may write: the menu regions, then the position
-    /// memory, which the official program writes in its own transfer.
+    /// Every region that this crate writes: the [`menu_regions`], the
+    /// [`POSITION_MEMORY`], the [`startup_picture`] of each profile, and
+    /// [`RADIO_OWNED`].
+    ///
+    /// [`REFLECTOR_HOSTS_URL_COPIES`] is a region of its own here, and also a part
+    /// of the [`profile_menu`] of PM Off.
     #[must_use]
     pub fn writable_regions() -> Vec<Region> {
         let mut regions = menu_regions();
         regions.extend(POSITION_MEMORY);
+        regions.extend(Profile::ALL.map(startup_picture));
+        regions.extend(RADIO_OWNED);
         regions
     }
 
-    /// Whether `page` lies entirely inside one writable region.
+    /// Whether `page` touches one of the ranges that the radio refuses to read.
+    #[must_use]
+    pub fn is_refused_page(page: Page) -> bool {
+        REFUSED
+            .into_iter()
+            .any(|region| region.overlaps(page.region()))
+    }
+
+    /// Whether one of the [`writable_regions`] has the whole of `page`.
     #[must_use]
     pub fn is_writable_page(page: Page) -> bool {
         writable_regions()
@@ -431,26 +517,69 @@ pub mod regions {
             .any(|region| region.contains_region(page.region()))
     }
 
-    /// The page of the writable region walk that holds `address`, if any.
+    /// The page to write for a change at `address`, or `None` if `address` is in
+    /// none of the [`writable_regions`].
+    ///
+    /// Each region is divided into pages of 256 bytes from its start on, and its
+    /// last page can be shorter. A session writes only these pages.
     #[must_use]
     pub fn writable_page_for(address: Address) -> Option<Page> {
-        let region = writable_regions()
-            .into_iter()
-            .find(|region| region.contains(address))?;
+        page_among(&writable_regions(), address)
+    }
+
+    /// The page that holds `address` when each of `regions` is walked from its
+    /// start, if any does.
+    fn page_among(regions: &[Region], address: Address) -> Option<Page> {
+        let region = regions.iter().find(|region| region.contains(address))?;
         let offset = (address.as_u32() - region.start()) / PAGE_SIZE_U32 * PAGE_SIZE_U32;
-        let start = Address::new(region.start() + offset).ok()?;
-        let len = (region.end() - start.as_u32()).min(PAGE_SIZE_U32);
-        Page::new(start, usize::try_from(len).ok()?).ok()
+        page_between(region.start() + offset, region.end())
+    }
+
+    /// The page from `start` on that ends at `end` or 256 bytes on.
+    fn page_between(start: u32, end: u32) -> Option<Page> {
+        let len = end.checked_sub(start)?.min(PAGE_SIZE_U32);
+        Page::new(Address::new(start).ok()?, usize::try_from(len).ok()?).ok()
+    }
+
+    /// The pages to read for `regions`: each page that holds a byte of them,
+    /// once, in address order.
+    ///
+    /// What can be written is read in whole pages of [`writable_page_for`], so
+    /// that a changed byte always has its page. The bytes between the writable
+    /// regions are read as far as `regions` ask for them.
+    pub(crate) fn pages_holding(regions: &[Region]) -> Vec<Page> {
+        let writable = writable_regions();
+        let mut regions = regions.to_vec();
+        regions.sort_unstable_by_key(|region| region.start());
+        let mut pages: Vec<Page> = Vec::new();
+        let mut next = 0;
+        for region in regions {
+            next = region.start().max(next);
+            while next < region.end() {
+                let whole = Address::new(next)
+                    .ok()
+                    .and_then(|address| page_among(&writable, address));
+                let page = whole.or_else(|| {
+                    let starts = writable.iter().map(|region| region.start());
+                    let end = starts.filter(|start| *start > next);
+                    page_between(next, end.fold(region.end(), u32::min))
+                });
+                let page = page.unwrap_or_else(|| unreachable!("a region lies in the memory"));
+                next = page.end();
+                pages.push(page);
+            }
+        }
+        pages
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::regions::{
-        GLOBAL_SETTINGS, is_writable_page, menu_regions, slot_menu, writable_page_for,
+        GLOBAL_SETTINGS, is_writable_page, menu_regions, profile_menu, writable_page_for,
     };
     use super::*;
-    use crate::types::{Region, SlotIndex};
+    use crate::types::{Profile, Region};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -553,9 +682,9 @@ mod tests {
     }
 
     #[test]
-    fn slot_regions_shift_by_the_stride() -> TestResult {
-        let slot5 = slot_menu(SlotIndex::new(5)?);
-        assert_eq!(slot5.first().copied(), Some(Region::new(368_641, 368_896)?));
+    fn each_profile_has_its_own_menu_blocks() -> TestResult {
+        let pm5 = profile_menu(Profile::Pm5);
+        assert_eq!(pm5.first().copied(), Some(Region::new(368_641, 368_896)?));
         assert_eq!(menu_regions().len(), GLOBAL_SETTINGS.len() + 6 * 4);
         Ok(())
     }
@@ -568,11 +697,130 @@ mod tests {
         assert!(is_writable_page(inside));
         let straddling = Page::new(Address::new(327_680)?, 256)?;
         assert!(!is_writable_page(straddling));
-        assert!(writable_page_for(Address::new(400_000)?).is_none());
         for (address, start) in [(311_300, 311_296), (314_600, 314_368), (315_200, 315_136)] {
             let page = writable_page_for(Address::new(address)?).ok_or("position page")?;
             assert_eq!((page.address().as_u32(), page.len()), (start, 256));
         }
+        for (address, start, len) in [
+            (0x5_1200, 0x5_1200, 256),
+            (0x5_1300, 0x5_1300, 256),
+            (0x5_1480, 0x5_1480, 256),
+            (0x5_1580, 0x5_1580, 256),
+            (0x5_1680, 0x5_1680, 256),
+            (0x5_1780, 0x5_1780, 128),
+            (0x5_1a00, 0x5_1a00, 256),
+            (0x5_1b00, 0x5_1b00, 256),
+            (0x5_1c00, 0x5_1c00, 256),
+        ] {
+            let page = writable_page_for(Address::new(address)?).ok_or("radio-owned page")?;
+            assert_eq!(
+                (page.address().as_u32(), page.len()),
+                (start, len),
+                "radio-owned page at {address:#x}"
+            );
+            assert!(is_writable_page(page));
+        }
+        for region in regions::RADIO_OWNED {
+            assert!(regions::writable_regions().contains(&region), "{region:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn regions_are_read_in_whole_pages_and_each_page_once() -> TestResult {
+        let spans = |regions: &[Region]| -> Vec<(u32, u32)> {
+            regions::pages_holding(regions)
+                .into_iter()
+                .map(|page| (page.address().as_u32(), page.end()))
+                .collect()
+        };
+        let schedule: Vec<Page> = menu_regions().into_iter().flat_map(Region::pages).collect();
+        assert_eq!(
+            regions::pages_holding(&menu_regions()),
+            schedule,
+            "the standard schedule stays as it is"
+        );
+        assert_eq!(
+            spans(&[Region::new(300, 301)?, Region::new(8, 60)?]),
+            [(8, 48), (48, 56), (56, 256), (256, 416)],
+            "whole pages where the radio can be written, and the gap between them"
+        );
+        assert_eq!(
+            spans(&[
+                Region::new(0x4_9300, 0x4_9400)?,
+                Region::new(0x4_93F4, 0x4_93F8)?,
+                Region::new(0x4_93F0, 0x4_93F4)?,
+            ]),
+            [(0x4_9300, 0x4_9400)],
+            "a page that several regions share is read once"
+        );
+        assert_eq!(
+            spans(&[
+                Region::new(0x2_0000, 0x2_0180)?,
+                Region::new(0x2_0080, 0x2_0200)?
+            ]),
+            [
+                (0x2_0000, 0x2_0100),
+                (0x2_0100, 0x2_0180),
+                (0x2_0180, 0x2_0200)
+            ],
+            "regions that overlap where nothing can be written"
+        );
+        assert_eq!(spans(&[]), []);
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_picture_in_each_profiles_startup_bitmap_is_writable() -> TestResult {
+        for profile in Profile::ALL {
+            let picture = regions::startup_picture(profile);
+            let start = 393_216 + 256_000 * u32::from(profile.index());
+            assert_eq!(picture, Region::new(start, start + 153_600)?);
+            for address in [start, start + 153_599] {
+                let page = writable_page_for(Address::new(address)?).ok_or("picture page")?;
+                assert_eq!(page.address().as_u32(), address / 256 * 256);
+                assert_eq!(page.len(), 256);
+            }
+            for address in [start + 153_600, start + 255_999] {
+                assert_eq!(writable_page_for(Address::new(address)?), None);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refused_ranges_are_exact_and_outside_every_region_the_crate_names() -> TestResult {
+        for (address, len, refused) in [
+            (256, 160, false),
+            (256, 161, true),
+            (479, 1, true),
+            (480, 32, false),
+            (0x1d_6f00, 256, false),
+            (0x1d_6f01, 256, true),
+            (0x1d_70ff, 1, true),
+        ] {
+            let page = Page::new(Address::new(address)?, len)?;
+            assert_eq!(regions::is_refused_page(page), refused, "{page:?}");
+        }
+        for region in regions::writable_regions()
+            .into_iter()
+            .chain([regions::STARTUP_BITMAP])
+        {
+            for refused in regions::REFUSED {
+                assert!(!region.overlaps(refused), "{region:?} and {refused:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fill_header_encodes_the_fill_command() -> TestResult {
+        let page = Page::new(Address::new(0x5_1200)?, 256)?;
+        assert_eq!(Header::fill_request(page), [b'Z', 0x05, 0x12, 0x00, 0x00]);
+        assert_eq!(
+            Header::decode(&Header::fill_request(page))?.command(),
+            HeaderCommand::Fill
+        );
         Ok(())
     }
 

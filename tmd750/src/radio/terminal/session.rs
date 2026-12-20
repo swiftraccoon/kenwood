@@ -1,13 +1,5 @@
-//! One captured MCP programming pass that writes a [`TerminalPlan`], recording
-//! its intent through a caller-supplied [`TerminalJournal`] before each write.
-//!
-//! Entry reads a fresh backup, plans the requested route, and writes the
-//! changed pages; restoration writes an already-derived reverse plan without a
-//! second backup. Both compare every complete page against a fresh read before
-//! the first write, journal the intent before each write, read each written
-//! page back, and then acknowledge one MCP exit. The journal sink writes and
-//! synchronizes its records; this session enforces the protocol order and the
-//! comparisons.
+//! Writing a [`TerminalPlan`] in one programming session, with a record of
+//! every step.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,8 +8,8 @@ use kenwood_transport::Transport;
 
 use super::{TerminalGatewayRoute, TerminalPlan, TerminalPlanError};
 use crate::error::Error;
+use crate::memory::Configuration;
 use crate::protocol::mcp::regions;
-use crate::radio::menu::MenuFieldSnapshot;
 use crate::radio::programming::{McpJournal, McpSession, PageReplacement};
 use crate::radio::{Identity, Radio};
 use crate::types::DvGatewayMode;
@@ -25,65 +17,63 @@ use crate::types::DvGatewayMode;
 #[cfg(test)]
 mod tests;
 
-/// Which direction one programming pass writes.
+/// Whether a session enters Reflector Terminal or goes back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalPhase {
-    /// First entry: back up, plan the route, and write the change.
+    /// It reads the settings, makes the plan and writes it.
     Entry,
-    /// Restoration: write the reverse plan derived from the entry plan.
+    /// It writes a plan that puts the old settings back.
     Restore,
 }
 
-/// The journal one programming pass writes as it proceeds.
+/// Where a program keeps what it needs to repair the settings after an
+/// interruption.
 ///
-/// Every method must write and synchronize its record before returning `Ok`;
-/// the session treats a returned error as a failure to record and sends no
-/// write that the record was meant to precede. The sink may synchronize a
-/// separate wire transcript inside [`Self::before_write`] before recording the
-/// page, so an interrupted write is always preceded by its synchronized intent
-/// record.
+/// Each method has to write its record to a file and synchronize it before it
+/// returns `Ok`. After an error, nothing is written that the record was for.
+///
+/// The radio waits meanwhile, and gives up after
+/// [`SESSION_IDLE_LIMIT`](crate::radio::SESSION_IDLE_LIMIT), so return well
+/// before that.
 pub trait TerminalJournal {
-    /// Record the complete backup pages read before entry planning.
+    /// Keep the settings as they were read from the radio.
     ///
-    /// Called once per [`TerminalPhase::Entry`] pass, before the plan.
+    /// This is called once when a session enters Reflector Terminal, before the
+    /// plan is made.
     ///
     /// # Errors
     ///
-    /// Returns the sink's durability failure; the session then exits without
-    /// writing any page.
-    fn backup(&mut self, identity: &Identity, snapshot: &MenuFieldSnapshot) -> io::Result<()>;
+    /// An error ends the session before anything is written.
+    fn backup(&mut self, backup: &Configuration) -> io::Result<()>;
 
-    /// Record the entry plan and its complete page images.
+    /// Keep the plan, with the old and the new bytes of its pages.
     ///
-    /// Called once per [`TerminalPhase::Entry`] pass, after the backup.
+    /// This is called once when a session enters Reflector Terminal, after
+    /// [`Self::backup`].
     ///
     /// # Errors
     ///
-    /// Returns the sink's durability failure; the session then exits without
-    /// writing any page.
+    /// An error ends the session before anything is written.
     fn planned(&mut self, plan: &TerminalPlan) -> io::Result<()>;
 
-    /// Record the exact page about to be written, including both images.
+    /// Keep the page that is written next, with its old and its new bytes.
     ///
-    /// Called immediately before each changed page's write, never for a no-op.
+    /// Pages that are only compared are left out.
     ///
     /// # Errors
     ///
-    /// Returns the sink's durability failure; the page is then not written and
-    /// the session stops before it.
+    /// After an error this page and the later ones are not written.
     fn before_write(&mut self, phase: TerminalPhase, page: &PageReplacement) -> io::Result<()>;
 
-    /// Record the pass's outcome: the exit acknowledgment and the session's
-    /// possibly-written and verified pages.
+    /// Keep how the session ended: whether the radio acknowledged the end of
+    /// programming mode, and which pages were written.
     ///
-    /// Called once at the end of each pass that entered programming mode,
-    /// including an operation or exit failure. Pre-entry refusals produce no
-    /// checkpoint.
+    /// This is called at the end of every session that has entered programming
+    /// mode, also after an error.
     ///
     /// # Errors
     ///
-    /// Returns the sink's durability failure, kept separately from any earlier
-    /// operation or exit failure.
+    /// The error is returned beside any earlier one.
     fn checkpoint(
         &mut self,
         phase: TerminalPhase,
@@ -92,17 +82,17 @@ pub trait TerminalJournal {
     ) -> io::Result<()>;
 }
 
-/// What one [`program_terminal`] pass writes.
+/// What [`program_terminal`] writes.
 #[derive(Debug, Clone, Copy)]
 pub enum TerminalRequest<'a> {
-    /// Back up, plan Reflector Terminal on `route`, and write the change.
+    /// Read the settings, plan Reflector Terminal and write the plan.
     Enter {
-        /// Gateway route the plan selects, including Bluetooth.
+        /// The port that becomes the modem.
         route: TerminalGatewayRoute,
     },
-    /// Write this reverse plan, derived earlier from the entry plan.
+    /// Write a plan that puts the old settings back.
     Restore {
-        /// The restoration plan; its identity and before-Gateway must match.
+        /// The plan, made by [`TerminalPlan::restoration`].
         plan: &'a TerminalPlan,
     },
 }
@@ -116,41 +106,39 @@ impl TerminalRequest<'_> {
     }
 }
 
-/// Outcome of one completed programming pass.
+/// What a session has written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalProgramReport {
-    /// The plan this pass applied: the freshly built entry plan, or the exact
-    /// restoration plan supplied.
+    /// The plan.
     pub plan: TerminalPlan,
-    /// Whether an intent was recorded and a page write was therefore begun.
-    ///
-    /// True means a write frame may have reached the radio.
+    /// Whether a page was written. If not, the radio was set like this already.
     pub write_started: bool,
-    /// Whether the MCP exit that ends this pass was acknowledged.
+    /// Whether the radio acknowledged the end of programming mode, which is always
+    /// so here.
     pub exit_acknowledged: bool,
 }
 
-/// First failure of one programming pass, keeping the operation, exit, and
-/// checkpoint failures separate so a later one never hides the radio error.
+/// Why a session failed. What went wrong while writing, at the end of the
+/// session and in the journal stands side by side.
 #[derive(Debug, thiserror::Error)]
 pub struct TerminalProgramError {
-    /// The complete plan, when preparation finished before the failure.
+    /// The plan, if it was made before the failure.
     pub plan: Option<TerminalPlan>,
-    /// Whether an accepted intent allowed a write frame to reach the radio.
+    /// Whether a page may have been written.
     pub write_started: bool,
-    /// Ordered possibly-written and verified pages retained after failure.
+    /// The pages that were written.
     pub journal: McpJournal,
-    /// The failed programming operation, when one failed.
+    /// What failed before the end of the session.
     #[source]
     pub operation: Option<TerminalOperationError>,
-    /// A failed MCP exit, kept even when an operation also failed.
+    /// Why programming mode was not left properly.
     pub exit: Option<Error>,
-    /// A failed journal checkpoint, kept even when another step also failed.
+    /// What [`TerminalJournal::checkpoint`] returned.
     pub checkpoint: Option<io::Error>,
 }
 
 impl TerminalProgramError {
-    /// A refusal before programming entry: only the operation cause is set.
+    /// A failure before programming mode.
     fn operation(operation: TerminalOperationError) -> Self {
         Self {
             plan: None,
@@ -179,65 +167,69 @@ impl std::fmt::Display for TerminalProgramError {
     }
 }
 
-/// Typed cause of a failed programming operation, before exit or checkpoint.
+/// What failed before the end of a session.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TerminalOperationError {
-    /// Cancellation was honored before any write intent was recorded.
+    /// The caller stopped it before anything was written. A stop just before the
+    /// first page is written shows as [`Self::Io`] instead.
     #[error("Terminal programming cancelled before any write")]
     Cancelled,
-    /// The fresh identity fails [`Identity::is_write_target`] or differs from
-    /// the expected identity.
+    /// The connected radio is not the expected one, or not one of
+    /// [`WRITE_TARGETS`](crate::radio::WRITE_TARGETS).
     #[error("fresh identity {actual} is not a write target or differs from the observed identity")]
     Identity {
-        /// The identity the connection reported.
+        /// The connected radio.
         actual: Identity,
     },
-    /// The fresh Gateway state is neither Off nor Terminal, or differs from the
-    /// state observed before this pass.
+    /// DV Gateway Mode is not what was expected, or it is neither off nor Terminal
+    /// Mode.
     #[error("fresh Gateway state {actual} differs from the expected {expected}")]
     Gateway {
-        /// The state required for this pass.
+        /// What the caller expected.
         expected: DvGatewayMode,
-        /// The state the connection reported.
+        /// What the radio reports.
         actual: DvGatewayMode,
     },
-    /// The restoration plan's identity or before-Gateway does not match this
-    /// pass's expected identity and Gateway.
+    /// The plan was made for another radio, or for another DV Gateway Mode than the
+    /// expected one.
     #[error("restoration plan does not match the requested identity or Gateway")]
     RestorationMismatch,
-    /// The captured Gateway differs from the fresh CAT Gateway during entry.
+    /// The memory holds another DV Gateway Mode than the radio reports.
     #[error("captured Gateway differs from the fresh CAT Gateway")]
     CapturedGatewayMismatch,
-    /// A CAT, MCP, transport, or timeout failure.
+    /// An exchange with the radio failed, a page did not hold what was expected, or
+    /// [`TerminalJournal::before_write`] returned an error.
     #[error(transparent)]
     Io(#[from] Error),
-    /// A plan could not be built or validated.
+    /// The plan could not be made.
     #[error(transparent)]
     Plan(#[from] TerminalPlanError),
-    /// The journal sink could not record the backup or plan before any write.
+    /// [`TerminalJournal::backup`] or [`TerminalJournal::planned`] returned an
+    /// error.
     #[error("Terminal journal record failed: {0}")]
     Journal(#[source] io::Error),
 }
 
-/// Run one MCP programming pass for `request`, recording through `journal`.
+/// Enter Reflector Terminal or leave it, in one programming session.
 ///
-/// The radio is identified fresh and must pass [`Identity::is_write_target`]
-/// and equal `expected`; its Gateway must equal `gateway` and be Off or
-/// Terminal. Entry reads the canonical backup pages, records them, plans the
-/// route, records the plan, then compares and writes; restoration writes the
-/// supplied reverse plan without a backup. Each changed page's intent is
-/// recorded before its write. After the batch, one MCP exit is acknowledged
-/// when the session is ready, and the checkpoint is recorded. Cancellation
-/// stops the pass only until the first intent is recorded; after that the
-/// bounded page transaction and its exit run to completion.
+/// The radio has to report the identity `expected` and the DV Gateway Mode
+/// `gateway`, which is off or Terminal Mode.
+///
+/// [`TerminalRequest::Enter`] reads all settings, channels and lists, makes a
+/// [`TerminalPlan`], and gives both to `journal`. [`TerminalRequest::Restore`]
+/// uses the plan that it has. Then all pages of the plan are read and compared.
+/// Those that change are written and read back, each after
+/// [`TerminalJournal::before_write`]. At the end the session is ended, also
+/// after an error if the last exchange with the radio was completed.
+///
+/// `cancelled` stops this until the first page is written. After that it runs
+/// to its end.
 ///
 /// # Errors
 ///
-/// Returns [`TerminalProgramError`] with the first operation failure and any
-/// separate exit or checkpoint failure. An interrupted write leaves the
-/// journal's recorded intent and possibly-written pages for recovery. The
-/// error is boxed because its typed causes carry the crate's large [`Error`].
+/// Returns a [`TerminalProgramError`]. Nothing was sent when the plan to
+/// restore does not fit `expected` and `gateway`.
 pub async fn program_terminal<T: Transport>(
     radio: &mut Radio<T>,
     expected: &Identity,
@@ -247,8 +239,6 @@ pub async fn program_terminal<T: Transport>(
     cancelled: &AtomicBool,
 ) -> Result<TerminalProgramReport, Box<TerminalProgramError>> {
     let phase = request.phase();
-    // Refusals before programming entry return the operation cause alone; the
-    // checkpoint records only passes that entered MCP.
     if let TerminalRequest::Restore { plan } = request
         && (plan.identity() != expected || plan.before() != gateway)
     {
@@ -294,14 +284,14 @@ pub async fn program_terminal<T: Transport>(
     finish(operation, progress, mcp_journal, exit, checkpoint)
 }
 
-/// Plan and dispatch state retained independently of the operation result.
+/// How far a session got, also when it fails.
 #[derive(Default)]
 struct ProgrammingProgress {
     plan: Option<TerminalPlan>,
     write_started: bool,
 }
 
-/// Build the plan and write its pages inside an open MCP session.
+/// Make the plan and write its pages.
 async fn run_pages<T: Transport>(
     session: &mut McpSession<'_, T>,
     expected: &Identity,
@@ -338,8 +328,8 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<(), TerminalOperationError>
     }
 }
 
-/// Build the plan for this pass: fresh backup and route for entry, or the
-/// supplied reverse plan for restoration.
+/// Read the settings and plan Reflector Terminal, or take the plan of the
+/// caller.
 async fn prepare_plan<T: Transport>(
     session: &mut McpSession<'_, T>,
     expected: &Identity,
@@ -351,11 +341,11 @@ async fn prepare_plan<T: Transport>(
     match request {
         TerminalRequest::Restore { plan } => Ok(plan.clone()),
         TerminalRequest::Enter { route } => {
-            let snapshot = read_backup(session, cancelled).await?;
+            let backup = read_backup(session, expected, cancelled).await?;
             journal
-                .backup(expected, &snapshot)
+                .backup(&backup)
                 .map_err(TerminalOperationError::Journal)?;
-            let plan = TerminalPlan::for_route(expected, &snapshot, route)?;
+            let plan = TerminalPlan::for_route(&backup, route)?;
             if plan.before() != gateway {
                 return Err(TerminalOperationError::CapturedGatewayMismatch);
             }
@@ -367,11 +357,12 @@ async fn prepare_plan<T: Transport>(
     }
 }
 
-/// Read every canonical planning page, checking cancellation between pages.
+/// Read every page of the settings, channels and lists.
 async fn read_backup<T: Transport>(
     session: &mut McpSession<'_, T>,
+    identity: &Identity,
     cancelled: &AtomicBool,
-) -> Result<MenuFieldSnapshot, TerminalOperationError> {
+) -> Result<Configuration, TerminalOperationError> {
     let mut pages = Vec::new();
     for region in regions::menu_regions() {
         for page in region.pages() {
@@ -382,11 +373,10 @@ async fn read_backup<T: Transport>(
             pages.push((page, bytes));
         }
     }
-    Ok(MenuFieldSnapshot::from_pages(pages).map_err(Error::from)?)
+    Ok(Configuration::from_pages(identity.clone(), pages).map_err(TerminalPlanError::from)?)
 }
 
-/// Identify the radio fresh and require the write target, the expected
-/// identity and the expected Gateway.
+/// Check that the connected radio is the expected one, in the expected state.
 async fn identify_and_check<T: Transport>(
     radio: &mut Radio<T>,
     expected: &Identity,
@@ -406,10 +396,9 @@ async fn identify_and_check<T: Transport>(
     Ok(())
 }
 
-/// Record one page's intent and mark that a write was begun.
+/// Give a page to the journal, and note that writing has begun.
 ///
-/// Cancellation is honored only before the first intent; once a write may have
-/// reached the radio, the bounded transaction runs to its end.
+/// Before the first page, `cancelled` still stops the session.
 fn record_before_write(
     journal: &mut impl TerminalJournal,
     phase: TerminalPhase,
@@ -428,7 +417,7 @@ fn record_before_write(
     Ok(())
 }
 
-/// Map the plan-engine error back to an operation cause.
+/// What failed while a plan was written.
 fn operation_from_plan_error(error: TerminalPlanError) -> TerminalOperationError {
     match error {
         TerminalPlanError::Operation(error) => TerminalOperationError::Io(error),
@@ -436,7 +425,8 @@ fn operation_from_plan_error(error: TerminalPlanError) -> TerminalOperationError
     }
 }
 
-/// Combine the operation, exit and checkpoint results into one report or error.
+/// Put the results of the writing, of the end of the session and of the journal
+/// together.
 fn finish(
     operation: Result<TerminalPlan, TerminalOperationError>,
     progress: ProgrammingProgress,

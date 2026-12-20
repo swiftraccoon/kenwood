@@ -1,12 +1,33 @@
-//! CAT commands and reply lines.
+//! The commands of the radio, and its replies.
 //!
-//! A request is the mnemonic, an optional space and argument list, and a
-//! carriage return; a reply is the mnemonic, a space and the payload,
-//! terminated the same way. A lone `?` rejects the command and a lone `N`
-//! reports that it is unavailable in the current state. Every command here
-//! except [`Command::PowerOff`] was sent to firmware 1.02 over the panel USB
-//! connector and its reply read; a setter's reply echoes the accepted setting
-//! in the read form.
+//! A command is two characters, then a space and its values, if it has any, and
+//! a carriage return. [`Command`] has all that this crate knows, and
+//! [`Response`] the replies:
+//!
+//! ```
+//! use kenwood_tmd750::protocol::cat::{Command, Response};
+//! use kenwood_tmd750::types::{Band, Frequency};
+//!
+//! let frequency = Frequency::from_mhz_str("146.52")?;
+//! let command = Command::SetFrequency { band: Band::A, frequency };
+//! assert_eq!(command.encode(), b"FQ 0,0146520000\r");
+//!
+//! let reply = Response::from_bytes(b"FQ 0,0146520000\r")?;
+//! assert!(command.correlates(&reply));
+//! assert_eq!(reply, Response::Frequency { band: Band::A, frequency });
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! | The radio answers | When |
+//! |---|---|
+//! | the two characters and the values | it was asked for them, or has set them |
+//! | `?` | it does not take the command or the value |
+//! | `N` | it does not take the command in its present state |
+//!
+//! The methods of [`Radio`](crate::Radio) send these commands. They say what
+//! each one does and when the radio refuses it.
+
+use std::borrow::Cow;
 
 use crate::error::{CommandName, ProtocolError, ReplyField, ReplyFieldError};
 use crate::types::{
@@ -14,68 +35,77 @@ use crate::types::{
     CHANNEL_FIELD_COUNT, CatChannelRecord, CatMemoryChannelRecord, CurrentMemorySelector,
     DstarCallsignEntry, DstarCallsignText, DstarSlot, DvGatewayMode, FirmwareIdentity, Frequency,
     GpsSettings, MemoryChannelAddress, MyPositionSelection, NmeaSentences, OperatingMode,
-    PacketDataRate, PowerLevel, RadioModel, RadioType, RealTimeClock, SMeterReading,
-    SelectableMode, SelectableTncMode, SerialInformation, SquelchLevel, StepSize, TncMode,
-    TuningMode, VoxDelay, VoxGain, VoxMode,
+    PacketDataRate, PowerLevel, RadioModel, RadioType, RealTimeClock, ResetKind, SMeterReading,
+    SelectableMode, SelectableTncMode, SelectableVoxMode, SerialInformation, SquelchLevel,
+    StepSize, TncMode, TuningMode, VolumeLevel, VoxDelay, VoxGain, VoxMode, WeatherChannel,
 };
 
 use super::channel::{parse_channel_fields, parse_memory_channel};
-use super::fields::{band, boolean, decimal_u8, field_error, split_exact};
+use super::fields::{band, boolean, decimal_u8, field_error, fixed_decimal_u8, split_exact};
+use super::line::CatLine;
 
-/// Byte that terminates every CAT line.
+/// The byte that ends every line: a carriage return.
 pub const LINE_TERMINATOR: u8 = b'\r';
 
-/// Typed CAT commands this crate sends.
+/// What an `RT` reply has instead of a date and a time when the clock has none.
+pub const RT_UNAVAILABLE: &str = "------------";
+
+/// A command for the radio.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// `ID`: model string.
+    /// `ID`: read the model.
     Identify,
-    /// `FV`: firmware identity.
+    /// `FV`: read the firmware version.
     FirmwareVersion,
-    /// `TY`: complete opaque radio-type payload.
+    /// `TY`: read the type of the radio.
     RadioType,
-    /// `AE`: serial number and model code.
+    /// `AE`: read the serial number.
     SerialInformation,
-    /// `PS`: power status.
+    /// `PS`: read whether the radio is switched on.
     PowerStatus,
-    /// `RT`: the radio's clock.
+    /// `RT`: read the clock.
     RealTimeClock,
-    /// `MD <band>`: read the demodulation mode.
+    /// `RT <YYMMDDHHMMSS>`: set the clock.
+    SetRealTimeClock {
+        /// The date and the time to set.
+        clock: RealTimeClock,
+    },
+    /// `MD <band>`: read the mode, such as FM or DV.
     GetOperatingMode {
         /// Band to query.
         band: Band,
     },
-    /// `MD <band>,<mode>`: select a demodulation mode.
+    /// `MD <band>,<mode>`: set the mode.
     SetOperatingMode {
         /// Band to change.
         band: Band,
         /// Mode to select.
         mode: SelectableMode,
     },
-    /// `GW`: read the persistent DV Gateway mode.
+    /// `GW`: read DV Gateway Mode (Menu 650).
     GetGatewayMode,
     /// `FQ <band>`: read the frequency.
     GetFrequency {
         /// Band to query.
         band: Band,
     },
-    /// `FQ <band>,<hz>`: tune the VFO.
+    /// `FQ <band>,<hz>`: tune the VFO. The frequency always has ten digits.
     SetFrequency {
         /// Band to tune.
         band: Band,
-        /// Frequency to select.
+        /// Frequency to tune to.
         frequency: Frequency,
     },
-    /// `FO <band>`: read the band's complete channel record.
+    /// `FO <band>`: read what the band is tuned to, with all that belongs to it.
     GetChannelRecord {
         /// Band to query.
         band: Band,
     },
-    /// `FO <band>,<18 fields>`: replace the band's complete channel record.
+    /// `FO <band>,<18 values>`: tune the VFO, with all that belongs to it.
     SetChannelRecord {
         /// Band to change.
         band: Band,
-        /// Record to apply.
+        /// Record to set.
         record: CatChannelRecord,
     },
     /// `PC <band>`: read the transmit power.
@@ -83,19 +113,19 @@ pub enum Command {
         /// Band to query.
         band: Band,
     },
-    /// `PC <band>,<level>`: select the transmit power.
+    /// `PC <band>,<level>`: set the transmit power.
     SetPowerLevel {
         /// Band to change.
         band: Band,
-        /// Level to select.
+        /// Level to set.
         level: PowerLevel,
     },
-    /// `VM <band>`: read the tuning mode.
+    /// `VM <band>`: read whether the band is in VFO, Memory, CALL or DR mode.
     GetTuningMode {
         /// Band to query.
         band: Band,
     },
-    /// `VM <band>,<mode>`: select the tuning mode.
+    /// `VM <band>,<mode>`: put the band into one of these modes.
     SetTuningMode {
         /// Band to change.
         band: Band,
@@ -113,6 +143,18 @@ pub enum Command {
         band: Band,
         /// Level to set.
         level: SquelchLevel,
+    },
+    /// `AG <band>`: read the volume.
+    GetVolume {
+        /// Band to query.
+        band: Band,
+    },
+    /// `AG <band>,<nnn>`: set the volume, which always has three digits.
+    SetVolume {
+        /// Band to change.
+        band: Band,
+        /// Level to set.
+        level: VolumeLevel,
     },
     /// `SM <band>`: read the signal strength.
     GetSmeter {
@@ -136,161 +178,194 @@ pub enum Command {
         /// Whether the attenuator is on.
         enabled: bool,
     },
-    /// `SF <band>`: read the tuning step.
+    /// `SF <band>`: read the step size.
     GetStepSize {
         /// Band to query.
         band: Band,
     },
-    /// `SF <band>,<step>`: select the tuning step.
+    /// `SF <band>,<step>`: set the step size.
     SetStepSize {
         /// Band to change.
         band: Band,
-        /// Step to select.
+        /// Step size to set.
         step: StepSize,
     },
-    /// `SH 0`: read the AM high-cut filter.
+    /// `SH 0`: read the highest audio frequency in AM.
     GetAmHighCut,
-    /// `SH 0,<cut>`: select the AM high-cut filter.
+    /// `SH 0,<cut>`: set the highest audio frequency in AM.
     SetAmHighCut {
-        /// Cutoff to select.
+        /// Frequency to set.
         cut: AmHighCut,
     },
-    /// `UP`: step the control band up.
+    /// `UP`: step the frequency of the control band up.
     FrequencyUp,
-    /// `DW`: step the control band down.
+    /// `DW`: step the frequency of the control band down.
     FrequencyDown,
-    /// `MR <band>`: read the selected memory channel.
+    /// `MR <band>`: read which channel the band is on.
     GetCurrentChannel {
         /// Band to query.
         band: Band,
     },
-    /// `MR <band>,<address>`: recall a memory channel.
+    /// `MR <band>,<address>`: go to a memory channel.
     RecallMemoryChannel {
         /// Band to change.
         band: Band,
-        /// Channel to recall.
+        /// Channel to go to.
         address: MemoryChannelAddress,
     },
-    /// `ME <address>`: read a stored memory channel.
+    /// `MR <band>,<A01 to A10>`: go to a weather channel.
+    RecallWeatherChannel {
+        /// Band to change.
+        band: Band,
+        /// Channel to go to.
+        channel: WeatherChannel,
+    },
+    /// `ME <address>`: read a memory channel.
     GetMemoryChannel {
         /// Channel to read.
         address: MemoryChannelAddress,
     },
-    /// `ME <address>,<20 fields>`: store a memory channel.
+    /// `ME <A01 to A10>`: read a weather channel.
+    GetWeatherChannel {
+        /// Channel to read.
+        channel: WeatherChannel,
+    },
+    /// `ME <address>,<20 values>`: store a memory channel.
     WriteMemoryChannel {
         /// Channel to store.
         address: MemoryChannelAddress,
         /// Record to store.
         record: CatMemoryChannelRecord,
     },
-    /// `ME <address>,`: clear a memory channel.
+    /// `ME <address>,`: erase a memory channel.
     ClearMemoryChannel {
-        /// Channel to clear.
+        /// Channel to erase.
         address: MemoryChannelAddress,
     },
-    /// `DC <slot>`: read a D-STAR MY callsign slot.
+    /// `DC <slot>`: read one of the six callsigns MY for D-STAR.
     GetDstarCallsign {
-        /// Slot to read.
+        /// Which of the six.
         slot: DstarSlot,
     },
-    /// `DC <slot>,<callsign>,<memo>`: store a D-STAR MY callsign slot.
+    /// `DC <slot>,<callsign>,<memo>`: store one of the six callsigns MY.
     ///
-    /// Empty callsign and memo clear the slot.
+    /// An empty callsign and an empty memo erase it.
     SetDstarCallsign {
-        /// Slot to store and the callsign and memo to write into it.
+        /// The callsign, its memo, and which of the six it is.
         entry: DstarCallsignEntry,
     },
-    /// `BC`: read the control and PTT bands.
+    /// `BC`: read which band is the control band and which the PTT band.
     GetBandControl,
-    /// `BC <control>,<ptt>`: select the control and PTT bands.
+    /// `BC <control>,<ptt>`: choose the control band and the PTT band.
     SetBandControl {
-        /// Roles to select.
+        /// The two bands.
         roles: BandControl,
     },
-    /// `DL`: read the dual or single band display.
+    /// `DL`: read whether the panel shows both bands or one.
     GetBandDisplay,
-    /// `DL <0|1>`: select the dual or single band display.
+    /// `DL <0|1>`: show both bands or one.
     SetBandDisplay {
         /// Display to select.
         display: BandDisplay,
     },
-    /// `DS`: read the selected D-STAR MY callsign slot.
+    /// `DS`: read which of the six callsigns MY is in use.
     GetDstarSlot,
-    /// `DS <slot>`: select a D-STAR MY callsign slot.
+    /// `DS <slot>`: choose which of them is in use.
     SetDstarSlot {
-        /// Slot to select.
+        /// Which of the six.
         slot: DstarSlot,
     },
-    /// `LC`: read the panel lighting setting.
+    /// `LC`: read the setting for the light of the panel.
     GetBacklightControl,
-    /// `LC <value>`: select the panel lighting setting.
+    /// `LC <value>`: set it.
     SetBacklightControl {
-        /// Value to select.
+        /// Value to set.
         control: BacklightControl,
     },
-    /// `MS`: read the APRS position source.
+    /// `MS`: read which position APRS transmits.
     GetMyPositionSelection,
-    /// `MS <selection>`: select the APRS position source.
+    /// `MS <selection>`: choose which position APRS transmits.
     SetMyPositionSelection {
-        /// Source to select.
+        /// Position to transmit.
         selection: MyPositionSelection,
     },
-    /// `AS`: read the packet data speed.
+    /// `AS`: read the speed of packet data for APRS.
     GetPacketDataRate,
-    /// `AS <rate>`: select the packet data speed.
+    /// `AS <rate>`: set the speed of packet data for APRS.
     SetPacketDataRate {
-        /// Speed to select.
+        /// Speed to set.
         rate: PacketDataRate,
     },
-    /// `PT`: read the APRS beacon method.
+    /// `EB`: read which band the DATA connector uses.
+    GetExternalDataBand,
+    /// `EB <band>`: choose which band the DATA connector uses.
+    SetExternalDataBand {
+        /// Band to select.
+        band: Band,
+    },
+    /// `ES`: read the speed of the DATA connector.
+    GetExternalDataRate,
+    /// `ES <rate>`: set the speed of the DATA connector.
+    SetExternalDataRate {
+        /// Speed to set.
+        rate: PacketDataRate,
+    },
+    /// `PT`: read what makes the radio transmit an APRS beacon.
     GetBeaconMethod,
-    /// `PT <method>`: select the APRS beacon method.
+    /// `PT <method>`: choose what makes the radio transmit an APRS beacon.
     SetBeaconMethod {
-        /// Method to select.
+        /// Method to set.
         method: BeaconMethod,
     },
-    /// `TN`: read the TNC mode and data band.
+    /// `TN`: read what the TNC does, and on which band.
     GetTncMode,
-    /// `TN <mode>,<band>`: select the TNC mode and its data band.
+    /// `TN <mode>,<band>`: choose what the TNC does, and on which band.
     SetTncMode {
-        /// Mode to select.
+        /// What it does.
         mode: SelectableTncMode,
-        /// Band the TNC sends and receives on.
+        /// Band on which it receives and transmits.
+        data_band: Band,
+    },
+    /// `TN 2,<band>`: begin KISS mode. After the reply, the port that Menu 984
+    /// names carries packets and takes no commands.
+    EnterKiss {
+        /// Band on which the radio receives and transmits the packets.
         data_band: Band,
     },
     /// `VD`: read the VOX delay.
     GetVoxDelay,
-    /// `VD <index>`: select the VOX delay.
+    /// `VD <index>`: set the VOX delay.
     SetVoxDelay {
-        /// Delay to select.
+        /// Delay to set.
         delay: VoxDelay,
     },
     /// `VG`: read the VOX gain.
     GetVoxGain,
-    /// `VG <gain>`: select the VOX gain.
+    /// `VG <gain>`: set the VOX gain.
     SetVoxGain {
-        /// Gain to select.
+        /// Gain to set.
         gain: VoxGain,
     },
-    /// `VX`: read the VOX state.
+    /// `VX`: read whether VOX is on, and for which sound.
     GetVox,
-    /// `VX <0|1>`: switch VOX.
+    /// `VX <0|1|2>`: switch VOX off, or on for the microphone or for data.
     SetVox {
-        /// Whether VOX is on.
-        enabled: bool,
+        /// Off, or the sound that starts it.
+        mode: SelectableVoxMode,
     },
-    /// `GP`: read the GPS receiver settings.
+    /// `GP`: read whether the GPS receiver is on, and whether its data goes to the
+    /// computer.
     GetGpsSettings,
-    /// `GP <gps>,<pc>`: select the GPS receiver settings.
+    /// `GP <gps>,<pc>`: switch the GPS receiver and its data for the computer.
     SetGpsSettings {
-        /// Settings to select.
+        /// What is on.
         settings: GpsSettings,
     },
-    /// `GS`: read the NMEA sentence selection.
+    /// `GS`: read which sentences of the GPS receiver go to the computer.
     GetGpsSentences,
-    /// `GS <six flags>`: select the NMEA sentences.
+    /// `GS <six flags>`: choose which of them go to the computer.
     SetGpsSentences {
-        /// Sentences to select.
+        /// Sentences that go to the computer.
         sentences: NmeaSentences,
     },
     /// `BT`: read whether Bluetooth is on.
@@ -300,31 +375,43 @@ pub enum Command {
         /// Whether Bluetooth is on.
         enabled: bool,
     },
-    /// `CS`: read the APRS My Callsign.
+    /// `SD 0`: read whether the microSD card can be used.
+    GetMemoryCard,
+    /// `CS`: read the callsign that APRS transmits.
     GetAprsCallsign,
-    /// `CS <callsign>`: set the APRS My Callsign.
+    /// `CS <callsign>`: set the callsign that APRS transmits.
     SetAprsCallsign {
-        /// Callsign to write.
+        /// Callsign to set.
         callsign: AprsCallsign,
     },
-    /// `TX`: key the PTT band's transmitter.
+    /// `TX`: begin to transmit on the PTT band.
     Transmit,
-    /// `RX`: release the transmitter.
+    /// `RX`: stop transmitting.
     Receive,
     /// `BE`: transmit one APRS beacon.
     SendAprsBeacon,
-    /// `PS 0`: switch the radio off.
+    /// `SR <0|1|2>`: reset the radio, which then starts again. There is no reply.
+    Reset {
+        /// What is reset.
+        kind: ResetKind,
+    },
+    /// A line that the caller has written.
+    Raw {
+        /// The line to send.
+        line: CatLine,
+    },
+    /// `PS 0`: switch the radio off. The radio refuses it with `?`.
     PowerOff,
 }
 
 impl Command {
-    /// The two-letter mnemonic.
+    /// The two characters that the command begins with, or `raw` for [`Self::Raw`].
     #[must_use]
     pub const fn mnemonic(&self) -> &'static str {
         self.name().as_str()
     }
 
-    /// Typed command label used by reply and exchange failures.
+    /// The name that errors have for the command.
     #[must_use]
     pub const fn name(&self) -> CommandName {
         match *self {
@@ -333,7 +420,7 @@ impl Command {
             Self::RadioType => CommandName::Ty,
             Self::SerialInformation => CommandName::Ae,
             Self::PowerStatus | Self::PowerOff => CommandName::Ps,
-            Self::RealTimeClock => CommandName::Rt,
+            Self::RealTimeClock | Self::SetRealTimeClock { .. } => CommandName::Rt,
             Self::GetOperatingMode { .. } | Self::SetOperatingMode { .. } => CommandName::Md,
             Self::GetGatewayMode => CommandName::Gw,
             Self::GetFrequency { .. } | Self::SetFrequency { .. } => CommandName::Fq,
@@ -341,6 +428,7 @@ impl Command {
             Self::GetPowerLevel { .. } | Self::SetPowerLevel { .. } => CommandName::Pc,
             Self::GetTuningMode { .. } | Self::SetTuningMode { .. } => CommandName::Vm,
             Self::GetSquelch { .. } | Self::SetSquelch { .. } => CommandName::Sq,
+            Self::GetVolume { .. } | Self::SetVolume { .. } => CommandName::Ag,
             Self::GetSmeter { .. } => CommandName::Sm,
             Self::GetBusy { .. } => CommandName::By,
             Self::GetAttenuator { .. } | Self::SetAttenuator { .. } => CommandName::Ra,
@@ -348,8 +436,11 @@ impl Command {
             Self::GetAmHighCut | Self::SetAmHighCut { .. } => CommandName::Sh,
             Self::FrequencyUp => CommandName::Up,
             Self::FrequencyDown => CommandName::Dw,
-            Self::GetCurrentChannel { .. } | Self::RecallMemoryChannel { .. } => CommandName::Mr,
+            Self::GetCurrentChannel { .. }
+            | Self::RecallMemoryChannel { .. }
+            | Self::RecallWeatherChannel { .. } => CommandName::Mr,
             Self::GetMemoryChannel { .. }
+            | Self::GetWeatherChannel { .. }
             | Self::WriteMemoryChannel { .. }
             | Self::ClearMemoryChannel { .. } => CommandName::Me,
             Self::GetDstarCallsign { .. } | Self::SetDstarCallsign { .. } => CommandName::Dc,
@@ -359,22 +450,30 @@ impl Command {
             Self::GetBacklightControl | Self::SetBacklightControl { .. } => CommandName::Lc,
             Self::GetMyPositionSelection | Self::SetMyPositionSelection { .. } => CommandName::Ms,
             Self::GetPacketDataRate | Self::SetPacketDataRate { .. } => CommandName::As,
+            Self::GetExternalDataBand | Self::SetExternalDataBand { .. } => CommandName::Eb,
+            Self::GetExternalDataRate | Self::SetExternalDataRate { .. } => CommandName::Es,
             Self::GetBeaconMethod | Self::SetBeaconMethod { .. } => CommandName::Pt,
-            Self::GetTncMode | Self::SetTncMode { .. } => CommandName::Tn,
+            Self::GetTncMode | Self::SetTncMode { .. } | Self::EnterKiss { .. } => CommandName::Tn,
             Self::GetVoxDelay | Self::SetVoxDelay { .. } => CommandName::Vd,
             Self::GetVoxGain | Self::SetVoxGain { .. } => CommandName::Vg,
             Self::GetVox | Self::SetVox { .. } => CommandName::Vx,
             Self::GetGpsSettings | Self::SetGpsSettings { .. } => CommandName::Gp,
             Self::GetGpsSentences | Self::SetGpsSentences { .. } => CommandName::Gs,
             Self::GetBluetooth | Self::SetBluetooth { .. } => CommandName::Bt,
+            Self::GetMemoryCard => CommandName::Sd,
             Self::GetAprsCallsign | Self::SetAprsCallsign { .. } => CommandName::Cs,
             Self::Transmit => CommandName::Tx,
             Self::Receive => CommandName::Rx,
             Self::SendAprsBeacon => CommandName::Be,
+            Self::Reset { .. } => CommandName::Sr,
+            Self::Raw { .. } => CommandName::Raw,
         }
     }
 
-    /// Whether the command changes radio state.
+    /// Whether the command changes something, or transmits.
+    ///
+    /// [`Self::Raw`] counts as one that does, because this crate does not know what
+    /// it does.
     #[must_use]
     pub const fn is_write(&self) -> bool {
         matches!(
@@ -385,12 +484,15 @@ impl Command {
                 | Self::SetPowerLevel { .. }
                 | Self::SetTuningMode { .. }
                 | Self::SetSquelch { .. }
+                | Self::SetVolume { .. }
                 | Self::SetAttenuator { .. }
                 | Self::SetStepSize { .. }
                 | Self::SetAmHighCut { .. }
+                | Self::SetRealTimeClock { .. }
                 | Self::FrequencyUp
                 | Self::FrequencyDown
                 | Self::RecallMemoryChannel { .. }
+                | Self::RecallWeatherChannel { .. }
                 | Self::WriteMemoryChannel { .. }
                 | Self::ClearMemoryChannel { .. }
                 | Self::SetBandControl { .. }
@@ -400,6 +502,8 @@ impl Command {
                 | Self::SetBacklightControl { .. }
                 | Self::SetMyPositionSelection { .. }
                 | Self::SetPacketDataRate { .. }
+                | Self::SetExternalDataBand { .. }
+                | Self::SetExternalDataRate { .. }
                 | Self::SetBeaconMethod { .. }
                 | Self::SetVoxDelay { .. }
                 | Self::SetVoxGain { .. }
@@ -408,19 +512,50 @@ impl Command {
                 | Self::SetBluetooth { .. }
                 | Self::SetAprsCallsign { .. }
                 | Self::SetTncMode { .. }
+                | Self::EnterKiss { .. }
                 | Self::SetVox { .. }
                 | Self::Transmit
                 | Self::Receive
                 | Self::SendAprsBeacon
+                | Self::Reset { .. }
+                | Self::Raw { .. }
                 | Self::PowerOff
         )
     }
 
-    /// The bytes to send.
+    /// Whether the command changes a band's volume. The radio answers the command
+    /// after it twice, and may carry it out twice.
+    pub(crate) fn sets_volume(&self) -> bool {
+        match self {
+            Self::SetVolume { .. } => true,
+            Self::Raw { line } => line.mnemonic() == "AG" && line.as_str().contains(','),
+            _ => false,
+        }
+    }
+
+    /// The bytes to send, with the carriage return.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mnemonic = self.mnemonic();
-        let argument = match *self {
+        let mut bytes = if let Self::Raw { line } = self {
+            line.as_str().as_bytes().to_vec()
+        } else {
+            let mnemonic = self.mnemonic();
+            self.argument().map_or_else(
+                || mnemonic.as_bytes().to_vec(),
+                |argument| format!("{mnemonic} {argument}").into_bytes(),
+            )
+        };
+        bytes.push(LINE_TERMINATOR);
+        bytes
+    }
+
+    /// What follows the two characters, or `None` for a command without arguments.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one exhaustive encoding match keeps every command argument in one place"
+    )]
+    fn argument(&self) -> Option<String> {
+        match *self {
             Self::Identify
             | Self::FirmwareVersion
             | Self::RadioType
@@ -436,6 +571,8 @@ impl Command {
             | Self::GetBacklightControl
             | Self::GetMyPositionSelection
             | Self::GetPacketDataRate
+            | Self::GetExternalDataBand
+            | Self::GetExternalDataRate
             | Self::GetBeaconMethod
             | Self::GetTncMode
             | Self::GetVoxDelay
@@ -447,13 +584,15 @@ impl Command {
             | Self::GetAprsCallsign
             | Self::Transmit
             | Self::Receive
-            | Self::SendAprsBeacon => None,
+            | Self::SendAprsBeacon
+            | Self::Raw { .. } => None,
             Self::GetOperatingMode { band }
             | Self::GetFrequency { band }
             | Self::GetChannelRecord { band }
             | Self::GetPowerLevel { band }
             | Self::GetTuningMode { band }
             | Self::GetSquelch { band }
+            | Self::GetVolume { band }
             | Self::GetSmeter { band }
             | Self::GetBusy { band }
             | Self::GetAttenuator { band }
@@ -479,6 +618,9 @@ impl Command {
             Self::SetSquelch { band, level } => {
                 Some(format!("{},{}", u8::from(band), level.as_raw()))
             }
+            Self::SetVolume { band, level } => {
+                Some(format!("{},{:03}", u8::from(band), level.as_raw()))
+            }
             Self::SetAttenuator { band, enabled } => {
                 Some(format!("{},{}", u8::from(band), u8::from(enabled)))
             }
@@ -486,9 +628,14 @@ impl Command {
                 Some(format!("{},{}", u8::from(band), step.wire_char()))
             }
             Self::GetAmHighCut
+            | Self::GetMemoryCard
             | Self::SetAmHighCut { .. }
+            | Self::SetRealTimeClock { .. }
+            | Self::Reset { .. }
             | Self::RecallMemoryChannel { .. }
+            | Self::RecallWeatherChannel { .. }
             | Self::GetMemoryChannel { .. }
+            | Self::GetWeatherChannel { .. }
             | Self::WriteMemoryChannel { .. }
             | Self::ClearMemoryChannel { .. }
             | Self::GetDstarCallsign { .. }
@@ -499,6 +646,8 @@ impl Command {
             | Self::SetBacklightControl { .. }
             | Self::SetMyPositionSelection { .. }
             | Self::SetPacketDataRate { .. }
+            | Self::SetExternalDataBand { .. }
+            | Self::SetExternalDataRate { .. }
             | Self::SetBeaconMethod { .. }
             | Self::SetVoxDelay { .. }
             | Self::SetVoxGain { .. }
@@ -507,26 +656,28 @@ impl Command {
             | Self::SetBluetooth { .. }
             | Self::SetAprsCallsign { .. }
             | Self::SetTncMode { .. }
+            | Self::EnterKiss { .. }
             | Self::SetVox { .. }
             | Self::PowerOff => self.memory_and_global_argument(),
-        };
-        let mut bytes = argument.map_or_else(
-            || mnemonic.as_bytes().to_vec(),
-            |argument| format!("{mnemonic} {argument}").into_bytes(),
-        );
-        bytes.push(LINE_TERMINATOR);
-        bytes
+        }
     }
 
-    /// Argument text of the memory and global commands; `None` for the rest.
+    /// The arguments of the commands for memory channels and for the whole radio;
+    /// `None` for all others.
     fn memory_and_global_argument(&self) -> Option<String> {
         match *self {
-            Self::GetAmHighCut | Self::PowerOff => Some("0".to_owned()),
+            Self::GetAmHighCut | Self::GetMemoryCard | Self::PowerOff => Some("0".to_owned()),
             Self::SetAmHighCut { cut } => Some(format!("0,{}", cut.as_raw())),
+            Self::SetRealTimeClock { clock } => Some(clock.to_wire_string()),
+            Self::Reset { kind } => Some(kind.as_raw().to_string()),
             Self::RecallMemoryChannel { band, address } => {
                 Some(format!("{},{}", u8::from(band), address.to_wire_string()))
             }
+            Self::RecallWeatherChannel { band, channel } => {
+                Some(format!("{},{}", u8::from(band), channel.to_wire_string()))
+            }
             Self::GetMemoryChannel { address } => Some(address.to_wire_string()),
+            Self::GetWeatherChannel { channel } => Some(channel.to_wire_string()),
             Self::WriteMemoryChannel {
                 address,
                 ref record,
@@ -553,7 +704,10 @@ impl Command {
             Self::SetBandDisplay { display } => Some(display.as_raw().to_string()),
             Self::SetBacklightControl { control } => Some(control.as_raw().to_string()),
             Self::SetMyPositionSelection { selection } => Some(selection.as_raw().to_string()),
-            Self::SetPacketDataRate { rate } => Some(rate.as_raw().to_string()),
+            Self::SetPacketDataRate { rate } | Self::SetExternalDataRate { rate } => {
+                Some(rate.as_raw().to_string())
+            }
+            Self::SetExternalDataBand { band } => Some(u8::from(band).to_string()),
             Self::SetBeaconMethod { method } => Some(method.as_raw().to_string()),
             Self::SetVoxDelay { delay } => Some(delay.as_raw().to_string()),
             Self::SetVoxGain { gain } => Some(gain.as_raw().to_string()),
@@ -568,23 +722,23 @@ impl Command {
                     .map(|flag| u8::from(flag).to_string())
                     .join(","),
             ),
-            Self::SetBluetooth { enabled } | Self::SetVox { enabled } => {
-                Some(u8::from(enabled).to_string())
-            }
+            Self::SetBluetooth { enabled } => Some(u8::from(enabled).to_string()),
+            Self::SetVox { mode } => Some(mode.as_raw().to_string()),
             Self::SetAprsCallsign { ref callsign } => Some(callsign.as_str().to_owned()),
             Self::SetTncMode { mode, data_band } => {
                 Some(format!("{},{}", mode.as_raw(), u8::from(data_band)))
             }
+            Self::EnterKiss { data_band } => Some(format!("2,{}", u8::from(data_band))),
             _ => None,
         }
     }
 
-    /// Whether `response` answers this command.
+    /// Whether `response` is the reply to this command.
     ///
-    /// `?` and `N` answer every command. A typed reply answers the command
-    /// with its mnemonic when every identifying field (the band, the memory
-    /// address or the callsign slot) agrees; a reply that carries another
-    /// band or address is a stale line from an earlier exchange.
+    /// `?` and `N` are a reply to every command. Any other reply has to begin with
+    /// the same two characters, and to name the same band, memory channel or
+    /// callsign as the command. A reply that names another one is left over from an
+    /// earlier command. [`Self::Reset`] has no reply but `?` and `N`.
     #[must_use]
     pub fn correlates(&self, response: &Response) -> bool {
         if matches!(response, Response::Rejected | Response::NotAvailable) {
@@ -598,14 +752,96 @@ impl Command {
             Self::PowerStatus | Self::PowerOff => {
                 matches!(response, Response::PowerStatus { .. })
             }
-            Self::Transmit => matches!(response, Response::TransmitAck),
+            Self::Transmit => matches!(response, Response::TransmitAck { .. }),
             Self::Receive => matches!(response, Response::ReceiveAck),
             Self::SendAprsBeacon => matches!(response, Response::AprsBeaconAck),
-            Self::RealTimeClock => matches!(response, Response::RealTimeClock(_)),
+            Self::RealTimeClock | Self::SetRealTimeClock { .. } => matches!(
+                response,
+                Response::RealTimeClock(_) | Response::RealTimeClockUnavailable
+            ),
+            Self::GetGatewayMode => matches!(response, Response::GatewayMode(_)),
+            Self::GetAmHighCut | Self::SetAmHighCut { .. } => {
+                matches!(response, Response::AmHighCut(_))
+            }
+            Self::FrequencyUp => matches!(response, Response::FrequencyUpAck),
+            Self::FrequencyDown => matches!(response, Response::FrequencyDownAck),
+            Self::Reset { .. } => false,
+            Self::Raw { ref line } => line.mnemonic() == response.mnemonic(),
+            Self::GetOperatingMode { .. }
+            | Self::SetOperatingMode { .. }
+            | Self::GetFrequency { .. }
+            | Self::SetFrequency { .. }
+            | Self::GetChannelRecord { .. }
+            | Self::SetChannelRecord { .. }
+            | Self::GetPowerLevel { .. }
+            | Self::SetPowerLevel { .. }
+            | Self::GetTuningMode { .. }
+            | Self::SetTuningMode { .. }
+            | Self::GetSquelch { .. }
+            | Self::SetSquelch { .. }
+            | Self::GetVolume { .. }
+            | Self::SetVolume { .. }
+            | Self::GetSmeter { .. }
+            | Self::GetBusy { .. }
+            | Self::GetAttenuator { .. }
+            | Self::SetAttenuator { .. }
+            | Self::GetStepSize { .. }
+            | Self::SetStepSize { .. }
+            | Self::GetCurrentChannel { .. }
+            | Self::RecallMemoryChannel { .. }
+            | Self::RecallWeatherChannel { .. }
+            | Self::GetMemoryChannel { .. }
+            | Self::GetWeatherChannel { .. }
+            | Self::WriteMemoryChannel { .. }
+            | Self::ClearMemoryChannel { .. } => self.correlates_band(response),
+            Self::GetDstarCallsign { .. }
+            | Self::SetDstarCallsign { .. }
+            | Self::GetBandControl
+            | Self::SetBandControl { .. }
+            | Self::GetBandDisplay
+            | Self::SetBandDisplay { .. }
+            | Self::GetDstarSlot
+            | Self::SetDstarSlot { .. }
+            | Self::GetBacklightControl
+            | Self::SetBacklightControl { .. }
+            | Self::GetMyPositionSelection
+            | Self::SetMyPositionSelection { .. }
+            | Self::GetPacketDataRate
+            | Self::SetPacketDataRate { .. }
+            | Self::GetExternalDataBand
+            | Self::SetExternalDataBand { .. }
+            | Self::GetExternalDataRate
+            | Self::SetExternalDataRate { .. }
+            | Self::GetBeaconMethod
+            | Self::SetBeaconMethod { .. }
+            | Self::GetTncMode
+            | Self::SetTncMode { .. }
+            | Self::EnterKiss { .. }
+            | Self::GetVoxDelay
+            | Self::SetVoxDelay { .. }
+            | Self::GetVoxGain
+            | Self::SetVoxGain { .. }
+            | Self::GetVox
+            | Self::SetVox { .. }
+            | Self::GetGpsSettings
+            | Self::SetGpsSettings { .. }
+            | Self::GetGpsSentences
+            | Self::SetGpsSentences { .. }
+            | Self::GetBluetooth
+            | Self::SetBluetooth { .. }
+            | Self::GetMemoryCard
+            | Self::GetAprsCallsign
+            | Self::SetAprsCallsign { .. } => self.correlates_global(response),
+        }
+    }
+
+    /// The same for the commands that name a band or a memory channel; `false` for
+    /// all others.
+    fn correlates_band(&self, response: &Response) -> bool {
+        match *self {
             Self::GetOperatingMode { band } | Self::SetOperatingMode { band, .. } => {
                 matches!(response, Response::OperatingMode { band: reply, .. } if *reply == band)
             }
-            Self::GetGatewayMode => matches!(response, Response::GatewayMode(_)),
             Self::GetFrequency { band } | Self::SetFrequency { band, .. } => {
                 matches!(response, Response::Frequency { band: reply, .. } if *reply == band)
             }
@@ -621,6 +857,9 @@ impl Command {
             Self::GetSquelch { band } | Self::SetSquelch { band, .. } => {
                 matches!(response, Response::Squelch { band: reply, .. } if *reply == band)
             }
+            Self::GetVolume { band } | Self::SetVolume { band, .. } => {
+                matches!(response, Response::Volume { band: reply, .. } if *reply == band)
+            }
             Self::GetSmeter { band } => {
                 matches!(response, Response::Smeter { band: reply, .. } if *reply == band)
             }
@@ -633,16 +872,20 @@ impl Command {
             Self::GetStepSize { band } | Self::SetStepSize { band, .. } => {
                 matches!(response, Response::StepSize { band: reply, .. } if *reply == band)
             }
-            Self::GetAmHighCut | Self::SetAmHighCut { .. } => {
-                matches!(response, Response::AmHighCut(_))
-            }
-            Self::FrequencyUp => matches!(response, Response::FrequencyUpAck),
-            Self::FrequencyDown => matches!(response, Response::FrequencyDownAck),
             Self::GetCurrentChannel { .. } => matches!(response, Response::CurrentChannel(_)),
             Self::RecallMemoryChannel { band, address } => matches!(
                 response,
                 Response::MemoryRecallAck { band: reply_band, address: reply_address }
                     if *reply_band == band && *reply_address == address
+            ),
+            Self::RecallWeatherChannel { band, channel } => matches!(
+                response,
+                Response::WeatherRecallAck { band: reply_band, channel: reply_channel }
+                    if *reply_band == band && *reply_channel == channel
+            ),
+            Self::GetWeatherChannel { channel } => matches!(
+                response,
+                Response::WeatherChannel { channel: reply, .. } if *reply == channel
             ),
             Self::GetMemoryChannel { address } | Self::WriteMemoryChannel { address, .. } => {
                 matches!(
@@ -654,42 +897,11 @@ impl Command {
                 response,
                 Response::MemoryChannelCleared { address: reply } if *reply == address
             ),
-            Self::GetDstarCallsign { .. }
-            | Self::SetDstarCallsign { .. }
-            | Self::GetBandControl
-            | Self::SetBandControl { .. }
-            | Self::GetBandDisplay
-            | Self::SetBandDisplay { .. }
-            | Self::GetDstarSlot
-            | Self::SetDstarSlot { .. }
-            | Self::GetBacklightControl
-            | Self::SetBacklightControl { .. }
-            | Self::GetMyPositionSelection
-            | Self::SetMyPositionSelection { .. }
-            | Self::GetPacketDataRate
-            | Self::SetPacketDataRate { .. }
-            | Self::GetBeaconMethod
-            | Self::SetBeaconMethod { .. }
-            | Self::GetTncMode
-            | Self::SetTncMode { .. }
-            | Self::GetVoxDelay
-            | Self::SetVoxDelay { .. }
-            | Self::GetVoxGain
-            | Self::SetVoxGain { .. }
-            | Self::GetVox
-            | Self::SetVox { .. }
-            | Self::GetGpsSettings
-            | Self::SetGpsSettings { .. }
-            | Self::GetGpsSentences
-            | Self::SetGpsSentences { .. }
-            | Self::GetBluetooth
-            | Self::SetBluetooth { .. }
-            | Self::GetAprsCallsign
-            | Self::SetAprsCallsign { .. } => self.correlates_global(response),
+            _ => false,
         }
     }
 
-    /// Correlation of the global commands; `false` for the rest.
+    /// The same for the commands for the whole radio; `false` for all others.
     fn correlates_global(&self, response: &Response) -> bool {
         match *self {
             Self::GetDstarCallsign { slot } => {
@@ -716,10 +928,16 @@ impl Command {
             Self::GetPacketDataRate | Self::SetPacketDataRate { .. } => {
                 matches!(response, Response::PacketDataRate(_))
             }
+            Self::GetExternalDataBand | Self::SetExternalDataBand { .. } => {
+                matches!(response, Response::ExternalDataBand(_))
+            }
+            Self::GetExternalDataRate | Self::SetExternalDataRate { .. } => {
+                matches!(response, Response::ExternalDataRate(_))
+            }
             Self::GetBeaconMethod | Self::SetBeaconMethod { .. } => {
                 matches!(response, Response::BeaconMethod(_))
             }
-            Self::GetTncMode | Self::SetTncMode { .. } => {
+            Self::GetTncMode | Self::SetTncMode { .. } | Self::EnterKiss { .. } => {
                 matches!(response, Response::TncMode { .. })
             }
             Self::GetVoxDelay | Self::SetVoxDelay { .. } => {
@@ -736,6 +954,7 @@ impl Command {
             Self::GetBluetooth | Self::SetBluetooth { .. } => {
                 matches!(response, Response::Bluetooth { .. })
             }
+            Self::GetMemoryCard => matches!(response, Response::MemoryCard { .. }),
             Self::GetAprsCallsign | Self::SetAprsCallsign { .. } => {
                 matches!(response, Response::AprsCallsign(_))
             }
@@ -744,7 +963,7 @@ impl Command {
     }
 }
 
-/// A parsed reply line.
+/// A line that the radio has sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Response {
     /// `ID TM-D750`.
@@ -752,27 +971,29 @@ pub enum Response {
         /// The model.
         model: RadioModel,
     },
-    /// `FV <identity>`.
+    /// `FV <version>`.
     FirmwareVersion {
-        /// The firmware identity.
+        /// The firmware version.
         version: FirmwareIdentity,
     },
-    /// `TY <opaque graphic-ASCII payload>`; spaces are not accepted in the payload.
+    /// `TY <type>`.
     RadioType(RadioType),
     /// `AE <serial>,<code>`.
     SerialInformation(SerialInformation),
     /// `PS <0|1>`.
     PowerStatus {
-        /// Whether the radio reports itself on.
+        /// Whether the radio is switched on.
         on: bool,
     },
     /// `RT <YYMMDDHHMMSS>`.
     RealTimeClock(RealTimeClock),
+    /// `RT ------------`: the clock has no date and time.
+    RealTimeClockUnavailable,
     /// `MD <band>,<mode>`.
     OperatingMode {
         /// Band reported by the radio.
         band: Band,
-        /// Current demodulation mode.
+        /// Current mode.
         mode: OperatingMode,
     },
     /// `GW <mode>`.
@@ -784,11 +1005,11 @@ pub enum Response {
         /// Current frequency.
         frequency: Frequency,
     },
-    /// `FO <band>,<18 fields>`.
+    /// `FO <band>,<18 values>`.
     ChannelRecord {
         /// Band reported by the radio.
         band: Band,
-        /// The band's current channel settings.
+        /// What the band is tuned to, with all that belongs to it.
         record: CatChannelRecord,
     },
     /// `PC <band>,<level>`.
@@ -812,11 +1033,18 @@ pub enum Response {
         /// Current squelch level.
         level: SquelchLevel,
     },
+    /// `AG <band>,<nnn>`.
+    Volume {
+        /// Band reported by the radio.
+        band: Band,
+        /// Current volume.
+        level: VolumeLevel,
+    },
     /// `SM <band>,<reading>`.
     Smeter {
         /// Band reported by the radio.
         band: Band,
-        /// Current reading.
+        /// Current signal strength.
         reading: SMeterReading,
     },
     /// `BY <band>,<0|1>`.
@@ -837,7 +1065,7 @@ pub enum Response {
     StepSize {
         /// Band reported by the radio.
         band: Band,
-        /// Current tuning step.
+        /// Current step size.
         step: StepSize,
     },
     /// `SH 0,<cut>`.
@@ -846,14 +1074,22 @@ pub enum Response {
     FrequencyUpAck,
     /// `DW`.
     FrequencyDownAck,
-    /// `MR <selector>`: the selected memory channel, without a band field.
+    /// `MR <channel>`: the channel that the band is on. The reply does not name the
+    /// band.
     CurrentChannel(CurrentMemorySelector),
-    /// `MR <band>,<address>`: a recall echo.
+    /// `MR <band>,<address>`: the band has gone to this memory channel.
     MemoryRecallAck {
         /// Band reported by the radio.
         band: Band,
-        /// Recalled channel.
+        /// The channel.
         address: MemoryChannelAddress,
+    },
+    /// `MR <band>,<A01 to A10>`: the band has gone to this weather channel.
+    WeatherRecallAck {
+        /// Band reported by the radio.
+        band: Band,
+        /// The channel.
+        channel: WeatherChannel,
     },
     /// `ME <address>,<record>`.
     MemoryChannel {
@@ -862,7 +1098,14 @@ pub enum Response {
         /// The stored channel.
         record: CatMemoryChannelRecord,
     },
-    /// `ME <address>` alone: the acknowledgement of a clear.
+    /// `ME <A01 to A10>,<record>`.
+    WeatherChannel {
+        /// Channel reported by the radio.
+        channel: WeatherChannel,
+        /// The stored channel.
+        record: CatMemoryChannelRecord,
+    },
+    /// `ME <address>` without a record: the channel was erased.
     MemoryChannelCleared {
         /// Address reported by the radio.
         address: MemoryChannelAddress,
@@ -881,13 +1124,17 @@ pub enum Response {
     MyPositionSelection(MyPositionSelection),
     /// `AS <rate>`.
     PacketDataRate(PacketDataRate),
+    /// `EB <band>`.
+    ExternalDataBand(Band),
+    /// `ES <rate>`.
+    ExternalDataRate(PacketDataRate),
     /// `PT <method>`.
     BeaconMethod(BeaconMethod),
     /// `TN <mode>,<data band>`.
     TncMode {
-        /// Current TNC mode.
+        /// What the TNC does.
         mode: TncMode,
-        /// Band the TNC uses.
+        /// Band on which it receives and transmits.
         data_band: Band,
     },
     /// `VD <index>`.
@@ -905,40 +1152,115 @@ pub enum Response {
         /// Whether Bluetooth is on.
         enabled: bool,
     },
+    /// `SD 0,<0|1>`.
+    MemoryCard {
+        /// Whether the microSD card can be used.
+        ready: bool,
+    },
     /// `CS <callsign>`.
     AprsCallsign(AprsCallsign),
-    /// `TX 1`: the radio accepted the transmit request, whichever band is the
-    /// PTT band.
-    TransmitAck,
-    /// `RX`: the radio accepted the receive request.
+    /// `TX <band>`: the radio begins to transmit.
+    TransmitAck {
+        /// The control band. The radio names this one here, not the PTT band, which is
+        /// the one that transmits.
+        control_band: Band,
+    },
+    /// `RX`: the radio does not transmit any more.
     ReceiveAck,
-    /// `BE`: the radio accepted the beacon request.
+    /// `BE`: the radio transmits a beacon.
     AprsBeaconAck,
-    /// `?`: the radio rejected the command.
+    /// `?`: the radio does not take the command or the value.
     Rejected,
-    /// `N`: the command is unavailable in the current state.
+    /// `N`: the radio does not take the command in its present state.
     NotAvailable,
-    /// Any other line, kept verbatim.
+    /// Any other line, such as a sentence of the GPS receiver.
     Other {
-        /// Mnemonic.
+        /// What stands before the first space.
         mnemonic: String,
-        /// Payload after the space (empty when absent).
+        /// What follows it, or nothing.
         payload: String,
     },
 }
 
 impl Response {
-    /// Parse one reply line (with or without its terminator).
+    /// The two characters that the line begins with, or `?` or `N`.
+    ///
+    /// For [`Self::Other`] this is all that stands before the first space.
+    #[must_use]
+    pub fn mnemonic(&self) -> &str {
+        match self {
+            Self::Identity { .. } => "ID",
+            Self::FirmwareVersion { .. } => "FV",
+            Self::RadioType(_) => "TY",
+            Self::SerialInformation(_) => "AE",
+            Self::PowerStatus { .. } => "PS",
+            Self::RealTimeClock(_) | Self::RealTimeClockUnavailable => "RT",
+            Self::OperatingMode { .. } => "MD",
+            Self::GatewayMode(_) => "GW",
+            Self::Frequency { .. } => "FQ",
+            Self::ChannelRecord { .. } => "FO",
+            Self::PowerLevel { .. } => "PC",
+            Self::TuningMode { .. } => "VM",
+            Self::Squelch { .. } => "SQ",
+            Self::Volume { .. } => "AG",
+            Self::Smeter { .. } => "SM",
+            Self::Busy { .. } => "BY",
+            Self::Attenuator { .. } => "RA",
+            Self::StepSize { .. } => "SF",
+            Self::AmHighCut(_) => "SH",
+            Self::FrequencyUpAck => "UP",
+            Self::FrequencyDownAck => "DW",
+            Self::CurrentChannel(_)
+            | Self::MemoryRecallAck { .. }
+            | Self::WeatherRecallAck { .. } => "MR",
+            Self::MemoryChannel { .. }
+            | Self::WeatherChannel { .. }
+            | Self::MemoryChannelCleared { .. } => "ME",
+            Self::DstarCallsign(_) => "DC",
+            Self::BandControl(_) => "BC",
+            Self::BandDisplay(_) => "DL",
+            Self::DstarSlot(_) => "DS",
+            Self::BacklightControl(_) => "LC",
+            Self::MyPositionSelection(_) => "MS",
+            Self::PacketDataRate(_) => "AS",
+            Self::ExternalDataBand(_) => "EB",
+            Self::ExternalDataRate(_) => "ES",
+            Self::BeaconMethod(_) => "PT",
+            Self::TncMode { .. } => "TN",
+            Self::VoxDelay(_) => "VD",
+            Self::VoxGain(_) => "VG",
+            Self::Vox(_) => "VX",
+            Self::GpsSettings(_) => "GP",
+            Self::GpsSentences(_) => "GS",
+            Self::Bluetooth { .. } => "BT",
+            Self::MemoryCard { .. } => "SD",
+            Self::AprsCallsign(_) => "CS",
+            Self::TransmitAck { .. } => "TX",
+            Self::ReceiveAck => "RX",
+            Self::AprsBeaconAck => "BE",
+            Self::Rejected => "?",
+            Self::NotAvailable => "N",
+            Self::Other { mnemonic, .. } => mnemonic,
+        }
+    }
+
+    /// Read one line, with or without its carriage return.
+    ///
+    /// A weather channel has no URCALL: the radio sends eight `0xFF` bytes there,
+    /// which read as an empty one.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtocolError::NonAsciiLine`] for non-ASCII bytes,
-    /// [`ProtocolError::EmptyLine`] for an empty line,
-    /// [`ProtocolError::UnexpectedIdentity`] for an `ID` payload other than
-    /// `TM-D750`, [`ProtocolError::FieldCount`] for the wrong number of fields,
-    /// and [`ProtocolError::FieldParse`] for a malformed typed payload.
+    /// Returns [`ProtocolError::EmptyLine`] for an empty line,
+    /// [`ProtocolError::NonAsciiLine`] for bytes that are not ASCII,
+    /// [`ProtocolError::UnexpectedIdentity`] for the `ID` of another model, and
+    /// [`ProtocolError::FieldCount`] or [`ProtocolError::FieldParse`] when a known
+    /// reply has the wrong number of values or a value that this crate does not
+    /// know.
     pub fn from_bytes(line: &[u8]) -> Result<Self, ProtocolError> {
         let line = line.strip_suffix(&[LINE_TERMINATOR]).unwrap_or(line);
+        let line = without_erased_ur_call(line);
+        let line = line.as_ref();
         if !line.is_ascii() {
             return Err(ProtocolError::NonAsciiLine {
                 line: line.to_vec(),
@@ -996,6 +1318,21 @@ impl std::str::FromStr for Response {
     }
 }
 
+/// `line` with an empty URCALL in place of the eight `0xFF` bytes that the
+/// radio sends for a channel without one.
+fn without_erased_ur_call(line: &[u8]) -> Cow<'_, [u8]> {
+    const ERASED: &[u8] = b",\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF,";
+    if !line.starts_with(b"FO ") && !line.starts_with(b"ME ") {
+        return Cow::Borrowed(line);
+    }
+    line.windows(ERASED.len())
+        .position(|field| field == ERASED)
+        .and_then(|start| Some((line.get(..start)?, line.get(start + ERASED.len()..)?)))
+        .map_or(Cow::Borrowed(line), |(before, after)| {
+            Cow::Owned([before, b",,", after].concat())
+        })
+}
+
 fn parse_identity(mnemonic: &str, payload: &str) -> Result<Option<Response>, ProtocolError> {
     let response = match mnemonic {
         "ID" => RadioModel::try_from(payload)
@@ -1020,6 +1357,7 @@ fn parse_identity(mnemonic: &str, payload: &str) -> Result<Option<Response>, Pro
         "PS" => Response::PowerStatus {
             on: boolean(payload, CommandName::Ps, ReplyField::Power)?,
         },
+        "RT" if payload == RT_UNAVAILABLE => Response::RealTimeClockUnavailable,
         "RT" => RealTimeClock::from_wire_str(payload)
             .map(Response::RealTimeClock)
             .map_err(|error| field_error(CommandName::Rt, ReplyField::Clock, error))?,
@@ -1107,6 +1445,18 @@ fn parse_band_levels(mnemonic: &str, payload: &str) -> Result<Option<Response>, 
                     .map_err(|error| field_error(CommandName::Sq, ReplyField::Level, error))?,
             }
         }
+        "AG" => {
+            let [band_field, level] = split_exact::<2>(payload, CommandName::Ag)?;
+            Response::Volume {
+                band: band(band_field, CommandName::Ag)?,
+                level: VolumeLevel::new(fixed_decimal_u8::<3>(
+                    level,
+                    CommandName::Ag,
+                    ReplyField::Level,
+                )?)
+                .map_err(|error| field_error(CommandName::Ag, ReplyField::Level, error))?,
+            }
+        }
         "SM" => {
             let [band_field, reading] = split_exact::<2>(payload, CommandName::Sm)?;
             Response::Smeter {
@@ -1161,6 +1511,12 @@ fn parse_band_levels(mnemonic: &str, payload: &str) -> Result<Option<Response>, 
     Ok(Some(response))
 }
 
+/// Read the three characters of a memory channel.
+fn memory_address(name: &str, command: CommandName) -> Result<MemoryChannelAddress, ProtocolError> {
+    MemoryChannelAddress::from_wire_str(name)
+        .map_err(|error| field_error(command, ReplyField::Address, error))
+}
+
 fn parse_memory(mnemonic: &str, payload: &str) -> Result<Option<Response>, ProtocolError> {
     let response = match mnemonic {
         "UP" | "DW" if !payload.is_empty() => {
@@ -1179,23 +1535,31 @@ fn parse_memory(mnemonic: &str, payload: &str) -> Result<Option<Response>, Proto
         "UP" => Response::FrequencyUpAck,
         "DW" => Response::FrequencyDownAck,
         "MR" => match payload.split_once(',') {
-            Some((band_field, address)) => Response::MemoryRecallAck {
-                band: band(band_field, CommandName::Mr)?,
-                address: MemoryChannelAddress::from_wire_str(address)
-                    .map_err(|error| field_error(CommandName::Mr, ReplyField::Address, error))?,
-            },
+            Some((band_field, name)) => {
+                let band = band(band_field, CommandName::Mr)?;
+                if let Ok(channel) = WeatherChannel::from_wire_str(name) {
+                    Response::WeatherRecallAck { band, channel }
+                } else {
+                    let address = memory_address(name, CommandName::Mr)?;
+                    Response::MemoryRecallAck { band, address }
+                }
+            }
             None => Response::CurrentChannel(
                 CurrentMemorySelector::from_wire_str(payload)
                     .map_err(|error| field_error(CommandName::Mr, ReplyField::Selector, error))?,
             ),
         },
         "ME" if !payload.contains(',') => Response::MemoryChannelCleared {
-            address: MemoryChannelAddress::from_wire_str(payload)
-                .map_err(|error| field_error(CommandName::Me, ReplyField::Address, error))?,
+            address: memory_address(payload, CommandName::Me)?,
         },
         "ME" => {
-            let (address, record) = parse_memory_channel(payload)?;
-            Response::MemoryChannel { address, record }
+            let (name, record) = parse_memory_channel(payload)?;
+            if let Ok(channel) = WeatherChannel::from_wire_str(name) {
+                Response::WeatherChannel { channel, record }
+            } else {
+                let address = memory_address(name, CommandName::Me)?;
+                Response::MemoryChannel { address, record }
+            }
         }
         "DC" => {
             let [slot, callsign, memo] = split_exact::<3>(payload, CommandName::Dc)?;
@@ -1246,6 +1610,11 @@ fn parse_global(mnemonic: &str, payload: &str) -> Result<Option<Response>, Proto
             PacketDataRate::try_from(decimal_u8(payload, CommandName::As, ReplyField::Rate)?)
                 .map_err(|error| field_error(CommandName::As, ReplyField::Rate, error))?,
         ),
+        "EB" => Response::ExternalDataBand(band(payload, CommandName::Eb)?),
+        "ES" => Response::ExternalDataRate(
+            PacketDataRate::try_from(decimal_u8(payload, CommandName::Es, ReplyField::Rate)?)
+                .map_err(|error| field_error(CommandName::Es, ReplyField::Rate, error))?,
+        ),
         "PT" => Response::BeaconMethod(
             BeaconMethod::try_from(decimal_u8(payload, CommandName::Pt, ReplyField::Method)?)
                 .map_err(|error| field_error(CommandName::Pt, ReplyField::Method, error))?,
@@ -1291,6 +1660,12 @@ fn parse_global(mnemonic: &str, payload: &str) -> Result<Option<Response>, Proto
         "BT" => Response::Bluetooth {
             enabled: boolean(payload, CommandName::Bt, ReplyField::Enabled)?,
         },
+        "SD" => match payload.strip_prefix("0,") {
+            Some(ready) => Response::MemoryCard {
+                ready: boolean(ready, CommandName::Sd, ReplyField::Enabled)?,
+            },
+            None => return Ok(None),
+        },
         "CS" => Response::AprsCallsign(
             AprsCallsign::new(payload)
                 .map_err(|error| field_error(CommandName::Cs, ReplyField::Callsign, error))?,
@@ -1301,26 +1676,23 @@ fn parse_global(mnemonic: &str, payload: &str) -> Result<Option<Response>, Proto
 }
 
 fn parse_transmit(mnemonic: &str, payload: &str) -> Result<Option<Response>, ProtocolError> {
-    let (command, response, expected) = match mnemonic {
-        "TX" => (CommandName::Tx, Response::TransmitAck, "1"),
-        "RX" => (CommandName::Rx, Response::ReceiveAck, ""),
-        "BE" => (CommandName::Be, Response::AprsBeaconAck, ""),
+    let (command, response) = match mnemonic {
+        "TX" => {
+            let control_band = band(payload, CommandName::Tx)?;
+            return Ok(Some(Response::TransmitAck { control_band }));
+        }
+        "RX" => (CommandName::Rx, Response::ReceiveAck),
+        "BE" => (CommandName::Be, Response::AprsBeaconAck),
         _ => return Ok(None),
     };
-    if payload == expected {
+    if payload.is_empty() {
         Ok(Some(response))
     } else {
         Err(field_error(
             command,
             ReplyField::Payload,
-            if command == CommandName::Tx {
-                ReplyFieldError::TransmitPayload {
-                    value: payload.to_owned(),
-                }
-            } else {
-                ReplyFieldError::UnexpectedPayload {
-                    value: payload.to_owned(),
-                }
+            ReplyFieldError::UnexpectedPayload {
+                value: payload.to_owned(),
             },
         ))
     }
@@ -1391,6 +1763,16 @@ mod tests {
             (Command::GetBandControl, b"BC\r"),
             (Command::GetTncMode, b"TN\r"),
             (Command::GetVox, b"VX\r"),
+            (Command::GetVolume { band: Band::B }, b"AG 1\r"),
+            (
+                Command::GetWeatherChannel {
+                    channel: WeatherChannel::new(1)?,
+                },
+                b"ME A01\r",
+            ),
+            (Command::GetExternalDataBand, b"EB\r"),
+            (Command::GetExternalDataRate, b"ES\r"),
+            (Command::GetMemoryCard, b"SD 0\r"),
         ]);
         assert!(!Command::GetBluetooth.is_write());
         Ok(())
@@ -1447,6 +1829,51 @@ mod tests {
                 },
                 b"SH 0,3\r",
             ),
+            (
+                Command::SetVolume {
+                    band: Band::B,
+                    level: VolumeLevel::new(7)?,
+                },
+                b"AG 1,007\r",
+            ),
+            (
+                Command::SetVolume {
+                    band: Band::A,
+                    level: VolumeLevel::new(200)?,
+                },
+                b"AG 0,200\r",
+            ),
+            (Command::SetExternalDataBand { band: Band::B }, b"EB 1\r"),
+            (
+                Command::SetExternalDataRate {
+                    rate: PacketDataRate::Bps9600,
+                },
+                b"ES 1\r",
+            ),
+            (
+                Command::Reset {
+                    kind: ResetKind::Vfo,
+                },
+                b"SR 0\r",
+            ),
+            (
+                Command::Reset {
+                    kind: ResetKind::Partial,
+                },
+                b"SR 1\r",
+            ),
+            (
+                Command::Reset {
+                    kind: ResetKind::Full,
+                },
+                b"SR 2\r",
+            ),
+            (
+                Command::SetRealTimeClock {
+                    clock: RealTimeClock::from_wire_str("260921003607")?,
+                },
+                b"RT 260921003607\r",
+            ),
         ]);
         Ok(())
     }
@@ -1460,6 +1887,13 @@ mod tests {
                     address: MemoryChannelAddress::regular(21)?,
                 },
                 b"MR 0,021\r",
+            ),
+            (
+                Command::RecallWeatherChannel {
+                    band: Band::B,
+                    channel: WeatherChannel::new(10)?,
+                },
+                b"MR 1,A10\r",
             ),
             (
                 Command::SetBandControl {
@@ -1640,6 +2074,10 @@ mod tests {
             Response::RealTimeClock(RealTimeClock::from_wire_str("260921003607")?)
         );
         assert_eq!(
+            Response::from_bytes(b"RT ------------")?,
+            Response::RealTimeClockUnavailable
+        );
+        assert_eq!(
             Response::from_bytes(b"MD 0,1")?,
             Response::OperatingMode {
                 band: Band::A,
@@ -1653,8 +2091,8 @@ mod tests {
         );
         assert_eq!(
             Response::from_bytes(b"GW 1")?,
-            Response::GatewayMode(DvGatewayMode::from(1)),
-            "unobserved GW 1 must remain losslessly unnamed"
+            Response::GatewayMode(DvGatewayMode::Direct),
+            "the observed Direct reply must parse as a named read value"
         );
         assert_eq!(Response::from_bytes(b"?")?, Response::Rejected);
         assert_eq!(Response::from_bytes(b"N")?, Response::NotAvailable);
@@ -1766,11 +2204,110 @@ mod tests {
             Response::from_bytes(b"SH 0,2")?,
             Response::AmHighCut(AmHighCut::Hz6000)
         );
+        for (line, band, level) in [
+            (b"AG 0,000".as_slice(), Band::A, 0),
+            (b"AG 0,097", Band::A, 97),
+            (b"AG 1,200", Band::B, 200),
+        ] {
+            assert_eq!(
+                Response::from_bytes(line)?,
+                Response::Volume {
+                    band,
+                    level: VolumeLevel::new(level)?
+                }
+            );
+        }
         Ok(())
     }
 
     #[test]
-    fn memory_and_global_replies_parse() -> TestResult {
+    fn weather_channel_replies_parse() -> TestResult {
+        assert_eq!(
+            Response::from_bytes(b"MR 1,A07")?,
+            Response::WeatherRecallAck {
+                band: Band::B,
+                channel: WeatherChannel::new(7)?
+            }
+        );
+        assert_eq!(
+            Response::from_bytes(b"MR A07")?,
+            Response::CurrentChannel(CurrentMemorySelector::Weather(WeatherChannel::new(7)?))
+        );
+        let Response::WeatherChannel { channel, record } = Response::from_bytes(
+            b"ME A07,0162525000,0000000000,2,2,0,0,0,0,0,0,0,0,08,08,000,0,CQCQCQ,0,00,0",
+        )?
+        else {
+            return Err("ME A07 must parse as a weather channel".into());
+        };
+        assert_eq!(channel, WeatherChannel::new(7)?);
+        assert_eq!(record.channel.receive_frequency.as_hz(), 162_525_000);
+        for unknown in [
+            b"ME A11,0162525000,0000000000,2,2,0,0,0,0,0,0,0,0,08,08,000,0,CQCQCQ,0,00,0"
+                .as_slice(),
+            b"ME 21,0446000000,0000000000,2,2,0,0,0,0,0,0,0,0,08,08,000,0,CQCQCQ,0,00,0",
+            b"MR 0,A11",
+        ] {
+            let refused = Response::from_bytes(unknown);
+            assert!(
+                matches!(
+                    refused,
+                    Err(ProtocolError::FieldParse {
+                        field: ReplyField::Address,
+                        ..
+                    })
+                ),
+                "{refused:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_erased_ur_callsign_reads_as_empty() -> TestResult {
+        let stored =
+            b"ME A01,0162550000,0000000000,2,2,0,0,0,0,1,0,0,0,08,08,000,7,\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF,0,00,0";
+        let Response::WeatherChannel { channel, record } = Response::from_bytes(stored)? else {
+            return Err("ME A01 must parse as a weather channel".into());
+        };
+        assert_eq!(channel, WeatherChannel::new(1)?);
+        assert_eq!(record.channel.receive_frequency.as_hz(), 162_550_000);
+        assert_eq!(record.channel.ur_call.as_str(), "");
+        let current =
+            b"FO 1,0162550000,0000000000,2,2,0,0,0,0,1,0,0,08,08,000,7,\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF,0,00";
+        let Response::ChannelRecord { band, record } = Response::from_bytes(current)? else {
+            return Err("FO 1 must parse as a channel record".into());
+        };
+        assert_eq!(band, Band::B);
+        assert_eq!(record.ur_call.as_str(), "");
+        for damaged in [
+            b"FO 1,0162550000,0000000000,2,2,0,0,0,0,1,0,0,08,08,000,7,\xFF\xFF\xFF\xFF,0,00"
+                .as_slice(),
+            b"DC 1,\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF,",
+        ] {
+            let refused = Response::from_bytes(damaged);
+            assert!(
+                matches!(refused, Err(ProtocolError::NonAsciiLine { .. })),
+                "{refused:?}"
+            );
+        }
+        let elsewhere = Response::from_bytes(
+            b"FO 1,\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF,0000000000,2,2,0,0,0,0,1,0,0,08,08,000,7,,0,00",
+        );
+        assert!(
+            matches!(
+                elsewhere,
+                Err(ProtocolError::FieldParse {
+                    field: ReplyField::ReceiveFrequency,
+                    ..
+                })
+            ),
+            "only the URCALL field may be erased: {elsewhere:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn memory_replies_parse() -> TestResult {
         assert_eq!(Response::from_bytes(b"UP")?, Response::FrequencyUpAck);
         assert_eq!(Response::from_bytes(b"DW")?, Response::FrequencyDownAck);
         assert_eq!(
@@ -1842,7 +2379,6 @@ mod tests {
             Response::from_bytes(b"VG 4")?,
             Response::VoxGain(VoxGain::new(4)?)
         );
-        assert_eq!(Response::from_bytes(b"VX 0")?, Response::Vox(VoxMode::Off));
         assert_eq!(
             Response::from_bytes(b"GP 1,0")?,
             Response::GpsSettings(GpsSettings {
@@ -1864,12 +2400,29 @@ mod tests {
     }
 
     #[test]
+    fn only_sd_0_tells_whether_the_memory_card_is_ready() -> TestResult {
+        for (line, ready) in [(b"SD 0,1", true), (b"SD 0,0", false)] {
+            let reply = Response::from_bytes(line)?;
+            assert_eq!(reply, Response::MemoryCard { ready });
+            assert!(Command::GetMemoryCard.correlates(&reply), "{reply:?}");
+        }
+        let other = Response::from_bytes(b"SD 1,0")?;
+        assert!(matches!(other, Response::Other { .. }), "{other:?}");
+        assert!(!Command::GetMemoryCard.correlates(&other), "{other:?}");
+        let unknown = Response::from_bytes(b"SD 0,2");
+        assert!(unknown.is_err(), "{unknown:?}");
+        Ok(())
+    }
+
+    #[test]
     fn foreign_identities_and_bad_bytes_are_errors() {
-        let d75 = Response::from_bytes(b"ID TH-D75");
-        assert!(
-            matches!(d75, Err(ProtocolError::UnexpectedIdentity { ref reply }) if reply == "TH-D75"),
-            "{d75:?}"
-        );
+        for model in ["TH-D75", "EX-5240"] {
+            let foreign = Response::from_bytes(format!("ID {model}").as_bytes());
+            assert!(
+                matches!(foreign, Err(ProtocolError::UnexpectedIdentity { ref reply }) if reply == model),
+                "{foreign:?}"
+            );
+        }
         let empty = Response::from_bytes(b"");
         assert!(
             matches!(empty, Err(ProtocolError::EmptyLine { .. })),
@@ -1903,6 +2456,11 @@ mod tests {
             b"MD +0,+1",
             b"GW x",
             b"GW 00",
+            b"EB",
+            b"EB 2",
+            b"EB 00",
+            b"ES",
+            b"ES 2",
             b"FQ 0,145190000",
             b"PC 0,3",
             b"VM 0,4",
@@ -1912,6 +2470,12 @@ mod tests {
             b"SF 0,D",
             b"SH 1,2",
             b"SH 0,4",
+            b"SH 00,2",
+            b"AG 097",
+            b"AG 0,201",
+            b"AG 0,97",
+            b"AG 0,0097",
+            b"AG 2,097",
             b"UP 0",
             b"MR 0,AP ",
             b"MR 2,021",
@@ -2034,6 +2598,23 @@ mod tests {
             band: Band::A,
             address: MemoryChannelAddress::regular(22)?
         }));
+        let channel = WeatherChannel::new(3)?;
+        let recall = Command::RecallWeatherChannel {
+            band: Band::B,
+            channel,
+        };
+        assert!(recall.correlates(&Response::WeatherRecallAck {
+            band: Band::B,
+            channel
+        }));
+        assert!(!recall.correlates(&Response::WeatherRecallAck {
+            band: Band::A,
+            channel
+        }));
+        assert!(!recall.correlates(&Response::WeatherRecallAck {
+            band: Band::B,
+            channel: WeatherChannel::new(4)?
+        }));
         let slot = Command::GetDstarCallsign {
             slot: DstarSlot::new(2)?,
         };
@@ -2087,13 +2668,7 @@ mod tests {
             (Command::Transmit, b"TX\r"),
             (Command::Receive, b"RX\r"),
             (Command::SendAprsBeacon, b"BE\r"),
-            (
-                Command::SetTncMode {
-                    mode: SelectableTncMode::Kiss,
-                    data_band: Band::B,
-                },
-                b"TN 2,1\r",
-            ),
+            (Command::EnterKiss { data_band: Band::B }, b"TN 2,1\r"),
             (
                 Command::SetTncMode {
                     mode: SelectableTncMode::Aprs,
@@ -2108,23 +2683,23 @@ mod tests {
                 },
                 b"TN 0,0\r",
             ),
-            (Command::SetVox { enabled: true }, b"VX 1\r"),
-            (Command::SetVox { enabled: false }, b"VX 0\r"),
             (Command::PowerOff, b"PS 0\r"),
         ]);
         for command in [
             Command::Transmit,
             Command::Receive,
             Command::SendAprsBeacon,
-            Command::SetVox { enabled: false },
             Command::PowerOff,
         ] {
             assert!(command.is_write(), "{command:?}");
         }
-        assert_eq!(Response::from_bytes(b"TX 1")?, Response::TransmitAck);
+        for (line, control_band) in [(b"TX 0", Band::A), (b"TX 1", Band::B)] {
+            let reply = Response::from_bytes(line)?;
+            assert_eq!(reply, Response::TransmitAck { control_band });
+            assert!(Command::Transmit.correlates(&reply), "{reply:?}");
+        }
         assert_eq!(Response::from_bytes(b"RX")?, Response::ReceiveAck);
         assert_eq!(Response::from_bytes(b"BE")?, Response::AprsBeaconAck);
-        assert!(Command::Transmit.correlates(&Response::TransmitAck));
         assert!(!Command::Transmit.correlates(&Response::ReceiveAck));
         assert!(Command::Receive.correlates(&Response::ReceiveAck));
         assert!(Command::SendAprsBeacon.correlates(&Response::AprsBeaconAck));
@@ -2143,24 +2718,152 @@ mod tests {
             }
         );
         assert!(
-            Command::SetTncMode {
-                mode: SelectableTncMode::Kiss,
-                data_band: Band::B
-            }
-            .correlates(&Response::TncMode {
+            Command::EnterKiss { data_band: Band::B }.correlates(&Response::TncMode {
                 mode: TncMode::Kiss,
                 data_band: Band::B
             })
         );
-        assert_eq!(Response::from_bytes(b"VX 1")?, Response::Vox(VoxMode::On));
-        assert!(Command::SetVox { enabled: true }.correlates(&Response::Vox(VoxMode::On)));
         assert!(Command::PowerOff.correlates(&Response::PowerStatus { on: false }));
-        for malformed in [b"TX".as_slice(), b"TX 0", b"TX 2", b"RX 0", b"BE 1"] {
+        for malformed in [b"TX".as_slice(), b"TX 2", b"TX 0,1", b"RX 0", b"BE 1"] {
             assert!(
                 Response::from_bytes(malformed).is_err(),
                 "{}",
                 String::from_utf8_lossy(malformed)
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vox_modes_round_trip_and_an_unknown_mode_stays_readable() -> TestResult {
+        for (line, mode) in [
+            ("VX 0", SelectableVoxMode::Off),
+            ("VX 1", SelectableVoxMode::Audio),
+            ("VX 2", SelectableVoxMode::Data),
+        ] {
+            let write = Command::SetVox { mode };
+            let reply = Response::from_bytes(line.as_bytes())?;
+            assert_eq!(write.encode(), format!("{line}\r").into_bytes());
+            assert!(write.is_write());
+            assert_eq!(reply, Response::Vox(VoxMode::from(mode)));
+            assert!(write.correlates(&reply));
+        }
+        assert_eq!(
+            Response::from_bytes(b"VX 3")?,
+            Response::Vox(VoxMode::from(3))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_caller_written_line_is_a_write_that_its_own_mnemonic_answers() -> TestResult {
+        let raw = Command::Raw {
+            line: CatLine::new("EB 1")?,
+        };
+        assert_eq!(raw.encode(), b"EB 1\r");
+        assert_eq!(raw.name(), CommandName::Raw);
+        assert!(raw.is_write(), "a line of unknown effect counts as a write");
+        assert!(raw.correlates(&Response::ExternalDataBand(Band::B)));
+        assert!(raw.correlates(&Response::Rejected));
+        assert!(raw.correlates(&Response::NotAvailable));
+        assert!(!raw.correlates(&Response::ExternalDataRate(PacketDataRate::Bps1200)));
+
+        let unknown = Command::Raw {
+            line: CatLine::new("XX 7")?,
+        };
+        assert!(unknown.correlates(&Response::from_bytes(b"XX 7")?));
+        assert!(!unknown.correlates(&Response::from_bytes(b"YY 7")?));
+        Ok(())
+    }
+
+    #[test]
+    fn no_typed_reply_answers_a_reset() {
+        let reset = Command::Reset {
+            kind: ResetKind::Vfo,
+        };
+        assert!(reset.is_write());
+        assert_eq!(reset.name(), CommandName::Sr);
+        assert!(reset.correlates(&Response::Rejected));
+        assert!(!reset.correlates(&Response::Other {
+            mnemonic: "SR".into(),
+            payload: "0".into()
+        }));
+    }
+
+    #[test]
+    fn volume_replies_correlate_by_band_and_data_connector_replies_by_command() -> TestResult {
+        let level = VolumeLevel::new(100)?;
+        for command in [
+            Command::GetVolume { band: Band::A },
+            Command::SetVolume {
+                band: Band::A,
+                level,
+            },
+        ] {
+            assert!(command.correlates(&Response::Volume {
+                band: Band::A,
+                level
+            }));
+            assert!(!command.correlates(&Response::Volume {
+                band: Band::B,
+                level
+            }));
+        }
+        let band = Response::from_bytes(b"EB 0")?;
+        let rate = Response::from_bytes(b"ES 1")?;
+        assert_eq!(band, Response::ExternalDataBand(Band::A));
+        assert_eq!(rate, Response::ExternalDataRate(PacketDataRate::Bps9600));
+        assert!(Command::GetExternalDataBand.correlates(&band));
+        assert!(!Command::GetExternalDataBand.correlates(&rate));
+        assert!(Command::GetExternalDataRate.correlates(&rate));
+        assert!(!Command::GetExternalDataRate.correlates(&band));
+        assert!(
+            !Command::GetPacketDataRate.correlates(&rate),
+            "the TNC and the DATA connector have separate speeds"
+        );
+        for command in [
+            Command::SetExternalDataBand { band: Band::A },
+            Command::SetExternalDataRate {
+                rate: PacketDataRate::Bps1200,
+            },
+            Command::SetVolume {
+                band: Band::B,
+                level,
+            },
+        ] {
+            assert!(command.is_write(), "{command:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clock_replies_answer_both_clock_commands() -> TestResult {
+        let clock = RealTimeClock::from_wire_str("260921003607")?;
+        let set = Command::SetRealTimeClock { clock };
+        assert!(set.is_write());
+        assert!(!Command::RealTimeClock.is_write());
+        for command in [Command::RealTimeClock, set] {
+            assert!(command.correlates(&Response::RealTimeClock(clock)));
+            assert!(command.correlates(&Response::RealTimeClockUnavailable));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replies_name_their_command() -> TestResult {
+        for (line, mnemonic) in [
+            ("ID TM-D750", "ID"),
+            ("PS 1", "PS"),
+            ("RT ------------", "RT"),
+            ("AG 0,001", "AG"),
+            ("EB 1", "EB"),
+            ("ES 0", "ES"),
+            ("TX 1", "TX"),
+            ("XX 1", "XX"),
+            ("?", "?"),
+            ("N", "N"),
+        ] {
+            assert_eq!(Response::from_bytes(line.as_bytes())?.mnemonic(), mnemonic);
         }
         Ok(())
     }

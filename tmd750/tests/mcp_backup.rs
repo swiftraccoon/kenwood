@@ -1,8 +1,16 @@
 //! Fixed-region backup coverage, partial captures, and detached lifecycle safety.
 
+use ax25_codec as _;
+use checked_newtype as _;
+use durable_file as _;
+use encoding_rs as _;
+use kenwood_card as _;
 use kenwood_schema as _;
+use kiss_link as _;
+use kiss_tnc as _;
 use mcp_d75_extract as _;
 use mmdvm as _;
+use nmea_codec as _;
 use proptest as _;
 use thiserror as _;
 use tokio_serial as _;
@@ -13,9 +21,10 @@ use std::io;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
+use kenwood_tmd750::memory::Configuration;
 use kenwood_tmd750::protocol::mcp::{ACK, Header};
 use kenwood_tmd750::{
-    DvGatewayMode, Error, McpBackupOutcome, McpBackupReport, McpBackupStage, McpError,
+    BackupExtra, DvGatewayMode, Error, McpBackupOutcome, McpBackupReport, McpBackupStage, McpError,
     McpProbeExit, Page, Progress, Radio, Region, ValidationError,
 };
 use kenwood_transport::{MockTransport, Transport, TransportError};
@@ -411,45 +420,76 @@ async fn complete_backup_reads_exact_official_regions_and_retires_the_handle() -
     Ok(())
 }
 
+/// The pages of regions that begin and end at these addresses.
+fn pages_of(regions: &[(u32, u32)]) -> Result<Vec<Page>, Box<dyn std::error::Error>> {
+    let mut pages = Vec::new();
+    for (start, end) in regions {
+        pages.extend(Region::new(*start, *end)?.pages());
+    }
+    Ok(pages)
+}
+
 #[tokio::test]
-async fn a_position_memory_backup_reads_its_pages_after_the_standard_ones() -> TestResult {
+async fn a_backup_reads_its_extras_after_the_standard_pages() -> TestResult {
     let standard = expected_pages()?;
-    let position: Vec<Page> = [(311_296, 314_624), (315_136, 315_392)]
-        .into_iter()
-        .map(|(start, end)| Region::new(start, end).map(Region::pages))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .flatten()
-        .collect();
-    assert_eq!(position.len(), 14);
-    let all: Vec<Page> = standard.iter().chain(&position).copied().collect();
-    let mut radio = Radio::new(DepartingEndpoint::new(script(&all)));
-    let mut progress = Vec::new();
-    let report = radio
-        .backup_mcp_with_position_memory_until_exit(|| false, |value| progress.push(value))
-        .await;
-    assert!(
-        matches!(report.outcome, McpBackupOutcome::AwaitingCatVerification),
-        "unexpected outcome: {:?}",
-        report.outcome
-    );
-    assert!(report.has_complete_configuration());
-    assert!(report.has_complete_position_memory());
-    assert_data(&report, &standard);
-    let read: Vec<Page> = report
-        .position_memory
-        .iter()
-        .map(|segment| segment.page)
-        .collect();
-    assert_eq!(read, position);
-    assert_eq!(
-        progress.last(),
-        Some(&Progress {
-            done: all.len(),
-            total: all.len()
-        })
-    );
-    assert_detached(&radio.into_transport(), all.len());
+    let position = pages_of(&[(311_296, 314_624), (315_136, 315_392)])?;
+    let pictures = pages_of(&[
+        (393_216, 546_816),
+        (649_216, 802_816),
+        (905_216, 1_058_816),
+        (1_161_216, 1_314_816),
+        (1_417_216, 1_570_816),
+        (1_673_216, 1_826_816),
+    ])?;
+    assert_eq!((position.len(), pictures.len()), (14, 3_600));
+    let (memory, screen) = (BackupExtra::PositionMemory, BackupExtra::StartupPictures);
+    for extras in [
+        [memory].as_slice(),
+        &[screen],
+        // Each once, and in the order of the addresses.
+        &[screen, memory, screen],
+    ] {
+        let mut all = standard.clone();
+        for (extra, pages) in [(memory, &position), (screen, &pictures)] {
+            all.extend(pages.iter().filter(|_| extras.contains(&extra)));
+        }
+        let mut radio = Radio::new(DepartingEndpoint::new(script(&all)));
+        let mut progress = Vec::new();
+        let report = radio
+            .backup_mcp_with_extras_until_exit(extras, || false, |value| progress.push(value))
+            .await;
+        assert!(
+            matches!(report.outcome, McpBackupOutcome::AwaitingCatVerification),
+            "unexpected outcome: {:?}",
+            report.outcome
+        );
+        assert!(report.has_complete_configuration(), "{extras:?}");
+        assert_data(&report, &standard);
+        for (extra, segments, pages) in [
+            (memory, &report.position_memory, &position),
+            (screen, &report.startup_pictures, &pictures),
+        ] {
+            let read: Vec<Page> = segments.iter().map(|segment| segment.page).collect();
+            let asked_for = extras.contains(&extra);
+            assert_eq!(report.has_complete(extra), asked_for, "{extra:?}");
+            assert_eq!(read, if asked_for { pages.as_slice() } else { &[] });
+        }
+        let configuration = Configuration::from_backup(&report)?;
+        let mut in_order = all.clone();
+        in_order.sort_by_key(|page| page.address());
+        assert!(
+            configuration.pages().map(|(page, _)| page).eq(in_order),
+            "a configuration has the pages that the backup read"
+        );
+        assert_eq!(
+            progress.last(),
+            Some(&Progress {
+                done: all.len(),
+                total: all.len()
+            })
+        );
+        assert_detached(&radio.into_transport(), all.len());
+    }
     Ok(())
 }
 

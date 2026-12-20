@@ -1,4 +1,24 @@
 #![doc = include_str!("../README.md")]
+//!
+//! ## Tasks
+//!
+//! Beside the calls of [`UsbRadio`], which the table above lists:
+//!
+//! | To | Use |
+//! |---|---|
+//! | find a setting by its number, its name or a word | [`Setting`], and [`settings::Menu`] for every number of the radio's menu |
+//! | send commands over a connection of your own | [`Radio::new`], or [`Radio::new_bluetooth`]; [`radio`] lists the methods by task |
+//! | get an event for each change | [`UsbRadio::watch`] or [`Radio::watch`], and [`StatusEvent`] |
+//! | send and receive packets over a connection of your own | [`Radio::enter_kiss`]; [`radio::kiss`] says at which port |
+//! | give the packets to another program | [`Radio::start_kiss_on_other_port`] |
+//! | read and change the channels, or one of the lists | [`memory`], which has a type for each |
+//! | work with a `.d750` file | [`Settings::from_d750`], [`file::D750File`], [`memory::Configuration`] |
+//! | see what differs between two radios or files | [`Settings::differences`], [`memory::Configuration::diff`] |
+//! | read and write lists on the memory card | [`memory::card`], [`file::parse_dv_host`], [`file::write_dv_host`] |
+//! | make a start-up picture from a BMP file | [`StartupPicture::from_bmp`] |
+//! | put only some of the memory back | [`memory::restore::RestorePlan`] |
+//! | run a programming session of your own | [`Radio::enter_mcp`] and [`radio::programming`] |
+//! | use the radio as a D-STAR modem for a reflector | [`radio::terminal`] |
 
 // The extractor and proptest are dev-dependencies of the integration tests;
 // the library's own unit-test target sees them too and must name them.
@@ -11,12 +31,24 @@ pub use error::{
     AckStage, CommandName, Error, FileError, McpError, McpWriteOperation, ProtocolError,
     ReplyField, ReplyFieldError, SchemaError, SettingName, TimeoutOperation, ValidationError,
 };
-pub use file::{D750Export, ExportLayout, FileLayout, RadioConfig, UncapturedFill};
-pub use memory::{ChannelAccess, MemoryImage, PatchPlanner, PatchSet, TerminalGatewayRoute};
-pub use radio::backup::{McpBackupOutcome, McpBackupReport, McpBackupStage};
-pub use radio::menu::{
-    MenuAssignment, MenuFieldSnapshot, MenuUpdateError, MenuUpdatePlan, ScopedMenuField,
+pub use file::dv_host::HostAddress;
+pub use file::{
+    D750File, D750Layout, DvHostEntry, DvHostError, ReflectorHostEntry, RepeaterHostEntry,
+    UnreadFill, parse_dv_host, write_dv_host,
 };
+pub use memory::{
+    AccessPoint, AccessPointError, AccessPointList, AccessPointSecurity, Channels, ChannelsError,
+    Configuration, PairedDevice, PairedDeviceError, PairedDeviceList, PatchPlanner, PatchSet,
+    ReflectorHostsUrlCopies, ReflectorHostsUrlError, StartupPicture, StartupPictureError,
+    TerminalGatewayRoute,
+};
+pub use pc_output::PcOutput;
+pub use protocol::cat::{Command, Response};
+pub use protocol::line::CatLine;
+pub use protocol::mcp::regions;
+pub use radio::backup::{BackupExtra, McpBackupOutcome, McpBackupReport, McpBackupStage};
+pub use radio::kiss::{KissModeError, KissSession};
+pub use radio::menu::{MenuAssignment, MenuUpdateError, MenuUpdatePlan, ScopedMenuField};
 pub use radio::probe::{
     McpGatewayOffProbeReport, McpProbeExit, McpProbeOutcome, McpProbeReport, McpProbeSegment,
     McpProbeStage,
@@ -37,17 +69,23 @@ pub use radio::terminal::session::{
 pub use radio::terminal::transition::{
     ModemHost, ModemOpenFailure, ProvenModem, TransitionError, TransitionReport, acquire_modem,
 };
-pub use radio::terminal::{TerminalPlan, TerminalPlanError, TerminalTarget};
+pub use radio::terminal::{
+    TerminalGatewayIdentity, TerminalPlan, TerminalPlanError, TerminalTarget,
+};
 pub use radio::text_field_update::{
     SessionGuards, TextFieldUpdateSessionError, TextFieldUpdateSessionOutcome,
     TextFieldUpdateSessionReport, TextFieldUpdateSessionStage, TextFieldUpdateWriteDisposition,
 };
 pub use radio::{Identity, Progress, Radio, WRITE_TARGETS, WriteTarget};
+pub use settings::{Change, Setting, Settings};
+pub use status::{BandStatus, LiveStatus, Status, StatusEvent};
+pub use transport::{TMD750_MSC_PID, UsbRole};
 pub use types::{
     Address, Band, DvGatewayMode, FirmwareIdentity, IMAGE_LENGTH, OperatingMode, Page,
-    PhysicalChannel, RadioModel, RadioType, Region, SelectableMode, SlotIndex, StoredChannel,
-    StoredChannelEntry,
+    PhysicalChannel, Profile, RadioModel, RadioType, Region, ResetKind, SelectableMode,
+    StoredChannel, StoredChannelEntry,
 };
+pub use usb::{UsbRadio, UsbRadioError};
 
 // Descendant modules use these lexical macros, so this declaration precedes
 // their declarations even though its name sorts after `file`.
@@ -57,8 +95,11 @@ mod macros;
 pub mod error;
 pub mod file;
 pub mod memory;
-pub mod nmea;
+mod pc_output;
 pub mod protocol;
 pub mod radio;
+pub mod settings;
+pub mod status;
 pub mod transport;
 pub mod types;
+pub mod usb;

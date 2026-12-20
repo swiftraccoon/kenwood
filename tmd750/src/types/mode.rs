@@ -1,19 +1,19 @@
-//! CAT band, operating-mode, and DV Gateway values.
+//! The bands, their modes, and DV Gateway Mode.
 
 use std::fmt;
 
 use crate::error::ValidationError;
 
 unnamed_wire_value!(
-    /// An operating-mode byte outside the named `0..=4` cases.
+    /// The number of a mode above 4, for which this crate has no name.
     UnnamedOperatingMode, [0..=4]
 );
 unnamed_wire_value!(
-    /// A DV Gateway byte other than Off (`0`) or Terminal (`2`).
-    UnnamedDvGatewayMode, [0 | 2]
+    /// A number for DV Gateway Mode above 2, for which this crate has no name.
+    UnnamedDvGatewayMode, [0..=2]
 );
 
-/// Receiver band used by band-indexed CAT commands.
+/// One of the two bands of the radio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Band {
     /// Band A (`0`).
@@ -49,27 +49,25 @@ impl From<Band> for u8 {
     }
 }
 
-/// Demodulation mode reported by `MD` and carried in channel records.
-///
-/// The panel's mode set is FM/NFM, DV (DR) and AM (User Manual, Basic
-/// Operations). On firmware 1.02, `0`, `1`, `2` and `3` were each written and
-/// read back on Band A; `2` also appeared by itself after tuning Band B into
-/// the 118 MHz air band, and `4` is reported while a band is in the DR
-/// tuning mode. `3` is the value the other four names leave for NFM; its
-/// panel label was not read. Values `5` through `9` are answered `N`.
+/// The mode of a band, as the radio reports it (`MD`). [`SelectableMode`] has
+/// those that a command sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OperatingMode {
     /// FM (`0`).
     Fm,
-    /// D-STAR digital voice (`1`).
+    /// D-STAR (`1`).
     Dv,
     /// AM (`2`).
     Am,
     /// Narrow FM (`3`).
+    ///
+    /// This number follows from the modes that the User Manual lists. Nobody has
+    /// compared it with the panel.
     Nfm,
-    /// DR, D-STAR through the repeater list (`4`); reported, not writable.
+    /// D-STAR through the repeater list (`4`). The band is then in the tuning mode
+    /// [`TuningMode::DStarRepeater`](crate::types::TuningMode::DStarRepeater).
     Dr,
-    /// Any other reported value, retained exactly as received.
+    /// Another number, for which this crate has no name.
     Unnamed(UnnamedOperatingMode),
 }
 
@@ -112,15 +110,15 @@ impl From<OperatingMode> for u8 {
     }
 }
 
-/// Modes an `MD` write selects.
+/// A mode for [`Radio::set_operating_mode`](crate::Radio::set_operating_mode).
 ///
-/// DR is excluded: an `MD band,4` write is answered `N`, and the DR tuning
-/// mode is selected with `VM band,3` instead.
+/// DR is not among them. It is a tuning mode,
+/// [`TuningMode::DStarRepeater`](crate::types::TuningMode::DStarRepeater).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SelectableMode {
     /// FM.
     Fm,
-    /// D-STAR digital voice.
+    /// D-STAR.
     Dv,
     /// AM.
     Am,
@@ -139,18 +137,21 @@ impl From<SelectableMode> for OperatingMode {
     }
 }
 
-/// Persistent DV Gateway mode reported by the read-only `GW` command.
+/// DV Gateway Mode (Menu 650), as the radio reports it (`GW`).
 ///
-/// Off and Terminal were observed on firmware 1.02 through main-unit USB, with
-/// the DV Gateway routed to panel USB. `GW` is read-only: this crate exposes no
-/// CAT command that selects a Gateway mode.
+/// No command changes it. [`terminal`](crate::radio::terminal) switches
+/// Terminal Mode on and off in programming mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DvGatewayMode {
-    /// DV Gateway is off (`0`).
+    /// Off (`0`).
     Off,
-    /// Terminal Mode is selected (`2`).
+    /// Direct Mode (`1`): the radio reaches repeaters and reflectors over its own
+    /// WLAN.
+    Direct,
+    /// Terminal Mode (`2`): a program on a computer, connected by USB or Bluetooth,
+    /// carries the D-STAR traffic.
     Terminal,
-    /// Any other reported value, retained exactly as received.
+    /// Another number, for which this crate has no name.
     Unnamed(UnnamedDvGatewayMode),
 }
 
@@ -158,6 +159,7 @@ impl fmt::Display for DvGatewayMode {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Off => formatter.write_str("Off"),
+            Self::Direct => formatter.write_str("Direct"),
             Self::Terminal => formatter.write_str("Terminal"),
             Self::Unnamed(value) => write!(formatter, "unnamed value {value}"),
         }
@@ -168,6 +170,7 @@ impl From<u8> for DvGatewayMode {
     fn from(value: u8) -> Self {
         match value {
             0 => Self::Off,
+            1 => Self::Direct,
             2 => Self::Terminal,
             other => Self::Unnamed(UnnamedDvGatewayMode(other)),
         }
@@ -178,6 +181,7 @@ impl From<DvGatewayMode> for u8 {
     fn from(value: DvGatewayMode) -> Self {
         match value {
             DvGatewayMode::Off => 0,
+            DvGatewayMode::Direct => 1,
             DvGatewayMode::Terminal => 2,
             DvGatewayMode::Unnamed(raw) => raw.get(),
         }
@@ -211,24 +215,24 @@ mod tests {
     }
 
     #[test]
-    fn gateway_wire_values_have_only_observed_names() {
+    fn gateway_wire_values_have_the_menu_names() {
         for (raw, mode, label) in [
             (0, DvGatewayMode::Off, "Off"),
+            (1, DvGatewayMode::Direct, "Direct"),
             (2, DvGatewayMode::Terminal, "Terminal"),
-            (1, DvGatewayMode::from(1), "unnamed value 1"),
             (3, DvGatewayMode::from(3), "unnamed value 3"),
             (u8::MAX, DvGatewayMode::from(u8::MAX), "unnamed value 255"),
         ] {
             assert_eq!(
                 DvGatewayMode::from(raw),
                 mode,
-                "only observed GW meanings receive named variants"
+                "only the Menu 650 choices receive named variants"
             );
             assert_eq!(u8::from(mode), raw, "GW values must survive conversion");
             assert_eq!(
                 mode.to_string(),
                 label,
-                "GW labels must match the observed values"
+                "GW labels must match the Menu 650 choices"
             );
         }
     }
@@ -238,11 +242,11 @@ mod tests {
         for raw in 0..=u8::MAX {
             let mode = DvGatewayMode::from(raw);
             assert_eq!(u8::from(mode), raw, "raw GW {raw} must survive conversion");
-            if raw != 0 && raw != 2 {
+            if raw > 2 {
                 assert_eq!(
                     mode,
                     DvGatewayMode::Unnamed(UnnamedDvGatewayMode(raw)),
-                    "unobserved GW {raw} must not acquire a named meaning"
+                    "GW {raw} must not acquire a named meaning"
                 );
             }
         }
@@ -264,22 +268,17 @@ mod tests {
     #[test]
     fn named_bytes_cannot_be_constructed_as_unnamed() -> TestResult {
         use crate::memory::repeater_list::{UnnamedPositionAccuracy, UnnamedRepeaterShift};
-        use crate::nmea::UnnamedFixQuality;
         use crate::types::{UnnamedTncMode, UnnamedVoxMode};
 
         for raw in 0..=u8::MAX {
             assert_eq!(UnnamedOperatingMode::new(raw).is_ok(), raw > 4);
-            assert_eq!(UnnamedDvGatewayMode::new(raw).is_ok(), raw != 0 && raw != 2);
-            assert_eq!(UnnamedVoxMode::new(raw).is_ok(), raw > 1);
+            assert_eq!(UnnamedDvGatewayMode::new(raw).is_ok(), raw > 2);
+            assert_eq!(UnnamedVoxMode::new(raw).is_ok(), raw > 2);
             assert_eq!(UnnamedTncMode::new(raw).is_ok(), raw > 2);
             assert_eq!(UnnamedRepeaterShift::new(raw).is_ok(), raw != 1 && raw != 2);
             assert_eq!(
                 UnnamedPositionAccuracy::new(raw).is_ok(),
                 raw != 1 && raw != 2
-            );
-            assert_eq!(
-                UnnamedFixQuality::new(raw).is_ok(),
-                ![0, 1, 2, 6].contains(&raw)
             );
             assert_eq!(u8::from(OperatingMode::from(raw)), raw);
             assert_eq!(u8::from(DvGatewayMode::from(raw)), raw);

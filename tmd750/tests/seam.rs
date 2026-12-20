@@ -1,11 +1,19 @@
 //! Model code must not depend on the TH-D75 library for shared transport I/O,
 //! and must not re-export the shared crates' types.
 
+use ax25_codec as _;
+use checked_newtype as _;
+use durable_file as _;
+use encoding_rs as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_tmd750 as _;
 use kenwood_transport as _;
+use kiss_link as _;
+use kiss_tnc as _;
 use mcp_d75_extract as _;
 use mmdvm as _;
+use nmea_codec as _;
 use proptest as _;
 use thiserror as _;
 use tokio as _;
@@ -17,7 +25,14 @@ use std::path::{Path, PathBuf};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// Shared workspace crates whose types are imported canonically, never re-exported.
-const SHARED_CRATES: [&str; 4] = ["kenwood_schema", "kenwood_transport", "mmdvm", "mmdvm_core"];
+const SHARED_CRATES: [&str; 6] = [
+    "durable_file",
+    "kenwood_card",
+    "kenwood_schema",
+    "kenwood_transport",
+    "mmdvm",
+    "mmdvm_core",
+];
 
 /// The shared crate a `pub use` line re-exports from, if any.
 fn re_exported_crate(line: &str) -> Option<&'static str> {

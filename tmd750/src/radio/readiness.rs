@@ -1,24 +1,43 @@
-//! Fresh CAT observation and bounded identity readiness on a caller-selected
-//! control endpoint, through a [`ControlHost`] that enumerates, opens and
-//! closes serial connections.
+//! Waiting until the radio answers.
 //!
-//! Nothing here enters programming mode or writes a setting. A matching
-//! `ID`/`FV`/`TY` tuple identifies the model and firmware, not the physical
-//! unit.
+//! After a programming session the radio starts again. [`verify_readiness`]
+//! waits for it, and [`await_settled`] waits before the next session until the
+//! panel's USB port is steady. [`observe_control`] asks once which radio is
+//! there:
 //!
-//! On firmware 1.02 the complete identity tuple becomes available roughly 10
-//! to 13 seconds after an MCP exit acknowledgment. The main-unit USB endpoint
-//! re-enumerates at about that time; the control-panel USB endpoint can
-//! reappear within a few seconds and then leave `ID` unanswered until the
-//! tuple is ready. [`verify_readiness`] therefore waits [`SETTLE`], polls the
-//! enumeration for the pinned endpoint, and retries only an entirely silent
-//! `ID` timeout, within [`READINESS_BUDGET`] and [`MAXIMUM_OPEN_ATTEMPTS`];
-//! a required Gateway state is read on the same connection whose identity
-//! matched. The operation-panel endpoint can also re-enumerate once more within
-//! a few seconds of first answering `ID`, so [`await_settled`] waits for
-//! [`SETTLE_QUIET`] of continuous enumeration before a programming session
-//! opens on it. These bounds are host policy sized from observation, not
-//! firmware timing guarantees.
+//! ```rust,no_run
+//! use std::sync::atomic::AtomicBool;
+//!
+//! use kenwood_tmd750::radio::readiness::{Expectation, SystemControlHost, observe_control};
+//! use kenwood_tmd750::transport::{DEFAULT_BAUD, SerialCandidate};
+//!
+//! async fn look(port: &SerialCandidate) {
+//!     let mut host = SystemControlHost::new();
+//!     let stop = AtomicBool::new(false);
+//!     let any = Expectation::default();
+//!     let report = observe_control(&mut host, port, DEFAULT_BAUD, any, &stop).await;
+//!     match report.observed() {
+//!         Some((radio, gateway)) => println!("{radio}, DV Gateway Mode: {gateway}"),
+//!         None => println!("{:?}", report.outcome),
+//!     }
+//! }
+//! ```
+//!
+//! A [`ControlHost`] opens and closes the ports. [`UsbRadio`](crate::UsbRadio)
+//! does all of this by itself.
+//!
+//! # After a programming session
+//!
+//! On firmware 1.02 the radio answers commands again 10 to 13 seconds after the
+//! end of the session.
+//!
+//! - The main unit's USB port goes away and is back at about that time.
+//! - The panel's USB port can be back within a few seconds. It then gives no
+//!   answers until the radio is ready, and can go away once more a few seconds
+//!   after the first answer. A programming session on a connection from before
+//!   that fails with the error `ENXIO` of the operating system.
+//!
+//! The times and attempts of this module are chosen for this.
 
 use std::future::Future;
 use std::num::NonZeroU32;
@@ -38,139 +57,134 @@ use crate::types::DvGatewayMode;
 #[cfg(test)]
 mod tests;
 
-/// Silent wait after an MCP exit acknowledgment, before the first enumeration.
+/// How long [`verify_readiness`] waits before it looks for the port.
 pub const SETTLE: Duration = Duration::from_secs(2);
-/// Interval between enumerations while the pinned endpoint is absent.
+/// How often [`verify_readiness`] looks for the port while that is away.
 pub const ENUMERATION_INTERVAL: Duration = Duration::from_millis(250);
-/// Window for enumeration, opens, identity queries and closes, measured from
-/// the end of the settle wait.
+/// How long [`verify_readiness`] tries after [`SETTLE`].
 pub const READINESS_BUDGET: Duration = Duration::from_secs(60);
-/// Wait between one attempt's close and the next open.
+/// How long [`verify_readiness`] waits between closing the port and opening it
+/// again.
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(2);
-/// Opens permitted within one [`verify_readiness`] call.
+/// How many times [`verify_readiness`] opens the port at most.
 ///
-/// Attempts whose `ID` stays silent run about 3.5 s apart, so six cover
-/// roughly the first 25 s of [`READINESS_BUDGET`]. On firmware 1.02 the
-/// operation-panel endpoint has answered `ID` on the third or fourth open
-/// after an MCP exit; the main-unit endpoint answers on the first open once it
-/// re-enumerates.
+/// An attempt without an answer takes 3.5 seconds with the wait after it. On
+/// firmware 1.02 the panel's USB port has answered at the third or fourth
+/// attempt after a programming session, and the main unit's at the first after
+/// it came back.
 pub const MAXIMUM_OPEN_ATTEMPTS: usize = 6;
-/// Deadline for each write and each reply of the `ID`, `FV`, `TY` and `GW`
-/// queries.
+/// How long sending a command may take, and then its reply.
 pub const EXCHANGE_TIMEOUT: Duration = Duration::from_millis(1_500);
-/// Budget for the single close of a connection.
+/// How long closing a connection may take.
 pub const CLOSE_BUDGET: Duration = Duration::from_secs(2);
-/// Time one attempt may still need: a write and a reply deadline for each of
-/// `ID`, `FV` and `TY`, followed by the bounded close.
+/// The longest time that one attempt of [`verify_readiness`] can take: `ID`,
+/// `FV` and `TY`, and closing the port. With less time left, no attempt begins.
 pub const ATTEMPT_ALLOWANCE: Duration = EXCHANGE_TIMEOUT
     .saturating_mul(6)
     .saturating_add(CLOSE_BUDGET);
-/// [`ATTEMPT_ALLOWANCE`] plus a write and a reply deadline for one `GW` query.
+/// [`ATTEMPT_ALLOWANCE`] for an attempt that also sends `GW`.
 pub const GATEWAY_ATTEMPT_ALLOWANCE: Duration = EXCHANGE_TIMEOUT
     .saturating_mul(8)
     .saturating_add(CLOSE_BUDGET);
-/// Continuous enumeration an operation-panel endpoint must show before a
-/// programming session opens on it.
-///
-/// On firmware 1.02 the operation-panel endpoint has re-enumerated once more
-/// within a few seconds of first answering `ID` after an MCP exit, and a
-/// connection opened before that drop failed programming entry with `ENXIO`.
+/// How long the panel's USB port has to stay without a break before
+/// [`await_settled`] returns.
 pub const SETTLE_QUIET: Duration = Duration::from_secs(10);
-/// Interval between the enumerations of [`await_settled`].
+/// How often [`await_settled`] looks for the port.
 pub const SETTLE_POLL_INTERVAL: Duration = Duration::from_secs(1);
-/// Window for [`await_settled`], measured from its first enumeration.
+/// How long [`await_settled`] waits at most.
 pub const SETTLE_BUDGET: Duration = Duration::from_secs(60);
 
-/// The step of the Terminal lifecycle or of a [`super::session`] run that the
-/// next control-endpoint open serves, announced through
-/// [`ControlHost::stage`].
+/// What the next connection is for. [`ControlHost::stage`] gets it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ControlStage {
-    /// A [`super::session`] programming session: the settle wait and its one
-    /// open.
+    /// Commands in normal operation, as
+    /// [`UsbRadio::connect`](crate::UsbRadio::connect) sends them.
+    Commands,
+    /// A programming session, with the wait for a steady port before it.
     Programming,
-    /// Identity readiness after a [`super::session`] programming session.
+    /// Waiting until the radio answers after that session.
     ReadinessAfterProgramming,
-    /// Identity and Gateway observation before any change.
+    /// Reading the identity and DV Gateway Mode before Reflector Terminal is
+    /// entered.
     Preflight,
-    /// Terminal programming over the control endpoint while Gateway is active.
+    /// Writing the settings of Reflector Terminal while Terminal Mode is on
+    /// already.
     ActiveEntry,
-    /// Identity readiness before restoration, then the settle wait.
+    /// Waiting until the radio answers and the port is steady, before the old
+    /// settings are put back.
     ReadinessBeforeRestore,
-    /// Restoration programming.
+    /// Putting the old settings back.
     Restore,
-    /// Identity readiness after restoration, reading the restored Gateway on
-    /// the connection whose identity matched.
+    /// Waiting until the radio answers with the old DV Gateway Mode.
     ReadinessAfterRestore,
 }
 
-/// Why a connection was not confirmed closed.
+/// Why a connection was not closed properly.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum CloseFailure {
-    /// The close did not complete within its budget; the connection was dropped.
+    /// Closing took too long. The connection was dropped.
     #[error("connection close exceeded its {budget:?} budget")]
     Timeout {
-        /// Budget that elapsed.
+        /// How long it was allowed to take.
         budget: Duration,
     },
-    /// The transport reported a close failure.
+    /// Closing failed.
     #[error(transparent)]
     Transport(#[from] TransportError),
-    /// The host's own release work failed after the connection closed, for
-    /// example writing its transcript.
+    /// The connection is closed, but the host could not finish its own work on it,
+    /// such as writing a file.
     #[error("host release failed: {0}")]
     Host(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
-/// Host operations on the control endpoint: enumerate, open, clock, wait,
-/// close.
+/// Finds, opens and closes the port for commands, and keeps the time.
 ///
-/// Sending bytes is the library's job; the host owns the connection's lifetime
-/// and anything it records about it. Every connection the library opens
-/// through [`Self::open`] is handed back through [`Self::close`], whose result
-/// must cover the connection and any host-owned release work. Tests supply a
-/// host that touches no serial port.
+/// The functions of this module, of [`session`](super::session) and of
+/// [`terminal`](super::terminal) send the commands. A host gives them the port.
+/// Each connection from [`Self::open`] comes back through [`Self::close`].
+///
+/// [`SystemControlHost`] uses the ports of this computer. Write your own to
+/// record what goes over a port, or for tests.
 pub trait ControlHost {
-    /// Connection returned by [`Self::open`]; it is never reopened.
+    /// The connection. It is not opened again after it has ended; a new one is.
     type Connection: Transport;
 
-    /// Observe serial port metadata without opening any port.
+    /// List the serial ports without opening one.
     ///
     /// # Errors
     ///
-    /// Returns the platform enumeration failure.
+    /// Return why they could not be listed. The wait for the port ends then.
     fn enumerate(&mut self) -> Result<Vec<SerialCandidate>, TransportError>;
 
-    /// Open exactly `endpoint` at `baud`, sending nothing.
+    /// Open the port `endpoint` at `baud`. Send nothing.
     ///
     /// # Errors
     ///
-    /// Returns the open failure; the library records it and makes no retry of
-    /// its own.
+    /// Return why it could not be opened. It is not tried again.
     fn open(
         &mut self,
         endpoint: &SerialCandidate,
         baud: NonZeroU32,
     ) -> Result<Self::Connection, TransportError>;
 
-    /// Monotonic elapsed time from this host's origin.
+    /// The time since a fixed moment, from a clock that is never set back.
     fn now(&self) -> Duration;
 
-    /// Wait `duration` without radio I/O.
+    /// Wait for `duration`. Send nothing meanwhile.
     fn wait(&mut self, duration: Duration) -> impl Future<Output = ()> + Send {
         tokio::time::sleep(duration)
     }
 
-    /// Close and drop `connection`, then finish any host-owned release work.
+    /// Close and drop `connection`, and finish the host's own work on it.
     ///
-    /// The default closes within [`CLOSE_BUDGET`] and drops the connection.
+    /// This closes it within [`CLOSE_BUDGET`], unless the host does something else.
     ///
     /// # Errors
     ///
-    /// Returns the close timeout, the transport's close failure, or the host's
-    /// release failure; the connection is dropped in every case.
+    /// Return why it was not closed, or what else failed. It has to be dropped in
+    /// every case.
     fn close(
         &mut self,
         connection: Self::Connection,
@@ -178,19 +192,19 @@ pub trait ControlHost {
         close_within(connection, CLOSE_BUDGET)
     }
 
-    /// Announce the lifecycle stage the following opens serve.
+    /// Learn what the next connection is for. This comes before anything is done
+    /// for it.
     ///
-    /// Called before the first host call of each stage. The default does
-    /// nothing; a host that records per-stage transcripts switches here.
+    /// It does nothing unless the host does, for example to begin a new record.
     fn stage(&mut self, _stage: ControlStage) {}
 }
 
-/// Close `connection` within `budget`, then drop it.
+/// Close `connection` within `budget`, and drop it in every case.
 ///
 /// # Errors
 ///
-/// Returns [`CloseFailure::Timeout`] when the budget elapses first and
-/// [`CloseFailure::Transport`] when the transport reports a failure.
+/// Returns [`CloseFailure::Timeout`] when it took longer, and
+/// [`CloseFailure::Transport`] when it failed.
 pub async fn close_within<T: Transport>(
     mut connection: T,
     budget: Duration,
@@ -203,14 +217,14 @@ pub async fn close_within<T: Transport>(
     result
 }
 
-/// [`ControlHost`] over this crate's serial transport and the Tokio clock.
+/// A [`ControlHost`] with the serial ports of this computer.
 #[derive(Debug)]
 pub struct SystemControlHost {
     started: Instant,
 }
 
 impl SystemControlHost {
-    /// Start the clock that [`ControlHost::now`] measures elapsed time from.
+    /// A host whose clock starts now.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -245,39 +259,37 @@ impl ControlHost for SystemControlHost {
     }
 }
 
-/// What a fresh observation must read to count as matched.
+/// What [`observe_control`] has to find.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Expectation<'a> {
-    /// Required identity tuple; `None` records whatever identity is read.
+    /// The radio. With `None`, any is right.
     pub identity: Option<&'a Identity>,
-    /// Required Gateway state; `None` records whatever state is read.
+    /// DV Gateway Mode. With `None`, any is right.
     pub gateway: Option<DvGatewayMode>,
 }
 
-/// One enumeration inside a readiness attempt or a settle wait.
+/// The ports at one moment of a wait.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Enumeration {
-    /// Time since the readiness window opened or the settle wait began, per
-    /// the host clock.
+    /// The time since the wait began, for [`verify_readiness`] without [`SETTLE`].
     pub elapsed: Duration,
-    /// The TM-D750 endpoints plus every alias of the pinned endpoint or of a
-    /// TM-D750 endpoint, in enumeration order.
+    /// The ports of a TM-D750, and the port that is waited for, under all their
+    /// names.
     pub candidates: Vec<SerialCandidate>,
 }
 
-/// One open of the pinned endpoint and what was read on it.
+/// One connection, and what was read on it.
 #[derive(Debug)]
 pub struct ConnectionAttempt {
-    /// Endpoint the open targeted.
+    /// The port.
     pub endpoint: SerialCandidate,
-    /// Whether the open returned a connection; a failed open leaves its error
-    /// in the attempt outcome and needs no close.
+    /// Whether it was opened. If not, the outcome beside this has the reason.
     pub opened: bool,
-    /// Complete identity tuple read on the connection, matching or not.
+    /// The radio that answered, whether or not it is the right one.
     pub identity: Option<Identity>,
-    /// Gateway state read on the connection, matching or not.
+    /// Its DV Gateway Mode, whether or not it is the right one.
     pub gateway: Option<DvGatewayMode>,
-    /// Result of the host close, present whenever the open returned.
+    /// Whether the port was closed properly, if it was opened.
     pub close: Option<Result<(), CloseFailure>>,
 }
 
@@ -292,8 +304,7 @@ impl ConnectionAttempt {
         }
     }
 
-    /// Whether this process holds no connection from the attempt: the open
-    /// failed, or the host close succeeded.
+    /// Whether the port is not open any more.
     #[must_use]
     pub const fn released(&self) -> bool {
         matches!(
@@ -303,104 +314,99 @@ impl ConnectionAttempt {
     }
 }
 
-/// First failure of an observation or a readiness attempt.
+/// Why the radio was not found ready.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ReadinessError {
-    /// The host could not enumerate serial ports.
+    /// The ports could not be listed.
     #[error("serial enumeration failed: {0}")]
     Enumeration(#[source] TransportError),
-    /// The pinned endpoint stayed absent for the whole readiness budget.
+    /// The port did not come back.
     #[error("the pinned endpoint did not return within {budget:?}")]
     EndpointAbsent {
-        /// Budget that elapsed.
+        /// How long it was waited for.
         budget: Duration,
     },
-    /// The fresh enumeration cannot select the pinned endpoint.
+    /// The port has changed, or it is not clear which one it is.
     #[error(transparent)]
     Reenumeration(#[from] ReenumerationRejection),
-    /// The host could not open the pinned endpoint.
+    /// The port could not be opened.
     #[error("open failed: {0}")]
     Open(#[source] TransportError),
-    /// An identity or Gateway query failed, timed out, or parsed unexpectedly.
+    /// A command was not answered, or not as it should be.
     #[error(transparent)]
     Cat(#[from] Error),
-    /// The complete fresh identity differs from the required one.
+    /// Another radio answered, or its firmware is another one.
     #[error("fresh identity {actual} differs from the required {expected}")]
     IdentityMismatch {
-        /// Required identity.
+        /// The radio that was expected.
         expected: Identity,
-        /// Identity the connection reported.
+        /// The radio that answered.
         actual: Identity,
     },
-    /// The fresh Gateway state differs from the required one.
+    /// DV Gateway Mode is not what was expected.
     #[error("fresh Gateway state is {actual}; required {required}")]
     GatewayMismatch {
-        /// Required Gateway state.
+        /// What was expected.
         required: DvGatewayMode,
-        /// State the connection reported.
+        /// What the radio reports.
         actual: DvGatewayMode,
     },
-    /// The host did not confirm the close; the connection record holds the
-    /// close failure.
+    /// The port was not closed properly. [`ConnectionAttempt::close`] has the
+    /// reason.
     #[error("the connection was not confirmed closed")]
     Close,
-    /// Too little of the readiness budget remained for one more identity
-    /// attempt and its close.
+    /// Too little time was left for another attempt.
     #[error("the readiness budget cannot cover another identity attempt and close")]
     BudgetExhausted,
-    /// The pinned endpoint was not enumerated continuously for `quiet` within
-    /// `budget`.
+    /// The port did not stay for as long as it has to.
     #[error("the pinned endpoint was not enumerated continuously for {quiet:?} within {budget:?}")]
     Unsettled {
-        /// Continuous enumeration required.
+        /// How long it has to stay without a break.
         quiet: Duration,
-        /// Window that elapsed.
+        /// How long it was waited for.
         budget: Duration,
     },
 }
 
-/// Result of one observation or one readiness attempt.
+/// How one connection ended.
 #[derive(Debug)]
 pub enum ReadinessOutcome {
-    /// Every required value matched and the connection closed.
+    /// Everything was as expected, and the port is closed.
     Matched,
-    /// Cancellation was seen at an exchange boundary; an open connection was
-    /// still closed.
+    /// The caller stopped it, and the port is closed.
     Cancelled,
-    /// The first failure; a later close failure stays in the connection record.
+    /// The first thing that failed.
     Failed(ReadinessError),
 }
 
 impl ReadinessOutcome {
-    /// Whether every required value matched.
+    /// Whether everything was as expected.
     #[must_use]
     pub const fn is_matched(&self) -> bool {
         matches!(self, Self::Matched)
     }
 }
 
-/// Whether a completed attempt permits another open.
+/// Whether another attempt may follow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryAdmission {
-    /// The `ID` query timed out with no byte received, and the close succeeded.
+    /// Yes: the radio sent nothing at all, and the port is closed.
     SilentIdentityTimeout,
-    /// No further connection is permitted by this attempt's observations.
+    /// No.
     Terminal,
 }
 
-/// Record of one open attempt inside [`verify_readiness`].
-///
-/// Failed attempts stay in the report when a later attempt succeeds.
+/// One attempt of [`verify_readiness`].
 #[derive(Debug)]
 pub struct ReadinessAttempt {
-    /// Enumerations taken while waiting for the pinned endpoint.
+    /// What it saw while it looked for the port.
     pub enumerations: Vec<Enumeration>,
-    /// The connection, absent when no open was made.
+    /// The connection, if the port came back in time.
     pub connection: Option<ConnectionAttempt>,
-    /// This attempt's result.
+    /// How it ended.
     pub outcome: ReadinessOutcome,
-    /// Whether this attempt permitted another open.
+    /// Whether another attempt could follow.
     pub retry: RetryAdmission,
 }
 
@@ -414,7 +420,7 @@ impl ReadinessAttempt {
         }
     }
 
-    /// Whether this attempt left no connection open.
+    /// Whether the port is not open any more.
     #[must_use]
     pub fn released(&self) -> bool {
         self.connection
@@ -423,63 +429,61 @@ impl ReadinessAttempt {
     }
 }
 
-/// How a readiness verification ended.
+/// How [`verify_readiness`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadinessEnding {
-    /// The last attempt read the required identity and closed.
+    /// The radio answered as expected.
     Matched,
-    /// Cancellation was requested before, between or during attempts.
+    /// The caller stopped it.
     Cancelled,
-    /// The last attempt failed without permitting a retry; its outcome names
-    /// the cause.
+    /// The last attempt failed, and trying again would not help. Its outcome has
+    /// the reason.
     Failed,
-    /// [`MAXIMUM_OPEN_ATTEMPTS`] attempts ran without a complete identity.
+    /// The radio did not answer in [`MAXIMUM_OPEN_ATTEMPTS`] attempts.
     AttemptCapExhausted,
-    /// Too little of [`READINESS_BUDGET`] remained for the retry wait plus
-    /// one attempt.
+    /// The radio did not answer, and too little of [`READINESS_BUDGET`] is left for
+    /// another attempt.
     BudgetExhausted,
 }
 
-/// Report of one [`verify_readiness`] call.
+/// What [`verify_readiness`] has done.
 #[derive(Debug)]
 pub struct ReadinessReport {
-    /// Every attempt, in order.
+    /// Its attempts, in order.
     pub attempts: Vec<ReadinessAttempt>,
-    /// How the verification ended.
+    /// How it ended.
     pub ending: ReadinessEnding,
-    /// Time from the end of the settle wait to the return, per the host clock.
+    /// How long it took after [`SETTLE`].
     pub elapsed: Duration,
 }
 
 impl ReadinessReport {
-    /// Whether the required identity was read on a connection that closed.
+    /// Whether the radio answered as expected.
     #[must_use]
     pub fn succeeded(&self) -> bool {
         self.ending == ReadinessEnding::Matched
     }
 
-    /// Whether every connection that opened was closed successfully.
+    /// Whether every port that was opened is closed.
     #[must_use]
     pub fn released(&self) -> bool {
         self.attempts.iter().all(ReadinessAttempt::released)
     }
 }
 
-/// Identity and Gateway read once on a freshly opened control connection,
-/// which is then closed.
+/// What [`observe_control`] has read.
 #[derive(Debug)]
 pub struct ObservationReport {
-    /// Endpoint the observation targeted.
+    /// The port.
     pub endpoint: SerialCandidate,
-    /// The connection, absent when cancellation stopped the open.
+    /// The connection, unless the caller stopped it before that.
     pub connection: Option<ConnectionAttempt>,
-    /// The result.
+    /// How it ended.
     pub outcome: ReadinessOutcome,
 }
 
 impl ObservationReport {
-    /// Whether identity and Gateway were read, matched every expectation, and
-    /// the connection closed.
+    /// Whether both were read and are as expected, and the port is closed.
     #[must_use]
     pub fn succeeded(&self) -> bool {
         self.outcome.is_matched()
@@ -490,7 +494,7 @@ impl ObservationReport {
             })
     }
 
-    /// Whether this process holds no connection from the observation.
+    /// Whether the port is not open any more.
     #[must_use]
     pub fn released(&self) -> bool {
         self.connection
@@ -498,7 +502,7 @@ impl ObservationReport {
             .is_none_or(ConnectionAttempt::released)
     }
 
-    /// Identity and Gateway state when [`Self::succeeded`].
+    /// The radio and its DV Gateway Mode, if [`Self::succeeded`].
     #[must_use]
     pub fn observed(&self) -> Option<(&Identity, DvGatewayMode)> {
         if !self.succeeded() {
@@ -509,34 +513,32 @@ impl ObservationReport {
     }
 }
 
-/// How an [`await_settled`] wait ended.
+/// How [`await_settled`] ended.
 #[derive(Debug)]
 pub enum SettleOutcome {
-    /// The pinned endpoint was enumerated continuously for [`SETTLE_QUIET`].
+    /// The port stayed for [`SETTLE_QUIET`].
     Settled,
-    /// The endpoint is not an operation-panel endpoint; nothing was enumerated.
+    /// The port is not the panel's. Only that one needs the wait.
     NotRequired,
-    /// Cancellation was requested before the endpoint settled.
+    /// The caller stopped it.
     Cancelled,
-    /// [`ReadinessError::Unsettled`], an enumeration failure, or an
-    /// enumeration that no longer selects the pinned endpoint.
+    /// The port did not stay, has changed, or the ports could not be listed.
     Failed(ReadinessError),
 }
 
-/// Report of one [`await_settled`] call.
+/// What [`await_settled`] has seen.
 #[derive(Debug)]
 pub struct SettleReport {
-    /// Every enumeration, in order, timed from the first.
+    /// The ports, each time it looked.
     pub enumerations: Vec<Enumeration>,
-    /// How the wait ended.
+    /// How it ended.
     pub outcome: SettleOutcome,
-    /// Time from the first enumeration to the return, per the host clock.
+    /// How long it took.
     pub elapsed: Duration,
 }
 
 impl SettleReport {
-    /// Whether a programming session may open: the endpoint settled or needed
-    /// no wait.
+    /// Whether a programming session can begin.
     #[must_use]
     pub const fn settled(&self) -> bool {
         matches!(
@@ -546,12 +548,10 @@ impl SettleReport {
     }
 }
 
-/// Wait until an operation-panel `endpoint` has been enumerated continuously
-/// for [`SETTLE_QUIET`], before a programming session opens on it.
+/// Wait until the panel's USB port has stayed for [`SETTLE_QUIET`].
 ///
-/// Returns [`SettleOutcome::NotRequired`] at once for any endpoint whose
-/// [`SerialCandidate::usb_role`] is not [`UsbRole::OperationPanel`], and
-/// otherwise runs [`await_continuous_enumeration`].
+/// Do this before a programming session on that port. For every other port it
+/// returns [`SettleOutcome::NotRequired`] at once.
 pub async fn await_settled<C: ControlHost>(
     host: &mut C,
     endpoint: &SerialCandidate,
@@ -568,14 +568,12 @@ pub async fn await_settled<C: ControlHost>(
     }
 }
 
-/// Wait until `endpoint` has been enumerated continuously for
-/// [`SETTLE_QUIET`], whatever its USB role.
+/// Wait until `endpoint`, whichever port of the radio it is, has stayed for
+/// [`SETTLE_QUIET`].
 ///
-/// Enumerates every [`SETTLE_POLL_INTERVAL`] within [`SETTLE_BUDGET`]; an
-/// enumeration without the endpoint restarts the quiet period, and one that
-/// [`select_pinned`] rejects ends the wait. Opens nothing. Cancellation is
-/// checked before each enumeration. Never returns
-/// [`SettleOutcome::NotRequired`].
+/// It looks for the port every [`SETTLE_POLL_INTERVAL`] for at most
+/// [`SETTLE_BUDGET`], and opens nothing. When the port is away, the time begins
+/// anew. `cancelled` is read each time before it looks.
 pub async fn await_continuous_enumeration<C: ControlHost>(
     host: &mut C,
     endpoint: &SerialCandidate,
@@ -624,15 +622,11 @@ pub async fn await_continuous_enumeration<C: ControlHost>(
     report
 }
 
-/// Open `endpoint` once, read `ID`/`FV`/`TY` and `GW`, compare them with
-/// `expected`, and close.
+/// Ask which radio is on the port `endpoint`, and for its DV Gateway Mode.
 ///
-/// No settle wait and no enumeration precede the open: this is the check for
-/// an endpoint that is already answering CAT. Each query uses
-/// [`EXCHANGE_TIMEOUT`]. Cancellation is checked before the three-query
-/// identity operation and before `GW`, without dropping an in-flight exchange.
-/// An opened connection is always handed
-/// to the host's close.
+/// It opens the port once, without waiting for it, sends `ID`, `FV`, `TY` and
+/// `GW`, and closes the port. Set `cancelled` to stop it between these steps.
+/// Do not drop the future: the port would not be closed properly.
 pub async fn observe_control<C: ControlHost>(
     host: &mut C,
     endpoint: &SerialCandidate,
@@ -666,22 +660,20 @@ pub async fn observe_control<C: ControlHost>(
     }
 }
 
-/// Read the identity tuple on fresh connections to `endpoint` after an MCP
-/// exit, within [`READINESS_BUDGET`] after [`SETTLE`].
+/// Wait until the radio answers after a programming session.
 ///
-/// Call this only after the exit was acknowledged and the original connection
-/// was closed. Each attempt re-enumerates until [`select_pinned`] returns the
-/// exact endpoint, opens it once, and reads `ID`, `FV` and `TY` with
-/// [`EXCHANGE_TIMEOUT`] per write and per reply. When `gateway` is `Some`,
-/// the connection whose identity matched also reads `GW` once and requires
-/// that state; a mismatch is [`ReadinessError::GatewayMismatch`] and no
-/// further open follows. Another open follows only when the `ID` query timed
-/// out with no byte received and the close succeeded; at most
-/// [`MAXIMUM_OPEN_ATTEMPTS`] opens run, [`RETRY_INTERVAL`] apart, and an
-/// attempt starts only while [`ATTEMPT_ALLOWANCE`] (with `gateway`,
-/// [`GATEWAY_ATTEMPT_ALLOWANCE`]) still fits in the budget. No setter,
-/// programming entry, baud change or reopen is sent. Cancellation finishes
-/// the current queries and close first.
+/// Call this when the radio has acknowledged the end of the session and the
+/// connection is closed. It waits until the port `endpoint` is back, opens it
+/// and asks which radio it is. With a `gateway`, the radio also has to report
+/// that DV Gateway Mode.
+///
+/// If the radio sends nothing at all, it closes the port and tries again, up to
+/// [`MAXIMUM_OPEN_ATTEMPTS`] times within [`READINESS_BUDGET`]. Every other
+/// failure ends it at once, such as a wrong answer or a port that cannot be
+/// opened. Set `cancelled` to stop it; the port is closed first.
+///
+/// It sends `ID`, `FV` and `TY`, and `GW` with a `gateway`, and changes
+/// nothing.
 pub async fn verify_readiness<C: ControlHost>(
     host: &mut C,
     endpoint: &SerialCandidate,
@@ -759,17 +751,13 @@ pub async fn verify_readiness<C: ControlHost>(
     report
 }
 
-/// True when `deadline - now` still covers `allowance`.
-///
-/// `now` and `deadline` are elapsed times from the host's clock origin.
+/// Whether `allowance` is left between `now` and `deadline`.
 const fn can_dispatch(now: Duration, deadline: Duration, allowance: Duration) -> bool {
     deadline.saturating_sub(now).as_nanos() >= allowance.as_nanos()
 }
 
-/// Poll the enumeration until the pinned endpoint is selectable.
-///
-/// Returns `None` after recording the attempt outcome: cancellation, an
-/// enumeration failure, a rejection, or an absence lasting the whole budget.
+/// Wait until the port is back. `None` when it is not; `attempt` then has the
+/// reason.
 async fn await_endpoint<C: ControlHost>(
     host: &mut C,
     original: &SerialCandidate,
@@ -814,8 +802,7 @@ async fn await_endpoint<C: ControlHost>(
     }
 }
 
-/// TM-D750 endpoints plus aliases of the pinned endpoint or of a TM-D750
-/// endpoint, keeping enumeration order.
+/// The ports of a TM-D750 and the port `original`, under all their names.
 fn relevant_candidates(
     original: &SerialCandidate,
     candidates: &[SerialCandidate],
@@ -833,19 +820,18 @@ fn relevant_candidates(
         .collect()
 }
 
-/// What one connection reads and under which deadline.
+/// What to ask on one connection.
 #[derive(Clone, Copy)]
 struct Query<'a> {
     expected: Expectation<'a>,
-    /// Whether `GW` is read after a matching identity.
+    /// Whether to send `GW` when the radio is the right one.
     gateway: bool,
-    /// Readiness deadline; the identity query is skipped when
-    /// [`Self::allowance`] no longer fits before it.
+    /// When everything has to be done, if there is such a time.
     dispatch_deadline: Option<Duration>,
 }
 
 impl Query<'_> {
-    /// Time the queries and the close may still need.
+    /// The longest time that asking and closing can take.
     const fn allowance(&self) -> Duration {
         if self.gateway {
             GATEWAY_ATTEMPT_ALLOWANCE
@@ -855,16 +841,15 @@ impl Query<'_> {
     }
 }
 
-/// One opened connection after its queries and close.
+/// A connection that was used and closed.
 struct Observed {
     connection: ConnectionAttempt,
     outcome: ReadinessOutcome,
-    /// The `ID` query timed out after exactly one completed write with no byte
-    /// received.
+    /// Whether `ID` was sent and not a single byte came back.
     silent_identity_timeout: bool,
 }
 
-/// Open `endpoint`, run the queries, and hand the connection to the host close.
+/// Open the port, ask, and close it.
 async fn run_connection<C: ControlHost>(
     host: &mut C,
     endpoint: &SerialCandidate,
@@ -918,13 +903,13 @@ async fn run_connection<C: ControlHost>(
     }
 }
 
-/// Result of the queries on one connection, before its close.
+/// What came of asking, before the port is closed.
 struct Queried {
     outcome: ReadinessOutcome,
     identity_timed_out: bool,
 }
 
-/// Read the identity tuple and, when requested, the Gateway state.
+/// Ask which radio it is, and for DV Gateway Mode if that is wanted.
 async fn run_queries<T: Transport>(
     radio: &mut Radio<T>,
     query: Query<'_>,
@@ -965,7 +950,7 @@ async fn run_queries<T: Transport>(
     }
 }
 
-/// Read `GW` once after a matching identity and compare it with `required`.
+/// Send `GW` and compare the answer with `required`.
 async fn read_gateway<T: Transport>(
     radio: &mut Radio<T>,
     required: Option<DvGatewayMode>,
@@ -989,7 +974,7 @@ async fn read_gateway<T: Transport>(
     }
 }
 
-/// Counts writes and received bytes on a connection without changing them.
+/// A connection that counts its writes and the bytes that it receives.
 #[derive(Debug)]
 struct Counted<T> {
     inner: T,
@@ -1008,7 +993,7 @@ impl<T> Counted<T> {
         }
     }
 
-    /// Whether exactly one write completed and no byte at all was received.
+    /// Whether one command was sent and not a single byte came back.
     const fn silent_first_exchange(&self) -> bool {
         self.writes_started == 1 && self.writes_completed == 1 && self.received_bytes == 0
     }

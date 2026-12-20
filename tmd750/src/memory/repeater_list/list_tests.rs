@@ -1,56 +1,62 @@
 use super::fixtures::{AKIHABARA, BUENOS_AIRES, OZONDJISSE, REYKJAVIK, UNUSED, bytes, linked};
 use super::*;
+use crate::memory::configuration::fixture::{filled, standard};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type Fixture<T> = Result<T, Box<dyn std::error::Error>>;
 
 const NO_ENDS: (Option<u16>, Option<u16>) = (None, None);
 
-fn place(image: &mut [u8], address: u32, data: &[u8]) -> TestResult {
-    let start = address as usize;
-    image
-        .get_mut(start..start + data.len())
-        .ok_or("inside the image")?
-        .copy_from_slice(data);
-    Ok(())
+/// Where `slot` of a list is stored.
+fn address(kind: RepeaterListKind, slot: u16) -> u32 {
+    let start = match kind {
+        RepeaterListKind::Repeater => 0x2_A000,
+        RepeaterListKind::Hotspot => 0x4_9400,
+    };
+    start + u32::from(slot / 3) * 256 + u32::from(slot % 3) * 80
 }
 
-fn store_ends(
-    image: &mut [u8],
-    kind: RepeaterListKind,
-    ends: (Option<u16>, Option<u16>),
-) -> TestResult {
-    let stored = <[Option<u16>; 2]>::from(ends).map(|end| end.unwrap_or(u16::MAX).to_le_bytes());
-    place(image, kind.ends_address(), &stored.concat())
+/// Where the slots of the first and last record are stored.
+fn ends_address(kind: RepeaterListKind) -> u32 {
+    match kind {
+        RepeaterListKind::Repeater => 0x4_93F0,
+        RepeaterListKind::Hotspot => 0x4_9DF0,
+    }
 }
 
-/// An image whose two lists hold `records` of `kind` at the given slots,
-/// with `ends` stored for `kind` and empty ends for the other list.
-fn image(
+/// A standard backup whose two lists hold `records` of `kind` at the given
+/// slots, with `ends` stored for `kind` and empty ends for the other list, and
+/// `FF` everywhere else.
+fn memory(
     kind: RepeaterListKind,
     records: &[(u16, [u8; REPEATER_RECORD_SIZE])],
     ends: (Option<u16>, Option<u16>),
-) -> Fixture<MemoryImage> {
-    let mut image = vec![0xFF; crate::types::IMAGE_LENGTH];
+) -> Fixture<Configuration> {
+    let mut memory = standard(0xFF)?;
     for list in [RepeaterListKind::Repeater, RepeaterListKind::Hotspot] {
         for index in 0..list.capacity() {
-            place(
-                &mut image,
-                RepeaterSlot::new(list, index)?.address(),
-                &bytes(UNUSED)?,
-            )?;
+            memory.put(address(list, index), &bytes(UNUSED)?)?;
         }
-        store_ends(&mut image, list, NO_ENDS)?;
     }
     for (index, record) in records {
-        place(
-            &mut image,
-            RepeaterSlot::new(kind, *index)?.address(),
-            record,
-        )?;
+        memory.put(address(kind, *index), record)?;
     }
-    store_ends(&mut image, kind, ends)?;
-    Ok(MemoryImage::from_bytes(image)?)
+    memory.put(ends_address(kind), &chain::pair_bytes(ends.into()))?;
+    Ok(memory)
+}
+
+/// What `memory` holds after `list` was stored in it.
+fn with(memory: &Configuration, list: &RepeaterList) -> Fixture<Configuration> {
+    let mut changed = memory.clone();
+    list.store(&mut changed)?;
+    Ok(changed)
+}
+
+/// The first addresses of the pages that a radio is sent to hold `changed`.
+fn pages(memory: &Configuration, changed: &Configuration) -> Fixture<Vec<u32>> {
+    let replacements = memory.replacements(changed)?;
+    let pages = replacements.iter().map(|page| page.page().address());
+    Ok(pages.map(crate::types::Address::as_u32).collect())
 }
 
 fn order(list: &RepeaterList) -> Vec<u16> {
@@ -60,8 +66,7 @@ fn order(list: &RepeaterList) -> Vec<u16> {
 #[test]
 fn standard_iteration_preserves_list_kind_slots_and_owned_record_bytes() -> TestResult {
     let kind = RepeaterListKind::Repeater;
-    let image = three_records(kind)?;
-    let list = RepeaterList::read(&image, kind)?;
+    let list = RepeaterList::read(&three_records(kind)?, kind)?;
     let mut borrowed = (&list).into_iter();
     assert_eq!(borrowed.len(), 3);
     let (tail, _) = borrowed.next_back().ok_or("last record")?;
@@ -89,12 +94,18 @@ fn the_geometry_matches_the_stored_tables() -> TestResult {
     let hotspot = RepeaterListKind::Hotspot;
     assert_eq!((repeater.capacity(), hotspot.capacity()), (1500, 30));
     assert_eq!(
-        (repeater.records_address(), repeater.ends_address()),
-        (0x2_A000, 0x4_93F0)
+        (repeater.table(), repeater.ends()),
+        (
+            Region::new(0x2_A000, 0x4_9400)?,
+            Region::new(0x4_93F0, 0x4_93F4)?
+        )
     );
     assert_eq!(
-        (hotspot.records_address(), hotspot.ends_address()),
-        (0x4_9400, 0x4_9DF0)
+        (hotspot.table(), hotspot.ends()),
+        (
+            Region::new(0x4_9400, 0x4_9E00)?,
+            Region::new(0x4_9DF0, 0x4_9DF4)?
+        )
     );
     for (kind, index, address) in [
         (repeater, 0, 0x2_A000),
@@ -105,7 +116,13 @@ fn the_geometry_matches_the_stored_tables() -> TestResult {
         (hotspot, 0, 0x4_9400),
         (hotspot, 29, 0x4_9DA0),
     ] {
-        assert_eq!(RepeaterSlot::new(kind, index)?.address(), address);
+        let mut stored = memory(kind, &[], (Some(index), Some(index)))?;
+        stored.put(address, &linked(AKIHABARA, None, None)?)?;
+        assert_eq!(
+            order(&RepeaterList::read(&stored, kind)?),
+            [index],
+            "{kind} slot {index} is stored at {address:#X}"
+        );
     }
     assert!(matches!(
         RepeaterSlot::new(repeater, 1500),
@@ -119,7 +136,7 @@ fn the_geometry_matches_the_stored_tables() -> TestResult {
 #[test]
 fn the_list_reads_in_chain_order_from_the_stored_first_slot() -> TestResult {
     let kind = RepeaterListKind::Repeater;
-    let captured = image(
+    let before = memory(
         kind,
         &[
             (0, linked(AKIHABARA, None, Some(1))?),
@@ -128,9 +145,9 @@ fn the_list_reads_in_chain_order_from_the_stored_first_slot() -> TestResult {
         ],
         (Some(0), Some(2)),
     )?;
-    assert_eq!(order(&RepeaterList::read(&captured, kind)?), [0, 1, 2]);
+    assert_eq!(order(&RepeaterList::read(&before, kind)?), [0, 1, 2]);
 
-    let reordered = image(
+    let reordered = memory(
         kind,
         &[
             (2, linked(AKIHABARA, None, Some(0))?),
@@ -155,7 +172,7 @@ fn the_list_reads_in_chain_order_from_the_stored_first_slot() -> TestResult {
 
 #[test]
 fn empty_lists_read_empty() -> TestResult {
-    let blank = image(RepeaterListKind::Repeater, &[], NO_ENDS)?;
+    let blank = memory(RepeaterListKind::Repeater, &[], NO_ENDS)?;
     for kind in [RepeaterListKind::Repeater, RepeaterListKind::Hotspot] {
         assert!(RepeaterList::read(&blank, kind)?.is_empty());
     }
@@ -165,13 +182,13 @@ fn empty_lists_read_empty() -> TestResult {
 #[test]
 fn the_hotspot_list_reads_its_own_table() -> TestResult {
     let kind = RepeaterListKind::Hotspot;
-    let captured = image(
+    let before = memory(
         kind,
         &[(29, linked(BUENOS_AIRES, None, None)?)],
         (Some(29), Some(29)),
     )?;
-    assert_eq!(order(&RepeaterList::read(&captured, kind)?), [29]);
-    assert!(RepeaterList::read(&captured, RepeaterListKind::Repeater)?.is_empty());
+    assert_eq!(order(&RepeaterList::read(&before, kind)?), [29]);
+    assert!(RepeaterList::read(&before, RepeaterListKind::Repeater)?.is_empty());
     Ok(())
 }
 
@@ -208,14 +225,14 @@ fn a_broken_chain_or_disagreeing_ends_is_refused() -> TestResult {
         ),
     ];
     for (case, records, ends) in cases {
-        let result = RepeaterList::read(&image(kind, &records, ends)?, kind);
+        let result = RepeaterList::read(&memory(kind, &records, ends)?, kind);
         assert!(
             matches!(result, Err(RepeaterListError::ChainBroken { .. })),
             "{case}: {result:?}"
         );
     }
 
-    let stale_last = image(
+    let stale_last = memory(
         kind,
         &[(0, linked(AKIHABARA, None, None)?)],
         (Some(0), Some(4)),
@@ -225,7 +242,7 @@ fn a_broken_chain_or_disagreeing_ends_is_refused() -> TestResult {
         matches!(result, Err(RepeaterListError::EndsMismatch { .. })),
         "{result:?}"
     );
-    let orphan = image(
+    let orphan = memory(
         kind,
         &[
             (0, linked(AKIHABARA, None, None)?),
@@ -241,7 +258,7 @@ fn a_broken_chain_or_disagreeing_ends_is_refused() -> TestResult {
 
     let mut zone = linked(AKIHABARA, None, None)?;
     *zone.get_mut(66).ok_or("byte 66")? = 200;
-    let result = RepeaterList::read(&image(kind, &[(4, zone)], (Some(4), Some(4)))?, kind);
+    let result = RepeaterList::read(&memory(kind, &[(4, zone)], (Some(4), Some(4)))?, kind);
     assert!(
         matches!(
             &result,
@@ -254,26 +271,22 @@ fn a_broken_chain_or_disagreeing_ends_is_refused() -> TestResult {
 
 #[test]
 fn the_name_tables_resolve_every_index() -> TestResult {
-    let mut raw = image(RepeaterListKind::Repeater, &[], NO_ENDS)?.into_bytes();
+    let mut stored = memory(RepeaterListKind::Repeater, &[], NO_ENDS)?;
     for (address, name) in [
-        (REPEATER_REGION_NAMES_ADDRESS, "Asia"),
-        (REPEATER_REGION_NAMES_ADDRESS + 5 * 16, "Oceania"),
-        (REPEATER_COUNTRY_NAMES_ADDRESS, "Japan"),
-        (REPEATER_COUNTRY_NAMES_ADDRESS + 149 * 16, "Last country"),
-        (REPEATER_GROUP_NAMES_ADDRESS, "JA1 : Kanto"),
-        (
-            REPEATER_GROUP_NAMES_ADDRESS + 299 * 16,
-            "\u{15a}wi\u{119}tokrzyskie",
-        ),
+        (0x4_A000, "Asia"),
+        (0x4_A000 + 5 * 16, "Oceania"),
+        (0x4_A100, "Japan"),
+        (0x4_A100 + 149 * 16, "Last country"),
+        (0x4_AB00, "JA1 : Kanto"),
+        (0x4_AB00 + 299 * 16, "\u{15a}wi\u{119}tokrzyskie"),
     ] {
-        place(
-            &mut raw,
+        stored.put(
             address,
             StoredText::<REPEATER_TEXT_SIZE>::new(name)?.as_bytes(),
         )?;
     }
-    place(&mut raw, REPEATER_COUNTRY_NAMES_ADDRESS + 16, &[0; 16])?;
-    let names = RepeaterNames::read(&MemoryImage::from_bytes(raw)?)?;
+    stored.put(0x4_A100 + 16, &[0; 16])?;
+    let names = RepeaterNames::read(&stored)?;
     assert_eq!(names.region(RegionIndex::new(0)?).to_string(), "Asia");
     assert_eq!(names.region(RegionIndex::new(5)?).to_string(), "Oceania");
     assert_eq!(names.country(CountryIndex::new(0)?).to_string(), "Japan");
@@ -293,91 +306,48 @@ fn the_name_tables_resolve_every_index() -> TestResult {
 #[test]
 fn an_in_place_edit_rewrites_only_its_record_bytes() -> TestResult {
     let kind = RepeaterListKind::Repeater;
-    let captured = image(
-        kind,
-        &[
-            (0, linked(AKIHABARA, None, Some(1))?),
-            (1, linked(REYKJAVIK, Some(0), Some(2))?),
-            (2, linked(OZONDJISSE, Some(1), None)?),
-        ],
-        (Some(0), Some(2)),
-    )?;
-    let list = RepeaterList::read(&captured, kind)?;
-    for (index, record_offset) in [(0, 0), (2, 160)] {
+    let mut before = three_records(kind)?;
+    // An empty slot may hold what the radio left there.
+    let mut left = bytes(BUENOS_AIRES)?;
+    *left.get_mut(75).ok_or("the state")? |= 0x10;
+    before.put(address(kind, 700), &left)?;
+    for index in [0, 2] {
         let slot = RepeaterSlot::new(kind, index)?;
-        let mut edited = list.get(slot).ok_or("populated")?.clone();
-        edited.set_frequency(RepeaterFrequency::new(edited.frequency().hertz() + 10_000)?);
-        let replacement = edited.page_replacement(&captured, slot)?;
-        assert_eq!(replacement.page().address().as_u32(), 0x2_A000);
-        let page = captured.as_bytes().get(0x2_A000..0x2_A100).ok_or("page")?;
-        assert_eq!(replacement.expected(), page);
-        let changed: Vec<usize> = replacement
-            .replacement()
-            .iter()
-            .zip(page)
-            .enumerate()
-            .filter(|(_, (new, old))| new != old)
-            .map(|(offset, _)| offset - record_offset)
-            .collect();
-        assert!(
-            !changed.is_empty() && changed.iter().all(|offset| (48..52).contains(offset)),
-            "slot {index}: {changed:?}"
-        );
+        let mut list = RepeaterList::read(&before, kind)?;
+        let record = list.get_mut(slot).ok_or("populated")?;
+        let frequency = record.frequency().hertz() + 10_000;
+        record.set_frequency(RepeaterFrequency::new(frequency)?);
+        let after = with(&before, &list)?;
+        let mut expected = before.clone();
+        expected.put(address(kind, index) + 48, &frequency.to_le_bytes())?;
+        assert_eq!(after, expected, "slot {index}: only the frequency changes");
+        assert_eq!(pages(&before, &after)?, [0x2_A000]);
     }
+    let mut list = RepeaterList::read(&before, kind)?;
+    assert_eq!(list.get_mut(RepeaterSlot::new(kind, 3)?), None);
+    let changed: Vec<u16> = list.iter_mut().map(|(slot, _)| slot.index()).collect();
+    assert_eq!(changed, [0, 1, 2], "every record can be changed");
     Ok(())
 }
 
 #[test]
-fn an_edit_of_an_empty_slot_or_with_other_links_is_refused() -> TestResult {
+fn a_record_from_elsewhere_gets_the_links_of_its_new_place() -> TestResult {
     let kind = RepeaterListKind::Repeater;
-    let captured = image(
-        kind,
-        &[
-            (0, linked(AKIHABARA, None, Some(1))?),
-            (1, linked(REYKJAVIK, Some(0), None)?),
-        ],
-        (Some(0), Some(1)),
-    )?;
-    let akihabara =
-        RepeaterRecord::from_bytes(linked(AKIHABARA, None, Some(1))?)?.ok_or("populated")?;
-    let result = akihabara.page_replacement(&captured, RepeaterSlot::new(kind, 2)?);
-    assert!(
-        matches!(
-            result,
-            Err(crate::Error::RepeaterList(
-                RepeaterListError::EmptySlot { .. }
-            ))
-        ),
-        "{result:?}"
-    );
-    let result = akihabara.page_replacement(&captured, RepeaterSlot::new(kind, 1)?);
-    assert!(
-        matches!(
-            result,
-            Err(crate::Error::RepeaterList(
-                RepeaterListError::LinksChanged { .. }
-            ))
-        ),
-        "a record carrying another slot's links: {result:?}"
+    let before = three_records(kind)?;
+    let mut list = RepeaterList::read(&before, kind)?;
+    let other = RepeaterRecord::from_bytes(linked(BUENOS_AIRES, Some(9), Some(11))?)?;
+    *list
+        .get_mut(RepeaterSlot::new(kind, 1)?)
+        .ok_or("populated")? = other.ok_or("populated")?;
+    assert_eq!(
+        with(&before, &list)?.stored(address(kind, 1), REPEATER_RECORD_SIZE)?,
+        linked(BUENOS_AIRES, Some(0), Some(2))?
     );
     Ok(())
 }
 
-/// `image` with every replacement's bytes stored.
-fn applied(image: &MemoryImage, replacements: &[PageReplacement]) -> Fixture<MemoryImage> {
-    let mut raw = image.as_bytes().to_vec();
-    for replacement in replacements {
-        place(
-            &mut raw,
-            replacement.page().address().as_u32(),
-            replacement.replacement(),
-        )?;
-    }
-    Ok(MemoryImage::from_bytes(raw)?)
-}
-
-fn three_records(kind: RepeaterListKind) -> Fixture<MemoryImage> {
-    image(
+fn three_records(kind: RepeaterListKind) -> Fixture<Configuration> {
+    memory(
         kind,
         &[
             (0, linked(AKIHABARA, None, Some(1))?),
@@ -391,17 +361,17 @@ fn three_records(kind: RepeaterListKind) -> Fixture<MemoryImage> {
 #[test]
 fn re_encoding_a_stored_list_changes_no_page() -> TestResult {
     let kind = RepeaterListKind::Repeater;
-    let captured = three_records(kind)?;
-    let list = RepeaterList::read(&captured, kind)?;
-    assert_eq!(list.page_replacements(&captured)?, []);
+    let before = three_records(kind)?;
+    let list = RepeaterList::read(&before, kind)?;
+    assert_eq!(with(&before, &list)?, before);
     let rebuilt = RepeaterList::from_records(
         kind,
         list.iter().map(|(_, record)| record.clone()).collect(),
     )?;
     assert_eq!(rebuilt, list);
-    assert_eq!(rebuilt.page_replacements(&captured)?, []);
+    assert_eq!(with(&before, &rebuilt)?, before);
 
-    let reordered = image(
+    let reordered = memory(
         kind,
         &[
             (2, linked(AKIHABARA, None, Some(0))?),
@@ -410,8 +380,9 @@ fn re_encoding_a_stored_list_changes_no_page() -> TestResult {
         (Some(2), Some(0)),
     )?;
     let list = RepeaterList::read(&reordered, kind)?;
-    assert!(
-        list.page_replacements(&reordered)?.is_empty(),
+    assert_eq!(
+        with(&reordered, &list)?,
+        reordered,
         "a read list stores each record back in its own slot"
     );
     Ok(())
@@ -420,8 +391,8 @@ fn re_encoding_a_stored_list_changes_no_page() -> TestResult {
 #[test]
 fn a_rebuilt_list_is_stored_compact_in_its_new_order() -> TestResult {
     let kind = RepeaterListKind::Hotspot;
-    let captured = three_records(kind)?;
-    let list = RepeaterList::read(&captured, kind)?;
+    let before = three_records(kind)?;
+    let list = RepeaterList::read(&before, kind)?;
     let records = [2, 0]
         .into_iter()
         .map(|index| {
@@ -429,45 +400,98 @@ fn a_rebuilt_list_is_stored_compact_in_its_new_order() -> TestResult {
             Ok(list.get(slot).ok_or("populated")?.clone())
         })
         .collect::<Fixture<Vec<_>>>()?;
-    let replacements = RepeaterList::from_records(kind, records)?.page_replacements(&captured)?;
-    let pages: Vec<u32> = replacements
-        .iter()
-        .map(|replacement| replacement.page().address().as_u32())
-        .collect();
+    let after = with(&before, &RepeaterList::from_records(kind, records)?)?;
     assert_eq!(
-        pages,
+        pages(&before, &after)?,
         [0x4_9400, 0x4_9D00],
         "the records page and the ends page"
     );
-
-    let stored = applied(&captured, &replacements)?;
-    let reread = RepeaterList::read(&stored, kind)?;
+    let reread = RepeaterList::read(&after, kind)?;
     assert_eq!(order(&reread), [0, 1]);
     let names: Vec<String> = reread
         .iter()
         .map(|(_, record)| record.name().to_string())
         .collect();
     assert_eq!(names, ["Farm Ozondjisse", "Akihabara"]);
+    let mut expected = before;
+    expected.put(address(kind, 0), &linked(OZONDJISSE, None, Some(1))?)?;
+    expected.put(address(kind, 1), &linked(AKIHABARA, Some(0), None)?)?;
+    expected.put(address(kind, 2), &bytes(UNUSED)?)?;
+    expected.put(ends_address(kind), &[0, 0, 1, 0])?;
     assert_eq!(
-        stored_record(&stored, RepeaterSlot::new(kind, 2)?),
-        bytes(UNUSED)?,
-        "the freed slot is stored in the empty-slot form"
+        after, expected,
+        "only the slots and the ends change, and the freed slot takes the empty form"
     );
-    let changed: Vec<usize> = captured
-        .as_bytes()
-        .iter()
-        .zip(stored.as_bytes())
-        .enumerate()
-        .filter(|(_, (old, new))| old != new)
-        .map(|(offset, _)| offset)
-        .collect();
+    Ok(())
+}
+
+#[test]
+fn a_list_is_changed_by_position_and_keeps_its_order() -> TestResult {
+    let kind = RepeaterListKind::Hotspot;
+    let names = |list: &RepeaterList| -> Vec<String> {
+        list.iter()
+            .map(|(_, record)| record.name().to_string())
+            .collect()
+    };
+    let before = three_records(kind)?;
+    let mut list = RepeaterList::read(&before, kind)?;
+    let taken = list.remove(1)?;
+    assert_eq!(names(&list), ["Akihabara", "Farm Ozondjisse"]);
+    list.insert(0, taken.clone())?;
+    list.push(taken)?;
+    assert_eq!(
+        names(&list),
+        ["Reykjavik", "Akihabara", "Farm Ozondjisse", "Reykjavik"]
+    );
+    assert_eq!(order(&list), [0, 1, 2, 3]);
+    assert_eq!(
+        RepeaterList::read(&with(&before, &list)?, kind)?,
+        list,
+        "what was stored is read back"
+    );
+    let too_far = |position| RepeaterListError::NoSuchPosition {
+        kind,
+        position,
+        count: 4,
+    };
+    assert_eq!(list.remove(4), Err(too_far(4)));
+    let record = RepeaterRecord::from_bytes(bytes(AKIHABARA)?)?.ok_or("populated")?;
+    assert_eq!(list.insert(5, record.clone()), Err(too_far(5)));
+    let mut full = RepeaterList::from_records(kind, vec![record.clone(); 30])?;
+    let as_it_was = full.clone();
+    assert_eq!(
+        full.push(record),
+        Err(RepeaterListError::TooManyRecords { kind, count: 31 })
+    );
+    assert_eq!(full, as_it_was, "a full list stays as it was");
+    Ok(())
+}
+
+#[test]
+fn a_list_or_names_that_were_not_read_are_neither_read_nor_stored() -> TestResult {
+    let kind = RepeaterListKind::Hotspot;
+    let hotspots = filled(&RepeaterList::regions(kind), 0xFF)?;
     assert!(
-        changed
-            .iter()
-            .all(|offset| (0x4_9400..0x4_94F0).contains(offset)
-                || (0x4_9DF0..0x4_9DF4).contains(offset)),
-        "only the record slots and the ends change: {changed:X?}"
+        RepeaterList::read(&hotspots, kind)?.is_empty(),
+        "nothing else is needed"
     );
+    let mut other = hotspots;
+    let list = RepeaterListKind::Repeater;
+    let refused = Err(RepeaterListError::NotRead(NotRead {
+        region: list.table(),
+    }));
+    assert_eq!(RepeaterList::read(&other, list).map(drop), refused);
+    assert_eq!(RepeaterList::new(list).store(&mut other), refused);
+
+    let names = RepeaterNames::read(&filled(&RepeaterNames::regions(), 0)?)?;
+    let mut most = filled(RepeaterNames::regions().get(1..).ok_or("tables")?, 0x41)?;
+    let before = most.clone();
+    let refused = Err(RepeaterListError::NotRead(NotRead {
+        region: COUNTRY_VOICES,
+    }));
+    assert_eq!(RepeaterNames::read(&most).map(drop), refused);
+    assert_eq!(names.store(&mut most), refused);
+    assert_eq!(most, before, "nothing is stored by halves");
     Ok(())
 }
 
@@ -488,19 +512,13 @@ fn a_list_beyond_its_capacity_is_refused() -> TestResult {
 #[test]
 fn an_emptied_list_stores_empty_slots_and_no_ends() -> TestResult {
     let kind = RepeaterListKind::Repeater;
-    let captured = three_records(kind)?;
-    let replacements =
-        RepeaterList::from_records(kind, Vec::new())?.page_replacements(&captured)?;
-    let stored = applied(&captured, &replacements)?;
-    assert!(RepeaterList::read(&stored, kind)?.is_empty());
+    let before = three_records(kind)?;
+    let after = with(&before, &RepeaterList::new(kind))?;
+    assert!(RepeaterList::read(&after, kind)?.is_empty());
     assert_eq!(
-        chain::stored_ends(&stored, kind.ends_address()),
-        [None, None]
-    );
-    assert_eq!(
-        stored.as_bytes(),
-        image(kind, &[], NO_ENDS)?.as_bytes(),
-        "every slot holds the empty-slot form"
+        after,
+        memory(kind, &[], NO_ENDS)?,
+        "every slot holds the empty-slot form, and the ends name none"
     );
     Ok(())
 }
@@ -508,28 +526,20 @@ fn an_emptied_list_stores_empty_slots_and_no_ends() -> TestResult {
 #[test]
 fn the_ends_page_keeps_its_other_padding_bytes() -> TestResult {
     let kind = RepeaterListKind::Repeater;
-    let mut raw = image(kind, &[], NO_ENDS)?.into_bytes();
-    place(&mut raw, kind.ends_address() + 4, &[0x12, 0x34, 0x56, 0x78])?;
-    let captured = MemoryImage::from_bytes(raw)?;
+    let mut before = memory(kind, &[], NO_ENDS)?;
+    before.put(ends_address(kind) + 4, &[0x12, 0x34, 0x56, 0x78])?;
     let record = RepeaterRecord::from_bytes(bytes(AKIHABARA)?)?.ok_or("populated")?;
-    let replacements =
-        RepeaterList::from_records(kind, vec![record])?.page_replacements(&captured)?;
-    let stored = applied(&captured, &replacements)?;
-    let tail = kind.ends_address() as usize + 4;
+    let after = with(&before, &RepeaterList::from_records(kind, vec![record])?)?;
     assert_eq!(
-        stored.as_bytes().get(tail..tail + 4),
-        Some(&[0x12, 0x34, 0x56, 0x78][..])
-    );
-    assert_eq!(
-        chain::stored_ends(&stored, kind.ends_address()),
-        [Some(0), Some(0)]
+        after.stored(ends_address(kind), 8)?,
+        [0, 0, 0, 0, 0x12, 0x34, 0x56, 0x78]
     );
     Ok(())
 }
 
 #[test]
 fn voice_codes_are_read_beside_the_names() -> TestResult {
-    let mut raw = image(RepeaterListKind::Repeater, &[], NO_ENDS)?.into_bytes();
+    let mut stored = memory(RepeaterListKind::Repeater, &[], NO_ENDS)?;
     for (address, code) in [
         (0x3600, *b"JPN\0"),
         (0x3600 + 4 * 149, *b"ZAF\0"),
@@ -538,9 +548,9 @@ fn voice_codes_are_read_beside_the_names() -> TestResult {
         (0x3A00 + 4 * 7, [0; 4]),
         (0x3A00 + 4 * 8, *b"AB\xFF\xFF"),
     ] {
-        place(&mut raw, address, &code)?;
+        stored.put(address, &code)?;
     }
-    let names = RepeaterNames::read(&MemoryImage::from_bytes(raw)?)?;
+    let names = RepeaterNames::read(&stored)?;
     let country = |index| CountryIndex::new(index).map(|index| names.country_voice(index).as_str());
     let group = |index| GroupIndex::new(index).map(|index| names.group_voice(index).as_str());
     assert_eq!(
@@ -578,17 +588,14 @@ fn voice_codes_are_uppercase_letters_and_digits() -> TestResult {
 
 #[test]
 fn a_voice_code_edit_rewrites_only_its_page() -> TestResult {
-    let captured = image(RepeaterListKind::Repeater, &[], NO_ENDS)?;
-    let mut names = RepeaterNames::read(&captured)?;
+    let before = memory(RepeaterListKind::Repeater, &[], NO_ENDS)?;
+    let mut names = RepeaterNames::read(&before)?;
     names.set_country_voice(CountryIndex::new(0)?, VoiceCode::new("USA")?);
     names.set_group_voice(GroupIndex::new(299)?, VoiceCode::new("SMP")?);
-    let replacements = names.page_replacements(&captured)?;
-    let pages: Vec<u32> = replacements
-        .iter()
-        .map(|replacement| replacement.page().address().as_u32())
-        .collect();
-    assert_eq!(pages, [0x3600, 0x3E00]);
-    let reread = RepeaterNames::read(&applied(&captured, &replacements)?)?;
+    let mut after = before.clone();
+    names.store(&mut after)?;
+    assert_eq!(pages(&before, &after)?, [0x3600, 0x3E00]);
+    let reread = RepeaterNames::read(&after)?;
     assert_eq!(reread, names);
     assert_eq!(reread.group_voice(GroupIndex::new(299)?).as_str(), "SMP");
     Ok(())
@@ -596,25 +603,21 @@ fn a_voice_code_edit_rewrites_only_its_page() -> TestResult {
 
 #[test]
 fn renamed_table_entries_rewrite_only_their_pages() -> TestResult {
-    let captured = image(RepeaterListKind::Repeater, &[], NO_ENDS)?;
-    let mut names = RepeaterNames::read(&captured)?;
+    let before = memory(RepeaterListKind::Repeater, &[], NO_ENDS)?;
+    let mut names = RepeaterNames::read(&before)?;
     names.set_region(RegionIndex::new(0)?, StoredText::new("Asia")?);
     names.set_group(GroupIndex::new(299)?, StoredText::new("Last group")?);
-    let replacements = names.page_replacements(&captured)?;
-    let pages: Vec<u32> = replacements
-        .iter()
-        .map(|replacement| replacement.page().address().as_u32())
-        .collect();
-    assert_eq!(pages, [0x4_A000, 0x4_BD00]);
-    let reread = RepeaterNames::read(&applied(&captured, &replacements)?)?;
+    let mut after = before.clone();
+    names.store(&mut after)?;
+    assert_eq!(pages(&before, &after)?, [0x4_A000, 0x4_BD00]);
+    let reread = RepeaterNames::read(&after)?;
     assert_eq!(reread, names);
     assert_eq!(
         reread.group(GroupIndex::new(299)?).to_string(),
         "Last group"
     );
-    assert_eq!(
-        RepeaterNames::read(&captured)?.page_replacements(&captured)?,
-        []
-    );
+    let mut unchanged = before.clone();
+    RepeaterNames::read(&before)?.store(&mut unchanged)?;
+    assert_eq!(unchanged, before, "the same names change nothing");
     Ok(())
 }

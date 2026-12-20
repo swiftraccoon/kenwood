@@ -1,80 +1,84 @@
-//! Offline, typed editing of explicitly supported configuration strings.
-//!
-//! This module decodes memory images through the generated registry layout and
-//! plans offline patches; it performs no I/O. A decoded value describes the
-//! supplied bytes; establish their provenance and coverage separately.
+//! The texts of the menu.
 
 use std::{fmt, str::FromStr};
 
-use super::{MemoryImage, MenuField, PatchPlanner, PatchSet, menu_field};
+use super::{Configuration, MenuField, PatchPlanner, PatchSet, menu_field};
 use crate::error::SchemaError;
-use crate::types::SlotIndex;
+use crate::types::Profile;
 use kenwood_schema::{CodecSpec, FieldValue, StringEncoding};
 
 #[cfg(test)]
 #[path = "text_tests.rs"]
 mod tests;
 
-/// A supported configuration string, not an arbitrary menu-field selector.
+/// A text of the menu. [`Setting`](crate::Setting) has the same texts under the
+/// names of the radio.
 ///
-/// List numbers are one-based labels. Programmable-memory slot indices are
-/// separately supplied through [`TextScope`] and remain zero-based.
+/// ```
+/// use kenwood_tmd750::memory::{Configuration, TextSetting};
+///
+/// /// Name PM1, and return the name that it had.
+/// fn rename(memory: &mut Configuration) -> Result<String, Box<dyn std::error::Error>> {
+///     let preview = TextSetting::PmName1.preview(memory, None, "MOBILE")?;
+///     preview.patches().apply(memory)?;
+///     Ok(preview.before().to_owned())
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextSetting {
-    /// First global programmable-memory name.
+    /// The name of PM1.
     PmName1,
-    /// Second global programmable-memory name.
+    /// The name of PM2.
     PmName2,
-    /// Third global programmable-memory name.
+    /// The name of PM3.
     PmName3,
-    /// Fourth global programmable-memory name.
+    /// The name of PM4.
     PmName4,
-    /// Fifth global programmable-memory name.
+    /// The name of PM5.
     PmName5,
-    /// First MY callsign of the DV Gateway list in a programmable-memory slot.
+    /// The first own callsign for Direct Mode and Terminal Mode (Menu 651).
     ///
-    /// The DV Gateway list is the one Terminal and Direct modes transmit. It
-    /// is separate from the six-entry MY list of ordinary DV operation that
-    /// [`crate::Radio::get_dstar_callsign`] reads.
+    /// The own callsigns for other D-STAR calls are another list,
+    /// [`MyCallsignList`](super::MyCallsignList).
     DvGatewayMyCallsign1,
-    /// Second MY callsign of the DV Gateway list in a programmable-memory slot.
+    /// The second own callsign for Direct Mode and Terminal Mode.
     DvGatewayMyCallsign2,
-    /// Third MY callsign of the DV Gateway list in a programmable-memory slot.
+    /// The third own callsign for Direct Mode and Terminal Mode.
     DvGatewayMyCallsign3,
-    /// Fourth MY callsign of the DV Gateway list in a programmable-memory slot.
+    /// The fourth own callsign for Direct Mode and Terminal Mode.
     DvGatewayMyCallsign4,
-    /// Fifth MY callsign of the DV Gateway list in a programmable-memory slot.
+    /// The fifth own callsign for Direct Mode and Terminal Mode.
     DvGatewayMyCallsign5,
-    /// Sixth MY callsign of the DV Gateway list in a programmable-memory slot.
+    /// The sixth own callsign for Direct Mode and Terminal Mode.
     DvGatewayMyCallsign6,
-    /// Memo paired with the first DV Gateway MY callsign.
+    /// The memo of [`Self::DvGatewayMyCallsign1`].
     DvGatewayMemo1,
-    /// Memo paired with the second DV Gateway MY callsign.
+    /// The memo of [`Self::DvGatewayMyCallsign2`].
     DvGatewayMemo2,
-    /// Memo paired with the third DV Gateway MY callsign.
+    /// The memo of [`Self::DvGatewayMyCallsign3`].
     DvGatewayMemo3,
-    /// Memo paired with the fourth DV Gateway MY callsign.
+    /// The memo of [`Self::DvGatewayMyCallsign4`].
     DvGatewayMemo4,
-    /// Memo paired with the fifth DV Gateway MY callsign.
+    /// The memo of [`Self::DvGatewayMyCallsign5`].
     DvGatewayMemo5,
-    /// Memo paired with the sixth DV Gateway MY callsign.
+    /// The memo of [`Self::DvGatewayMyCallsign6`].
     DvGatewayMemo6,
-    /// First D-STAR transmit message in a programmable-memory slot.
+    /// The first message that can be sent along with voice (Menu 611).
     DstarMessage1,
-    /// Second D-STAR transmit message in a programmable-memory slot.
+    /// The second message that can be sent along with voice.
     DstarMessage2,
-    /// Third D-STAR transmit message in a programmable-memory slot.
+    /// The third message that can be sent along with voice.
     DstarMessage3,
-    /// Fourth D-STAR transmit message in a programmable-memory slot.
+    /// The fourth message that can be sent along with voice.
     DstarMessage4,
-    /// Fifth D-STAR transmit message in a programmable-memory slot.
+    /// The fifth message that can be sent along with voice.
     DstarMessage5,
-    /// Power-on message in a programmable-memory slot.
+    /// The text that the radio shows when it is turned on (Menu 902).
     PowerOnMessage,
 }
 
 impl TextSetting {
-    /// Every supported string, in stable presentation order.
+    /// All of them.
     #[must_use]
     pub const fn all() -> &'static [Self] {
         &[
@@ -104,18 +108,20 @@ impl TextSetting {
         ]
     }
 
-    /// Stable, case-sensitive command-line spelling.
+    /// The name for a command line, such as `pm-name-1`. [`str::parse`] takes
+    /// it back.
     #[must_use]
     pub const fn key(self) -> &'static str {
         self.names().0
     }
 
-    /// Resolve storage constraints from the generated registry.
+    /// What the text can hold, from the registry.
     ///
     /// # Errors
     ///
     /// Returns [`TextError::RegistryFieldMissing`] or
-    /// [`TextError::RegistryFieldNotText`] if the generated entry changes.
+    /// [`TextError::RegistryFieldNotText`] if the registry does not have the
+    /// text.
     pub fn metadata(self) -> Result<TextMetadata, TextError> {
         let field = self.field()?;
         let CodecSpec::FixedString {
@@ -131,15 +137,70 @@ impl TextSetting {
         }
         Ok(TextMetadata {
             field_name: field.descriptor.name,
-            scope: if field.descriptor.is_per_slot() {
-                TextScopeKind::PerSlot
-            } else {
-                TextScopeKind::Global
-            },
+            per_profile: field.descriptor.is_per_profile(),
             max_bytes: len,
             encoding,
             padding,
         })
+    }
+
+    /// The text that `memory` holds, without the padding at its end.
+    ///
+    /// `profile` is `None` for a text that all profiles share.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchemaError::ProfileRequired`] or
+    /// [`SchemaError::UnexpectedProfile`] for a profile too few or too many,
+    /// [`SchemaError::NotRead`] when the text was not read, and an error for
+    /// bytes that are no text and for control characters.
+    pub fn read(
+        self,
+        memory: &Configuration,
+        profile: Option<Profile>,
+    ) -> Result<String, TextError> {
+        let metadata = self.metadata_in(profile)?;
+        let descriptor = &self.field()?.descriptor;
+        let stored = memory
+            .bytes(descriptor.region(profile)?)
+            .map_err(|source| descriptor.not_read(source))?;
+        decode(self, metadata, stored)
+    }
+
+    /// Check a new text and say what storing it changes in `memory`.
+    ///
+    /// The length counts in bytes of [`TextMetadata::encoding`]. Nothing is
+    /// cut off, and a callsign is not checked for being one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::read`] for the text that `memory` holds,
+    /// and an error for a new text that is too long, that the encoding does
+    /// not allow or that holds a control character or the padding byte.
+    pub fn preview(
+        self,
+        memory: &Configuration,
+        profile: Option<Profile>,
+        value: &str,
+    ) -> Result<TextPreview, TextError> {
+        let metadata = self.metadata_in(profile)?;
+        validate_characters(self, value)?;
+        let mut planner = PatchPlanner::new();
+        let _planned = planner.set_menu(self.field()?, profile, FieldValue::Text(value))?;
+        Ok(TextPreview {
+            setting: self,
+            profile,
+            before: self.read(memory, profile)?,
+            after: decode(self, metadata, value.as_bytes())?,
+            patches: planner.finish()?,
+        })
+    }
+
+    /// The metadata, if a profile is named for a text that each profile has,
+    /// and none for another one.
+    fn metadata_in(self, profile: Option<Profile>) -> Result<TextMetadata, TextError> {
+        self.field()?.descriptor.check_profile(profile)?;
+        self.metadata()
     }
 
     fn field(self) -> Result<&'static MenuField, TextError> {
@@ -231,254 +292,106 @@ impl FromStr for TextSetting {
     }
 }
 
-/// Whether a string is global or requires one programmable-memory slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TextScopeKind {
-    /// Shared across all programmable-memory slots.
-    Global,
-    /// Stored separately in each of the six programmable-memory slots.
-    PerSlot,
-}
-
-/// Explicit location of one supported configuration string.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TextScope {
-    /// A global field; rejected for per-slot settings.
-    Global,
-    /// One zero-based programmable-memory slot; rejected for global settings.
-    Slot(SlotIndex),
-}
-
-impl TextScope {
-    const fn kind(self) -> TextScopeKind {
-        match self {
-            Self::Global => TextScopeKind::Global,
-            Self::Slot(_) => TextScopeKind::PerSlot,
-        }
-    }
-
-    const fn slot(self) -> Option<SlotIndex> {
-        match self {
-            Self::Global => None,
-            Self::Slot(slot) => Some(slot),
-        }
-    }
-}
-
-/// Storage facts resolved from the generated descriptor.
+/// What a text of the menu can hold, from [`TextSetting::metadata`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextMetadata {
-    /// Exact generated registry field name.
+    /// The name of its field in the registry.
     pub field_name: &'static str,
-    /// Required scope.
-    pub scope: TextScopeKind,
-    /// Maximum encoded byte count, not Unicode character count.
+    /// Whether each profile has a text of its own.
+    pub per_profile: bool,
+    /// How many bytes it has. In UTF-8, a character takes up to four.
     pub max_bytes: usize,
-    /// Generated encoding; `MemoryMap` currently accepts printable ASCII.
+    /// How it is stored. A text in [`StringEncoding::MemoryMap`] is printable
+    /// ASCII.
     pub encoding: StringEncoding,
-    /// Byte filling the unused fixed-string capacity.
+    /// The byte that fills the rest of a shorter text.
     pub padding: u8,
 }
 
-/// Immutable view of the supported configuration strings in one image.
-///
-/// The image is borrowed immutably, so applying a preview is an explicit
-/// operation on a separate byte buffer.
-///
-/// The following zero-filled image is a synthetic example, not a radio backup.
-///
-/// ```
-/// use kenwood_tmd750::MemoryImage;
-/// use kenwood_tmd750::memory::{TextImage, TextScope, TextSetting};
-/// use kenwood_tmd750::types::IMAGE_LENGTH;
-///
-/// let image = MemoryImage::from_bytes(vec![0; IMAGE_LENGTH])?;
-/// let preview = TextImage::new(&image).preview(TextSetting::PmName1, TextScope::Global, "FIELD")?;
-/// assert_eq!(preview.before(), "");
-/// assert_eq!(preview.after(), "FIELD");
-///
-/// let mut edited = image.as_bytes().to_vec();
-/// preview.patches().apply_to_image(&mut edited)?;
-/// let edited = MemoryImage::from_bytes(edited)?;
-/// assert_eq!(
-///     TextImage::new(&edited).read(TextSetting::PmName1, TextScope::Global)?,
-///     "FIELD"
-/// );
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-#[derive(Debug, Clone, Copy)]
-pub struct TextImage<'a> {
-    image: &'a MemoryImage,
-}
-
-impl<'a> TextImage<'a> {
-    /// View the strings stored in `image`.
-    #[must_use]
-    pub const fn new(image: &'a MemoryImage) -> Self {
-        Self { image }
-    }
-
-    /// Decode one string, removing only trailing descriptor padding.
-    ///
-    /// Interior spaces are retained. Invalid encodings or embedded control
-    /// characters are errors, not silently truncated or replacement-decoded.
-    ///
-    /// # Errors
-    ///
-    /// Returns registry, scope, address, encoding, or control-character errors.
-    pub fn read(&self, setting: TextSetting, scope: TextScope) -> Result<String, TextError> {
-        let metadata = resolve_scope(setting, scope)?;
-        let field = setting.field()?;
-        let start = field.descriptor.address(scope.slot())?.as_usize();
-        let bytes = self
-            .image
-            .as_bytes()
-            .get(start..start + metadata.max_bytes)
-            .ok_or_else(|| SchemaError::OutOfBounds {
-                field: metadata.field_name,
-                address: u64::try_from(start).unwrap_or(u64::MAX),
-                len: metadata.max_bytes,
-                image_length: self.image.as_bytes().len(),
-            })?;
-        decode(setting, metadata, bytes)
-    }
-
-    /// Validate text and plan an offline patch without changing the source image.
-    ///
-    /// Byte limits and encoding come from the registry. No case folding,
-    /// truncation, callsign syntax validation, or radio-side UI behavior is
-    /// implied. The preview's `after` value omits trailing storage padding;
-    /// meaningful interior spaces remain intact.
-    ///
-    /// # Errors
-    ///
-    /// Returns read errors for the original value, invalid input errors, and
-    /// the checked region/overlap errors from [`PatchPlanner`].
-    pub fn preview(
-        &self,
-        setting: TextSetting,
-        scope: TextScope,
-        value: &str,
-    ) -> Result<TextPreview, TextError> {
-        let metadata = resolve_scope(setting, scope)?;
-        validate_characters(setting, value)?;
-        let mut planner = PatchPlanner::new();
-        let _planned = planner.set_menu(setting.field()?, scope.slot(), FieldValue::Text(value))?;
-        Ok(TextPreview {
-            setting,
-            scope,
-            before: self.read(setting, scope)?,
-            after: decode(setting, metadata, value.as_bytes())?,
-            patches: planner.finish()?,
-        })
-    }
-}
-
-/// An offline, single-setting patch with its decoded before and after values.
+/// A text and the one to store in its place, from [`TextSetting::preview`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextPreview {
     setting: TextSetting,
-    scope: TextScope,
+    profile: Option<Profile>,
     before: String,
     after: String,
     patches: PatchSet,
 }
 
 impl TextPreview {
-    /// Setting whose storage is covered by this preview.
+    /// Which text it is.
     #[must_use]
     pub const fn setting(&self) -> TextSetting {
         self.setting
     }
 
-    /// Exact scope selected by the caller.
+    /// The profile, or `None` for a text that all profiles share.
     #[must_use]
-    pub const fn scope(&self) -> TextScope {
-        self.scope
+    pub const fn profile(&self) -> Option<Profile> {
+        self.profile
     }
 
-    /// Decoded value from the unchanged source image.
+    /// The text that the configuration holds.
     #[must_use]
     pub fn before(&self) -> &str {
         &self.before
     }
 
-    /// Decoded planned value, without trailing storage padding.
+    /// The new text, without padding at its end.
     #[must_use]
     pub fn after(&self) -> &str {
         &self.after
     }
 
-    /// Checked patches for offline inspection or application to an image copy.
+    /// The bytes that change.
     #[must_use]
     pub const fn patches(&self) -> &PatchSet {
         &self.patches
     }
 }
 
-/// Failure to select, interpret, or plan one supported configuration string.
+/// Why a text of the menu cannot be read or replaced.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum TextError {
-    /// The string is not one of [`TextSetting::all`]'s stable keys.
+    /// No text has this [key](TextSetting::key).
     #[error("unknown text setting {value:?}")]
     UnknownSetting {
-        /// Rejected spelling.
+        /// The name that was given.
         value: String,
     },
-    /// The registry no longer contains the supported field.
+    /// The registry does not have the field.
     #[error("generated registry is missing the field for {setting}")]
     RegistryFieldMissing {
-        /// Selected setting.
+        /// The text.
         setting: TextSetting,
     },
-    /// The registry no longer describes a non-blob fixed string.
+    /// The registry has the field, but not as a text.
     #[error("generated registry does not describe {setting} as an editable fixed string")]
     RegistryFieldNotText {
-        /// Selected setting.
+        /// The text.
         setting: TextSetting,
     },
-    /// The caller's explicit scope disagrees with the generated descriptor.
-    #[error("{setting} requires {expected:?} scope, got {actual:?}")]
-    ScopeMismatch {
-        /// Selected setting.
-        setting: TextSetting,
-        /// Generated scope requirement.
-        expected: TextScopeKind,
-        /// Scope supplied by the caller.
-        actual: TextScopeKind,
-    },
-    /// An embedded control character cannot be used as editable text.
+    /// The old or the new text has a control character.
     #[error("{setting} contains control character {character:?}")]
     ControlCharacter {
-        /// Selected setting.
+        /// The text.
         setting: TextSetting,
-        /// Rejected character, including NUL and terminal control characters.
+        /// The character.
         character: char,
     },
-    /// Stored text is not valid UTF-8.
+    /// The memory holds bytes that are not UTF-8.
     #[error("{setting} is not valid UTF-8: {source}")]
     InvalidUtf8 {
-        /// Selected setting.
+        /// The text.
         setting: TextSetting,
-        /// Exact decoding failure.
+        /// What is wrong with the bytes.
         source: std::str::Utf8Error,
     },
-    /// Generated address, encoding, byte-limit, or patch validation failed.
+    /// The text was not read, is too long or not allowed in its encoding, or a
+    /// profile is missing or one too many.
     #[error(transparent)]
     Schema(#[from] SchemaError),
-}
-
-fn resolve_scope(setting: TextSetting, scope: TextScope) -> Result<TextMetadata, TextError> {
-    let metadata = setting.metadata()?;
-    if metadata.scope != scope.kind() {
-        return Err(TextError::ScopeMismatch {
-            setting,
-            expected: metadata.scope,
-            actual: scope.kind(),
-        });
-    }
-    Ok(metadata)
 }
 
 fn decode(setting: TextSetting, metadata: TextMetadata, bytes: &[u8]) -> Result<String, TextError> {

@@ -1,19 +1,16 @@
-//! File formats: the `.d750` configuration file of the official program and
-//! of the radio's microSD card, and the callsign and hotspot list files the
-//! radio exports to that card.
+//! Files of the radio's microSD card.
+//!
+//! | File | Read and written with |
+//! |---|---|
+//! | the configuration (Menus 800 and 810) | [`D750File`] |
+//! | the hosts of reflectors and repeaters | [`parse_dv_host`], [`write_dv_host`] |
+//! | the lists of repeaters, callsigns and hotspots | [`memory::card`](crate::memory::card) |
+//! | the log of QSOs, packets, screenshots | the crate `kenwood-card` |
 
-pub use callsign_list::{CALLSIGN_LIST_HEADER, parse_callsign_list, write_callsign_list};
-pub use d750::{
-    ConfigHeader, D750Export, ExportLayout, FILE_SIZE_FULL, FILE_SIZE_WITHOUT_STARTUP_SCREEN,
-    FileLayout, HEADER_SIZE, RadioConfig, STARTUP_SCREEN_START, UncapturedFill,
+pub use d750::{D750File, D750Header, D750Layout, UnreadFill};
+pub use dv_host::{
+    DvHostEntry, DvHostError, ReflectorHostEntry, RepeaterHostEntry, parse_dv_host, write_dv_host,
 };
-pub use hotspot_list::{
-    HOTSPOT_LIST_HEADER, HotspotRow, HotspotRowError, hotspot_rows, parse_hotspot_list,
-    write_hotspot_list,
-};
-pub use tsv::{ListColumn, ListFieldError, ListFileError};
 
-pub mod callsign_list;
 pub mod d750;
-pub mod hotspot_list;
-pub mod tsv;
+pub mod dv_host;

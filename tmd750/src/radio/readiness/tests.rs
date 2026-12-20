@@ -1,5 +1,5 @@
-//! Readiness and observation over scripted connections: which attempts are
-//! followed by another open, and how each connection is closed.
+//! Tests of waiting for the radio: after which attempts the port is opened
+//! again, and that every connection is closed.
 
 use std::collections::VecDeque;
 use std::io;
@@ -185,9 +185,9 @@ impl FakeHost {
             .collect())
     }
 
-    /// Assert the exact writes per opened handle, that each handle closed
-    /// before it dropped, and that each later open followed an enumeration and
-    /// the retry wait.
+    /// Check what was written on each connection, that each was closed before it
+    /// was dropped, and that before each further one the ports were listed and
+    /// the pause was made.
     fn assert_wire(&self, expected: &[&[&[u8]]]) -> TestResult {
         let observed = self.shared.seen.lock().map_err(|_| "event log poisoned")?;
         assert_eq!(self.opens, expected.len(), "exact fresh-open count");
@@ -702,7 +702,7 @@ async fn observation_without_expectations_records_whatever_it_reads() -> TestRes
 async fn other_gateway_states_are_recorded_but_never_accepted_as_the_required_one() -> TestResult {
     for (reply, mode) in [
         (b"GW 2\r".as_slice(), DvGatewayMode::Terminal),
-        (b"GW 1\r", DvGatewayMode::from(1)),
+        (b"GW 1\r", DvGatewayMode::Direct),
         (b"GW 255\r", DvGatewayMode::from(255)),
     ] {
         let mut host = FakeHost::new([gateway_script(reply)]);

@@ -1,78 +1,126 @@
-//! Fixed configuration-region reads, retained page by page.
+//! Saving what the radio holds.
 //!
-//! Every operation here reads: none sends a memory-write, fill, or RF command.
+//! A backup reads the settings, channels and lists in programming mode and
+//! changes nothing.
+//!
+//! ```rust,no_run
+//! use kenwood_tmd750::{McpBackupOutcome, Radio};
+//! use kenwood_transport::Transport;
+//!
+//! async fn save<T: Transport>(mut radio: Radio<T>) -> Result<(), Box<dyn std::error::Error>> {
+//!     let report = radio
+//!         .backup_mcp_until_exit(|| false, |pages| println!("{} of {}", pages.done, pages.total))
+//!         .await;
+//!     radio.into_transport().close().await?;
+//!     if let McpBackupOutcome::Failed { stage, error } = report.outcome {
+//!         return Err(format!("{stage:?}: {error}").into());
+//!     }
+//!     for page in &report.segments {
+//!         println!("{}: {} bytes", page.page.address().as_u32(), page.data.len());
+//!     }
+//!     Ok(())
+//! }
+//! ```
+//!
+//! [`memory`](crate::memory) decodes what the pages hold. On USB,
+//! [`UsbRadio::back_up`](crate::UsbRadio::back_up) writes a backup to a `.d750`
+//! file, and [`session::backup`](super::session::backup) also waits until the
+//! radio answers again.
 
 use super::probe::{McpProbeExit, McpProbeSegment};
 use super::{Identity, Progress, Radio};
 use crate::error::Error;
 use crate::protocol::mcp::{ENTER_RESPONSE, regions};
-use crate::types::{DvGatewayMode, Page, Region};
+use crate::types::{DvGatewayMode, Page, Profile, Region};
 use kenwood_transport::Transport;
 
-/// A step in the fixed configuration backup sequence.
+/// The steps of a backup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpBackupStage {
-    /// Fresh CAT model, firmware, and radio-type proof before entry.
+    /// Asking which radio it is.
     Identity,
-    /// The guarded backup's fresh Gateway-Off observation before entry.
+    /// Reading DV Gateway Mode.
     Gateway,
-    /// Programming-mode entry and its exact expected response.
+    /// Entering programming mode.
     Entry,
-    /// One configuration page and its complete acknowledgment exchange.
+    /// Reading a page.
     Read {
-        /// Exact page whose exchange failed.
+        /// The page.
         page: Page,
     },
-    /// Programming-mode exit and its acknowledgment.
+    /// Leaving programming mode.
     Exit,
 }
 
-/// Completion, cooperative cancellation, or the first failed backup step.
+/// How a backup ended.
 #[derive(Debug)]
 pub enum McpBackupOutcome {
-    /// Every configuration page and exit ACK were captured; CAT is unverified.
-    ///
-    /// The caller closes and drops this transport before verifying identity on
-    /// a fresh connection.
+    /// Every page was read, and programming mode was left. The radio starts again
+    /// now.
     AwaitingCatVerification,
-    /// Cancellation was requested at a complete exchange boundary.
-    ///
-    /// An entered session was exited successfully. A cleanup failure is
-    /// reported as [`Self::Failed`] instead. No post-exit CAT is sent.
+    /// The caller stopped it. If programming mode had been entered, it was left
+    /// properly.
     Cancelled,
-    /// The backup stopped, retaining every earlier acknowledged page.
+    /// A step failed. The report has the pages that were read before.
     Failed {
-        /// Step whose complete success could not be established.
+        /// The step.
         stage: McpBackupStage,
-        /// Original typed failure, including its error source chain.
+        /// Why.
         error: Error,
     },
 }
 
-/// The pages read from the official configuration regions, without the bitmap.
+/// Parts of the memory that a backup has only on request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum BackupExtra {
+    /// The position memory ([`regions::POSITION_MEMORY`]): 14 pages.
+    PositionMemory,
+    /// The start-up pictures of all six PM profiles ([`regions::startup_picture`]):
+    /// 3,600 pages.
+    StartupPictures,
+}
+
+impl BackupExtra {
+    /// Both, in the order in which a backup reads them.
+    pub const ALL: [Self; 2] = [Self::PositionMemory, Self::StartupPictures];
+
+    /// Its pages, in the order in which a backup reads them.
+    #[must_use]
+    pub fn pages(self) -> Vec<Page> {
+        let regions = match self {
+            Self::PositionMemory => regions::POSITION_MEMORY.to_vec(),
+            Self::StartupPictures => Profile::ALL.map(regions::startup_picture).to_vec(),
+        };
+        regions.into_iter().flat_map(Region::pages).collect()
+    }
+}
+
+/// What a backup has read, and how it ended.
 ///
-/// Each segment contains one fully acknowledged page; unread gaps are absent,
-/// not zero-filled. This is a sparse page set, not a complete memory image or a
-/// `.d750` file. Wrap the transport to preserve raw wire traffic, including
-/// partial or rejected replies that never become acknowledged segments.
+/// After a failure or a stop it has the pages that were read before. The parts
+/// of the memory that a backup does not read are missing here; they are not
+/// filled with zeros.
 #[derive(Debug)]
 pub struct McpBackupReport {
-    /// Identity proven immediately before programming-mode entry, if reached.
+    /// The radio, if it answered.
     pub identity: Option<Identity>,
-    /// Fresh Gateway state, present only for the Gateway-Off guarded backup.
-    /// [`Radio::backup_mcp_until_exit`] leaves it absent.
+    /// DV Gateway Mode before the backup, which only
+    /// [`Radio::backup_mcp_gateway_off_until_exit`] reads.
     pub gateway_mode: Option<DvGatewayMode>,
-    /// Accepted programming-entry reply without its carriage return.
+    /// What the radio answered when it entered programming mode, without the
+    /// carriage return.
     pub entry_reply: Option<Vec<u8>>,
-    /// Fully acknowledged pages, in the official configuration-transfer order.
+    /// The pages of the settings, channels and lists, in the order in which they
+    /// were read.
     pub segments: Vec<McpProbeSegment>,
-    /// Fully acknowledged GPS position memory pages, read after every
-    /// standard page by [`Radio::backup_mcp_with_position_memory_until_exit`]
-    /// and empty otherwise.
+    /// The pages of [`BackupExtra::PositionMemory`], if they were asked for.
     pub position_memory: Vec<McpProbeSegment>,
-    /// Exit disposition, independent of how many pages were captured.
+    /// The pages of [`BackupExtra::StartupPictures`], if they were asked for.
+    pub startup_pictures: Vec<McpProbeSegment>,
+    /// How programming mode ended.
     pub exit: McpProbeExit,
-    /// Overall transfer result; failed cleanup makes the operation fail.
+    /// How the backup ended.
     pub outcome: McpBackupOutcome,
 }
 
@@ -84,35 +132,38 @@ impl McpBackupReport {
             entry_reply: None,
             segments: Vec::new(),
             position_memory: Vec::new(),
+            startup_pictures: Vec::new(),
             exit: McpProbeExit::NotEntered,
             outcome: McpBackupOutcome::AwaitingCatVerification,
         }
     }
 
-    /// Whether [`Self::position_memory`] holds every position memory page in
-    /// transfer order with its exact payload length.
+    /// Whether every page of `extra` was read.
     #[must_use]
-    pub fn has_complete_position_memory(&self) -> bool {
-        let pages = position_memory_pages();
-        self.position_memory.len() == pages.len()
-            && self
-                .position_memory
-                .iter()
-                .zip(pages)
-                .all(|(segment, page)| segment.page == page && segment.data.len() == page.len())
+    pub fn has_complete(&self, extra: BackupExtra) -> bool {
+        let segments = match extra {
+            BackupExtra::PositionMemory => &self.position_memory,
+            BackupExtra::StartupPictures => &self.startup_pictures,
+        };
+        are_pages(segments, &extra.pages())
+    }
+
+    /// The pages of `extra`, or without one those of the settings, channels and
+    /// lists.
+    const fn segments_of(&mut self, extra: Option<BackupExtra>) -> &mut Vec<McpProbeSegment> {
+        match extra {
+            None => &mut self.segments,
+            Some(BackupExtra::PositionMemory) => &mut self.position_memory,
+            Some(BackupExtra::StartupPictures) => &mut self.startup_pictures,
+        }
     }
 
     fn fail(&mut self, stage: McpBackupStage, error: Error) {
         self.outcome = McpBackupOutcome::Failed { stage, error };
     }
 
-    /// Whether this report contains the exact completed configuration read.
-    ///
-    /// Requires the non-cancelled outcome, identity, exact entry reply, exit
-    /// ACK, and every expected page in order with the exact payload length.
-    /// Extra, duplicate, reordered, missing, or truncated pages are rejected.
-    /// It inspects this report only: it reads nothing and says nothing about the
-    /// connection's state afterwards.
+    /// Whether every page of the settings, channels and lists was read, and
+    /// programming mode was left properly.
     #[must_use]
     pub fn has_complete_configuration(&self) -> bool {
         if !matches!(self.outcome, McpBackupOutcome::AwaitingCatVerification)
@@ -122,14 +173,17 @@ impl McpBackupReport {
         {
             return false;
         }
-        let pages = configuration_pages();
-        self.segments.len() == pages.len()
-            && self
-                .segments
-                .iter()
-                .zip(pages)
-                .all(|(segment, page)| segment.page == page && segment.data.len() == page.len())
+        are_pages(&self.segments, &configuration_pages())
     }
+}
+
+/// Whether `segments` are these pages in this order, with all their bytes.
+fn are_pages(segments: &[McpProbeSegment], pages: &[Page]) -> bool {
+    segments.len() == pages.len()
+        && segments
+            .iter()
+            .zip(pages)
+            .all(|(segment, page)| segment.page == *page && segment.data.len() == page.len())
 }
 
 fn configuration_pages() -> Vec<Page> {
@@ -139,25 +193,13 @@ fn configuration_pages() -> Vec<Page> {
         .collect()
 }
 
-fn position_memory_pages() -> Vec<Page> {
-    regions::POSITION_MEMORY
-        .into_iter()
-        .flat_map(Region::pages)
-        .collect()
-}
-
 impl<T: Transport> Radio<T> {
-    /// Read the standard configuration only after exact identity and Gateway Off.
+    /// [`Self::backup_mcp_until_exit`] for a radio that is about to be written.
     ///
-    /// Requires an identity in [`super::WRITE_TARGETS`] and a fresh `GW 0` on
-    /// this connection; another identity fails at [`McpBackupStage::Identity`]
-    /// with [`Error::UnsupportedWriteTarget`].
-    /// Uses the same read and detached-exit engine as
-    /// [`Self::backup_mcp_until_exit`], with the same cancellation boundaries.
-    /// It never sends memory-write, RF, recovery, or post-exit CAT commands.
-    ///
-    /// Await completion; dropping an active exchange cannot preserve its report
-    /// or establish a safe protocol boundary for subsequent access.
+    /// As for a change of the memory, the radio has to be one of
+    /// [`WRITE_TARGETS`](super::WRITE_TARGETS), and DV Gateway Mode (Menu 650) has
+    /// to be off. Otherwise programming mode is not entered, and the report has
+    /// [`Error::UnsupportedWriteTarget`] or [`Error::GatewayNotOff`].
     pub async fn backup_mcp_gateway_off_until_exit(
         &mut self,
         should_cancel: impl FnMut() -> bool,
@@ -167,7 +209,8 @@ impl<T: Transport> Radio<T> {
             .await
     }
 
-    /// Back up only after the optional expected identity and Gateway Off match.
+    /// [`Self::backup_mcp_gateway_off_until_exit`], for the radio `expected` if one
+    /// is given.
     pub(super) async fn backup_mcp_checked_until_exit(
         &mut self,
         expected: Option<&Identity>,
@@ -224,32 +267,23 @@ impl<T: Transport> Radio<T> {
         report
     }
 
-    /// Read every official configuration region, then acknowledge MCP exit.
+    /// Read the settings, channels and lists of all six PM profiles.
     ///
-    /// Reads the fixed global regions followed by the six Programmable-Memory
-    /// slots, with the official page boundaries. The startup bitmap and unnamed
-    /// region group are excluded. Sends identity queries, programming entry,
-    /// read requests, protocol ACKs, and exit; never sends memory-write, fill,
-    /// or RF-transmit commands.
+    /// These are 1,138 pages with 289,962 bytes. The position memory and the
+    /// start-up pictures are not among them;
+    /// [`Self::backup_mcp_with_extras_until_exit`] reads those as well.
     ///
-    /// `progress` receives the completed and total page counts after each
-    /// fully acknowledged page. Every return preserves all such pages. A read
-    /// failure records its exact page and sends no speculative exit or CAT.
+    /// This enters programming mode, reads, and leaves it again, and writes
+    /// nothing. Afterwards this connection has ended: take it back with
+    /// [`Self::into_transport`], close it, and open a new one when [the radio is
+    /// ready](super::readiness).
     ///
-    /// After the exit ACK, no baud change or CAT command touches the old handle.
-    /// Further protocol access remains blocked. The caller closes and drops the
-    /// transport before verifying identity on a fresh connection.
-    /// This method never closes, reopens, enumerates, or selects a transport.
+    /// `progress` is called after each page. `should_cancel` is asked before each
+    /// step and each page; when it returns `true`, programming mode is left and no
+    /// more is read. After a page that failed, nothing more is sent.
     ///
-    /// # Cancellation
-    ///
-    /// Await this future to completion. `should_cancel` is checked before
-    /// identity, before entry, at every page boundary, and before exit. Once
-    /// cancellation is observed, an entered synchronized session is exited
-    /// without another page read. Dropping the future cannot perform async
-    /// cleanup or return the accumulated report; interrupted wire exchanges
-    /// leave the protocol state uncertain and block further traffic. Restore
-    /// normal radio operation before opening another connection in that case.
+    /// Await this to its end. When the future is dropped halfway, the pages are
+    /// lost and the radio has to be turned off and on.
     pub async fn backup_mcp_until_exit(
         &mut self,
         mut should_cancel: impl FnMut() -> bool,
@@ -263,28 +297,20 @@ impl<T: Transport> Radio<T> {
         report
     }
 
-    /// Read the standard configuration, then the GPS position memory
-    /// ([`regions::POSITION_MEMORY`]) in the same programming session, then
-    /// acknowledge MCP exit; otherwise [`Self::backup_mcp_until_exit`].
+    /// [`Self::backup_mcp_until_exit`] with more parts of the memory.
     ///
-    /// The position pages go to [`McpBackupReport::position_memory`] after
-    /// every standard page, and `progress` counts both. On firmware 1.02 a
-    /// session reading the position memory returned every page and exited
-    /// normally.
-    pub async fn backup_mcp_with_position_memory_until_exit(
+    /// They are read after the settings, channels and lists, in the order of
+    /// [`BackupExtra::ALL`] and each once. `progress` counts all pages.
+    pub async fn backup_mcp_with_extras_until_exit(
         &mut self,
+        extras: &[BackupExtra],
         mut should_cancel: impl FnMut() -> bool,
         mut progress: impl FnMut(Progress),
     ) -> McpBackupReport {
         let mut report = McpBackupReport::pending();
         if self.identify_backup(&mut should_cancel, &mut report).await {
-            self.finish_backup(
-                &mut should_cancel,
-                &mut progress,
-                &mut report,
-                &position_memory_pages(),
-            )
-            .await;
+            self.finish_backup(&mut should_cancel, &mut progress, &mut report, extras)
+                .await;
         }
         report
     }
@@ -310,14 +336,14 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Enter, read every standard page into `report.segments` and then each
-    /// of `position_pages` into `report.position_memory`, and exit.
+    /// Enter programming mode, read the pages, those of `extras` last, and leave
+    /// it.
     async fn finish_backup(
         &mut self,
         should_cancel: &mut impl FnMut() -> bool,
         progress: &mut impl FnMut(Progress),
         report: &mut McpBackupReport,
-        position_pages: &[Page],
+        extras: &[BackupExtra],
     ) {
         if should_cancel() {
             report.outcome = McpBackupOutcome::Cancelled;
@@ -333,23 +359,23 @@ impl<T: Transport> Radio<T> {
         };
         report.entry_reply = Some(session.entry_reply().to_vec());
         report.exit = McpProbeExit::RecoveryRequired;
-        let pages = configuration_pages();
-        let standard = pages.len();
-        let total = standard + position_pages.len();
-        for (number, page) in pages
-            .into_iter()
-            .chain(position_pages.iter().copied())
-            .enumerate()
-        {
+        let mut pages: Vec<(Option<BackupExtra>, Page)> = Vec::new();
+        pages.extend(configuration_pages().into_iter().map(|page| (None, page)));
+        for extra in BackupExtra::ALL {
+            if extras.contains(&extra) {
+                pages.extend(extra.pages().into_iter().map(|page| (Some(extra), page)));
+            }
+        }
+        let total = pages.len();
+        for (number, (extra, page)) in pages.into_iter().enumerate() {
             if should_cancel() {
                 report.outcome = McpBackupOutcome::Cancelled;
                 break;
             }
             match session.read_page(page).await {
-                Ok(data) if number < standard => {
-                    report.segments.push(McpProbeSegment { page, data });
-                }
-                Ok(data) => report.position_memory.push(McpProbeSegment { page, data }),
+                Ok(data) => report
+                    .segments_of(extra)
+                    .push(McpProbeSegment { page, data }),
                 Err(error) => {
                     report.fail(McpBackupStage::Read { page }, error);
                     return;

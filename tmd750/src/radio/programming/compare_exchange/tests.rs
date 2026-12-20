@@ -1,4 +1,4 @@
-//! Pure replacement validation and fail-closed batch checks.
+//! Tests of which page changes are taken, and of what stops a batch of them.
 
 use crate::Radio;
 use crate::types::Address;
@@ -54,11 +54,42 @@ fn complete_canonical_fragments_and_pages_are_owned_without_normalization() -> T
 }
 
 #[test]
+fn radio_owned_regions_are_canonical_writable_pages() -> TestResult {
+    for (address, length) in [
+        (0x5_1200, 256),
+        (0x5_1300, 256),
+        (0x5_1480, 256),
+        (0x5_1580, 256),
+        (0x5_1680, 256),
+        (0x5_1780, 128),
+        (0x5_1a00, 256),
+        (0x5_1b00, 256),
+        (0x5_1c00, 256),
+    ] {
+        let page = Page::new(Address::new(address)?, length)?;
+        let replacement = PageReplacement::new(page, &vec![0; length], &vec![1; length])?;
+        assert_eq!(replacement.page(), page);
+    }
+    let straddling = Page::new(Address::new(0x5_1480)?, 256)?;
+    assert!(regions::is_writable_page(straddling));
+    assert!(
+        PageReplacement::new(
+            Page::new(Address::new(0x5_1480)?, 128)?,
+            &[0; 128],
+            &[1; 128]
+        )
+        .is_err(),
+        "a fragment of a radio-owned region is not canonical"
+    );
+    Ok(())
+}
+
+#[test]
 fn protected_noncanonical_and_incomplete_images_are_rejected() -> TestResult {
     for (address, length, protected) in [
         (0, 8, true),
         (48, 8, true),
-        (393_216, 256, true),
+        (546_816, 256, true),
         (512, 128, false),
         (513, 255, false),
     ] {
@@ -126,7 +157,7 @@ async fn every_batch_element_is_revalidated_before_any_page_traffic() -> TestRes
             0 => {
                 let _removed = invalid.expected.pop();
             }
-            1 => invalid.page = Page::new(Address::new(393_216)?, 256)?,
+            1 => invalid.page = Page::new(Address::new(546_816)?, 256)?,
             _ => invalid.page = Page::new(Address::new(512)?, 128)?,
         }
         let mut mock = MockTransport::new();

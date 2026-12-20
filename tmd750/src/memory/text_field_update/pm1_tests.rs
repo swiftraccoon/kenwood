@@ -5,9 +5,9 @@ use super::super::{
     TextFieldUpdateStatus,
 };
 use super::*;
-use crate::memory::{FieldDescriptor, SLOT_TERM, StorageTransform};
-use crate::types::{FirmwareIdentity, RadioModel, RadioType};
-use kenwood_schema::FieldCodec;
+use crate::memory::FieldDescriptor;
+use crate::types::{FirmwareIdentity, PROFILE_STRIDE, RadioModel, RadioType};
+use kenwood_schema::{FieldCodec, StorageTransform};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -277,7 +277,7 @@ fn altered_descriptors(field: MenuField) -> Result<[MenuField; 12], Box<dyn std:
         },
         MenuField {
             descriptor: FieldDescriptor {
-                terms: &[SLOT_TERM],
+                stride: Some(PROFILE_STRIDE),
                 ..field.descriptor
             },
             ..field

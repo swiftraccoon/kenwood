@@ -5,3 +5,6 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 6109128d0c6e9d2a06705aea349fd6acbc4857b473d1ccb180c53df777005369 # shrinks to entry = DstarCallsignEntry { slot: DstarSlot(1), callsign: ",", memo: "" }
+cc d231daebd5bea5b70bc3dc11212ff8061e7a073644bd60eca6fd0d718ff7f9e6 # shrinks to (field, profile, value, text) = (MenuField { menu: "aprs", enum_type: None, descriptor: FieldDescriptor { name: "aprs.UserPhraseList[7].UserPhrase", base: 330464, stride: Some(8192), codec: FieldCodec { spec: FixedString { len: 32, encoding: Utf8, padding: 0 } } }, options: [], allowed_values: [], storage_transform: None, is_blob: false }, Some(Pm1), Text("A"), "A"), seed = 75
+cc aa2e28052521316c3d18e88c401635747590f8825c0e6e21718d9c9817a3e65e # shrinks to (setting, profile, text) = (DvGatewayMyCallsign1, Some(PmOff), "A")
+cc 767793e25f470bc949331bc21360c19496d4b99fd6e371a3ce8ab3558eb6c646 # shrinks to (setting, profile, text) = (PmName1, None, "A")

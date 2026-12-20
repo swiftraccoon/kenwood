@@ -1,0 +1,134 @@
+//! The radio's settings, by name and menu number, with the values it shows.
+//!
+//! A [`Setting`] is one thing to set, such as [`Setting::BeepVolume`], which is
+//! Menu 921 at the radio. It knows what it is called, what it does, what it
+//! accepts and what a new radio holds:
+//!
+//! ```
+//! use kenwood_tmd750::Setting;
+//!
+//! let setting: Setting = "921".parse()?;
+//! assert_eq!(setting, Setting::BeepVolume);
+//! assert_eq!(setting.to_string(), "Menu 921 Beep Volume");
+//! assert_eq!(setting.accepts().to_string(), "Level 1 to Level 7");
+//! assert_eq!(setting.factory_default(), Some("Level 5"));
+//! println!("{}", setting.description());
+//! # Ok::<(), kenwood_tmd750::settings::UnknownSetting>(())
+//! ```
+//!
+//! | To | Use |
+//! |---|---|
+//! | read what a radio is set to | [`UsbRadio::read_settings`](crate::UsbRadio::read_settings) |
+//! | change settings of a radio | [`Setting::to`] and [`UsbRadio::change_settings`](crate::UsbRadio::change_settings) |
+//! | read what is set in a `.d750` file | [`Settings::from_d750`] |
+//! | see what changes would do | [`Settings::plan`] |
+//! | compare two radios or files | [`Settings::differences`] |
+//! | find a setting by a part of its name | [`Setting::matching`] |
+//! | list every setting | [`Setting::ALL`] |
+//! | look up a menu number | [`Menu::new`] and [`Menu::settings`] |
+//!
+//! # Values
+//!
+//! A [`Value`] is written the way the radio shows it: `On`, `Level 3`, `10 sec`,
+//! `N0CALL-9`. [`Setting::to`] takes the same words and makes a [`Change`] of
+//! them. It is not strict about capitals, spaces and units, and it refuses what
+//! the setting does not accept with a message that says what it does. A name, a
+//! message or an address is stored as it is given.
+//!
+//! ```
+//! use kenwood_tmd750::Setting;
+//!
+//! assert_eq!(Setting::VoxDelay.to("750ms")?.value(), &"750 ms");
+//! let refused = Setting::VoxDelay.to("800 ms");
+//! assert_eq!(
+//!     refused.map_err(|error| error.to_string()),
+//!     Err("Menu 152 VOX Delay accepts 250 ms, 500 ms, 750 ms, 1000 ms, 1500 ms, \
+//!          2000 ms or 3000 ms"
+//!         .to_owned()),
+//! );
+//! # Ok::<(), kenwood_tmd750::settings::InvalidValue>(())
+//! ```
+//!
+//! # Profiles
+//!
+//! The radio holds most settings six times: once for each of the programmable
+//! memory (PM) profiles PM1 to PM5, and once for use without a profile, PM Off. A
+//! change goes to the [`Profile`](crate::Profile) in use, unless
+//! [`Change::in_profile`] names another. [`Setting::is_per_profile`] is false for the few settings that hold
+//! one value for the whole radio.
+//!
+//! # What a change cannot do
+//!
+//! Everything here is checked before anything is written:
+//!
+//! - Some settings exclude one another, and [`PlanError::Rule`] says what has to
+//!   hold. Priority Scan and the weather alert cannot both be on, for example.
+//! - A value with which the radio can transmit without anyone pressing PTT, or
+//!   call for help, is refused unless [`Change::allow_transmit`] accepts it. The
+//!   documentation of a [`Setting`] names these values.
+//! - USB Function Mass Storage ends the connection to the computer, and is
+//!   refused unless [`Change::allow_disconnect`] accepts it.
+//! - DV Gateway Mode cannot be turned on. [`TerminalLifecycle`](crate::TerminalLifecycle)
+//!   starts Terminal Mode; Direct Mode is turned on in Menu 650 at the radio.
+//!   While either is on in the profile in use, nothing is written in programming
+//!   mode; the settings that [have a command](Setting::has_command) can still be
+//!   changed.
+//!
+//! # Other connections
+//!
+//! [`UsbRadio`](crate::UsbRadio) reaches every setting. A connection of your own,
+//! such as one over Bluetooth, reaches those that
+//! [have a command](Setting::has_command) with
+//! [`Radio::get_setting`](crate::Radio::get_setting) and
+//! [`Radio::set_settings`](crate::Radio::set_settings). For the others, read
+//! [`Settings::pages`] in a programming session, work out the changes with
+//! [`Settings::plan`], and give [`Plan::replacements`] to
+//! [`McpSession::compare_exchange_pages`](crate::radio::McpSession::compare_exchange_pages).
+//! When the settings come from an earlier session or a file, give it
+//! [`Plan::guarded_replacements`] instead: it then refuses the plan if the radio
+//! was changed since in a way that matters.
+//!
+//! # What is not a setting
+//!
+//! Memory channels, lists, recordings and the files of the microSD cards are no
+//! settings. [`Menu::access`] tells how the library reaches such a menu.
+
+// The settings table uses `label_text!`, which `labels!` defines, so the module
+// is declared before `catalog`.
+#[macro_use]
+mod labels;
+
+mod angle;
+mod catalog;
+mod change;
+mod choices;
+mod command;
+#[cfg(test)]
+pub(crate) mod fixture;
+mod icons;
+mod kind;
+mod menu;
+mod numbers;
+mod plan;
+mod report;
+mod rules;
+mod setting;
+mod text;
+mod typed;
+mod value;
+mod view;
+
+pub use catalog::Setting;
+pub use change::{Change, Effect, InvalidValue};
+pub use choices::Choices;
+pub use command::CommandError;
+pub use icons::Icon;
+pub use menu::{Menu, MenuAccess, Section, UnknownMenu};
+pub use numbers::{Numbers, Unit};
+pub(crate) use plan::check as check_changes;
+pub use plan::{Plan, PlanError};
+pub use report::{ChangeReport, RestoreReport};
+pub use setting::UnknownSetting;
+pub use text::Text;
+pub use value::{Accepts, Value};
+pub use view::{Difference, Settings, SettingsError};

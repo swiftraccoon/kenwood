@@ -4,9 +4,17 @@
 //! Transports are scripted. The test calls the finalize hook itself, because
 //! the driver never finalizes a session on its caller's behalf.
 
+use ax25_codec as _;
+use checked_newtype as _;
+use durable_file as _;
+use encoding_rs as _;
+use kenwood_card as _;
 use kenwood_schema as _;
+use kiss_link as _;
+use kiss_tnc as _;
 use mcp_d75_extract as _;
 use mmdvm as _;
+use nmea_codec as _;
 use proptest as _;
 use thiserror as _;
 use tokio_serial as _;
@@ -17,12 +25,14 @@ use std::io;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use kenwood_tmd750::memory::{
     ChannelNameText, ChannelNameUpdate, TextFieldUpdateError, TextFieldUpdateEvent,
     TextFieldUpdateSession, TextFieldUpdateStatus,
 };
 use kenwood_tmd750::protocol::mcp::{ACK, Header};
+use kenwood_tmd750::radio::SESSION_IDLE_LIMIT;
 use kenwood_tmd750::types::PhysicalChannel;
 use kenwood_tmd750::{
     Address, Error, FirmwareIdentity, Identity, McpError, McpProbeExit, Page, Radio, RadioModel,
@@ -478,6 +488,59 @@ async fn missing_write_ack_sends_no_readback_exit_retry_or_rollback() -> TestRes
     assert_eq!(transport.memory_writes, 1);
     assert!(!transport.exited, "no E after an uncertain write");
     transport.mock.assert_complete();
+    Ok(())
+}
+
+/// A journal that takes about as long as the radio waits: the radio is asked
+/// whether it still listens before the page is written.
+#[tokio::test]
+async fn a_slow_journal_is_followed_by_a_page_read_before_the_write() -> TestResult {
+    let small = Page::new(Address::new(480)?, 32)?;
+    for listening in [true, false] {
+        let mut update = fixture()?;
+        let mut mock = MockTransport::new();
+        preflight(&mut mock, &update, update.original_page())?;
+        if listening {
+            read(&mut mock, small, &[0; 32]);
+            mock.expect(frame(update.page(), update.desired_page()), &[ACK]);
+            read(&mut mock, update.page(), update.desired_page());
+            mock.expect(b"E", &[ACK]);
+        } else {
+            mock.expect_hang(&Header::read_request(small));
+        }
+        let mut radio = Radio::new(mock);
+        radio.set_timeout(Duration::from_millis(100));
+        let report = radio
+            .set_text_field_session_until_exit(
+                &mut update,
+                || false,
+                |_| {
+                    std::thread::sleep(SESSION_IDLE_LIMIT);
+                    Ok(())
+                },
+            )
+            .await;
+        if listening {
+            assert_eq!(report.write, TextFieldUpdateWriteDisposition::Acknowledged);
+            assert_eq!(report.exit, McpProbeExit::Acknowledged);
+        } else {
+            assert!(
+                matches!(
+                    &report.outcome,
+                    TextFieldUpdateSessionOutcome::Failed {
+                        stage: TextFieldUpdateSessionStage::Write,
+                        error: TextFieldUpdateSessionError::Io(Error::Mcp(
+                            McpError::SessionExpired { silence }
+                        )),
+                    } if *silence >= SESSION_IDLE_LIMIT
+                ),
+                "{report:?}"
+            );
+            assert_eq!(report.write, TextFieldUpdateWriteDisposition::NotAttempted);
+            assert_eq!(report.exit, McpProbeExit::RecoveryRequired);
+        }
+        radio.into_transport().assert_complete();
+    }
     Ok(())
 }
 

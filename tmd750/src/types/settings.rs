@@ -1,31 +1,31 @@
-//! Per-band and global settings reachable over CAT.
+//! Levels, switches and other settings that commands read and change.
 //!
-//! Individual contracts identify firmware 1.02 observations and User Manual
-//! domains. Received unnamed values retain their complete wire representation;
-//! selectable values and text sent over CAT are validated before encoding.
+//! Most of them are menu settings as well. [`settings`](crate::settings) reads
+//! and changes every menu setting by its number or name.
 
 use std::borrow::Cow;
 use std::fmt;
 
+use checked_newtype::{
+    checked_integer_traits, checked_string_traits, forward_formats, full_range_integer_traits,
+};
+
 use crate::error::{SettingName, ValidationError};
 
-/// Transmit power selected and reported by `PC`.
-///
-/// Three values are accepted (`3` is answered `N`); the panel's `[LOW]` key
-/// cycles High, Medium and Low (User Manual, Selecting an Output Power). The
-/// assignment of `0`, `1` and `2` to those labels was not read from the panel.
+/// The transmit power of a band (`PC`): one of the three levels that the
+/// `[LOW]` key of the panel goes through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PowerLevel {
-    /// Highest power (`0`).
+    /// High (`0`).
     High = 0,
-    /// Medium power (`1`).
+    /// Medium (`1`).
     Medium = 1,
-    /// Low power (`2`).
+    /// Low (`2`).
     Low = 2,
 }
 
 impl PowerLevel {
-    /// The wire value.
+    /// The number that the command carries.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self as u8
@@ -59,21 +59,23 @@ impl fmt::Display for PowerLevel {
     }
 }
 
-/// Squelch level selected and reported by `SQ`, `0` (open) through `31`.
+/// The squelch level of a band (`SQ`), `0` to `31`.
 ///
-/// The panel's `[SQL]` control changes the same value that `SQ` reports.
+/// [`Radio::set_squelch`](crate::Radio::set_squelch) says how long a level
+/// lasts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SquelchLevel(u8);
 
-checked_integer_traits!(SquelchLevel, u8, as_raw);
+checked_integer_traits!(SquelchLevel, u8, as_raw, ValidationError);
+forward_formats!(SquelchLevel, as_raw: Display);
 
 impl SquelchLevel {
-    /// Open squelch.
+    /// Always open.
     pub const OPEN: Self = Self(0);
-    /// Highest level.
+    /// The highest level.
     pub const MAX: u8 = 31;
 
-    /// Validate a level.
+    /// Check a level.
     ///
     /// # Errors
     ///
@@ -90,54 +92,74 @@ impl SquelchLevel {
         }
     }
 
-    /// The level.
+    /// The level as a number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-impl fmt::Display for SquelchLevel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.0)
+/// The volume of a band (`AG`), `0` to `200`.
+///
+/// [`Radio::set_volume`](crate::Radio::set_volume) says how long a level lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VolumeLevel(u8);
+
+checked_integer_traits!(VolumeLevel, u8, as_raw, ValidationError);
+forward_formats!(VolumeLevel, as_raw: Display);
+
+impl VolumeLevel {
+    /// The lowest level.
+    pub const MIN: Self = Self(0);
+    /// The highest level.
+    pub const MAX: u8 = 200;
+
+    /// Check a level.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::SettingOutOfRange`] above [`Self::MAX`].
+    pub const fn new(value: u8) -> Result<Self, ValidationError> {
+        if value > Self::MAX {
+            Err(ValidationError::SettingOutOfRange {
+                setting: SettingName::VolumeLevel,
+                value: value as u64,
+                max: Self::MAX as u64,
+            })
+        } else {
+            Ok(Self(value))
+        }
+    }
+
+    /// The level as a number.
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self.0
     }
 }
 
-/// Signal strength reported by `SM`.
+/// The signal strength that the radio reports (`SM`).
 ///
-/// Readings from firmware 1.02 ran `0` through `9`; `9` was reported on a
-/// full-quieting NOAA weather broadcast. The top of the panel scale is not
-/// documented, so any decimal reading is retained.
+/// The radio has reported `0` to `9`. The manuals name no highest value, so
+/// this type takes every number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SMeterReading(u8);
 
-integer_formats!(SMeterReading, as_raw);
-
-impl From<u8> for SMeterReading {
-    fn from(value: u8) -> Self {
-        Self::new(value)
-    }
-}
-
-impl From<SMeterReading> for u8 {
-    fn from(value: SMeterReading) -> Self {
-        value.as_raw()
-    }
-}
+full_range_integer_traits!(SMeterReading, u8, as_raw);
 
 impl SMeterReading {
     /// No signal.
     pub const ZERO: Self = Self(0);
-    /// Largest reading observed on firmware 1.02.
+    /// The highest value that a radio has reported.
     pub const OBSERVED_MAX: u8 = 9;
 
-    /// Wrap a reading.
+    /// Take any number.
     #[must_use]
     pub const fn new(value: u8) -> Self {
         Self(value)
     }
 
-    /// The reading.
+    /// The signal strength as a number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
@@ -150,10 +172,7 @@ impl fmt::Display for SMeterReading {
     }
 }
 
-/// AM receive high-cut filter selected and reported by `SH 0` (User Manual,
-/// Menu 120).
-///
-/// The bench radio read `2`; the list order is the manual's.
+/// The highest audio frequency in AM (Menu 120, `SH`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AmHighCut {
     /// 3.0 kHz (`0`).
@@ -167,13 +186,13 @@ pub enum AmHighCut {
 }
 
 impl AmHighCut {
-    /// The wire value.
+    /// The number that the command carries.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self as u8
     }
 
-    /// The cutoff in hertz.
+    /// The frequency in hertz.
     #[must_use]
     pub const fn as_hz(self) -> u32 {
         match self {
@@ -210,19 +229,21 @@ impl fmt::Display for AmHighCut {
     }
 }
 
-/// VOX delay selected and reported by `VD` (User Manual, Menu 152).
+/// How long VOX goes on transmitting after the sound ends (Menu 152, `VD`).
+///
+/// A command carries the number of one of the [`Self::MILLISECONDS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VoxDelay(u8);
 
-checked_integer_traits!(VoxDelay, u8, as_raw);
+checked_integer_traits!(VoxDelay, u8, as_raw, ValidationError);
 
 impl VoxDelay {
-    /// Highest index.
+    /// The number of the longest delay.
     pub const MAX: u8 = 6;
-    /// Delay of each index in milliseconds.
+    /// The delays in milliseconds. The first has the number 0.
     pub const MILLISECONDS: [u16; 7] = [250, 500, 750, 1000, 1500, 2000, 3000];
 
-    /// Validate an index.
+    /// The delay with this number.
     ///
     /// # Errors
     ///
@@ -239,7 +260,7 @@ impl VoxDelay {
         }
     }
 
-    /// The index.
+    /// The number of the delay.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
@@ -266,18 +287,19 @@ impl fmt::Display for VoxDelay {
     }
 }
 
-/// VOX gain selected and reported by `VG`, `0` through `9` (User Manual,
-/// Menu 151).
+/// How easily a sound starts VOX (Menu 151, `VG`), `0` to `9`. At `9` a quiet
+/// voice is enough.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VoxGain(u8);
 
-checked_integer_traits!(VoxGain, u8, as_raw);
+checked_integer_traits!(VoxGain, u8, as_raw, ValidationError);
+forward_formats!(VoxGain, as_raw: Display);
 
 impl VoxGain {
-    /// Highest gain.
+    /// The highest gain.
     pub const MAX: u8 = 9;
 
-    /// Validate a gain.
+    /// Check a gain.
     ///
     /// # Errors
     ///
@@ -294,51 +316,52 @@ impl VoxGain {
         }
     }
 
-    /// The gain.
+    /// The gain as a number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-impl fmt::Display for VoxGain {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.0)
-    }
-}
-
-/// VOX state reported and selected by `VX`.
+/// Whether VOX is on, as the radio reports it (Menu 150, `VX`).
 ///
-/// With VOX on, microphone audio above the [`VoxGain`] threshold keys the
-/// transmitter.
+/// While it is on, a sound makes the radio transmit. [`VoxGain`] says how
+/// easily.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VoxMode {
-    /// VOX off (`0`).
+    /// Off (`0`).
     Off,
-    /// VOX on (`1`).
-    On,
-    /// Any other reported value, retained exactly as received.
+    /// On (AF) (`1`): on for the microphone and for sound over USB.
+    Audio,
+    /// On (Data) (`2`): on for sound over USB and from the DATA connector.
+    Data,
+    /// Another number, for which this crate has no name.
     Unnamed(UnnamedVoxMode),
 }
 
 unnamed_wire_value!(
-    /// A VOX byte other than Off (`0`) or On (`1`).
-    UnnamedVoxMode, [0..=1]
+    /// A number above 2 for VOX, for which this crate has no name.
+    UnnamedVoxMode, [0..=2]
 );
 
 impl From<u8> for VoxMode {
     fn from(value: u8) -> Self {
         match value {
             0 => Self::Off,
-            1 => Self::On,
+            1 => Self::Audio,
+            2 => Self::Data,
             other => Self::Unnamed(UnnamedVoxMode(other)),
         }
     }
 }
 
-impl From<bool> for VoxMode {
-    fn from(enabled: bool) -> Self {
-        if enabled { Self::On } else { Self::Off }
+impl From<SelectableVoxMode> for VoxMode {
+    fn from(mode: SelectableVoxMode) -> Self {
+        match mode {
+            SelectableVoxMode::Off => Self::Off,
+            SelectableVoxMode::Audio => Self::Audio,
+            SelectableVoxMode::Data => Self::Data,
+        }
     }
 }
 
@@ -346,7 +369,8 @@ impl From<VoxMode> for u8 {
     fn from(value: VoxMode) -> Self {
         match value {
             VoxMode::Off => 0,
-            VoxMode::On => 1,
+            VoxMode::Audio => 1,
+            VoxMode::Data => 2,
             VoxMode::Unnamed(raw) => raw.get(),
         }
     }
@@ -356,26 +380,58 @@ impl fmt::Display for VoxMode {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Off => formatter.write_str("off"),
-            Self::On => formatter.write_str("on"),
+            Self::Audio => formatter.write_str("on (AF)"),
+            Self::Data => formatter.write_str("on (Data)"),
             Self::Unnamed(value) => write!(formatter, "unnamed value {value}"),
         }
     }
 }
 
-/// Panel lighting setting selected and reported by `LC`, `0` through `3`.
+/// A setting of VOX for [`Radio::set_vox`](crate::Radio::set_vox) (Menu 150).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SelectableVoxMode {
+    /// Off (`0`).
+    Off,
+    /// On (AF) (`1`): on for the microphone and for sound over USB.
+    Audio,
+    /// On (Data) (`2`): on for sound over USB and from the DATA connector.
+    Data,
+}
+
+impl SelectableVoxMode {
+    /// The number that the command carries.
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Audio => 1,
+            Self::Data => 2,
+        }
+    }
+}
+
+impl fmt::Display for SelectableVoxMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        VoxMode::from(*self).fmt(formatter)
+    }
+}
+
+/// The setting for the light of the panel (`LC`), `0` to `3`.
 ///
-/// The four values were written and read back; the panel behavior each one
-/// selects was not observed, and the radio's own setting read `3`.
+/// All four do the same;
+/// [`Radio::set_backlight_control`](crate::Radio::set_backlight_control) says
+/// what changes the light.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BacklightControl(u8);
 
-checked_integer_traits!(BacklightControl, u8, as_raw);
+checked_integer_traits!(BacklightControl, u8, as_raw, ValidationError);
+forward_formats!(BacklightControl, as_raw: Display);
 
 impl BacklightControl {
-    /// Highest value.
+    /// The highest value.
     pub const MAX: u8 = 3;
 
-    /// Validate a value.
+    /// Check a value.
     ///
     /// # Errors
     ///
@@ -392,34 +448,24 @@ impl BacklightControl {
         }
     }
 
-    /// The value.
+    /// The value as a number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-impl fmt::Display for BacklightControl {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.0)
-    }
-}
-
-/// Dual or single band display selected and reported by `DL` (User Manual,
-/// Selecting Dual Band/Single Band Mode).
-///
-/// The radio's ordinary setting reads `0`; the panel was not observed while
-/// `1` was selected.
+/// Whether the panel shows both bands or one (`DL`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BandDisplay {
-    /// Both bands displayed (`0`).
+    /// Both bands (`0`).
     Dual = 0,
-    /// One band displayed (`1`).
+    /// One band (`1`).
     Single = 1,
 }
 
 impl BandDisplay {
-    /// The wire value.
+    /// The number that the command carries.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self as u8
@@ -451,25 +497,23 @@ impl fmt::Display for BandDisplay {
     }
 }
 
-/// APRS position source selected and reported by `MS`: `0` for the GPS, `1`
-/// through `5` for the five stored positions (User Manual, Menu 401).
+/// Which position APRS transmits (Menu 401, `MS`): `0` for that of the GPS
+/// receiver, `1` to `5` for one of the five stored positions.
 ///
-/// The programming image stores the same setting in `gps.MyPositionSelect`
-/// with a different encoding: `0` through `4` for positions 1 through 5 and
-/// `5` for the GPS (firmware 1.02, verified by writing the field over MCP and
-/// reading `MS` back).
+/// The memory has other numbers for the same setting: `0` to `4` for the stored
+/// positions, and `5` for the GPS receiver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MyPositionSelection(u8);
 
-checked_integer_traits!(MyPositionSelection, u8, as_raw);
+checked_integer_traits!(MyPositionSelection, u8, as_raw, ValidationError);
 
 impl MyPositionSelection {
-    /// The GPS receiver.
+    /// The position of the GPS receiver.
     pub const GPS: Self = Self(0);
-    /// Highest stored position number.
+    /// The number of the last stored position.
     pub const MAX: u8 = 5;
 
-    /// Validate a selection.
+    /// Check a number.
     ///
     /// # Errors
     ///
@@ -486,7 +530,7 @@ impl MyPositionSelection {
         }
     }
 
-    /// The wire value.
+    /// The number that the command carries.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
@@ -502,25 +546,25 @@ impl fmt::Display for MyPositionSelection {
     }
 }
 
-/// D-STAR MY callsign slot selected by `DS` and addressed by `DC`, `1`
-/// through `6` (User Manual, Menu 610).
+/// The number of one of the six callsigns MY for D-STAR, `1` to `6` (Menu 610,
+/// `DS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DstarSlot(u8);
 
-checked_integer_traits!(DstarSlot, u8, as_raw);
+checked_integer_traits!(DstarSlot, u8, as_raw, ValidationError);
 
 impl DstarSlot {
-    /// First slot.
+    /// The first number.
     pub const MIN: u8 = 1;
-    /// Last slot.
+    /// The last number.
     pub const MAX: u8 = 6;
 
-    /// Validate a slot number.
+    /// Check a number.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] below [`Self::MIN`]
-    /// or above [`Self::MAX`].
+    /// Returns [`ValidationError::SettingOutOfRange`] below [`Self::MIN`] or above
+    /// [`Self::MAX`].
     pub const fn new(value: u8) -> Result<Self, ValidationError> {
         if value < Self::MIN || value > Self::MAX {
             Err(ValidationError::SettingOutOfRange {
@@ -533,7 +577,7 @@ impl DstarSlot {
         }
     }
 
-    /// The slot number.
+    /// The number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
@@ -546,43 +590,48 @@ impl fmt::Display for DstarSlot {
     }
 }
 
-/// Named candidate text checked by [`DstarCallsignEntry::new`].
-///
-/// Borrowed text is validated before allocation. Owned text transfers its
-/// allocation after validation; no trimming, case conversion or truncation occurs.
+/// The callsign and the memo for [`DstarCallsignEntry::new`], which checks
+/// them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DstarCallsignText<'input> {
-    /// Up to eight graphic-ASCII or space bytes, excluding comma.
+    /// At most eight printable ASCII characters, but no comma.
     pub callsign: Cow<'input, str>,
-    /// Up to four graphic-ASCII or space bytes, excluding comma.
+    /// At most four printable ASCII characters, but no comma.
     pub memo: Cow<'input, str>,
 }
 
-/// One D-STAR MY callsign slot as `DC` reports it: the callsign and the
-/// four-character memo, both empty on an unset slot.
+/// One of the six callsigns MY for D-STAR, with its memo (`DC`).
+///
+/// ```
+/// use kenwood_tmd750::types::{DstarCallsignEntry, DstarCallsignText, DstarSlot};
+///
+/// let text = DstarCallsignText { callsign: "N0CALL".into(), memo: "D750".into() };
+/// let entry = DstarCallsignEntry::new(DstarSlot::new(1)?, text)?;
+/// assert_eq!(entry.to_string(), "MY1 N0CALL (D750)");
+/// # Ok::<(), kenwood_tmd750::ValidationError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DstarCallsignEntry {
-    /// Slot number.
+    /// Which of the six it is.
     pub slot: DstarSlot,
-    /// Callsign, up to eight characters.
+    /// At most eight characters.
     callsign: String,
-    /// Memo, up to four characters.
+    /// At most four characters.
     memo: String,
 }
 
 impl DstarCallsignEntry {
-    /// Maximum callsign length in bytes.
+    /// The greatest length of the callsign.
     pub const MAX_CALLSIGN_LEN: usize = 8;
-    /// Maximum memo length in bytes.
+    /// The greatest length of the memo.
     pub const MAX_MEMO_LEN: usize = 4;
 
-    /// Validate an entry.
+    /// Check a callsign and its memo. They are kept as they are, with their spaces.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::InvalidCallsignText`] for an overlong field,
-    /// a byte outside graphic ASCII and space, or a comma, which the `DC`
-    /// field separator cannot carry.
+    /// Returns [`ValidationError::InvalidCallsignText`] for a text that is too
+    /// long, a character that is not printable ASCII, or a comma.
     pub fn new(slot: DstarSlot, text: DstarCallsignText<'_>) -> Result<Self, ValidationError> {
         let DstarCallsignText { callsign, memo } = text;
         let valid = |text: &str, max: usize| {
@@ -608,10 +657,7 @@ impl DstarCallsignEntry {
         })
     }
 
-    /// An unset slot: empty callsign and memo.
-    ///
-    /// Writing this entry sends `DC <slot>,,`, which clears the slot; reading
-    /// an unset slot returns the same empty callsign and memo.
+    /// No callsign and no memo. Storing this erases what the radio has there.
     #[must_use]
     pub const fn empty(slot: DstarSlot) -> Self {
         Self {
@@ -621,21 +667,19 @@ impl DstarCallsignEntry {
         }
     }
 
-    /// Whether the slot holds a callsign.
-    ///
-    /// True exactly when the callsign is nonempty; the memo is not consulted.
+    /// Whether there is a callsign.
     #[must_use]
     pub const fn is_set(&self) -> bool {
         !self.callsign.is_empty()
     }
 
-    /// The validated callsign text, including any stored spaces.
+    /// The callsign, empty when there is none.
     #[must_use]
     pub fn callsign(&self) -> &str {
         &self.callsign
     }
 
-    /// The validated memo text, including any stored spaces.
+    /// The memo, empty when there is none.
     #[must_use]
     pub fn memo(&self) -> &str {
         &self.memo
@@ -654,29 +698,26 @@ impl fmt::Display for DstarCallsignEntry {
     }
 }
 
-/// APRS My Callsign as `CS` reports and accepts it.
+/// The callsign that APRS transmits (`CS`), such as `N0CALL` or `N0CALL-9`.
 ///
-/// A base callsign of one to six uppercase ASCII letters and digits, with an
-/// optional SSID of 1 to 15 written `-N`. SSID 0 is the bare callsign; the
-/// radio rejects `-0`, a lowercase base, a base over six characters, and an
-/// SSID over 15. An unconfigured slot reads back as the literal `NOCALL`,
-/// which is itself a valid value.
+/// It has 1 to 6 capital letters and digits, and may have an SSID of 1 to 15.
+/// While none is set, the radio reports `NOCALL`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AprsCallsign(String);
 
-string_traits!(AprsCallsign, ValidationError);
+checked_string_traits!(AprsCallsign, ValidationError);
 
 impl AprsCallsign {
-    /// Maximum encoded length: a six-character base plus `-15`.
+    /// The greatest length, with the SSID.
     pub const MAX_LEN: usize = 9;
 
-    /// Validate an APRS My Callsign.
+    /// Check a callsign.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::InvalidCallsignText`] unless `text` is a base
-    /// of one to six uppercase ASCII letters and digits, optionally followed by
-    /// `-` and a canonical SSID of 1 to 15.
+    /// Returns [`ValidationError::InvalidCallsignText`] for any other form, also
+    /// for the SSID 0 and for one with a leading zero. The radio refuses `-0` as
+    /// well.
     pub fn new(text: &str) -> Result<Self, ValidationError> {
         Self::validate(text)?;
         Ok(Self(text.to_owned()))
@@ -709,20 +750,15 @@ impl AprsCallsign {
         base_ok && ssid_ok
     }
 
-    /// The callsign exactly as carried on the wire.
+    /// The callsign with its SSID.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-impl fmt::Display for AprsCallsign {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-/// Packet data speed selected and reported by `AS` (User Manual, Menu 505).
+/// The speed of packet data: for APRS (Menu 505, `AS`), or for the DATA
+/// connector of the main unit (Menu 988, `ES`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PacketDataRate {
     /// 1200 bps (`0`).
@@ -732,7 +768,7 @@ pub enum PacketDataRate {
 }
 
 impl PacketDataRate {
-    /// The wire value.
+    /// The number that the command carries.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self as u8
@@ -764,25 +800,24 @@ impl fmt::Display for PacketDataRate {
     }
 }
 
-/// APRS beacon transmission method selected and reported by `PT` (User
-/// Manual, Menu 510).
-///
-/// With the TNC in APRS mode, `Auto` and `SmartBeaconing` transmit without
-/// further operator action.
+/// What makes the radio transmit an APRS beacon while the TNC is in APRS mode
+/// (Menu 510, `PT`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BeaconMethod {
-    /// Manual (`0`).
+    /// The BCON key, or [`Radio::send_aprs_beacon`](crate::Radio::send_aprs_beacon)
+    /// (`0`).
     Manual = 0,
-    /// PTT (`1`).
+    /// The release of PTT (`1`).
     Ptt = 1,
-    /// Auto (`2`).
+    /// A fixed time between two beacons (`2`). The radio transmits by itself.
     Auto = 2,
-    /// `SmartBeaconing` (`3`).
+    /// The speed and the course of the vehicle (`3`). The radio transmits by
+    /// itself.
     SmartBeaconing = 3,
 }
 
 impl BeaconMethod {
-    /// The wire value.
+    /// The number that the command carries.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self as u8
@@ -818,26 +853,25 @@ impl fmt::Display for BeaconMethod {
     }
 }
 
-/// One NMEA sentence the GPS can emit, in `GS` wire order (User Manual,
-/// Menu 405).
+/// A sentence of the GPS receiver (Menu 405).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NmeaSentence {
-    /// `$GPGGA`, the first `GS` field.
+    /// `GGA`: time, position, altitude and quality of the fix.
     Gga = 0,
-    /// `$GPGLL`.
+    /// `GLL`: position and time.
     Gll = 1,
-    /// `$GPGSA`.
+    /// `GSA`: the satellites in use and the precision.
     Gsa = 2,
-    /// `$GPGSV`.
+    /// `GSV`: the satellites in view.
     Gsv = 3,
-    /// `$GPRMC`.
+    /// `RMC`: date, time, position, speed and course.
     Rmc = 4,
-    /// `$GPVTG`, the last `GS` field.
+    /// `VTG`: course and speed.
     Vtg = 5,
 }
 
 impl NmeaSentence {
-    /// Every sentence in wire order.
+    /// All sentences in the order of `GS`.
     pub const ALL: [Self; 6] = [
         Self::Gga,
         Self::Gll,
@@ -847,7 +881,7 @@ impl NmeaSentence {
         Self::Vtg,
     ];
 
-    /// The sentence name without its `$GP` prefix.
+    /// The three letters of the sentence, such as `GGA`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -871,19 +905,34 @@ impl fmt::Display for NmeaSentence {
     }
 }
 
-/// The set of NMEA sentences the GPS emits, selected and reported by `GS`
-/// as six flags in [`NmeaSentence`] order.
+/// Which sentences of the GPS receiver go to the computer (Menu 405, `GS`).
+///
+/// ```
+/// use kenwood_tmd750::types::{NmeaSentence, NmeaSentences};
+///
+/// let sentences = NmeaSentences::new().with(NmeaSentence::Gga).with(NmeaSentence::Rmc);
+/// assert_eq!(sentences.to_string(), "GGA,RMC");
+/// assert!(!sentences.contains(NmeaSentence::Gsv));
+/// ```
+///
+/// The radio refuses an empty selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct NmeaSentences(u8);
 
 impl NmeaSentences {
-    /// No sentences.
+    /// No sentence.
     pub const NONE: Self = Self(0);
 
-    /// An empty sentence selection, equivalent to [`Self::default`].
+    /// Begin with no sentence.
     #[must_use]
     pub const fn new() -> Self {
         Self::NONE
+    }
+
+    /// Whether no sentence is selected.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
     }
 
     /// Whether `sentence` is selected.
@@ -892,19 +941,19 @@ impl NmeaSentences {
         self.0 & sentence.bit() != 0
     }
 
-    /// The set with `sentence` selected.
+    /// These sentences and `sentence`.
     #[must_use]
     pub const fn with(self, sentence: NmeaSentence) -> Self {
         Self(self.0 | sentence.bit())
     }
 
-    /// The set with `sentence` deselected.
+    /// These sentences without `sentence`.
     #[must_use]
     pub const fn without(self, sentence: NmeaSentence) -> Self {
         Self(self.0 & !sentence.bit())
     }
 
-    /// The six flags in wire order.
+    /// Whether each sentence of [`NmeaSentence::ALL`] is selected.
     #[must_use]
     pub const fn to_flags(self) -> [bool; 6] {
         [
@@ -917,7 +966,7 @@ impl NmeaSentences {
         ]
     }
 
-    /// Build from the six flags in wire order.
+    /// Select the sentences of [`NmeaSentence::ALL`] whose flag is set.
     #[must_use]
     pub const fn from_flags([gga, gll, gsa, gsv, rmc, vtg]: [bool; 6]) -> Self {
         let selections = [
@@ -939,14 +988,14 @@ impl NmeaSentences {
         set
     }
 
-    /// The selected sentences in wire order.
+    /// The selected sentences in the order of [`NmeaSentence::ALL`].
     #[must_use]
     pub const fn iter(self) -> NmeaSentenceIter {
         NmeaSentenceIter { remaining: self }
     }
 }
 
-/// Selected NMEA sentences in wire order, yielding each sentence once.
+/// The sentences of a [`NmeaSentences`], made by [`NmeaSentences::iter`].
 #[derive(Debug, Clone)]
 pub struct NmeaSentenceIter {
     remaining: NmeaSentences,
@@ -1092,13 +1141,14 @@ impl fmt::Display for NmeaSentences {
     }
 }
 
-/// GPS receiver settings selected and reported by `GP`: the built-in
-/// receiver (Menu 400) and its PC output (Menu 403).
+/// Whether the GPS receiver is on, and whether its data goes to the computer
+/// (`GP`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GpsSettings {
-    /// Whether the built-in GPS receiver is on.
+    /// Whether the receiver is on (Menu 400).
     pub gps_enabled: bool,
-    /// Whether GPS data is output to the PC.
+    /// Whether its sentences go to the computer (Menu 403), on the port of
+    /// Menu 982.
     pub pc_output: bool,
 }
 
@@ -1113,26 +1163,22 @@ impl fmt::Display for GpsSettings {
     }
 }
 
-/// TNC mode reported by `TN`.
-///
-/// The User Manual (Built-in KISS TNC) enters KISS mode with `TN 2,0` for
-/// Band A and `TN 2,1` for Band B. Any value without a variant is retained as
-/// [`Self::Unnamed`].
+/// What the TNC does, as the radio reports it (`TN`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TncMode {
-    /// TNC off (`0`).
+    /// It is off (`0`).
     Off,
-    /// APRS mode (`1`): the radio's own APRS application uses the TNC.
+    /// APRS (`1`): the radio receives and transmits packets itself.
     Aprs,
-    /// KISS mode (`2`): the TNC exchanges KISS frames with the interface
-    /// Menu 984 selects.
+    /// KISS (`2`): a program on the computer receives and transmits packets as KISS
+    /// frames.
     Kiss,
-    /// Any other reported value, retained exactly as received.
+    /// Another number, for which this crate has no name.
     Unnamed(UnnamedTncMode),
 }
 
 unnamed_wire_value!(
-    /// A TNC byte outside Off (`0`), APRS (`1`) and KISS (`2`).
+    /// A number above 2 for the TNC, for which this crate has no name.
     UnnamedTncMode, [0..=2]
 );
 
@@ -1163,7 +1209,6 @@ impl From<SelectableTncMode> for TncMode {
         match mode {
             SelectableTncMode::Off => Self::Off,
             SelectableTncMode::Aprs => Self::Aprs,
-            SelectableTncMode::Kiss => Self::Kiss,
         }
     }
 }
@@ -1179,35 +1224,39 @@ impl fmt::Display for TncMode {
     }
 }
 
-/// A TNC mode [`crate::Radio::set_tnc_mode`] selects.
+/// A mode of the TNC for [`Radio::set_tnc_mode`](crate::Radio::set_tnc_mode),
+/// which says what the radio does in each.
+///
+/// KISS mode has methods of its own, because one port of the radio carries
+/// packets then and no commands:
+/// [`Radio::enter_kiss`](crate::Radio::enter_kiss) for this port and
+/// [`Radio::start_kiss_on_other_port`](crate::Radio::start_kiss_on_other_port)
+/// for another one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SelectableTncMode {
-    /// TNC off (`0`).
+    /// Off (`0`).
     Off,
-    /// APRS mode (`1`).
+    /// APRS (`1`).
     Aprs,
-    /// KISS mode (`2`).
-    Kiss,
 }
 
 impl SelectableTncMode {
-    /// The wire value.
+    /// The number that the command carries.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         match self {
             Self::Off => 0,
             Self::Aprs => 1,
-            Self::Kiss => 2,
         }
     }
 }
 
-/// The TNC mode and its data band, as `TN` reports them.
+/// What the TNC does, and on which band (`TN`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TncState {
-    /// The TNC mode.
+    /// What it does.
     pub mode: TncMode,
-    /// The band the TNC sends and receives on.
+    /// The band on which it receives and transmits.
     pub data_band: crate::types::Band,
 }
 
@@ -1217,40 +1266,49 @@ impl fmt::Display for TncState {
     }
 }
 
-/// The radio's clock in its local time, with the year counted from 2000:
-/// `RT` reports it as twelve digits `YYMMDDHHMMSS`, and an RX history record
-/// ([`crate::memory::rx_history`]) stores it as six binary bytes.
+/// A date and a time of day, from which [`RealTimeClock::new`] makes a checked
+/// one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClockComponents {
-    /// Full year, 2000 through 2099.
+    /// The year, 2000 to 2099.
     pub year: u16,
-    /// Month, 1 through 12.
+    /// The month, 1 to 12.
     pub month: u8,
-    /// Day of month, 1 through 31.
+    /// The day of the month, from 1.
     pub day: u8,
-    /// Hour, 0 through 23.
+    /// The hour, 0 to 23.
     pub hour: u8,
-    /// Minute, 0 through 59.
+    /// The minute, 0 to 59.
     pub minute: u8,
-    /// Second, 0 through 59.
+    /// The second, 0 to 59.
     pub second: u8,
 }
 
-/// A checked clock value with an actual Gregorian date in 2000..=2099, as
-/// `RT` reports and an RX history record stores.
+/// A date and a time of the radio's clock (`RT`), from 2000 to 2099.
+///
+/// The clock has no time zone: it shows the local time to which somebody has
+/// set it.
+///
+/// ```
+/// use kenwood_tmd750::types::{ClockComponents, RealTimeClock};
+///
+/// let noon = ClockComponents { year: 2026, month: 6, day: 1, hour: 12, minute: 0, second: 0 };
+/// assert_eq!(RealTimeClock::new(noon)?.to_string(), "2026-06-01 12:00:00");
+/// # Ok::<(), kenwood_tmd750::ValidationError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RealTimeClock(ClockComponents);
 
 impl RealTimeClock {
-    /// Number of wire digits.
+    /// The number of digits in a command: `YYMMDDHHMMSS`.
     pub const WIRE_DIGITS: usize = 12;
 
-    /// Validate a calendar time.
+    /// Check a date and a time.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] naming the first field
-    /// outside its range, including days outside the selected calendar month.
+    /// Returns [`ValidationError::SettingOutOfRange`], which names the first part
+    /// that is wrong. A day that the month does not have is wrong as well.
     pub const fn new(components: ClockComponents) -> Result<Self, ValidationError> {
         let ClockComponents {
             year,
@@ -1274,12 +1332,7 @@ impl RealTimeClock {
                 max: 12,
             });
         }
-        let maximum_day = match month {
-            2 if year % 4 == 0 => 29,
-            2 => 28,
-            4 | 6 | 9 | 11 => 30,
-            _ => 31,
-        };
+        let maximum_day = days_in_month(year, month);
         if day < 1 || day > maximum_day {
             return Err(ValidationError::SettingOutOfRange {
                 setting: SettingName::ClockDay,
@@ -1311,12 +1364,12 @@ impl RealTimeClock {
         Ok(Self(components))
     }
 
-    /// Parse the twelve-digit wire field.
+    /// Read the twelve digits of a command.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::InvalidWireDigits`] unless the text is
-    /// exactly twelve ASCII digits, then the error of [`Self::new`].
+    /// Returns [`ValidationError::InvalidWireDigits`] for anything but twelve
+    /// digits, and the error of [`Self::new`].
     pub fn from_wire_str(text: &str) -> Result<Self, ValidationError> {
         if text.len() != Self::WIRE_DIGITS || !text.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(ValidationError::InvalidWireDigits {
@@ -1341,7 +1394,7 @@ impl RealTimeClock {
         })
     }
 
-    /// The twelve-digit wire field.
+    /// The twelve digits for a command.
     #[must_use]
     pub fn to_wire_string(self) -> String {
         format!(
@@ -1355,10 +1408,38 @@ impl RealTimeClock {
         )
     }
 
-    /// A copy of the named calendar components; changes require [`Self::new`].
+    /// The parts of the date and the time.
     #[must_use]
     pub const fn components(self) -> ClockComponents {
         self.0
+    }
+
+    /// Seconds from 2000-01-01 00:00:00 to this time.
+    pub(crate) fn seconds_since_2000(self) -> u32 {
+        let ClockComponents {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+        } = self.0;
+        let years = u32::from(year - 2000);
+        let earlier_months: u32 = (1..month)
+            .map(|earlier| u32::from(days_in_month(year, earlier)))
+            .sum();
+        let days = years * 365 + years.div_ceil(4) + earlier_months + u32::from(day - 1);
+        ((days * 24 + u32::from(hour)) * 60 + u32::from(minute)) * 60 + u32::from(second)
+    }
+}
+
+/// The days in `month`. From 2000 to 2099 every fourth year is a leap year.
+const fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        2 if year.is_multiple_of(4) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
     }
 }
 
@@ -1372,11 +1453,10 @@ impl fmt::Display for RealTimeClock {
     }
 }
 
-/// The serial number and model code reported by `AE`.
+/// The serial number and the model code that the radio reports (`AE`).
 ///
-/// Both fields are graphic ASCII: an eight-character serial number and a
-/// three-character code whose meaning the manuals do not document (`K01` on
-/// the North American unit).
+/// The manuals do not explain the model code. A radio for North America reports
+/// `K01`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SerialInformation {
     serial_number: String,
@@ -1384,17 +1464,17 @@ pub struct SerialInformation {
 }
 
 impl SerialInformation {
-    /// Serial number length in bytes.
+    /// The length of the serial number.
     pub const SERIAL_LEN: usize = 8;
-    /// Model code length in bytes.
+    /// The length of the model code.
     pub const MODEL_CODE_LEN: usize = 3;
 
-    /// Validate both fields.
+    /// Check both texts.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::InvalidSerialText`] for a field of the
-    /// wrong length or with a byte outside graphic ASCII.
+    /// Returns [`ValidationError::InvalidSerialText`] for a text of another length,
+    /// and for a space or a character that is not printable ASCII.
     pub fn new(serial_number: &str, model_code: &str) -> Result<Self, ValidationError> {
         let valid = |text: &str, len: usize| {
             text.len() == len && text.bytes().all(|byte| byte.is_ascii_graphic())
@@ -1415,13 +1495,13 @@ impl SerialInformation {
         })
     }
 
-    /// The serial number.
+    /// The serial number, eight characters.
     #[must_use]
     pub fn serial_number(&self) -> &str {
         &self.serial_number
     }
 
-    /// The model code.
+    /// The model code, three characters.
     #[must_use]
     pub fn model_code(&self) -> &str {
         &self.model_code
@@ -1431,6 +1511,45 @@ impl SerialInformation {
 impl fmt::Display for SerialInformation {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{} ({})", self.serial_number, self.model_code)
+    }
+}
+
+/// What [`Radio::reset`](crate::Radio::reset) puts back to its defaults (`SR`).
+///
+/// | | VFO | Partial | Full |
+/// |---|---|---|---|
+/// | The VFO and its settings | yes | yes | yes |
+/// | Menu settings and callsigns | no | yes | yes |
+/// | Memory channels, DTMF memories | no | no | yes |
+/// | Repeater list, hotspot list, clock | no | no | no |
+///
+/// This is what the Startup Guide says. The panel has a fourth kind, PM Reset
+/// (Menu 999), which no command starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResetKind {
+    /// VFO reset (`0`).
+    Vfo = 0,
+    /// Partial reset (`1`).
+    Partial = 1,
+    /// Full reset (`2`).
+    Full = 2,
+}
+
+impl ResetKind {
+    /// The number that the command carries.
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
+impl fmt::Display for ResetKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Vfo => "VFO reset",
+            Self::Partial => "partial reset",
+            Self::Full => "full reset",
+        })
     }
 }
 
@@ -1446,6 +1565,9 @@ mod tests {
         assert!(PowerLevel::try_from(3).is_err());
         assert_eq!(SquelchLevel::new(31)?.as_raw(), 31);
         assert!(SquelchLevel::new(32).is_err());
+        assert_eq!(VolumeLevel::new(200)?.as_raw(), VolumeLevel::MAX);
+        assert_eq!(VolumeLevel::new(0)?, VolumeLevel::MIN);
+        assert!(VolumeLevel::new(201).is_err());
         assert_eq!(AmHighCut::try_from(3)?.to_string(), "7.5 kHz");
         assert!(AmHighCut::try_from(4).is_err());
         assert_eq!(VoxDelay::new(6)?.as_milliseconds(), 3000);
@@ -1468,19 +1590,28 @@ mod tests {
         assert_eq!(BeaconMethod::try_from(3)?, BeaconMethod::SmartBeaconing);
         assert!(BeaconMethod::try_from(4).is_err());
         assert_eq!(SMeterReading::new(9).to_string(), "S9");
-        assert_eq!(VoxMode::from(1), VoxMode::On);
-        assert_eq!(VoxMode::from(2), VoxMode::Unnamed(UnnamedVoxMode(2)));
-        assert_eq!(u8::from(VoxMode::Unnamed(UnnamedVoxMode(2))), 2);
+        assert_eq!(VoxMode::from(3), VoxMode::Unnamed(UnnamedVoxMode(3)));
+        assert_eq!(u8::from(VoxMode::Unnamed(UnnamedVoxMode(3))), 3);
+        for (raw, mode, label) in [
+            (0, SelectableVoxMode::Off, "off"),
+            (1, SelectableVoxMode::Audio, "on (AF)"),
+            (2, SelectableVoxMode::Data, "on (Data)"),
+        ] {
+            assert_eq!(mode.as_raw(), raw, "{mode:?}");
+            assert_eq!(VoxMode::from(raw), VoxMode::from(mode), "{mode:?}");
+            assert_eq!(u8::from(VoxMode::from(mode)), raw, "{mode:?}");
+            assert_eq!(mode.to_string(), label, "{mode:?}");
+        }
+        assert_eq!(
+            [ResetKind::Vfo, ResetKind::Partial, ResetKind::Full].map(ResetKind::as_raw),
+            [0, 1, 2]
+        );
         assert_eq!(TncMode::from(1), TncMode::Aprs);
         assert_eq!(TncMode::from(2), TncMode::Kiss);
         assert_eq!(TncMode::from(3), TncMode::Unnamed(UnnamedTncMode(3)));
         assert_eq!(u8::from(TncMode::Kiss), 2);
         assert_eq!(u8::from(TncMode::Off), 0);
-        for mode in [
-            SelectableTncMode::Off,
-            SelectableTncMode::Aprs,
-            SelectableTncMode::Kiss,
-        ] {
+        for mode in [SelectableTncMode::Off, SelectableTncMode::Aprs] {
             assert_eq!(u8::from(TncMode::from(mode)), mode.as_raw(), "{mode:?}");
         }
         Ok(())
@@ -1679,6 +1810,8 @@ mod tests {
         let complement = !selected;
         assert_eq!(complement.into_iter().count(), 4);
         assert_eq!(selected & complement, NmeaSentences::new());
+        assert!((selected & complement).is_empty(), "{selected}");
+        assert!(!selected.is_empty(), "{selected}");
         assert_eq!(
             (selected | complement).into_iter().collect::<Vec<_>>(),
             NmeaSentence::ALL
@@ -1732,6 +1865,27 @@ mod tests {
                         ..
                     })
                 ),
+                "{text}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clock_counts_seconds_across_months_years_and_leap_days() -> TestResult {
+        for (text, seconds) in [
+            ("000101000000", 0),
+            ("000301000000", 5_184_000),
+            ("010101000000", 31_622_400),
+            ("240229235959", 762_566_399),
+            ("240301000000", 762_566_400),
+            ("261231235959", 852_076_799),
+            ("270101000000", 852_076_800),
+            ("991231235959", 3_155_759_999),
+        ] {
+            assert_eq!(
+                RealTimeClock::from_wire_str(text)?.seconds_since_2000(),
+                seconds,
                 "{text}"
             );
         }

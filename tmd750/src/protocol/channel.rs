@@ -1,19 +1,19 @@
-//! Parsers for the `FO` and `ME` channel records.
+//! Reading the channel records of `FO` and `ME`.
 
 use crate::error::{CommandName, ProtocolError, ReplyField, ReplyFieldError};
 use crate::types::{
     CHANNEL_FIELD_COUNT, CatChannelRecord, CatMemoryChannelRecord, CrossToneField, DcsCode,
-    DigitalCode, DigitalSquelch, Frequency, MemoryChannelAddress, OperatingMode, ShiftDirection,
-    StepSize, ToneCode, ToneMode, TransmitSetting, UrCallsign,
+    DigitalCode, DigitalSquelch, Frequency, OperatingMode, ShiftDirection, StepSize, ToneCode,
+    ToneMode, TransmitSetting, UrCallsign,
 };
 
 use super::fields::{boolean, decimal_u8, field_error, fixed_decimal_u8, split_exact};
 
-/// Number of fields in an `ME` reply: the address, the shared record, the
-/// split flag and the scan lockout flag.
+/// The number of values in an `ME` reply: the channel, those of an `FO` record,
+/// and the flags for split and scan lockout.
 pub(crate) const MEMORY_FIELD_COUNT: usize = CHANNEL_FIELD_COUNT + 3;
 
-/// Parse the 18 shared channel fields in wire order.
+/// Read the 18 values that `FO` and `ME` have in common, in the order of `FO`.
 pub(crate) fn parse_channel_fields(
     fields: &[&str; CHANNEL_FIELD_COUNT],
     command: CommandName,
@@ -82,7 +82,7 @@ pub(crate) fn parse_channel_fields(
         .map_err(validation(ReplyField::DcsCode))?,
         cross_tone: CrossToneField::from_wire_str(cross_tone)
             .map_err(validation(ReplyField::CrossTone))?,
-        ur_call: UrCallsign::new(ur_call).map_err(validation(ReplyField::UrCall))?,
+        ur_call: UrCallsign::from_wire_str(ur_call).map_err(validation(ReplyField::UrCall))?,
         digital_squelch: DigitalSquelch::try_from(decimal_u8(
             digital_squelch,
             command,
@@ -98,19 +98,20 @@ pub(crate) fn parse_channel_fields(
     })
 }
 
-/// Parse an `ME` payload: address, ten fields through reverse, split, shift,
-/// seven code fields, and scan lockout.
+/// Read an `ME` reply, and return the name of the channel as it stands and its
+/// record.
+///
+/// The flag for split comes after the tenth of the common values, the one for
+/// reverse. The flag for scan lockout is the last.
 ///
 /// # Errors
 ///
-/// Returns [`ProtocolError::FieldCount`] for any count other than 21 fields
-/// and [`ProtocolError::FieldParse`] naming the malformed field.
+/// Returns [`ProtocolError::FieldCount`] when there are not 21 values, and
+/// [`ProtocolError::FieldParse`] for one that is wrong.
 pub(crate) fn parse_memory_channel(
     payload: &str,
-) -> Result<(MemoryChannelAddress, CatMemoryChannelRecord), ProtocolError> {
+) -> Result<(&str, CatMemoryChannelRecord), ProtocolError> {
     let fields = split_exact::<MEMORY_FIELD_COUNT>(payload, CommandName::Me)?;
-    let address = MemoryChannelAddress::from_wire_str(fields[0])
-        .map_err(|error| field_error(CommandName::Me, ReplyField::Address, error))?;
     let shared: [&str; CHANNEL_FIELD_COUNT] = [
         fields[1], fields[2], fields[3], fields[4], fields[5], fields[6], fields[7], fields[8],
         fields[9], fields[10], fields[12], fields[13], fields[14], fields[15], fields[16],
@@ -127,7 +128,7 @@ pub(crate) fn parse_memory_channel(
     }
     let scan_lockout = boolean(fields[20], CommandName::Me, ReplyField::ScanLockout)?;
     Ok((
-        address,
+        fields[0],
         CatMemoryChannelRecord::from_channel(channel, scan_lockout),
     ))
 }
@@ -211,7 +212,7 @@ mod tests {
                 "cross_tone",
             ),
             (
-                "0145190000,0000600000,2,2,0,0,0,0,0,0,2,08,08,000,0,cqcqcq,0,00",
+                "0145190000,0000600000,2,2,0,0,0,0,0,0,2,08,08,000,0,CQCQCQCQC,0,00",
                 "ur_call",
             ),
             (
@@ -251,28 +252,14 @@ mod tests {
     #[test]
     fn memory_records_carry_split_and_lockout_around_the_shared_fields() -> TestResult {
         let payload = "021,0446000000,0447000000,2,2,0,0,0,0,0,0,1,0,08,08,000,0,CQCQCQ,0,00,1";
-        let (address, record) = parse_memory_channel(payload)?;
-        assert_eq!(address, MemoryChannelAddress::regular(21)?);
+        let (name, record) = parse_memory_channel(payload)?;
+        assert_eq!(name, "021");
         assert!(record.split());
         assert!(record.scan_lockout);
         assert_eq!(record.channel.shift, ShiftDirection::Simplex);
         assert_eq!(
             record.channel.transmit,
             TransmitSetting::Split(Frequency::new(447_000_000)?)
-        );
-        let bad_address = parse_memory_channel(
-            "21,0446000000,0447000000,2,2,0,0,0,0,0,0,1,0,08,08,000,0,CQCQCQ,0,00,1",
-        );
-        assert!(
-            matches!(
-                bad_address,
-                Err(ProtocolError::FieldParse {
-                    command: CommandName::Me,
-                    field: ReplyField::Address,
-                    ..
-                })
-            ),
-            "{bad_address:?}"
         );
         let short = parse_memory_channel("021,0446000000");
         assert!(

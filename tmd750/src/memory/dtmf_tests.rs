@@ -1,76 +1,88 @@
 use super::*;
-use crate::types::IMAGE_LENGTH;
+use crate::PageReplacement;
+use crate::memory::configuration::fixture::{filled, standard};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// The image spans of the stored fields, written out: the DTMF codes and
-/// names, then the `EchoLink` codes and names.
-const SPANS: [(usize, usize); 4] = [(0x40, 0xE0), (0x100, 0x1A0), (0x200, 0x250), (0x250, 0x2A0)];
-
-/// A full image of `0x42` whose memories are all zero, as a radio with no
+/// A standard backup of `0x42` whose memories are all zero, as a radio without
 /// stored channels holds them.
-fn empty_memories() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let mut image = vec![0x42; IMAGE_LENGTH];
-    for (start, end) in SPANS {
-        image
-            .get_mut(start..end)
-            .ok_or("the memories inside the image")?
-            .fill(0);
-    }
-    Ok(image)
-}
-
-fn put(image: &mut [u8], offset: usize, bytes: &[u8]) -> TestResult {
-    image
-        .get_mut(offset..offset + bytes.len())
-        .ok_or("offset inside the image")?
-        .copy_from_slice(bytes);
-    Ok(())
+fn empty_memories() -> Result<Configuration, Box<dyn std::error::Error>> {
+    let mut memory = standard(0x42)?;
+    memory.put(0x40, &[0; 0xA0])?;
+    memory.put(0x100, &[0; 0xA0])?;
+    memory.put(0x200, &[0; 0xA0])?;
+    Ok(memory)
 }
 
 fn channel(index: u8) -> Result<DtmfChannel, DtmfMemoryError> {
     DtmfChannel::new(index)
 }
 
-/// The addresses of every image byte a replacement changes.
-fn changed(replacement: &PageReplacement) -> Vec<usize> {
-    let start = replacement.page().address().as_usize();
-    replacement
-        .expected()
-        .iter()
-        .zip(replacement.replacement())
-        .enumerate()
-        .filter(|(_, (before, after))| before != after)
-        .map(|(offset, _)| start + offset)
-        .collect()
+/// The channels that `memory` holds, stored in it again after `change`.
+fn changed(
+    memory: &Configuration,
+    change: impl FnOnce(&mut DtmfMemories),
+) -> Result<Configuration, DtmfMemoryError> {
+    let mut memories = DtmfMemories::read(memory)?;
+    change(&mut memories);
+    let mut after = memory.clone();
+    memories.store(&mut after)?;
+    Ok(after)
+}
+
+/// The pages that a radio is sent to hold `after`: address and length.
+fn pages(
+    before: &Configuration,
+    after: &Configuration,
+) -> Result<Vec<(u32, usize)>, Box<dyn std::error::Error>> {
+    let replacements = before.replacements(after)?;
+    let pages = replacements.iter().map(PageReplacement::page);
+    Ok(pages
+        .map(|page| (page.address().as_u32(), page.len()))
+        .collect())
 }
 
 #[test]
 fn the_memories_sit_at_the_programs_addresses() -> TestResult {
+    let before = empty_memories()?;
     let [first, last] = [channel(0)?, channel(9)?];
-    let dtmf = DtmfMemoryKind::Dtmf;
-    let echolink = DtmfMemoryKind::EchoLink;
+    let long = DtmfMemoryEntry::new("Sixteen bytes!!!", "0123456789ABCD*#")?;
+    let short = EchoLinkMemoryEntry::new("Eight by", "12345678")?;
+    for (channel, code, name) in [(first, 0x40, 0x100), (last, 0xD0, 0x190)] {
+        let mut expected = before.clone();
+        expected.put(code, b"0123456789ABCD*#")?;
+        expected.put(name, b"Sixteen bytes!!!")?;
+        let after = changed(&before, |memories| memories.set_dtmf(channel, long))?;
+        assert_eq!(after, expected, "DTMF {channel}");
+    }
+    for (channel, code, name) in [(first, 0x200, 0x250), (last, 0x248, 0x298)] {
+        let mut expected = before.clone();
+        expected.put(code, b"12345678")?;
+        expected.put(name, b"Eight by")?;
+        let after = changed(&before, |memories| memories.set_echolink(channel, short))?;
+        assert_eq!(after, expected, "EchoLink {channel}");
+    }
     assert_eq!(
-        [dtmf.code_address(first), dtmf.code_address(last)],
-        [0x40, 0xD0]
-    );
-    assert_eq!(
-        [dtmf.name_address(first), dtmf.name_address(last)],
-        [0x100, 0x190]
-    );
-    assert_eq!(
-        [echolink.code_address(first), echolink.code_address(last)],
-        [0x200, 0x248]
-    );
-    assert_eq!(
-        [echolink.name_address(first), echolink.name_address(last)],
-        [0x250, 0x298]
-    );
-    assert_eq!([dtmf.field_size(), echolink.field_size()], [16, 8]);
-    assert_eq!(
-        [dtmf.to_string(), echolink.to_string()],
+        DtmfMemoryKind::ALL.map(|kind| kind.to_string()),
         ["DTMF memory", "EchoLink memory"]
     );
+    Ok(())
+}
+
+#[test]
+fn memories_that_were_not_read_are_neither_read_nor_stored() -> TestResult {
+    let regions = DtmfMemories::regions();
+    let mut most = filled(regions.get(..3).ok_or("four regions")?, 0)?;
+    let before = most.clone();
+    let refused = Err(DtmfMemoryError::NotRead(NotRead {
+        region: DtmfMemoryKind::EchoLink.names(),
+    }));
+    assert_eq!(DtmfMemories::read(&most).map(drop), refused);
+    let mut memories = DtmfMemories::default();
+    memories.set_dtmf(channel(0)?, DtmfMemoryEntry::new("Home", "1")?);
+    assert_eq!(memories.store(&mut most), refused);
+    assert_eq!(most, before, "nothing is stored by halves");
+    memories.store(&mut filled(&regions, 0)?)?;
     Ok(())
 }
 
@@ -129,7 +141,7 @@ fn a_channel_needs_a_name_or_a_code() -> TestResult {
 }
 
 #[test]
-fn new_admits_dtmf_digits_and_printable_names_within_the_field() {
+fn new_takes_dtmf_digits_and_printable_names_that_fit() {
     for code in ["12a", "E", "1-2", "123456789", "\u{7F}"] {
         assert_eq!(
             EchoLinkMemoryEntry::new("X", code),
@@ -181,13 +193,12 @@ fn stored_fields_must_be_zero_filled_text_of_their_character_set() -> TestResult
 
 #[test]
 fn read_places_each_stored_channel_and_an_edit_rewrites_only_its_fields() -> TestResult {
-    let mut bytes = empty_memories()?;
-    put(&mut bytes, 0x70, b"5551212")?;
-    put(&mut bytes, 0x130, b"Office")?;
-    put(&mut bytes, 0x248, b"9999")?;
-    put(&mut bytes, 0x298, b"TEST")?;
-    let image = MemoryImage::from_bytes(bytes)?;
-    let mut memories = DtmfMemories::read(&image)?;
+    let mut before = empty_memories()?;
+    before.put(0x70, b"5551212")?;
+    before.put(0x130, b"Office")?;
+    before.put(0x248, b"9999")?;
+    before.put(0x298, b"TEST")?;
+    let memories = DtmfMemories::read(&before)?;
     assert_eq!(
         memories.dtmf(channel(3)?),
         Some(&DtmfMemoryEntry::new("Office", "5551212")?)
@@ -201,67 +212,50 @@ fn read_places_each_stored_channel_and_an_edit_rewrites_only_its_fields() -> Tes
         .filter(|&&slot| memories.dtmf(slot).is_none() && memories.echolink(slot).is_none())
         .count();
     assert_eq!(unused, 8);
-    assert_eq!(memories.page_replacements(&image)?, []);
+    assert_eq!(changed(&before, |_| {})?, before);
 
-    memories.set_echolink(channel(0)?, Some(EchoLinkMemoryEntry::new("K", "7")?));
-    let replacements = memories.page_replacements(&image)?;
-    let [echolink] = replacements.as_slice() else {
-        return Err(format!("expected one page, got {}", replacements.len()).into());
-    };
-    assert_eq!(
-        [
-            echolink.page().address().as_u32(),
-            echolink.page().len().try_into()?
-        ],
-        [0x200, 256]
-    );
-    assert_eq!(changed(echolink), [0x200, 0x250]);
+    let node = EchoLinkMemoryEntry::new("K", "7")?;
+    let first = channel(0)?;
+    let after = changed(&before, |memories| memories.set_echolink(first, node))?;
+    let mut expected = before.clone();
+    expected.put(0x200, b"7")?;
+    expected.put(0x250, b"K")?;
+    assert_eq!(after, expected);
+    assert_eq!(pages(&before, &after)?, [(0x200, 256)]);
 
-    memories.set_echolink(channel(0)?, None);
-    memories.set_dtmf(channel(9)?, Some(DtmfMemoryEntry::new("Z", "0")?));
-    let replacements = memories.page_replacements(&image)?;
-    let pages: Vec<(u32, usize)> = replacements
-        .iter()
-        .map(|replacement| {
-            (
-                replacement.page().address().as_u32(),
-                replacement.page().len(),
-            )
-        })
-        .collect();
-    assert_eq!(pages, [(0x38, 200), (0x100, 160)]);
-    let addresses: Vec<usize> = replacements.iter().flat_map(changed).collect();
-    assert_eq!(addresses, [0xD0, 0x190]);
+    let entry = DtmfMemoryEntry::new("Z", "0")?;
+    let last = channel(9)?;
+    let after = changed(&before, |memories| memories.set_dtmf(last, entry))?;
+    let mut expected = before.clone();
+    expected.put(0xD0, b"0")?;
+    expected.put(0x190, b"Z")?;
+    assert_eq!(after, expected);
+    assert_eq!(pages(&before, &after)?, [(0x38, 200), (0x100, 160)]);
 
-    memories.set_dtmf(channel(9)?, None);
-    memories.set_dtmf(channel(3)?, None);
-    memories.set_echolink(channel(9)?, None);
-    let cleared: Vec<usize> = memories
-        .page_replacements(&image)?
-        .iter()
-        .flat_map(changed)
-        .collect();
-    let expected: Vec<usize> = (0x70..0x77)
-        .chain(0x130..0x136)
-        .chain(0x248..0x24C)
-        .chain(0x298..0x29C)
-        .collect();
-    assert_eq!(cleared, expected);
+    let office = channel(3)?;
+    let after = changed(&before, |memories| {
+        memories.clear(DtmfMemoryKind::Dtmf, office);
+        memories.clear(DtmfMemoryKind::EchoLink, last);
+    })?;
+    assert_eq!(after, empty_memories()?, "a cleared channel is all zero");
     Ok(())
 }
 
 #[test]
 fn a_malformed_stored_channel_names_its_memory_and_channel() -> TestResult {
-    let mut bytes = empty_memories()?;
-    put(&mut bytes, 0x220, b"12x")?;
-    let image = MemoryImage::from_bytes(bytes)?;
-    assert!(matches!(
-        DtmfMemories::read(&image),
-        Err(DtmfMemoryError::Entry {
-            kind: DtmfMemoryKind::EchoLink,
-            channel: DtmfChannel(4),
-            ..
-        })
-    ));
+    let mut memory = empty_memories()?;
+    memory.put(0x220, b"12x")?;
+    let read = DtmfMemories::read(&memory);
+    assert!(
+        matches!(
+            read,
+            Err(DtmfMemoryError::Entry {
+                kind: DtmfMemoryKind::EchoLink,
+                channel: DtmfChannel(4),
+                ..
+            })
+        ),
+        "{read:?}"
+    );
     Ok(())
 }

@@ -1,19 +1,27 @@
 //! Batch memory-channel programming over scripted transports: CAT stores and
 //! clears, then channel names in one MCP session.
 
+use ax25_codec as _;
+use checked_newtype as _;
+use durable_file as _;
+use encoding_rs as _;
+use kenwood_card as _;
 use kenwood_schema as _;
+use kiss_link as _;
+use kiss_tnc as _;
 use mcp_d75_extract as _;
 use mmdvm as _;
+use nmea_codec as _;
 use proptest as _;
 use thiserror as _;
 use tokio_serial as _;
 use tracing as _;
 
-use kenwood_tmd750::memory::{ChannelNamePlan, ChannelNameText};
+use kenwood_tmd750::memory::ChannelNameText;
 use kenwood_tmd750::protocol::mcp::{ACK, Header};
 use kenwood_tmd750::radio::{ChannelBatchError, ChannelWrite, Radio};
-use kenwood_tmd750::types::{CatMemoryChannelRecord, MemoryChannelAddress, PhysicalChannel};
-use kenwood_tmd750::{Address, Band, CommandName, Error, Page, Progress, ProtocolError};
+use kenwood_tmd750::types::{CatMemoryChannelRecord, MemoryChannelAddress};
+use kenwood_tmd750::{Address, Band, Channels, CommandName, Error, Page, Progress, ProtocolError};
 use kenwood_transport::MockTransport;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -136,8 +144,19 @@ async fn a_batch_stops_at_its_first_failure_and_reports_what_finished() -> TestR
     Ok(())
 }
 
+/// The pages of the three tables with the channels.
+fn table_pages() -> Result<Vec<Page>, Box<dyn std::error::Error>> {
+    let mut pages = Vec::new();
+    for region in Channels::regions() {
+        for start in (region.start()..region.end()).step_by(256) {
+            pages.push(page(start)?);
+        }
+    }
+    Ok(pages)
+}
+
 #[tokio::test]
-async fn channel_names_are_read_fresh_then_compare_exchanged() -> TestResult {
+async fn channel_names_are_read_changed_and_written_in_one_session() -> TestResult {
     let names_page = page(0x1_0000)?;
     let before = [0_u8; 256];
     let mut after = before;
@@ -148,25 +167,28 @@ async fn channel_names_are_read_fresh_then_compare_exchanged() -> TestResult {
     let mut mock = MockTransport::new();
     scripted_identity(&mut mock, "1.02");
     mock.expect(b"0M PROGRAM\r", b"0M\r");
-    read(&mut mock, names_page, &before);
+    for page in table_pages()? {
+        read(&mut mock, page, &before);
+    }
     read(&mut mock, names_page, &before);
     let mut frame = Header::write_request(names_page).to_vec();
     frame.extend_from_slice(&after);
     mock.expect(&frame, &[ACK]);
     read(&mut mock, names_page, &after);
     mock.expect(b"E", &[ACK]);
-    let plan = ChannelNamePlan::new([(
-        PhysicalChannel::new(0)?,
-        Some(ChannelNameText::new("Repeater 1")?),
-    )])?;
 
     let mut radio = Radio::new(mock);
-    let _identity = radio.identify().await?;
     let mut session = radio.enter_mcp().await?;
+    let memory = session.read_regions(&Channels::regions(), |_| {}).await?;
+    let mut channels = Channels::read(&memory)?;
+    let name = ChannelNameText::new("Repeater 1")?;
+    channels.set_name(MemoryChannelAddress::regular(0)?, &name);
+    let mut changed = memory.clone();
+    channels.store(&mut changed)?;
     let mut intents = 0;
     let report = session
-        .write_channel_names(
-            &plan,
+        .compare_exchange_pages(
+            &memory.replacements(&changed)?,
             |_| {
                 intents += 1;
                 Ok(())
@@ -176,58 +198,6 @@ async fn channel_names_are_read_fresh_then_compare_exchanged() -> TestResult {
         .await?;
     assert_eq!(report.verified_pages, [names_page]);
     assert_eq!(intents, 1);
-    session.exit().await?;
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn names_already_stored_are_read_but_never_written() -> TestResult {
-    let names_page = page(0x1_0000)?;
-    let mut stored = [0_u8; 256];
-    stored
-        .get_mut(..10)
-        .ok_or("the first name")?
-        .copy_from_slice(b"Repeater 1");
-    let mut mock = MockTransport::new();
-    scripted_identity(&mut mock, "1.02");
-    mock.expect(b"0M PROGRAM\r", b"0M\r");
-    read(&mut mock, names_page, &stored);
-    mock.expect(b"E", &[ACK]);
-    let plan = ChannelNamePlan::new([(
-        PhysicalChannel::new(0)?,
-        Some(ChannelNameText::new("Repeater 1")?),
-    )])?;
-
-    let mut radio = Radio::new(mock);
-    let _identity = radio.identify().await?;
-    let mut session = radio.enter_mcp().await?;
-    let report = session
-        .write_channel_names(&plan, |_| Ok(()), |_| {})
-        .await?;
-    assert!(report.verified_pages.is_empty() && report.compared_pages.is_empty());
-    session.exit().await?;
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn channel_names_refuse_a_radio_outside_the_write_targets_before_page_traffic() -> TestResult
-{
-    let mut mock = MockTransport::new();
-    scripted_identity(&mut mock, "1.03");
-    mock.expect(b"0M PROGRAM\r", b"0M\r");
-    mock.expect(b"E", &[ACK]);
-    let plan = ChannelNamePlan::new([(PhysicalChannel::new(0)?, None)])?;
-
-    let mut radio = Radio::new(mock);
-    let _identity = radio.identify().await?;
-    let mut session = radio.enter_mcp().await?;
-    let result = session.write_channel_names(&plan, |_| Ok(()), |_| {}).await;
-    assert!(
-        matches!(result, Err(Error::UnsupportedWriteTarget { .. })),
-        "{result:?}"
-    );
     session.exit().await?;
     radio.into_transport().assert_complete();
     Ok(())

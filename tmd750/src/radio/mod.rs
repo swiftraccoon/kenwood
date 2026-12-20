@@ -1,42 +1,43 @@
-//! Async CAT control and explicitly owned MCP programming sessions.
+//! Commands to the radio, and its programming mode.
 //!
-//! Start with [`Radio::new`] around an already selected transport, then
-//! [`Radio::identify`] to obtain the complete model, firmware, and type tuple.
-//! Opening a transport or constructing a [`Radio`] sends nothing; identity
-//! comes only from [`Radio::identify`].
+//! [`Radio`] is a connection to one radio. It sends commands, which the radio
+//! carries out while it stays in operation. [`Radio::enter_mcp`] puts the radio
+//! into programming mode, in which a program reads and writes its memory.
 //!
-//! # Choose an operation
+//! ```rust,no_run
+//! use kenwood_tmd750::types::{Band, Frequency, PowerLevel, StepSize, TuningMode};
+//! use kenwood_tmd750::{Error, Radio};
+//! use kenwood_transport::Transport;
 //!
-//! - Read ordinary state with the `get_*` methods: the demodulation mode,
-//!   frequency, channel record, power, tuning mode, squelch, meter, memory
-//!   selection, band roles, GPS, VOX and Bluetooth state, and
-//!   [`Radio::get_dv_gateway_mode`]. The `set_*` methods and
-//!   [`Radio::frequency_up`]/[`Radio::frequency_down`] change the same state
-//!   with an exact echo plus readback; every setter admits only an identity
-//!   in [`WRITE_TARGETS`]. Direct frequency writes, `UP`/`DW` and memory
-//!   recall are the tuning writes.
-//! - Transmit with [`Radio::transmit`], [`Radio::receive`] and
-//!   [`Radio::transmit_for`]; send an APRS beacon with
-//!   [`Radio::send_aprs_beacon`]; select the TNC mode, VOX and power with
-//!   [`Radio::set_tnc_mode`], [`Radio::set_vox`] and [`Radio::power_off`].
-//! - Capture standard configuration with [`Radio::backup_mcp_until_exit`], or
-//!   use [`Radio::probe_mcp`] for a smaller, fixed two-fragment read.
-//!   Neither operation writes settings; both interrupt ordinary radio operation.
-//! - Inspect selected menu fields through [`McpSession::read_menu_snapshot`].
-//!   Prepare ordinary changes with [`menu::MenuUpdatePlan`] and persistent
-//!   Gateway changes with [`terminal::TerminalPlan`]. A plan is local data;
-//!   applying it is a separate session.
-//! - [`text_field_update`] writes one text field (the PM1 name, the PM Off MY1
-//!   callsign or a channel name) and verifies it in a second session.
+//! async fn tune<T: Transport>(radio: &mut Radio<T>) -> Result<(), Error> {
+//!     radio.set_tuning_mode(Band::A, TuningMode::Vfo).await?;
+//!     radio.set_step_size(Band::A, StepSize::Hz5000).await?;
+//!     radio.set_frequency(Band::A, Frequency::from_mhz_str("146.520")?).await?;
+//!     radio.set_power_level(Band::A, PowerLevel::Low).await?;
+//!     println!("{}", radio.get_channel_record(Band::A).await?);
+//!     Ok(())
+//! }
+//! ```
 //!
-//! # Ownership and failure
+//! | To | Use |
+//! |---|---|
+//! | read or change one thing | the `get_*` and `set_*` methods of [`Radio`] |
+//! | see everything at once, or follow it | [`Radio::read_status`], [`Radio::watch`] |
+//! | step the frequency | [`Radio::frequency_up`], [`Radio::frequency_down`] |
+//! | use memory channels | [`Radio::get_memory_channel`], [`Radio::recall_memory_channel`], [`Radio::program_memory_channels`] |
+//! | transmit | [`Radio::transmit_for`], [`Radio::transmit_until`], [`Radio::send_aprs_beacon`] |
+//! | get the position, packets and waypoints | [`Radio::read_position`], [`Radio::next_output`] |
+//! | send a command that has no method | [`Radio::send_cat_line`] |
+//! | read and write the memory | [`programming`], or [`session`] for all steps in one call |
+//! | save the settings, channels and lists | [`backup`] |
+//! | know when the radio answers again after programming mode | [`readiness`] |
+//! | use the radio as a D-STAR modem for a reflector | [`terminal`] |
+//! | use the radio as a packet modem, for APRS and others | [`kiss`] |
 //!
-//! [`Radio`] owns its transport; [`McpSession`] borrows it exclusively. Await
-//! active operations to completion, retain operation and cleanup failures
-//! independently, and explicitly close/drop the extracted transport. See
-//! [`Radio`]'s CAT contract and [`programming`]'s executable offline example.
-//! MCP exit retires the original connection; fresh connection selection and
-//! identity verification belong to the caller, not an automatic library retry.
+//! On USB, [`UsbRadio`](crate::UsbRadio) opens and closes the connection for
+//! each of its calls and does most of this with one of them.
+//!
+//! What this module says about the radio holds for firmware 1.02.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -44,15 +45,17 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use crate::error::{CommandName, Error, McpError, ProtocolError, TimeoutOperation};
-use crate::protocol::cat::{Command, LINE_TERMINATOR, Response};
+use crate::pc_output::PcOutput;
+use crate::protocol::cat::{Command, Response};
 use crate::types::{
     Band, DvGatewayMode, FirmwareIdentity, OperatingMode, RadioModel, RadioType, SelectableMode,
 };
-use kenwood_transport::{Transport, TransportError};
+use kenwood_transport::Transport;
 
 pub use cat::{STEP_READBACK_ATTEMPTS, STEP_READBACK_INTERVAL, STEP_SETTLE, STEP_SPACING};
 pub use channel_batch::{ChannelBatchError, ChannelWrite, ProgrammedChannels};
-pub use programming::{McpJournal, McpSession, RegionImage};
+pub use position::POSITION_TIMEOUT;
+pub use programming::{KEEP_ALIVE_INTERVAL, McpJournal, McpSession, SESSION_IDLE_LIMIT};
 pub use transmit::VOX_SETTLE;
 
 pub mod backup;
@@ -62,53 +65,55 @@ mod channel_batch;
 mod identity_tests;
 #[cfg(test)]
 mod io_tests;
+pub mod kiss;
+#[cfg(test)]
+mod kiss_tests;
 pub mod menu;
+#[cfg(test)]
+mod output_tests;
 mod pm1_page;
+mod position;
 pub mod probe;
 pub mod programming;
 pub mod readiness;
+mod receive;
+mod reset;
 pub mod session;
 pub mod terminal;
 pub mod text_field_update;
 mod transmit;
 
-/// Default timeout for one serial write, CAT line, or MCP exchange step.
+/// How long a write, and the reply to it, may take until [`Radio::set_timeout`]
+/// sets something else.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(1500);
 
-/// Reply deadline for a `BT` write.
+/// How long the reply to [`Radio::set_bluetooth`] may take.
 ///
-/// Switching Bluetooth on restarts the radio's Bluetooth stack, and on
-/// firmware 1.02 the echo arrived about 1.6 s after the command.
+/// The radio starts its Bluetooth anew when it is switched on, and answers
+/// after 1.6 to 2.2 seconds.
 pub const BLUETOOTH_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Reply deadline for the first command on a new Bluetooth connection.
+/// How long the first reply on a new Bluetooth connection may take.
 ///
-/// On firmware 1.02 the radio holds the reply to the first command of a
-/// Bluetooth connection opened within about five seconds of the previous
-/// connection's close until about five seconds after that close; the command
-/// is answered late, not dropped. [`Radio::new_bluetooth`] applies it to the
-/// first command; after a programming exit [`Radio::new_bluetooth_after_exit`]
-/// applies [`bluetooth_first_reply_timeout_after_exit`], which never returns
-/// less. A host bound sized from observation, not a firmware guarantee.
+/// The radio holds it back until about five seconds after the previous
+/// Bluetooth connection was closed. The command is not lost.
+/// [`Radio::new_bluetooth`] waits this long.
 pub const BLUETOOTH_FIRST_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Time after a programming-exit acknowledgment by which the first reply on a
-/// fresh Bluetooth connection arrives.
+/// How long after the end of programming mode the first reply on a new
+/// Bluetooth connection may take.
 ///
-/// On firmware 1.02 that reply arrived 20 to 22 seconds after the exit
-/// acknowledgment however soon the command was sent: a command sent earlier
-/// was held, not dropped. A host bound sized from observation, not a firmware
-/// guarantee.
+/// It comes 20 to 22 seconds after the end, however early the command was sent.
+/// [`Radio::new_bluetooth_after_exit`] waits until this time.
 pub const BLUETOOTH_EXIT_REPLY_BOUND: Duration = Duration::from_secs(30);
 
-/// Reply deadline for the first command on a fresh Bluetooth connection sent
-/// `since_exit` after a programming-exit acknowledgment.
+/// How long to wait for the first reply on a Bluetooth connection that was
+/// opened `since_exit` after the end of programming mode.
 ///
-/// Returns the time left until [`BLUETOOTH_EXIT_REPLY_BOUND`], or
-/// [`BLUETOOTH_FIRST_REPLY_TIMEOUT`] when that is longer, so the deadline
-/// covers the post-exit hold however quickly the connection reopened. An
-/// overestimate of `since_exit` shortens the deadline; measure it from a
-/// point no earlier than the acknowledgment.
+/// This is the time left until [`BLUETOOTH_EXIT_REPLY_BOUND`], and at least
+/// [`BLUETOOTH_FIRST_REPLY_TIMEOUT`]. Measure `since_exit` from the moment the
+/// radio acknowledged the exit, or a later one: a value that is too large gives
+/// the reply too little time.
 #[must_use]
 pub const fn bluetooth_first_reply_timeout_after_exit(since_exit: Duration) -> Duration {
     let remaining = BLUETOOTH_EXIT_REPLY_BOUND.saturating_sub(since_exit);
@@ -119,43 +124,45 @@ pub const fn bluetooth_first_reply_timeout_after_exit(since_exit: Duration) -> D
     }
 }
 
-/// Time [`Radio`] keeps reading and discarding after a reply that follows a
-/// `?` rejection.
+/// How long a command goes on reading after a reply that the radio may send
+/// twice.
 ///
-/// Firmware 1.02 repeats the reply to the command that follows certain
-/// rejected commands, one to two milliseconds after the first copy. Each of
-/// the [`REJECTION_SETTLE_COMMANDS`] commands after a `?` therefore discards
-/// the bytes still buffered after its reply and anything that arrives within
-/// this window.
-pub const REJECTION_SETTLE_WINDOW: Duration = Duration::from_millis(20);
+/// The radio answers the command after a volume change twice, and sometimes one
+/// after a `?`. The second answer comes one to two milliseconds after the
+/// first, and is discarded.
+pub const REPEAT_WINDOW: Duration = Duration::from_millis(20);
 
-/// Number of commands after a `?` reply that settle for
-/// [`REJECTION_SETTLE_WINDOW`] before returning.
+/// How many commands after a `?` go on reading for [`REPEAT_WINDOW`].
 pub const REJECTION_SETTLE_COMMANDS: u8 = 2;
 
-/// Maximum accepted CAT reply length, excluding its carriage return.
+/// The longest line that is read from the radio, in bytes without its carriage
+/// return.
 ///
-/// A longer line returns [`ProtocolError::CatLineTooLong`]. This is a host-side
-/// resource bound on malformed or unterminated replies; the radio's own limit
-/// is unknown.
+/// A longer one is a [`ProtocolError::CatLineTooLong`]. The longest line that
+/// the radio can send is not known.
 pub const MAX_CAT_LINE_BYTES: usize = 1024;
 
-/// Reply lines that do not answer the command in flight are discarded up to
-/// this many times before the exchange fails.
+/// How many replies to other commands make a command fail. Fewer are discarded.
+///
+/// Empty lines and those that the radio sends by itself do not count.
 pub const MAX_STALE_LINES: usize = 4;
+
+/// How many lines that the radio sent by itself [`Radio`] keeps for
+/// [`Radio::next_output`] and [`Radio::take_output`]. A further one takes the
+/// place of the oldest.
+pub const OUTPUT_LINES_KEPT: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProtocolState {
     CatReady,
-    /// A CAT exchange did not complete; only `RX` is sent until its reply
-    /// correlates.
+    /// A command was not answered. Only `RX` is sent, until the radio answers that.
     CatUncertain,
     McpReady,
     RecoveryRequired,
     Retired,
 }
 
-/// One exact `FV` and `TY` payload pair admitted by every write in this crate.
+/// The firmware and the type of a radio that this crate changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WriteTarget {
     firmware: &'static str,
@@ -163,19 +170,19 @@ pub struct WriteTarget {
 }
 
 impl WriteTarget {
-    /// The exact `FV` payload.
+    /// What the radio answers to `FV`.
     #[must_use]
     pub const fn firmware(self) -> &'static str {
         self.firmware
     }
 
-    /// The exact `TY` payload.
+    /// What the radio answers to `TY`.
     #[must_use]
     pub const fn radio_type(self) -> &'static str {
         self.radio_type
     }
 
-    /// Whether `identity` is a TM-D750 reporting exactly this pair.
+    /// Whether `identity` is a TM-D750 with this firmware and type.
     #[must_use]
     pub fn matches(self, identity: &Identity) -> bool {
         identity.model == RadioModel::TmD750
@@ -185,7 +192,7 @@ impl WriteTarget {
 }
 
 impl fmt::Display for WriteTarget {
-    /// Model, firmware and type separated by slashes: `TM-D750 / 1.02 / K,2,1`.
+    /// As in `TM-D750 / 1.02 / K,2,1`.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
@@ -197,52 +204,52 @@ impl fmt::Display for WriteTarget {
     }
 }
 
-/// Identities whose CAT setters, MCP plans and transmit commands this crate
-/// sends.
+/// The radios that this crate changes, transmits with, and writes the memory
+/// of.
 ///
-/// The echo, readback and page-layout behavior the write paths depend on was
-/// observed on a radio reporting these payloads. Every write checks the
-/// connected radio against this list through [`Identity::is_write_target`]
-/// before sending a byte and returns [`Error::UnsupportedWriteTarget`]
-/// otherwise.
+/// Everything that does so checks the radio first and returns
+/// [`Error::UnsupportedWriteTarget`] for any other, before the command is sent.
+/// What only reads is sent to every TM-D750.
 pub const WRITE_TARGETS: &[WriteTarget] = &[WriteTarget {
     firmware: "1.02",
     radio_type: "K,2,1",
 }];
 
-/// Progress of a multi-page transfer.
+/// How far a transfer of several pages is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Progress {
-    /// Pages finished.
+    /// Pages transferred.
     pub done: usize,
     /// Pages in total.
     pub total: usize,
 }
 
-/// The `ID`, `FV` and `TY` payloads of one radio.
+/// The model, the firmware and the type of a radio: its answers to `ID`, `FV`
+/// and `TY`.
 ///
-/// [`Radio::identify`] reads them from the connected radio. A plan built from
-/// a captured identity is compared with the session's fresh identity before
-/// any page is written.
+/// [`Radio::identify`] reads them. Its text is `TM-D750 / 1.02 / K,2,1`. Two
+/// radios of the same type with the same firmware have the same identity;
+/// [`Radio::get_serial_information`] tells them apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
-    /// The model (always TM-D750).
+    /// The model, always the TM-D750.
     pub model: RadioModel,
-    /// Exact `FV` payload.
+    /// The firmware version.
     pub firmware: FirmwareIdentity,
-    /// Exact opaque `TY` payload.
+    /// The type. What its three parts mean is not known.
     pub radio_type: RadioType,
 }
 
 impl Identity {
-    /// Whether this identity is one of [`WRITE_TARGETS`].
+    /// Whether this crate changes such a radio: whether it is one of
+    /// [`WRITE_TARGETS`].
     #[must_use]
     pub fn is_write_target(&self) -> bool {
         WRITE_TARGETS.iter().any(|target| target.matches(self))
     }
 }
 
-/// [`WRITE_TARGETS`] as `TM-D750 / 1.02 / K,2,1`, comma separated.
+/// [`WRITE_TARGETS`] with commas in between.
 pub(crate) fn write_targets_list() -> String {
     WRITE_TARGETS
         .iter()
@@ -252,7 +259,7 @@ pub(crate) fn write_targets_list() -> String {
 }
 
 impl fmt::Display for Identity {
-    /// Model, firmware and type separated by slashes: `TM-D750 / 1.02 / K,2,1`.
+    /// As in `TM-D750 / 1.02 / K,2,1`.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
@@ -262,53 +269,82 @@ impl fmt::Display for Identity {
     }
 }
 
-/// Typed CAT access to one caller-selected transport, owning its connection.
+/// A connection to a TM-D750 that sends its commands.
 ///
-/// Construction sends no bytes. [`Self::identify`] obtains and caches the full
-/// identity; ordinary getters do not implicitly identify. Setters identify
-/// when needed and apply the firmware and type gate. The cache holds the
-/// last successful identify result and is not invalidated by later failures, so
-/// it can be stale.
+/// [`UsbRadio::connect`](crate::UsbRadio::connect) finds the radio on USB and
+/// returns one. [`Self::new`] and [`Self::new_bluetooth`] take a connection
+/// that the program has opened itself, as [`transport`](crate::transport)
+/// shows.
 ///
-/// # One command, one reply
+/// The radio takes commands on both USB ports and on Bluetooth at the same
+/// time, and answers each on the port that it came from. It takes none on a
+/// port that carries packets in KISS mode ([`kiss`]) or that Terminal Mode uses
+/// ([`terminal`]).
 ///
-/// Each command reads reply lines until one answers it: `?`, `N`, or the
-/// typed reply whose identifying fields match ([`Command::correlates`]). Up
-/// to [`MAX_STALE_LINES`] other lines, empty lines included, are discarded
-/// first, which covers bytes left unread on the connection before this
-/// `Radio` was constructed. After a `?` reply
-/// the next [`REJECTION_SETTLE_COMMANDS`] commands also discard whatever
-/// follows their own reply within [`REJECTION_SETTLE_WINDOW`], which is where
-/// firmware 1.02 places the repeated reply. A `?` reply returns
-/// [`ProtocolError::Rejected`] and an `N` reply [`ProtocolError::NotAvailable`].
+/// # What a change does
 ///
-/// # Deadlines and cancellation
+/// A method that changes something
 ///
-/// [`Self::set_timeout`] sets a separate deadline for each transport write and
-/// reply-reading step, not one deadline for an entire multi-command method.
-/// Await a polled CAT operation to completion. Dropping its future during I/O,
-/// a write/read failure, a timeout, or an undecodable reply leaves the managed
-/// connection uncertain. After a timeout it is unknown whether the bytes
-/// arrived or the requested change took effect.
+/// 1. asks the radio for its [identity](Self::identify) if this has not been
+///    done yet, and returns [`Error::UnsupportedWriteTarget`] for a radio that
+///    is not in [`WRITE_TARGETS`],
+/// 2. sends the command and compares the value in the reply with the one it
+///    sent,
+/// 3. reads the setting back and compares it again.
 ///
-/// Subsequent CAT and MCP operations then return
-/// [`McpError::RecoveryRequired`] before I/O, with one exception: after a CAT
-/// failure (not an MCP one), [`Self::receive`] still sends `RX`, so a
-/// transmitter keyed by an unanswered `TX` can be released, and its correlated
-/// reply makes the connection ready again. A complete, parsed rejection or
-/// unexpected response leaves a synchronized boundary. No command is
-/// automatically replayed, and no setting is rolled back.
+/// So after `Ok` the radio reports the new value. Nothing is sent twice, and
+/// nothing is taken back after an error. The methods that do something else,
+/// such as transmitting, say what `Ok` means there.
 ///
-/// # Releasing and recovering ownership
+/// # What stays
 ///
-/// [`Self::into_transport`] permits explicit close and drop after success or
-/// failure; retain a close error independently of the operation error. Dropping
-/// a `Radio` cannot await asynchronous cleanup. This crate provides no generic
-/// reset or CAT-resynchronization procedure: the caller must establish the
-/// radio's protocol boundary and explicitly select a fresh connection before
-/// further traffic. Rewrapping the old transport is not recovery.
+/// The radio keeps what was changed when it is turned off and on, except for
+/// the volume and the squelch level, which it takes from the controls on its
+/// panel at every start. (Frequency, mode, tuning mode, power and attenuator
+/// were tried, with the firmware running in an emulator.) While PM1 to PM5 is
+/// in use, see also [`Setting::PmAutoStore`](crate::Setting::PmAutoStore).
 ///
-/// MCP has additional borrowed-session and exit rules in [`McpSession`].
+/// # Errors
+///
+/// | Error | What happened | The connection |
+/// |---|---|---|
+/// | [`ProtocolError::Rejected`] | the radio answered `?`: it does not take the command or the value | goes on |
+/// | [`ProtocolError::NotAvailable`] | the radio answered `N`: it does not take the command in its present state | goes on |
+/// | [`ProtocolError::EchoMismatch`], [`ProtocolError::ReadbackMismatch`] | the radio reports another value than was sent, and may have set that | goes on |
+/// | [`ProtocolError::FieldParse`], [`ProtocolError::FieldCount`] from a method that only reads | the reply holds something that this crate does not know | goes on |
+/// | [`Error::UnsupportedWriteTarget`] | this crate does not change this radio; the command was not sent | goes on |
+/// | [`Error::Timeout`] | the command or its reply took too long; the radio may have carried it out | has ended |
+/// | [`Error::Transport`] | the port or the Bluetooth connection failed | has ended |
+/// | any other [`ProtocolError`] | what came is no reply to the command | has ended |
+/// | [`McpError::RecoveryRequired`] | the connection had ended before; nothing was sent | has ended |
+/// | [`McpError::SessionActive`] | the radio is in programming mode; nothing was sent | goes on with [`Self::mcp_session`] |
+/// | [`McpError::ConnectionRetired`] | the radio left programming mode or was reset; nothing was sent | has ended |
+///
+/// When the connection has ended, take the transport back with
+/// [`Self::into_transport`], close it and open a new one. A new `Radio` around
+/// the old transport does not help. There is one exception, so that a program
+/// can always end a transmission: [`Self::receive`] is sent even after a
+/// command failed, and when the radio answers it, the connection goes on.
+///
+/// # Time limits and dropped futures
+///
+/// Each write and each reply may take [`DEFAULT_TIMEOUT`], or what
+/// [`Self::set_timeout`] sets. Await every method to its end: dropping its
+/// future while a command is on its way ends the connection like a timeout.
+/// Only [`Self::next_output`] may be dropped at any time.
+///
+/// # What else arrives
+///
+/// A command reads until its reply comes. A reply to another command, left over
+/// from a program that used the port before, is discarded; [`MAX_STALE_LINES`]
+/// of them make the command fail.
+///
+/// GPS data, received packets and waypoints arrive without a command when the
+/// radio is set to send them ([`PcOutput`]), also before a reply. They are
+/// never taken for one, and [`Self::next_output`] returns them. A program that
+/// leaves them switched on has to keep reading, with commands or with
+/// [`Self::next_output`], because the operating system holds only so much until
+/// then.
 #[derive(Debug)]
 pub struct Radio<T: Transport> {
     transport: T,
@@ -316,18 +352,24 @@ pub struct Radio<T: Transport> {
     next_reply_timeout: Option<Duration>,
     identity: Option<Identity>,
     receive_buffer: VecDeque<u8>,
+    /// What the radio sent by itself while a command waited for its reply.
+    output: VecDeque<PcOutput>,
     protocol_state: ProtocolState,
     mcp_entry_reply: Option<Vec<u8>>,
     settle_commands: u8,
     last_step: Option<tokio::time::Instant>,
+    /// When the last exchange in programming mode was complete.
+    last_mcp_exchange: Option<tokio::time::Instant>,
+    /// How long nothing was sent before the exchange in programming mode that is
+    /// under way.
+    silence: Duration,
 }
 
 impl<T: Transport> Radio<T> {
-    /// Wrap a transport without sending commands.
+    /// Use a connection that is already open. Nothing is sent.
     ///
-    /// The connection must be eligible for CAT. This constructor does not reset
-    /// the radio or repair an incomplete exchange. Rewrapping an old transport
-    /// does not make it a fresh connection after MCP exit.
+    /// The radio has to be in normal operation: this does not end programming mode.
+    /// [`Self::end_kiss`] ends a KISS mode that another program has left on.
     pub const fn new(transport: T) -> Self {
         Self {
             transport,
@@ -335,92 +377,86 @@ impl<T: Transport> Radio<T> {
             next_reply_timeout: None,
             identity: None,
             receive_buffer: VecDeque::new(),
+            output: VecDeque::new(),
             protocol_state: ProtocolState::CatReady,
             mcp_entry_reply: None,
             settle_commands: 0,
             last_step: None,
+            last_mcp_exchange: None,
+            silence: Duration::ZERO,
         }
     }
 
-    /// Wrap a newly opened native Bluetooth connection without sending
-    /// commands.
+    /// Use a Bluetooth connection that was just opened. Nothing is sent.
     ///
-    /// As [`Self::new`], with the first command's reply allowed
-    /// [`BLUETOOTH_FIRST_REPLY_TIMEOUT`]: the radio holds that reply until
-    /// about five seconds after the previous Bluetooth connection closed.
-    /// Every later exchange uses [`DEFAULT_TIMEOUT`].
+    /// The first reply may take [`BLUETOOTH_FIRST_REPLY_TIMEOUT`], because the
+    /// radio holds it back for some seconds after an earlier connection. Every
+    /// later one may take [`DEFAULT_TIMEOUT`].
     pub const fn new_bluetooth(transport: T) -> Self {
         let mut radio = Self::new(transport);
         radio.set_next_reply_timeout(BLUETOOTH_FIRST_REPLY_TIMEOUT);
         radio
     }
 
-    /// Wrap a native Bluetooth connection opened `since_exit` after a
-    /// programming-exit acknowledgment, without sending commands.
+    /// Use a Bluetooth connection that was opened `since_exit` after the radio left
+    /// programming mode. Nothing is sent.
     ///
-    /// As [`Self::new`], with the first command's reply allowed
-    /// [`bluetooth_first_reply_timeout_after_exit`] of `since_exit`, so the
-    /// deadline reaches [`BLUETOOTH_EXIT_REPLY_BOUND`] after the exit however
-    /// quickly the connection reopened.
+    /// The first reply may take [`bluetooth_first_reply_timeout_after_exit`]. Every
+    /// later one may take [`DEFAULT_TIMEOUT`].
     pub const fn new_bluetooth_after_exit(transport: T, since_exit: Duration) -> Self {
         let mut radio = Self::new(transport);
         radio.set_next_reply_timeout(bluetooth_first_reply_timeout_after_exit(since_exit));
         radio
     }
 
-    /// Change the deadline for each serial write and each reply-reading step.
+    /// Set how long each write and each reply may take.
     ///
-    /// After a write timeout, whether any bytes reached the radio is unknown. A
-    /// CAT or MCP exchange that is interrupted remains unavailable for further
-    /// commands until the connection and radio protocol boundary are recovered.
-    /// A `BT` write keeps at least [`BLUETOOTH_WRITE_TIMEOUT`].
+    /// A method that sends several commands gives this time to each of them. A
+    /// reply that has begun to arrive by then is still read to its end. The reply
+    /// to [`Self::set_bluetooth`] gets at least [`BLUETOOTH_WRITE_TIMEOUT`].
     pub const fn set_timeout(&mut self, timeout: Duration) {
         self.timeout = timeout;
     }
 
-    /// Give the reply to the next CAT command up to `timeout`, once.
+    /// The deadline that [`Self::set_timeout`] sets.
+    pub(crate) const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Give the reply to the next command up to `timeout`, if that is longer than
+    /// usual.
     ///
-    /// The longer of `timeout` and the regular reply deadline applies to that
-    /// one command, which consumes the setting when it is sent, whatever its
-    /// outcome; later commands use the regular deadline, and MCP exchanges
-    /// never use it. [`Self::new_bluetooth`] and
-    /// [`Self::new_bluetooth_after_exit`] set it for a new Bluetooth
-    /// connection.
+    /// This holds for one command, whatever its outcome, and never in programming
+    /// mode. [`Self::new_bluetooth`] and [`Self::new_bluetooth_after_exit`] use it.
     pub const fn set_next_reply_timeout(&mut self, timeout: Duration) {
         self.next_reply_timeout = Some(timeout);
     }
 
-    /// The identity proven by the last [`Radio::identify`].
-    ///
-    /// Returns the cached value without I/O; a later failed exchange does not
-    /// clear it.
+    /// What the last successful [`Self::identify`] read, without asking the radio.
+    /// A later error does not clear it.
     #[must_use]
     pub const fn identity(&self) -> Option<&Identity> {
         self.identity.as_ref()
     }
 
-    /// Give the transport back.
+    /// Take the connection back, to close it.
     ///
-    /// Extraction does not restore CAT readiness. After MCP exit, close and
-    /// drop this transport before opening and identifying a fresh connection.
-    /// After an incomplete exchange, also restore the radio's normal protocol
-    /// boundary before further traffic; a new wrapper alone is not recovery.
+    /// This sends nothing. It does not leave programming mode, and it does not make
+    /// a connection usable again that [has ended](Self#errors).
     #[must_use]
     pub fn into_transport(self) -> T {
         self.transport
     }
 
-    /// Prove the radio is a TM-D750 and record its firmware and type.
+    /// Read the model, the firmware and the type of the radio (`ID`, `FV`, `TY`),
+    /// and remember them for [`Self::identity`].
     ///
-    /// Sends `ID`, `FV`, and `TY` in that order, replacing the cached identity
-    /// only after all three succeed. A failed refresh retains the earlier
-    /// cache. Follow [`Radio`]'s deadline, cancellation, and ownership contract.
+    /// Nothing is remembered unless all three are answered.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtocolError::UnexpectedIdentity`] for any other model,
-    /// [`Error::Timeout`] when a write or reply step expires, and transport,
-    /// parse, unexpected-response, or session-state errors otherwise.
+    /// Returns [`ProtocolError::UnexpectedIdentity`] for another model, and the
+    /// [errors of every command](Self#errors).
     pub async fn identify(&mut self) -> Result<Identity, Error> {
         tracing::debug!("identifying radio");
         let model = self
@@ -455,17 +491,13 @@ impl<T: Transport> Radio<T> {
         Ok(identity)
     }
 
-    /// Read the current demodulation mode for one band.
+    /// Read the mode of `band`, such as FM or DV (`MD`).
     ///
-    /// Sends one band-indexed `MD` query without an implicit identity check.
-    /// Unknown reported values remain [`OperatingMode::Unnamed`]. Follow
-    /// [`Radio`]'s deadline, cancellation, and post-error ownership contract.
+    /// While the band uses the D-STAR repeater list, this is [`OperatingMode::Dr`].
     ///
     /// # Errors
     ///
-    /// Returns transport, timeout, parse, rejection, unexpected-response, or
-    /// session-state errors. After an error the connection may be uncertain;
-    /// see [`Radio`]'s ownership contract.
+    /// Returns the [errors of every command](Self#errors).
     pub async fn get_operating_mode(&mut self, band: Band) -> Result<OperatingMode, Error> {
         self.query(
             Command::GetOperatingMode { band },
@@ -477,21 +509,16 @@ impl<T: Transport> Radio<T> {
         .await
     }
 
-    /// Select a demodulation mode and prove the result with an immediate readback.
+    /// Set the mode of `band` to FM, DV, AM or NFM (`MD`).
     ///
-    /// FM, DV, AM and NFM were each accepted and read back on Band A at
-    /// 145.190 MHz; a band refuses a mode outside its range with `N`. DR is
-    /// selected with [`Self::set_tuning_mode`] and
-    /// [`crate::types::TuningMode::DStarRepeater`], not here. A failed echo or
-    /// readback can follow an applied change; no rollback occurs. Follow
-    /// [`Radio`]'s deadline, cancellation, and post-error ownership contract.
+    /// The radio refuses it ([`ProtocolError::NotAvailable`]) while the band is not
+    /// in VFO mode, and refuses a mode that the band does not have at its
+    /// frequency. DR is a tuning mode: [`Self::set_tuning_mode`] with
+    /// [`TuningMode::DStarRepeater`](crate::types::TuningMode::DStarRepeater).
     ///
     /// # Errors
     ///
-    /// Identifies the radio first when needed and refuses any identity outside
-    /// [`WRITE_TARGETS`] with [`Error::UnsupportedWriteTarget`].
-    /// Returns an error when that gate fails, the write is rejected, its reply
-    /// does not match, or the immediate readback differs from the request.
+    /// Returns the [errors of every command](Self#errors).
     pub async fn set_operating_mode(
         &mut self,
         band: Band,
@@ -509,31 +536,25 @@ impl<T: Transport> Radio<T> {
         .await
     }
 
-    /// Put one band into D-STAR DV mode with verified readback.
+    /// Set `band` to DV, the digital voice mode of D-STAR.
     ///
-    /// This changes the ordinary RF demodulation mode. It does not enable the
-    /// separate persistent DV Gateway or Terminal Mode setting.
-    /// It has the same identity gate and cancellation contract as
-    /// [`Self::set_operating_mode`].
+    /// This is [`Self::set_operating_mode`] with [`SelectableMode::Dv`]. It does
+    /// not switch on DV Gateway Mode (Menu 650).
     ///
     /// # Errors
     ///
-    /// Returns the errors from [`Radio::set_operating_mode`].
+    /// Returns the [errors of every command](Self#errors).
     pub async fn enter_dstar(&mut self, band: Band) -> Result<(), Error> {
         self.set_operating_mode(band, SelectableMode::Dv).await
     }
 
-    /// Read the persistent DV Gateway state through the read-only `GW` command.
+    /// Read DV Gateway Mode (Menu 650, `GW`).
     ///
-    /// Sends one query without an implicit identity check. `GW` reports the
-    /// Gateway mode alone; the subtype and route are stored settings read
-    /// through MCP, and the modem is a separate connection. Follow
-    /// [`Radio`]'s deadline, cancellation, and post-error ownership contract.
+    /// No command changes it; [`terminal`] does so in programming mode.
     ///
     /// # Errors
     ///
-    /// Returns transport, timeout, parse, rejection, unexpected-response, or
-    /// session-state errors.
+    /// Returns the [errors of every command](Self#errors).
     pub async fn get_dv_gateway_mode(&mut self) -> Result<DvGatewayMode, Error> {
         self.query(Command::GetGatewayMode, |response| match response {
             Response::GatewayMode(mode) => Some(*mode),
@@ -548,12 +569,11 @@ impl<T: Transport> Radio<T> {
         self.exchange(command).await
     }
 
-    /// Send `RX` on a ready connection or one whose last CAT exchange did not
-    /// complete, and return the reply that answers it.
+    /// Send `RX`, also after a command that was not answered, and return its reply.
     ///
-    /// A correlated reply leaves the connection ready. Every other state
-    /// returns the error [`Self::require_cat`] reports, so no CAT byte enters
-    /// an uncertain programming session.
+    /// The reply makes the connection usable again. In every other state this
+    /// returns the error of [`Self::require_cat`], so no command gets into
+    /// programming mode.
     pub(crate) async fn release_command(&mut self) -> Result<Response, Error> {
         if self.protocol_state != ProtocolState::CatUncertain {
             self.require_cat()?;
@@ -563,70 +583,26 @@ impl<T: Transport> Radio<T> {
 
     /// Write `command` and read until a line answers it.
     async fn exchange(&mut self, command: &Command) -> Result<Response, Error> {
+        let timeout = self.send(command).await?;
+        self.await_reply(command, timeout).await
+    }
+
+    /// Write `command` and return how long its reply may take.
+    ///
+    /// The connection is not usable until [`Self::await_reply`] has returned a
+    /// reply.
+    async fn send(&mut self, command: &Command) -> Result<Duration, Error> {
         self.protocol_state = ProtocolState::CatUncertain;
         let timeout = self.reply_timeout(command);
         self.write_all(&command.encode()).await?;
-        let started = tokio::time::Instant::now();
-        let mut stale = 0;
-        loop {
-            let remaining = timeout.saturating_sub(started.elapsed());
-            let line = self
-                .read_line_with(remaining, TimeoutOperation::Command(command.name()))
-                .await
-                .map_err(|error| {
-                    if matches!(error, Error::Timeout { .. }) {
-                        Error::Timeout {
-                            operation: TimeoutOperation::Command(command.name()),
-                            timeout,
-                        }
-                    } else {
-                        error
-                    }
-                })?;
-            if line.is_empty() {
-                stale += 1;
-                tracing::debug!(
-                    command = command.mnemonic(),
-                    stale,
-                    "discarded an empty line"
-                );
-                if stale >= MAX_STALE_LINES {
-                    return Err(ProtocolError::EmptyLine {
-                        line: String::new(),
-                    }
-                    .into());
-                }
-                continue;
-            }
-            let response = Response::from_bytes(&line)?;
-            if command.correlates(&response) {
-                if matches!(response, Response::Rejected) {
-                    self.settle_commands = REJECTION_SETTLE_COMMANDS;
-                } else if self.settle_commands > 0 {
-                    self.settle_commands -= 1;
-                    self.discard_pending_input().await;
-                }
-                self.mark_cat_ready();
-                return Ok(response);
-            }
-            stale += 1;
-            tracing::debug!(
-                command = command.mnemonic(),
-                line = %String::from_utf8_lossy(&line),
-                stale,
-                "discarded a reply line that does not answer the command"
-            );
-            if stale >= MAX_STALE_LINES {
-                return Err(unexpected(command.name(), &response));
-            }
-        }
+        Ok(timeout)
     }
 
-    /// Send one command and extract its typed reply.
+    /// Send one command and take the value out of its reply.
     ///
-    /// `?` becomes [`ProtocolError::Rejected`], `N` becomes
-    /// [`ProtocolError::NotAvailable`], and any correlated reply that
-    /// `extract` does not accept becomes [`ProtocolError::UnexpectedResponse`].
+    /// `?` becomes [`ProtocolError::Rejected`] and `N`
+    /// [`ProtocolError::NotAvailable`]. A reply that `extract` takes nothing out of
+    /// becomes [`ProtocolError::UnexpectedResponse`].
     pub(crate) async fn query<V>(
         &mut self,
         command: Command,
@@ -645,12 +621,10 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Write a setting, require the echo to equal the request, then read the
-    /// setting back and require the same value.
+    /// Change a setting: check the radio, send `write`, compare the value in the
+    /// reply with `requested`, and read the setting back with `read`.
     ///
-    /// The write-target gate runs first and sends nothing when it fails. A
-    /// differing echo is [`ProtocolError::EchoMismatch`] and sends no
-    /// readback; a differing readback is [`ProtocolError::ReadbackMismatch`].
+    /// After [`ProtocolError::EchoMismatch`] nothing is read back.
     pub(crate) async fn apply<V>(
         &mut self,
         write: Command,
@@ -675,9 +649,7 @@ impl<T: Transport> Radio<T> {
         self.confirm(read, &requested, extract).await
     }
 
-    /// Read a setting back and require it to equal `requested`.
-    ///
-    /// A differing value is [`ProtocolError::ReadbackMismatch`].
+    /// Read a setting back and compare it with `requested`.
     pub(crate) async fn confirm<V>(
         &mut self,
         read: Command,
@@ -701,8 +673,8 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Identify the radio when no identity is cached and refuse every identity
-    /// outside [`WRITE_TARGETS`].
+    /// Check that the radio is one of [`WRITE_TARGETS`], after reading its identity
+    /// if this has not been done yet.
     pub(crate) async fn require_write_target(&mut self) -> Result<(), Error> {
         let identity = match self.identity().cloned() {
             Some(identity) => identity,
@@ -715,8 +687,8 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// The reply deadline for `command`, consuming a pending
-    /// [`Self::set_next_reply_timeout`].
+    /// How long the reply to `command` may take. Uses up what
+    /// [`Self::set_next_reply_timeout`] has set.
     fn reply_timeout(&mut self, command: &Command) -> Duration {
         let regular = if matches!(command, Command::SetBluetooth { .. }) {
             self.timeout.max(BLUETOOTH_WRITE_TIMEOUT)
@@ -726,31 +698,6 @@ impl<T: Transport> Radio<T> {
         self.next_reply_timeout
             .take()
             .map_or(regular, |next| next.max(regular))
-    }
-
-    /// Discard buffered bytes and anything that arrives within
-    /// [`REJECTION_SETTLE_WINDOW`].
-    ///
-    /// The drain never fails: end of input, a read error or an invalid read
-    /// count ends it, and the next reply read reports the fault.
-    async fn discard_pending_input(&mut self) {
-        let mut discarded = self.receive_buffer.len();
-        self.receive_buffer.clear();
-        let mut buffer = [0; 256];
-        let deadline = tokio::time::Instant::now() + REJECTION_SETTLE_WINDOW;
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            match tokio::time::timeout(remaining, self.transport.read(&mut buffer)).await {
-                Ok(Ok(count)) if (1..=buffer.len()).contains(&count) => discarded += count,
-                Ok(Ok(_) | Err(_)) | Err(_) => break,
-            }
-        }
-        if discarded > 0 {
-            tracing::debug!(discarded, "discarded stale input after a CAT reply");
-        }
     }
 
     pub(crate) async fn write_all(&mut self, bytes: &[u8]) -> Result<(), Error> {
@@ -791,15 +738,28 @@ impl<T: Transport> Radio<T> {
         self.mcp_entry_reply = None;
     }
 
-    pub(crate) const fn mark_mcp_ready(&mut self) {
+    /// Note that an exchange in programming mode is complete.
+    pub(crate) fn mark_mcp_ready(&mut self) {
         self.protocol_state = ProtocolState::McpReady;
+        self.last_mcp_exchange = Some(tokio::time::Instant::now());
     }
 
-    pub(crate) const fn mark_mcp_uncertain(&mut self) {
+    /// Note that an exchange in programming mode begins. Until it is complete,
+    /// nothing else may be sent.
+    pub(crate) fn mark_mcp_uncertain(&mut self) {
         self.protocol_state = ProtocolState::RecoveryRequired;
+        self.silence = self.last_mcp_exchange().elapsed();
     }
 
-    /// An acknowledged exit retires the old handle without claiming CAT readiness.
+    /// When the last exchange in programming mode was complete; now, when there
+    /// was none.
+    pub(crate) fn last_mcp_exchange(&self) -> tokio::time::Instant {
+        self.last_mcp_exchange
+            .unwrap_or_else(tokio::time::Instant::now)
+    }
+
+    /// Note that the radio has left programming mode or was reset, which ends this
+    /// connection.
     pub(crate) const fn mark_retired(&mut self) {
         self.protocol_state = ProtocolState::Retired;
     }
@@ -819,88 +779,6 @@ impl<T: Transport> Radio<T> {
     pub(crate) fn set_baud(&mut self, baud: NonZeroU32) -> Result<(), Error> {
         self.transport.set_baud_rate(baud).map_err(Error::Transport)
     }
-
-    /// Read one bounded CAT line while retaining all bytes after its terminator.
-    ///
-    /// Partial input remains owned by the radio if this future is cancelled.
-    pub(crate) async fn read_line(
-        &mut self,
-        operation: TimeoutOperation,
-    ) -> Result<Vec<u8>, Error> {
-        let timeout = self.timeout;
-        self.read_line_with(timeout, operation).await
-    }
-
-    async fn read_line_with(
-        &mut self,
-        timeout: Duration,
-        operation: TimeoutOperation,
-    ) -> Result<Vec<u8>, Error> {
-        tokio::time::timeout(timeout, async {
-            loop {
-                if let Some(length) = self
-                    .receive_buffer
-                    .iter()
-                    .position(|byte| *byte == LINE_TERMINATOR)
-                {
-                    if length > MAX_CAT_LINE_BYTES {
-                        return Err(ProtocolError::CatLineTooLong {
-                            limit: MAX_CAT_LINE_BYTES,
-                        }
-                        .into());
-                    }
-                    let line = self.receive_buffer.drain(..length).collect();
-                    let _terminator = self.receive_buffer.pop_front();
-                    return Ok(line);
-                }
-                if self.receive_buffer.len() > MAX_CAT_LINE_BYTES {
-                    return Err(ProtocolError::CatLineTooLong {
-                        limit: MAX_CAT_LINE_BYTES,
-                    }
-                    .into());
-                }
-                self.receive_more().await?;
-            }
-        })
-        .await
-        .map_err(|_| Error::Timeout { operation, timeout })?
-    }
-
-    /// Read exactly `len` buffered or incoming bytes, retaining any remainder.
-    ///
-    /// Partial input remains owned by the radio if this future is cancelled.
-    pub(crate) async fn read_exact(
-        &mut self,
-        len: usize,
-        operation: TimeoutOperation,
-    ) -> Result<Vec<u8>, Error> {
-        let timeout = self.timeout;
-        tokio::time::timeout(timeout, async {
-            while self.receive_buffer.len() < len {
-                self.receive_more().await?;
-            }
-            Ok(self.receive_buffer.drain(..len).collect())
-        })
-        .await
-        .map_err(|_| Error::Timeout { operation, timeout })?
-    }
-
-    async fn receive_more(&mut self) -> Result<(), Error> {
-        let mut buffer = [0; 256];
-        let count = self
-            .transport
-            .read(&mut buffer)
-            .await
-            .map_err(Error::Transport)?;
-        if count == 0 {
-            return Err(closed("connection closed while reading a radio reply"));
-        }
-        let chunk = buffer
-            .get(..count)
-            .ok_or_else(|| closed("transport returned more bytes than the buffer holds"))?;
-        self.receive_buffer.extend(chunk);
-        Ok(())
-    }
 }
 
 fn unexpected(expected: CommandName, actual: &Response) -> Error {
@@ -908,11 +786,4 @@ fn unexpected(expected: CommandName, actual: &Response) -> Error {
         expected,
         actual: format!("{actual:?}"),
     })
-}
-
-fn closed(detail: &'static str) -> Error {
-    Error::Transport(TransportError::Disconnected(std::io::Error::new(
-        std::io::ErrorKind::UnexpectedEof,
-        detail,
-    )))
 }

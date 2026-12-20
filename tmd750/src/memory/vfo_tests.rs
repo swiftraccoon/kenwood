@@ -1,7 +1,7 @@
-use std::collections::BTreeSet;
-
 use super::*;
-use crate::types::IMAGE_LENGTH;
+use crate::memory::ChangedPage;
+use crate::memory::configuration::fixture::{filled, standard};
+use crate::types::Address;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -47,8 +47,8 @@ const SEGMENT_BYTES: [u8; 34] = [
 const FO_A: &str = "0145190000,0000600000,2,2,0,0,0,0,0,0,2,08,08,000,0,CQCQCQ,0,00";
 const FO_B: &str = "0223020000,0001600000,8,8,0,0,0,0,0,0,0,08,08,000,0,CQCQCQ,0,00";
 
-/// Offsets of the ten VFO band records from `0x50200` in that backup.
-const OFFSETS: [usize; 10] = [0, 48, 96, 144, 256, 304, 352, 400, 448, 512];
+/// Where the records of the ten VFO bands are, from `0x50200` on.
+const OFFSETS: [u32; 10] = [0, 48, 96, 144, 256, 304, 352, 400, 448, 512];
 
 /// Receive frequency of each VFO band record in that backup.
 const BAND_HZ: [u32; 10] = [
@@ -78,27 +78,19 @@ const LIMITS_MHZ: [(u32, u32); 10] = [
     (470, 524),
 ];
 
-fn put(image: &mut [u8], offset: usize, bytes: &[u8]) -> TestResult {
-    image
-        .get_mut(offset..offset + bytes.len())
-        .ok_or("offset inside the image")?
-        .copy_from_slice(bytes);
-    Ok(())
-}
-
 /// A record with the current band A bytes and `hz` as its receive frequency.
 fn record_at(hz: u32) -> [u8; 40] {
     with_frequency(CURRENT_A_BYTES, hz)
 }
 
-/// A full image of `0x42` holding the bench VFO memory in `slot`.
-fn bench_image(slot: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let mut image = vec![0x42; IMAGE_LENGTH];
-    let base = 8192 * slot;
-    put(&mut image, base + 0x5_0100, &CURRENT_A_BYTES)?;
-    put(&mut image, base + 0x5_0128, &CURRENT_B_BYTES)?;
-    put(&mut image, base + 0x5_0154, &[1])?;
-    put(&mut image, base + 0x5_0164, &[7])?;
+/// A standard backup of `0x42` holding the bench VFO memory in `profile`.
+fn bench(profile: Profile) -> Result<Configuration, Box<dyn std::error::Error>> {
+    let mut memory = standard(0x42)?;
+    let base = profile.offset();
+    memory.put(base + 0x5_0100, &CURRENT_A_BYTES)?;
+    memory.put(base + 0x5_0128, &CURRENT_B_BYTES)?;
+    memory.put(base + 0x5_0154, &[1])?;
+    memory.put(base + 0x5_0164, &[7])?;
     for (index, (offset, hz)) in OFFSETS.into_iter().zip(BAND_HZ).enumerate() {
         let record = match index {
             1 => CURRENT_A_BYTES,
@@ -107,17 +99,29 @@ fn bench_image(slot: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
             8 => B430_BYTES,
             _ => record_at(hz),
         };
-        put(&mut image, base + 0x5_0200 + offset, &record)?;
-        put(&mut image, base + 0x5_0200 + offset + 40, &[0xFF; 8])?;
+        memory.put(base + 0x5_0200 + offset, &record)?;
+        memory.put(base + 0x5_0200 + offset + 40, &[0xFF; 8])?;
     }
-    for (index, (lower, end)) in LIMITS_MHZ.into_iter().enumerate() {
+    for (index, (lower, end)) in (0_u32..).zip(LIMITS_MHZ) {
         let address = base + 0x5_0488 + 8 * index;
-        put(&mut image, address, &(lower * 1_000_000).to_le_bytes())?;
-        put(&mut image, address + 4, &(end * 1_000_000).to_le_bytes())?;
+        memory.put(address, &(lower * 1_000_000).to_le_bytes())?;
+        memory.put(address + 4, &(end * 1_000_000).to_le_bytes())?;
     }
-    put(&mut image, base + 0x5_04DA, &SEGMENT_BYTES)?;
-    put(&mut image, base + 0x5_0513, &[1])?;
-    Ok(image)
+    memory.put(base + 0x5_04DA, &SEGMENT_BYTES)?;
+    memory.put(base + 0x5_0513, &[1])?;
+    Ok(memory)
+}
+
+/// The VFO memory of the bench backup.
+fn bench_vfo() -> Result<VfoMemory, Box<dyn std::error::Error>> {
+    Ok(VfoMemory::read(&bench(Profile::PmOff)?, Profile::PmOff)?)
+}
+
+/// What `before` holds after `vfo` was stored in it.
+fn with(before: &Configuration, vfo: &VfoMemory) -> Result<Configuration, VfoError> {
+    let mut after = before.clone();
+    vfo.store(&mut after)?;
+    Ok(after)
 }
 
 /// `bytes` with `hz` as the receive frequency.
@@ -128,24 +132,21 @@ fn with_frequency(mut bytes: [u8; 40], hz: u32) -> [u8; 40] {
     bytes
 }
 
-fn slot(index: u8) -> Result<SlotIndex, Box<dyn std::error::Error>> {
-    Ok(SlotIndex::new(index)?)
-}
-
 #[test]
 fn vfo_bands_follow_the_stored_layout() -> TestResult {
     for (index, band) in (0_u8..).zip(VfoBand::ALL) {
         assert_eq!(band.index(), index);
         assert_eq!(VfoBand::from_index(index), Some(band));
         let offset = OFFSETS.get(usize::from(index)).ok_or("an offset")?;
-        assert_eq!(band.record_address(slot(0)?) as usize, 0x5_0200 + offset);
+        assert_eq!(band.record(Profile::PmOff).start(), 0x5_0200 + offset);
+        let limits = 0x5_0488 + 8 * u32::from(index);
         assert_eq!(
-            band.limits_address(slot(0)?) as usize,
-            0x5_0488 + 8 * usize::from(index)
+            band.limits(Profile::PmOff),
+            Region::new(limits, limits + 8)?
         );
         assert_eq!(
-            band.record_address(slot(1)?),
-            band.record_address(slot(0)?) + 8192
+            band.record(Profile::Pm1),
+            band.record(Profile::PmOff).offset_by(8192)?
         );
         assert_eq!(band.band(), if index < 4 { Band::A } else { Band::B });
     }
@@ -155,9 +156,34 @@ fn vfo_bands_follow_the_stored_layout() -> TestResult {
 }
 
 #[test]
-fn slot_zero_decodes_to_what_fo_reported() -> TestResult {
-    let image = MemoryImage::from_bytes(bench_image(0)?)?;
-    let memory = VfoMemory::read(&image, slot(0)?)?;
+fn a_vfo_memory_that_was_not_read_is_neither_read_nor_stored() -> TestResult {
+    let regions = VfoMemory::regions(Profile::Pm3);
+    let [vfo, setting] = regions.as_slice() else {
+        return Err("the VFO memory and a setting".into());
+    };
+    let bench = bench(Profile::Pm3)?;
+    let part = |region: &Region| -> Result<Configuration, Box<dyn std::error::Error>> {
+        let mut part = filled(&[*region], 0)?;
+        part.bytes_mut(*region)?
+            .copy_from_slice(bench.bytes(*region)?);
+        Ok(part)
+    };
+    let mut without_setting = part(vfo)?;
+    let missing = |region: &Region| VfoError::NotRead(NotRead { region: *region });
+    assert_eq!(
+        VfoMemory::read(&without_setting, Profile::Pm3),
+        Err(missing(setting))
+    );
+    let memory = VfoMemory::read(&bench, Profile::Pm3)?;
+    memory.store(&mut without_setting)?;
+    assert_eq!(memory.store(&mut part(setting)?), Err(missing(vfo)));
+    Ok(())
+}
+
+#[test]
+fn pm_offs_memory_decodes_to_what_fo_reported() -> TestResult {
+    let before = bench(Profile::PmOff)?;
+    let memory = VfoMemory::read(&before, Profile::PmOff)?;
     assert_eq!(memory.current(Band::A).cat_record()?.to_wire_fields(), FO_A);
     assert_eq!(memory.current(Band::B).cat_record()?.to_wire_fields(), FO_B);
     assert_eq!(memory.selected(Band::A), VfoBand::A144);
@@ -180,45 +206,32 @@ fn slot_zero_decodes_to_what_fo_reported() -> TestResult {
             (lower, end)
         );
     }
-    assert_eq!(memory.page_replacements(&image)?, []);
+    assert_eq!(with(&before, &memory)?, before);
     Ok(())
-}
-
-/// Image addresses whose bytes the replacements change.
-fn changed(replacements: &[PageReplacement]) -> BTreeSet<usize> {
-    replacements
-        .iter()
-        .flat_map(|replacement| {
-            let start = replacement.page().address().as_usize();
-            replacement
-                .expected()
-                .iter()
-                .zip(replacement.replacement())
-                .enumerate()
-                .filter(|(_, (before, after))| before != after)
-                .map(move |(offset, _)| start + offset)
-        })
-        .collect()
 }
 
 #[test]
 fn tuning_selects_the_vfo_band_and_writes_only_its_records() -> TestResult {
-    let image = MemoryImage::from_bytes(bench_image(0)?)?;
-    let mut memory = VfoMemory::read(&image, slot(0)?)?;
+    let before = bench(Profile::PmOff)?;
+    let mut memory = VfoMemory::read(&before, Profile::PmOff)?;
     let mut record = memory.current(Band::A).clone();
     record.receive_frequency = Frequency::new(446_100_000)?;
     assert_eq!(memory.tune(Band::A, record.clone())?, VfoBand::A430);
     assert_eq!(memory.selected(Band::A), VfoBand::A430);
     assert_eq!(memory.current(Band::A), &record);
     assert_eq!(memory.band(VfoBand::A430).record(), &record);
-    let addresses = changed(&memory.page_replacements(&image)?);
-    assert!(!addresses.is_empty());
-    let allowed = |address: &usize| {
-        (0x5_0100..0x5_0128).contains(address)
-            || *address == 0x5_0154
-            || (0x5_0290..0x5_02B8).contains(address)
-    };
-    assert!(addresses.iter().all(allowed), "{addresses:X?}");
+    let mut expected = before.clone();
+    expected.put(0x5_0100, &record.to_bytes())?;
+    expected.put(0x5_0154, &[3])?;
+    expected.put(0x5_0290, &record.to_bytes())?;
+    let after = with(&before, &memory)?;
+    assert_eq!(after, expected);
+    let pages: Vec<Address> = before
+        .replacements(&after)?
+        .iter()
+        .map(|replacement| replacement.page().address())
+        .collect();
+    assert_eq!(pages, [Address::new(0x5_0100)?, Address::new(0x5_0200)?]);
     let mut beyond = record;
     beyond.receive_frequency = Frequency::new(523_000_000)?;
     assert_eq!(
@@ -233,8 +246,7 @@ fn tuning_selects_the_vfo_band_and_writes_only_its_records() -> TestResult {
 
 #[test]
 fn a_band_record_edit_keeps_the_current_record_in_step() -> TestResult {
-    let image = MemoryImage::from_bytes(bench_image(0)?)?;
-    let mut memory = VfoMemory::read(&image, slot(0)?)?;
+    let mut memory = bench_vfo()?;
     let mut unselected = memory.band(VfoBand::B430).record().clone();
     unselected.receive_frequency = Frequency::new(441_000_000)?;
     memory.set_band_record(VfoBand::B430, unselected)?;
@@ -268,8 +280,8 @@ fn limits_stay_inside_their_band_and_around_stored_records() -> TestResult {
             })
         );
     }
-    let image = MemoryImage::from_bytes(bench_image(0)?)?;
-    let mut memory = VfoMemory::read(&image, slot(0)?)?;
+    let before = bench(Profile::PmOff)?;
+    let mut memory = VfoMemory::read(&before, Profile::PmOff)?;
     assert_eq!(
         memory.set_limits(VfoBand::A144, 146, 150),
         Err(VfoError::LimitsExcludeRecord {
@@ -280,32 +292,19 @@ fn limits_stay_inside_their_band_and_around_stored_records() -> TestResult {
     let limits = memory.band(VfoBand::A144).limits();
     assert!(limits.contains(Frequency::new(147_995_000)?));
     assert!(!limits.contains(Frequency::new(148_000_000)?));
-    let replacements = memory.page_replacements(&image)?;
-    let addresses = changed(&replacements);
-    assert!(
-        addresses
-            .iter()
-            .all(|address| (0x5_0490..0x5_0498).contains(address)),
-        "{addresses:X?}"
-    );
-    let [replacement] = replacements.as_slice() else {
-        return Err("one changed page".into());
-    };
-    let pair = replacement
-        .replacement()
-        .get(0x90..0x98)
-        .ok_or("the limit pair")?;
-    assert_eq!(pair.get(..4), Some(&144_000_000_u32.to_le_bytes()[..]));
-    assert_eq!(pair.get(4..), Some(&148_000_000_u32.to_le_bytes()[..]));
+    let mut expected = before.clone();
+    expected.put(0x5_0490, &144_000_000_u32.to_le_bytes())?;
+    expected.put(0x5_0494, &148_000_000_u32.to_le_bytes())?;
+    assert_eq!(with(&before, &memory)?, expected);
     Ok(())
 }
 
 #[test]
 fn malformed_selections_and_limits_are_refused() -> TestResult {
-    let mut crossed = bench_image(0)?;
-    put(&mut crossed, 0x5_0154, &[7])?;
+    let mut crossed = bench(Profile::PmOff)?;
+    crossed.put(0x5_0154, &[7])?;
     assert_eq!(
-        VfoMemory::read(&MemoryImage::from_bytes(crossed)?, slot(0)?),
+        VfoMemory::read(&crossed, Profile::PmOff),
         Err(VfoError::Selection {
             band: Band::A,
             index: 7
@@ -315,11 +314,11 @@ fn malformed_selections_and_limits_are_refused() -> TestResult {
         (108_500_000_u32, 136_000_000_u32),
         (100_000_000, 136_000_000),
     ] {
-        let mut odd = bench_image(0)?;
-        put(&mut odd, 0x5_0488, &lower.to_le_bytes())?;
-        put(&mut odd, 0x5_048C, &end.to_le_bytes())?;
+        let mut odd = bench(Profile::PmOff)?;
+        odd.put(0x5_0488, &lower.to_le_bytes())?;
+        odd.put(0x5_048C, &end.to_le_bytes())?;
         assert_eq!(
-            VfoMemory::read(&MemoryImage::from_bytes(odd)?, slot(0)?),
+            VfoMemory::read(&odd, Profile::PmOff),
             Err(VfoError::MalformedLimits {
                 band: VfoBand::A118,
                 lower,
@@ -331,17 +330,23 @@ fn malformed_selections_and_limits_are_refused() -> TestResult {
 }
 
 #[test]
-fn another_slot_reads_at_its_stride() -> TestResult {
-    let mut bytes = bench_image(2)?;
-    put(&mut bytes, 2 * 8192 + 0x5_0100, &record_at(146_520_000))?;
-    let image = MemoryImage::from_bytes(bytes)?;
-    let memory = VfoMemory::read(&image, slot(2)?)?;
-    assert_eq!(memory.slot(), slot(2)?);
+fn another_profile_reads_its_own_memory() -> TestResult {
+    let mut before = bench(Profile::Pm2)?;
+    before.put(2 * 8192 + 0x5_0100, &record_at(146_520_000))?;
+    let mut memory = VfoMemory::read(&before, Profile::Pm2)?;
+    assert_eq!(memory.profile(), Profile::Pm2);
     assert_eq!(
         memory.current(Band::A).receive_frequency.as_hz(),
         146_520_000
     );
-    assert!(VfoMemory::read(&image, slot(0)?).is_err());
+    assert!(
+        VfoMemory::read(&before, Profile::PmOff).is_err(),
+        "PM Off holds no records"
+    );
+    memory.set_limits(VfoBand::BUhf, 500, 523)?;
+    let mut expected = before.clone();
+    expected.put(2 * 8192 + 0x5_04D0, &500_000_000_u32.to_le_bytes())?;
+    assert_eq!(with(&before, &memory)?, expected);
     Ok(())
 }
 
@@ -360,9 +365,10 @@ fn band_b_step_segments_follow_the_stored_table() -> TestResult {
     assert_eq!(index(223_020_000)?, 6);
     assert_eq!(index(300_000_000)?, 7);
     assert_eq!(index(Frequency::MAX_HZ)?, 16);
-    assert_eq!(StepSegment::ALL[0].address(slot(0)?), 0x5_04DA);
-    assert_eq!(StepSegment::ALL[16].address(slot(1)?), 0x5_04FA + 8192);
-    let memory = VfoMemory::read(&MemoryImage::from_bytes(bench_image(0)?)?, slot(0)?)?;
+    let [first, .., last] = StepSegment::ALL;
+    assert_eq!(first.region(Profile::PmOff).start(), 0x5_04DA);
+    assert_eq!(last.region(Profile::Pm1).start(), 0x5_04FA + 8192);
+    let memory = bench_vfo()?;
     let steps: Vec<Option<StepSize>> = [0, 6, 7, 14]
         .map(|index| {
             StepSegment::ALL
@@ -387,7 +393,7 @@ fn band_b_step_segments_follow_the_stored_table() -> TestResult {
 /// read from the next standard backup, from the bench memory.
 #[test]
 fn frequency_tuning_reproduces_what_fq_stored() -> TestResult {
-    let memory = VfoMemory::read(&MemoryImage::from_bytes(bench_image(0)?)?, slot(0)?)?;
+    let memory = bench_vfo()?;
     let mut segment_step = with_frequency(CURRENT_B_BYTES, 300_000_000);
     segment_step[8] = 0x68;
     let cases = [
@@ -433,19 +439,27 @@ fn frequency_tuning_reproduces_what_fq_stored() -> TestResult {
 
 #[test]
 fn a_frequency_tune_writes_the_bytes_fq_changed() -> TestResult {
-    let image = MemoryImage::from_bytes(bench_image(0)?)?;
-    let mut memory = VfoMemory::read(&image, slot(0)?)?;
+    let before = bench(Profile::PmOff)?;
+    let mut memory = VfoMemory::read(&before, Profile::PmOff)?;
     assert_eq!(
         memory.tune_frequency(Band::B, frequency(446_000_000)?)?,
         VfoBand::B430
     );
     assert_eq!(memory.selected(Band::B), VfoBand::B430);
     assert_eq!(memory.band(VfoBand::B430).record(), memory.current(Band::B));
-    let radio: BTreeSet<usize> = (0x5_0128..=0x5_012E)
+    let after = with(&before, &memory)?;
+    let radio: Vec<u32> = (0x5_0128..=0x5_012E)
         .chain([0x5_0130, 0x5_0164])
         .chain(0x5_03C0..=0x5_03C2)
         .collect();
-    assert_eq!(changed(&memory.page_replacements(&image)?), radio);
+    let changed: Vec<u32> = before
+        .diff(&after)?
+        .pages()
+        .iter()
+        .flat_map(ChangedPage::changes)
+        .map(|byte| byte.address().as_u32())
+        .collect();
+    assert_eq!(changed, radio);
     Ok(())
 }
 
@@ -471,14 +485,14 @@ fn the_type_k_offset_plan_applies_only_where_the_radio_applies_it() -> TestResul
     ] {
         assert_eq!(shift(hz)?, expected, "{hz}");
     }
-    let mut bytes = bench_image(0)?;
-    put(&mut bytes, 0x5_0513, &[0])?;
-    let off = VfoMemory::read(&MemoryImage::from_bytes(bytes)?, slot(0)?)?;
+    let mut stored = bench(Profile::PmOff)?;
+    stored.put(0x5_0513, &[0])?;
+    let off = VfoMemory::read(&stored, Profile::PmOff)?;
     assert!(!off.auto_repeater_offset());
     let (_, kept) = off.frequency_record(Band::A, frequency(147_000_000)?)?;
     assert_eq!(kept.shift, ShiftDirection::Minus);
 
-    let mut memory = VfoMemory::read(&MemoryImage::from_bytes(bench_image(0)?)?, slot(0)?)?;
+    let mut memory = bench_vfo()?;
     let mut reversed = memory.current(Band::A).clone();
     reversed.reverse = true;
     assert_eq!(memory.tune(Band::A, reversed)?, VfoBand::A144);
@@ -495,7 +509,7 @@ fn the_type_k_offset_plan_applies_only_where_the_radio_applies_it() -> TestResul
 
 #[test]
 fn frequency_entry_rounds_down_to_the_receive_step() -> TestResult {
-    let memory = VfoMemory::read(&MemoryImage::from_bytes(bench_image(0)?)?, slot(0)?)?;
+    let memory = bench_vfo()?;
     for (band, hz, expected) in [
         (Band::A, 146_521_000, 146_520_000),
         (Band::B, 300_010_000, 300_000_000),
@@ -512,8 +526,8 @@ fn frequency_entry_rounds_down_to_the_receive_step() -> TestResult {
 /// tuned 223.0125 MHz with the 12.5 kHz step.
 #[test]
 fn a_band_b_step_is_remembered_for_its_segment() -> TestResult {
-    let image = MemoryImage::from_bytes(bench_image(0)?)?;
-    let mut memory = VfoMemory::read(&image, slot(0)?)?;
+    let before = bench(Profile::PmOff)?;
+    let mut memory = VfoMemory::read(&before, Profile::PmOff)?;
     let mut selected = memory.current(Band::B).clone();
     selected.receive_frequency = frequency(223_012_500)?;
     selected.receive_step = StepSize::Hz12500;
@@ -522,7 +536,10 @@ fn a_band_b_step_is_remembered_for_its_segment() -> TestResult {
         memory.segment_step(StepSegment::of(frequency(223_020_000)?)),
         Some(StepSize::Hz12500)
     );
-    assert!(changed(&memory.page_replacements(&image)?).contains(&0x5_04E6));
+    assert_eq!(
+        with(&before, &memory)?.stored(0x5_04E6, 2)?,
+        [StepSize::Hz12500.as_raw(), 0]
+    );
     assert_eq!(
         memory.tune_frequency(Band::B, frequency(300_000_000)?)?,
         VfoBand::B200And300

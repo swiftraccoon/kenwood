@@ -68,7 +68,7 @@ fn every_field_of_a_stored_repeater_decodes() -> TestResult {
             Some(GroupIndex::new(0)?)
         )
     );
-    assert_eq!((akihabara.previous(), akihabara.next()), (None, Some(1)));
+    assert_eq!(akihabara.links(), [None, Some(1)]);
 
     let buenos_aires = record(BUENOS_AIRES)?;
     assert_eq!(buenos_aires.frequency().hertz(), 434_950_000);
@@ -86,10 +86,7 @@ fn every_field_of_a_stored_repeater_decodes() -> TestResult {
             Some(GroupIndex::new(199)?)
         )
     );
-    assert_eq!(
-        (buenos_aires.previous(), buenos_aires.next()),
-        (Some(1409), Some(1411))
-    );
+    assert_eq!(buenos_aires.links(), [Some(1409), Some(1411)]);
 
     let ozondjisse = record(OZONDJISSE)?;
     assert_eq!(ozondjisse.name().to_string(), "Farm Ozondjisse");
@@ -269,6 +266,37 @@ fn each_setter_changes_only_its_own_bytes() -> TestResult {
         Some(edited),
         "an edited record decodes to itself"
     );
+    Ok(())
+}
+
+#[test]
+fn the_models_are_three_bits_of_byte_75() -> TestResult {
+    // The other bits of the byte are kept, whatever they are.
+    for others in [0xE0, 0x21] {
+        let mut stored = bytes(AKIHABARA)?;
+        set(&mut stored, 75, &[others])?;
+        let none = RepeaterRecord::from_bytes(stored)?.ok_or("a populated record")?;
+        assert_eq!(none.models(), RepeaterModels::default(), "{others:#04X}");
+        for ([th_d74a, th_d74e, th_d74], bits) in [
+            ([true, false, false], 0x08),
+            ([false, true, false], 0x04),
+            ([false, false, true], 0x02),
+            ([true, true, true], 0x0E),
+        ] {
+            let models = RepeaterModels {
+                th_d74a,
+                th_d74e,
+                th_d74,
+            };
+            let mut edited = none.clone();
+            edited.set_models(models);
+            set(&mut stored, 75, &[others | bits])?;
+            assert_eq!(edited.to_bytes(), stored, "{models:?}");
+            assert_eq!(edited.models(), models, "read back");
+            edited.set_models(RepeaterModels::default());
+            assert_eq!(edited, none, "{models:?} taken back");
+        }
+    }
     Ok(())
 }
 

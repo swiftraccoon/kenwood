@@ -1,71 +1,54 @@
-//! Transmit-capable CAT commands: PTT, APRS beacon, TNC mode, VOX and power.
-//!
-//! [`Radio::transmit`] keys the PTT band (the second [`BandControl`] field) on
-//! its current frequency, mode and power level, and the radio transmits until
-//! [`Radio::receive`], its time-out timer or power loss ends it.
-//! [`Radio::send_aprs_beacon`] transmits one APRS packet when the TNC is in
-//! APRS mode. [`Radio::set_tnc_mode`] with [`SelectableTncMode::Kiss`] hands
-//! the TNC to the interface Menu 984 selects, and [`Radio::set_vox`] lets
-//! microphone audio key the transmitter. [`Radio::power_off`] switches the
-//! radio off. The caller is responsible for the license conditions of every
-//! transmission.
-//!
-//! Every method except [`Radio::receive`] runs the [`super::WRITE_TARGETS`]
-//! gate before sending a byte. `receive` is also accepted after a CAT exchange
-//! failed, so an unanswered `TX` never leaves the transmitter unreleasable.
-//!
-//! [`BandControl`]: crate::types::BandControl
+//! Transmitting, the TNC, VOX, and switching the radio off.
 
 use std::time::Duration;
 
 use crate::error::{CommandName, Error, ProtocolError};
 use crate::protocol::cat::{Command, Response};
-use crate::types::{Band, SelectableTncMode, TncMode, TncState, VoxMode};
+use crate::types::{Band, SelectableTncMode, SelectableVoxMode, TncMode, TncState, VoxMode};
 use kenwood_transport::Transport;
 
 use super::{Radio, unexpected};
 
-/// Time [`Radio::set_vox`] waits after its readback before returning.
+/// How long [`Radio::set_vox`] waits before it returns.
 ///
-/// On firmware 1.02 a `VX` write sent immediately after the readback of the
-/// previous `VX` write was answered `N`, and one sent 89 ms after it was
-/// accepted.
+/// On firmware 1.02 the radio refuses a second change of VOX (`N`) that comes
+/// at once. One that came 89 ms later was taken.
 pub const VOX_SETTLE: Duration = Duration::from_millis(100);
 
 impl<T: Transport> Radio<T> {
-    /// Key the PTT band's transmitter (`TX`).
+    /// Begin to transmit (`TX`), on the PTT band with its frequency, mode and
+    /// power.
     ///
-    /// Returns after the radio answers `TX 1`, about 30 ms after the command
-    /// on firmware 1.02. The transmitter stays keyed until [`Self::receive`];
-    /// dropping this `Radio` does not release it. A timeout or a malformed
-    /// acknowledgement leaves the transmitter state unknown, and only
-    /// [`Self::receive`] is accepted afterwards.
+    /// [`Self::get_band_control`] says which band that is. The radio transmits
+    /// until [`Self::receive`], until its time-out timer ends the transmission, or
+    /// until it is switched off. It does not stop when this `Radio` is dropped or
+    /// the connection ends. Use [`Self::transmit_for`] or [`Self::transmit_until`],
+    /// which also end it.
+    ///
+    /// The person who runs the program is responsible for every transmission and
+    /// needs the license for it.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::UnsupportedWriteTarget`] before sending,
-    /// [`crate::ProtocolError::NotAvailable`] when the radio refuses to
-    /// transmit, and transport, timeout, parse or session-state errors.
+    /// After [`ProtocolError::NotAvailable`] or [`ProtocolError::Rejected`] the
+    /// radio does not transmit. After an [`Error::Timeout`] or a reply that cannot
+    /// be read, it may. Call [`Self::receive`] then, the one command that is still
+    /// sent. See also the [errors of every command](Self#errors).
     pub async fn transmit(&mut self) -> Result<(), Error> {
         self.require_write_target().await?;
         self.key().await
     }
 
-    /// Release the transmitter (`RX`).
+    /// End the transmission (`RX`).
     ///
-    /// Sends `RX` without the write-target gate, and also on a connection
-    /// whose last CAT exchange failed; a correlated reply makes that
-    /// connection ready again. A connection inside or uncertain about a
-    /// programming session refuses it.
+    /// It is sent to every radio, also when it is not transmitting and after a
+    /// command that failed. When the radio answers, the connection takes commands
+    /// again.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::McpError::RecoveryRequired`],
-    /// [`crate::McpError::SessionActive`] or
-    /// [`crate::McpError::ConnectionRetired`] before sending in those states,
-    /// [`crate::ProtocolError::Rejected`] or
-    /// [`crate::ProtocolError::NotAvailable`] for `?` or `N`, and transport,
-    /// timeout or parse errors.
+    /// Returns the [errors of every command](Self#errors). In programming mode, and
+    /// after it, nothing is sent.
     pub async fn receive(&mut self) -> Result<(), Error> {
         match self.release_command().await? {
             Response::ReceiveAck => Ok(()),
@@ -81,25 +64,21 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Key the transmitter, await `stop`, then release it.
+    /// Transmit until `stop` is ready.
     ///
-    /// `stop` is first polled after the radio acknowledges `TX`, so a future
-    /// that is already complete still keys the transmitter once. When the
-    /// radio refuses `TX`, `stop` is never polled and no `RX` is sent. When
-    /// the `TX` exchange fails after the command may have reached the radio
-    /// (a timeout, a transport failure or a malformed acknowledgement), `RX`
-    /// is sent at once and the `TX` error returns after the radio
-    /// acknowledges it. On firmware 1.02 the radio answers `RX` whether or not
-    /// it is transmitting. Await this future to completion: dropping it while
-    /// `stop` is pending leaves the transmitter keyed until [`Self::receive`].
+    /// `stop` can be any future, such as a time limit or a key that is pressed. It
+    /// is first asked after the radio has begun to transmit, and not at all when
+    /// the radio refuses to.
+    ///
+    /// If it is not certain whether the radio has begun, this ends the transmission
+    /// at once and returns the error. Await this to its end: when its future is
+    /// dropped, the radio goes on transmitting until [`Self::receive`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::ReleaseUnconfirmed`] when the radio does not
-    /// acknowledge an `RX` this method sent, the one error after which the
-    /// transmitter may still be keyed; otherwise the errors of
-    /// [`Self::transmit`], after which the transmitter is released or was
-    /// never keyed.
+    /// Returns [`Error::ReleaseUnconfirmed`] when the radio does not confirm the
+    /// end. This is the only error after which it may still transmit. The others
+    /// are those of [`Self::transmit`].
     pub async fn transmit_until(
         &mut self,
         stop: impl Future<Output = ()> + Send,
@@ -114,9 +93,24 @@ impl<T: Transport> Radio<T> {
         self.release(None).await
     }
 
-    /// Key the transmitter, wait `duration`, then release it.
+    /// Transmit for `duration`.
     ///
-    /// [`Self::transmit_until`] with a `duration` sleep as the stop.
+    /// ```rust,no_run
+    /// use std::time::Duration;
+    ///
+    /// use kenwood_tmd750::types::{Frequency, PowerLevel};
+    /// use kenwood_tmd750::{Error, Radio};
+    /// use kenwood_transport::Transport;
+    ///
+    /// async fn short_test<T: Transport>(radio: &mut Radio<T>) -> Result<(), Error> {
+    ///     let band = radio.get_band_control().await?.ptt;
+    ///     radio.set_power_level(band, PowerLevel::Low).await?;
+    ///     radio.set_frequency(band, Frequency::from_mhz_str("223.440")?).await?;
+    ///     radio.transmit_for(Duration::from_millis(250)).await
+    /// }
+    /// ```
+    ///
+    /// This is [`Self::transmit_until`] with a time.
     ///
     /// # Errors
     ///
@@ -127,15 +121,16 @@ impl<T: Transport> Radio<T> {
 
     /// Transmit one APRS beacon (`BE`).
     ///
-    /// The radio answers `BE` with the TNC in APRS mode and `N` with it off.
-    /// The packet carries the APRS My Callsign and the selected position
-    /// source, on the TNC data band's frequency.
+    /// It has the callsign of [`Self::set_aprs_callsign`] and the position that
+    /// [`Self::set_my_position_selection`] selects, and goes out on the data band
+    /// of the TNC.
+    ///
+    /// The radio refuses it ([`ProtocolError::NotAvailable`]) unless the TNC is in
+    /// APRS mode ([`Self::set_tnc_mode`]).
     ///
     /// # Errors
     ///
-    /// Returns [`Error::UnsupportedWriteTarget`] before sending,
-    /// [`crate::ProtocolError::NotAvailable`] when the TNC is not in APRS
-    /// mode, and transport, timeout, parse or session-state errors.
+    /// Returns the [errors of every command](Self#errors).
     pub async fn send_aprs_beacon(&mut self) -> Result<(), Error> {
         self.require_write_target().await?;
         self.query(Command::SendAprsBeacon, |response| {
@@ -144,24 +139,23 @@ impl<T: Transport> Radio<T> {
         .await
     }
 
-    /// Select the TNC mode and its data band (`TN mode,band`) with echo and
-    /// readback.
+    /// Turn the TNC off, or turn on APRS mode on `data_band` (`TN`).
     ///
-    /// [`SelectableTncMode::Aprs`] starts the radio's APRS application, which
-    /// transmits beacons by itself under the `Auto` and `SmartBeaconing`
-    /// [`crate::types::BeaconMethod`]s; set `Manual` first to transmit only
-    /// on [`Self::send_aprs_beacon`]. [`SelectableTncMode::Kiss`] hands the TNC
-    /// to the Menu 984 interface. On firmware 1.02 a `TN 2,band` sent over the
-    /// operation-panel USB endpoint, with Menu 984 selecting the main-unit USB
-    /// port, re-enumerated that endpoint before any reply, so the call returns
-    /// a transport error, and the TNC read off on the next connection.
+    /// The radio refuses it ([`ProtocolError::NotAvailable`]) while that band is in
+    /// DV or AM mode, and while it transmits.
+    ///
+    /// In APRS mode, the radio receives and transmits packets itself. With the
+    /// beacon methods Auto and `SmartBeaconing` it also transmits beacons by
+    /// itself. Call [`Self::set_beacon_method`] with
+    /// [`BeaconMethod::Manual`](crate::types::BeaconMethod::Manual) before, if it
+    /// is to transmit only on [`Self::send_aprs_beacon`].
+    ///
+    /// [`Self::enter_kiss`] turns on KISS mode, in which a program has the packets.
+    /// While another port of the radio is used for that, this ends it.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::UnsupportedWriteTarget`] before sending,
-    /// [`crate::ProtocolError::EchoMismatch`] or
-    /// [`crate::ProtocolError::ReadbackMismatch`], and transport, timeout,
-    /// parse, rejection or session-state errors.
+    /// Returns the [errors of every command](Self#errors).
     pub async fn set_tnc_mode(
         &mut self,
         mode: SelectableTncMode,
@@ -179,23 +173,20 @@ impl<T: Transport> Radio<T> {
         .await
     }
 
-    /// Switch VOX (`VX 0|1`) with echo and readback, then wait
-    /// [`VOX_SETTLE`].
+    /// Turn VOX off, or on for a microphone or for data (Menu 150, `VX`).
     ///
-    /// With VOX on, microphone audio above the VOX gain threshold keys the
-    /// transmitter.
+    /// While it is on, sound that is louder than the gain ([`Self::set_vox_gain`])
+    /// makes the radio transmit. [`SelectableVoxMode`] says from which inputs. This
+    /// returns after [`VOX_SETTLE`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::UnsupportedWriteTarget`] before sending,
-    /// [`crate::ProtocolError::EchoMismatch`] or
-    /// [`crate::ProtocolError::ReadbackMismatch`], and transport, timeout,
-    /// parse, rejection or session-state errors.
-    pub async fn set_vox(&mut self, enabled: bool) -> Result<(), Error> {
+    /// Returns the [errors of every command](Self#errors).
+    pub async fn set_vox(&mut self, mode: SelectableVoxMode) -> Result<(), Error> {
         self.apply(
-            Command::SetVox { enabled },
+            Command::SetVox { mode },
             Command::GetVox,
-            VoxMode::from(enabled),
+            VoxMode::from(mode),
             |response| match response {
                 Response::Vox(mode) => Some(*mode),
                 _ => None,
@@ -208,14 +199,12 @@ impl<T: Transport> Radio<T> {
 
     /// Switch the radio off (`PS 0`).
     ///
-    /// Returns after a `PS 0` reply. This command has not been sent to a
-    /// radio, so its reply and what follows on the connection are
-    /// unverified.
+    /// Firmware 1.02 does not take this command, so this returns
+    /// [`ProtocolError::Rejected`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::UnsupportedWriteTarget`] before sending and transport,
-    /// timeout, parse, rejection or session-state errors.
+    /// Returns the [errors of every command](Self#errors).
     pub async fn power_off(&mut self) -> Result<(), Error> {
         self.require_write_target().await?;
         self.query(Command::PowerOff, |response| {
@@ -224,16 +213,15 @@ impl<T: Transport> Radio<T> {
         .await
     }
 
-    /// Send `TX` and require `TX 1`, without the write-target gate.
+    /// Send `TX` without checking the radio first.
     async fn key(&mut self) -> Result<(), Error> {
         self.query(Command::Transmit, |response| {
-            matches!(response, Response::TransmitAck).then_some(())
+            matches!(response, Response::TransmitAck { .. }).then_some(())
         })
         .await
     }
 
-    /// Send `RX` after a `TX` that may have keyed the transmitter, where
-    /// `transmit` is the `TX` exchange's failure.
+    /// Send `RX` after a `TX`. `transmit` is what went wrong with that.
     async fn release(&mut self, transmit: Option<Error>) -> Result<(), Error> {
         match (self.receive().await, transmit) {
             (Ok(()), None) => Ok(()),
@@ -246,8 +234,8 @@ impl<T: Transport> Radio<T> {
     }
 }
 
-/// Whether `error`, from the `TX` exchange, shows that `TX` was never sent
-/// (a session-state refusal) or that the radio refused it with `?` or `N`.
+/// Whether `TX` was not sent or the radio refused it, so that it does not
+/// transmit.
 const fn refused(error: &Error) -> bool {
     matches!(
         error,
@@ -256,7 +244,7 @@ const fn refused(error: &Error) -> bool {
     )
 }
 
-/// The TNC state a `TN` reply carries.
+/// What a reply to `TN` says.
 pub(super) const fn tnc_reply(response: &Response) -> Option<TncState> {
     match response {
         Response::TncMode { mode, data_band } => Some(TncState {

@@ -1,21 +1,26 @@
-//! Radio identity: model, opaque radio type, and firmware.
+//! The model, the type and the firmware version that the radio reports.
+//!
+//! [`Identity`](crate::Identity) has all three, and
+//! [`Radio::identify`](crate::Radio::identify) reads them.
 
 use std::fmt;
 
+use checked_newtype::checked_string_traits;
+
 use crate::error::ValidationError;
 
-/// Radio model accepted by this crate.
+/// The model that the radio reports (`ID`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RadioModel {
-    /// Kenwood TM-D750 (every market variant answers `ID` with the same string).
+    /// The TM-D750.
     TmD750,
 }
 
 impl RadioModel {
-    /// Exact CAT `ID` payload for a TM-D750.
+    /// What a TM-D750 answers to `ID`.
     pub const TM_D750_ID: &str = "TM-D750";
 
-    /// The exact CAT model identity.
+    /// The name as the radio reports it.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -44,26 +49,22 @@ impl fmt::Display for RadioModel {
     }
 }
 
-/// Exact opaque payload returned by the CAT `TY` query.
+/// What the radio reports as its type (`TY`), such as `K,2,1` on a radio for
+/// North America.
 ///
-/// A stock North American TM-D750 running firmware 1.02 returns `K,2,1`.
-/// The meanings of its components are unknown. Other hardware variants may use
-/// a different graphic-ASCII shape, which is retained unchanged.
+/// The meaning of the parts is not known. Other radios may report a text of
+/// another form.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RadioType(String);
 
-string_traits!(RadioType, ValidationError);
+checked_string_traits!(RadioType, ValidationError);
 
 impl RadioType {
-    /// Retain a non-empty graphic-ASCII payload (`0x21..=0x7E`) exactly.
-    ///
-    /// Spaces, other whitespace, controls, and non-ASCII bytes are rejected;
-    /// no trimming, normalization, or component interpretation occurs.
+    /// Check a text: at least one character, all printable ASCII without spaces.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::InvalidRadioTypePayload`] for an empty value
-    /// or one containing a byte outside that range.
+    /// Returns [`ValidationError::InvalidRadioTypePayload`] for any other text.
     pub fn new(payload: &str) -> Result<Self, ValidationError> {
         Self::validate(payload)?;
         Ok(Self(payload.to_owned()))
@@ -79,39 +80,29 @@ impl RadioType {
         }
     }
 
-    /// The exact `TY` payload.
+    /// The text as the radio reports it.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-impl fmt::Display for RadioType {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-/// Exact, bounded token returned by the CAT `FV` command.
+/// The version of the firmware that the radio reports (`FV`), such as `1.02`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FirmwareIdentity(String);
 
-string_traits!(FirmwareIdentity, ValidationError);
+checked_string_traits!(FirmwareIdentity, ValidationError);
 
 impl FirmwareIdentity {
-    /// Maximum byte length of the field.
+    /// The greatest length.
     pub const MAX_LEN: usize = 8;
 
-    /// Validate and retain an exact `FV` payload.
-    ///
-    /// Requires one through [`Self::MAX_LEN`] graphic-ASCII bytes
-    /// (`0x21..=0x7E`). Spaces and all other whitespace are rejected, not trimmed.
+    /// Check a text: 1 to 8 printable ASCII characters without spaces.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::FirmwareIdentityLength`] for an empty or
-    /// overlong token and [`ValidationError::InvalidFirmwareIdentityByte`]
-    /// for a byte outside graphic ASCII.
+    /// Returns [`ValidationError::FirmwareIdentityLength`] for another length, and
+    /// [`ValidationError::InvalidFirmwareIdentityByte`] for another character.
     pub fn new(value: &str) -> Result<Self, ValidationError> {
         Self::validate(value)?;
         Ok(Self(value.to_owned()))
@@ -137,16 +128,10 @@ impl FirmwareIdentity {
         Ok(())
     }
 
-    /// The exact payload.
+    /// The text as the radio reports it.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-}
-
-impl fmt::Display for FirmwareIdentity {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
     }
 }
 

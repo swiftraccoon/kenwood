@@ -1,8 +1,10 @@
-//! Pure scalar input tests, with no radio access.
+//! The values that a program or a user gives for a menu field.
 
 use super::*;
-use crate::memory::{FieldDescriptor, MenuOption, menu_field};
-use kenwood_schema::{CodecError, CodecSpec, Endian, FieldCodec, StringEncoding};
+use crate::memory::{FieldDescriptor, menu_field};
+use kenwood_schema::{
+    ChoiceError, CodecError, CodecSpec, Endian, FieldCodec, MenuOption, StringEncoding,
+};
 
 type TestError = Box<dyn std::error::Error>;
 type TestResult = Result<(), TestError>;
@@ -260,8 +262,8 @@ fn real_enum_labels_match_public_text_only_without_trimming() -> TestResult {
     assert!(
         matches!(
             field.parse_value("3"),
-            Err(MenuValueError::Schema(SchemaError::DisallowedValue {
-                value: 3,
+            Err(MenuValueError::Schema(SchemaError::Choice {
+                source: ChoiceError::DisallowedValue { value: 3 },
                 ..
             }))
         ),
@@ -359,7 +361,10 @@ fn choice_domains_and_codec_bounds_are_both_required_after_parsing() -> TestResu
         assert!(
             matches!(
                 choices.parse_value(&value.to_string()),
-                Err(MenuValueError::Schema(SchemaError::DisallowedValue { .. }))
+                Err(MenuValueError::Schema(SchemaError::Choice {
+                    source: ChoiceError::DisallowedValue { .. },
+                    ..
+                }))
             ),
             "a value inside byte bounds but outside the allowed choices must fail"
         );
@@ -377,8 +382,8 @@ fn choice_domains_and_codec_bounds_are_both_required_after_parsing() -> TestResu
     assert!(
         matches!(
             intersected.parse_value("Other"),
-            Err(MenuValueError::Schema(SchemaError::DisallowedValue {
-                value: 3,
+            Err(MenuValueError::Schema(SchemaError::Choice {
+                source: ChoiceError::DisallowedValue { value: 3 },
                 ..
             }))
         ),
@@ -405,7 +410,10 @@ fn choice_domains_and_codec_bounds_are_both_required_after_parsing() -> TestResu
     assert!(
         matches!(
             incompatible.parse_value("true"),
-            Err(MenuValueError::Schema(SchemaError::TypeMismatch { .. }))
+            Err(MenuValueError::Schema(SchemaError::Choice {
+                source: ChoiceError::TypeMismatch { .. },
+                ..
+            }))
         ),
         "a boolean parser must not silently coerce a numeric choice-domain descriptor"
     );
@@ -639,9 +647,8 @@ fn parsed_masked_value_composes_with_existing_patch_planning_without_neighbor_ch
 {
     let field = field("radio.TxEqualizerFmNfm")?;
     let parsed = field.parse_value("on")?;
-    let slot = SlotIndex::new(0)?;
     let mut planner = PatchPlanner::new();
-    let _accepted = planner.set_menu(field, Some(slot), parsed.as_field_value())?;
+    let _accepted = planner.set_menu(field, Some(Profile::PmOff), parsed.as_field_value())?;
     let patches = planner.finish()?;
     assert_eq!(
         patches.len(),
@@ -651,8 +658,8 @@ fn parsed_masked_value_composes_with_existing_patch_planning_without_neighbor_ch
     let patch = patches.pages().first().ok_or("planned page")?;
     let mut page = vec![0xA5; patch.page().len()];
     patch.apply(&mut page)?;
-    let offset =
-        field.descriptor.address(Some(slot))?.as_usize() - patch.page().address().as_usize();
+    let offset = field.descriptor.address(Some(Profile::PmOff))?.as_usize()
+        - patch.page().address().as_usize();
     for (index, byte) in page.into_iter().enumerate() {
         assert_eq!(
             byte,

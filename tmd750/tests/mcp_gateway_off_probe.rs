@@ -1,8 +1,16 @@
 //! Fixed Gateway-Off probe guards, wire scope, cancellation, and retirement.
 
+use ax25_codec as _;
+use checked_newtype as _;
+use durable_file as _;
+use encoding_rs as _;
+use kenwood_card as _;
 use kenwood_schema as _;
+use kiss_link as _;
+use kiss_tnc as _;
 use mcp_d75_extract as _;
 use mmdvm as _;
+use nmea_codec as _;
 use proptest as _;
 use thiserror as _;
 use tokio_serial as _;
@@ -194,7 +202,7 @@ async fn gateway_off_probe_reads_exactly_two_fragments_and_retires_the_handle() 
     }
     assert_retired(&mut radio).await;
     let witness = radio.into_transport();
-    let [global, slot] = pages()?;
+    let [global, profile] = pages()?;
     assert_eq!(
         witness.mock.writes(),
         &[
@@ -205,7 +213,7 @@ async fn gateway_off_probe_reads_exactly_two_fragments_and_retires_the_handle() 
             ENTER.to_vec(),
             Header::read_request(global).to_vec(),
             vec![ACK],
-            Header::read_request(slot).to_vec(),
+            Header::read_request(profile).to_vec(),
             vec![ACK],
             vec![EXIT],
         ],
@@ -275,7 +283,7 @@ async fn another_radio_model_is_refused_before_any_remaining_preflight() {
 async fn terminal_and_unnamed_gateway_states_are_retained_but_never_enter_mcp() {
     for (reply, expected) in [
         (b"GW 2\r".as_slice(), DvGatewayMode::Terminal),
-        (b"GW 1\r".as_slice(), DvGatewayMode::from(1)),
+        (b"GW 1\r".as_slice(), DvGatewayMode::Direct),
         (b"GW 255\r".as_slice(), DvGatewayMode::from(255)),
     ] {
         let mut mock = MockTransport::new();
@@ -477,16 +485,16 @@ async fn second_fragment_failure_retains_only_the_first_acknowledged_fragment() 
     let mut mock = MockTransport::new();
     preflight(&mut mock);
     mock.expect(ENTER, b"0M\r");
-    let [global, slot] = pages()?;
+    let [global, profile] = pages()?;
     read(&mut mock, global, 0x33);
-    mock.expect(&Header::read_request(slot), b"W\0\0\0\0");
+    mock.expect(&Header::read_request(profile), b"W\0\0\0\0");
     let mut radio = Radio::new(Witness::new(mock));
     let report = radio.probe_mcp_gateway_off_until_exit(|| false).await;
     assert!(
         matches!(
             report.probe.outcome,
             McpProbeOutcome::Failed {
-                stage: McpProbeStage::SlotRead,
+                stage: McpProbeStage::ProfileRead,
                 ..
             }
         ),
@@ -502,7 +510,7 @@ async fn second_fragment_failure_retains_only_the_first_acknowledged_fragment() 
     let witness = radio.into_transport();
     assert_eq!(
         witness.mock.writes().last().map(Vec::as_slice),
-        Some(Header::read_request(slot).as_slice()),
+        Some(Header::read_request(profile).as_slice()),
         "uncertain second read permits no ACK, exit, or CAT"
     );
     assert_no_memory_write(&witness.mock);

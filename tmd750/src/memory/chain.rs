@@ -1,47 +1,46 @@
-//! The slot tables the repeater, hotspot and D-STAR callsign lists share:
-//! each populated slot stores the slot numbers of the previous and next
-//! entries in display order, and two stored slot numbers, little-endian,
-//! name the chain's first and last entries; `FFFF` names no slot.
+//! The order that the repeater, hotspot and D-STAR callsign lists keep: each
+//! entry stores the slots of the entries before and after it, and two more
+//! numbers name the slots of the first and the last entry.
 
-use crate::memory::MemoryImage;
-use crate::radio::programming::PageReplacement;
-use crate::types::{Address, PAGE_SIZE, Page};
+/// The stored number that names no slot.
+const NO_LINK: u16 = 0xFFFF;
 
-/// The stored link or end that names no slot.
-pub(crate) const NO_LINK: u16 = 0xFFFF;
-
-/// A populated slot's links.
+/// An entry with its links: the slots of the entries before and after it.
+///
+/// They are there only while an entry is read or stored. A list keeps its
+/// entries in their order, without links.
 pub(crate) trait Linked {
-    /// The previous and the next entry's slot numbers.
+    /// The links.
     fn links(&self) -> [Option<u16>; 2];
+    /// Change the links.
+    fn set_links(&mut self, links: [Option<u16>; 2]);
 }
 
-/// How a stored chain fails to cover its table's populated slots.
+/// Why the links do not lead through every entry of a list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChainFault {
-    /// The chain reaches an empty slot, a slot outside the table, a slot it
-    /// already passed, or an entry whose previous link names another slot.
+    /// They lead to an empty slot, to no slot of the list, to an entry a second
+    /// time, or to one whose link back names another slot.
     Broken {
-        /// The slot number the chain reached.
+        /// The slot that they lead to.
         index: u16,
     },
-    /// The chain ends other than at the stored last slot.
+    /// They end at another entry than the stored last one.
     EndsMismatch {
-        /// The slot number of the chain's last entry.
+        /// The slot where they end.
         chain: Option<u16>,
-        /// The stored last slot number.
+        /// The stored slot.
         stored: Option<u16>,
     },
-    /// A populated slot the chain never reaches.
+    /// They miss an entry.
     Unchained {
-        /// The slot number.
+        /// Its slot.
         index: u16,
     },
 }
 
-/// Follow the chain from the stored first slot through `slots`, taking each
-/// entry it reaches, and require it to end at the stored last slot and to
-/// reach every populated slot.
+/// Take the entries out of their slots in the order of their links, from the
+/// stored first one to the stored last one, and take the links off them.
 pub(crate) fn follow<R: Linked>(
     mut slots: Vec<Option<R>>,
     [first, last]: [Option<u16>; 2],
@@ -50,7 +49,7 @@ pub(crate) fn follow<R: Linked>(
     let mut previous = None;
     let mut cursor = first;
     while let Some(index) = cursor {
-        let entry = slots
+        let mut entry = slots
             .get_mut(usize::from(index))
             .and_then(Option::take)
             .ok_or(ChainFault::Broken { index })?;
@@ -60,6 +59,7 @@ pub(crate) fn follow<R: Linked>(
         }
         previous = Some(index);
         cursor = next;
+        entry.set_links([None, None]);
         entries.push((index, entry));
     }
     if previous != last {
@@ -76,74 +76,32 @@ pub(crate) fn follow<R: Linked>(
     Ok(entries)
 }
 
-/// The stored first and last slot numbers at `address`.
-pub(crate) fn stored_ends(image: &MemoryImage, address: u32) -> [Option<u16>; 2] {
-    let mut raw = [0xFF; 4];
-    put_from(&mut raw, image, address);
-    let [first_low, first_high, last_low, last_high] = raw;
-    [[first_low, first_high], [last_low, last_high]]
-        .map(|end| Some(u16::from_le_bytes(end)).filter(|&value| value != NO_LINK))
+/// The links of each entry of a list whose entries lie in the slots `order`.
+pub(crate) fn links(order: &[u16]) -> impl Iterator<Item = [Option<u16>; 2]> {
+    let slot = |position: usize| order.get(position).copied();
+    (0..order.len()).map(move |position| {
+        let before = position.checked_sub(1).and_then(slot);
+        [before, slot(position + 1)]
+    })
 }
 
-/// The stored form of the first and last slot numbers.
-pub(crate) fn ends_bytes(first: Option<u16>, last: Option<u16>) -> [u8; 4] {
-    let [first_low, first_high] = first.unwrap_or(NO_LINK).to_le_bytes();
-    let [last_low, last_high] = last.unwrap_or(NO_LINK).to_le_bytes();
-    [first_low, first_high, last_low, last_high]
+/// The slots of the first and the last of the entries in the slots `order`.
+pub(crate) fn ends(order: &[u16]) -> [Option<u16>; 2] {
+    [order.first(), order.last()].map(Option::<&u16>::copied)
 }
 
-/// The `N` bytes of `image` from `address`; bytes past the image read `FF`.
-pub(crate) fn stored_field<const N: usize>(image: &MemoryImage, address: u32) -> [u8; N] {
-    let mut field = [0xFF; N];
-    put_from(&mut field, image, address);
-    field
+/// Two slots from their stored form: the links of an entry or the ends of a
+/// list.
+pub(crate) fn pair_from(stored: [u8; 4]) -> [Option<u16>; 2] {
+    let [first_low, first_high, second_low, second_high] = stored;
+    [[first_low, first_high], [second_low, second_high]]
+        .map(|slot| Some(u16::from_le_bytes(slot)).filter(|&slot| slot != NO_LINK))
 }
 
-/// `length` bytes of `image` from `start`.
-pub(crate) fn stored_bytes(image: &MemoryImage, start: u32, length: u32) -> Vec<u8> {
-    let begin = start as usize;
-    image
-        .as_bytes()
-        .get(begin..begin + length as usize)
-        .unwrap_or_default()
-        .to_vec()
-}
-
-/// Copy `value` into `buffer` at `offset`.
-pub(crate) fn put(buffer: &mut [u8], offset: u32, value: &[u8]) {
-    for (destination, source) in buffer.iter_mut().skip(offset as usize).zip(value) {
-        *destination = *source;
-    }
-}
-
-/// The writes of the 256-byte pages from `start` whose bytes in `updated`
-/// differ from `image`'s.
-pub(crate) fn changed_pages(
-    image: &MemoryImage,
-    start: u32,
-    updated: &[u8],
-) -> Result<Vec<PageReplacement>, crate::Error> {
-    let mut replacements = Vec::new();
-    for (page_address, replacement) in (start..).step_by(PAGE_SIZE).zip(updated.chunks(PAGE_SIZE)) {
-        let begin = page_address as usize;
-        let expected = image
-            .as_bytes()
-            .get(begin..begin + replacement.len())
-            .unwrap_or_default();
-        if expected != replacement {
-            let page = Page::new(Address::new(page_address)?, replacement.len())?;
-            replacements.push(PageReplacement::new(page, expected, replacement)?);
-        }
-    }
-    Ok(replacements)
-}
-
-/// Fill `buffer` from `image` at `address`, leaving bytes past the image.
-fn put_from(buffer: &mut [u8], image: &MemoryImage, address: u32) {
-    for (destination, source) in buffer
-        .iter_mut()
-        .zip(image.as_bytes().iter().skip(address as usize))
-    {
-        *destination = *source;
-    }
+/// The stored form of two slots.
+pub(crate) fn pair_bytes(slots: [Option<u16>; 2]) -> [u8; 4] {
+    let [first, second] = slots.map(|slot| slot.unwrap_or(NO_LINK).to_le_bytes());
+    let [first_low, first_high] = first;
+    let [second_low, second_high] = second;
+    [first_low, first_high, second_low, second_high]
 }

@@ -1,7 +1,6 @@
-//! Parsers for the comma-separated fields of CAT replies.
+//! Reading the values of a reply.
 //!
-//! Every helper names the command and field in its error so a malformed
-//! reply is attributable without the raw line.
+//! The error of each function names the command and the value.
 
 use crate::error::{CommandName, ProtocolError, ReplyField, ReplyFieldError};
 use crate::types::Band;
@@ -18,8 +17,7 @@ pub(crate) fn field_error(
     }
 }
 
-/// Split a payload into exactly `COUNT` comma-separated fields, keeping
-/// empty fields.
+/// Split `payload` at its commas into `COUNT` values, which may be empty.
 pub(crate) fn split_exact<const COUNT: usize>(
     payload: &str,
     command: CommandName,
@@ -43,7 +41,7 @@ pub(crate) fn split_exact<const COUNT: usize>(
     }
 }
 
-/// Parse a canonical unsigned decimal (no sign, no leading zeros except `0`).
+/// Read a number without a sign and without leading zeros.
 pub(crate) fn decimal_u8(
     value: &str,
     command: CommandName,
@@ -65,8 +63,7 @@ pub(crate) fn decimal_u8(
     }
 }
 
-/// Parse an unsigned decimal of exactly `WIDTH` digits, leading zeros
-/// included.
+/// Read a number of `WIDTH` digits, with its leading zeros.
 pub(crate) fn fixed_decimal_u8<const WIDTH: usize>(
     value: &str,
     command: CommandName,
@@ -87,7 +84,7 @@ pub(crate) fn fixed_decimal_u8<const WIDTH: usize>(
         .map_err(|error| field_error(command, field, error))
 }
 
-/// Parse a one-digit `0` or `1` flag.
+/// Read a flag, `0` or `1`.
 pub(crate) fn boolean(
     value: &str,
     command: CommandName,
@@ -106,7 +103,7 @@ pub(crate) fn boolean(
     }
 }
 
-/// Parse a one-digit band index.
+/// Read a band, `0` or `1`.
 pub(crate) fn band(value: &str, command: CommandName) -> Result<Band, ProtocolError> {
     let raw = decimal_u8(value, command, ReplyField::Band)?;
     Band::try_from(raw).map_err(|error| field_error(command, ReplyField::Band, error))

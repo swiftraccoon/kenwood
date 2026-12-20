@@ -2,8 +2,16 @@
 //!
 //! This compares two committed artifacts; no radio is involved.
 
+use ax25_codec as _;
+use checked_newtype as _;
+use durable_file as _;
+use encoding_rs as _;
+use kenwood_card as _;
 use kenwood_transport as _;
+use kiss_link as _;
+use kiss_tnc as _;
 use mmdvm as _;
+use nmea_codec as _;
 use proptest as _;
 use thiserror as _;
 use tokio as _;
@@ -15,10 +23,10 @@ use std::collections::BTreeMap;
 use kenwood_schema::{CodecSpec, Endian, FieldCodec, StringEncoding};
 use kenwood_tmd750::MenuAssignment;
 use kenwood_tmd750::memory::{
-    MCP_D750_MENU_FIELDS, MCP_D750_PROGRAM_VERSION, MCP_D750_SCHEMA_VERSION, MCP_D750_SLOT_COUNT,
+    MCP_D750_MENU_FIELDS, MCP_D750_PROGRAM_VERSION, MCP_D750_SCHEMA_VERSION,
     MCP_D750_SOURCE_SHA256, MenuField, MenuFieldId,
 };
-use kenwood_tmd750::types::{IMAGE_LENGTH, SlotIndex};
+use kenwood_tmd750::types::{IMAGE_LENGTH, PROFILE_STRIDE, Profile};
 use mcp_d75_extract::{
     Address, Codec, Domain, EnumOption, FieldCategory, Manifest, Menu, RecordEntry, Role,
     StorageTransform, TextEncoding, TransformKind, ValueType,
@@ -281,21 +289,17 @@ fn assert_field(name: &str, field: &MenuField, expected: &Expected<'_>) -> TestR
         expected.offset,
         "{name} base"
     );
-    let terms: Vec<(&str, u64)> = field
-        .descriptor
-        .terms
-        .iter()
-        .map(|term| (term.dimension, u64::from(term.stride)))
-        .collect();
-    let expected_terms: Vec<(&str, u64)> = expected
+    let terms: Vec<(&str, u64)> = expected
         .address
         .terms
         .iter()
         .map(|term| (term.dimension.as_str(), term.stride))
         .collect();
+    let stride = field.descriptor.stride.map(u64::from);
     assert_eq!(
-        terms, expected_terms,
-        "{name} complete ordered address terms"
+        terms,
+        stride.map_or_else(Vec::new, |stride| vec![("pm_slot", stride)]),
+        "{name} distance between profiles"
     );
     assert_eq!(
         field.descriptor.codec,
@@ -334,27 +338,40 @@ fn assert_field(name: &str, field: &MenuField, expected: &Expected<'_>) -> TestR
 }
 
 #[test]
-fn every_registered_codec_and_slot_address_passes_structural_validation() -> TestResult {
+fn every_registered_field_lies_inside_the_image_in_every_profile() {
     for field in MCP_D750_MENU_FIELDS {
         let descriptor = &field.descriptor;
-        if descriptor.is_per_slot() {
-            for index in 0..MCP_D750_SLOT_COUNT {
-                let address = descriptor.address(Some(SlotIndex::new(index)?));
-                assert!(
-                    address.is_ok(),
-                    "registered field {} in slot {index} must remain structurally valid: {address:?}",
-                    descriptor.name
-                );
-            }
+        let profiles: &[Option<Profile>] = if descriptor.is_per_profile() {
+            &Profile::ALL.map(Some)
         } else {
-            let address = descriptor.address(None);
+            &[None]
+        };
+        for profile in profiles.iter().copied() {
+            let address = descriptor.address(profile);
             assert!(
                 address.is_ok(),
-                "registered global field {} must remain structurally valid: {address:?}",
+                "{} in {profile:?}: {address:?}",
                 descriptor.name
             );
         }
     }
+}
+
+#[test]
+fn the_profiles_are_those_of_the_manifest() -> TestResult {
+    let manifest = manifest()?;
+    let profiles = manifest
+        .dimensions()
+        .iter()
+        .find(|dimension| dimension.name == "pm_slot")
+        .ok_or("the manifest has no profiles")?;
+    assert_eq!(profiles.count, u64::try_from(Profile::ALL.len())?);
+    let menu = profiles
+        .anchors
+        .iter()
+        .find(|anchor| anchor.property == "OffsetProgrammableMemoryAddress")
+        .ok_or("the manifest does not say how far the profiles are apart")?;
+    assert_eq!(menu.stride, u64::from(PROFILE_STRIDE));
     Ok(())
 }
 
@@ -428,10 +445,10 @@ fn every_field_id_names_its_own_registry_entry_in_order() -> TestResult {
         "keys match exactly"
     );
     let assignment =
-        MenuAssignment::for_field(MenuFieldId::RADIO_BEEP, Some(SlotIndex::new(0)?), "off")?;
+        MenuAssignment::for_field(MenuFieldId::RADIO_BEEP, Some(Profile::PmOff), "off")?;
     assert_eq!(
         assignment,
-        MenuAssignment::new("radio.Beep", Some(SlotIndex::new(0)?), "off")?
+        MenuAssignment::new("radio.Beep", Some(Profile::PmOff), "off")?
     );
     Ok(())
 }

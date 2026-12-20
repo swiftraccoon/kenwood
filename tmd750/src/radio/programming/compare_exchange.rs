@@ -1,6 +1,6 @@
-//! Complete-page optimistic comparison before any batch write.
+//! Writing pages that still hold what they are expected to hold.
 
-use std::io;
+use std::{fmt, io};
 
 use super::{McpSession, Progress};
 use crate::error::{Error, McpError, McpWriteOperation};
@@ -13,27 +13,37 @@ use kenwood_transport::Transport;
 #[cfg(test)]
 mod tests;
 
-/// Immutable expected and desired bytes for one canonical writable page.
+/// New bytes for one page, and the bytes that the page has to hold until then.
 ///
-/// A canonical page is one complete unit in the existing writable-region walk,
-/// including its short fragments. Construction checks shape and scope only; the
-/// firmware gate is enforced by the session that writes the page.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// [`McpSession::compare_exchange_pages`] writes them. `Debug` shows no byte of
+/// the page, which can hold a password.
+#[derive(Clone, PartialEq, Eq)]
 pub struct PageReplacement {
     page: Page,
     expected: Vec<u8>,
     replacement: Vec<u8>,
 }
 
+impl fmt::Debug for PageReplacement {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PageReplacement")
+            .field("page", &self.page)
+            .finish_non_exhaustive()
+    }
+}
+
 impl PageReplacement {
-    /// Validate and own the complete expected and replacement page images.
+    /// Replace `expected` by `replacement` in `page`.
     ///
-    /// Equal images are admitted as a read-only comparison, not a forced write.
+    /// When both are equal, the page is compared and not written.
     ///
     /// # Errors
     ///
-    /// Rejects protected ranges, noncanonical fragments, and either byte array
-    /// whose length differs from the canonical page length.
+    /// Returns [`McpError::PageNotWritable`] outside [`regions::writable_regions`],
+    /// [`McpError::NonCanonicalPage`] for a page that
+    /// [`regions::writable_page_for`] does not return, and
+    /// [`McpError::ReplacementLength`] when the bytes do not fill the page.
     pub fn new(page: Page, expected: &[u8], replacement: &[u8]) -> Result<Self, McpError> {
         validate_page(page, expected.len(), replacement.len())?;
         Ok(Self {
@@ -43,43 +53,41 @@ impl PageReplacement {
         })
     }
 
-    /// The exact canonical transfer unit.
+    /// The page.
     #[must_use]
     pub const fn page(&self) -> Page {
         self.page
     }
 
-    /// Immutable complete before-image required by the fresh comparison.
+    /// The bytes that the page has to hold for it to be written.
     #[must_use]
     pub fn expected(&self) -> &[u8] {
         &self.expected
     }
 
-    /// Immutable complete bytes to write and immediately verify.
+    /// The new bytes.
     #[must_use]
     pub fn replacement(&self) -> &[u8] {
         &self.replacement
     }
 
-    /// Whether the replacement equals the expected bytes, so the page is
-    /// compared but never written and `before_write` is not called.
+    /// Whether the new bytes are the old ones, so that the page is compared only.
     #[must_use]
     pub fn is_noop(&self) -> bool {
         self.expected == self.replacement
     }
 }
 
-/// Successful results for this invocation, not the session's earlier writes.
+/// What one call has compared and written, in the order of its pages.
 ///
-/// All vectors preserve the caller's order and cover only this invocation;
-/// [`McpSession::journal`] holds the whole session's write state.
+/// [`McpSession::journal`] has what the whole session has written.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpCompareExchangeReport {
-    /// Every page whose fresh bytes matched its complete before-image.
+    /// Pages that held the expected bytes.
     pub compared_pages: Vec<Page>,
-    /// Changed pages acknowledged and immediately read back byte-for-byte.
+    /// Pages that were written and read back.
     pub verified_pages: Vec<Page>,
-    /// Equal expected/replacement pages compared without any W command.
+    /// Pages that were compared only, because their new bytes are the old ones.
     pub unchanged_pages: Vec<Page>,
 }
 
@@ -140,46 +148,41 @@ fn validate_disjoint(pages: &[Page]) -> Result<(), McpError> {
 }
 
 impl<T: Transport> McpSession<'_, T> {
-    /// Compare every complete before-image, then write only changed pages.
+    /// Write pages, if all of them still hold the expected bytes.
     ///
-    /// Session state, the [`crate::radio::WRITE_TARGETS`] gate, all page
-    /// shapes, and duplicate/overlapping ranges are checked before page I/O.
-    /// No PM, Gateway or format guard is applied: those belong to
-    /// [`MenuUpdatePlan`] and [`TerminalPlan`]. Every expected
-    /// page, including no-ops, must then match a fresh acknowledged read before
-    /// the first write. Comparison stops at the first mismatch; no rebase or
-    /// merge is performed. This is a host-side optimistic check, not a
-    /// firmware-atomic multi-page transaction or a lock against other actors.
+    /// It reads all pages and compares them. If one differs, nothing is written.
+    /// Then it takes the pages that change one after the other: it calls
+    /// `before_write`, writes the page and reads it back. `progress` is called
+    /// after each page.
     ///
-    /// Immediately before each changed page, `before_write` must write and
-    /// synchronize a journal record of the intent, including both complete
-    /// images. The callback is not called for no-ops. Its successful return precedes marking the session journal
-    /// possibly written, a single complete W frame/ACK, and whole-page immediate
-    /// readback. A new dispatch invalidates any earlier verification entry for
-    /// that same page.
+    /// Save the old bytes in `before_write`, in a file that is synchronized with
+    /// the disk; [`PageReplacement`] has them. When it returns an error, the page
+    /// is not written. The radio waits while `before_write` and `progress` run, so
+    /// they have to return well within
+    /// [`SESSION_IDLE_LIMIT`](crate::radio::SESSION_IDLE_LIMIT). After a longer
+    /// pause a page is read before the next is written.
     ///
-    /// Progress counts completed replacements (verified writes or compared
-    /// no-ops), in input order, after the entire preflight has succeeded. Empty
-    /// batches emit no progress or page traffic but still enforce the
-    /// write-target gate. The returned report contains only this batch's
-    /// successful work;
-    /// [`Self::journal`] retains the entire session's write state.
+    /// This does not look at what the pages mean. [`MenuUpdatePlan`] and
+    /// [`TerminalPlan`] also check the format of the memory, the PM profile in use
+    /// and DV Gateway Mode.
     ///
-    /// No rollback, retry, exit, fresh connection, or CAT query is performed.
-    /// Complete comparison/callback failures leave an exit-safe boundary;
-    /// incomplete exchanges block further protocol I/O. Await the future to
-    /// completion; dropping it during an exchange can leave recovery required.
-    /// Retain the journal before consuming the session with
-    /// [`Self::exit`], then close/drop the original transport.
+    /// After an error the pages that are written already keep their new bytes;
+    /// [`Self::journal`] lists them.
     ///
     /// # Errors
     ///
-    /// Returns session-state errors, [`Error::UnsupportedWriteTarget`], or
-    /// batch-validation errors before any page traffic. Comparison, callback,
-    /// write, and readback failures are wrapped in [`McpError::Interrupted`]
-    /// with the current session journal counts and original typed cause. A
-    /// later failure may follow earlier successful writes; no error path
-    /// restores them.
+    /// Returns [`Error::UnsupportedWriteTarget`],
+    /// [`McpError::DuplicateReplacement`] or [`McpError::OverlappingReplacements`]
+    /// before anything is sent. Every later error is a [`McpError::Interrupted`]
+    /// with the cause:
+    ///
+    /// - [`McpError::CompareMismatch`]: a page holds other bytes than expected.
+    ///   Nothing was written.
+    /// - [`McpError::IntentJournal`]: `before_write` returned an error.
+    /// - [`McpError::VerifyMismatch`]: a page holds other bytes than were written.
+    ///
+    /// After these three, end the session with [`Self::exit`]. After any other
+    /// cause it has ended.
     pub async fn compare_exchange_pages(
         &mut self,
         replacements: &[PageReplacement],
@@ -192,27 +195,17 @@ impl<T: Transport> McpSession<'_, T> {
             .await
     }
 
-    /// Apply one immutable, format-checked ordinary menu update.
+    /// Write a [`MenuUpdatePlan`], as [`Self::compare_exchange_pages`] does.
     ///
-    /// The plan is restricted to registered scalar fields with known value
-    /// domains and an ordinary settings lifecycle. It contains complete source
-    /// pages plus unchanged format, active-PM, and Gateway-Off guards. The
-    /// session identity must equal the plan's complete identity before page I/O;
-    /// every guarded page must still match before the first W. Only changed
-    /// pages invoke `before_write` and require immediate whole-page readback.
-    ///
-    /// Scope: registered scalar fields with an ordinary lifecycle only. This
-    /// path cannot change Gateway mode, routing, or automatic-transmission
-    /// settings, and is not firmware-atomic. The caller synchronizes its
-    /// captures, exits, closes the transport, verifies on a fresh connection
-    /// and runs any recovery.
+    /// The radio must have the identity that the plan was made for. The plan also
+    /// has pages that it does not change. They are compared too, so nothing is
+    /// written when the memory has another format, another PM profile is in use, or
+    /// DV Gateway Mode is on.
     ///
     /// # Errors
     ///
-    /// Returns identity disagreement before page traffic, or the same typed
-    /// comparison, intent, transport, and readback failures as
-    /// [`Self::compare_exchange_pages`]. Earlier writes remain in the session
-    /// journal if a later page fails; no retry or automatic rollback occurs.
+    /// Returns [`MenuUpdateError`] for another identity, before anything is sent,
+    /// and the errors of [`Self::compare_exchange_pages`].
     pub async fn compare_exchange_menu_update(
         &mut self,
         plan: &MenuUpdatePlan,
@@ -231,28 +224,17 @@ impl<T: Transport> McpSession<'_, T> {
             .await?)
     }
 
-    /// Apply one immutable Terminal plan through the shared guarded page engine.
+    /// Write a [`TerminalPlan`], as [`Self::compare_exchange_pages`] does.
     ///
-    /// The session identity must match the exact plan identity before page I/O.
-    /// Every complete expected page, including unchanged format, active-PM, and
-    /// routing guards, is freshly compared before any W. Changed pages alone
-    /// invoke the `before_write` journal callback, then receive one W/ACK and
-    /// immediate whole-page readback. Reversal has exactly the same comparisons;
-    /// its synthetic expected images are not accepted as prior observations.
-    ///
-    /// Performs no rollback, retry, automatic exit, reconnect, CAT query, or
-    /// modem operation. The caller chooses whether to enter MCP while
-    /// Gateway is active, synchronizes the journal, selects the connection roles
-    /// and runs final verification: retain the journal, await a safe
-    /// [`Self::exit`], then close and drop the original handle before opening a
-    /// fresh connection.
+    /// The radio must have the identity that the plan was made for. The plan also
+    /// has pages that it does not change: those with the memory format, the PM
+    /// profile in use and the settings of USB and of the gateway. They are compared
+    /// too.
     ///
     /// # Errors
     ///
-    /// Returns session-state or identity errors before page traffic. Comparison,
-    /// callback, transport, and readback failures preserve the shared engine's
-    /// typed cause and its journal. An incomplete exchange blocks further
-    /// protocol I/O, and no failure path restores earlier pages.
+    /// Returns [`TerminalPlanError`] for another identity, before anything is sent,
+    /// and the errors of [`Self::compare_exchange_pages`].
     pub async fn compare_exchange_terminal(
         &mut self,
         plan: &TerminalPlan,
@@ -271,8 +253,7 @@ impl<T: Transport> McpSession<'_, T> {
             .await?)
     }
 
-    /// Share shape, comparison, dispatch, and journal semantics after the
-    /// caller's session and identity checks.
+    /// Write pages, after the caller has checked the session and the radio.
     async fn compare_exchange_admitted(
         &mut self,
         replacements: &[PageReplacement],

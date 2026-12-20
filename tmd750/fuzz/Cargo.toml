@@ -151,6 +151,6 @@ test = false
 [[bin]]
 bench = false
 doc = false
-name = "nmea_parse"
-path = "fuzz_targets/nmea_parse.rs"
+name = "startup_picture_from_bmp"
+path = "fuzz_targets/startup_picture_from_bmp.rs"
 test = false

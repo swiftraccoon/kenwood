@@ -1,0 +1,223 @@
+use super::*;
+use crate::file::{D750Layout, UnreadFill};
+use crate::protocol::mcp::regions::menu_regions;
+use crate::settings::fixture::{factory, stored};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+/// The memory of `settings`, with `bytes` written at `address`.
+fn with_bytes(settings: &Settings, address: u32, bytes: &[u8]) -> Result<Configuration, NotRead> {
+    let mut memory = settings.configuration().clone();
+    memory.put(address, bytes)?;
+    Ok(memory)
+}
+
+#[test]
+fn a_new_radio_holds_the_factory_defaults() -> TestResult {
+    let settings = factory()?;
+    assert_eq!(settings.active_profile(), Profile::PmOff);
+    for setting in Setting::ALL {
+        if let Some(default) = setting.factory_default() {
+            for profile in Profile::ALL {
+                let value = settings.get_in(*setting, profile);
+                // The unit of a distance or a speed depends on Menu 970, so the
+                // default leaves it out.
+                assert!(
+                    value == default || value.as_str().starts_with(&format!("{default} ")),
+                    "{setting} in {profile} is {value:?}"
+                );
+                assert!(value.is_recognized(), "{setting} in {profile}");
+            }
+        }
+    }
+    assert_eq!(settings.iter().count(), Setting::ALL.len());
+    assert!(
+        settings
+            .iter()
+            .any(|(setting, value)| setting == Setting::BeepVolume && value == "Level 5"),
+        "the list holds each setting with its value"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_profile_other_than_the_one_in_use_is_read_by_name() -> TestResult {
+    let settings = factory()?;
+    let changes = [
+        Setting::ActiveProfile.to("PM2")?,
+        Setting::BeepVolume.to("Level 2")?.in_profile(Profile::Pm2),
+        Setting::BeepVolume.to("Level 7")?.in_profile(Profile::Pm5),
+    ];
+    let settings = Settings::new(stored(settings.configuration(), &changes)?)?;
+    assert_eq!(settings.active_profile(), Profile::Pm2);
+    assert_eq!(settings.get(Setting::ActiveProfile), "PM2");
+    assert_eq!(settings.get(Setting::BeepVolume), "Level 2");
+    let every = Profile::ALL.map(|profile| settings.get_in(Setting::BeepVolume, profile));
+    assert_eq!(
+        every.each_ref().map(Value::as_str),
+        [
+            "Level 5", "Level 5", "Level 2", "Level 5", "Level 5", "Level 7"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn the_pages_are_those_that_hold_settings() -> TestResult {
+    let pages = Settings::pages();
+    assert!(
+        pages
+            .iter()
+            .zip(pages.iter().skip(1))
+            .all(|(page, next)| page.end() <= next.address().as_u32()),
+        "in address order, none twice"
+    );
+    let schedule: Vec<Page> = menu_regions().into_iter().flat_map(Region::pages).collect();
+    assert!(
+        pages.iter().all(|page| schedule.contains(page)),
+        "a standard backup holds every page"
+    );
+    let settings = factory()?;
+    let held = settings.configuration().pages();
+    let only: Vec<(Page, Vec<u8>)> = held
+        .filter(|(page, _)| pages.contains(page))
+        .map(|(page, bytes)| (page, bytes.to_vec()))
+        .collect();
+    assert_eq!(only.len(), pages.len(), "each is a page of the schedule");
+    let from_these = Settings::new(Configuration::from_pages(
+        settings.identity().clone(),
+        only.clone(),
+    )?)?;
+    assert_eq!(from_these.differences(&settings), []);
+    for missing in 0..only.len() {
+        let mut rest = only.clone();
+        let (page, _) = rest.remove(missing);
+        let incomplete = Settings::new(Configuration::from_pages(
+            settings.identity().clone(),
+            rest,
+        )?);
+        assert_eq!(
+            incomplete.map(|settings| settings.active_profile()),
+            Err(SettingsError::NotRead(NotRead {
+                region: page.region()
+            })),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn memory_with_an_unknown_layout_or_profile_is_refused() -> TestResult {
+    let settings = factory()?;
+    let layout = Settings::new(with_bytes(&settings, MEMORY_FORMAT.start(), &[1])?);
+    assert_eq!(
+        layout.map_err(|error| error.to_string()).map(|_| ()),
+        Err("the memory has layout 1; this library knows layout 0".to_owned())
+    );
+    let profile = Settings::new(with_bytes(&settings, 0x4_F009, &[6])?);
+    assert_eq!(
+        profile.map_err(|error| error.to_string()).map(|_| ()),
+        Err("the profile in use is stored as 6; PM Off and PM1 to PM5 are 0 to 5".to_owned())
+    );
+    Ok(())
+}
+
+#[test]
+fn stored_values_without_a_name_are_shown_as_they_are() -> TestResult {
+    let settings = factory()?;
+    let at = |setting: Setting| {
+        setting
+            .spec()
+            .kind
+            .fields()
+            .first()
+            .map(|field| place(field, Profile::PmOff).start())
+            .ok_or("every setting has a field")
+    };
+    let volume = Settings::new(with_bytes(&settings, at(Setting::BeepVolume)?, &[200])?)?;
+    let value = volume.get(Setting::BeepVolume);
+    assert_eq!(
+        (value.as_str(), value.is_recognized()),
+        ("unknown (200)", false)
+    );
+    let message = at(Setting::PowerOnMessage)?;
+    let odd = Settings::new(with_bytes(&settings, message, b"A\x81B\xFFC")?)?;
+    let value = odd.get(Setting::PowerOnMessage);
+    assert_eq!(
+        (value.as_str(), value.is_recognized()),
+        ("A\u{FFFD}B", false)
+    );
+    let erased = Settings::new(with_bytes(&settings, message, &[0xFF; 16])?)?;
+    assert_eq!(erased.get(Setting::PowerOnMessage), "");
+    Ok(())
+}
+
+#[test]
+fn differences_are_those_of_what_is_stored() -> TestResult {
+    let settings = factory()?;
+    let changes = [
+        Setting::SpeedDistanceUnits.to("km/h, km")?,
+        Setting::AprsPositionLimit.to(100)?.in_profile(Profile::Pm1),
+        Setting::RepeaterId.to("N0CALL")?,
+    ];
+    let later = Settings::new(stored(settings.configuration(), &changes)?)?;
+    let differences: Vec<String> = settings
+        .differences(&later)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        differences,
+        [
+            "Repeater ID: \"\" -> \"N0CALL\"",
+            "Menu 550 APRS Position Limit in PM1: Off -> 100 mile",
+            "Menu 970 Speed, Distance Units: mi/h, mile -> km/h, km",
+        ]
+    );
+    assert_eq!(settings.differences(&settings), []);
+    Ok(())
+}
+
+#[test]
+fn a_saved_file_holds_the_same_settings() -> TestResult {
+    let settings = factory()?;
+    for layout in [D750Layout::Program, D750Layout::Radio] {
+        let file =
+            D750File::from_configuration(settings.configuration(), layout, UnreadFill::Erased)?;
+        let read = Settings::from_d750(&file.to_bytes())?;
+        assert_eq!(settings.differences(&read), []);
+    }
+    let error = Settings::from_d750(b"no such file");
+    assert!(
+        matches!(error, Err(SettingsError::File(_))),
+        "{:?}",
+        error.map(|settings| settings.active_profile())
+    );
+    Ok(())
+}
+
+#[test]
+fn a_callsign_set_at_the_radio_is_shown_with_its_ssid() -> TestResult {
+    // The radio keeps the SSID apart from a callsign of fewer than six
+    // characters; a program may have stored both in one piece.
+    for stored in [b"K9ABC\0-15", b"K9ABC-15\0"] {
+        let settings = Settings::new(with_bytes(&factory()?, 0x5_2700, stored)?)?;
+        assert_eq!(
+            settings.get_in(Setting::AprsMyCallsign, Profile::Pm1),
+            "K9ABC-15"
+        );
+        let same = Setting::AprsMyCallsign.to("k9abc-15")?;
+        let plan = settings.plan([same.in_profile(Profile::Pm1)])?;
+        assert!(plan.changed().is_empty(), "{:?}", plan.changed());
+        let other = Setting::AprsMyCallsign.to("W1AW-9")?;
+        let plan = settings.plan([other.in_profile(Profile::Pm1)])?;
+        let [written] = plan.replacements() else {
+            return Err("one page".into());
+        };
+        assert_eq!(
+            written.replacement().get(..9),
+            Some(b"W1AW\0\0-9\0".as_slice())
+        );
+    }
+    Ok(())
+}

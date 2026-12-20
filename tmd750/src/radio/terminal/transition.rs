@@ -1,11 +1,9 @@
-//! Bounded MMDVM acquisition on the modem link after the Terminal pages are
-//! written.
+//! Waiting until the radio answers as a modem.
 //!
-//! Nothing here enters programming mode, sends CAT, changes modem
-//! configuration or selects an endpoint: the [`ModemHost`] opens and reopens
-//! the exact link its owner chose. A complete `GET_VERSION` reply proves the
-//! current connection's wire protocol, not the radio identity or the stored
-//! Gateway setting.
+//! After the settings of [`terminal`](super) are written, the radio starts
+//! again, which can end the connection. [`acquire_modem`] opens it again and
+//! asks for the version of the modem until the radio answers. It sends nothing
+//! else.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,69 +19,61 @@ use crate::radio::readiness::{CLOSE_BUDGET, CloseFailure, close_within};
 #[cfg(test)]
 mod tests;
 
-/// Total window for acquiring MMDVM framing after the Terminal update, from
-/// the first silent wait to the last probe. Host policy sized from
-/// observation, not a firmware bound.
+/// How long [`acquire_modem`] tries to reach the modem.
 pub const WINDOW: Duration = Duration::from_secs(90);
-/// Silent wait before each probe inside [`WINDOW`].
+/// How long it waits before each question.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(3);
-/// Budget for one `GET_VERSION` request and its complete reply.
+/// How long one question and its answer may take.
 pub const VERSION_BUDGET: Duration = Duration::from_secs(2);
 
-/// Host operations on the modem link: open, reopen, wait, retire.
+/// Opens and closes the modem connection.
 ///
-/// The host resolves the link once in [`Self::open`] and reopens exactly that
-/// link in [`Self::reopen`]; the library never substitutes another address,
-/// channel or path. Every connection the host returns is handed back through
-/// [`Self::retire`], whose result must cover the connection and any
-/// host-owned release work.
+/// [`Self::open`] chooses the port or the Bluetooth device, and
+/// [`Self::reopen`] opens the same one again. Every connection comes back
+/// through [`Self::retire`].
 pub trait ModemHost {
-    /// Connection the host returns; the library sends only MMDVM frames on it
-    /// after Terminal entry, or CAT and MCP while Gateway is still Off.
+    /// The connection. While DV Gateway Mode is off, commands and programming mode
+    /// run on it, and afterwards the protocol of the modem.
     type Connection: Transport;
 
-    /// Open the modem link, resolving its service if needed. Sends nothing.
+    /// Open the connection. Send nothing on it.
     ///
     /// # Errors
     ///
-    /// Returns a [`ModemOpenFailure`] whose `released` flag says whether the
-    /// host still holds a connection from the attempt.
+    /// Return a [`ModemOpenFailure`] that says whether the connection is closed.
     fn open(
         &mut self,
         cancelled: &AtomicBool,
     ) -> impl Future<Output = Result<Self::Connection, ModemOpenFailure>> + Send;
 
-    /// Reopen the link [`Self::open`] established, completing before
-    /// `deadline`.
+    /// Open the same connection again, before `deadline`.
     ///
-    /// In-flight work is joined before returning, including on cancellation
-    /// or expiry. A connection completed after `deadline` is closed by the
-    /// host and reported as a failure.
+    /// Do not return while an attempt is still under way, also when `cancelled` is
+    /// set. Close a connection that is ready only after `deadline`, and return an
+    /// error for it.
     ///
     /// # Errors
     ///
-    /// Returns a [`ModemOpenFailure`] whose `retry_allowed` flag says whether
-    /// another attempt may run inside the window.
+    /// Return a [`ModemOpenFailure`] that says whether another attempt makes sense.
     fn reopen(
         &mut self,
         deadline: Instant,
         cancelled: &AtomicBool,
     ) -> impl Future<Output = Result<Self::Connection, ModemOpenFailure>> + Send;
 
-    /// Wait `duration` without sending anything on the link.
+    /// Wait for `duration`. Send nothing meanwhile.
     fn wait(&mut self, duration: Duration) -> impl Future<Output = ()> + Send {
         tokio::time::sleep(duration)
     }
 
-    /// Close and drop `connection`, then finish any host-owned release work.
+    /// Close `connection`, and release what the host keeps for it.
     ///
-    /// The default closes within [`CLOSE_BUDGET`] and drops the connection.
-    /// The call is never cancelled, and a failure prevents a further reopen.
+    /// This closes it within [`CLOSE_BUDGET`] and drops it, unless the host does
+    /// something else. It is always awaited to its end.
     ///
     /// # Errors
     ///
-    /// Returns the close timeout, the transport's close failure, or the host's
-    /// release failure; the connection is dropped in every case.
+    /// After an error the connection is not opened again.
     fn retire(
         &mut self,
         connection: Self::Connection,
@@ -92,33 +82,28 @@ pub trait ModemHost {
     }
 }
 
-/// A failed modem open or reopen.
+/// Why the modem connection could not be opened.
 #[derive(Debug, thiserror::Error)]
 #[error("{source}")]
 pub struct ModemOpenFailure {
-    /// Why the open failed.
+    /// The cause.
     #[source]
     pub source: Box<dyn std::error::Error + Send + Sync>,
-    /// Whether another attempt may run inside the transition window. False
-    /// after an interruption, a release failure, or a stage that does not
-    /// recover by retrying.
+    /// Whether another attempt makes sense. Not after a stop by the user, and not
+    /// when the connection could not be closed.
     pub retry_allowed: bool,
-    /// Whether the host holds no connection from this attempt; a connection
-    /// that arrived after the failure was decided must have been closed.
+    /// Whether nothing is open any more, also no connection that came too late.
     pub released: bool,
 }
 
-/// A connection on which a complete MMDVM `GET_VERSION` exchange succeeded.
-///
-/// Only [`Self::probe`] constructs this type, so the wrapped transport is the
-/// connection that answered.
+/// A connection on which the radio has answered as an MMDVM modem.
 #[derive(Debug)]
 pub struct ProvenModem<T> {
     transport: T,
     version: VersionResponse,
 }
 
-/// A failed version probe retaining the exact connection for explicit retirement.
+/// A connection on which the radio did not answer as a modem.
 #[derive(Debug)]
 pub struct ModemProbeFailure<T> {
     transport: T,
@@ -126,13 +111,13 @@ pub struct ModemProbeFailure<T> {
 }
 
 impl<T> ModemProbeFailure<T> {
-    /// The version-probe failure.
+    /// What went wrong.
     #[must_use]
     pub const fn error(&self) -> &ProbeError {
         &self.error
     }
 
-    /// Recover the connection and its probe failure without additional I/O.
+    /// Take back the connection, to close it.
     #[must_use]
     pub fn into_parts(self) -> (T, ProbeError) {
         (self.transport, self.error)
@@ -152,16 +137,13 @@ impl<T: std::fmt::Debug> std::error::Error for ModemProbeFailure<T> {
 }
 
 impl<T: Transport> ProvenModem<T> {
-    /// Send one `GET_VERSION` on `transport` and require a complete reply
-    /// within `budget`.
-    ///
-    /// No CAT is sent. On failure the same transport is returned with the
-    /// error, for the caller to close.
+    /// Ask for the version of the modem (`GET_VERSION`) and wait for the answer up
+    /// to `budget`.
     ///
     /// # Errors
     ///
-    /// Returns [`ModemProbeFailure`] with the transport and [`ProbeError`]: an expired budget, a
-    /// transport failure, or a reply that is not a complete version frame.
+    /// Returns a [`ModemProbeFailure`] with the connection when no complete answer
+    /// comes in time or the connection fails.
     pub async fn probe(mut transport: T, budget: Duration) -> Result<Self, ModemProbeFailure<T>> {
         match mmdvm::probe::probe_version(&mut transport, budget).await {
             Ok(version) => Ok(Self { transport, version }),
@@ -169,50 +151,49 @@ impl<T: Transport> ProvenModem<T> {
         }
     }
 
-    /// Take back the transport, for example to start the modem runtime on it
-    /// or to close it.
+    /// Take the connection, to run the modem on it with [`mmdvm`] or to close it.
     #[must_use]
     pub fn into_transport(self) -> T {
         self.transport
     }
 
-    /// Borrow the proved transport.
+    /// The connection.
     #[must_use]
     pub const fn transport(&self) -> &T {
         &self.transport
     }
 
-    /// The version reply that proved the framing.
+    /// What the modem answered.
     #[must_use]
     pub const fn version(&self) -> &VersionResponse {
         &self.version
     }
 }
 
-/// Which operation began a transition step.
+/// How an attempt began.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TransitionStep {
-    /// A `GET_VERSION` probe on a held connection.
+    /// With a question on an open connection.
     #[default]
     Probe,
-    /// A reopen with no connection held.
+    /// With opening the connection again.
     Reopen,
 }
 
-/// What one probe or reopen step observed, recorded whether or not it failed.
+/// One attempt to reach the modem.
 #[derive(Debug, Default)]
 pub struct TransitionAttempt {
-    /// Attempt number, starting at 1.
+    /// Its number, from 1.
     pub number: usize,
-    /// Operation that began the step.
+    /// How it began.
     pub step: TransitionStep,
-    /// Why the probe failed, when a probe ran.
+    /// Why the question was not answered.
     pub probe_error: Option<ProbeError>,
-    /// Why the failed connection was not confirmed closed.
+    /// Why the connection could not be closed after that.
     pub retirement_error: Option<CloseFailure>,
-    /// Why the reopen after a failed probe, or the reopen step, failed.
+    /// Why the connection could not be opened again.
     pub reopen_error: Option<ModemOpenFailure>,
-    /// Whether the probe read a complete version frame.
+    /// Whether the radio answered as a modem.
     pub version_proved: bool,
 }
 
@@ -228,7 +209,7 @@ impl TransitionAttempt {
         }
     }
 
-    /// Whether the reopen failed in a way that permits no further attempt.
+    /// Whether no further attempt makes sense.
     #[must_use]
     pub fn reopen_refused(&self) -> bool {
         self.reopen_error
@@ -237,37 +218,38 @@ impl TransitionAttempt {
     }
 }
 
-/// Why the transition stopped without a proved connection.
+/// Why the modem was not reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum TransitionError {
-    /// The supplied acquisition duration cannot form an absolute deadline.
+    /// The time to try is too long for the clock of this computer.
     #[error("MMDVM transition window cannot be represented as an absolute deadline")]
     UnrepresentableWindow,
-    /// Cancellation was requested at a step boundary.
+    /// The caller stopped it.
     #[error("MMDVM transition cancelled")]
     Cancelled,
-    /// [`WINDOW`] elapsed before a complete version frame.
+    /// The time is over.
     #[error("MMDVM transition window expired")]
     WindowExpired,
-    /// A failed connection was not confirmed closed, so no reopen followed.
+    /// A connection could not be closed, so it was not opened again.
     #[error("MMDVM transition stopped because the previous connection did not close cleanly")]
     RetirementFailed,
-    /// The host refused another reopen; the last attempt holds its failure.
+    /// The host says that no further attempt makes sense. The last attempt has the
+    /// reason.
     #[error("the modem host refused another reopen")]
     ReopenRefused,
 }
 
-/// The proved connection, if one was obtained, plus every attempt made.
+/// What [`acquire_modem`] has done.
 #[derive(Debug)]
 pub struct TransitionReport<T> {
-    /// The connection that answered `GET_VERSION`, when one did.
+    /// The modem connection.
     pub proof: Option<ProvenModem<T>>,
-    /// Every probe and reopen step, in order.
+    /// Every attempt, in order.
     pub attempts: Vec<TransitionAttempt>,
-    /// Why no proved connection is returned.
+    /// Why there is no modem connection.
     pub error: Option<TransitionError>,
-    /// Why a connection still held at the end was not confirmed closed.
+    /// Why the last connection could not be closed.
     pub cleanup_error: Option<CloseFailure>,
 }
 
@@ -281,8 +263,7 @@ impl<T> TransitionReport<T> {
         }
     }
 
-    /// Whether every connection this transition held was confirmed closed or
-    /// is the returned proof.
+    /// Whether every connection other than `proof` is closed.
     #[must_use]
     pub fn released(&self) -> bool {
         self.cleanup_error.is_none()
@@ -296,15 +277,15 @@ impl<T> TransitionReport<T> {
     }
 }
 
-/// Probe for complete MMDVM framing within [`WINDOW`], reopening as needed.
+/// Wait until the radio answers as a modem, for at most [`WINDOW`].
 ///
-/// `initial` is the connection retained after the acknowledged MCP exit, or
-/// `None` when it was already closed. Every step begins with a silent
-/// [`POLL_INTERVAL`] wait. A failed probe hands its connection to
-/// [`ModemHost::retire`] before the link is reopened, and any connection still
-/// held at cancellation or expiry is retired too. [`WINDOW`] bounds new
-/// acquisition work only: joined reopen work and the close budget can extend
-/// the total time before this returns.
+/// `initial` is the connection over which the settings were written, if it is
+/// still open. Each attempt waits for [`POLL_INTERVAL`] and asks for the
+/// version of the modem. When no answer comes, it closes the connection with
+/// [`ModemHost::retire`] and opens it again.
+///
+/// After [`WINDOW`] nothing new is begun, but this returns only when an attempt
+/// that is under way has ended and the connection is closed.
 pub async fn acquire_modem<M: ModemHost>(
     host: &mut M,
     initial: Option<M::Connection>,
@@ -313,7 +294,7 @@ pub async fn acquire_modem<M: ModemHost>(
     acquire_modem_within(host, initial, cancelled, WINDOW).await
 }
 
-/// [`acquire_modem`] with an explicit window instead of [`WINDOW`].
+/// [`acquire_modem`] with another time than [`WINDOW`].
 pub async fn acquire_modem_within<M: ModemHost>(
     host: &mut M,
     initial: Option<M::Connection>,
@@ -382,17 +363,17 @@ pub async fn acquire_modem_within<M: ModemHost>(
     report
 }
 
-/// Result of one probe step.
+/// What came of one question.
 enum ProbeStep<T> {
-    /// The connection answered `GET_VERSION`.
+    /// The radio answered as a modem.
     Proved(ProvenModem<T>),
-    /// The probe failed; the connection was retired and possibly reopened.
+    /// It did not. This is the connection that was opened again, if there is one.
     Continue(Option<T>),
-    /// The probe failed and no further step may run.
+    /// It did not, and no further attempt makes sense.
     Stopped(TransitionError),
 }
 
-/// Probe `transport`; on failure retire it and reopen the link at once.
+/// Ask once. Without an answer, close the connection and open it again.
 async fn probe_step<M: ModemHost>(
     host: &mut M,
     transport: M::Connection,
@@ -445,7 +426,7 @@ async fn reopen<M: ModemHost>(
     }
 }
 
-/// Wait one poll interval, bounded by the deadline and by cancellation.
+/// Wait for [`POLL_INTERVAL`], but not beyond `deadline` or a stop.
 async fn wait<M: ModemHost>(
     host: &mut M,
     deadline: Instant,
@@ -462,7 +443,7 @@ async fn wait<M: ModemHost>(
     stop_reason(deadline, cancelled).map_or(Ok(()), Err)
 }
 
-/// Resolve once `cancelled` is set, polling every 10 ms.
+/// Return when `cancelled` is set, which is looked at every 10 ms.
 async fn cancellation(cancelled: &AtomicBool) {
     while !cancelled.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(10)).await;

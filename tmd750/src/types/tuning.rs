@@ -1,25 +1,22 @@
-//! Tuning mode, repeater shift, memory addresses and band roles.
-//!
-//! Wire domains were established on firmware 1.02 by writing every value and
-//! reading it back; a value is named only where the radio's own replies or the
-//! User Manual identify it.
+//! VFO, memory and CALL mode, the addresses of memory channels, and the roles
+//! of the two bands.
 
 use std::fmt;
+
+use checked_newtype::{checked_integer_traits, forward_formats};
 
 use crate::error::{SettingName, ValidationError};
 use crate::types::Band;
 
-/// A regular memory-channel number from 0 through 999.
+/// The number of a regular memory channel, 0 to 999.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RegularChannel(u16);
 
-integer_formats!(RegularChannel, get);
-
 impl RegularChannel {
-    /// Highest regular memory-channel number.
+    /// The highest number.
     pub const MAX: u16 = 999;
 
-    /// Check a regular memory-channel number.
+    /// Check a number.
     ///
     /// # Errors
     ///
@@ -36,43 +33,25 @@ impl RegularChannel {
         }
     }
 
-    /// The zero-based channel number.
+    /// The number.
     #[must_use]
     pub const fn get(self) -> u16 {
         self.0
     }
 }
 
-impl TryFrom<u16> for RegularChannel {
-    type Error = ValidationError;
-    fn try_from(value: u16) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
+checked_integer_traits!(RegularChannel, u16, get, ValidationError);
+forward_formats!(RegularChannel, get: Display);
 
-impl From<RegularChannel> for u16 {
-    fn from(value: RegularChannel) -> Self {
-        value.get()
-    }
-}
-
-impl fmt::Display for RegularChannel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-/// A program-scan lower/upper pair index from 0 through 49.
+/// The number of a pair of memory channels for the program scan, 0 to 49.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProgramScanIndex(u8);
 
-integer_formats!(ProgramScanIndex, get);
-
 impl ProgramScanIndex {
-    /// Highest program-scan pair index.
+    /// The highest number.
     pub const MAX: u8 = 49;
 
-    /// Check a program-scan pair index.
+    /// Check a number.
     ///
     /// # Errors
     ///
@@ -89,50 +68,44 @@ impl ProgramScanIndex {
         }
     }
 
-    /// The zero-based program-scan pair index.
+    /// The number.
     #[must_use]
     pub const fn get(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for ProgramScanIndex {
-    type Error = ValidationError;
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
+checked_integer_traits!(ProgramScanIndex, u8, get, ValidationError);
+forward_formats!(ProgramScanIndex, get: Display);
 
-impl From<ProgramScanIndex> for u8 {
-    fn from(value: ProgramScanIndex) -> Self {
-        value.get()
-    }
-}
-
-impl fmt::Display for ProgramScanIndex {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-/// Tuning mode selected and reported by `VM`.
-///
-/// `VM band,3` selects the D-STAR repeater list: the band then reports the
-/// listed repeater's frequency and offset and `MD` reports DR.
+/// Where a band takes its frequency from (`VM`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TuningMode {
-    /// VFO (`0`).
+    /// From its VFO (`0`).
     Vfo = 0,
-    /// Memory channel (`1`); `MR` reports the selected channel.
+    /// From a memory channel (`1`).
+    /// [`Radio::get_current_channel`](crate::Radio::get_current_channel) says
+    /// which.
     Memory = 1,
-    /// CALL channel (`2`).
+    /// From a CALL channel (`2`).
+    ///
+    /// There are six, one for FM and one for DV in each of the ranges VHF, 220 MHz
+    /// and UHF. The band takes the one for the range and the mode that it had
+    /// before.
+    ///
+    /// [`Radio::get_channel_record`](crate::Radio::get_channel_record) reads it.
+    /// The radio refuses to change the mode or the record meanwhile. A CALL channel
+    /// is changed in programming mode, with [`memory`](crate::memory).
     Call = 2,
-    /// DR, the D-STAR repeater list (`3`).
+    /// From the D-STAR repeater list (`3`).
+    ///
+    /// The band has the frequency and the offset of the selected repeater, and its
+    /// mode is [`OperatingMode::Dr`](crate::types::OperatingMode::Dr).
     DStarRepeater = 3,
 }
 
 impl TuningMode {
-    /// The wire value.
+    /// The number that the command carries.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self as u8
@@ -168,24 +141,19 @@ impl fmt::Display for TuningMode {
     }
 }
 
-/// Direction of the repeater offset in a channel record.
-///
-/// `0` was read on simplex settings and `2` on the 145.190 MHz and
-/// 448.375 MHz repeater settings, both in ranges the User Manual's Auto
-/// Repeater Offset table assigns a negative offset; `1` is the remaining
-/// direction and has not been read from the radio.
+/// On which side of the receive frequency a channel with an offset transmits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShiftDirection {
-    /// Transmit on the receive frequency (`0`).
+    /// On the receive frequency itself (`0`).
     Simplex = 0,
-    /// Transmit above the receive frequency (`1`).
+    /// Above it (`1`).
     Plus = 1,
-    /// Transmit below the receive frequency (`2`).
+    /// Below it (`2`).
     Minus = 2,
 }
 
 impl ShiftDirection {
-    /// The wire value.
+    /// The number that a command carries.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self as u8
@@ -219,36 +187,43 @@ impl fmt::Display for ShiftDirection {
     }
 }
 
-/// A memory channel address accepted by `ME` and `MR`.
+/// A memory channel, as
+/// [`Radio::get_memory_channel`](crate::Radio::get_memory_channel) and the
+/// other methods for channels take it.
 ///
-/// The wire form is exactly three characters: `000`-`999` for the 1,000
-/// regular channels, `L00`-`L49` and `U00`-`U49` for the program scan limits,
-/// and `Pri` for the priority channel (User Manual, Memory Channels). An empty
-/// channel is answered `N`.
+/// ```
+/// use kenwood_tmd750::types::MemoryChannelAddress;
+///
+/// let channel = MemoryChannelAddress::regular(21)?;
+/// assert_eq!(channel.to_string(), "021");
+/// assert!(MemoryChannelAddress::regular(1000).is_err());
+/// # Ok::<(), kenwood_tmd750::ValidationError>(())
+/// ```
+///
+/// A command has three characters for it, which each variant shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemoryChannelAddress {
-    /// Regular channel 0 through 999.
+    /// A regular channel, `000` to `999`.
     Regular(RegularChannel),
-    /// Program scan lower limit L0 through L49.
+    /// The lower limit of a program scan, `L00` to `L49`.
     ProgramScanLower(ProgramScanIndex),
-    /// Program scan upper limit U0 through U49.
+    /// The upper limit of a program scan, `U00` to `U49`.
     ProgramScanUpper(ProgramScanIndex),
-    /// The priority scan channel.
+    /// The channel of the priority scan, `Pri`.
     Priority,
 }
 
 impl MemoryChannelAddress {
-    /// Highest regular channel number.
+    /// The highest number of a regular channel.
     pub const MAX_REGULAR: u16 = 999;
-    /// Highest program scan pair index.
+    /// The highest number of a pair for the program scan.
     pub const MAX_PROGRAM_SCAN: u8 = 49;
 
     /// A regular channel.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] above
-    /// [`Self::MAX_REGULAR`].
+    /// Returns [`ValidationError::SettingOutOfRange`] above [`Self::MAX_REGULAR`].
     pub fn regular(channel: u16) -> Result<Self, ValidationError> {
         match RegularChannel::new(channel) {
             Ok(channel) => Ok(Self::Regular(channel)),
@@ -256,7 +231,7 @@ impl MemoryChannelAddress {
         }
     }
 
-    /// A program scan lower limit.
+    /// The lower limit of a program scan.
     ///
     /// # Errors
     ///
@@ -269,7 +244,7 @@ impl MemoryChannelAddress {
         }
     }
 
-    /// A program scan upper limit.
+    /// The upper limit of a program scan.
     ///
     /// # Errors
     ///
@@ -282,7 +257,7 @@ impl MemoryChannelAddress {
         }
     }
 
-    /// The three-character wire form.
+    /// The three characters for a command.
     #[must_use]
     pub fn to_wire_string(self) -> String {
         match self {
@@ -293,7 +268,7 @@ impl MemoryChannelAddress {
         }
     }
 
-    /// Parse the three-character wire form.
+    /// Read the three characters of a command.
     ///
     /// # Errors
     ///
@@ -335,40 +310,121 @@ impl fmt::Display for MemoryChannelAddress {
     }
 }
 
-/// The channel `MR band` reports in Memory mode.
+/// One of the ten weather channels, 1 to 10, which a TM-D750A for the USA and
+/// Canada has.
 ///
-/// The APRS frequency channel is reported as `AP ` (with a trailing space) and
-/// is neither readable with `ME` nor recallable with `MR`; both answer `N`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CurrentMemorySelector {
-    /// An address that `ME` and `MR` also accept.
-    Address(MemoryChannelAddress),
-    /// The APRS frequency channel.
-    Aprs,
-}
+/// A band in Memory mode can be on one, and
+/// [`Radio::recall_weather_channel`](crate::Radio::recall_weather_channel) sets
+/// it to one. A command has `A01` to `A10` for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WeatherChannel(u8);
 
-impl CurrentMemorySelector {
-    /// Wire form of the APRS channel, including its trailing space.
-    pub const APRS_WIRE: &str = "AP ";
+checked_integer_traits!(WeatherChannel, u8, number, ValidationError);
 
-    /// Parse the three-character wire form.
+impl WeatherChannel {
+    /// The number of weather channels.
+    pub const COUNT: u8 = 10;
+
+    /// Check a number.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::SettingOutOfRange`] outside 1 to 10.
+    pub const fn new(number: u8) -> Result<Self, ValidationError> {
+        if number == 0 || number > Self::COUNT {
+            Err(ValidationError::SettingOutOfRange {
+                setting: SettingName::WeatherChannel,
+                value: number as u64,
+                max: Self::COUNT as u64,
+            })
+        } else {
+            Ok(Self(number))
+        }
+    }
+
+    /// All weather channels, from 1 on.
+    pub fn all() -> impl Iterator<Item = Self> {
+        (1..=Self::COUNT).map(Self)
+    }
+
+    /// The number, 1 to 10.
+    #[must_use]
+    pub const fn number(self) -> u8 {
+        self.0
+    }
+
+    /// The three characters for a command.
+    #[must_use]
+    pub fn to_wire_string(self) -> String {
+        format!("A{:02}", self.0)
+    }
+
+    /// Read the three characters of a command.
     ///
     /// # Errors
     ///
     /// Returns [`ValidationError::InvalidMemoryAddress`] for any other text.
     pub fn from_wire_str(text: &str) -> Result<Self, ValidationError> {
-        if text == Self::APRS_WIRE {
-            return Ok(Self::Aprs);
-        }
-        MemoryChannelAddress::from_wire_str(text).map(Self::Address)
+        Self::all()
+            .find(|channel| channel.to_wire_string() == text)
+            .ok_or_else(|| ValidationError::InvalidMemoryAddress {
+                text: text.to_owned(),
+            })
+    }
+}
+
+impl fmt::Display for WeatherChannel {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "WX {}", self.0)
+    }
+}
+
+/// The channel that a band in Memory mode is on (`MR`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CurrentMemorySelector {
+    /// A channel that commands also read and select.
+    Address(MemoryChannelAddress),
+    /// A weather channel.
+    Weather(WeatherChannel),
+    /// The APRS channel. The radio reports it, but refuses commands that read or
+    /// select it.
+    Aprs,
+    /// Another channel, for which this crate has no name.
+    Unnamed(UnnamedChannel),
+}
+
+impl CurrentMemorySelector {
+    /// The text for the APRS channel. It ends with a space.
+    pub const APRS_WIRE: &str = "AP ";
+
+    /// Read the three characters of a reply.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::InvalidMemoryAddress`] for a text that is not
+    /// three printable ASCII characters.
+    pub fn from_wire_str(text: &str) -> Result<Self, ValidationError> {
+        Self::named(text).map_or_else(|| UnnamedChannel::new(text).map(Self::Unnamed), Ok)
     }
 
-    /// The address when the channel can be read or recalled.
+    /// The variant for `text`, if it has one of its own.
+    fn named(text: &str) -> Option<Self> {
+        if text == Self::APRS_WIRE {
+            return Some(Self::Aprs);
+        }
+        MemoryChannelAddress::from_wire_str(text)
+            .map(Self::Address)
+            .or_else(|_| WeatherChannel::from_wire_str(text).map(Self::Weather))
+            .ok()
+    }
+
+    /// The address for commands. `None` for weather channels, the APRS channel and
+    /// an unknown one.
     #[must_use]
     pub const fn address(self) -> Option<MemoryChannelAddress> {
         match self {
             Self::Address(address) => Some(address),
-            Self::Aprs => None,
+            Self::Weather(_) | Self::Aprs | Self::Unnamed(_) => None,
         }
     }
 }
@@ -377,21 +433,59 @@ impl fmt::Display for CurrentMemorySelector {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Address(address) => address.fmt(formatter),
+            Self::Weather(channel) => channel.fmt(formatter),
             Self::Aprs => formatter.write_str("APRS"),
+            Self::Unnamed(name) => name.fmt(formatter),
         }
     }
 }
 
-/// Band roles reported and selected by `BC`.
-///
-/// `UP` and `DW` act on the control band, which identifies the first field;
-/// the second field is the PTT band, the only other band role on the panel,
-/// and was not exercised by transmitting.
+/// The three characters of a channel for which this crate has no name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UnnamedChannel([u8; 3]);
+
+impl UnnamedChannel {
+    /// Keep the three characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::InvalidMemoryAddress`] for a channel that has a
+    /// variant of its own in [`CurrentMemorySelector`], and for a text that is not
+    /// three printable ASCII characters.
+    pub fn new(text: &str) -> Result<Self, ValidationError> {
+        <[u8; 3]>::try_from(text.as_bytes())
+            .ok()
+            .filter(|name| {
+                name.iter()
+                    .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+            })
+            .filter(|_| CurrentMemorySelector::named(text).is_none())
+            .map(Self)
+            .ok_or_else(|| ValidationError::InvalidMemoryAddress {
+                text: text.to_owned(),
+            })
+    }
+
+    /// The three characters.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or_else(|_| unreachable!("the name is ASCII"))
+    }
+}
+
+impl fmt::Display for UnnamedChannel {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Which band the panel controls, and on which one the radio transmits (`BC`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BandControl {
-    /// Band that panel tuning and `UP`/`DW` act on.
+    /// The control band, which the panel and
+    /// [`Radio::frequency_up`](crate::Radio::frequency_up) tune.
     pub control: Band,
-    /// Band the PTT keys.
+    /// The PTT band, on which the radio transmits.
     pub ptt: Band,
 }
 
@@ -456,7 +550,7 @@ mod tests {
         for raw in 0..=RegularChannel::MAX {
             let address = MemoryChannelAddress::Regular(RegularChannel::try_from(raw)?);
             assert_eq!(
-                PhysicalChannel::from_address(address).selector().address(),
+                PhysicalChannel::from(address).selector().address(),
                 Some(address)
             );
         }
@@ -466,7 +560,7 @@ mod tests {
                 MemoryChannelAddress::ProgramScanUpper(ProgramScanIndex::try_from(raw)?),
             ] {
                 assert_eq!(
-                    PhysicalChannel::from_address(address).selector().address(),
+                    PhysicalChannel::from(address).selector().address(),
                     Some(address)
                 );
             }
@@ -487,6 +581,53 @@ mod tests {
         );
         assert!(CurrentMemorySelector::from_wire_str("AP").is_err());
         assert_eq!(CurrentMemorySelector::Aprs.to_string(), "APRS");
+        Ok(())
+    }
+
+    #[test]
+    fn current_selector_names_the_weather_channels() -> TestResult {
+        for (number, wire) in [(1, "A01"), (9, "A09"), (10, "A10")] {
+            let channel = WeatherChannel::new(number)?;
+            assert_eq!(channel.to_wire_string(), wire);
+            assert_eq!(WeatherChannel::from_wire_str(wire)?, channel);
+            let selector = CurrentMemorySelector::from_wire_str(wire)?;
+            assert_eq!(selector, CurrentMemorySelector::Weather(channel));
+            assert_eq!(selector.address(), None, "{wire} is not an address");
+            assert_eq!(selector.to_string(), format!("WX {number}"));
+        }
+        for text in ["A00", "A11", "A1", "a01", "001", "AP "] {
+            let refused = WeatherChannel::from_wire_str(text);
+            assert!(
+                matches!(refused, Err(ValidationError::InvalidMemoryAddress { .. })),
+                "{text:?}: {refused:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn any_other_printable_channel_name_is_kept_as_received() -> TestResult {
+        for text in ["T01", "T30", "A11", "L50", "pri", "WX1"] {
+            let selector = CurrentMemorySelector::from_wire_str(text)?;
+            assert_eq!(
+                selector,
+                CurrentMemorySelector::Unnamed(UnnamedChannel::new(text)?)
+            );
+            assert_eq!(selector.to_string(), text);
+            assert_eq!(selector.address(), None);
+        }
+        for text in ["021", "L00", "U49", "Pri", "AP ", "A01"] {
+            assert!(
+                UnnamedChannel::new(text).is_err(),
+                "{text:?} has a variant of its own"
+            );
+        }
+        for text in ["", "T1", "T001", "T\u{7}1", "\u{e9}1"] {
+            assert!(
+                CurrentMemorySelector::from_wire_str(text).is_err(),
+                "{text:?} is not three printable characters"
+            );
+        }
         Ok(())
     }
 

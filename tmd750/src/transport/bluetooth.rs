@@ -1,29 +1,42 @@
-//! TM-D750 selection among the host's paired Bluetooth devices.
+//! Finding the radio among the paired Bluetooth devices.
 //!
-//! [`kenwood_transport`] lists the host's paired devices and opens an RFCOMM
-//! endpoint behind its `native-bluetooth` feature. This module holds the model
-//! policy that picks the radio from that list; it is generic over the address
-//! type, so it needs no Bluetooth dependency.
+//! On macOS, `BluetoothTransport::paired_devices` of `kenwood-transport` lists
+//! the paired devices. It needs the feature `native-bluetooth` of that crate.
+//! [`select_paired_device`] picks the radio from such a list:
+//!
+//! ```
+//! use kenwood_tmd750::transport::bluetooth::select_paired_device;
+//!
+//! let paired = [("00:11:22:33:44:55", "TM-D750"), ("66:77:88:99:AA:BB", "Headset")];
+//! assert_eq!(select_paired_device(paired), Ok("00:11:22:33:44:55"));
+//! ```
+//!
+//! `BluetoothTransport::open` connects to that address. Let
+//! `BluetoothService::SerialPort` look up the channel of the radio, because it
+//! is not always the same. Then give the connection to
+//! [`Radio::new_bluetooth`](crate::Radio::new_bluetooth), which waits longer
+//! for the first answer. Another device can have the same name, so
+//! [identify](crate::Radio::identify) the radio first.
 
 use std::fmt;
 
-/// Names a paired TM-D750 is listed under.
+/// The names under which a computer lists a paired TM-D750.
 ///
-/// On firmware 1.02 the radio advertises `stm32mp1-ex5240`, the name of its
-/// system-on-chip, and a host may list it under the alias `TM-D750`. A name
-/// nominates a candidate only; identify the radio over CAT before using it.
+/// With firmware 1.02 the radio calls itself `stm32mp1-ex5240`, the name of its
+/// system-on-chip. Some computers show `TM-D750` instead.
 pub const BLUETOOTH_NAMES: [&str; 2] = ["TM-D750", "stm32mp1-ex5240"];
 
-/// Select the one paired device that [`BLUETOOTH_NAMES`] names exactly.
+/// Return the address of the one device that has one of the
+/// [`BLUETOOTH_NAMES`].
 ///
-/// `devices` are the host's `(address, name)` records; names compare
-/// byte-for-byte, case and spaces included.
+/// `devices` has the address and the name of each paired device. The name has
+/// to be the same to the letter, with its capitals and spaces.
 ///
 /// # Errors
 ///
-/// Returns [`BluetoothSelectionError::NoCandidate`] when no record carries a
-/// listed name, and [`BluetoothSelectionError::Ambiguous`] when more than one
-/// does or the matching address appears in another record.
+/// Returns [`BluetoothSelectionError::NoCandidate`] when no device has such a
+/// name, and [`BluetoothSelectionError::Ambiguous`] when several have, or when
+/// the address is there twice.
 pub fn select_paired_device<A, N>(
     devices: impl IntoIterator<Item = (A, N)>,
 ) -> Result<A, BluetoothSelectionError>
@@ -52,17 +65,18 @@ where
     Ok(address.clone())
 }
 
-/// No single paired device can be selected as the TM-D750.
+/// Why [`select_paired_device`] returned no address.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum BluetoothSelectionError {
-    /// No paired device carries one of [`BLUETOOTH_NAMES`].
+    /// No paired device has one of the [`BLUETOOTH_NAMES`].
     #[error("no paired device is named TM-D750 or stm32mp1-ex5240")]
     NoCandidate,
-    /// Several records nominate a TM-D750, or its address is listed twice.
+    /// Several paired devices have such a name, or the address of the one that has
+    /// is there twice.
     #[error("paired TM-D750 selection is ambiguous: {}", candidates.join(", "))]
     Ambiguous {
-        /// Each conflicting record as `"name" (address)`.
+        /// These devices, each as `"name" (address)`.
         candidates: Vec<String>,
     },
 }

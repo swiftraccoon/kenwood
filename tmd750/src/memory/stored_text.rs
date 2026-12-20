@@ -1,14 +1,4 @@
-//! Text in the memory map's one-byte character form, NUL padded.
-//!
-//! The names and sub-names of the repeater and hotspot lists, their region,
-//! country and group name tables, and the names and memos of the D-STAR
-//! callsign list store text this way. A character from U+0020 to U+00FF other
-//! than a control character is stored as its one code byte, and one from
-//! U+0101 to U+01FF as `0x01` followed by the character's low byte: `ę`
-//! (U+0119) is `01 19`. No other character has a stored form; U+0100's low
-//! byte would read as padding. On firmware 1.02 every name of a repeater list
-//! holding 1,455 records decoded in this form, including 35 with characters
-//! above U+007F that match Kenwood's published repeater catalog.
+//! The texts in the lists of the memory.
 
 use std::fmt;
 
@@ -19,7 +9,24 @@ mod tests;
 /// The byte that introduces a character from U+0101 to U+01FF.
 const LEAD_BYTE: u8 = 0x01;
 
-/// Up to `N` bytes of stored text followed by NUL padding.
+/// A name or memo in the form in which the lists of repeaters, hotspots,
+/// callsigns and positions store it: up to `N` bytes, filled with NUL.
+///
+/// ```
+/// use kenwood_tmd750::memory::StoredText;
+///
+/// let name: StoredText<16> = "Zürich HB9".parse()?;
+/// assert_eq!(name.to_string(), "Zürich HB9");
+/// assert!("Zürich HB9".parse::<StoredText<8>>().is_err());
+/// # Ok::<(), kenwood_tmd750::memory::StoredTextError>(())
+/// ```
+///
+/// | Character | Stored as |
+/// |---|---|
+/// | U+0020 to U+00FF without the control characters | one byte, its number |
+/// | U+0101 to U+01FF | `0x01` and the low byte of its number: `01 19` for `ę`, U+0119 |
+///
+/// Other characters cannot be stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StoredText<const N: usize>([u8; N]);
 
@@ -27,13 +34,12 @@ impl<const N: usize> StoredText<N> {
     /// No text: `N` NUL bytes.
     pub const EMPTY: Self = Self([0; N]);
 
-    /// Encode `text`.
+    /// The stored form of `text`.
     ///
     /// # Errors
     ///
-    /// Returns [`StoredTextError::NotStorable`] for a control character,
-    /// U+0100, a character above U+01FF, or text whose stored form exceeds
-    /// `N` bytes.
+    /// Returns [`StoredTextError::NotStorable`] for a character that cannot be
+    /// stored, and for a text that takes more than `N` bytes.
     pub fn new(text: &str) -> Result<Self, StoredTextError> {
         let refused = || StoredTextError::NotStorable {
             text: text.to_owned(),
@@ -53,13 +59,12 @@ impl<const N: usize> StoredText<N> {
         Ok(Self(stored))
     }
 
-    /// Validate stored bytes.
+    /// The text that a list holds in `bytes`.
     ///
     /// # Errors
     ///
-    /// Returns [`StoredTextError::Malformed`] unless the bytes are the stored
-    /// form of some text: a control byte, a `0x01` with no character byte
-    /// after it, or a nonzero byte after the first NUL is refused.
+    /// Returns [`StoredTextError::Malformed`] for a control character, a `0x01`
+    /// without a byte after it, and anything but NUL after the first NUL.
     pub fn from_bytes(bytes: [u8; N]) -> Result<Self, StoredTextError> {
         match decode(&bytes) {
             Some(_) => Ok(Self(bytes)),
@@ -69,7 +74,7 @@ impl<const N: usize> StoredText<N> {
         }
     }
 
-    /// Bytes a record field already validated by [`Self::from_bytes`].
+    /// The text in bytes that [`Self::from_bytes`] has accepted before.
     pub(crate) const fn validated(bytes: [u8; N]) -> Self {
         Self(bytes)
     }
@@ -132,28 +137,27 @@ impl<const N: usize> From<StoredText<N>> for [u8; N] {
     }
 }
 
-/// Text without a stored form, or stored bytes that are not one.
+/// Why a text cannot be stored, or why stored bytes are no text.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum StoredTextError {
-    /// Text holding a character without a stored form, or whose stored form
-    /// exceeds its field.
+    /// The text has a character that cannot be stored, or is too long.
     #[error("{text:?} has no stored form of at most {capacity} bytes")]
     NotStorable {
-        /// The rejected text.
+        /// The text.
         text: String,
-        /// The field's size in bytes.
+        /// How many bytes it can take.
         capacity: usize,
     },
-    /// Stored bytes that are not text followed by NUL padding.
+    /// The bytes are no text that is filled with NUL.
     #[error("stored text {bytes:02X?} is not text followed by NUL padding")]
     Malformed {
-        /// The stored bytes.
+        /// The bytes.
         bytes: Vec<u8>,
     },
 }
 
-/// The stored bytes of one character and how many of them are used.
+/// The stored bytes of a character, and how many of the two are used.
 fn encode(character: char) -> Option<([u8; 2], usize)> {
     let code = u32::from(character);
     let [low, high, ..] = code.to_le_bytes();
@@ -166,7 +170,7 @@ fn encode(character: char) -> Option<([u8; 2], usize)> {
     }
 }
 
-/// The text of a stored field, or `None` when the bytes are not a stored form.
+/// The text in stored bytes, or `None` if they are none.
 fn decode(bytes: &[u8]) -> Option<String> {
     let mut text = String::new();
     let mut rest = bytes;

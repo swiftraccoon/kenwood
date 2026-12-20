@@ -1,26 +1,41 @@
-//! Library-owned Reflector Terminal startup and restoration over two
-//! caller-supplied hosts: a serial [`ControlHost`] for CAT and MCP, and a
-//! [`ModemHost`] for the modem link.
+//! Entering Reflector Terminal, and putting the old settings back.
 //!
-//! [`TerminalLifecycle::prepare`] observes the control endpoint, opens the
-//! modem link, writes the Terminal and routing pages, acquires MMDVM framing,
-//! and hands back the proved modem connection plus a [`TerminalRecovery`] that
-//! rewrites exactly the pages it changed. When the stored Gateway is Off the
-//! pages are written over the modem link itself; when a Terminal route is
-//! already active the modem link may already carry MMDVM, so the pages are
-//! written over the independent control endpoint instead and the modem link is
-//! never sent CAT. The caller selects both endpoints, supplies a journal sink
-//! that writes and synchronizes its records, opens and reopens the modem link
-//! through its host, and decides when to restore.
+//! [`TerminalLifecycle::prepare`] writes the settings and returns the
+//! connection on which the radio answers as a modem.
+//! [`TerminalRecovery::finish`] puts the old settings back:
 //!
-//! Every programming entry over the control endpoint, for an active route or
-//! for restoration, first waits for [`await_settled`]. Restoration also waits
-//! for the control endpoint's identity first, and after the reverse write
-//! reads the restored identity and Gateway on the same fresh connection.
-//! This composes [`observe_control`], [`verify_readiness`], [`await_settled`],
-//! [`program_terminal`] and [`acquire_modem`]; it enters no mode on its own
-//! beyond those, sends no RF command, and never reopens a serial endpoint
-//! automatically.
+//! ```rust,no_run
+//! use std::sync::atomic::AtomicBool;
+//!
+//! use kenwood_tmd750::transport::{DEFAULT_BAUD, SerialCandidate};
+//! use kenwood_tmd750::{
+//!     ModemHost, SystemControlHost, TerminalGatewayRoute, TerminalJournal, TerminalLifecycle,
+//! };
+//!
+//! async fn run(
+//!     port: SerialCandidate,
+//!     modem: &mut impl ModemHost,
+//!     journal: &mut impl TerminalJournal,
+//! ) {
+//!     let mut control = SystemControlHost::new();
+//!     let stop = AtomicBool::new(false);
+//!     let lifecycle = TerminalLifecycle::new(port, DEFAULT_BAUD, TerminalGatewayRoute::Bluetooth);
+//!     let mut startup = lifecycle.prepare(&mut control, modem, journal, &stop).await;
+//!     let mut released = startup.released();
+//!     if let Some(proof) = startup.proof.take() {
+//!         let connection = proof.into_transport();
+//!         // Run the modem on `connection`, then close it.
+//!         released &= modem.retire(connection).await.is_ok();
+//!     }
+//!     let report = startup.recovery.finish(&mut control, journal, released, &stop).await;
+//!     println!("settings are back: {}", report.verified());
+//! }
+//! ```
+//!
+//! The program supplies three things: a [`ControlHost`] that opens the port for
+//! commands, a [`ModemHost`] that opens the modem connection, and a
+//! [`TerminalJournal`] that keeps the old settings in a file. Nothing here
+//! makes the radio transmit.
 
 use std::num::NonZeroU32;
 use std::sync::atomic::AtomicBool;
@@ -44,73 +59,69 @@ use crate::types::DvGatewayMode;
 #[cfg(test)]
 mod tests;
 
-/// Whether the original Gateway settings still need to be rewritten.
+/// Whether the old settings still have to be put back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestorationState {
-    /// No page was changed, so nothing is owed.
+    /// No: nothing was changed.
     NotRequired,
-    /// A change may have been written and has not yet been reversed.
+    /// Yes: a page was written, or may have been.
     Owed,
-    /// The reverse plan was written and verified on a fresh connection.
+    /// No: they are back, and the radio reports the old DV Gateway Mode on a new
+    /// connection. [`TerminalRecovery::finish`] also ends with this when nothing
+    /// was changed.
     Verified,
-    /// Restoration was owed but cannot proceed, for example because the modem
-    /// connection was not confirmed closed.
+    /// Yes, but a connection may still be open, so nothing is sent.
     Blocked,
 }
 
-/// First failure of one [`TerminalLifecycle::prepare`] call.
+/// What made [`TerminalLifecycle::prepare`] stop.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum LifecycleError {
-    /// The control endpoint did not answer a complete identity and Gateway
-    /// preflight.
+    /// The port for commands gave no identity or no DV Gateway Mode.
+    /// [`TerminalStartup::preflight`] has the reason.
     #[error("the control endpoint did not complete its identity and Gateway preflight")]
     ControlPreflight,
-    /// The observed identity fails [`Identity::is_write_target`].
+    /// The radio is not one of [`WRITE_TARGETS`](crate::radio::WRITE_TARGETS).
     #[error(
         "control endpoint identity {actual} is not one of {targets}",
         targets = crate::radio::write_targets_list()
     )]
     UnsupportedTarget {
-        /// The identity the control endpoint reported.
+        /// The radio that answered.
         actual: Identity,
     },
-    /// The observed Gateway state is neither Off nor a Terminal route.
+    /// DV Gateway Mode is neither off nor Terminal Mode.
     #[error("control endpoint Gateway state {actual} is neither Off nor Terminal")]
     UnsupportedGateway {
-        /// The Gateway state the control endpoint reported.
+        /// What the radio reports.
         actual: DvGatewayMode,
     },
-    /// The modem link could not be opened.
+    /// The modem connection could not be opened.
     #[error("modem link open failed: {0}")]
     ModemOpen(#[source] ModemOpenFailure),
-    /// The control endpoint was not enumerated continuously for
-    /// [`SETTLE_QUIET`](crate::radio::readiness::SETTLE_QUIET) before
-    /// active-route programming; it was not opened for programming.
+    /// The port for commands kept disappearing, so it was not opened to write the
+    /// settings.
     #[error("the control endpoint did not settle before active-route programming")]
     ControlNotSettled,
-    /// The control endpoint could not be opened for active-route programming.
+    /// The port for commands could not be opened to write the settings.
     #[error("control endpoint open failed for active-route programming: {0}")]
     ControlOpen(#[source] kenwood_transport::TransportError),
-    /// The Terminal pages could not be written.
+    /// The settings were not written, or not all of them.
     #[error(transparent)]
     Program(#[from] Box<TerminalProgramError>),
-    /// A reverse plan could not be derived from the entry plan.
+    /// No plan could be made that puts the old settings back.
     #[error(transparent)]
     RestorationPlan(#[from] TerminalPlanError),
-    /// The control endpoint was not confirmed closed after active-route
-    /// programming.
+    /// The settings were written, but the port for commands could not be closed.
     #[error("the control endpoint was not confirmed closed after programming: {0}")]
     ControlClose(#[source] CloseFailure),
-    /// MMDVM framing was not proved within the acquisition window.
+    /// The radio did not answer as a modem in time.
     #[error("modem framing was not proved: {0}")]
     Transition(#[source] TransitionError),
 }
 
-/// Reflector Terminal startup over a [`ControlHost`] and a [`ModemHost`].
-///
-/// One value performs one startup. It holds the control endpoint and baud, the
-/// Gateway route the modem link uses, and the modem-acquisition window.
+/// Enters Reflector Terminal. The [module](self) shows how.
 #[derive(Debug, Clone)]
 pub struct TerminalLifecycle {
     control_endpoint: SerialCandidate,
@@ -119,11 +130,10 @@ pub struct TerminalLifecycle {
 }
 
 impl TerminalLifecycle {
-    /// Configure startup over `control_endpoint` at `baud`, with the modem
-    /// link on `route`.
+    /// Use `control_endpoint` at `baud` for commands, and the port `route` as the
+    /// modem.
     ///
-    /// `route` must name the interface the [`ModemHost`] actually opens; this
-    /// workflow uses [`TerminalGatewayRoute::Bluetooth`].
+    /// `route` has to be the port that the [`ModemHost`] opens.
     #[must_use]
     pub const fn new(
         control_endpoint: SerialCandidate,
@@ -137,21 +147,24 @@ impl TerminalLifecycle {
         }
     }
 
-    /// The control endpoint restoration reuses.
+    /// The port for commands.
     #[must_use]
     pub const fn control_endpoint(&self) -> &SerialCandidate {
         &self.control_endpoint
     }
 
-    /// Observe the control endpoint, program the Terminal pages, and acquire
-    /// MMDVM framing.
+    /// Enter Reflector Terminal and return the modem connection.
     ///
-    /// On success the [`TerminalStartup`] carries the proved modem connection
-    /// and a [`TerminalRecovery`] owing the reverse plan. On failure it carries
-    /// the same recovery, so the caller can still restore. The sub-reports are
-    /// populated whether or not the step after them ran, for the caller to
-    /// record. This performs no restoration itself and never reopens a serial
-    /// endpoint automatically.
+    /// 1. Read the identity and DV Gateway Mode over the port for commands.
+    /// 2. Open the modem connection.
+    /// 3. Write the settings in one programming session: over the modem connection
+    ///    while DV Gateway Mode is off, and over the port for commands while
+    ///    Terminal Mode is on already, because the modem connection takes no
+    ///    commands then.
+    /// 4. Wait until the radio answers as a modem.
+    ///
+    /// The result has a [`TerminalRecovery`] in every case. After an error nothing
+    /// is put back until its [`TerminalRecovery::finish`] is called.
     pub async fn prepare<C, M, J>(
         &self,
         control: &mut C,
@@ -223,8 +236,8 @@ impl TerminalLifecycle {
         }
     }
 
-    /// Write the Terminal pages, over the modem link when Gateway is Off or the
-    /// control endpoint when a Terminal route is already active.
+    /// Write the settings, over the modem connection while DV Gateway Mode is off
+    /// and otherwise over the port for commands.
     #[expect(
         clippy::too_many_arguments,
         reason = "one programming pass threads both hosts, the observed target, the sink, \
@@ -247,8 +260,8 @@ impl TerminalLifecycle {
     {
         let request = TerminalRequest::Enter { route: self.route };
         if gateway == DvGatewayMode::Off {
-            // The stored route is not the modem link yet, so CAT and MCP run on
-            // the modem link itself; a Bluetooth link may hold its first reply.
+            // The port of the modem still takes commands. Over Bluetooth the
+            // first reply can be late.
             let mut radio = if self.route == TerminalGatewayRoute::Bluetooth {
                 Radio::new_bluetooth(modem_connection)
             } else {
@@ -262,9 +275,7 @@ impl TerminalLifecycle {
                 Err(error) => Err((connection, error)),
             }
         } else {
-            // A Terminal route is active; the modem link may already carry
-            // MMDVM, so program over the independent control endpoint and leave
-            // the modem link untouched.
+            // The port of the modem may take no commands any more.
             let settle = await_settled(control, &self.control_endpoint, cancelled).await;
             let settled = settle.settled();
             startup.settle = Some(settle);
@@ -294,7 +305,8 @@ impl TerminalLifecycle {
         }
     }
 
-    /// Retain a reverse plan whenever a write may have reached the radio.
+    /// Keep the plan that puts the old settings back as soon as a page may have
+    /// been written.
     fn record_program<T>(
         result: Result<TerminalProgramReport, Box<TerminalProgramError>>,
         identity: &Identity,
@@ -322,32 +334,28 @@ impl TerminalLifecycle {
     }
 }
 
-/// The result of one [`TerminalLifecycle::prepare`] call.
-///
-/// `proof` is present only on success; `recovery` is always present so the
-/// caller can restore after a failure too. The sub-reports and attempt records
-/// let the caller serialize the run.
+/// What [`TerminalLifecycle::prepare`] has done.
 #[derive(Debug)]
 pub struct TerminalStartup<T> {
-    /// The proved modem connection, present only on success.
+    /// The modem connection, when everything succeeded.
     pub proof: Option<ProvenModem<T>>,
-    /// The reverse-plan owner; check [`TerminalRecovery::state`] for what is
-    /// owed.
+    /// Puts the old settings back, also after an error.
     pub recovery: TerminalRecovery,
-    /// First failure, when startup did not complete.
+    /// What failed first.
     pub error: Option<LifecycleError>,
-    /// The control-endpoint preflight observation.
+    /// The identity and DV Gateway Mode at the beginning.
     pub preflight: Option<ObservationReport>,
-    /// The settle wait before active-route programming over the control
-    /// endpoint, when that path ran.
+    /// The wait until the port for commands stays, when the settings were written
+    /// over it.
     pub settle: Option<SettleReport>,
-    /// The Terminal programming pass, when it ran.
+    /// The programming session, when it succeeded.
     pub entry: Option<TerminalProgramReport>,
-    /// Every MMDVM probe and reopen attempt.
+    /// Every attempt to reach the modem.
     pub transition_attempts: Vec<TransitionAttempt>,
-    /// A connection the startup held that was not confirmed closed.
+    /// Why a modem connection could not be closed.
     pub cleanup_error: Option<CloseFailure>,
-    /// A control close failure retained beside a programming failure.
+    /// Why the port for commands could not be closed, after writing over it had
+    /// failed.
     pub control_cleanup_error: Option<CloseFailure>,
 }
 
@@ -378,13 +386,13 @@ impl<T> TerminalStartup<T> {
         self
     }
 
-    /// Whether the modem was proved and no cleanup failure was recorded.
+    /// Whether there is a modem connection.
     #[must_use]
     pub const fn succeeded(&self) -> bool {
         self.proof.is_some() && self.error.is_none()
     }
 
-    /// Whether startup retains no unclosed connection other than `proof`.
+    /// Whether every connection other than `proof` is closed.
     #[must_use]
     pub fn released(&self) -> bool {
         self.cleanup_error.is_none()
@@ -401,10 +409,10 @@ impl<T> TerminalStartup<T> {
     }
 }
 
-/// Owns the reverse plan and rewrites exactly the pages startup changed.
+/// Puts the settings back that entering Reflector Terminal has changed.
 ///
-/// It outlives the modem session, so restoration is still possible after the
-/// runtime fails. [`Self::finish`] restores over the control endpoint.
+/// It uses the port for commands, so it works after the modem connection has
+/// failed.
 #[derive(Debug)]
 pub struct TerminalRecovery {
     control_endpoint: SerialCandidate,
@@ -413,7 +421,7 @@ pub struct TerminalRecovery {
     state: RestorationState,
 }
 
-/// The identity and reverse plan owed once startup changed a page.
+/// The radio, and the plan that puts its settings back.
 #[derive(Debug, Clone)]
 struct OwedRestoration {
     identity: Identity,
@@ -421,11 +429,8 @@ struct OwedRestoration {
 }
 
 impl TerminalRecovery {
-    /// A recovery that owes nothing, for a startup path that changed no page.
-    ///
-    /// [`Self::finish`] returns [`RestorationState::Verified`] without any
-    /// traffic. `control_endpoint` and `baud` are retained only so a report can
-    /// name them.
+    /// A recovery with nothing to put back, for a program that changed nothing.
+    /// [`Self::finish`] sends nothing then.
     #[must_use]
     pub const fn nothing_owed(control_endpoint: SerialCandidate, baud: NonZeroU32) -> Self {
         Self {
@@ -436,31 +441,35 @@ impl TerminalRecovery {
         }
     }
 
-    /// What the original Gateway settings still owe.
+    /// Whether the old settings still have to be put back.
     #[must_use]
     pub const fn state(&self) -> RestorationState {
         self.state
     }
 
-    /// The reverse plan, present once startup changed a page.
+    /// The plan that puts the old settings back, from the moment that a page may
+    /// have been written until they are back.
     #[must_use]
     pub fn restoration(&self) -> Option<&TerminalPlan> {
         self.owed.as_ref().map(|owed| &owed.plan)
     }
 
-    /// Rewrite and verify the original Gateway settings over the control
-    /// endpoint.
+    /// Put the old settings back.
     ///
-    /// When nothing was owed the report is [`RestorationState::Verified`]
-    /// without any traffic, whatever `released` is. Otherwise `released` must be
-    /// true (the modem connection was closed and dropped); when it is false the
-    /// reverse write is skipped and the report is [`RestorationState::Blocked`].
-    /// A restoration waits for the control endpoint's identity with
-    /// [`verify_readiness`] and for [`await_settled`], rewrites the reverse
-    /// plan, then runs [`verify_readiness`] again, requiring the restored
-    /// Gateway state on the connection whose identity matched. A failure
-    /// leaves the report [`RestorationState::Owed`] with the step in
-    /// [`RestorationReport::error`].
+    /// Close the modem connection first and pass whether that succeeded as
+    /// `released`; if not, nothing is sent and the result is
+    /// [`RestorationState::Blocked`]. When nothing was changed, nothing is sent
+    /// either, and the result is [`RestorationState::Verified`].
+    ///
+    /// Otherwise it waits until the radio answers on the port for commands and the
+    /// port stays, writes the pages back, and reads the identity and DV Gateway
+    /// Mode on a new connection. After an error the state is
+    /// [`RestorationState::Owed`], and this can be called again.
+    ///
+    /// The pages are written back only if all of them are as entering left them.
+    /// When entering, or an earlier call of this, has written only some of them,
+    /// this therefore fails; the old bytes are in the records of the
+    /// [`TerminalJournal`].
     pub async fn finish<C, J>(
         &mut self,
         control: &mut C,
@@ -623,64 +632,62 @@ impl TerminalRecovery {
     }
 }
 
-/// Which restoration step failed.
+/// What made [`TerminalRecovery::finish`] stop.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RestorationError {
-    /// The modem connection was not confirmed closed, so no traffic was sent.
+    /// The modem connection may still be open. Nothing was sent.
     #[error("the modem connection was not confirmed closed; no restoration was sent")]
     ModemNotReleased,
-    /// The control endpoint did not regain CAT readiness.
+    /// The radio did not answer on the port for commands in time.
     #[error("the control endpoint did not regain CAT readiness")]
     ControlNotReady,
-    /// The control endpoint was not enumerated continuously for
-    /// [`SETTLE_QUIET`](crate::radio::readiness::SETTLE_QUIET) before
-    /// restoration programming; nothing was opened.
+    /// The port for commands kept disappearing, so it was not opened.
     #[error("the control endpoint did not settle before restoration programming")]
     ControlNotSettled,
-    /// The control endpoint could not be opened for restoration.
+    /// The port for commands could not be opened.
     #[error("the control endpoint could not be opened for restoration: {0}")]
     ControlOpen(#[source] kenwood_transport::TransportError),
-    /// The reverse plan could not be written.
+    /// The old settings were not written, or not all of them.
+    /// [`RestorationReport::program`] has the reason.
     #[error("the reverse plan could not be written")]
     RestoreWrite,
-    /// The control endpoint was not confirmed closed after restoration.
+    /// The old settings were written, but the port for commands could not be
+    /// closed.
     #[error("the control endpoint was not confirmed closed after restoration")]
     ControlClose,
-    /// The fresh connection whose identity matched after the reverse write
-    /// read a Gateway state other than the restored one.
+    /// A new connection reports another DV Gateway Mode than the old one.
     #[error("the restored Gateway state did not verify on a fresh connection")]
     GatewayNotVerified,
 }
 
-/// Whether the reverse plan reached the radio.
+/// Whether the old settings were written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreOutcome {
-    /// The reverse plan was written and read back.
+    /// They were written and read back.
     Written,
-    /// The reverse plan write failed; the journal holds any recorded intent.
+    /// Writing failed. The journal has the pages that may have changed.
     Failed,
 }
 
-/// The record of one [`TerminalRecovery::finish`] call.
+/// What [`TerminalRecovery::finish`] has done.
 #[derive(Debug)]
 pub struct RestorationReport {
-    /// Final restoration state.
+    /// Whether the old settings still have to be put back.
     pub state: RestorationState,
-    /// First failure, when restoration did not verify.
+    /// What failed first.
     pub error: Option<RestorationError>,
-    /// Identity readiness before the reverse write.
+    /// The wait until the radio answered.
     pub readiness_before: Option<ReadinessReport>,
-    /// The settle wait between that readiness and restoration programming.
+    /// The wait until the port for commands stayed.
     pub settle: Option<SettleReport>,
-    /// Whether the reverse plan reached the radio.
+    /// Whether the old settings were written, when that was begun.
     pub restore: Option<RestoreOutcome>,
-    /// Complete programming report or typed failure, when programming ran.
+    /// The programming session, when there was one.
     pub program: Option<Result<TerminalProgramReport, Box<TerminalProgramError>>>,
-    /// Control-connection close outcome, retained beside a programming failure.
+    /// Whether the port for commands was closed after the session.
     pub close: Option<Result<(), CloseFailure>>,
-    /// Readiness after the reverse write; its matching connection also read
-    /// the restored Gateway state.
+    /// The new connection afterwards, which read the identity and DV Gateway Mode.
     pub readiness_after: Option<ReadinessReport>,
 }
 
@@ -698,7 +705,7 @@ impl RestorationReport {
         }
     }
 
-    /// Whether restoration verified, or nothing was owed.
+    /// Whether the old settings are back, or nothing had to be put back.
     #[must_use]
     pub const fn verified(&self) -> bool {
         matches!(self.state, RestorationState::Verified)

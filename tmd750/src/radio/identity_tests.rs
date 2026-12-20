@@ -1,4 +1,4 @@
-//! The write-target predicate every setter, plan and session applies.
+//! Tests of which radios this crate changes.
 
 use super::*;
 use crate::types::{FirmwareIdentity, RadioModel, RadioType};

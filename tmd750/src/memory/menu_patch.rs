@@ -1,94 +1,98 @@
-//! Domain validation and reads for generated menu fields.
+//! The values that each menu field accepts.
 
-use super::FieldAccess;
 use super::menu_fields::MenuField;
-use super::schema::PatchPlanner;
+use super::schema::{APRS_CALLSIGN, PatchPlanner};
 use crate::error::SchemaError;
-use crate::types::SlotIndex;
-use kenwood_schema::{
-    ChoiceError, CodecSpec, DecodedFieldValue, FieldValue, ValueKind, validate_choices,
-};
+use crate::types::{AprsCallsign, Profile};
+use kenwood_schema::{CodecSpec, DecodedFieldValue, FieldValue, validate_choices};
 
 #[cfg(test)]
 #[path = "menu_patch_tests.rs"]
 mod tests;
 
-/// Failure to parse or validate one scalar menu value.
+/// Why a text is no value of a menu field.
 ///
-/// Input text is never included in parser diagnostics because a menu field may
-/// hold private credentials. Numeric domain and storage errors retain the
-/// existing typed schema diagnostic.
+/// The error does not hold the text, which can be a password.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum MenuValueError {
-    /// Blobs and byte-array codecs have no scalar keyboard representation.
+    /// The field holds a picture or a network address, neither a number nor a
+    /// text.
     #[error("{field} is a binary field; scalar menu input is not supported")]
     UnsupportedBinaryField {
-        /// Registry field whose storage is not scalar.
+        /// The name of the field.
         field: &'static str,
     },
-    /// Boolean input did not match any documented alias.
+    /// The text is no word for on or off.
     #[error("{field} requires true/false, on/off, yes/no, or 1/0")]
     InvalidBoolean {
-        /// Registry field requiring a boolean value.
+        /// The name of the field.
         field: &'static str,
     },
-    /// Unsigned input was not a decimal or hexadecimal integer in range.
+    /// The text is no number, or one below 0 or from 2^64 on.
     #[error("{field} requires an unsigned decimal or 0x-prefixed integer")]
     InvalidUnsigned {
-        /// Registry field requiring an unsigned value.
+        /// The name of the field.
         field: &'static str,
     },
-    /// Signed input was not a decimal integer in range.
+    /// The text is no decimal number, or one that 64 bits cannot hold.
     #[error("{field} requires a signed decimal integer")]
     InvalidSigned {
-        /// Registry field requiring a signed value.
+        /// The name of the field.
         field: &'static str,
     },
-    /// Enum text matched neither an unsigned integer nor a public label.
-    #[error("{field} requires a raw enum value or an exact public option label")]
+    /// The text is neither a number nor the label of a choice.
+    #[error("{field} requires the label of a choice or its stored number")]
     UnknownOption {
-        /// Registry field whose public options did not match.
+        /// The name of the field.
         field: &'static str,
     },
-    /// More than one public option label matched case-insensitively.
-    #[error("{field} has an ambiguous public option label; use its raw enum value")]
+    /// More than one choice has this label.
+    #[error("{field} has more than one choice with this label; give the stored number")]
     AmbiguousOption {
-        /// Registry field with non-unique public labels.
+        /// The name of the field.
         field: &'static str,
     },
-    /// Text contained NUL or the field's configured string-padding byte.
+    /// The text holds a NUL or the byte that fills the field. It would end
+    /// there when it is read.
     #[error("{field} text contains a storage terminator and cannot round-trip exactly")]
     EmbeddedTerminator {
-        /// Registry field whose text would terminate before its end.
+        /// The name of the field.
         field: &'static str,
     },
-    /// The parsed scalar violated the field's enum, choice, or storage domain.
+    /// The field cannot hold the value, or the menu does not offer it.
     #[error(transparent)]
     Schema(#[from] SchemaError),
 }
 
 impl MenuField {
-    /// Parse keyboard input and validate it against this scalar menu field.
+    /// The stored value that `text` stands for.
     ///
-    /// Unsigned integers accept decimal or a `0x`/`0X` hexadecimal prefix;
-    /// signed integers accept decimal only. Enum fields also accept one unique
-    /// public display label, matched case-insensitively without trimming. Private
-    /// enum member names and language-resource keys are never input aliases.
-    /// Boolean aliases are `true`/`false`, `on`/`off`, `yes`/`no`, and `1`/`0`,
-    /// with ASCII case ignored. Strings preserve their exact text and spacing.
+    /// | Field | Accepts |
+    /// |---|---|
+    /// | on or off | `on`, `yes`, `true`, `1`, `off`, `no`, `false`, `0`, in capitals too |
+    /// | a choice | its label, in capitals too, or its stored number |
+    /// | a number | the stored number, in decimal or, unless it can be negative, after `0x` |
+    /// | a text | the text as it is, with its spaces |
     ///
-    /// Numeric inputs are raw stored integers, not display units; no scaling
-    /// metadata is applied and text is never truncated. Blobs and byte arrays
-    /// are not scalar input. A string containing NUL or its configured padding
-    /// byte is rejected because decoding would stop at that byte.
+    /// A text that is a number is the stored number, even if a choice has it as
+    /// its label. [`Setting::to`](crate::Setting::to) takes the numbers that the
+    /// radio shows.
+    ///
+    /// ```
+    /// use kenwood_schema::DecodedFieldValue;
+    /// use kenwood_tmd750::memory::menu_field;
+    ///
+    /// let voice = menu_field("radio.RepeaterIdVoice").ok_or("no such field")?;
+    /// assert_eq!(voice.parse_value("1")?, DecodedFieldValue::Unsigned(1));
+    /// assert_eq!(voice.option(1).and_then(|choice| choice.label), Some("2"));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     ///
     /// # Errors
     ///
-    /// Returns [`MenuValueError`] for invalid syntax, ambiguous or missing public
-    /// labels, binary fields, embedded text terminators, and any writable-domain
-    /// or codec error from the parsed value. No input text is included in parser
-    /// diagnostics.
+    /// Returns [`MenuValueError`] for any other text, and for a value that the
+    /// field cannot hold or the menu does not offer.
     pub fn parse_value(&self, text: &str) -> Result<DecodedFieldValue, MenuValueError> {
         let field = self.descriptor.name;
         if self.is_blob || matches!(self.descriptor.codec.spec(), CodecSpec::Bytes { .. }) {
@@ -163,14 +167,15 @@ impl MenuField {
         Ok(first.raw)
     }
 
-    /// Reject values outside the field's enum members or allowed choices.
+    /// Check that the menu offers `value`: one of [`options`](Self::options) or
+    /// [`allowed_values`](Self::allowed_values), if the field has them, and a
+    /// callsign for the APRS callsign.
     ///
     /// # Errors
     ///
-    /// Returns [`SchemaError::BlobNotPatchable`] for a blob,
-    /// [`SchemaError::TypeMismatch`] for a non-unsigned value on a choice
-    /// field, and [`SchemaError::DisallowedValue`] for a value outside the
-    /// domain.
+    /// Returns [`SchemaError::Choice`] and [`SchemaError::InvalidCallsign`] for
+    /// another value, and [`SchemaError::BlobNotPatchable`] for the start-up
+    /// picture.
     pub fn validate_patch_value(&self, value: FieldValue<'_>) -> Result<(), SchemaError> {
         if self.is_blob {
             return Err(SchemaError::BlobNotPatchable {
@@ -180,54 +185,43 @@ impl MenuField {
         self.validate_value_domain(value)
     }
 
-    /// Validate a value against the field's finite enum and choice domains.
-    ///
-    /// Offline image encoding also uses this check. Blob exclusion belongs to
-    /// [`Self::validate_patch_value`], which returns
-    /// [`SchemaError::BlobNotPatchable`].
+    /// [`Self::validate_patch_value`] without the refusal of the start-up
+    /// picture.
     pub(crate) fn validate_value_domain(&self, value: FieldValue<'_>) -> Result<(), SchemaError> {
+        if self.descriptor.name == APRS_CALLSIGN
+            && let FieldValue::Text(text) = value
+            && AprsCallsign::new(text).is_err()
+        {
+            return Err(SchemaError::InvalidCallsign {
+                field: self.descriptor.name,
+            });
+        }
         validate_choices(
             value,
             self.options.iter().map(|option| option.raw),
             self.allowed_values,
         )
-        .map_err(|error| match error {
-            ChoiceError::TypeMismatch { actual } => SchemaError::TypeMismatch {
-                field: self.descriptor.name,
-                expected: ValueKind::Unsigned,
-                actual,
-            },
-            ChoiceError::DisallowedValue { value } => SchemaError::DisallowedValue {
-                field: self.descriptor.name,
-                value,
-            },
+        .map_err(|source| SchemaError::Choice {
+            field: self.descriptor.name,
+            source,
         })
-    }
-
-    /// Decode this field through `access`.
-    ///
-    /// # Errors
-    ///
-    /// Address and decode errors.
-    pub fn read(&self, access: &FieldAccess<'_>) -> Result<DecodedFieldValue, SchemaError> {
-        access.read(&self.descriptor)
     }
 }
 
 impl PatchPlanner {
-    /// Plan a registry field after domain validation.
+    /// Add `value` for a field of the menu, as [`Self::set`] does.
     ///
     /// # Errors
     ///
-    /// Validation errors from [`MenuField::validate_patch_value`], then the
-    /// errors of [`PatchPlanner::set`].
+    /// Returns the errors of [`MenuField::validate_patch_value`] and of
+    /// [`Self::set`].
     pub fn set_menu(
         &mut self,
         field: &MenuField,
-        slot: Option<SlotIndex>,
+        profile: Option<Profile>,
         value: FieldValue<'_>,
     ) -> Result<&mut Self, SchemaError> {
         field.validate_patch_value(value)?;
-        self.set(&field.descriptor, slot, value)
+        self.set(&field.descriptor, profile, value)
     }
 }

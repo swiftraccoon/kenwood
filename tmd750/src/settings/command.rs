@@ -1,0 +1,444 @@
+//! Settings that a normal command reads and changes.
+
+use kenwood_schema::DecodedFieldValue;
+use kenwood_transport::Transport;
+
+use super::Setting;
+use super::change::Change;
+use super::plan::{PlanError, check};
+use super::report::ChangeReport;
+use super::rules::NO_GPS_SENTENCE;
+use super::value::Value;
+use super::view::Difference;
+use crate::error::{Error, debug_is_message};
+use crate::radio::Radio;
+use crate::types::{
+    AmHighCut, AprsCallsign, Band, BeaconMethod, DstarCallsignEntry, DstarCallsignText, DstarSlot,
+    GpsSettings, MyPositionSelection, NmeaSentences, PacketDataRate, SelectableVoxMode, VoxDelay,
+    VoxGain,
+};
+
+#[cfg(test)]
+mod tests;
+
+/// A command that carries one setting or a few.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Command {
+    AmHighCut,
+    Vox,
+    VoxGain,
+    VoxDelay,
+    Gps,
+    MyPosition,
+    GpsSentences,
+    AprsCallsign,
+    AprsDataSpeed,
+    BeaconMethod,
+    Bluetooth,
+    ExternalDataBand,
+    ExternalDataSpeed,
+    CallsignSelection,
+    /// One of the callsigns 1 to 6.
+    Callsign(u8),
+}
+
+impl Command {
+    const ALL: [Self; 20] = [
+        Self::AmHighCut,
+        Self::Vox,
+        Self::VoxGain,
+        Self::VoxDelay,
+        Self::Gps,
+        Self::MyPosition,
+        Self::GpsSentences,
+        Self::AprsCallsign,
+        Self::AprsDataSpeed,
+        Self::BeaconMethod,
+        Self::Bluetooth,
+        Self::ExternalDataBand,
+        Self::ExternalDataSpeed,
+        Self::CallsignSelection,
+        Self::Callsign(1),
+        Self::Callsign(2),
+        Self::Callsign(3),
+        Self::Callsign(4),
+        Self::Callsign(5),
+        Self::Callsign(6),
+    ];
+
+    /// The settings it carries, in the order of its values.
+    const fn settings(self) -> &'static [Setting] {
+        match self {
+            Self::AmHighCut => &[Setting::AmHighCut],
+            Self::Vox => &[Setting::Vox],
+            Self::VoxGain => &[Setting::VoxGain],
+            Self::VoxDelay => &[Setting::VoxDelay],
+            Self::Gps => &[Setting::BuiltInGps, Setting::GpsPcOutput],
+            Self::MyPosition => &[Setting::MyPosition],
+            Self::GpsSentences => &[
+                Setting::GpsSentenceGga,
+                Setting::GpsSentenceGll,
+                Setting::GpsSentenceGsa,
+                Setting::GpsSentenceGsv,
+                Setting::GpsSentenceRmc,
+                Setting::GpsSentenceVtg,
+            ],
+            Self::AprsCallsign => &[Setting::AprsMyCallsign],
+            Self::AprsDataSpeed => &[Setting::AprsDataSpeed],
+            Self::BeaconMethod => &[Setting::AprsBeaconMethod],
+            Self::Bluetooth => &[Setting::Bluetooth],
+            Self::ExternalDataBand => &[Setting::ExternalDataBand],
+            Self::ExternalDataSpeed => &[Setting::ExternalDataSpeed],
+            Self::CallsignSelection => &[Setting::DvMyCallsign],
+            Self::Callsign(1) => &[Setting::DvMyCallsign1, Setting::DvMyCallsign1Memo],
+            Self::Callsign(2) => &[Setting::DvMyCallsign2, Setting::DvMyCallsign2Memo],
+            Self::Callsign(3) => &[Setting::DvMyCallsign3, Setting::DvMyCallsign3Memo],
+            Self::Callsign(4) => &[Setting::DvMyCallsign4, Setting::DvMyCallsign4Memo],
+            Self::Callsign(5) => &[Setting::DvMyCallsign5, Setting::DvMyCallsign5Memo],
+            Self::Callsign(_) => &[Setting::DvMyCallsign6, Setting::DvMyCallsign6Memo],
+        }
+    }
+
+    /// The command that carries `setting`, and its place among the values.
+    fn of(setting: Setting) -> Option<(Self, usize)> {
+        Self::ALL.into_iter().find_map(|command| {
+            let place = command
+                .settings()
+                .iter()
+                .position(|carried| *carried == setting)?;
+            Some((command, place))
+        })
+    }
+}
+
+impl Setting {
+    /// Whether a normal command reads and changes this setting, so that the
+    /// radio stays in operation. The other settings need programming mode,
+    /// after which the radio starts again.
+    ///
+    /// ```
+    /// use kenwood_tmd750::settings::Setting;
+    ///
+    /// assert!(Setting::VoxGain.has_command());
+    /// assert!(!Setting::BeepVolume.has_command());
+    /// ```
+    #[must_use]
+    pub fn has_command(self) -> bool {
+        Command::of(self).is_some()
+    }
+}
+
+debug_is_message!(CommandError);
+
+/// A setting that a command could not read or change.
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum CommandError {
+    /// The setting has no command: [`Setting::has_command`] is false.
+    #[error("{setting} has no command; UsbRadio reads and changes it in programming mode")]
+    NoCommand {
+        /// The setting.
+        setting: Setting,
+    },
+    /// The change names a profile, but a command reaches the one in use.
+    #[error("a command reaches the profile in use; UsbRadio changes {setting} in another")]
+    NamedProfile {
+        /// The setting.
+        setting: Setting,
+    },
+    /// The changes are refused. Nothing was sent.
+    #[error(transparent)]
+    Plan(#[from] PlanError),
+    /// The radio could not be read, or this library does not write to it.
+    /// Nothing was changed.
+    #[error(transparent)]
+    Radio(#[from] Error),
+    /// A command failed after changes had begun.
+    #[error("{source}; some of the settings may be changed")]
+    Interrupted {
+        /// The failure.
+        source: Error,
+        /// The changes that put the old values back.
+        undo: Vec<Change>,
+    },
+}
+
+/// The values of one command, as they are and as they are to be.
+struct Exchange {
+    command: Command,
+    before: Vec<DecodedFieldValue>,
+    after: Vec<DecodedFieldValue>,
+}
+
+impl<T: Transport> Radio<T> {
+    /// Read `setting` in the profile in use with its command.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandError::NoCommand`] for a setting without one, and the
+    /// failure of the command as [`CommandError::Radio`].
+    pub async fn get_setting(&mut self, setting: Setting) -> Result<Value, CommandError> {
+        let (command, place) = Command::of(setting).ok_or(CommandError::NoCommand { setting })?;
+        let values = self.read_command(command).await?;
+        Ok(shown(setting, &values, place))
+    }
+
+    /// Change settings of the profile in use with their commands, each read back
+    /// afterwards.
+    ///
+    /// It reads the old values first and sends only what changes. The radio
+    /// stays in operation, and [`ChangeReport::undo`] puts the old values back.
+    ///
+    /// ```no_run
+    /// use kenwood_tmd750::settings::{CommandError, Setting};
+    /// use kenwood_tmd750::Radio;
+    /// use kenwood_transport::Transport;
+    ///
+    /// async fn quiet<T: Transport>(
+    ///     radio: &mut Radio<T>,
+    /// ) -> Result<(), Box<dyn std::error::Error>> {
+    ///     let report = radio
+    ///         .set_settings([
+    ///             Setting::VoxGain.to(2)?,
+    ///             Setting::VoxDelay.to("750 ms")?,
+    ///         ])
+    ///         .await?;
+    ///     println!("{report}");
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandError::NoCommand`], [`CommandError::NamedProfile`] or
+    /// [`CommandError::Plan`] before anything is sent, [`CommandError::Radio`]
+    /// when the old values cannot be read or the radio is none of
+    /// [`WRITE_TARGETS`](crate::WRITE_TARGETS), and
+    /// [`CommandError::Interrupted`] when a change fails; the changes before it
+    /// stay made.
+    pub async fn set_settings(
+        &mut self,
+        changes: impl IntoIterator<Item = Change>,
+    ) -> Result<ChangeReport, CommandError> {
+        let changes: Vec<Change> = changes.into_iter().collect();
+        check(&changes)?;
+        let mut exchanges: Vec<Exchange> = Vec::new();
+        let mut differences = Vec::new();
+        let mut undo = Vec::new();
+        for change in &changes {
+            let setting = change.setting();
+            if change.profile().is_some() {
+                return Err(CommandError::NamedProfile { setting });
+            }
+            let _command = Command::of(setting).ok_or(CommandError::NoCommand { setting })?;
+        }
+        for change in &changes {
+            let setting = change.setting();
+            let Some((command, place)) = Command::of(setting) else {
+                continue;
+            };
+            if !exchanges.iter().any(|known| known.command == command) {
+                let before = self.read_command(command).await?;
+                exchanges.push(Exchange {
+                    command,
+                    after: before.clone(),
+                    before,
+                });
+            }
+            let Some(exchange) = exchanges.iter_mut().find(|known| known.command == command) else {
+                continue;
+            };
+            let old = shown(setting, &exchange.before, place);
+            for (value, new) in exchange.after.iter_mut().skip(place).zip(&change.stored) {
+                value.clone_from(new);
+            }
+            if exchange.after.get(place) != exchange.before.get(place) {
+                differences.push(Difference::new(setting, old, change.value().clone()));
+                undo.extend(
+                    exchange
+                        .before
+                        .get(place)
+                        .and_then(|stored| Change::restoring(setting, None, vec![stored.clone()])),
+                );
+            }
+        }
+        for exchange in &exchanges {
+            if exchange.command == Command::GpsSentences
+                && !exchange.after.contains(&DecodedFieldValue::Bool(true))
+            {
+                return Err(PlanError::Rule {
+                    setting: Setting::GpsSentenceGga,
+                    profile: None,
+                    condition: NO_GPS_SENTENCE,
+                }
+                .into());
+            }
+        }
+        exchanges.retain(|exchange| exchange.after != exchange.before);
+        if !exchanges.is_empty() {
+            self.require_write_target().await?;
+        }
+        for exchange in exchanges {
+            if let Err(source) = self.write_command(exchange.command, &exchange.after).await {
+                return Err(CommandError::Interrupted { source, undo });
+            }
+        }
+        Ok(ChangeReport::new(differences, undo, None))
+    }
+
+    /// The stored form of the values that `command` reads.
+    async fn read_command(&mut self, command: Command) -> Result<Vec<DecodedFieldValue>, Error> {
+        let code = |code: u8| vec![DecodedFieldValue::Unsigned(u64::from(code))];
+        Ok(match command {
+            Command::AmHighCut => code(self.get_am_high_cut().await?.as_raw()),
+            Command::Vox => code(self.get_vox().await?.into()),
+            Command::VoxGain => code(self.get_vox_gain().await?.as_raw()),
+            Command::VoxDelay => code(self.get_vox_delay().await?.as_raw()),
+            Command::Gps => {
+                let gps = self.get_gps_settings().await?;
+                vec![
+                    DecodedFieldValue::Bool(gps.gps_enabled),
+                    DecodedFieldValue::Bool(gps.pc_output),
+                ]
+            }
+            // The command counts GPS as 0 and the stored positions from 1; the
+            // memory counts the positions from 0 and GPS as 5.
+            Command::MyPosition => {
+                let selection = self.get_my_position_selection().await?.as_raw();
+                code(selection.checked_sub(1).unwrap_or(5))
+            }
+            Command::GpsSentences => {
+                let flags = self.get_gps_sentences().await?.to_flags();
+                flags.map(DecodedFieldValue::Bool).to_vec()
+            }
+            Command::AprsCallsign => {
+                let callsign = self.get_aprs_callsign().await?;
+                vec![DecodedFieldValue::Text(callsign.as_str().to_owned())]
+            }
+            Command::AprsDataSpeed => code(self.get_packet_data_rate().await?.as_raw()),
+            Command::BeaconMethod => code(self.get_beacon_method().await?.as_raw()),
+            Command::Bluetooth => vec![DecodedFieldValue::Bool(self.get_bluetooth().await?)],
+            Command::ExternalDataBand => code(self.get_external_data_band().await?.into()),
+            Command::ExternalDataSpeed => code(self.get_external_data_rate().await?.as_raw()),
+            // The command counts from 1 and the memory from 0.
+            Command::CallsignSelection => code(self.get_dstar_slot().await?.as_raw() - 1),
+            Command::Callsign(number) => {
+                let entry = self.get_dstar_callsign(DstarSlot::new(number)?).await?;
+                vec![
+                    DecodedFieldValue::Text(entry.callsign().to_owned()),
+                    DecodedFieldValue::Text(entry.memo().to_owned()),
+                ]
+            }
+        })
+    }
+
+    /// Send `values`, in the stored form, with `command`.
+    async fn write_command(
+        &mut self,
+        command: Command,
+        values: &[DecodedFieldValue],
+    ) -> Result<(), Error> {
+        match command {
+            Command::AmHighCut => {
+                let cut = AmHighCut::try_from(number(values))?;
+                self.set_am_high_cut(cut).await
+            }
+            Command::Vox => {
+                let mode = match number(values) {
+                    0 => SelectableVoxMode::Off,
+                    1 => SelectableVoxMode::Audio,
+                    _ => SelectableVoxMode::Data,
+                };
+                self.set_vox(mode).await
+            }
+            Command::VoxGain => self.set_vox_gain(VoxGain::new(number(values))?).await,
+            Command::VoxDelay => self.set_vox_delay(VoxDelay::new(number(values))?).await,
+            Command::Gps => {
+                let [gps_enabled, pc_output] = flags(values);
+                self.set_gps_settings(GpsSettings {
+                    gps_enabled,
+                    pc_output,
+                })
+                .await
+            }
+            Command::MyPosition => {
+                let selection = match number(values) {
+                    5 => 0,
+                    position => position + 1,
+                };
+                self.set_my_position_selection(MyPositionSelection::new(selection)?)
+                    .await
+            }
+            Command::GpsSentences => {
+                self.set_gps_sentences(NmeaSentences::from_flags(flags(values)))
+                    .await
+            }
+            Command::AprsCallsign => {
+                let [callsign] = texts(values);
+                self.set_aprs_callsign(&AprsCallsign::new(callsign)?).await
+            }
+            Command::AprsDataSpeed => {
+                let rate = PacketDataRate::try_from(number(values))?;
+                self.set_packet_data_rate(rate).await
+            }
+            Command::BeaconMethod => {
+                let method = BeaconMethod::try_from(number(values))?;
+                self.set_beacon_method(method).await
+            }
+            Command::Bluetooth => {
+                let [enabled] = flags(values);
+                self.set_bluetooth(enabled).await
+            }
+            Command::ExternalDataBand => {
+                let band = Band::try_from(number(values))?;
+                self.set_external_data_band(band).await
+            }
+            Command::ExternalDataSpeed => {
+                let rate = PacketDataRate::try_from(number(values))?;
+                self.set_external_data_rate(rate).await
+            }
+            Command::CallsignSelection => {
+                let slot = DstarSlot::new(number(values) + 1)?;
+                self.set_dstar_slot(slot).await
+            }
+            Command::Callsign(number) => {
+                let slot = DstarSlot::new(number)?;
+                let [callsign, memo] = texts(values);
+                let text = DstarCallsignText {
+                    callsign: callsign.into(),
+                    memo: memo.into(),
+                };
+                self.set_dstar_callsign(&DstarCallsignEntry::new(slot, text)?)
+                    .await
+            }
+        }
+    }
+}
+
+/// The value at `place`, the way the radio shows it.
+fn shown(setting: Setting, values: &[DecodedFieldValue], place: usize) -> Value {
+    let stored = values.get(place..=place).unwrap_or_default();
+    setting.spec().kind.show(stored, None)
+}
+
+/// The code of a command that carries one.
+fn number(values: &[DecodedFieldValue]) -> u8 {
+    match values {
+        [DecodedFieldValue::Unsigned(code)] => u8::try_from(*code).ok(),
+        _ => None,
+    }
+    .unwrap_or_else(|| unreachable!("the command carries one code"))
+}
+
+/// The flags of a command that carries `COUNT` of them.
+fn flags<const COUNT: usize>(values: &[DecodedFieldValue]) -> [bool; COUNT] {
+    std::array::from_fn(|place| values.get(place) == Some(&DecodedFieldValue::Bool(true)))
+}
+
+/// The texts of a command that carries `COUNT` of them.
+fn texts<const COUNT: usize>(values: &[DecodedFieldValue]) -> [&str; COUNT] {
+    std::array::from_fn(|place| match values.get(place) {
+        Some(DecodedFieldValue::Text(text)) => text.as_str(),
+        _ => unreachable!("the command carries text"),
+    })
+}

@@ -4,6 +4,11 @@
 //! Every strategy generates values inside the documented domains, so a
 //! failure is a codec or validator defect, not an out-of-domain input.
 
+use ax25_codec as _;
+use checked_newtype as _;
+use durable_file as _;
+use encoding_rs as _;
+use kenwood_card as _;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
@@ -11,8 +16,11 @@ use proptest::test_runner::TestCaseError;
 // Dev-dependencies visible to every kenwood-tmd750 test target but unused
 // here, acknowledged so `unused_crate_dependencies` stays silent.
 use kenwood_transport as _;
+use kiss_link as _;
+use kiss_tnc as _;
 use mcp_d75_extract as _;
 use mmdvm as _;
+use nmea_codec as _;
 use thiserror as _;
 use tokio as _;
 use tokio_serial as _;
@@ -20,12 +28,11 @@ use tracing as _;
 
 use kenwood_schema::{CodecSpec, DecodedFieldValue};
 use kenwood_tmd750::error::SchemaError;
-use kenwood_tmd750::file::{ConfigHeader, FileLayout, HEADER_SIZE, RadioConfig};
+use kenwood_tmd750::file::{D750File, D750Header, D750Layout};
 use kenwood_tmd750::memory::repeater_list::REPEATER_TEXT_SIZE;
 use kenwood_tmd750::memory::{
-    ChannelNameText, ConfigurationError, MCP_D750_MENU_FIELDS, MemoryImage, MenuField,
-    MenuWritePolicy, PatchPlanner, StandardConfiguration, StandardConfigurationDiff, StoredText,
-    TextImage, TextScope, TextScopeKind, TextSetting,
+    ChannelNameText, Configuration, ConfigurationError, MCP_D750_MENU_FIELDS, MenuField,
+    MenuWritePolicy, PatchPlanner, StoredText, TextSetting,
 };
 
 /// The stored text of one repeater-list name.
@@ -38,14 +45,12 @@ use kenwood_tmd750::types::{
     BeaconMethod, CHANNEL_NAME_SIZE, ChannelModeBits, CrossToneField, DcsCode, DigitalCode,
     DigitalSquelch, DstarCallsignEntry, DstarCallsignText, DstarSlot, FirmwareIdentity, Frequency,
     GpsSettings, IMAGE_LENGTH, IMAGE_LENGTH_U32, MemoryChannelAddress, MyPositionSelection,
-    NmeaSentences, OffsetFrequency, OperatingMode, PacketDataRate, Page, PowerLevel, RadioType,
-    Region, RouteField, SLOT_COUNT, SelectableMode, ShiftDirection, SlotIndex, SquelchLevel,
-    StepSize, StoredCallsign, StoredChannel, StoredChannelFlag, StoredMode, ToneCode, ToneMode,
+    NmeaSentences, OffsetFrequency, OperatingMode, PacketDataRate, Page, PowerLevel, Profile,
+    RadioType, Region, RouteField, SelectableMode, ShiftDirection, SquelchLevel, StepSize,
+    StoredCallsign, StoredChannel, StoredChannelFlag, StoredMode, ToneCode, ToneMode,
     TransmitSetting, TuningMode, VoxDelay, VoxGain, WIRE_DIGITS,
 };
-use kenwood_tmd750::{
-    Identity, MenuAssignment, MenuFieldSnapshot, MenuUpdateError, MenuUpdatePlan, RadioModel,
-};
+use kenwood_tmd750::{Identity, MenuAssignment, MenuUpdateError, MenuUpdatePlan, RadioModel};
 
 /// Convert any debug-printable error into a `TestCaseError` so `?` can be used
 /// inside `proptest!` blocks.
@@ -502,8 +507,14 @@ fn arb_page_patch_case() -> impl Strategy<Value = (Page, Vec<BytePatch>, Vec<u8>
 }
 
 /// One writable value inside `field`'s registered domain: a listed option or
-/// allowed value when the registry lists them, otherwise the codec's range.
+/// allowed value when the registry lists them, a callsign with or without SSID for
+/// the APRS callsign, otherwise the codec's range.
 fn arb_field_value(field: &'static MenuField) -> BoxedStrategy<DecodedFieldValue> {
+    if field.descriptor.name == "aprs.MyCallsign" {
+        return "[A-Z0-9]{1,6}(-([1-9]|1[0-5]))?"
+            .prop_map(DecodedFieldValue::Text)
+            .boxed();
+    }
     if !field.options.is_empty() {
         let raws: Vec<u64> = field.options.iter().map(|option| option.raw).collect();
         return proptest::sample::select(raws)
@@ -545,42 +556,42 @@ fn arb_field_value(field: &'static MenuField) -> BoxedStrategy<DecodedFieldValue
     }
 }
 
-/// A scalar, untransformed registry field, its slot when it is per-slot, and
-/// one writable value.
+/// Any profile.
+fn arb_profile() -> impl Strategy<Value = Profile> {
+    proptest::sample::select(&Profile::ALL[..])
+}
+
+/// A scalar, untransformed registry field, a profile when each has its own
+/// value, and one writable value.
 fn arb_registry_write()
--> impl Strategy<Value = (&'static MenuField, Option<SlotIndex>, DecodedFieldValue)> {
-    (0..MCP_D750_MENU_FIELDS.len(), 0u8..SLOT_COUNT)
-        .prop_filter_map("a scalar, untransformed registry field", |(index, slot)| {
-            let field = MCP_D750_MENU_FIELDS.get(index)?;
-            if field.is_blob || field.storage_transform.is_some() {
-                return None;
-            }
-            let slot = if field.descriptor.is_per_slot() {
-                Some(SlotIndex::new(slot).ok()?)
-            } else {
-                None
-            };
-            Some((field, slot))
-        })
-        .prop_flat_map(|(field, slot)| {
-            arb_field_value(field).prop_map(move |value| (field, slot, value))
+-> impl Strategy<Value = (&'static MenuField, Option<Profile>, DecodedFieldValue)> {
+    (0..MCP_D750_MENU_FIELDS.len(), arb_profile())
+        .prop_filter_map(
+            "a scalar, untransformed registry field",
+            |(index, profile)| {
+                let field = MCP_D750_MENU_FIELDS.get(index)?;
+                if field.is_blob || field.storage_transform.is_some() {
+                    return None;
+                }
+                Some((field, field.descriptor.is_per_profile().then_some(profile)))
+            },
+        )
+        .prop_flat_map(|(field, profile)| {
+            arb_field_value(field).prop_map(move |value| (field, profile, value))
         })
 }
 
-/// One supported text setting, a scope of its kind, and text inside its
-/// storage width made of uppercase letters, digits and spaces.
-fn arb_text_setting_write() -> impl Strategy<Value = (TextSetting, TextScope, String)> {
-    (0..TextSetting::all().len(), 0u8..SLOT_COUNT)
-        .prop_filter_map("a registered text setting", |(index, slot)| {
+/// One supported text setting, a profile when each has its own text, and text
+/// inside its storage width made of uppercase letters, digits and spaces.
+fn arb_text_setting_write() -> impl Strategy<Value = (TextSetting, Option<Profile>, String)> {
+    (0..TextSetting::all().len(), arb_profile())
+        .prop_filter_map("a registered text setting", |(index, profile)| {
             let setting = *TextSetting::all().get(index)?;
             let metadata = setting.metadata().ok()?;
-            let scope = match metadata.scope {
-                TextScopeKind::Global => TextScope::Global,
-                TextScopeKind::PerSlot => TextScope::Slot(SlotIndex::new(slot).ok()?),
-            };
-            Some((setting, scope, metadata.max_bytes))
+            let profile = metadata.per_profile.then_some(profile);
+            Some((setting, profile, metadata.max_bytes))
         })
-        .prop_flat_map(|(setting, scope, max_bytes)| {
+        .prop_flat_map(|(setting, profile, max_bytes)| {
             vec(
                 prop_oneof![
                     proptest::char::range('A', 'Z'),
@@ -589,7 +600,7 @@ fn arb_text_setting_write() -> impl Strategy<Value = (TextSetting, TextScope, St
                 ],
                 1..=max_bytes,
             )
-            .prop_map(move |text| (setting, scope, text.into_iter().collect()))
+            .prop_map(move |text| (setting, profile, text.into_iter().collect()))
         })
 }
 
@@ -620,33 +631,28 @@ fn arb_ordinary_value(field: &'static MenuField) -> BoxedStrategy<DecodedFieldVa
     arb_field_value(field)
 }
 
-/// An ordinary, untransformed registry field, its slot when it is per-slot,
-/// one value inside its ordinary domain, and that value as the text a
+/// An ordinary, untransformed registry field, a profile when each has its own
+/// value, one value inside its ordinary domain, and that value as the text a
 /// `MenuAssignment` parses.
 fn arb_ordinary_assignment() -> impl Strategy<
     Value = (
         &'static MenuField,
-        Option<SlotIndex>,
+        Option<Profile>,
         DecodedFieldValue,
         String,
     ),
 > {
-    (0..MCP_D750_MENU_FIELDS.len(), 0u8..SLOT_COUNT)
-        .prop_filter_map("an ordinary registry field", |(index, slot)| {
+    (0..MCP_D750_MENU_FIELDS.len(), arb_profile())
+        .prop_filter_map("an ordinary registry field", |(index, profile)| {
             let field = MCP_D750_MENU_FIELDS.get(index)?;
             if field.write_policy() != MenuWritePolicy::Ordinary
                 || field.storage_transform.is_some()
             {
                 return None;
             }
-            let slot = if field.descriptor.is_per_slot() {
-                Some(SlotIndex::new(slot).ok()?)
-            } else {
-                None
-            };
-            Some((field, slot))
+            Some((field, field.descriptor.is_per_profile().then_some(profile)))
         })
-        .prop_flat_map(|(field, slot)| {
+        .prop_flat_map(|(field, profile)| {
             arb_ordinary_value(field).prop_filter_map("a scalar value", move |value| {
                 let text = match &value {
                     DecodedFieldValue::Unsigned(raw) => raw.to_string(),
@@ -655,7 +661,7 @@ fn arb_ordinary_assignment() -> impl Strategy<
                     DecodedFieldValue::Text(text) => text.clone(),
                     DecodedFieldValue::Bytes(_) => return None,
                 };
-                Some((field, slot, value, text))
+                Some((field, profile, value, text))
             })
         })
 }
@@ -667,6 +673,12 @@ fn pinned_identity() -> Result<Identity, TestCaseError> {
         firmware: FirmwareIdentity::new("1.02").map_err(to_test_err)?,
         radio_type: RadioType::new("K,2,1").map_err(to_test_err)?,
     })
+}
+
+/// A radio of which `pages` were read, with `fill` in every byte.
+fn filled(pages: &[Page], fill: u8) -> Result<Configuration, TestCaseError> {
+    let pages = pages.iter().map(|page| (*page, vec![fill; page.len()]));
+    Configuration::from_pages(pinned_identity()?, pages).map_err(to_test_err)
 }
 
 /// The guard pages of a PM Off, Gateway Off capture plus `target`, with every
@@ -788,15 +800,17 @@ proptest! {
 
     #[test]
     fn registry_field_values_round_trip_through_encode_apply_and_read(
-        (field, slot, value) in arb_registry_write(),
+        (field, profile, value) in arb_registry_write(),
         seed in any::<u8>(),
     ) {
         let descriptor = &field.descriptor;
-        let start = descriptor.address(slot).map_err(to_test_err)?.as_usize();
+        let region = descriptor.region(profile).map_err(to_test_err)?;
         let len = descriptor.codec.encoded_len();
         let encoded = descriptor.encode(value.as_field_value()).map_err(to_test_err)?;
         prop_assert!(!encoded.is_empty(), "{} encodes at least one byte", descriptor.name);
-        let mut image = vec![seed; start + len];
+        let mut memory = filled(&region.pages(), seed)?;
+        let mut set = memory.clone();
+        let image = memory.bytes_mut(region).map_err(to_test_err)?;
         let mut claimed = vec![0_u8; len];
         for byte in &encoded {
             let owned = claimed.get_mut(byte.offset()).ok_or_else(|| {
@@ -815,14 +829,12 @@ proptest! {
             );
             *owned |= byte.mask();
             let stored = image
-                .get_mut(start + byte.offset())
+                .get_mut(byte.offset())
                 .ok_or_else(|| to_test_err("the field inside the buffer"))?;
             *stored = (*stored & !byte.mask()) | byte.value();
         }
-        for (offset, mask) in claimed.iter().enumerate() {
-            let stored = image
-                .get(start + offset)
-                .ok_or_else(|| to_test_err("the field inside the buffer"))?;
+        prop_assert_eq!(image.len(), len);
+        for (offset, (stored, mask)) in image.iter().zip(&claimed).enumerate() {
             prop_assert_eq!(
                 stored & !mask,
                 seed & !mask,
@@ -831,16 +843,18 @@ proptest! {
                 offset
             );
         }
-        prop_assert_eq!(descriptor.read(&image, slot).map_err(to_test_err)?, value);
+        prop_assert_eq!(memory.field(descriptor, profile).map_err(to_test_err)?, value.clone());
+        set.set_field(descriptor, profile, value.as_field_value()).map_err(to_test_err)?;
+        prop_assert!(set == memory, "{} is set as it is encoded", descriptor.name);
     }
 
     #[test]
     fn patch_planner_admits_exactly_the_writable_claims_and_repeats_them_idempotently(
-        (field, slot, value) in arb_registry_write(),
+        (field, profile, value) in arb_registry_write(),
         seed in any::<u8>(),
     ) {
         let descriptor = &field.descriptor;
-        let start = descriptor.address(slot).map_err(to_test_err)?;
+        let start = descriptor.address(profile).map_err(to_test_err)?;
         let claims = descriptor.encode(value.as_field_value()).map_err(to_test_err)?;
         let writable = claims.iter().all(|byte| {
             u32::try_from(byte.offset())
@@ -851,7 +865,7 @@ proptest! {
                 .is_some()
         });
         let mut planner = PatchPlanner::new();
-        match planner.set(descriptor, slot, value.as_field_value()) {
+        match planner.set(descriptor, profile, value.as_field_value()) {
             Ok(_accepted) => {
                 prop_assert!(
                     writable,
@@ -870,58 +884,58 @@ proptest! {
             Err(error) => return Err(to_test_err(error)),
         }
         let _repeated = planner
-            .set(descriptor, slot, value.as_field_value())
+            .set(descriptor, profile, value.as_field_value())
             .map_err(to_test_err)?;
         let set = planner.finish().map_err(to_test_err)?;
         prop_assert!(!set.is_empty(), "{} plans at least one page", descriptor.name);
         let planned: usize = set.pages().iter().map(|page| page.bytes().len()).sum();
         prop_assert_eq!(planned, claims.len(), "a repeated equal assignment adds no claim");
-        let mut image = vec![seed; IMAGE_LENGTH];
-        set.apply_to_image(&mut image).map_err(to_test_err)?;
-        prop_assert_eq!(descriptor.read(&image, slot).map_err(to_test_err)?, value);
+        let region = descriptor.region(profile).map_err(to_test_err)?;
+        let mut pages: Vec<Page> = (region.start()..region.end())
+            .filter_map(|address| writable_page_for(Address::new(address).ok()?))
+            .collect();
+        pages.dedup();
+        let mut memory = filled(&pages, seed)?;
+        set.apply(&mut memory).map_err(to_test_err)?;
+        prop_assert_eq!(memory.field(descriptor, profile).map_err(to_test_err)?, value);
     }
 
     #[test]
     fn text_previews_plan_exactly_the_text_that_reads_back(
-        (setting, scope, text) in arb_text_setting_write(),
+        (setting, profile, text) in arb_text_setting_write(),
     ) {
-        let image = MemoryImage::from_bytes(vec![0; IMAGE_LENGTH]).map_err(to_test_err)?;
-        let view = TextImage::new(&image);
-        prop_assert_eq!(view.read(setting, scope).map_err(to_test_err)?, "");
-        let preview = view.preview(setting, scope, &text).map_err(to_test_err)?;
+        let pages: Vec<Page> = menu_regions().into_iter().flat_map(Region::pages).collect();
+        let mut memory = filled(&pages, 0)?;
+        prop_assert_eq!(setting.read(&memory, profile).map_err(to_test_err)?, "");
+        let preview = setting.preview(&memory, profile, &text).map_err(to_test_err)?;
         prop_assert_eq!(preview.setting(), setting);
-        prop_assert_eq!(preview.scope(), scope);
+        prop_assert_eq!(preview.profile(), profile);
         prop_assert_eq!(preview.before(), "");
         prop_assert_eq!(preview.after(), text.as_str());
         prop_assert_eq!(preview.patches().len(), 1, "one text field lies on one page");
-        let other = match scope {
-            TextScope::Global => TextScope::Slot(SlotIndex::new(0).map_err(to_test_err)?),
-            TextScope::Slot(_) => TextScope::Global,
-        };
+        let other = profile.is_none().then_some(Profile::PmOff);
         prop_assert!(
-            view.preview(setting, other, &text).is_err(),
-            "a scope of the wrong kind is rejected"
+            setting.preview(&memory, other, &text).is_err(),
+            "a profile too many or too few is rejected"
         );
-        let mut bytes = image.into_bytes();
-        preview.patches().apply_to_image(&mut bytes).map_err(to_test_err)?;
-        let written = MemoryImage::from_bytes(bytes).map_err(to_test_err)?;
-        prop_assert_eq!(TextImage::new(&written).read(setting, scope).map_err(to_test_err)?, text);
+        preview.patches().apply(&mut memory).map_err(to_test_err)?;
+        prop_assert_eq!(setting.read(&memory, profile).map_err(to_test_err)?, text);
     }
 
     #[test]
     fn menu_plans_change_only_the_assigned_bytes_and_refuse_broken_guards(
-        (field, slot, value, text) in arb_ordinary_assignment(),
+        (field, profile, value, text) in arb_ordinary_assignment(),
         seed in any::<u8>(),
     ) {
         let descriptor = &field.descriptor;
-        let start = descriptor.address(slot).map_err(to_test_err)?;
+        let start = descriptor.address(profile).map_err(to_test_err)?;
         let target = writable_page_for(start).ok_or_else(|| to_test_err("target page"))?;
         let pages = plan_pages(target, seed)?;
         let identity = pinned_identity()?;
-        let snapshot = MenuFieldSnapshot::from_pages(pages.clone()).map_err(to_test_err)?;
-        let assignment = MenuAssignment::new(descriptor.name, slot, &text).map_err(to_test_err)?;
-        let plan =
-            MenuUpdatePlan::new(&identity, &snapshot, vec![assignment]).map_err(to_test_err)?;
+        let memory =
+            Configuration::from_pages(identity.clone(), pages.clone()).map_err(to_test_err)?;
+        let assignment = MenuAssignment::new(descriptor.name, profile, &text).map_err(to_test_err)?;
+        let plan = MenuUpdatePlan::new(&memory, vec![assignment]).map_err(to_test_err)?;
         let planned: Vec<u32> = plan
             .replacements()
             .iter()
@@ -951,12 +965,10 @@ proptest! {
                 prop_assert_eq!(new & !mask, old & !mask, "byte {} outside the field changed", offset);
             }
             prop_assert_eq!(replacement.is_noop(), before == replacement.replacement());
-            let mut image = vec![0_u8; target.address().as_usize() + target.len()];
-            image
-                .get_mut(target.address().as_usize()..)
-                .ok_or_else(|| to_test_err("image tail"))?
-                .copy_from_slice(replacement.replacement());
-            prop_assert_eq!(&descriptor.read(&image, slot).map_err(to_test_err)?, &value);
+            let written = [(target, replacement.replacement().to_vec())];
+            let written =
+                Configuration::from_pages(identity.clone(), written).map_err(to_test_err)?;
+            prop_assert_eq!(&written.field(descriptor, profile).map_err(to_test_err)?, &value);
         }
         for (address, offset, broken) in [(8_u32, 2_usize, 1_u8), (0x4F000, 9, 7), (0x51000, 0, 2)] {
             let mut pages = pages.clone();
@@ -965,11 +977,12 @@ proptest! {
                 .find(|(page, _)| page.address().as_u32() == address)
                 .ok_or_else(|| to_test_err("guard page"))?;
             *bytes.get_mut(offset).ok_or_else(|| to_test_err("guard byte"))? = broken;
-            let snapshot = MenuFieldSnapshot::from_pages(pages).map_err(to_test_err)?;
-            let assignment = MenuAssignment::new(descriptor.name, slot, &text).map_err(to_test_err)?;
+            let memory =
+                Configuration::from_pages(identity.clone(), pages).map_err(to_test_err)?;
+            let assignment = MenuAssignment::new(descriptor.name, profile, &text).map_err(to_test_err)?;
             prop_assert!(
                 matches!(
-                    MenuUpdatePlan::new(&identity, &snapshot, vec![assignment]),
+                    MenuUpdatePlan::new(&memory, vec![assignment]),
                     Err(MenuUpdateError::MemoryFormat { .. }
                         | MenuUpdateError::PmSelection { .. }
                         | MenuUpdateError::GatewayMode { .. })
@@ -1011,18 +1024,12 @@ proptest! {
             }
         }
         let identity = pinned_identity()?;
-        let before_capture = StandardConfiguration::new(
-            &identity,
-            schedule.iter().copied().zip(before.iter().map(Vec::as_slice)),
-        )
-        .map_err(to_test_err)?;
-        let after_capture = StandardConfiguration::new(
-            &identity,
-            schedule.iter().copied().zip(after.iter().map(Vec::as_slice)),
-        )
-        .map_err(to_test_err)?;
-        let diff = StandardConfigurationDiff::between(&before_capture, &after_capture)
+        let pages = |bytes: &[Vec<u8>]| schedule.iter().copied().zip(bytes.to_vec());
+        let earlier = Configuration::from_pages(identity.clone(), pages(&before))
             .map_err(to_test_err)?;
+        let later = Configuration::from_pages(identity.clone(), pages(&after))
+            .map_err(to_test_err)?;
+        let diff = earlier.diff(&later).map_err(to_test_err)?;
         prop_assert_eq!(diff.compared_pages(), 1_138);
         prop_assert_eq!(diff.compared_bytes(), 289_962, "every standard byte is compared");
         let actual: Vec<(u32, u8, u8)> = diff
@@ -1034,25 +1041,34 @@ proptest! {
                     .map(|change| (change.address().as_u32(), change.before(), change.after()))
             })
             .collect();
-        prop_assert_eq!(actual, expected, "every changed byte and nothing else, in address order");
+        prop_assert_eq!(&actual, &expected, "every changed byte and nothing else, in address order");
         prop_assert_eq!(diff.changed_bytes(), diff.pages().iter().map(|page| page.changes().len()).sum::<usize>());
-        prop_assert!(diff.pages().iter().all(|page| !page.changes().is_empty()), "unchanged pages are not retained");
-        let unchanged = StandardConfigurationDiff::between(&before_capture, &before_capture)
-            .map_err(to_test_err)?;
+        prop_assert!(diff.pages().iter().all(|page| !page.changes().is_empty()), "an equal page is not listed");
+        let written: Vec<(u32, u8, u8)> = earlier
+            .replacements(&later)
+            .map_err(to_test_err)?
+            .iter()
+            .flat_map(|replacement| {
+                let values = replacement.expected().iter().zip(replacement.replacement());
+                (replacement.page().address().as_u32()..)
+                    .zip(values)
+                    .filter(|(_, (old, new))| old != new)
+                    .map(|(address, (old, new))| (address, *old, *new))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        prop_assert_eq!(&written, &expected, "the pages to write change the same bytes");
+        let unchanged = earlier.diff(&earlier).map_err(to_test_err)?;
         prop_assert_eq!(unchanged.changed_bytes(), 0);
         prop_assert!(unchanged.pages().is_empty());
         let other = Identity {
             firmware: FirmwareIdentity::new("1.03").map_err(to_test_err)?,
-            ..identity.clone()
+            ..identity
         };
-        let foreign = StandardConfiguration::new(
-            &other,
-            schedule.iter().copied().zip(after.iter().map(Vec::as_slice)),
-        )
-        .map_err(to_test_err)?;
+        let foreign = Configuration::from_pages(other, pages(&after)).map_err(to_test_err)?;
         prop_assert!(
             matches!(
-                StandardConfigurationDiff::between(&before_capture, &foreign),
+                earlier.diff(&foreign),
                 Err(ConfigurationError::IdentityMismatch { .. })
             ),
             "a differing identity is refused before any byte is compared"
@@ -1066,7 +1082,7 @@ proptest! {
 
     #[test]
     fn configuration_file_parsing_never_panics(bytes in vec(any::<u8>(), 0..2048)) {
-        let _config = RadioConfig::from_bytes(&bytes);
+        let _file = D750File::from_bytes(&bytes);
     }
 
     #[test]
@@ -1125,17 +1141,16 @@ proptest! {
     fn any_decodable_channel_record_re_encodes_to_the_same_bytes(
         bytes in vec(any::<u8>(), 40),
     ) {
+        let bytes = <[u8; 40]>::try_from(bytes).map_err(to_test_err)?;
         if let Ok(channel) = StoredChannel::from_bytes(&bytes) {
-            let encoded = channel.to_bytes();
-            prop_assert_eq!(encoded.as_slice(), bytes.as_slice());
+            prop_assert_eq!(channel.to_bytes(), bytes);
         }
     }
 
     #[test]
-    fn any_decodable_flag_record_re_encodes_to_the_same_bytes(bytes in vec(any::<u8>(), 4)) {
-        if let Ok(flag) = StoredChannelFlag::from_bytes(&bytes) {
-            let encoded = flag.to_bytes();
-            prop_assert_eq!(encoded.as_slice(), bytes.as_slice());
+    fn any_decodable_flag_record_re_encodes_to_the_same_bytes(bytes in any::<[u8; 4]>()) {
+        if let Ok(flag) = StoredChannelFlag::from_bytes(bytes) {
+            prop_assert_eq!(flag.to_bytes(), bytes);
         }
     }
 
@@ -1216,61 +1231,45 @@ proptest! {
     }
 
     #[test]
-    fn address_region_and_slot_bounds_hold(
+    fn address_region_and_profile_bounds_hold(
         address in any::<u32>(),
         start in any::<u32>(),
         end in any::<u32>(),
-        slot in any::<u8>(),
+        profile in any::<u8>(),
     ) {
         prop_assert_eq!(Address::new(address).is_ok(), address < IMAGE_LENGTH_U32);
         prop_assert_eq!(
             Region::new(start, end).is_ok(),
             start < end && end <= IMAGE_LENGTH_U32
         );
-        prop_assert_eq!(SlotIndex::new(slot).is_ok(), slot < SLOT_COUNT);
+        prop_assert_eq!(Profile::try_from(profile).is_ok(), profile < 6);
     }
 
     #[test]
-    fn full_configuration_file_round_trips(seed in any::<u8>()) {
-        let radio_type = RadioType::new("K,2,1").map_err(to_test_err)?;
-        let header = ConfigHeader::for_mcp_d750(&radio_type).map_err(to_test_err)?;
-        prop_assert_eq!(header.layout(), FileLayout::Full);
-        prop_assert_eq!(
-            &ConfigHeader::try_from(*header.as_bytes()).map_err(to_test_err)?,
-            &header
-        );
-        let image: Vec<u8> = (0..FileLayout::Full.image_bytes())
-            .map(|index| seed.wrapping_add(u8::try_from(index % 251).unwrap_or_default()))
-            .collect();
-        let config = RadioConfig::new(header, image).map_err(to_test_err)?;
-        let bytes = config.to_bytes();
-        prop_assert_eq!(bytes.len(), FileLayout::Full.file_size());
-        prop_assert_eq!(RadioConfig::from_bytes(&bytes).map_err(to_test_err)?, config);
-    }
-
-    #[test]
-    fn short_configuration_file_retains_opaque_header_bytes(
-        raw in vec(any::<u8>(), HEADER_SIZE),
+    fn a_d750_file_keeps_every_byte(
+        header in vec(any::<u8>(), D750Header::SIZE),
+        program in any::<bool>(),
         seed in any::<u8>(),
     ) {
-        let mut raw: [u8; HEADER_SIZE] = raw.try_into().map_err(to_test_err)?;
-        for (offset, value) in [
-            (0, b"TM-D750".as_slice()),
-            (8, b"V1.00".as_slice()),
-            (16, b"TM-D750".as_slice()),
-            (32, &[0]),
-        ] {
-            for (destination, source) in raw.iter_mut().skip(offset).zip(value) {
-                *destination = *source;
+        let (layout, signature) = if program {
+            (D750Layout::Program, b"MCP-D750".as_slice())
+        } else {
+            (D750Layout::Radio, b"TM-D750".as_slice())
+        };
+        let mut header: [u8; D750Header::SIZE] = header.try_into().map_err(to_test_err)?;
+        for (offset, field) in [(0, signature), (16, b"TM-D750".as_slice()), (32, &[0])] {
+            for (place, byte) in header.iter_mut().skip(offset).zip(field) {
+                *place = *byte;
             }
         }
-        let header = ConfigHeader::try_from(raw).map_err(to_test_err)?;
-        prop_assert_eq!(header.layout(), FileLayout::WithoutStartupScreen);
-        prop_assert_eq!(header.as_bytes(), &raw);
-        let image = vec![seed; FileLayout::WithoutStartupScreen.image_bytes()];
-        let config = RadioConfig::new(header, image).map_err(to_test_err)?;
-        let bytes = config.to_bytes();
-        prop_assert_eq!(RadioConfig::from_bytes(&bytes).map_err(to_test_err)?, config);
+        let mut bytes = header.to_vec();
+        bytes.extend((0..layout.image_size()).map(|address| {
+            seed.wrapping_add(u8::try_from(address % 251).unwrap_or_default())
+        }));
+        let file = D750File::from_bytes(&bytes).map_err(to_test_err)?;
+        prop_assert_eq!(file.layout(), layout);
+        prop_assert_eq!(file.header().as_bytes(), &header);
+        prop_assert!(file.to_bytes() == bytes, "{layout:?}: another byte");
     }
 
     #[test]

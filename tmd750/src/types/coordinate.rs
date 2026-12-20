@@ -1,12 +1,21 @@
-//! Geographic positions as the radio stores them.
+//! Latitude and longitude, as the radio stores them for repeaters and
+//! positions.
 //!
-//! Repeater records and the GPS position memory store an angle per axis as a
-//! degree byte, a minute byte and a little-endian `u16` of ten-thousandths of
-//! a minute, with each hemisphere in a separate flag bit.
+//! ```
+//! use kenwood_tmd750::types::{Coordinate, Latitude, LatitudeHemisphere};
+//!
+//! let half = Coordinate::new(41, 30, 0)?;
+//! assert_eq!(Latitude::new(LatitudeHemisphere::South, half)?.degrees(), -41.5);
+//! # Ok::<(), kenwood_tmd750::ValidationError>(())
+//! ```
+//!
+//! The memory has four bytes for an angle: the degrees, the minutes, and the
+//! ten-thousandths of a minute as a little-endian `u16`. The hemisphere is a
+//! bit in another byte.
 
 use crate::error::{SettingName, ValidationError};
 
-/// An angle as whole degrees, whole minutes and ten-thousandths of a minute.
+/// An angle in whole degrees, whole minutes, and ten-thousandths of a minute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Coordinate {
     degrees: u8,
@@ -15,12 +24,13 @@ pub struct Coordinate {
 }
 
 impl Coordinate {
-    /// Validate the minute fields.
+    /// Check the minutes. [`Latitude::new`] and [`Longitude::new`] check the
+    /// degrees.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] for minutes above 59 or
-    /// ten-thousandths above 9999.
+    /// Returns [`ValidationError::SettingOutOfRange`] for more than 59 minutes or
+    /// more than 9,999 ten-thousandths.
     pub const fn new(
         degrees: u8,
         minutes: u8,
@@ -47,19 +57,19 @@ impl Coordinate {
         })
     }
 
-    /// Whole degrees.
+    /// The whole degrees.
     #[must_use]
     pub const fn degrees(self) -> u8 {
         self.degrees
     }
 
-    /// Whole minutes, 0 to 59.
+    /// The whole minutes, 0 to 59.
     #[must_use]
     pub const fn minutes(self) -> u8 {
         self.minutes
     }
 
-    /// Ten-thousandths of a minute, 0 to 9999.
+    /// The ten-thousandths of a minute, 0 to 9,999.
     #[must_use]
     pub const fn ten_thousandths(self) -> u16 {
         self.ten_thousandths
@@ -71,13 +81,13 @@ impl Coordinate {
         f64::from(self.degrees) + minutes / 60.0
     }
 
-    /// Whether the angle exceeds `limit` whole degrees.
+    /// Whether the angle is more than `limit` degrees.
     const fn exceeds(self, limit: u8) -> bool {
         self.degrees > limit
             || (self.degrees == limit && (self.minutes > 0 || self.ten_thousandths > 0))
     }
 
-    /// The four stored bytes, taken without validation.
+    /// Take the four bytes of the memory without a check.
     pub(crate) const fn from_stored(stored: [u8; 4]) -> Self {
         let [degrees, minutes, low, high] = stored;
         Self {
@@ -87,7 +97,7 @@ impl Coordinate {
         }
     }
 
-    /// The four stored bytes.
+    /// The four bytes for the memory.
     pub(crate) const fn to_stored(self) -> [u8; 4] {
         let [low, high] = self.ten_thousandths.to_le_bytes();
         [self.degrees, self.minutes, low, high]
@@ -97,22 +107,22 @@ impl Coordinate {
 /// North or south of the equator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LatitudeHemisphere {
-    /// North of the equator.
+    /// North.
     North,
-    /// South of the equator.
+    /// South.
     South,
 }
 
 /// East or west of Greenwich.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LongitudeHemisphere {
-    /// East of Greenwich.
+    /// East.
     East,
-    /// West of Greenwich.
+    /// West.
     West,
 }
 
-/// A latitude of at most 90 degrees.
+/// A latitude, up to 90 degrees north or south.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Latitude {
     hemisphere: LatitudeHemisphere,
@@ -120,7 +130,7 @@ pub struct Latitude {
 }
 
 impl Latitude {
-    /// Validate the angle.
+    /// Check the degrees.
     ///
     /// # Errors
     ///
@@ -142,7 +152,7 @@ impl Latitude {
         })
     }
 
-    /// A stored latitude, taken without validation.
+    /// Take a latitude of the memory without a check.
     pub(crate) const fn from_stored(south: bool, stored: [u8; 4]) -> Self {
         Self {
             hemisphere: if south {
@@ -166,7 +176,7 @@ impl Latitude {
         self.coordinate
     }
 
-    /// Signed decimal degrees, negative to the south.
+    /// Decimal degrees, negative in the south.
     #[must_use]
     pub fn degrees(self) -> f64 {
         match self.hemisphere {
@@ -176,7 +186,7 @@ impl Latitude {
     }
 }
 
-/// A longitude of at most 180 degrees.
+/// A longitude, up to 180 degrees east or west.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Longitude {
     hemisphere: LongitudeHemisphere,
@@ -184,7 +194,7 @@ pub struct Longitude {
 }
 
 impl Longitude {
-    /// Validate the angle.
+    /// Check the degrees.
     ///
     /// # Errors
     ///
@@ -206,7 +216,7 @@ impl Longitude {
         })
     }
 
-    /// A stored longitude, taken without validation.
+    /// Take a longitude of the memory without a check.
     pub(crate) const fn from_stored(west: bool, stored: [u8; 4]) -> Self {
         Self {
             hemisphere: if west {
@@ -230,7 +240,7 @@ impl Longitude {
         self.coordinate
     }
 
-    /// Signed decimal degrees, negative to the west.
+    /// Decimal degrees, negative in the west.
     #[must_use]
     pub fn degrees(self) -> f64 {
         match self.hemisphere {

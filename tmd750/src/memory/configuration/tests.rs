@@ -1,0 +1,610 @@
+//! What a configuration holds, how it is compared and what is written of it.
+
+use std::cell::Cell;
+
+use kenwood_schema::{CodecSpec, FieldCodec};
+
+use super::fixture::{filled, identity, standard, whole};
+use super::*;
+use crate::file::{D750Header, D750Layout};
+use crate::protocol::mcp::regions::{
+    ACCESS_POINT_LIST, PAIRED_DEVICE_LIST, POSITION_MEMORY, REFLECTOR_HOSTS_URL_COPIES,
+    startup_picture, writable_regions,
+};
+use crate::types::{FirmwareIdentity, PROFILE_STRIDE, RadioModel, RadioType};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn page(address: u32, length: usize) -> Result<Page, ValidationError> {
+    Page::new(Address::new(address)?, length)
+}
+
+/// The radio of the fixtures with another firmware or another type.
+fn other_identity(firmware: &str, radio_type: &str) -> Result<Identity, ValidationError> {
+    Ok(Identity {
+        model: RadioModel::TmD750,
+        firmware: FirmwareIdentity::new(firmware)?,
+        radio_type: RadioType::new(radio_type)?,
+    })
+}
+
+#[test]
+fn pages_that_follow_one_another_are_one_region() -> TestResult {
+    let configuration = Configuration::from_pages(
+        identity()?,
+        [
+            (page(0x1_0100, 256)?, vec![2; 256]),
+            (page(0x1_0000, 256)?, vec![1; 256]),
+            (page(0x2_0000, 16)?, vec![3; 16]),
+        ],
+    )?;
+    assert_eq!(configuration.identity(), &identity()?, "the radio");
+    assert_eq!(
+        configuration.pages().collect::<Vec<_>>(),
+        [
+            (page(0x1_0000, 256)?, &[1; 256][..]),
+            (page(0x1_0100, 256)?, &[2; 256][..]),
+            (page(0x2_0000, 16)?, &[3; 16][..]),
+        ],
+        "the pages are in address order"
+    );
+    assert_eq!(
+        configuration.regions().collect::<Vec<_>>(),
+        [
+            Region::new(0x1_0000, 0x1_0200)?,
+            Region::new(0x2_0000, 0x2_0010)?
+        ],
+        "two pages without a gap are one region"
+    );
+    assert_eq!(
+        configuration.bytes(Region::new(0x1_00FF, 0x1_0101)?)?,
+        [1, 2],
+        "a range may lie in two pages"
+    );
+    assert_eq!(
+        configuration.bytes(Region::new(0x2_000F, 0x2_0010)?)?,
+        [3],
+        "the last byte"
+    );
+    for region in [
+        Region::new(0x1_01FF, 0x1_0201)?,
+        Region::new(0x1_FFFF, 0x2_0001)?,
+        Region::new(0x2_0000, 0x2_0011)?,
+        Region::new(0x3_0000, 0x3_0001)?,
+        Region::new(0, 1)?,
+    ] {
+        assert_eq!(
+            configuration.bytes(region),
+            Err(NotRead { region }),
+            "one byte that was not read is enough"
+        );
+        assert_eq!(
+            configuration.clone().bytes_mut(region),
+            Err(NotRead { region }),
+            "nor is such a byte changed"
+        );
+        assert!(!configuration.covers(region), "{region:?}");
+    }
+    assert!(!configuration.is_standard(), "three pages are no backup");
+    assert_eq!(
+        NotRead {
+            region: Region::new(0x1_0000, 0x1_0001)?
+        }
+        .to_string(),
+        "bytes 65536..65537 were not all read",
+        "the message names the bytes"
+    );
+    Ok(())
+}
+
+#[test]
+fn changed_bytes_stay_in_their_place() -> TestResult {
+    let mut configuration = whole(0)?;
+    let region = Region::new(0x1_00FE, 0x1_0102)?;
+    configuration
+        .bytes_mut(region)?
+        .copy_from_slice(&[1, 2, 3, 4]);
+    assert_eq!(configuration.bytes(region)?, [1, 2, 3, 4], "what was put");
+    assert_eq!(
+        configuration.bytes(Region::new(0x1_00FD, 0x1_0103)?)?,
+        [0, 1, 2, 3, 4, 0],
+        "the bytes around it stay"
+    );
+    Ok(())
+}
+
+#[test]
+fn pages_are_taken_until_one_does_not_fit() -> TestResult {
+    let whole = page(0x1_0000, 256)?;
+    for (first, second, after) in [
+        (whole, page(0x1_0080, 16)?, 2),
+        (page(0x1_0080, 16)?, whole, 2),
+        (whole, whole, 2),
+        (page(0x1_00FF, 2)?, whole, 2),
+    ] {
+        let taken = Cell::new(0);
+        let pages = [first, second, page(0x2_0000, 1)?]
+            .into_iter()
+            .inspect(|_| taken.set(taken.get() + 1))
+            .map(|page| (page, vec![0; page.len()]));
+        assert_eq!(
+            Configuration::from_pages(identity()?, pages).err(),
+            Some(ConfigurationError::PageOverlap { page: second }),
+            "{first:?} and {second:?}"
+        );
+        assert_eq!(taken.get(), after, "the page after that is not looked at");
+    }
+    for actual in [0, 255, 257] {
+        let taken = Cell::new(0);
+        let pages = [whole, page(0x2_0000, 1)?]
+            .into_iter()
+            .inspect(|_| taken.set(taken.get() + 1))
+            .map(|page| (page, vec![0; actual]));
+        assert_eq!(
+            Configuration::from_pages(identity()?, pages).err(),
+            Some(ConfigurationError::PageLength {
+                page: whole,
+                actual
+            }),
+            "{actual} bytes do not fill a page of 256"
+        );
+        assert_eq!(taken.get(), 1, "the page after that is not looked at");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_file_counts_as_read_where_it_must_hold_something() -> TestResult {
+    let history = RxHistory::regions();
+    let positions = Region::new(0x2_3400, 0x2_4D00)?;
+    let lists = [PAIRED_DEVICE_LIST, ACCESS_POINT_LIST];
+    let parts = POSITION_MEMORY.into_iter().chain(lists);
+    let parts: Vec<Region> = parts.chain(history).collect();
+    let pictures = Profile::ALL.map(startup_picture);
+    for (layout, firmware) in [(D750Layout::Program, "1.00"), (D750Layout::Radio, "1.02")] {
+        let header = D750Header::new(layout, &identity()?)?;
+        let mut image = vec![0xFF; layout.image_size()];
+        let blank = Configuration::from_d750(&D750File::new(header.clone(), image.clone())?)?;
+        assert_eq!(
+            blank.identity(),
+            &other_identity(firmware, "K,2,1")?,
+            "the header names the radio"
+        );
+        assert!(blank.is_standard(), "{layout:?}: the standard regions");
+        assert!(
+            blank.covers(REFLECTOR_HOSTS_URL_COPIES),
+            "{layout:?}: they are among the standard regions"
+        );
+        for region in parts.iter().chain(&pictures) {
+            assert!(
+                !blank.covers(Region::new(region.start(), region.start() + 1)?),
+                "{layout:?}: {region:?} holds one value only"
+            );
+        }
+
+        let last = |region: Region| region.end() as usize - 1;
+        let [paired, networks] = lists;
+        for region in [POSITION_MEMORY[1], positions, paired, networks] {
+            *image.get_mut(last(region)).ok_or("a stored byte")? = 0;
+        }
+        if layout == D750Layout::Program {
+            let picture = last(startup_picture(Profile::Pm3));
+            *image.get_mut(picture).ok_or("a byte of a picture")? = 0;
+        }
+        let stored = Configuration::from_d750(&D750File::new(header, image)?)?;
+        for region in &parts {
+            assert!(
+                stored.covers(*region),
+                "{layout:?}: {region:?} belongs to a part that holds something"
+            );
+        }
+        for profile in Profile::ALL {
+            assert_eq!(
+                stored.covers(startup_picture(profile)),
+                layout == D750Layout::Program && profile == Profile::Pm3,
+                "{layout:?}: the picture of {profile}"
+            );
+        }
+        assert_eq!(
+            stored.stored(positions.end() - 2, 2)?,
+            [0xFF, 0],
+            "the bytes are those of the file"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_file_has_to_name_its_radio() -> TestResult {
+    let layout = D750Layout::Radio;
+    let mut bytes = *D750Header::new(layout, &identity()?)?.as_bytes();
+    bytes
+        .get_mut(128..131)
+        .ok_or("the type in the header")?
+        .fill(0);
+    let file = D750File::new(D750Header::try_from(bytes)?, vec![0; layout.image_size()])?;
+    let result = Configuration::from_d750(&file);
+    assert!(
+        matches!(result, Err(ConfigurationError::FileHeader(_))),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn each_profile_has_its_own_value_of_a_field() -> TestResult {
+    let meter = FieldDescriptor::per_profile(
+        "test.Meter",
+        328_995,
+        PROFILE_STRIDE,
+        FieldCodec::new(CodecSpec::Byte { min: 0, max: 2 })?,
+    );
+    let mut memory = whole(0xFF)?;
+    memory.set_field(&meter, Some(Profile::Pm4), FieldValue::Unsigned(2))?;
+    assert_eq!(
+        memory.field(&meter, Some(Profile::Pm4))?,
+        DecodedFieldValue::Unsigned(2),
+        "the changed one"
+    );
+    assert_eq!(
+        memory.field(&meter, Some(Profile::PmOff))?,
+        DecodedFieldValue::Unsigned(0xFF),
+        "a value that the menu does not offer is returned too"
+    );
+    let mut expected = whole(0xFF)?;
+    expected.put(328_995 + 4 * PROFILE_STRIDE, &[2])?;
+    assert_eq!(memory, expected, "no other byte changed");
+    assert_eq!(
+        memory.field(&meter, None),
+        Err(SchemaError::ProfileRequired {
+            field: "test.Meter"
+        }),
+        "which one?"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_field_that_was_not_read_is_neither_shown_nor_changed() -> TestResult {
+    let number = FieldDescriptor::new(
+        "test.Number",
+        46,
+        FieldCodec::new(CodecSpec::Bytes { len: 4 })?,
+    );
+    let mut memory = filled(&[Region::new(8, 48)?], 0)?;
+    let before = memory.clone();
+    let not_read = SchemaError::NotRead {
+        field: "test.Number",
+        source: NotRead {
+            region: Region::new(46, 50)?,
+        },
+    };
+    assert_eq!(
+        memory.field(&number, None),
+        Err(not_read.clone()),
+        "two of its bytes are missing"
+    );
+    assert_eq!(
+        not_read.to_string(),
+        "field test.Number: bytes 46..50 were not all read",
+        "the message names the field and its bytes"
+    );
+    assert_eq!(
+        memory.set_field(&number, None, FieldValue::Bytes(&[1; 4])),
+        Err(not_read),
+        "a change needs them too"
+    );
+    assert_eq!(memory, before, "the bytes that were read stay as they were");
+    Ok(())
+}
+
+#[test]
+fn the_pages_to_write_are_those_with_a_changed_byte() -> TestResult {
+    let before = whole(0x11)?;
+    assert_eq!(before.replacements(&before)?, [], "nothing changed");
+    let mut after = before.clone();
+    let addresses = [
+        8,
+        47,
+        56,
+        0x4_9300,
+        0x4_93FF,
+        327_681,
+        327_935,
+        1_929_215 - 102_400,
+    ];
+    for address in addresses.into_iter().rev() {
+        after.put(address, &[0x22])?;
+    }
+    let replacements = before.replacements(&after)?;
+    assert_eq!(
+        replacements
+            .iter()
+            .map(PageReplacement::page)
+            .collect::<Vec<_>>(),
+        [
+            page(8, 40)?,
+            page(56, 200)?,
+            page(0x4_9300, 256)?,
+            page(327_681, 255)?,
+            page(1_826_560, 256)?,
+        ],
+        "each page once, in address order"
+    );
+    for replacement in &replacements {
+        let region = replacement.page().region();
+        assert_eq!(replacement.expected(), before.bytes(region)?, "{region:?}");
+        assert_eq!(
+            replacement.replacement(),
+            after.bytes(region)?,
+            "{region:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_change_anywhere_in_a_page_is_found() -> TestResult {
+    let before = whole(0)?;
+    let pages: Vec<Page> = pages_holding(&writable_regions());
+    for at_the_end in [false, true] {
+        let mut after = before.clone();
+        for page in &pages {
+            let address = if at_the_end {
+                page.end() - 1
+            } else {
+                page.address().as_u32()
+            };
+            after.put(address, &[1])?;
+        }
+        let found: Vec<Page> = before
+            .replacements(&after)?
+            .iter()
+            .map(PageReplacement::page)
+            .collect();
+        assert_eq!(found.len(), pages.len(), "at the end: {at_the_end}");
+        assert!(
+            pages.iter().all(|page| found.contains(page)),
+            "at the end: {at_the_end}"
+        );
+        assert!(
+            found.is_sorted_by_key(|page| page.address()),
+            "in address order"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn what_no_program_writes_is_not_written() -> TestResult {
+    let before = whole(0)?;
+    for address in [0, 7, 48, 55, 0x2_0000, 546_816, 1_929_471] {
+        let mut after = before.clone();
+        after.put(address, &[1])?;
+        assert_eq!(
+            before.replacements(&after),
+            Err(ConfigurationError::NotWritable { address }),
+            "{address} is in no page that can be written"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_page_is_written_only_when_all_of_it_was_read() -> TestResult {
+    let before = filled(&[Region::new(8, 28)?], 0)?;
+    let mut after = before.clone();
+    after.put(10, &[1])?;
+    assert_eq!(
+        before.replacements(&after),
+        Err(ConfigurationError::NotRead(NotRead {
+            region: Region::new(8, 48)?
+        })),
+        "the rest of the page is not known"
+    );
+    Ok(())
+}
+
+#[test]
+fn only_configurations_of_the_same_bytes_have_pages_to_write() -> TestResult {
+    let less = filled(&[Region::new(8, 48)?], 0)?;
+    let more = filled(&[Region::new(8, 48)?, Region::new(56, 256)?], 0)?;
+    let missing = Err(ConfigurationError::NotRead(NotRead {
+        region: Region::new(56, 256)?,
+    }));
+    assert_eq!(less.replacements(&more), missing, "what is there now?");
+    assert_eq!(more.replacements(&less), missing, "what should be there?");
+    Ok(())
+}
+
+#[test]
+fn pages_that_a_change_relies_on_are_compared_too() -> TestResult {
+    let before = whole(0)?;
+    let mut after = before.clone();
+    after.put(300, &[1])?;
+    let guarded = before.guarded_replacements(
+        &after,
+        [page(0x1_0000, 256)?, page(256, 160)?, page(8, 40)?],
+    )?;
+    assert_eq!(
+        guarded
+            .iter()
+            .map(|replacement| {
+                (
+                    replacement.page(),
+                    replacement.expected() != replacement.replacement(),
+                )
+            })
+            .collect::<Vec<_>>(),
+        [
+            (page(8, 40)?, false),
+            (page(256, 160)?, true),
+            (page(0x1_0000, 256)?, false),
+        ],
+        "each page once, in address order, changed or not"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_comparison_names_every_changed_byte() -> TestResult {
+    let before = standard(0x11)?;
+    let same = before.diff(&before)?;
+    assert_eq!(same.compared_pages(), 1_138, "the pages of a backup");
+    assert_eq!(same.compared_bytes(), 289_962, "the bytes of a backup");
+    assert_eq!(same.changed_bytes(), 0, "nothing changed");
+    assert_eq!(same.pages(), [], "nor did a page");
+
+    let mut after = before.clone();
+    let addresses = [8, 47, 56, 327_681, 327_935, 376_319];
+    for address in addresses.into_iter().rev() {
+        after.put(address, &[0x22])?;
+    }
+    for (earlier, later, old, new) in [(&before, &after, 0x11, 0x22), (&after, &before, 0x22, 0x11)]
+    {
+        let diff = earlier.diff(later)?;
+        assert_eq!(diff.compared_bytes(), 289_962, "all bytes are compared");
+        assert_eq!(diff.changed_bytes(), addresses.len(), "six bytes differ");
+        assert_eq!(diff.pages().len(), 4, "in four pages");
+        let changes: Vec<ChangedByte> = diff
+            .pages()
+            .iter()
+            .flat_map(ChangedPage::changes)
+            .copied()
+            .collect();
+        assert_eq!(
+            changes
+                .iter()
+                .map(|change| change.address().as_u32())
+                .collect::<Vec<_>>(),
+            addresses,
+            "in address order"
+        );
+        for change in changes {
+            assert_eq!((change.before(), change.after()), (old, new), "{change:?}");
+        }
+        for changed in diff.pages() {
+            let region = changed.page().region();
+            assert!(
+                changed
+                    .changes()
+                    .iter()
+                    .all(|change| region.contains(change.address())),
+                "{region:?} holds its changes"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_comparison_looks_at_the_first_and_the_last_byte_of_each_page() -> TestResult {
+    let diff = standard(0)?.diff(&standard(255)?)?;
+    assert_eq!(diff.pages().len(), 1_138, "every page changed");
+    assert_eq!(diff.changed_bytes(), 289_962, "every byte changed");
+    for changed in diff.pages() {
+        let addresses = || changed.changes().iter().map(|change| change.address());
+        assert_eq!(addresses().count(), changed.page().len(), "{changed:?}");
+        assert_eq!(
+            addresses().next(),
+            Some(changed.page().address()),
+            "the first byte"
+        );
+        assert_eq!(
+            addresses().next_back().map(Address::as_u32),
+            Some(changed.page().end() - 1),
+            "the last byte"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn only_whole_backups_are_compared() -> TestResult {
+    let whole = standard(0)?;
+    let pages: Vec<Page> = menu_regions().into_iter().flat_map(Region::pages).collect();
+    for missing in [0, 500, 1_137] {
+        let missing = *pages.get(missing).ok_or("a page of a backup")?;
+        let rest = pages.iter().filter(|page| **page != missing);
+        let part =
+            Configuration::from_pages(identity()?, rest.map(|page| (*page, vec![0; page.len()])))?;
+        assert!(!part.is_standard(), "without {missing:?}");
+        let region = missing.region();
+        for result in [whole.diff(&part), part.diff(&whole)] {
+            assert_eq!(
+                result,
+                Err(ConfigurationError::NotRead(NotRead { region })),
+                "the page is missing on one side"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_comparison_takes_any_firmware_but_only_one() -> TestResult {
+    let with = |identity: Identity| {
+        let pages = menu_regions().into_iter().flat_map(Region::pages);
+        Configuration::from_pages(identity, pages.map(|page| (page, vec![0; page.len()])))
+    };
+    let unknown = with(other_identity("9.99", "UNKNOWN")?)?;
+    assert_eq!(
+        unknown.diff(&unknown)?.changed_bytes(),
+        0,
+        "a comparison needs no known firmware"
+    );
+    let before = with(identity()?)?;
+    for (firmware, radio_type) in [
+        ("1.03", "K,2,1"),
+        ("01.02", "K,2,1"),
+        ("1.02", "J,2,1"),
+        ("1.02", "K,2,2"),
+    ] {
+        let other = other_identity(firmware, radio_type)?;
+        let after = with(other.clone())?;
+        let mismatch = ConfigurationError::IdentityMismatch {
+            before: identity()?,
+            after: other,
+        };
+        assert_eq!(before.diff(&after), Err(mismatch.clone()), "a comparison");
+        assert_eq!(before.replacements(&after), Err(mismatch), "pages to write");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_comparison_with_a_file_needs_the_same_type_only() -> TestResult {
+    let read = standard(0)?;
+    let file = |radio_type: &str| {
+        let header = D750Header::new(D750Layout::Program, &other_identity("1.02", radio_type)?)?;
+        let image = vec![0; D750Layout::Program.image_size()];
+        let file = Configuration::from_d750(&D750File::new(header, image)?)?;
+        Ok::<_, Box<dyn std::error::Error>>(file)
+    };
+    let saved = file("K,2,1")?;
+    assert_eq!(
+        saved.identity().firmware.as_str(),
+        "1.00",
+        "the version of the program"
+    );
+    assert_eq!(read.diff(&saved)?.changed_bytes(), 0, "from the radio on");
+    assert_eq!(saved.diff(&read)?.changed_bytes(), 0, "from the file on");
+    let refused = read.diff(&file("E,2,1")?);
+    assert!(
+        matches!(refused, Err(ConfigurationError::IdentityMismatch { .. })),
+        "{refused:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_debug_form_shows_no_byte() -> TestResult {
+    let shown = format!("{:?}", filled(&[Region::new(8, 48)?], 0xAB)?);
+    assert!(shown.contains("1.02"), "the radio: {shown}");
+    assert!(shown.contains("start: 8"), "the regions: {shown}");
+    assert!(
+        !shown.contains("171") && !shown.to_lowercase().contains("ab"),
+        "a byte of the memory: {shown}"
+    );
+    Ok(())
+}

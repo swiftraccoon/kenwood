@@ -1,8 +1,16 @@
 //! Public format-checked menu updates on simulated firmware 1.02.
 
+use ax25_codec as _;
+use checked_newtype as _;
+use durable_file as _;
+use encoding_rs as _;
+use kenwood_card as _;
 use kenwood_schema as _;
+use kiss_link as _;
+use kiss_tnc as _;
 use mcp_d75_extract as _;
 use mmdvm as _;
+use nmea_codec as _;
 use proptest as _;
 use thiserror as _;
 use tokio_serial as _;
@@ -10,8 +18,8 @@ use tracing as _;
 
 use kenwood_tmd750::protocol::mcp::{ACK, Header, regions};
 use kenwood_tmd750::{
-    FirmwareIdentity, Identity, MenuAssignment, MenuFieldSnapshot, MenuUpdatePlan, Page,
-    PageReplacement, Radio, RadioModel, RadioType, Region, SlotIndex,
+    Configuration, FirmwareIdentity, Identity, MenuAssignment, MenuUpdatePlan, Page,
+    PageReplacement, Profile, Radio, RadioModel, RadioType, Region,
 };
 use kenwood_transport::MockTransport;
 
@@ -27,24 +35,23 @@ fn identity(firmware: &str) -> Result<Identity, TestError> {
 }
 
 fn plan() -> Result<MenuUpdatePlan, TestError> {
-    let snapshot = MenuFieldSnapshot::from_pages(
+    let memory = Configuration::from_pages(
+        identity("1.02")?,
         regions::menu_regions()
             .into_iter()
             .flat_map(Region::pages)
-            .map(|page| (page, vec![0; page.len()]))
-            .collect(),
+            .map(|page| (page, vec![0; page.len()])),
     )?;
     Ok(MenuUpdatePlan::new(
-        &identity("1.02")?,
-        &snapshot,
+        &memory,
         vec![
             MenuAssignment::new("pm.PmName2", None, "BASE")?,
             MenuAssignment::new(
                 "dv.MyCallsignDvGatewayList[0].MyCallsignDvGateway",
-                Some(SlotIndex::new(0)?),
+                Some(Profile::PmOff),
                 "KQ4NIT",
             )?,
-            MenuAssignment::new("radio.TxEqualizerFmNfm", Some(SlotIndex::new(5)?), "on")?,
+            MenuAssignment::new("radio.TxEqualizerFmNfm", Some(Profile::Pm5), "on")?,
         ],
     )?)
 }

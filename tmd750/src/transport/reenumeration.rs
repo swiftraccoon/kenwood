@@ -1,68 +1,86 @@
-//! Selecting a pinned serial endpoint again from a fresh enumeration.
+//! Finding a port again after the radio was gone from USB.
 //!
-//! Nothing here opens a port. A matching path and USB vendor/product ids
-//! identify the serial service, not the physical radio behind it; the caller
-//! proves the radio with `ID` after opening.
+//! The radio disconnects from USB when it leaves programming mode and when it
+//! is reset, and comes back seconds later. [`select_pinned`] looks for the port
+//! that was there before in a new list:
+//!
+//! ```
+//! use kenwood_tmd750::transport::reenumeration::{Reenumeration, select_pinned};
+//! use kenwood_tmd750::transport::{KENWOOD_VID, SerialCandidate, TMD750_MAIN_PID};
+//!
+//! let port = SerialCandidate {
+//!     path: "/dev/cu.usbmodem101".to_owned(),
+//!     vid: Some(KENWOOD_VID),
+//!     pid: Some(TMD750_MAIN_PID),
+//! };
+//! assert_eq!(select_pinned(&port, &[]), Reenumeration::Absent);
+//! assert_eq!(select_pinned(&port, &[port.clone()]), Reenumeration::Ready(port.clone()));
+//! ```
+//!
+//! It is the same port when the path and the USB ids are the same. Another
+//! radio can have both, so [identify](crate::Radio::identify) the radio after
+//! opening the port. [`readiness`](crate::radio::readiness) does all of this
+//! and waits for the radio.
+//!
+//! macOS has two names for each port, `/dev/cu.` and `/dev/tty.` with the same
+//! ending.
 
 use std::collections::BTreeMap;
 
 use super::SerialCandidate;
 
-/// Whether the pinned endpoint may be reopened from one enumeration.
+/// What a new list of ports says about the port that was there before.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reenumeration {
-    /// The exact original path carries its original USB ids, without ambiguity.
+    /// The port is there, with the same path and the same USB ids.
     Ready(SerialCandidate),
-    /// No serial service carries the original USB ids; a later enumeration may.
+    /// No port has its USB ids. It can still come back.
     Absent,
-    /// The enumeration cannot safely select the pinned endpoint, and polling
-    /// again does not change that.
+    /// The list does not tell which port it is. Looking again does not help.
     Rejected(ReenumerationRejection),
 }
 
-/// A terminal selection failure, distinct from temporary absence.
+/// Why a list of ports does not tell which one was there before.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ReenumerationRejection {
-    /// The pinned endpoint has an empty path or is not a TM-D750 USB endpoint.
+    /// The port from before has no path, or not the USB ids of a TM-D750.
     #[error("the pinned endpoint is not a recognized TM-D750 USB endpoint")]
     UnrecognizedOriginal,
-    /// One serial service was enumerated with contradictory USB metadata.
+    /// The same port is in the list with different USB ids.
     #[error("USB metadata conflicts for serial service {path}")]
     ConflictingMetadata {
-        /// A path participating in the conflicting observations.
+        /// A path of this port.
         path: String,
     },
-    /// The pinned service, or its alias, is present with different USB ids.
+    /// The port at this path has other USB ids now.
     #[error("USB metadata changed for the pinned serial service {path}")]
     SelectedEndpointChanged {
-        /// The observed path or alias carrying the changed metadata.
+        /// The path, or the other macOS name of the port.
         path: String,
     },
-    /// More than one distinct serial service carries the original USB ids.
+    /// Several ports have the USB ids, for example because two radios are
+    /// connected.
     #[error("multiple serial services carry the original USB vendor/product ids: {paths:?}")]
     AmbiguousEndpoints {
-        /// Distinct service paths, sorted.
+        /// The paths of these ports, sorted.
         paths: Vec<String>,
     },
-    /// The original USB ids are present only on a path that was not pinned.
+    /// The only port with the USB ids has another path. It can belong to another
+    /// radio.
     #[error("the pinned path is absent; its USB vendor/product ids are present at {path}")]
     DifferentPath {
-        /// The unpinned path; it is never opened in place of the pinned one.
+        /// The path of this port.
         path: String,
     },
 }
 
-/// Classify one fresh enumeration against the pinned endpoint.
+/// Look for `original`, the port from before, in a new list.
 ///
-/// Only temporary absence returns [`Reenumeration::Absent`], so only it
-/// permits further polling. Changed USB metadata, conflicting aliases, extra
-/// same-role services and replacement paths are rejected. A macOS dial-in and
-/// callout pair counts as one service, but neither alias stands in for the
-/// pinned path.
-///
-/// Conflict checks cover the pinned service and every service carrying its
-/// USB ids; inconsistent metadata on unrelated serial services is ignored.
+/// After [`Reenumeration::Absent`] it makes sense to list the ports again
+/// later. Two entries with the two macOS names of a port count as one port, but
+/// `original` is only found under the name that it has itself. Entries with
+/// other USB ids do not matter, unless they are for the same port.
 #[must_use]
 pub fn select_pinned(original: &SerialCandidate, candidates: &[SerialCandidate]) -> Reenumeration {
     if original.path.is_empty() || !original.is_tmd750() {
@@ -111,22 +129,22 @@ pub fn select_pinned(original: &SerialCandidate, candidates: &[SerialCandidate])
     }
 }
 
-/// True when `candidates` selects exactly `endpoint` without ambiguity.
+/// Whether [`select_pinned`] finds `endpoint` in the list.
 #[must_use]
 pub fn is_unambiguous(endpoint: &SerialCandidate, candidates: &[SerialCandidate]) -> bool {
     matches!(select_pinned(endpoint, candidates), Reenumeration::Ready(selected) if selected == *endpoint)
 }
 
-/// The macOS serial service name shared by a `/dev/cu.` callout path and its
-/// `/dev/tty.` dial-in alias, or `None` for any other path.
+/// What the two macOS names of a port have in common: the part after `/dev/cu.`
+/// or `/dev/tty.`. It is `None` for any other path.
 #[must_use]
 pub fn macos_service_name(path: &str) -> Option<&str> {
     path.strip_prefix("/dev/cu.")
         .or_else(|| path.strip_prefix("/dev/tty."))
 }
 
-/// Whether two candidates name the same serial service: the same path, or a
-/// macOS callout and dial-in pair with equal USB ids.
+/// Whether two entries are for the same port: they have the same path, or they
+/// are its two macOS names and have the same USB ids.
 #[must_use]
 pub fn are_aliases(first: &SerialCandidate, second: &SerialCandidate) -> bool {
     if first.path == second.path {
@@ -138,8 +156,8 @@ pub fn are_aliases(first: &SerialCandidate, second: &SerialCandidate) -> bool {
             .is_some_and(|(first_service, second_service)| first_service == second_service)
 }
 
-/// Keep one candidate per serial service, preferring the `/dev/cu.` callout
-/// path over its dial-in alias; order otherwise follows the input.
+/// Keep one entry for each port, in the same order. Of the two macOS names it
+/// keeps `/dev/cu.`, and otherwise the entry that comes first.
 #[must_use]
 pub fn deduplicate_aliases(
     candidates: impl IntoIterator<Item = SerialCandidate>,
@@ -166,10 +184,8 @@ enum ServiceName<'a> {
     Other(&'a str),
 }
 
-/// One serial service as first observed in an enumeration.
-///
-/// Later duplicate observations never replace `first`; a disagreeing one is
-/// recorded in `conflicting_path`.
+/// One port in a list: its first entry, and the path of an entry that has other
+/// USB ids than that.
 struct ObservedService<'a> {
     first: &'a SerialCandidate,
     conflicting_path: Option<&'a str>,

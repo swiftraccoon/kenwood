@@ -1,202 +1,98 @@
-//! Explicit MCP ownership: sparse reads, guarded writes, exit, and journal inspection.
+//! Programming mode: reading and writing the memory of the radio.
 //!
-//! # Choose a level
+//! The memory holds the settings, the channels and the lists. In programming
+//! mode the radio does not receive, and hands over its memory in pages of up to
+//! 256 bytes. [`Radio::enter_mcp`] begins a [`McpSession`], and
+//! [`McpSession::exit`] ends it:
 //!
-//! [`Radio::backup_mcp_until_exit`] retains acknowledged standard configuration
-//! pages even on failure. [`Radio::enter_mcp`] instead gives the caller a
-//! borrowed [`McpSession`] for composing [`McpSession::read_page`],
-//! [`McpSession::read_regions`], or sparse menu operations within one entry.
-//! [`RegionImage`] retains read coverage; [`crate::memory::MemoryImage`] retains
-//! only a full-sized byte buffer.
+//! ```rust,no_run
+//! use kenwood_tmd750::{Error, Page, Radio};
+//! use kenwood_transport::Transport;
 //!
-//! For ordinary registered changes, prepare a
-//! [`MenuUpdatePlan`](super::menu::MenuUpdatePlan). Persistent Gateway changes
-//! use [`TerminalPlan`](super::terminal::TerminalPlan). The lower-level
-//! [`McpSession::compare_exchange_pages`] writes caller-built
-//! [`PageReplacement`]s under the same [`super::WRITE_TARGETS`] gate, fresh
-//! comparison, journal callback and readback, without either plan's
-//! operating-state guards.
+//! async fn read<T: Transport>(mut radio: Radio<T>, page: Page) -> Result<Vec<u8>, Error> {
+//!     let mut session = radio.enter_mcp().await?;
+//!     let bytes = session.read_page(page).await?;
+//!     session.exit().await?;
+//!     radio.into_transport().close().await?;
+//!     Ok(bytes)
+//! }
+//! ```
 //!
-//! # Lifecycle and cleanup
+//! | To | Use |
+//! |---|---|
+//! | do all of it in one call, from opening the port to the first answer afterwards | [`session`](super::session) |
+//! | save the settings, channels and lists | [`backup`](super::backup) |
+//! | read pages | [`McpSession::read_page`], [`McpSession::read_regions`] |
+//! | write pages | [`McpSession::compare_exchange_pages`] |
+//! | write menu settings | [`menu::MenuUpdatePlan`](super::menu::MenuUpdatePlan) and [`McpSession::compare_exchange_menu_update`] |
+//! | enter or leave Reflector Terminal | [`terminal`](super::terminal) |
 //!
-//! Entry interrupts normal radio operation. Keep the session and any write
-//! journal until complete exchanges permit explicit [`McpSession::exit`].
-//! A synchronized comparison failure can permit exit; an incomplete frame
-//! cannot. Dropping a future or session performs no asynchronous protocol cleanup.
+//! [`regions`] says which parts of the memory can be read and written. They are
+//! those that Kenwood's program MCP-D750 transfers, and three lists that the
+//! radio keeps.
 //!
-//! E/ACK retires the original connection without proving CAT readiness. Close
-//! and drop that transport before separately selecting, opening, and identifying
-//! a fresh connection. Retain operation, exit, close, and fresh-verification
-//! failures independently.
+//! # After a session
 //!
-//! The executable example below runs entirely on strict mocks. It demonstrates
-//! these ownership boundaries, sparse coverage, and failure handling.
-
-#![doc = concat!(
-    "\n\n# Executable offline lifecycle\n\n",
-    "Run the same source with `cargo run -p kenwood-tmd750 --example owned_lifecycle`.\n\n",
-    "```rust\n",
-    include_str!("../../examples/owned_lifecycle.rs"),
-    "\n```\n"
-)]
+//! The radio disconnects from USB and starts again. It answers commands 10 to
+//! 13 seconds after the exit, over Bluetooth after 20 to 22 seconds. Close the
+//! connection and open a new one; [`readiness`](super::readiness) waits for the
+//! answer.
+//!
+//! # What ends a session early
+//!
+//! - **A pause.** The radio waits for the next request for
+//!   [`SESSION_IDLE_LIMIT`]. Work that takes longer, such as saving a file,
+//!   goes into [`McpSession::keep_alive_while`].
+//! - **Another program.** The radio takes what arrives on any of its ports for
+//!   a part of the transfer. A command that another program sends can end the
+//!   session, even over the other USB port or over Bluetooth.
+//! - **An exchange that is not completed,** because it failed or because its
+//!   future was dropped. The session then sends nothing more, not even the
+//!   exit, which the radio could take for a part of a page.
+//!
+//! In all three cases turn the radio off and on.
 
 pub use compare_exchange::{McpCompareExchangeReport, PageReplacement};
+pub use idle::{KEEP_ALIVE_INTERVAL, SESSION_IDLE_LIMIT};
 
+pub(super) use idle::may_have_expired;
+
+use super::receive::Wait;
 use super::{Progress, Radio};
 use crate::error::{AckStage, Error, McpError, ProtocolError, TimeoutOperation};
+use crate::memory::Configuration;
 use crate::protocol::mcp::{
-    ACK, BAUD, ENTER, ENTER_RESPONSE, EXIT, HEADER_LEN, Header, HeaderCommand,
+    ACK, BAUD, ENTER, ENTER_RESPONSE, EXIT, HEADER_LEN, Header, HeaderCommand, regions,
 };
-use crate::types::{IMAGE_LENGTH, Page, Region};
+use crate::types::{Page, Region};
 use kenwood_transport::Transport;
 
-mod channel_names;
 mod compare_exchange;
+mod idle;
 
-/// Pages the radio may have changed and pages confirmed by read-back.
+/// The pages that a session has written.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpJournal {
-    /// Pages a write was started for.
+    /// Pages that a write was begun for. The radio may hold their old or their new
+    /// bytes, or a part of both.
     pub possibly_written: Vec<Page>,
-    /// Pages read back equal to the intended bytes.
+    /// Those of them that were read back and hold the new bytes.
     pub verified: Vec<Page>,
 }
 
-/// A full-sized storage buffer plus the regions actually read into it.
-///
-/// Unread bytes are synthetic zeroes, not observations. Prefer [`Self::bytes`]
-/// for coverage-checked inspection and retain [`Self::covered`] with exported
-/// data. Conversion to [`crate::memory::MemoryImage`] loses this coverage map.
-#[derive(Debug, Clone)]
-pub struct RegionImage {
-    bytes: Vec<u8>,
-    covered: Vec<Region>,
-}
-
-impl Default for RegionImage {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl RegionImage {
-    /// An image with nothing read.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            bytes: vec![0; IMAGE_LENGTH],
-            covered: Vec::new(),
-        }
-    }
-
-    /// Whether `region` lies inside a region that was read.
-    #[must_use]
-    pub fn covers(&self, region: Region) -> bool {
-        self.covered
-            .iter()
-            .any(|covered| covered.contains_region(region))
-    }
-
-    /// The bytes of `region`, when it was read.
-    #[must_use]
-    pub fn bytes(&self, region: Region) -> Option<&[u8]> {
-        if !self.covers(region) {
-            return None;
-        }
-        let start = usize::try_from(region.start()).ok()?;
-        let end = usize::try_from(region.end()).ok()?;
-        self.bytes.get(start..end)
-    }
-
-    /// The full-sized buffer, including synthetic zeroes for unread bytes.
-    ///
-    /// Its length is not a completeness test. Use [`Self::bytes`] to inspect a
-    /// covered region; do not serialize this buffer as a complete radio backup
-    /// or decode a field until its actual read coverage is established.
-    #[must_use]
-    pub fn raw(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    /// Regions read so far.
-    #[must_use]
-    pub fn covered(&self) -> &[Region] {
-        &self.covered
-    }
-
-    /// Consume the buffer after checking only the caller's required regions.
-    ///
-    /// The coverage map is discarded and every unread byte remains a synthetic
-    /// zero, so the returned image is full-sized regardless of what was read.
-    /// An empty `required` list checks no coverage, even on a new image. Retain
-    /// the coverage map separately if later readers need provenance; prefer
-    /// [`Self::bytes`] or [`super::menu::MenuFieldSnapshot`] for sparse
-    /// inspection.
-    ///
-    /// ```
-    /// use kenwood_tmd750::{IMAGE_LENGTH, Region};
-    /// use kenwood_tmd750::radio::RegionImage;
-    ///
-    /// let unread = RegionImage::new();
-    /// let required = Region::new(8, 48)?;
-    /// assert!(!unread.covers(required), "new storage has no read coverage");
-    /// assert!(unread.bytes(required).is_none(), "unread bytes are not observations");
-    /// // An empty requirement explicitly waives coverage, not just an error.
-    /// let storage = unread.into_memory_image(&[])?;
-    /// assert_eq!(storage.as_bytes().len(), IMAGE_LENGTH, "storage is full-sized");
-    /// assert!(
-    ///     storage.as_bytes().iter().all(|byte| *byte == 0),
-    ///     "the unread buffer contains only synthetic zeroes"
-    /// );
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns [`McpError::RegionNotCovered`] naming the first missing region.
-    pub fn into_memory_image(
-        self,
-        required: &[Region],
-    ) -> Result<crate::memory::MemoryImage, Error> {
-        for region in required {
-            if !self.covers(*region) {
-                return Err(McpError::RegionNotCovered {
-                    start: region.start(),
-                    end: region.end(),
-                }
-                .into());
-            }
-        }
-        Ok(crate::memory::MemoryImage::from_bytes(self.bytes)?)
-    }
-
-    fn store(&mut self, page: Page, data: &[u8]) {
-        let start = page.address().as_usize();
-        if let Some(target) = self.bytes.get_mut(start..start + data.len()) {
-            target.copy_from_slice(data);
-        }
-    }
-
-    fn mark_covered(&mut self, region: Region) {
-        self.covered.push(region);
-    }
-}
-
 impl<T: Transport> Radio<T> {
-    /// Enter programming mode after an identity proof.
+    /// Put the radio into programming mode, in which it does not receive.
     ///
-    /// An interrupted entry exchange leaves the protocol state uncertain.
-    /// Further CAT or MCP traffic is refused until the operator restores normal
-    /// mode and establishes a fresh connection. The expected reply follows the
-    /// official program; unexpected replies are never accepted automatically.
+    /// This reads the [identity](Self::identify) first if that has not been done
+    /// yet. The panel's USB port can disappear once more soon after a start of the
+    /// radio; [`readiness::await_settled`](super::readiness::await_settled) waits
+    /// until it stays.
     ///
     /// # Errors
     ///
-    /// Returns [`McpError::SessionActive`] during an existing session,
-    /// [`McpError::RecoveryRequired`] after an incomplete exchange, or
-    /// [`McpError::ConnectionRetired`] after an acknowledged exit. Otherwise
-    /// propagates identity failures, and returns [`ProtocolError::EntryReply`]
-    /// when the radio does not answer the expected entry line.
+    /// Returns [`ProtocolError::EntryReply`] when the radio answers something else
+    /// than `0M`, and the [errors of every command](Self#errors). If the radio
+    /// shows that it is in programming mode after an error, turn it off and on.
     pub async fn enter_mcp(&mut self) -> Result<McpSession<'_, T>, Error> {
         self.require_cat()?;
         if self.identity().is_none() {
@@ -206,7 +102,8 @@ impl<T: Transport> Radio<T> {
         self.mark_mcp_uncertain();
         self.set_baud(BAUD)?;
         self.write_all(ENTER).await?;
-        let reply = self.read_line(TimeoutOperation::ProgrammingEntry).await?;
+        let mut wait = Wait::new(TimeoutOperation::ProgrammingEntry, self.timeout());
+        let reply = self.reply_line(&mut wait).await?;
         if reply != ENTER_RESPONSE {
             return Err(ProtocolError::EntryReply {
                 expected: String::from_utf8_lossy(ENTER_RESPONSE).into_owned(),
@@ -219,18 +116,17 @@ impl<T: Transport> Radio<T> {
         self.mcp_session()
     }
 
-    /// Borrow an existing MCP session at a fully completed exchange boundary.
+    /// Go on with a session whose [`McpSession`] was dropped, for example to end
+    /// it. Nothing is sent.
     ///
-    /// This sends no bytes and does not enter programming mode. It permits
-    /// explicit cleanup after dropping a session that was idle. The returned
-    /// journal starts empty; retain the previous journal before dropping its
-    /// session if it contains writes that need recovery.
+    /// The radio gives up a session after [`SESSION_IDLE_LIMIT`]. The
+    /// [`McpSession::journal`] starts empty.
     ///
     /// # Errors
     ///
-    /// Returns [`McpError::SessionNotActive`] outside programming mode,
-    /// [`McpError::RecoveryRequired`] after an incomplete exchange, or
-    /// [`McpError::ConnectionRetired`] after an acknowledged exit.
+    /// Returns [`McpError::SessionNotActive`] when the radio is not in programming
+    /// mode, [`McpError::RecoveryRequired`] when the last exchange was not
+    /// completed, and [`McpError::ConnectionRetired`] after [`McpSession::exit`].
     pub fn mcp_session(&mut self) -> Result<McpSession<'_, T>, Error> {
         self.require_mcp_ready()?;
         let entry_reply = self
@@ -245,12 +141,12 @@ impl<T: Transport> Radio<T> {
     }
 }
 
-/// An active programming session; holds the radio until [`McpSession::exit`].
+/// The radio in programming mode.
 ///
-/// Dropping the session does not send an exit command or restore CAT access.
-/// Use [`Radio::mcp_session`] to resume an idle session. If an exchange fails or
-/// is cancelled, no further traffic is allowed on this managed connection;
-/// an exit byte could otherwise be interpreted as part of an incomplete frame.
+/// [`Self::exit`] ends programming mode; dropping the session does not, and
+/// [`Radio::mcp_session`] gets a dropped one back. After an exchange that was
+/// not completed, every method returns [`McpError::RecoveryRequired`]: turn the
+/// radio off and on.
 #[derive(Debug)]
 pub struct McpSession<'a, T: Transport> {
     radio: &'a mut Radio<T>,
@@ -259,71 +155,101 @@ pub struct McpSession<'a, T: Transport> {
 }
 
 impl<T: Transport> McpSession<'_, T> {
-    /// The exact verified programming-entry reply, excluding its terminator.
+    /// What the radio answered when it entered programming mode, without the
+    /// carriage return: `0M`.
     #[must_use]
     pub fn entry_reply(&self) -> &[u8] {
         &self.entry_reply
     }
 
-    /// Whether the last exchange completed and an explicit exit is safe.
+    /// Whether the last exchange was completed, so that the session can go on and
+    /// can be ended.
     #[must_use]
     pub const fn is_ready(&self) -> bool {
         self.radio.mcp_ready()
     }
 
-    /// Pages written and verified so far.
+    /// The pages that this session has written.
     #[must_use]
     pub const fn journal(&self) -> &McpJournal {
         &self.journal
     }
 
-    /// Read every page of `regions`, reporting progress per page.
+    /// Read every page that holds a byte of `regions`, each page once and in the
+    /// order of their addresses. `progress` is called after each of them.
+    ///
+    /// The result holds whole pages, which can be more than was asked for. So a
+    /// list that was read this way can be changed and written back:
+    ///
+    /// ```no_run
+    /// use kenwood_tmd750::Radio;
+    /// use kenwood_tmd750::memory::{ChannelNameText, Channels};
+    /// use kenwood_tmd750::types::MemoryChannelAddress;
+    /// use kenwood_transport::Transport;
+    ///
+    /// async fn name_a_channel<T: Transport>(
+    ///     radio: &mut Radio<T>,
+    /// ) -> Result<(), Box<dyn std::error::Error>> {
+    ///     let mut session = radio.enter_mcp().await?;
+    ///     let before = session.read_regions(&Channels::regions(), |_| {}).await?;
+    ///     let mut channels = Channels::read(&before)?;
+    ///     let name = ChannelNameText::new("Simplex")?;
+    ///     channels.set_name(MemoryChannelAddress::regular(40)?, &name);
+    ///     let mut after = before.clone();
+    ///     channels.store(&mut after)?;
+    ///     let _report = session
+    ///         .compare_exchange_pages(&before.replacements(&after)?, |_| Ok(()), |_| {})
+    ///         .await?;
+    ///     Ok(session.exit().await?)
+    /// }
+    /// ```
     ///
     /// # Errors
     ///
-    /// Returns session-state, header, ACK, transport, and timeout errors.
-    /// Read requests and protocol acknowledgments are sent, but no memory is
-    /// programmed. An incomplete exchange requires operator recovery.
+    /// Returns [`McpError::PageNotReadable`], before anything is sent, when a
+    /// region touches one of [`regions::REFUSED`], and the errors of
+    /// [`Self::read_page`].
     pub async fn read_regions(
         &mut self,
         regions: &[Region],
         mut progress: impl FnMut(Progress),
-    ) -> Result<RegionImage, Error> {
+    ) -> Result<Configuration, Error> {
         self.radio.require_mcp_ready()?;
-        let pages: Vec<Page> = regions.iter().flat_map(|region| region.pages()).collect();
+        let identity = self.radio.identity().ok_or(McpError::RecoveryRequired)?;
+        let identity = identity.clone();
+        let pages = regions::pages_holding(regions);
+        for page in &pages {
+            require_readable(*page)?;
+        }
         let total = pages.len();
-        let mut image = RegionImage::new();
+        let mut read = Vec::with_capacity(total);
         for (index, page) in pages.into_iter().enumerate() {
-            let data = self.read_page(page).await?;
-            image.store(page, &data);
+            read.push((page, self.read_page(page).await?));
             progress(Progress {
                 done: index + 1,
                 total,
             });
         }
-        for region in regions {
-            image.mark_covered(*region);
-        }
-        Ok(image)
+        Ok(Configuration::from_pages(identity, read)
+            .unwrap_or_else(|_| unreachable!("each page was read once, and whole")))
     }
 
-    /// Stop at the exit ACK without depending on the old handle afterward.
+    /// End programming mode.
     ///
-    /// The caller must close and drop the transport. Its protocol state remains
-    /// blocked so no CAT or second programming session can reuse this handle.
-    /// This method performs no baud change, reconnect, retry, or CAT query.
-    /// Retain any journal before consuming this session.
+    /// The radio acknowledges it, disconnects from USB and starts again. This
+    /// connection has ended: take it back with [`Radio::into_transport`] and close
+    /// it. The [module](self#after-a-session) says when the radio answers again.
     ///
     /// # Errors
     ///
-    /// Returns session-state, acknowledgment, transport, and timeout errors.
-    /// An incomplete exchange prohibits exit; an uncertain exit is not retried.
-    /// Await this future to completion rather than dropping it to cancel I/O.
+    /// Returns [`McpError::RecoveryRequired`] when the last exchange was not
+    /// completed, and sends nothing then. Any other error means that the radio did
+    /// not acknowledge the exit. It is sent only once.
     pub async fn exit(mut self) -> Result<(), Error> {
         self.acknowledge_exit().await
     }
 
-    /// Refuse a session whose entry identity is outside [`super::WRITE_TARGETS`].
+    /// Check that the radio is one of [`super::WRITE_TARGETS`].
     fn require_write_target(&self) -> Result<(), Error> {
         let identity = self.radio.identity().ok_or(McpError::RecoveryRequired)?;
         if identity.is_write_target() {
@@ -344,8 +270,9 @@ impl<T: Transport> McpSession<'_, T> {
         Ok(())
     }
 
-    /// The write and readback every compare-exchange page goes through.
+    /// Write one page and read it back.
     async fn write_data_verified(&mut self, page: Page, data: &[u8]) -> Result<(), Error> {
+        self.confirm_alive().await?;
         self.journal.verified.retain(|previous| *previous != page);
         if !self.journal.possibly_written.contains(&page) {
             self.journal.possibly_written.push(page);
@@ -372,30 +299,101 @@ impl<T: Transport> McpSession<'_, T> {
         Ok(())
     }
 
-    /// Read one complete page and finish its host/radio acknowledgment exchange.
+    /// Fill `page` with one byte, and read it back.
     ///
-    /// Returns exactly [`Page::len`] bytes, expanding a uniform-fill response
-    /// when present. The caller selects the page and retains its address and
-    /// coverage; this method does not infer canonical configuration regions,
-    /// construct a dense image, or alter the write journal. Use this boundary
-    /// for incremental captures without allocating a whole-image buffer.
-    ///
-    /// Cancellation should be checked between completed calls. Dropping an
-    /// in-flight read or receiving an incomplete exchange leaves the session
-    /// uncertain and prohibits subsequent protocol I/O, including exit. A
-    /// successful call restores MCP readiness and stays in programming mode.
-    /// No automatic retry occurs.
+    /// Unlike [`Self::compare_exchange_pages`] this does not compare the page
+    /// before, and calls nothing with which its old bytes could be saved.
     ///
     /// # Errors
     ///
-    /// Rejects a session that is not MCP-ready before any page traffic. Returns
-    /// transport, timeout, header-address/length, response-command, or
-    /// acknowledgment errors while preserving the uncertain session state.
-    /// A matching read-request echo returns
-    /// [`ProtocolError::UnexpectedPageResponse`] before payload or ACK I/O;
-    /// valid header framing does not make it a data response.
+    /// Returns [`Error::UnsupportedWriteTarget`], [`McpError::PageNotWritable`] or
+    /// [`McpError::NonCanonicalPage`] before anything is sent, and
+    /// [`McpError::VerifyMismatch`] when the page holds something else afterwards.
+    /// After these the session goes on. After any other error it has ended.
+    pub async fn fill_page(&mut self, page: Page, fill: u8) -> Result<(), Error> {
+        self.radio.require_mcp_ready()?;
+        self.require_write_target()?;
+        if !regions::is_writable_page(page) {
+            return Err(McpError::PageNotWritable {
+                address: page.address().as_u32(),
+                len: u16::try_from(page.len()).unwrap_or(u16::MAX),
+            }
+            .into());
+        }
+        if regions::writable_page_for(page.address()) != Some(page) {
+            return Err(McpError::NonCanonicalPage {
+                address: page.address().as_u32(),
+                len: page.len(),
+            }
+            .into());
+        }
+        self.fill_data_verified(page, fill).await
+    }
+
+    /// Fill every page of `region` with one byte, as [`Self::fill_page`] does.
+    /// `progress` is called after each of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::fill_page`]. The pages before the failed one
+    /// stay filled.
+    pub async fn fill_region(
+        &mut self,
+        region: Region,
+        fill: u8,
+        mut progress: impl FnMut(Progress),
+    ) -> Result<(), Error> {
+        self.radio.require_mcp_ready()?;
+        self.require_write_target()?;
+        let pages: Vec<Page> = region.pages();
+        let total = pages.len();
+        for (index, page) in pages.into_iter().enumerate() {
+            self.fill_page(page, fill).await?;
+            progress(Progress {
+                done: index + 1,
+                total,
+            });
+        }
+        Ok(())
+    }
+
+    async fn fill_data_verified(&mut self, page: Page, fill: u8) -> Result<(), Error> {
+        self.confirm_alive().await?;
+        self.journal.verified.retain(|previous| *previous != page);
+        if !self.journal.possibly_written.contains(&page) {
+            self.journal.possibly_written.push(page);
+        }
+        let mut frame = Header::fill_request(page).to_vec();
+        frame.push(fill);
+        self.radio.mark_mcp_uncertain();
+        self.radio.write_all(&frame).await?;
+        expect_ack(self.radio, AckStage::PageFill).await?;
+        self.radio.mark_mcp_ready();
+        let read_back = self.read_page(page).await?;
+        if let Some(offset) = read_back.iter().position(|byte| *byte != fill) {
+            return Err(McpError::VerifyMismatch {
+                address: page.address().as_u32(),
+                offset,
+            }
+            .into());
+        }
+        self.journal.verified.push(page);
+        Ok(())
+    }
+
+    /// Read one page and return its [`Page::len`] bytes.
+    ///
+    /// The protocol lets the radio answer a page of equal bytes with one byte.
+    /// Firmware 1.02 does not do so; this returns the whole page in both cases.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`McpError::PageNotReadable`] for a page that touches one of
+    /// [`regions::REFUSED`]. Nothing is sent for it, and the session goes on. After
+    /// any other error it has ended.
     pub async fn read_page(&mut self, page: Page) -> Result<Vec<u8>, Error> {
         self.radio.require_mcp_ready()?;
+        require_readable(page)?;
         let request = Header::read_request(page);
         self.radio.mark_mcp_uncertain();
         self.radio.write_all(&request).await?;
@@ -439,6 +437,18 @@ impl<T: Transport> McpSession<'_, T> {
         expect_ack(self.radio, AckStage::PageRead).await?;
         self.radio.mark_mcp_ready();
         Ok(data)
+    }
+}
+
+/// Refuse a page after whose request the radio would answer nothing more.
+pub(crate) fn require_readable(page: Page) -> Result<(), McpError> {
+    if regions::is_refused_page(page) {
+        Err(McpError::PageNotReadable {
+            address: page.address().as_u32(),
+            len: page.len(),
+        })
+    } else {
+        Ok(())
     }
 }
 

@@ -1,7 +1,6 @@
 use super::*;
-use crate::types::{
-    Coordinate, IMAGE_LENGTH, Latitude, LatitudeHemisphere, Longitude, LongitudeHemisphere,
-};
+use crate::memory::configuration::fixture::filled;
+use crate::types::Address;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -13,36 +12,22 @@ const HOME: [u8; POSITION_RECORD_SIZE] = [
     46, 0x60, 0x09, 40, 0, 0, 0, b'/', b'-', 0xFF, 0xFF,
 ];
 
-fn put(image: &mut [u8], offset: usize, bytes: &[u8]) -> TestResult {
-    image
-        .get_mut(offset..offset + bytes.len())
-        .ok_or("offset inside the image")?
-        .copy_from_slice(bytes);
-    Ok(())
-}
-
-/// A full image of `0x42` holding an empty position memory as firmware 1.02
-/// stores it, with `records` in their slots and `index` from the index
-/// page's start.
-fn image(
-    records: &[(usize, [u8; POSITION_RECORD_SIZE])],
-    index: &[u8],
-) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let mut image = vec![0x42; IMAGE_LENGTH];
-    for slot in 0..POSITION_MEMORY_ENTRIES {
-        put(&mut image, record_address(slot), &EMPTY_RECORD)?;
+/// A position memory without positions, as firmware 1.02 stores it, with
+/// `records` in their slots and `order` where the order begins. `0xFF` in
+/// `order` is a place without a position.
+fn memory(
+    records: &[(u32, [u8; POSITION_RECORD_SIZE])],
+    order: &[u8],
+) -> Result<Configuration, Box<dyn std::error::Error>> {
+    let mut memory = filled(&PositionMemory::regions(), 0xFF)?;
+    for slot in 0..100 {
+        memory.put(0x4_C000 + 32 * slot, &EMPTY_SLOT)?;
     }
-    put(
-        &mut image,
-        record_address(POSITION_MEMORY_ENTRIES),
-        &[0xFF; 128],
-    )?;
-    put(&mut image, INDEX, &[0xFF; 256])?;
     for (slot, record) in records {
-        put(&mut image, record_address(*slot), record)?;
+        memory.put(0x4_C000 + 32 * slot, record)?;
     }
-    put(&mut image, INDEX, index)?;
-    Ok(image)
+    memory.put(0x4_CF00, order)?;
+    Ok(memory)
 }
 
 fn home() -> Result<StoredPosition, Box<dyn std::error::Error>> {
@@ -58,17 +43,32 @@ fn home() -> Result<StoredPosition, Box<dyn std::error::Error>> {
 
 #[test]
 fn an_empty_memory_lists_no_positions() -> TestResult {
-    let memory = PositionMemory::read(&MemoryImage::from_bytes(image(&[], &[])?)?)?;
-    assert_eq!(memory.entries(), []);
+    let empty = memory(&[], &[0xFF])?;
+    let positions = PositionMemory::read(&empty)?;
+    assert!(positions.is_empty(), "{positions:?}");
+    let mut stored = empty.clone();
+    positions.store(&mut stored)?;
+    assert_eq!(stored, empty);
+    Ok(())
+}
+
+#[test]
+fn positions_that_were_not_read_are_neither_read_nor_stored() -> TestResult {
+    let mut slots = filled(&[POSITION_MEMORY[0]], 0xFF)?;
+    let before = slots.clone();
+    let refused = Err(PositionMemoryError::NotRead(NotRead { region: ORDER }));
+    assert_eq!(PositionMemory::read(&slots).map(drop), refused);
+    let positions = PositionMemory::from_entries(vec![home()?])?;
+    assert_eq!(positions.store(&mut slots), refused);
+    assert_eq!(slots, before, "nothing is stored by halves");
     Ok(())
 }
 
 #[test]
 fn a_stored_position_decodes_and_reencodes_its_bytes() -> TestResult {
-    let memory = PositionMemory::read(&MemoryImage::from_bytes(image(&[(0, HOME)], &[0])?)?)?;
-    let [entry] = memory.entries() else {
-        return Err("one entry".into());
-    };
+    let positions = PositionMemory::read(&memory(&[(0, HOME)], &[0])?)?;
+    assert_eq!(positions.len(), 1);
+    let entry = positions.get(0).ok_or("one entry")?;
     assert_eq!(entry.name.to_string(), "HOME");
     assert_eq!(entry.time.to_string(), "2026-10-19 12:34:56 UTC");
     assert_eq!(entry.gps_fix.get(), 1);
@@ -115,12 +115,8 @@ fn packed_position_fields_reject_truncation_and_preserve_full_stored_altitudes()
 fn the_index_page_orders_the_positions() -> TestResult {
     let mut second = HOME;
     second[0] = b'W';
-    let memory = PositionMemory::read(&MemoryImage::from_bytes(image(
-        &[(3, HOME), (7, second)],
-        &[7, 0xFF, 3],
-    )?)?)?;
-    let names: Vec<String> = memory
-        .entries()
+    let stored = memory(&[(3, HOME), (7, second)], &[7, 0xFF, 3])?;
+    let names: Vec<String> = PositionMemory::read(&stored)?
         .iter()
         .map(|entry| entry.name.to_string())
         .collect();
@@ -132,56 +128,61 @@ fn the_index_page_orders_the_positions() -> TestResult {
 fn a_write_stores_the_positions_compactly_in_order() -> TestResult {
     let mut second = HOME;
     second[0] = b'W';
-    let before = image(&[(3, HOME), (7, second)], &[7, 3])?;
-    let current = MemoryImage::from_bytes(before.clone())?;
-    let mut memory = PositionMemory::read(&current)?;
-    memory.push(home()?)?;
+    let mut before = memory(&[(3, HOME), (7, second)], &[7, 3])?;
+    let kept = b"no known meaning";
+    before.put(0x4_CC80, kept)?;
+    before.put(0x4_CF64, kept)?;
+    let mut positions = PositionMemory::read(&before)?;
+    positions.push(home()?)?;
     let mut after = before.clone();
-    for replacement in memory.page_replacements(&current)? {
-        let start = replacement.page().address().as_usize();
-        assert_eq!(
-            before.get(start..start + replacement.expected().len()),
-            Some(replacement.expected())
-        );
-        put(&mut after, start, replacement.replacement())?;
-    }
+    positions.store(&mut after)?;
     let mut fresh_home = HOME;
     fresh_home[15] = 0xF0;
-    let expected = image(&[(0, second), (1, HOME), (2, fresh_home)], &[0, 1, 2])?;
+    let mut expected = memory(&[(0, second), (1, HOME), (2, fresh_home)], &[0, 1, 2])?;
+    expected.put(0x4_CC80, kept)?;
+    expected.put(0x4_CF64, kept)?;
     assert_eq!(after, expected);
-    let reread = PositionMemory::read(&MemoryImage::from_bytes(after)?)?;
-    assert_eq!(reread, memory);
-
-    assert_eq!(
-        PositionMemory::read(&MemoryImage::from_bytes(expected.clone())?)?
-            .page_replacements(&MemoryImage::from_bytes(expected)?)?,
-        []
-    );
+    assert_eq!(PositionMemory::read(&after)?, positions);
+    let pages: Vec<Address> = before
+        .replacements(&after)?
+        .iter()
+        .map(|replacement| replacement.page().address())
+        .collect();
+    assert_eq!(pages, [Address::new(0x4_C000)?, Address::new(0x4_CF00)?]);
     Ok(())
 }
 
 #[test]
 fn the_memory_holds_one_hundred_positions() -> TestResult {
-    let mut memory = PositionMemory::from_entries(vec![home()?; POSITION_MEMORY_ENTRIES])?;
-    assert_eq!(memory.push(home()?), Err(PositionMemoryError::Full));
-    assert!(matches!(
-        PositionMemory::from_entries(vec![home()?; POSITION_MEMORY_ENTRIES + 1]),
-        Err(PositionMemoryError::Full)
-    ));
-    assert_eq!(memory.remove(0)?, home()?);
-    assert_eq!(
-        memory.remove(POSITION_MEMORY_ENTRIES),
-        Err(PositionMemoryError::NoEntry {
-            index: POSITION_MEMORY_ENTRIES
-        })
-    );
+    let mut other = home()?;
+    other.name = StoredText::new("LAST")?;
+    let mut entries = vec![home()?; POSITION_MEMORY_ENTRIES - 1];
+    entries.push(other.clone());
+    let mut positions = PositionMemory::from_entries(entries)?;
+    let mut full = memory(&[], &[0xFF])?;
+    positions.store(&mut full)?;
+    assert_eq!(PositionMemory::read(&full)?, positions);
+    assert_eq!(full.stored(0x4_CC60, 4)?, b"LAST");
+    assert_eq!(full.stored(0x4_CF63, 2)?, [99, 0xFF]);
+
+    assert_eq!(positions.push(home()?), Err(PositionMemoryError::Full));
+    let too_many = PositionMemory::from_entries(vec![home()?; POSITION_MEMORY_ENTRIES + 1]);
+    assert_eq!(too_many, Err(PositionMemoryError::Full));
+    assert_eq!(positions.remove(99)?, other);
+    assert_eq!(positions.get_mut(99), None);
+    let no_entry = |index| PositionMemoryError::NoEntry { index };
+    assert_eq!(positions.remove(99), Err(no_entry(99)));
+    assert_eq!(positions.remove(0)?, home()?);
+    assert_eq!(positions.insert(99, home()?), Err(no_entry(99)));
+    positions.insert(0, other.clone())?;
+    assert_eq!(positions.iter().position(|entry| *entry == other), Some(0));
     Ok(())
 }
 
 #[test]
 fn malformed_indexes_and_records_are_refused() -> TestResult {
-    let read = |records: &[(usize, [u8; POSITION_RECORD_SIZE])], index: &[u8]| {
-        PositionMemory::read(&MemoryImage::from_bytes(image(records, index)?)?)
+    let read = |records: &[(u32, [u8; POSITION_RECORD_SIZE])], order: &[u8]| {
+        PositionMemory::read(&memory(records, order)?)
             .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
     };
     let refused = |result: Result<PositionMemory, Box<dyn std::error::Error>>, expected: &str| {

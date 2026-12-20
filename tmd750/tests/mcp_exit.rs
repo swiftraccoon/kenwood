@@ -1,8 +1,16 @@
 //! Every MCP exit retires the original handle and requires fresh CAT verification.
 
+use ax25_codec as _;
+use checked_newtype as _;
+use durable_file as _;
+use encoding_rs as _;
+use kenwood_card as _;
 use kenwood_schema as _;
+use kiss_link as _;
+use kiss_tnc as _;
 use mcp_d75_extract as _;
 use mmdvm as _;
+use nmea_codec as _;
 use proptest as _;
 use thiserror as _;
 use tokio_serial as _;
@@ -113,7 +121,7 @@ fn global_page() -> Result<Page, Error> {
     Ok(Page::new(Address::new(8)?, 40)?)
 }
 
-fn slot_page() -> Result<Page, Error> {
+fn profile_page() -> Result<Page, Error> {
     Ok(Page::new(Address::new(327_681)?, 255)?)
 }
 
@@ -128,7 +136,7 @@ fn completed_reads() -> Result<MockTransport, Error> {
     let mut mock = MockTransport::new();
     identity_and_entry(&mut mock);
     read(&mut mock, global_page()?, 0x12);
-    read(&mut mock, slot_page()?, 0x34);
+    read(&mut mock, profile_page()?, 0x34);
     Ok(mock)
 }
 
@@ -171,9 +179,9 @@ async fn probe_stops_after_two_fragments_and_exit_ack() -> TestResult {
     let global = report.segments.first().ok_or("missing global fragment")?;
     assert_eq!(global.page, global_page()?);
     assert_eq!(global.data, [0x12; 40]);
-    let slot = report.segments.get(1).ok_or("missing slot fragment")?;
-    assert_eq!(slot.page, slot_page()?);
-    assert_eq!(slot.data, [0x34; 255]);
+    let profile = report.segments.get(1).ok_or("missing profile fragment")?;
+    assert_eq!(profile.page, profile_page()?);
+    assert_eq!(profile.data, [0x34; 255]);
     assert_old_radio_is_retired(&mut radio).await;
     let transport = radio.into_transport();
     assert_no_post_exit_baud(&transport);
@@ -268,14 +276,14 @@ async fn read_failure_preserves_prior_evidence_without_sending_exit() -> TestRes
     let mut mock = MockTransport::new();
     identity_and_entry(&mut mock);
     read(&mut mock, global_page()?, 0x12);
-    mock.expect(&Header::read_request(slot_page()?), b"W\x05\x00\x01\x00");
+    mock.expect(&Header::read_request(profile_page()?), b"W\x05\x00\x01\x00");
     let mut radio = Radio::new(mock);
     let report = radio.probe_mcp(|| false).await;
     assert!(
         matches!(
             report.outcome,
             McpProbeOutcome::Failed {
-                stage: McpProbeStage::SlotRead,
+                stage: McpProbeStage::ProfileRead,
                 error: Error::Protocol(ProtocolError::HeaderEcho { .. }),
             }
         ),
@@ -291,7 +299,7 @@ async fn read_failure_preserves_prior_evidence_without_sending_exit() -> TestRes
     assert_eq!(mock.writes().len(), 7);
     assert_eq!(
         mock.writes().last().map(Vec::as_slice),
-        Some(Header::read_request(slot_page()?).as_slice())
+        Some(Header::read_request(profile_page()?).as_slice())
     );
     mock.assert_complete();
     Ok(())

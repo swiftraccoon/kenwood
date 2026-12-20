@@ -1,68 +1,71 @@
-//! Tone, code and D-STAR squelch fields of `FO` and `ME` channel records.
-//!
-//! Code tables follow the User Manual (Tone Frequency, DCS Code). Wire fields
-//! were read from firmware 1.02 channel records; the correspondence between a
-//! wire index and a table entry has not been checked against the panel.
+//! Tones, codes and squelch: what a channel sends beside the voice, and what
+//! opens its squelch.
 
 use std::fmt;
 
+use checked_newtype::{checked_integer_traits, checked_string_traits};
+use kenwood_schema::{ctcss_decihertz, dcs_code};
+
 use crate::error::{SettingName, ValidationError};
 
-/// The 50 selectable tone and CTCSS frequencies in tenths of a hertz,
-/// in the User Manual's table order (`01` 67.0 Hz through `50` 254.1 Hz).
-pub const TONE_FREQUENCIES_DECIHERTZ: [u16; 50] = [
-    670, 693, 719, 744, 770, 797, 825, 854, 885, 915, 948, 974, 1000, 1035, 1072, 1109, 1148, 1188,
-    1230, 1273, 1318, 1365, 1413, 1462, 1514, 1567, 1598, 1622, 1655, 1679, 1713, 1738, 1773, 1799,
-    1835, 1862, 1899, 1928, 1966, 1995, 2035, 2065, 2107, 2181, 2257, 2291, 2336, 2418, 2503, 2541,
-];
-
-/// The 104 DCS codes as printed (octal digits), in the User Manual's order.
-pub const DCS_CODES: [u16; 104] = [
-    23, 25, 26, 31, 32, 36, 43, 47, 51, 53, 54, 65, 71, 72, 73, 74, 114, 115, 116, 122, 125, 131,
-    132, 134, 143, 145, 152, 155, 156, 162, 165, 172, 174, 205, 212, 223, 225, 226, 243, 244, 245,
-    246, 251, 252, 255, 261, 263, 265, 266, 271, 274, 306, 311, 315, 325, 331, 332, 343, 346, 351,
-    356, 364, 365, 371, 411, 412, 413, 423, 431, 432, 445, 446, 452, 454, 455, 462, 464, 465, 466,
-    503, 506, 516, 523, 526, 532, 546, 565, 606, 612, 624, 627, 631, 632, 654, 662, 664, 703, 712,
-    723, 731, 732, 734, 743, 754,
-];
-
-/// Index into [`TONE_FREQUENCIES_DECIHERTZ`] carried by the transmit tone and
-/// receive CTCSS fields; two wire digits, `00` through `49`.
+/// One of the 50 CTCSS tones of the radio.
+///
+/// ```
+/// use kenwood_tmd750::types::ToneCode;
+///
+/// let tone = ToneCode::from_decihertz(885).ok_or("not a tone of the radio")?;
+/// assert_eq!(tone.as_raw(), 8);
+/// assert_eq!(tone.to_string(), "88.5 Hz");
+/// # Ok::<(), &str>(())
+/// ```
+///
+/// A command carries the place of the tone in
+/// [`CTCSS_DECIHERTZ`](kenwood_schema::CTCSS_DECIHERTZ), `00` to `49`. The User
+/// Manual numbers the tones from `01`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ToneCode {
     index: u8,
     decihertz: u16,
 }
 
-checked_integer_traits!(ToneCode, u8, as_raw);
+checked_integer_traits!(ToneCode, u8, as_raw, ValidationError);
 
 impl ToneCode {
-    /// Highest index.
+    /// The place of the last tone.
     pub const MAX: u8 = 49;
 
-    /// Validate a table index.
+    /// The tone at this place.
     ///
     /// # Errors
     ///
     /// Returns [`ValidationError::SettingOutOfRange`] above [`Self::MAX`].
-    pub fn new(index: u8) -> Result<Self, ValidationError> {
-        TONE_FREQUENCIES_DECIHERTZ
-            .get(usize::from(index))
-            .map(|&decihertz| Self { index, decihertz })
-            .ok_or_else(|| ValidationError::SettingOutOfRange {
+    pub const fn new(index: u8) -> Result<Self, ValidationError> {
+        match ctcss_decihertz(index) {
+            Some(decihertz) => Ok(Self { index, decihertz }),
+            None => Err(ValidationError::SettingOutOfRange {
                 setting: SettingName::ToneCode,
-                value: u64::from(index),
-                max: u64::from(Self::MAX),
-            })
+                value: index as u64,
+                max: Self::MAX as u64,
+            }),
+        }
     }
 
-    /// The table index.
+    /// The tone with this frequency in tenths of a hertz, or `None` when the radio
+    /// does not have it.
+    #[must_use]
+    pub fn from_decihertz(decihertz: u16) -> Option<Self> {
+        (0..=Self::MAX)
+            .filter_map(|index| Self::new(index).ok())
+            .find(|tone| tone.decihertz == decihertz)
+    }
+
+    /// The place of the tone, 0 to 49.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.index
     }
 
-    /// The table entry in tenths of a hertz.
+    /// The frequency in tenths of a hertz.
     #[must_use]
     pub const fn as_decihertz(self) -> u16 {
         self.decihertz
@@ -70,49 +73,74 @@ impl ToneCode {
 }
 
 impl fmt::Display for ToneCode {
-    /// The frequency as the manual prints it, for example `88.5 Hz`.
+    /// The frequency as the User Manual writes it, for example `88.5 Hz`.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let decihertz = self.as_decihertz();
-        write!(formatter, "{}.{} Hz", decihertz / 10, decihertz % 10)
+        write!(
+            formatter,
+            "{}.{} Hz",
+            self.decihertz / 10,
+            self.decihertz % 10
+        )
     }
 }
 
-/// Index into [`DCS_CODES`]; three wire digits, `000` through `103`.
+/// One of the 104 DCS codes of the radio.
+///
+/// ```
+/// use kenwood_tmd750::types::DcsCode;
+///
+/// let code = DcsCode::from_code(23).ok_or("not a DCS code")?;
+/// assert_eq!(code.as_raw(), 0);
+/// assert_eq!(code.to_string(), "D023");
+/// # Ok::<(), &str>(())
+/// ```
+///
+/// A command carries the place of the code in
+/// [`DCS_CODES`](kenwood_schema::DCS_CODES), `000` to `103`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DcsCode {
     index: u8,
     code: u16,
 }
 
-checked_integer_traits!(DcsCode, u8, as_raw);
+checked_integer_traits!(DcsCode, u8, as_raw, ValidationError);
 
 impl DcsCode {
-    /// Highest index.
+    /// The place of the last code.
     pub const MAX: u8 = 103;
 
-    /// Validate a table index.
+    /// The code at this place.
     ///
     /// # Errors
     ///
     /// Returns [`ValidationError::SettingOutOfRange`] above [`Self::MAX`].
-    pub fn new(index: u8) -> Result<Self, ValidationError> {
-        DCS_CODES
-            .get(usize::from(index))
-            .map(|&code| Self { index, code })
-            .ok_or_else(|| ValidationError::SettingOutOfRange {
+    pub const fn new(index: u8) -> Result<Self, ValidationError> {
+        match dcs_code(index) {
+            Some(code) => Ok(Self { index, code }),
+            None => Err(ValidationError::SettingOutOfRange {
                 setting: SettingName::DcsCode,
-                value: u64::from(index),
-                max: u64::from(Self::MAX),
-            })
+                value: index as u64,
+                max: Self::MAX as u64,
+            }),
+        }
     }
 
-    /// The table index.
+    /// The code with these digits, for example `23` for `D023`, or `None` when the
+    /// radio does not have it.
+    #[must_use]
+    pub fn from_code(code: u16) -> Option<Self> {
+        (0..=Self::MAX)
+            .filter_map(|index| Self::new(index).ok())
+            .find(|entry| entry.code == code)
+    }
+
+    /// The place of the code, 0 to 103.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.index
     }
 
-    /// The printed code, for example `23` for `D023`.
+    /// The digits of the code as a number, for example `23` for `D023`.
     #[must_use]
     pub const fn code(self) -> u16 {
         self.code
@@ -120,38 +148,36 @@ impl DcsCode {
 }
 
 impl fmt::Display for DcsCode {
-    /// The code as the manual prints it, for example `D023`.
+    /// The code as the User Manual writes it, for example `D023`.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "D{:03}", self.code())
+        write!(formatter, "D{:03}", self.code)
     }
 }
 
-/// The single active tone-signaling function of a channel.
+/// Which tone or code a channel sends, and which one opens its squelch.
 ///
-/// The record carries four enable digits (tone, CTCSS, DCS, cross tone); the
-/// panel cycles them as one selection, so at most one is set.
+/// A command carries it as four flags, for tone, CTCSS, DCS and cross tone.
+/// Only one of them can be set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToneMode {
-    /// No tone signaling.
+    /// None. Every signal opens the squelch.
     Off,
-    /// Transmit tone only.
+    /// It sends the tone. Every signal opens the squelch.
     Tone,
-    /// Receive CTCSS (and transmit the same tone).
+    /// It sends the CTCSS tone, and only a signal with this tone opens the squelch.
     Ctcss,
-    /// DCS.
+    /// It sends the DCS code, and only a signal with this code opens the squelch.
     Dcs,
-    /// Cross tone: different transmit and receive signaling.
+    /// It sends one and needs another to open the squelch, as [`CrossTone`] says.
     CrossTone,
 }
 
 impl ToneMode {
-    /// Combine the four enable digits, in wire order: tone, CTCSS, DCS,
-    /// cross tone.
+    /// Read the four flags of a command: tone, CTCSS, DCS, cross tone.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::MultipleToneModes`] when more than one
-    /// digit is set.
+    /// Returns [`ValidationError::MultipleToneModes`] when more than one is set.
     pub const fn from_flags(
         [tone, ctcss, dcs, cross_tone]: [bool; 4],
     ) -> Result<Self, ValidationError> {
@@ -170,7 +196,7 @@ impl ToneMode {
         }
     }
 
-    /// The four enable digits in wire order: tone, CTCSS, DCS, cross tone.
+    /// The four flags for a command: tone, CTCSS, DCS, cross tone.
     #[must_use]
     pub const fn to_flags(self) -> [bool; 4] {
         match self {
@@ -195,20 +221,54 @@ impl fmt::Display for ToneMode {
     }
 }
 
-/// The one-digit hexadecimal cross-tone field of a channel record.
+/// What a channel in [`ToneMode::CrossTone`] sends, and what opens its squelch.
 ///
-/// Records read from firmware 1.02 carried `0` on FM settings and `8` on a
-/// DR repeater entry; the digit is retained exactly.
+/// The first part of a name is what it sends. The tone and the codes stand in
+/// the record of the channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CrossTone {
+    /// It sends the DCS code. Every signal opens the squelch (`D/O` on the panel).
+    DcsOff = 0,
+    /// It sends the tone. The DCS code opens the squelch (`T/D`).
+    ToneDcs = 1,
+    /// It sends the DCS code. The CTCSS tone opens the squelch (`D/C`).
+    DcsCtcss = 2,
+    /// It sends the tone. The CTCSS tone opens the squelch (`T/C`).
+    ToneCtcss = 3,
+}
+
+impl CrossTone {
+    /// All four, in the order of the radio's menu.
+    pub const ALL: [Self; 4] = [Self::DcsOff, Self::ToneDcs, Self::DcsCtcss, Self::ToneCtcss];
+}
+
+impl fmt::Display for CrossTone {
+    /// The name in the User Manual, for example `Tone/CTCSS`.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::DcsOff => "DCS/Off",
+            Self::ToneDcs => "Tone/DCS",
+            Self::DcsCtcss => "DCS/CTCSS",
+            Self::ToneCtcss => "Tone/CTCSS",
+        })
+    }
+}
+
+/// The cross tone in a channel record: a [`CrossTone`], or another digit that
+/// the radio has reported.
+///
+/// Make it from a [`CrossTone`] with [`From`]. The radio reports `8` for a
+/// repeater in DR mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CrossToneField(u8);
 
-checked_integer_traits!(CrossToneField, u8, as_raw);
+checked_integer_traits!(CrossToneField, u8, as_raw, ValidationError);
 
 impl CrossToneField {
-    /// Highest wire value, `F`.
+    /// The highest value, the digit `F`.
     pub const MAX: u8 = 15;
 
-    /// Validate a nibble.
+    /// Check a value.
     ///
     /// # Errors
     ///
@@ -225,13 +285,25 @@ impl CrossToneField {
         }
     }
 
-    /// The nibble.
+    /// The value, 0 to 15.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 
-    /// The uppercase hexadecimal wire digit.
+    /// The [`CrossTone`], or `None` for a digit above `3`.
+    #[must_use]
+    pub const fn combination(self) -> Option<CrossTone> {
+        match self.0 {
+            0 => Some(CrossTone::DcsOff),
+            1 => Some(CrossTone::ToneDcs),
+            2 => Some(CrossTone::DcsCtcss),
+            3 => Some(CrossTone::ToneCtcss),
+            _ => None,
+        }
+    }
+
+    /// The value as the digit that a command carries, `0` to `9` and `A` to `F`.
     #[must_use]
     pub const fn wire_char(self) -> char {
         match self.0 {
@@ -240,12 +312,12 @@ impl CrossToneField {
         }
     }
 
-    /// Parse the one-character wire field.
+    /// Read the digit of a command.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::InvalidHexDigit`] for anything other than
-    /// one uppercase hexadecimal digit.
+    /// Returns [`ValidationError::InvalidHexDigit`] for anything but one digit from
+    /// `0` to `9` or `A` to `F`.
     pub fn from_wire_str(text: &str) -> Result<Self, ValidationError> {
         let invalid = || ValidationError::InvalidHexDigit {
             text: text.to_owned(),
@@ -263,25 +335,35 @@ impl CrossToneField {
     }
 }
 
-impl fmt::Display for CrossToneField {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.wire_char())
+impl From<CrossTone> for CrossToneField {
+    fn from(combination: CrossTone) -> Self {
+        Self(combination as u8)
     }
 }
 
-/// D-STAR digital squelch type (User Manual, Menu 620).
+impl fmt::Display for CrossToneField {
+    /// The name of the [`CrossTone`], or the digit when it has none.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.combination() {
+            Some(combination) => combination.fmt(formatter),
+            None => write!(formatter, "{}", self.wire_char()),
+        }
+    }
+}
+
+/// The kind of squelch for D-STAR signals (Menu 620).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DigitalSquelch {
     /// Off (`0`).
     Off = 0,
-    /// Code squelch (`1`).
+    /// Code squelch (`1`), which uses a [`DigitalCode`].
     Code = 1,
     /// Callsign squelch (`2`).
     Callsign = 2,
 }
 
 impl DigitalSquelch {
-    /// The wire value.
+    /// The number that a command carries.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self as u8
@@ -315,17 +397,17 @@ impl fmt::Display for DigitalSquelch {
     }
 }
 
-/// D-STAR digital code, `00` through `99` (User Manual, Menu 621).
+/// The code for [`DigitalSquelch::Code`], 0 to 99 (Menu 621).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DigitalCode(u8);
 
-checked_integer_traits!(DigitalCode, u8, as_raw);
+checked_integer_traits!(DigitalCode, u8, as_raw, ValidationError);
 
 impl DigitalCode {
-    /// Highest code.
+    /// The highest code.
     pub const MAX: u8 = 99;
 
-    /// Validate a code.
+    /// Check a code.
     ///
     /// # Errors
     ///
@@ -342,7 +424,7 @@ impl DigitalCode {
         }
     }
 
-    /// The code.
+    /// The code as a number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
@@ -355,28 +437,46 @@ impl fmt::Display for DigitalCode {
     }
 }
 
-/// D-STAR destination callsign (URCALL) of a channel record.
+/// The callsign that a D-STAR transmission is addressed to (URCALL), such as
+/// `CQCQCQ`.
 ///
-/// Up to eight bytes of uppercase letters, digits, spaces and `/`, kept
-/// exactly as the radio sends them; the VFO default is `CQCQCQ` and an
-/// unset field is empty.
+/// It has at most eight characters, and none when it is not set.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UrCallsign(String);
 
-string_traits!(UrCallsign, ValidationError);
+checked_string_traits!(UrCallsign, ValidationError);
 
 impl UrCallsign {
-    /// Maximum byte length.
+    /// The greatest length.
     pub const MAX_LEN: usize = 8;
 
-    /// Validate a callsign field.
+    /// Check a callsign. It may have capital letters, digits, spaces and `/`.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::InvalidCallsignText`] for more than eight
-    /// bytes or a byte outside `A`-`Z`, `0`-`9`, space and `/`.
+    /// Returns [`ValidationError::InvalidCallsignText`] for a text with more than
+    /// eight characters or with others.
     pub fn new(text: &str) -> Result<Self, ValidationError> {
         Self::validate(text)?;
+        Ok(Self(text.to_owned()))
+    }
+
+    /// Read the callsign in a reply.
+    ///
+    /// The radio sends whatever it has stored, so this takes more than
+    /// [`Self::new`], for example small letters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::InvalidCallsignText`] for a text with more than
+    /// eight characters, a comma, or a character that is not printable ASCII.
+    pub fn from_wire_str(text: &str) -> Result<Self, ValidationError> {
+        let printable = |byte: u8| (b' '..=b'~').contains(&byte) && byte != b',';
+        if text.len() > Self::MAX_LEN || !text.bytes().all(printable) {
+            return Err(ValidationError::InvalidCallsignText {
+                text: text.to_owned(),
+            });
+        }
         Ok(Self(text.to_owned()))
     }
 
@@ -392,69 +492,106 @@ impl UrCallsign {
         Ok(())
     }
 
-    /// The field exactly as carried.
+    /// The callsign, with its spaces.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
-}
 
-impl fmt::Display for UrCallsign {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+    /// What the radio keeps when it is given this one: `CQCQCQ` for an empty
+    /// one.
+    pub(crate) fn kept(&self) -> Self {
+        if self.0.is_empty() {
+            Self("CQCQCQ".to_owned())
+        } else {
+            self.clone()
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use kenwood_schema::{CTCSS_DECIHERTZ, DCS_CODES};
+
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn tone_and_dcs_tables_are_bounded_and_ordered() -> TestResult {
-        assert_eq!(ToneCode::new(0)?.as_decihertz(), 670);
-        assert_eq!(ToneCode::new(8)?.to_string(), "88.5 Hz");
-        assert_eq!(ToneCode::new(49)?.to_string(), "254.1 Hz");
-        for (number, decihertz) in [
-            (1, 670),
-            (13, 1000),
-            (15, 1072),
-            (16, 1109),
-            (17, 1148),
-            (26, 1567),
-            (34, 1799),
-            (44, 2181),
-            (50, 2541),
-        ] {
-            assert_eq!(
-                ToneCode::new(number - 1)?.as_decihertz(),
-                decihertz,
-                "manual table number {number}"
-            );
+    fn every_tone_index_selects_its_table_entry() -> TestResult {
+        for (index, decihertz) in (0..=ToneCode::MAX).zip(CTCSS_DECIHERTZ) {
+            let tone = ToneCode::new(index)?;
+            assert_eq!(tone.as_raw(), index, "index {index}");
+            assert_eq!(tone.as_decihertz(), decihertz, "index {index}");
+            assert_eq!(ToneCode::from_decihertz(decihertz), Some(tone), "{tone}");
         }
-        assert!(ToneCode::new(50).is_err());
-        assert!(
-            TONE_FREQUENCIES_DECIHERTZ
-                .windows(2)
-                .all(|pair| matches!(pair, [low, high] if low < high)),
-            "tone table must ascend"
+        assert_eq!(
+            CTCSS_DECIHERTZ.len(),
+            usize::from(ToneCode::MAX) + 1,
+            "one index for each tone"
         );
-        assert_eq!(DcsCode::new(0)?.to_string(), "D023");
-        assert_eq!(DcsCode::new(103)?.code(), 754);
-        assert!(DcsCode::new(104).is_err());
+        for absent in [0, 669, 2_542, 17_500] {
+            assert_eq!(ToneCode::from_decihertz(absent), None, "{absent}");
+        }
         assert!(
-            DCS_CODES
-                .windows(2)
-                .all(|pair| matches!(pair, [low, high] if low < high)),
-            "DCS table must ascend"
+            matches!(
+                ToneCode::new(50),
+                Err(ValidationError::SettingOutOfRange {
+                    setting: SettingName::ToneCode,
+                    value: 50,
+                    max: 49,
+                })
+            ),
+            "50 is past the table"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tones_have_the_numbers_of_the_manual() -> TestResult {
+        for (number, text) in [
+            (1, "67.0 Hz"),
+            (9, "88.5 Hz"),
+            (13, "100.0 Hz"),
+            (15, "107.2 Hz"),
+            (16, "110.9 Hz"),
+            (17, "114.8 Hz"),
+            (26, "156.7 Hz"),
+            (34, "179.9 Hz"),
+            (44, "218.1 Hz"),
+            (50, "254.1 Hz"),
+        ] {
+            let tone = ToneCode::new(number - 1)?;
+            assert_eq!(tone.to_string(), text, "manual table number {number}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_dcs_index_selects_its_table_entry() -> TestResult {
+        for (index, digits) in (0..=DcsCode::MAX).zip(DCS_CODES) {
+            let code = DcsCode::new(index)?;
+            assert_eq!(code.as_raw(), index, "index {index}");
+            assert_eq!(code.code(), digits, "index {index}");
+            assert_eq!(code.to_string(), format!("D{digits:03}"), "index {index}");
+            assert_eq!(DcsCode::from_code(digits), Some(code), "{code}");
+        }
+        assert_eq!(
+            DCS_CODES.len(),
+            usize::from(DcsCode::MAX) + 1,
+            "one index for each code"
+        );
+        assert_eq!(DcsCode::from_code(24), None, "D024 does not exist");
         assert!(
-            DCS_CODES.iter().all(|code| {
-                let text = format!("{code:03}");
-                text.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
-            }),
-            "DCS codes are octal digits"
+            matches!(
+                DcsCode::new(104),
+                Err(ValidationError::SettingOutOfRange {
+                    setting: SettingName::DcsCode,
+                    value: 104,
+                    max: 103,
+                })
+            ),
+            "104 is past the table"
         );
         Ok(())
     }
@@ -495,6 +632,23 @@ mod tests {
     }
 
     #[test]
+    fn the_first_four_cross_tone_digits_have_the_names_of_the_manual() -> TestResult {
+        let names = ["DCS/Off", "Tone/DCS", "DCS/CTCSS", "Tone/CTCSS"];
+        for (raw, (combination, name)) in (0..).zip(CrossTone::ALL.into_iter().zip(names)) {
+            let field = CrossToneField::new(raw)?;
+            assert_eq!(field, CrossToneField::from(combination), "{name}");
+            assert_eq!(field.combination(), Some(combination), "{name}");
+            assert_eq!(field.to_string(), name);
+        }
+        for raw in 4..=CrossToneField::MAX {
+            let field = CrossToneField::new(raw)?;
+            assert_eq!(field.combination(), None, "digit {raw}");
+            assert_eq!(field.to_string(), field.wire_char().to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn digital_squelch_code_and_callsign_domains() -> TestResult {
         assert_eq!(DigitalSquelch::try_from(2)?, DigitalSquelch::Callsign);
         assert!(DigitalSquelch::try_from(3).is_err());
@@ -503,8 +657,15 @@ mod tests {
         assert_eq!(UrCallsign::new("CQCQCQ")?.as_str(), "CQCQCQ");
         assert_eq!(UrCallsign::new("")?.as_str(), "");
         assert_eq!(UrCallsign::new("W1AW  /A")?.to_string(), "W1AW  /A");
+        assert_eq!(UrCallsign::new("")?.kept().as_str(), "CQCQCQ");
+        assert_eq!(UrCallsign::new(" W1AW")?.kept().as_str(), " W1AW");
         for text in ["W1AW     ", "w1aw", "W1AW,", "W1AW\r"] {
             assert!(UrCallsign::new(text).is_err(), "{text:?}");
+        }
+        assert_eq!(UrCallsign::from_wire_str("w1aw-9~")?.as_str(), "w1aw-9~");
+        assert_eq!(UrCallsign::from_wire_str("")?.as_str(), "");
+        for text in ["w1aw     ", "W1AW,", "W1AW\r", "W1AW\u{e4}"] {
+            assert!(UrCallsign::from_wire_str(text).is_err(), "{text:?}");
         }
         Ok(())
     }

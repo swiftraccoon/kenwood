@@ -1,5 +1,6 @@
-//! The global PM1 name: sixteen NUL-padded bytes pinned to the generated
-//! `pm.PmName1` descriptor and its canonical page.
+//! The name of PM1: sixteen bytes, filled up with zeros.
+
+use checked_newtype::checked_string_traits;
 
 use super::{
     NoGuards, TextField, TextFieldUpdate, TextFieldUpdateError, TextValue, check_identity,
@@ -21,20 +22,17 @@ const FIELD_LENGTH: usize = 16;
 const PAGE_ADDRESS: u32 = 323_584;
 const RULE: &str = "1 to 16 printable ASCII bytes";
 
-/// A nonempty PM1 name containing at most sixteen printable ASCII bytes.
-///
-/// Spaces are preserved exactly, including leading and trailing spaces. The
-/// accepted bytes are ASCII graphic characters and the space.
+/// A name for PM1: one to sixteen printable ASCII characters. Spaces are kept.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Pm1Name(String);
 
 impl Pm1Name {
-    /// Validate a name without truncation, trimming, or replacement encoding.
+    /// The name with this text.
     ///
     /// # Errors
     ///
-    /// Returns [`TextFieldUpdateError::InvalidText`] for empty, oversized,
-    /// control, non-ASCII, or embedded-NUL input.
+    /// Returns [`TextFieldUpdateError::InvalidText`] for a text that is empty or
+    /// too long, or has a character that is not printable ASCII.
     pub fn new(value: &str) -> Result<Self, TextFieldUpdateError> {
         Self::validate(value)?;
         Ok(Self(value.to_owned()))
@@ -55,52 +53,14 @@ impl Pm1Name {
         Ok(())
     }
 
-    /// The exact validated text, with spaces preserved.
+    /// The text, with its spaces.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-impl AsRef<str> for Pm1Name {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl std::str::FromStr for Pm1Name {
-    type Err = TextFieldUpdateError;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::new(value)
-    }
-}
-
-impl TryFrom<&str> for Pm1Name {
-    type Error = TextFieldUpdateError;
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl TryFrom<String> for Pm1Name {
-    type Error = TextFieldUpdateError;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::validate(&value)?;
-        Ok(Self(value))
-    }
-}
-
-impl From<Pm1Name> for String {
-    fn from(value: Pm1Name) -> Self {
-        value.0
-    }
-}
-
-impl std::fmt::Display for Pm1Name {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
+checked_string_traits!(Pm1Name, TextFieldUpdateError);
 
 impl sealed::Sealed for Pm1Name {}
 
@@ -111,28 +71,25 @@ impl TextValue for Pm1Name {
 }
 
 impl TextFieldUpdate<Pm1Name, NoGuards> {
-    /// Resolve the complete canonical page required from a validated capture.
+    /// The page that holds the name.
     ///
     /// # Errors
     ///
-    /// Returns [`TextFieldUpdateError::UnsupportedDescriptor`] if the generated
-    /// PM1 descriptor or canonical page no longer has the pinned shape.
+    /// Returns [`TextFieldUpdateError::UnsupportedDescriptor`] if the registry
+    /// does not have the name where it is expected.
     pub fn required_page() -> Result<Page, TextFieldUpdateError> {
         supported_page(menu_field(FIELD_NAME).ok_or(TextFieldUpdateError::UnsupportedDescriptor)?)
     }
 
-    /// Prepare a compare-before-write update without opening a radio.
+    /// Plan to replace the name `expected_current` by `desired`.
     ///
-    /// `baseline` must contain the complete observed canonical page from a
-    /// validated capture, not synthesized gap bytes. `expected_current` must
-    /// match its exact NUL-padded PM1 field.
+    /// `baseline` holds the bytes of [`Self::required_page`].
     ///
     /// # Errors
     ///
-    /// Rejects an unsupported identity or descriptor, an incomplete page, a
-    /// mismatched current name, or identical current and desired names. No-op
-    /// requests return [`TextFieldUpdateError::NoChange`] before any I/O is
-    /// possible.
+    /// Returns an error if the radio is none that this crate writes to, the page
+    /// has not 256 bytes or holds another name than the expected one, or nothing
+    /// would change.
     pub fn prepare(
         identity: &Identity,
         baseline: &[u8],
@@ -182,7 +139,7 @@ impl TextFieldUpdate<Pm1Name, NoGuards> {
 fn supported_page(field: &MenuField) -> Result<Page, TextFieldUpdateError> {
     if field.descriptor.name != FIELD_NAME
         || field.descriptor.base != FIELD_ADDRESS
-        || !field.descriptor.terms.is_empty()
+        || field.descriptor.is_per_profile()
         || field.descriptor.codec.spec()
             != (CodecSpec::FixedString {
                 len: FIELD_LENGTH,

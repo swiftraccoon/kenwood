@@ -1,306 +1,396 @@
-//! Offline access to the stored memory channels of a captured image.
+//! The channels of the radio and the names of the memory groups (Menus 200, 201
+//! and 204).
 //!
-//! The flag, record and name tables hold the regular, program scan, priority
-//! and APRS channels ([`PhysicalChannel`]), then the [`WeatherChannel`]s and
-//! the [`CallChannel`]s; the name table continues with the [`MemoryGroup`]
-//! names. They lie inside the standard configuration schedule (the
-//! `2048..86016` region), so a standard backup converted to a
-//! [`MemoryImage`] holds every channel. Decoding describes the supplied
-//! bytes only.
+//! These are the memory channels 000 to 999, the limits for Program Scan, the
+//! priority channel, the APRS channel, ten weather channels and six CALL
+//! channels. [`Channels`] reads and stores all of them:
+//!
+//! ```
+//! use kenwood_tmd750::memory::{ChannelNameText, Channels, Configuration, MemoryGroup};
+//! use kenwood_tmd750::types::{CatMemoryChannelRecord, MemoryChannelAddress};
+//!
+//! fn store_a_channel(
+//!     memory: &mut Configuration,
+//!     record: &CatMemoryChannelRecord,
+//! ) -> Result<(), Box<dyn std::error::Error>> {
+//!     let mut channels = Channels::read(memory)?;
+//!     let channel = MemoryChannelAddress::regular(40)?;
+//!     channels.set(channel, record)?;
+//!     channels.set_name(channel, &ChannelNameText::new("Simplex")?);
+//!     channels.set_group(channel, MemoryGroup::new(3)?)?;
+//!     channels.store(memory)?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! # Stored format
+//!
+//! Each channel has a slot in three tables:
+//!
+//! | Address | Bytes | Field |
+//! |---|---|---|
+//! | `0x2000` + 4 × slot | 4 | flags, a [`StoredChannelFlag`] |
+//! | `0x4000` + 256 × (slot / 6) + 40 × (slot mod 6) | 40 | record, a [`StoredChannel`] |
+//! | `0x10000` + 16 × slot | 16 | name, filled with NUL |
+//!
+//! | Slots | Channels |
+//! |---|---|
+//! | 0 to 999 | the memory channels 000 to 999 |
+//! | 1000 to 1099 | the limits for Program Scan: `L00`, `U00`, `L01`, `U01` and so on |
+//! | 1100 | the priority channel |
+//! | 1101 | the APRS channel |
+//! | 1102 to 1111 | the weather channels |
+//! | 1112 to 1131 | unused |
+//! | 1132 to 1137 | the CALL channels, in the order of [`CallChannel::ALL`] |
+//!
+//! The names of the CALL channels are four slots later, in 1136 to 1141. After
+//! them come the names of the memory groups, in 1152 to 1181, and the name of
+//! the group of the weather channels, in 1182.
+//!
+//! The first byte of the flags is `0xFF` for an empty channel, whose record
+//! has fifteen bytes of `0xFF`, then `CQCQCQ` and two times `DIRECT`, each
+//! filled with NUL to eight bytes, and a zero. The flags of a CALL channel are
+//! no [`StoredChannelFlag`]: they are 1, 2 or 3 for VHF, 220 MHz and UHF, then
+//! `0xFF`, 34 and `0xFF`.
+//!
+//! [`StoredChannelFlag`]: crate::types::StoredChannelFlag
 
-pub use call::{CallBand, CallChannel, CallChannelEntry, CallChannelPlan, CallMode};
-pub use group::{ChannelGroupPlan, GroupNamePlan, MEMORY_GROUPS, MemoryGroup};
-pub use records::MemoryChannelPlan;
-pub use weather::{WeatherChannel, WeatherChannelEntry};
+use std::fmt;
 
+pub use call::{CallBand, CallChannel, CallChannelEntry, CallMode};
+pub use group::{MEMORY_GROUPS, MemoryGroup};
+pub use weather::WeatherChannelEntry;
+
+use super::{ChannelNameText, Configuration, NotRead};
 use crate::error::ValidationError;
-use crate::memory::MemoryImage;
-use crate::types::stored::name_address_at;
+use crate::types::stored::EMPTY_CHANNEL_RECORD;
 use crate::types::{
-    CHANNEL_DATA_OFFSET, CHANNEL_FLAGS_OFFSET, CHANNEL_NAME_SIZE, CHANNEL_NAMES_OFFSET,
-    CHANNEL_RECORD_SIZE, ChannelName, FLAG_RECORD_SIZE, PhysicalChannel, Region,
-    StoredChannelEntry,
+    BandCode, CHANNEL_NAME_SIZE, CHANNEL_RECORD_SIZE, CatMemoryChannelRecord, ChannelName,
+    FLAG_RECORD_SIZE, Frequency, MemoryChannelAddress, OperatingMode, PhysicalChannel, Region,
+    StoredChannel, StoredChannelEntry, WeatherChannel,
 };
 
 mod call;
 mod group;
-mod records;
+#[cfg(test)]
+mod tests;
 mod weather;
 
-/// The CALL channel stored last in every table.
-const LAST_CALL: CallChannel = CallChannel::new(CallBand::Uhf, CallMode::Dv);
+/// The slots with flags and a record.
+const SLOTS: u16 = 1138;
+/// The slots with a name.
+const NAME_SLOTS: u16 = 1183;
 
-/// One decoded slot, or the reason its bytes did not decode.
-pub type EntryResult = Result<StoredChannelEntry, ValidationError>;
-
-fn image_address(value: usize) -> Result<u32, ValidationError> {
-    u32::try_from(value).map_err(|_| ValidationError::AddressOutOfRange {
-        address: u64::try_from(value).unwrap_or(u64::MAX),
-        image_length: crate::types::IMAGE_LENGTH,
-    })
+/// The flags of a slot.
+pub(crate) const fn flag_region(slot: u16) -> Region {
+    let start = 0x2000 + 4 * slot as u32;
+    Region::const_new(start, start + 4)
 }
 
-/// Borrowed image bytes covering the three channel tables.
-#[derive(Debug, Clone, Copy)]
-pub struct ChannelAccess<'a> {
-    image: &'a [u8],
+/// The record of a slot. A page has six, and 16 unused bytes.
+const fn record_region(slot: u16) -> Region {
+    let slot = slot as u32;
+    let start = 0x4000 + 256 * (slot / 6) + 40 * (slot % 6);
+    Region::const_new(start, start + 40)
 }
 
-impl<'a> ChannelAccess<'a> {
-    /// First image length that holds every table, through the weather
-    /// channels' group name.
-    pub const REQUIRED_LENGTH: usize =
-        name_address_at(group::WEATHER_GROUP_NAME_INDEX) + CHANNEL_NAME_SIZE;
+/// The name of a slot.
+pub(crate) const fn name_region(slot: u16) -> Region {
+    let start = 0x1_0000 + 16 * slot as u32;
+    Region::const_new(start, start + 16)
+}
 
-    /// The three table regions, in address order: flags, records, names.
-    ///
-    /// # Errors
-    ///
-    /// Never fails for the fixed table bounds; the `Result` is the region
-    /// constructor's.
-    pub fn regions() -> Result<[Region; 3], ValidationError> {
-        let flags = Region::new(
-            image_address(CHANNEL_FLAGS_OFFSET)?,
-            image_address(LAST_CALL.flag_address() + FLAG_RECORD_SIZE)?,
-        )?;
-        let records = Region::new(
-            image_address(CHANNEL_DATA_OFFSET)?,
-            image_address(LAST_CALL.data_address() + CHANNEL_RECORD_SIZE)?,
-        )?;
-        let names = Region::new(
-            image_address(CHANNEL_NAMES_OFFSET)?,
-            image_address(Self::REQUIRED_LENGTH)?,
-        )?;
-        Ok([flags, records, names])
-    }
+/// The channels of the radio and the names of the memory groups.
+///
+/// A channel is decoded when it is asked for, so that one with a value that
+/// this crate does not know does not hide the others.
+///
+/// `Debug` shows how many channels are stored.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Channels {
+    flags: Vec<[u8; FLAG_RECORD_SIZE]>,
+    records: Vec<[u8; CHANNEL_RECORD_SIZE]>,
+    names: Vec<[u8; CHANNEL_NAME_SIZE]>,
+}
 
-    /// Borrow image bytes that start at image address zero.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError::ImageTooShortForChannels`] below
-    /// [`Self::REQUIRED_LENGTH`].
-    pub const fn new(image: &'a [u8]) -> Result<Self, ValidationError> {
-        if image.len() < Self::REQUIRED_LENGTH {
-            Err(ValidationError::ImageTooShortForChannels {
-                actual: image.len(),
-                required: Self::REQUIRED_LENGTH,
-            })
-        } else {
-            Ok(Self { image })
-        }
-    }
-
-    /// Borrow a full-sized image.
+impl Channels {
+    /// Where the three tables are in the memory.
     #[must_use]
-    pub fn from_memory_image(image: &'a MemoryImage) -> Self {
-        Self {
-            image: image.as_bytes(),
-        }
+    pub fn regions() -> Vec<Region> {
+        let table = |place: fn(u16) -> Region, slots: u16| {
+            Region::const_new(place(0).start(), place(slots - 1).end())
+        };
+        vec![
+            table(flag_region, SLOTS),
+            table(record_region, SLOTS),
+            table(name_region, NAME_SLOTS),
+        ]
     }
 
-    /// Decode one slot.
+    /// Read all channels.
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`StoredChannelEntry::from_records`].
-    pub fn entry(&self, index: PhysicalChannel) -> Result<StoredChannelEntry, ValidationError> {
-        StoredChannelEntry::from_records(
-            index,
-            self.slice(index.flag_address(), FLAG_RECORD_SIZE),
-            self.slice(index.data_address(), CHANNEL_RECORD_SIZE),
-            self.slice(index.name_address(), CHANNEL_NAME_SIZE),
-        )
-    }
-
-    /// Every slot in index order.
-    pub fn entries(
-        &self,
-    ) -> impl Iterator<Item = Result<StoredChannelEntry, ValidationError>> + '_ {
-        PhysicalChannel::all().map(move |index| self.entry(index))
-    }
-
-    /// The slots whose flag marks them programmed, in index order.
-    pub fn programmed(
-        &self,
-    ) -> impl Iterator<Item = Result<StoredChannelEntry, ValidationError>> + '_ {
-        self.entries().filter(|entry| {
-            entry.as_ref().is_ok_and(|entry| entry.channel().is_some()) || entry.is_err()
+    /// Returns [`ChannelsError::NotRead`] when they were not all read.
+    pub fn read(memory: &Configuration) -> Result<Self, ChannelsError> {
+        memory.require(&Self::regions())?;
+        Ok(Self {
+            flags: read_table(memory, SLOTS, flag_region)?,
+            records: read_table(memory, SLOTS, record_region)?,
+            names: read_table(memory, NAME_SLOTS, name_region)?,
         })
     }
 
-    /// Decode one CALL channel.
+    /// One memory channel, limit for Program Scan, the priority channel or the
+    /// APRS channel.
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`CallChannelEntry::from_records`].
-    pub fn call_channel(&self, channel: CallChannel) -> Result<CallChannelEntry, ValidationError> {
-        CallChannelEntry::from_records(
-            channel,
-            self.slice(channel.flag_address(), FLAG_RECORD_SIZE),
-            self.slice(channel.data_address(), CHANNEL_RECORD_SIZE),
-            self.slice(channel.name_address(), CHANNEL_NAME_SIZE),
-        )
-    }
-
-    /// Every CALL channel in [`CallChannel::ALL`] order.
-    pub fn call_channels(
+    /// Returns [`ChannelsError::Channel`] for a stored value that no channel
+    /// has.
+    pub fn entry(
         &self,
-    ) -> impl Iterator<Item = Result<CallChannelEntry, ValidationError>> + '_ {
-        CallChannel::ALL
-            .into_iter()
-            .map(move |channel| self.call_channel(channel))
+        channel: impl Into<PhysicalChannel>,
+    ) -> Result<StoredChannelEntry, ChannelsError> {
+        let channel = channel.into();
+        let slot = channel.index();
+        let flag = *of(&self.flags, slot);
+        let name = *of(&self.names, slot);
+        StoredChannelEntry::from_records(channel, flag, of(&self.records, slot), name)
+            .map_err(|source| ChannelsError::Channel { channel, source })
     }
 
-    /// Decode one weather channel.
+    /// All of them, stored or empty, in the order of their slots.
+    pub fn entries(&self) -> impl Iterator<Item = Result<StoredChannelEntry, ChannelsError>> {
+        PhysicalChannel::all().map(|channel| self.entry(channel))
+    }
+
+    /// Those that are stored, and an error for each that cannot be decoded.
+    pub fn programmed(&self) -> impl Iterator<Item = Result<StoredChannelEntry, ChannelsError>> {
+        self.entries()
+            .filter(|entry| !matches!(entry, Ok(entry) if entry.record().is_none()))
+    }
+
+    /// Store a channel. It keeps its name and its group.
+    ///
+    /// The record is the one that the command `ME` stores
+    /// ([`Radio::write_memory_channel`](crate::Radio::write_memory_channel)).
+    /// The priority channel is accepted too, which `ME` refuses.
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`WeatherChannelEntry::from_records`].
-    pub fn weather_channel(
-        &self,
-        channel: WeatherChannel,
-    ) -> Result<WeatherChannelEntry, ValidationError> {
-        WeatherChannelEntry::from_records(
-            channel,
-            self.slice(channel.flag_address(), FLAG_RECORD_SIZE),
-            self.slice(channel.data_address(), CHANNEL_RECORD_SIZE),
-            self.slice(channel.name_address(), CHANNEL_NAME_SIZE),
-        )
+    /// Returns [`ChannelsError::Channel`] for a mode above 15, which the record
+    /// has no room for.
+    pub fn set(
+        &mut self,
+        address: MemoryChannelAddress,
+        record: &CatMemoryChannelRecord,
+    ) -> Result<(), ChannelsError> {
+        let channel = PhysicalChannel::from(address);
+        let stored = StoredChannel::from_cat_record(record)
+            .map_err(|source| ChannelsError::Channel { channel, source })?;
+        let code = BandCode::for_frequency(record.channel.receive_frequency).as_raw();
+        self.put(channel, code, record.scan_lockout, stored.to_bytes());
+        Ok(())
     }
 
-    /// Every weather channel, `WX 1` first.
-    pub fn weather_channels(
-        &self,
-    ) -> impl Iterator<Item = Result<WeatherChannelEntry, ValidationError>> + '_ {
-        WeatherChannel::all().map(move |channel| self.weather_channel(channel))
+    /// Empty a channel and remove its name, as the command `ME` does
+    /// ([`Radio::clear_memory_channel`](crate::Radio::clear_memory_channel)).
+    pub fn clear(&mut self, address: MemoryChannelAddress) {
+        let channel = PhysicalChannel::from(address);
+        self.put(channel, BandCode::EMPTY, false, EMPTY_CHANNEL_RECORD);
+        self.clear_name(channel);
     }
 
-    /// The name of `group`.
-    #[must_use]
-    pub fn group_name(&self, group: MemoryGroup) -> ChannelName {
-        self.name_at(group.name_address())
+    /// Give a channel its band code, its lockout and its record.
+    fn put(
+        &mut self,
+        channel: PhysicalChannel,
+        code: u8,
+        lockout: bool,
+        record: [u8; CHANNEL_RECORD_SIZE],
+    ) {
+        let slot = channel.index();
+        let [stored_code, stored_lockout, _group, _other] = of_mut(&mut self.flags, slot);
+        *stored_code = code;
+        *stored_lockout = u8::from(lockout);
+        *of_mut(&mut self.records, slot) = record;
     }
 
-    /// Every group with its name, group 0 first.
-    pub fn group_names(&self) -> impl Iterator<Item = (MemoryGroup, ChannelName)> + '_ {
-        MemoryGroup::all().map(move |group| (group, self.group_name(group)))
+    /// Name a channel. No command does that.
+    pub fn set_name(&mut self, channel: impl Into<PhysicalChannel>, name: &ChannelNameText) {
+        *of_mut(&mut self.names, channel.into().index()) = name.to_field();
     }
 
-    /// The name of the weather channels' group.
-    #[must_use]
-    pub fn weather_group_name(&self) -> ChannelName {
-        self.name_at(name_address_at(group::WEATHER_GROUP_NAME_INDEX))
+    /// Remove the name of a channel.
+    pub fn clear_name(&mut self, channel: impl Into<PhysicalChannel>) {
+        *of_mut(&mut self.names, channel.into().index()) = [0; CHANNEL_NAME_SIZE];
     }
 
-    /// The name stored at `address`; bytes past the image read NUL.
-    fn name_at(&self, address: usize) -> ChannelName {
-        let mut bytes = [0; CHANNEL_NAME_SIZE];
-        for (destination, source) in bytes.iter_mut().zip(self.slice(address, CHANNEL_NAME_SIZE)) {
-            *destination = *source;
+    /// Move a stored channel to another memory group.
+    ///
+    /// Channel 995 is in group 9 at first. The command `ME` moves a channel back
+    /// to the group of its first digit whenever it stores one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChannelsError::GroupFixed`] for another channel than 000 to
+    /// 999, and [`ChannelsError::Empty`] for an empty one.
+    pub fn set_group(
+        &mut self,
+        channel: impl Into<PhysicalChannel>,
+        group: MemoryGroup,
+    ) -> Result<(), ChannelsError> {
+        let channel = channel.into();
+        if channel.index() >= PhysicalChannel::FIRST_PROGRAM_SCAN {
+            return Err(ChannelsError::GroupFixed { channel });
         }
-        ChannelName::from_bytes(bytes)
+        let flag = of_mut(&mut self.flags, channel.index());
+        if is_empty(*flag) {
+            return Err(ChannelsError::Empty { channel });
+        }
+        let [_code, _lockout, stored, _other] = flag;
+        *stored = group.index();
+        Ok(())
     }
 
-    /// `len` bytes from `start`, or an empty slice past the end.
-    fn slice(&self, start: usize, len: usize) -> &'a [u8] {
-        self.image.get(start..start + len).unwrap_or_default()
+    /// Store all channels in place of those that `memory` holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChannelsError::NotRead`] when `memory` does not hold them; it
+    /// then stays as it was.
+    pub fn store(&self, memory: &mut Configuration) -> Result<(), ChannelsError> {
+        memory.require(&Self::regions())?;
+        store_table(&self.flags, memory, flag_region)?;
+        store_table(&self.records, memory, record_region)?;
+        store_table(&self.names, memory, name_region)?;
+        Ok(())
+    }
+
+    /// The name in a slot.
+    fn name(&self, slot: u16) -> ChannelName {
+        ChannelName::from_bytes(*of(&self.names, slot))
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::{
-        CatMemoryChannelRecord, PHYSICAL_CHANNEL_COUNT, StoredChannel, StoredChannelFlag,
-    };
-
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    fn put(image: &mut [u8], offset: usize, bytes: &[u8]) -> TestResult {
-        image
-            .get_mut(offset..offset + bytes.len())
-            .ok_or("offset inside the image")?
-            .copy_from_slice(bytes);
-        Ok(())
+impl fmt::Debug for Channels {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let stored = self.flags.iter().filter(|flag| !is_empty(**flag));
+        formatter
+            .debug_struct("Channels")
+            .field("stored", &stored.count())
+            .finish_non_exhaustive()
     }
+}
 
-    type Slot = (PhysicalChannel, [u8; 4], [u8; 40], [u8; 16]);
+/// Whether these flags are those of an empty channel.
+const fn is_empty([code, ..]: [u8; FLAG_RECORD_SIZE]) -> bool {
+    code == BandCode::EMPTY
+}
 
-    fn image_with(entries: &[Slot]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let mut image = vec![0; ChannelAccess::REQUIRED_LENGTH];
-        let mut erased = [0xFF; 40];
-        erased[15..].copy_from_slice(b"CQCQCQ\0\0DIRECT\0\0DIRECT\0\0\0");
-        for index in PhysicalChannel::all() {
-            put(&mut image, index.flag_address(), &[0xFF, 0x00, 0x00, 0xFF])?;
-            put(&mut image, index.data_address(), &erased)?;
-        }
-        for (index, flag, record, name) in entries {
-            put(&mut image, index.flag_address(), flag)?;
-            put(&mut image, index.data_address(), record)?;
-            put(&mut image, index.name_address(), name)?;
-        }
-        Ok(image)
+/// What a table has for `slot`.
+fn of<T>(table: &[T], slot: u16) -> &T {
+    let entry = table.get(usize::from(slot));
+    entry.unwrap_or_else(|| unreachable!("a table has every slot"))
+}
+
+/// What a table has for `slot`, to change it.
+fn of_mut<T>(table: &mut [T], slot: u16) -> &mut T {
+    let entry = table.get_mut(usize::from(slot));
+    entry.unwrap_or_else(|| unreachable!("a table has every slot"))
+}
+
+/// Read a table of `slots`, each at its `place`.
+fn read_table<const N: usize>(
+    memory: &Configuration,
+    slots: u16,
+    place: fn(u16) -> Region,
+) -> Result<Vec<[u8; N]>, NotRead> {
+    (0..slots).map(|slot| memory.array(place(slot))).collect()
+}
+
+/// Store a table, each slot at its `place`.
+fn store_table<const N: usize>(
+    table: &[[u8; N]],
+    memory: &mut Configuration,
+    place: fn(u16) -> Region,
+) -> Result<(), NotRead> {
+    for (slot, entry) in (0..).zip(table) {
+        memory.bytes_mut(place(slot))?.copy_from_slice(entry);
     }
+    Ok(())
+}
 
-    #[test]
-    fn programmed_slots_are_found_and_decoded() -> TestResult {
-        let (_, cat) = crate::protocol::channel::parse_memory_channel(
-            "997,0446000000,0005000000,9,9,0,0,1,0,0,1,0,1,12,15,010,3,W1AW,1,42,0",
-        )?;
-        let record = StoredChannel::from_cat_record(&cat)?.to_bytes();
-        let flag = StoredChannelFlag::from_bytes(&[0x08, 0x00, 0x09, 0x00])?.to_bytes();
-        let image = image_with(&[(
-            PhysicalChannel::new(997)?,
-            flag,
-            record,
-            *b"Test UHF\0\0\0\0\0\0\0\0",
-        )])?;
-        let access = ChannelAccess::new(&image)?;
-        let programmed: Vec<_> = access.programmed().collect::<Result<_, _>>()?;
-        assert_eq!(programmed.len(), 1);
-        let entry = programmed.first().ok_or("one programmed slot")?;
-        assert_eq!(entry.index().index(), 997);
-        assert_eq!(entry.name().text(), "Test UHF");
-        let channel = entry.channel().ok_or("programmed")?;
-        assert_eq!(channel.cat_record()?, cat.channel);
-        assert_eq!(entry.to_string(), "997: 446.000000 MHz FM \"Test UHF\"");
-        assert!(access.entry(PhysicalChannel::new(0)?)?.channel().is_none());
-        assert_eq!(
-            access.entries().count(),
-            usize::from(PHYSICAL_CHANNEL_COUNT)
-        );
-        let _: &CatMemoryChannelRecord = &cat;
-        Ok(())
-    }
-
-    #[test]
-    fn short_images_and_corrupt_records_are_errors() -> TestResult {
-        let short = vec![0; ChannelAccess::REQUIRED_LENGTH - 1];
-        assert!(matches!(
-            ChannelAccess::new(&short),
-            Err(ValidationError::ImageTooShortForChannels { .. })
-        ));
-        let mut image = image_with(&[])?;
-        let index = PhysicalChannel::new(5)?;
-        put(&mut image, index.flag_address(), &[0x05, 0x00, 0x00, 0x00])?;
-        let access = ChannelAccess::new(&image)?;
-        assert!(
-            access.entry(index).is_err(),
-            "a programmed flag over an erased record must not decode silently"
-        );
-        assert_eq!(
-            access.programmed().count(),
-            1,
-            "the failing slot is reported, not skipped"
-        );
-        let regions = ChannelAccess::regions()?;
-        assert_eq!(regions[0].start(), 0x2000);
-        assert_eq!(regions[0].end(), 0x2000 + 4 * 1138);
-        assert_eq!(regions[1].start(), 0x4000);
-        assert_eq!(regions[1].end(), 0xFD78 + 40);
-        assert_eq!(regions[2].end(), 0x1_0000 + 16 * 1183);
-        assert_eq!(regions[2].end() as usize, ChannelAccess::REQUIRED_LENGTH);
-        Ok(())
-    }
+/// Why the channels cannot be read, changed or stored.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ChannelsError {
+    /// The channels were not read from the radio.
+    #[error("the channels were not read: {0}")]
+    NotRead(#[from] NotRead),
+    /// A channel has a value that cannot be read or stored.
+    #[error("channel {channel}: {source}")]
+    Channel {
+        /// The channel.
+        channel: PhysicalChannel,
+        /// What is wrong with it.
+        source: ValidationError,
+    },
+    /// A CALL channel has a value that cannot be read.
+    #[error("{channel}: {source}")]
+    CallChannel {
+        /// The channel.
+        channel: CallChannel,
+        /// What is wrong with it.
+        source: ValidationError,
+    },
+    /// A weather channel has a value that cannot be read.
+    #[error("{channel}: {source}")]
+    WeatherChannel {
+        /// The channel.
+        channel: WeatherChannel,
+        /// What is wrong with it.
+        source: ValidationError,
+    },
+    /// The limits for Program Scan, the priority channel and the APRS channel
+    /// have groups of their own.
+    #[error("physical channel {} is not a regular channel; its group is fixed", channel.index())]
+    GroupFixed {
+        /// The channel.
+        channel: PhysicalChannel,
+    },
+    /// An empty channel cannot be moved to another group.
+    #[error("physical channel {} holds no stored record", channel.index())]
+    Empty {
+        /// The channel.
+        channel: PhysicalChannel,
+    },
+    /// An empty CALL channel cannot be changed.
+    #[error("{channel} has no stored record to replace")]
+    CallChannelEmpty {
+        /// The channel.
+        channel: CallChannel,
+    },
+    /// The receive frequency of a CALL channel lies outside its band.
+    #[error(
+        "{channel}: receive frequency {} Hz is outside {}..{} Hz",
+        frequency.as_hz(),
+        channel.band().minimum_hz(),
+        channel.band().end_hz()
+    )]
+    CallFrequency {
+        /// The channel.
+        channel: CallChannel,
+        /// The receive frequency.
+        frequency: Frequency,
+    },
+    /// A CALL channel for FM or DV has another mode.
+    #[error("{channel} holds {} records, not {mode}", channel.mode().operating_mode())]
+    CallMode {
+        /// The channel.
+        channel: CallChannel,
+        /// The mode of the record.
+        mode: OperatingMode,
+    },
 }

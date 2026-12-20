@@ -1,0 +1,313 @@
+//! The settings table against the generated registry and the radio's menu.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kenwood_schema::{CodecSpec, DecodedFieldValue};
+
+use super::*;
+use crate::memory::{MenuField, MenuWritePolicy, menu_field};
+use crate::settings::kind;
+use crate::settings::numbers::SpeedDistance;
+use crate::settings::typed::squeeze;
+use crate::types::Profile;
+
+/// The registry's entry for each stored part of a setting.
+fn registered(setting: Setting) -> impl Iterator<Item = &'static MenuField> {
+    setting
+        .spec()
+        .kind
+        .fields()
+        .iter()
+        .filter_map(|field| menu_field(field.name))
+}
+
+/// The lowest and the highest number that a codec accepts for writing.
+fn range(codec: CodecSpec) -> Option<(i64, i64)> {
+    match codec {
+        CodecSpec::Byte { min, max } | CodecSpec::BitField { min, max, .. } => {
+            Some((min.into(), max.into()))
+        }
+        CodecSpec::Unsigned { min, max, .. } => {
+            Some((i64::try_from(min).ok()?, i64::try_from(max).ok()?))
+        }
+        CodecSpec::Signed { min, max, .. } => Some((min, max)),
+        _ => None,
+    }
+}
+
+#[test]
+fn every_registered_field_belongs_to_one_setting() {
+    let mut stored = BTreeSet::new();
+    for setting in Setting::ALL {
+        for field in setting.spec().kind.fields() {
+            assert!(stored.insert(field.name), "{setting} shares {}", field.name);
+        }
+    }
+    let registry: BTreeSet<&str> = MenuFieldId::ALL.iter().map(|id| id.name()).collect();
+    let missing: Vec<&str> = registry.difference(&stored).copied().collect();
+    assert_eq!(missing, ["radio.PoweronBitmap"], "a picture is no setting");
+    let own: Vec<&str> = stored.difference(&registry).copied().collect();
+    assert_eq!(
+        own,
+        [
+            "aprs.MovingSpeed",
+            "aprs.StoppedSpeed",
+            "dv.MyCallsignList[0].Memo",
+            "dv.MyCallsignList[0].MyCallsign",
+            "dv.MyCallsignList[1].Memo",
+            "dv.MyCallsignList[1].MyCallsign",
+            "dv.MyCallsignList[2].Memo",
+            "dv.MyCallsignList[2].MyCallsign",
+            "dv.MyCallsignList[3].Memo",
+            "dv.MyCallsignList[3].MyCallsign",
+            "dv.MyCallsignList[4].Memo",
+            "dv.MyCallsignList[4].MyCallsign",
+            "dv.MyCallsignList[5].Memo",
+            "dv.MyCallsignList[5].MyCallsign",
+            "dv.MyCallsignSelect",
+            "radio.CustomStartupScreen",
+        ]
+    );
+}
+
+#[test]
+fn each_row_agrees_with_the_menu_and_with_itself() {
+    for setting in Setting::ALL.iter().copied() {
+        let spec = setting.spec();
+        if let Some(menu) = spec.menu {
+            assert_eq!(spec.section, menu.section(), "{setting}");
+        }
+        let gated = spec.gate.map(|gate| gate.values).unwrap_or_default();
+        for value in spec.default.iter().chain(gated) {
+            let change = setting.to(value);
+            assert!(
+                change.as_ref().is_ok_and(|change| change.value() == value),
+                "{setting} {value:?}: {change:?}"
+            );
+        }
+        let scopes: BTreeSet<bool> = spec
+            .kind
+            .fields()
+            .iter()
+            .map(|field| field.is_per_profile())
+            .collect();
+        assert_eq!(scopes.len(), 1, "{setting} is stored in two scopes");
+        assert!(
+            spec.description.ends_with('.') && !spec.description.contains("  "),
+            "{setting}: {:?}",
+            spec.description
+        );
+    }
+}
+
+#[test]
+fn the_order_is_that_of_the_menu() {
+    let menus = Setting::ALL.iter().filter_map(|setting| setting.menu());
+    assert!(menus.is_sorted(), "a menu stands before a lower one");
+    assert!(
+        Setting::ALL.is_sorted_by_key(|setting| setting.section()),
+        "a section is split"
+    );
+}
+
+/// The settings `Name1`, `Name2` and so on are a list, which the memory holds in
+/// the order of its numbers.
+#[test]
+fn numbered_settings_are_stored_in_order() {
+    // The address of each entry, by the name and the part of the setting.
+    let mut lists: BTreeMap<(String, usize), BTreeMap<u32, usize>> = BTreeMap::new();
+    for setting in Setting::ALL {
+        let (number, name): (String, String) =
+            setting.name().chars().partition(char::is_ascii_digit);
+        let Ok(number) = number.parse() else {
+            continue;
+        };
+        for (part, field) in setting.spec().kind.fields().iter().enumerate() {
+            if let Ok(address) = field.address(Some(Profile::PmOff)) {
+                let list = lists.entry((name.clone(), part)).or_default();
+                let _previous = list.insert(number, address.as_usize());
+            }
+        }
+    }
+    for (name, places) in lists {
+        assert!(
+            places.values().is_sorted_by(|place, next| place < next),
+            "{name:?}: {places:?}"
+        );
+    }
+}
+
+/// Labels of the registry that the radio writes in other words.
+const RENAMED: [(&str, &str); 23] = [
+    ("1", "Voice Message 1"),
+    ("2", "Voice Message 2"),
+    ("3", "Voice Message 3"),
+    ("4", "Voice Message 4"),
+    ("1.0", "1 sec"),
+    ("2.0", "2 sec"),
+    ("6-Character", "6-Char"),
+    ("7-Character", "7-Char"),
+    ("8-Character", "8-Char"),
+    ("9-Character", "9-Char"),
+    ("Auto (15[min])", "Auto (15min)"),
+    ("Auto (30[min])", "Auto (30min)"),
+    ("Auto (60[min])", "Auto (60min)"),
+    ("Time Operate", "Time"),
+    ("Carrier Operate", "Carrier"),
+    ("My Station", "Mine"),
+    ("My Station Only", "Mine"),
+    ("Reflector Terminal Mode", "Reflector TERM Mode"),
+    ("Repeater Terminal Mode", "Repeater TERM Mode"),
+    ("Waypoints", "Waypoint"),
+    ("degree C", "\u{b0}C"),
+    ("degree F", "\u{b0}F"),
+    ("x", "1750Hz Tone"),
+];
+
+/// Stored values that the registry lists and no menu of the radio offers.
+const UNOFFERED: [(&str, u64); 3] = [
+    ("pm.PmSelect", 6),
+    ("aprs.TncDataBand", 2),
+    ("aprs.TncDataBand", 3),
+];
+
+/// Whether the radio's `word` says what the registry's `label` does.
+fn agree(word: &str, label: &str) -> bool {
+    let unit_added = word
+        .strip_prefix(label)
+        .and_then(|rest| rest.strip_prefix(' '))
+        .is_some_and(|unit| unit.bytes().all(|byte| byte.is_ascii_alphabetic()));
+    let counted = |text: &str| {
+        text.trim_end_matches(|last: char| last.is_ascii_digit())
+            .len()
+    };
+    let renamed = RENAMED.contains(&(label, word))
+        || label
+            .split_at_checked(counted(label))
+            .zip(word.split_at_checked(counted(word)))
+            .is_some_and(|((label, number), (word, same))| {
+                number == same && RENAMED.contains(&(label, word))
+            });
+    squeeze(word) == squeeze(label) || unit_added || renamed
+}
+
+#[test]
+fn words_are_those_of_the_registry() {
+    for setting in Setting::ALL.iter().copied() {
+        let Kind::Choice(_, choices) = setting.spec().kind else {
+            continue;
+        };
+        for field in registered(setting) {
+            let name = field.descriptor.name;
+            for option in field.options {
+                if UNOFFERED.contains(&(name, option.raw)) {
+                    continue;
+                }
+                let word = i32::try_from(option.raw)
+                    .ok()
+                    .and_then(|code| choices.word(code))
+                    .unwrap_or_default();
+                let agrees = option
+                    .label
+                    .map_or(!word.is_empty(), |label| agree(word, label));
+                assert!(agrees, "{name} holds {option:?}, shown as {word:?}");
+            }
+        }
+    }
+}
+
+/// The numbers that the registry lets `field` store.
+fn storable(field: &MenuField) -> BTreeSet<i32> {
+    let (lowest, highest) = range(field.descriptor.codec.spec()).unwrap_or_default();
+    (lowest..=highest)
+        .filter_map(|code| i32::try_from(code).ok())
+        .filter(|code| {
+            let value = kind::number(&field.descriptor, *code);
+            if field.write_policy() == MenuWritePolicy::Ordinary {
+                field
+                    .validate_ordinary_value(value.as_field_value())
+                    .is_ok()
+            } else {
+                field.validate_patch_value(value.as_field_value()).is_ok()
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn domains_are_those_of_the_registry() {
+    for setting in Setting::ALL.iter().copied() {
+        for field in registered(setting) {
+            let name = field.descriptor.name;
+            let ours: BTreeSet<i32> = match setting.spec().kind {
+                Kind::Choice(_, choices) => {
+                    let codes = choices.coded().map(|(code, _)| code.into());
+                    let unoffered = UNOFFERED.iter().filter(|(owner, _)| *owner == name);
+                    codes
+                        .chain(unoffered.filter_map(|(_, raw)| i32::try_from(*raw).ok()))
+                        .collect()
+                }
+                Kind::Number(_, numbers) => {
+                    let (first, last) = numbers.stored();
+                    (first..=last).chain(numbers.word().map(|_| 0)).collect()
+                }
+                Kind::Text(_, text) => {
+                    // The radio takes 50 characters of the 67 it stores.
+                    let longest = match name {
+                        "aprs.AutoReplyMessage" => 50,
+                        _ => field.descriptor.codec.encoded_len(),
+                    };
+                    assert_eq!(text.longest(), longest, "{name}");
+                    continue;
+                }
+                _ => continue,
+            };
+            let known = storable(field);
+            if field.write_policy() == MenuWritePolicy::UnresolvedDomain {
+                assert!(ours.is_subset(&known), "{name} stores {ours:?}");
+            } else {
+                assert_eq!(ours, known, "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_value_shown_can_be_typed() {
+    let selections = [
+        None,
+        SpeedDistance::from_code(0),
+        SpeedDistance::from_code(1),
+        SpeedDistance::from_code(2),
+    ];
+    for setting in Setting::ALL.iter().copied() {
+        let kind = &setting.spec().kind;
+        let codes: Vec<i32> = match kind {
+            Kind::Switch(_) => vec![0, 1],
+            Kind::Choice(_, choices) => choices.coded().map(|(code, _)| code.into()).collect(),
+            Kind::Number(_, numbers) => {
+                let (first, last) = numbers.stored();
+                (first..=last).collect()
+            }
+            Kind::TimeZone(_) => (0..=112).collect(),
+            Kind::Text(..) | Kind::Address(..) | Kind::Angle(..) | Kind::Icon(_) => continue,
+        };
+        for code in codes {
+            for units in selections {
+                let stored: Vec<DecodedFieldValue> = kind
+                    .fields()
+                    .iter()
+                    .map(|field| kind::number(field, code))
+                    .collect();
+                let shown = kind.show(&stored, units);
+                assert!(shown.is_recognized(), "{setting} holds {code}: {shown}");
+                let parsed = kind.parse(shown.as_str());
+                assert_eq!(
+                    parsed.map(|parsed| parsed.stored),
+                    Some(stored),
+                    "{setting} {shown}"
+                );
+            }
+        }
+    }
+}

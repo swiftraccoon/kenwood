@@ -1,9 +1,13 @@
-//! Narrowly scoped text field updates over one complete page.
+//! Changing one text of the memory, and checking it again in a second session.
 //!
-//! An update writes the new text in one session and re-reads the page in a
-//! separate read-only session, so it verifies persistence across MCP exit and
-//! re-entry, not across a power cycle. The field, its value type and its
-//! guard policy come from the [`TextFieldUpdate`] the caller prepared.
+//! A [`TextFieldUpdate`] changes the name of PM1, the callsign MY1 of the DV
+//! Gateway in PM Off, or the name of a channel.
+//! [`Radio::set_text_field_session_until_exit`] runs one of its two programming
+//! sessions: the first writes the page that holds the text, and the second one
+//! reads that page after the radio has started again.
+//!
+//! [`UsbRadio::change_settings`](crate::UsbRadio::change_settings) also changes
+//! names and callsigns, in one session and after saving a backup.
 
 use std::num::NonZeroU64;
 
@@ -19,121 +23,105 @@ use crate::radio::probe::{McpProbeExit, McpProbeSegment};
 use crate::types::{Address, DvGatewayMode, PAGE_SIZE, Page};
 use kenwood_transport::Transport;
 
-/// The step at which a bounded text field update session stopped.
+/// The steps of a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextFieldUpdateSessionStage {
-    /// Obtain the update-selected session before any I/O.
+    /// Choosing between the session that writes and the one that only reads.
     Preparation,
-    /// Obtain and compare a complete, new CAT identity before MCP entry.
+    /// Asking which radio it is.
     Identity,
-    /// Require a new typed Gateway-Off observation before MCP entry
-    /// ([`GuardKind::PmOffGateway`] only).
+    /// Reading DV Gateway Mode, for the callsign MY1.
     GatewayGuard,
-    /// Enter MCP and require the exact reply.
+    /// Entering programming mode.
     Entry,
-    /// Obtain one complete, acknowledged format fragment, control page or
-    /// target page.
+    /// Reading a page.
     Read {
-        /// Exact fragment or page requested.
+        /// The page.
         page: Page,
     },
-    /// Compare the format byte, the guards and the complete page with the
-    /// required before-image.
+    /// Comparing the pages with those that the update was prepared from.
     FreshComparison,
-    /// Run `before_write`, which writes and synchronizes the caller's journal
-    /// record, before the only W command.
+    /// Calling `before_write`.
     IntentJournal,
-    /// Dispatch the single complete page and require its acknowledgment.
+    /// Writing the page.
     Write,
-    /// Obtain and compare every byte of the immediate post-write page.
+    /// Reading it back.
     ImmediateReadback,
-    /// Acknowledge MCP exit without subsequently reusing the original handle.
+    /// Leaving programming mode.
     Exit,
 }
 
-/// The original typed cause of a text field update session failure.
+/// Why a session failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TextFieldUpdateSessionError {
-    /// CAT, MCP, transport, or individual exchange timeout failure.
+    /// An exchange with the radio failed.
     #[error(transparent)]
     Io(#[from] Error),
-    /// The update rejected an event: wrong order, a scope violation or a
-    /// failed comparison.
+    /// The radio or its memory is not as the update expects, or the update has no
+    /// further session.
     #[error(transparent)]
     Rejected(#[from] TextFieldUpdateError),
-    /// The `before_write` callback returned an error; no W was sent.
+    /// `before_write` returned an error, so nothing was written.
     #[error("text field update journal record failed: {0}")]
     IntentJournal(#[source] std::io::Error),
 }
 
-/// How far the sole W frame reached on the wire.
+/// Whether a session has written the page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextFieldUpdateWriteDisposition {
-    /// No W dispatch was attempted during this session.
+    /// No.
     NotAttempted,
-    /// Dispatch began; an error or timeout leaves it unknown whether the radio
-    /// received the frame.
+    /// Perhaps: writing began, and the radio did not acknowledge it.
     PossiblyDispatched,
-    /// The radio acknowledged W; whole-page readback and external finalization
-    /// remain separate requirements.
+    /// Yes.
     Acknowledged,
 }
 
-/// Completion, safe pre-write cancellation, or failure of one update session.
+/// How a session ended.
 #[derive(Debug)]
 pub enum TextFieldUpdateSessionOutcome {
-    /// Required reads, any write/readback, and E/ACK completed.
-    ///
-    /// The caller closes and drops the transport, verifies a fresh CAT
-    /// identity (and Gateway Off for [`GuardKind::PmOffGateway`]), closes that
-    /// connection, and writes and synchronizes the report before
-    /// `SessionFinalized`.
+    /// Every step succeeded, and the radio starts again. What comes next stands at
+    /// [`Radio::set_text_field_session_until_exit`].
     AwaitingCatVerification,
-    /// Cancellation was honored before accepting the only write intent.
-    ///
-    /// If MCP was entered, that session exited successfully. Cancellation after
-    /// a possible write is never reported here.
+    /// The caller stopped it before anything was written. If programming mode had
+    /// been entered, it was left properly.
     Cancelled,
-    /// The first failed requirement, retaining every earlier completed exchange.
+    /// A step failed.
     Failed {
-        /// Exact failed step.
+        /// The step.
         stage: TextFieldUpdateSessionStage,
-        /// Original typed cause.
+        /// Why.
         error: TextFieldUpdateSessionError,
     },
 }
 
-/// The wire exchanges of one bounded text field update session.
-///
-/// Complete read segments accompany the first operation outcome and an
-/// independent [`Self::cleanup_error`]. A raw transcript also retains partial
-/// exchanges that did not produce a complete segment.
+/// What a session has done.
 #[derive(Debug)]
 pub struct TextFieldUpdateSessionReport {
-    /// The field the update changes.
+    /// The text that the update changes.
     pub field: TextField,
-    /// Session selected by the update, absent when preparation failed.
+    /// Whether it was the session that writes or the one that only reads.
     pub session: Option<TextFieldUpdateSession>,
-    /// New full CAT identity, including a mismatching tuple if obtained.
+    /// The radio that answered, also when it was not the expected one.
     pub identity: Option<Identity>,
-    /// Fresh Gateway observation ([`GuardKind::PmOffGateway`] only), including
-    /// a refused active or unknown mode.
+    /// DV Gateway Mode, if the update needs it, also when it was not off.
     pub gateway_mode: Option<DvGatewayMode>,
-    /// Accepted programming-entry reply, excluding its carriage return.
+    /// What the radio answered when it entered programming mode, without the
+    /// carriage return.
     pub entry_reply: Option<Vec<u8>>,
-    /// Complete acknowledged reads in order: format, any control page, target,
-    /// then any immediate readback.
+    /// The pages that were read, in order.
     pub segments: Vec<McpProbeSegment>,
-    /// Exit disposition, independent of the original session failure.
+    /// How programming mode ended.
     pub exit: McpProbeExit,
-    /// Whether this session attempted or acknowledged the sole W command.
+    /// Whether the page was written.
     pub write: TextFieldUpdateWriteDisposition,
-    /// Update status on return; the caller performs finalization.
+    /// The state of the update after this session.
     pub status: TextFieldUpdateStatus,
-    /// First failure, safe cancellation, or outstanding fresh CAT verification.
+    /// How the session ended.
     pub outcome: TextFieldUpdateSessionOutcome,
-    /// Additional exit error when another failure was already recorded.
+    /// Why programming mode was not left properly, when something else had failed
+    /// before.
     pub cleanup_error: Option<Error>,
 }
 
@@ -154,7 +142,7 @@ impl TextFieldUpdateSessionReport {
         }
     }
 
-    /// Fixed session number: apply 1, separate-session verification 2.
+    /// 1 for the session that writes, and 2 for the one that only reads.
     #[must_use]
     pub const fn session_id(&self) -> Option<NonZeroU64> {
         match self.session {
@@ -193,7 +181,8 @@ const fn session_id(session: TextFieldUpdateSession) -> NonZeroU64 {
     }
 }
 
-/// Honor cancellation only before any accepted intent can imply a change.
+/// Whether the caller stops the session. After the page may have been written,
+/// it is not asked any more.
 fn cancelled<V: TextValue, G: GuardPolicy>(
     update: &TextFieldUpdate<V, G>,
     should_cancel: &mut impl FnMut() -> bool,
@@ -201,7 +190,7 @@ fn cancelled<V: TextValue, G: GuardPolicy>(
     update.status() == TextFieldUpdateStatus::NotWritten && should_cancel()
 }
 
-/// The private frame writer's target for a prepared update.
+/// Which of the writable pages `field` is in.
 fn frame_target(field: TextField, page: Page) -> Result<FixedTextTarget, TextFieldUpdateError> {
     match field {
         TextField::Pm1Name => Ok(FixedTextTarget::Pm1),
@@ -212,8 +201,7 @@ fn frame_target(field: TextField, page: Page) -> Result<FixedTextTarget, TextFie
     }
 }
 
-/// The complete page a prepared update must target, resolved again from the
-/// field so a hand-built update cannot redirect the frame.
+/// The page that holds `field`, worked out again and not taken from the update.
 fn required_page(field: TextField) -> Result<Page, TextFieldUpdateError> {
     match field {
         TextField::Pm1Name => TextFieldUpdate::<crate::memory::Pm1Name, NoGuards>::required_page(),
@@ -226,23 +214,21 @@ fn required_page(field: TextField) -> Result<Page, TextFieldUpdateError> {
     }
 }
 
-/// The extra exchanges the driver performs for a guard policy.
+/// What a session checks besides the page that it changes.
 ///
-/// Implemented for [`NoGuards`] and [`PmOffGatewayGuards`]; the sealed
-/// [`GuardPolicy`] supertrait admits no other implementation.
+/// [`NoGuards`] and [`PmOffGatewayGuards`] have it, and no other type can.
 pub trait SessionGuards: GuardPolicy + Sized {
-    /// The control page to read inside programming mode, with the stored
-    /// bytes it must equal; `None` when the policy reads none.
+    /// Another page to read, and the bytes that it must hold.
     fn control_page<V: TextValue>(
         update: &TextFieldUpdate<V, Self>,
     ) -> Option<(Page, &[u8; PAGE_SIZE])>;
 
-    /// The policy's fresh facts, built from the session's completed reads.
+    /// What the session has read, for the update to check.
     ///
     /// # Errors
     ///
-    /// Returns [`TextFieldUpdateError::UnsupportedDescriptor`] when a required
-    /// read is missing from the report.
+    /// Returns [`TextFieldUpdateError::UnsupportedDescriptor`] when something was
+    /// not read.
     fn fresh<'a>(
         report: &TextFieldUpdateSessionReport,
         control: Option<&'a [u8]>,
@@ -285,45 +271,36 @@ impl SessionGuards for PmOffGatewayGuards {
 }
 
 impl<T: Transport> Radio<T> {
-    /// Run one session of a typed, narrowly scoped text field update.
+    /// Run the next session of `update`.
     ///
-    /// The immutable update chooses apply or read-only verification. It exposes
-    /// no caller-selected address, alternate field, force-write option, or
-    /// automatic rollback, and leaves the generic schema-write gate unchanged.
-    /// Caller preconditions: a fully captured baseline for the target page (and
-    /// the control page for [`GuardKind::PmOffGateway`]) and a transport
-    /// wrapped in fail-closed raw capture. This generic transport API cannot
-    /// check the USB connector identity, so the caller selects the endpoint.
+    /// The first one writes the page, and the second one only reads it. Both first
+    /// check that the radio is the one that the update was prepared for, that its
+    /// memory has the known format, and that the page holds what is expected there:
+    /// the old bytes in the first session, the new ones in the second. For the
+    /// callsign MY1, DV Gateway Mode has to be off, and the page with the settings
+    /// around it unchanged.
     ///
-    /// Each invocation obtains a fresh complete identity before MCP entry; a
-    /// [`GuardKind::PmOffGateway`] update additionally requires a fresh Gateway
-    /// Off observation before entry and reads the complete control page after
-    /// the format byte. Every session reads format byte 10 and the complete
-    /// target page and requires exact equality with the appropriate immutable
-    /// page. No merge or rebase occurs. In the apply session, `before_write`
-    /// must write and synchronize a journal record of the identity, both
-    /// pages, and the exact intent. Its successful return permits recording
-    /// the possible-write status and dispatching one W frame. The immediate
-    /// readback compares all 256 bytes.
-    /// Verification is a separate read-only session; no RF command is sent in
-    /// either session.
+    /// `before_write` is called before the page is written. Write the old and the
+    /// new page to a file there and synchronize it, well within
+    /// [`SESSION_IDLE_LIMIT`](crate::radio::SESSION_IDLE_LIMIT). When it returns an
+    /// error, nothing is written. After writing, the page is read back at once.
     ///
-    /// A comparison or journal error at a known exchange boundary still exits;
-    /// an uncertain exchange sends no E. After E/ACK, this method performs no
-    /// CAT, baud, or close operation on the retired handle. The caller closes
-    /// and drops it, verifies a matching identity on a fresh connection (and
-    /// Gateway Off for [`GuardKind::PmOffGateway`]), closes that connection,
-    /// and writes and synchronizes the report before recording
-    /// [`TextFieldUpdateEvent::SessionFinalized`]. Only then may the caller
-    /// open the next session.
+    /// `should_cancel` is asked between the steps until the page is written; after
+    /// that, this runs to its end. Do not drop its future: the radio would have to
+    /// be turned off and on.
     ///
-    /// # Cancellation
+    /// # Between the sessions
     ///
-    /// Await this future to completion; never drop it to cancel live I/O.
-    /// Cooperative cancellation is honored only at complete exchange boundaries
-    /// before the write intent. After intent, finish the safe current phase and
-    /// subsequent verification. On failure the update halts, keeps the
-    /// possibly-changed status, and sends no rollback or retry.
+    /// This connection has ended afterwards. Close it, open a new one when [the
+    /// radio is ready](crate::radio::readiness), and check that the same radio
+    /// answers, for MY1 with DV Gateway Mode still off. Close that one too, and
+    /// pass [`TextFieldUpdateEvent::SessionFinalized`] to
+    /// [`TextFieldUpdate::record`]. Then the second session can begin. After that
+    /// one do the same; [`TextFieldUpdate::status`] then says that the text was
+    /// verified.
+    ///
+    /// After a failure or a stop, the update has no further session. Nothing is
+    /// tried again, and what was written is not taken back.
     pub async fn set_text_field_session_until_exit<V: TextValue, G: SessionGuards>(
         &mut self,
         update: &mut TextFieldUpdate<V, G>,
@@ -550,6 +527,7 @@ impl<T: Transport> Radio<T> {
             }
         }
         let target = frame_target(update.field(), update.page())?;
+        self.mcp_session()?.confirm_alive().await?;
         report.write = TextFieldUpdateWriteDisposition::PossiblyDispatched;
         self.write_fixed_text_frame(target, update.desired_page())
             .await?;

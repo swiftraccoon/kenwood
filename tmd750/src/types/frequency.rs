@@ -1,41 +1,41 @@
-//! Frequencies and repeater offsets as `FQ`, `FO` and `ME` carry them.
-//!
-//! Every value is ten ASCII decimal digits of hertz on the wire. The receiver
-//! limits are the TM-D750A/E specification values from the User Manual; the
-//! radio applies its narrower per-band limits itself.
+//! Frequencies, repeater offsets and frequency steps.
 
 use std::fmt;
 
+use checked_newtype::checked_integer_traits;
+
 use crate::error::ValidationError;
 
-/// Number of ASCII digits in a wire frequency or offset field.
+/// The number of digits that a command has for a frequency or an offset.
 pub const WIRE_DIGITS: usize = 10;
 
-/// A frequency in hertz inside the receiver range.
+/// A frequency in hertz that at least one band of the radio receives.
 ///
-/// Band A receives 108-174, 216-260 and 410-470 MHz and Band B 108-524 MHz,
-/// each upper edge excluded on firmware 1.02; this type bounds their union.
-/// The radio does not refuse a write outside the selected band's ranges: it
-/// tunes a nearby in-range frequency and echoes that instead, as
-/// [`Radio::set_frequency`](crate::Radio::set_frequency) describes.
+/// | Band | Receives |
+/// |---|---|
+/// | A | 108 to 174 MHz, 216 to 260 MHz, 410 to 470 MHz |
+/// | B | 108 to 524 MHz |
+///
+/// The last frequency of each range is not received any more.
+/// [`Radio::set_frequency`](crate::Radio::set_frequency) says what the radio
+/// does with one that a band does not receive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Frequency(u32);
 
-checked_integer_traits!(Frequency, u32, as_hz);
+checked_integer_traits!(Frequency, u32, as_hz, ValidationError);
 
 impl Frequency {
-    /// Lowest receivable frequency, 108 MHz.
+    /// The lowest frequency, 108 MHz.
     pub const MIN_HZ: u32 = 108_000_000;
-    /// Highest receivable frequency, the last hertz below 524 MHz: Band B
-    /// excludes 524 MHz itself, whose write firmware 1.02 moved to 523 MHz.
+    /// The highest frequency, one hertz below 524 MHz.
     pub const MAX_HZ: u32 = 523_999_999;
 
-    /// Validate a frequency in hertz.
+    /// Check a frequency in hertz.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::FrequencyOutOfRange`] below
-    /// [`Self::MIN_HZ`] or above [`Self::MAX_HZ`].
+    /// Returns [`ValidationError::FrequencyOutOfRange`] below [`Self::MIN_HZ`] and
+    /// above [`Self::MAX_HZ`].
     pub const fn new(hz: u32) -> Result<Self, ValidationError> {
         if hz < Self::MIN_HZ || hz > Self::MAX_HZ {
             Err(ValidationError::FrequencyOutOfRange { hz })
@@ -50,29 +50,23 @@ impl Frequency {
         self.0
     }
 
-    /// The ten-digit wire field, for example `0145190000`.
+    /// The ten digits for a command, for example `0145190000`.
     #[must_use]
     pub fn to_wire_string(self) -> String {
         format!("{:0width$}", self.0, width = WIRE_DIGITS)
     }
 
-    /// Parse a ten-digit wire field.
+    /// Read the ten digits of a command.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::InvalidWireDigits`] unless the text is
-    /// exactly ten ASCII digits, then the error of [`Self::new`].
+    /// Returns [`ValidationError::InvalidWireDigits`] for anything but ten digits,
+    /// and the error of [`Self::new`].
     pub fn from_wire_str(text: &str) -> Result<Self, ValidationError> {
         Self::new(parse_wire_hz(text)?)
     }
 
-    /// Parse an unsigned decimal megahertz value with at most six fractional
-    /// digits, such as `145.190` or `446`.
-    ///
-    /// The conversion is exact integer arithmetic. No sign, unit, exponent or
-    /// digit grouping is accepted.
-    ///
-    /// # Examples
+    /// Read a frequency in megahertz, such as `145.190` or `446`.
     ///
     /// ```
     /// use kenwood_tmd750::types::Frequency;
@@ -82,10 +76,13 @@ impl Frequency {
     /// # Ok::<(), kenwood_tmd750::ValidationError>(())
     /// ```
     ///
+    /// It may have up to six digits after the point, but no sign, unit or other
+    /// character.
+    ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::InvalidMegahertzText`] for any other shape
-    /// and the error of [`Self::new`] for an out-of-range value.
+    /// Returns [`ValidationError::InvalidMegahertzText`] for a text of another
+    /// form, and the error of [`Self::new`].
     pub fn from_mhz_str(text: &str) -> Result<Self, ValidationError> {
         let hz = megahertz_text_hz(text).ok_or_else(|| ValidationError::InvalidMegahertzText {
             text: text.to_owned(),
@@ -93,13 +90,13 @@ impl Frequency {
         Self::new(hz)
     }
 
-    /// Whether the frequency is a whole multiple of `step`.
+    /// Whether the frequency is a multiple of `step`.
     #[must_use]
     pub const fn is_aligned_to(self, step: StepSize) -> bool {
         self.0.is_multiple_of(step.as_hz())
     }
 
-    /// The frequency `offset_hz` higher, when inside the receiver range.
+    /// The frequency `offset_hz` higher, or `None` above [`Self::MAX_HZ`].
     #[must_use]
     pub const fn checked_add_hz(self, offset_hz: u32) -> Option<Self> {
         match self.0.checked_add(offset_hz) {
@@ -108,7 +105,7 @@ impl Frequency {
         }
     }
 
-    /// The frequency `offset_hz` lower, when inside the receiver range.
+    /// The frequency `offset_hz` lower, or `None` below [`Self::MIN_HZ`].
     #[must_use]
     pub const fn checked_sub_hz(self, offset_hz: u32) -> Option<Self> {
         match self.0.checked_sub(offset_hz) {
@@ -119,7 +116,7 @@ impl Frequency {
 }
 
 impl fmt::Display for Frequency {
-    /// Megahertz with six fractional digits, for example `145.190000 MHz`.
+    /// Megahertz with six digits after the point, for example `145.190000 MHz`.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
@@ -130,17 +127,17 @@ impl fmt::Display for Frequency {
     }
 }
 
-/// A repeater offset in hertz, 0 through 29.95 MHz (User Manual, Menu 140).
+/// A repeater offset in hertz, 0 to 29.95 MHz (Menu 140).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OffsetFrequency(u32);
 
-checked_integer_traits!(OffsetFrequency, u32, as_hz);
+checked_integer_traits!(OffsetFrequency, u32, as_hz, ValidationError);
 
 impl OffsetFrequency {
-    /// Largest configurable offset, 29.95 MHz.
+    /// The largest offset, 29.95 MHz.
     pub const MAX_HZ: u32 = 29_950_000;
 
-    /// Validate an offset in hertz.
+    /// Check an offset in hertz.
     ///
     /// # Errors
     ///
@@ -159,7 +156,7 @@ impl OffsetFrequency {
         self.0
     }
 
-    /// The ten-digit wire field, for example `0000600000`.
+    /// The ten digits for a command, for example `0000600000`.
     #[must_use]
     pub fn to_wire_string(self) -> String {
         format!("{:0width$}", self.0, width = WIRE_DIGITS)
@@ -167,7 +164,7 @@ impl OffsetFrequency {
 }
 
 impl fmt::Display for OffsetFrequency {
-    /// Megahertz with six fractional digits, for example `0.600000 MHz`.
+    /// Megahertz with six digits after the point, for example `0.600000 MHz`.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
@@ -178,27 +175,27 @@ impl fmt::Display for OffsetFrequency {
     }
 }
 
-/// The transmit field of a channel record: an offset from the receive
-/// frequency, or an independent transmit frequency on a split channel.
+/// Where a channel transmits.
 ///
-/// The two ranges do not overlap (offsets end at 29.95 MHz, frequencies
-/// start at 108 MHz), so the wire value alone selects the variant.
+/// A command has one field for both. An offset ends at 29.95 MHz and a
+/// frequency begins at 108 MHz, so the number says which one it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransmitSetting {
-    /// Offset applied in the direction of the record's shift field.
+    /// This far from the receive frequency, in the direction of the
+    /// [`ShiftDirection`](crate::types::ShiftDirection).
     Offset(OffsetFrequency),
-    /// Independent transmit frequency of a split channel.
+    /// On a frequency of its own, as a split channel.
     Split(Frequency),
 }
 
 impl TransmitSetting {
-    /// Parse a ten-digit wire field into whichever range contains it.
+    /// Read the ten digits of a command.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::InvalidWireDigits`] for a malformed field
-    /// and [`ValidationError::TransmitFieldOutOfRange`] for a value in
-    /// neither range.
+    /// Returns [`ValidationError::InvalidWireDigits`] for anything but ten digits,
+    /// and [`ValidationError::TransmitFieldOutOfRange`] for a number that is
+    /// neither an offset nor a frequency.
     pub fn from_wire_str(text: &str) -> Result<Self, ValidationError> {
         let hz = parse_wire_hz(text)?;
         if let Ok(offset) = OffsetFrequency::new(hz) {
@@ -209,7 +206,7 @@ impl TransmitSetting {
             .map_err(|_| ValidationError::TransmitFieldOutOfRange { hz })
     }
 
-    /// The ten-digit wire field.
+    /// The ten digits for a command.
     #[must_use]
     pub fn to_wire_string(self) -> String {
         match self {
@@ -228,13 +225,10 @@ impl fmt::Display for TransmitSetting {
     }
 }
 
-/// Tuning step selected by `SF` and stored in channel records.
+/// A frequency step (`SF`).
 ///
-/// The wire value is one uppercase hexadecimal digit. On firmware 1.02 each
-/// value was selected with `SF`, read back, and its size measured as the
-/// frequency change of one `UP` and one `DW`; `4` (8.33 kHz) is answered `N`
-/// outside the 118 MHz band (User Manual, Frequency Step Size). Selecting a
-/// step moves the VFO down to a multiple of it.
+/// [`Radio::set_step_size`](crate::Radio::set_step_size) says where the radio
+/// takes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StepSize {
     /// 1 kHz (`0`).
@@ -245,7 +239,7 @@ pub enum StepSize {
     Hz5000 = 2,
     /// 6.25 kHz (`3`).
     Hz6250 = 3,
-    /// 8.33 kHz (`4`), 118 MHz band only.
+    /// 8.33 kHz (`4`), only for the air band at 118 MHz.
     Hz8330 = 4,
     /// 10 kHz (`5`).
     Hz10000 = 5,
@@ -266,7 +260,7 @@ pub enum StepSize {
 }
 
 impl StepSize {
-    /// Every step in wire order.
+    /// All steps in the order of their numbers.
     pub const ALL: [Self; 13] = [
         Self::Hz1000,
         Self::Hz2500,
@@ -283,7 +277,7 @@ impl StepSize {
         Self::Hz100000,
     ];
 
-    /// The step in hertz; 8.33 kHz is 8330 Hz.
+    /// The step in hertz. That of 8.33 kHz is 8,330.
     #[must_use]
     pub const fn as_hz(self) -> u32 {
         match self {
@@ -303,13 +297,13 @@ impl StepSize {
         }
     }
 
-    /// The wire index, `0` through `12`.
+    /// The number of the step, 0 to 12.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self as u8
     }
 
-    /// The uppercase hexadecimal wire digit, `0` through `C`.
+    /// The number as the digit that a command carries, `0` to `9` and `A` to `C`.
     #[must_use]
     pub const fn wire_char(self) -> char {
         match self.as_raw() {
@@ -318,12 +312,12 @@ impl StepSize {
         }
     }
 
-    /// Parse the one-character wire field.
+    /// Read the digit of a command.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::InvalidStepSize`] for anything other than
-    /// one uppercase hexadecimal digit from `0` to `C`.
+    /// Returns [`ValidationError::InvalidStepSize`] for anything but one digit from
+    /// `0` to `9` or `A` to `C`.
     pub fn from_wire_str(text: &str) -> Result<Self, ValidationError> {
         let invalid = || ValidationError::InvalidStepSize {
             value: text.to_owned(),
@@ -355,7 +349,7 @@ impl TryFrom<u8> for StepSize {
 }
 
 impl fmt::Display for StepSize {
-    /// Kilohertz as the manual prints them, for example `6.25 kHz`.
+    /// Kilohertz as the User Manual writes them, for example `6.25 kHz`.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let hz = self.as_hz();
         if hz.is_multiple_of(1000) {
@@ -367,9 +361,8 @@ impl fmt::Display for StepSize {
     }
 }
 
-/// The hertz of an unsigned decimal megahertz value with at most six
-/// fractional digits, by exact integer arithmetic; `None` for any other shape
-/// and for a value beyond `u32::MAX` hertz.
+/// Read a text in megahertz with up to six digits after the point, without
+/// rounding. `None` for another form, and for more than `u32::MAX` hertz.
 pub(crate) fn megahertz_text_hz(text: &str) -> Option<u32> {
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
     if whole.is_empty()

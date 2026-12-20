@@ -12,9 +12,9 @@ use crate::types::{Address, FirmwareIdentity, Page, RadioModel, RadioType, Regio
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// A host whose main-unit endpoint is always enumerated and whose opens hand
-/// out scripted connections in order, on a simulated clock; an open raises
-/// `cancel_on_open` when it is set.
+/// A host with the main unit's port, which is always there, and with one
+/// scripted connection after the other. Opening one sets `cancel_on_open`, if
+/// there is one.
 struct Host {
     endpoint: SerialCandidate,
     connections: VecDeque<MockTransport>,
@@ -104,7 +104,7 @@ fn identify(mock: &mut MockTransport, firmware: &str) {
     mock.expect(b"TY\r", b"TY K,2,1\r");
 }
 
-/// The fresh connection the readiness check opens after the exit.
+/// The connection that is opened after programming mode.
 fn fresh(gateway: bool) -> MockTransport {
     let mut mock = MockTransport::new();
     identify(&mut mock, "1.02");

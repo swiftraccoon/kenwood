@@ -1,4 +1,6 @@
 use super::*;
+use crate::memory::channels::{flag_region, name_region, record_region};
+use crate::memory::configuration::fixture;
 use crate::types::OperatingMode;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -12,6 +14,9 @@ struct Stored {
     head: [u8; 15],
     name: &'static str,
     hz: u32,
+    /// The fields `ME` reported for the channel, with the eight `0xFF` bytes
+    /// of URCALL left out.
+    reported: &'static str,
 }
 
 const WX_1: Stored = Stored {
@@ -22,6 +27,7 @@ const WX_1: Stored = Stored {
     ],
     name: "WX  1",
     hz: 162_550_000,
+    reported: "0162550000,0000000000,2,2,0,0,0,0,1,0,0,08,08,000,7,,0,00",
 };
 
 const WX_10: Stored = Stored {
@@ -32,6 +38,7 @@ const WX_10: Stored = Stored {
     ],
     name: "WX 10",
     hz: 163_275_000,
+    reported: "0163275000,0000000000,2,2,0,0,0,0,1,0,0,08,08,000,7,,0,00",
 };
 
 fn record(head: [u8; 15]) -> [u8; CHANNEL_RECORD_SIZE] {
@@ -53,34 +60,22 @@ fn name(text: &str) -> [u8; CHANNEL_NAME_SIZE] {
     bytes
 }
 
-fn put(image: &mut [u8], offset: usize, bytes: &[u8]) -> TestResult {
-    image
-        .get_mut(offset..offset + bytes.len())
-        .ok_or("offset inside the image")?
-        .copy_from_slice(bytes);
-    Ok(())
-}
-
 #[test]
-fn channel_access_reads_all_ten_from_the_tables() -> TestResult {
-    let mut image = vec![0xFF; crate::types::IMAGE_LENGTH];
+fn all_ten_are_read_from_the_tables() -> TestResult {
+    let mut memory = fixture::standard(0xFF)?;
     for index in 0..10 {
         let stored = if index == 9 { WX_10 } else { WX_1 };
-        put(&mut image, 0x3138 + 4 * index, &stored.flag)?;
-        put(&mut image, 0x1_44E0 + 16 * index, &name(stored.name))?;
+        memory.put(0x3138 + 4 * index, &stored.flag)?;
+        memory.put(0x1_44E0 + 16 * index, &name(stored.name))?;
         let page = (1102 + index) / 6;
         let slot = (1102 + index) % 6;
-        put(
-            &mut image,
-            0x4000 + 256 * page + 40 * slot,
-            &record(stored.head),
-        )?;
+        memory.put(0x4000 + 256 * page + 40 * slot, &record(stored.head))?;
     }
-    let image = crate::memory::MemoryImage::from_bytes(image)?;
-    let access = crate::memory::ChannelAccess::from_memory_image(&image);
-    let entries: Vec<WeatherChannelEntry> = access.weather_channels().collect::<Result<_, _>>()?;
+    let channels = Channels::read(&memory)?;
+    let entries: Vec<WeatherChannelEntry> =
+        channels.weather_channels().collect::<Result<_, _>>()?;
     assert_eq!(entries.len(), 10);
-    let last = access.weather_channel(WeatherChannel::new(10)?)?;
+    let last = channels.weather_channel(WeatherChannel::new(10)?)?;
     assert_eq!(last.to_string(), "WX 10: 163.275000 MHz");
     assert_eq!(last.name().text(), "WX 10");
     assert_eq!(
@@ -96,12 +91,11 @@ fn weather_channels_follow_the_aprs_channel() -> TestResult {
     assert!(WeatherChannel::new(11).is_err());
     let first = WeatherChannel::new(1)?;
     let last = WeatherChannel::new(10)?;
-    assert_eq!(first.index(), 1102);
-    assert_eq!(last.index(), 1111);
-    assert_eq!(first.flag_address(), 0x3138);
-    assert_eq!(first.data_address(), 0xF7A0);
-    assert_eq!(first.name_address(), 0x1_44E0);
-    assert_eq!(last.data_address(), 0xF928);
+    assert_eq!((slot(first), slot(last)), (1102, 1111));
+    assert_eq!(flag_region(slot(first)).start(), 0x3138);
+    assert_eq!(record_region(slot(first)).start(), 0xF7A0);
+    assert_eq!(name_region(slot(first)).start(), 0x1_44E0);
+    assert_eq!(record_region(slot(last)).start(), 0xF928);
     assert_eq!(WeatherChannel::all().count(), 10);
     assert_eq!(last.to_string(), "WX 10");
     Ok(())
@@ -113,25 +107,44 @@ fn stored_weather_records_decode_losslessly() -> TestResult {
         let channel = WeatherChannel::new(stored.number)?;
         let entry = WeatherChannelEntry::from_records(
             channel,
-            &stored.flag,
+            stored.flag,
             &record(stored.head),
-            &name(stored.name),
+            name(stored.name),
         )?;
         let decoded = entry.record().ok_or("a stored weather record")?;
         assert_eq!(decoded.receive_frequency.as_hz(), stored.hz);
         assert_eq!(decoded.mode.mode(), OperatingMode::Fm);
         assert_eq!(decoded.to_bytes(), record(stored.head));
+        assert_eq!(decoded.cat_record()?.to_wire_fields(), stored.reported);
         assert_eq!(entry.flag().group(), 32);
         assert!(!entry.flag().scan_lockout());
         assert_eq!(entry.name().text(), stored.name);
     }
     let empty = WeatherChannelEntry::from_records(
         WeatherChannel::new(2)?,
-        &[0xFF, 0x00, 0x20, 0x00],
+        [0xFF, 0x00, 0x20, 0x00],
         &[0xFF; 40],
-        &[0; 16],
+        [0; 16],
     )?;
     assert!(empty.record().is_none());
     assert_eq!(empty.to_string(), "WX 2: empty");
+    Ok(())
+}
+
+#[test]
+fn an_error_names_the_weather_channel() -> TestResult {
+    let mut memory = fixture::standard(0xFF)?;
+    memory.put(0x3138 + 8, &WX_1.flag)?;
+    let channel = WeatherChannel::new(3)?;
+    let result = Channels::read(&memory)?.weather_channel(channel);
+    let expected = ChannelsError::WeatherChannel {
+        channel,
+        source: ValidationError::FrequencyOutOfRange { hz: u32::MAX },
+    };
+    assert_eq!(result, Err(expected.clone()), "a record of 0xFF");
+    assert_eq!(
+        expected.to_string(),
+        "WX 3: frequency 4294967295 Hz is outside 108-524 MHz"
+    );
     Ok(())
 }

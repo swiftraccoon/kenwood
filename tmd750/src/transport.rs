@@ -1,13 +1,41 @@
-//! TM-D750 endpoint discovery and model-specific serial line settings.
+//! Connections that a program opens itself.
 //!
-//! Physical I/O is provided by [`kenwood_transport`]. The model wrapper selects
-//! RTS/CTS flow control with DTR and RTS asserted, including over USB, and
-//! discovery prioritizes the observed TM-D750 USB identities.
-//! Automatic reopening is unsupported:
-//! a device path alone cannot prove which radio owns a re-enumerated endpoint.
-//! [`reenumeration`] classifies a fresh enumeration against a pinned endpoint
-//! so a caller can decide when the same endpoint may be opened again, and
-//! [`bluetooth`] picks the radio among the host's paired Bluetooth devices.
+//! [`UsbRadio`](crate::UsbRadio) finds the radio and opens a connection for
+//! each call. For a connection of your own, open the port inside a Tokio
+//! runtime, give it to [`Radio`](crate::Radio), and close it at the end, also
+//! after an error:
+//!
+//! ```rust,no_run
+//! use kenwood_tmd750::transport::{DEFAULT_BAUD, open_serial};
+//! use kenwood_tmd750::{Band, Error, OperatingMode, Radio};
+//! use kenwood_transport::Transport;
+//!
+//! async fn mode_of_band_a<T: Transport>(radio: &mut Radio<T>) -> Result<OperatingMode, Error> {
+//!     let _identity = radio.identify().await?;
+//!     radio.get_operating_mode(Band::A).await
+//! }
+//!
+//! #[tokio::main(flavor = "current_thread")]
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let mut radio = Radio::new(open_serial("/dev/cu.usbmodem101", DEFAULT_BAUD)?);
+//!     let mode = mode_of_band_a(&mut radio).await;
+//!     let closed = radio.into_transport().close().await;
+//!     println!("Band A: {}", mode?);
+//!     closed?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! | To | Use |
+//! |---|---|
+//! | find the port | [`discover_serial`] |
+//! | find the radio among the paired Bluetooth devices | [`bluetooth`] |
+//! | find the port again after the radio was gone from USB | [`readiness`](crate::radio::readiness), or [`reenumeration`] |
+//!
+//! The main unit and the operation panel each have a USB port, and the radio
+//! takes commands on both. The USB ids tell which port is which. That the radio
+//! is a TM-D750 is only certain after
+//! [`Radio::identify`](crate::Radio::identify), which asks it.
 
 use std::num::NonZeroU32;
 
@@ -19,69 +47,73 @@ use kenwood_transport::{Transport, TransportError};
 pub mod bluetooth;
 pub mod reenumeration;
 
-/// JVCKENWOOD's USB vendor id.
+/// The USB vendor id of JVCKENWOOD.
 pub const KENWOOD_VID: u16 = 0x2166;
-/// Observed main-unit USB CDC product id.
+/// The USB product id of the main unit.
 pub const TMD750_MAIN_PID: u16 = 0x9030;
-/// Observed control-panel USB CDC product id.
+/// The USB product id of the operation panel.
 pub const TMD750_PANEL_PID: u16 = 0x9032;
-/// Hardware-validated CAT baud rate, also used by the official MCP program.
+/// The USB product id of the radio as a drive with its microSD card.
+pub const TMD750_MSC_PID: u16 = 0x9033;
+/// The speed of the port, 9600 baud. MCP-D750 uses it as well.
 pub const DEFAULT_BAUD: NonZeroU32 = NonZeroU32::new(9600).unwrap();
 
-/// The TM-D750's two USB CDC endpoints, identified by product id.
+/// What a TM-D750 is on USB. Each has a product id of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsbRole {
-    /// The main unit's endpoint, [`TMD750_MAIN_PID`].
+    /// The port of the main unit, [`TMD750_MAIN_PID`].
     MainUnit,
-    /// The operation panel's endpoint, [`TMD750_PANEL_PID`].
+    /// The port of the operation panel, [`TMD750_PANEL_PID`].
     OperationPanel,
+    /// The drive with the microSD card, [`TMD750_MSC_PID`].
+    MassStorage,
 }
 
-/// A serial port that may be a TM-D750; only an `ID` reply proves it.
+/// A serial port of the computer, and what USB says about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SerialCandidate {
-    /// Device path or port name.
+    /// Its path, such as `/dev/cu.usbmodem101`, or its name, such as `COM5`.
     pub path: String,
-    /// USB vendor id, when the port is USB.
+    /// The USB vendor id, for a port on USB.
     pub vid: Option<u16>,
-    /// USB product id, when the port is USB.
+    /// The USB product id, for a port on USB.
     pub pid: Option<u16>,
 }
 
 impl SerialCandidate {
-    /// Whether the port belongs to a JVCKENWOOD USB device.
+    /// Whether it belongs to a USB device of JVCKENWOOD.
     #[must_use]
     pub fn is_kenwood(&self) -> bool {
         self.vid == Some(KENWOOD_VID)
     }
 
-    /// The TM-D750 USB role of this port, from its vendor and product ids;
-    /// `None` for every other port.
+    /// Which part of a TM-D750 it is, by its USB ids, or `None` for any other port.
     #[must_use]
     pub const fn usb_role(&self) -> Option<UsbRole> {
         match (self.vid, self.pid) {
             (Some(KENWOOD_VID), Some(TMD750_MAIN_PID)) => Some(UsbRole::MainUnit),
             (Some(KENWOOD_VID), Some(TMD750_PANEL_PID)) => Some(UsbRole::OperationPanel),
+            (Some(KENWOOD_VID), Some(TMD750_MSC_PID)) => Some(UsbRole::MassStorage),
             _ => None,
         }
     }
 
-    /// Whether this is one of the TM-D750's two observed USB endpoints.
+    /// Whether it is a part of a TM-D750, by its USB ids.
     #[must_use]
     pub const fn is_tmd750(&self) -> bool {
         self.usb_role().is_some()
     }
 }
 
-/// Enumerate serial ports, known TM-D750 endpoints first, then JVCKENWOOD.
+/// List the serial ports of the computer: those of a TM-D750 first, then others
+/// of JVCKENWOOD, then all others. It opens none of them.
 ///
-/// The official program probes every serial port with `ID`. This function
-/// returns all ports in priority order; callers choose their own probe policy.
-/// Nothing here opens a port.
+/// macOS has two names for each port and lists both;
+/// [`deduplicate_aliases`](reenumeration::deduplicate_aliases) keeps one.
 ///
 /// # Errors
 ///
-/// Returns [`TransportError::Open`] when the platform enumeration fails.
+/// Returns [`TransportError::Open`] when the system cannot list the ports.
 pub fn discover_serial() -> Result<Vec<SerialCandidate>, TransportError> {
     let ports = tokio_serial::available_ports().map_err(|error| TransportError::Open {
         path: "<enumeration>".to_owned(),
@@ -104,7 +136,8 @@ pub fn discover_serial() -> Result<Vec<SerialCandidate>, TransportError> {
     Ok(prioritize(candidates))
 }
 
-/// Stable partition: TM-D750 ports, other JVCKENWOOD ports, then the rest.
+/// Put ports into the order of [`discover_serial`]. Those of the same kind keep
+/// their order.
 #[must_use]
 pub fn prioritize(candidates: Vec<SerialCandidate>) -> Vec<SerialCandidate> {
     let (tmd750, remainder): (Vec<_>, Vec<_>) =
@@ -114,29 +147,31 @@ pub fn prioritize(candidates: Vec<SerialCandidate>) -> Vec<SerialCandidate> {
     tmd750.into_iter().chain(kenwood).chain(other).collect()
 }
 
-/// USB serial transport configured for the TM-D750's required modem lines.
+/// A serial port with the settings that the radio needs: flow control with RTS
+/// and CTS, and DTR and RTS switched on.
 ///
-/// [`Transport::reopen`] returns [`TransportError::ReopenUnsupported`]. After
-/// a disconnect, select and open an endpoint explicitly and repeat the radio
-/// identity proof. USB device paths can change or be reassigned to another
-/// device; this transport never treats a stored path as a stable identity.
+/// [`Transport::reopen`] returns [`TransportError::ReopenUnsupported`]: when a
+/// port comes back, another device can have its path. Open it anew, and
+/// [identify](crate::Radio::identify) the radio again.
 #[derive(Debug)]
 pub struct SerialTransport {
     inner: SerialIo,
 }
 
 impl SerialTransport {
-    /// Open a TM-D750 serial endpoint at `baud` with RTS/CTS, DTR, and RTS.
+    /// Open the port at `path`.
+    ///
+    /// This blocks the thread until the operating system has opened the port. It
+    /// sends nothing to the radio.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::Open`] when no Tokio runtime is active or
-    /// the endpoint or required modem-line configuration cannot be opened.
+    /// Returns [`TransportError::Open`] when the port does not open or does not
+    /// take the settings, and outside a Tokio runtime.
     ///
-    /// ```compile_fail
-    /// use kenwood_tmd750::transport::SerialTransport;
-    /// let invalid = SerialTransport::open("/dev/unused", 0);
-    /// ```
+    /// # Panics
+    ///
+    /// Panics in a Tokio runtime that was built without I/O.
     pub fn open(path: &str, baud: NonZeroU32) -> Result<Self, TransportError> {
         Ok(Self {
             inner: SerialIo::open(path, serial_options(baud))?,
@@ -162,7 +197,7 @@ impl Transport for SerialTransport {
     }
 }
 
-/// Model-owned line settings; shared I/O never selects a radio preset.
+/// The settings that the radio needs.
 const fn serial_options(baud: NonZeroU32) -> SerialOptions {
     SerialOptions {
         baud,
@@ -173,11 +208,15 @@ const fn serial_options(baud: NonZeroU32) -> SerialOptions {
     }
 }
 
-/// Open a TM-D750 serial port at `baud` with its required line settings.
+/// Open the port at `path`, as [`SerialTransport::open`] does.
 ///
 /// # Errors
 ///
-/// Returns the transport's open error (no tokio runtime, missing port, permissions).
+/// Returns the errors of [`SerialTransport::open`].
+///
+/// # Panics
+///
+/// Panics in a Tokio runtime that was built without I/O.
 pub fn open_serial(path: &str, baud: NonZeroU32) -> Result<SerialTransport, TransportError> {
     SerialTransport::open(path, baud)
 }
@@ -204,6 +243,11 @@ mod tests {
                 Some(TMD750_PANEL_PID),
                 Some(UsbRole::OperationPanel),
             ),
+            (
+                Some(KENWOOD_VID),
+                Some(TMD750_MSC_PID),
+                Some(UsbRole::MassStorage),
+            ),
             (Some(KENWOOD_VID), Some(0x9023), None),
             (Some(0x1234), Some(TMD750_PANEL_PID), None),
             (None, None, None),
@@ -225,6 +269,7 @@ mod tests {
         assert!(matches!(options.close_mode, CloseMode::Shutdown));
         assert_eq!(TMD750_MAIN_PID, 0x9030);
         assert_eq!(TMD750_PANEL_PID, 0x9032);
+        assert_eq!(TMD750_MSC_PID, 0x9033);
     }
 
     #[test]

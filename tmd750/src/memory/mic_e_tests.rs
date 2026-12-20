@@ -1,40 +1,46 @@
 use super::*;
-use crate::types::IMAGE_LENGTH;
+use crate::memory::configuration::fixture::{filled, standard};
+use crate::types::Address;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// A full image of `0x42` whose three tables are all zero, as a radio with no
-/// entries stores them.
-fn empty_tables() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let mut image = vec![0x42; IMAGE_LENGTH];
-    image
-        .get_mut(0x800..0x8F0)
-        .ok_or("the tables inside the image")?
-        .fill(0);
-    Ok(image)
+/// A standard backup of `0x42` whose three tables hold `fill`.
+fn tables_of(fill: u8) -> Result<Configuration, Box<dyn std::error::Error>> {
+    let mut memory = standard(0x42)?;
+    memory.put(0x800, &[fill; 0xF0])?;
+    Ok(memory)
 }
 
-fn put(image: &mut [u8], offset: usize, bytes: &[u8]) -> TestResult {
-    image
-        .get_mut(offset..offset + bytes.len())
-        .ok_or("offset inside the image")?
-        .copy_from_slice(bytes);
+#[test]
+fn the_tables_fill_the_page_at_0x800_with_five_entries_each() -> TestResult {
+    let mut memory = filled(&[Region::new(0x800, 0x900)?], 0)?;
+    let entry = MicETypeCode::new('Q', "Test")?;
+    for (family, position, address) in [
+        (MicEFamily::KenwoodHandheld, 0, 0x800),
+        (MicEFamily::KenwoodHandheld, 4, 0x840),
+        (MicEFamily::KenwoodMobile, 0, 0x850),
+        (MicEFamily::Yaesu, 0, 0x8A0),
+        (MicEFamily::Yaesu, 4, 0x8E0),
+    ] {
+        let mut tables = MicETypeCodeTables::default();
+        tables.set(family, position, entry)?;
+        tables.store(&mut memory)?;
+        let mut expected = filled(&[Region::new(0x800, 0x900)?], 0)?;
+        expected.put(address, &entry.to_bytes())?;
+        assert_eq!(memory, expected, "{family} {position}");
+        assert_eq!(MicETypeCodeTables::read(&memory)?, tables);
+    }
+    assert_eq!(MicEFamily::KenwoodHandheld.to_string(), "Kenwood handheld");
     Ok(())
 }
 
 #[test]
-fn the_tables_fill_the_page_at_0x800_with_five_entries_each() {
-    let addresses: Vec<u32> = MicEFamily::ALL
-        .iter()
-        .map(|family| family.address())
-        .collect();
-    assert_eq!(addresses, [0x800, 0x850, 0x8A0]);
-    assert_eq!(entry_address(MicEFamily::KenwoodMobile, 0), 0x850);
-    assert_eq!(
-        entry_address(MicEFamily::Yaesu, 4) + MIC_E_ENTRY_SIZE,
-        0x8F0
-    );
-    assert_eq!(MicEFamily::KenwoodHandheld.to_string(), "Kenwood handheld");
+fn tables_that_were_not_read_are_neither_read_nor_stored() -> TestResult {
+    let mut memory = filled(&[Region::new(0x900, 0xA00)?], 0)?;
+    let refused = Err(MicETypeCodeError::NotRead(NotRead { region: TABLES }));
+    assert_eq!(MicETypeCodeTables::read(&memory).map(drop), refused);
+    assert_eq!(MicETypeCodeTables::default().store(&mut memory), refused);
+    Ok(())
 }
 
 #[test]
@@ -57,15 +63,19 @@ fn an_entry_round_trips_through_its_stored_form() -> TestResult {
 }
 
 #[test]
-fn an_all_zero_entry_is_unused_and_other_shapes_are_refused() -> TestResult {
-    assert_eq!(MicETypeCode::from_bytes([0; MIC_E_ENTRY_SIZE])?, None);
+fn an_entry_of_zeros_or_of_ff_is_unused_and_other_shapes_are_refused() -> TestResult {
+    for fill in [0, 0xFF] {
+        assert_eq!(MicETypeCode::from_bytes([fill; MIC_E_ENTRY_SIZE])?, None);
+    }
     let mut nameless_code = [0; MIC_E_ENTRY_SIZE];
     nameless_code[1] = b'A';
     let mut gap = MicETypeCode::new('A', "BC")?.to_bytes();
     gap[5] = b'D';
     let mut control = MicETypeCode::new('A', "BC")?.to_bytes();
     control[2] = 0x07;
-    for bytes in [nameless_code, gap, control, [0xFF; MIC_E_ENTRY_SIZE]] {
+    let mut nearly_erased = [0xFF; MIC_E_ENTRY_SIZE];
+    nearly_erased[15] = 0;
+    for bytes in [nameless_code, gap, control, nearly_erased] {
         assert_eq!(
             MicETypeCode::from_bytes(bytes),
             Err(MicETypeCodeError::Malformed { bytes })
@@ -75,7 +85,7 @@ fn an_all_zero_entry_is_unused_and_other_shapes_are_refused() -> TestResult {
 }
 
 #[test]
-fn new_admits_printable_ascii_only() {
+fn new_takes_printable_ascii_only() {
     for code in [' ', '\u{7F}', 'é'] {
         assert_eq!(
             MicETypeCode::new(code, "X"),
@@ -94,58 +104,83 @@ fn new_admits_printable_ascii_only() {
 }
 
 #[test]
+fn an_edit_of_tables_that_were_never_written_leaves_the_other_entries_alone() -> TestResult {
+    let before = tables_of(0xFF)?;
+    let mut tables = MicETypeCodeTables::read(&before)?;
+    assert_eq!(tables, MicETypeCodeTables::default());
+    let mut after = before.clone();
+    tables.store(&mut after)?;
+    assert_eq!(after, before);
+    let added = MicETypeCode::new('*', "TM-D750")?;
+    tables.set(MicEFamily::KenwoodMobile, 0, added)?;
+    tables.store(&mut after)?;
+    let mut expected = before;
+    expected.put(0x850, &added.to_bytes())?;
+    assert_eq!(after, expected);
+    Ok(())
+}
+
+#[test]
+fn a_cleared_entry_is_stored_as_zeros() -> TestResult {
+    let mut before = tables_of(0xFF)?;
+    before.put(0x860, &MicETypeCode::new('_', "FT-99")?.to_bytes())?;
+    let mut tables = MicETypeCodeTables::read(&before)?;
+    tables.clear(MicEFamily::KenwoodMobile, 1)?;
+    let mut after = before.clone();
+    tables.store(&mut after)?;
+    let mut expected = before;
+    expected.put(0x860, &[0; MIC_E_ENTRY_SIZE])?;
+    assert_eq!(after, expected);
+    Ok(())
+}
+
+#[test]
 fn an_edit_rewrites_only_its_entry_in_the_page() -> TestResult {
-    let mut bytes = empty_tables()?;
+    let mut before = tables_of(0)?;
     let stored = MicETypeCode::new('_', "FT-99")?;
-    put(&mut bytes, 0x8C0, &stored.to_bytes())?;
-    let image = MemoryImage::from_bytes(bytes)?;
-    let mut tables = MicETypeCodeTables::read(&image)?;
+    before.put(0x8C0, &stored.to_bytes())?;
+    let mut tables = MicETypeCodeTables::read(&before)?;
     assert_eq!(tables.get(MicEFamily::Yaesu, 2), Some(&stored));
     assert_eq!(tables.get(MicEFamily::Yaesu, 1), None);
-    assert_eq!(tables.page_replacements(&image)?, []);
+    let mut after = before.clone();
+    tables.store(&mut after)?;
+    assert_eq!(after, before);
     let added = MicETypeCode::new('*', "TM-D750")?;
-    tables.set(MicEFamily::KenwoodMobile, 4, Some(added))?;
-    let replacements = tables.page_replacements(&image)?;
-    let [replacement] = replacements.as_slice() else {
-        return Err(format!("expected one page, got {}", replacements.len()).into());
-    };
-    assert_eq!(replacement.page().address().as_u32(), 0x800);
-    let changed: Vec<usize> = replacement
-        .expected()
+    tables.set(MicEFamily::KenwoodMobile, 4, added)?;
+    tables.store(&mut after)?;
+    let mut expected = before.clone();
+    expected.put(0x890, &added.to_bytes())?;
+    assert_eq!(after, expected);
+    let pages: Vec<Address> = before
+        .replacements(&after)?
         .iter()
-        .zip(replacement.replacement())
-        .enumerate()
-        .filter(|(_, (before, after))| before != after)
-        .map(|(offset, _)| 0x800 + offset)
+        .map(|replacement| replacement.page().address())
         .collect();
-    assert_ne!(changed, Vec::<usize>::new());
-    assert!(
-        changed
-            .iter()
-            .all(|address| (0x890..0x8A0).contains(address)),
-        "{changed:X?}"
-    );
-    tables.set(MicEFamily::KenwoodMobile, 4, None)?;
-    assert_eq!(tables.page_replacements(&image)?, []);
-    assert_eq!(
-        tables.set(MicEFamily::Yaesu, MIC_E_TABLE_ENTRIES, None),
-        Err(MicETypeCodeError::PositionOutOfRange { position: 5 })
-    );
+    assert_eq!(pages, [Address::new(0x800)?]);
+    tables.clear(MicEFamily::KenwoodMobile, 4)?;
+    tables.store(&mut after)?;
+    assert_eq!(after, before, "the entry was unused before");
+    let too_far = Err(MicETypeCodeError::PositionOutOfRange { position: 5 });
+    assert_eq!(tables.clear(MicEFamily::Yaesu, 5), too_far);
+    assert_eq!(tables.set(MicEFamily::Yaesu, 5, added), too_far);
     Ok(())
 }
 
 #[test]
 fn a_malformed_stored_entry_names_its_table_and_position() -> TestResult {
-    let mut bytes = empty_tables()?;
-    put(&mut bytes, 0x860, &[0xFF; MIC_E_ENTRY_SIZE])?;
-    let image = MemoryImage::from_bytes(bytes)?;
-    assert!(matches!(
-        MicETypeCodeTables::read(&image),
-        Err(MicETypeCodeError::Entry {
-            family: MicEFamily::KenwoodMobile,
-            position: 1,
-            ..
-        })
-    ));
+    let mut memory = tables_of(0)?;
+    memory.put(0x860, &[0x07; MIC_E_ENTRY_SIZE])?;
+    let read = MicETypeCodeTables::read(&memory);
+    assert!(
+        matches!(
+            read,
+            Err(MicETypeCodeError::Entry {
+                family: MicEFamily::KenwoodMobile,
+                position: 1,
+                ..
+            })
+        ),
+        "{read:?}"
+    );
     Ok(())
 }

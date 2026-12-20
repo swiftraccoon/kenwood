@@ -1,4 +1,4 @@
-//! Pure storage and lifecycle invariants; these fixtures are not radio captures.
+//! The stored callsign and the order of the sessions, with made-up pages.
 
 use std::num::NonZeroU64;
 
@@ -7,8 +7,8 @@ use super::super::{
     TextFieldUpdateEvent, TextFieldUpdateSession as Session, TextFieldUpdateStatus,
 };
 use super::*;
-use crate::memory::{MenuOption, StorageTransform};
 use crate::types::{FirmwareIdentity, RadioModel, RadioType};
+use kenwood_schema::{MenuOption, StorageTransform};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -490,7 +490,7 @@ fn preparation_rejects_incomplete_pages_and_every_changed_identity_component() -
 }
 
 #[test]
-fn every_nonzero_stored_selector_or_gateway_is_refused_without_changing_capture() -> TestResult {
+fn another_profile_callsign_or_gateway_mode_is_refused() -> TestResult {
     let fixture = fixture()?;
     for value in 1..=u8::MAX {
         let mut target = fixture.original;
@@ -515,7 +515,7 @@ fn every_nonzero_stored_selector_or_gateway_is_refused_without_changing_capture(
     assert_eq!(
         fixture.update.original_page(),
         &fixture.original,
-        "refused preparation cannot alter an existing immutable plan"
+        "an earlier update stays as it was"
     );
     Ok(())
 }
@@ -538,10 +538,10 @@ fn descriptor_mutations(field: MenuField) -> Result<Vec<MenuField>, Box<dyn std:
         },
         MenuField {
             descriptor: FieldDescriptor {
-                terms: if field.descriptor.is_per_slot() {
-                    &[]
+                stride: if field.descriptor.is_per_profile() {
+                    None
                 } else {
-                    &[SLOT_TERM]
+                    Some(PROFILE_STRIDE)
                 },
                 ..field.descriptor
             },
@@ -865,7 +865,7 @@ fn both_finalizations_require_the_current_id_exact_fresh_identity_and_gateway_of
             }
             let gateway_mode = match fault {
                 2 => DvGatewayMode::Terminal,
-                3 => DvGatewayMode::from(1),
+                3 => DvGatewayMode::Direct,
                 _ => DvGatewayMode::Off,
             };
             let session = if fault == 0 {
