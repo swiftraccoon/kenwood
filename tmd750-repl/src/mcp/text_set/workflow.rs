@@ -1,13 +1,14 @@
-//! Runs the write session, then the confirmation session.
+//! The two sessions of `mcp text set`.
 //!
-//! The first session compares the page, writes it and reads it back; the second
-//! verifies identity on a fresh CAT connection. USB MY1 and all native text
-//! updates additionally require Gateway Off on that connection.
+//! The first compares the page, writes it and reads it back. The second reads
+//! it again. After each session the radio must answer over a new connection;
+//! the second one starts only when that succeeded.
 
 use std::fs::File;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use cli_console::{aeprintln, aprintln};
 use kenwood_tmd750::{
     DvGatewayMode, McpProbeExit, Radio, TextFieldUpdateSessionOutcome,
     TextFieldUpdateSessionReport, TextFieldUpdateSessionStage, TextFieldUpdateWriteDisposition,
@@ -24,7 +25,6 @@ use super::journal::UpdateJournal;
 use super::target::{Update, UpdateKind};
 use crate::capture::{CaptureTransport, Recorder, TranscriptSummary};
 use crate::native::opening::History;
-use crate::output;
 
 #[cfg(all(test, unix))]
 mod my1_tests;
@@ -37,9 +37,9 @@ pub(super) struct SessionCaptures {
     pub(super) post_exit: Recorder<File>,
 }
 
-/// Second descriptor on the transcript file, fsynced before a write intent.
+/// The transcript file once more, to sync it before the write is journaled.
 ///
-/// The first failure is retained even when a later synchronization succeeds.
+/// After a failure every later sync fails, too.
 pub(super) struct CaptureSynchronization {
     file: File,
     error: Option<Failure>,
@@ -136,9 +136,9 @@ impl From<TextFieldUpdateWriteDisposition> for WriteDisposition {
     }
 }
 
-/// Observed DV Gateway mode, serialized as a state name plus the raw wire byte.
+/// A DV Gateway Mode that reports show as a word and the number of the reply.
 ///
-/// A value with no name serializes as `unqualified` with its byte preserved.
+/// The word is `off`, `terminal` or, for every other mode, `unqualified`.
 #[derive(Debug, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum GatewayEvidence {
@@ -151,6 +151,7 @@ impl From<DvGatewayMode> for GatewayEvidence {
     fn from(mode: DvGatewayMode) -> Self {
         match mode {
             DvGatewayMode::Off => Self::Off { raw: 0 },
+            DvGatewayMode::Direct => Self::Unqualified { raw: 1 },
             DvGatewayMode::Terminal => Self::Terminal { raw: 2 },
             DvGatewayMode::Unnamed(raw) => Self::Unqualified { raw: raw.get() },
         }
@@ -213,28 +214,27 @@ impl From<&TextFieldUpdateSessionReport> for CoreEvidence {
 struct SessionEvidence {
     core: Option<CoreEvidence>,
     transcript: TranscriptSummary,
-    /// Native Bluetooth opening attempts; absent over USB.
+    /// The attempts to open; nothing over USB.
     #[serde(skip_serializing_if = "Option::is_none")]
     opening: Option<History>,
-    /// Gateway mode read before programming entry; absent over USB.
+    /// DV Gateway Mode before programming mode; nothing over USB.
     #[serde(skip_serializing_if = "Option::is_none")]
     gateway_before: Option<GatewayEvidence>,
     open_error: Option<Failure>,
-    /// The failed pre-entry check of the link; absent over USB.
+    /// Why the radio did not enter programming mode; nothing over USB.
     #[serde(skip_serializing_if = "Option::is_none")]
     admission_error: Option<Failure>,
     close_error: Option<Failure>,
     synchronization_error: Option<Failure>,
-    /// The failed hold of the original connection after the exit; absent over
-    /// USB.
+    /// Why the time for which the connection stayed open was not recorded; nothing
+    /// over USB.
     #[serde(skip_serializing_if = "Option::is_none")]
     hold_error: Option<Failure>,
     post_exit: PostExit,
 }
 
 impl SessionEvidence {
-    /// Synchronize the transcript and store its summary, keeping the first
-    /// synchronization failure.
+    /// Sync the transcript and take its summary. The first failure stays.
     fn synchronize_original(&mut self, recorder: &mut Recorder<File>) {
         if let Err(error) = recorder.synchronize()
             && self.synchronization_error.is_none()
@@ -285,17 +285,17 @@ impl WorkflowResult {
         for (index, session) in self.sessions.iter().enumerate() {
             if let Some(core) = &session.core {
                 if let Outcome::Failed { stage, error } = &core.outcome {
-                    output::error(format_args!(
+                    aeprintln!(
                         "{} update session {} failed at {stage:?}: {error}",
                         kind.label(),
                         index + 1
-                    ));
+                    );
                 }
                 if let Some(error) = &core.cleanup_error {
-                    output::error(format_args!("Additional MCP exit failure: {error}"));
+                    aeprintln!("Additional MCP exit failure: {error}");
                 }
                 if let Some(guidance) = exit_guidance(&core.exit) {
-                    output::error(format_args!("{guidance}"));
+                    aeprintln!("{guidance}");
                 }
             }
             for (label, error) in [
@@ -306,25 +306,22 @@ impl WorkflowResult {
                 ("post-exit hold", &session.hold_error),
             ] {
                 if let Some(error) = error {
-                    output::error(format_args!(
-                        "{} update {label} failed: {error}",
-                        kind.label()
-                    ));
+                    aeprintln!("{} update {label} failed: {error}", kind.label());
                 }
             }
             if !session.post_exit.succeeded() {
-                output::error(format_args!(
+                aeprintln!(
                     "{} update post-exit verification: {}.",
                     kind.label(),
                     session.post_exit.outcome()
-                ));
+                );
             }
         }
         if let Some(error) = &self.finalization_error {
-            output::error(format_args!(
+            aeprintln!(
                 "{} update session finalization failed: {error}",
                 kind.label()
-            ));
+            );
         }
     }
 }
@@ -350,12 +347,11 @@ pub(super) async fn run(
         finalization_error: None,
     };
     for captures in captures {
-        output::line(format_args!(
+        aprintln!(
             "{} update session {} of 2: fresh identity, full-page comparison, and independent exit verification.",
             update.kind().label(),
             result.sessions.len() + 1
-        ));
-        // The second session follows the first exit, which the link settles.
+        );
         let later = !result.sessions.is_empty();
         let session = run_session(link, update, journal, captures, cancelled, later).await;
         let succeeded =
@@ -390,9 +386,8 @@ pub(super) async fn run(
     result
 }
 
-/// Run one programming session over `link`: open, admit, run the update's
-/// session, hold after an acknowledged exit, close, and check a fresh
-/// connection. `later` marks the session after the first exit.
+/// Run one session, from the open to the check after it. `later` says that it
+/// is the second.
 async fn run_session(
     link: &mut impl WriteLink,
     update: &mut impl Update,
@@ -434,9 +429,7 @@ async fn run_session(
         #[cfg(all(test, unix))]
         fail_next: journal.take_raw_sync_failure_for_test(),
     };
-    // Once the page may have been written, a cancellation signal no longer
-    // stops the session's remaining verification; a capture failure still
-    // stops all protocol traffic.
+    // Once the page may have been written, Ctrl-C no longer stops the checks.
     let finish_verification = AtomicBool::new(false);
     let continuing = if update.status() == UpdateStatus::NotWritten {
         cancelled
@@ -484,9 +477,8 @@ async fn run_session(
     result
 }
 
-/// Open the session's connection and pass the link's pre-entry check,
-/// recording every refusal in `result`; `None` when no programming session
-/// may start.
+/// Open the connection and check the radio before programming mode. `None` when
+/// that fails, for the reason that `result` then has.
 async fn open_admitted<L: WriteLink>(
     link: &mut L,
     original: Recorder<File>,

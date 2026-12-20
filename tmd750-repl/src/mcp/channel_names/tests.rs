@@ -1,43 +1,23 @@
 //! Channel names planned from backup reports: argument checks, the pages a
 //! set of names changes, the journal description and the endpoint gate.
 
-use std::fs::File;
 use std::path::Path;
 
+use kenwood_tmd750::Region;
 use serde_json::Value;
 
 use super::*;
+use crate::mcp::snapshot::tests::{changed_backup, fixture};
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
 
-/// A backup whose name table holds sixteen NUL bytes for every channel.
+/// A backup without a name for any channel.
 fn backup(directory: &Path) -> Result<PathBuf, TestError> {
-    let mut document = crate::mcp::snapshot::tests::fixture();
-    let table = name_table()?;
-    let segments = document
-        .get_mut("backup")
-        .and_then(|backup| backup.get_mut("segments"))
-        .and_then(Value::as_array_mut)
-        .ok_or("fixture segments")?;
-    for segment in segments {
-        let address = segment
-            .get("address")
-            .and_then(Value::as_u64)
-            .ok_or("segment address")?;
-        let data = segment
-            .get_mut("data")
-            .and_then(Value::as_array_mut)
-            .ok_or("segment data")?;
-        for (offset, byte) in (address..).zip(data.iter_mut()) {
-            if (u64::from(table.start())..u64::from(table.end())).contains(&offset) {
-                *byte = Value::from(0);
-            }
-        }
-    }
-    let path = directory.join("report.json");
-    serde_json::to_writer(File::create_new(&path)?, &document)?;
-    Ok(path)
+    changed_backup(directory, fixture(), |memory| {
+        memory.bytes_mut(Region::new(0x1_0000, 0x1_44E0)?)?.fill(0);
+        Ok(())
+    })
 }
 
 fn selection(backup: PathBuf, set: &[&str], clear: &[&str]) -> NamesSelection {

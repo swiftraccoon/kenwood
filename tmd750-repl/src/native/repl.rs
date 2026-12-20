@@ -1,17 +1,18 @@
-//! Captured CAT sessions over one native connection, with explicit input
-//! shutdown.
+//! A session of CAT commands over native Bluetooth: a prompt, a script from
+//! redirected input, or one command of the command line.
 //!
-//! Opening uses the shared bounded retry policy. Once the session starts it
-//! never retries a CAT command or reopens its transport. A failed command
-//! closes the connection, and the command, input, capture, signal and close
-//! failures are reported separately. MCP and D-STAR are separate workflows.
+//! It starts only while DV Gateway Mode is Off. Unlike over USB, a failed
+//! command ends the session and closes the connection, and nothing is sent
+//! again. A line that is no command ends a script; at the prompt it is reported
+//! and the session goes on. A session leaves a transcript and a report, which
+//! has one field for each kind of failure.
 
 use std::fs::File;
-use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use cli_console::{aeprintln, aprintln};
 use kenwood_tmd750::{DvGatewayMode, Radio};
 use kenwood_transport::Transport;
 use kenwood_transport::bluetooth::BluetoothService;
@@ -23,16 +24,14 @@ use super::input::{CommandInput, Event, InputMode, SystemInput};
 use super::opening::{self, Captured, History};
 use super::{Backend, Endpoint, Resolved, SystemBackend, cat};
 use crate::capture::{
-    Artifacts, CaptureKind, CaptureTransport, Failure, Recorder, TranscriptSummary,
+    Artifacts, CaptureKind, CaptureTransport, Failure, Recorder, TranscriptSummary, save_report,
 };
-use crate::{AppResult, Command, CommandError, CommandPolicy, LoopAction, output};
+use crate::{AppResult, Command, CommandError, CommandPolicy, LoopAction};
 
 #[cfg(test)]
 mod tests;
 
-/// The command source: a prompt or script reader, or one startup command.
-///
-/// The startup variant never constructs or reads stdin.
+/// Where the commands come from: stdin, or the command line.
 enum Commands<I> {
     Prompt(I),
     Startup(Option<Command>),
@@ -67,8 +66,8 @@ impl<I: CommandInput> Commands<I> {
             }
         };
         loop {
-            // Give the signal listener a turn before the next line: buffered
-            // scripts and local-only commands would otherwise never yield.
+            // Without this, a script of commands that need no radio would never
+            // let the signal listener run.
             tokio::task::yield_now().await;
             if cancelled.load(Ordering::Relaxed) {
                 return Ok(Next::End(Termination::Interrupted));
@@ -83,7 +82,7 @@ impl<I: CommandInput> Commands<I> {
                                 CommandError(format!("batch command rejected: {error}")).into()
                             );
                         }
-                        output::error(format_args!("Command error: {error}"));
+                        aeprintln!("Command error: {error}");
                     }
                 },
                 Event::Eof => return Ok(Next::End(Termination::Eof)),
@@ -129,8 +128,7 @@ enum Termination {
     Failed,
 }
 
-/// How commands reach this session: a terminal prompt, a redirected batch, or
-/// one command supplied on the command line.
+/// What the session is: a prompt, a script, or one command.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Mode {
@@ -221,58 +219,74 @@ async fn admit(
     check_output()
 }
 
-async fn execute(
-    radio: &mut Radio<impl Transport>,
+/// Run the commands until one fails or the source ends, and give the connection
+/// back.
+async fn execute<T: Transport + 'static>(
+    mut radio: Radio<T>,
     commands: &mut Commands<impl CommandInput>,
     cancelled: &AtomicBool,
     evidence: &mut SessionEvidence,
     check_output: &(impl Fn() -> AppResult<()> + Sync),
-) -> AppResult<()> {
-    admit(radio, cancelled, evidence, check_output).await?;
+) -> (Radio<T>, AppResult<()>) {
+    if let Err(error) = admit(&mut radio, cancelled, evidence, check_output).await {
+        return (radio, Err(error));
+    }
     if matches!(commands.mode(), Mode::Interactive) {
-        crate::print_help();
+        crate::help::print_start();
     }
     loop {
-        check_output()?;
-        let next = match commands.next(cancelled).await {
-            Ok(next) => next,
-            Err(error) => {
-                evidence.input_error = Some(Failure::from_error(error.as_ref()));
-                return Ok(());
-            }
+        let command = match next_command(commands, cancelled, evidence, check_output).await {
+            Ok(Some(command)) => command,
+            Ok(None) => return (radio, Ok(())),
+            Err(error) => return (radio, Err(error)),
         };
-        let command = match next {
-            Next::Command(command) => command,
-            Next::End(termination) => {
-                evidence.termination = termination;
-                return Ok(());
+        let policy = CommandPolicy::GatewayOff(cancelled);
+        let (returned, action) = crate::execute_command(radio, command, policy).await;
+        radio = returned;
+        match action.and_then(|action| check_output().map(|()| action)) {
+            Ok(action) => {
+                evidence.commands_completed += 1;
+                if action == LoopAction::Quit {
+                    evidence.termination = Termination::Quit;
+                    return (radio, Ok(()));
+                }
             }
-        };
-        let action =
-            crate::execute_command(radio, command, CommandPolicy::GatewayOff(cancelled)).await?;
-        check_output()?;
-        evidence.commands_completed += 1;
-        if action == LoopAction::Quit {
-            evidence.termination = Termination::Quit;
-            return Ok(());
+            Err(error) => return (radio, Err(error)),
         }
     }
 }
 
-/// Run the command loop, closing the connection once in every outcome.
+/// Take the next command from the source. `None` ends the session, for the
+/// reason that `evidence` then has.
+async fn next_command(
+    commands: &mut Commands<impl CommandInput>,
+    cancelled: &AtomicBool,
+    evidence: &mut SessionEvidence,
+    check_output: &(impl Fn() -> AppResult<()> + Sync),
+) -> AppResult<Option<Command>> {
+    check_output()?;
+    match commands.next(cancelled).await {
+        Ok(Next::Command(command)) => return Ok(Some(command)),
+        Ok(Next::End(termination)) => evidence.termination = termination,
+        Err(error) => evidence.input_error = Some(Failure::from_error(error.as_ref())),
+    }
+    Ok(None)
+}
+
+/// Run the commands and close the connection after every outcome.
 async fn session(
-    transport: CaptureTransport<impl Transport, File>,
+    transport: CaptureTransport<impl Transport + 'static, File>,
     commands: &mut Commands<impl CommandInput>,
     cancelled: &AtomicBool,
 ) -> SessionEvidence {
     session_with_output(transport, commands, cancelled, &|| {
-        output::check().map_err(Into::into)
+        cli_console::check().map_err(Into::into)
     })
     .await
 }
 
 async fn session_with_output(
-    mut transport: CaptureTransport<impl Transport, File>,
+    mut transport: CaptureTransport<impl Transport + 'static, File>,
     commands: &mut Commands<impl CommandInput>,
     cancelled: &AtomicBool,
     check_output: &(impl Fn() -> AppResult<()> + Sync),
@@ -282,9 +296,10 @@ async fn session_with_output(
     let mut radio = Radio::new_bluetooth(transport);
     match ready {
         Ok(()) => {
-            if let Err(error) =
-                execute(&mut radio, commands, cancelled, &mut evidence, check_output).await
-            {
+            let result;
+            (radio, result) =
+                execute(radio, commands, cancelled, &mut evidence, check_output).await;
+            if let Err(error) = result {
                 evidence.operation_error = Some(Failure::from_error(error.as_ref()));
             }
         }
@@ -333,10 +348,11 @@ async fn run_selected(
         channel: _,
     }) = selected.opened
     {
-        output::line(format_args!(
+        aprintln!(
             "Native Bluetooth: {}, RFCOMM channel {}.",
-            resolved.address, resolved.rfcomm_channel
-        ));
+            resolved.address,
+            resolved.rfcomm_channel
+        );
         outcome.endpoint = Some(resolved);
         outcome.session = Some(session(transport, commands, cancelled).await);
     }
@@ -371,23 +387,13 @@ impl Report<'_> {
             && self.signal_error.is_none()
     }
 
-    fn publish(&self, file: &mut File) -> io::Result<()> {
-        serde_json::to_writer_pretty(&mut *file, self)?;
-        file.write_all(b"\n")?;
-        file.flush()?;
-        file.sync_all()
-    }
-
     fn print_errors(&self) {
         for attempt in &self.outcome.opening.attempts {
             if let Some(error) = &attempt.error {
-                output::error(format_args!(
-                    "Native opening attempt {}: {error}",
-                    attempt.number
-                ));
+                aeprintln!("Native opening attempt {}: {error}", attempt.number);
             }
             if let Some(error) = &attempt.interruption {
-                output::error(format_args!("Native opening interrupted: {error}"));
+                aeprintln!("Native opening interrupted: {error}");
             }
         }
         let session_errors = self
@@ -414,20 +420,19 @@ impl Report<'_> {
         .chain(session_errors)
         {
             if let Some(error) = error {
-                output::error(format_args!("{phase}: {error}"));
+                aeprintln!("{phase}: {error}");
             }
         }
     }
 }
 
 fn output_failure() -> Option<Failure> {
-    output::check()
+    cli_console::check()
         .err()
-        .as_ref()
-        .map(|error| Failure::from_error(error.as_ref()))
+        .map(|error| Failure::from_error(&error))
 }
 
-/// Open a captured interactive shell or execute one typed CAT startup command.
+/// Run `command`, or a session when there is none, and save the report.
 pub(crate) async fn run(endpoint: &Endpoint, command: Option<Command>) -> AppResult<()> {
     if !cfg!(target_os = "macos") {
         return Err(CommandError(
@@ -437,17 +442,7 @@ pub(crate) async fn run(endpoint: &Endpoint, command: Option<Command>) -> AppRes
     }
     let cancelled = Arc::new(AtomicBool::new(false));
     let artifacts = Artifacts::create(CaptureKind::NativeBluetooth, None, Arc::clone(&cancelled))?;
-    File::open(&artifacts.directory)?.sync_all()?;
-    File::open(
-        artifacts
-            .directory
-            .parent()
-            .unwrap_or_else(|| Path::new(".")),
-    )?
-    .sync_all()?;
     let started_at_utc = OffsetDateTime::now_utc().format(&Rfc3339)?;
-    // Every fallible setup step runs before input is acquired and before the
-    // native connection is opened.
     let mut commands = match command {
         Some(command) => Commands::Startup(Some(command)),
         None => Commands::Prompt(SystemInput::new()?),
@@ -455,14 +450,13 @@ pub(crate) async fn run(endpoint: &Endpoint, command: Option<Command>) -> AppRes
     let mode = commands.mode();
     let Artifacts {
         directory,
-        report: mut report_file,
         transcript,
     } = artifacts;
-    output::line(format_args!(
+    aprintln!(
         "Native Bluetooth capture: {}. CAT failures close the session; commands are not retried.",
         directory.display()
-    ));
-    if output::check().is_err() {
+    );
+    if cli_console::check().is_err() {
         cancelled.store(true, Ordering::Relaxed);
     }
     let (outcome, signal_error) = crate::mcp::finish_on_interrupt(
@@ -473,7 +467,7 @@ pub(crate) async fn run(endpoint: &Endpoint, command: Option<Command>) -> AppRes
             &mut commands,
             &cancelled,
         ),
-        tokio::signal::ctrl_c(),
+        crate::watch::session_interrupt(),
         &cancelled,
     )
     .await;
@@ -494,14 +488,11 @@ pub(crate) async fn run(endpoint: &Endpoint, command: Option<Command>) -> AppRes
         cancelled: cancelled.load(Ordering::Relaxed),
     };
     report.print_errors();
-    output::line(format_args!(
-        "Native CAT report: {}.",
-        directory.join("report.json").display()
-    ));
-    // Record output failures from the lines printed above before the report is
-    // written and synchronized.
+    let report_path = directory.join("report.json");
+    aprintln!("Native CAT report: {}.", report_path.display());
+    // The lines above may have failed to print, too.
     report.output_error = output_failure();
-    report.publish(&mut report_file).map_err(|error| {
+    save_report(&report_path, &report).map_err(|error| {
         CommandError(format!(
             "native CAT report publication failed: {error}; retain {}",
             directory.display()

@@ -17,7 +17,7 @@ use kenwood_transport::{MockTransport, Transport, TransportError};
 use serde_json::Value;
 
 use super::{Captures, JournalEvent, Workflow, run};
-use crate::capture::{Recorder, create_private_file};
+use crate::capture::Recorder;
 use crate::mcp::reconnect::Backend;
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
@@ -407,13 +407,7 @@ impl Harness {
     fn new() -> Result<Self, TestError> {
         let directory = tempfile::tempdir()?;
         let cancelled = Arc::new(AtomicBool::new(false));
-        let reserve = |name| -> Result<Recorder<File>, TestError> {
-            Ok(Recorder::named(
-                create_private_file(&directory.path().join(name))?,
-                Arc::clone(&cancelled),
-                name,
-            ))
-        };
+        let reserve = |name| Recorder::create(directory.path(), name, Arc::clone(&cancelled));
         let captures = [
             Captures {
                 original: reserve(transcript_name(0))?,

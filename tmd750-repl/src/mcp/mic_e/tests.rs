@@ -1,10 +1,10 @@
 //! Mic-E type code edits planned from backup reports: the entry and page
 //! they change, the refusals, the journal description and the endpoint gate.
 
-use std::fs::File;
 use std::path::Path;
 
 use super::*;
+use crate::mcp::snapshot::tests::{changed_backup, fixture};
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
@@ -12,37 +12,13 @@ type TestResult = Result<(), TestError>;
 /// A backup whose tables are empty except Kenwood handheld entry 1, which
 /// holds `*` named `TM-D750`.
 fn backup(directory: &Path) -> Result<PathBuf, TestError> {
-    let mut tables = vec![0_u8; 0xF0];
-    for (destination, source) in tables.iter_mut().zip(b"*TM-D750") {
-        *destination = *source;
-    }
-    let mut document = crate::mcp::snapshot::tests::fixture();
-    let segments = document
-        .get_mut("backup")
-        .and_then(|backup| backup.get_mut("segments"))
-        .and_then(Value::as_array_mut)
-        .ok_or("fixture segments")?;
-    for segment in segments {
-        let address = segment
-            .get("address")
-            .and_then(Value::as_u64)
-            .ok_or("segment address")?;
-        let data = segment
-            .get_mut("data")
-            .and_then(Value::as_array_mut)
-            .ok_or("segment data")?;
-        for (offset, byte) in (u32::try_from(address)?..).zip(data.iter_mut()) {
-            if let Some(stored) = offset
-                .checked_sub(TABLES.0)
-                .and_then(|index| tables.get(usize::try_from(index).ok()?))
-            {
-                *byte = Value::from(*stored);
-            }
-        }
-    }
-    let path = directory.join("report.json");
-    serde_json::to_writer(File::create_new(&path)?, &document)?;
-    Ok(path)
+    changed_backup(directory, fixture(), |memory| {
+        let mut tables = MicETypeCodeTables::default();
+        let entry = MicETypeCode::new('*', "TM-D750")?;
+        tables.set(MicEFamily::KenwoodHandheld, 0, entry)?;
+        tables.store(memory)?;
+        Ok(())
+    })
 }
 
 fn edit(

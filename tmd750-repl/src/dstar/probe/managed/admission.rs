@@ -1,4 +1,5 @@
-//! Endpoint-role checks over enumeration metadata, before any connection.
+//! Which of the two USB ports is the modem and which takes commands, from the
+//! list of ports alone.
 
 use kenwood_tmd750::memory::TerminalGatewayRoute;
 use kenwood_tmd750::transport::reenumeration::is_unambiguous;
@@ -6,10 +7,10 @@ use kenwood_tmd750::transport::{SerialCandidate, TMD750_MAIN_PID, TMD750_PANEL_P
 
 use crate::CommandError;
 
-/// The two USB endpoints a managed probe uses.
+/// The two USB ports of the radio.
 ///
-/// `control` carries CAT and MCP; `modem` carries the diagnostic connection.
-/// Matching metadata can still come from two radios.
+/// `control` takes commands, `modem` is probed. The list of ports cannot show
+/// whether both belong to the same radio.
 #[derive(Debug)]
 pub(super) struct Endpoints {
     pub(super) control: SerialCandidate,
@@ -17,11 +18,11 @@ pub(super) struct Endpoints {
 }
 
 impl Endpoints {
-    /// Select both roles from `candidates`.
+    /// Take both ports from `candidates`.
     ///
-    /// Returns `CommandError` unless both paths enumerate unambiguously as
-    /// TM-D750 connectors, the two paths and PIDs differ, and the modem PID
-    /// matches `route`; a Bluetooth route is rejected outright.
+    /// Returns `CommandError` unless one path is the main unit of a TM-D750 and the
+    /// other the operation panel, each is listed once, and the modem is the port
+    /// that `route` (Menu 986) selects. Bluetooth is refused.
     pub(super) fn admit(
         modem: &SerialCandidate,
         control_path: &str,

@@ -1,10 +1,11 @@
-//! Read-only CAT queries over an owned connection, closed when they finish.
+//! The queries of `identity`, `gateway` and `status` over native Bluetooth,
+//! which also check the radio after a programming session.
 
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use kenwood_tmd750::{Band, DvGatewayMode, Identity, OperatingMode, Radio};
+use kenwood_tmd750::{Band, DvGatewayMode, Identity, OperatingMode, Radio, Status};
 use kenwood_transport::Transport;
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
@@ -54,6 +55,10 @@ pub(crate) struct Observation {
     pub(crate) gateway: Option<u8>,
     pub(crate) band_a: Option<String>,
     pub(crate) band_b: Option<String>,
+    /// Everything that [`Scope::Status`] read, for the terminal. The report has the
+    /// fields above, and the transcript every reply.
+    #[serde(skip)]
+    pub(crate) status: Option<Status>,
     pub(crate) operation_error: Option<Failure>,
     pub(crate) close_error: Option<Failure>,
     pub(crate) capture_error: Option<Failure>,
@@ -118,14 +123,15 @@ async fn query(
     if matches!(request.scope, Scope::Identity) {
         return Ok(());
     }
-    if matches!(request.scope, Scope::Status) {
-        check_cancellation(cancelled)?;
-        result.band_a = Some(mode_label(radio.get_operating_mode(Band::A).await?));
-        check_cancellation(cancelled)?;
-        result.band_b = Some(mode_label(radio.get_operating_mode(Band::B).await?));
-    }
     check_cancellation(cancelled)?;
-    let gateway = radio.get_dv_gateway_mode().await?;
+    let gateway = if matches!(request.scope, Scope::Status) {
+        let status = radio.read_status().await?;
+        result.band_a = Some(mode_label(status.band(Band::A).mode()));
+        result.band_b = Some(mode_label(status.band(Band::B).mode()));
+        result.status.insert(status).gateway()
+    } else {
+        radio.get_dv_gateway_mode().await?
+    };
     result.gateway = Some(gateway.into());
     if request
         .expected_gateway
@@ -139,7 +145,7 @@ async fn query(
     Ok(())
 }
 
-/// Run the requested queries, then close the connection before returning.
+/// Send the queries of `request`, then close the connection.
 pub(crate) async fn observe(
     mut transport: CaptureTransport<impl Transport, File>,
     request: Request<'_>,
@@ -151,6 +157,7 @@ pub(crate) async fn observe(
         gateway: None,
         band_a: None,
         band_b: None,
+        status: None,
         operation_error: None,
         close_error: None,
         capture_error: None,

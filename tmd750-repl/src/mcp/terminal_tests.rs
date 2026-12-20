@@ -1,77 +1,64 @@
 //! Tests for the offline Terminal commands over synthetic backup fixtures.
 
 use super::*;
+use crate::mcp::snapshot::tests::{changed, fixture, write_new};
 use kenwood_schema::FieldValue;
-use kenwood_tmd750::MemoryImage;
 use kenwood_tmd750::memory::{TerminalFinding, menu_field};
+use kenwood_tmd750::protocol::mcp::regions;
+use kenwood_tmd750::{Configuration, FirmwareIdentity, Identity, RadioModel, RadioType, Region};
 use std::path::Path;
 
 type TestResult = AppResult<()>;
 
-fn request(path: &Path) -> AppResult<PreflightRequest> {
-    Ok(PreflightRequest {
+fn request(path: &Path) -> PreflightRequest {
+    PreflightRequest {
         backup: path.to_owned(),
-        slot: SlotIndex::new(0)?,
+        profile: Profile::PmOff,
         interface: UsbInterface::MainUsb,
-    })
-}
-
-pub(super) fn write_fixture(path: &Path, image: &MemoryImage) -> TestResult {
-    let mut document = super::super::snapshot::tests::fixture();
-    let segments = document
-        .pointer_mut("/backup/segments")
-        .and_then(serde_json::Value::as_array_mut)
-        .ok_or("fixture lacks segments")?;
-    for segment in segments {
-        let start = usize::try_from(
-            segment
-                .get("address")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or("fixture lacks address")?,
-        )?;
-        let length = usize::try_from(
-            segment
-                .get("length")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or("fixture lacks length")?,
-        )?;
-        let bytes = image
-            .as_bytes()
-            .get(start..start + length)
-            .ok_or("fixture segment outside image")?;
-        *segment.get_mut("data").ok_or("fixture lacks data")? = serde_json::to_value(bytes)?;
     }
-    let mut writer = std::io::BufWriter::new(crate::capture::create_private_file(path)?);
-    super::super::write_report(&mut writer, &document)?;
-    Ok(())
 }
 
-pub(super) fn blank_fixture() -> AppResult<MemoryImage> {
-    Ok(MemoryImage::from_bytes(
-        vec![0; kenwood_tmd750::types::IMAGE_LENGTH],
-    )?)
+/// Write a backup that holds `memory`.
+pub(super) fn write_fixture(path: &Path, memory: &Configuration) -> TestResult {
+    let document = changed(fixture(), |stored| {
+        stored.clone_from(memory);
+        Ok(())
+    })?;
+    write_new(path, &document)
+}
+
+/// What a standard backup reads, with every byte zero.
+pub(super) fn blank_fixture() -> AppResult<Configuration> {
+    let identity = Identity {
+        model: RadioModel::TmD750,
+        firmware: FirmwareIdentity::new("1.02")?,
+        radio_type: RadioType::new("K,2,1")?,
+    };
+    let pages = regions::menu_regions().into_iter().flat_map(Region::pages);
+    let blank = pages.map(|page| (page, vec![0; page.len()]));
+    Ok(Configuration::from_pages(identity, blank)?)
 }
 
 pub(super) fn set(
-    image: &mut MemoryImage,
+    memory: &mut Configuration,
     name: &str,
-    slot: SlotIndex,
+    profile: Profile,
     value: FieldValue<'_>,
 ) -> TestResult {
     let field = menu_field(name).ok_or("fixture field missing")?;
-    image.set(&field.descriptor, Some(slot), value)?;
+    memory.set_field(&field.descriptor, Some(profile), value)?;
     Ok(())
 }
 
 #[test]
-fn parser_requires_explicit_slot_and_interface_and_exposes_no_write_surface() -> TestResult {
+fn parser_requires_a_profile_and_an_interface_and_exposes_no_write_surface() -> TestResult {
     let arguments = [
         "terminal",
         "preflight",
         "--backup",
         "Capture Case/report.json",
-        "--slot",
-        "5",
+        "--profile",
+        "pm5",
         "--interface",
         "panel-usb",
     ];
@@ -80,7 +67,7 @@ fn parser_requires_explicit_slot_and_interface_and_exposes_no_write_surface() ->
         return Err("expected preflight command".into());
     };
     assert_eq!(parsed.backup, PathBuf::from("Capture Case/report.json"));
-    assert_eq!(parsed.slot.index(), 5);
+    assert_eq!(parsed.profile, Profile::Pm5);
     assert_eq!(parsed.interface, UsbInterface::PanelUsb);
     for additional in [
         &["--output", "patch.json"][..],
@@ -100,14 +87,14 @@ fn parser_requires_explicit_slot_and_interface_and_exposes_no_write_surface() ->
             "--interface",
             "main-usb",
         ],
-        vec!["terminal", "preflight", "--backup", "x", "--slot", "0"],
+        vec!["terminal", "preflight", "--backup", "x", "--profile", "pm1"],
         vec![
             "terminal",
             "preflight",
             "--backup",
             "x",
-            "--slot",
-            "6",
+            "--profile",
+            "pm6",
             "--interface",
             "main-usb",
         ],
@@ -116,8 +103,8 @@ fn parser_requires_explicit_slot_and_interface_and_exposes_no_write_surface() ->
             "preflight",
             "--backup",
             "x",
-            "--slot",
-            "0",
+            "--profile",
+            "pm1",
             "--interface",
             "bluetooth",
         ],
@@ -131,16 +118,30 @@ fn parser_requires_explicit_slot_and_interface_and_exposes_no_write_surface() ->
 fn output_names_the_backup_identity_and_never_claims_live_readiness() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("backup.json");
-    write_fixture(&path, &blank_fixture()?)?;
+    let mut memory = blank_fixture()?;
+    set(
+        &mut memory,
+        "dv.GatewayCallsign",
+        Profile::PmOff,
+        FieldValue::Text("N0ABC  A"),
+    )?;
+    set(
+        &mut memory,
+        "dv.GatewayRepeaterServer",
+        Profile::PmOff,
+        FieldValue::Text("REF001"),
+    )?;
+    write_fixture(&path, &memory)?;
     let original = std::fs::read(&path)?;
     let snapshot = Snapshot::load(&path)?;
-    let report = assess(&request(&path)?, &snapshot)?;
+    let report = assess(&request(&path), &snapshot)?;
     assert_eq!(report.findings, vec![TerminalFinding::MissingMyCallsign]);
     let output = describe(&snapshot, &report)?.join("\n");
     for expected in [
         "Historical backup only",
         "current radio state is unknown",
         "firmware 1.02",
+        "Profile asked for: PM Off; profile in use in the backup: PM Off.",
         "No radio endpoints enumerated or opened",
         "No PM recalled, text normalized, patch generated, or settings changed",
         "Active DV Gateway rejects CAT on its assigned interface",
@@ -161,33 +162,45 @@ fn output_names_the_backup_identity_and_never_claims_live_readiness() -> TestRes
 fn selected_pm_and_my_entry_are_never_substituted_with_populated_defaults() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("backup.json");
-    let slot = SlotIndex::new(5)?;
-    let mut image = blank_fixture()?;
+    let profile = Profile::Pm5;
+    let mut memory = blank_fixture()?;
     set(
-        &mut image,
+        &mut memory,
         "dv.MyCallsignSelectDvGateway",
-        slot,
+        profile,
         FieldValue::Unsigned(5),
     )?;
     set(
-        &mut image,
+        &mut memory,
         "dv.MyCallsignDvGatewayList[0].MyCallsignDvGateway",
-        slot,
+        profile,
         FieldValue::Text("N0ABC  A"),
     )?;
     set(
-        &mut image,
+        &mut memory,
         "radio.DvGatewayInterface",
-        slot,
+        profile,
         FieldValue::Unsigned(1),
     )?;
-    write_fixture(&path, &image)?;
+    set(
+        &mut memory,
+        "dv.GatewayCallsign",
+        profile,
+        FieldValue::Text("N0ABC  A"),
+    )?;
+    set(
+        &mut memory,
+        "dv.GatewayRepeaterServer",
+        profile,
+        FieldValue::Text("REF001"),
+    )?;
+    write_fixture(&path, &memory)?;
     let snapshot = Snapshot::load(&path)?;
-    let mut request = request(&path)?;
-    request.slot = slot;
+    let mut request = request(&path);
+    request.profile = profile;
     let report = assess(&request, &snapshot)?;
-    assert_eq!(report.slot.index(), 5);
-    assert_eq!(report.captured_active_slot.index(), 0);
+    assert_eq!(report.profile, Profile::Pm5);
+    assert_eq!(report.active_profile, Profile::PmOff);
     assert_eq!(report.selected_my_callsign.index(), 5);
     assert_eq!(report.my_callsign, "");
     assert_eq!(
@@ -195,7 +208,7 @@ fn selected_pm_and_my_entry_are_never_substituted_with_populated_defaults() -> T
         vec![
             TerminalFinding::MissingMyCallsign,
             TerminalFinding::RouteMismatch,
-            TerminalFinding::DifferentCapturedActivePm,
+            TerminalFinding::ProfileNotInUse,
         ]
     );
     request.interface = UsbInterface::PanelUsb;
@@ -213,7 +226,7 @@ fn offline_dispatch_handles_both_success_and_missing_backup_without_endpoint_sel
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("backup.json");
     let command = super::super::McpCommand::Terminal(TerminalRequest {
-        command: TerminalCommand::Preflight(request(&path)?),
+        command: TerminalCommand::Preflight(request(&path)),
     });
     command.validate_endpoint_selection(false)?;
     let missing =
@@ -232,16 +245,28 @@ fn offline_dispatch_handles_both_success_and_missing_backup_without_endpoint_sel
 fn even_conflict_free_output_does_not_claim_a_radio_is_ready() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("backup.json");
-    let mut image = blank_fixture()?;
+    let mut memory = blank_fixture()?;
     set(
-        &mut image,
+        &mut memory,
         "dv.MyCallsignDvGatewayList[0].MyCallsignDvGateway",
-        SlotIndex::new(0)?,
+        Profile::PmOff,
         FieldValue::Text("N0ABC  A"),
     )?;
-    write_fixture(&path, &image)?;
+    set(
+        &mut memory,
+        "dv.GatewayCallsign",
+        Profile::PmOff,
+        FieldValue::Text("N0ABC  A"),
+    )?;
+    set(
+        &mut memory,
+        "dv.GatewayRepeaterServer",
+        Profile::PmOff,
+        FieldValue::Text("REF001"),
+    )?;
+    write_fixture(&path, &memory)?;
     let snapshot = Snapshot::load(&path)?;
-    let report = assess(&request(&path)?, &snapshot)?;
+    let report = assess(&request(&path), &snapshot)?;
     assert_eq!(report.findings, Vec::<TerminalFinding>::new());
     let output = describe(&snapshot, &report)?.join("\n");
     assert!(output.contains("No conflicts found by these offline checks"));

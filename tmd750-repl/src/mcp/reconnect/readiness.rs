@@ -1,10 +1,11 @@
-//! Bounded CAT reacquisition after an acknowledged MCP exit.
+//! The check over USB that the same radio answers after programming mode, and
+//! its JSON.
 //!
-//! [`readiness::verify_readiness`] re-enumerates the selected endpoint, opens
-//! it and reads the ID/FV/TY tuple, optionally followed by one `GW` query once
-//! the tuple matches, through a [`RecordingHost`] that writes every host call
-//! to the verification transcript. This module serializes the library report.
-//! Nothing here re-enters MCP, re-reads memory, or writes a setting.
+//! [`readiness::verify_readiness`] waits, finds the port again, opens it and
+//! reads the identity, and DV Gateway Mode where the caller wants it. The panel
+//! answers only some seconds after its port has come back, so an `ID` without
+//! any answer is asked again over a new connection. Every other failure ends
+//! the check.
 
 use super::host::RecordingHost;
 use super::{
@@ -19,21 +20,18 @@ use kenwood_tmd750::radio::readiness::{
     ReadinessOutcome, ReadinessReport,
 };
 
-/// Whether this completed check permits one more open attempt.
+/// Whether another attempt may follow.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum RetryAdmission {
-    /// The first query timed out without any input; capture and close succeeded.
+    /// Yes: `ID` had no answer, the port is closed and the transcript complete.
     SilentIdentityTimeout,
-    /// No additional connection is permitted by this check's observations.
+    /// No.
     Terminal,
 }
 
-/// Record of one open attempt.
-///
-/// Holds its enumeration snapshots, the connection attempt, the outcome and
-/// the retry decision. Failed attempts stay in the report when a later attempt
-/// succeeds.
+/// One attempt: the lists of ports, the connection, how it ended, and whether
+/// another may follow.
 #[derive(Debug, Serialize)]
 struct ReadinessAttempt {
     enumerations: Vec<Enumeration>,
@@ -43,15 +41,14 @@ struct ReadinessAttempt {
 }
 
 impl ReadinessAttempt {
-    /// Serialize one library attempt; `capture_refused` names the `capture`
-    /// stage for a failure that an incomplete transcript caused.
+    /// Convert `attempt`. With `capture_refused` the failure is one of the
+    /// transcript.
     fn from_library(attempt: readiness::ReadinessAttempt, capture_refused: bool) -> Self {
         let identity_read = attempt
             .connection
             .as_ref()
             .is_some_and(|connection| connection.identity.is_some());
-        // The host's close fails with `CloseFailure::Host` only when the
-        // transcript did not synchronize.
+        // The host fails so only when the transcript cannot be written.
         let unsynchronized = attempt
             .connection
             .as_ref()
@@ -91,8 +88,7 @@ impl ReadinessAttempt {
     }
 }
 
-/// Serialize one library connection; `open_error` is the failure of an
-/// unopened connection.
+/// Convert `connection`. `open_error` says why it did not open.
 fn connection_evidence(
     connection: readiness::ConnectionAttempt,
     open_error: Option<Failure>,
@@ -117,7 +113,7 @@ fn connection_evidence(
     }
 }
 
-/// Serialize one attempt outcome.
+/// Convert the outcome of an attempt.
 fn verification_outcome(
     outcome: &ReadinessOutcome,
     identity_read: bool,
@@ -137,8 +133,8 @@ fn verification_outcome(
     }
 }
 
-/// The report stage of a library failure; a CAT failure after a complete
-/// identity belongs to the `GW` query.
+/// The step of a failure. After a complete identity, a CAT failure is one of
+/// `GW`.
 const fn failure_stage(error: &ReadinessError, identity_read: bool) -> VerificationStage {
     match error {
         ReadinessError::Enumeration(_)
@@ -155,12 +151,7 @@ const fn failure_stage(error: &ReadinessError, identity_read: bool) -> Verificat
     }
 }
 
-/// Serialized report of one bounded CAT reacquisition.
-///
-/// Holds the settle delay, budgets, retry interval and per-attempt allowance in
-/// milliseconds, the open-attempt cap, the Gateway state one `GW` query had to
-/// report when the caller required it, one record per attempt, the shared
-/// transcript summary and the final outcome.
+/// The check in a report: its times and limits, its attempts and its outcome.
 #[derive(Debug, Serialize)]
 pub(crate) struct ReadinessVerification {
     identity_assurance: &'static str,
@@ -174,16 +165,14 @@ pub(crate) struct ReadinessVerification {
     required_gateway_mode: Option<GatewayEvidence>,
     elapsed_milliseconds: u64,
     attempts: Vec<ReadinessAttempt>,
-    /// Summary of the one transcript spanning all readiness attempts.
+    /// The transcript of all attempts.
     pub(in crate::mcp) transcript: TranscriptSummary,
-    /// Final outcome; failed attempts remain in `attempts` on success.
+    /// How the check ended.
     pub(in crate::mcp) outcome: VerificationOutcome,
 }
 
 impl ReadinessVerification {
-    /// Report that reacquisition never started, naming `reason`.
-    ///
-    /// No connection is opened and no query is sent.
+    /// A check that was not made.
     pub(in crate::mcp) fn skipped(reason: SkipReason, transcript: TranscriptSummary) -> Self {
         Self {
             identity_assurance: "endpoint_and_cat_tuple_only",
@@ -201,15 +190,12 @@ impl ReadinessVerification {
         }
     }
 
-    /// True when the outcome is `Matched` and the transcript is complete.
+    /// Whether the radio answered and the transcript is complete.
     pub(crate) const fn succeeded(&self) -> bool {
         self.transcript.complete && matches!(self.outcome, VerificationOutcome::Matched)
     }
 
-    /// Identity and Gateway mode read by a reacquisition that required Gateway Off.
-    ///
-    /// Returns `None` when the reacquisition read the identity only, did not
-    /// succeed, or its final attempt did not observe Gateway Off.
+    /// What was read, if the check asked for DV Gateway Mode and it is Off.
     pub(in crate::mcp) fn gateway_off_evidence(&self) -> Option<(&Identity, DvGatewayMode)> {
         if !self.succeeded()
             || self.required_gateway_mode != Some(GatewayEvidence(DvGatewayMode::Off))
@@ -231,10 +217,10 @@ impl ReadinessVerification {
         };
     }
 
-    /// Take the attempts, elapsed time and final outcome from `report`.
+    /// Take the attempts, the time and the outcome from `report`.
     ///
-    /// `capture_refused` marks the last attempt's failure as the `capture`
-    /// stage.
+    /// With `capture_refused` the failure of the last attempt is one of the
+    /// transcript.
     fn absorb(&mut self, report: ReadinessReport, capture_refused: bool) {
         let last = report.attempts.len().saturating_sub(1);
         self.elapsed_milliseconds = milliseconds(report.elapsed);
@@ -281,18 +267,10 @@ impl ReadinessVerification {
     }
 }
 
-/// Reacquire the CAT identity tuple on fresh connections within 60 s.
+/// Check that the radio at `endpoint` answers with `original_identity`.
 ///
-/// Call this only after an acknowledged MCP exit with the original connection
-/// closed and its transcript complete. Runs [`readiness::verify_readiness`]:
-/// each attempt re-enumerates the exact endpoint, opens it once and reads
-/// ID/FV/TY with `EXCHANGE_TIMEOUT` per write and per reply. Another open
-/// follows only when the identity query timed out after the ID write with no
-/// bytes received, the close succeeded and the transcript synchronized; at
-/// most `MAXIMUM_OPEN_ATTEMPTS` opens run, `RETRY_INTERVAL` apart. No MCP
-/// entry, Gateway query, setter, baud change, packet exit, transport reopen or
-/// reset is sent. Cancellation finishes the current identity attempt and its
-/// close before stopping.
+/// The connection of the session must be closed. A cancellation takes effect
+/// between two attempts.
 pub(crate) async fn verify_readiness(
     backend: &mut impl Backend,
     endpoint: &SerialCandidate,
@@ -313,15 +291,7 @@ pub(crate) async fn verify_readiness(
     .await
 }
 
-/// Reacquire the CAT identity tuple, then require one `GW` query to report Off.
-///
-/// The open, retry and budget rules are those of [`verify_readiness`], with
-/// each attempt's allowance extended by the `GW` exchange. The query is sent
-/// once per attempt, only after that attempt's complete tuple matched; a
-/// Gateway state other than Off or a failed `GW` read ends the reacquisition
-/// on that attempt, since only a silent identity timeout admits another open.
-/// [`ReadinessVerification::gateway_off_evidence`] returns the observations
-/// after success.
+/// [`verify_readiness`] that also wants DV Gateway Mode to be Off.
 pub(crate) async fn verify_readiness_gateway_off(
     backend: &mut impl Backend,
     endpoint: &SerialCandidate,

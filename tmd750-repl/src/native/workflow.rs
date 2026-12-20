@@ -1,12 +1,21 @@
-//! Captured native CAT and read-only MCP, reconnecting on the same endpoint.
+//! `identity`, `gateway`, `status`, `mcp probe` and `mcp backup` over native
+//! Bluetooth, with a transcript and a report.
+//!
+//! The two `mcp` commands need DV Gateway Mode Off. After the radio has
+//! acknowledged the end of programming mode, the connection is held for
+//! [`POST_EXIT_SETTLE`] and closed. The same address and channel are opened
+//! again, and the identity and DV Gateway Mode Off are read once more. The
+//! radio takes up to `BLUETOOTH_EXIT_REPLY_BOUND` after the exit for the first
+//! reply.
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use cli_console::{aeprintln, aprintln};
 use kenwood_tmd750::radio::{
     BLUETOOTH_EXIT_REPLY_BOUND, BLUETOOTH_FIRST_REPLY_TIMEOUT, DEFAULT_TIMEOUT,
     bluetooth_first_reply_timeout_after_exit,
@@ -18,9 +27,9 @@ use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::capture::{Artifacts, CaptureKind, Failure, Recorder, TranscriptSummary};
-use crate::mcp::backup::BackupEvidence;
-use crate::{AppResult, CommandError, output};
+use crate::capture::{Artifacts, CaptureKind, Failure, Recorder, TranscriptSummary, save_report};
+use crate::mcp::backup::{BackupEvidence, REPORT_FORMAT};
+use crate::{AppResult, CommandError};
 
 use super::opening::{self, Captured, History};
 use super::{Backend, Endpoint, Resolved, SystemBackend, cat};
@@ -32,9 +41,9 @@ mod backup;
 #[cfg(test)]
 mod tests;
 
-/// Silent hold on the original connection after the MCP exit is acknowledged,
-/// before that connection is closed and the same endpoint is reopened for
-/// fresh CAT. Host policy, not a firmware timing bound.
+/// How long the connection stays open after the end of programming mode,
+/// without sending anything. This time is chosen here; the firmware does not
+/// ask for it.
 pub(crate) const POST_EXIT_SETTLE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -309,8 +318,8 @@ async fn run_workflow(
             PendingRead::Configuration(backup::read(transport, cancelled).await)
         }
     };
-    // The read returns right after any exit acknowledgment, so the time since
-    // this point never overstates the time since the exit.
+    // The radio has acknowledged the exit before this moment, so the wait for its
+    // next reply is not too short.
     let read_finished = tokio::time::Instant::now();
     if pending.ready_to_settle(cancelled) {
         if let Err(error) = settle(backend, &mut fresh, cancelled).await {
@@ -318,8 +327,6 @@ async fn run_workflow(
         }
         result.settle_transcript = Some(fresh.summary());
     }
-    // The original connection is closed even after a cancelled or uncaptured
-    // settle wait.
     let (observed, identity) = pending.finish(cancelled).await;
     result.original = Some(observed);
     if let Some(identity) = identity
@@ -417,7 +424,7 @@ impl<'a> Report<'a> {
     ) -> Self {
         Self {
             format_version: if matches!(operation, Operation::ConfigurationBackup) {
-                4
+                REPORT_FORMAT
             } else {
                 3
             },
@@ -457,13 +464,6 @@ impl<'a> Report<'a> {
             signal_error,
             cancelled,
         }
-    }
-
-    fn publish(&self, file: &mut File) -> io::Result<()> {
-        serde_json::to_writer_pretty(&mut *file, self)?;
-        file.write_all(b"\n")?;
-        file.flush()?;
-        file.sync_all()
     }
 
     fn failure_lines(&self) -> Vec<String> {
@@ -519,30 +519,24 @@ impl<'a> Report<'a> {
 
     fn print(&self) {
         for failure in self.failure_lines() {
-            output::error(format_args!("{failure}"));
+            aeprintln!("{failure}");
         }
         if let Some(endpoint) = &self.workflow.original_endpoint {
-            output::line(format_args!(
+            aprintln!(
                 "Native Bluetooth: {}, RFCOMM channel {}.",
-                endpoint.address, endpoint.rfcomm_channel
-            ));
+                endpoint.address,
+                endpoint.rfcomm_channel
+            );
         }
         self.print_configuration();
         if let Some(Observation::Cat { evidence }) = &self.workflow.original {
             if let Some(identity) = &evidence.identity {
                 crate::print_identity(&identity.0);
             }
-            if let Some(mode) = &evidence.band_a {
-                output::line(format_args!("Band A mode: {mode}."));
-            }
-            if let Some(mode) = &evidence.band_b {
-                output::line(format_args!("Band B mode: {mode}."));
-            }
-            if let Some(gateway) = evidence.gateway {
-                output::line(format_args!(
-                    "DV Gateway state: {}.",
-                    DvGatewayMode::from(gateway)
-                ));
+            if let Some(status) = &evidence.status {
+                aprintln!("{status}");
+            } else if let Some(gateway) = evidence.gateway {
+                aprintln!("DV Gateway state: {}.", DvGatewayMode::from(gateway));
             }
         }
     }
@@ -553,20 +547,19 @@ impl<'a> Report<'a> {
             ..
         }) = &self.workflow.original
         {
-            output::line(format_args!(
+            aprintln!(
                 "Captured {} acknowledged standard configuration pages.",
                 backup.page_count()
-            ));
+            );
         }
     }
 }
 
-/// Run `operation` against `endpoint` and write the capture directory.
+/// Run `operation` and save its report in a new directory: `output_path`, or
+/// one below `captures/`.
 ///
-/// `output_path` overrides the default capture directory; its parent must
-/// exist and the directory itself must not. Returns an error on a non-macOS
-/// host, and on open, protocol, capture, close or report-publication failure,
-/// each of which is also recorded separately in the report.
+/// Returns an error on a system other than macOS and after every failure. The
+/// report has a field for each kind of failure.
 pub(crate) async fn run(
     endpoint: &Endpoint,
     operation: &Operation,
@@ -578,7 +571,7 @@ pub(crate) async fn run(
         )
         .into());
     }
-    output::check()?;
+    cli_console::check()?;
     let cancelled = Arc::new(AtomicBool::new(false));
     let artifacts = Artifacts::create(
         CaptureKind::NativeBluetooth,
@@ -586,27 +579,17 @@ pub(crate) async fn run(
         Arc::clone(&cancelled),
     )?;
     let fresh = artifacts.reserve_post_exit(Arc::clone(&cancelled))?;
-    File::open(&artifacts.directory)?.sync_all()?;
-    File::open(
-        artifacts
-            .directory
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new(".")),
-    )?
-    .sync_all()?;
     let Artifacts {
         directory,
-        report: mut report_file,
         transcript,
     } = artifacts;
-    output::line(format_args!(
+    aprintln!(
         "Native Bluetooth capture: {}. At most two exact-address opening attempts per phase; no serial fallback, CAT retry or MCP retry.",
         directory.display()
-    ));
-    // Last point where no connection exists yet. After opening starts, an
-    // output failure must not skip the close, the capture sync or the report.
-    output::check()?;
+    );
+    // Once the connection is open, a failed output must not skip the close and the
+    // report.
+    cli_console::check()?;
     let started_at_utc = OffsetDateTime::now_utc().format(&Rfc3339)?;
     let (workflow, signal_error) = crate::mcp::finish_on_interrupt(
         run_workflow(
@@ -631,24 +614,21 @@ pub(crate) async fn run(
         cancelled.load(Ordering::Relaxed),
     );
     let report_path = directory.join("report.json");
-    report.publish(&mut report_file).map_err(|error| {
+    save_report(&report_path, &report).map_err(|error| {
         CommandError(format!(
             "native report publication failed: {error}; retain {}",
             directory.display()
         ))
     })?;
     report.print();
-    output::line(format_args!(
-        "Native Bluetooth report: {}.",
-        report_path.display()
-    ));
+    aprintln!("Native Bluetooth report: {}.", report_path.display());
     if report.workflow.succeeded() && !report.cancelled && report.signal_error.is_none() {
         if matches!(operation, Operation::ConfigurationBackup) {
-            output::line(format_args!(
+            aprintln!(
                 "Standard configuration backup and fresh native CAT verification complete. No settings were written."
-            ));
+            );
         }
-        output::check()?;
+        cli_console::check()?;
         Ok(())
     } else {
         Err(CommandError(format!(

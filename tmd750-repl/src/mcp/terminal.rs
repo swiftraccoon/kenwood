@@ -1,22 +1,23 @@
-//! Reads Terminal settings out of a captured backup.
-//!
-//! Nothing here opens an endpoint or writes a setting.
+//! `mcp terminal`: what a backup says about Reflector TERM Mode.
 
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use kenwood_tmd750::SlotIndex;
+use cli_console::aprintln;
+use kenwood_tmd750::Profile;
 use kenwood_tmd750::memory::{ReflectorTerminalPreflight, TerminalUsbRoute};
 
 use super::snapshot::Snapshot;
-use crate::{AppResult, CommandError, output};
+use crate::AppResult;
 
 mod compare;
 #[cfg(test)]
 #[path = "terminal_tests.rs"]
 mod tests;
 
-/// Terminal subcommand: preflight or compare, both from captured backups.
+/// Check the settings for Reflector TERM Mode in a backup.
+///
+/// Reads files only: it neither turns the mode on nor changes a setting.
 #[derive(Debug, Parser)]
 pub(crate) struct TerminalRequest {
     #[command(subcommand)]
@@ -25,30 +26,39 @@ pub(crate) struct TerminalRequest {
 
 #[derive(Debug, Subcommand)]
 enum TerminalCommand {
-    /// Report the Reflector Terminal settings stored in a captured backup.
+    /// Print the settings of the mode, and what is missing.
+    ///
+    /// The exit code is 0 also when something is missing.
     Preflight(PreflightRequest),
-    /// Compare all captured bytes and annotate candidate Terminal settings.
+    /// Compare every byte of two backups and name the settings of the mode.
+    ///
+    /// Shows what changed when you turned the mode on at the radio. For all other
+    /// settings take `mcp settings compare`. Both backups must come from the same
+    /// model, firmware and radio type.
     Compare(compare::CompareRequest),
 }
 
 #[derive(Debug, Args)]
+#[command(next_line_help = true)]
 struct PreflightRequest {
-    /// Complete successful configuration backup, not a raw image or partial probe.
+    /// The `report.json` of a backup.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
 
-    /// Explicit programmable-memory slot: 0 is PM Off, 1 through 5 are PM 1–5.
-    #[arg(long, value_parser = parse_slot, value_name = "0..5")]
-    slot: SlotIndex,
+    /// Profile to check, pm-off or pm1 to pm5.
+    #[arg(long, value_name = "PROFILE")]
+    profile: Profile,
 
-    /// USB interface the settings are read for; no endpoint is opened.
+    /// USB port that is to carry the D-STAR data; Menu 986 selects it.
     #[arg(long, value_enum)]
     interface: UsbInterface,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum UsbInterface {
+    /// The port of the main unit.
     MainUsb,
+    /// The port of the operation panel.
     PanelUsb,
 }
 
@@ -61,46 +71,30 @@ impl From<UsbInterface> for TerminalUsbRoute {
     }
 }
 
-fn parse_slot(value: &str) -> Result<SlotIndex, String> {
-    let index = value
-        .parse::<u8>()
-        .map_err(|_| "slot must be an integer from 0 through 5".to_owned())?;
-    SlotIndex::new(index).map_err(|error| error.to_string())
-}
-
 fn assess(
     request: &PreflightRequest,
     snapshot: &Snapshot,
 ) -> AppResult<ReflectorTerminalPreflight> {
-    assess_snapshot(snapshot, request.slot, request.interface.into())
+    assess_snapshot(snapshot, request.profile, request.interface.into())
 }
 
 fn assess_snapshot(
     snapshot: &Snapshot,
-    slot: SlotIndex,
+    profile: Profile,
     route: TerminalUsbRoute,
 ) -> AppResult<ReflectorTerminalPreflight> {
-    // Check every required field is covered before handing the image to the
-    // reader; uncovered bytes in that image are padding, not settings.
-    let mut covered_image = None;
-    for field in ReflectorTerminalPreflight::required_fields()? {
-        covered_image = Some(snapshot.image_for(field, Some(slot))?);
-    }
-    let image = covered_image
-        .ok_or_else(|| CommandError("Terminal preflight has no storage descriptors".to_owned()))?;
-    Ok(ReflectorTerminalPreflight::read(image, slot, route)?)
+    let memory = snapshot.configuration();
+    Ok(ReflectorTerminalPreflight::read(memory, profile, route)?)
 }
 
-/// Run the selected Terminal subcommand against its captured backups.
-///
-/// Called before endpoint enumeration; it takes no transport.
+/// Run a command. None of them needs the radio.
 pub(super) fn run(request: &TerminalRequest) -> AppResult<()> {
     match &request.command {
         TerminalCommand::Preflight(request) => {
             let snapshot = Snapshot::load(&request.backup)?;
             let assessment = assess(request, &snapshot)?;
             for line in describe(&snapshot, &assessment)? {
-                output::line(format_args!("{line}"));
+                aprintln!("{line}");
             }
             Ok(())
         }
@@ -122,9 +116,8 @@ fn describe(
             snapshot.identity().radio_type
         ),
         format!(
-            "Requested PM slot: {}; captured active PM slot: {}. Slot 0 means PM Off.",
-            assessment.slot.index(),
-            assessment.captured_active_slot.index()
+            "Profile asked for: {}; profile in use in the backup: {}.",
+            assessment.profile, assessment.active_profile
         ),
         format!(
             "Requested connection: {}; captured gateway route: {}.",
@@ -143,6 +136,11 @@ fn describe(
             "Menu 671 RPT1: {}; Menu 672 RPT2: {}.",
             serde_json::to_string(&assessment.rpt1)?,
             serde_json::to_string(&assessment.rpt2)?
+        ),
+        format!(
+            "Menu 660 Gateway callsign: {}; Menu 661 Gateway repeater server: {}.",
+            serde_json::to_string(&assessment.gateway_callsign)?,
+            serde_json::to_string(&assessment.gateway_repeater_server)?
         ),
     ];
     if assessment.findings.is_empty() {

@@ -1,14 +1,13 @@
-//! Fixed catalog mapping changed addresses to candidate field locations.
-//!
-//! A match names the field whose registry range covers the address; addresses
-//! outside the catalog reach the caller as unclassified changes.
+//! Where the settings that Terminal Mode uses are in memory, so that a changed
+//! byte gets the name of its setting.
 
 use kenwood_schema::{CodecSpec, StringEncoding};
 use kenwood_tmd750::memory::{
-    FieldDescriptor, ReflectorTerminalPreflight, SLOT_TERM, TextSetting, menu_field,
+    FieldDescriptor, ReflectorTerminalPreflight, TextSetting, menu_field,
 };
 use kenwood_tmd750::protocol::mcp::regions;
-use kenwood_tmd750::{Address, Region, SlotIndex};
+use kenwood_tmd750::types::PROFILE_STRIDE;
+use kenwood_tmd750::{Address, Profile, Region};
 use serde::Serialize;
 
 use crate::{AppResult, CommandError};
@@ -31,20 +30,27 @@ const MEMOS: [TextSetting; 6] = [
     TextSetting::DvGatewayMemo6,
 ];
 
-/// One field's location in the generated registry layout.
+/// Where a setting is.
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct FieldLocation {
-    /// Stable public menu or text-setting key, not a generated member name.
+    /// Its key, as `mcp menu` and `mcp text` name it.
     pub(super) key: &'static str,
-    /// Zero-based PM slot; globals have no slot and zero means PM Off.
+    /// Number of the profile that holds the field: 0 for PM Off, 1 to 5 for
+    /// PM1 to PM5, `None` for a field of the whole radio.
     pub(super) slot: Option<u8>,
-    /// Address of the field's first byte.
+    /// Its first address.
     pub(super) start: u32,
-    /// Full encoded width, including text padding.
+    /// Its size in bytes; that of a text includes the padding.
     pub(super) length: usize,
 }
 
 impl FieldLocation {
+    /// The profile that holds the field, `None` for a field of the whole radio.
+    pub(super) fn profile(&self) -> Option<Profile> {
+        self.slot
+            .and_then(|slot| Profile::ALL.get(usize::from(slot)).copied())
+    }
+
     fn end(&self) -> AppResult<u32> {
         self.start
             .checked_add(u32::try_from(self.length)?)
@@ -62,7 +68,7 @@ impl FieldLocation {
     }
 }
 
-/// Every catalogued field across all PM slots, sorted by absolute address.
+/// The settings of all profiles in the order of their addresses.
 #[derive(Debug)]
 pub(super) struct Catalog {
     fields: Vec<FieldLocation>,
@@ -78,13 +84,11 @@ enum Shape {
 struct Specification {
     key: &'static str,
     shape: Shape,
-    per_slot: bool,
+    per_profile: bool,
 }
 
 impl Catalog {
-    /// Build the catalog from the registry, checking its ranges do not overlap.
-    ///
-    /// Reads no capture.
+    /// Look the settings up in the library, and check that no two overlap.
     pub(super) fn new() -> AppResult<Self> {
         let mut catalog = Self { fields: Vec::new() };
         for descriptor in ReflectorTerminalPreflight::required_fields()? {
@@ -99,7 +103,7 @@ impl Catalog {
                 Specification {
                     key: setting.key(),
                     shape: Shape::Text(4),
-                    per_slot: true,
+                    per_profile: true,
                 },
                 &field.descriptor,
             )?;
@@ -107,7 +111,7 @@ impl Catalog {
         catalog.validate()
     }
 
-    /// The catalogued field covering `address`, or `None` when it is unclassified.
+    /// The setting that `address` belongs to.
     pub(super) fn classify(&self, address: Address) -> Option<&FieldLocation> {
         self.fields.iter().find(|field| field.contains(address))
     }
@@ -117,11 +121,8 @@ impl Catalog {
         specification: Specification,
         descriptor: &FieldDescriptor,
     ) -> AppResult<()> {
-        let scope_matches = if specification.per_slot {
-            descriptor.terms == [SLOT_TERM]
-        } else {
-            descriptor.terms.is_empty()
-        };
+        let scope_matches =
+            descriptor.stride == specification.per_profile.then_some(PROFILE_STRIDE);
         let shape_matches = match (specification.shape, descriptor.codec.spec()) {
             (Shape::Byte, CodecSpec::Byte { .. }) => true,
             (
@@ -140,9 +141,9 @@ impl Catalog {
                 specification.key
             ))));
         }
-        if specification.per_slot {
-            for slot in SlotIndex::all() {
-                self.append_location(specification.key, descriptor, Some(slot))?;
+        if specification.per_profile {
+            for profile in Profile::ALL {
+                self.append_location(specification.key, descriptor, Some(profile))?;
             }
         } else {
             self.append_location(specification.key, descriptor, None)?;
@@ -154,12 +155,12 @@ impl Catalog {
         &mut self,
         key: &'static str,
         descriptor: &FieldDescriptor,
-        slot: Option<SlotIndex>,
+        profile: Option<Profile>,
     ) -> AppResult<()> {
         self.fields.push(FieldLocation {
             key,
-            slot: slot.map(SlotIndex::index),
-            start: descriptor.address(slot)?.as_u32(),
+            slot: profile.map(Profile::index),
+            start: descriptor.address(profile)?.as_u32(),
             length: descriptor.codec.encoded_len(),
         });
         Ok(())
@@ -190,7 +191,7 @@ impl Catalog {
 }
 
 fn preflight_specification(descriptor: &FieldDescriptor) -> AppResult<Specification> {
-    let (key, shape, per_slot) = match descriptor.name {
+    let (key, shape, per_profile) = match descriptor.name {
         "format.Version" => ("image-format", Shape::Byte, false),
         "pm.PmSelect" => ("active-pm", Shape::Byte, false),
         "radio.UsbFunction" => ("menu-980-usb-function", Shape::Byte, true),
@@ -200,13 +201,15 @@ fn preflight_specification(descriptor: &FieldDescriptor) -> AppResult<Specificat
         "dv.SelectTerminalMode" => ("menu-670-terminal-type", Shape::Byte, true),
         "dv.RPT1DvGateway" => ("menu-671-rpt1", Shape::Text(8), true),
         "dv.RPT2DvGateway" => ("menu-672-rpt2", Shape::Text(8), true),
+        "dv.GatewayCallsign" => ("menu-660-gateway-callsign", Shape::Text(8), true),
+        "dv.GatewayRepeaterServer" => ("menu-661-gateway-repeater-server", Shape::Text(64), true),
         _ => {
             for setting in CALLSIGNS {
                 if setting.metadata()?.field_name == descriptor.name {
                     return Ok(Specification {
                         key: setting.key(),
                         shape: Shape::Text(8),
-                        per_slot: true,
+                        per_profile: true,
                     });
                 }
             }
@@ -218,7 +221,7 @@ fn preflight_specification(descriptor: &FieldDescriptor) -> AppResult<Specificat
     Ok(Specification {
         key,
         shape,
-        per_slot,
+        per_profile,
     })
 }
 
@@ -226,21 +229,20 @@ fn preflight_specification(descriptor: &FieldDescriptor) -> AppResult<Specificat
 mod tests {
     use super::*;
     use kenwood_schema::FieldCodec;
-    use kenwood_tmd750::memory::Term;
 
     type TestResult = AppResult<()>;
 
     #[test]
-    fn catalog_has_two_globals_and_nineteen_fields_in_each_pm_slot() -> TestResult {
+    fn catalog_has_two_globals_and_twenty_one_fields_in_each_pm_slot() -> TestResult {
         let catalog = Catalog::new()?;
-        assert_eq!(catalog.fields.len(), 116, "finite field count changed");
+        assert_eq!(catalog.fields.len(), 128, "finite field count changed");
         assert_eq!(
             catalog
                 .fields
                 .iter()
                 .map(|field| field.length)
                 .sum::<usize>(),
-            560,
+            992,
             "candidate ranges must cover complete fields, including padding"
         );
         assert_eq!(
@@ -252,15 +254,15 @@ mod tests {
             2,
             "global format and active PM must not be duplicated for every slot"
         );
-        for slot in SlotIndex::all() {
+        for profile in Profile::ALL {
             assert_eq!(
                 catalog
                     .fields
                     .iter()
-                    .filter(|field| field.slot == Some(slot.index()))
+                    .filter(|field| field.slot == Some(profile.index()))
                     .count(),
-                19,
-                "every slot must include all six callsign and memo pairs"
+                21,
+                "every slot must include all Terminal fields and six memo pairs"
             );
         }
         Ok(())
@@ -309,6 +311,15 @@ mod tests {
             (331_792, "dv-gateway-memo-1", Some(0), 4),
             (331_852 + 5 * 8192, "dv-gateway-memo-6", Some(5), 4),
             (331_864 + 5 * 8192, "menu-672-rpt2", Some(5), 8),
+            (333_889, "menu-660-gateway-callsign", Some(0), 8),
+            (333_897, "menu-661-gateway-repeater-server", Some(0), 64),
+            (333_889 + 5 * 8192, "menu-660-gateway-callsign", Some(5), 8),
+            (
+                333_897 + 5 * 8192,
+                "menu-661-gateway-repeater-server",
+                Some(5),
+                64,
+            ),
         ] {
             let field = catalog
                 .classify(Address::new(address)?)
@@ -334,12 +345,15 @@ mod tests {
             );
         }
         for descriptor in descriptors {
-            for slot in SlotIndex::all() {
-                let address = descriptor.address(Some(slot))?;
+            for profile in Profile::ALL {
+                let address = descriptor.address(Some(profile))?;
                 let field = catalog.classify(address).ok_or("descriptor unclassified")?;
                 assert_eq!(field.start, address.as_u32());
                 assert_eq!(field.length, descriptor.codec.encoded_len());
-                assert_eq!(field.slot, descriptor.is_per_slot().then_some(slot.index()));
+                assert_eq!(
+                    field.slot,
+                    descriptor.is_per_profile().then_some(profile.index())
+                );
             }
         }
         Ok(())
@@ -379,7 +393,7 @@ mod tests {
         let byte = Specification {
             key: "test-scalar",
             shape: Shape::Byte,
-            per_slot: false,
+            per_profile: false,
         };
         for codec in [
             FieldCodec::new(CodecSpec::BitBool { mask: 1 })?,
@@ -394,7 +408,7 @@ mod tests {
         let text = Specification {
             key: "test-text",
             shape: Shape::Text(4),
-            per_slot: false,
+            per_profile: false,
         };
         for (len, encoding, padding) in [
             (8, StringEncoding::Utf8, 0),
@@ -415,42 +429,24 @@ mod tests {
                 "text storage shape must match exactly"
             );
         }
-        let slotted = Specification {
-            per_slot: true,
+        let codec = FieldCodec::new(CodecSpec::Byte { min: 0, max: 255 })?;
+        let of_each_profile = Specification {
+            per_profile: true,
             ..byte
         };
-        for terms in [
-            &[][..],
-            &[Term {
-                dimension: "pm_slot",
-                stride: 4096,
-            }][..],
-            &[Term {
-                dimension: "other",
-                stride: 8192,
-            }][..],
-            &[SLOT_TERM, SLOT_TERM][..],
+        for descriptor in [
+            FieldDescriptor::new("fixture", 10, codec),
+            FieldDescriptor::per_profile("fixture", 10, 4096, codec),
         ] {
-            let descriptor = FieldDescriptor::with_terms(
-                "fixture",
-                10,
-                terms,
-                FieldCodec::new(CodecSpec::Byte { min: 0, max: 255 })?,
-            );
             assert!(
-                catalog.append(slotted, &descriptor).is_err(),
-                "slot term must match exactly once"
+                catalog.append(of_each_profile, &descriptor).is_err(),
+                "a value of each profile stands one menu block further for each"
             );
         }
-        let descriptor = FieldDescriptor::with_terms(
-            "fixture",
-            10,
-            &[SLOT_TERM],
-            FieldCodec::new(CodecSpec::Byte { min: 0, max: 255 })?,
-        );
+        let descriptor = FieldDescriptor::per_profile("fixture", 10, PROFILE_STRIDE, codec);
         assert!(
             catalog.append(byte, &descriptor).is_err(),
-            "global field cannot acquire a slot term"
+            "a value of the whole radio has one address"
         );
         assert!(
             catalog.fields.is_empty(),

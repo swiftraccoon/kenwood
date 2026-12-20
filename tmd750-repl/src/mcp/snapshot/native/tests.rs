@@ -1,10 +1,11 @@
-//! Tests for decoding format-3 and format-4 native backup reports and for
-//! their rejection by `Snapshot::load_for_usb_write`.
+//! Tests for decoding native backup reports and for their rejection by
+//! `Snapshot::load_for_usb_write`.
 
 use serde_json::{Value, json};
 
 use super::super::{Provenance, Snapshot, read_document};
 use crate::AppResult;
+use crate::mcp::backup::REPORT_FORMAT;
 
 type TestResult = AppResult<()>;
 
@@ -30,13 +31,14 @@ fn fixture() -> AppResult<Value> {
     let endpoint = json!({"address":"01-23-45-67-89-AB","rfcomm_channel":11});
     let identity = backup.get("identity").ok_or("identity missing")?.clone();
     Ok(json!({
-        "format_version":3,"operation":{"kind":"configuration_backup"},
+        "format_version":REPORT_FORMAT,"operation":{"kind":"configuration_backup"},
         "transport":"native_bluetooth","requested_address":"01-23-45-67-89-AB",
         "helper_executable":null,"service":"serial_port_0x1101",
         "post_exit_service":"fixed_previously_opened_channel",
         "maximum_original_open_attempts":2,"maximum_post_exit_open_attempts":2,
-        "post_exit_settle_milliseconds":5000,"open_retry_delay_milliseconds":1000,
-        "open_budget_milliseconds":25000,"cat_exchange_timeout_milliseconds":1500,
+        "post_exit_settle_milliseconds":5000,"post_exit_reply_bound_milliseconds":30000,
+        "open_retry_delay_milliseconds":1000,"open_budget_milliseconds":25000,
+        "first_reply_timeout_milliseconds":10000,"cat_exchange_timeout_milliseconds":1500,
         "close_budget_milliseconds":2000,
         "identity_assurance":"exact_bluetooth_address_and_cat_tuple_not_physical_unit_continuity",
         "started_at_utc":"2026-01-01T00:00:00Z","finished_at_utc":"2026-01-01T00:01:00Z",
@@ -77,58 +79,6 @@ fn remove(document: &mut Value, path: &str) -> TestResult {
 
 fn load(document: &Value) -> AppResult<Snapshot> {
     read_document(serde_json::to_vec(document)?.as_slice())?.into_snapshot()
-}
-
-/// The fixture as a report of `format` carrying `exit_bound` as its post-exit
-/// reply bound and `first_reply` as its first-reply deadline.
-fn with_reply_deadlines(format: u8, exit_bound: Value, first_reply: Value) -> AppResult<Value> {
-    let mut document = fixture()?;
-    replace(&mut document, "/format_version", json!(format))?;
-    let fields = document.as_object_mut().ok_or("fixture is not an object")?;
-    let _previous = fields.insert("post_exit_reply_bound_milliseconds".to_owned(), exit_bound);
-    let _previous = fields.insert("first_reply_timeout_milliseconds".to_owned(), first_reply);
-    Ok(document)
-}
-
-#[test]
-fn format_four_requires_both_reply_deadlines_and_format_three_has_neither() -> TestResult {
-    let snapshot = load(&with_reply_deadlines(4, json!(30_000), json!(10_000))?)?;
-    assert_eq!(snapshot.identity().firmware.as_str(), "1.02");
-    for (exit_bound, first_reply) in [
-        (json!(29_999), json!(10_000)),
-        (json!(30_001), json!(10_000)),
-        (Value::Null, json!(10_000)),
-        (json!(30_000), json!(9_999)),
-        (json!(30_000), json!(10_001)),
-        (json!(30_000), Value::Null),
-    ] {
-        assert!(
-            load(&with_reply_deadlines(
-                4,
-                exit_bound.clone(),
-                first_reply.clone()
-            )?)
-            .is_err(),
-            "admitted format 4 with exit bound {exit_bound} and first reply {first_reply}"
-        );
-    }
-    for (exit_bound, first_reply) in [
-        (json!(30_000), json!(10_000)),
-        (json!(30_000), Value::Null),
-        (Value::Null, json!(10_000)),
-    ] {
-        assert!(
-            load(&with_reply_deadlines(
-                3,
-                exit_bound.clone(),
-                first_reply.clone()
-            )?)
-            .is_err(),
-            "admitted format 3 with exit bound {exit_bound} and first reply {first_reply}"
-        );
-    }
-    let _format_three = load(&fixture()?)?;
-    Ok(())
 }
 
 #[test]
@@ -191,7 +141,7 @@ fn duplicate_source_and_nested_fields_retain_specific_rejection() -> TestResult 
     let object = encoded.strip_prefix('{').ok_or("fixture object missing")?;
     for (field, value) in [
         ("transport", "\"native_bluetooth\""),
-        ("format_version", "3"),
+        ("format_version", "4"),
     ] {
         let duplicate = format!("{{\"{field}\":{value},{object}");
         let error = read_document(duplicate.as_bytes())
@@ -236,11 +186,12 @@ fn native_snapshot_preserves_bytes_and_cannot_supply_usb_write_provenance() -> T
             if address.as_str() == "01-23-45-67-89-AB" && channel.get() == 11
     ));
     assert_eq!(
-        snapshot.captured_bytes(kenwood_tmd750::Region::new(8, 48)?)?,
+        snapshot
+            .configuration()
+            .bytes(kenwood_tmd750::Region::new(8, 48)?)?,
         [0x42; 40]
     );
-    assert!(snapshot.menu_snapshot().is_ok());
-    assert!(snapshot.standard_configuration().is_ok());
+    assert!(snapshot.configuration().is_standard());
     let error = Snapshot::load_for_usb_write(&path)
         .err()
         .ok_or("native evidence incorrectly authorized a USB write source")?;
@@ -283,8 +234,8 @@ fn native_writes_load_only_native_backups_and_learn_their_address() -> TestResul
 fn native_format_and_lifecycle_policy_are_not_guessed() -> TestResult {
     let source = fixture()?;
     for (path, value) in [
-        ("/format_version", json!(2)),
-        ("/format_version", json!(4)),
+        ("/format_version", json!(REPORT_FORMAT - 1)),
+        ("/format_version", json!(REPORT_FORMAT + 1)),
         ("/operation/kind", json!("fixed_mcp")),
         ("/transport", json!("usb")),
         ("/service", json!("fixed_channel")),
@@ -292,6 +243,10 @@ fn native_format_and_lifecycle_policy_are_not_guessed() -> TestResult {
         ("/maximum_original_open_attempts", json!(3)),
         ("/maximum_post_exit_open_attempts", json!(1)),
         ("/post_exit_settle_milliseconds", json!(2000)),
+        ("/post_exit_reply_bound_milliseconds", json!(29_999)),
+        ("/post_exit_reply_bound_milliseconds", json!(30_001)),
+        ("/first_reply_timeout_milliseconds", json!(9_999)),
+        ("/first_reply_timeout_milliseconds", json!(10_001)),
         ("/open_retry_delay_milliseconds", json!(0)),
         ("/open_budget_milliseconds", json!(25001)),
         ("/cat_exchange_timeout_milliseconds", json!(1501)),
@@ -610,7 +565,7 @@ fn duplicate_fields_and_absent_native_policy_are_not_silently_normalized() -> Te
     let source = fixture()?;
     let encoded = serde_json::to_string(&source)?;
     let duplicate = format!(
-        "{{\"format_version\":3,{}",
+        "{{\"format_version\":4,{}",
         encoded.strip_prefix('{').ok_or("fixture object missing")?
     );
     assert!(
@@ -626,8 +581,10 @@ fn duplicate_fields_and_absent_native_policy_are_not_silently_normalized() -> Te
         "maximum_original_open_attempts",
         "maximum_post_exit_open_attempts",
         "post_exit_settle_milliseconds",
+        "post_exit_reply_bound_milliseconds",
         "open_retry_delay_milliseconds",
         "open_budget_milliseconds",
+        "first_reply_timeout_milliseconds",
         "cat_exchange_timeout_milliseconds",
         "close_budget_milliseconds",
         "identity_assurance",

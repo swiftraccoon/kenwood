@@ -1,21 +1,32 @@
-//! Captured diagnostic queries, optionally with guarded Terminal entry.
+//! `dstar probe`: finds out whether one USB port of the radio takes CAT
+//! commands or is the D-STAR modem, which speaks the MMDVM protocol.
 //!
-//! A normal CAT reply stops protocol fallback. Only a completely silent initial
-//! `ID` timeout after its completed write admits MMDVM binary queries on that
-//! same handle. This workflow never instantiates a modem runtime and never
-//! opens a network connection. With `--manage-terminal`, entry and restoration
-//! run over a second, independently selected USB control endpoint; the
-//! diagnostic connection itself never sends a mode-escape command.
+//! 1. `ID`, `FV` and `TY` go out as on any CAT connection. After their replies
+//!    `GW` follows, and the identity and the DV Gateway mode are the result.
+//! 2. Only when the whole `ID` was written and not one byte came back in time,
+//!    `GET_VERSION` goes out on the same connection, and after a reply of MMDVM
+//!    protocol 1 or 2 one `GET_STATUS`. Any other failure ends the probe.
+//! 3. The connection is closed, then the report is saved.
+//!
+//! On firmware 1.02 in Reflector Terminal Mode the modem answers with protocol
+//! 1, the description `TM-D750 RTM1.00` and a status in D-STAR mode. The
+//! replies do not tell which Terminal Mode is on, for reflectors or for
+//! repeaters (Menu 670), nor which radio answered. They do not name their
+//! request either, so a status can be older than the probe.
+//!
+//! [`managed`] turns Terminal Mode on before the probe and restores it
+//! afterwards, over the radio's other USB port.
 
 use std::fs::File;
 use std::future::Future;
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::Parser;
+use cli_console::aprintln;
 use kenwood_tmd750::transport::{DEFAULT_BAUD, SerialCandidate, SerialTransport, open_serial};
 use kenwood_tmd750::{Error as RadioError, Radio};
 use kenwood_transport::{Transport, TransportError};
@@ -24,8 +35,10 @@ use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::capture::{Artifacts, CaptureKind, CaptureTransport, Event, Failure, Recorder};
-use crate::{AppResult, CommandError, output};
+use crate::capture::{
+    Artifacts, CaptureKind, CaptureTransport, Event, Failure, Recorder, save_report,
+};
+use crate::{AppResult, CommandError};
 use report::{Endpoint, Outcome, Report, Stage, WorkflowResult};
 
 mod managed;
@@ -33,14 +46,14 @@ mod report;
 #[cfg(test)]
 mod tests;
 
-/// Timeouts applied to one probe run.
+/// The times that a probe waits.
 #[derive(Clone, Copy, Debug, Serialize)]
 struct Limits {
-    /// Deadline for each individual CAT line exchange.
+    /// For each write of a CAT command, and again for its reply.
     cat_io_step: Duration,
-    /// Single absolute budget covering the `GET_VERSION` and `GET_STATUS` pair.
+    /// For `GET_VERSION`, `GET_STATUS` and their replies together.
     binary_total: Duration,
-    /// Budget for the one explicit close.
+    /// For the connection to close.
     close: Duration,
 }
 
@@ -52,46 +65,57 @@ impl Limits {
     };
 }
 
-/// Arguments parsed before any endpoint enumeration or connection opening.
+/// Ask the radio's D-STAR modem for its version and status; no modem setup.
+///
+/// Name the port with `--port` in front of `dstar`. It is the modem while DV
+/// Gateway Mode is Terminal Mode (Menu 650) and Menu 986 selects this port.
+/// When the port takes commands instead, the result is the radio's identity and
+/// its DV Gateway mode. The exit code is 0 in both cases.
+///
+/// Without `--manage-terminal` the command changes no setting.
 #[derive(Debug, Parser)]
 #[command(name = "dstar probe", color = clap::ColorChoice::Never)]
-#[command(about = "Capture CAT or bounded MMDVM version/status queries; no modem setup")]
 pub(crate) struct Request {
-    /// New private capture directory; its parent must exist. Never overwrite.
+    /// New directory for the report and the transcripts [default: a new one below
+    /// ./captures].
     #[arg(long, value_name = "NEW_DIRECTORY")]
     output: Option<PathBuf>,
 
-    /// Required acknowledgement that the radio's current route is known.
+    /// Confirm that you checked the menus above; required.
     ///
-    /// Without --manage-terminal the probe changes no radio setting. Probe
-    /// bytes on a DV or DR route can key the transmitter; check the route first.
+    /// On a port that Menu 985 selects for DV and DR data, the bytes of the probe
+    /// can make the radio transmit.
     #[arg(long)]
     approve_live_test: bool,
 
-    /// Enter Reflector Terminal for this diagnostic, then restore prior settings.
+    /// Turn Terminal Mode on for the probe and restore the settings afterwards.
     ///
-    /// Requires a complete backup and an independent USB control interface.
-    /// Routing, active PM, callsigns, and repeater settings are never changed.
+    /// Needs both USB ports of the radio: `--port` is the one that Menu 986
+    /// selects, `--control-port` the other. Changes Menu 650 to Terminal Mode and
+    /// Menu 670 to Reflector TERM Mode, nothing else. Ctrl-C ends the probe and
+    /// still restores both. When the program is killed they stay changed;
+    /// `terminal-journal.jsonl` in the output directory then holds the memory pages
+    /// as they were. Works on macOS and Linux. Not yet tried on a radio from end to
+    /// end.
     #[arg(long, requires_all = ["control_port", "backup"])]
     manage_terminal: bool,
 
-    /// Exact enumerated USB control endpoint, distinct from the modem --port.
+    /// The other USB port of the radio, which takes commands during the probe.
     #[arg(long, value_name = "CONTROL_PORT", requires = "manage_terminal")]
     control_port: Option<String>,
 
-    /// Successful backup report whose pages are compared before each write.
+    /// Report of a new backup. If the radio has changed since, nothing is written.
     #[arg(long, value_name = "REPORT_JSON", requires = "manage_terminal")]
     backup: Option<PathBuf>,
 }
 
 impl Request {
-    /// Validate the probe arguments against the selected endpoint and baud rate.
+    /// Check the options and return the path of the port to probe.
     ///
-    /// Returns the endpoint path on success, and `CommandError` when
-    /// `--approve-live-test` is absent, when `baud` is not `DEFAULT_BAUD` (no
-    /// baud fallback is tried), or when `path` is `None` or empty. With
-    /// `--manage-terminal`, `--control-port` must also be nonempty and
-    /// different from `path`, and `--backup` must be nonempty.
+    /// Returns `CommandError` without `--approve-live-test`, when `baud` is not
+    /// `DEFAULT_BAUD`, and when `path` is `None` or empty. With
+    /// `--manage-terminal`, also when `--control-port` is empty or equal to `path`,
+    /// or `--backup` is empty.
     pub(crate) fn validate<'a>(
         &self,
         path: Option<&'a str>,
@@ -128,7 +152,7 @@ impl Request {
     }
 }
 
-/// Recognize this startup command without changing path or argument case.
+/// Whether the words of the command line are `dstar probe`, in any letter case.
 pub(crate) fn matches_arguments(arguments: &[String]) -> bool {
     arguments.first().is_some_and(|word| {
         word.eq_ignore_ascii_case("dstar") || word.eq_ignore_ascii_case("d-star")
@@ -137,14 +161,17 @@ pub(crate) fn matches_arguments(arguments: &[String]) -> bool {
         .is_some_and(|word| word.eq_ignore_ascii_case("probe"))
 }
 
-/// Preserve the original argument boundaries, including paths containing spaces.
+/// Parse the words after `dstar probe`. A path can contain spaces.
 pub(crate) fn parse(arguments: &[String]) -> Result<Request, clap::Error> {
     Request::try_parse_from(
         std::iter::once("dstar probe").chain(arguments.iter().skip(2).map(String::as_str)),
     )
 }
 
-/// Select only the exact enumerated path; aliases and conflicting metadata fail.
+/// The TM-D750 port with this path.
+///
+/// Returns `CommandError` when no port or more than one has the path, and when
+/// it is not a TM-D750.
 pub(crate) fn select_endpoint(
     path: &str,
     candidates: Vec<SerialCandidate>,
@@ -161,22 +188,17 @@ pub(crate) fn select_endpoint(
     }
 }
 
-/// Opens the one selected endpoint and yields its transport.
+/// Opens the port to probe.
 trait Backend {
     type Connection: Transport;
 
     fn open(&mut self, endpoint: &SerialCandidate) -> Result<Self::Connection, TransportError>;
 }
 
-/// Writing the diagnostic report to its file failed.
-///
-/// Raised after the radio observations are complete; it never discards them.
+/// Saving the report failed; the transcripts are complete.
 #[derive(Debug, thiserror::Error)]
-#[error("diagnostic report publication failed at {path}: {source}")]
-struct PublicationError {
-    path: PathBuf,
-    source: io::Error,
-}
+#[error("diagnostic report publication failed: {0}")]
+struct PublicationError(#[source] io::Error);
 
 struct SystemBackend;
 
@@ -188,10 +210,11 @@ impl Backend for SystemBackend {
     }
 }
 
-/// Run the diagnostic on `endpoint` and publish its report.
+/// Probe `endpoint` and save the report.
 ///
-/// Returns an error when the report cannot be written, or when the run ended
-/// without a complete observation; the capture directory is kept either way.
+/// Returns an error when the report cannot be saved, and when the probe was
+/// cancelled or got no complete answer. The capture directory stays in each
+/// case.
 pub(crate) async fn run(endpoint: &SerialCandidate, request: &Request) -> AppResult<()> {
     let _path = request.validate(Some(&endpoint.path), DEFAULT_BAUD)?;
     if request.manage_terminal {
@@ -200,20 +223,14 @@ pub(crate) async fn run(endpoint: &SerialCandidate, request: &Request) -> AppRes
     let cancelled = Arc::new(AtomicBool::new(false));
     let Artifacts {
         directory,
-        report: mut report_file,
         transcript,
     } = Artifacts::create(
         CaptureKind::DstarProbe,
         request.output.as_deref(),
         Arc::clone(&cancelled),
     )?;
-    output::line(format_args!(
-        "D-STAR diagnostic capture: {}.",
-        directory.display()
-    ));
-    output::line(format_args!(
-        "Diagnostic queries only. Ctrl-C finishes the current bounded phase, then closes."
-    ));
+    aprintln!("D-STAR diagnostic capture: {}.", directory.display());
+    aprintln!("Diagnostic queries only. Ctrl-C finishes the current bounded phase, then closes.");
     let started_at_utc = OffsetDateTime::now_utc().format(&Rfc3339)?;
     let (result, signal_error) = finish_on_interrupt(
         run_workflow(
@@ -240,15 +257,9 @@ pub(crate) async fn run(endpoint: &SerialCandidate, request: &Request) -> AppRes
         cancelled: cancelled.load(Ordering::Relaxed),
     };
     let path = directory.join("report.json");
-    publish_report(&mut report_file, &report).map_err(|source| PublicationError {
-        path: path.clone(),
-        source,
-    })?;
+    save_report(&path, &report).map_err(PublicationError)?;
     report.print();
-    output::line(format_args!(
-        "D-STAR diagnostic report: {}.",
-        path.display()
-    ));
+    aprintln!("D-STAR diagnostic report: {}.", path.display());
     if report.succeeded() {
         Ok(())
     } else {
@@ -259,18 +270,10 @@ pub(crate) async fn run(endpoint: &SerialCandidate, request: &Request) -> AppRes
     }
 }
 
-/// Write the report as JSON, then flush and `sync_all` its file.
-fn publish_report(file: &mut File, report: &Report) -> io::Result<()> {
-    serde_json::to_writer_pretty(&mut *file, report)?;
-    file.write_all(b"\n")?;
-    file.flush()?;
-    file.sync_all()
-}
-
-/// Await `workflow`, setting `cancelled` if `signal` completes first.
+/// Run `workflow` to its end, and set `cancelled` when `signal` comes first.
 ///
-/// `workflow` is always awaited to completion; only `signal` is dropped. Any
-/// signal-listener error is returned alongside the workflow output.
+/// The workflow finishes the query under way and starts no other one. An error
+/// of the signal listener is returned beside its result.
 async fn finish_on_interrupt<F, S>(
     workflow: F,
     signal: S,
@@ -286,19 +289,19 @@ where
         biased;
         result = &mut signal => {
             cancelled.store(true, Ordering::Relaxed);
-            output::line(format_args!(
+            aprintln!(
                 "Stopping diagnostic; finishing the current bounded phase before closing."
-            ));
+            );
             (workflow.await, result.err().as_ref().map(|error| Failure::from_error(error)))
         }
         result = &mut workflow => (result, None),
     }
 }
 
-/// Open the endpoint, observe it, then close it once within `limits.close`.
+/// Open the port, send the queries and close it once within `limits.close`.
 ///
-/// Open, protocol, capture and close failures are recorded as separate fields
-/// of the returned `WorkflowResult`; the connection is closed in every path.
+/// The connection is closed after every outcome. A failure to close or to write
+/// the transcript stands beside the outcome in the result.
 async fn run_workflow(
     backend: &mut impl Backend,
     endpoint: &SerialCandidate,
@@ -336,7 +339,7 @@ async fn run_workflow(
         Ok(Err(error)) => Some(Failure::from_error(&error)),
         Err(error) => Some(Failure::from_error(&error)),
     };
-    // Consuming the wrapper drops the connection before the summary is taken.
+    // This drops the connection before the summary is taken.
     finish_capture(transport.into_recorder(), outcome, close_error)
 }
 
@@ -358,11 +361,7 @@ fn finish_capture(
     }
 }
 
-/// Query CAT on the borrowed connection, falling back to MMDVM on silence.
-///
-/// A successful `ID` is followed by the Gateway query. A completed `ID` write
-/// with no received bytes and an `ID` timeout instead admits `GET_VERSION` and
-/// `GET_STATUS` within `limits.binary_total` on the same connection.
+/// Send the queries that the module describes.
 async fn observe<T: Transport>(
     transport: &mut CaptureTransport<T, File>,
     cancelled: &AtomicBool,
@@ -442,7 +441,7 @@ async fn observe<T: Transport>(
     }
 }
 
-/// A `Transport` over a mutable borrow, so `Radio` need not take ownership.
+/// A borrowed transport, which a `Radio` can own.
 struct Borrowed<'a, T>(&'a mut T);
 
 impl<T: Transport> Transport for Borrowed<'_, T> {

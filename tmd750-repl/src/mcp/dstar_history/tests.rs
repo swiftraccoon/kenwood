@@ -2,15 +2,12 @@
 //! positions print, the source options, and the coverage error of a standard
 //! backup.
 
-use std::fs::File;
 use std::path::Path;
 
-use kenwood_tmd750::RadioConfig;
-use kenwood_tmd750::file::{ConfigHeader, STARTUP_SCREEN_START};
-use kenwood_tmd750::memory::rx_history::{
-    RX_HISTORY_ADDRESS, RX_HISTORY_RECORD_SIZE, RX_POSITION_ADDRESS, RX_POSITION_RECORD_SIZE,
-};
-use kenwood_tmd750::types::{FirmwareIdentity, RadioType};
+use kenwood_tmd750::Identity;
+use kenwood_tmd750::file::{D750File, D750Header, D750Layout};
+use kenwood_tmd750::memory::rx_history::{RX_HISTORY_RECORD_SIZE, RX_POSITION_RECORD_SIZE};
+use kenwood_tmd750::types::{FirmwareIdentity, RadioModel, RadioType};
 
 use super::*;
 
@@ -44,6 +41,17 @@ fn hex(text: &str) -> Result<Vec<u8>, TestError> {
         .collect()
 }
 
+/// A `.d750` file of the radio with the memory `image`.
+fn file(image: Vec<u8>) -> Result<Vec<u8>, TestError> {
+    let identity = Identity {
+        model: RadioModel::TmD750,
+        firmware: FirmwareIdentity::new("1.02")?,
+        radio_type: RadioType::new("K,2,1")?,
+    };
+    let header = D750Header::new(D750Layout::Radio, &identity)?;
+    Ok(D750File::new(header, image)?.to_bytes())
+}
+
 /// A radio-layout `.d750` in `directory` whose history holds `records` at
 /// their slots and the empty-slot form in every other slot, and whose
 /// position table holds `positions` at their slots and the no-position form
@@ -53,11 +61,10 @@ fn d750(
     records: &[(usize, Vec<u8>)],
     positions: &[(usize, Vec<u8>)],
 ) -> Result<PathBuf, TestError> {
-    let mut image = vec![0xFF; STARTUP_SCREEN_START];
+    let mut image = vec![0xFF; D750Layout::Radio.image_size()];
     let empty = hex(EMPTY)?;
     let no_position = hex(NO_POSITION)?;
-    let history = usize::try_from(RX_HISTORY_ADDRESS)?;
-    let table = usize::try_from(RX_POSITION_ADDRESS)?;
+    let (history, table) = (0x2_0000, 0x2_3400);
     let at = |stored: &[(usize, Vec<u8>)], slot: usize| {
         stored
             .iter()
@@ -79,10 +86,8 @@ fn d750(
                 .copy_from_slice(&at(positions, slot).unwrap_or_else(|| no_position.clone()));
         }
     }
-    let header =
-        ConfigHeader::for_radio_export(&RadioType::new("K,2,1")?, &FirmwareIdentity::new("1.02")?)?;
     let path = directory.join("radio.d750");
-    std::fs::write(&path, RadioConfig::new(header, image)?.to_bytes())?;
+    std::fs::write(&path, file(image)?)?;
     Ok(path)
 }
 
@@ -180,13 +185,26 @@ fn a_malformed_record_is_refused_with_its_slot() -> TestResult {
 }
 
 #[test]
+fn a_file_without_the_history_is_refused() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    for fill in [0xFF, 0x00] {
+        let path = directory.path().join(format!("{fill}.d750"));
+        std::fs::write(&path, file(vec![fill; D750Layout::Radio.image_size()])?)?;
+        let refused = run(&parse(&["list", "--file", &path.to_string_lossy()])?);
+        assert!(
+            matches!(&refused, Err(error) if error.to_string().contains("Menu 800 wrote")),
+            "{:?}",
+            refused.err().map(|error| error.to_string())
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_standard_backup_reports_the_uncovered_history() -> TestResult {
     let directory = tempfile::tempdir()?;
     let backup = directory.path().join("report.json");
-    serde_json::to_writer(
-        File::create_new(&backup)?,
-        &crate::mcp::snapshot::tests::fixture(),
-    )?;
+    crate::mcp::snapshot::tests::write_new(&backup, &crate::mcp::snapshot::tests::fixture())?;
     let refused = run(&parse(&["list", "--backup", &backup.to_string_lossy()])?);
     assert!(
         matches!(

@@ -1,12 +1,12 @@
-//! Append-only, fsynced JSON-lines record of one text update.
+//! The journal of `mcp text set`, a file of JSON lines.
 //!
-//! Holds the update scope, the source backup path and the original page bytes
-//! needed to restore the text by hand. The first append or synchronization
-//! failure blocks every later append, including the success marker.
+//! It has the page as it was, with which the text can be restored by hand.
+//! Every record is on the disk before the program goes on, and after a failure
+//! no other record follows.
 
 use std::fs::File;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -26,7 +26,6 @@ mod my1_tests;
 #[path = "journal_tests.rs"]
 mod tests;
 
-#[cfg(unix)]
 const FILENAME: &str = "update-journal.jsonl";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,15 +69,10 @@ impl StickyError {
     }
 }
 
-/// One journal file, written through the recorder the session captures use.
-///
-/// The scope and the original recovery bytes never change after `prepare`. A
-/// failed append, synchronization or consistency check blocks every later
-/// append, including the success marker.
+/// The open journal.
 #[derive(Debug)]
 pub(super) struct UpdateJournal {
     recorder: Recorder<File>,
-    directory: PathBuf,
     capture_failed: Arc<AtomicBool>,
     error: Option<StickyError>,
     stage: Stage,
@@ -90,26 +84,28 @@ pub(super) struct UpdateJournal {
 }
 
 impl UpdateJournal {
-    /// Create the journal file in an existing private directory.
+    /// Create the file in `directory`.
     ///
-    /// A symlinked directory is rejected and a pre-existing journal is never
-    /// opened. `prepare` must succeed before the port is opened.
-    #[cfg(unix)]
+    /// Fails when it exists, when `directory` is a symbolic link and, on Unix, when
+    /// other users can enter it.
     pub(super) fn create(directory: &Path, capture_failed: Arc<AtomicBool>) -> io::Result<Self> {
-        use std::os::unix::fs::PermissionsExt;
-
         let metadata = std::fs::symlink_metadata(directory)?;
-        if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+        #[cfg(unix)]
+        let shared = {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o077 != 0
+        };
+        // Other systems do not write to the radio.
+        #[cfg(not(unix))]
+        let shared = false;
+        if !metadata.is_dir() || shared {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "text update journal requires a private, non-symlink directory",
             ));
         }
-        let directory = directory.canonicalize()?;
-        let file = crate::capture::create_private_file(&directory.join(FILENAME))?;
         Ok(Self {
-            recorder: Recorder::named(file, Arc::clone(&capture_failed), FILENAME),
-            directory,
+            recorder: Recorder::create(directory, FILENAME, Arc::clone(&capture_failed))?,
             capture_failed,
             error: None,
             stage: Stage::Unprepared,
@@ -121,20 +117,9 @@ impl UpdateJournal {
         })
     }
 
-    /// Return an error: non-Unix hosts lack the private-file and directory
-    /// synchronization this journal requires.
-    #[cfg(not(unix))]
-    pub(super) fn create(_directory: &Path, _capture_failed: Arc<AtomicBool>) -> io::Result<Self> {
-        Err(unsupported_platform())
-    }
-
-    /// Append the update scope, both complete pages and the backup path.
+    /// Record what will be written, the page as it was, and the path of the backup.
     ///
-    /// Callers reach this only behind the required `--apply` flag. The file,
-    /// its directory and the parent directory are synchronized before this
-    /// returns `Ok`. Returns an `io::Error` when the journal is already
-    /// prepared, the update is not `NotWritten`, or any append or
-    /// synchronization fails.
+    /// This comes once, before the port is opened.
     pub(super) fn prepare(&mut self, update: &impl Update, backup: &Path) -> io::Result<()> {
         self.require(
             self.stage == Stage::Unprepared,
@@ -154,8 +139,6 @@ impl UpdateJournal {
                 qualification: update.kind().qualification(),
             },
         )?;
-        let result = synchronize_directory(&self.directory);
-        self.remember(result)?;
         self.bound = Some(BoundUpdate {
             kind: update.kind(),
             identity: update.identity().clone(),
@@ -168,12 +151,10 @@ impl UpdateJournal {
         Ok(())
     }
 
-    /// Append and fsync the single write intent, before the W frame is sent.
+    /// Record that the write comes next.
     ///
-    /// The engine calls this after it has matched a fresh identity, memory
-    /// format zero and the exact whole-page before-image; the raw bytes behind
-    /// those checks stay in the session capture. A second intent returns an
-    /// `io::Error`.
+    /// The library calls this once, after the radio and its page have matched the
+    /// backup and before it sends the page.
     pub(super) fn intent(&mut self, update: &impl Update) -> io::Result<()> {
         self.intent_with_sync(update, Recorder::synchronize)
     }
@@ -212,7 +193,7 @@ impl UpdateJournal {
         Ok(())
     }
 
-    /// Append one session's diagnostics; the update status is left unchanged.
+    /// Record how a session went.
     pub(super) fn evidence(&mut self, evidence: &impl Serialize) -> io::Result<()> {
         self.require(
             matches!(self.stage, Stage::Prepared | Stage::WriteIntent),
@@ -227,13 +208,13 @@ impl UpdateJournal {
         self.append(Kind::SessionEvidence, evidence)
     }
 
-    /// Make the next `evidence` call fail, to exercise the sticky-failure path.
+    /// Make the next `evidence` call fail.
     #[cfg(all(test, unix))]
     pub(super) const fn fail_evidence_for_test(&mut self) {
         self.fail_evidence = true;
     }
 
-    /// Make the next pre-write transcript synchronization fail once.
+    /// Make the next sync of the transcript fail.
     #[cfg(all(test, unix))]
     pub(super) const fn fail_raw_sync_for_test(&mut self) {
         self.fail_raw_sync = true;
@@ -244,12 +225,7 @@ impl UpdateJournal {
         std::mem::take(&mut self.fail_raw_sync)
     }
 
-    /// Append the update's final status and close the journal.
-    ///
-    /// The status must match the recorded stage: `NotWritten` only after
-    /// `prepare`, the other two only after the write intent. Nothing is
-    /// restored automatically, and an immediate readback alone never yields
-    /// `VerifiedAcrossSessions`.
+    /// Record the final status, which must agree with the records before it.
     pub(super) fn finish(&mut self, update: &impl Update) -> io::Result<()> {
         self.check_bound(update)?;
         let consistent = match update.status() {
@@ -284,8 +260,7 @@ impl UpdateJournal {
         )
     }
 
-    /// `Ok` while the journal is usable; an error after any failed append or
-    /// synchronization, which stops the workflow from opening a connection.
+    /// Fails when a record is missing.
     pub(super) fn ensure_complete(&self) -> io::Result<()> {
         self.healthy()
     }
@@ -338,31 +313,6 @@ impl UpdateJournal {
         let result = synchronize(&mut self.recorder);
         self.remember(result)
     }
-}
-
-#[cfg(unix)]
-fn synchronize_directory(directory: &Path) -> io::Result<()> {
-    File::open(directory)?.sync_all()?;
-    let parent = directory.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "journal directory has no parent",
-        )
-    })?;
-    File::open(parent)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn synchronize_directory(_directory: &Path) -> io::Result<()> {
-    Err(unsupported_platform())
-}
-
-#[cfg(not(unix))]
-fn unsupported_platform() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        "text updates require Unix private files and directory synchronization",
-    )
 }
 
 #[derive(Debug, Serialize)]

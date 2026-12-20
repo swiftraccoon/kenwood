@@ -1,25 +1,23 @@
 //! Offline exports from a backup report: the `.d750` file, its header and
-//! normalized bytes, the fill and the startup-screen input; the callsign and
-//! hotspot list files; and the gate.
+//! normalized bytes, the fill and the startup-screen input; the files of the
+//! three lists; the start-up picture; and the gate.
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::path::Path;
 
-use kenwood_tmd750::RadioConfig;
-use kenwood_tmd750::file::{
-    FILE_SIZE_FULL, FILE_SIZE_WITHOUT_STARTUP_SCREEN, FileLayout, HEADER_SIZE, parse_callsign_list,
-    parse_hotspot_list,
-};
+use kenwood_tmd750::StartupPicture;
+use kenwood_tmd750::file::D750Header;
 use kenwood_tmd750::memory::StoredText;
-use kenwood_tmd750::memory::callsign_list::{
-    CALLSIGN_LIST_ENDS_ADDRESS, CallsignEntry, CallsignList,
+use kenwood_tmd750::memory::callsign_list::{CallsignEntry, CallsignList};
+use kenwood_tmd750::memory::repeater_list::{
+    CountryIndex, GroupIndex, REPEATER_RECORD_SIZE, RegionIndex, RepeaterList, RepeaterNames,
+    RepeaterRecord, VoiceCode,
 };
-use kenwood_tmd750::memory::repeater_list::RepeaterSlot;
 use kenwood_tmd750::memory::restore::RestorePlan;
 use kenwood_tmd750::types::{IMAGE_LENGTH, StoredCallsign};
 
 use super::*;
+use crate::mcp::snapshot::tests::{changed_backup, fixture, patched_backup, write_new};
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
@@ -27,10 +25,7 @@ type TestResult = Result<(), TestError>;
 /// The fixture backup written as `report.json` in `directory`.
 fn backup(directory: &Path) -> Result<PathBuf, TestError> {
     let path = directory.join("report.json");
-    serde_json::to_writer(
-        File::create_new(&path)?,
-        &crate::mcp::snapshot::tests::fixture(),
-    )?;
+    write_new(&path, &fixture())?;
     Ok(path)
 }
 
@@ -59,9 +54,13 @@ fn export_writes_the_full_file_with_the_official_header_and_normalized_prefix() 
         &out.to_string_lossy(),
     ])?;
     run(&request)?;
-    let config = RadioConfig::from_bytes(&std::fs::read(&out)?)?;
-    assert_eq!(config.header().radio_type_bytes(), *b"K21");
-    let image = config.image_bytes();
+    let file = D750File::from_bytes(&std::fs::read(&out)?)?;
+    assert_eq!(
+        file.header().as_bytes().get(128..131),
+        Some(b"K21".as_slice()),
+        "the radio's type"
+    );
+    let image = file.image_bytes();
     assert_eq!(image.len(), IMAGE_LENGTH);
     assert_eq!(
         image.get(..8),
@@ -100,8 +99,8 @@ fn export_takes_a_zero_fill_and_a_startup_screen_capture() -> TestResult {
         &screen.to_string_lossy(),
     ])?;
     run(&request)?;
-    let config = RadioConfig::from_bytes(&std::fs::read(&out)?)?;
-    let image = config.image_bytes();
+    let file = D750File::from_bytes(&std::fs::read(&out)?)?;
+    let image = file.image_bytes();
     assert_eq!(image.get(48).copied(), Some(0x00), "zero fill");
     assert_eq!(
         image.get(393_216).copied(),
@@ -137,9 +136,113 @@ fn export_takes_a_zero_fill_and_a_startup_screen_capture() -> TestResult {
     Ok(())
 }
 
+/// A backup that holds pictures: red in PM Off, blue in PM5 and black in the
+/// other profiles. PM5 is in use.
+fn backup_with_pictures(directory: &Path) -> Result<PathBuf, TestError> {
+    crate::mcp::startup_picture::tests::backup(
+        directory,
+        Profile::Pm5,
+        &[],
+        &[(Profile::PmOff, [0x00, 0xF8]), (Profile::Pm5, [0x1F, 0x00])],
+    )
+}
+
+#[test]
+fn export_places_the_pictures_of_a_backup() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let backup = backup_with_pictures(directory.path())?
+        .display()
+        .to_string();
+    let screen = directory.path().join("bitmap.bin");
+    std::fs::write(&screen, vec![0x5A; 1_536_000])?;
+    let screen = screen.display().to_string();
+    let export = |name: &str, extra: &[&str]| -> Result<Vec<u8>, TestError> {
+        let out = directory.path().join(name);
+        let path = out.display().to_string();
+        run(&parse(
+            &[&["--backup", &backup, "--out", &path], extra].concat(),
+        )?)?;
+        let file = D750File::from_bytes(&std::fs::read(&out)?)?;
+        Ok(file.image_bytes().to_vec())
+    };
+    let program = export("program.d750", &[])?;
+    for (start, bytes, place) in [
+        (
+            393_214,
+            [0xFF, 0xFF, 0x00, 0xF8],
+            "the first picture's start",
+        ),
+        (546_814, [0x00, 0xF8, 0xFF, 0xFF], "its end"),
+        (
+            649_214,
+            [0xFF, 0xFF, 0x00, 0x00],
+            "the second picture's start",
+        ),
+        (
+            1_826_814,
+            [0x1F, 0x00, 0xFF, 0xFF],
+            "the last picture's end",
+        ),
+    ] {
+        let held = program.get(start..start + 4);
+        assert_eq!(held, Some(bytes.as_slice()), "{place}");
+    }
+    let radio = export("radio.d750", &["--layout", "radio"])?;
+    assert_eq!(radio.len(), 393_216, "the pictures are left out");
+    assert_eq!(radio.get(8..), program.get(8..393_216));
+    let replaced = export("replaced.d750", &["--startup-screen", &screen])?;
+    let area = replaced.get(393_216..1_929_216).ok_or("the area")?;
+    assert!(area.iter().all(|byte| *byte == 0x5A), "the file is used");
+    Ok(())
+}
+
+#[test]
+fn startup_picture_export_writes_a_bmp_file() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let backup = backup_with_pictures(directory.path())?
+        .display()
+        .to_string();
+    let export = |backup: &str, name: &str, extra: &[&str]| -> Result<Vec<u8>, TestError> {
+        let out = directory.path().join(name);
+        let path = out.display().to_string();
+        let words = ["mcp", "export", "startup-picture", "--backup", backup];
+        let words = [words.as_slice(), &["--out", &path], extra].concat();
+        let words: Vec<String> = words.into_iter().map(str::to_owned).collect();
+        let crate::mcp::McpCommand::Export(request) = crate::mcp::parse(&words)? else {
+            return Err("an export".into());
+        };
+        run(&request)?;
+        Ok(std::fs::read(out)?)
+    };
+    for (name, extra, color) in [
+        ("in-use.bmp", &[][..], [0, 0, 0xFF]),
+        ("off.bmp", &["--profile", "PM Off"], [0xFF, 0, 0]),
+    ] {
+        let picture = StartupPicture::from_bmp(&export(&backup, name, extra)?)?;
+        let pixels = picture.to_rgb();
+        assert!(pixels.as_chunks().0.iter().all(|pixel| *pixel == color));
+    }
+    let again = export(&backup, "off.bmp", &[]);
+    assert!(
+        matches!(&again, Err(error) if error.to_string().contains("a file with this name already")),
+        "an existing file is never overwritten: {again:?}"
+    );
+    let standard = directory.path().join("standard");
+    std::fs::create_dir(&standard)?;
+    let layout = BTreeMap::from([(10, 0), (0x4_F009, 0)]);
+    let standard = patched_backup(&standard, &layout)?;
+    let without = export(&standard.display().to_string(), "none.bmp", &[]);
+    assert!(
+        matches!(&without, Err(error) if error.to_string().contains("--startup-pictures")),
+        "{without:?}"
+    );
+    assert!(!directory.path().join("none.bmp").exists());
+    Ok(())
+}
+
 /// The header the radio's Menu 800 wrote on firmware 1.02, type `K,2,1`.
-fn radio_header() -> [u8; HEADER_SIZE] {
-    let mut header = [0xFF; HEADER_SIZE];
+fn radio_header() -> [u8; D750Header::SIZE] {
+    let mut header = [0xFF; D750Header::SIZE];
     for (offset, bytes) in [
         (0, b"TM-D750".as_slice()),
         (8, b"V1.02".as_slice()),
@@ -170,12 +273,14 @@ fn the_radio_layout_writes_the_radios_short_file() -> TestResult {
     run(&request)?;
     let bytes = std::fs::read(&out)?;
     assert_eq!(bytes.len(), 393_472, "the header and image bytes 0..393216");
+    let (header, image) = bytes
+        .split_first_chunk::<{ D750Header::SIZE }>()
+        .ok_or("a header")?;
     assert_eq!(
-        bytes.get(..HEADER_SIZE),
-        Some(radio_header().as_slice()),
+        header,
+        &radio_header(),
         "the radio's header, with the firmware version at offset 8"
     );
-    let image = bytes.get(HEADER_SIZE..).ok_or("the image")?;
     assert_eq!(
         image.get(..8),
         Some([0xFF; 8].as_slice()),
@@ -198,13 +303,17 @@ fn the_radio_layout_writes_the_radios_short_file() -> TestResult {
         "--fill",
         "zero",
     ])?)?;
-    let zero = std::fs::read(&zero)?;
+    let zero = D750File::from_bytes(&std::fs::read(&zero)?)?;
     assert_eq!(
-        zero.get(HEADER_SIZE..HEADER_SIZE + 8),
+        zero.image_bytes().get(..8),
         Some([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00].as_slice()),
         "bytes 0 to 5 are 0xFF whatever the fill; bytes 6 and 7 are unread"
     );
-    assert_eq!(zero.get(HEADER_SIZE + 48).copied(), Some(0x00));
+    assert_eq!(
+        zero.image_bytes().get(48).copied(),
+        Some(0x00),
+        "the zero fill"
+    );
     Ok(())
 }
 
@@ -221,12 +330,8 @@ fn both_layouts_round_trip_and_restore_nothing() -> TestResult {
         &default.to_string_lossy(),
     ])?)?;
     for (layout, file_layout, length) in [
-        ("program", FileLayout::Full, FILE_SIZE_FULL),
-        (
-            "radio",
-            FileLayout::WithoutStartupScreen,
-            FILE_SIZE_WITHOUT_STARTUP_SCREEN,
-        ),
+        ("program", D750Layout::Program, 1_929_728),
+        ("radio", D750Layout::Radio, 393_472),
     ] {
         let out = directory.path().join(format!("{layout}.d750"));
         run(&parse(&[
@@ -239,15 +344,15 @@ fn both_layouts_round_trip_and_restore_nothing() -> TestResult {
         ])?)?;
         let bytes = std::fs::read(&out)?;
         assert_eq!(bytes.len(), length, "the {layout} file's length");
-        let parsed = crate::mcp::restore::read_d750(&out)?;
-        assert_eq!(parsed.layout(), file_layout);
-        assert_eq!(
-            parsed.to_bytes(),
-            bytes,
+        let parsed = D750File::from_bytes(&bytes)?;
+        assert_eq!(parsed.layout(), file_layout, "the {layout} file's layout");
+        assert!(
+            parsed.to_bytes() == bytes,
             "the {layout} file parses back byte for byte"
         );
+        let saved = crate::mcp::restore::read_d750(&out)?;
         assert_eq!(
-            RestorePlan::from_d750(snapshot.configuration(), &parsed)?.replacements(),
+            RestorePlan::new(snapshot.configuration(), &saved, &[])?.replacements(),
             [],
             "restoring the {layout} file onto its own backup changes no page"
         );
@@ -306,7 +411,7 @@ fn export_is_offline_and_needs_no_port() -> TestResult {
             "the {layout} export runs from files alone"
         );
     }
-    for command in ["callsign-list", "hotspot-list"] {
+    for command in ["repeater-list", "callsign-list", "hotspot-list"] {
         let request = crate::mcp::parse(
             &[
                 "mcp", "export", command, "--backup", "a.json", "--out", "b.tsv",
@@ -322,19 +427,17 @@ fn export_is_offline_and_needs_no_port() -> TestResult {
     Ok(())
 }
 
-/// A slot of the hotspot list that holds no record.
-const UNUSED: &str = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffffff0000000000000000fbffffffffffffffffff00f0ffffffff";
 /// Akihabara, JP1YLA A, stored with no previous or next record.
 const AKIHABARA: &str = "416b6968616261726100000000000000546f6b796f00000000000000000000004a5031594c4120414a5031594c4120478032e319404b4c002329e4258b2e6009f3015c02ffff0000000000eeffffffff";
 
-fn hex(text: &str) -> Result<Vec<u8>, TestError> {
-    (0..text.len())
-        .step_by(2)
-        .map(|index| {
-            let digits = text.get(index..index + 2).ok_or("an even digit count")?;
-            Ok(u8::from_str_radix(digits, 16)?)
-        })
-        .collect()
+/// The bytes of [`AKIHABARA`].
+fn akihabara() -> Result<[u8; REPEATER_RECORD_SIZE], TestError> {
+    let bytes = (0..AKIHABARA.len()).step_by(2).map(|index| {
+        let digits = AKIHABARA.get(index..index + 2).ok_or("two digits")?;
+        Ok(u8::from_str_radix(digits, 16)?)
+    });
+    let bytes = bytes.collect::<Result<Vec<u8>, TestError>>()?;
+    Ok(bytes.try_into().map_err(|_| "a record's length")?)
 }
 
 /// `mcp export COMMAND --backup BACKUP --out OUT`.
@@ -352,72 +455,62 @@ fn parse_list(command: &str, backup: &Path, out: &Path) -> Result<ExportRequest,
     }
 }
 
-/// `patches` storing `bytes` from `address`.
-fn place(patches: &mut BTreeMap<u32, u8>, address: u32, bytes: &[u8]) {
-    for (offset, byte) in (address..).zip(bytes) {
-        let _previous = patches.insert(offset, *byte);
-    }
+/// A backup whose callsign list holds `entries`.
+fn callsign_backup(directory: &Path, entries: Vec<CallsignEntry>) -> Result<PathBuf, TestError> {
+    changed_backup(directory, fixture(), |memory| {
+        CallsignList::from_entries(entries)?.store(memory)?;
+        Ok(())
+    })
 }
 
-/// Patches storing `entries` as the callsign list, compact from slot 0.
-fn callsign_patches(entries: Vec<CallsignEntry>) -> Result<BTreeMap<u32, u8>, TestError> {
-    let stored = CallsignList::from_entries(entries)?;
-    let mut patches = BTreeMap::new();
-    for (slot, entry) in &stored {
-        place(&mut patches, slot.address(), &entry.to_bytes());
-    }
-    let ends: Vec<u8> = match (stored.iter().next(), stored.iter().next_back()) {
-        (Some((head, _)), Some((tail, _))) => [head.index(), tail.index()]
-            .iter()
-            .flat_map(|slot| slot.to_le_bytes())
-            .collect(),
-        _ => vec![0xFF; 4],
-    };
-    place(&mut patches, CALLSIGN_LIST_ENDS_ADDRESS, &ends);
-    Ok(patches)
-}
-
-/// Patches storing `record` alone in hotspot slot 0, or no record, with the
-/// voice codes of its country and group.
-fn hotspot_patches(record: Option<&str>) -> Result<BTreeMap<u32, u8>, TestError> {
-    let kind = RepeaterListKind::Hotspot;
-    let mut patches = BTreeMap::new();
-    for index in 0..kind.capacity() {
-        place(
-            &mut patches,
-            RepeaterSlot::new(kind, index)?.address(),
-            &hex(UNUSED)?,
-        );
-    }
-    let ends = match record {
-        Some(record) => {
-            place(
-                &mut patches,
-                RepeaterSlot::new(kind, 0)?.address(),
-                &hex(record)?,
-            );
-            [0, 0, 0, 0]
+/// A backup whose list of `kind` holds `record` alone, or no record, with the
+/// names and voice codes of the record's world region, country and group.
+fn list_backup(
+    directory: &Path,
+    kind: RepeaterListKind,
+    record: Option<[u8; REPEATER_RECORD_SIZE]>,
+) -> Result<PathBuf, TestError> {
+    changed_backup(directory, fixture(), |memory| {
+        let record = record
+            .map(RepeaterRecord::from_bytes)
+            .transpose()?
+            .flatten();
+        RepeaterList::from_records(kind, Vec::from_iter(record))?.store(memory)?;
+        for region in RepeaterNames::regions() {
+            memory.bytes_mut(region)?.fill(0);
         }
-        None => [0xFF; 4],
-    };
-    place(&mut patches, kind.ends_address(), &ends);
-    place(&mut patches, REPEATER_COUNTRY_VOICE_ADDRESS, b"JPN\0");
-    place(&mut patches, REPEATER_GROUP_VOICE_ADDRESS, b"JA1\0");
-    Ok(patches)
+        let mut names = RepeaterNames::read(memory)?;
+        let (japan, kanto) = (CountryIndex::new(0)?, GroupIndex::new(0)?);
+        names.set_region(RegionIndex::new(0)?, StoredText::new("Asia")?);
+        names.set_country(japan, StoredText::new("Japan")?);
+        names.set_country_voice(japan, VoiceCode::new("JPN")?);
+        names.set_group(kanto, StoredText::new("JA1 : Kanto")?);
+        names.set_group_voice(kanto, VoiceCode::new("JA1")?);
+        names.store(memory)?;
+        Ok(())
+    })
+}
+
+/// The text of a list file: UTF-16 behind a byte-order mark.
+fn list_text(path: &Path) -> Result<String, TestError> {
+    let file = std::fs::read(path)?;
+    let units = file.as_chunks().0.iter().copied().map(u16::from_le_bytes);
+    let text = char::decode_utf16(units).collect::<Result<String, _>>()?;
+    let text = text.strip_prefix('\u{feff}').ok_or("a byte-order mark")?;
+    Ok(text.to_owned())
 }
 
 #[test]
 fn callsign_list_export_writes_the_radios_file_and_never_overwrites() -> TestResult {
     let directory = tempfile::tempdir()?;
     let empty = tempfile::tempdir()?;
-    let backup =
-        crate::mcp::snapshot::tests::patched_backup(empty.path(), &callsign_patches(Vec::new())?)?;
+    let backup = callsign_backup(empty.path(), Vec::new())?;
     let out = directory.path().join("empty.tsv");
     let request = parse_list("callsign-list", &backup, &out)?;
     run(&request)?;
     assert_eq!(
-        std::fs::read(&out)?,
-        write_callsign_list(&CallsignList::new())?,
+        list_text(&out)?,
+        "Name\tCallsign\tMemo\r\n",
         "an empty list is the header line alone"
     );
     assert!(
@@ -430,49 +523,67 @@ fn callsign_list_export_writes_the_radios_file_and_never_overwrites() -> TestRes
         StoredText::new("Link reflector 1 C")?,
     )?;
     let one = tempfile::tempdir()?;
-    let backup = crate::mcp::snapshot::tests::patched_backup(
-        one.path(),
-        &callsign_patches(vec![entry.clone()])?,
-    )?;
+    let backup = callsign_backup(one.path(), vec![entry])?;
     let out = directory.path().join("one.tsv");
     run(&parse_list("callsign-list", &backup, &out)?)?;
-    let written = std::fs::read(&out)?;
     assert_eq!(
-        parse_callsign_list(&written)?,
-        CallsignList::from_entries(vec![entry])?,
+        list_text(&out)?,
+        "Name\tCallsign\tMemo\r\nREF001 C\tREF001CL\tLink reflector 1 C\r\n",
         "the file holds the backup's entry"
     );
     Ok(())
 }
 
 #[test]
+fn repeater_list_export_writes_the_radios_file() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let kind = RepeaterListKind::Repeater;
+    let backup = list_backup(directory.path(), kind, Some(akihabara()?))?;
+    let out = directory.path().join("repeaters.tsv");
+    let request = parse_list("repeater-list", &backup, &out)?;
+    run(&request)?;
+    let text = list_text(&out)?;
+    let (_header, rows) = text.split_once("\r\n").ok_or("a header line")?;
+    assert_eq!(
+        rows,
+        "1\tAsia\t1\tJapan\t1\tJA1 : Kanto\tJP1YLA A\tJP1YLA G\tOff\tAkihabara\tTokyo\t\
+         434.32\t+\t5\tDigital\tOff\tOff\tApprox.\t35\t41.97\tN\t139\t46.24\tE\t+09:00\t\
+         On\tOn\tOn\tJPN\tJA1\t\r\n",
+        "the row of the record, with the names of its places"
+    );
+    assert!(
+        run(&request).is_err(),
+        "an existing file is never overwritten"
+    );
+    Ok(())
+}
+
+#[test]
 fn hotspot_list_export_writes_the_radios_file() -> TestResult {
+    let kind = RepeaterListKind::Hotspot;
     let directory = tempfile::tempdir()?;
     let empty = tempfile::tempdir()?;
-    let backup =
-        crate::mcp::snapshot::tests::patched_backup(empty.path(), &hotspot_patches(None)?)?;
+    let backup = list_backup(empty.path(), kind, None)?;
     let out = directory.path().join("empty.tsv");
     run(&parse_list("hotspot-list", &backup, &out)?)?;
+    let header = "Callsign\tGateway\tLockout\tName\tSub Name\tFrequency\tShift\tOffset\tMode\t\
+                  Uplink Tone\tDownlink Tone\tPosition\tLat DD\tLat MM.mm\tN/S\tLon DDD\t\
+                  Lon MM.mm\tE/W\tTime Zone\tAux 1\tAux 2\tAux 3\r\n";
     assert_eq!(
-        std::fs::read(&out)?,
-        write_hotspot_list(&[])?,
+        list_text(&out)?,
+        header,
         "an empty list is the header line alone"
     );
     let one = tempfile::tempdir()?;
-    let backup = crate::mcp::snapshot::tests::patched_backup(
-        one.path(),
-        &hotspot_patches(Some(AKIHABARA))?,
-    )?;
+    let backup = list_backup(one.path(), kind, Some(akihabara()?))?;
     let out = directory.path().join("one.tsv");
     run(&parse_list("hotspot-list", &backup, &out)?)?;
-    let rows = parse_hotspot_list(&std::fs::read(&out)?)?;
-    let row = rows.first().ok_or("one row")?;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(row.callsign().text(), "JP1YLA A");
+    let row = "JP1YLA A\tJP1YLA G\tOff\tAkihabara\tTokyo\t434.32\t+\t5\tDigital\tOff\tOff\t\
+               Approx.\t35\t41.97\tN\t139\t46.24\tE\t+09:00\tJPN\tJA1\t\r\n";
     assert_eq!(
-        (row.country_voice().as_str(), row.group_voice().as_str()),
-        ("JPN", "JA1"),
-        "Aux 1 and Aux 2 hold the record's country and group voice codes"
+        list_text(&out)?,
+        format!("{header}{row}"),
+        "the row of the record, with the voice codes of its country and group"
     );
     Ok(())
 }
@@ -480,15 +591,10 @@ fn hotspot_list_export_writes_the_radios_file() -> TestResult {
 #[test]
 fn a_hotspot_record_without_a_row_writes_no_file() -> TestResult {
     let directory = tempfile::tempdir()?;
-    let mut unobserved = hex(AKIHABARA)?;
-    *unobserved.get_mut(74).ok_or("byte 74")? = 1;
-    let mut patches = hotspot_patches(Some(AKIHABARA))?;
-    place(
-        &mut patches,
-        RepeaterSlot::new(RepeaterListKind::Hotspot, 0)?.address(),
-        &unobserved,
-    );
-    let backup = crate::mcp::snapshot::tests::patched_backup(directory.path(), &patches)?;
+    let mut unobserved = akihabara()?;
+    unobserved[74] = 1;
+    let kind = RepeaterListKind::Hotspot;
+    let backup = list_backup(directory.path(), kind, Some(unobserved))?;
     let out = directory.path().join("refused.tsv");
     let refused = run(&parse_list("hotspot-list", &backup, &out)?);
     assert!(

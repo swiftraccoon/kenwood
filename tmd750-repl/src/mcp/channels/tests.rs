@@ -117,7 +117,7 @@ pub(crate) fn stored_patches() -> Result<BTreeMap<u32, u8>, TestError> {
 fn the_listing_shows_stored_call_and_weather_channels() -> TestResult {
     let directory = tempfile::tempdir()?;
     let snapshot = Snapshot::load(&stored_backup(directory.path())?)?;
-    let listing = lines(covered(&snapshot)?);
+    let listing = lines(&Channels::read(snapshot.configuration())?);
     let regular = format!("{}: 146.520000 MHz FM, group 0", PhysicalChannel::new(5)?);
     let expected_head = [regular.as_str(), "Stored memory channels: 1."];
     assert_eq!(
@@ -137,5 +137,27 @@ fn the_listing_shows_stored_call_and_weather_channels() -> TestResult {
         Some("WX 1: 162.550000 MHz")
     );
     assert_eq!(listing.len(), 2 + 6 + 10);
+    Ok(())
+}
+
+#[test]
+fn a_channel_that_does_not_decode_is_listed_with_the_reason() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let mut patches = stored_patches()?;
+    for channel in [5, 1132, 1102] {
+        put(&mut patches, record_address(channel), &[0xFF; 4]);
+    }
+    let report = crate::mcp::snapshot::tests::patched_backup(directory.path(), &patches)?;
+    let snapshot = Snapshot::load(&report)?;
+    let listing = lines(&Channels::read(snapshot.configuration())?);
+    let undecodable: Vec<&str> = listing
+        .iter()
+        .map(String::as_str)
+        .filter(|line| line.contains("undecodable"))
+        .collect();
+    let reason = "undecodable: frequency 4294967295 Hz is outside 108-524 MHz";
+    let expected = ["005", "CALL VHF FM", "WX 1"].map(|channel| format!("{channel}: {reason}"));
+    assert_eq!(undecodable, expected, "a line for each of them");
+    assert_eq!(listing.len(), 1 + 1 + 6 + 10, "the others are listed too");
     Ok(())
 }

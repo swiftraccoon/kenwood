@@ -1,8 +1,7 @@
-//! Checked startup requests and captured CAT/MMDVM diagnostics.
+//! The commands `dstar start` and `dstar probe`.
 //!
-//! The application refuses the unsupported Kenwood Terminal configuration
-//! before discovery, capture creation or radio I/O. The diagnostic command
-//! retains its separate guarded Terminal lifecycle.
+//! `dstar start` checks its arguments and is then refused before anything is
+//! opened: how the D-STAR modem of a TM-D750 is configured is not known.
 
 use std::fmt;
 
@@ -11,14 +10,14 @@ use mmdvm::{ConfigurationError, ConfigurationProfile};
 
 pub(crate) mod probe;
 
-/// Fully validated arguments for the unavailable `dstar start` operation.
+/// The arguments of `dstar start`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct StartRequest {
     callsign: RoutingCallsign,
     reflector: Option<LinkArg>,
 }
 
-/// Invalid startup syntax or checked identity/module value.
+/// Why the arguments of `dstar start` are wrong.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub(super) enum StartParseError {
     #[error("callsign required; expected dstar start <callsign> [reflector]")]
@@ -36,7 +35,7 @@ pub(super) enum StartParseError {
 }
 
 impl StartRequest {
-    /// Validate startup syntax before any endpoint selection or I/O.
+    /// Check a callsign and an optional reflector, in any letter case.
     pub(super) fn parse(arguments: &[&str]) -> Result<Self, StartParseError> {
         let raw_callsign = arguments.first().ok_or(StartParseError::MissingCallsign)?;
         if arguments.len() > 2 {
@@ -44,7 +43,7 @@ impl StartRequest {
         }
         let station = raw_callsign.to_ascii_uppercase();
         let _identity = mmdvm::dstar::DstarModemConfig::new(&station)?;
-        let callsign = RoutingCallsign::new(&station)?;
+        let callsign = station.parse()?;
         let reflector = arguments
             .get(1)
             .map(|value| LinkArg::parse(&value.to_ascii_uppercase()))
@@ -55,7 +54,7 @@ impl StartRequest {
         })
     }
 
-    /// Return the application's unsupported-profile refusal without side effects.
+    /// The error with which the command always ends.
     pub(super) const fn refuse(self) -> StartRefusal {
         StartRefusal {
             request: self,
@@ -66,7 +65,8 @@ impl StartRequest {
     }
 }
 
-/// Requested reflector and local-module selection.
+/// A reflector with its module, and the local module that links to it:
+/// `REF030C`, or `B:REF030C` for a local module other than the reflector's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LinkArg {
     reflector_name: RoutingCallsign,
@@ -90,10 +90,10 @@ impl LinkArg {
         let name = reflector
             .get(..name_end)
             .ok_or_else(|| StartParseError::Reflector(reflector.to_owned()))?;
-        let reflector_module = Module::try_from_char(module_char)?;
-        let reflector_name = RoutingCallsign::new(name)?;
+        let reflector_module = Module::try_from(module_char)?;
+        let reflector_name = name.parse()?;
         let local_module = match local_prefix {
-            Some(prefix) if prefix.len() == 1 => Module::try_from_char(
+            Some(prefix) if prefix.len() == 1 => Module::try_from(
                 prefix
                     .chars()
                     .next()
@@ -110,7 +110,7 @@ impl LinkArg {
     }
 }
 
-/// Checked request retained beside its typed unsupported-profile cause.
+/// The refusal of `dstar start`, with the request that it names.
 #[derive(Debug)]
 pub(super) struct StartRefusal {
     request: StartRequest,

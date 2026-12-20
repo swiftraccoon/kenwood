@@ -1,16 +1,24 @@
-//! Accessible TM-D750 CAT, guarded MCP workflows, and captured diagnostics.
+//! Command line program for the Kenwood TM-D750.
 //!
-//! Output is plain text, with no cursor-oriented interface. Commands can be
-//! entered interactively or supplied once on the command line for scripting.
+//! The words after the options are one command; without them the program asks
+//! for commands at a prompt. Commands of the prompt go over a CAT connection
+//! that this module opens. `mcp` and `dstar probe` work on the command line
+//! only and open their own connections. Output is lines of plain text.
+
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 
 use std::error::Error as StdError;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::Parser;
+use clap::error::ErrorKind;
+use cli_console::logging::LogOptions;
+use cli_console::{
+    Exit, Layout, Settings, Stream, UtcOffset, aeprintln, aprintln, configure, explain, finish,
+};
 use kenwood_tmd750::transport::reenumeration::deduplicate_aliases;
 use kenwood_tmd750::transport::{DEFAULT_BAUD, SerialCandidate, discover_serial, open_serial};
 use kenwood_tmd750::{Band, DvGatewayMode, Identity, OperatingMode, Radio, SelectableMode};
@@ -20,75 +28,68 @@ use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 
 use connection::Connection;
-use logging::LogLevel;
 
 mod capture;
 mod cat;
 mod connection;
 mod dstar;
-mod logging;
+mod help;
 mod mcp;
 mod native;
-mod output;
 mod report_labels;
 mod terminal;
+mod watch;
 
 const PROMPT: &str = "tmd750> ";
-const HELP_LINES: &[&str] = &[
-    "help: Show this command list.",
-    "identity | id: Read model, firmware, and radio type.",
-    "status: Read identity, both band modes, and DV Gateway state.",
-    "mode [a|b]: Read one band's mode; Band A is the default.",
-    "mode [a|b] fm|dv|am|nfm: Select a mode; verify echo and readback.",
-    "dv [a|b]: Select ordinary RF D-STAR DV, not Terminal Mode.",
-    "fm [a|b] | normal [a|b]: Select FM and verify readback.",
-    "gateway: Read the persistent DV Gateway state; no change.",
-    "terminal: Describe Terminal diagnostics and CAT checks; no change.",
-    "quit | exit: Close the radio connection and exit.",
-];
 
 type AppResult<T> = Result<T, Box<dyn StdError + Send + Sync>>;
 type ConnectedRadio = (Radio<Connection>, Identity, String);
 
-/// Accessible TM-D750 CAT, guarded MCP workflows, and captured diagnostics.
+/// Reads and controls a Kenwood TM-D750 from a terminal.
+///
+/// Without a command the program connects to the radio and asks for commands
+/// until `quit`. With one it runs that command and ends.
 #[derive(Debug, Parser)]
-#[command(version, about, color = clap::ColorChoice::Never)]
+#[command(version)]
 #[command(group(clap::ArgGroup::new("native_selection")
     .args(["bluetooth", "bluetooth_address"]).multiple(true)))]
 struct Cli {
-    /// Use this serial endpoint instead of automatic USB/Bluetooth selection.
+    /// USB port of the radio, such as `/dev/cu.usbmodem101` or `COM5`.
+    ///
+    /// Without it the program takes the TM-D750 that it finds on USB or, on macOS,
+    /// the paired one. The main unit and the operation panel each have a port: when
+    /// both are connected, name one of them.
     #[arg(long, conflicts_with = "native_selection")]
     port: Option<String>,
 
-    /// Use the paired Bluetooth radio even when USB is connected (macOS).
+    /// Take the paired Bluetooth radio even when one is on USB (macOS only).
     #[arg(long)]
     bluetooth: bool,
 
-    /// Use this exact paired Bluetooth address instead of automatic selection.
+    /// Take the paired radio with this Bluetooth address (macOS only).
     #[arg(long, value_name = "ADDRESS")]
     bluetooth_address: Option<BluetoothAddress>,
 
-    /// Native Bluetooth helper to run instead of the built-in one.
+    /// Program to run instead of the built-in Bluetooth helper.
     #[arg(long, requires = "native_selection", value_name = "EXECUTABLE")]
     bluetooth_helper: Option<PathBuf>,
 
-    /// CAT baud rate.
+    /// Speed of the USB port. Writing with `mcp` and `dstar probe` need 9600.
     #[arg(long, default_value_t = DEFAULT_BAUD, conflicts_with = "native_selection")]
     baud: NonZeroU32,
 
-    /// Prepend UTC timestamps to terminal output.
+    /// Put the time of day in UTC before every line, such as `[14:32:07]`.
     #[arg(short, long)]
     timestamps: bool,
 
-    /// Enable an opt-in trace-level session log.
-    #[arg(long)]
-    trace: bool,
+    #[command(flatten)]
+    log: LogOptions,
 
-    /// Enable an opt-in session log at the selected level.
-    #[arg(long, value_enum, default_value_t = LogLevel::Off)]
-    log_level: LogLevel,
-
-    /// Startup command; dstar start refuses an unverified Kenwood wire profile.
+    /// One command, such as `status` or `freq b 446.000`.
+    ///
+    /// `help` lists them. They are the same here and at the prompt, but for two:
+    /// `mcp` (settings by menu number, backup, restore, memory channels, lists and
+    /// files; see `mcp --help`) and `dstar probe` work here only.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<String>,
 }
@@ -111,6 +112,7 @@ enum Command {
     Help,
     Identity,
     Status,
+    Watch(watch::Watch),
     Mode {
         band: Band,
         set_to: Option<SelectableMode>,
@@ -147,7 +149,7 @@ enum ParseCommandError {
     Dstar(#[from] dstar::StartParseError),
 }
 
-/// Connection context and independently retained operation/close failures.
+/// Why a CAT connection over USB failed.
 #[derive(Debug, thiserror::Error)]
 enum ConnectionError {
     #[error("could not identify a TM-D750 at {path}: {source}")]
@@ -170,78 +172,93 @@ enum LoopAction {
     Quit,
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
-    let result = run().await.and_then(|()| {
-        output::check().map_err(|error| -> Box<dyn StdError + Send + Sync> { Box::new(error) })
-    });
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            output::error(format_args!("Error: {error}"));
-            ExitCode::FAILURE
+/// What the words after the options ask for.
+#[derive(Debug)]
+enum Request {
+    /// One command, or a session when there is none.
+    Command(Option<Command>),
+    Mcp(mcp::McpCommand),
+    DstarProbe(dstar::probe::Request),
+}
+
+impl Request {
+    /// Parse the words.
+    ///
+    /// The parsers of `mcp` and `dstar probe` keep the argument boundaries. The
+    /// words of any other command are joined, so that it can also be a single
+    /// quoted argument.
+    fn parse(words: &[String]) -> Result<Self, clap::Error> {
+        if dstar::probe::matches_arguments(words) {
+            dstar::probe::parse(words).map(Self::DstarProbe)
+        } else if words.first().is_some_and(|word| word == "mcp") {
+            mcp::parse(words).map(Self::Mcp)
+        } else {
+            parse_command(&words.join(" "))
+                .map(Self::Command)
+                .map_err(|error| clap::Error::raw(ErrorKind::InvalidSubcommand, error))
         }
     }
 }
 
-async fn run() -> AppResult<()> {
-    let cli = Cli::parse();
-    output::set_timestamps(cli.timestamps);
-    let (_logging_guard, log_path) = logging::init(cli.log_level, cli.trace);
-    if let Some(path) = log_path {
-        output::line(format_args!("Trace log: {}.", path.display()));
-    }
-    // The diagnostic parsers keep the original argument boundaries. Every other
-    // command joins its words and goes through one parser and one transport
-    // dispatch, including a command line given as a single quoted argument.
-    if !dstar::probe::matches_arguments(&cli.command)
-        && cli.command.first().is_none_or(|word| word != "mcp")
-    {
-        let command = parse_command(&cli.command.join(" "))?;
-        return run_command(&cli, command).await;
-    }
-
-    if dstar::probe::matches_arguments(&cli.command) {
-        let request = match dstar::probe::parse(&cli.command) {
-            Ok(request) => request,
-            Err(error) if error.exit_code() == 0 => {
-                output::line(format_args!("{error}"));
-                return Ok(());
-            }
-            Err(error) => return Err(Box::new(error)),
-        };
-        if cli.requests_bluetooth() {
-            return Err(CommandError(
-                "dstar probe requires USB; native Bluetooth diagnostics use identity, status, or gateway"
-                    .to_owned(),
-            )
-            .into());
-        }
-        let path = request.validate(cli.port.as_deref(), cli.baud)?;
-        let endpoint = dstar::probe::select_endpoint(path, discover_serial()?)?;
-        return dstar::probe::run(&endpoint, &request).await;
-    }
-    if cli.requests_bluetooth() {
-        return run_native(&cli, None).await;
-    }
-
-    let request = match mcp::parse(&cli.command) {
-        Ok(request) => request,
-        Err(error) if error.exit_code() == 0 => {
-            output::line(format_args!("{error}"));
-            return Ok(());
-        }
-        Err(error) => return Err(Box::new(error)),
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Exit {
+    let mut settings = Settings {
+        layout: Layout::Wrapped,
+        ..Settings::default()
     };
-    if let Some(result) = mcp::run_offline(&request) {
+    // Help and usage errors follow the layout, too.
+    configure(settings);
+    let cli: Cli = match cli_console::parse() {
+        Ok(cli) => cli,
+        Err(exit) => return exit,
+    };
+    settings.timestamps = cli.timestamps.then_some(UtcOffset::UTC);
+    configure(settings);
+    match Request::parse(&cli.command) {
+        Ok(request) => finish(Box::pin(run(&cli, request)).await),
+        Err(error) => explain(&error),
+    }
+}
+
+async fn run(cli: &Cli, request: Request) -> AppResult<()> {
+    let log = cli.log.start(env!("CARGO_PKG_NAME"));
+    log.announce(Stream::Stderr);
+    match request {
+        Request::Command(command) => run_command(cli, command).await,
+        Request::Mcp(command) => run_mcp(cli, &command).await,
+        Request::DstarProbe(request) => run_dstar_probe(cli, &request).await,
+    }
+}
+
+async fn run_dstar_probe(cli: &Cli, request: &dstar::probe::Request) -> AppResult<()> {
+    if cli.requests_bluetooth() {
+        return Err(CommandError(
+            "dstar probe requires USB; native Bluetooth diagnostics use identity, status, or gateway"
+                .to_owned(),
+        )
+        .into());
+    }
+    let path = request.validate(cli.port.as_deref(), cli.baud)?;
+    let endpoint = dstar::probe::select_endpoint(path, discover_serial()?)?;
+    dstar::probe::run(&endpoint, request).await
+}
+
+/// Run one MCP command; an offline one selects and opens no radio.
+async fn run_mcp(cli: &Cli, command: &mcp::McpCommand) -> AppResult<()> {
+    if let Some(result) = mcp::run_offline(command) {
         return result;
     }
-    request.validate_endpoint_selection(cli.port.is_some())?;
+    if cli.requests_bluetooth() {
+        return run_native_mcp(cli, command).await;
+    }
+    command.validate_endpoint_selection(cli.port.is_some())?;
     let endpoint = select_probe_endpoint(cli.port.as_deref(), discover_serial()?)?;
-    mcp::run(&endpoint, cli.baud, &request).await
+    mcp::run(&endpoint, cli.baud, command).await
 }
 
-/// Dispatch the parsed command once, before selecting or opening its transport.
+/// Run one command, or a session when there is none.
+///
+/// A command that needs no radio is done before a connection is selected.
 async fn run_command(cli: &Cli, one_shot: Option<Command>) -> AppResult<()> {
     let one_shot = match one_shot {
         Some(Command::DstarStart(request)) => return run_dstar_start(cli, request),
@@ -250,7 +267,7 @@ async fn run_command(cli: &Cli, one_shot: Option<Command>) -> AppResult<()> {
     if let Some(command) = one_shot.as_ref() {
         match command {
             Command::Help => {
-                print_help();
+                help::print();
                 return Ok(());
             }
             Command::Terminal => {
@@ -260,6 +277,7 @@ async fn run_command(cli: &Cli, one_shot: Option<Command>) -> AppResult<()> {
             Command::Quit => return Ok(()),
             Command::Identity
             | Command::Status
+            | Command::Watch(_)
             | Command::Mode { .. }
             | Command::Dv(_)
             | Command::Fm(_)
@@ -276,103 +294,72 @@ async fn run_command(cli: &Cli, one_shot: Option<Command>) -> AppResult<()> {
         return run_native(cli, one_shot).await;
     };
     let (radio, identity, path) = connect_serial(cli, path).await?;
-    output::line(format_args!(
+    aprintln!(
         "Connected to {} firmware {} on {} (type {}).",
-        identity.model, identity.firmware, path, identity.radio_type
-    ));
+        identity.model,
+        identity.firmware,
+        path,
+        identity.radio_type
+    );
     run_connected(radio, one_shot).await
 }
 
 fn run_dstar_start(cli: &Cli, request: dstar::StartRequest) -> AppResult<()> {
     if cli.port.is_none() && cli.baud != DEFAULT_BAUD {
         return Err(CommandError(
-            "custom --baud requires an explicit USB --port; Bluetooth has no serial baud selection"
-                .to_owned(),
+            "--baud needs --port, because it does not apply to Bluetooth".to_owned(),
         )
         .into());
     }
     Err(Box::new(request.refuse()))
 }
 
-/// Run one command over the native Bluetooth transport.
+/// Run one MCP command over the native Bluetooth transport.
 ///
 /// A command this transport does not support is rejected before any capture
 /// file is created and before the endpoint is opened.
+async fn run_native_mcp(cli: &Cli, command: &mcp::McpCommand) -> AppResult<()> {
+    use native::workflow::Operation;
+
+    let (operation, output_path) = match command {
+        mcp::McpCommand::Probe(request) => (Operation::FixedMcp, request.output()),
+        mcp::McpCommand::Backup(request) => {
+            if request.scope() != mcp::backup::Scope::STANDARD {
+                return Err(Box::new(CommandError(
+                    "native Bluetooth backups read the standard configuration only; --position-memory and --startup-pictures require USB".to_owned(),
+                )));
+            }
+            (Operation::ConfigurationBackup, request.output())
+        }
+        mcp::McpCommand::Text(_) | mcp::McpCommand::Menu(_) => {
+            let write = command.prepare_native_write()?;
+            let endpoint = resolve_native(cli).await?;
+            return mcp::run_native_write(&endpoint, write).await;
+        }
+        _ => return Err(Box::new(CommandError(
+            "native Bluetooth supports mcp probe, backup, text set and menu apply; the reentry probe, repeater set, channel-names apply, callsign-list apply, call-channel set, mic-e apply, vfo set, dtmf apply, group-names apply, channel-groups apply, channels apply, position apply, startup-picture apply, restore apply and settings apply require USB"
+                .to_owned(),
+        ))),
+    };
+    let endpoint = resolve_native(cli).await?;
+    native::workflow::run(&endpoint, &operation, output_path).await
+}
+
+/// Run one command, or a session when there is none, over the native Bluetooth
+/// transport.
+///
+/// `run_command` has answered the commands that need no radio.
 async fn run_native(cli: &Cli, command: Option<Command>) -> AppResult<()> {
     use native::workflow::{CatScope, Operation};
 
-    if cli.command.first().is_some_and(|word| word == "mcp") {
-        let request = match mcp::parse(&cli.command) {
-            Ok(request) => request,
-            Err(error) if error.exit_code() == 0 => {
-                output::line(format_args!("{error}"));
-                return Ok(());
-            }
-            Err(error) => return Err(Box::new(error)),
-        };
-        if let Some(result) = mcp::run_offline(&request) {
-            return result;
-        }
-        let (operation, output_path) = match &request {
-            mcp::McpCommand::Probe(request) => (Operation::FixedMcp, request.output()),
-            mcp::McpCommand::Backup(request) => {
-                if request.scope() != mcp::backup::Scope::Standard {
-                    return Err(Box::new(CommandError(
-                        "native Bluetooth backups read the standard configuration only; mcp backup --position-memory requires USB".to_owned(),
-                    )));
-                }
-                (Operation::ConfigurationBackup, request.output())
-            }
-            mcp::McpCommand::Text(_) | mcp::McpCommand::Menu(_) => {
-                let write = request.prepare_native_write()?;
-                let endpoint = resolve_native(cli).await?;
-                return mcp::run_native_write(&endpoint, write).await;
-            }
-            _ => return Err(Box::new(CommandError(
-                "native Bluetooth supports mcp probe, backup, text set and menu apply; the reentry probe, repeater set, channel-names apply, callsign-list apply, call-channel set, mic-e apply, vfo set, dtmf apply, group-names apply, channel-groups apply, channels apply, position apply and restore apply require USB"
-                    .to_owned(),
-            ))),
-        };
-        let endpoint = resolve_native(cli).await?;
-        return native::workflow::run(&endpoint, &operation, output_path).await;
-    }
-    let operation = match command {
-        Some(Command::Identity) => Operation::Cat(CatScope::Identity),
-        Some(Command::Status) => Operation::Cat(CatScope::Status),
-        Some(Command::Gateway) => Operation::Cat(CatScope::Gateway),
-        Some(Command::Help) => {
-            print_help();
-            return Ok(());
-        }
-        Some(Command::Terminal) => {
-            print_terminal_information();
-            return Ok(());
-        }
-        Some(Command::Quit) => return Ok(()),
-        Some(
-            command @ (Command::Mode { .. }
-            | Command::Dv(_)
-            | Command::Fm(_)
-            | Command::Read(_)
-            | Command::Write(_)
-            | Command::Action(_)),
-        ) => {
-            let endpoint = resolve_native(cli).await?;
-            return native::repl::run(&endpoint, Some(command)).await;
-        }
-        None if cli.command.is_empty() => {
-            let endpoint = resolve_native(cli).await?;
-            return native::repl::run(&endpoint, None).await;
-        }
-        Some(Command::DstarStart(_)) | None => {
-            return Err(Box::new(CommandError(
-                "this diagnostic is not supported over native Bluetooth; dstar probe requires USB"
-                    .to_owned(),
-            )));
-        }
-    };
     let endpoint = resolve_native(cli).await?;
-    native::workflow::run(&endpoint, &operation, None).await
+    let scope = match command {
+        Some(Command::Identity) => CatScope::Identity,
+        Some(Command::Status) => CatScope::Status,
+        Some(Command::Gateway) => CatScope::Gateway,
+        command => return Box::pin(native::repl::run(&endpoint, command)).await,
+    };
+    native::workflow::run(&endpoint, &Operation::Cat(scope), None).await
 }
 
 /// Resolve the native endpoint, opening no radio.
@@ -407,10 +394,9 @@ async fn connect_serial(cli: &Cli, path: String) -> AppResult<ConnectedRadio> {
     }
 }
 
-/// Which transport automatic selection chose: an enumerated serial path, or
-/// the paired Bluetooth radio.
+/// The connection to open: a serial port, or the paired Bluetooth radio.
 ///
-/// Once chosen, a failed open is not retried on the other transport.
+/// When it cannot be opened, the other one is not tried.
 #[derive(Debug, PartialEq, Eq)]
 enum ConnectionSelection {
     Serial(String),
@@ -432,8 +418,7 @@ fn select_connection(
     if candidates.is_empty() {
         if cli.baud != DEFAULT_BAUD {
             return Err(CommandError(
-                "no TM-D750 USB endpoint found; custom --baud cannot be used with Bluetooth"
-                    .to_owned(),
+                "no TM-D750 found on USB, and --baud does not apply to Bluetooth".to_owned(),
             )
             .into());
         }
@@ -455,7 +440,7 @@ fn select_probe_endpoint(
             .find(|candidate| candidate.path == path)
             .ok_or_else(|| {
                 CommandError(format!(
-                    "MCP operations require an enumerated TM-D750 USB endpoint; {path} is not recognized"
+                    "{path} is not a USB port of a connected TM-D750, which mcp needs"
                 ))
             });
     }
@@ -466,12 +451,12 @@ fn select_probe_endpoint(
 fn unique_candidate(candidates: &[SerialCandidate]) -> Result<&SerialCandidate, CommandError> {
     match candidates {
         [] => Err(CommandError(
-            "no TM-D750 USB serial endpoint found; connect the main-unit USB port or pass --port"
+            "no TM-D750 found on USB; connect one of its USB ports and turn the radio on"
                 .to_owned(),
         )),
         [candidate] => Ok(candidate),
         multiple => Err(CommandError(format!(
-            "multiple TM-D750 USB endpoints found ({}); select one explicitly with --port",
+            "several USB ports of a TM-D750 found: {}; name one with --port",
             multiple
                 .iter()
                 .map(|candidate| candidate.path.as_str())
@@ -484,7 +469,14 @@ fn unique_candidate(candidates: &[SerialCandidate]) -> Result<&SerialCandidate, 
 async fn probe_path(path: &str, baud: NonZeroU32) -> AppResult<(Radio<Connection>, Identity)> {
     let transport = open_serial(path, baud)?;
     let mut radio = Radio::new(Connection::Serial(transport));
-    match radio.identify().await {
+    let is_tmd750 = || {
+        discover_serial().is_ok_and(|ports| {
+            ports
+                .iter()
+                .any(|port| port.path == path && port.is_tmd750())
+        })
+    };
+    match identify(&mut radio, is_tmd750).await {
         Ok(identity) => Ok((radio, identity)),
         Err(error) => {
             let mut transport = radio.into_transport();
@@ -499,13 +491,30 @@ async fn probe_path(path: &str, baud: NonZeroU32) -> AppResult<(Radio<Connection
     }
 }
 
-async fn run_connected(mut radio: Radio<Connection>, one_shot: Option<Command>) -> AppResult<()> {
-    let session_result: AppResult<()> = if let Some(command) = one_shot {
-        execute_command(&mut radio, command, CommandPolicy::Direct)
-            .await
-            .map(|_action| ())
+/// Ask which radio this is.
+///
+/// A port does not answer while the radio is in KISS mode there. That can be left
+/// from a program that was stopped, so this ends it when `is_tmd750` confirms that
+/// the port belongs to such a radio.
+async fn identify(
+    radio: &mut Radio<impl Transport>,
+    is_tmd750: impl FnOnce() -> bool,
+) -> Result<Identity, kenwood_tmd750::Error> {
+    let identified = radio.identify().await;
+    let is_silent = matches!(identified, Err(kenwood_tmd750::Error::Timeout { .. }));
+    if !is_silent || !is_tmd750() || radio.end_kiss().await.is_err() {
+        return identified;
+    }
+    aprintln!("The radio did not answer, so KISS mode was ended at this port.");
+    radio.identify().await
+}
+
+async fn run_connected(radio: Radio<Connection>, one_shot: Option<Command>) -> AppResult<()> {
+    let (radio, session_result) = if let Some(command) = one_shot {
+        let (radio, action) = execute_command(radio, command, CommandPolicy::Direct).await;
+        (radio, action.map(|_action| ()))
     } else {
-        interactive(&mut radio).await
+        interactive(radio).await
     };
 
     let mut transport = radio.into_transport();
@@ -528,59 +537,78 @@ fn finish_connection(
     }
 }
 
-async fn interactive<T: Transport>(radio: &mut Radio<T>) -> AppResult<()> {
-    print_help();
-    let mut editor = DefaultEditor::new()?;
+/// Run commands from the prompt until `quit`, Ctrl-C or the end of the input,
+/// and give the connection back.
+async fn interactive<T: Transport + 'static>(mut radio: Radio<T>) -> (Radio<T>, AppResult<()>) {
+    help::print_start();
+    let mut editor = match DefaultEditor::new() {
+        Ok(editor) => editor,
+        Err(error) => return (radio, Err(Box::new(error))),
+    };
+    loop {
+        // Nobody can follow a session whose output fails, so it ends here.
+        if let Err(error) = cli_console::check() {
+            return (radio, Err(error.into()));
+        }
+        let command = match next_command(&mut editor) {
+            Ok(Some(command)) => command,
+            Ok(None) => return (radio, Ok(())),
+            Err(error) => return (radio, Err(error)),
+        };
+        let (returned, action) = execute_command(radio, command, CommandPolicy::Direct).await;
+        radio = returned;
+        match action {
+            Ok(LoopAction::Continue) => {}
+            Ok(LoopAction::Quit) => return (radio, Ok(())),
+            Err(error) => aeprintln!("Radio command failed: {error}"),
+        }
+    }
+}
+
+/// Read lines from the prompt until one is a command, and report the others.
+///
+/// Returns `None` after Ctrl-C and at the end of the input.
+fn next_command(editor: &mut DefaultEditor) -> AppResult<Option<Command>> {
     loop {
         let line = match editor.readline(PROMPT) {
             Ok(line) => line,
             Err(ReadlineError::Interrupted) => {
-                output::line(format_args!("Interrupted; closing the radio connection."));
-                return Ok(());
+                aprintln!("Interrupted; closing the radio connection.");
+                return Ok(None);
             }
             Err(ReadlineError::Eof) => {
-                output::line(format_args!("End of input; closing the radio connection."));
-                return Ok(());
+                aprintln!("End of input; closing the radio connection.");
+                return Ok(None);
             }
             Err(error) => return Err(Box::new(error)),
         };
         if !line.trim().is_empty()
             && let Err(error) = editor.add_history_entry(line.as_str())
         {
-            output::error(format_args!(
-                "Warning: history entry was not recorded: {error}"
-            ));
+            aeprintln!("Warning: history entry was not recorded: {error}");
         }
-        let command = match parse_command(&line) {
-            Ok(Some(command)) => command,
-            Ok(None) => continue,
-            Err(error) => {
-                output::error(format_args!("Command error: {error}"));
-                continue;
-            }
-        };
-        match execute_command(radio, command, CommandPolicy::Direct).await {
-            Ok(LoopAction::Continue) => {}
-            Ok(LoopAction::Quit) => return Ok(()),
-            Err(error) => output::error(format_args!("Radio command failed: {error}")),
+        match parse_command(&line) {
+            Ok(Some(command)) => return Ok(Some(command)),
+            Ok(None) => {}
+            Err(error) => aeprintln!("Command error: {error}"),
         }
     }
 }
 
-/// The checks applied at each command boundary.
-///
-/// `Direct` adds none, keeping the existing serial wire schedule. `GatewayOff`
-/// fails the command once the shared flag is set, and reads `GW` again before
-/// every mode write, requiring Off.
+/// What is checked between the exchanges of a command, besides the output.
 #[derive(Clone, Copy)]
 enum CommandPolicy<'a> {
+    /// Nothing: a connection over USB.
     Direct,
+    /// A connection over Bluetooth. The command ends when the flag is set, and
+    /// everything that changes the radio needs a fresh `GW` reply of Off.
     GatewayOff(&'a AtomicBool),
 }
 
 impl CommandPolicy<'_> {
+    /// Fail when the output is broken or the command was cancelled.
     fn boundary(self) -> AppResult<()> {
-        output::check()?;
+        cli_console::check()?;
         if let Self::GatewayOff(cancelled) = self
             && cancelled.load(Ordering::Relaxed)
         {
@@ -591,6 +619,7 @@ impl CommandPolicy<'_> {
         Ok(())
     }
 
+    /// Check that the radio may be changed now.
     async fn admit_mode_write(self, radio: &mut Radio<impl Transport>) -> AppResult<()> {
         self.boundary()?;
         if matches!(self, Self::GatewayOff(_)) {
@@ -607,18 +636,33 @@ impl CommandPolicy<'_> {
     }
 }
 
-/// Execute the same typed command vocabulary on either transport.
+/// Run one command and print its result.
 ///
-/// Cancellation is checked between complete library operations. In particular,
-/// a started mode write finishes its echo and readback before the close.
-async fn execute_command<T: Transport>(
+/// Takes the connection, which `watch` needs for itself, and gives it back with
+/// the outcome. A cancelled command ends between two calls of the library: a
+/// write that has started reads its value back first.
+async fn execute_command<T: Transport + 'static>(
+    mut radio: Radio<T>,
+    command: Command,
+    policy: CommandPolicy<'_>,
+) -> (Radio<T>, AppResult<LoopAction>) {
+    if let Command::Watch(watch) = command {
+        let (radio, result) = watch::run(radio, watch, policy).await;
+        return (radio, result.map(|()| LoopAction::Continue));
+    }
+    let action = execute_on(&mut radio, command, policy).await;
+    (radio, action)
+}
+
+/// Execute any command but `watch`.
+async fn execute_on<T: Transport>(
     radio: &mut Radio<T>,
     command: Command,
     policy: CommandPolicy<'_>,
 ) -> AppResult<LoopAction> {
     policy.boundary()?;
     match command {
-        Command::Help => print_help(),
+        Command::Help => help::print(),
         Command::Identity => {
             let identity = radio.identify().await?;
             print_identity(&identity);
@@ -626,19 +670,14 @@ async fn execute_command<T: Transport>(
         Command::Status => {
             let identity = radio.identify().await?;
             policy.boundary()?;
-            let band_a = radio.get_operating_mode(Band::A).await?;
-            policy.boundary()?;
-            let band_b = radio.get_operating_mode(Band::B).await?;
-            policy.boundary()?;
-            let gateway = radio.get_dv_gateway_mode().await?;
+            let status = radio.read_status().await?;
             print_identity(&identity);
-            output::line(format_args!("Band A mode: {band_a}."));
-            output::line(format_args!("Band B mode: {band_b}."));
-            output::line(format_args!("DV Gateway state: {gateway}."));
+            aprintln!("{status}");
         }
+        Command::Watch(_) => unreachable!("execute_command runs watch itself"),
         Command::Mode { band, set_to: None } => {
             let mode = radio.get_operating_mode(band).await?;
-            output::line(format_args!("Band {band} mode: {mode}."));
+            aprintln!("Band {band} mode: {mode}.");
         }
         Command::Mode {
             band,
@@ -647,32 +686,28 @@ async fn execute_command<T: Transport>(
             policy.admit_mode_write(radio).await?;
             radio.set_operating_mode(band, mode).await?;
             let selected = OperatingMode::from(mode);
-            output::line(format_args!(
-                "Band {band} mode: {selected} (write and readback verified)."
-            ));
+            aprintln!("Band {band} mode: {selected} (write and readback verified).");
         }
         Command::Dv(band) => {
             policy.admit_mode_write(radio).await?;
             radio.enter_dstar(band).await?;
-            output::line(format_args!(
+            aprintln!(
                 "Band {band} D-STAR DV mode: active (write and readback verified). Terminal Mode was not changed."
-            ));
+            );
         }
         Command::DstarStart(_) => {
-            output::error(format_args!(
+            aeprintln!(
                 "Command error: dstar start is unavailable because the Kenwood modem configuration is unsupported."
-            ));
+            );
         }
         Command::Fm(band) => {
             policy.admit_mode_write(radio).await?;
             radio.set_operating_mode(band, SelectableMode::Fm).await?;
-            output::line(format_args!(
-                "Band {band} mode: FM (write and readback verified)."
-            ));
+            aprintln!("Band {band} mode: FM (write and readback verified).");
         }
         Command::Gateway => {
             let gateway = radio.get_dv_gateway_mode().await?;
-            output::line(format_args!("DV Gateway state: {gateway} (read only)."));
+            aprintln!("DV Gateway state: {gateway} (read only).");
         }
         Command::Terminal => print_terminal_information(),
         Command::Read(read) => cat::execute_read(radio, read, policy).await?,
@@ -696,43 +731,16 @@ async fn execute_command<T: Transport>(
 }
 
 fn print_identity(identity: &Identity) {
-    output::line(format_args!(
+    aprintln!(
         "Radio: {}; firmware: {}; type: {}.",
-        identity.model, identity.firmware, identity.radio_type
-    ));
-}
-
-fn print_help() {
-    output::line(format_args!("CAT commands (interactive or startup):"));
-    for line in HELP_LINES.iter().chain(cat::HELP_LINES) {
-        output::line(format_args!("{line}"));
-    }
-    output::line(format_args!("Startup only: dstar start CALL [REFLECTOR]"));
-    output::line(format_args!(
-        "dstar start refuses the unverified Kenwood modem configuration before I/O."
-    ));
-    output::line(format_args!(
-        "Startup only: dstar probe --help (captured diagnostics; no modem setup)."
-    ));
-    output::line(format_args!(
-        "Use dstar probe --help for the bounded diagnostic workflow."
-    ));
-    output::line(format_args!(
-        "Startup only: mcp probe [--output NEW_DIRECTORY], mcp reentry-probe --help, mcp backup, mcp menu --help, mcp text --help, mcp terminal --help"
-    ));
-    output::line(format_args!(
-        "Probe/backup capture MCP reads and verify exit; text list/show/preview and terminal preflight inspect local backups."
-    ));
-    output::line(format_args!(
-        "Text set changes PM1's name, PM-Off MY1 or one channel's name (--channel), with an explicit port, current backup, expected text, and --apply."
-    ));
-    output::line(format_args!(
-        "Managed diagnostics retain restoration until modem close is confirmed."
-    ));
+        identity.model,
+        identity.firmware,
+        identity.radio_type
+    );
 }
 
 fn print_terminal_information() {
-    output::line(format_args!("{}", terminal::instructions()));
+    aprintln!("{}", terminal::instructions());
 }
 
 fn parse_command(line: &str) -> Result<Option<Command>, ParseCommandError> {
@@ -751,6 +759,14 @@ fn parse_command(line: &str) -> Result<Option<Command>, ParseCommandError> {
         ["help" | "?"] => Command::Help,
         ["identity" | "id"] => Command::Identity,
         ["status"] => Command::Status,
+        ["watch"] => Command::Watch(watch::Watch::WithoutSignal),
+        ["watch", "all"] => Command::Watch(watch::Watch::All),
+        ["watch", ..] => {
+            return Err(CommandError(
+                "watch takes only the word all, which adds the signal strength".to_owned(),
+            )
+            .into());
+        }
         ["mode"] => Command::Mode {
             band: Band::A,
             set_to: None,
@@ -830,6 +846,7 @@ fn parse_selectable_mode(word: &str) -> Result<SelectableMode, CommandError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cli_console::logging::LogLevel;
     use kenwood_transport::MockTransport;
 
     type TestResult = Result<(), Box<dyn StdError + Send + Sync>>;
@@ -858,6 +875,40 @@ mod tests {
             matches!(close, kenwood_transport::TransportError::Write(error) if error.kind() == std::io::ErrorKind::PermissionDenied)
         );
         Ok(())
+    }
+
+    /// A program that was stopped has left the radio in KISS mode.
+    #[tokio::test(start_paused = true)]
+    async fn a_radio_in_kiss_mode_answers_after_its_end() -> TestResult {
+        let mut mock = MockTransport::new();
+        mock.pend_when_empty();
+        mock.expect(b"ID\r", b"");
+        mock.expect(b"\xC0\xFF\xC0", b"");
+        mock.expect(b"TN\r", b"TN 0,0\r");
+        mock.expect(b"ID\r", b"ID TM-D750\r");
+        mock.expect(b"FV\r", b"FV 1.02\r");
+        mock.expect(b"TY\r", b"TY K,2,1\r");
+        let mut radio = Radio::new(mock);
+        let identity = identify(&mut radio, || true).await?;
+        assert_eq!(identity.firmware.to_string(), "1.02", "it answers");
+        radio.into_transport().assert_complete();
+        Ok(())
+    }
+
+    /// Something else at the port gets only the question, and so does a radio that
+    /// answers.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_silent_radio_gets_the_end_of_kiss_mode() {
+        for (answer, is_tmd750) in [("", false), ("?\r", true)] {
+            let mut mock = MockTransport::new();
+            mock.pend_when_empty();
+            mock.expect(b"ID\r", answer.as_bytes());
+            let mut radio = Radio::new(mock);
+            let identified = identify(&mut radio, || is_tmd750).await;
+            assert!(identified.is_err(), "{answer:?}: {identified:?}");
+            let writes = radio.into_transport().writes().len();
+            assert_eq!(writes, 1, "{answer:?}: the question");
+        }
     }
 
     struct CancelAfterReply {
@@ -897,13 +948,13 @@ mod tests {
             b"FO 1,0145190000,0000600000,2,2,0,0,0,0,0,0,2,08,08,000,0,CQCQCQ,0,00\r",
         );
         let cancelled = std::sync::Arc::new(AtomicBool::new(false));
-        let mut radio = Radio::new(CancelAfterReply {
+        let radio = Radio::new(CancelAfterReply {
             mock,
             cancelled: std::sync::Arc::clone(&cancelled),
             reply_prefix: b"FO ",
         });
-        let result = execute_command(
-            &mut radio,
+        let (radio, result) = execute_command(
+            radio,
             Command::Write(cat::Write::StoreMemory(
                 Band::B,
                 kenwood_tmd750::types::MemoryChannelAddress::regular(995)?,
@@ -930,13 +981,13 @@ mod tests {
         let mut mock = MockTransport::new();
         mock.expect(b"VX\r", b"VX 0\r");
         let cancelled = std::sync::Arc::new(AtomicBool::new(false));
-        let mut radio = Radio::new(CancelAfterReply {
+        let radio = Radio::new(CancelAfterReply {
             mock,
             cancelled: std::sync::Arc::clone(&cancelled),
             reply_prefix: b"VX ",
         });
-        let result = execute_command(
-            &mut radio,
+        let (radio, result) = execute_command(
+            radio,
             Command::Read(cat::Read::Vox),
             CommandPolicy::GatewayOff(&cancelled),
         )
@@ -956,15 +1007,20 @@ mod tests {
     }
 
     #[test]
-    fn blank_line_is_ignored() {
-        assert_eq!(parse_command("  \t "), Ok(None));
+    fn readme_commands_parse() -> TestResult {
+        let readme = include_str!("../README.md");
+        for cli in cli_console::testing::parse_commands::<Cli>(readme)? {
+            if let Err(error) = Request::parse(&cli.command) {
+                // The text also shows how to ask one command for its help.
+                assert_eq!(error.exit_code(), 0, "{:?}: {error}", cli.command);
+            }
+        }
+        Ok(())
     }
 
     #[test]
-    fn command_help_fits_on_one_line_with_a_timestamp() {
-        for line in HELP_LINES.iter().chain(cat::HELP_LINES) {
-            assert!(line.chars().count() + "[00:00:00] ".len() <= 80, "{line}");
-        }
+    fn blank_line_is_ignored() {
+        assert_eq!(parse_command("  \t "), Ok(None));
     }
 
     #[test]
@@ -1044,6 +1100,21 @@ mod tests {
         assert_eq!(parse_command("ID"), Ok(Some(Command::Identity)));
         assert_eq!(parse_command("status"), Ok(Some(Command::Status)));
         assert_eq!(
+            parse_command("Watch"),
+            Ok(Some(Command::Watch(watch::Watch::WithoutSignal)))
+        );
+        assert_eq!(
+            parse_command("watch ALL"),
+            Ok(Some(Command::Watch(watch::Watch::All)))
+        );
+        for unknown in ["watch signal", "watch all a"] {
+            let rejected = parse_command(unknown);
+            assert!(
+                matches!(&rejected, Err(ParseCommandError::Syntax(CommandError(message))) if message.contains("only the word all")),
+                "{unknown}: {rejected:?}"
+            );
+        }
+        assert_eq!(
             parse_command("mode"),
             Ok(Some(Command::Mode {
                 band: Band::A,
@@ -1104,7 +1175,7 @@ mod tests {
             "KQ4NIT",
             "REF030C",
         ])?;
-        assert!(cli.trace);
+        assert_eq!(cli.log.level(), LogLevel::Trace, "--trace asks for a log");
         assert!(cli.timestamps);
         assert_eq!(cli.command, ["dstar", "start", "KQ4NIT", "REF030C"]);
         assert_eq!(cli.baud, DEFAULT_BAUD);
@@ -1266,15 +1337,9 @@ mod tests {
     }
 
     #[test]
-    fn terminal_routes_are_informational() {
+    fn terminal_has_two_names() {
         assert_eq!(parse_command("terminal"), Ok(Some(Command::Terminal)));
         assert_eq!(parse_command("dstar terminal"), Ok(Some(Command::Terminal)));
-        let guidance = terminal::instructions();
-        assert!(
-            guidance.contains("refuses its unsupported Kenwood modem configuration")
-                && guidance.contains("this command writes no setting"),
-            "terminal guidance must state the current configuration refusal and its own read-only scope"
-        );
     }
 
     #[test]
@@ -1320,12 +1385,12 @@ mod tests {
         mock.expect(b"TY\r", b"TY K,2,1\r");
         mock.expect(b"MD 1,1\r", b"MD 1,1\r");
         mock.expect(b"MD 1\r", b"MD 1,1\r");
-        let mut radio = Radio::new(mock);
+        let radio = Radio::new(mock);
 
-        let action =
-            execute_command(&mut radio, Command::Dv(Band::B), CommandPolicy::Direct).await?;
+        let (radio, action) =
+            execute_command(radio, Command::Dv(Band::B), CommandPolicy::Direct).await;
 
-        assert_eq!(action, LoopAction::Continue);
+        assert_eq!(action?, LoopAction::Continue);
         radio.into_transport().assert_complete();
         Ok(())
     }
@@ -1338,12 +1403,12 @@ mod tests {
         mock.expect(b"TY\r", b"TY K,2,1\r");
         mock.expect(b"MD 0,0\r", b"MD 0,0\r");
         mock.expect(b"MD 0\r", b"MD 0,0\r");
-        let mut radio = Radio::new(mock);
+        let radio = Radio::new(mock);
 
-        let action =
-            execute_command(&mut radio, Command::Fm(Band::A), CommandPolicy::Direct).await?;
+        let (radio, action) =
+            execute_command(radio, Command::Fm(Band::A), CommandPolicy::Direct).await;
 
-        assert_eq!(action, LoopAction::Continue);
+        assert_eq!(action?, LoopAction::Continue);
         radio.into_transport().assert_complete();
         Ok(())
     }
@@ -1352,11 +1417,11 @@ mod tests {
     async fn gateway_command_is_read_only() -> TestResult {
         let mut mock = MockTransport::new();
         mock.expect(b"GW\r", b"GW 0\r");
-        let mut radio = Radio::new(mock);
+        let radio = Radio::new(mock);
 
-        let action = execute_command(&mut radio, Command::Gateway, CommandPolicy::Direct).await?;
+        let (radio, action) = execute_command(radio, Command::Gateway, CommandPolicy::Direct).await;
 
-        assert_eq!(action, LoopAction::Continue);
+        assert_eq!(action?, LoopAction::Continue);
         radio.into_transport().assert_complete();
         Ok(())
     }
@@ -1368,16 +1433,16 @@ mod tests {
         mock.expect(b"FV\r", b"FV 1.02\r");
         mock.expect(b"TY\r", b"TY K,2,1\r");
         mock.expect(b"PS 0\r", b"PS 0\r");
-        let mut radio = Radio::new(mock);
+        let radio = Radio::new(mock);
 
-        let action = execute_command(
-            &mut radio,
+        let (radio, action) = execute_command(
+            radio,
             Command::Action(cat::Action::PowerOff),
             CommandPolicy::Direct,
         )
-        .await?;
+        .await;
 
-        assert_eq!(action, LoopAction::Quit);
+        assert_eq!(action?, LoopAction::Quit);
         radio.into_transport().assert_complete();
         Ok(())
     }
@@ -1392,22 +1457,18 @@ mod tests {
         mock.expect(b"TY\r", b"TY K,2,1\r");
         mock.expect(b"TX\r", b"TX 1\r");
         mock.expect(b"RX\r", b"RX\r");
-        let mut radio = Radio::new(mock);
+        let radio = Radio::new(mock);
         let cancelled = AtomicBool::new(false);
         let policy = CommandPolicy::GatewayOff(&cancelled);
 
-        let released =
-            execute_command(&mut radio, Command::Action(cat::Action::Receive), policy).await?;
+        let (radio, released) =
+            execute_command(radio, Command::Action(cat::Action::Receive), policy).await;
         let hold = cat::TransmitHold::new(std::time::Duration::from_millis(1))?;
-        let transmitted = execute_command(
-            &mut radio,
-            Command::Action(cat::Action::Transmit(hold)),
-            policy,
-        )
-        .await?;
+        let (radio, transmitted) =
+            execute_command(radio, Command::Action(cat::Action::Transmit(hold)), policy).await;
 
         assert_eq!(
-            (released, transmitted),
+            (released?, transmitted?),
             (LoopAction::Continue, LoopAction::Continue)
         );
         radio.into_transport().assert_complete();
@@ -1417,11 +1478,12 @@ mod tests {
     #[tokio::test]
     async fn terminal_command_performs_no_radio_io() -> TestResult {
         let mock = MockTransport::new();
-        let mut radio = Radio::new(mock);
+        let radio = Radio::new(mock);
 
-        let action = execute_command(&mut radio, Command::Terminal, CommandPolicy::Direct).await?;
+        let (radio, action) =
+            execute_command(radio, Command::Terminal, CommandPolicy::Direct).await;
 
-        assert_eq!(action, LoopAction::Continue);
+        assert_eq!(action?, LoopAction::Continue);
         radio.into_transport().assert_complete();
         Ok(())
     }

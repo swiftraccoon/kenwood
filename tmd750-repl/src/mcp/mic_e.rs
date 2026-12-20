@@ -1,33 +1,29 @@
-//! The user Mic-E type code tables: an offline listing and preview, and one
-//! entry write over one MCP session.
-//!
-//! An edit stores or clears one entry of one table, starting from the
-//! backup's tables; `apply` writes the tables' page through the shared page
-//! workflow, which compares the whole page before the write and reads it
-//! back.
+//! `mcp mic-e`: the tables with the user's own Mic-E type codes and model
+//! names.
 
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use cli_console::aprintln;
+use kenwood_tmd750::PageReplacement;
 use kenwood_tmd750::memory::mic_e::{
     MIC_E_TABLE_ENTRIES, MicEFamily, MicETypeCode, MicETypeCodeTables,
 };
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::{PageReplacement, Region};
 use serde_json::{Map, Value, json};
 
 use super::page_apply::{self, PagePlan, PlanKind};
 use super::snapshot::Snapshot;
-use crate::{AppResult, CommandError, output};
+use crate::{AppResult, CommandError};
 
 #[cfg(test)]
 mod tests;
 
-/// The image span of the page holding the three tables.
-const TABLES: (u32, u32) = (0x800, 0x900);
-
-/// Mic-E subcommand: an offline listing or preview, or one guarded live
-/// write.
+/// List and change your own Mic-E type codes for radio models.
+///
+/// The station list shows the radio model of a station that sends its position
+/// in the Mic-E form. Here you add codes with their models, up to five for each
+/// of three families.
 #[derive(Debug, Parser)]
 pub(crate) struct MicERequest {
     #[command(subcommand)]
@@ -36,39 +32,41 @@ pub(crate) struct MicERequest {
 
 #[derive(Debug, Subcommand)]
 enum MicECommand {
-    /// Print the backup's three tables; never writes.
+    /// Print the tables of a backup.
     List(ListRequest),
-    /// Show one entry before and after an edit; never writes.
+    /// Show the entry before and after the change, without a radio.
     Preview(EditRequest),
-    /// Write one edited entry, comparing and reading back the tables' page.
+    /// Change an entry of the radio.
+    #[command(after_help = super::WRITE_HELP)]
     Apply(ApplyRequest),
 }
 
 #[derive(Debug, Args)]
 struct ListRequest {
-    /// Successful standard configuration-backup report.json.
+    /// The `report.json` of a backup.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
 }
 
 #[derive(Debug, Args)]
+#[command(next_line_help = true)]
 struct EditRequest {
-    /// Successful standard configuration-backup report.json.
+    /// The `report.json` of a backup; `apply` needs a new one.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// The table to edit.
+    /// The table to change.
     #[arg(long, value_enum)]
     family: Family,
-    /// Entry position, 1 to 5, as `list` numbers it.
+    /// The entry, 1 to 5, as `list` numbers it.
     #[arg(long, value_name = "POSITION")]
     position: usize,
-    /// Type code: one printable ASCII character other than space.
+    /// The code: one ASCII character, not a space.
     #[arg(long, requires = "model", conflicts_with = "clear")]
     code: Option<char>,
-    /// Model name: at most 15 printable ASCII characters.
+    /// The name of the model: at most 15 ASCII characters.
     #[arg(long, requires = "code", allow_hyphen_values = true)]
     model: Option<String>,
-    /// Clear the entry instead.
+    /// Remove the entry.
     #[arg(long)]
     clear: bool,
 }
@@ -78,10 +76,11 @@ struct EditRequest {
 pub(super) struct ApplyRequest {
     #[command(flatten)]
     edit: EditRequest,
-    /// Required. The edited entry stays on the radio; nothing is rolled back.
+    /// Confirm that the radio is to be written; required.
     #[arg(long, required = true)]
     apply: bool,
-    /// New private capture directory; existing directories are never overwritten.
+    /// New directory for the report and the transcripts [default: a new one below
+    /// ./captures].
     #[arg(long, value_name = "NEW_DIR")]
     output: Option<PathBuf>,
 }
@@ -89,11 +88,11 @@ pub(super) struct ApplyRequest {
 /// A table as the command line names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Family {
-    /// Kenwood handheld codes.
+    /// Codes of Kenwood handhelds.
     KenwoodHandheld,
-    /// Kenwood mobile codes.
+    /// Codes of Kenwood mobile radios.
     KenwoodMobile,
-    /// Yaesu codes.
+    /// Codes of Yaesu radios.
     Yaesu,
 }
 
@@ -107,7 +106,7 @@ impl Family {
     }
 }
 
-/// The journal spelling of a table, as the command line names it.
+/// The table in the journal, spelled as on the command line.
 const fn label(family: MicEFamily) -> &'static str {
     match family {
         MicEFamily::KenwoodHandheld => "kenwood-handheld",
@@ -116,7 +115,7 @@ const fn label(family: MicEFamily) -> &'static str {
     }
 }
 
-/// One planned edit: the entry before and after, and the page write.
+/// A change, worked out from a backup.
 struct Prepared {
     family: MicEFamily,
     position: usize,
@@ -125,17 +124,9 @@ struct Prepared {
     replacement: Option<PageReplacement>,
 }
 
-/// The tables decoded from a backup that captured their page.
-fn captured(snapshot: &Snapshot) -> AppResult<(MicETypeCodeTables, &kenwood_tmd750::MemoryImage)> {
-    let image = snapshot.image_covering(Region::new(TABLES.0, TABLES.1)?)?;
-    Ok((MicETypeCodeTables::read(image)?, image))
-}
-
 impl EditRequest {
-    /// Plan the edit against the backup, before any capture or radio work.
-    ///
-    /// Returns an error when neither `--code`/`--model` nor `--clear` is
-    /// given, the position is outside 1 to 5, or the entry is invalid.
+    /// Work out the change. Fails without one, and for a position or an entry that
+    /// cannot be.
     fn prepare(&self, snapshot: &Snapshot) -> AppResult<Prepared> {
         let after = match (&self.code, &self.model, self.clear) {
             (Some(code), Some(model), false) => Some(MicETypeCode::new(*code, model)?),
@@ -157,16 +148,19 @@ impl EditRequest {
                 ))
             })?;
         let family = self.family.library();
-        let (mut tables, image) = captured(snapshot)?;
+        let mut tables = MicETypeCodeTables::read(snapshot.configuration())?;
         let before = tables.get(family, position).copied();
-        tables.set(family, position, after)?;
-        let replacement = tables.page_replacements(image)?.into_iter().next();
+        match after {
+            Some(entry) => tables.set(family, position, entry)?,
+            None => tables.clear(family, position)?,
+        }
+        let replacements = snapshot.replacements(|memory| tables.store(memory))?;
         Ok(Prepared {
             family,
             position,
             before,
             after,
-            replacement,
+            replacement: replacements.into_iter().next(),
         })
     }
 }
@@ -235,13 +229,14 @@ async fn run_apply(
 }
 
 fn print_list(request: &ListRequest) -> AppResult<()> {
-    let (tables, _image) = captured(&Snapshot::load(&request.backup)?)?;
+    let snapshot = Snapshot::load(&request.backup)?;
+    let tables = MicETypeCodeTables::read(snapshot.configuration())?;
     for family in MicEFamily::ALL {
-        output::line(format_args!("{family}:"));
+        aprintln!("{family}:");
         for (position, entry) in (1..).zip(tables.table(family)) {
             match entry {
-                Some(entry) => output::line(format_args!("  {position}. {entry}")),
-                None => output::line(format_args!("  {position}. unused")),
+                Some(entry) => aprintln!("  {position}. {entry}"),
+                None => aprintln!("  {position}. unused"),
             }
         }
     }
@@ -252,13 +247,9 @@ fn preview(edit: &EditRequest) -> AppResult<()> {
     let prepared = edit.prepare(&Snapshot::load(&edit.backup)?)?;
     print_edit(&prepared);
     if prepared.replacement.is_some() {
-        output::line(format_args!(
-            "Preview only; mcp mic-e apply --apply writes page 0x00800."
-        ));
+        aprintln!("Preview only; mcp mic-e apply --apply writes page 0x00800.");
     } else {
-        output::line(format_args!(
-            "The backup already holds this entry; apply would write nothing."
-        ));
+        aprintln!("The backup already holds this entry; apply would write nothing.");
     }
     Ok(())
 }
@@ -268,20 +259,20 @@ fn print_edit(prepared: &Prepared) {
         entry.map_or_else(|| "unused".to_owned(), |entry| entry.to_string())
     };
     let position = prepared.position + 1;
-    output::line(format_args!(
+    aprintln!(
         "{} {position} before: {}",
         prepared.family,
         show(prepared.before)
-    ));
-    output::line(format_args!(
+    );
+    aprintln!(
         "{} {position} after:  {}",
         prepared.family,
         show(prepared.after)
-    ));
+    );
 }
 
-/// The journal description of an edit: the table, the position and both
-/// entries.
+/// The change in the journal: the table, the position and the entry before and
+/// after.
 fn description(prepared: &Prepared) -> Map<String, Value> {
     let entry = |entry: Option<MicETypeCode>| {
         entry.map_or(

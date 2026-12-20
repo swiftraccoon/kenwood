@@ -1,12 +1,7 @@
-//! Menu updates over one MCP connection followed by a fresh CAT check.
-//!
-//! The update runs as a [`PagePlan`] of the shared page workflow: the first
-//! connection compares the whole page, writes it, reads it back and exits
-//! MCP; the fresh check reads the identity tuple and Gateway Off. Its journal
-//! records the field assignments the plan was prepared from.
+//! `mcp menu apply`, as a [`PagePlan`] whose journal has the fields and values.
 
-use kenwood_tmd750::MenuUpdatePlan;
 use kenwood_tmd750::transport::SerialCandidate;
+use kenwood_tmd750::{MenuUpdatePlan, Profile};
 use kenwood_transport::bluetooth::BluetoothAddress;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -37,14 +32,14 @@ struct AssignmentEvidence {
     value: AssignmentValue,
 }
 
-/// The journal description of `plan`: its field assignments.
+/// The fields and values of `plan`, for the journal.
 fn description(plan: &MenuUpdatePlan) -> AppResult<Map<String, Value>> {
     let assignments = plan
         .assignments()
         .iter()
         .map(|assignment| AssignmentEvidence {
             field: assignment.field().descriptor.name,
-            slot: assignment.slot().map(kenwood_tmd750::SlotIndex::index),
+            slot: assignment.profile().map(Profile::index),
             value: AssignmentValue::from(assignment.value()),
         })
         .collect::<Vec<_>>();
@@ -54,12 +49,7 @@ fn description(plan: &MenuUpdatePlan) -> AppResult<Map<String, Value>> {
     Ok(description)
 }
 
-/// Reserve the capture files and journal, then run the update and its CAT check.
-///
-/// Returns `CommandError` on a non-Unix host, or when the endpoint is not a
-/// TM-D750 main-unit or operation-panel USB endpoint at 9600 baud. Nothing is
-/// opened until every capture file and the journal exist and their directories
-/// are synchronized.
+/// Write `plan` over USB, if [`page_apply::admit_usb`] accepts the port.
 pub(super) async fn run(
     endpoint: &SerialCandidate,
     baud: std::num::NonZeroU32,
@@ -77,11 +67,8 @@ pub(super) async fn run(
     .await
 }
 
-/// Apply a plan prepared from a native Bluetooth backup of the radio at
-/// `address` over the native link to `endpoint`.
-///
-/// Returns `CommandError`, before any capture file is reserved or any
-/// connection is opened, when `endpoint` is not that radio.
+/// Write `plan` over native Bluetooth, if `endpoint` has the address of the
+/// backup.
 pub(super) async fn run_native(
     endpoint: &native::Endpoint,
     plan: &MenuUpdatePlan,
@@ -105,7 +92,7 @@ pub(super) async fn run_native(
     .await
 }
 
-/// Run `plan` through the shared workflow, as the live paths do.
+/// Write `plan` with files that a test has made.
 #[cfg(test)]
 async fn run_workflow(
     link: &mut impl WriteLink,

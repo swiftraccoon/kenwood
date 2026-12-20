@@ -1,14 +1,10 @@
-//! The D-STAR RX history of a `.d750` file or a backup, with the positions
-//! its calls carried, listed offline.
-//!
-//! A `.d750` file of either layout holds the history and its position table,
-//! such as the one the radio's Menu 800 writes. Both lie outside the standard
-//! backup schedule, so `--backup` lists them only from a report that read
-//! their pages. Nothing is enumerated or opened.
+//! `mcp dstar-history`: the D-STAR calls that the radio has received, with the
+//! positions that came with them.
 
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
+use cli_console::aprintln;
 use kenwood_tmd750::memory::rx_history::{
     RX_HISTORY_CAPACITY, RxHistory, RxHistoryError, RxHistoryRecord, RxPosition,
 };
@@ -16,12 +12,15 @@ use kenwood_tmd750::types::Coordinate;
 
 use super::restore::read_d750;
 use super::snapshot::Snapshot;
-use crate::{AppResult, CommandError, output};
+use crate::{AppResult, CommandError};
 
 #[cfg(test)]
 mod tests;
 
-/// D-STAR history subcommand: offline listing.
+/// List the D-STAR calls that the radio has received.
+///
+/// The radio keeps up to 100 calls. `mcp backup` does not read them, so take
+/// the `.d750` file that the radio writes to its microSD card with Menu 800.
 #[derive(Debug, Parser)]
 pub(crate) struct DstarHistoryRequest {
     #[command(subcommand)]
@@ -30,46 +29,41 @@ pub(crate) struct DstarHistoryRequest {
 
 #[derive(Debug, Subcommand)]
 enum DstarHistoryCommand {
-    /// Print the RX history's records in slot order, each followed by the
-    /// position its call carried; never opens the radio.
+    /// Print the calls, each with the position that came with it.
     List(ListRequest),
 }
 
 /// Arguments of `mcp dstar-history list`.
 #[derive(Debug, Args)]
+#[command(next_line_help = true)]
 struct ListRequest {
-    /// `.d750` configuration file of either layout, such as the one the
-    /// radio's Menu 800 writes.
+    /// A `.d750` file from the radio (Menu 800) or from the official program.
     #[arg(long, value_name = "FILE", conflicts_with = "backup")]
     file: Option<PathBuf>,
-    /// Configuration-backup report.json that read the history's pages; a
-    /// standard backup does not.
+    /// The `report.json` of a backup, for one that holds the calls; those of `mcp
+    /// backup` do not.
     #[arg(long, value_name = "REPORT")]
     backup: Option<PathBuf>,
 }
 
 impl ListRequest {
-    /// The history the file or backup holds.
-    ///
-    /// Returns an error unless exactly one of `--file` and `--backup` is
-    /// given, when the source does not load, when a record fails its domain,
-    /// and, naming the next step, when the backup did not read the history.
+    /// The calls in the file or the backup.
     fn history(&self) -> AppResult<RxHistory> {
-        match (&self.file, &self.backup) {
-            (Some(file), None) => Ok(RxHistory::from_d750(&read_d750(file)?)?),
-            (None, Some(backup)) => {
-                RxHistory::from_configuration(Snapshot::load(backup)?.configuration()).map_err(
-                    |error| match error {
-                        RxHistoryError::Uncovered { .. } => CommandError(format!(
-                            "{error}; a standard backup does not read the RX history, so give --file with a .d750 file"
-                        ))
-                        .into(),
-                        other => other.into(),
-                    },
-                )
-            }
-            _ => Err(CommandError("give --file FILE or --backup REPORT".to_owned()).into()),
-        }
+        let (history, advice) = match (&self.file, &self.backup) {
+            (Some(file), None) => (
+                RxHistory::read(&read_d750(file)?),
+                "the file was made without the RX history, so give one that the radio's Menu 800 wrote",
+            ),
+            (None, Some(backup)) => (
+                RxHistory::read(Snapshot::load(backup)?.configuration()),
+                "a standard backup does not read the RX history, so give --file with a .d750 file",
+            ),
+            _ => return Err(CommandError("give --file FILE or --backup REPORT".to_owned()).into()),
+        };
+        history.map_err(|error| match error {
+            RxHistoryError::NotRead(_) => CommandError(format!("{error}; {advice}")).into(),
+            other => other.into(),
+        })
     }
 }
 
@@ -77,15 +71,15 @@ pub(super) fn run(request: &DstarHistoryRequest) -> AppResult<()> {
     match &request.command {
         DstarHistoryCommand::List(list) => {
             for line in lines(&list.history()?) {
-                output::line(format_args!("{line}"));
+                aprintln!("{line}");
             }
             Ok(())
         }
     }
 }
 
-/// The listing: the record count, then one line per record in slot order,
-/// each followed by a line for the position its call carried.
+/// The number of calls, then a line for each, followed by one with its
+/// position.
 fn lines(history: &RxHistory) -> Vec<String> {
     let mut lines = vec![format!(
         "{} of {RX_HISTORY_CAPACITY} RX history slots hold a record.",
@@ -100,8 +94,7 @@ fn lines(history: &RxHistory) -> Vec<String> {
     lines
 }
 
-/// A received position's locator, unsigned latitude and longitude in degrees
-/// and minutes, symbol and any text, without padding.
+/// A position: locator, degrees and minutes, symbol and text.
 fn position_summary(position: &RxPosition) -> String {
     let angle = |coordinate: Coordinate| {
         format!(
@@ -124,8 +117,7 @@ fn position_summary(position: &RxPosition) -> String {
     }
 }
 
-/// A record's reception time, caller, route and any message, without
-/// padding.
+/// A call: time, caller, route and message.
 fn summary(record: &RxHistoryRecord) -> String {
     let callsign = record.my_callsign().trim_end();
     let caller = match record.my_suffix().trim_end() {

@@ -1,16 +1,30 @@
-//! Guarded Terminal entry on the USB control endpoint around one probe.
+//! `dstar probe --manage-terminal`: turns Terminal Mode on over the control
+//! port, probes the modem port and restores the settings.
 //!
-//! Every page write is preceded by a journal record naming that page, written
-//! and synced first. Each MCP connection is closed and dropped before the
-//! bounded identity-only reconnect. Restoration compares each page again on a
-//! freshly opened control connection, then writes the captured before-image.
+//! Turning on and restoring are the same [`phase`] with opposite plans, each on
+//! a new connection to the control port. A phase
+//!
+//! 1. checks the identity and the DV Gateway mode over CAT;
+//! 2. compares the pages of the memory format, the profile, the interfaces and
+//!    the DV Gateway with the plan and writes nothing when one differs;
+//! 3. writes each changed page once and reads it back. The fsynced journal
+//!    holds the old and the new page before the write goes out;
+//! 4. leaves programming mode, closes the connection and checks the identity
+//!    and the DV Gateway mode on new ones.
+//!
+//! The settings are restored after every outcome of the probe, Ctrl-C included,
+//! except in three cases: step 4 failed after they were changed, the modem port
+//! could not be closed, or the journal or a transcript could not be written.
+//! The report then says `owed`, and the journal has the pages. Whether the
+//! restored settings last over a power cycle is not checked.
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use cli_console::aprintln;
 use kenwood_tmd750::radio::terminal::{TerminalPlan, TerminalTarget};
 use kenwood_tmd750::transport::reenumeration::is_unambiguous;
 use kenwood_tmd750::transport::{DEFAULT_BAUD, SerialCandidate};
@@ -19,10 +33,10 @@ use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::capture::{Artifacts, CaptureKind, Failure, Recorder, create_private_file};
+use crate::capture::{Artifacts, CaptureKind, Failure, Recorder, save_report};
 use crate::mcp::reconnect::{Backend, SystemBackend};
 use crate::mcp::snapshot::Snapshot;
-use crate::{AppResult, CommandError, output};
+use crate::{AppResult, CommandError};
 
 use super::report::{Endpoint, IdentityEvidence};
 use super::{Limits, Request, finish_on_interrupt};
@@ -34,10 +48,8 @@ use evidence::{
 mod admission;
 mod evidence;
 mod phase;
-// The managed diagnostic runs only on Unix (`run` refuses other hosts because
-// it requires private Unix files and directory synchronization), so its
-// workflow tests, which drive that path over real capture and journal files,
-// run on Unix only.
+// `run` refuses hosts other than Unix, whose files cannot be made private or
+// their directory synchronized.
 #[cfg(all(test, unix))]
 mod tests;
 
@@ -89,33 +101,24 @@ impl Captures {
         entry: Recorder<File>,
         cancelled: &Arc<AtomicBool>,
     ) -> io::Result<Self> {
-        let named = |name| -> io::Result<_> {
-            Ok(Recorder::named(
-                create_private_file(&directory.join(name))?,
-                Arc::clone(cancelled),
-                name,
-            ))
-        };
+        let create = |name| Recorder::create(directory, name, Arc::clone(cancelled));
         Ok(Self {
             entry: phase::Captures {
                 exchange: entry,
-                readiness: named("entry-readiness.jsonl")?,
-                verification: named("entry-verification.jsonl")?,
+                readiness: create("entry-readiness.jsonl")?,
+                verification: create("entry-verification.jsonl")?,
             },
-            probe: named("modem-transcript.jsonl")?,
+            probe: create("modem-transcript.jsonl")?,
             restore: phase::Captures {
-                exchange: named("restore-transcript.jsonl")?,
-                readiness: named("restore-readiness.jsonl")?,
-                verification: named("restore-verification.jsonl")?,
+                exchange: create("restore-transcript.jsonl")?,
+                readiness: create("restore-readiness.jsonl")?,
+                verification: create("restore-verification.jsonl")?,
             },
         })
     }
 }
 
-/// Adapts the managed backend to the probe's `Backend`.
-///
-/// Every open re-enumerates first and fails unless the modem endpoint still
-/// matches the selected candidate and is still unambiguous.
+/// Opens the modem port, if it is still the one that was selected.
 struct ProbeBackend<'a, B>(&'a mut B);
 
 impl<B: Backend> super::Backend for ProbeBackend<'_, B> {
@@ -171,7 +174,7 @@ async fn run_workflow(
             identity: plan.identity().into(),
             control: (&endpoints.control).into(),
             modem: (&endpoints.modem).into(),
-            active_pm: plan.slot().index(),
+            active_pm: plan.profile().index(),
             gateway_before: plan.before().into(),
             pages: plan.replacements().iter().map(Into::into).collect(),
         },
@@ -232,9 +235,7 @@ async fn run_workflow(
                 .problems
                 .push(Problem::new(FailureStage::Operation, &error)),
             Ok(restore) => {
-                // Restoration still runs under Ctrl-C: pass a never-set flag in
-                // place of `cancelled`. The page comparison before each write
-                // is unchanged, and the write is attempted once.
+                // Ctrl-C does not stop the restoration.
                 let finish_required = AtomicBool::new(false);
                 let restored = phase::run(
                     backend,
@@ -278,27 +279,12 @@ struct Report<'a> {
     cancelled: bool,
 }
 
-impl Report<'_> {
-    fn publish(&self, file: &mut File, path: &Path) -> AppResult<()> {
-        serde_json::to_writer_pretty(&mut *file, self)
-            .map_err(io::Error::from)
-            .and_then(|()| file.write_all(b"\n"))
-            .and_then(|()| file.flush())
-            .and_then(|()| file.sync_all())
-            .map_err(|source| super::PublicationError {
-                path: path.to_owned(),
-                source,
-            })?;
-        Ok(())
-    }
-}
-
-/// Run Terminal entry, the probe, and restoration over the two endpoints.
+/// Turn Terminal Mode on, probe, restore, and save the report.
 ///
-/// The backup, the Terminal plan and both endpoint roles are validated before
-/// any capture file is created or either endpoint is opened. Returns an error
-/// on a non-Unix host, on any validation failure, and when the workflow ends
-/// cancelled, incomplete, or with restoration still owed.
+/// The backup, the plan and both ports are checked before a file is created or
+/// a port is opened. Returns an error when one of them is refused, on a host
+/// other than Unix, and when the run was cancelled, is incomplete or left the
+/// settings changed.
 pub(super) async fn run(endpoint: &SerialCandidate, request: &Request) -> AppResult<()> {
     let _path = request.validate(Some(&endpoint.path), DEFAULT_BAUD)?;
     if !cfg!(unix) {
@@ -317,17 +303,12 @@ pub(super) async fn run(endpoint: &SerialCandidate, request: &Request) -> AppRes
         .as_deref()
         .ok_or("missing completed configuration backup")?;
     let snapshot = Snapshot::load_for_usb_write(backup)?;
-    let plan = TerminalPlan::new(
-        snapshot.identity(),
-        &snapshot.menu_snapshot()?,
-        TerminalTarget::ReflectorTerminal,
-    )?;
+    let plan = TerminalPlan::new(snapshot.configuration(), TerminalTarget::ReflectorTerminal)?;
     let mut backend = SystemBackend::new();
     let endpoints = Endpoints::admit(endpoint, control, plan.route(), &backend.enumerate()?)?;
     let cancelled = Arc::new(AtomicBool::new(false));
     let Artifacts {
         directory,
-        report: mut report_file,
         transcript,
     } = Artifacts::create(
         CaptureKind::DstarProbe,
@@ -335,23 +316,12 @@ pub(super) async fn run(endpoint: &SerialCandidate, request: &Request) -> AppRes
         Arc::clone(&cancelled),
     )?;
     let captures = Captures::reserve(&directory, transcript, &cancelled)?;
-    let mut journal = Recorder::named(
-        create_private_file(&directory.join("terminal-journal.jsonl"))?,
-        Arc::clone(&cancelled),
-        "terminal-journal.jsonl",
-    );
-    File::open(&directory)?.sync_all()?;
-    File::open(
-        directory
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new(".")),
-    )?
-    .sync_all()?;
-    output::line(format_args!(
+    let mut journal =
+        Recorder::create(&directory, "terminal-journal.jsonl", Arc::clone(&cancelled))?;
+    aprintln!(
         "Managed Terminal diagnostic capture: {}. Ctrl-C stops new diagnostics; a restoration already owed still runs.",
         directory.display()
-    ));
+    );
     let started_at_utc = OffsetDateTime::now_utc().format(&Rfc3339)?;
     let (workflow, signal_error) = Box::pin(finish_on_interrupt(
         run_workflow(
@@ -384,12 +354,12 @@ pub(super) async fn run(endpoint: &SerialCandidate, request: &Request) -> AppRes
         cancelled: cancelled.load(Ordering::Relaxed),
     };
     let path = directory.join("report.json");
-    report.publish(&mut report_file, &path)?;
-    output::line(format_args!(
+    save_report(&path, &report).map_err(super::PublicationError)?;
+    aprintln!(
         "Managed diagnostic report: {}. Restoration: {:?}.",
         path.display(),
         report.workflow.restoration
-    ));
+    );
     if report.workflow.succeeded() && !report.cancelled && report.signal_error.is_none() {
         Ok(())
     } else {

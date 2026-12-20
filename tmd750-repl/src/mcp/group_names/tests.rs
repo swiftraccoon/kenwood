@@ -1,7 +1,6 @@
 //! Group name edits planned from backup reports: the names and pages they
 //! change, the refusals, the journal description and the endpoint gate.
 
-use std::fs::File;
 use std::path::Path;
 
 use super::*;
@@ -48,7 +47,7 @@ fn backup(directory: &Path) -> Result<PathBuf, TestError> {
         }
     }
     let path = directory.join("report.json");
-    serde_json::to_writer(File::create_new(&path)?, &document)?;
+    crate::mcp::snapshot::tests::write_new(&path, &document)?;
     Ok(path)
 }
 

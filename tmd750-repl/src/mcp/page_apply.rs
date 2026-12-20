@@ -1,13 +1,18 @@
-//! Page plans applied over one MCP connection followed by a fresh CAT check.
+//! Writes pages to the radio: the way of every `mcp` command that writes, but
+//! for `mcp text set`.
 //!
-//! The first connection compares each complete page, writes the changed ones,
-//! reads each back and exits MCP; the fresh check reads the identity tuple and
-//! Gateway Off, with the library's bounded silent-`ID` readiness retry on either
-//! USB role, or one new connection on the
-//! pinned channel over native Bluetooth. Persistence across a later MCP
-//! session or a power cycle is not checked. Menu updates, repeater-list edits
-//! and channel-name updates share this workflow; each supplies its
-//! [`PagePlan`].
+//! 1. The journal gets the new pages and the pages as they were in the backup.
+//! 2. The radio must have the identity of the backup and DV Gateway Mode Off.
+//! 3. In programming mode every page of the plan is compared with the backup.
+//!    If one differs, nothing is written.
+//! 4. Each page that changes is recorded in the journal, written and read back.
+//! 5. After programming mode, the radio must answer over a new connection with
+//!    the same identity and DV Gateway Mode Off.
+//!
+//! Ctrl-C ends a run before its first write; after that the run goes on to its
+//! end. A failure is not undone: the journal tells which pages may be new.
+//! Whether the values are still there after the radio was turned off is not
+//! checked.
 
 use std::fs::File;
 use std::io;
@@ -15,9 +20,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use cli_console::{aeprintln, aprintln};
 use kenwood_tmd750::transport::{DEFAULT_BAUD, SerialCandidate, TMD750_MAIN_PID, TMD750_PANEL_PID};
 use kenwood_tmd750::{
-    DvGatewayMode, Identity, McpCompareExchangeReport, MenuUpdatePlan, Page, PageReplacement, Radio,
+    DvGatewayMode, Error, Identity, McpError, MenuUpdateError, MenuUpdatePlan, Page,
+    PageReplacement, Progress, Radio,
 };
 use kenwood_transport::Transport;
 use serde::Serialize;
@@ -27,17 +34,15 @@ use time::format_description::well_known::Rfc3339;
 
 use super::link::{Opening, Refusal, ReportEndpoint, UsbLink, WriteLink};
 use super::reconnect::{PostExit, SkipReason, SystemBackend};
-use super::{
-    ExitDisposition, Failure, IdentityEvidence, close_transport, finish_on_interrupt, write_report,
-};
-use crate::capture::{Artifacts, CaptureKind, Recorder, TranscriptSummary, create_private_file};
+use super::{ExitDisposition, Failure, IdentityEvidence, close_transport, finish_on_interrupt};
+use crate::capture::{Artifacts, CaptureKind, Recorder, TranscriptSummary, save_report};
 use crate::native::opening::History;
-use crate::{AppResult, CommandError, output};
+use crate::{AppResult, CommandError};
 
 #[cfg(test)]
 mod tests;
 
-/// The operations that run as page plans, with their report vocabulary.
+/// A command that writes pages, with its words in messages and reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PlanKind {
     /// `mcp menu apply`.
@@ -66,10 +71,14 @@ pub(super) enum PlanKind {
     PositionMemory,
     /// `mcp restore apply`.
     Restore,
+    /// `mcp settings apply`.
+    Settings,
+    /// `mcp startup-picture apply`.
+    StartupPicture,
 }
 
 impl PlanKind {
-    /// Sentence-initial name of the operation.
+    /// Its name at the start of a sentence.
     const fn label(self) -> &'static str {
         match self {
             Self::Menu => "Menu update",
@@ -85,10 +94,12 @@ impl PlanKind {
             Self::MemoryChannels => "Memory channel update",
             Self::PositionMemory => "Position memory update",
             Self::Restore => "Configuration restore",
+            Self::Settings => "Settings update",
+            Self::StartupPicture => "Start-up picture update",
         }
     }
 
-    /// Name of the operation inside a sentence.
+    /// Its name inside a sentence.
     const fn noun(self) -> &'static str {
         match self {
             Self::Menu => "menu update",
@@ -104,10 +115,12 @@ impl PlanKind {
             Self::MemoryChannels => "memory channel update",
             Self::PositionMemory => "position memory update",
             Self::Restore => "configuration restore",
+            Self::Settings => "settings update",
+            Self::StartupPicture => "start-up picture update",
         }
     }
 
-    /// Sentence-initial name of the report.
+    /// The name of its report at the start of a sentence.
     const fn report_label(self) -> &'static str {
         match self {
             Self::Menu => "Menu report",
@@ -123,10 +136,12 @@ impl PlanKind {
             Self::MemoryChannels => "Memory channel report",
             Self::PositionMemory => "Position memory report",
             Self::Restore => "Configuration restore report",
+            Self::Settings => "Settings report",
+            Self::StartupPicture => "Start-up picture report",
         }
     }
 
-    /// Name of the report inside a sentence.
+    /// The name of its report inside a sentence.
     const fn report_noun(self) -> &'static str {
         match self {
             Self::Menu => "menu report",
@@ -142,10 +157,12 @@ impl PlanKind {
             Self::MemoryChannels => "memory channel report",
             Self::PositionMemory => "position memory report",
             Self::Restore => "configuration restore report",
+            Self::Settings => "settings report",
+            Self::StartupPicture => "start-up picture report",
         }
     }
 
-    /// The refusal of a radio whose DV Gateway is not Off.
+    /// The message when DV Gateway Mode is not Off.
     const fn gateway_refusal(self) -> &'static str {
         match self {
             Self::Menu => "ordinary menu updates require current Gateway Off",
@@ -161,10 +178,12 @@ impl PlanKind {
             Self::MemoryChannels => "memory channel updates require current Gateway Off",
             Self::PositionMemory => "position memory updates require current Gateway Off",
             Self::Restore => "configuration restores require current Gateway Off",
+            Self::Settings => "settings updates require current Gateway Off",
+            Self::StartupPicture => "start-up picture updates require current Gateway Off",
         }
     }
 
-    /// The report's `operation` string.
+    /// The `operation` of its report.
     const fn operation(self) -> &'static str {
         match self {
             Self::Menu => "menu_update",
@@ -180,10 +199,12 @@ impl PlanKind {
             Self::MemoryChannels => "memory_channels_update",
             Self::PositionMemory => "position_memory_update",
             Self::Restore => "configuration_restore",
+            Self::Settings => "settings_update",
+            Self::StartupPicture => "startup_picture_update",
         }
     }
 
-    /// The journal's file name in the capture directory.
+    /// The file name of its journal.
     pub(super) const fn journal(self) -> &'static str {
         match self {
             Self::Menu => "menu-journal.jsonl",
@@ -199,10 +220,12 @@ impl PlanKind {
             Self::MemoryChannels => "memory-channels-journal.jsonl",
             Self::PositionMemory => "position-memory-journal.jsonl",
             Self::Restore => "restore-journal.jsonl",
+            Self::Settings => "settings-journal.jsonl",
+            Self::StartupPicture => "startup-picture-journal.jsonl",
         }
     }
 
-    /// The report's `format_version` for the link the plan runs over.
+    /// The `format_version` of its report, over native Bluetooth or USB.
     const fn format_version(self, native: bool) -> u8 {
         match (self, native) {
             (Self::Menu, true) => 2,
@@ -219,27 +242,28 @@ impl PlanKind {
                 | Self::ChannelGroups
                 | Self::MemoryChannels
                 | Self::PositionMemory
-                | Self::Restore,
+                | Self::Restore
+                | Self::Settings
+                | Self::StartupPicture,
                 _,
             ) => 1,
         }
     }
 }
 
-/// One prepared page plan: its identity, its complete page replacements and
-/// the description its journal records.
+/// The pages to compare and to write, worked out from a backup.
 pub(super) struct PagePlan<'a> {
-    kind: PlanKind,
+    pub(super) kind: PlanKind,
     identity: &'a Identity,
-    replacements: &'a [PageReplacement],
-    /// Fields flattened into the journal's `prepared` event.
+    pub(super) replacements: &'a [PageReplacement],
+    /// What the change is, for the first record of the journal.
     description: Map<String, Value>,
-    /// The menu plan, applied through its own guarded session call.
+    /// The plan of `mcp menu apply`, which has its own method of the library.
     menu: Option<&'a MenuUpdatePlan>,
 }
 
 impl<'a> PagePlan<'a> {
-    /// A menu plan; its journal records `assignments`.
+    /// The pages of `mcp menu apply`.
     pub(super) fn menu(plan: &'a MenuUpdatePlan, description: Map<String, Value>) -> Self {
         Self {
             kind: PlanKind::Menu,
@@ -250,7 +274,7 @@ impl<'a> PagePlan<'a> {
         }
     }
 
-    /// A plan of complete page replacements against `identity`'s backup.
+    /// The pages of any other command.
     pub(super) const fn pages(
         kind: PlanKind,
         identity: &'a Identity,
@@ -287,30 +311,30 @@ impl From<Page> for PageEvidence {
     }
 }
 
-/// Serialized outcome of one apply session.
-///
-/// Holds the identity tuple, the observed Gateway mode, the MCP exit
-/// disposition, the pages compared before the write, the pages that may have
-/// been written, the pages whose readback matched and the fresh CAT check. A
-/// page stays in `possible_pages` whether or not its readback matched, and
-/// nothing is rolled back.
+/// How a run went, for the report.
 #[derive(Debug, Serialize)]
 pub(super) struct WorkflowResult {
     pub(super) identity: Option<IdentityEvidence>,
     pub(super) gateway_mode: Option<u8>,
     pub(super) exit: ExitDisposition,
-    /// Pages compared before the write, filled only when the whole batch
-    /// succeeded; partial comparisons stay in the transcript.
+    /// The pages that were compared, if the whole run succeeded. The transcript has
+    /// them in any case.
     pub(super) compared_pages: Vec<PageEvidence>,
+    /// The pages that may have been sent to the radio, read back or not.
     pub(super) possible_pages: Vec<PageEvidence>,
+    /// The pages that were read back as they were sent.
     pub(super) verified_pages: Vec<PageEvidence>,
-    /// Native Bluetooth opening attempts; absent over USB.
+    /// Whether a page differs from the backup, so that nothing was written.
+    #[serde(skip)]
+    pub(super) outdated_backup: bool,
+    /// The attempts to open; nothing over USB.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) opening: Option<History>,
     pub(super) open_error: Option<Failure>,
     pub(super) operation_error: Option<Failure>,
     pub(super) cleanup_error: Option<Failure>,
-    /// The failed hold of the connection after the exit; absent over USB.
+    /// Why the time for which the connection stayed open was not recorded; nothing
+    /// over USB.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) hold_error: Option<Failure>,
     pub(super) close_error: Option<Failure>,
@@ -329,6 +353,7 @@ impl WorkflowResult {
             compared_pages: Vec::new(),
             possible_pages: Vec::new(),
             verified_pages: Vec::new(),
+            outdated_backup: false,
             opening: None,
             open_error: None,
             operation_error: None,
@@ -370,6 +395,29 @@ impl WorkflowResult {
         self.ineligible().is_none() && self.post_exit.succeeded()
     }
 
+    /// The last line of a run that failed: what it may have changed, and what to
+    /// do.
+    pub(super) fn closing(&self, kind: PlanKind, captures: &Path) -> String {
+        let (noun, captures) = (kind.noun(), captures.display());
+        if !self.possible_pages.is_empty() {
+            return format!(
+                "{noun} incomplete; {} pages possibly written. Do not retry or restore blindly. Inspect {captures}",
+                self.possible_pages.len()
+            );
+        }
+        match self.exit {
+            ExitDisposition::RecoveryRequired | ExitDisposition::NotAcknowledged => format!(
+                "{noun} incomplete; nothing was written, but the radio may still be in programming mode. Do not retry until it is back in normal operation. Inspect {captures}"
+            ),
+            ExitDisposition::Acknowledged if self.outdated_backup => format!(
+                "{noun} stopped; the radio no longer matches the backup and nothing was written. Take a new backup and repeat the command. Captures are in {captures}"
+            ),
+            ExitDisposition::NotEntered | ExitDisposition::Acknowledged => {
+                format!("{noun} incomplete; nothing was written. Inspect {captures}")
+            }
+        }
+    }
+
     fn print_failures(&self, kind: PlanKind) {
         for (stage, error) in [
             ("open", &self.open_error),
@@ -381,14 +429,11 @@ impl WorkflowResult {
             ("journal", &self.journal_error),
         ] {
             if let Some(error) = error {
-                output::error(format_args!("{} {stage} failed: {error}", kind.label()));
+                aeprintln!("{} {stage} failed: {error}", kind.label());
             }
         }
         if !self.post_exit.succeeded() {
-            output::error(format_args!(
-                "Fresh verification: {}.",
-                self.post_exit.outcome()
-            ));
+            aeprintln!("Fresh verification: {}.", self.post_exit.outcome());
         }
     }
 }
@@ -448,9 +493,9 @@ fn prepare_journal(journal: &mut Recorder<File>, plan: &PagePlan<'_>) -> io::Res
     )
 }
 
-/// Second descriptor on the transcript file, fsynced before a write intent.
+/// The transcript file once more, to sync it before a write is journaled.
 ///
-/// The first failure is retained and returned by every later call.
+/// After a failure every later sync fails, too.
 struct RawSynchronization {
     file: File,
     error: Option<Failure>,
@@ -510,11 +555,10 @@ fn check_cancellation(kind: PlanKind, cancelled: &AtomicBool) -> io::Result<()> 
     }
 }
 
-/// Run the identity, Gateway and MCP write sequence on one open connection.
+/// Steps 2 to 4, over an open connection.
 ///
-/// Cancellation is checked between exchanges only: an in-flight exchange is
-/// always awaited, and a batch whose first write intent is journaled runs to
-/// its MCP exit.
+/// A cancellation takes effect between two exchanges, and not after the first
+/// write is in the journal.
 async fn operate(
     radio: &mut Radio<impl Transport>,
     plan: &PagePlan<'_>,
@@ -537,6 +581,7 @@ async fn operate(
     let gateway = radio.get_dv_gateway_mode().await?;
     result.gateway_mode = Some(match gateway {
         DvGatewayMode::Off => 0,
+        DvGatewayMode::Direct => 1,
         DvGatewayMode::Terminal => 2,
         DvGatewayMode::Unnamed(raw) => raw.get(),
     });
@@ -561,16 +606,18 @@ async fn operate(
         intent_recorded = true;
         Ok(())
     };
-    let outcome: AppResult<McpCompareExchangeReport> = match plan.menu {
-        Some(menu) => session
-            .compare_exchange_menu_update(menu, before_write, |_progress| {})
-            .await
-            .map_err(Into::into),
+    let outcome = match plan.menu {
+        Some(menu) => {
+            session
+                .compare_exchange_menu_update(menu, before_write, print_progress)
+                .await
+        }
         None => session
-            .compare_exchange_pages(plan.replacements, before_write, |_progress| {})
+            .compare_exchange_pages(plan.replacements, before_write, print_progress)
             .await
-            .map_err(Into::into),
+            .map_err(MenuUpdateError::from),
     };
+    result.outdated_backup = outcome.as_ref().is_err_and(is_mismatch);
     result.possible_pages = session
         .journal()
         .possibly_written
@@ -600,8 +647,28 @@ async fn operate(
     Ok(())
 }
 
-/// Open the session over `link`, run the plan, hold after an acknowledged
-/// exit, close the connection, and return its recorder.
+/// Print how many pages are done, when there are more than 64. The counting
+/// starts after the comparison.
+fn print_progress(progress: Progress) {
+    const STEP: usize = 64;
+    if progress.total > STEP
+        && (progress.done.is_multiple_of(STEP) || progress.done == progress.total)
+    {
+        aprintln!("Pages done: {}/{}.", progress.done, progress.total);
+    }
+}
+
+/// Whether a page differs from the backup.
+fn is_mismatch(error: &MenuUpdateError) -> bool {
+    matches!(
+        error,
+        MenuUpdateError::Operation(Error::Mcp(McpError::Interrupted { source, .. }))
+            if matches!(**source, Error::Mcp(McpError::CompareMismatch { .. }))
+    )
+}
+
+/// Open the connection, run the plan, close the connection and give the
+/// transcript back.
 async fn original(
     link: &mut impl WriteLink,
     plan: &PagePlan<'_>,
@@ -650,8 +717,7 @@ async fn original(
         result.capture_error = Some(error);
     }
     if matches!(result.exit, ExitDisposition::Acknowledged) {
-        // Once a page may have been written, a cancellation signal no longer
-        // interrupts the hold.
+        // Once a page may have been written, Ctrl-C no longer stops anything.
         let finish = AtomicBool::new(false);
         let continuing = if result.possible_pages.is_empty() {
             cancelled
@@ -726,8 +792,7 @@ pub(super) async fn run_workflow(
         }
         link.skipped(reason, post_exit.summary())
     } else {
-        // Once a page may have been written, the post-exit check runs even after
-        // Ctrl-C; a capture failure still stops all protocol I/O.
+        // Once a page may have been written, Ctrl-C no longer stops the check.
         let finish_required = AtomicBool::new(false);
         let cancellation = if result.possible_pages.is_empty() {
             cancelled
@@ -749,7 +814,7 @@ pub(super) async fn run_workflow(
 struct Report {
     format_version: u8,
     operation: &'static str,
-    /// `native_bluetooth` over native Bluetooth; absent over USB.
+    /// `native_bluetooth`, or nothing over USB.
     #[serde(skip_serializing_if = "Option::is_none")]
     transport: Option<&'static str>,
     verification_scope: &'static str,
@@ -762,10 +827,8 @@ struct Report {
     signal_error: Option<Failure>,
 }
 
-/// Check that `endpoint` and `baud` admit a USB page plan of `kind`.
-///
-/// Returns `CommandError` on a non-Unix host, or when the endpoint is not a
-/// TM-D750 main-unit or operation-panel USB endpoint at 9600 baud.
+/// Check that this is a Unix system and that `endpoint` is a USB port of a
+/// TM-D750 at 9600 baud.
 pub(super) fn admit_usb(
     endpoint: &SerialCandidate,
     baud: std::num::NonZeroU32,
@@ -791,7 +854,7 @@ pub(super) fn admit_usb(
     Ok(())
 }
 
-/// Run `plan` over the USB endpoint that [`admit_usb`] admitted.
+/// Write `plan` over a port that [`admit_usb`] has accepted.
 pub(super) async fn run_usb(
     endpoint: &SerialCandidate,
     baud: std::num::NonZeroU32,
@@ -809,11 +872,9 @@ pub(super) async fn run_usb(
     .await
 }
 
-/// Reserve the capture files and journal, then run the planned update over
-/// `link` and write its report.
+/// Write `plan` over `link` and save the report.
 ///
-/// Nothing is opened until every capture file and the journal exist and
-/// their directories are synchronized.
+/// The transcripts and the journal are on the disk before the radio is opened.
 pub(super) async fn run_prepared(
     plan: &PagePlan<'_>,
     link: &mut impl WriteLink,
@@ -824,33 +885,20 @@ pub(super) async fn run_prepared(
     let cancelled = Arc::new(AtomicBool::new(false));
     let artifacts = Artifacts::create(CaptureKind::Mcp, output, Arc::clone(&cancelled))?;
     let post_exit = artifacts.reserve_post_exit(Arc::clone(&cancelled))?;
-    let mut journal = Recorder::named(
-        create_private_file(&artifacts.directory.join(kind.journal()))?,
-        Arc::clone(&cancelled),
-        kind.journal(),
-    );
-    File::open(&artifacts.directory)?.sync_all()?;
-    File::open(
-        artifacts
-            .directory
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new(".")),
-    )?
-    .sync_all()?;
+    let mut journal =
+        Recorder::create(&artifacts.directory, kind.journal(), Arc::clone(&cancelled))?;
     let Artifacts {
         directory,
-        report: mut report_file,
         transcript,
     } = artifacts;
-    output::line(format_args!(
+    aprintln!(
         "{} capture: {}. The requested setting remains in place; no automatic rollback.",
         kind.label(),
         directory.display()
-    ));
-    output::line(format_args!(
+    );
+    aprintln!(
         "Ctrl-C cancels before the write is journaled. After that the batch and its verification finish unless a protocol or capture failure stops them."
-    ));
+    );
     let started_at_utc = OffsetDateTime::now_utc().format(&Rfc3339)?;
     let (workflow, signal_error) = finish_on_interrupt(
         Box::pin(run_workflow(
@@ -882,26 +930,21 @@ pub(super) async fn run_prepared(
         workflow,
         signal_error,
     };
-    write_report(&mut report_file, &report).and_then(|()| report_file.sync_all()).map_err(|error| CommandError(format!("{} could not be finalized: {error}; retain {}. Writes may have occurred; do not retry or restore blindly", kind.report_noun(), directory.display())))?;
-    output::line(format_args!(
+    let report_path = directory.join("report.json");
+    save_report(&report_path, &report).map_err(|error| CommandError(format!("{} could not be finalized: {error}; retain {}. Writes may have occurred; do not retry or restore blindly", kind.report_noun(), directory.display())))?;
+    aprintln!(
         "{}: {}. {} complete pages compared; {} written pages immediately verified.",
         kind.report_label(),
-        directory.join("report.json").display(),
+        report_path.display(),
         report.workflow.compared_pages.len(),
         report.workflow.verified_pages.len()
-    ));
+    );
     if succeeded {
-        output::line(format_args!(
+        aprintln!(
             "Fresh CAT identity and Gateway Off verified. Refresh the backup before another edit."
-        ));
+        );
         Ok(())
     } else {
-        Err(CommandError(format!(
-            "{} incomplete; {} pages possibly written. Do not retry or restore blindly. Inspect {}",
-            kind.noun(),
-            report.workflow.possible_pages.len(),
-            directory.display()
-        ))
-        .into())
+        Err(CommandError(report.workflow.closing(kind, &directory)).into())
     }
 }

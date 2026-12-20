@@ -1,9 +1,4 @@
-//! Decodes format-3 and format-4 native Bluetooth backup reports; format 4
-//! adds the post-exit reply bound and the first-reply deadline, and each
-//! format is read under its own policy.
-//!
-//! Native reports carry no USB re-enumeration fields, and none are synthesized
-//! here; `Snapshot::load_for_usb_write` rejects these backups.
+//! Reads the report of a backup that was made over native Bluetooth.
 
 use std::path::PathBuf;
 
@@ -41,7 +36,7 @@ struct Transcript {
     file: String,
     complete: bool,
     events: u64,
-    // An explicit JSON null is mandatory; a missing field is rejected.
+    // The unit type accepts null only and refuses a report without the field.
     #[serde(rename = "error")]
     _error: (),
 }
@@ -203,13 +198,13 @@ struct Workflow {
     settle_transcript: Transcript,
 }
 
-/// A complete format-3 or format-4 native backup report.
-///
-/// A native fixed-read report has a different shape and fails to decode here.
+/// The whole report. `mcp probe` writes one of another form.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Document {
-    format_version: u8,
+    // Checked with the header.
+    #[serde(rename = "format_version")]
+    _format_version: u8,
     operation: Operation,
     transport: String,
     requested_address: String,
@@ -223,14 +218,10 @@ pub(super) struct Document {
     maximum_original_open_attempts: u8,
     maximum_post_exit_open_attempts: u8,
     post_exit_settle_milliseconds: u64,
-    // Format 4 records the post-exit reply bound and the first-reply deadline;
-    // format 3 has neither field.
-    #[serde(default)]
-    post_exit_reply_bound_milliseconds: Option<u64>,
+    post_exit_reply_bound_milliseconds: u64,
     open_retry_delay_milliseconds: u64,
     open_budget_milliseconds: u64,
-    #[serde(default)]
-    first_reply_timeout_milliseconds: Option<u64>,
+    first_reply_timeout_milliseconds: u64,
     cat_exchange_timeout_milliseconds: u64,
     close_budget_milliseconds: u64,
     identity_assurance: String,
@@ -246,33 +237,24 @@ pub(super) struct Document {
 
 impl Document {
     fn validate(&self) -> AppResult<Provenance> {
-        let first_reply_policy = matches!(
-            (
-                self.format_version,
-                self.post_exit_reply_bound_milliseconds,
-                self.first_reply_timeout_milliseconds
-            ),
-            (3, None, None) | (4, Some(30_000), Some(10_000))
-        );
-        if !first_reply_policy
-            || !matches!(self.operation.kind, OperationKind::ConfigurationBackup)
+        if !matches!(self.operation.kind, OperationKind::ConfigurationBackup)
             || self.transport != "native_bluetooth"
             || self.service != "serial_port_0x1101"
             || self.post_exit_service != "fixed_previously_opened_channel"
             || self.maximum_original_open_attempts != 2
             || self.maximum_post_exit_open_attempts != 2
             || self.post_exit_settle_milliseconds != 5_000
+            || self.post_exit_reply_bound_milliseconds != 30_000
             || self.open_retry_delay_milliseconds != 1_000
             || self.open_budget_milliseconds != 25_000
+            || self.first_reply_timeout_milliseconds != 10_000
             || self.cat_exchange_timeout_milliseconds != 1_500
             || self.close_budget_milliseconds != 2_000
             || self.identity_assurance
                 != "exact_bluetooth_address_and_cat_tuple_not_physical_unit_continuity"
             || self.cancelled
         {
-            return invalid(
-                "native backup requires the exact bounded lifecycle policy of format 3 or 4",
-            );
+            return invalid("native backup requires the exact bounded lifecycle policy");
         }
         let workflow = &self.workflow;
         let original = &workflow.original;

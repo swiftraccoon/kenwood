@@ -6,12 +6,16 @@ use crate::mcp::terminal::tests::{blank_fixture, set, write_fixture};
 use crate::mcp::terminal::{TerminalCommand, TerminalRequest};
 use clap::Parser;
 use kenwood_schema::FieldValue;
-use kenwood_tmd750::MemoryImage;
+use kenwood_tmd750::{Configuration, Region};
 use std::path::Path;
 
 type TestResult = AppResult<()>;
 
-fn pair(directory: &Path, before: &MemoryImage, after: &MemoryImage) -> AppResult<CompareRequest> {
+fn pair(
+    directory: &Path,
+    before: &Configuration,
+    after: &Configuration,
+) -> AppResult<CompareRequest> {
     let before_path = directory.join("before capture.json");
     let after_path = directory.join("after capture.json");
     write_fixture(&before_path, before)?;
@@ -19,20 +23,19 @@ fn pair(directory: &Path, before: &MemoryImage, after: &MemoryImage) -> AppResul
     Ok(CompareRequest {
         before: before_path,
         after: after_path,
-        slot: SlotIndex::new(0)?,
+        profile: Profile::PmOff,
         interface: UsbInterface::MainUsb,
         output: None,
     })
 }
 
-fn changed_image(image: MemoryImage, changes: &[(usize, u8)]) -> AppResult<MemoryImage> {
-    let mut bytes = image.into_bytes();
+fn changed_memory(before: &Configuration, changes: &[(u32, u8)]) -> AppResult<Configuration> {
+    let mut memory = before.clone();
     for &(address, value) in changes {
-        *bytes
-            .get_mut(address)
-            .ok_or("fixture address outside image")? = value;
+        let byte = Region::new(address, address + 1)?;
+        memory.bytes_mut(byte)?.fill(value);
     }
-    Ok(MemoryImage::from_bytes(bytes)?)
+    Ok(memory)
 }
 
 fn replace_json(path: &Path, pointer: &str, value: serde_json::Value) -> TestResult {
@@ -68,10 +71,10 @@ fn raw_changes(report: &ComparisonReport) -> Vec<(u32, u8, u8)> {
 }
 
 #[test]
-fn identical_captures_compare_every_standard_page_without_synthetic_bytes() -> TestResult {
+fn identical_captures_compare_every_standard_page() -> TestResult {
     let directory = tempfile::tempdir()?;
-    let image = blank_fixture()?;
-    let request = pair(directory.path(), &image, &image)?;
+    let memory = blank_fixture()?;
+    let request = pair(directory.path(), &memory, &memory)?;
     let report = build_report(&request)?;
     assert_eq!(
         report.compared_pages, 1_138,
@@ -118,7 +121,7 @@ fn identical_captures_compare_every_standard_page_without_synthetic_bytes() -> T
 }
 
 #[test]
-fn comparison_retains_other_slots_unselected_my_memos_and_unrelated_changes() -> TestResult {
+fn comparison_retains_other_profiles_unselected_my_memos_and_unrelated_changes() -> TestResult {
     let directory = tempfile::tempdir()?;
     let before = blank_fixture()?;
     let changes = [
@@ -129,13 +132,10 @@ fn comparison_retains_other_slots_unselected_my_memos_and_unrelated_changes() ->
         (331_844, b'A'),
         (356_352, 1),
     ];
-    let after = changed_image(before.clone(), &changes)?;
+    let after = changed_memory(&before, &changes)?;
     let request = pair(directory.path(), &before, &after)?;
     let report = build_report(&request)?;
-    let expected: Vec<_> = changes
-        .into_iter()
-        .map(|(address, value)| Ok((u32::try_from(address)?, 0, value)))
-        .collect::<Result<_, std::num::TryFromIntError>>()?;
+    let expected = changes.map(|(address, value)| (address, 0, value));
     assert_eq!(
         raw_changes(&report),
         expected,
@@ -146,22 +146,30 @@ fn comparison_retains_other_slots_unselected_my_memos_and_unrelated_changes() ->
         report.outside_terminal_catalog_bytes, 1,
         "the PM name change remains outside the Terminal catalog"
     );
-    for (start, slot, length) in [
+    for (start, profile, length) in [
         (323_593, None, 1),
-        (331_776, Some(0), 1),
-        (331_792, Some(0), 4),
-        (331_844, Some(0), 8),
-        (356_352, Some(3), 1),
+        (331_776, Some(Profile::PmOff), 1),
+        (331_792, Some(Profile::PmOff), 4),
+        (331_844, Some(Profile::PmOff), 8),
+        (356_352, Some(Profile::Pm3), 1),
     ] {
         assert!(
             report.fields.iter().any(|change| {
                 change.field.start == start
-                    && change.field.slot == slot
+                    && change.field.profile() == profile
                     && change.field.length == length
                     && change.changed_bytes == 1
             }),
-            "missing exact field attribution for address {start}, slot {slot:?}"
+            "missing exact field attribution for address {start}, profile {profile:?}"
         );
+    }
+    let console = describe(&report).join("\n");
+    for line in [
+        "Candidate field active-pm: 1 changed bytes",
+        "Candidate field menu-650-gateway-mode in PM Off: 1 changed bytes",
+        "Candidate field menu-650-gateway-mode in PM3: 1 changed bytes",
+    ] {
+        assert!(console.contains(line), "{line:?} is missing: {console}");
     }
     assert_eq!(
         report.fields.len(),
@@ -172,35 +180,16 @@ fn comparison_retains_other_slots_unselected_my_memos_and_unrelated_changes() ->
 }
 
 #[test]
-fn unread_dense_image_gaps_never_become_observed_differences() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let before = blank_fixture()?;
-    let after = changed_image(before.clone(), &[(0, 1), (48, 2), (393_216, 3)])?;
-    let request = pair(directory.path(), &before, &after)?;
-    let report = build_report(&request)?;
-    assert_eq!(
-        report.changed_bytes, 0,
-        "uncaptured image bytes cannot enter a sparse comparison"
-    );
-    assert_eq!(
-        report.compared_bytes, 289_962,
-        "synthetic gaps must not increase coverage"
-    );
-    assert!(report.pages.is_empty(), "no captured page changed");
-    Ok(())
-}
-
-#[test]
 fn failed_enum_format_and_utf8_interpretations_preserve_the_raw_difference() -> TestResult {
     for (address, value) in [(331_776, 255), (10, 1), (331_784, 128)] {
         let directory = tempfile::tempdir()?;
         let before = blank_fixture()?;
-        let after = changed_image(before.clone(), &[(address, value)])?;
+        let after = changed_memory(&before, &[(address, value)])?;
         let request = pair(directory.path(), &before, &after)?;
         let report = build_report(&request)?;
         assert_eq!(
             raw_changes(&report),
-            vec![(u32::try_from(address)?, 0, value)],
+            [(address, 0, value)],
             "decode failure must not discard changed bytes at {address}"
         );
         let json = serde_json::to_value(&report)?;
@@ -238,8 +227,8 @@ fn failed_enum_format_and_utf8_interpretations_preserve_the_raw_difference() -> 
 #[test]
 fn a_comparison_writes_its_report_once_and_preserves_both_sources() -> TestResult {
     let directory = tempfile::tempdir()?;
-    let image = blank_fixture()?;
-    let mut request = pair(directory.path(), &image, &image)?;
+    let memory = blank_fixture()?;
+    let mut request = pair(directory.path(), &memory, &memory)?;
     let output = directory.path().join("comparison.json");
     request.output = Some(output.clone());
     let original_before = std::fs::read(&request.before)?;
@@ -273,13 +262,13 @@ fn a_comparison_writes_its_report_once_and_preserves_both_sources() -> TestResul
 #[test]
 fn every_firmware_is_decoded_with_the_one_registry_layout() -> TestResult {
     let directory = tempfile::tempdir()?;
-    let image = blank_fixture()?;
-    let request = pair(directory.path(), &image, &image)?;
+    let memory = blank_fixture()?;
+    let request = pair(directory.path(), &memory, &memory)?;
     identity_component(&request.before, "firmware", "1.00")?;
     identity_component(&request.after, "firmware", "1.00")?;
     let report = build_report(&request)?;
     assert!(
-        matches!(report.before.assessment, AssessmentEvidence::Decoded { .. }),
+        matches!(report.before.assessment, AssessmentEvidence::Decoded(_)),
         "{:?}",
         report.before.assessment
     );
@@ -295,8 +284,8 @@ fn every_firmware_is_decoded_with_the_one_registry_layout() -> TestResult {
 fn mismatched_firmware_or_full_type_identity_cannot_be_compared() -> TestResult {
     for (component, value) in [("firmware", "1.01"), ("radio_type", "K,2,2")] {
         let directory = tempfile::tempdir()?;
-        let image = blank_fixture()?;
-        let request = pair(directory.path(), &image, &image)?;
+        let memory = blank_fixture()?;
+        let request = pair(directory.path(), &memory, &memory)?;
         identity_component(&request.after, component, value)?;
         assert!(
             build_report(&request).is_err(),
@@ -315,8 +304,8 @@ fn incomplete_failed_or_wrong_format_reports_are_not_promoted_to_comparisons() -
         ("/format_version", serde_json::json!(5)),
     ] {
         let directory = tempfile::tempdir()?;
-        let image = blank_fixture()?;
-        let request = pair(directory.path(), &image, &image)?;
+        let memory = blank_fixture()?;
+        let request = pair(directory.path(), &memory, &memory)?;
         replace_json(&request.after, pointer, value)?;
         assert!(
             build_report(&request).is_err(),
@@ -329,8 +318,8 @@ fn incomplete_failed_or_wrong_format_reports_are_not_promoted_to_comparisons() -
 #[test]
 fn missing_or_malformed_sources_do_not_create_output() -> TestResult {
     let directory = tempfile::tempdir()?;
-    let image = blank_fixture()?;
-    let mut request = pair(directory.path(), &image, &image)?;
+    let memory = blank_fixture()?;
+    let mut request = pair(directory.path(), &memory, &memory)?;
     let output = directory.path().join("comparison.json");
     request.output = Some(output.clone());
     request.before = directory.path().join("missing.json");
@@ -356,8 +345,8 @@ fn rejected_source_payloads_never_escape_through_comparison_errors() -> TestResu
     let secret = "PRIVATE_SENTINEL";
     for malformed in 0..3 {
         let directory = tempfile::tempdir()?;
-        let image = blank_fixture()?;
-        let request = pair(directory.path(), &image, &image)?;
+        let memory = blank_fixture()?;
+        let request = pair(directory.path(), &memory, &memory)?;
         match malformed {
             0 => replace_json(
                 &request.after,
@@ -385,8 +374,8 @@ fn rejected_source_payloads_never_escape_through_comparison_errors() -> TestResu
 #[test]
 fn output_never_overwrites_existing_reports_or_either_source() -> TestResult {
     let directory = tempfile::tempdir()?;
-    let image = blank_fixture()?;
-    let mut request = pair(directory.path(), &image, &image)?;
+    let memory = blank_fixture()?;
+    let mut request = pair(directory.path(), &memory, &memory)?;
     let existing = directory.path().join("existing.json");
     std::fs::write(&existing, b"existing report must survive")?;
     let before_bytes = std::fs::read(&request.before)?;
@@ -423,7 +412,7 @@ fn private_output_has_owner_only_permissions_and_retains_exact_evidence() -> Tes
 
     let directory = tempfile::tempdir()?;
     let before = blank_fixture()?;
-    let after = changed_image(before.clone(), &[(323_594, b'X')])?;
+    let after = changed_memory(&before, &[(323_594, b'X')])?;
     let mut request = pair(directory.path(), &before, &after)?;
     let output = directory.path().join("private comparison.json");
     request.output = Some(output.clone());
@@ -459,7 +448,6 @@ fn console_omits_private_callsigns_text_and_byte_values() -> TestResult {
     let directory = tempfile::tempdir()?;
     let before = blank_fixture()?;
     let mut after = before.clone();
-    let slot = SlotIndex::new(0)?;
     for (name, text) in [
         (
             "dv.MyCallsignDvGatewayList[0].MyCallsignDvGateway",
@@ -467,7 +455,7 @@ fn console_omits_private_callsigns_text_and_byte_values() -> TestResult {
         ),
         ("dv.RPT1DvGateway", "N0CALL A"),
     ] {
-        set(&mut after, name, slot, FieldValue::Text(text))?;
+        set(&mut after, name, Profile::PmOff, FieldValue::Text(text))?;
     }
     let request = pair(directory.path(), &before, &after)?;
     let report = build_report(&request)?;
@@ -511,8 +499,8 @@ fn parser_preserves_explicit_comparison_scope_and_whitespace_paths() -> TestResu
         "Before Capture/report.json",
         "--after",
         "After Capture/report.json",
-        "--slot",
-        "5",
+        "--profile",
+        "pm5",
         "--interface",
         "panel-usb",
         "--output",
@@ -532,9 +520,9 @@ fn parser_preserves_explicit_comparison_scope_and_whitespace_paths() -> TestResu
         "the later path must preserve spaces"
     );
     assert_eq!(
-        parsed.slot.index(),
-        5,
-        "the requested PM slot must not default to PM Off"
+        parsed.profile,
+        Profile::Pm5,
+        "the profile must not default to PM Off"
     );
     assert_eq!(
         parsed.interface,
@@ -558,8 +546,8 @@ fn parser_requires_complete_scope_and_rejects_live_or_arbitrary_write_options() 
         "a",
         "--after",
         "b",
-        "--slot",
-        "0",
+        "--profile",
+        "PM Off",
         "--interface",
         "main-usb",
     ];
@@ -577,12 +565,12 @@ fn parser_requires_complete_scope_and_rejects_live_or_arbitrary_write_options() 
             "compare must not expose {extra:?}"
         );
     }
-    for missing in ["--before", "--after", "--slot", "--interface"] {
+    for missing in ["--before", "--after", "--profile", "--interface"] {
         let mut arguments = vec!["terminal", "compare"];
         for pair in [
             ["--before", "a"],
             ["--after", "b"],
-            ["--slot", "0"],
+            ["--profile", "PM Off"],
             ["--interface", "main-usb"],
         ] {
             if pair.first().copied() != Some(missing) {
@@ -594,7 +582,11 @@ fn parser_requires_complete_scope_and_rejects_live_or_arbitrary_write_options() 
             "{missing} must be explicit"
         );
     }
-    for (slot, interface) in [("6", "main-usb"), ("-1", "main-usb"), ("0", "bluetooth")] {
+    for (profile, interface) in [
+        ("pm6", "main-usb"),
+        ("0", "main-usb"),
+        ("PM Off", "bluetooth"),
+    ] {
         assert!(
             TerminalRequest::try_parse_from([
                 "terminal",
@@ -603,13 +595,13 @@ fn parser_requires_complete_scope_and_rejects_live_or_arbitrary_write_options() 
                 "a",
                 "--after",
                 "b",
-                "--slot",
-                slot,
+                "--profile",
+                profile,
                 "--interface",
                 interface,
             ])
             .is_err(),
-            "invalid slot/interface {slot}/{interface} must fail"
+            "invalid profile/interface {profile}/{interface} must fail"
         );
     }
 }
@@ -617,8 +609,8 @@ fn parser_requires_complete_scope_and_rejects_live_or_arbitrary_write_options() 
 #[test]
 fn offline_dispatch_accepts_comparison_without_a_selected_endpoint() -> TestResult {
     let directory = tempfile::tempdir()?;
-    let image = blank_fixture()?;
-    let request = pair(directory.path(), &image, &image)?;
+    let memory = blank_fixture()?;
+    let request = pair(directory.path(), &memory, &memory)?;
     let before_path = request.before.clone();
     let after_path = request.after.clone();
     let before_bytes = std::fs::read(&before_path)?;

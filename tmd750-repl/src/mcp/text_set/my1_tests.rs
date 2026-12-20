@@ -86,8 +86,7 @@ fn fixture() -> Result<Value, TestError> {
 }
 
 fn save(path: &Path, document: &Value) -> TestResult {
-    serde_json::to_writer(File::create_new(path)?, document)?;
-    Ok(())
+    super::super::snapshot::tests::write_new(path, document)
 }
 
 #[test]
@@ -211,17 +210,17 @@ fn explicit_approval_and_endpoint_are_required_for_my1_dispatch() -> TestResult 
 }
 
 #[test]
-fn slot_address_force_and_unrelated_settings_cannot_expand_my1_scope() -> TestResult {
+fn profile_address_force_and_unrelated_settings_cannot_expand_my1_scope() -> TestResult {
     let _baseline = super::super::parse(&arguments())?;
-    for flag in [
-        "--slot",
-        "--pm",
-        "--address",
-        "--force",
-        "--interpret-unqualified",
+    for (flag, value) in [
+        ("--profile", "pm1"),
+        ("--pm", "1"),
+        ("--address", "1"),
+        ("--force", "1"),
+        ("--interpret-unqualified", "1"),
     ] {
         let mut candidate = arguments();
-        candidate.extend([flag.to_owned(), "1".to_owned()]);
+        candidate.extend([flag.to_owned(), value.to_owned()]);
         assert!(
             super::super::parse(&candidate).is_err(),
             "{flag} must not expand the fixed MY1 scope"
@@ -663,7 +662,6 @@ fn all_my1_output_artifacts_are_private_and_conflicts_preserve_existing_evidence
         "MY1 artifact directory must exclude other users"
     );
     for name in [
-        "report.json",
         "transcript.jsonl",
         "post-exit-transcript.jsonl",
         "verify-transcript.jsonl",

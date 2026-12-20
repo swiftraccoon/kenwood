@@ -1,16 +1,19 @@
-//! Updates PM1's name, PM-Off MY1 or one channel's name, and no other field.
+//! `mcp text set`: writes the name of PM1, the first DV Gateway callsign of PM
+//! Off or the name of a memory channel, and shows that it stays.
 //!
-//! One MCP session compares the whole page, writes it and reads it back; a
-//! second CAT session verifies identity. USB MY1 additionally requires Gateway
-//! Off; native Bluetooth requires Gateway Off for every text field. Nothing is
-//! rolled back automatically.
+//! It takes two programming sessions. The first compares the page with the
+//! backup, writes it and reads it back; the second reads it once more. After
+//! each, the program checks over a new connection that the radio answers. Only
+//! the callsign needs DV Gateway Mode Off, and over native Bluetooth all three
+//! do.
 
-use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use clap::Args;
+use cli_console::{aeprintln, aprintln};
 use kenwood_tmd750::Region;
 use kenwood_tmd750::memory::{
     ChannelNameText, ChannelNameUpdate, My1Callsign, My1CallsignUpdate, Pm1Name, Pm1NameUpdate,
@@ -28,8 +31,8 @@ use super::link::{NativeLink, ReportEndpoint, UsbLink, WriteLink};
 use super::reconnect::SystemBackend;
 use super::snapshot::Snapshot;
 use super::{Failure, finish_on_interrupt};
-use crate::capture::{Artifacts, CaptureKind, Recorder, create_private_file};
-use crate::{AppResult, CommandError, native, output};
+use crate::capture::{Artifacts, CaptureKind, Recorder, save_report};
+use crate::{AppResult, CommandError, native};
 use journal::UpdateJournal;
 use target::{PreparedUpdate, Update, UpdateKind};
 use workflow::{SessionCaptures, WorkflowResult};
@@ -42,51 +45,66 @@ mod target;
 mod tests;
 mod workflow;
 
-/// Arguments of `mcp text set`: the setting, its expected and new text, and
-/// the capture path.
+/// The end of the help of `mcp text set`.
+pub(super) const HELP: &str = "\
+Needs --port PATH in front of mcp, where PATH is either USB port of the radio, and macOS \
+or Linux. On macOS --bluetooth works, too, with a backup that was made over Bluetooth. \
+Firmware 1.02 only. The callsign, and every text over Bluetooth, needs DV Gateway Mode \
+Off (Menu 650).
+
+The radio stops receiving for each session and starts again after it. When the text in \
+the radio is not the one of --expect, or its page has changed since the backup, nothing \
+is written. Nothing is undone after a failure.
+
+When the last line says PossiblyChanged, do not repeat the command: make a new backup \
+and look at the text. After a success, too, make a new backup before the next change.";
+
+/// Arguments of `mcp text set`.
 #[derive(Debug, Args)]
 pub(super) struct SetRequest {
-    /// Successful, current standard configuration-backup report for this radio.
+    /// The `report.json` of a new backup.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// Exact current text; MY1 and channel-name accept "" for a captured all-NUL field.
+    /// The text as it is now; "" for an empty callsign or channel name.
     #[arg(long = "expect", value_parser = parse_expected, value_name = "CURRENT_TEXT")]
     expected: String,
-    /// Required. The new text stays on the radio; nothing is rolled back.
+    /// Confirm that the radio is to be written; required.
     #[arg(long, required = true)]
     apply: bool,
-    /// New private capture directory; its parent must exist.
+    /// New directory for the report and the transcripts [default: a new one below
+    /// ./captures].
     #[arg(long, value_name = "NEW_DIRECTORY")]
     output: Option<PathBuf>,
-    /// The memory channel whose name changes; channel-name only (000-999, L00-U49, Pri).
+    /// The channel for channel-name: 000 to 999, L00 to L49, U00 to U49 or Pri.
     #[arg(long, value_parser = parse_channel, value_name = "CHANNEL")]
     channel: Option<PhysicalChannel>,
-    /// Clear the field instead of giving new text: dv-gateway-my-callsign-1 and channel-name only.
+    /// Make the callsign or the channel name empty, instead of a new text.
     #[arg(long, conflicts_with = "value")]
     clear: bool,
-    /// pm-name-1, dv-gateway-my-callsign-1 (fixed to PM Off/Gateway Off) or channel-name.
+    /// What to set.
     setting: SetTarget,
-    /// PM1 and channel names: 1 to 16 printable ASCII bytes. MY1: 1 to 8 uppercase letters, digits or spaces.
+    /// The new text: for a name 1 to 16 printable ASCII characters, for the
+    /// callsign 1 to 8 uppercase letters, digits or spaces.
     #[arg(value_parser = parse_value, value_name = "NEW_TEXT", required_unless_present = "clear")]
     value: Option<String>,
 }
 
-/// The fields `set` can write; the parser refuses every other text setting.
+/// The texts that `set` can write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum SetTarget {
-    /// PM1's display name.
+    /// The name of PM1.
     #[value(name = "pm-name-1")]
     PmName1,
-    /// MY1 of the DV Gateway list in PM Off.
+    /// First DV Gateway callsign (Menu 651).
     #[value(name = "dv-gateway-my-callsign-1")]
     DvGatewayMyCallsign1,
-    /// One memory channel's sixteen-byte name, selected with `--channel`.
+    /// The name of a memory channel.
     #[value(name = "channel-name")]
     ChannelName,
 }
 
 impl SetTarget {
-    /// Stable, case-sensitive command-line spelling.
+    /// The word on the command line and in the report.
     const fn key(self) -> &'static str {
         match self {
             Self::PmName1 => TextSetting::PmName1.key(),
@@ -97,7 +115,7 @@ impl SetTarget {
 }
 
 fn parse_channel(value: &str) -> Result<PhysicalChannel, crate::cat::ParseError> {
-    crate::cat::parse_address(value).map(PhysicalChannel::from_address)
+    crate::cat::parse_address(value).map(PhysicalChannel::from)
 }
 
 fn parse_value(value: &str) -> Result<String, String> {
@@ -114,8 +132,7 @@ fn parse_expected(value: &str) -> Result<String, String> {
     }
 }
 
-/// The validated change, built from the CLI text before any enumeration,
-/// capture reservation or open.
+/// The change that the command line asks for.
 enum RequestedChange {
     Pm1 {
         expected: Pm1Name,
@@ -209,7 +226,7 @@ impl SetRequest {
         }
     }
 
-    /// The requested text as printed: the quoted name, or `cleared`.
+    /// The new text in quotation marks, or `cleared`.
     fn requested_text(&self) -> String {
         self.value
             .as_deref()
@@ -233,8 +250,7 @@ impl SetRequest {
         Self::build(change, &Snapshot::load_for_usb_write(&self.backup)?)
     }
 
-    /// Build the update from a native Bluetooth backup before any radio is
-    /// selected; it runs only against the radio the backup came from.
+    /// Work out the write from a backup that was made over native Bluetooth.
     pub(super) fn prepare_native(&self) -> AppResult<NativePrepared> {
         let change = self.requested_change()?;
         let (snapshot, address) = Snapshot::load_for_native_write(&self.backup)?;
@@ -244,29 +260,29 @@ impl SetRequest {
         })
     }
 
-    /// Build the typed update for `change` from the captured pages of
-    /// `snapshot`.
+    /// Work out the write of `change` from the pages of the backup.
     fn build(change: RequestedChange, snapshot: &Snapshot) -> AppResult<PreparedUpdate> {
+        let memory = snapshot.configuration();
         match change {
             RequestedChange::Pm1 { expected, desired } => {
                 let page = Pm1NameUpdate::required_page()?;
                 Ok(PreparedUpdate::Pm1(Box::new(Pm1NameUpdate::prepare(
-                    snapshot.identity(),
-                    snapshot.captured_bytes(page.region())?,
+                    memory.identity(),
+                    memory.bytes(page.region())?,
                     &expected,
                     &desired,
                 )?)))
             }
             RequestedChange::My1 { expected, desired } => {
-                if snapshot.captured_bytes(Region::new(10, 11)?)? != [0] {
+                if memory.bytes(Region::new(10, 11)?)? != [0] {
                     return Err("MY1 update requires captured memory-format byte zero".into());
                 }
                 let target = My1CallsignUpdate::required_page()?;
                 let control = My1CallsignUpdate::required_control_page()?;
                 Ok(PreparedUpdate::My1(Box::new(My1CallsignUpdate::prepare(
-                    snapshot.identity(),
-                    snapshot.captured_bytes(target.region())?,
-                    snapshot.captured_bytes(control.region())?,
+                    memory.identity(),
+                    memory.bytes(target.region())?,
+                    memory.bytes(control.region())?,
                     expected.as_ref(),
                     desired.as_ref(),
                 )?)))
@@ -276,7 +292,7 @@ impl SetRequest {
                 expected,
                 desired,
             } => {
-                if snapshot.captured_bytes(Region::new(10, 11)?)? != [0] {
+                if memory.bytes(Region::new(10, 11)?)? != [0] {
                     return Err(
                         "channel name update requires captured memory-format byte zero".into(),
                     );
@@ -284,8 +300,8 @@ impl SetRequest {
                 let page = ChannelNameUpdate::required_page(channel)?;
                 Ok(PreparedUpdate::ChannelName(Box::new(
                     ChannelNameUpdate::prepare(
-                        snapshot.identity(),
-                        snapshot.captured_bytes(page.region())?,
+                        memory.identity(),
+                        memory.bytes(page.region())?,
                         channel,
                         expected.as_ref(),
                         desired.as_ref(),
@@ -296,29 +312,25 @@ impl SetRequest {
     }
 
     fn print_start(&self, directory: &Path, kind: UpdateKind) {
-        output::line(format_args!(
-            "{} update capture: {}.",
-            kind.label(),
-            directory.display()
-        ));
-        output::line(format_args!(
+        aprintln!("{} update capture: {}.", kind.label(), directory.display());
+        aprintln!(
             "Requested {} text: {:?} -> {}. The requested text will remain in place; no RF commands or automatic rollback.",
             kind.label(),
             self.expected.as_str(),
             self.requested_text()
-        ));
-        output::line(format_args!(
+        );
+        aprintln!(
             "Keep this radio connected. Ctrl-C cancels before the write is journaled; afterward the verification finishes before stopping."
-        ));
+        );
         if kind == UpdateKind::PmOffMy1 {
-            output::line(format_args!(
+            aprintln!(
                 "This writes PM-Off MY1 only, with Gateway Off; Terminal Mode and routing are left unchanged."
-            ));
+            );
         }
         if let Some(channel) = self.channel {
-            output::line(format_args!(
+            aprintln!(
                 "This writes the sixteen name bytes of channel {channel} only; the other names on its page are compared in full before and after the write."
-            ));
+            );
         }
     }
 }
@@ -345,7 +357,7 @@ impl From<TextFieldUpdateStatus> for UpdateStatus {
 struct Report {
     format_version: u8,
     operation: &'static str,
-    /// `native_bluetooth` over native Bluetooth; absent over USB.
+    /// `native_bluetooth`, or nothing over USB.
     #[serde(skip_serializing_if = "Option::is_none")]
     transport: Option<&'static str>,
     software_version: &'static str,
@@ -367,53 +379,38 @@ struct Report {
 
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "could not finalize text update report {path}: {source}; update status {status:?}. Retain the adjacent recovery journal and transcripts; do not retry or restore blindly"
+    "could not finalize text update report: {source}; update status {status:?}. Retain the adjacent recovery journal and transcripts; do not retry or restore blindly"
 )]
 struct ReportError {
-    path: PathBuf,
     status: UpdateStatus,
-    #[source]
-    source: std::io::Error,
+    source: io::Error,
 }
 
-impl Report {
-    fn save(&self, writer: &mut File, directory: &Path) -> Result<(), ReportError> {
-        super::write_report(writer, self)
-            .and_then(|()| writer.sync_all())
-            .map_err(|source| ReportError {
-                path: directory.join("report.json"),
-                status: self.status,
-                source,
-            })
-    }
-}
-
-fn verification_captures(directory: &Path, failed: &Arc<AtomicBool>) -> AppResult<SessionCaptures> {
-    let reserve = |filename| -> AppResult<Recorder<File>> {
-        Ok(Recorder::named(
-            create_private_file(&directory.join(filename))?,
-            Arc::clone(failed),
-            filename,
-        ))
-    };
+fn verification_captures(
+    directory: &Path,
+    failed: &Arc<AtomicBool>,
+) -> io::Result<SessionCaptures> {
+    let create = |name| Recorder::create(directory, name, Arc::clone(failed));
     Ok(SessionCaptures {
-        original: reserve("verify-transcript.jsonl")?,
-        post_exit: reserve("verify-post-exit-transcript.jsonl")?,
+        original: create("verify-transcript.jsonl")?,
+        post_exit: create("verify-post-exit-transcript.jsonl")?,
     })
 }
 
-/// Report format of a text update over native Bluetooth, for every setting.
+/// The `format_version` of a report over native Bluetooth.
 const NATIVE_REPORT_FORMAT: u8 = 16;
 
-/// Validate the request and run the update over the selected USB endpoint.
-///
-/// The typed update is built before any capture file is reserved or any port is
-/// opened.
+/// Write over USB. Fails on a system that is not Unix.
 pub(super) async fn run(
     endpoint: &SerialCandidate,
     baud: std::num::NonZeroU32,
     request: &SetRequest,
 ) -> AppResult<()> {
+    if !cfg!(unix) {
+        return Err(Box::new(CommandError(
+            "text updates require Unix private files and directory synchronization".to_owned(),
+        )));
+    }
     let prepared = request.prepare(endpoint, baud)?;
     let mut backend = SystemBackend::new();
     run_update(
@@ -424,19 +421,14 @@ pub(super) async fn run(
     .await
 }
 
-/// A text update prepared from a native Bluetooth backup; it runs only
-/// against the radio at the backup's address.
+/// A write that was worked out from a backup over native Bluetooth, and the
+/// address of the radio of that backup.
 pub(super) struct NativePrepared {
     update: PreparedUpdate,
     address: BluetoothAddress,
 }
 
-/// Run an update prepared from a native Bluetooth backup over the native
-/// link to `endpoint`.
-///
-/// Returns `CommandError`, before any capture file is reserved or any
-/// connection is opened, when `endpoint` is not the radio the backup came
-/// from.
+/// Write over native Bluetooth, if `endpoint` has the address of the backup.
 pub(super) async fn run_native(
     endpoint: &native::Endpoint,
     prepared: NativePrepared,
@@ -471,11 +463,7 @@ async fn run_update(
     }
 }
 
-/// Run the shared write/readback session and post-exit CAT check for an already
-/// validated update.
-///
-/// Field-specific validation happened in `SetRequest::prepare`; this reserves
-/// the capture files and journal, runs both sessions and writes the report.
+/// Create the files, run both sessions and save the report.
 async fn run_prepared(
     update: &mut impl Update,
     link: &mut impl WriteLink,
@@ -495,7 +483,6 @@ async fn run_prepared(
     journal.prepare(update, &request.backup)?;
     let Artifacts {
         directory,
-        report: mut report_file,
         transcript,
     } = artifacts;
     let captures = [
@@ -526,10 +513,10 @@ async fn run_prepared(
         .map(|error| Failure::from_error(error));
     workflow.print_failures(kind);
     if let Some(error) = &journal_error {
-        output::error(format_args!(
+        aeprintln!(
             "{} update journal could not be finalized: {error}",
             kind.label()
-        ));
+        );
     }
     let succeeded = workflow.succeeded(update) && journal_error.is_none() && signal_error.is_none();
     let report = Report {
@@ -555,18 +542,18 @@ async fn run_prepared(
         signal_error,
         journal_error,
     };
-    report.save(&mut report_file, &directory)?;
-    output::line(format_args!(
-        "{} update report: {}.",
-        kind.label(),
-        directory.join("report.json").display()
-    ));
+    let report_path = directory.join("report.json");
+    save_report(&report_path, &report).map_err(|source| ReportError {
+        status: report.status,
+        source,
+    })?;
+    aprintln!("{} update report: {}.", kind.label(), report_path.display());
     if succeeded {
-        output::line(format_args!(
+        aprintln!(
             "{} is now {}; the whole page was verified across MCP exit and re-entry. Refresh the configuration backup before another edit.",
             kind.label(),
             request.requested_text()
-        ));
+        );
         Ok(())
     } else {
         Err(Box::new(CommandError(format!(

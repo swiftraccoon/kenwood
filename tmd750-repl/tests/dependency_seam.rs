@@ -1,8 +1,9 @@
 //! The TM-D750 application uses model-neutral protocol runtimes directly.
 
 use clap as _;
-use dirs_next as _;
+use cli_console as _;
 use dstar_gateway_core as _;
+use durable_file as _;
 use kenwood_schema as _;
 use kenwood_tmd750 as _;
 use kenwood_transport as _;
@@ -18,8 +19,6 @@ use tempfile as _;
 use thiserror as _;
 use time as _;
 use tokio as _;
-use tracing_appender as _;
-use tracing_subscriber as _;
 
 use std::path::{Path, PathBuf};
 

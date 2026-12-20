@@ -1,27 +1,27 @@
-//! Cancellable command input, with no detached background stdin reader.
+//! Command lines from stdin that Ctrl-C can end at any time.
 //!
-//! A rich terminal keeps Rustyline editing and history on a worker thread that
-//! is always joined. Rustyline's Unix signal handlers are process-global, so
-//! this adapter assumes exclusive use of the terminal; a Tokio SIGINT
-//! registration is held across the windows where Rustyline installs and
-//! removes its own handler. After cancellation is requested, a thread-directed
-//! SIGINT wakes only that reader, and the thread stays joinable until its
-//! completion is observed and it is joined.
+//! | Stdin | How it is read |
+//! | --- | --- |
+//! | a terminal, with stdout on one too, and `TERM` not `dumb`, `cons25` or `emacs` | Rustyline, with editing and history |
+//! | another terminal, or a pipe (Unix) | nonblocking, without editing |
+//! | a file (Unix) | whole, up to 1 MiB, before the radio is opened |
 //!
-//! Pipes and plain terminals use nonblocking readiness on Unix, so cancelling
-//! needs neither a closed writer nor a newline, and descriptor flags are
-//! restored before the adapter is dropped. Regular-file scripts are read, up
-//! to `MAX_SCRIPT_BYTES`, before the caller opens a radio connection. The
-//! source mode is explicit, so a redirected batch does not get the interactive
-//! interrupt and typo-recovery behavior.
+//! A line has at most 4096 bytes. Input from a pipe or a file is a script.
+//!
+//! Rustyline blocks, so it runs on a thread that is always joined. To end it,
+//! that thread gets a SIGINT. Rustyline installs and removes a SIGINT handler
+//! of its own for the whole process; a Tokio handler is registered for as long
+//! as it is in use, so that no signal ends the process in between. The flags of
+//! a descriptor that was made nonblocking are restored at the end.
 
 use std::io::{self, IsTerminal};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use cli_console::aeprintln;
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 
-use crate::{AppResult, PROMPT, output};
+use crate::{AppResult, PROMPT};
 
 #[cfg(unix)]
 use std::collections::VecDeque;
@@ -48,8 +48,9 @@ use tokio::io::unix::AsyncFd;
 #[cfg(test)]
 mod tests;
 
-/// Maximum command bytes before the newline, including an optional CR.
+/// Longest line, without its newline but with a CR before it.
 const MAX_LINE_BYTES: usize = 4096;
+/// Longest script file.
 #[cfg(unix)]
 const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
 #[cfg(unix)]
@@ -65,12 +66,12 @@ pub(super) enum Event {
     Interrupted,
 }
 
-/// Where commands come from, which selects the error behavior.
+/// What a line does that is no command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum InputMode {
-    /// A terminal session, where a rejected line is reported and retried.
+    /// It is reported, and the session goes on: stdin is a terminal.
     Interactive,
-    /// Redirected input, where the batch stops at the first rejected line.
+    /// It ends the session: stdin is a script.
     Batch,
 }
 
@@ -84,15 +85,15 @@ impl InputMode {
     }
 }
 
-/// A source of command lines, independent of the radio connection.
+/// A source of command lines.
 pub(super) trait CommandInput {
-    /// The mode of the original source, unchanged by `close`.
+    /// The mode, which stays the same after `close`.
     fn mode(&self) -> InputMode;
 
-    /// Await one line, joining any terminal worker it starts before returning.
+    /// Wait for one line. No thread is left behind.
     async fn next(&mut self, cancelled: &AtomicBool) -> AppResult<Event>;
 
-    /// Shut input down, returning any descriptor-restoration failure.
+    /// End the input. Fails when the flags of the descriptor cannot be restored.
     fn close(&mut self) -> AppResult<()> {
         Ok(())
     }
@@ -114,10 +115,10 @@ enum Source {
 }
 
 impl SystemInput {
-    /// Select and prepare the input source for this stdin.
+    /// Prepare to read this stdin.
     ///
-    /// Must run inside the Tokio I/O runtime, and before a radio connection is
-    /// opened, because it changes descriptor flags and may read a script file.
+    /// Must run inside a Tokio runtime with I/O, and before the radio is opened,
+    /// because it can wait for a script file.
     pub(super) fn new() -> AppResult<Self> {
         let stdin = io::stdin();
         let mode = InputMode::from_terminal(stdin.is_terminal());
@@ -256,9 +257,7 @@ impl TerminalInput {
             && let Some(editor) = &mut self.editor
             && let Err(error) = editor.add_history_entry(line)
         {
-            output::error(format_args!(
-                "Warning: history entry was not recorded: {error}"
-            ));
+            aeprintln!("Warning: history entry was not recorded: {error}");
         }
         Ok(event)
     }
@@ -269,20 +268,16 @@ fn read_terminal(mut editor: DefaultEditor) -> (DefaultEditor, Result<String, Re
     (editor, result)
 }
 
-/// Send SIGINT to the reader thread to wake it.
+/// Send SIGINT to the thread that reads, to wake it.
 ///
-/// A POSIX thread ID stays valid until the thread terminates and stops being
-/// joinable, so this takes a borrow of the live handle; the ID must not be
-/// cached or signalled after the join.
+/// The ID of a thread is [valid until it is joined][posix], and nothing joins
+/// it during this borrow.
 ///
-/// <https://pubs.opengroup.org/onlinepubs/9799919799/functions/V2_chap02.html#tag_16_09_02>
+/// [posix]: https://pubs.opengroup.org/onlinepubs/9799919799/functions/V2_chap02.html#tag_16_09_02
 #[cfg(unix)]
 fn interrupt_terminal<T>(worker: &JoinHandle<T>) -> io::Result<()> {
-    // Nix 0.31 decodes pthread_kill with a -1/errno convention, so positive
-    // POSIX error returns, ESRCH included, may not surface. Errors the wrapper
-    // does expose are kept, but `Ok(())` implies neither delivery nor
-    // cancellation: only is_finished() plus a successful join shows the worker
-    // finished normally.
+    // Nix 0.31 looks for -1 and errno, but pthread_kill returns its error as a
+    // positive number: `Ok(())` does not say that the signal arrived.
     nix::sys::pthread::pthread_kill(worker.as_pthread_t(), nix::sys::signal::Signal::SIGINT)
         .map_err(Into::into)
 }
@@ -303,10 +298,8 @@ struct TerminalWakeFailure {
     reader_error: Option<ReadlineError>,
 }
 
-/// Wake and join the reader thread, returning its value and any wake error.
-///
-/// A failed wake attempt does not abandon the thread; the loop keeps waiting
-/// for it to finish.
+/// Wait for the thread that reads and return its value, with the first error of
+/// waking it. After a cancellation it is woken until it ends.
 #[cfg(unix)]
 async fn join_terminal<T>(
     worker: JoinHandle<T>,
@@ -315,7 +308,6 @@ async fn join_terminal<T>(
 ) -> Result<(T, Option<io::Error>), TerminalJoinFailure> {
     let mut wake_error = None;
     loop {
-        // is_finished() shows completion; a successful signal does not.
         if worker.is_finished() {
             return match worker.join() {
                 Ok(value) => Ok((value, wake_error)),
@@ -491,9 +483,7 @@ impl AsRawFd for FlaggedFile {
 impl Drop for FlaggedFile {
     fn drop(&mut self) {
         if let Err(error) = self.restore() {
-            output::error(format_args!(
-                "Restoring command-input flags failed: {error}"
-            ));
+            aeprintln!("Restoring command-input flags failed: {error}");
         }
     }
 }

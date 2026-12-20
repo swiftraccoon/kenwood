@@ -1,23 +1,27 @@
-//! Every stored channel of a backup, listed offline (the programmed memory,
-//! program scan, priority and APRS channels, then the CALL and weather
-//! channels), and memory channel stores and clears over one MCP session.
+//! `mcp channels`: the memory channels. [`edit`] changes them.
 
+use std::error::Error as _;
+use std::fmt::Display;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
-use kenwood_tmd750::memory::{ChannelAccess, MemoryImage};
+use cli_console::aprintln;
+use kenwood_tmd750::memory::CallChannel;
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::types::PhysicalChannel;
+use kenwood_tmd750::types::{PhysicalChannel, WeatherChannel};
+use kenwood_tmd750::{Channels, ChannelsError};
 
 use super::snapshot::Snapshot;
-use crate::{AppResult, CommandError, output};
+use crate::{AppResult, CommandError};
 
 mod edit;
 #[cfg(test)]
 pub(super) mod tests;
 
-/// Channels subcommand: an offline listing or preview, or one guarded live
-/// write.
+/// List, store and clear memory channels.
+///
+/// The numbers are 000 to 999, L00 to L49 and U00 to U49 for the limits of a
+/// program scan, and Pri for the priority channel.
 #[derive(Debug, Parser)]
 pub(crate) struct ChannelsRequest {
     #[command(subcommand)]
@@ -26,18 +30,18 @@ pub(crate) struct ChannelsRequest {
 
 #[derive(Debug, Subcommand)]
 enum ChannelsCommand {
-    /// Print every stored channel of a backup; never writes.
+    /// Print the channels of a backup, the CALL and weather ones, too.
     List(ListRequest),
-    /// Show the channels a set of stores and clears changes; never writes.
+    /// Show what is stored before and after the change, without a radio.
     Preview(edit::EditSelection),
-    /// Write the stores and clears in one session, comparing and reading back
-    /// each page.
+    /// Store and clear channels of the radio.
+    #[command(after_help = super::WRITE_HELP)]
     Apply(edit::ApplyRequest),
 }
 
 #[derive(Debug, Args)]
 struct ListRequest {
-    /// Successful standard configuration-backup report.json.
+    /// The `report.json` of a backup.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
 }
@@ -76,58 +80,51 @@ pub(super) async fn run_selected(
 
 fn print_list(list: &ListRequest) -> AppResult<()> {
     let snapshot = Snapshot::load(&list.backup)?;
-    for line in lines(covered(&snapshot)?) {
-        output::line(format_args!("{line}"));
+    for line in lines(&Channels::read(snapshot.configuration())?) {
+        aprintln!("{line}");
     }
     Ok(())
 }
 
-/// The backup's image, after checking it captured the flag, record and name
-/// tables of every channel.
-pub(super) fn covered(snapshot: &Snapshot) -> AppResult<&MemoryImage> {
-    let [flags, records, names] = ChannelAccess::regions()?;
-    let _flags = snapshot.image_covering(flags)?;
-    let _records = snapshot.image_covering(records)?;
-    snapshot.image_covering(names)
-}
-
-/// One line per stored channel and per CALL and weather channel; a slot
-/// whose bytes do not decode is listed with the reason.
-fn lines(image: &MemoryImage) -> Vec<String> {
-    let access = ChannelAccess::from_memory_image(image);
+/// One line per stored channel and per CALL and weather channel. For a channel
+/// that cannot be decoded, the line has the reason.
+fn lines(channels: &Channels) -> Vec<String> {
     let mut lines = Vec::new();
     let mut stored = 0_usize;
-    for index in PhysicalChannel::all() {
-        match access.entry(index) {
-            Ok(entry) if entry.channel().is_none() => {}
+    for channel in PhysicalChannel::all() {
+        match channels.entry(channel) {
+            Ok(entry) if entry.record().is_none() => {}
             Ok(entry) => {
                 stored += 1;
-                if index.index() < PhysicalChannel::FIRST_PROGRAM_SCAN {
+                if channel.index() < PhysicalChannel::FIRST_PROGRAM_SCAN {
                     lines.push(format!("{entry}, group {}", entry.flag().group()));
                 } else {
                     lines.push(entry.to_string());
                 }
             }
-            Err(error) => lines.push(format!("{index}: undecodable: {error}")),
+            Err(error) => lines.push(undecodable(channel, &error)),
         }
     }
     lines.push(format!("Stored memory channels: {stored}."));
-    for (channel, entry) in kenwood_tmd750::memory::CallChannel::ALL
-        .into_iter()
-        .zip(access.call_channels())
-    {
+    for (channel, entry) in CallChannel::ALL.into_iter().zip(channels.call_channels()) {
         lines.push(entry.map_or_else(
-            |error| format!("{channel}: undecodable: {error}"),
+            |error| undecodable(channel, &error),
             |entry| entry.to_string(),
         ));
     }
-    for (channel, entry) in
-        kenwood_tmd750::memory::WeatherChannel::all().zip(access.weather_channels())
-    {
+    for (channel, entry) in WeatherChannel::all().zip(channels.weather_channels()) {
         lines.push(entry.map_or_else(
-            |error| format!("{channel}: undecodable: {error}"),
+            |error| undecodable(channel, &error),
             |entry| entry.to_string(),
         ));
     }
     lines
+}
+
+/// The line of a channel whose bytes do not decode, with the reason.
+fn undecodable(channel: impl Display, error: &ChannelsError) -> String {
+    let reason = error
+        .source()
+        .map_or_else(|| error.to_string(), ToString::to_string);
+    format!("{channel}: undecodable: {reason}")
 }

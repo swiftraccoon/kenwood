@@ -1,8 +1,16 @@
-//! Exclusively created capture files, and the transport wrapper that records
-//! into them either observationally or as a precondition for each operation.
+//! The files that a command writes about its work with the radio, and the
+//! transport that records into them.
+//!
+//! They hold every byte sent and received, and so callsigns, messages and
+//! positions. A capture directory is always a new one; on Unix it has the mode
+//! 0700 and its files 0600, on Windows both are like any other. Transcripts and
+//! journals are created before the radio is opened and grow in place. The
+//! report is saved whole at the end: a directory without one belongs to a
+//! program that was killed or could not save it. The fields of all files are in
+//! `REPORTS.md` of this crate.
 
 use std::error::Error as StdError;
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -10,12 +18,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use durable_file::Access;
 use kenwood_transport::{Transport, TransportError};
 use serde::Serialize;
 use time::OffsetDateTime;
 
 #[cfg(test)]
 mod recording_tests;
+
+/// The first transcript of every capture.
+const TRANSCRIPT: &str = "transcript.jsonl";
 
 /// A recorded error: its display text plus its complete source chain.
 #[derive(Clone, Debug, Serialize)]
@@ -45,21 +57,26 @@ impl Failure {
 impl std::fmt::Display for Failure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.message)?;
+        let mut said = &self.message;
         for cause in &self.causes {
-            write!(formatter, ": {cause}")?;
+            // Some errors name their source in their own text.
+            if !said.ends_with(cause.as_str()) {
+                write!(formatter, ": {cause}")?;
+            }
+            said = cause;
         }
         Ok(())
     }
 }
 
-/// Which workflow a capture belongs to; selects the default directory prefix.
+/// What wrote a capture, which the name of its default directory says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CaptureKind {
-    /// MCP programming, configuration reads, and recovery.
+    /// An `mcp` command, except the reads over native Bluetooth.
     Mcp,
-    /// CAT and MMDVM diagnostic queries.
+    /// `dstar probe`.
     DstarProbe,
-    /// Native Bluetooth CAT sessions and read-only MCP reads.
+    /// A CAT session, `mcp probe` or `mcp backup` over native Bluetooth.
     NativeBluetooth,
 }
 
@@ -78,42 +95,36 @@ impl CaptureKind {
     }
 }
 
-/// A newly reserved directory and its two exclusive output files.
+/// The new directory of a capture, with its first transcript.
 #[derive(Debug)]
 pub(super) struct Artifacts {
-    /// Directory printed to the operator.
+    /// The directory.
     pub(super) directory: PathBuf,
-    /// Reserved final report; empty until the connection has been closed.
-    pub(super) report: File,
-    /// Per-operation transcript, flushed before returning to the protocol.
+    /// The transcript `transcript.jsonl` in it.
     pub(super) transcript: Recorder<File>,
 }
 
 impl Artifacts {
-    /// Create the directory and both files before the radio is opened.
+    /// Create the directory and `transcript.jsonl` before the radio is opened.
     ///
-    /// `requested` must name a directory that does not exist yet; without it a
-    /// timestamped directory is reserved under `captures/`.
+    /// `requested` names a directory that does not exist yet, in one that does.
+    /// Without it the directory gets a name of its own under `captures/`, which
+    /// is created when it is missing. The error names the path.
     pub(super) fn create(
         kind: CaptureKind,
         requested: Option<&Path>,
         cancelled: Arc<AtomicBool>,
     ) -> io::Result<Self> {
-        let directory = if let Some(path) = requested {
-            create_private_directory(path)?;
-            path.to_owned()
-        } else {
-            prepare_default_base(Path::new("captures"), synchronize_directory)?;
-            reserve_default_directory(&kind.directory_name())?
+        let directory = match requested {
+            Some(path) => {
+                durable_file::create_directory(path, Access::Private)?;
+                path.to_owned()
+            }
+            None => create_default_directory(&kind.directory_name())?,
         };
-        let report = create_private_file(&directory.join("report.json"))?;
-        let transcript = Recorder::new(
-            create_private_file(&directory.join("transcript.jsonl"))?,
-            cancelled,
-        );
+        let transcript = Recorder::create(&directory, TRANSCRIPT, cancelled)?;
         Ok(Self {
             directory,
-            report,
             transcript,
         })
     }
@@ -124,55 +135,20 @@ impl Artifacts {
         &self,
         cancelled: Arc<AtomicBool>,
     ) -> io::Result<Recorder<File>> {
-        let filename = "post-exit-transcript.jsonl";
-        Ok(Recorder::named(
-            create_private_file(&self.directory.join(filename))?,
-            cancelled,
-            filename,
-        ))
+        Recorder::create(&self.directory, "post-exit-transcript.jsonl", cancelled)
     }
 }
 
-/// Establish the default base's containing-directory entry before later files.
-///
-/// Synchronizing an existing base also covers a prior call whose synchronization
-/// failed after creation. Only this one directory is created; its parent exists.
-fn prepare_default_base(
-    base: &Path,
-    synchronize: impl FnOnce(&Path) -> io::Result<()>,
-) -> io::Result<()> {
-    match create_private_directory(base) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && base.is_dir() => {}
-        Err(error) => return Err(error),
-    }
-    synchronize(
-        base.parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new(".")),
-    )
-}
-
-#[cfg(unix)]
-fn synchronize_directory(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn synchronize_directory(_path: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "default capture creation requires directory synchronization; select an existing parent with --output",
-    ))
-}
-
-fn reserve_default_directory(name: &str) -> io::Result<PathBuf> {
+/// Create a directory `captures/<name>-<number>` with the first free number.
+fn create_default_directory(name: &str) -> io::Result<PathBuf> {
+    let base = Path::new("captures");
+    durable_file::create_directories(base, Access::Private)?;
     for suffix in 0..1024 {
-        let directory = Path::new("captures").join(format!("{name}-{suffix}"));
-        match create_private_directory(&directory) {
+        let directory = base.join(format!("{name}-{suffix}"));
+        match durable_file::create_directory(&directory, Access::Private) {
             Ok(()) => return Ok(directory),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         }
     }
     Err(io::Error::new(
@@ -181,27 +157,16 @@ fn reserve_default_directory(name: &str) -> io::Result<PathBuf> {
     ))
 }
 
-fn create_private_directory(path: &Path) -> io::Result<()> {
-    let builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    let builder = {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = builder;
-        let _builder = builder.mode(0o700);
-        builder
-    };
-    builder.create(path)
-}
-
-pub(super) fn create_private_file(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    let _options = options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let _options = options.mode(0o600);
-    }
-    options.open(path)
+/// Save `report` as indented JSON in a new file that is complete as soon as it
+/// has its name.
+///
+/// A file that exists is never overwritten. On Unix the file has the mode 0600
+/// and is on the disk when this returns. The error names the path.
+pub(super) fn save_report(path: &Path, report: &impl Serialize) -> io::Result<()> {
+    let mut document = serde_json::to_vec_pretty(report)?;
+    document.push(b'\n');
+    durable_file::create_new(path, document, Access::Private)?;
+    Ok(())
 }
 
 /// One recorded transport operation.
@@ -253,9 +218,9 @@ struct Record<E> {
 
 /// Writes one JSON line per event to `writer`.
 ///
-/// The first recording failure is retained, later records are dropped, and the
-/// shared cancellation flag is set so callers stop issuing protocol traffic;
-/// closing a connection is still allowed.
+/// After the first failure nothing more is recorded, and the shared flag is set
+/// so that the callers send no further command. They can still close the
+/// connection.
 #[derive(Debug)]
 pub(super) struct Recorder<W> {
     writer: W,
@@ -267,7 +232,7 @@ pub(super) struct Recorder<W> {
     filename: &'static str,
 }
 
-/// Original capture failure retained across repeated guarded operations.
+/// The first failure to record, which every later operation returns.
 #[derive(Debug)]
 struct CaptureBoundaryError {
     context: &'static str,
@@ -291,11 +256,12 @@ impl StdError for CaptureBoundaryError {
 }
 
 impl<W: Write> Recorder<W> {
+    #[cfg(test)]
     fn new(writer: W, cancelled: Arc<AtomicBool>) -> Self {
-        Self::named(writer, cancelled, "transcript.jsonl")
+        Self::named(writer, cancelled, TRANSCRIPT)
     }
 
-    /// Create a recorder for an already reserved transcript named `filename`.
+    /// Record into `writer`, which `summary` calls `filename`.
     pub(super) fn named(writer: W, cancelled: Arc<AtomicBool>, filename: &'static str) -> Self {
         Self {
             writer,
@@ -345,8 +311,6 @@ impl<W: Write> Recorder<W> {
     }
 
     fn write_record(&mut self, record: &impl Serialize) -> io::Result<()> {
-        // Serialize one complete record before write_all completes short writes;
-        // flush and sync_all remain separate persistence operations.
         let mut bytes = serde_json::to_vec(record)?;
         bytes.push(b'\n');
         self.writer.write_all(&bytes)?;
@@ -382,11 +346,22 @@ impl<W: Write> Recorder<W> {
 }
 
 impl Recorder<File> {
-    /// Clone this file descriptor solely for synchronizing already flushed events.
+    /// Create the file `filename` in `directory` and record into it.
     ///
-    /// The handle must never write or seek. Cloning synchronizes nothing; the
-    /// caller calls `sync_all` at the intended boundary, and a failure there
-    /// blocks further protocol work.
+    /// A file that exists is never opened. On Unix the new one has the mode
+    /// 0600, and its name is on the disk when this returns. The error names the
+    /// path.
+    pub(super) fn create(
+        directory: &Path,
+        filename: &'static str,
+        cancelled: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
+        let file = durable_file::create_empty(directory.join(filename), Access::Private)?;
+        Ok(Self::named(file, cancelled, filename))
+    }
+
+    /// A second handle to the file, for `sync_all` while the transport that records
+    /// into it is in use. It must neither write nor seek.
     pub(super) fn synchronization_handle(&self) -> io::Result<File> {
         self.ensure_complete()?;
         self.writer.try_clone()
@@ -429,12 +404,12 @@ impl TranscriptSummary {
     }
 }
 
-/// Whether capture failure may interrupt subsequent protocol operations.
+/// What a failure to record does to the operations of the transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CapturePolicy {
-    /// A capture failure never changes a transport result.
+    /// Nothing.
     Observational,
-    /// Each operation requires its record first; the close is still attempted.
+    /// They fail, all but the close.
     Required,
 }
 
@@ -473,7 +448,7 @@ impl TransportActivity {
 }
 
 impl<T, W> CaptureTransport<T, W> {
-    /// Wrap `inner` with observational recording, which never changes a result.
+    /// Wrap `inner`. A failure to record changes no result.
     pub(super) const fn new(inner: T, recorder: Recorder<W>) -> Self {
         Self {
             inner,
@@ -483,12 +458,11 @@ impl<T, W> CaptureTransport<T, W> {
         }
     }
 
-    /// Wrap `inner` so each operation requires its record to be written first.
+    /// Wrap `inner` so that no operation goes unrecorded.
     ///
-    /// A failure to record a request stops that request from being dispatched.
-    /// A failure to record a result returns an error after dispatch, so the
-    /// delivery or read state is then unknown. Close is still attempted after a
-    /// capture failure, while no further read, write or baud change is.
+    /// When a request cannot be recorded, it is not sent. When a result cannot be
+    /// recorded, the operation returns an error although it took place. After
+    /// either, every operation but the close fails.
     pub(super) const fn required(inner: T, recorder: Recorder<W>) -> Self {
         Self {
             inner,
@@ -527,11 +501,7 @@ impl<T, W: Write> CaptureTransport<T, W> {
 }
 
 impl<T> CaptureTransport<T, File> {
-    /// Flush and `sync_all` the transcript before the next exchange.
-    ///
-    /// A synchronization failure marks the recorder incomplete and sets
-    /// cancellation. Required recording then refuses further protocol traffic,
-    /// while the close remains available.
+    /// Flush the transcript and `sync_all` its file; see [`Recorder::synchronize`].
     pub(super) fn synchronize(&mut self) -> io::Result<()> {
         self.recorder.synchronize()
     }
@@ -634,6 +604,8 @@ fn capture_baud_error(source: io::Error) -> TransportError {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use kenwood_transport::MockTransport;
 
@@ -642,47 +614,23 @@ mod tests {
     const TEST_BAUD: NonZeroU32 = NonZeroU32::new(9600).unwrap();
 
     #[test]
-    fn default_base_synchronizes_its_parent_before_reserving_a_session() -> TestResult {
-        let root = tempfile::tempdir()?;
-        let base = root.path().join("captures");
-        for _attempt in 0..2 {
-            let mut synchronized = None;
-            let result = prepare_default_base(&base, |parent| {
-                synchronized = Some(parent.to_owned());
-                Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "parent synchronization refused",
-                ))
-            });
-            assert!(
-                matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied),
-                "parent synchronization failure must refuse capture preparation"
-            );
-            assert_eq!(synchronized.as_deref(), Some(root.path()));
-            assert!(base.is_dir());
-            assert_eq!(
-                fs::read_dir(&base)?.count(),
-                0,
-                "no session is reserved after an ancestor failure"
-            );
-        }
-        prepare_default_base(&base, |_parent| Ok(()))?;
-        Ok(())
-    }
-
-    #[test]
     fn exclusive_directory_preserves_existing_capture() -> TestResult {
         let root = tempfile::tempdir()?;
         let path = root.path().join("Probe Case");
+        let report = path.join("report.json");
         let cancelled = Arc::new(AtomicBool::new(false));
-        let mut original =
-            Artifacts::create(CaptureKind::Mcp, Some(&path), Arc::clone(&cancelled))?;
-        original.report.write_all(b"original report")?;
+        let _original = Artifacts::create(CaptureKind::Mcp, Some(&path), Arc::clone(&cancelled))?;
+        save_report(&report, &"original report")?;
+        let again = Artifacts::create(CaptureKind::Mcp, Some(&path), cancelled);
         assert!(
-            Artifacts::create(CaptureKind::Mcp, Some(&path), cancelled).is_err(),
-            "an existing capture must never be reused"
+            matches!(&again, Err(error) if error.kind() == io::ErrorKind::AlreadyExists),
+            "an existing capture must never be reused: {again:?}"
         );
-        assert_eq!(fs::read(path.join("report.json"))?, b"original report");
+        assert_eq!(
+            fs::read(report)?,
+            b"\"original report\"\n",
+            "a refused capture must leave the report as it was"
+        );
         Ok(())
     }
 
@@ -703,15 +651,23 @@ mod tests {
     }
 
     #[test]
-    fn capture_file_creation_is_exclusive() -> TestResult {
+    fn a_capture_never_overwrites_a_file() -> TestResult {
         let root = tempfile::tempdir()?;
         let path = root.path().join("report.json");
-        create_private_file(&path)?.write_all(b"existing evidence")?;
-        assert!(
-            create_private_file(&path).is_err(),
-            "an existing file must never be reused"
+        save_report(&path, &"existing evidence")?;
+        let recorder =
+            Recorder::create(root.path(), "report.json", Arc::new(AtomicBool::new(false)));
+        for result in [save_report(&path, &"later evidence"), recorder.map(drop)] {
+            assert!(
+                matches!(&result, Err(error) if error.kind() == io::ErrorKind::AlreadyExists),
+                "an existing file must never be reused: {result:?}"
+            );
+        }
+        assert_eq!(
+            fs::read(path)?,
+            b"\"existing evidence\"\n",
+            "a refused file must leave the existing one as it was"
         );
-        assert_eq!(fs::read(path)?, b"existing evidence");
         Ok(())
     }
 
@@ -739,8 +695,7 @@ mod tests {
         let mut original =
             Artifacts::create(CaptureKind::DstarProbe, Some(&path), Arc::clone(&cancelled))?;
         assert_eq!(original.directory, path);
-        original.report.write_all(b"diagnostic evidence")?;
-        original.report.sync_all()?;
+        save_report(&path.join("report.json"), &"diagnostic evidence")?;
         original.transcript.record(Event::OpenCompleted);
         original.transcript.synchronize()?;
         let transcript = fs::read(path.join("transcript.jsonl"))?;
@@ -751,7 +706,11 @@ mod tests {
         ] {
             assert!(Artifacts::create(kind, Some(&path), Arc::clone(&cancelled)).is_err());
         }
-        assert_eq!(fs::read(path.join("report.json"))?, b"diagnostic evidence");
+        assert_eq!(
+            fs::read(path.join("report.json"))?,
+            b"\"diagnostic evidence\"\n",
+            "a refused capture must leave the report as it was"
+        );
         assert_eq!(fs::read(path.join("transcript.jsonl"))?, transcript);
         Ok(())
     }
@@ -801,6 +760,7 @@ mod tests {
             fs::metadata(&capture.directory)?.permissions().mode() & 0o777,
             0o700
         );
+        save_report(&capture.directory.join("report.json"), &"report")?;
         for name in ["report.json", "transcript.jsonl"] {
             assert_eq!(
                 fs::metadata(capture.directory.join(name))?
@@ -1163,11 +1123,8 @@ mod tests {
     #[tokio::test]
     async fn transport_synchronization_keeps_the_handle_without_protocol_traffic() -> TestResult {
         let root = tempfile::tempdir()?;
-        let path = root.path().join("transcript.jsonl");
-        let recorder = Recorder::new(
-            create_private_file(&path)?,
-            Arc::new(AtomicBool::new(false)),
-        );
+        let path = root.path().join(TRANSCRIPT);
+        let recorder = Recorder::create(root.path(), TRANSCRIPT, Arc::new(AtomicBool::new(false)))?;
         let mut transport = CaptureTransport::required(OperationWitness::default(), recorder);
         transport.write(b"ID\r").await?;
         transport.synchronize()?;
@@ -1240,10 +1197,7 @@ mod tests {
     async fn transport_synchronization_retains_failure_and_still_permits_close() -> TestResult {
         let root = tempfile::tempdir()?;
         let cancelled = Arc::new(AtomicBool::new(false));
-        let mut recorder = Recorder::new(
-            create_private_file(&root.path().join("transcript.jsonl"))?,
-            Arc::clone(&cancelled),
-        );
+        let mut recorder = Recorder::create(root.path(), TRANSCRIPT, Arc::clone(&cancelled))?;
         let _retained = recorder.fail(io::Error::other("capture failure before protocol handoff"));
         let mut transport = CaptureTransport::required(OperationWitness::default(), recorder);
         assert!(transport.synchronize().is_err());
@@ -1390,11 +1344,11 @@ mod tests {
     fn transcript_synchronization_keeps_successful_named_evidence_complete() -> TestResult {
         let root = tempfile::tempdir()?;
         let path = root.path().join("trial-session.jsonl");
-        let mut recorder = Recorder::named(
-            create_private_file(&path)?,
-            Arc::new(AtomicBool::new(false)),
+        let mut recorder = Recorder::create(
+            root.path(),
             "trial-session.jsonl",
-        );
+            Arc::new(AtomicBool::new(false)),
+        )?;
         recorder.record(Event::CloseCompleted);
         recorder.synchronize()?;
         assert_eq!(recorder.summary().file, "trial-session.jsonl");
@@ -1408,11 +1362,8 @@ mod tests {
     fn transcript_synchronization_cannot_clear_a_prior_failure() -> TestResult {
         let root = tempfile::tempdir()?;
         let cancelled = Arc::new(AtomicBool::new(false));
-        let mut recorder = Recorder::named(
-            create_private_file(&root.path().join("trial-session.jsonl"))?,
-            Arc::clone(&cancelled),
-            "trial-session.jsonl",
-        );
+        let mut recorder =
+            Recorder::create(root.path(), "trial-session.jsonl", Arc::clone(&cancelled))?;
         let _retained = recorder.fail(io::Error::other("original capture failure"));
         assert!(recorder.synchronize().is_err());
         assert!(cancelled.load(Ordering::Relaxed));
@@ -1430,11 +1381,8 @@ mod tests {
     -> TestResult {
         let root = tempfile::tempdir()?;
         let cancelled = Arc::new(AtomicBool::new(false));
-        let mut recorder = Recorder::named(
-            create_private_file(&root.path().join("trial-session.jsonl"))?,
-            Arc::clone(&cancelled),
-            "trial-session.jsonl",
-        );
+        let mut recorder =
+            Recorder::create(root.path(), "trial-session.jsonl", Arc::clone(&cancelled))?;
         recorder.record(Event::CloseCompleted);
         let result =
             recorder.synchronize_with(|_file| Err(io::Error::other("synchronization failure")));

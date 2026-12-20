@@ -1,69 +1,40 @@
-//! Interactive vocabulary for the typed CAT reads, verified writes and
-//! transmit actions.
+//! The commands that read or change one value of the radio, or transmit.
 //!
-//! Each word maps to one library accessor. Band-indexed words take an
-//! optional `a` or `b` (Band A is the default) before the value; a word
-//! without a value reads the setting. Words and values match in any letter
-//! case. Callsign and memo tokens preserve their typed case; each is one
-//! whitespace-free argument, and quoting inside a command is not interpreted.
+//! The band, `a` or `b`, stands before the value and is band A when left out. A
+//! command without a value reads. Commands and values match in any letter case.
+//! A callsign and a memo keep their case and are one word each: quotes have no
+//! meaning inside a command.
 
 use std::time::Duration;
 
+use cli_console::aprintln;
 use kenwood_tmd750::types::{
     AmHighCut, AprsCallsign, BacklightControl, BandControl, BandDisplay, BeaconMethod,
     CatMemoryChannelRecord, DstarCallsignEntry, DstarCallsignText, DstarSlot, Frequency,
     GpsSettings, MemoryChannelAddress, MyPositionSelection, NmeaSentence, NmeaSentences,
-    PacketDataRate, PowerLevel, SelectableTncMode, SquelchLevel, StepSize, TncMode, TncState,
-    TuningMode, VoxDelay, VoxGain,
+    PacketDataRate, PowerLevel, SelectableTncMode, SelectableVoxMode, SquelchLevel, StepSize,
+    TncMode, TncState, TuningMode, VolumeLevel, VoxDelay, VoxGain, VoxMode, WeatherChannel,
 };
 use kenwood_tmd750::{Band, Error, ProtocolError, Radio, ValidationError};
 use kenwood_transport::Transport;
 
-use crate::{AppResult, CommandError, CommandPolicy, output};
-
-/// Help text for this vocabulary, one line per word.
-pub(crate) const HELP_LINES: &[&str] = &[
-    "serial | clock: Read the serial number or the radio's clock.",
-    "freq [a|b] [MHz]: Read or tune the VFO (freq b 446.000).",
-    "channel [a|b]: Read a band's complete channel record.",
-    "power [a|b] [high|medium|low]: Read or select transmit power.",
-    "tuning [a|b] [vfo|memory|call|dr]: Read or select the tuning mode.",
-    "squelch [a|b] [0-31]: Read or set the squelch level.",
-    "smeter [a|b] | busy [a|b]: Read signal strength or squelch state.",
-    "att [a|b] [on|off]: Read or switch the attenuator.",
-    "step [a|b] [kHz]: Read or select the tuning step, 1 to 100 kHz.",
-    "up [a|b] | down [a|b]: Step the control band by its tuning step.",
-    "am-cut [3.0|4.5|6.0|7.5]: Read or select the AM high-cut filter.",
-    "current [a|b] | recall [a|b] ADDRESS: Memory channel selection.",
-    "memory ADDRESS: Read a stored channel (000-999, L00-U49, Pri).",
-    "store [a|b] ADDRESS: Store a band's current channel record there.",
-    "clear ADDRESS: Empty a stored channel; readback must answer N.",
-    "bands [CTRL PTT]: Read or select the band roles (bands b a).",
-    "display [dual|single]: Read or select the band display.",
-    "slot [1-6]: Read or select the MY callsign slot.",
-    "callsign 1-6 [CALL [MEMO]|none]: Read, store or clear one MY slot.",
-    "aprs-callsign [CALL[-SSID]]: Read or store the APRS My Callsign.",
-    "backlight [0-3]: Read or select the panel lighting value.",
-    "position [gps|1-5]: Read or select the APRS position source.",
-    "data-rate [1200|9600]: Read or select the packet data speed.",
-    "beacon [manual|ptt|auto|smart]: Read or select the beacon method.",
-    "tnc [a|b] [off|aprs|kiss]: Read or select the TNC mode and band.",
-    "vox [on|off]: Read the VOX settings or switch VOX.",
-    "vox-delay [ms] | vox-gain [0-9]: Read or select VOX settings.",
-    "gps [on|off on|off]: Read or select the GPS and its PC output.",
-    "sentences [gga,gll,gsa,gsv,rmc,vtg|none]: Read or select NMEA.",
-    "bluetooth [on|off]: Read or switch Bluetooth.",
-    "tx SECONDS: Key the PTT band 0.001 to 300 s; Ctrl-C releases.",
-    "rx: Release the transmitter.",
-    "send-beacon: Transmit one APRS beacon (TNC in APRS mode).",
-    "power-off: Switch the radio off and close the connection.",
-];
+use crate::{AppResult, CommandError, CommandPolicy};
 
 /// Longest hold `tx` accepts.
 pub(crate) const MAX_TRANSMIT_HOLD: Duration = Duration::from_secs(300);
 
 /// Shortest hold `tx` accepts.
 const MIN_TRANSMIT_HOLD: Duration = Duration::from_millis(1);
+
+/// A channel that `memory` reads and `recall` selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Channel {
+    Memory(MemoryChannelAddress),
+    Weather(WeatherChannel),
+}
+
+/// The channel names `memory` and `recall` take, as their errors list them.
+const CHANNEL_NAMES: &str = "000-999, L00-L49, U00-U49, Pri or WX1-WX10";
 
 /// A read-only query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,13 +46,14 @@ pub(crate) enum Read {
     Power(Band),
     Tuning(Band),
     Squelch(Band),
+    Volume(Band),
     Smeter(Band),
     Busy(Band),
     Attenuator(Band),
     Step(Band),
     AmHighCut,
     CurrentChannel(Band),
-    Memory(MemoryChannelAddress),
+    Memory(Channel),
     Callsign(DstarSlot),
     AprsCallsign,
     Bands,
@@ -90,12 +62,14 @@ pub(crate) enum Read {
     Backlight,
     Position,
     DataRate,
+    Connector,
     Beacon,
     Tnc,
     Vox,
     Gps,
     Sentences,
     Bluetooth,
+    MemoryCard,
 }
 
 /// A setting change verified by echo and readback.
@@ -105,12 +79,13 @@ pub(crate) enum Write {
     Power(Band, PowerLevel),
     Tuning(Band, TuningMode),
     Squelch(Band, SquelchLevel),
+    Volume(Band, VolumeLevel),
     Attenuator(Band, bool),
     Step(Band, StepSize),
     AmHighCut(AmHighCut),
     Up(Band),
     Down(Band),
-    Recall(Band, MemoryChannelAddress),
+    Recall(Band, Channel),
     StoreMemory(Band, MemoryChannelAddress),
     ClearMemory(MemoryChannelAddress),
     Bands(BandControl),
@@ -119,6 +94,7 @@ pub(crate) enum Write {
     Backlight(BacklightControl),
     Position(MyPositionSelection),
     DataRate(PacketDataRate),
+    Connector(ConnectorWrite),
     Beacon(BeaconMethod),
     VoxDelay(VoxDelay),
     VoxGain(VoxGain),
@@ -128,6 +104,15 @@ pub(crate) enum Write {
     Keying(KeyingWrite),
 }
 
+/// A setting of the main unit's DATA connector, verified by echo and readback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectorWrite {
+    /// The band it uses (`EB`, Menu 987).
+    Band(Band),
+    /// Its data speed (`ES`, Menu 988).
+    Rate(PacketDataRate),
+}
+
 /// A setting that lets the radio key its transmitter without `tx`, verified by
 /// echo and readback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,8 +120,12 @@ pub(crate) enum KeyingWrite {
     /// Select the TNC mode and its data band (`TN`); APRS mode beacons under
     /// the `Auto` and `SmartBeaconing` beacon methods.
     Tnc(SelectableTncMode, Band),
-    /// Switch VOX (`VX`), which lets microphone audio key the transmitter.
-    Vox(bool),
+    /// Give the packets on this band to a program at another port (`TN 2`),
+    /// which can then transmit whatever it wants.
+    Kiss(Band),
+    /// Select the VOX mode (`VX`); every mode but off lets audio key the
+    /// transmitter.
+    Vox(SelectableVoxMode),
 }
 
 /// A transmit-capable command the radio acknowledges without a readback.
@@ -210,6 +199,9 @@ impl TransmitHold {
 }
 
 /// A MY callsign slot or APRS callsign change verified by echo and readback.
+///
+/// On firmware 1.02, over the panel's USB port, each of these changed only its
+/// own bytes in a backup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CallsignWrite {
     /// Select the transmitted MY slot (`DS`).
@@ -222,7 +214,7 @@ pub(crate) enum CallsignWrite {
     Aprs(AprsCallsign),
 }
 
-/// A parsed word of this vocabulary.
+/// A parsed command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Parsed {
     Read(Read),
@@ -230,7 +222,7 @@ pub(crate) enum Parsed {
     Action(Action),
 }
 
-/// Why a line of this vocabulary was refused.
+/// Why a command was refused.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ParseError {
     #[error("{0}")]
@@ -248,10 +240,8 @@ pub(crate) enum ParseError {
 
 type WordResult = Option<Result<Parsed, ParseError>>;
 
-/// Parse words as typed; `None` when the first word is not in this vocabulary.
-///
-/// Keywords and setting values match in any letter case. Callsign and memo
-/// tokens preserve their case and are validated by the library before I/O.
+/// Parse the words of one command; `None` when the first is not one of this
+/// module.
 pub(crate) fn parse(words: &[&str]) -> Option<Result<Parsed, ParseError>> {
     let [word, rest @ ..] = words else {
         return None;
@@ -270,7 +260,7 @@ pub(crate) fn parse(words: &[&str]) -> Option<Result<Parsed, ParseError>> {
     Some(result)
 }
 
-/// Words whose values are callsign text, taken in the exact case typed.
+/// Commands whose values are text, which keeps its letter case.
 fn parse_callsign_word(word: &str, rest: &[&str]) -> WordResult {
     let result = match word {
         "callsign" => match rest {
@@ -306,7 +296,7 @@ fn parse_callsign_word(word: &str, rest: &[&str]) -> WordResult {
     Some(result)
 }
 
-/// Words whose setting is indexed by a band.
+/// Commands for one band or one memory channel.
 fn parse_band_word(word: &str, rest: &[&str]) -> WordResult {
     let result = match word {
         "freq" | "frequency" => banded(rest, Read::Frequency, |band, value| {
@@ -347,6 +337,11 @@ fn parse_band_word(word: &str, rest: &[&str]) -> WordResult {
                 .and_then(|raw| SquelchLevel::new(raw).map_err(ParseError::Validation))
                 .map(|level| Write::Squelch(band, level))
         }),
+        "volume" | "vol" => banded(rest, Read::Volume, |band, value| {
+            parse_u8(value, "volume")
+                .and_then(|raw| VolumeLevel::new(raw).map_err(ParseError::Validation))
+                .map(|level| Write::Volume(band, level))
+        }),
         "smeter" => banded_read(rest, "smeter", Read::Smeter),
         "busy" => banded_read(rest, "busy", Read::Busy),
         "att" | "attenuator" => banded(rest, Read::Attenuator, |band, value| {
@@ -361,18 +356,18 @@ fn parse_band_word(word: &str, rest: &[&str]) -> WordResult {
         "recall" => {
             let (band, rest) = split_band(rest);
             match rest {
-                [address] => parse_address(address)
-                    .map(|address| Parsed::Write(Write::Recall(band, address))),
-                _ => Err(ParseError::Syntax(
-                    "recall takes an optional band and one memory address".to_owned(),
-                )),
+                [channel] => parse_channel(channel)
+                    .map(|channel| Parsed::Write(Write::Recall(band, channel))),
+                _ => Err(ParseError::Syntax(format!(
+                    "recall takes an optional band and one channel: {CHANNEL_NAMES}"
+                ))),
             }
         }
         "memory" | "me" => match rest {
-            [address] => parse_address(address).map(|address| Parsed::Read(Read::Memory(address))),
-            _ => Err(ParseError::Syntax(
-                "memory takes exactly one address: 000-999, L00-L49, U00-U49 or Pri".to_owned(),
-            )),
+            [channel] => parse_channel(channel).map(|channel| Parsed::Read(Read::Memory(channel))),
+            _ => Err(ParseError::Syntax(format!(
+                "memory takes exactly one channel: {CHANNEL_NAMES}"
+            ))),
         },
         "store" => {
             let (band, rest) = split_band(rest);
@@ -397,7 +392,7 @@ fn parse_band_word(word: &str, rest: &[&str]) -> WordResult {
     Some(result)
 }
 
-/// Global settings with a single value.
+/// Commands for a setting of the whole radio, which take one value.
 fn parse_setting_word(word: &str, rest: &[&str]) -> WordResult {
     let result = match word {
         "am-cut" => global(rest, Read::AmHighCut, |value| {
@@ -459,6 +454,18 @@ fn parse_setting_word(word: &str, rest: &[&str]) -> WordResult {
                 "data rate must be 1200 or 9600, not {other:?}"
             ))),
         }),
+        "connector" => global(rest, Read::Connector, |value| {
+            match value {
+                "a" => Ok(ConnectorWrite::Band(Band::A)),
+                "b" => Ok(ConnectorWrite::Band(Band::B)),
+                "1200" => Ok(ConnectorWrite::Rate(PacketDataRate::Bps1200)),
+                "9600" => Ok(ConnectorWrite::Rate(PacketDataRate::Bps9600)),
+                other => Err(ParseError::Syntax(format!(
+                    "connector takes a, b, 1200 or 9600, not {other:?}"
+                ))),
+            }
+            .map(Write::Connector)
+        }),
         "beacon" => global(rest, Read::Beacon, |value| {
             let method = match value {
                 "manual" => BeaconMethod::Manual,
@@ -478,7 +485,7 @@ fn parse_setting_word(word: &str, rest: &[&str]) -> WordResult {
     Some(result)
 }
 
-/// Identity, TNC, VOX, GPS and Bluetooth words.
+/// Commands for the clock, the TNC, VOX, GPS, Bluetooth and the card.
 fn parse_auxiliary_word(word: &str, rest: &[&str]) -> WordResult {
     let result = match word {
         "serial" => bare(rest, "serial", Parsed::Read(Read::Serial)),
@@ -486,15 +493,16 @@ fn parse_auxiliary_word(word: &str, rest: &[&str]) -> WordResult {
         "tnc" => match rest {
             [] => Ok(Parsed::Read(Read::Tnc)),
             _ => match split_band(rest) {
-                (band, [mode]) => parse_tnc_mode(mode)
-                    .map(|mode| Parsed::Write(Write::Keying(KeyingWrite::Tnc(mode, band)))),
+                (band, [mode]) => {
+                    parse_tnc(mode, band).map(|write| Parsed::Write(Write::Keying(write)))
+                }
                 _ => Err(ParseError::Syntax(
                     "tnc takes an optional band letter, then off, aprs or kiss".to_owned(),
                 )),
             },
         },
         "vox" => global(rest, Read::Vox, |value| {
-            parse_switch(value).map(|enabled| Write::Keying(KeyingWrite::Vox(enabled)))
+            parse_vox_mode(value).map(|mode| Write::Keying(KeyingWrite::Vox(mode)))
         }),
         "vox-delay" => global(rest, Read::Vox, |value| {
             let milliseconds: u16 = value.parse().map_err(|source| ParseError::Integer {
@@ -539,12 +547,13 @@ fn parse_auxiliary_word(word: &str, rest: &[&str]) -> WordResult {
         "bluetooth" | "bt" => global(rest, Read::Bluetooth, |value| {
             parse_switch(value).map(Write::Bluetooth)
         }),
+        "card" => bare(rest, word, Parsed::Read(Read::MemoryCard)),
         _ => return None,
     };
     Some(result)
 }
 
-/// Transmit, release, beacon and power words.
+/// Commands that transmit, end a transmission or turn the radio off.
 fn parse_action_word(word: &str, rest: &[&str]) -> WordResult {
     let result = match word {
         "tx" | "transmit" => match rest {
@@ -647,13 +656,24 @@ fn parse_switch(value: &str) -> Result<bool, ParseError> {
     }
 }
 
-fn parse_tnc_mode(value: &str) -> Result<SelectableTncMode, ParseError> {
-    match value {
-        "off" => Ok(SelectableTncMode::Off),
-        "aprs" => Ok(SelectableTncMode::Aprs),
-        "kiss" => Ok(SelectableTncMode::Kiss),
+fn parse_tnc(mode: &str, band: Band) -> Result<KeyingWrite, ParseError> {
+    match mode {
+        "off" => Ok(KeyingWrite::Tnc(SelectableTncMode::Off, band)),
+        "aprs" => Ok(KeyingWrite::Tnc(SelectableTncMode::Aprs, band)),
+        "kiss" => Ok(KeyingWrite::Kiss(band)),
         other => Err(ParseError::Syntax(format!(
             "TNC mode must be off, aprs or kiss, not {other:?}"
+        ))),
+    }
+}
+
+fn parse_vox_mode(value: &str) -> Result<SelectableVoxMode, ParseError> {
+    match value {
+        "off" | "0" => Ok(SelectableVoxMode::Off),
+        "on" | "1" => Ok(SelectableVoxMode::Audio),
+        "data" | "2" => Ok(SelectableVoxMode::Data),
+        other => Err(ParseError::Syntax(format!(
+            "VOX must be off, on or data, not {other:?}"
         ))),
     }
 }
@@ -693,9 +713,23 @@ pub(crate) fn parse_address(value: &str) -> Result<MemoryChannelAddress, ParseEr
     MemoryChannelAddress::from_wire_str(&normalized).map_err(ParseError::Validation)
 }
 
+/// A memory address, or a weather channel as `wx1` to `wx10`.
+fn parse_channel(value: &str) -> Result<Channel, ParseError> {
+    match value.split_at_checked(2) {
+        Some((prefix, number)) if prefix.eq_ignore_ascii_case("wx") => {
+            parse_u8(number, "weather channel")
+                .and_then(|number| WeatherChannel::new(number).map_err(ParseError::Validation))
+                .map(Channel::Weather)
+        }
+        _ => parse_address(value).map(Channel::Memory),
+    }
+}
+
 fn parse_sentences(value: &str) -> Result<NmeaSentences, ParseError> {
     if value == "none" {
-        return Ok(NmeaSentences::NONE);
+        return Err(ParseError::Syntax(
+            "the radio keeps at least one sentence; `gps on off` stops the PC output".into(),
+        ));
     }
     value
         .split(',')
@@ -737,6 +771,7 @@ pub(crate) async fn execute_read<T: Transport>(
             )
         }
         Read::Squelch(band) => format!("Band {band} squelch: {}.", radio.get_squelch(band).await?),
+        Read::Volume(band) => format!("Band {band} volume: {}.", radio.get_volume(band).await?),
         Read::Smeter(band) => format!("Band {band} S-meter: {}.", radio.get_smeter(band).await?),
         Read::Busy(band) => format!(
             "Band {band} squelch {}.",
@@ -756,15 +791,7 @@ pub(crate) async fn execute_read<T: Transport>(
             "Band {band} memory channel: {}.",
             radio.get_current_channel(band).await?
         ),
-        Read::Memory(address) => match radio.get_memory_channel(address).await? {
-            Some(record) => format!(
-                "Memory {address}: {}{}{}.",
-                record.channel,
-                if record.split() { " split" } else { "" },
-                if record.scan_lockout { " lockout" } else { "" }
-            ),
-            None => format!("Memory {address}: empty."),
-        },
+        Read::Memory(channel) => stored_channel(radio, channel).await?,
         Read::Callsign(slot) => format!("Callsign {}.", radio.get_dstar_callsign(slot).await?),
         Read::AprsCallsign => format!("APRS callsign: {}.", radio.get_aprs_callsign().await?),
         Read::Bands => format!("Band roles: {}.", radio.get_band_control().await?),
@@ -776,22 +803,61 @@ pub(crate) async fn execute_read<T: Transport>(
             radio.get_my_position_selection().await?
         ),
         Read::DataRate => format!("Packet data rate: {}.", radio.get_packet_data_rate().await?),
+        Read::Connector => {
+            let band = radio.get_external_data_band().await?;
+            policy.boundary()?;
+            let rate = radio.get_external_data_rate().await?;
+            format!("DATA connector: band {band}, {rate}.")
+        }
         Read::Beacon => format!("Beacon method: {}.", radio.get_beacon_method().await?),
         Read::Tnc => format!("TNC: {}.", radio.get_tnc_mode().await?),
         Read::Vox => {
-            let enabled = radio.get_vox().await?;
+            let mode = radio.get_vox().await?;
             policy.boundary()?;
             let delay = radio.get_vox_delay().await?;
             policy.boundary()?;
             let gain = radio.get_vox_gain().await?;
-            format!("VOX: {enabled}, delay {delay}, gain {gain}.")
+            format!("VOX: {mode}, delay {delay}, gain {gain}.")
         }
         Read::Gps => format!("GPS: {}.", radio.get_gps_settings().await?),
         Read::Sentences => format!("NMEA sentences: {}.", radio.get_gps_sentences().await?),
         Read::Bluetooth => format!("Bluetooth: {}.", switch(radio.get_bluetooth().await?)),
+        Read::MemoryCard => {
+            let ready = radio.get_memory_card_ready().await?;
+            format!(
+                "microSD card: {}.",
+                if ready { "ready" } else { "not ready" }
+            )
+        }
     };
-    output::line(format_args!("{text}"));
+    aprintln!("{text}");
     Ok(())
+}
+
+/// Read one stored channel and return its text.
+async fn stored_channel<T: Transport>(
+    radio: &mut Radio<T>,
+    channel: Channel,
+) -> Result<String, Error> {
+    let (name, record) = match channel {
+        Channel::Memory(address) => (
+            format!("Memory {address}"),
+            radio.get_memory_channel(address).await?,
+        ),
+        Channel::Weather(channel) => (
+            channel.to_string(),
+            radio.get_weather_channel(channel).await?,
+        ),
+    };
+    Ok(match record {
+        Some(record) => format!(
+            "{name}: {}{}{}.",
+            record.channel,
+            if record.split() { " split" } else { "" },
+            if record.scan_lockout { " lockout" } else { "" }
+        ),
+        None => format!("{name}: empty."),
+    })
 }
 
 /// Suffix of every printed setting whose echo and readback matched.
@@ -820,16 +886,15 @@ pub(crate) async fn execute_write<T: Transport>(
             radio.set_squelch(band, level).await?;
             format!("Band {band} squelch: {level} {VERIFIED}.")
         }
+        Write::Volume(band, level) => {
+            radio.set_volume(band, level).await?;
+            format!("Band {band} volume: {level} {VERIFIED}.")
+        }
         Write::Attenuator(band, enabled) => {
             radio.set_attenuator(band, enabled).await?;
             format!("Band {band} attenuator: {} {VERIFIED}.", switch(enabled))
         }
-        Write::Step(band, step) => {
-            radio.set_step_size(band, step).await?;
-            policy.boundary()?;
-            let frequency = radio.get_frequency(band).await?;
-            format!("Band {band} step: {step} {VERIFIED}; frequency now {frequency}.")
-        }
+        Write::Step(band, step) => select_step(radio, band, step, policy).await?,
         Write::AmHighCut(cut) => {
             radio.set_am_high_cut(cut).await?;
             format!("AM high cut: {cut} {VERIFIED}.")
@@ -842,10 +907,7 @@ pub(crate) async fn execute_write<T: Transport>(
             let frequency = radio.frequency_down(band).await?;
             format!("Band {band} stepped down: {frequency}.")
         }
-        Write::Recall(band, address) => {
-            radio.recall_memory_channel(band, address).await?;
-            format!("Band {band} memory channel: {address} {VERIFIED}.")
-        }
+        Write::Recall(band, channel) => recall(radio, band, channel).await?,
         Write::StoreMemory(band, address) => store_memory(radio, band, address, policy).await?,
         Write::ClearMemory(address) => {
             radio.clear_memory_channel(address).await?;
@@ -872,6 +934,7 @@ pub(crate) async fn execute_write<T: Transport>(
             radio.set_packet_data_rate(rate).await?;
             format!("Packet data rate: {rate} {VERIFIED}.")
         }
+        Write::Connector(write) => execute_connector_write(radio, write).await?,
         Write::Beacon(method) => {
             radio.set_beacon_method(method).await?;
             format!("Beacon method: {method} {VERIFIED}.")
@@ -898,8 +961,25 @@ pub(crate) async fn execute_write<T: Transport>(
         }
         Write::Keying(write) => execute_keying_write(radio, write).await?,
     };
-    output::line(format_args!("{text}"));
+    aprintln!("{text}");
     Ok(())
+}
+
+/// Run one verified write of the DATA connector and return the confirmed text.
+async fn execute_connector_write<T: Transport>(
+    radio: &mut Radio<T>,
+    write: ConnectorWrite,
+) -> Result<String, Error> {
+    Ok(match write {
+        ConnectorWrite::Band(band) => {
+            radio.set_external_data_band(band).await?;
+            format!("DATA connector band: {band} {VERIFIED}.")
+        }
+        ConnectorWrite::Rate(rate) => {
+            radio.set_external_data_rate(rate).await?;
+            format!("DATA connector speed: {rate} {VERIFIED}.")
+        }
+    })
 }
 
 /// Run one verified TNC or VOX write and return the confirmed text.
@@ -916,9 +996,20 @@ async fn execute_keying_write<T: Transport>(
             };
             format!("TNC: {state} {VERIFIED}.")
         }
-        KeyingWrite::Vox(enabled) => {
-            radio.set_vox(enabled).await?;
-            format!("VOX: {} {VERIFIED}.", switch(enabled))
+        KeyingWrite::Kiss(data_band) => {
+            radio.start_kiss_on_other_port(data_band).await?;
+            let state = TncState {
+                mode: TncMode::Kiss,
+                data_band,
+            };
+            format!(
+                "TNC: {state} {VERIFIED}. The program at the port of Menu 984 has the packets \
+                 now; tnc off ends this."
+            )
+        }
+        KeyingWrite::Vox(mode) => {
+            radio.set_vox(mode).await?;
+            format!("VOX: {} {VERIFIED}.", VoxMode::from(mode))
         }
     })
 }
@@ -951,7 +1042,7 @@ pub(crate) async fn execute_action<T: Transport>(
             "Power off acknowledged (PS 0); closing the connection.".to_owned()
         }
     };
-    output::line(format_args!("{text}"));
+    aprintln!("{text}");
     Ok(())
 }
 
@@ -985,8 +1076,45 @@ async fn transmit<T: Transport>(radio: &mut Radio<T>, hold: TransmitHold) -> App
     }
 }
 
+/// Select a tuning step, which may move the frequency.
+async fn select_step<T: Transport>(
+    radio: &mut Radio<T>,
+    band: Band,
+    step: StepSize,
+    policy: CommandPolicy<'_>,
+) -> AppResult<String> {
+    radio.set_step_size(band, step).await?;
+    policy.boundary()?;
+    let frequency = radio.get_frequency(band).await?;
+    Ok(format!(
+        "Band {band} step: {step} {VERIFIED}; frequency now {frequency}."
+    ))
+}
+
+/// Select `channel` on a band in Memory mode.
+async fn recall<T: Transport>(
+    radio: &mut Radio<T>,
+    band: Band,
+    channel: Channel,
+) -> Result<String, Error> {
+    let name = match channel {
+        Channel::Memory(address) => {
+            radio.recall_memory_channel(band, address).await?;
+            address.to_string()
+        }
+        Channel::Weather(channel) => {
+            radio.recall_weather_channel(band, channel).await?;
+            channel.to_string()
+        }
+    };
+    Ok(format!("Band {band} memory channel: {name} {VERIFIED}."))
+}
+
 /// Store `band`'s current channel record (`FO`) in `address` without scan
 /// lockout, verify the `ME` echo and readback, and return the confirmed text.
+///
+/// Tried on firmware 1.02 over the panel's USB port, with twenty channels of
+/// both bands between 108 and 523 MHz.
 async fn store_memory<T: Transport>(
     radio: &mut Radio<T>,
     band: Band,
@@ -1008,7 +1136,8 @@ async fn store_memory<T: Transport>(
     ))
 }
 
-/// Run one verified MY slot or APRS callsign write and return the confirmed text.
+/// Run one verified MY slot or APRS callsign write and return the confirmed
+/// text.
 async fn execute_callsign_write<T: Transport>(
     radio: &mut Radio<T>,
     write: CallsignWrite,
@@ -1076,13 +1205,24 @@ mod tests {
         assert_eq!(parsed("bands")?, Parsed::Read(Read::Bands));
         assert_eq!(parsed("gps")?, Parsed::Read(Read::Gps));
         assert_eq!(parsed("clock")?, Parsed::Read(Read::Clock));
+        assert_eq!(parsed("volume b")?, Parsed::Read(Read::Volume(Band::B)));
+        assert_eq!(parsed("connector")?, Parsed::Read(Read::Connector));
+        assert_eq!(parsed("card")?, Parsed::Read(Read::MemoryCard));
         assert_eq!(
             parsed("memory l05")?,
-            Parsed::Read(Read::Memory(MemoryChannelAddress::program_scan_lower(5)?))
+            Parsed::Read(Read::Memory(Channel::Memory(
+                MemoryChannelAddress::program_scan_lower(5)?
+            )))
         );
         assert_eq!(
             parsed("memory pri")?,
-            Parsed::Read(Read::Memory(MemoryChannelAddress::Priority))
+            Parsed::Read(Read::Memory(Channel::Memory(
+                MemoryChannelAddress::Priority
+            )))
+        );
+        assert_eq!(
+            parsed("memory WX10")?,
+            Parsed::Read(Read::Memory(Channel::Weather(WeatherChannel::new(10)?)))
         );
         assert_eq!(
             parsed("callsign 6")?,
@@ -1115,6 +1255,10 @@ mod tests {
             Parsed::Write(Write::Squelch(Band::A, SquelchLevel::new(31)?))
         );
         assert_eq!(
+            parsed("volume b 200")?,
+            Parsed::Write(Write::Volume(Band::B, VolumeLevel::new(200)?))
+        );
+        assert_eq!(
             parsed("att b on")?,
             Parsed::Write(Write::Attenuator(Band::B, true))
         );
@@ -1139,7 +1283,17 @@ mod tests {
     fn global_writes_carry_validated_values() -> TestResult {
         assert_eq!(
             parsed("recall b 021")?,
-            Parsed::Write(Write::Recall(Band::B, MemoryChannelAddress::regular(21)?))
+            Parsed::Write(Write::Recall(
+                Band::B,
+                Channel::Memory(MemoryChannelAddress::regular(21)?)
+            ))
+        );
+        assert_eq!(
+            parsed("recall b wx1")?,
+            Parsed::Write(Write::Recall(
+                Band::B,
+                Channel::Weather(WeatherChannel::new(1)?)
+            ))
         );
         assert_eq!(
             parsed("store 995")?,
@@ -1215,9 +1369,10 @@ mod tests {
                 true, false, false, false, true, false
             ])))
         );
-        assert_eq!(
-            parsed("sentences none")?,
-            Parsed::Write(Write::Sentences(NmeaSentences::NONE))
+        let none = parsed("sentences none");
+        assert!(
+            matches!(&none, Err(ParseError::Syntax(why)) if why.contains("`gps on off`")),
+            "{none:?}"
         );
         assert_eq!(
             parsed("bluetooth off")?,
@@ -1230,13 +1385,16 @@ mod tests {
     fn transmit_capable_words_carry_validated_values() -> TestResult {
         let tnc = |mode, band| Parsed::Write(Write::Keying(KeyingWrite::Tnc(mode, band)));
         assert_eq!(parsed("tnc aprs")?, tnc(SelectableTncMode::Aprs, Band::A));
-        assert_eq!(parsed("tnc b kiss")?, tnc(SelectableTncMode::Kiss, Band::B));
+        assert_eq!(parsed("tnc b aprs")?, tnc(SelectableTncMode::Aprs, Band::B));
         assert_eq!(parsed("TNC OFF")?, tnc(SelectableTncMode::Off, Band::A));
+        let kiss = |band| Parsed::Write(Write::Keying(KeyingWrite::Kiss(band)));
+        assert_eq!(parsed("tnc kiss")?, kiss(Band::A));
+        assert_eq!(parsed("tnc b kiss")?, kiss(Band::B));
         assert_eq!(parsed("tnc")?, Parsed::Read(Read::Tnc));
-        assert_eq!(
-            parsed("vox on")?,
-            Parsed::Write(Write::Keying(KeyingWrite::Vox(true)))
-        );
+        let vox = |mode| Parsed::Write(Write::Keying(KeyingWrite::Vox(mode)));
+        assert_eq!(parsed("vox off")?, vox(SelectableVoxMode::Off));
+        assert_eq!(parsed("vox on")?, vox(SelectableVoxMode::Audio));
+        assert_eq!(parsed("VOX DATA")?, vox(SelectableVoxMode::Data));
         assert_eq!(parsed("vox")?, Parsed::Read(Read::Vox));
         assert_eq!(
             parsed("tx 2.5")?,
@@ -1291,8 +1449,8 @@ mod tests {
         mock.expect(b"TY\r", b"TY K,2,1\r");
         mock.expect(b"TN 1,1\r", b"TN 1,1\r");
         mock.expect(b"TN\r", b"TN 1,1\r");
-        mock.expect(b"VX 1\r", b"VX 1\r");
-        mock.expect(b"VX\r", b"VX 1\r");
+        mock.expect(b"VX 2\r", b"VX 2\r");
+        mock.expect(b"VX\r", b"VX 2\r");
         let mut radio = Radio::new(mock);
         execute_write(
             &mut radio,
@@ -1302,10 +1460,42 @@ mod tests {
         .await?;
         execute_write(
             &mut radio,
-            Write::Keying(KeyingWrite::Vox(true)),
+            Write::Keying(KeyingWrite::Vox(SelectableVoxMode::Data)),
             CommandPolicy::Direct,
         )
         .await?;
+        radio.into_transport().assert_complete();
+        Ok(())
+    }
+
+    /// `tnc kiss` is for a program at another port. At this one the command
+    /// fails, and the session goes on.
+    #[tokio::test]
+    async fn tnc_kiss_gives_the_packets_to_another_port_only() -> TestResult {
+        let mut mock = MockTransport::new();
+        mock.expect(b"ID\r", b"ID TM-D750\r");
+        mock.expect(b"FV\r", b"FV 1.02\r");
+        mock.expect(b"TY\r", b"TY K,2,1\r");
+        for (after_the_end, is_other_port) in [(&b"TN 2,1\r"[..], true), (&b"TN 0,1\r"[..], false)]
+        {
+            mock.expect(b"TN\r", b"TN 0,0\r");
+            mock.expect(b"TN 2,1\r", b"TN 2,1\r");
+            mock.expect(b"\xC0\xFF\xC0", b"");
+            mock.expect(b"TN\r", after_the_end);
+            if !is_other_port {
+                mock.expect(b"TN 0,0\r", b"TN 0,0\r");
+                mock.expect(b"TN\r", b"TN 0,0\r");
+            }
+        }
+        mock.pend_when_empty();
+        let mut radio = Radio::new(mock);
+        let kiss = Write::Keying(KeyingWrite::Kiss(Band::B));
+        execute_write(&mut radio, kiss.clone(), CommandPolicy::Direct).await?;
+        let refused = execute_write(&mut radio, kiss, CommandPolicy::Direct).await;
+        assert!(
+            refused.is_err_and(|error| error.to_string().contains("that is this one")),
+            "Menu 984 names this port"
+        );
         radio.into_transport().assert_complete();
         Ok(())
     }
@@ -1493,6 +1683,11 @@ mod tests {
             "aprs-callsign KQ4NIT-16",
             "aprs-callsign KQ4NIT A",
             "squelch 32",
+            "volume 201",
+            "volume loud",
+            "connector c",
+            "connector a 9600",
+            "card now",
             "power extra",
             "step 9",
             "step b 4 5",
@@ -1515,8 +1710,14 @@ mod tests {
             "store 995 996",
             "clear",
             "clear 1000",
+            "clear wx1",
+            "store wx1",
             "callsign 0",
             "recall",
+            "recall wx",
+            "recall wx0",
+            "recall b wx11",
+            "recall b wx 1",
             "freq 600",
             "freq b 524",
             "tnc a",
@@ -1545,7 +1746,71 @@ mod tests {
         execute_read(&mut radio, Read::AmHighCut, CommandPolicy::Direct).await?;
         execute_read(
             &mut radio,
-            Read::Memory(MemoryChannelAddress::regular(21)?),
+            Read::Memory(Channel::Memory(MemoryChannelAddress::regular(21)?)),
+            CommandPolicy::Direct,
+        )
+        .await?;
+        radio.into_transport().assert_complete();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_volume_the_data_connector_and_the_card_have_words() -> TestResult {
+        let mut mock = MockTransport::new();
+        mock.expect(b"AG 1\r", b"AG 1,040\r");
+        mock.expect(b"EB\r", b"EB 0\r");
+        mock.expect(b"ES\r", b"ES 1\r");
+        mock.expect(b"SD 0\r", b"SD 0,1\r");
+        mock.expect(b"ID\r", b"ID TM-D750\r");
+        mock.expect(b"FV\r", b"FV 1.02\r");
+        mock.expect(b"TY\r", b"TY K,2,1\r");
+        for exchange in ["AG 1,025", "AG 1", "EB 1", "EB", "ES 0", "ES"] {
+            let reply = match exchange {
+                "AG 1" => "AG 1,025",
+                "EB" => "EB 1",
+                "ES" => "ES 0",
+                echoed => echoed,
+            };
+            mock.expect(
+                format!("{exchange}\r").as_bytes(),
+                format!("{reply}\r").as_bytes(),
+            );
+        }
+        let mut radio = Radio::new(mock);
+        for line in ["volume b", "connector", "card"] {
+            let Parsed::Read(read) = parsed(line)? else {
+                return Err(format!("{line} is a reading").into());
+            };
+            execute_read(&mut radio, read, CommandPolicy::Direct).await?;
+        }
+        for line in ["volume b 25", "connector b", "connector 1200"] {
+            let Parsed::Write(write) = parsed(line)? else {
+                return Err(format!("{line} is a change").into());
+            };
+            execute_write(&mut radio, write, CommandPolicy::Direct).await?;
+        }
+        radio.into_transport().assert_complete();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn weather_channels_are_read_and_recalled_by_number() -> TestResult {
+        let mut mock = MockTransport::new();
+        mock.expect(
+            b"ME A01\r",
+            b"ME A01,0162550000,0000000000,2,2,0,0,0,0,0,0,0,0,08,08,000,0,CQCQCQ,0,00,0\r",
+        );
+        mock.expect(b"ID\r", b"ID TM-D750\r");
+        mock.expect(b"FV\r", b"FV 1.02\r");
+        mock.expect(b"TY\r", b"TY K,2,1\r");
+        mock.expect(b"MR 1,A01\r", b"MR 1,A01\r");
+        mock.expect(b"MR 1\r", b"MR A01\r");
+        let mut radio = Radio::new(mock);
+        let channel = Channel::Weather(WeatherChannel::new(1)?);
+        execute_read(&mut radio, Read::Memory(channel), CommandPolicy::Direct).await?;
+        execute_write(
+            &mut radio,
+            Write::Recall(Band::B, channel),
             CommandPolicy::Direct,
         )
         .await?;

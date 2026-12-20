@@ -1,39 +1,38 @@
-//! The GPS position memory: an offline listing and preview, and one write of
-//! the edited memory over one MCP session.
+//! `mcp position`: the GPS position memory.
 //!
-//! A backup holds the position memory when `mcp backup --position-memory`
-//! took it. An edit starts from the backup's positions in index order:
-//! `--remove` drops the positions at the given numbers and `--add` appends
-//! positions stamped with the current UTC time. The result is stored compact
-//! from slot 0 through the shared page workflow, which compares each whole
-//! page before its write, so a memory changed on the radio since the backup
-//! stops the run before any write.
+//! A change takes the positions of the backup in the order of their list,
+//! removes some, adds others at the end, and stores the result from slot 0 on
+//! without gaps.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
+use cli_console::aprintln;
+use kenwood_tmd750::PageReplacement;
 use kenwood_tmd750::memory::StoredText;
 use kenwood_tmd750::memory::position::{
-    POSITION_MEMORY_ENTRIES, PositionMemory, PositionSymbol, PositionTime, StoredPosition,
+    POSITION_MEMORY_ENTRIES, PositionMemory, PositionMemoryError, PositionSymbol, PositionTime,
+    StoredPosition,
 };
-use kenwood_tmd750::protocol::mcp::regions;
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::types::{
     Coordinate, Latitude, LatitudeHemisphere, Longitude, LongitudeHemisphere,
 };
-use kenwood_tmd750::{MemoryImage, PageReplacement};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
 use super::page_apply::{self, PagePlan, PlanKind};
 use super::snapshot::Snapshot;
-use crate::{AppResult, CommandError, output};
+use crate::{AppResult, CommandError};
 
 #[cfg(test)]
 mod tests;
 
-/// Position memory subcommand: an offline listing or preview, or one guarded
-/// live write.
+/// List the GPS position memory, add and remove positions.
+///
+/// The memory holds up to 100 positions. `mcp backup` reads it only with
+/// `--position-memory`.
 #[derive(Debug, Parser)]
 pub(crate) struct PositionRequest {
     #[command(subcommand)]
@@ -42,34 +41,36 @@ pub(crate) struct PositionRequest {
 
 #[derive(Debug, Subcommand)]
 enum PositionCommand {
-    /// Print a backup's stored positions; never writes.
+    /// Print the positions in a backup.
     List(ListRequest),
-    /// Show the positions an edit leaves; never writes.
+    /// Show the positions after the change, without a radio.
     Preview(EditRequest),
-    /// Write the edited memory in one session, comparing and reading back
-    /// each page.
+    /// Change the positions of the radio.
+    #[command(after_help = super::WRITE_HELP)]
     Apply(ApplyRequest),
 }
 
 #[derive(Debug, Args)]
 struct ListRequest {
-    /// Successful report.json of `mcp backup --position-memory`.
+    /// The `report.json` of `mcp backup --position-memory`.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
 }
 
 #[derive(Debug, Args)]
+#[command(next_line_help = true)]
 struct EditRequest {
-    /// Successful report.json of `mcp backup --position-memory`.
+    /// The `report.json` of `mcp backup --position-memory`; `apply` needs a new
+    /// one.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// Remove the position numbered NUMBER, counted from 1 as `list` numbers
-    /// them; repeatable.
+    /// Remove the position with this number in `list`; repeatable. The numbers are
+    /// those of the backup, however many positions are removed.
     #[arg(long = "remove", value_name = "NUMBER", action = clap::ArgAction::Append)]
     remove: Vec<usize>,
-    /// Append a position: NAME of at most nine stored bytes, LATITUDE and
-    /// LONGITUDE in signed decimal degrees (negative south and west);
-    /// repeatable.
+    /// Add a position at the end, with the present time; repeatable. NAME has at
+    /// most 9 characters. LATITUDE and LONGITUDE are decimal degrees, negative for
+    /// south and west, and are rounded to 0.0001 minute.
     #[arg(
         long = "add",
         num_args = 3,
@@ -78,15 +79,16 @@ struct EditRequest {
         allow_hyphen_values = true
     )]
     add: Vec<String>,
-    /// Altitude stored with each added position, as the radio stores it.
+    /// Altitude of the added positions in meters.
     #[arg(
         long,
-        value_name = "VALUE",
+        value_name = "METERS",
         default_value_t = 0,
         allow_negative_numbers = true
     )]
     altitude: i32,
-    /// APRS symbol of each added position: the table, then the code.
+    /// APRS symbol of the added positions: the character of the table and the one
+    /// of the symbol.
     #[arg(long, value_name = "TABLE_CODE", default_value = "\\K")]
     symbol: String,
 }
@@ -96,39 +98,35 @@ struct EditRequest {
 pub(super) struct ApplyRequest {
     #[command(flatten)]
     edit: EditRequest,
-    /// Required. The positions stay on the radio; nothing is rolled back.
+    /// Confirm that the radio is to be written; required.
     #[arg(long, required = true)]
     apply: bool,
-    /// New private capture directory; existing directories are never overwritten.
+    /// New directory for the report and the transcripts [default: a new one below
+    /// ./captures].
     #[arg(long, value_name = "NEW_DIR")]
     output: Option<PathBuf>,
 }
 
-/// A planned edit: the memory before and after, and the pages that change.
+/// A change, worked out from a backup.
 struct Prepared {
     before: PositionMemory,
     after: PositionMemory,
     replacements: Vec<PageReplacement>,
 }
 
-/// The memory decoded from a backup that captured both of its regions.
-fn captured(snapshot: &Snapshot) -> AppResult<(PositionMemory, &MemoryImage)> {
-    if !regions::POSITION_MEMORY
-        .iter()
-        .all(|region| snapshot.configuration().covers(*region))
-    {
-        return Err(CommandError(
+/// The positions of a backup.
+fn captured(snapshot: &Snapshot) -> AppResult<PositionMemory> {
+    PositionMemory::read(snapshot.configuration()).map_err(|error| match error {
+        PositionMemoryError::NotRead(_) => CommandError(
             "the backup holds no position memory; take one with mcp backup --position-memory"
                 .to_owned(),
         )
-        .into());
-    }
-    let [records, _index] = regions::POSITION_MEMORY;
-    let image = snapshot.image_covering(records)?;
-    Ok((PositionMemory::read(image)?, image))
+        .into(),
+        other => other.into(),
+    })
 }
 
-/// Geographic role and its original decimal-degree limit.
+/// Which coordinate a number is, and so how large it can be.
 #[derive(Clone, Copy, Debug)]
 enum CoordinateKind {
     Latitude,
@@ -144,9 +142,8 @@ impl CoordinateKind {
     }
 }
 
-/// Signed decimal degrees, with at most three whole and nine fractional
-/// digits, as a negative flag and the magnitude rounded to the nearest
-/// ten-thousandth of a minute.
+/// Whether decimal degrees are negative, and their size rounded to 0.0001
+/// minute. The text has up to 3 digits before the point and 9 after it.
 fn parse_degrees(text: &str, kind: CoordinateKind) -> AppResult<(bool, Coordinate)> {
     let invalid = || {
         CommandError(format!(
@@ -200,7 +197,7 @@ fn parse_degrees(text: &str, kind: CoordinateKind) -> AppResult<(bool, Coordinat
     Ok((negative, coordinate))
 }
 
-/// The current UTC time, to the second.
+/// The present time in UTC.
 fn now() -> AppResult<PositionTime> {
     let time = OffsetDateTime::now_utc();
     Ok(PositionTime::new(
@@ -214,11 +211,9 @@ fn now() -> AppResult<PositionTime> {
 }
 
 impl EditRequest {
-    /// Plan the edit against the backup, before any capture or radio work.
-    ///
-    /// Returns an error when no edit is given, a number is outside the
-    /// memory or repeated, a name, coordinate or symbol is invalid, or the
-    /// memory would exceed its positions.
+    /// Work out the change. Fails without one, for a number that the backup does
+    /// not have or that is given twice, for a name, coordinate or symbol that
+    /// cannot be, and for more than 100 positions.
     fn prepare(&self, snapshot: &Snapshot) -> AppResult<Prepared> {
         if self.remove.is_empty() && self.add.is_empty() {
             return Err(CommandError(
@@ -226,26 +221,27 @@ impl EditRequest {
             )
             .into());
         }
-        let (before, image) = captured(snapshot)?;
-        let mut kept: Vec<Option<StoredPosition>> =
-            before.entries().iter().cloned().map(Some).collect();
+        let before = captured(snapshot)?;
+        let mut removed = BTreeSet::new();
         for &number in &self.remove {
-            let entry = number
-                .checked_sub(1)
-                .and_then(|index| kept.get_mut(index))
-                .ok_or_else(|| {
-                    CommandError(format!(
-                        "position {number} is not in the backup's {} positions",
-                        before.entries().len()
-                    ))
-                })?;
-            if entry.take().is_none() {
+            if !(1..=before.len()).contains(&number) {
+                return Err(CommandError(format!(
+                    "position {number} is not in the backup's {} positions",
+                    before.len()
+                ))
+                .into());
+            }
+            if !removed.insert(number) {
                 return Err(
                     CommandError(format!("position {number} is removed more than once")).into(),
                 );
             }
         }
-        let mut after = PositionMemory::from_entries(kept.into_iter().flatten().collect())?;
+        let mut after = before.clone();
+        // From the end, so that the numbers before it stay as they are.
+        for number in removed.into_iter().rev() {
+            let _entry = after.remove(number - 1)?;
+        }
         if !self.add.is_empty() {
             let symbol = match self.symbol.as_bytes() {
                 [table, code] => PositionSymbol::new(*table, *code)?,
@@ -285,11 +281,10 @@ impl EditRequest {
                 ))?;
             }
         }
-        let replacements = after.page_replacements(image)?;
         Ok(Prepared {
+            replacements: snapshot.replacements(|memory| after.store(memory))?,
             before,
             after,
-            replacements,
         })
     }
 }
@@ -359,8 +354,7 @@ async fn run_apply(
 }
 
 fn print_list(request: &ListRequest) -> AppResult<()> {
-    let (memory, _image) = captured(&Snapshot::load(&request.backup)?)?;
-    print_entries("Backup", &memory);
+    print_entries("Backup", &captured(&Snapshot::load(&request.backup)?)?);
     Ok(())
 }
 
@@ -368,45 +362,44 @@ fn preview(edit: &EditRequest) -> AppResult<()> {
     let prepared = edit.prepare(&Snapshot::load(&edit.backup)?)?;
     print_entries("After", &prepared.after);
     print_pages(&prepared);
-    output::line(format_args!(
+    aprintln!(
         "Preview only; mcp position apply --apply writes {} pages.",
         prepared.replacements.len()
-    ));
+    );
     Ok(())
 }
 
 fn print_entries(heading: &str, memory: &PositionMemory) {
-    output::line(format_args!(
+    aprintln!(
         "{heading}: {} of {POSITION_MEMORY_ENTRIES} positions.",
-        memory.entries().len()
-    ));
-    for (number, entry) in (1..).zip(memory.entries()) {
-        output::line(format_args!(
-            "{number:>3}. {:?} {:.6} {:.6} altitude {} symbol {} at {}.",
+        memory.len()
+    );
+    for (number, entry) in (1..).zip(memory.iter()) {
+        aprintln!(
+            "{number:>3}. {:?} {:.6} {:.6} altitude {} m symbol {} at {}.",
             entry.name.to_string(),
             entry.latitude.degrees(),
             entry.longitude.degrees(),
             entry.altitude,
             entry.symbol,
             entry.time
-        ));
+        );
     }
 }
 
 fn print_pages(prepared: &Prepared) {
     for replacement in &prepared.replacements {
-        output::line(format_args!(
+        aprintln!(
             "Page {:#07X} changes.",
             replacement.page().address().as_u32()
-        ));
+        );
     }
 }
 
-/// The journal description of a plan: the positions before and after.
+/// The change in the journal: the positions before and after.
 fn description(prepared: &Prepared) -> Map<String, Value> {
     let entries = |memory: &PositionMemory| -> Value {
         memory
-            .entries()
             .iter()
             .map(|entry| {
                 json!({

@@ -51,6 +51,25 @@ fn endpoint() -> SerialCandidate {
     }
 }
 
+#[cfg(not(unix))]
+#[tokio::test]
+async fn a_host_without_private_files_is_refused_before_a_capture_exists() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let mut request = request(directory.path().join("report.json"))?;
+    request.output = Some(directory.path().join("capture"));
+    let result = run(&endpoint(), DEFAULT_BAUD, &request).await;
+    assert!(
+        matches!(&result, Err(error) if error.to_string().contains("require Unix private files")),
+        "a text update needs private files: {result:?}"
+    );
+    assert_eq!(
+        std::fs::read_dir(directory.path())?.count(),
+        0,
+        "a refused update must not leave a capture"
+    );
+    Ok(())
+}
+
 #[test]
 fn live_text_dispatch_requires_explicit_port_and_never_runs_offline() -> TestResult {
     let command = super::super::parse(&arguments())?;
@@ -102,9 +121,14 @@ fn approval_expected_name_and_supported_scope_are_mandatory() -> TestResult {
             "{setting} must remain outside this dedicated text setter"
         );
     }
-    for flag in ["--slot", "--address", "--force", "--interpret-unqualified"] {
+    for (flag, value) in [
+        ("--profile", "pm1"),
+        ("--address", "1"),
+        ("--force", "1"),
+        ("--interpret-unqualified", "1"),
+    ] {
         let mut candidate = arguments();
-        candidate.extend([flag.to_owned(), "1".to_owned()]);
+        candidate.extend([flag.to_owned(), value.to_owned()]);
         assert!(
             super::super::parse(&candidate).is_err(),
             "{flag} cannot expand the live scope"
@@ -228,8 +252,7 @@ fn backup_fixture(path: &Path) -> AppResult<()> {
         .ok_or("name prefix")?
         .copy_from_slice(b"PM1");
     *segment.get_mut("data").ok_or("fixture lacks page data")? = serde_json::to_value(page)?;
-    serde_json::to_writer(File::create_new(path)?, &fixture)?;
-    Ok(())
+    super::super::snapshot::tests::write_new(path, &fixture)
 }
 
 #[test]
@@ -362,8 +385,7 @@ fn name_page_fixture(path: &Path) -> AppResult<()> {
     *format
         .get_mut(2)
         .ok_or("fixture lacks the memory-format byte")? = serde_json::json!(0);
-    serde_json::to_writer(File::create_new(path)?, &fixture)?;
-    Ok(())
+    super::super::snapshot::tests::write_new(path, &fixture)
 }
 
 #[test]

@@ -1,4 +1,7 @@
-//! Bounded native opening, recorded as an append-only history of attempts.
+//! Opens a connection in a few attempts and records each of them.
+//!
+//! That macOS shows the radio as connected, or remembers its services, does not
+//! mean that its Serial Port service can be used. Only a successful open does.
 
 use std::fs::File;
 use std::io;
@@ -17,10 +20,12 @@ use super::{Backend, Endpoint, OPEN_BUDGET, OpenFailure, Opened, Resolved};
 #[cfg(test)]
 mod tests;
 
+/// Attempts of one opening.
 pub(crate) const MAX_ATTEMPTS: u8 = 2;
+/// Pause between two attempts.
 pub(crate) const RETRY_DELAY: Duration = Duration::from_secs(1);
 
-/// An opened connection wrapped in its own required capture recorder.
+/// An open connection that records into its transcript.
 pub(crate) struct Captured<T> {
     pub(crate) transport: CaptureTransport<T, File>,
     pub(crate) resolved: Resolved,
@@ -279,12 +284,13 @@ async fn retry_wait(
     recorder.synchronize()
 }
 
-/// Open `endpoint`, with at most `MAX_ATTEMPTS` attempts `RETRY_DELAY` apart.
+/// Open `endpoint` in at most `MAX_ATTEMPTS` attempts, `RETRY_DELAY` apart, and
+/// send nothing.
 ///
-/// No CAT, MCP or mode command is sent. One recorder spans every attempt. A
-/// connection that resolves to another address or channel is closed and
-/// dropped, and a capture failure, cancellation, or a failed close of such a
-/// connection stops any further attempt.
+/// A connection with another address or channel than the asked one is closed,
+/// and the attempt has failed. No other attempt follows after a cancellation,
+/// when the transcript cannot be written, or when such a connection could not
+/// be closed.
 pub(crate) async fn open_selected<B: Backend>(
     backend: &mut B,
     endpoint: &Endpoint,
@@ -299,9 +305,8 @@ pub(crate) async fn open_selected<B: Backend>(
     }
 }
 
-/// [`open_selected`], returning the recorder when no attempt opened a
-/// connection so the caller can finish that transcript; an opened connection
-/// carries it.
+/// [`open_selected`] that gives the recorder back when nothing was opened, so
+/// that the caller can end the transcript. An open connection has it inside.
 pub(crate) async fn open_recorded<B: Backend>(
     backend: &mut B,
     endpoint: &Endpoint,

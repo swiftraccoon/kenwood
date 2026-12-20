@@ -1,25 +1,27 @@
-//! Text inspection and guarded updates from captured backups.
-//!
-//! `list`, `show` and `preview` read captured files only; `set` opens the radio
-//! and can change PM1's name, PM-Off MY1 or one channel's name, and no other
-//! field.
+//! `mcp text`: texts of a backup, and the command `set`, which changes one text
+//! and checks it in a second session ([`super::text_set`]).
 
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
+use cli_console::aprintln;
 use kenwood_schema::StringEncoding;
-use kenwood_tmd750::memory::{
-    TextImage, TextMetadata, TextPreview, TextScope, TextScopeKind, TextSetting, menu_field,
-};
+use kenwood_tmd750::memory::{Configuration, TextError, TextMetadata, TextPreview, TextSetting};
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::{Identity, MemoryImage, SlotIndex};
+use kenwood_tmd750::{Identity, Profile};
 use serde::Serialize;
 
 use super::snapshot::Snapshot;
-use super::{IdentityEvidence, write_report};
-use crate::{AppResult, CommandError, capture, output};
+use super::{IdentityEvidence, profile};
+use crate::capture::save_report;
+use crate::{AppResult, CommandError};
 
-/// Text subcommand: offline inspection, or one typed text update.
+/// Show texts, and set one with a second check in a new session.
+///
+/// Normally take `mcp settings` for a text, and `mcp channel-names` for the
+/// name of a channel. Use `set` here to know that the new text is still there
+/// after the radio has left programming mode and entered it again, or to write
+/// it over native Bluetooth.
 #[derive(Debug, Parser)]
 pub(crate) struct TextRequest {
     #[command(subcommand)]
@@ -28,13 +30,17 @@ pub(crate) struct TextRequest {
 
 #[derive(Debug, Subcommand)]
 enum TextCommand {
-    /// List supported setting keys, scopes, and storage limits without a backup.
+    /// List the texts with their greatest length.
     List,
-    /// Decode one text setting from a captured backup.
+    /// Print a text of a backup.
     Show(Selection),
-    /// Preview a text change without altering the backup or applying it to a radio.
+    /// Show how a new text would change the backup, without a radio.
     Preview(PreviewRequest),
-    /// Set PM1's name, PM-Off MY1 or one channel's name, then verify across MCP exit/re-entry.
+    /// Write a text and check it again in a second session.
+    ///
+    /// Sets the name of PM1, the first callsign of the DV Gateway in PM Off
+    /// (Menu 651), or the name of a memory channel.
+    #[command(after_help = super::text_set::HELP)]
     Set(super::text_set::SetRequest),
 }
 
@@ -51,8 +57,7 @@ impl TextRequest {
         Ok(())
     }
 
-    /// Validate `set` and prepare it from its native Bluetooth backup before
-    /// any radio is selected.
+    /// Work out `set` from a backup that was made over native Bluetooth.
     pub(super) fn prepare_native(
         &self,
     ) -> AppResult<(
@@ -71,9 +76,7 @@ impl TextRequest {
     }
 }
 
-/// Run a text subcommand that works from captured files alone.
-///
-/// Returns `None` for `set`, which needs an open connection.
+/// Run a command that needs no radio; `None` for `set`.
 pub(super) fn run_offline(request: &TextRequest) -> Option<AppResult<()>> {
     match request.command {
         TextCommand::Set(_) => None,
@@ -81,9 +84,7 @@ pub(super) fn run_offline(request: &TextRequest) -> Option<AppResult<()>> {
     }
 }
 
-/// Run a text subcommand once an endpoint has been selected.
-///
-/// Only `set` uses the connection; the other subcommands read captured files.
+/// Run a command; only `set` uses the port.
 pub(super) async fn run_selected(
     endpoint: &SerialCandidate,
     baud: std::num::NonZeroU32,
@@ -96,16 +97,17 @@ pub(super) async fn run_selected(
 }
 
 #[derive(Debug, Args)]
+#[command(next_line_help = true)]
 struct Selection {
-    /// Successful configuration-backup report.json; never a raw or partial image.
+    /// The `report.json` of a backup.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
 
-    /// Zero-based programmable-memory slot, required only for per-slot settings.
-    #[arg(long, value_parser = parse_slot, value_name = "0..5")]
-    slot: Option<SlotIndex>,
+    /// Profile, pm-off or pm1 to pm5; needed for a text that each profile holds.
+    #[arg(long, value_name = "PROFILE")]
+    profile: Option<Profile>,
 
-    /// Stable setting key from `mcp text list`.
+    /// Name of the text, from `mcp text list`.
     setting: TextSetting,
 }
 
@@ -114,69 +116,48 @@ struct PreviewRequest {
     #[command(flatten)]
     selection: Selection,
 
-    /// Exact replacement text; quote spaces and use an empty quoted value to clear.
+    /// The new text; "" for none.
     text: String,
 
-    /// New private JSON patch file; never overwrite an existing file.
+    /// New JSON file with the bytes that would change.
     #[arg(long, value_name = "NEW_PATCH.json")]
     output: Option<PathBuf>,
 }
 
-fn parse_slot(value: &str) -> Result<SlotIndex, String> {
-    let index = value
-        .parse::<u8>()
-        .map_err(|_| "slot must be an integer from 0 through 5".to_owned())?;
-    SlotIndex::new(index).map_err(|error| error.to_string())
-}
-
 impl Selection {
-    fn scope(&self, metadata: TextMetadata) -> AppResult<TextScope> {
-        match (metadata.scope, self.slot) {
-            (TextScopeKind::Global, None) => Ok(TextScope::Global),
-            (TextScopeKind::PerSlot, Some(slot)) => Ok(TextScope::Slot(slot)),
-            (TextScopeKind::Global, Some(_)) => Err(Box::new(CommandError(format!(
-                "{} is global; omit --slot",
-                self.setting
-            )))),
-            (TextScopeKind::PerSlot, None) => Err(Box::new(CommandError(format!(
-                "{} requires an explicit --slot from 0 through 5",
-                self.setting
-            )))),
-        }
+    /// Check that a profile is given when each profile has a text of its own,
+    /// and only then.
+    fn check_profile(&self, metadata: TextMetadata) -> AppResult<()> {
+        profile::check(self.setting.key(), metadata.per_profile, self.profile)
     }
 
-    fn view<'a>(&self, snapshot: &'a Snapshot) -> AppResult<(TextImage<'a>, TextScope)> {
+    /// What `read` makes of this setting in the memory of `snapshot`.
+    fn with<T>(
+        &self,
+        snapshot: &Snapshot,
+        read: impl FnOnce(TextSetting, &Configuration, Option<Profile>) -> Result<T, TextError>,
+    ) -> AppResult<T> {
         let metadata = self.setting.metadata()?;
-        let scope = self.scope(metadata)?;
-        let field = menu_field(metadata.field_name).ok_or_else(|| {
-            CommandError(format!("no text storage descriptor for {}", self.setting))
-        })?;
-        let image = snapshot
-            .image_for(&field.descriptor, self.slot)
-            .map_err(|error| setting_error(self.setting, metadata, error))?;
-        Ok((TextImage::new(image), scope))
+        self.check_profile(metadata)?;
+        read(self.setting, snapshot.configuration(), self.profile)
+            .map_err(|error| setting_error(self.setting, metadata, Box::new(error)).into())
     }
 }
 
-/// Run one offline text subcommand; `set` returns an error here instead of
-/// opening a connection.
+/// Run a command that needs no radio; `set` fails.
 fn run(request: &TextRequest) -> AppResult<()> {
     match &request.command {
         TextCommand::List => list(),
         TextCommand::Show(selection) => {
             let snapshot = Snapshot::load(&selection.backup)?;
-            let (view, scope) = selection.view(&snapshot)?;
-            let metadata = selection.setting.metadata()?;
-            let value = view
-                .read(selection.setting, scope)
-                .map_err(|error| setting_error(selection.setting, metadata, Box::new(error)))?;
+            let value = selection.with(&snapshot, TextSetting::read)?;
             print_provenance(snapshot.identity());
-            output::line(format_args!(
+            aprintln!(
                 "{}{}: {}",
                 selection.setting,
-                scope_label(scope),
+                profile::place(selection.profile),
                 serde_json::to_string(&value)?
-            ));
+            );
             Ok(())
         }
         TextCommand::Preview(request) => preview(request),
@@ -187,64 +168,50 @@ fn run(request: &TextRequest) -> AppResult<()> {
 }
 
 fn list() -> AppResult<()> {
-    output::line(format_args!(
-        "Offline text settings. Limits are encoded bytes, not character counts."
-    ));
+    aprintln!(
+        "Offline text settings. A text of each profile needs --profile. Limits are encoded bytes, not character counts."
+    );
     for setting in TextSetting::all() {
         let metadata = setting.metadata()?;
-        let scope = match metadata.scope {
-            TextScopeKind::Global => "global; omit --slot",
-            TextScopeKind::PerSlot => "requires --slot 0..5",
-        };
+        let scope = profile::scope(metadata.per_profile);
         let encoding = match metadata.encoding {
             StringEncoding::Utf8 => "UTF-8",
             StringEncoding::MemoryMap => "printable ASCII",
         };
-        output::line(format_args!(
+        aprintln!(
             "{setting}: {scope}; maximum {} bytes; {encoding}.",
             metadata.max_bytes
-        ));
+        );
     }
-    output::line(format_args!(
+    aprintln!(
         "PM1 name, PM Off MY1 and channel-name setters: mcp text set --help. Menu discovery, preview and updates: mcp menu --help."
-    ));
+    );
     Ok(())
 }
 
 fn preview(request: &PreviewRequest) -> AppResult<()> {
     let selection = &request.selection;
     let snapshot = Snapshot::load(&selection.backup)?;
-    let (view, scope) = selection.view(&snapshot)?;
-    let metadata = selection.setting.metadata()?;
-    let preview = view
-        .preview(selection.setting, scope, &request.text)
-        .map_err(|error| setting_error(selection.setting, metadata, Box::new(error)))?;
-    let field = menu_field(metadata.field_name).ok_or_else(|| {
-        CommandError(format!(
-            "no text storage descriptor for {}",
-            selection.setting
-        ))
+    let preview = selection.with(&snapshot, |setting, memory, profile| {
+        setting.preview(memory, profile, &request.text)
     })?;
-    let image = snapshot
-        .image_for(&field.descriptor, selection.slot)
-        .map_err(|error| setting_error(selection.setting, metadata, error))?;
-    let artifact = PreviewArtifact::new(&selection.backup, snapshot.identity(), image, &preview)?;
+    let artifact = PreviewArtifact::new(&selection.backup, snapshot.configuration(), &preview)?;
     if let Some(path) = &request.output {
-        save_preview(path, &artifact)?;
-        output::line(format_args!("Offline patch saved: {}.", path.display()));
+        save_report(path, &artifact)?;
+        aprintln!("Offline patch saved: {}.", path.display());
     }
     print_provenance(snapshot.identity());
-    output::line(format_args!(
+    aprintln!(
         "{}{}; before: {}; after: {}.",
         preview.setting(),
-        scope_label(preview.scope()),
+        profile::place(selection.profile),
         serde_json::to_string(preview.before())?,
         serde_json::to_string(preview.after())?
-    ));
-    output::line(format_args!(
+    );
+    aprintln!(
         "Offline preview only: {} page patches. Backup unchanged; nothing applied to a radio.",
         artifact.pages.len()
-    ));
+    );
     Ok(())
 }
 
@@ -285,17 +252,12 @@ impl std::error::Error for SettingError {
 }
 
 fn print_provenance(identity: &Identity) {
-    output::line(format_args!(
+    aprintln!(
         "Backup identity: {}; firmware {}; type {}.",
-        identity.model, identity.firmware, identity.radio_type
-    ));
-}
-
-fn scope_label(scope: TextScope) -> String {
-    match scope {
-        TextScope::Global => " (global)".to_owned(),
-        TextScope::Slot(slot) => format!(" (slot {})", slot.index()),
-    }
+        identity.model,
+        identity.firmware,
+        identity.radio_type
+    );
 }
 
 #[derive(Debug, Serialize)]
@@ -330,25 +292,19 @@ struct ByteEvidence {
 }
 
 impl PreviewArtifact {
-    fn new(
-        source: &Path,
-        identity: &Identity,
-        image: &MemoryImage,
-        preview: &TextPreview,
-    ) -> AppResult<Self> {
+    fn new(source: &Path, memory: &Configuration, preview: &TextPreview) -> AppResult<Self> {
         let pages = preview
             .patches()
             .pages()
             .iter()
             .map(|patch| {
+                let stored = memory.bytes(patch.page().region())?;
                 let bytes = patch
                     .bytes()
                     .iter()
                     .map(|byte| {
-                        let address =
-                            patch.page().address().as_usize() + usize::from(byte.offset());
-                        let before = *image.as_bytes().get(address).ok_or_else(|| {
-                            CommandError("planned text byte exceeds the source image".to_owned())
+                        let before = *stored.get(usize::from(byte.offset())).ok_or_else(|| {
+                            CommandError("planned text byte exceeds its page".to_owned())
                         })?;
                         Ok(ByteEvidence {
                             offset: byte.offset(),
@@ -372,12 +328,9 @@ impl PreviewArtifact {
             offline_only: true,
             radio_applied: false,
             source_backup: source.to_owned(),
-            identity: IdentityEvidence::from(identity),
+            identity: IdentityEvidence::from(memory.identity()),
             setting: preview.setting().key(),
-            slot: match preview.scope() {
-                TextScope::Global => None,
-                TextScope::Slot(slot) => Some(slot.index()),
-            },
+            slot: preview.profile().map(Profile::index),
             before: preview.before().to_owned(),
             after: preview.after().to_owned(),
             pages,
@@ -385,16 +338,12 @@ impl PreviewArtifact {
     }
 }
 
-fn save_preview(path: &Path, artifact: &PreviewArtifact) -> AppResult<()> {
-    let mut file = capture::create_private_file(path)?;
-    write_report(&mut file, artifact)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::snapshot::tests::{fixture, write_new};
     use super::*;
-    use kenwood_tmd750::{FirmwareIdentity, RadioModel, RadioType};
+    use kenwood_tmd750::memory::menu_field;
+    use kenwood_tmd750::{Address, FirmwareIdentity, Page, RadioModel, RadioType};
 
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -407,14 +356,14 @@ mod tests {
     }
 
     #[test]
-    fn parser_retains_text_and_paths_and_rejects_out_of_range_slots() -> TestResult {
+    fn parser_retains_text_and_paths_and_rejects_an_unknown_profile() -> TestResult {
         let request = TextRequest::try_parse_from([
             "text",
             "preview",
             "--backup",
             "Capture Case/report.json",
-            "--slot",
-            "5",
+            "--profile",
+            "pm5",
             "dstar-message-1",
             "Keep  Spaces",
             "--output",
@@ -428,7 +377,7 @@ mod tests {
             request.selection.backup,
             PathBuf::from("Capture Case/report.json")
         );
-        assert_eq!(request.selection.slot.map(SlotIndex::index), Some(5));
+        assert_eq!(request.selection.profile, Some(Profile::Pm5));
         assert_eq!(request.output, Some(PathBuf::from("Patch Case.json")));
         assert!(
             TextRequest::try_parse_from([
@@ -436,40 +385,50 @@ mod tests {
                 "show",
                 "--backup",
                 "capture.json",
-                "--slot",
-                "6",
+                "--profile",
+                "pm6",
                 "dstar-message-1",
             ])
-            .is_err()
+            .is_err(),
+            "there is no PM6"
         );
         Ok(())
     }
 
     #[test]
-    fn global_and_per_slot_scope_require_explicit_correct_selection() -> TestResult {
+    fn a_text_of_each_profile_needs_a_profile_and_one_of_the_radio_refuses_it() -> TestResult {
+        let refusal =
+            |selection: &Selection| -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+                let checked = selection.check_profile(selection.setting.metadata()?);
+                Ok(checked
+                    .err()
+                    .map_or_else(String::new, |error| error.to_string()))
+            };
         let mut selection = Selection {
             backup: PathBuf::from("capture.json"),
-            slot: None,
+            profile: None,
             setting: TextSetting::DstarMessage1,
         };
-        assert!(selection.scope(selection.setting.metadata()?).is_err());
-        selection.slot = Some(SlotIndex::new(0)?);
         assert_eq!(
-            selection.scope(selection.setting.metadata()?)?,
-            TextScope::Slot(SlotIndex::new(0)?)
+            refusal(&selection)?,
+            "dstar-message-1 belongs to each profile; add --profile"
         );
+        selection.profile = Some(Profile::PmOff);
+        assert_eq!(refusal(&selection)?, "");
         selection.setting = TextSetting::PmName1;
-        assert!(selection.scope(selection.setting.metadata()?).is_err());
+        assert_eq!(
+            refusal(&selection)?,
+            "pm-name-1 holds one value for the whole radio; leave out --profile"
+        );
         Ok(())
     }
 
     #[test]
     fn preview_artifact_records_identity_and_exact_byte_comparison() -> TestResult {
-        let identity = identity()?;
-        let image = MemoryImage::from_bytes(vec![0; kenwood_tmd750::types::IMAGE_LENGTH])?;
-        let preview =
-            TextImage::new(&image).preview(TextSetting::PmName1, TextScope::Global, "Portable")?;
-        let artifact = PreviewArtifact::new(Path::new("backup.json"), &identity, &image, &preview)?;
+        let page = Page::new(Address::new(323_584)?, 256)?;
+        let memory = Configuration::from_pages(identity()?, [(page, vec![0; 256])])?;
+        let preview = TextSetting::PmName1.preview(&memory, None, "Portable")?;
+        let artifact = PreviewArtifact::new(Path::new("backup.json"), &memory, &preview)?;
         let json = serde_json::to_value(&artifact)?;
         assert_eq!(json.get("format_version"), Some(&serde_json::json!(2)));
         assert_eq!(
@@ -497,31 +456,7 @@ mod tests {
             (255, b'P', 0, b'P')
         );
         assert_eq!(first.bytes.len(), 16);
-        assert_eq!(image.as_bytes().get(323_594), Some(&0));
-        Ok(())
-    }
-
-    #[test]
-    fn output_file_is_exclusive_and_private() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("patch.json");
-        let identity = identity()?;
-        let image = MemoryImage::from_bytes(vec![0; kenwood_tmd750::types::IMAGE_LENGTH])?;
-        let preview =
-            TextImage::new(&image).preview(TextSetting::PmName1, TextScope::Global, "Portable")?;
-        let artifact = PreviewArtifact::new(Path::new("backup.json"), &identity, &image, &preview)?;
-        save_preview(&path, &artifact)?;
-        let original = std::fs::read(&path)?;
-        assert!(save_preview(&path, &artifact).is_err());
-        assert_eq!(std::fs::read(&path)?, original);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&path)?.permissions().mode() & 0o777,
-                0o600
-            );
-        }
+        assert_eq!(memory.bytes(page.region())?, [0; 256], "nothing is stored");
         Ok(())
     }
 
@@ -552,7 +487,7 @@ mod tests {
         PreviewRequest {
             selection: Selection {
                 backup: backup.to_owned(),
-                slot: None,
+                profile: None,
                 setting: TextSetting::PmName1,
             },
             text: "Portable".to_owned(),
@@ -565,10 +500,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let backup = directory.path().join("source.json");
         let output = directory.path().join("patch.json");
-        write_report(
-            &mut capture::create_private_file(&backup)?,
-            &super::super::snapshot::tests::fixture(),
-        )?;
+        write_new(&backup, &fixture())?;
         let original = std::fs::read(&backup)?;
         let mut request = preview_request(&backup, &output);
         preview(&request)?;
@@ -584,6 +516,15 @@ mod tests {
             Some(&serde_json::json!("B".repeat(16)))
         );
         assert_eq!(patch.get("radio_applied"), Some(&serde_json::json!(false)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&output)?.permissions().mode() & 0o777,
+                0o600,
+                "a patch holds text of the backup and must stay private"
+            );
+        }
 
         request.text = "Different".to_owned();
         assert!(
@@ -599,7 +540,7 @@ mod tests {
     fn invalid_utf8_or_control_source_never_creates_a_preview_artifact() -> TestResult {
         let directory = tempfile::tempdir()?;
         for byte in [0xFF_u8, 0x1B] {
-            let mut document = super::super::snapshot::tests::fixture();
+            let mut document = fixture();
             let segments = document
                 .pointer_mut("/backup/segments")
                 .and_then(serde_json::Value::as_array_mut)
@@ -617,7 +558,7 @@ mod tests {
                 .ok_or("fixture PM-name first byte")? = serde_json::json!(byte);
             let backup = directory.path().join(format!("source-{byte}.json"));
             let output = directory.path().join(format!("patch-{byte}.json"));
-            write_report(&mut capture::create_private_file(&backup)?, &document)?;
+            write_new(&backup, &document)?;
             let request = preview_request(&backup, &output);
             let result = preview(&request);
             assert!(

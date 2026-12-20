@@ -1,32 +1,28 @@
-//! Memory-channel names: an offline preview of the name-table pages a set of
-//! names changes, and one write of those pages over one MCP session.
-//!
-//! The pages are planned against the source backup and written through the
-//! shared page workflow, which compares each whole page before its write, so
-//! a name changed on the radio since the backup stops the run before any
-//! write. Store the channel records themselves over CAT first: a CAT store
-//! keeps a channel's name and a CAT clear erases it.
+//! `mcp channel-names`: the names of the memory channels, a table of its own in
+//! the memory of the radio.
 
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
-use kenwood_tmd750::memory::{ChannelNamePlan, ChannelNameText};
+use cli_console::aprintln;
+use kenwood_tmd750::memory::ChannelNameText;
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::types::{
-    CHANNEL_NAME_SIZE, CHANNEL_NAMES_OFFSET, PHYSICAL_CHANNEL_COUNT, PhysicalChannel,
-};
-use kenwood_tmd750::{PageReplacement, Region};
+use kenwood_tmd750::types::PhysicalChannel;
+use kenwood_tmd750::{Channels, PageReplacement};
 use serde_json::{Map, Value, json};
 
 use super::page_apply::{self, PagePlan, PlanKind};
 use super::snapshot::Snapshot;
 use crate::cat::parse_address;
-use crate::{AppResult, CommandError, output};
+use crate::{AppResult, CommandError};
 
 #[cfg(test)]
 mod tests;
 
-/// Channel-name subcommand: an offline preview, or one guarded live write.
+/// Name memory channels.
+///
+/// Storing a channel at the prompt keeps its name, and clearing it erases the
+/// name. `mcp channels list` prints the names.
 #[derive(Debug, Parser)]
 pub(crate) struct ChannelNamesRequest {
     #[command(subcommand)]
@@ -35,19 +31,21 @@ pub(crate) struct ChannelNamesRequest {
 
 #[derive(Debug, Subcommand)]
 enum ChannelNamesCommand {
-    /// Show the name-table pages a set of names changes; never writes.
+    /// Show the names after the change, without a radio.
     Preview(NamesSelection),
-    /// Write the names in one session, comparing and reading back each page.
+    /// Change the names of the radio.
+    #[command(after_help = super::WRITE_HELP)]
     Apply(ApplyRequest),
 }
 
 #[derive(Debug, Args)]
+#[command(next_line_help = true)]
 struct NamesSelection {
-    /// Successful standard configuration-backup report.json.
+    /// The `report.json` of a backup; `apply` needs a new one.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// Name CHANNEL (000-999, L00-L49, U00-U49 or Pri) NAME, at most sixteen
-    /// printable ASCII bytes; repeatable.
+    /// Name a channel, 000 to 999, L00 to L49, U00 to U49 or Pri; repeatable. NAME
+    /// has at most 16 letters, digits, signs and spaces of ASCII.
     #[arg(
         long = "set",
         num_args = 2,
@@ -56,7 +54,7 @@ struct NamesSelection {
         allow_hyphen_values = true
     )]
     set: Vec<String>,
-    /// Leave CHANNEL unnamed; repeatable.
+    /// Remove the name of a channel; repeatable.
     #[arg(long = "clear", value_name = "CHANNEL", action = clap::ArgAction::Append)]
     clear: Vec<String>,
 }
@@ -66,60 +64,55 @@ struct NamesSelection {
 pub(super) struct ApplyRequest {
     #[command(flatten)]
     names: NamesSelection,
-    /// Required. The names stay on the radio; nothing is rolled back.
+    /// Confirm that the radio is to be written; required.
     #[arg(long, required = true)]
     apply: bool,
-    /// New private capture directory; existing directories are never overwritten.
+    /// New directory for the report and the transcripts [default: a new one below
+    /// ./captures].
     #[arg(long, value_name = "NEW_DIR")]
     output: Option<PathBuf>,
 }
 
-/// A planned set of names: each channel's wire address and name, and the
-/// pages that change.
+/// A change, worked out from a backup.
 struct Prepared {
     entries: Vec<(String, Option<String>)>,
     replacements: Vec<PageReplacement>,
 }
 
-/// The image span of the channel name table.
-fn name_table() -> AppResult<Region> {
-    let start = u32::try_from(CHANNEL_NAMES_OFFSET)?;
-    let length = u32::try_from(CHANNEL_NAME_SIZE)? * u32::from(PHYSICAL_CHANNEL_COUNT);
-    Ok(Region::new(start, start + length)?)
-}
-
 impl NamesSelection {
-    /// Plan the names against the backup, before any capture or radio work.
-    ///
-    /// Returns an error when no channel is given, a channel or name is
-    /// invalid, or a channel appears twice.
+    /// Work out the change. Fails without one, for a channel or a name that cannot
+    /// be, and for a channel that is given twice.
     fn prepare(&self, snapshot: &Snapshot) -> AppResult<Prepared> {
-        let mut names = Vec::new();
-        let mut entries = Vec::new();
-        for [channel, name] in self.set.as_chunks::<2>().0 {
+        let mut channels = Channels::read(snapshot.configuration())?;
+        let mut entries: Vec<(String, Option<String>)> = Vec::new();
+        let (pairs, _) = self.set.as_chunks::<2>();
+        let set = pairs.iter().map(|[channel, name]| (channel, Some(name)));
+        let clear = self.clear.iter().map(|channel| (channel, None));
+        for (channel, name) in set.chain(clear) {
             let address = parse_address(channel)?;
-            names.push((
-                PhysicalChannel::from_address(address),
-                Some(ChannelNameText::new(name)?),
-            ));
-            entries.push((address.to_string(), Some(name.clone())));
+            let label = address.to_string();
+            if entries.iter().any(|(named, _)| *named == label) {
+                return Err(CommandError(format!(
+                    "physical channel {} is named more than once",
+                    PhysicalChannel::from(address).index()
+                ))
+                .into());
+            }
+            match name {
+                Some(name) => channels.set_name(address, &ChannelNameText::new(name)?),
+                None => channels.clear_name(address),
+            }
+            entries.push((label, name.cloned()));
         }
-        for channel in &self.clear {
-            let address = parse_address(channel)?;
-            names.push((PhysicalChannel::from_address(address), None));
-            entries.push((address.to_string(), None));
-        }
-        if names.is_empty() {
+        if entries.is_empty() {
             return Err(CommandError(
                 "give at least one --set CHANNEL NAME or --clear CHANNEL".to_owned(),
             )
             .into());
         }
-        let plan = ChannelNamePlan::new(names)?;
-        let replacements = plan.page_replacements(snapshot.image_covering(name_table()?)?)?;
         Ok(Prepared {
             entries,
-            replacements,
+            replacements: snapshot.replacements(|memory| channels.store(memory))?,
         })
     }
 }
@@ -189,29 +182,29 @@ async fn run_apply(
 fn preview(names: &NamesSelection) -> AppResult<()> {
     let prepared = names.prepare(&Snapshot::load(&names.backup)?)?;
     print_plan(&prepared);
-    output::line(format_args!(
+    aprintln!(
         "Preview only; mcp channel-names apply --apply writes {} pages.",
         prepared.replacements.len()
-    ));
+    );
     Ok(())
 }
 
 fn print_plan(prepared: &Prepared) {
     for (channel, name) in &prepared.entries {
         match name {
-            Some(name) => output::line(format_args!("Channel {channel}: {name:?}.")),
-            None => output::line(format_args!("Channel {channel}: unnamed.")),
+            Some(name) => aprintln!("Channel {channel}: {name:?}."),
+            None => aprintln!("Channel {channel}: unnamed."),
         }
     }
     for replacement in &prepared.replacements {
-        output::line(format_args!(
+        aprintln!(
             "Name-table page {:#07X} changes.",
             replacement.page().address().as_u32()
-        ));
+        );
     }
 }
 
-/// The journal description of a plan: each channel and its name.
+/// The change in the journal: each channel with its new name.
 fn description(prepared: &Prepared) -> Map<String, Value> {
     let mut description = Map::new();
     let _previous = description.insert(

@@ -1,8 +1,11 @@
-//! Complete JSON-line writes, failure boundaries, and an offline capture benchmark.
+//! Complete JSON-line writes, failure boundaries, and an offline capture
+//! benchmark.
 
 use std::collections::VecDeque;
+use std::fs;
 use std::time::Duration;
 
+use cli_console::aeprintln;
 use serde::ser::{Error as _, SerializeStruct};
 
 use super::*;
@@ -34,6 +37,27 @@ impl<W: Write> Write for Counted<W> {
     fn flush(&mut self) -> io::Result<()> {
         self.flushes += 1;
         self.inner.flush()
+    }
+}
+
+#[test]
+fn a_failure_says_each_cause_once() {
+    let failure = |message: &str, causes: &[&str]| Failure {
+        message: message.to_owned(),
+        causes: causes.iter().map(|&cause| cause.to_owned()).collect(),
+    };
+    for (failure, text) in [
+        (failure("write failed", &[]), "write failed"),
+        (
+            failure("write failed", &["port closed: broken pipe", "broken pipe"]),
+            "write failed: port closed: broken pipe",
+        ),
+        (
+            failure("write failed: port closed", &["port closed", "broken pipe"]),
+            "write failed: port closed: broken pipe",
+        ),
+    ] {
+        assert_eq!(failure.to_string(), text);
     }
 }
 
@@ -286,7 +310,7 @@ fn benchmark_full_configuration_record() -> TestResult {
     let mut elapsed = Vec::new();
     for sample in 0..5 {
         let path = directory.path().join(format!("backup-{sample}.jsonl"));
-        let writer = Counted::new(create_private_file(&path)?);
+        let writer = Counted::new(File::create_new(&path)?);
         let mut recorder = Recorder::new(writer, Arc::new(AtomicBool::new(false)));
         let started = Instant::now();
         recorder.record(&backup);
@@ -300,7 +324,7 @@ fn benchmark_full_configuration_record() -> TestResult {
         assert_eq!(recorder.summary().events, 1);
         let captured: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
         assert_eq!(captured.get("event"), Some(&serde_json::to_value(&backup)?));
-        eprintln!(
+        aeprintln!(
             "backup sample={sample} pages=1138 raw_bytes=289962 json_bytes={} writes={} flushes={} record_us={} sync_us={} total_us={}",
             fs::metadata(&path)?.len(),
             recorder.writer.writes,
@@ -312,7 +336,7 @@ fn benchmark_full_configuration_record() -> TestResult {
         elapsed.push(total);
     }
     elapsed.sort_unstable();
-    eprintln!(
+    aeprintln!(
         "backup total_us min={} median={} max={}",
         elapsed.first().map_or(0, Duration::as_micros),
         elapsed.get(2).map_or(0, Duration::as_micros),

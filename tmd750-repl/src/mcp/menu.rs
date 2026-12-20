@@ -1,32 +1,35 @@
-//! Menu-field discovery, decoding and preview, plus one guarded live write.
-//!
-//! `list`, `describe`, `show` and `preview` read the registry and captured
-//! backups only; `apply` writes the selected field and optional --and fields
-//! in one guarded session.
+//! `mcp menu`: values as the memory of the radio holds them, by the key of
+//! their field in the library's registry.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
+use cli_console::aprintln;
 use kenwood_schema::{CodecSpec, DecodedFieldValue, Endian, FieldCodec, StringEncoding};
 use kenwood_tmd750::memory::{
     MCP_D750_MENU_FIELDS, MenuField, MenuWritePolicy, PatchPlanner, menu_field,
 };
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::{
-    MenuAssignment, MenuFieldSnapshot, MenuUpdatePlan, RadioModel, Region, ScopedMenuField,
-    SlotIndex,
+    MenuAssignment, MenuUpdatePlan, Profile, RadioModel, Region, ScopedMenuField,
 };
 use kenwood_transport::bluetooth::BluetoothAddress;
 use serde::Serialize;
 
 use super::snapshot::Snapshot;
-use super::{IdentityEvidence, write_report};
-use crate::{AppResult, CommandError, capture, output};
+use super::{IdentityEvidence, profile};
+use crate::capture::save_report;
+use crate::{AppResult, CommandError};
 
 #[cfg(test)]
 mod tests;
 
-/// Menu subcommand: offline inspection, or one guarded live write.
+/// Read and write stored values by the key of their memory field.
+///
+/// Normally take `mcp settings`: it knows the words that the radio shows and
+/// checks what a value does. This command takes the numbers in memory. Use it
+/// for JSON, and to write over native Bluetooth.
 #[derive(Debug, Parser)]
 pub(crate) struct MenuRequest {
     #[command(subcommand)]
@@ -35,31 +38,41 @@ pub(crate) struct MenuRequest {
 
 #[derive(Debug, Subcommand)]
 enum MenuCommand {
-    /// List registered fields, scopes, storage bounds, and ordinary-write policies.
+    /// List the fields, how each is stored and whether `apply` writes it.
+    ///
+    /// `apply` writes the fields with the policy ordinary.
     List {
-        /// Restrict to a registry group, such as radio, gps, aprs, dv, ipnet, or pm.
+        /// Only the fields of this group: radio, gps, aprs, dv, ipnet or pm.
         #[arg(long)]
         group: Option<String>,
     },
-    /// Describe one field, including public choice labels and raw stored values.
-    Describe { field: String },
-    /// Decode captured stored bytes without opening a radio.
+    /// Print a field as JSON, with the meaning of its numbers.
+    Describe {
+        /// Key of the field, from `mcp menu list`.
+        field: String,
+    },
+    /// Print the stored value of a field in a backup.
     Show(Selection),
-    /// Preview exact scalar changes locally; never apply them to a radio.
+    /// Show which bytes a change would write, without a radio.
     Preview(PreviewRequest),
-    /// Write selected registered fields, comparing all pages before the first write.
+    /// Change fields of the radio.
+    ///
+    /// Also works over native Bluetooth, with `--bluetooth` in front of `mcp`
+    /// instead of `--port` and a backup that was made over Bluetooth.
+    #[command(after_help = super::WRITE_HELP)]
     Apply(ApplyRequest),
 }
 
 #[derive(Debug, Args)]
+#[command(next_line_help = true)]
 struct Selection {
-    /// Successful standard configuration-backup report.json, not a raw image.
+    /// The `report.json` of a backup; `apply` needs a new one.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// Explicit PM slot for per-slot fields; zero means PM Off. Omit for globals.
-    #[arg(long, value_parser = parse_slot, value_name = "0..5")]
-    slot: Option<SlotIndex>,
-    /// Registered field key from mcp menu list.
+    /// Profile, pm-off or pm1 to pm5; needed for a field that each profile holds.
+    #[arg(long, value_name = "PROFILE")]
+    profile: Option<Profile>,
+    /// Key of the field, from `mcp menu list`.
     field: String,
 }
 
@@ -67,27 +80,29 @@ struct Selection {
 struct PreviewRequest {
     #[command(flatten)]
     selection: Selection,
-    /// Exact scalar value; quote spaces. Numeric values are stored integers.
+    /// The new value: the stored number, such as 3 or 0x1F, a label from
+    /// `describe`, on or off, or a text.
     #[arg(allow_hyphen_values = true)]
     value: String,
-    /// New private JSON preview file; existing files are never overwritten.
+    /// New JSON file with the bytes that would change.
     #[arg(long, value_name = "NEW_JSON")]
     output: Option<PathBuf>,
 }
 
-/// Arguments of `mcp menu apply`: one or more field assignments written in one
-/// session, plus the capture path.
+/// Arguments of `mcp menu apply`.
 #[derive(Debug, Args)]
 pub(super) struct ApplyRequest {
     #[command(flatten)]
     selection: Selection,
-    /// Required. The new values stay on the radio; nothing is rolled back.
+    /// Confirm that the radio is to be written; required.
     #[arg(long, required = true)]
     apply: bool,
-    /// Exact scalar value, interpreted through the selected field's storage codec.
+    /// The new value: the stored number, such as 3 or 0x1F, a label from
+    /// `describe`, on or off, or a text.
     #[arg(allow_hyphen_values = true)]
     value: String,
-    /// A further FIELD VALUE pair written in the same session; repeatable. Per-slot fields share --slot.
+    /// Another field with its value, written in the same session; repeatable.
+    /// `--profile` is for all fields that each profile holds.
     #[arg(
         long,
         num_args = 2,
@@ -96,7 +111,8 @@ pub(super) struct ApplyRequest {
         allow_hyphen_values = true
     )]
     and: Vec<String>,
-    /// New private capture directory; existing directories are never overwritten.
+    /// New directory for the report and the transcripts [default: a new one below
+    /// ./captures].
     #[arg(long, value_name = "NEW_DIR")]
     output: Option<PathBuf>,
 }
@@ -115,8 +131,8 @@ impl MenuRequest {
         Ok(())
     }
 
-    /// Validate `apply` and plan it from its native Bluetooth backup before
-    /// any radio is selected, returning the backup's radio address.
+    /// Work out `apply` from a backup that was made over native Bluetooth, and
+    /// return the address of its radio.
     pub(super) fn prepare_native(
         &self,
     ) -> AppResult<(&ApplyRequest, MenuUpdatePlan, BluetoothAddress)> {
@@ -147,9 +163,10 @@ impl ApplyRequest {
         self.assignments().map(|_assignments| ())
     }
 
-    /// Every assignment of the run: the positional pair, then each `--and`
-    /// pair. `--slot` binds every per-slot field and must be absent when no
-    /// field is per-slot; a global field never takes a slot.
+    /// The first field and value, then those of each `--and`.
+    ///
+    /// `--profile` is for every field that each profile holds, and is refused when
+    /// there is none.
     fn assignments(&self) -> AppResult<Vec<MenuAssignment>> {
         if !self.apply {
             return Err(CommandError("mcp menu apply requires explicit --apply".to_owned()).into());
@@ -162,30 +179,28 @@ impl ApplyRequest {
                 .map(|[field, value]| (field.as_str(), value.as_str())),
         );
         let mut assignments = Vec::new();
-        let mut per_slot = false;
+        let mut per_profile = false;
         for (field, value) in pairs {
-            let slot = match menu_field(field) {
-                Some(registered) if registered.descriptor.is_per_slot() => {
-                    per_slot = true;
-                    self.selection.slot
+            let profile = match menu_field(field) {
+                Some(registered) if registered.descriptor.is_per_profile() => {
+                    per_profile = true;
+                    profile::check(registered.descriptor.name, true, self.selection.profile)?;
+                    self.selection.profile
                 }
                 _ => None,
             };
-            assignments.push(MenuAssignment::new(field, slot, value)?);
+            assignments.push(MenuAssignment::new(field, profile, value)?);
         }
-        if self.selection.slot.is_some() && !per_slot {
-            return Err(CommandError(
-                "--slot applies to per-slot fields; every field of this run is global".to_owned(),
-            )
-            .into());
+        if !per_profile {
+            profile::check("every field of this run", false, self.selection.profile)?;
         }
         Ok(assignments)
     }
 
-    /// Build the update plan from the source backup, before any capture or USB work.
+    /// Work out the new pages from a backup that was made over USB.
     ///
-    /// Returns an error when `--apply` is absent, a field or value is unknown,
-    /// a field repeats, or the backup was not produced over USB.
+    /// Fails without `--apply`, for a field or value that does not exist, and for a
+    /// field that is given twice.
     pub(super) fn prepare(&self) -> AppResult<MenuUpdatePlan> {
         let assignments = self.assignments()?;
         Self::plan(
@@ -194,8 +209,8 @@ impl ApplyRequest {
         )
     }
 
-    /// Plan the run from a native Bluetooth backup before any radio is
-    /// selected, with the address of the radio the backup came from.
+    /// Work out the new pages from a backup that was made over native Bluetooth,
+    /// and return the address of its radio.
     pub(super) fn prepare_native(&self) -> AppResult<(MenuUpdatePlan, BluetoothAddress)> {
         let assignments = self.assignments()?;
         let (snapshot, address) = Snapshot::load_for_native_write(self.source_backup())?;
@@ -203,11 +218,7 @@ impl ApplyRequest {
     }
 
     fn plan(snapshot: &Snapshot, assignments: Vec<MenuAssignment>) -> AppResult<MenuUpdatePlan> {
-        Ok(MenuUpdatePlan::new(
-            snapshot.identity(),
-            &snapshot.menu_snapshot()?,
-            assignments,
-        )?)
+        Ok(MenuUpdatePlan::new(snapshot.configuration(), assignments)?)
     }
 }
 
@@ -234,16 +245,19 @@ fn run(request: &MenuRequest) -> AppResult<()> {
         MenuCommand::List { group } => list(group.as_deref()),
         MenuCommand::Describe { field } => describe(field, &mut std::io::stdout().lock()),
         MenuCommand::Show(selection) => {
-            let (snapshot, menu, field) = selection.load()?;
-            let value = menu.value(field)?;
+            let (snapshot, selected) = selection.load()?;
+            let field = selected.field();
+            let value = snapshot
+                .configuration()
+                .field(&field.descriptor, selected.profile())?;
             print_source(&snapshot);
-            output::line(format_args!(
-                "{}; scope {}; policy {}; stored value {}.",
-                field.field().descriptor.name,
-                scope_label(field.slot()),
-                policy_label(field.field().write_policy()),
+            aprintln!(
+                "{}{}; policy {}; stored value {}.",
+                field.descriptor.name,
+                profile::place(selection.profile),
+                policy_label(field.write_policy()),
                 serde_json::to_string(&Value::from(&value))?
-            ));
+            );
             Ok(())
         }
         MenuCommand::Preview(request) => preview(request),
@@ -254,19 +268,11 @@ fn run(request: &MenuRequest) -> AppResult<()> {
     }
 }
 
-/// Write one field's JSON description straight to `writer`.
-///
-/// The JSON bypasses the prose output layer, so it carries no wrapping or
-/// timestamp prefix.
-fn describe(field: &str, writer: &mut impl std::io::Write) -> AppResult<()> {
-    Ok(write_report(writer, &Description::new(resolve(field)?))?)
-}
-
-fn parse_slot(text: &str) -> Result<SlotIndex, String> {
-    let value = text
-        .parse::<u8>()
-        .map_err(|_| "slot must be an integer from 0 through 5".to_owned())?;
-    SlotIndex::new(value).map_err(|error| error.to_string())
+/// Write the JSON of a field to `writer`, without time stamps and line breaks,
+/// because programs read it.
+fn describe(field: &str, writer: &mut impl Write) -> AppResult<()> {
+    serde_json::to_writer_pretty(&mut *writer, &Description::new(resolve(field)?))?;
+    Ok(writeln!(writer)?)
 }
 
 fn resolve(name: &str) -> AppResult<&'static MenuField> {
@@ -275,12 +281,14 @@ fn resolve(name: &str) -> AppResult<&'static MenuField> {
 }
 
 impl Selection {
-    fn load(&self) -> AppResult<(Snapshot, MenuFieldSnapshot, ScopedMenuField<'static>)> {
-        let selection = ScopedMenuField::new(resolve(&self.field)?, self.slot)?;
+    fn load(&self) -> AppResult<(Snapshot, ScopedMenuField<'static>)> {
+        let field = resolve(&self.field)?;
+        let descriptor = &field.descriptor;
+        profile::check(descriptor.name, descriptor.is_per_profile(), self.profile)?;
+        let selection = ScopedMenuField::new(field, self.profile)?;
         let snapshot = Snapshot::load(&self.backup)?;
         validate_layout(&snapshot)?;
-        let menu = snapshot.menu_snapshot()?;
-        Ok((snapshot, menu, selection))
+        Ok((snapshot, selection))
     }
 }
 
@@ -290,7 +298,7 @@ fn validate_layout(snapshot: &Snapshot) -> AppResult<()> {
             CommandError("menu interpretation requires a TM-D750 backup".to_owned()).into(),
         );
     }
-    if snapshot.captured_bytes(Region::new(10, 11)?)? != [0] {
+    if snapshot.configuration().bytes(Region::new(10, 11)?)? != [0] {
         return Err(CommandError(
             "menu interpretation requires captured memory-format byte zero".to_owned(),
         )
@@ -312,14 +320,17 @@ fn list(group: Option<&str>) -> AppResult<()> {
     }
     for field in fields {
         let description = Description::new(field);
-        output::line(format_args!(
+        aprintln!(
             "{}: {}; {}; policy {}.",
-            description.field, description.scope, description.storage, description.write_policy
-        ));
+            description.field,
+            profile::scope(field.descriptor.is_per_profile()),
+            description.storage,
+            description.write_policy
+        );
     }
-    output::line(format_args!(
-        "Values are stored representations, not display units. The policy shown is what apply accepts; apply also checks the identity and the whole-page guards."
-    ));
+    aprintln!(
+        "A field of each profile needs --profile. Values are stored representations, not display units. The policy shown is what apply accepts; apply also checks the identity and the whole-page guards."
+    );
     Ok(())
 }
 
@@ -346,11 +357,7 @@ impl Description {
         Self {
             field: field.descriptor.name,
             group: field.menu,
-            scope: if field.descriptor.is_per_slot() {
-                "requires --slot 0..5; 0 is PM Off"
-            } else {
-                "global; omit --slot"
-            },
+            scope: profile::rule(field.descriptor.is_per_profile()),
             storage: storage_description(field.descriptor.codec),
             choices: field
                 .options
@@ -426,28 +433,19 @@ const fn policy_label(policy: MenuWritePolicy) -> &'static str {
         MenuWritePolicy::UnresolvedDomain => {
             "unresolved_domain; not applicable to ordinary updates"
         }
-        MenuWritePolicy::LifecycleRequired => {
-            "lifecycle_required; not applicable to ordinary updates"
-        }
+        MenuWritePolicy::OperatingMode => "lifecycle_required; not applicable to ordinary updates",
         MenuWritePolicy::Binary => "binary; not applicable to ordinary updates",
         _ => "unsupported_policy; not applicable to ordinary updates",
     }
 }
 
-fn scope_label(slot: Option<SlotIndex>) -> String {
-    slot.map_or_else(
-        || "global".to_owned(),
-        |slot| format!("PM slot {}", slot.index()),
-    )
-}
-
 fn print_source(snapshot: &Snapshot) {
-    output::line(format_args!(
+    aprintln!(
         "Captured identity: {} firmware {}, type {}; decoded with the format-zero layout from this backup, not from the radio.",
         snapshot.identity().model,
         snapshot.identity().firmware,
         snapshot.identity().radio_type
-    ));
+    );
 }
 
 #[derive(Debug, Serialize)]
@@ -506,23 +504,21 @@ struct BytePreview {
 
 impl PreviewRequest {
     fn prepare(&self) -> AppResult<Preview> {
-        let (snapshot, menu, selection) = self.selection.load()?;
+        let (snapshot, selection) = self.selection.load()?;
+        let memory = snapshot.configuration();
         let field = selection.field();
-        let before = menu.value(selection)?;
+        let before = memory.field(&field.descriptor, selection.profile())?;
         let desired = field.parse_value(&self.value)?;
         if field.write_policy() == MenuWritePolicy::Ordinary {
             field.validate_ordinary_value(desired.as_field_value())?;
         }
         let mut planner = PatchPlanner::new();
-        let _planned = planner.set_menu(field, selection.slot(), desired.as_field_value())?;
+        let _planned = planner.set_menu(field, selection.profile(), desired.as_field_value())?;
         let patches = planner.finish()?;
-        let _coverage = menu.plan_exchanges(&patches)?;
         let mut changed_bytes = 0;
         let mut pages = Vec::new();
         for patch in patches.pages() {
-            let captured = menu
-                .page(patch.page())
-                .ok_or("preview lacks its complete captured page")?;
+            let captured = memory.bytes(patch.page().region())?;
             let mut bytes = Vec::new();
             for byte in patch.bytes() {
                 let before = *captured
@@ -551,7 +547,7 @@ impl PreviewRequest {
             source_backup: self.selection.backup.clone(),
             identity: IdentityEvidence::from(snapshot.identity()),
             field: field.descriptor.name,
-            slot: selection.slot().map(SlotIndex::index),
+            slot: selection.profile().map(Profile::index),
             write_policy: policy_label(field.write_policy()),
             before: Value::from(&before),
             after: Value::from(&desired),
@@ -564,24 +560,19 @@ impl PreviewRequest {
 fn preview(request: &PreviewRequest) -> AppResult<()> {
     let prepared = request.prepare()?;
     if let Some(path) = &request.output {
-        let mut writer = capture::create_private_file(path)?;
-        write_report(&mut writer, &prepared)?;
-        writer.sync_all()?;
-        output::line(format_args!(
-            "Offline menu preview saved: {}.",
-            path.display()
-        ));
+        save_report(path, &prepared)?;
+        aprintln!("Offline menu preview saved: {}.", path.display());
     }
-    output::line(format_args!(
+    aprintln!(
         "{}; policy {}; before {}; after {}; {} changed bytes.",
         prepared.field,
         prepared.write_policy,
         serde_json::to_string(&prepared.before)?,
         serde_json::to_string(&prepared.after)?,
         prepared.changed_bytes
-    ));
-    output::line(format_args!(
+    );
+    aprintln!(
         "Offline preview only. Backup unchanged; nothing applied to a radio. Use mcp menu apply --apply to write this value."
-    ));
+    );
     Ok(())
 }

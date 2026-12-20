@@ -1,8 +1,8 @@
-//! Two fixed read-only MCP sessions on one endpoint, watched by a passive
-//! macOS registry observer that samples throughout.
+//! `mcp reentry-probe`: two programming sessions, one after the other, while
+//! [`observer`] records which USB serial ports macOS has.
 //!
-//! Requires `--approve-live-test`. Each session reads addresses 8..48 and
-//! 327681..327936 only and writes no setting.
+//! It answers how long the port is away after a session and whether the radio
+//! enters programming mode again. Each session makes the reads of `mcp probe`.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -11,15 +11,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::Parser;
+use cli_console::aprintln;
 use kenwood_tmd750::transport::{DEFAULT_BAUD, SerialCandidate, TMD750_MAIN_PID};
 use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::reconnect::SystemBackend;
-use super::{Endpoint, Failure, finish_on_interrupt, write_report};
-use crate::capture::{Artifacts, CaptureKind, Recorder, create_private_file};
-use crate::{AppResult, CommandError, output};
+use super::{Endpoint, Failure, finish_on_interrupt};
+use crate::capture::{Artifacts, CaptureKind, Recorder, save_report};
+use crate::{AppResult, CommandError};
 use workflow::{Captures, Workflow};
 
 mod observer;
@@ -28,18 +29,21 @@ mod tests;
 mod workflow;
 
 const SCOPE: &str = "exactly two fixed read-only MCP sessions; TM-D750 / 1.02 / K,2,1; main USB at 9600; fresh Gateway Off before entry and after each exit; reads 8..48 and 327681..327936 only; no settings writes, fill, RF, retry, or restoration";
-// After a failed session the passive observer keeps sampling for this long; no
-// protocol traffic is sent and no further session is started.
+/// How long the ports are still recorded after a session that failed.
 const FAILURE_OBSERVATION: Duration = Duration::from_secs(20);
 
-/// Arguments of `mcp reentry-probe`: the required flag and the capture path.
+/// Enter programming mode twice, to test the USB port.
+///
+/// Reads 295 bytes each time and writes nothing. Records which USB serial ports
+/// the computer has meanwhile. Needs macOS, the port of the main unit at 9600
+/// baud and DV Gateway Mode Off (Menu 650).
 #[derive(Debug, Parser)]
 pub(crate) struct Request {
-    /// Required. Enters programming mode twice, reading two fixed fragments
-    /// each time; normal radio operation pauses during each session.
+    /// Confirm that the radio is to enter programming mode twice; required.
     #[arg(long, required = true)]
     approve_live_test: bool,
-    /// New private capture directory; its parent must exist.
+    /// New directory for the report and the transcripts [default: a new one below
+    /// ./captures].
     #[arg(long, value_name = "NEW_DIRECTORY")]
     output: Option<PathBuf>,
 }
@@ -84,9 +88,7 @@ struct Report {
     cancelled: bool,
 }
 
-/// Capture files for both sessions, the journal and the observer.
-///
-/// All of them exist before the first radio open.
+/// The files, which all exist before the radio is opened.
 struct Reserved {
     sessions: [Captures; 2],
     journal: Recorder<File>,
@@ -99,36 +101,21 @@ impl Reserved {
         original: Recorder<File>,
         cancelled: &Arc<AtomicBool>,
     ) -> AppResult<Self> {
-        let reserve = |name| -> AppResult<Recorder<File>> {
-            Ok(Recorder::named(
-                create_private_file(&directory.join(name))?,
-                Arc::clone(cancelled),
-                name,
-            ))
-        };
+        let create = |name| Recorder::create(directory, name, Arc::clone(cancelled));
         let sessions = [
             Captures {
                 original,
-                post_exit: reserve("post-exit-transcript.jsonl")?,
+                post_exit: create("post-exit-transcript.jsonl")?,
             },
             Captures {
-                original: reserve("session-2-transcript.jsonl")?,
-                post_exit: reserve("session-2-post-exit-transcript.jsonl")?,
+                original: create("session-2-transcript.jsonl")?,
+                post_exit: create("session-2-post-exit-transcript.jsonl")?,
             },
         ];
-        let mut journal = reserve("session-journal.jsonl")?;
+        let mut journal = create("session-journal.jsonl")?;
         journal.record(workflow::JournalEvent::Prepared { scope: SCOPE });
         journal.synchronize()?;
-        let observer = reserve("serial-registry.jsonl")?;
-        #[cfg(unix)]
-        {
-            File::open(directory)?.sync_all()?;
-            let parent = directory
-                .parent()
-                .filter(|path| !path.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            File::open(parent)?.sync_all()?;
-        }
+        let observer = create("serial-registry.jsonl")?;
         Ok(Self {
             sessions,
             journal,
@@ -137,11 +124,7 @@ impl Reserved {
     }
 }
 
-/// Reserve the capture files, start the observer, then run the two sessions.
-///
-/// Returns `CommandError` without opening anything when `--approve-live-test`
-/// is absent, the endpoint is not the pinned main-unit USB endpoint at 9600
-/// baud, or the host is not macOS.
+/// Create the files, start to record the ports, and run the two sessions.
 pub(super) async fn run(
     endpoint: &SerialCandidate,
     baud: std::num::NonZeroU32,
@@ -156,18 +139,14 @@ pub(super) async fn run(
     )?;
     let Artifacts {
         directory,
-        report: mut report_file,
         transcript,
     } = artifacts;
     let reserved = Reserved::create(&directory, transcript, &cancelled)?;
     let started_at_utc = OffsetDateTime::now_utc().format(&Rfc3339)?;
-    output::line(format_args!(
-        "Read-only re-entry capture: {}.",
-        directory.display()
-    ));
-    output::line(format_args!(
+    aprintln!("Read-only re-entry capture: {}.", directory.display());
+    aprintln!(
         "Two Gateway-Off MCP read sessions; no settings or RF commands. Initial passive observation is required before opening. Ctrl-C finishes synchronized exchanges; uncertain exchanges permit only close/drop."
-    ));
+    );
     let ((workflow, observer), signal_error) = finish_on_interrupt(
         run_observed(endpoint, baud, reserved, &cancelled),
         tokio::signal::ctrl_c(),
@@ -192,24 +171,15 @@ pub(super) async fn run(
         signal_error,
         cancelled: cancelled.load(Ordering::Relaxed),
     };
-    write_report(&mut report_file, &report)
-        .and_then(|()| report_file.sync_all())
-        .map_err(|source| super::ProbeError::Report {
-            path: directory.join("report.json"),
-            source,
-        })?;
-    output::line(format_args!(
-        "Read-only re-entry report: {}.",
-        directory.join("report.json").display()
-    ));
+    let report_path = directory.join("report.json");
+    save_report(&report_path, &report).map_err(|source| super::ProbeError::Report { source })?;
+    aprintln!("Read-only re-entry report: {}.", report_path.display());
     if report.workflow.succeeded()
         && report.observer.succeeded()
         && report.signal_error.is_none()
         && !report.cancelled
     {
-        output::line(format_args!(
-            "Both fixed read sessions and fresh CAT Off checks completed."
-        ));
+        aprintln!("Both fixed read sessions and fresh CAT Off checks completed.");
         Ok(())
     } else {
         Err(CommandError(format!(
@@ -244,9 +214,9 @@ async fn run_observed(
     )
     .await;
     if !result.succeeded() && !cancelled.load(Ordering::Relaxed) {
-        output::line(format_args!(
+        aprintln!(
             "Active commands stopped. Recording passive serial registration for 20 more seconds; no further session will start."
-        ));
+        );
         tokio::time::sleep(FAILURE_OBSERVATION).await;
     }
     (result, observer.stop().await)

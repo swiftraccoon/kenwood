@@ -1,16 +1,15 @@
-//! Serialized probe report: endpoint, limits, stage, outcome and transcript.
+//! The report of a probe and what is printed from it.
 //!
-//! Field names and the `kind` tags are the stable on-disk format. A recorded
-//! CAT or MMDVM observation describes the one connection that answered, not
-//! the radio's mode.
+//! Other programs read the names of the fields and the `kind` of the outcome: a
+//! change of one raises `format_version`.
 
+use cli_console::{aeprintln, aprintln};
 use kenwood_tmd750::Identity;
 use kenwood_tmd750::transport::{DEFAULT_BAUD, SerialCandidate};
 use mmdvm::core::{ModemStatus, VersionResponse};
 use serde::Serialize;
 
 use crate::capture::{Failure, TranscriptSummary};
-use crate::output;
 
 use super::Limits;
 
@@ -36,32 +35,33 @@ impl Report {
 
     pub(super) fn print(&self) {
         match &self.result.outcome {
-            Outcome::CatObserved { identity, gateway } => output::line(format_args!(
+            Outcome::CatObserved { identity, gateway } => aprintln!(
                 "CAT observed: {} firmware {}, type {}; Gateway raw value {}. No binary query was sent.",
-                identity.model, identity.firmware, identity.radio_type, gateway,
-            )),
+                identity.model,
+                identity.firmware,
+                identity.radio_type,
+                gateway,
+            ),
             Outcome::MmdvmObserved {
                 version, status, ..
-            } => output::line(format_args!(
+            } => aprintln!(
                 "MMDVM version/status observed: protocol {}, description {:?}, mode {}. No modem setup was sent.",
-                version.protocol, version.description, status.mode,
-            )),
+                version.protocol,
+                version.description,
+                status.mode,
+            ),
             Outcome::Cancelled { .. } => {
-                output::line(format_args!(
-                    "Diagnostic cancelled; connection close was attempted."
-                ));
+                aprintln!("Diagnostic cancelled; connection close was attempted.");
             }
             Outcome::CatGatewayFailed { error, .. }
             | Outcome::VersionFailed { error, .. }
             | Outcome::StatusFailed { error, .. }
             | Outcome::Failed { error, .. } => {
-                output::error(format_args!("Diagnostic failed: {error}"));
+                aeprintln!("Diagnostic failed: {error}");
             }
         }
         if self.cancelled {
-            output::line(format_args!(
-                "Cancellation was requested; this run is incomplete."
-            ));
+            aprintln!("Cancellation was requested; this run is incomplete.");
         }
         for (stage, error) in [
             ("close", self.result.close_error.as_ref()),
@@ -72,10 +72,10 @@ impl Report {
             ("signal", self.signal_error.as_ref()),
         ] {
             if let Some(error) = error {
-                output::error(format_args!("Diagnostic {stage} failed: {error}"));
+                aeprintln!("Diagnostic {stage} failed: {error}");
             }
         }
-        output::line(format_args!("No mode or routing change was requested."));
+        aprintln!("No mode or routing change was requested.");
     }
 }
 

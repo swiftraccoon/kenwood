@@ -1,8 +1,9 @@
-//! Reads every standard configuration region in one MCP session, then the GPS
-//! position memory when `--position-memory` asks for it.
+//! `mcp backup` over USB. Over native Bluetooth, [`crate::native::workflow`]
+//! does it.
 //!
-//! After the acknowledged MCP exit the original connection is closed and the
-//! CAT identity tuple is re-read on a fresh connection.
+//! One programming session reads the pages. After it the radio must answer over
+//! a new connection, or the backup counts as incomplete and no command takes
+//! it.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -10,9 +11,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::Parser;
+use cli_console::{aeprintln, aprintln};
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::{
-    Identity, McpBackupOutcome, McpBackupReport, McpBackupStage, McpProbeExit, Progress, Radio,
+    BackupExtra, Identity, McpBackupOutcome, McpBackupReport, McpBackupStage, McpProbeExit,
+    McpProbeSegment, Progress, Radio,
 };
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -22,67 +25,112 @@ use super::reconnect::{self, Backend, ReadinessVerification, SkipReason, SystemB
 use super::{
     Endpoint, Failure, IdentityEvidence, SegmentEvidence, close_transport, finish_on_interrupt,
 };
-use crate::capture::{Artifacts, CaptureKind, CaptureTransport, Recorder, TranscriptSummary};
-use crate::{AppResult, CommandError, output};
+use crate::capture::{
+    Artifacts, CaptureKind, CaptureTransport, Recorder, TranscriptSummary, save_report,
+};
+use crate::{AppResult, CommandError};
 
-/// Capture destination and scope of the configuration backup.
+/// The `format_version` of a backup report, over USB and over native Bluetooth.
 ///
-/// The captured regions cover the standard configuration and, on request, the
-/// GPS position memory; custom startup-screen pixels are outside them.
+/// A change of the report raises it, and [`super::snapshot`] reads no other.
+pub(crate) const REPORT_FORMAT: u8 = 4;
+
+/// Read the configuration of the radio into a report.
+///
+/// Reads the settings of all six profiles, the memory channels and the lists:
+/// 1138 pages, 289,962 bytes. Writes nothing to the radio. The report,
+/// `report.json`, is what the other `mcp` commands read. It can hold callsigns,
+/// messages and positions.
+///
+/// Over Bluetooth, DV Gateway Mode (Menu 650) must be Off. Over USB, use the
+/// port that takes commands: the one that carries the D-STAR data takes none.
 #[derive(Debug, Parser)]
 pub(crate) struct BackupRequest {
-    /// New private capture directory; its parent must exist.
+    /// New directory for the report and the transcripts [default: a new one below
+    /// ./captures].
     #[arg(long, value_name = "NEW_DIRECTORY")]
     output: Option<PathBuf>,
-    /// Also read the GPS position memory, after the standard configuration
-    /// in the same session; USB only.
+    /// Also read the GPS position memory; USB only.
     #[arg(long)]
     position_memory: bool,
+    /// Also read the start-up pictures of all profiles, which takes about two
+    /// minutes more; USB only.
+    #[arg(long)]
+    startup_pictures: bool,
 }
 
 impl BackupRequest {
-    /// Capture directory given on the command line, if any.
+    /// The directory of `--output`.
     pub(crate) fn output(&self) -> Option<&Path> {
         self.output.as_deref()
     }
 
-    /// The regions the backup reads.
+    /// What the backup reads.
     pub(crate) const fn scope(&self) -> Scope {
-        if self.position_memory {
-            Scope::WithPositionMemory
-        } else {
-            Scope::Standard
+        Scope {
+            position_memory: self.position_memory,
+            startup_pictures: self.startup_pictures,
         }
     }
 }
 
-/// The regions a backup reads.
+/// What a backup reads besides the standard configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Scope {
-    /// The standard configuration schedule.
-    Standard,
-    /// The standard schedule, then the GPS position memory.
-    WithPositionMemory,
+pub(crate) struct Scope {
+    position_memory: bool,
+    startup_pictures: bool,
 }
 
 impl Scope {
-    /// The report's `scope` string.
+    /// Nothing.
+    pub(crate) const STANDARD: Self = Self {
+        position_memory: false,
+        startup_pictures: false,
+    };
+
+    fn extras(self) -> Vec<BackupExtra> {
+        let position_memory = self.position_memory.then_some(BackupExtra::PositionMemory);
+        let startup_pictures = self
+            .startup_pictures
+            .then_some(BackupExtra::StartupPictures);
+        position_memory
+            .into_iter()
+            .chain(startup_pictures)
+            .collect()
+    }
+
+    /// The `scope` of the report.
     const fn label(self) -> &'static str {
-        match self {
-            Self::Standard => {
+        match (self.position_memory, self.startup_pictures) {
+            (false, false) => {
                 "standard_configuration_without_startup_screen; unread gaps are absent, not zero-filled"
             }
-            Self::WithPositionMemory => {
+            (true, false) => {
                 "standard_configuration_and_position_memory_without_startup_screen; unread gaps are absent, not zero-filled"
+            }
+            (false, true) => {
+                "standard_configuration_and_startup_pictures; unread gaps are absent, not zero-filled"
+            }
+            (true, true) => {
+                "standard_configuration_position_memory_and_startup_pictures; unread gaps are absent, not zero-filled"
+            }
+        }
+    }
+
+    /// What is read, inside a sentence.
+    const fn noun(self) -> &'static str {
+        match (self.position_memory, self.startup_pictures) {
+            (false, false) => "the standard configuration",
+            (true, false) => "the standard configuration and the GPS position memory",
+            (false, true) => "the standard configuration and the start-up pictures",
+            (true, true) => {
+                "the standard configuration, the GPS position memory and the start-up pictures"
             }
         }
     }
 }
 
-/// Serialized standard-page read result, shared by the transport workflows.
-///
-/// Holds the identity tuple, the entry reply, every acknowledged page, the MCP
-/// exit disposition and the outcome.
+/// What a session read, for the report over USB and over native Bluetooth.
 #[derive(Debug, Serialize)]
 pub(crate) struct BackupEvidence {
     identity: Option<IdentityEvidence>,
@@ -90,25 +138,27 @@ pub(crate) struct BackupEvidence {
     segments: Vec<SegmentEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     position_memory: Option<Vec<SegmentEvidence>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    startup_pictures: Option<Vec<SegmentEvidence>>,
     exit: super::ExitDisposition,
     complete_configuration: bool,
     outcome: BackupOutcome,
 }
 
 impl BackupEvidence {
-    /// True when the library's page-order, length, entry and exit checks passed.
+    /// Whether every page of the standard configuration is there and the radio has
+    /// left programming mode.
     pub(crate) const fn has_complete_configuration(&self) -> bool {
         self.complete_configuration
     }
 
-    /// Number of fully acknowledged pages retained, including partial backups.
+    /// How many pages were read.
     pub(crate) const fn page_count(&self) -> usize {
         self.segments.len()
     }
 
-    /// Protocol failure recorded by the backup exchange, if it failed.
-    ///
-    /// Capture and close failures are reported by their own fields.
+    /// Why the read failed. Other fields say whether the transcript and the close
+    /// did.
     pub(crate) const fn error(&self) -> Option<&Failure> {
         match &self.outcome {
             BackupOutcome::Failed { error, .. } => Some(error),
@@ -152,17 +202,15 @@ impl From<McpBackupStage> for BackupStage {
 
 impl From<&McpBackupReport> for BackupEvidence {
     fn from(report: &McpBackupReport) -> Self {
+        let extra = |segments: &[McpProbeSegment]| {
+            (!segments.is_empty()).then(|| segments.iter().map(SegmentEvidence::from).collect())
+        };
         Self {
             identity: report.identity.as_ref().map(IdentityEvidence::from),
             entry_reply: report.entry_reply.clone(),
             segments: report.segments.iter().map(SegmentEvidence::from).collect(),
-            position_memory: (!report.position_memory.is_empty()).then(|| {
-                report
-                    .position_memory
-                    .iter()
-                    .map(SegmentEvidence::from)
-                    .collect()
-            }),
+            position_memory: extra(&report.position_memory),
+            startup_pictures: extra(&report.startup_pictures),
             exit: report.exit.into(),
             complete_configuration: report.has_complete_configuration(),
             outcome: match &report.outcome {
@@ -177,7 +225,7 @@ impl From<&McpBackupReport> for BackupEvidence {
     }
 }
 
-/// Format-4 report of a complete or interrupted standard-region backup.
+/// The report of a backup, complete or not.
 #[derive(Debug, Serialize)]
 pub(super) struct ArtifactReport {
     format_version: u8,
@@ -196,7 +244,7 @@ pub(super) struct ArtifactReport {
 }
 
 impl ArtifactReport {
-    /// Build the report from the workflow result and any signal failure.
+    /// The report of `result`.
     pub(super) fn new(
         endpoint: &SerialCandidate,
         baud: std::num::NonZeroU32,
@@ -206,7 +254,7 @@ impl ArtifactReport {
         signal_error: Option<Failure>,
     ) -> Self {
         Self {
-            format_version: 4,
+            format_version: REPORT_FORMAT,
             operation: "configuration_backup",
             software_version: env!("CARGO_PKG_VERSION"),
             started_at_utc,
@@ -228,10 +276,8 @@ impl ArtifactReport {
     }
 }
 
-/// Back up the standard regions, then verify CAT on a fresh connection.
-///
-/// Every acknowledged page is written to the capture even when a later read,
-/// the MCP exit or the close fails.
+/// Make a backup over USB. After a failure the report has the pages that were
+/// read.
 pub(super) async fn run(
     endpoint: &SerialCandidate,
     baud: std::num::NonZeroU32,
@@ -244,26 +290,18 @@ pub(super) async fn run(
         Arc::clone(&cancelled),
     )?;
     let post_exit = artifacts.reserve_post_exit(Arc::clone(&cancelled))?;
-    output::line(format_args!(
+    aprintln!(
         "MCP configuration capture: {}.",
         artifacts.directory.display()
-    ));
-    output::line(format_args!(
-        "Reading {}; no settings writes or startup-screen pixels. Normal operation pauses during programming.",
-        match request.scope() {
-            Scope::Standard => "standard configuration regions only",
-            Scope::WithPositionMemory => {
-                "standard configuration regions, then the GPS position memory"
-            }
-        }
-    ));
-    output::line(format_args!(
-        "Ctrl-C requests cancellation after the current complete exchange."
-    ));
+    );
+    aprintln!(
+        "Reading {}; no settings writes. Normal operation pauses during programming.",
+        request.scope().noun()
+    );
+    aprintln!("Ctrl-C requests cancellation after the current complete exchange.");
     let started_at_utc = OffsetDateTime::now_utc().format(&Rfc3339)?;
     let Artifacts {
         directory,
-        report: mut report_file,
         transcript,
     } = artifacts;
     let (result, signal_error) = finish_on_interrupt(
@@ -290,20 +328,11 @@ pub(super) async fn run(
         result,
         signal_error,
     );
-    super::write_report(&mut report_file, &report)?;
-    report_file.sync_all()?;
-    output::line(format_args!(
-        "Configuration report: {}.",
-        directory.join("report.json").display()
-    ));
+    let report_path = directory.join("report.json");
+    save_report(&report_path, &report)?;
+    aprintln!("Configuration report: {}.", report_path.display());
     if succeeded {
-        output::line(format_args!(
-            "{} complete.",
-            match request.scope() {
-                Scope::Standard => "Standard configuration backup",
-                Scope::WithPositionMemory => "Standard configuration and position memory backup",
-            }
-        ));
+        aprintln!("Backup of {} complete.", request.scope().noun());
         Ok(())
     } else {
         Err(Box::new(CommandError(format!(
@@ -329,8 +358,9 @@ impl WorkflowResult {
             && self.close_error.is_none()
             && self.transcript.complete
             && self.backup.as_ref().is_some_and(|backup| {
+                let extras = self.scope.extras();
                 backup.has_complete_configuration()
-                    && (self.scope == Scope::Standard || backup.has_complete_position_memory())
+                    && extras.into_iter().all(|extra| backup.has_complete(extra))
             })
             && self.post_exit.succeeded()
     }
@@ -376,18 +406,9 @@ pub(super) async fn run_workflow(
     };
     let mut radio = Radio::new(CaptureTransport::new(transport, original));
     let should_cancel = || cancelled.load(Ordering::Relaxed);
-    let backup = match scope {
-        Scope::Standard => {
-            radio
-                .backup_mcp_until_exit(should_cancel, print_progress)
-                .await
-        }
-        Scope::WithPositionMemory => {
-            radio
-                .backup_mcp_with_position_memory_until_exit(should_cancel, print_progress)
-                .await
-        }
-    };
+    let backup = radio
+        .backup_mcp_with_extras_until_exit(&scope.extras(), should_cancel, print_progress)
+        .await;
     let mut transport = radio.into_transport();
     result.close_error = close_transport(&mut transport).await;
     result.transcript = transport.into_recorder().summary();
@@ -410,10 +431,7 @@ pub(super) async fn run_workflow(
 /// Print the first, every 64th and the last page count.
 fn print_progress(progress: Progress) {
     if progress.done == 1 || progress.done.is_multiple_of(64) || progress.done == progress.total {
-        output::line(format_args!(
-            "Configuration pages: {}/{}.",
-            progress.done, progress.total
-        ));
+        aprintln!("Configuration pages: {}/{}.", progress.done, progress.total);
     }
 }
 
@@ -443,39 +461,36 @@ fn verification_eligibility<'a>(
 
 fn print_result(result: &WorkflowResult) {
     if let Some(backup) = &result.backup {
-        output::line(format_args!(
+        aprintln!(
             "Captured {} acknowledged configuration pages; exit: {:?}.",
             backup.segments.len(),
             backup.exit
-        ));
-        if !backup.position_memory.is_empty() {
-            output::line(format_args!(
-                "Captured {} acknowledged position memory pages.",
-                backup.position_memory.len()
-            ));
+        );
+        for (name, segments) in [
+            ("position memory", &backup.position_memory),
+            ("start-up picture", &backup.startup_pictures),
+        ] {
+            if !segments.is_empty() {
+                aprintln!("Captured {} acknowledged {name} pages.", segments.len());
+            }
         }
         if let McpBackupOutcome::Failed { stage, error } = &backup.outcome {
-            output::error(format_args!(
-                "Configuration read failed at {stage:?}: {error}"
-            ));
+            aeprintln!("Configuration read failed at {stage:?}: {error}");
         }
         if matches!(
             backup.exit,
             McpProbeExit::RecoveryRequired | McpProbeExit::NotAcknowledged
         ) {
-            output::error(format_args!(
+            aeprintln!(
                 "MCP framing is uncertain. Stop using this connection and retain the capture. No recovery commands or automatic retry were sent."
-            ));
+            );
         }
     }
     if let Some(error) = &result.open_error {
-        output::error(format_args!("Original open failed: {error}"));
+        aeprintln!("Original open failed: {error}");
     }
     if let Some(error) = &result.close_error {
-        output::error(format_args!("Original close failed: {error}"));
+        aeprintln!("Original close failed: {error}");
     }
-    output::line(format_args!(
-        "Fresh CAT verification: {}.",
-        result.post_exit.outcome
-    ));
+    aprintln!("Fresh CAT verification: {}.", result.post_exit.outcome);
 }

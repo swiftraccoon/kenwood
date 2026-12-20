@@ -3,8 +3,8 @@
 //! the exit status of each failure path.
 
 use clap as _;
-use dirs_next as _;
 use dstar_gateway_core as _;
+use durable_file as _;
 use kenwood_schema as _;
 use kenwood_tmd750 as _;
 use kenwood_transport as _;
@@ -19,10 +19,11 @@ use serde_json as _;
 use thiserror as _;
 use time as _;
 use tokio as _;
-use tracing_appender as _;
-use tracing_subscriber as _;
 
 use std::process::Command;
+
+use cli_console::Exit;
+use cli_console::testing::{closed_pipe, final_error};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -64,6 +65,7 @@ fn automatic_bluetooth_local_commands_never_launch_discovery() -> TestResult {
         vec!["terminal"],
         vec!["quit"],
         vec!["mcp", "menu", "list"],
+        vec!["mcp", "settings", "list", "921"],
         vec!["mcp", "text", "list"],
         vec!["mcp", "backup", "--help"],
         vec!["dstar", "probe", "--help"],
@@ -84,18 +86,12 @@ fn automatic_bluetooth_local_commands_never_launch_discovery() -> TestResult {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn closed_output_pipe_exits_unsuccessfully_without_panicking_or_discovery() -> TestResult {
-    use std::os::fd::OwnedFd;
-    use std::os::unix::net::UnixStream;
-
     let directory = tempfile::tempdir()?;
-    let (writer, reader) = UnixStream::pair()?;
-    drop(reader);
     let result = Command::new(env!("CARGO_BIN_EXE_tmd750-repl"))
         .current_dir(directory.path())
-        .stdout(std::process::Stdio::from(OwnedFd::from(writer)))
+        .stdout(closed_pipe()?)
         .args([
             "--bluetooth",
             "--bluetooth-helper",
@@ -103,28 +99,77 @@ fn closed_output_pipe_exits_unsuccessfully_without_panicking_or_discovery() -> T
             "help",
         ])
         .output()?;
+    let error = final_error(&result, Exit::Failure)?;
     assert!(
-        !result.status.success(),
-        "failed output cannot report success"
-    );
-    let error = normalized_text(&result.stderr)?;
-    assert!(
-        error.contains("stdout output failed"),
-        "original stream failure is missing: {error}"
-    );
-    assert!(
-        !error.contains("panicked"),
-        "closed output must not unwind: {error}"
-    );
-    assert!(
-        !error.contains("/not/a/native/helper"),
-        "local help cannot discover radios: {error}"
+        error.starts_with("stdout output failed: "),
+        "local help fails for this reason only: {error}"
     );
     assert_eq!(
         std::fs::read_dir(directory.path())?.count(),
         0,
         "no radio artifacts"
     );
+    Ok(())
+}
+
+#[test]
+fn a_wrong_command_line_ends_with_the_usage_code_before_any_radio_access() -> TestResult {
+    for command in [
+        vec!["--timestamp"],
+        vec!["statsu"],
+        vec!["mode", "c"],
+        vec!["mcp", "backpu"],
+        vec!["mcp", "probe", "--force"],
+        vec!["dstar", "probe", "--force"],
+    ] {
+        let directory = tempfile::tempdir()?;
+        let result = Command::new(env!("CARGO_BIN_EXE_tmd750-repl"))
+            .current_dir(directory.path())
+            .args(["--bluetooth", "--bluetooth-helper", "/not/a/native/helper"])
+            .args(&command)
+            .output()?;
+        let error = final_error(&result, Exit::Usage)?;
+        assert!(!error.contains("/not/a/native/helper"), "{error}");
+        let files = std::fs::read_dir(directory.path())?.count();
+        assert_eq!(files, 0, "{command:?} must create nothing");
+    }
+    Ok(())
+}
+
+#[test]
+fn printed_lines_have_the_time_and_at_most_80_characters() -> TestResult {
+    for command in [vec!["help"], vec!["mcp", "text", "list"]] {
+        let result = Command::new(env!("CARGO_BIN_EXE_tmd750-repl"))
+            .arg("--timestamps")
+            .args(&command)
+            .output()?;
+        assert!(result.status.success(), "{command:?}: {result:?}");
+        let text = String::from_utf8(result.stdout)?;
+        for line in text.lines() {
+            assert!(line.chars().count() <= 80, "{line}");
+            let time = line.get(..11).ok_or_else(|| line.to_owned())?;
+            assert!(time.starts_with('[') && time.ends_with("] "), "{line}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_requested_log_is_announced_and_created_in_the_home_directory() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let result = Command::new(env!("CARGO_BIN_EXE_tmd750-repl"))
+        .env("HOME", home.path())
+        .env_remove("XDG_STATE_HOME")
+        .args(["--log-level", "debug", "quit"])
+        .output()?;
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stdout.is_empty(), "{result:?}");
+    let text = normalized_text(&result.stderr)?;
+    let path = text.strip_prefix("Log file: ").ok_or("no announcement")?;
+    let path = std::path::Path::new(path);
+    assert!(path.starts_with(home.path()), "{text}");
+    assert!(path.is_file(), "{text}");
     Ok(())
 }
 
@@ -145,8 +190,8 @@ fn native_writes_refuse_before_helper_validation_or_capture() -> TestResult {
             "--backup",
             "/not/a/backup",
             "--apply",
-            "--slot",
-            "0",
+            "--profile",
+            "PM Off",
             "radio.Beep",
             "true",
         ],
@@ -189,6 +234,16 @@ fn unsupported_native_operations_stop_before_helper_validation_or_capture() -> T
     for command in [
         vec!["mcp", "reentry-probe", "--approve-live-test"],
         vec!["mcp", "backup", "--position-memory"],
+        vec!["mcp", "backup", "--startup-pictures"],
+        vec![
+            "mcp",
+            "startup-picture",
+            "apply",
+            "--backup",
+            "report.json",
+            "--apply",
+            "picture.bmp",
+        ],
         vec!["dstar", "probe"],
         vec!["dstar", "probe", "--approve-live-test"],
     ] {
@@ -359,6 +414,8 @@ fn ambiguous_paired_radios_are_listed_without_attempting_any_open() -> TestResul
 
 #[cfg(target_os = "macos")]
 fn run_native_with_failed_helper(command: &[&str]) -> TestResult<serde_json::Value> {
+    use std::os::unix::fs::PermissionsExt;
+
     let directory = tempfile::tempdir()?;
     let helper = no_radio_helper(directory.path())?;
     let result = Command::new(env!("CARGO_BIN_EXE_tmd750-repl"))
@@ -388,6 +445,19 @@ fn run_native_with_failed_helper(command: &[&str]) -> TestResult<serde_json::Val
         "one CLI operation must create one capture"
     );
     let capture = captures.first().ok_or("capture missing")?.path();
+    for (path, mode) in [
+        (directory.path().join("captures"), 0o700),
+        (capture.clone(), 0o700),
+        (capture.join("transcript.jsonl"), 0o600),
+        (capture.join("report.json"), 0o600),
+    ] {
+        assert_eq!(
+            std::fs::metadata(&path)?.permissions().mode() & 0o777,
+            mode,
+            "{} must be private",
+            path.display()
+        );
+    }
     let report: serde_json::Value =
         serde_json::from_slice(&std::fs::read(capture.join("report.json"))?)?;
     assert_eq!(
@@ -637,10 +707,7 @@ fn automatic_start_rejects_custom_baud_before_endpoint_discovery() -> TestResult
             .output()?;
         assert!(!result.status.success(), "{command:?}: {result:?}");
         let stderr = normalized_text(&result.stderr)?;
-        assert!(
-            stderr.contains("custom --baud requires an explicit USB --port"),
-            "{stderr}"
-        );
+        assert!(stderr.contains("--baud needs --port"), "{stderr}");
         assert!(!stderr.contains("/not/a/usb/radio"), "{stderr}");
         assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
     }
@@ -666,7 +733,7 @@ fn explicit_port_refuses_unverified_configuration_before_opening() -> TestResult
             "{stderr}"
         );
         assert!(!stderr.contains("/not/a/manual/port"), "{stderr}");
-        assert!(!stderr.contains("custom --baud requires"), "{stderr}");
+        assert!(!stderr.contains("--baud needs --port"), "{stderr}");
         assert!(
             !stderr.contains("USB endpoint") && !stderr.contains("paired"),
             "{stderr}"
@@ -778,5 +845,161 @@ fn failed_sdp_deadline_is_visible_and_captured_without_radio_traffic() -> TestRe
         std::fs::read(capture.join("post-exit-transcript.jsonl"))?,
         [0_u8; 0]
     );
+    Ok(())
+}
+
+/// A helper with a simulated radio behind it, which answers the commands in
+/// `radio.tsv` and nothing else.
+///
+/// It begins as the real helper does, with its greeting, the address it was
+/// asked for and the number of the channel it opened. Like the real one it
+/// ignores Ctrl-C and exits when its input ends.
+#[cfg(target_os = "macos")]
+fn radio_helper(directory: &std::path::Path) -> TestResult<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::write(
+        directory.join("radio.tsv"),
+        include_str!("fixtures/radio.tsv"),
+    )?;
+    let helper = directory.join("radio helper");
+    std::fs::write(
+        &helper,
+        r#"#!/bin/bash
+trap '' INT
+printf 'KENWBT-READY-v2!%s\033' "$KENWOOD_BT_HELPER_DEVICE"
+while IFS= read -r -d $'\r' command; do
+    while IFS=$'\t' read -r known reply; do
+        if [ "$command" = "$known" ]; then printf '%s\r' "$reply"; fi
+    done < radio.tsv
+done
+"#,
+    )?;
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700))?;
+    Ok(helper)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn status_prints_what_the_radio_is_doing_as_a_command_and_in_a_session() -> TestResult {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let expected = "\
+Radio: TM-D750; firmware: 1.02; type: K,2,1.
+Band A (PTT)
+  145.190000 MHz FM, offset -0.600000 MHz, step 5 kHz
+  VFO, squelch closed, signal S0
+  power High, squelch level 7, volume 40, attenuator off
+Band B (control)
+  446.000000 MHz DV, simplex, step 12.5 kHz, UR CQCQCQ
+  Memory 021, squelch open, signal S9
+  power Low, squelch level 31, volume 0, attenuator on
+Display: dual band
+TNC: APRS on band A
+Beacon: Auto
+VOX: off
+DV Gateway: Off
+GPS: on, PC output off
+Bluetooth: on
+";
+    for (command, input) in [(["status"].as_slice(), ""), (&[], "status\n")] {
+        let directory = tempfile::tempdir()?;
+        let helper = radio_helper(directory.path())?;
+        let mut program = Command::new(env!("CARGO_BIN_EXE_tmd750-repl"))
+            .current_dir(directory.path())
+            .args(["--bluetooth-address", "01:23:45:67:89:AB"])
+            .arg("--bluetooth-helper")
+            .arg(&helper)
+            .args(command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = program.stdin.take().ok_or("no input")?;
+        stdin.write_all(input.as_bytes())?;
+        drop(stdin);
+        let result = program.wait_with_output()?;
+        assert!(result.status.success(), "{command:?}: {result:?}");
+        let printed = String::from_utf8(result.stdout)?;
+        assert!(printed.contains(expected), "{command:?}: {printed}");
+    }
+    Ok(())
+}
+
+/// Run the program on the simulated radio, press Ctrl-C once it watches, and
+/// return its exit status with every line it printed after that.
+#[cfg(target_os = "macos")]
+fn watch_until_ctrl_c(
+    command: &[&str],
+    input: &str,
+) -> TestResult<(std::process::ExitStatus, Vec<String>)> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use nix::sys::signal::{Signal, killpg};
+    use nix::unistd::Pid;
+
+    let directory = tempfile::tempdir()?;
+    let helper = radio_helper(directory.path())?;
+    let mut program = Command::new(env!("CARGO_BIN_EXE_tmd750-repl"))
+        .current_dir(directory.path())
+        .args([
+            "--bluetooth-address",
+            "01:23:45:67:89:AB",
+            "--bluetooth-helper",
+        ])
+        .arg(&helper)
+        .args(command)
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let group = Pid::from_raw(i32::try_from(program.id())?);
+    let (finished, unfinished) = mpsc::channel::<()>();
+    let limit = std::thread::spawn(move || {
+        if unfinished.recv_timeout(Duration::from_secs(30)) == Err(mpsc::RecvTimeoutError::Timeout)
+        {
+            let _already_gone = killpg(group, Signal::SIGKILL);
+        }
+    });
+
+    let mut stdin = program.stdin.take().ok_or("no input")?;
+    stdin.write_all(input.as_bytes())?;
+    drop(stdin);
+    let mut lines = BufReader::new(program.stdout.take().ok_or("no output")?).lines();
+    let watching = lines
+        .by_ref()
+        .map_while(Result::ok)
+        .any(|line| line.starts_with("Printing changes until Ctrl-C"));
+    // A terminal sends Ctrl-C to the helper as well.
+    killpg(group, Signal::SIGINT)?;
+    let rest = lines.collect::<Result<Vec<_>, _>>()?;
+    let status = program.wait()?;
+    drop(finished);
+    limit.join().map_err(|_panic| "the time limit failed")?;
+    assert!(watching, "{command:?} never watched: {status}, {rest:?}");
+    Ok((status, rest))
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ctrl_c_ends_a_watch_and_the_bluetooth_session_goes_on() -> TestResult {
+    for (command, input, after) in [
+        ([].as_slice(), "watch\nmode\n", "Band A mode: FM."),
+        (&["watch"], "", "Native CAT report:"),
+    ] {
+        let (status, lines) = watch_until_ctrl_c(command, input)?;
+        let printed = |text: &str| lines.iter().position(|line| line == text);
+        let ended = printed("Interrupted; no longer watching.");
+        assert!(ended.is_some() && ended < printed(after), "{lines:?}");
+        assert!(
+            status.success(),
+            "Ctrl-C is how a watch ends, not a failure: {lines:?}"
+        );
+    }
     Ok(())
 }

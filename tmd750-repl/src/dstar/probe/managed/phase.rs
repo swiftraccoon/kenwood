@@ -1,6 +1,6 @@
-//! One phase: compare and write pages, exit MCP, wait for the endpoint to
-//! re-enumerate, then check identity and Gateway over a fresh CAT connection.
-//! Complete-page readback happens within the earlier MCP exchange.
+//! One phase of a managed probe, as the parent module describes it: three
+//! connections, for the exchange of pages, the wait until the radio answers
+//! again, and the check of the identity and the DV Gateway mode.
 
 use std::fs::File;
 use std::io;
@@ -69,10 +69,10 @@ struct Context<'a> {
     limits: Limits,
 }
 
-/// Check identity and Gateway, then run the planned page exchange.
+/// Check the identity and the DV Gateway mode, then exchange the pages.
 ///
-/// Cancellation is checked only up to the first journal record; once one page
-/// write has been recorded, the exchange and its `E` exit run to completion.
+/// A cancelled phase ends before its first write. After that record is in the
+/// journal, the exchange runs to its end and programming mode is left.
 async fn operate(
     radio: &mut Radio<impl Transport>,
     context: &Context<'_>,
@@ -159,10 +159,10 @@ async fn operate(
     Ok(())
 }
 
-/// Open the endpoint, run `operate` on it, then close it once.
+/// Open the port, run `operate` on it and close it once.
 ///
-/// Open, protocol, capture and close failures are each appended to the
-/// returned result's problems; the close is attempted in every path.
+/// The connection is closed after every outcome, and each failure is one of the
+/// problems of the result.
 async fn connection(
     backend: &mut impl Backend,
     context: Context<'_>,
@@ -298,9 +298,8 @@ pub(super) async fn run(
     {
         return result;
     }
-    // A journal record was written and synced before the first page write, so
-    // the readback runs even under Ctrl-C: swap in a never-set cancellation
-    // flag. A capture error still stops further traffic regardless.
+    // After a write Ctrl-C no longer stops the check. A transcript that cannot be
+    // written still does.
     let finish_required = AtomicBool::new(false);
     let cancelled = if result.exchange.intent_recorded {
         &finish_required

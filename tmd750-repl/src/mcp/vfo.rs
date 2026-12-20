@@ -1,31 +1,31 @@
-//! The VFO memory of a PM slot: an offline listing and preview, and one edit
-//! over one MCP session.
+//! `mcp vfo`: what the VFO of a profile holds.
 //!
-//! `list` prints a slot's current VFO record and selected VFO band for each
-//! band, then every VFO band's record and programmable limits. An edit tunes
-//! one band to a new receive frequency as the radio does, or sets one VFO
-//! band's limits; `set` writes the changed pages through the shared page
-//! workflow, which compares each whole page before its write and reads it
-//! back.
+//! Band A has four VFO bands and band B six, each with a frequency and its
+//! limits of its own. One of them is selected.
 
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
-use kenwood_tmd750::memory::MenuFieldId;
+use cli_console::aprintln;
 use kenwood_tmd750::memory::vfo::{StepSegment, VfoBand, VfoMemory};
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::types::{Band, Frequency, SlotIndex, StoredChannel};
-use kenwood_tmd750::{PageReplacement, Region};
+use kenwood_tmd750::types::{Band, Frequency, StoredChannel};
+use kenwood_tmd750::{PageReplacement, Profile};
 use serde_json::{Map, Value, json};
 
 use super::page_apply::{self, PagePlan, PlanKind};
+use super::profile;
 use super::snapshot::Snapshot;
-use crate::{AppResult, CommandError, output};
+use crate::{AppResult, CommandError};
 
 #[cfg(test)]
 pub(super) mod tests;
 
-/// VFO subcommand: an offline listing or preview, or one guarded live write.
+/// List and change the VFO frequencies and band limits.
+///
+/// Each profile has a VFO of its own. Band A has four VFO bands and band B six,
+/// and each holds a frequency and the limits within which the control tunes. To
+/// change the frequency of the profile in use, `freq` at the prompt is quicker.
 #[derive(Debug, Parser)]
 pub(crate) struct VfoRequest {
     #[command(subcommand)]
@@ -34,39 +34,43 @@ pub(crate) struct VfoRequest {
 
 #[derive(Debug, Subcommand)]
 enum VfoCommand {
-    /// Print a slot's VFO memory; never writes.
+    /// Print the frequencies, limits and steps in a backup.
     List(ListRequest),
-    /// Show an edit's records and the pages it changes; never writes.
+    /// Show the VFO before and after the change, without a radio.
     Preview(EditRequest),
-    /// Write an edit, comparing and reading back each changed page.
+    /// Change the VFO of the radio.
+    #[command(after_help = super::WRITE_HELP)]
     Set(SetRequest),
 }
 
 #[derive(Debug, Args)]
+#[command(next_line_help = true)]
 struct ListRequest {
-    /// Successful standard configuration-backup report.json.
+    /// The `report.json` of a backup.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// PM slot, 0 to 5, as `mcp menu --slot` takes it.
-    #[arg(long, default_value_t = 0)]
-    slot: u8,
+    /// Profile to read, pm-off or pm1 to pm5 [default: the one in use].
+    #[arg(long, value_name = "PROFILE")]
+    profile: Option<Profile>,
 }
 
 #[derive(Debug, Args)]
+#[command(next_line_help = true)]
 struct EditRequest {
-    /// Successful standard configuration-backup report.json.
+    /// The `report.json` of a backup; `set` needs a new one.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// PM slot, 0 to 5, as `mcp menu --slot` takes it.
-    #[arg(long, default_value_t = 0)]
-    slot: u8,
-    /// Set `BAND`'s (`a` or `b`) frequency to `MHZ` as the radio's frequency
-    /// entry does, taking the VFO band, step and shift that entry takes.
+    /// Profile to change, pm-off or pm1 to pm5 [default: the one in use].
+    #[arg(long, value_name = "PROFILE")]
+    profile: Option<Profile>,
+    /// Tune band a or b, as if the frequency were entered at the radio: selects the
+    /// VFO band, rounds down to its step, and, when Auto Repeater Offset is on,
+    /// sets the shift of the TM-D750A.
     #[arg(long, num_args = 2, value_names = ["BAND", "MHZ"], conflicts_with = "limits")]
     tune: Option<Vec<String>>,
-    /// Set the programmable limits of `VFO_BAND` (`a118`, `a144`, `a220`,
-    /// `a430`, `b118`, `b144`, `b-vhf`, `b200-300`, `b430` or `b-uhf`) to
-    /// `LOWER` through `UPPER` whole megahertz.
+    /// Set the limits of a VFO band in whole MHz; they must include the frequency
+    /// that it holds. The VFO bands are a118, a144, a220, a430, b118, b144, b-vhf,
+    /// b200-300, b430 and b-uhf.
     #[arg(long, num_args = 3, value_names = ["VFO_BAND", "LOWER", "UPPER"])]
     limits: Option<Vec<String>>,
 }
@@ -76,15 +80,16 @@ struct EditRequest {
 pub(super) struct SetRequest {
     #[command(flatten)]
     edit: EditRequest,
-    /// Required. The edit stays on the radio; nothing is rolled back.
+    /// Confirm that the radio is to be written; required.
     #[arg(long, required = true)]
     apply: bool,
-    /// New private capture directory; existing directories are never overwritten.
+    /// New directory for the report and the transcripts [default: a new one below
+    /// ./captures].
     #[arg(long, value_name = "NEW_DIR")]
     output: Option<PathBuf>,
 }
 
-/// The command-line and journal spelling of a VFO band.
+/// A VFO band as it is spelled on the command line and in the journal.
 const fn label(band: VfoBand) -> &'static str {
     match band {
         VfoBand::A118 => "a118",
@@ -133,16 +138,16 @@ fn parse_mhz(text: &str) -> AppResult<u16> {
         .map_err(|_| CommandError(format!("{text:?} is not a whole number of megahertz")).into())
 }
 
-/// What an edit changes.
+/// What changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Change {
-    /// A band tuned into a VFO band.
+    /// The frequency of a band, which is then in this VFO band.
     Tune(Band, VfoBand),
-    /// A VFO band's limits.
+    /// The limits of a VFO band.
     Limits(VfoBand),
 }
 
-/// One planned edit: the slot's memory before and after, and the page writes.
+/// A change, worked out from a backup.
 struct Prepared {
     before: VfoMemory,
     after: VfoMemory,
@@ -150,31 +155,11 @@ struct Prepared {
     replacements: Vec<PageReplacement>,
 }
 
-/// The slot's memory decoded from a backup that captured its VFO pages and
-/// its Auto Repeater Offset setting.
-pub(super) fn captured(
-    snapshot: &Snapshot,
-    slot: SlotIndex,
-) -> AppResult<(VfoMemory, &kenwood_tmd750::MemoryImage)> {
-    let start = 0x5_0100 + slot.offset();
-    let image = snapshot.image_covering(Region::new(start, start + 0x400)?)?;
-    let auto_offset = MenuFieldId::RADIO_AUTO_OFFSET
-        .field()
-        .descriptor
-        .address(Some(slot))?
-        .as_u32();
-    let _covered = snapshot.image_covering(Region::new(auto_offset, auto_offset + 1)?)?;
-    Ok((VfoMemory::read(image, slot)?, image))
-}
-
 impl EditRequest {
-    /// Plan the edit against the backup, before any capture or radio work.
-    ///
-    /// Returns an error when neither or both of `--tune` and `--limits` are
-    /// given, a value does not parse, or the library refuses the edit.
+    /// Work out the change.
     fn prepare(&self, snapshot: &Snapshot) -> AppResult<Prepared> {
-        let slot = SlotIndex::new(self.slot)?;
-        let (before, image) = captured(snapshot, slot)?;
+        let profile = profile::or_in_use(self.profile, snapshot)?;
+        let before = VfoMemory::read(snapshot.configuration(), profile)?;
         let mut after = before.clone();
         let change = match (self.tune.as_deref(), self.limits.as_deref()) {
             (Some([band, mhz]), None) => {
@@ -194,12 +179,11 @@ impl EditRequest {
                 .into());
             }
         };
-        let replacements = after.page_replacements(image)?;
         Ok(Prepared {
+            replacements: snapshot.replacements(|memory| after.store(memory))?,
             before,
             after,
             change,
-            replacements,
         })
     }
 }
@@ -268,24 +252,24 @@ async fn run_set(
 }
 
 fn print_list(request: &ListRequest) -> AppResult<()> {
-    let slot = SlotIndex::new(request.slot)?;
-    let (memory, _image) = captured(&Snapshot::load(&request.backup)?, slot)?;
+    let snapshot = Snapshot::load(&request.backup)?;
+    let profile = profile::or_in_use(request.profile, &snapshot)?;
+    let memory = VfoMemory::read(snapshot.configuration(), profile)?;
     for line in list_lines(&memory) {
-        output::line(format_args!("{line}"));
+        aprintln!("{line}");
     }
     Ok(())
 }
 
-/// The listing of a slot's VFO memory: each band's current record and VFO
-/// band, every VFO band's record and limits, the Auto Repeater Offset setting
-/// and the receive step of each band B step range, a repeated range once.
+/// What each band is tuned to, every VFO band, Auto Repeater Offset, and the
+/// steps of band B, which depend on the frequency range.
 fn list_lines(memory: &VfoMemory) -> Vec<String> {
     let mut lines = Vec::new();
     for band in [Band::A, Band::B] {
         let current = memory.current(band);
         lines.push(format!(
-            "Slot {} band {band}: {} {}, VFO band {}.",
-            memory.slot().index(),
+            "{} band {band}: {} {}, VFO band {}.",
+            memory.profile(),
             current.receive_frequency,
             current.mode,
             memory.selected(band)
@@ -330,14 +314,15 @@ fn list_lines(memory: &VfoMemory) -> Vec<String> {
 fn preview(edit: &EditRequest) -> AppResult<()> {
     let prepared = edit.prepare(&Snapshot::load(&edit.backup)?)?;
     print_edit(&prepared);
-    output::line(format_args!(
+    aprintln!(
         "Preview only; mcp vfo set --apply writes {} pages.",
         prepared.replacements.len()
-    ));
+    );
     Ok(())
 }
 
 fn print_edit(prepared: &Prepared) {
+    let profile = prepared.after.profile();
     let show = |record: &StoredChannel| {
         record.cat_record().map_or_else(
             |_| record.receive_frequency.to_string(),
@@ -345,29 +330,28 @@ fn print_edit(prepared: &Prepared) {
         )
     };
     match prepared.change {
-        Change::Tune(band, vfo_band) => output::line(format_args!(
-            "Band {band}: {} -> {} in VFO band {vfo_band}.",
+        Change::Tune(band, vfo_band) => aprintln!(
+            "{profile} band {band}: {} -> {} in VFO band {vfo_band}.",
             show(prepared.before.current(band)),
             show(prepared.after.current(band))
-        )),
+        ),
         Change::Limits(band) => {
             let [before, after] = [&prepared.before, &prepared.after].map(|memory| {
                 let limits = memory.band(band).limits();
                 format!("{} to {} MHz", limits.lower_mhz(), limits.upper_mhz())
             });
-            output::line(format_args!("{band} limits: {before} -> {after}."));
+            aprintln!("{profile} limits of VFO band {band}: {before} -> {after}.");
         }
     }
     for replacement in &prepared.replacements {
-        output::line(format_args!(
+        aprintln!(
             "Page {:#07X} changes.",
             replacement.page().address().as_u32()
-        ));
+        );
     }
 }
 
-/// The journal description of an edit: the slot and the change's values
-/// before and after.
+/// The change in the journal: the profile and the values before and after.
 fn description(prepared: &Prepared) -> Map<String, Value> {
     let change = match prepared.change {
         Change::Tune(band, vfo_band) => json!({
@@ -395,7 +379,7 @@ fn description(prepared: &Prepared) -> Map<String, Value> {
     let mut description = Map::new();
     let _previous = description.insert(
         "vfo".to_owned(),
-        json!({"slot": prepared.after.slot().index(), "change": change}),
+        json!({"slot": prepared.after.profile().index(), "change": change}),
     );
     description
 }

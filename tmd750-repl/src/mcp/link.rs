@@ -1,15 +1,11 @@
-//! The connection an MCP write workflow runs over: the selected USB endpoint,
-//! or the paired radio's native Bluetooth link.
+//! What a write does differently over USB and over native Bluetooth.
 //!
-//! A link opens each programming session's connection, sets its CAT reply
-//! deadlines, checks the state it requires before programming entry, holds
-//! the connection after an acknowledged exit, and runs the fresh post-exit
-//! check. The USB link waits for the operation-panel endpoint to settle and
-//! reopens the same serial path. The native link pins the RFCOMM channel of
-//! its first open, requires Gateway Off before every programming entry, holds
-//! the original connection for `POST_EXIT_SETTLE` after the exit, and reads
-//! the fresh identity and Gateway Off with a first-reply deadline counted from
-//! the exit.
+//! | Step | USB | Native Bluetooth |
+//! | --- | --- | --- |
+//! | open | wait until the port of the panel, or of any later session, stays | the Serial Port service first, then always the channel that it gave |
+//! | before programming mode | nothing | DV Gateway Mode must be Off |
+//! | after the exit | nothing | hold the connection for [`POST_EXIT_SETTLE`] |
+//! | check of the radio | [`reconnect::verify_readiness`] | the identity and DV Gateway Mode Off over a new connection; the time for the first reply counts from the exit |
 
 use std::fs::File;
 use std::io;
@@ -32,58 +28,58 @@ use crate::native::cat::{self as native_cat, Observation, Scope};
 use crate::native::opening::{self, History};
 use crate::native::workflow::POST_EXIT_SETTLE;
 
-/// Why a session's connection was not opened.
+/// Why there is no connection.
 #[derive(Debug)]
 pub(super) enum Refusal {
-    /// A transcript record made before the open could not be synchronized.
+    /// The transcript could not be written.
     Capture(Failure),
-    /// Cancellation arrived before the open was dispatched.
+    /// Cancelled before the open.
     Cancelled,
-    /// Settling, opening or admitting the selected endpoint failed.
+    /// The port did not stay, or it could not be opened.
     Open(Failure),
 }
 
-/// The connection opened for one programming session, or why there is none.
+/// The connection for one programming session, or why there is none.
 pub(super) enum Opening<C> {
-    /// The connection, wrapped in the session's required capture.
+    /// The connection, which records into the transcript of the session.
     Opened(CaptureTransport<C, File>),
-    /// No connection: the session's recorder, for its remaining records.
+    /// No connection, and the transcript.
     Refused {
         recorder: Recorder<File>,
         refusal: Refusal,
     },
 }
 
-/// What a link observed before programming entry on the session connection.
+/// What the check before programming mode found.
 #[derive(Debug, Default)]
 pub(super) struct Admission {
-    /// Gateway mode read before entry, when the link requires one.
+    /// DV Gateway Mode, if it was read.
     pub(super) gateway: Option<DvGatewayMode>,
-    /// The failed or refused check; programming is not entered.
+    /// Why the radio must not enter programming mode.
     pub(super) error: Option<Failure>,
 }
 
-/// The endpoint a write report names.
+/// The radio's end of the connection, for the report.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub(super) enum ReportEndpoint {
-    /// The selected serial endpoint and its CAT baud rate.
+    /// The port and its baud rate.
     Usb(super::Endpoint),
-    /// The paired radio's address and the RFCOMM channel its sessions used.
+    /// The address and the RFCOMM channel.
     NativeBluetooth {
         address: String,
         rfcomm_channel: Option<u8>,
     },
 }
 
-/// The connection lifecycle of an MCP write workflow.
+/// The steps of a write that depend on the connection.
 pub(super) trait WriteLink {
-    /// The raw connection each session opens.
+    /// An open connection.
     type Connection: kenwood_transport::Transport;
 
-    /// Open the connection for one programming session, recording the request
-    /// and its result in `recorder`. `later` marks a session that follows an
-    /// earlier programming exit of the same workflow.
+    /// Open the connection for one programming session and record it in `recorder`.
+    ///
+    /// `later` says that the same write has already had a programming session.
     async fn open_session(
         &mut self,
         recorder: Recorder<File>,
@@ -91,32 +87,30 @@ pub(super) trait WriteLink {
         cancelled: &AtomicBool,
     ) -> Opening<Self::Connection>;
 
-    /// The attempt history of the last `open_session`, when this link keeps one.
+    /// The attempts of the last `open_session`, over native Bluetooth.
     fn take_opening_history(&mut self) -> Option<History>;
 
-    /// Wrap a newly opened connection with this link's reply deadlines.
+    /// The radio over a new connection, with the times that it has for its replies.
     fn radio(
         &self,
         transport: CaptureTransport<Self::Connection, File>,
     ) -> Radio<CaptureTransport<Self::Connection, File>>;
 
-    /// Check the state this link requires before programming entry, on the
-    /// session's own connection.
+    /// Check the radio before programming mode.
     async fn admit(
         &mut self,
         radio: &mut Radio<CaptureTransport<Self::Connection, File>>,
     ) -> Admission;
 
-    /// Hold the original connection after an acknowledged exit, recording the
-    /// wait in `post_exit`.
+    /// Hold the connection after the exit and record that in `post_exit`.
     async fn hold_after_exit(
         &mut self,
         post_exit: &mut Recorder<File>,
         cancelled: &AtomicBool,
     ) -> io::Result<()>;
 
-    /// The fresh post-exit check of `identity`; `gateway_off` additionally
-    /// requires Gateway Off on the fresh connection.
+    /// Check over a new connection that the radio answers with `identity` and, with
+    /// `gateway_off`, that DV Gateway Mode is Off.
     async fn verify_post_exit(
         &mut self,
         identity: &Identity,
@@ -125,17 +119,17 @@ pub(super) trait WriteLink {
         cancelled: &AtomicBool,
     ) -> PostExit;
 
-    /// A post-exit check that never started, naming `reason`.
+    /// A check that was not made.
     fn skipped(&self, reason: SkipReason, transcript: TranscriptSummary) -> PostExit;
 
-    /// The endpoint the report names.
+    /// The radio's end of the connection.
     fn report_endpoint(&self) -> ReportEndpoint;
 
-    /// Whether sessions run over native Bluetooth.
+    /// Whether this is native Bluetooth.
     fn native(&self) -> bool;
 }
 
-/// A write workflow over the selected USB endpoint at `baud`.
+/// A write over the USB port `endpoint`.
 pub(super) struct UsbLink<'a, B> {
     backend: &'a mut B,
     endpoint: &'a SerialCandidate,
@@ -143,7 +137,7 @@ pub(super) struct UsbLink<'a, B> {
 }
 
 impl<'a, B: Backend> UsbLink<'a, B> {
-    /// A link over `endpoint` through `backend`.
+    /// A write over `endpoint` at `baud`.
     pub(super) const fn new(
         backend: &'a mut B,
         endpoint: &'a SerialCandidate,
@@ -160,8 +154,6 @@ impl<'a, B: Backend> UsbLink<'a, B> {
 impl<B: Backend> WriteLink for UsbLink<'_, B> {
     type Connection = B::Connection;
 
-    /// Wait for the operation-panel endpoint, or any later session's endpoint,
-    /// to settle, then open the serial path once.
     async fn open_session(
         &mut self,
         mut recorder: Recorder<File>,
@@ -246,7 +238,6 @@ impl<B: Backend> WriteLink for UsbLink<'_, B> {
         std::future::ready(Ok(()))
     }
 
-    /// The bounded silent-`ID` retry that backups use, on either USB role.
     async fn verify_post_exit(
         &mut self,
         identity: &Identity,
@@ -284,21 +275,19 @@ impl<B: Backend> WriteLink for UsbLink<'_, B> {
     }
 }
 
-/// A write workflow over the paired radio's native Bluetooth link.
+/// A write over native Bluetooth.
 pub(super) struct NativeLink<'a, B> {
     backend: &'a mut B,
     endpoint: &'a native::Endpoint,
-    /// The RFCOMM channel of the first successful open, pinned for every later
-    /// connection of the workflow.
+    /// The channel of the first connection, which every later one uses, too.
     channel: Option<RfcommChannel>,
     opening: Option<History>,
-    /// When the last hold after an acknowledged exit began; the exit came no
-    /// later.
+    /// A moment right after the last exit.
     exited: Option<Instant>,
 }
 
 impl<'a, B: native::Backend> NativeLink<'a, B> {
-    /// A link to the radio at `endpoint` through `backend`.
+    /// A write to the radio at `endpoint`.
     pub(super) const fn new(backend: &'a mut B, endpoint: &'a native::Endpoint) -> Self {
         Self {
             backend,
@@ -320,8 +309,6 @@ impl<'a, B: native::Backend> NativeLink<'a, B> {
 impl<B: native::Backend> WriteLink for NativeLink<'_, B> {
     type Connection = B::Connection;
 
-    /// Open the exact address with the native attempt policy: a Serial Port
-    /// service query the first time, the pinned channel afterwards.
     async fn open_session(
         &mut self,
         recorder: Recorder<File>,
@@ -358,8 +345,6 @@ impl<B: native::Backend> WriteLink for NativeLink<'_, B> {
         Radio::new_bluetooth(transport)
     }
 
-    /// Require Gateway Off before programming entry, as native probes and
-    /// backups do.
     async fn admit(
         &mut self,
         radio: &mut Radio<CaptureTransport<Self::Connection, File>>,
@@ -391,9 +376,7 @@ impl<B: native::Backend> WriteLink for NativeLink<'_, B> {
         native::workflow::settle(self.backend, post_exit, cancelled).await
     }
 
-    /// Reopen the pinned channel and read the identity tuple and Gateway Off,
-    /// the first reply allowed until `BLUETOOTH_EXIT_REPLY_BOUND` after the
-    /// exit. `gateway_off` is implied: native sessions always require it.
+    /// DV Gateway Mode must be Off here whatever `gateway_off` is.
     async fn verify_post_exit(
         &mut self,
         identity: &Identity,
@@ -452,7 +435,7 @@ impl<B: native::Backend> WriteLink for NativeLink<'_, B> {
     }
 }
 
-/// Why a native opening produced no connection.
+/// Why `history` has no connection.
 fn refusal(history: &History, cancelled: &AtomicBool) -> Refusal {
     if let Some(error) = &history.capture_error {
         return Refusal::Capture(error.clone());
@@ -463,7 +446,7 @@ fn refusal(history: &History, cancelled: &AtomicBool) -> Refusal {
     Refusal::Open(opening_failure(history))
 }
 
-/// The first recorded reason a native opening failed.
+/// The failure of the last attempt that has one.
 fn opening_failure(history: &History) -> Failure {
     history
         .attempts
@@ -477,13 +460,8 @@ fn opening_failure(history: &History) -> Failure {
         })
 }
 
-/// The fresh post-exit check over native Bluetooth.
-///
-/// The original connection was held without traffic for `POST_EXIT_SETTLE`
-/// after the acknowledged exit and then closed; this reopens the pinned
-/// RFCOMM channel and reads the identity tuple and Gateway Off, the first
-/// reply allowed `first_reply_timeout_milliseconds`. A matching tuple on the
-/// same address names the model and firmware, not physical unit continuity.
+/// The check over native Bluetooth that the same radio answers after
+/// programming mode, for the report.
 #[derive(Debug, Serialize)]
 pub(super) struct NativeVerification {
     identity_assurance: &'static str,
@@ -493,9 +471,9 @@ pub(super) struct NativeVerification {
     required_gateway_mode: &'static str,
     opening: Option<History>,
     observation: Option<Observation>,
-    /// Summary of the transcript reserved for this check.
+    /// The transcript of the check.
     pub(super) transcript: TranscriptSummary,
-    /// Final outcome of this check.
+    /// How the check ended.
     pub(super) outcome: VerificationOutcome,
 }
 
@@ -514,12 +492,12 @@ impl NativeVerification {
         }
     }
 
-    /// A check that never started, naming `reason`.
+    /// A check that was not made.
     pub(super) const fn skipped(reason: SkipReason, transcript: TranscriptSummary) -> Self {
         Self::base(transcript, VerificationOutcome::Skipped { reason })
     }
 
-    /// A check whose fresh connection did not open.
+    /// A check without a connection.
     fn unopened(history: History, transcript: TranscriptSummary, cancelled: &AtomicBool) -> Self {
         let outcome = if cancelled.load(Ordering::Relaxed) {
             VerificationOutcome::Cancelled
@@ -535,7 +513,7 @@ impl NativeVerification {
         }
     }
 
-    /// A check whose fresh connection opened and ran the CAT observation.
+    /// A check with the replies of the radio.
     fn observed(
         expected: &Identity,
         history: History,
@@ -550,12 +528,12 @@ impl NativeVerification {
         verification
     }
 
-    /// True when the outcome is `Matched` and the transcript is complete.
+    /// Whether the radio answered and the transcript is complete.
     pub(super) const fn succeeded(&self) -> bool {
         self.transcript.complete && matches!(self.outcome, VerificationOutcome::Matched)
     }
 
-    /// The identity and Gateway mode of a successful check.
+    /// What a successful check read.
     pub(super) fn gateway_off_evidence(&self) -> Option<(&Identity, DvGatewayMode)> {
         if !self.succeeded() {
             return None;

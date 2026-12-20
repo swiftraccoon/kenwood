@@ -10,12 +10,13 @@ publish = false
 readme = "README.md"
 repository = "https://github.com/swiftraccoon/kenwood"
 rust-version = "1.99"
-description = "Accessible command-line REPL for the Kenwood TM-D750 transceiver"
+description = "Reads and sets a Kenwood TM-D750 from a terminal, in plain lines of text that a screen reader can read"
 
 [dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
-dirs-next = "2.0.0"
+cli-console = { path = "../cli-console", features = ["clap", "logging"] }
 dstar-gateway-core = { path = "../dstar-gateway-core" }
+durable-file = { path = "../durable-file" }
 kenwood-schema = { path = "../kenwood-schema" }
 kenwood-tmd750 = { path = "../tmd750" }
 kenwood-transport = { path = "../kenwood-transport", default-features = false, features = [
@@ -26,7 +27,7 @@ rustyline = "19.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
-time = { version = "0.3.55", default-features = false, features = ["formatting", "macros"] }
+time = { version = "0.3.55", default-features = false, features = ["formatting"] }
 tokio = { version = "1.54.1", features = [
     "io-util",
     "macros",
@@ -37,8 +38,6 @@ tokio = { version = "1.54.1", features = [
     "sync",
     "time",
 ] }
-tracing-appender = "0.2.5"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31.3", default-features = false, features = ["pthread", "signal"] }

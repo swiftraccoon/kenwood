@@ -1,8 +1,6 @@
 //! Tests for the offline menu commands: argument grammar, which backups the
 //! loader accepts, and the exact bytes a preview produces.
 
-use std::fs::File;
-
 use super::*;
 use crate::mcp::{McpCommand, parse};
 
@@ -50,16 +48,15 @@ fn fixture() -> Result<serde_json::Value, TestError> {
 }
 
 fn save(path: &Path, document: &serde_json::Value) -> TestResult {
-    serde_json::to_writer(File::create_new(path)?, document)?;
-    Ok(())
+    crate::mcp::snapshot::tests::write_new(path, document)
 }
 
-fn selection(path: &Path, field: &str, slot: Option<u8>) -> Result<Selection, TestError> {
-    Ok(Selection {
+fn selection(path: &Path, field: &str, profile: Option<Profile>) -> Selection {
+    Selection {
         backup: path.to_owned(),
         field: field.to_owned(),
-        slot: slot.map(SlotIndex::new).transpose()?,
-    })
+        profile,
+    }
 }
 
 #[test]
@@ -170,27 +167,27 @@ fn grammar_preserves_spaces_empty_text_and_hyphens() -> TestResult {
             "show",
             "--backup",
             "missing",
-            "--slot",
-            "6",
+            "--profile",
+            "pm6",
             "radio.TxEqualizerFmNfm"
         ])
         .is_err(),
-        "slot six must fail parsing"
+        "there is no PM6"
     );
     Ok(())
 }
 
 #[test]
 fn ordinary_admission_rejects_scope_lifecycle_and_unknown_fields_before_backup_io() -> TestResult {
-    for (field, slot, value) in [
-        ("pm.PmName2", Some(0), "BASE"),
+    for (field, profile, value) in [
+        ("pm.PmName2", Some(Profile::PmOff), "BASE"),
         ("radio.TxEqualizerFmNfm", None, "on"),
-        ("dv.DvGatewayModeDvGateway", Some(0), "0"),
+        ("dv.DvGatewayModeDvGateway", Some(Profile::PmOff), "0"),
         ("pm.PmSelect", None, "0"),
         ("missing.field", None, "secret-value"),
     ] {
         let request = ApplyRequest {
-            selection: selection(Path::new("missing.json"), field, slot)?,
+            selection: selection(Path::new("missing.json"), field, profile),
             apply: true,
             value: value.to_owned(),
             and: Vec::new(),
@@ -215,7 +212,7 @@ fn preview_and_apply_share_exact_text_and_complete_page_preservation() -> TestRe
     save(&path, &fixture()?)?;
     let original = std::fs::read(&path)?;
     let request = PreviewRequest {
-        selection: selection(&path, "pm.PmName2", None)?,
+        selection: selection(&path, "pm.PmName2", None),
         value: " Base Camp ".to_owned(),
         output: Some(directory.path().join("preview.json")),
     };
@@ -261,7 +258,7 @@ fn preview_and_apply_share_exact_text_and_complete_page_preservation() -> TestRe
         "exclusive output must remain unchanged"
     );
     let apply = ApplyRequest {
-        selection: selection(&path, "pm.PmName2", None)?,
+        selection: selection(&path, "pm.PmName2", None),
         apply: true,
         value: request.value,
         and: Vec::new(),
@@ -313,7 +310,7 @@ fn apply_request(backup: &str, words: &[&str]) -> Result<ApplyRequest, TestError
 }
 
 #[test]
-fn apply_writes_every_and_pair_in_one_plan_and_binds_slot_to_per_slot_fields() -> TestResult {
+fn apply_writes_every_pair_in_one_plan_and_the_profile_applies_to_its_own_fields() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("backup.json");
     save(&path, &fixture()?)?;
@@ -321,8 +318,8 @@ fn apply_writes_every_and_pair_in_one_plan_and_binds_slot_to_per_slot_fields() -
     let apply = apply_request(
         &backup,
         &[
-            "--slot",
-            "0",
+            "--profile",
+            "PM Off",
             "--apply",
             "pm.PmName2",
             "BASE2",
@@ -343,10 +340,10 @@ fn apply_writes_every_and_pair_in_one_plan_and_binds_slot_to_per_slot_fields() -
     assert_eq!(
         plan.assignments()
             .iter()
-            .map(|assignment| assignment.slot().map(SlotIndex::index))
+            .map(|assignment| assignment.profile().map(Profile::index))
             .collect::<Vec<_>>(),
         [None, Some(0), Some(0)],
-        "--slot binds the per-slot fields only"
+        "--profile applies only to the fields that belong to each profile"
     );
     let written: Vec<u32> = plan
         .replacements()
@@ -363,7 +360,7 @@ fn apply_writes_every_and_pair_in_one_plan_and_binds_slot_to_per_slot_fields() -
 }
 
 #[test]
-fn apply_rejects_half_pairs_a_slot_without_per_slot_fields_and_a_repeated_field() -> TestResult {
+fn apply_rejects_half_pairs_a_wrong_profile_and_a_repeated_field() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("backup.json");
     save(&path, &fixture()?)?;
@@ -373,8 +370,8 @@ fn apply_rejects_half_pairs_a_slot_without_per_slot_fields_and_a_repeated_field(
             apply_request(
                 &backup,
                 &[
-                    "--slot",
-                    "0",
+                    "--profile",
+                    "PM Off",
                     "--apply",
                     "pm.PmName2",
                     "BASE2",
@@ -386,25 +383,38 @@ fn apply_rejects_half_pairs_a_slot_without_per_slot_fields_and_a_repeated_field(
             "an --and pair needs exactly a field and a value: {field}"
         );
     }
-    let global_only = apply_request(
-        &backup,
-        &[
-            "--slot",
-            "0",
-            "--apply",
-            "pm.PmName2",
-            "BASE2",
-            "--and",
-            "pm.PmName3",
-            "BASE3",
-        ],
-    )?;
-    assert!(
-        global_only.validate_options().is_err_and(|error| error
-            .to_string()
-            .contains("every field of this run is global")),
-        "--slot without a per-slot field is refused before backup access"
-    );
+    for (words, refusal) in [
+        (
+            &[
+                "--profile",
+                "pm1",
+                "--apply",
+                "pm.PmName2",
+                "BASE2",
+                "--and",
+                "pm.PmName3",
+                "BASE3",
+            ][..],
+            "every field of this run holds one value for the whole radio; leave out --profile",
+        ),
+        (
+            &[
+                "--apply",
+                "pm.PmName2",
+                "BASE2",
+                "--and",
+                "radio.Beep",
+                "off",
+            ][..],
+            "radio.Beep belongs to each profile; add --profile",
+        ),
+    ] {
+        let refused = apply_request("missing.json", words)?.validate_options();
+        assert!(
+            matches!(&refused, Err(error) if error.to_string() == refusal),
+            "{words:?} before any backup is read: {refused:?}"
+        );
+    }
     let duplicate = apply_request(
         &backup,
         &[
@@ -424,12 +434,12 @@ fn apply_rejects_half_pairs_a_slot_without_per_slot_fields_and_a_repeated_field(
 }
 
 #[test]
-fn per_slot_preview_uses_the_selected_pm_stride_and_mask() -> TestResult {
+fn a_preview_changes_the_bits_of_the_profile_it_names() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("backup.json");
     save(&path, &fixture()?)?;
     let request = PreviewRequest {
-        selection: selection(&path, "radio.TxEqualizerFmNfm", Some(5))?,
+        selection: selection(&path, "radio.TxEqualizerFmNfm", Some(Profile::Pm5)),
         value: "off".to_owned(),
         output: None,
     };
@@ -445,7 +455,7 @@ fn per_slot_preview_uses_the_selected_pm_stride_and_mask() -> TestResult {
             byte.after
         ),
         (0x05_A500, 0x25, 2, 0x42, 0x40),
-        "slot stride and masked neighbor preservation must both be exact"
+        "PM5 has its own byte, whose other bits stay"
     );
     Ok(())
 }
@@ -462,7 +472,7 @@ fn apply_rejects_invalid_format_gateway_and_identity_without_output_creation() -
         save(&path, &document)?;
         let output = directory.path().join("never-created");
         let request = ApplyRequest {
-            selection: selection(&path, "pm.PmName2", None)?,
+            selection: selection(&path, "pm.PmName2", None),
             apply: true,
             value: "BASE".to_owned(),
             and: Vec::new(),
@@ -539,7 +549,7 @@ fn preview_files_are_owner_only() -> TestResult {
     save(&backup, &fixture()?)?;
     let path = directory.path().join("preview.json");
     preview(&PreviewRequest {
-        selection: selection(&backup, "pm.PmName2", None)?,
+        selection: selection(&backup, "pm.PmName2", None),
         value: "BASE".to_owned(),
         output: Some(path.clone()),
     })?;

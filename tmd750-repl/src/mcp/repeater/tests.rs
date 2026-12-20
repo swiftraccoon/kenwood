@@ -1,20 +1,18 @@
 //! Repeater-list editing planned from backup reports: option checks, the one
 //! page an edit writes, its journal description and the endpoint gate.
 
-use std::fs::File;
 use std::path::Path;
 
 use serde_json::Value;
 
 use super::*;
+use crate::mcp::snapshot::tests::{changed_backup, fixture};
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
 
-/// Akihabara, JP1YLA A: the first record of a captured list, linked to slot 1.
+/// Akihabara, JP1YLA A, as the radio stores it.
 const AKIHABARA: &str = "416b6968616261726100000000000000546f6b796f00000000000000000000004a5031594c4120414a5031594c4120478032e319404b4c002329e4258b2e6009f3015c02ffff0000000000eeffff0100";
-/// A slot that holds no repeater.
-const UNUSED: &str = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffffff0000000000000000fbffffffffffffffffff00f0ffffffff";
 
 fn bytes(hex: &str) -> Result<Vec<u8>, TestError> {
     (0..hex.len())
@@ -26,59 +24,17 @@ fn bytes(hex: &str) -> Result<Vec<u8>, TestError> {
         .collect()
 }
 
-fn page_mut(document: &mut Value, address: u32) -> Result<&mut Vec<Value>, TestError> {
-    document
-        .get_mut("backup")
-        .and_then(|backup| backup.get_mut("segments"))
-        .and_then(Value::as_array_mut)
-        .and_then(|segments| {
-            segments
-                .iter_mut()
-                .find(|segment| segment.get("address") == Some(&Value::from(address)))
-        })
-        .and_then(|segment| segment.get_mut("data"))
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| format!("fixture lacks page {address}").into())
-}
-
 /// A backup whose repeater list holds Akihabara alone in slot 0 and whose
 /// hotspot list is empty.
 fn backup(directory: &Path) -> Result<PathBuf, TestError> {
-    let mut document = crate::mcp::snapshot::tests::fixture();
-    let unused = bytes(UNUSED)?;
-    for kind in [RepeaterListKind::Repeater, RepeaterListKind::Hotspot] {
-        for index in (0..kind.capacity()).step_by(3) {
-            let page = page_mut(&mut document, RepeaterSlot::new(kind, index)?.address())?;
-            for (offset, byte) in page.iter_mut().enumerate() {
-                *byte = Value::from(unused.get(offset % 80).copied().unwrap_or(0xFF));
-            }
-            for byte in page.iter_mut().skip(240) {
-                *byte = Value::from(0xFF);
-            }
-        }
-    }
-    let first = page_mut(
-        &mut document,
-        RepeaterSlot::new(RepeaterListKind::Repeater, 0)?.address(),
-    )?;
-    let mut record = bytes(AKIHABARA)?;
-    record
-        .get_mut(78..80)
-        .ok_or("next link")?
-        .copy_from_slice(&[0xFF, 0xFF]);
-    for (byte, value) in first.iter_mut().zip(record) {
-        *byte = Value::from(value);
-    }
-    let ends = page_mut(
-        &mut document,
-        RepeaterListKind::Repeater.ends_address() - 240,
-    )?;
-    for (byte, value) in ends.iter_mut().skip(240).zip([0, 0, 0, 0]) {
-        *byte = Value::from(value);
-    }
-    let path = directory.join("report.json");
-    serde_json::to_writer(File::create_new(&path)?, &document)?;
-    Ok(path)
+    let stored = bytes(AKIHABARA)?.try_into();
+    let record = RepeaterRecord::from_bytes(stored.map_err(|_| "a record's length")?)?;
+    changed_backup(directory, fixture(), |memory| {
+        RepeaterList::from_records(RepeaterListKind::Repeater, Vec::from_iter(record))?
+            .store(memory)?;
+        RepeaterList::new(RepeaterListKind::Hotspot).store(memory)?;
+        Ok(())
+    })
 }
 
 fn edit(backup: PathBuf) -> EditRequest {
@@ -104,12 +60,12 @@ fn an_edit_plans_one_page_changing_only_its_fields() -> TestResult {
     request.frequency = Some("434.330".to_owned());
     request.name = Some("Akiba".to_owned());
     let prepared = request.prepare(&snapshot)?;
-    assert_eq!(prepared.replacement.page().address().as_u32(), 0x2_A000);
-    let changed: Vec<usize> = prepared
-        .replacement
+    let replacement = prepared.replacement.as_ref().ok_or("one changed page")?;
+    assert_eq!(replacement.page().address().as_u32(), 0x2_A000);
+    let changed: Vec<usize> = replacement
         .expected()
         .iter()
-        .zip(prepared.replacement.replacement())
+        .zip(replacement.replacement())
         .enumerate()
         .filter(|(_, (old, new))| old != new)
         .map(|(offset, _)| offset)
@@ -130,6 +86,18 @@ fn an_edit_plans_one_page_changing_only_its_fields() -> TestResult {
         repeater.pointer("/before/name"),
         Some(&Value::from("Akihabara"))
     );
+    Ok(())
+}
+
+#[test]
+fn an_edit_to_what_the_backup_holds_plans_no_page() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let report = backup(directory.path())?;
+    let mut request = edit(report.clone());
+    request.frequency = Some("434.320".to_owned());
+    let prepared = request.prepare(&Snapshot::load(&report)?)?;
+    assert_eq!(prepared.after, prepared.before);
+    assert_eq!(prepared.replacement, None);
     Ok(())
 }
 

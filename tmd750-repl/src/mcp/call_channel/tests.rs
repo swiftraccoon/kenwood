@@ -51,7 +51,7 @@ fn an_edit_stays_inside_the_channel_band() -> TestResult {
             "174.000",
             "outside 216000000..260000000 Hz",
         ),
-        (Channel::UhfDv, "four", "decimal megahertz"),
+        (Channel::UhfDv, "four", "\"four\""),
     ] {
         let result = edit(report.clone(), channel, frequency).prepare(&snapshot);
         assert!(

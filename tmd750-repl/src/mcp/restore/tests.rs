@@ -1,11 +1,12 @@
 //! Restores planned from two backup reports: the pages and kept settings, the
 //! journal description and the endpoint gate.
 
-use std::fs::File;
 use std::path::Path;
 
-use kenwood_tmd750::SlotIndex;
+use kenwood_tmd750::file::D750Header;
 use kenwood_tmd750::memory::MenuFieldId;
+use kenwood_tmd750::types::{FirmwareIdentity, RadioModel, RadioType};
+use kenwood_tmd750::{Identity, Profile};
 
 use super::*;
 
@@ -37,20 +38,21 @@ fn backup(directory: &Path, name: &str, patches: &[(u32, u8)]) -> Result<PathBuf
         }
     }
     let path = directory.join(name);
-    serde_json::to_writer(File::create_new(&path)?, &document)?;
+    crate::mcp::snapshot::tests::write_new(&path, &document)?;
     Ok(path)
 }
 
-/// Where `name` is stored in slot 0, or globally, and the slot it reports.
+/// Where `name` is stored for PM Off, or for the whole radio, and the number of
+/// the profile that a report names.
 fn located(name: &str) -> Result<(u32, Option<u8>), TestError> {
     let descriptor = &MenuFieldId::from_name(name)
         .ok_or("a registry field")?
         .field()
         .descriptor;
-    let slot = (!descriptor.terms.is_empty()).then_some(SlotIndex::new(0)?);
+    let profile = descriptor.is_per_profile().then_some(Profile::PmOff);
     Ok((
-        descriptor.address(slot)?.as_u32(),
-        slot.map(SlotIndex::index),
+        descriptor.address(profile)?.as_u32(),
+        profile.map(Profile::index),
     ))
 }
 
@@ -127,11 +129,14 @@ fn d750(directory: &Path, radio_type: &str, patches: &[(u32, u8)]) -> Result<Pat
             *byte = *value;
         }
     }
-    let header = kenwood_tmd750::file::ConfigHeader::for_mcp_d750(
-        &kenwood_tmd750::types::RadioType::new(radio_type)?,
-    )?;
+    let identity = Identity {
+        model: RadioModel::TmD750,
+        firmware: FirmwareIdentity::new("1.02")?,
+        radio_type: RadioType::new(radio_type)?,
+    };
+    let header = D750Header::new(D750Layout::Program, &identity)?;
     let path = directory.join(format!("{radio_type}.d750"));
-    std::fs::write(&path, RadioConfig::new(header, image)?.to_bytes())?;
+    std::fs::write(&path, D750File::new(header, image)?.to_bytes())?;
     Ok(path)
 }
 
@@ -160,7 +165,7 @@ fn a_d750_file_restores_the_bytes_it_holds_for_the_radio_type() -> TestResult {
     }
     .prepare(&Snapshot::load(&current)?);
     assert!(
-        matches!(&other, Err(error) if error.to_string().contains("radio-type bytes")),
+        matches!(&other, Err(error) if error.to_string().contains("different radios")),
         "{:?}",
         other.err().map(|error| error.to_string())
     );

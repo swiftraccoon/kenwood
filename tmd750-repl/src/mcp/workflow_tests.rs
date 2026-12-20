@@ -2,14 +2,13 @@
 //! every open, write, close and drop.
 
 use super::*;
-use crate::capture;
 use std::collections::VecDeque;
 use std::error::Error as StdError;
 use std::sync::Mutex;
 
 use kenwood_tmd750::protocol::mcp::{ACK, Header};
 use kenwood_tmd750::transport::{DEFAULT_BAUD, KENWOOD_VID, TMD750_MAIN_PID, TMD750_PANEL_PID};
-use kenwood_tmd750::{Address, McpBackupReport, Page};
+use kenwood_tmd750::{Address, BackupExtra, McpBackupReport, Page, Region};
 use kenwood_transport::{MockTransport, TransportError};
 use reconnect::{VerificationOutcome, VerificationStage};
 
@@ -304,12 +303,14 @@ impl Harness {
     async fn run_backup(
         &mut self,
     ) -> Result<backup::WorkflowResult, Box<dyn StdError + Send + Sync>> {
-        self.run_backup_on(&endpoint()).await
+        self.run_backup_on(&endpoint(), backup::Scope::STANDARD)
+            .await
     }
 
     async fn run_backup_on(
         &mut self,
         selected: &SerialCandidate,
+        scope: backup::Scope,
     ) -> Result<backup::WorkflowResult, Box<dyn StdError + Send + Sync>> {
         let captures = self
             .captures
@@ -319,7 +320,7 @@ impl Harness {
             &mut self.backend,
             selected,
             DEFAULT_BAUD,
-            backup::Scope::Standard,
+            scope,
             captures.original,
             captures.post_exit,
             &self.cancelled,
@@ -387,13 +388,18 @@ impl Harness {
 }
 
 fn backup_script() -> MockTransport {
+    backup_script_with(&[])
+}
+
+/// The script of a backup that reads the pages of `extras` too.
+fn backup_script_with(extras: &[BackupExtra]) -> MockTransport {
     let mut mock = MockTransport::new();
     identity(&mut mock, b"FV 1.02\r");
     mock.expect(b"0M PROGRAM\r", b"0M\r");
-    for region in kenwood_tmd750::protocol::mcp::regions::menu_regions() {
-        for page in region.pages() {
-            read(&mut mock, page);
-        }
+    let standard = kenwood_tmd750::protocol::mcp::regions::menu_regions();
+    let standard = standard.into_iter().flat_map(Region::pages);
+    for page in standard.chain(extras.iter().flat_map(|extra| extra.pages())) {
+        read(&mut mock, page);
     }
     mock.expect(b"E", &[ACK]);
     mock
@@ -443,7 +449,9 @@ async fn backup_reads_complete_scope_then_retires_handle_before_fresh_cat() -> T
 async fn panel_endpoint_backup_enters_only_after_the_endpoint_settled() -> TestResult {
     let mut harness = Harness::new(backup_script(), fresh_script(b"FV 1.02\r"))?;
     harness.backend.last_snapshot = vec![panel_endpoint()];
-    let result = harness.run_backup_on(&panel_endpoint()).await?;
+    let result = harness
+        .run_backup_on(&panel_endpoint(), backup::Scope::STANDARD)
+        .await?;
     assert!(result.succeeded(), "{result:?}");
     let observed = observations(&harness.log)?;
     let opened = position(
@@ -632,22 +640,102 @@ async fn backup_silent_id_recovery_preserves_pages_and_roundtrips_the_production
     );
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("report.json");
-    let mut file = capture::create_private_file(&path)?;
-    write_report(&mut file, &report)?;
-    file.sync_all()?;
-    drop(file);
+    save_report(&path, &report)?;
     let original_bytes = std::fs::read(&path)?;
     let snapshot = snapshot::Snapshot::load(&path)?;
     assert_eq!(snapshot.identity().firmware.as_str(), "1.02");
     for region in kenwood_tmd750::protocol::mcp::regions::menu_regions() {
         for page in region.pages() {
             assert_eq!(
-                snapshot.captured_bytes(page.region())?,
+                snapshot.configuration().bytes(page.region())?,
                 vec![0x42; page.len()]
             );
         }
     }
     assert_eq!(std::fs::read(&path)?, original_bytes);
+    Ok(())
+}
+
+/// The scope of `mcp backup` with `flags`.
+fn scope(flags: &[&str]) -> Result<backup::Scope, Box<dyn StdError + Send + Sync>> {
+    let words = ["mcp", "backup"].iter().chain(flags);
+    let words: Vec<String> = words.map(|word| (*word).to_owned()).collect();
+    match parse(&words)? {
+        McpCommand::Backup(request) => Ok(request.scope()),
+        other => Err(format!("{other:?}").into()),
+    }
+}
+
+#[tokio::test]
+async fn a_backup_reads_and_reports_what_its_flags_ask_for() -> TestResult {
+    let (positions, pictures) = (BackupExtra::PositionMemory, BackupExtra::StartupPictures);
+    for (flags, extras, label) in [
+        (
+            &["--position-memory"][..],
+            &[positions][..],
+            "standard_configuration_and_position_memory_without_startup_screen",
+        ),
+        (
+            &["--startup-pictures"],
+            &[pictures],
+            "standard_configuration_and_startup_pictures",
+        ),
+        (
+            &["--startup-pictures", "--position-memory"],
+            &[positions, pictures],
+            "standard_configuration_position_memory_and_startup_pictures",
+        ),
+    ] {
+        let script = backup_script_with(extras);
+        let mut harness = Harness::new(script, fresh_script(b"FV 1.02\r"))?;
+        let result = harness.run_backup_on(&endpoint(), scope(flags)?).await?;
+        assert!(result.succeeded(), "{flags:?}");
+        let report = backup::ArtifactReport::new(
+            &endpoint(),
+            DEFAULT_BAUD,
+            "2026-12-22T00:00:00Z".to_owned(),
+            "2026-12-22T00:01:00Z".to_owned(),
+            result,
+            None,
+        );
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("report.json");
+        save_report(&path, &report)?;
+        let document: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert_eq!(
+            (document.get("format_version"), document.get("scope")),
+            (
+                Some(&serde_json::json!(4)),
+                Some(&serde_json::json!(format!(
+                    "{label}; unread gaps are absent, not zero-filled"
+                )))
+            )
+        );
+        let snapshot = snapshot::Snapshot::load(&path)?;
+        for (extra, key) in [
+            (positions, "/backup/position_memory"),
+            (pictures, "/backup/startup_pictures"),
+        ] {
+            let asked_for = extras.contains(&extra);
+            assert_eq!(document.pointer(key).is_some(), asked_for, "{key}");
+            for page in extra.pages() {
+                let covered = snapshot.configuration().covers(page.region());
+                assert_eq!(covered, asked_for, "{page:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_backup_without_the_pages_its_flags_ask_for_has_not_succeeded() -> TestResult {
+    let mut harness = Harness::new(backup_script(), fresh_script(b"FV 1.02\r"))?;
+    let mut result = harness.run_backup().await?;
+    assert!(result.succeeded(), "the standard configuration is complete");
+    for flag in ["--position-memory", "--startup-pictures"] {
+        result.scope = scope(&[flag])?;
+        assert!(!result.succeeded(), "{flag}");
+    }
     Ok(())
 }
 
@@ -861,7 +949,7 @@ async fn malformed_second_fragment_preserves_first_and_never_exits_or_reconnects
     assert!(matches!(
         probe.outcome,
         McpProbeOutcome::Failed {
-            stage: McpProbeStage::SlotRead,
+            stage: McpProbeStage::ProfileRead,
             ..
         }
     ));

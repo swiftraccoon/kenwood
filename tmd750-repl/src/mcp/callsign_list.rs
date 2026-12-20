@@ -1,34 +1,33 @@
-//! The D-STAR callsign list: an offline listing and preview, and one write
-//! of the edited list over one MCP session.
+//! `mcp callsign-list`: the D-STAR callsign list.
 //!
-//! An edit starts from the backup's list in display order: `--remove` drops
-//! the entries at the given positions and `--add` appends entries. The
-//! result is stored compact from slot 0 through the shared page workflow,
-//! which compares each whole page before its write, so a list changed on the
-//! radio since the backup stops the run before any write.
+//! A change takes the list of the backup in the order that the radio shows,
+//! removes entries, adds others at the end, and stores the result from slot 0
+//! on without gaps.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
+use cli_console::aprintln;
+use kenwood_tmd750::PageReplacement;
 use kenwood_tmd750::memory::StoredText;
-use kenwood_tmd750::memory::callsign_list::{
-    CALLSIGN_ENTRY_SIZE, CALLSIGN_LIST_ADDRESS, CALLSIGN_LIST_CAPACITY, CALLSIGN_LIST_ENDS_ADDRESS,
-    CallsignEntry, CallsignList,
-};
+use kenwood_tmd750::memory::callsign_list::{CALLSIGN_LIST_CAPACITY, CallsignEntry, CallsignList};
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::types::{PAGE_SIZE_U32, StoredCallsign};
-use kenwood_tmd750::{PageReplacement, Region};
+use kenwood_tmd750::types::StoredCallsign;
 use serde_json::{Map, Value, json};
 
 use super::page_apply::{self, PagePlan, PlanKind};
 use super::snapshot::Snapshot;
-use crate::{AppResult, CommandError, output};
+use crate::{AppResult, CommandError};
 
 #[cfg(test)]
 mod tests;
 
-/// Callsign-list subcommand: an offline listing or preview, or one guarded
-/// live write.
+/// List the D-STAR callsign list, add and remove entries.
+///
+/// The list holds up to 300 entries. In a name or memo, a letter such as ę
+/// takes the room of two. `mcp export callsign-list` writes the list as a file
+/// for the radio's microSD card.
 #[derive(Debug, Parser)]
 pub(crate) struct CallsignListRequest {
     #[command(subcommand)]
@@ -37,34 +36,34 @@ pub(crate) struct CallsignListRequest {
 
 #[derive(Debug, Subcommand)]
 enum CallsignListCommand {
-    /// Print the backup's entries in display order; never writes.
+    /// Print the entries of a backup.
     List(ListRequest),
-    /// Show the edited list and the pages it changes; never writes.
+    /// Show the list after the changes, without a radio.
     Preview(EditRequest),
-    /// Write the edited list in one session, comparing and reading back each
-    /// page.
+    /// Change the list of the radio.
+    #[command(after_help = super::WRITE_HELP)]
     Apply(ApplyRequest),
 }
 
 #[derive(Debug, Args)]
 struct ListRequest {
-    /// Successful standard configuration-backup report.json.
+    /// The `report.json` of a backup.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
 }
 
 #[derive(Debug, Args)]
+#[command(next_line_help = true)]
 struct EditRequest {
-    /// Successful standard configuration-backup report.json.
+    /// The `report.json` of a backup; `apply` needs a new one.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// Remove the entry at display POSITION, counted from 1 as `list` numbers
-    /// them; repeatable.
+    /// Remove the entry with this number in `list`; repeatable. The numbers are
+    /// those of the backup, however many entries are removed.
     #[arg(long = "remove", value_name = "POSITION", action = clap::ArgAction::Append)]
     remove: Vec<usize>,
-    /// Append an entry: NAME of at most sixteen stored bytes, CALLSIGN of at
-    /// most eight graphic ASCII bytes or spaces, MEMO of at most 32 stored
-    /// bytes ("" for none); repeatable.
+    /// Add an entry at the end; repeatable. NAME has at most 16 characters,
+    /// CALLSIGN 8 and MEMO 32; "" is no memo.
     #[arg(
         long = "add",
         num_args = 3,
@@ -80,51 +79,25 @@ struct EditRequest {
 pub(super) struct ApplyRequest {
     #[command(flatten)]
     edit: EditRequest,
-    /// Required. The list stays on the radio; nothing is rolled back.
+    /// Confirm that the radio is to be written; required.
     #[arg(long, required = true)]
     apply: bool,
-    /// New private capture directory; existing directories are never overwritten.
+    /// New directory for the report and the transcripts [default: a new one below
+    /// ./captures].
     #[arg(long, value_name = "NEW_DIR")]
     output: Option<PathBuf>,
 }
 
-/// A planned edit: the list before and after, and the pages that change.
+/// A change, worked out from a backup.
 struct Prepared {
     before: CallsignList,
     after: CallsignList,
     replacements: Vec<PageReplacement>,
 }
 
-/// The image span of the list's slots.
-fn table() -> AppResult<Region> {
-    let length = u32::from(CALLSIGN_LIST_CAPACITY) * u32::try_from(CALLSIGN_ENTRY_SIZE)?;
-    Ok(Region::new(
-        CALLSIGN_LIST_ADDRESS,
-        CALLSIGN_LIST_ADDRESS + length,
-    )?)
-}
-
-/// The image span of the page holding the list's ends.
-fn ends_page() -> AppResult<Region> {
-    let start = CALLSIGN_LIST_ENDS_ADDRESS - CALLSIGN_LIST_ENDS_ADDRESS % PAGE_SIZE_U32;
-    Ok(Region::new(start, start + PAGE_SIZE_U32)?)
-}
-
-/// The list decoded from a backup that captured its slots and ends.
-pub(super) fn captured(
-    snapshot: &Snapshot,
-) -> AppResult<(CallsignList, &kenwood_tmd750::MemoryImage)> {
-    let _table = snapshot.image_covering(table()?)?;
-    let image = snapshot.image_covering(ends_page()?)?;
-    Ok((CallsignList::read(image)?, image))
-}
-
 impl EditRequest {
-    /// Plan the edit against the backup, before any capture or radio work.
-    ///
-    /// Returns an error when no edit is given, a position is outside the list
-    /// or repeated, an entry's text is invalid, or the list would exceed its
-    /// slots.
+    /// Work out the change. Fails without one, for a number that the list does not
+    /// have or that is given twice, and for a text or a list that is too long.
     fn prepare(&self, snapshot: &Snapshot) -> AppResult<Prepared> {
         if self.remove.is_empty() && self.add.is_empty() {
             return Err(CommandError(
@@ -132,41 +105,38 @@ impl EditRequest {
             )
             .into());
         }
-        let (before, image) = captured(snapshot)?;
-        let mut kept: Vec<Option<CallsignEntry>> = before
-            .iter()
-            .map(|(_, entry)| Some(entry.clone()))
-            .collect();
+        let before = CallsignList::read(snapshot.configuration())?;
+        let mut removed = BTreeSet::new();
         for &position in &self.remove {
-            let entry = position
-                .checked_sub(1)
-                .and_then(|index| kept.get_mut(index))
-                .ok_or_else(|| {
-                    CommandError(format!(
-                        "position {position} is not in the backup's list of {} entries",
-                        before.len()
-                    ))
-                })?;
-            if entry.take().is_none() {
+            if !(1..=before.len()).contains(&position) {
+                return Err(CommandError(format!(
+                    "position {position} is not in the backup's list of {} entries",
+                    before.len()
+                ))
+                .into());
+            }
+            if !removed.insert(position) {
                 return Err(
                     CommandError(format!("position {position} is removed more than once")).into(),
                 );
             }
         }
-        let mut entries: Vec<CallsignEntry> = kept.into_iter().flatten().collect();
+        let mut after = before.clone();
+        // From the end, so that the positions before it stay as they are.
+        for position in removed.into_iter().rev() {
+            let _entry = after.remove(position - 1)?;
+        }
         for [name, callsign, memo] in self.add.as_chunks::<3>().0 {
-            entries.push(CallsignEntry::new(
+            after.push(CallsignEntry::new(
                 StoredText::new(name)?,
                 StoredCallsign::new(callsign)?,
                 StoredText::new(memo)?,
-            )?);
+            )?)?;
         }
-        let after = CallsignList::from_entries(entries)?;
-        let replacements = after.page_replacements(image)?;
         Ok(Prepared {
+            replacements: snapshot.replacements(|memory| after.store(memory))?,
             before,
             after,
-            replacements,
         })
     }
 }
@@ -236,8 +206,8 @@ async fn run_apply(
 }
 
 fn print_list(request: &ListRequest) -> AppResult<()> {
-    let (list, _image) = captured(&Snapshot::load(&request.backup)?)?;
-    print_entries("Backup", &list);
+    let snapshot = Snapshot::load(&request.backup)?;
+    print_entries("Backup", &CallsignList::read(snapshot.configuration())?);
     Ok(())
 }
 
@@ -245,39 +215,39 @@ fn preview(edit: &EditRequest) -> AppResult<()> {
     let prepared = edit.prepare(&Snapshot::load(&edit.backup)?)?;
     print_entries("After", &prepared.after);
     print_pages(&prepared);
-    output::line(format_args!(
+    aprintln!(
         "Preview only; mcp callsign-list apply --apply writes {} pages.",
         prepared.replacements.len()
-    ));
+    );
     Ok(())
 }
 
 fn print_entries(heading: &str, list: &CallsignList) {
-    output::line(format_args!(
+    aprintln!(
         "{heading}: {} of {CALLSIGN_LIST_CAPACITY} entries.",
         list.len()
-    ));
+    );
     for (position, (slot, entry)) in (1..).zip(list.iter()) {
-        output::line(format_args!(
+        aprintln!(
             "{position:>3}. {:?} {:?} memo {:?} (slot {}).",
             entry.name().to_string(),
             entry.callsign().text(),
             entry.memo().to_string(),
             slot.index()
-        ));
+        );
     }
 }
 
 fn print_pages(prepared: &Prepared) {
     for replacement in &prepared.replacements {
-        output::line(format_args!(
+        aprintln!(
             "Page {:#07X} changes.",
             replacement.page().address().as_u32()
-        ));
+        );
     }
 }
 
-/// The journal description of a plan: the list before and after.
+/// The change in the journal: the list before and after.
 fn description(prepared: &Prepared) -> Map<String, Value> {
     let entries = |list: &CallsignList| -> Value {
         list.iter()

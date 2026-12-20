@@ -1,27 +1,25 @@
-//! Memory group names: an offline listing and preview, and one write of the
-//! changed name-table pages over one MCP session.
-//!
-//! The pages are planned against the source backup and written through the
-//! shared page workflow, which compares each whole page before its write and
-//! reads it back.
+//! `mcp group-names`: the names of the 30 groups of memory channels.
 
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
-use kenwood_tmd750::memory::{ChannelAccess, ChannelNameText, GroupNamePlan, MemoryGroup};
+use cli_console::aprintln;
+use kenwood_tmd750::memory::{ChannelNameText, MemoryGroup};
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::{PageReplacement, Region};
+use kenwood_tmd750::{Channels, PageReplacement};
 use serde_json::{Map, Value, json};
 
 use super::page_apply::{self, PagePlan, PlanKind};
 use super::snapshot::Snapshot;
-use crate::{AppResult, CommandError, output};
+use crate::{AppResult, CommandError};
 
 #[cfg(test)]
 mod tests;
 
-/// Group-name subcommand: an offline listing or preview, or one guarded live
-/// write.
+/// List and change the names of the memory groups.
+///
+/// A radio with the factory names has GRP-0 to GRP-29. `mcp channel-groups`
+/// puts a channel into a group.
 #[derive(Debug, Parser)]
 pub(crate) struct GroupNamesRequest {
     #[command(subcommand)]
@@ -30,28 +28,30 @@ pub(crate) struct GroupNamesRequest {
 
 #[derive(Debug, Subcommand)]
 enum GroupNamesCommand {
-    /// Print the backup's group names and the weather group's name; never
-    /// writes.
+    /// Print the names in a backup, that of the weather channels, too.
     List(ListRequest),
-    /// Show the names a set of edits changes; never writes.
+    /// Show the names before and after the change, without a radio.
     Preview(NamesSelection),
-    /// Write the names in one session, comparing and reading back each page.
+    /// Change the names of the radio.
+    #[command(after_help = super::WRITE_HELP)]
     Apply(ApplyRequest),
 }
 
 #[derive(Debug, Args)]
 struct ListRequest {
-    /// Successful standard configuration-backup report.json.
+    /// The `report.json` of a backup.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
 }
 
 #[derive(Debug, Args)]
+#[command(next_line_help = true)]
 struct NamesSelection {
-    /// Successful standard configuration-backup report.json.
+    /// The `report.json` of a backup; `apply` needs a new one.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// Name GROUP (0 to 29) NAME, 1 to 16 printable ASCII bytes; repeatable.
+    /// Name a group, 0 to 29; repeatable. NAME has 1 to 16 letters, digits, signs
+    /// and spaces of ASCII.
     #[arg(
         long = "set",
         num_args = 2,
@@ -67,15 +67,16 @@ struct NamesSelection {
 pub(super) struct ApplyRequest {
     #[command(flatten)]
     names: NamesSelection,
-    /// Required. The names stay on the radio; nothing is rolled back.
+    /// Confirm that the radio is to be written; required.
     #[arg(long, required = true)]
     apply: bool,
-    /// New private capture directory; existing directories are never overwritten.
+    /// New directory for the report and the transcripts [default: a new one below
+    /// ./captures].
     #[arg(long, value_name = "NEW_DIR")]
     output: Option<PathBuf>,
 }
 
-/// One group's name before and after the edit.
+/// A group with its name before and after.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Change {
     group: MemoryGroup,
@@ -83,29 +84,18 @@ struct Change {
     after: String,
 }
 
-/// A planned set of names: each group's change and the pages that change.
+/// A change, worked out from a backup.
 struct Prepared {
     changes: Vec<Change>,
     replacements: Vec<PageReplacement>,
 }
 
-/// The names decoded from a backup that captured every group name.
-fn captured(snapshot: &Snapshot) -> AppResult<&kenwood_tmd750::MemoryImage> {
-    let start = u32::try_from(MemoryGroup::new(0)?.name_address())?;
-    let end = u32::try_from(ChannelAccess::REQUIRED_LENGTH)?;
-    snapshot.image_covering(Region::new(start, end)?)
-}
-
 impl NamesSelection {
-    /// Plan the names against the backup, before any capture or radio work.
-    ///
-    /// Returns an error when no group is given, a group or name is invalid,
-    /// or a group appears twice.
+    /// Work out the change. Fails without one, for a group or a name that cannot
+    /// be, and for a group that is given twice.
     fn prepare(&self, snapshot: &Snapshot) -> AppResult<Prepared> {
-        let image = captured(snapshot)?;
-        let access = ChannelAccess::from_memory_image(image);
-        let mut names = Vec::new();
-        let mut changes = Vec::new();
+        let mut channels = Channels::read(snapshot.configuration())?;
+        let mut changes: Vec<Change> = Vec::new();
         for [group, name] in self.set.as_chunks::<2>().0 {
             let group = group
                 .parse()
@@ -113,20 +103,23 @@ impl NamesSelection {
                 .and_then(|index| {
                     MemoryGroup::new(index).map_err(|error| CommandError(error.to_string()))
                 })?;
-            names.push((group, ChannelNameText::new(name)?));
+            if changes.iter().any(|change| change.group == group) {
+                return Err(CommandError(format!("{group} is named more than once")).into());
+            }
+            let before = channels.group_name(group).text();
+            channels.set_group_name(group, &ChannelNameText::new(name)?);
             changes.push(Change {
                 group,
-                before: access.group_name(group).text(),
+                before,
                 after: name.clone(),
             });
         }
-        if names.is_empty() {
+        if changes.is_empty() {
             return Err(CommandError("give at least one --set GROUP NAME".to_owned()).into());
         }
-        let replacements = GroupNamePlan::new(names)?.page_replacements(image)?;
         Ok(Prepared {
             changes,
-            replacements,
+            replacements: snapshot.replacements(|memory| channels.store(memory))?,
         })
     }
 }
@@ -196,14 +189,11 @@ async fn run_apply(
 
 fn print_list(request: &ListRequest) -> AppResult<()> {
     let snapshot = Snapshot::load(&request.backup)?;
-    let access = ChannelAccess::from_memory_image(captured(&snapshot)?);
-    for (group, name) in access.group_names() {
-        output::line(format_args!("Group {}: {:?}", group.index(), name.text()));
+    let channels = Channels::read(snapshot.configuration())?;
+    for (group, name) in channels.group_names() {
+        aprintln!("Group {}: {:?}", group.index(), name.text());
     }
-    output::line(format_args!(
-        "Weather group: {:?}",
-        access.weather_group_name().text()
-    ));
+    aprintln!("Weather group: {:?}", channels.weather_group_name().text());
     Ok(())
 }
 
@@ -211,35 +201,33 @@ fn preview(names: &NamesSelection) -> AppResult<()> {
     let prepared = names.prepare(&Snapshot::load(&names.backup)?)?;
     print_changes(&prepared);
     if prepared.replacements.is_empty() {
-        output::line(format_args!(
-            "The backup already holds these names; apply would write nothing."
-        ));
+        aprintln!("The backup already holds these names; apply would write nothing.");
     } else {
         let pages: Vec<String> = prepared
             .replacements
             .iter()
             .map(|replacement| format!("{:#07X}", replacement.page().address().as_u32()))
             .collect();
-        output::line(format_args!(
+        aprintln!(
             "Preview only; mcp group-names apply --apply writes pages {}.",
             pages.join(", ")
-        ));
+        );
     }
     Ok(())
 }
 
 fn print_changes(prepared: &Prepared) {
     for change in &prepared.changes {
-        output::line(format_args!(
+        aprintln!(
             "Group {}: {:?} -> {:?}",
             change.group.index(),
             change.before,
             change.after
-        ));
+        );
     }
 }
 
-/// The journal description of an edit: each group's name before and after.
+/// The change in the journal: each group with its name before and after.
 fn description(prepared: &Prepared) -> Map<String, Value> {
     let changes: Vec<Value> = prepared
         .changes

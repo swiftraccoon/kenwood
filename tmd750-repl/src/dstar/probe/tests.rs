@@ -702,8 +702,7 @@ async fn report_is_serializable_and_publication_failure_is_not_success() -> Test
     assert!(report.succeeded());
     let root = tempfile::tempdir()?;
     let path = root.path().join("report.json");
-    let mut writable = crate::capture::create_private_file(&path)?;
-    publish_report(&mut writable, &report)?;
+    save_report(&path, &report)?;
     let value: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     assert_eq!(value.get("operation"), Some(&Value::from("dstar_probe")));
     assert_eq!(
@@ -711,7 +710,10 @@ async fn report_is_serializable_and_publication_failure_is_not_success() -> Test
         Some(&Value::from(30_000_000))
     );
     let original = std::fs::read(&path)?;
-    assert!(publish_report(&mut File::open(&path)?, &report).is_err());
+    assert!(
+        save_report(&path, &report).is_err(),
+        "a report that exists is never overwritten"
+    );
     assert_eq!(std::fs::read(&path)?, original);
     report.signal_error = Some(Failure::from_error(&io::Error::other("signal failure")));
     assert!(!report.succeeded());

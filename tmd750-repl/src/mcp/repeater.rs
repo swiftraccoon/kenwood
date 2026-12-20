@@ -1,35 +1,34 @@
-//! The D-STAR repeater and hotspot lists of a backup: offline listing and
-//! preview, and one in-place record edit over one MCP session.
-//!
-//! `list` and `preview` read a completed backup report only; `set` writes the
-//! edited record's page through the shared page workflow, which compares the
-//! whole page before the write and reads it back.
+//! `mcp repeater`: the D-STAR repeater and hotspot lists. [`voice`] has the
+//! voice codes of the countries and groups.
 
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use cli_console::aprintln;
+use kenwood_tmd750::PageReplacement;
 use kenwood_tmd750::memory::StoredText;
 use kenwood_tmd750::memory::repeater_list::{
-    GroupIndex, REPEATER_GROUP_NAMES_ADDRESS, RepeaterFrequency, RepeaterList, RepeaterListKind,
-    RepeaterNames, RepeaterRecord, RepeaterShift, RepeaterSlot,
+    RepeaterFrequency, RepeaterList, RepeaterListKind, RepeaterNames, RepeaterRecord,
+    RepeaterShift, RepeaterSlot,
 };
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::types::StoredCallsign;
-use kenwood_tmd750::{PageReplacement, Region};
 use serde_json::{Map, Value, json};
 
 use super::page_apply::{self, PagePlan, PlanKind};
 use super::snapshot::Snapshot;
-use crate::{AppResult, CommandError, output};
+use crate::{AppResult, CommandError};
 
 #[cfg(test)]
 mod tests;
 mod voice;
 
-/// First byte of the repeater list's records.
-const TABLES_START: u32 = 0x2_A000;
-
-/// Repeater subcommand: offline listing and preview, or one in-place edit.
+/// List the D-STAR repeater and hotspot lists, change a record.
+///
+/// The repeater list holds up to 1500 records, the hotspot list 30. A record
+/// can be changed, not added or removed. In a name, a letter such as ę takes
+/// the room of two. `mcp export repeater-list` and `hotspot-list` write the
+/// lists as files for the radio's microSD card.
 #[derive(Debug, Parser)]
 pub(crate) struct RepeaterRequest {
     #[command(subcommand)]
@@ -38,59 +37,61 @@ pub(crate) struct RepeaterRequest {
 
 #[derive(Debug, Subcommand)]
 enum RepeaterCommand {
-    /// List a backup's repeater or hotspot list in the radio's order.
+    /// Print a list in the order of the radio.
     List(ListRequest),
-    /// Show one record before and after an edit; never writes.
+    /// Show the record before and after the change, without a radio.
     Preview(EditRequest),
-    /// Edit one stored record in place, comparing and reading back its page.
+    /// Change a record of the radio.
+    #[command(after_help = super::WRITE_HELP)]
     Set(SetRequest),
-    /// List the country and group names with their voice codes; never
-    /// writes.
+    /// Print the names and voice codes of the countries and groups.
     Names(voice::NamesRequest),
-    /// Preview or write one country or group voice code.
+    /// Change the voice code of a country or a group.
     Voice(voice::VoiceRequest),
 }
 
 #[derive(Debug, Args)]
 struct ListRequest {
-    /// Successful standard configuration-backup report.json.
+    /// The `report.json` of a backup.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// The hotspot list instead of the repeater list.
+    /// Print the hotspot list instead of the repeater list.
     #[arg(long)]
     hotspots: bool,
 }
 
 #[derive(Debug, Args)]
+#[command(next_line_help = true)]
 struct EditRequest {
-    /// Successful standard configuration-backup report.json.
+    /// The `report.json` of a backup; `set` needs a new one.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// Edit the hotspot list instead of the repeater list.
+    /// Change the hotspot list instead of the repeater list.
     #[arg(long)]
     hotspots: bool,
-    /// Slot number of a stored record, as `mcp repeater list` prints it.
+    /// The number of the record in `mcp repeater list`.
     #[arg(long, value_name = "SLOT")]
     slot: u16,
-    /// Output frequency in MHz.
+    /// The frequency on which the repeater transmits, in MHz.
     #[arg(long, value_name = "MHZ")]
     frequency: Option<String>,
-    /// Input offset in MHz.
+    /// How far its receive frequency is from that, in MHz.
     #[arg(long, value_name = "MHZ")]
     offset: Option<String>,
-    /// Direction of the input from the output.
+    /// Whether it receives below (`minus`) or above (`plus`) it.
     #[arg(long, value_enum)]
     shift: Option<Shift>,
-    /// Name, at most 16 stored bytes.
+    /// The name, at most 16 characters.
     #[arg(long, allow_hyphen_values = true)]
     name: Option<String>,
-    /// Sub-name, at most 16 stored bytes.
+    /// The second name, at most 16 characters.
     #[arg(long, allow_hyphen_values = true)]
     sub_name: Option<String>,
-    /// Repeater callsign with its module letter, at most eight characters.
+    /// The callsign of the repeater (RPT1), such as "N0CALL B", at most 8
+    /// characters.
     #[arg(long)]
     callsign: Option<String>,
-    /// Gateway callsign, at most eight characters; empty for none.
+    /// The callsign of its gateway (RPT2), such as "N0CALL G"; "" for none.
     #[arg(long)]
     gateway: Option<String>,
 }
@@ -100,34 +101,29 @@ struct EditRequest {
 pub(super) struct SetRequest {
     #[command(flatten)]
     edit: EditRequest,
-    /// Required. The edited record stays on the radio; nothing is rolled back.
+    /// Confirm that the radio is to be written; required.
     #[arg(long, required = true)]
     apply: bool,
-    /// New private capture directory; existing directories are never overwritten.
+    /// New directory for the report and the transcripts [default: a new one below
+    /// ./captures].
     #[arg(long, value_name = "NEW_DIR")]
     output: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Shift {
-    /// The input is below the output.
+    /// It receives below.
     Minus,
-    /// The input is above the output.
+    /// It receives above.
     Plus,
 }
 
-/// One planned edit: the slot, the record before and after, and the page.
+/// A change, worked out from a backup.
 struct Prepared {
     slot: RepeaterSlot,
     before: RepeaterRecord,
     after: RepeaterRecord,
-    replacement: PageReplacement,
-}
-
-/// The image span both lists and the name tables occupy.
-fn tables() -> AppResult<Region> {
-    let end = REPEATER_GROUP_NAMES_ADDRESS + u32::from(GroupIndex::COUNT) * 16;
-    Ok(Region::new(TABLES_START, end)?)
+    replacement: Option<PageReplacement>,
 }
 
 const fn kind(hotspots: bool) -> RepeaterListKind {
@@ -139,10 +135,8 @@ const fn kind(hotspots: bool) -> RepeaterListKind {
 }
 
 impl EditRequest {
-    /// Plan the edit against the backup, before any capture or radio work.
-    ///
-    /// Returns an error when no field is given, the slot holds no record, or
-    /// a value has no stored form.
+    /// Work out the change. Fails without one, for a number without a record, and
+    /// for a value that cannot be stored.
     fn prepare(&self, snapshot: &Snapshot) -> AppResult<Prepared> {
         if self.frequency.is_none()
             && self.offset.is_none()
@@ -158,45 +152,45 @@ impl EditRequest {
             .into());
         }
         let kind = kind(self.hotspots);
-        let image = snapshot.image_covering(tables()?)?;
         let slot = RepeaterSlot::new(kind, self.slot)?;
-        let list = RepeaterList::read(image, kind)?;
-        let before = list.get(slot).cloned().ok_or_else(|| {
+        let mut list = RepeaterList::read(snapshot.configuration(), kind)?;
+        let record = list.get_mut(slot).ok_or_else(|| {
             CommandError(format!(
                 "{slot} holds no record; list the stored slots with mcp repeater list"
             ))
         })?;
-        let mut after = before.clone();
+        let before = record.clone();
         if let Some(text) = &self.frequency {
-            after.set_frequency(RepeaterFrequency::from_mhz_str(text)?);
+            record.set_frequency(RepeaterFrequency::from_mhz_str(text)?);
         }
         if let Some(text) = &self.offset {
-            after.set_offset(RepeaterFrequency::from_mhz_str(text)?);
+            record.set_offset(RepeaterFrequency::from_mhz_str(text)?);
         }
         if let Some(shift) = self.shift {
-            after.set_shift(match shift {
+            record.set_shift(match shift {
                 Shift::Minus => RepeaterShift::Minus,
                 Shift::Plus => RepeaterShift::Plus,
             });
         }
         if let Some(text) = &self.name {
-            after.set_name(StoredText::new(text)?);
+            record.set_name(StoredText::new(text)?);
         }
         if let Some(text) = &self.sub_name {
-            after.set_sub_name(StoredText::new(text)?);
+            record.set_sub_name(StoredText::new(text)?);
         }
         if let Some(text) = &self.callsign {
-            after.set_callsign(StoredCallsign::new(text)?)?;
+            record.set_callsign(StoredCallsign::new(text)?)?;
         }
         if let Some(text) = &self.gateway {
-            after.set_gateway(StoredCallsign::new(text)?)?;
+            record.set_gateway(StoredCallsign::new(text)?)?;
         }
-        let replacement = after.page_replacement(image, slot)?;
+        let after = record.clone();
+        let replacements = snapshot.replacements(|memory| list.store(memory))?;
         Ok(Prepared {
             slot,
             before,
             after,
-            replacement,
+            replacement: replacements.into_iter().next(),
         })
     }
 }
@@ -249,10 +243,16 @@ async fn run_set(
     let snapshot = Snapshot::load_for_usb_write(&request.edit.backup)?;
     let prepared = request.edit.prepare(&snapshot)?;
     print_edit(&prepared);
+    let Some(replacement) = &prepared.replacement else {
+        return Err(CommandError(
+            "the backup already holds this record; nothing was opened".to_owned(),
+        )
+        .into());
+    };
     let plan = PagePlan::pages(
         PlanKind::Repeater,
         snapshot.identity(),
-        std::slice::from_ref(&prepared.replacement),
+        std::slice::from_ref(replacement),
         description(&prepared),
     );
     page_apply::run_usb(
@@ -269,24 +269,23 @@ fn preview(edit: &EditRequest) -> AppResult<()> {
     let snapshot = Snapshot::load(&edit.backup)?;
     let prepared = edit.prepare(&snapshot)?;
     print_edit(&prepared);
-    output::line(format_args!(
-        "Preview only; mcp repeater set --apply writes page {:#07X}.",
-        prepared.replacement.page().address().as_u32()
-    ));
+    if let Some(replacement) = &prepared.replacement {
+        aprintln!(
+            "Preview only; mcp repeater set --apply writes page {:#07X}.",
+            replacement.page().address().as_u32()
+        );
+    } else {
+        aprintln!("The backup already holds this record; set would write nothing.");
+    }
     Ok(())
 }
 
 fn print_list(request: &ListRequest) -> AppResult<()> {
     let snapshot = Snapshot::load(&request.backup)?;
-    let image = snapshot.image_covering(tables()?)?;
     let kind = kind(request.hotspots);
-    let list = RepeaterList::read(image, kind)?;
-    let names = RepeaterNames::read(image)?;
-    output::line(format_args!(
-        "{} {kind} records of {}.",
-        list.len(),
-        kind.capacity()
-    ));
+    let list = RepeaterList::read(snapshot.configuration(), kind)?;
+    let names = RepeaterNames::read(snapshot.configuration())?;
+    aprintln!("{} {kind} records of {}.", list.len(), kind.capacity());
     for (slot, record) in &list {
         let place = [
             record.region().map(|index| names.region(index).to_string()),
@@ -297,16 +296,12 @@ fn print_list(request: &ListRequest) -> AppResult<()> {
         ]
         .map(Option::unwrap_or_default)
         .join(" / ");
-        output::line(format_args!(
-            "{:>4}  {}  [{place}]",
-            slot.index(),
-            summary(record)
-        ));
+        aprintln!("{:>4}  {}  [{place}]", slot.index(), summary(record));
     }
     Ok(())
 }
 
-/// One line describing a record's text and radio fields.
+/// A record in one line.
 fn summary(record: &RepeaterRecord) -> String {
     let position = record.position();
     format!(
@@ -325,19 +320,11 @@ fn summary(record: &RepeaterRecord) -> String {
 }
 
 fn print_edit(prepared: &Prepared) {
-    output::line(format_args!(
-        "{} before: {}",
-        prepared.slot,
-        summary(&prepared.before)
-    ));
-    output::line(format_args!(
-        "{} after:  {}",
-        prepared.slot,
-        summary(&prepared.after)
-    ));
+    aprintln!("{} before: {}", prepared.slot, summary(&prepared.before));
+    aprintln!("{} after:  {}", prepared.slot, summary(&prepared.after));
 }
 
-/// The journal description of an edit: the slot and both records' fields.
+/// The change in the journal: the number and the record before and after.
 fn description(prepared: &Prepared) -> Map<String, Value> {
     let fields = |record: &RepeaterRecord| {
         json!({

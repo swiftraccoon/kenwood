@@ -1,24 +1,25 @@
-//! Decodes a completed configuration backup report into a memory image.
+//! Reads the report of a backup.
 //!
-//! Only the regions the report actually captured are readable; the remaining
-//! bytes of the dense image are padding and are never returned as field data.
+//! Only a complete backup is accepted: every page is there and in order, the
+//! transcripts are complete, and the radio answered after the session. A byte
+//! that was not read is never returned.
 
 use std::fs::{File, Metadata};
 use std::io::Read;
 use std::path::Path;
 
-use kenwood_tmd750::memory::{Configuration, FieldDescriptor, StandardConfiguration};
 use kenwood_tmd750::protocol::mcp::regions;
 use kenwood_tmd750::radio::readiness::MAXIMUM_OPEN_ATTEMPTS;
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::transport::reenumeration::{Reenumeration, select_pinned};
 use kenwood_tmd750::{
-    Address, FirmwareIdentity, Identity, MemoryImage, MenuFieldSnapshot, Page, RadioModel,
-    RadioType, Region, SlotIndex,
+    Address, Configuration, FirmwareIdentity, Identity, Page, PageReplacement, Profile, RadioModel,
+    RadioType, Region,
 };
 use kenwood_transport::bluetooth::{BluetoothAddress, RfcommChannel};
 use serde::Deserialize;
 
+use super::backup::REPORT_FORMAT;
 use super::{IdentityEvidence, SegmentEvidence};
 use crate::{AppResult, CommandError};
 
@@ -54,7 +55,7 @@ impl std::fmt::Display for DecodeStage {
         formatter.write_str(match self {
             Self::Header => "malformed JSON or transport header",
             Self::Native => "native backup is incomplete or malformed",
-            Self::Usb => "untagged report requires USB format-3/4 records",
+            Self::Usb => "USB backup is incomplete or malformed",
         })
     }
 }
@@ -80,7 +81,7 @@ enum BackupOutcome {
 #[derive(Debug, Deserialize)]
 struct Transcript {
     complete: bool,
-    // The unit type requires an explicit JSON null; a missing field is rejected.
+    // The unit type accepts null only and refuses a report without the field.
     #[serde(rename = "error")]
     _error: (),
 }
@@ -118,7 +119,7 @@ struct Attempt {
     close: SuccessfulOperation,
 }
 
-/// Deserialize a field that may be JSON null but must be present.
+/// A field that can be null but must be there.
 fn required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -142,11 +143,8 @@ struct Enumeration {
     candidates: Vec<Endpoint>,
 }
 
-/// Replay the recorded enumeration snapshots through `classify`.
-///
-/// Makes no host observation. Every snapshot but the last must classify as
-/// `AwaitingEndpoint`, the last as `Ready`, and elapsed times must not
-/// decrease.
+/// Whether the recorded lists of ports fit: the port is missing in each but the
+/// last, and the times do not decrease.
 fn validate_enumerations(
     enumerations: &[Enumeration],
     original: &Endpoint,
@@ -187,41 +185,6 @@ enum IdentityAssurance {
     EndpointAndCatTupleOnly,
 }
 
-/// The format-3 post-exit verification section of a backup report.
-///
-/// It records a single open attempt and is decoded as-is; it is never upgraded
-/// into the multi-attempt readiness shape.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HistoricalVerification {
-    identity_assurance: IdentityAssurance,
-    settle_milliseconds: u64,
-    enumeration_budget_milliseconds: u64,
-    maximum_open_attempts: usize,
-    enumerations: Vec<Enumeration>,
-    transcript: Transcript,
-    outcome: MatchedOutcome,
-    attempt: Attempt,
-}
-
-impl HistoricalVerification {
-    fn validates(&self, endpoint: &Endpoint, identity: &IdentityEvidence) -> bool {
-        let mut elapsed: u64 = 0;
-        matches!(
-            self.identity_assurance,
-            IdentityAssurance::EndpointAndCatTupleOnly
-        ) && self.settle_milliseconds > 0
-            && self.enumeration_budget_milliseconds > 0
-            && self.maximum_open_attempts == 1
-            && self.transcript.succeeded()
-            && matches!(self.outcome, MatchedOutcome::Matched)
-            && self.attempt.closed_on(endpoint)
-            && self.attempt.identity.as_ref() == Some(identity)
-            && validate_enumerations(&self.enumerations, endpoint, &mut elapsed)
-            && elapsed < self.enumeration_budget_milliseconds
-    }
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum RetryAdmission {
@@ -260,14 +223,14 @@ enum AttemptOutcome {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReadinessAttempt {
+struct VerificationAttempt {
     enumerations: Vec<Enumeration>,
     connection: Attempt,
     outcome: AttemptOutcome,
     retry_admission: RetryAdmission,
 }
 
-impl ReadinessAttempt {
+impl VerificationAttempt {
     fn retry_admitted(&self) -> bool {
         matches!(
             &self.outcome,
@@ -284,9 +247,10 @@ impl ReadinessAttempt {
     }
 }
 
+/// The check after programming mode.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReadinessVerification {
+struct Verification {
     identity_assurance: IdentityAssurance,
     settle_milliseconds: u64,
     readiness_budget_milliseconds: u64,
@@ -295,12 +259,12 @@ struct ReadinessVerification {
     attempt_allowance_milliseconds: u64,
     maximum_open_attempts: usize,
     elapsed_milliseconds: u64,
-    attempts: Vec<ReadinessAttempt>,
+    attempts: Vec<VerificationAttempt>,
     transcript: Transcript,
     outcome: MatchedOutcome,
 }
 
-impl ReadinessVerification {
+impl Verification {
     fn validates(&self, endpoint: &Endpoint, identity: &IdentityEvidence) -> bool {
         let Some((last, preceding)) = self.attempts.split_last() else {
             return false;
@@ -321,7 +285,7 @@ impl ReadinessVerification {
             || self.attempts.len() > self.maximum_open_attempts
             || !self.transcript.succeeded()
             || !matches!(self.outcome, MatchedOutcome::Matched)
-            || !preceding.iter().all(ReadinessAttempt::retry_admitted)
+            || !preceding.iter().all(VerificationAttempt::retry_admitted)
             || !last.matched(identity)
         {
             return false;
@@ -348,17 +312,6 @@ impl ReadinessVerification {
     }
 }
 
-/// The post-exit verification section, in one of its two shapes.
-///
-/// The two schemas are disjoint, so a document mixing their fields fails to
-/// decode rather than matching either.
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum Verification {
-    Historical(HistoricalVerification),
-    Readiness(ReadinessVerification),
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Exit {
@@ -372,6 +325,8 @@ struct Backup {
     segments: Vec<SegmentEvidence>,
     #[serde(default)]
     position_memory: Option<Vec<SegmentEvidence>>,
+    #[serde(default)]
+    startup_pictures: Option<Vec<SegmentEvidence>>,
     exit: Exit,
     outcome: BackupOutcome,
     complete_configuration: bool,
@@ -398,11 +353,18 @@ impl Backup {
                 "position memory pages are missing, duplicated, reordered, or incorrectly sized",
             );
         }
+        if let Some(pictures) = &self.startup_pictures
+            && !exact_pages(&Profile::ALL.map(regions::startup_picture), pictures)
+        {
+            return invalid(
+                "start-up picture pages are missing, duplicated, reordered, or incorrectly sized",
+            );
+        }
         Ok(())
     }
 }
 
-/// Whether `segments` hold every page of `regions` in order, each filled.
+/// Whether `segments` are the pages of `regions`, in order and complete.
 fn exact_pages(regions: &[Region], segments: &[SegmentEvidence]) -> bool {
     let pages: Vec<_> = regions.iter().copied().flat_map(Region::pages).collect();
     pages.len() == segments.len()
@@ -415,10 +377,7 @@ fn exact_pages(regions: &[Region], segments: &[SegmentEvidence]) -> bool {
 
 #[derive(Debug, Deserialize)]
 struct Document {
-    format_version: u8,
-    operation: String,
-    // USB producers emit no transport tag. Reject one here as well as in source
-    // dispatch, so decoding this document directly cannot invent a transport.
+    // Only reports over native Bluetooth have this field.
     #[serde(
         default,
         rename = "transport",
@@ -440,54 +399,73 @@ struct Document {
 fn reject_transport_tag<'de, D: serde::Deserializer<'de>>(
     _deserializer: D,
 ) -> Result<(), D::Error> {
-    Err(serde::de::Error::custom(
-        "USB format-3/4 reports cannot carry native transport records",
-    ))
+    Err(serde::de::Error::custom("a USB report has no `transport`"))
 }
 
 impl Document {
     fn validate(&self) -> AppResult<()> {
-        let fresh_identity_proved = match (&self.post_exit_verification, self.format_version) {
-            (Verification::Historical(verification), 3) => {
-                verification.validates(&self.endpoint, &self.backup.identity)
-            }
-            (Verification::Readiness(verification), 4) => {
-                verification.validates(&self.endpoint, &self.backup.identity)
-            }
-            _ => false,
-        };
-        if self.operation != "configuration_backup"
-            || !self.transcript.succeeded()
+        if !self.transcript.succeeded()
             || !self.backup.completed()
-            || !fresh_identity_proved
+            || !self
+                .post_exit_verification
+                .validates(&self.endpoint, &self.backup.identity)
         {
             return invalid(
-                "requires a successful configuration backup with matching format-3 or format-4 CAT records and complete captures",
+                "requires a successful configuration backup with matching CAT records and complete captures",
             );
         }
         self.backup.validate_pages()
     }
 }
 
-/// A decoded backup report: a native Bluetooth or a USB document.
+/// A report of one of the two forms.
 #[derive(Debug)]
 enum SourceDocument {
     Native(Box<native::Document>),
     Usb(Box<Document>),
 }
 
-/// Presence of the `transport` tag, read before the full decode.
-///
-/// The selected schema is then decoded from the original bytes, so duplicate
-/// fields and the schema's own errors are preserved.
+/// The fields that say what a report is, read before the rest.
 #[derive(Deserialize)]
 struct SourceHeader {
+    format_version: u8,
+    #[serde(default)]
+    operation: Option<ReportedOperation>,
     #[serde(
         default,
         rename = "transport",
         deserialize_with = "transport_tag_present"
     )]
     native: bool,
+}
+
+/// The name of the operation: a string over USB, in an object over native
+/// Bluetooth.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReportedOperation {
+    Usb(String),
+    Native { kind: String },
+}
+
+impl SourceHeader {
+    fn validate(&self) -> AppResult<()> {
+        let Some(ReportedOperation::Usb(operation) | ReportedOperation::Native { kind: operation }) =
+            &self.operation
+        else {
+            return invalid("the report names no operation");
+        };
+        if operation != "configuration_backup" {
+            return invalid(&format!("the report is one of {operation:?}"));
+        }
+        if self.format_version != REPORT_FORMAT {
+            return invalid(&format!(
+                "the report has format {}; only format {REPORT_FORMAT} can be read",
+                self.format_version
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn transport_tag_present<'de, D: serde::Deserializer<'de>>(
@@ -504,6 +482,7 @@ impl SourceDocument {
                 stage: DecodeStage::Header,
                 source,
             })?;
+        header.validate()?;
         if header.native {
             let document = serde_json::from_slice(bytes).map_err(|source| LoadError::Decode {
                 stage: DecodeStage::Native,
@@ -552,26 +531,19 @@ fn read_document(reader: impl Read) -> AppResult<SourceDocument> {
     SourceDocument::decode(&bytes)
 }
 
-/// A configuration backup loaded from a report.json.
-///
-/// Holds the library [`Configuration`] of the captured pages, which keeps the
-/// identity captured with them and checks coverage before returning any byte,
-/// and the transport that produced it.
+/// The backup of a report.
 #[derive(Debug)]
 pub(crate) struct Snapshot {
     configuration: Configuration,
     provenance: Provenance,
 }
 
-/// Transport that produced a backup.
-///
-/// Each transport's checked backup drives its matching write workflows; both
-/// are available for offline inspection through [`Snapshot::load`].
+/// How a backup was made. A write takes a backup that was made the same way.
 #[derive(Debug)]
 enum Provenance {
-    /// Captured over a main-unit or operation-panel USB endpoint.
+    /// Over USB.
     Usb,
-    /// Captured over native Bluetooth from this address and RFCOMM channel.
+    /// Over native Bluetooth.
     NativeBluetooth {
         address: BluetoothAddress,
         channel: RfcommChannel,
@@ -579,35 +551,28 @@ enum Provenance {
 }
 
 impl Snapshot {
-    /// The identity captured with the pages.
+    /// The radio of the backup.
     pub(crate) const fn identity(&self) -> &Identity {
         self.configuration.identity()
     }
 
-    /// Copy the captured standard pages into a `MenuFieldSnapshot`.
-    ///
-    /// Errors when any standard page lies outside the captured coverage.
-    pub(crate) fn menu_snapshot(&self) -> AppResult<MenuFieldSnapshot> {
-        Ok(self.configuration.menu_snapshot()?)
-    }
-
-    /// Borrow the captured configuration.
-    pub(super) const fn configuration(&self) -> &Configuration {
+    /// What was read.
+    pub(crate) const fn configuration(&self) -> &Configuration {
         &self.configuration
     }
 
-    /// Borrow the captured standard pages for comparison.
-    pub(super) fn standard_configuration(&self) -> AppResult<StandardConfiguration<'_>> {
-        Ok(self.configuration.standard()?)
+    /// The page writes after which the radio holds what `change` makes of the
+    /// backup.
+    pub(super) fn replacements<E: std::error::Error + Send + Sync + 'static>(
+        &self,
+        change: impl FnOnce(&mut Configuration) -> Result<(), E>,
+    ) -> AppResult<Vec<PageReplacement>> {
+        let mut changed = self.configuration.clone();
+        change(&mut changed)?;
+        Ok(self.configuration.replacements(&changed)?)
     }
 
-    /// Load only a complete standard configuration capture from a regular file.
-    ///
-    /// Checks the path before opening and checks the opened file again. Ordinary
-    /// symlinks to regular files are accepted; these checks reject mistaken
-    /// special-file inputs but do not provide race-resistant path opening.
-    /// Metadata and the actual bounded read must both fit within 32 MiB, even
-    /// if the file grows after its metadata was checked.
+    /// Load the report in `path`, a file of at most 32 MiB.
     pub(crate) fn load(path: &Path) -> AppResult<Self> {
         let unreadable = |source: std::io::Error| LoadError::Read {
             path: path.to_owned(),
@@ -619,13 +584,8 @@ impl Snapshot {
         read_document(file)?.into_snapshot()
     }
 
-    /// Load a backup that a USB write workflow may use as its source.
-    ///
-    /// Returns an error naming the address and RFCOMM channel for a native
-    /// Bluetooth backup; load those through [`Self::load`] for offline
-    /// inspection or [`Self::load_for_native_write`] for a native Bluetooth
-    /// write. A backup is never current radio state, so the live page guards
-    /// still run before any write.
+    /// Load the backup of a write over USB. Fails if it was made over native
+    /// Bluetooth.
     pub(crate) fn load_for_usb_write(path: &Path) -> AppResult<Self> {
         let snapshot = Self::load(path)?;
         match &snapshot.provenance {
@@ -637,12 +597,10 @@ impl Snapshot {
         }
     }
 
-    /// Load the source backup of a write over native Bluetooth, with the
-    /// address of the radio it was captured from.
+    /// Load the backup of a write over native Bluetooth, with the address of its
+    /// radio.
     ///
-    /// Only a native Bluetooth backup is accepted: its address names the
-    /// paired radio the write must reach, which a USB backup's identity tuple
-    /// cannot.
+    /// Fails if it was made over USB, because then it has no address.
     pub(crate) fn load_for_native_write(path: &Path) -> AppResult<(Self, BluetoothAddress)> {
         let snapshot = Self::load(path)?;
         match &snapshot.provenance {
@@ -671,6 +629,7 @@ impl Snapshot {
             .segments
             .into_iter()
             .chain(backup.position_memory.unwrap_or_default())
+            .chain(backup.startup_pictures.unwrap_or_default())
             .map(|segment| {
                 Ok((
                     Page::new(Address::new(segment.address)?, segment.length)?,
@@ -683,40 +642,13 @@ impl Snapshot {
             provenance,
         })
     }
-
-    /// Borrow the image for one field, after checking it was fully captured.
-    ///
-    /// Errors when any byte of the field lies outside the captured coverage.
-    pub(super) fn image_for(
-        &self,
-        descriptor: &FieldDescriptor,
-        slot: Option<SlotIndex>,
-    ) -> AppResult<&MemoryImage> {
-        let start = descriptor.address(slot)?.as_u32();
-        let end = start
-            .checked_add(u32::try_from(descriptor.codec.encoded_len())?)
-            .ok_or("field range overflow")?;
-        self.image_covering(Region::new(start, end)?)
-    }
-
-    /// Borrow the image after checking that the report captured every byte of
-    /// `region`.
-    pub(super) fn image_covering(&self, region: Region) -> AppResult<&MemoryImage> {
-        Ok(self.configuration.image_with_uncaptured_fill(region)?)
-    }
-
-    /// Borrow bytes from a region the report captured.
-    ///
-    /// Errors when the requested range includes a byte that was never read.
-    pub(super) fn captured_bytes(&self, requested: Region) -> AppResult<&[u8]> {
-        Ok(self.configuration.bytes(requested)?)
-    }
 }
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::io::Write as _;
+
     use super::*;
-    use kenwood_schema::{CodecSpec, FieldCodec};
 
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -730,7 +662,7 @@ pub(super) mod tests {
             serde_json::json!({"address":page.address().as_u32(),"length":page.len(),"data":vec![0x42;page.len()]})
         }).collect();
         serde_json::json!({
-            "format_version":4,"operation":"configuration_backup","endpoint":endpoint,
+            "format_version":REPORT_FORMAT,"operation":"configuration_backup","endpoint":endpoint,
             "transcript":{"complete":true,"error":null},
             "open_error":null,"close_error":null,"signal_error":null,
             "backup":{"identity":identity,"entry_reply":[48,77],"segments":segments,
@@ -752,12 +684,16 @@ pub(super) mod tests {
         })
     }
 
-    /// Write [`fixture`] as `report.json` in `directory`, with each image
-    /// address of `patches` holding its byte.
-    pub(crate) fn patched_backup(
-        directory: &Path,
+    /// Write `document` to the new file `path`, in one piece.
+    pub(crate) fn write_new(path: &Path, document: &serde_json::Value) -> TestResult {
+        File::create_new(path)?.write_all(&serde_json::to_vec(document)?)?;
+        Ok(())
+    }
+
+    /// [`fixture`] with each image address of `patches` holding its byte.
+    pub(crate) fn patched_fixture(
         patches: &std::collections::BTreeMap<u32, u8>,
-    ) -> Result<std::path::PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let mut document = fixture();
         let segments = document
             .pointer_mut("/backup/segments")
@@ -778,8 +714,69 @@ pub(super) mod tests {
                 }
             }
         }
+        Ok(document)
+    }
+
+    /// `document` with what `change` does to the memory in it.
+    pub(crate) fn changed(
+        mut document: serde_json::Value,
+        change: impl FnOnce(&mut Configuration) -> TestResult,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let mut memory = from_json(&document)?.configuration;
+        change(&mut memory)?;
+        for part in ["segments", "position_memory", "startup_pictures"] {
+            let Some(segments) = document.pointer_mut(&format!("/backup/{part}")) else {
+                continue;
+            };
+            for segment in segments.as_array_mut().ok_or("an array")? {
+                let stored: SegmentEvidence = serde_json::from_value(segment.clone())?;
+                let page = Page::new(Address::new(stored.address)?, stored.length)?;
+                replace(segment, "/data", memory.bytes(page.region())?.into())?;
+            }
+        }
+        Ok(document)
+    }
+
+    /// Write `document` as `report.json` in `directory`, with what `change` does
+    /// to the memory in it.
+    pub(crate) fn changed_backup(
+        directory: &Path,
+        document: serde_json::Value,
+        change: impl FnOnce(&mut Configuration) -> TestResult,
+    ) -> Result<std::path::PathBuf, Box<dyn std::error::Error + Send + Sync>> {
         let path = directory.join("report.json");
-        serde_json::to_writer(File::create_new(&path)?, &document)?;
+        write_new(&path, &changed(document, change)?)?;
+        Ok(path)
+    }
+
+    /// [`fixture`] with the pages of `regions` as its `part`, all bytes 0xFF.
+    pub(crate) fn fixture_with(
+        part: &str,
+        regions: &[Region],
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let pages = regions.iter().flat_map(|region| region.pages());
+        let segments = pages.map(|page| {
+            serde_json::json!({
+                "address": page.address().as_u32(), "length": page.len(),
+                "data": vec![0xFF; page.len()]
+            })
+        });
+        let mut document = fixture();
+        let _none = document
+            .pointer_mut("/backup")
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or("fixture backup")?
+            .insert(part.to_owned(), segments.collect());
+        Ok(document)
+    }
+
+    /// Write [`patched_fixture`] as `report.json` in `directory`.
+    pub(crate) fn patched_backup(
+        directory: &Path,
+        patches: &std::collections::BTreeMap<u32, u8>,
+    ) -> Result<std::path::PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+        let path = directory.join("report.json");
+        write_new(&path, &patched_fixture(patches)?)?;
         Ok(path)
     }
 
@@ -792,30 +789,6 @@ pub(super) mod tests {
             .pointer_mut(pointer)
             .ok_or("fixture pointer missing")? = value;
         Ok(())
-    }
-
-    fn historical_fixture() -> AppResult<serde_json::Value> {
-        let mut document = fixture();
-        replace(&mut document, "/format_version", serde_json::json!(3))?;
-        let endpoint = document.get("endpoint").ok_or("endpoint missing")?.clone();
-        let identity = document
-            .pointer("/backup/identity")
-            .ok_or("identity missing")?
-            .clone();
-        replace(
-            &mut document,
-            "/post_exit_verification",
-            serde_json::json!({
-                "identity_assurance":"endpoint_and_cat_tuple_only",
-                "settle_milliseconds":2000,"enumeration_budget_milliseconds":60000,
-                "maximum_open_attempts":1,
-                "enumerations":[{"elapsed_milliseconds":0,"candidates":[endpoint]}],
-                "transcript":{"complete":true,"error":null},"outcome":{"status":"matched"},
-                "attempt":{"endpoint":endpoint,"open":{"status":"succeeded"},
-                    "close":{"status":"succeeded"},"identity":identity}
-            }),
-        )?;
-        Ok(document)
     }
 
     fn retry_fixture() -> AppResult<serde_json::Value> {
@@ -853,18 +826,14 @@ pub(super) mod tests {
         Ok(document)
     }
 
-    fn from_json(document: serde_json::Value) -> AppResult<Snapshot> {
-        Snapshot::from_document(serde_json::from_value(document)?)
+    fn from_json(document: &serde_json::Value) -> AppResult<Snapshot> {
+        read_document(document.to_string().as_bytes())?.into_snapshot()
     }
 
     #[test]
     fn regular_report_load_preserves_source_bytes() -> TestResult {
         let directory = tempfile::tempdir()?;
-        for (name, document) in [
-            ("historical", historical_fixture()?),
-            ("readiness", fixture()),
-            ("retried", retry_fixture()?),
-        ] {
+        for (name, document) in [("direct", fixture()), ("retried", retry_fixture()?)] {
             let path = directory.path().join(format!("{name}.json"));
             let bytes = serde_json::to_vec(&document)?;
             std::fs::write(&path, &bytes)?;
@@ -975,71 +944,14 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn complete_capture_preserves_identity_and_only_exposes_captured_fields() -> TestResult {
+    fn a_snapshot_holds_the_bytes_that_the_report_has_and_no_others() -> TestResult {
         let snapshot = Snapshot::from_document(serde_json::from_value(fixture())?)?;
         assert_eq!(snapshot.identity().firmware.as_str(), "1.02");
-        let observed = FieldDescriptor::new(
-            "observed",
-            8,
-            FieldCodec::new(CodecSpec::Byte { min: 0, max: 255 })?,
-        );
-        assert_eq!(
-            snapshot.image_for(&observed, None)?.as_bytes().get(8),
-            Some(&0x42)
-        );
-        let unread = FieldDescriptor::new(
-            "unread",
-            0,
-            FieldCodec::new(CodecSpec::Byte { min: 0, max: 255 })?,
-        );
-        assert!(
-            snapshot.image_for(&unread, None).is_err(),
-            "synthetic gap bytes must remain inaccessible"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn full_pm1_page_requires_every_byte_of_actual_coverage() -> TestResult {
-        let mut snapshot = Snapshot::from_document(serde_json::from_value(fixture())?)?;
-        let page = kenwood_tmd750::memory::Pm1NameUpdate::required_page()?;
-        assert_eq!(snapshot.captured_bytes(page.region())?, &[0x42; 256]);
-        snapshot.configuration = Configuration::from_pages(
-            snapshot.identity().clone(),
-            [(Page::new(Address::new(323_594)?, 16)?, vec![0x42; 16])],
-        )?;
-        assert!(
-            snapshot.captured_bytes(page.region()).is_err(),
-            "field-only coverage cannot supply a whole page"
-        );
-        assert_eq!(
-            snapshot.captured_bytes(Region::new(323_594, 323_610)?)?,
-            &[0x42; 16]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn standard_comparison_view_cannot_expose_synthetic_backing_bytes() -> TestResult {
-        let mut snapshot = Snapshot::from_document(serde_json::from_value(fixture())?)?;
-        assert!(
-            snapshot.standard_configuration().is_ok(),
-            "a complete successful capture supplies the standard comparison view"
-        );
-        let (_last, kept) = snapshot
-            .configuration
-            .pages()
-            .split_last()
-            .ok_or("fixture pages missing")?;
-        let kept = kept
-            .iter()
-            .map(|page| Ok((*page, snapshot.captured_bytes(page.region())?.to_vec())))
-            .collect::<AppResult<Vec<_>>>()?;
-        snapshot.configuration = Configuration::from_pages(snapshot.identity().clone(), kept)?;
-        assert!(
-            snapshot.standard_configuration().is_err(),
-            "dense backing bytes cannot replace missing actual coverage"
-        );
+        let read = snapshot.configuration();
+        assert!(read.is_standard(), "the report has every standard page");
+        assert_eq!(read.bytes(Region::new(8, 48)?)?, &[0x42; 40]);
+        let before = Region::new(0, 1)?;
+        assert!(read.bytes(before).is_err(), "byte 0 is in no page");
         Ok(())
     }
 
@@ -1081,8 +993,6 @@ pub(super) mod tests {
     #[test]
     fn failed_capture_cleanup_signal_or_identity_cannot_be_promoted_to_a_snapshot() -> TestResult {
         for (pointer, value) in [
-            ("/format_version", serde_json::json!(2)),
-            ("/operation", serde_json::json!("probe")),
             ("/transcript/complete", serde_json::json!(false)),
             ("/transcript/error", serde_json::json!("disk failure")),
             ("/open_error", serde_json::json!("failed")),
@@ -1116,7 +1026,7 @@ pub(super) mod tests {
             let mut json = fixture();
             *json.pointer_mut(pointer).ok_or("fixture path missing")? = value;
             assert!(
-                from_json(json).is_err(),
+                from_json(&json).is_err(),
                 "failed evidence at {pointer} must not be promoted"
             );
         }
@@ -1132,51 +1042,73 @@ pub(super) mod tests {
             ("/transcript", "error"),
             ("/post_exit_verification/transcript", "error"),
         ] {
-            for mut json in [fixture(), historical_fixture()?] {
-                let _removed = json
-                    .pointer_mut(parent)
-                    .and_then(serde_json::Value::as_object_mut)
-                    .ok_or("fixture error parent missing")?
-                    .remove(field);
-                assert!(
-                    serde_json::from_value::<Document>(json).is_err(),
-                    "missing {parent}/{field} evidence is not a null error"
-                );
-            }
+            let mut json = fixture();
+            let _removed = json
+                .pointer_mut(parent)
+                .and_then(serde_json::Value::as_object_mut)
+                .ok_or("fixture error parent missing")?
+                .remove(field);
+            assert!(
+                serde_json::from_value::<Document>(json).is_err(),
+                "missing {parent}/{field} evidence is not a null error"
+            );
         }
         Ok(())
     }
 
     #[test]
-    fn schemas_must_match_their_format_without_mixed_attempt_shapes() -> TestResult {
-        for (mut document, wrong_version, unexpected_field, unexpected_value) in [
-            (fixture(), 3, "attempt", serde_json::Value::Null),
-            (historical_fixture()?, 4, "attempts", serde_json::json!([])),
-        ] {
-            let original_version = document
-                .get("format_version")
-                .ok_or("format missing")?
-                .clone();
-            replace(
-                &mut document,
-                "/format_version",
-                serde_json::json!(wrong_version),
-            )?;
+    fn a_report_of_another_format_is_named_as_such() -> TestResult {
+        for format in [REPORT_FORMAT - 1, REPORT_FORMAT + 1] {
+            let mut document = fixture();
+            replace(&mut document, "/format_version", serde_json::json!(format))?;
+            let error = from_json(&document)
+                .err()
+                .ok_or("another format was read")?;
             assert!(
-                from_json(document.clone()).is_err(),
-                "report version cannot reinterpret a different evidence shape"
-            );
-            replace(&mut document, "/format_version", original_version)?;
-            let _replaced = document
-                .get_mut("post_exit_verification")
-                .and_then(serde_json::Value::as_object_mut)
-                .ok_or("verification missing")?
-                .insert(unexpected_field.to_owned(), unexpected_value);
-            assert!(
-                from_json(document).is_err(),
-                "mixed attempt shapes must not be selected opportunistically"
+                error.to_string().contains(&format!(
+                    "the report has format {format}; only format {REPORT_FORMAT} can be read"
+                )),
+                "{error}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_report_of_another_operation_is_named_as_such() -> TestResult {
+        for (operation, expected) in [
+            (
+                serde_json::json!("settings_update"),
+                "the report is one of \"settings_update\"",
+            ),
+            (
+                serde_json::json!({"kind":"fixed_mcp"}),
+                "the report is one of \"fixed_mcp\"",
+            ),
+            (serde_json::Value::Null, "the report names no operation"),
+        ] {
+            let mut document = fixture();
+            replace(&mut document, "/operation", operation)?;
+            let error = from_json(&document)
+                .err()
+                .ok_or("another report was read")?;
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_field_of_the_verification_is_refused() -> TestResult {
+        let mut document = fixture();
+        let _added = document
+            .get_mut("post_exit_verification")
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or("verification missing")?
+            .insert("attempt".to_owned(), serde_json::Value::Null);
+        assert!(
+            from_json(&document).is_err(),
+            "a field without a meaning must not be ignored"
+        );
         Ok(())
     }
 
@@ -1209,7 +1141,7 @@ pub(super) mod tests {
                 .pointer_mut(&format!("/post_exit_verification/attempts/0{pointer}"))
                 .ok_or("retry mutation path missing")? = value;
             assert!(
-                from_json(document).is_err(),
+                from_json(&document).is_err(),
                 "a later match must not erase invalid predecessor evidence at {pointer}"
             );
         }
@@ -1237,7 +1169,7 @@ pub(super) mod tests {
                 .pointer_mut(&format!("/post_exit_verification/attempts/1{pointer}"))
                 .ok_or("final mutation path missing")? = value;
             assert!(
-                from_json(document).is_err(),
+                from_json(&document).is_err(),
                 "aggregate matched cannot replace final successful evidence at {pointer}"
             );
         }
@@ -1282,7 +1214,7 @@ pub(super) mod tests {
                     ))
                     .ok_or("endpoint mutation path missing")? = value;
                 assert!(
-                    from_json(document).is_err(),
+                    from_json(&document).is_err(),
                     "attempt {index} must retain original endpoint evidence at {pointer}"
                 );
             }
@@ -1301,7 +1233,7 @@ pub(super) mod tests {
                 .ok_or("enumerations missing")?;
             match corruption {
                 0 => {
-                    // A snapshot that classifies as Rejected must end the run.
+                    // The port has another product number.
                     let mut changed = endpoint;
                     replace(&mut changed, "/usb_product_id", serde_json::json!(0x9032))?;
                     enumerations.insert(
@@ -1312,7 +1244,7 @@ pub(super) mod tests {
                     );
                 }
                 1 => {
-                    // A snapshot that classifies as Ready must be the last one.
+                    // The port is back in a list that is not the last.
                     enumerations.insert(
                         0,
                         enumerations.first().ok_or("enumeration missing")?.clone(),
@@ -1327,7 +1259,7 @@ pub(super) mod tests {
                     );
                 }
                 _ => {
-                    // Elapsed times share one clock origin, so they never decrease.
+                    // The time goes back.
                     replace(
                         enumerations.first_mut().ok_or("enumeration missing")?,
                         "/elapsed_milliseconds",
@@ -1336,7 +1268,7 @@ pub(super) mod tests {
                 }
             }
             assert!(
-                from_json(document).is_err(),
+                from_json(&document).is_err(),
                 "corrupt enumeration sequence {corruption} must fail"
             );
         }
@@ -1362,7 +1294,7 @@ pub(super) mod tests {
             ]),
         )?;
         assert!(
-            from_json(document).is_ok(),
+            from_json(&document).is_ok(),
             "one dial-in/callout service does not create a second radio"
         );
         Ok(())
@@ -1399,12 +1331,12 @@ pub(super) mod tests {
         let mut document = retry_fixture()?;
         prepend_silent_attempts(&mut document, 2)?;
         assert!(
-            from_json(document.clone()).is_ok(),
+            from_json(&document).is_ok(),
             "four attempts are admitted under a cap of four"
         );
         prepend_silent_attempts(&mut document, 1)?;
         assert!(
-            from_json(document.clone()).is_err(),
+            from_json(&document).is_err(),
             "a fifth attempt is not admitted under a cap of four"
         );
         replace(
@@ -1413,7 +1345,7 @@ pub(super) mod tests {
             serde_json::json!(MAXIMUM_OPEN_ATTEMPTS),
         )?;
         assert!(
-            from_json(document).is_ok(),
+            from_json(&document).is_ok(),
             "a fifth attempt is admitted under the current cap"
         );
         Ok(())
@@ -1444,7 +1376,7 @@ pub(super) mod tests {
                 .pointer_mut(&format!("/post_exit_verification{pointer}"))
                 .ok_or("policy mutation path missing")? = value;
             assert!(
-                from_json(document).is_err(),
+                from_json(&document).is_err(),
                 "invalid policy evidence at {pointer}"
             );
         }
@@ -1461,7 +1393,7 @@ pub(super) mod tests {
                 .and_then(serde_json::Value::as_object_mut)
                 .ok_or("required evidence parent missing")?
                 .remove(field);
-            assert!(from_json(document).is_err(), "missing {parent}/{field}");
+            assert!(from_json(&document).is_err(), "missing {parent}/{field}");
         }
         Ok(())
     }
@@ -1480,7 +1412,7 @@ pub(super) mod tests {
             serde_json::json!(49_000),
         )?;
         assert!(
-            from_json(document.clone()).is_ok(),
+            from_json(&document).is_ok(),
             "the dispatch bound does not promise an OS or durable-sync scheduling bound"
         );
         replace(
@@ -1489,7 +1421,7 @@ pub(super) mod tests {
             serde_json::json!(49_001),
         )?;
         assert!(
-            from_json(document.clone()).is_err(),
+            from_json(&document).is_err(),
             "dispatch must reserve the entire identity and close allowance"
         );
         replace(
@@ -1503,7 +1435,7 @@ pub(super) mod tests {
             serde_json::json!(u64::MAX),
         )?;
         assert!(
-            from_json(document).is_err(),
+            from_json(&document).is_err(),
             "overflow cannot create an apparent allowance reservation"
         );
         Ok(())
@@ -1518,33 +1450,9 @@ pub(super) mod tests {
             serde_json::json!(1999),
         )?;
         assert!(
-            from_json(document).is_err(),
+            from_json(&document).is_err(),
             "new enumeration cannot occur before the declared retry wait"
         );
-        Ok(())
-    }
-
-    #[test]
-    fn historical_failures_remain_failures_without_synthetic_recovery() -> TestResult {
-        for (pointer, value) in [
-            ("/attempt", serde_json::Value::Null),
-            ("/attempt/identity", serde_json::Value::Null),
-            ("/attempt/close/status", serde_json::json!("failed")),
-            ("/attempt/identity/firmware", serde_json::json!("1.03")),
-            ("/outcome", serde_json::json!({"status":"failed"})),
-            ("/transcript/complete", serde_json::json!(false)),
-            ("/enumerations", serde_json::json!([])),
-            ("/maximum_open_attempts", serde_json::json!(4)),
-        ] {
-            let mut document = historical_fixture()?;
-            *document
-                .pointer_mut(&format!("/post_exit_verification{pointer}"))
-                .ok_or("historical mutation path missing")? = value;
-            assert!(
-                from_json(document).is_err(),
-                "failed historical evidence at {pointer}"
-            );
-        }
         Ok(())
     }
 }

@@ -1,12 +1,9 @@
-//! [`ControlHost`] implementations that record the library readiness engine's
-//! host calls in a capture transcript.
+//! Hosts for the library's checks that write every list of ports, wait and open
+//! to a transcript, before they run.
 //!
-//! Every enumeration, wait and open is written to the verification transcript
-//! before it runs, as the lifecycle events of [`LifecycleEvent`]. A transcript
-//! that is no longer complete refuses the next enumeration or open with
-//! [`TransportError::Write`] and is reported by [`SettleHost::capture_refused`]
-//! or [`RecordingHost::capture_refused`], so the caller names the `capture`
-//! stage instead of the step the refusal interrupted.
+//! When the transcript cannot be written, the next list or open fails with
+//! [`TransportError::Write`], and `capture_refused` says that the transcript
+//! was the cause.
 
 use std::fs::File;
 use std::io;
@@ -19,10 +16,7 @@ use kenwood_transport::{Transport, TransportError};
 use super::{Backend, LifecycleEvent, milliseconds, observed_candidates};
 use crate::capture::{CaptureTransport, Failure, Recorder};
 
-/// Record one enumeration of `pinned` in `recorder` around the backend call.
-///
-/// Sets `capture_refused` and returns [`TransportError::Write`] when the
-/// transcript is incomplete before or after the call.
+/// List the ports and record those that belong to a TM-D750 or to `pinned`.
 fn record_enumeration(
     backend: &mut impl Backend,
     pinned: &SerialCandidate,
@@ -48,7 +42,7 @@ fn record_enumeration(
     }
 }
 
-/// Record a wait of `duration` in `recorder` around the backend wait.
+/// Wait for `duration` and record it.
 async fn record_wait(
     backend: &mut impl Backend,
     recorder: &mut Recorder<File>,
@@ -71,10 +65,7 @@ fn require_complete(
     })
 }
 
-/// A host for the library's settle wait over a session transcript the caller
-/// keeps.
-///
-/// The settle wait enumerates and waits only; [`ControlHost::open`] is refused.
+/// The host of the wait before programming mode. It opens no port.
 pub(super) struct SettleHost<'a, B> {
     backend: &'a mut B,
     pinned: &'a SerialCandidate,
@@ -83,7 +74,7 @@ pub(super) struct SettleHost<'a, B> {
 }
 
 impl<'a, B> SettleHost<'a, B> {
-    /// Record the settle wait of `pinned` in `recorder`.
+    /// A host that waits for `pinned` and records it.
     pub(super) const fn new(
         backend: &'a mut B,
         pinned: &'a SerialCandidate,
@@ -97,7 +88,7 @@ impl<'a, B> SettleHost<'a, B> {
         }
     }
 
-    /// Whether an incomplete transcript refused an enumeration.
+    /// Whether the transcript could not be written.
     pub(super) const fn capture_refused(&self) -> bool {
         self.capture_refused
     }
@@ -135,13 +126,10 @@ impl<B: Backend> ControlHost for SettleHost<'_, B> {
     }
 }
 
-/// A host for the library's readiness check that owns the verification
-/// transcript.
+/// The host of the check after programming mode.
 ///
-/// An opened connection carries the transcript inside its
-/// [`CaptureTransport`] until [`ControlHost::close`] hands it back; the close
-/// waits [`CLOSE_BUDGET`], drops the connection and synchronizes the
-/// transcript, and a synchronization failure is the close's
+/// An open connection has the transcript, and [`ControlHost::close`] takes it
+/// back. When it cannot be written then, the close fails with
 /// [`CloseFailure::Host`].
 pub(super) struct RecordingHost<'a, B> {
     backend: &'a mut B,
@@ -151,7 +139,7 @@ pub(super) struct RecordingHost<'a, B> {
 }
 
 impl<'a, B> RecordingHost<'a, B> {
-    /// Record the readiness check of `pinned` in `recorder`.
+    /// A host that checks `pinned` and records it.
     pub(super) fn new(
         backend: &'a mut B,
         pinned: &SerialCandidate,
@@ -165,18 +153,18 @@ impl<'a, B> RecordingHost<'a, B> {
         }
     }
 
-    /// Whether an incomplete transcript refused an enumeration or an open.
+    /// Whether the transcript could not be written.
     pub(super) const fn capture_refused(&self) -> bool {
         self.capture_refused
     }
 
-    /// The transcript, or `None` while a connection still holds it.
+    /// The transcript, or `None` while a connection has it.
     pub(super) fn into_recorder(self) -> Option<Recorder<File>> {
         self.recorder
     }
 }
 
-/// The error for a host call while an open connection holds the transcript.
+/// The error for a call while a connection is open.
 fn transcript_held() -> TransportError {
     TransportError::Write(io::Error::other(
         "the transcript is held by an open connection",

@@ -1,34 +1,27 @@
-//! The DTMF and `EchoLink` memories: an offline listing and preview, and one
-//! channel write over one MCP session.
-//!
-//! An edit stores or clears one channel of one memory, starting from the
-//! backup's memories; `apply` writes the changed pages through the shared
-//! page workflow, which compares each whole page before its write and reads
-//! it back.
+//! `mcp dtmf`: the DTMF and the `EchoLink` memory, ten channels each with a
+//! name and a code.
 
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use cli_console::aprintln;
+use kenwood_tmd750::PageReplacement;
 use kenwood_tmd750::memory::dtmf::{
     DtmfChannel, DtmfMemories, DtmfMemoryEntry, DtmfMemoryKind, EchoLinkMemoryEntry,
 };
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::{PageReplacement, Region};
 use serde_json::{Map, Value, json};
 
 use super::page_apply::{self, PagePlan, PlanKind};
 use super::snapshot::Snapshot;
-use crate::{AppResult, CommandError, output};
+use crate::{AppResult, CommandError};
 
 #[cfg(test)]
 mod tests;
 
-/// The image spans of the pages holding the memories: the DTMF codes, the
-/// DTMF names, and the `EchoLink` memory.
-const PAGES: [(u32, u32); 3] = [(0x38, 0x100), (0x100, 0x1A0), (0x200, 0x300)];
-
-/// DTMF subcommand: an offline listing or preview, or one guarded live
-/// write.
+/// List and change the `dtmf` and `echolink` memories.
+///
+/// Each memory has ten channels, 0 to 9, with a name and a code.
 #[derive(Debug, Parser)]
 pub(crate) struct DtmfRequest {
     #[command(subcommand)]
@@ -37,42 +30,43 @@ pub(crate) struct DtmfRequest {
 
 #[derive(Debug, Subcommand)]
 enum DtmfCommand {
-    /// Print the backup's DTMF and `EchoLink` memories; never writes.
+    /// Print both memories of a backup.
     List(ListRequest),
-    /// Show one channel before and after an edit; never writes.
+    /// Show the channel before and after the change, without a radio.
     Preview(EditRequest),
-    /// Write one edited channel, comparing and reading back each changed
-    /// page.
+    /// Change a channel of the radio.
+    #[command(after_help = super::WRITE_HELP)]
     Apply(ApplyRequest),
 }
 
 #[derive(Debug, Args)]
 struct ListRequest {
-    /// Successful standard configuration-backup report.json.
+    /// The `report.json` of a backup.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
 }
 
 #[derive(Debug, Args)]
+#[command(next_line_help = true)]
 struct EditRequest {
-    /// Successful standard configuration-backup report.json.
+    /// The `report.json` of a backup; `apply` needs a new one.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// The memory to edit.
+    /// The memory to change.
     #[arg(long, value_enum)]
     memory: Memory,
-    /// Channel, 0 to 9, as the radio numbers it.
+    /// The channel, 0 to 9.
     #[arg(long, value_name = "CHANNEL")]
     channel: u8,
-    /// Name: at most 16 printable ASCII characters (8 for `--memory
-    /// echolink`); omitted stores none.
+    /// The name: at most 16 ASCII characters, 8 with `--memory echolink`. Without
+    /// this option, the channel gets no name.
     #[arg(long, conflicts_with = "clear", allow_hyphen_values = true)]
     name: Option<String>,
-    /// Code: at most 16 of `0`-`9`, `A`-`D`, `*`, `#` and space for a pause
-    /// (8 for `--memory echolink`); omitted stores none.
+    /// The code: at most 16 of 0 to 9, A to D, *, # and space, which is a pause;
+    /// 8 with `--memory echolink`. Without this option, the channel gets no code.
     #[arg(long, conflicts_with = "clear")]
     code: Option<String>,
-    /// Clear the channel instead.
+    /// Remove the name and the code.
     #[arg(long)]
     clear: bool,
 }
@@ -82,11 +76,11 @@ struct EditRequest {
 pub(super) struct ApplyRequest {
     #[command(flatten)]
     edit: EditRequest,
-    /// Required. The edited channel stays on the radio; nothing is rolled
-    /// back.
+    /// Confirm that the radio is to be written; required.
     #[arg(long, required = true)]
     apply: bool,
-    /// New private capture directory; existing directories are never overwritten.
+    /// New directory for the report and the transcripts [default: a new one below
+    /// ./captures].
     #[arg(long, value_name = "NEW_DIR")]
     output: Option<PathBuf>,
 }
@@ -94,9 +88,9 @@ pub(super) struct ApplyRequest {
 /// A memory as the command line names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Memory {
-    /// The DTMF memory.
+    /// Codes that the radio sends as DTMF tones.
     Dtmf,
-    /// The `EchoLink` memory.
+    /// Callsigns and node numbers.
     #[value(name = "echolink")]
     EchoLink,
 }
@@ -110,7 +104,7 @@ impl Memory {
     }
 }
 
-/// The journal spelling of a memory, as the command line names it.
+/// The memory in the journal, spelled as on the command line.
 const fn label(kind: DtmfMemoryKind) -> &'static str {
     match kind {
         DtmfMemoryKind::Dtmf => "dtmf",
@@ -118,14 +112,14 @@ const fn label(kind: DtmfMemoryKind) -> &'static str {
     }
 }
 
-/// A stored channel's name and code.
+/// What a channel holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Stored {
     name: String,
     code: String,
 }
 
-/// One planned edit: the channel before and after, and the page writes.
+/// A change, worked out from a backup.
 struct Prepared {
     kind: DtmfMemoryKind,
     channel: DtmfChannel,
@@ -134,17 +128,7 @@ struct Prepared {
     replacements: Vec<PageReplacement>,
 }
 
-/// The memories decoded from a backup that captured all three pages.
-fn captured(snapshot: &Snapshot) -> AppResult<(DtmfMemories, &kenwood_tmd750::MemoryImage)> {
-    let [codes, names, echolink] = PAGES.map(|(start, end)| Region::new(start, end));
-    let image = snapshot.image_covering(codes?)?;
-    for region in [names?, echolink?] {
-        let _covered = snapshot.image_covering(region)?;
-    }
-    Ok((DtmfMemories::read(image)?, image))
-}
-
-/// The channel's name and code, `None` when unused.
+/// What the channel holds; `None` if it is empty.
 fn stored(memories: &DtmfMemories, kind: DtmfMemoryKind, channel: DtmfChannel) -> Option<Stored> {
     let fields = |name: &str, code: &str| Stored {
         name: name.to_owned(),
@@ -161,10 +145,8 @@ fn stored(memories: &DtmfMemories, kind: DtmfMemoryKind, channel: DtmfChannel) -
 }
 
 impl EditRequest {
-    /// Plan the edit against the backup, before any capture or radio work.
-    ///
-    /// Returns an error when neither `--name`/`--code` nor `--clear` is
-    /// given, the channel is above 9, or the library refuses the entry.
+    /// Work out the change. Fails without one, for a channel above 9, and for a
+    /// name or a code that cannot be stored.
     fn prepare(&self, snapshot: &Snapshot) -> AppResult<Prepared> {
         let entry = match (self.name.as_deref(), self.code.as_deref(), self.clear) {
             (None, None, true) => None,
@@ -179,28 +161,23 @@ impl EditRequest {
         };
         let channel = DtmfChannel::new(self.channel)?;
         let kind = self.memory.library();
-        let (mut memories, image) = captured(snapshot)?;
+        let mut memories = DtmfMemories::read(snapshot.configuration())?;
         let before = stored(&memories, kind, channel);
-        match kind {
-            DtmfMemoryKind::Dtmf => memories.set_dtmf(
-                channel,
-                entry
-                    .map(|(name, code)| DtmfMemoryEntry::new(name, code))
-                    .transpose()?,
-            ),
-            DtmfMemoryKind::EchoLink => memories.set_echolink(
-                channel,
-                entry
-                    .map(|(name, code)| EchoLinkMemoryEntry::new(name, code))
-                    .transpose()?,
-            ),
+        match (kind, entry) {
+            (DtmfMemoryKind::Dtmf, Some((name, code))) => {
+                memories.set_dtmf(channel, DtmfMemoryEntry::new(name, code)?);
+            }
+            (DtmfMemoryKind::EchoLink, Some((name, code))) => {
+                memories.set_echolink(channel, EchoLinkMemoryEntry::new(name, code)?);
+            }
+            (_, None) => memories.clear(kind, channel),
         }
         Ok(Prepared {
             kind,
             channel,
             before,
             after: stored(&memories, kind, channel),
-            replacements: memories.page_replacements(image)?,
+            replacements: snapshot.replacements(|memory| memories.store(memory))?,
         })
     }
 }
@@ -269,14 +246,15 @@ async fn run_apply(
 }
 
 fn print_list(request: &ListRequest) -> AppResult<()> {
-    let (memories, _image) = captured(&Snapshot::load(&request.backup)?)?;
+    let snapshot = Snapshot::load(&request.backup)?;
+    let memories = DtmfMemories::read(snapshot.configuration())?;
     for kind in DtmfMemoryKind::ALL {
-        output::line(format_args!("{kind}:"));
+        aprintln!("{kind}:");
         for channel in DtmfChannel::ALL {
-            output::line(format_args!(
+            aprintln!(
                 "  {channel} {}",
                 show(stored(&memories, kind, channel).as_ref())
-            ));
+            );
         }
     }
     Ok(())
@@ -286,24 +264,22 @@ fn preview(edit: &EditRequest) -> AppResult<()> {
     let prepared = edit.prepare(&Snapshot::load(&edit.backup)?)?;
     print_edit(&prepared);
     if prepared.replacements.is_empty() {
-        output::line(format_args!(
-            "The backup already holds this channel; apply would write nothing."
-        ));
+        aprintln!("The backup already holds this channel; apply would write nothing.");
     } else {
         let pages: Vec<String> = prepared
             .replacements
             .iter()
             .map(|replacement| format!("{:#07X}", replacement.page().address().as_u32()))
             .collect();
-        output::line(format_args!(
+        aprintln!(
             "Preview only; mcp dtmf apply --apply writes pages {}.",
             pages.join(", ")
-        ));
+        );
     }
     Ok(())
 }
 
-/// A channel as `list` and the edit lines print it.
+/// The channel in words.
 fn show(stored: Option<&Stored>) -> String {
     stored.map_or_else(
         || "unused".to_owned(),
@@ -313,18 +289,14 @@ fn show(stored: Option<&Stored>) -> String {
 
 fn print_edit(prepared: &Prepared) {
     let (kind, channel) = (prepared.kind, prepared.channel);
-    output::line(format_args!(
+    aprintln!(
         "{kind} {channel} before: {}",
         show(prepared.before.as_ref())
-    ));
-    output::line(format_args!(
-        "{kind} {channel} after:  {}",
-        show(prepared.after.as_ref())
-    ));
+    );
+    aprintln!("{kind} {channel} after:  {}", show(prepared.after.as_ref()));
 }
 
-/// The journal description of an edit: the memory, the channel and both
-/// states.
+/// The change in the journal: the memory and the channel before and after.
 fn description(prepared: &Prepared) -> Map<String, Value> {
     let entry = |stored: Option<&Stored>| {
         stored.map_or(

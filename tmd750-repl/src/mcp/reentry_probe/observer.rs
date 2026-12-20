@@ -1,9 +1,7 @@
-//! Passive, timestamped samples of the macOS serial registry through `ioreg`.
+//! Records which USB serial ports macOS has, without using one.
 //!
-//! The observer sends no radio protocol traffic. Each sample has its own
-//! deadline and a timed-out child is killed on drop, without waiting for it to
-//! be reaped; a detachment shorter than the sampling interval can go unseen.
-//! Records describe host registry objects, not the radio.
+//! It runs `ioreg` again and again, with 50 ms between two runs, and can miss a
+//! port that is away for less than that.
 
 use std::fs::File;
 use std::future::Future;
@@ -35,10 +33,7 @@ const TIMING: Timing = Timing {
     command_timeout: Duration::from_secs(2),
 };
 
-/// One sample's exit code, stdout and stderr, recorded verbatim.
-///
-/// A nonzero or missing exit code is recorded as observed, never read as the
-/// endpoint being absent.
+/// What one run of `ioreg` returned.
 #[derive(Debug, Serialize)]
 struct CommandOutput {
     exit_code: Option<i32>,
@@ -46,7 +41,7 @@ struct CommandOutput {
     stderr: Vec<u8>,
 }
 
-/// Source of one registry sample; tests substitute one that runs no subprocess.
+/// Runs `ioreg`. Tests have one that runs nothing.
 trait Source: Send + 'static {
     fn sample(&mut self) -> impl Future<Output = io::Result<CommandOutput>> + Send;
 }
@@ -101,9 +96,9 @@ enum FailureStage {
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum Outcome {
-    /// Still sampling; also kept when the worker cannot return its summary.
+    /// Not ended.
     Running,
-    /// The stop request was consumed and the final transcript synchronized.
+    /// Ended by [`Observer::stop`].
     Stopped,
     Failed {
         stage: FailureStage,
@@ -136,17 +131,14 @@ enum Event<'a> {
     StopRequested,
 }
 
-/// Final state of the passive observer.
-///
-/// Holds the transcript summary, the requested and successful sample counts,
-/// the outcome and any synchronization failure.
+/// What was recorded, for the report.
 #[derive(Debug, Serialize)]
 pub(super) struct Summary {
     transcript: Box<TranscriptSummary>,
-    /// Counts refer only to the initial snapshot if the worker fails to join.
+    /// Runs of `ioreg`; only the first one counts when `final_capture` is false.
     requested_samples: u64,
     successful_samples: u64,
-    /// False means final capture state could not be recovered from the worker.
+    /// Whether the task that records gave its result back.
     #[serde(rename = "final_capture_summary")]
     final_capture: bool,
     outcome: Outcome,
@@ -154,7 +146,7 @@ pub(super) struct Summary {
 }
 
 impl Summary {
-    /// True when the observer stopped with at least one synchronized sample.
+    /// Whether it ran until it was stopped and everything is in the file.
     pub(super) fn succeeded(&self) -> bool {
         self.final_capture
             && self.transcript.complete
@@ -322,8 +314,7 @@ impl State {
     }
 }
 
-/// Sets the cancellation flag if the worker ends without stopping, including an
-/// abort before its first poll.
+/// Sets the cancellation flag when the task ends in any way but by a stop.
 struct WorkerGuard {
     cancelled: Arc<AtomicBool>,
     armed: bool,
@@ -337,9 +328,7 @@ impl Drop for WorkerGuard {
     }
 }
 
-/// Handle to the running sampler task.
-///
-/// Stopping it cancels no radio exchange.
+/// The task that records.
 #[derive(Debug)]
 pub(super) struct Observer {
     stop: oneshot::Sender<()>,
@@ -349,11 +338,10 @@ pub(super) struct Observer {
 }
 
 impl Observer {
-    /// Take one synchronized sample, then spawn the sampler task.
+    /// Record the ports once, then start the task.
     ///
-    /// Returns `Err(Summary)` without starting a worker or a subprocess on a
-    /// non-macOS host, after cancellation, or when the first sample or its
-    /// synchronization fails.
+    /// Fails on a system other than macOS, after a cancellation, and when the first
+    /// record fails.
     pub(super) async fn start(
         recorder: Recorder<File>,
         cancelled: Arc<AtomicBool>,
@@ -398,7 +386,7 @@ impl Observer {
         })
     }
 
-    /// Request a stop, let the current sample finish, then join and synchronize.
+    /// Stop after the present run of `ioreg`.
     pub(super) async fn stop(self) -> Summary {
         let _requested = self.stop.send(());
         match self.worker.await {

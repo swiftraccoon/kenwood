@@ -2,12 +2,12 @@
 //! entries, the pages they change, the journal description and the endpoint
 //! gate.
 
-use std::fs::File;
 use std::path::Path;
 
 use serde_json::Value;
 
 use super::*;
+use crate::mcp::snapshot::tests::{changed_backup, fixture};
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
@@ -20,56 +20,12 @@ fn entry(name: &str, callsign: &str, memo: &str) -> Result<CallsignEntry, TestEr
     )?)
 }
 
-/// A backup whose callsign list holds `entries` compact from slot 0, with
-/// every other slot in the empty-slot form.
+/// A backup whose callsign list holds `entries`.
 fn backup(directory: &Path, entries: &[CallsignEntry]) -> Result<PathBuf, TestError> {
-    let slot_size = u32::try_from(CALLSIGN_ENTRY_SIZE)?;
-    let mut table: Vec<u8> = (0..CALLSIGN_LIST_CAPACITY)
-        .flat_map(|_| [vec![0; 56], vec![0xFF; 8]].concat())
-        .collect();
-    let list = CallsignList::from_entries(entries.to_vec())?;
-    for (slot, stored) in &list {
-        let start = usize::from(slot.index()) * CALLSIGN_ENTRY_SIZE;
-        table
-            .get_mut(start..start + CALLSIGN_ENTRY_SIZE)
-            .ok_or("a slot of the table")?
-            .copy_from_slice(&stored.to_bytes());
-    }
-    let ends: Vec<u8> = [list.iter().next(), list.iter().next_back()]
-        .into_iter()
-        .flat_map(|end| end.map_or(0xFFFF, |(slot, _)| slot.index()).to_le_bytes())
-        .collect();
-    let table_end = CALLSIGN_LIST_ADDRESS + u32::from(CALLSIGN_LIST_CAPACITY) * slot_size;
-    let mut document = crate::mcp::snapshot::tests::fixture();
-    let segments = document
-        .get_mut("backup")
-        .and_then(|backup| backup.get_mut("segments"))
-        .and_then(Value::as_array_mut)
-        .ok_or("fixture segments")?;
-    for segment in segments {
-        let address = segment
-            .get("address")
-            .and_then(Value::as_u64)
-            .ok_or("segment address")?;
-        let data = segment
-            .get_mut("data")
-            .and_then(Value::as_array_mut)
-            .ok_or("segment data")?;
-        for (offset, byte) in (address..).zip(data.iter_mut()) {
-            let offset = u32::try_from(offset)?;
-            if (CALLSIGN_LIST_ADDRESS..table_end).contains(&offset) {
-                let index = usize::try_from(offset - CALLSIGN_LIST_ADDRESS)?;
-                *byte = Value::from(*table.get(index).ok_or("a table byte")?);
-            } else if (CALLSIGN_LIST_ENDS_ADDRESS..CALLSIGN_LIST_ENDS_ADDRESS + 4).contains(&offset)
-            {
-                let index = usize::try_from(offset - CALLSIGN_LIST_ENDS_ADDRESS)?;
-                *byte = Value::from(*ends.get(index).ok_or("an ends byte")?);
-            }
-        }
-    }
-    let path = directory.join("report.json");
-    serde_json::to_writer(File::create_new(&path)?, &document)?;
-    Ok(path)
+    changed_backup(directory, fixture(), |memory| {
+        CallsignList::from_entries(entries.to_vec())?.store(memory)?;
+        Ok(())
+    })
 }
 
 fn edit(backup: PathBuf, remove: &[usize], add: &[&str]) -> EditRequest {
@@ -113,7 +69,7 @@ fn an_edit_removes_by_position_appends_and_stores_compact() -> TestResult {
         .iter()
         .map(|replacement| replacement.page().address().as_u32())
         .collect();
-    assert_eq!(pages, [CALLSIGN_LIST_ADDRESS, 0x4_9300]);
+    assert_eq!(pages, [0x2_5000, 0x4_9300]);
     let journal = description(&prepared);
     assert_eq!(
         journal

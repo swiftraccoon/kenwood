@@ -1,5 +1,6 @@
-//! Serialized results of a managed run: per-connection outcomes, the pages
-//! compared, possibly written and verified, and the restoration state.
+//! What the report of a managed probe says: the result of each connection, the
+//! pages it compared, may have written and read back, and whether the settings
+//! are restored.
 
 use kenwood_tmd750::{Page, PageReplacement};
 use serde::Serialize;
@@ -150,9 +151,12 @@ impl PhaseResult {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Restoration {
+    /// No page was written.
     #[default]
     NotOwed,
+    /// A page may have been written and is not restored.
     Owed,
+    /// The pages are restored and read back, and CAT reports the old mode.
     Verified,
 }
 

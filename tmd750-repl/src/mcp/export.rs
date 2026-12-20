@@ -1,44 +1,38 @@
-//! Offline exports of a captured backup: a `.d750` file in the layout the
-//! official program saves or the one the radio's Menu 800 exports, and the
-//! radio's callsign and hotspot list files.
+//! `mcp export`: files made from a backup.
 //!
-//! The `.d750` file holds every captured page its layout spans at its
-//! address, the layout's normalization of the first image bytes (eight in the
-//! program's file, six in the radio's), and an explicit fill for the bytes the
-//! backup did not read. The program layout's startup-screen area can be
-//! supplied from a raw capture of exactly its length; the radio layout ends
-//! before the area. The list files hold the backup's callsign list and hotspot
-//! list in the form the radio's Menu 803 and 804 write. No output file is
-//! overwritten, and nothing is enumerated or opened.
+//! The library's `file::D750Export` makes the `.d750` files and says which
+//! bytes are not those of the backup: the first ones, which each layout sets,
+//! and those that the backup did not read, which get the fill.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use kenwood_tmd750::file::{
-    D750Export, ExportLayout, STARTUP_SCREEN_START, hotspot_rows, write_callsign_list,
-    write_hotspot_list,
-};
-use kenwood_tmd750::memory::repeater_list::{
-    GroupIndex, REPEATER_COUNTRY_VOICE_ADDRESS, REPEATER_GROUP_NAMES_ADDRESS,
-    REPEATER_GROUP_VOICE_ADDRESS, REPEATER_TEXT_SIZE, RepeaterList, RepeaterListKind,
-    RepeaterNames, VOICE_CODE_SIZE,
-};
-use kenwood_tmd750::memory::{Configuration, ConfigurationError};
+use cli_console::aprintln;
+use durable_file::Access;
+use kenwood_tmd750::Profile;
+use kenwood_tmd750::file::{D750File, D750Layout, UnreadFill};
+use kenwood_tmd750::memory::Configuration;
+use kenwood_tmd750::memory::callsign_list::CallsignList;
+use kenwood_tmd750::memory::repeater_list::{RepeaterList, RepeaterListKind, RepeaterNames};
 use kenwood_tmd750::protocol::mcp::regions::STARTUP_BITMAP;
-use kenwood_tmd750::{Page, Region, UncapturedFill};
+use kenwood_tmd750::types::Region;
 
+use super::profile;
 use super::snapshot::Snapshot;
-use crate::{AppResult, CommandError, output};
+use crate::{AppResult, CommandError};
 
 #[cfg(test)]
 mod tests;
 
-/// Uncaptured regions the report lists by address before summarizing the rest.
+/// Regions without data that are printed by address; the others are only
+/// counted.
 const LISTED_REGIONS: usize = 8;
 
-/// Export subcommand: file writing from a backup report, offline.
+/// Make files from a backup.
+///
+/// Needs no radio and never writes over a file.
 #[derive(Debug, Parser)]
 pub(crate) struct ExportRequest {
     #[command(subcommand)]
@@ -47,27 +41,31 @@ pub(crate) struct ExportRequest {
 
 #[derive(Debug, Subcommand)]
 enum ExportCommand {
-    /// Write a backup as a `.d750` file in the official program's or the
-    /// radio's layout; never opens the radio.
+    /// Write a `.d750` file.
+    ///
+    /// The official program and the radio (Menu 800) make files of this kind. None
+    /// from this command has been opened with the program or read by a radio yet.
     D750(D750Request),
-    /// Write a backup's D-STAR callsign list as the radio's callsign list
-    /// file; never opens the radio.
+    /// Write the D-STAR repeater list as a card file (Menu 802).
+    RepeaterList(ListRequest),
+    /// Write the D-STAR callsign list as a card file (Menu 803).
     CallsignList(ListRequest),
-    /// Write a backup's D-STAR hotspot list as the radio's hotspot list file;
-    /// never opens the radio.
+    /// Write the D-STAR hotspot list as a card file (Menu 804).
     HotspotList(ListRequest),
+    /// Write the start-up picture of a profile as a BMP file.
+    StartupPicture(PictureRequest),
 }
 
-/// Value of the image bytes a backup did not read.
+/// What the bytes get that the backup did not read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Fill {
-    /// `0xFF`, the official program's fresh-container fill.
+    /// 0xFF, as in a new file of the official program.
     Erased,
-    /// `0x00`, the value the startup-screen area held on firmware 1.02.
+    /// 0x00, as in a radio without start-up pictures.
     Zero,
 }
 
-impl From<Fill> for UncapturedFill {
+impl From<Fill> for UnreadFill {
     fn from(fill: Fill) -> Self {
         match fill {
             Fill::Erased => Self::Erased,
@@ -76,17 +74,16 @@ impl From<Fill> for UncapturedFill {
     }
 }
 
-/// The `.d750` layout an export writes.
+/// The two forms of a `.d750` file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Layout {
-    /// The full 1929728-byte file the official program saves.
+    /// As the official program saves it, 1,929,728 bytes.
     Program,
-    /// The 393472-byte file the radio's Menu 800 exports to its microSD
-    /// card, ending before the startup-screen area.
+    /// As Menu 800 writes it, 393,472 bytes, without the pictures.
     Radio,
 }
 
-impl From<Layout> for ExportLayout {
+impl From<Layout> for D750Layout {
     fn from(layout: Layout) -> Self {
         match layout {
             Layout::Program => Self::Program,
@@ -97,33 +94,50 @@ impl From<Layout> for ExportLayout {
 
 /// Arguments of `mcp export d750`.
 #[derive(Debug, Args)]
+#[command(next_line_help = true)]
 struct D750Request {
-    /// Successful standard configuration-backup report.json; its
-    /// position-memory pages are included when it has them.
+    /// The `report.json` of a backup. Its position memory and start-up pictures go
+    /// into the file if it has them.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// New `.d750` file; an existing file is never overwritten.
+    /// The new `.d750` file.
     #[arg(long, value_name = "NEW_FILE")]
     out: PathBuf,
-    /// Layout of the file.
+    /// The form of the file.
     #[arg(long, value_enum, default_value_t = Layout::Program)]
     layout: Layout,
-    /// Raw bytes of the startup-screen area, image addresses 393216..1929216:
-    /// exactly 1536000 bytes; the program layout only.
+    /// A file with the 1,536,000 bytes at addresses 393216 to 1929215 of the
+    /// memory, to take in place of the start-up pictures of the backup; only with
+    /// `--layout program`.
     #[arg(long, value_name = "FILE")]
     startup_screen: Option<PathBuf>,
-    /// Value of every image byte the backup did not read.
+    /// What the bytes get that the backup did not read.
     #[arg(long, value_enum, default_value_t = Fill::Erased)]
     fill: Fill,
 }
 
-/// Arguments of `mcp export callsign-list` and `mcp export hotspot-list`.
+/// Arguments of `mcp export repeater-list`, `callsign-list` and `hotspot-list`.
 #[derive(Debug, Args)]
 struct ListRequest {
-    /// Successful standard configuration-backup report.json.
+    /// The `report.json` of a backup.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// New `.tsv` file; an existing file is never overwritten.
+    /// The new `.tsv` file.
+    #[arg(long, value_name = "NEW_FILE")]
+    out: PathBuf,
+}
+
+/// Arguments of `mcp export startup-picture`.
+#[derive(Debug, Args)]
+#[command(next_line_help = true)]
+struct PictureRequest {
+    /// The `report.json` of `mcp backup --startup-pictures`.
+    #[arg(long, value_name = "REPORT")]
+    backup: PathBuf,
+    /// Profile with the picture, pm-off or pm1 to pm5 [default: the one in use].
+    #[arg(long, value_name = "PROFILE")]
+    profile: Option<Profile>,
+    /// The new `.bmp` file.
     #[arg(long, value_name = "NEW_FILE")]
     out: PathBuf,
 }
@@ -131,103 +145,101 @@ struct ListRequest {
 pub(super) fn run(request: &ExportRequest) -> AppResult<()> {
     match &request.command {
         ExportCommand::D750(request) => export_d750(request),
+        ExportCommand::RepeaterList(request) => export_repeater_list(request),
         ExportCommand::CallsignList(request) => export_callsign_list(request),
         ExportCommand::HotspotList(request) => export_hotspot_list(request),
+        ExportCommand::StartupPicture(request) => export_startup_picture(request),
     }
 }
 
-/// Create `path`, which must not exist, holding `bytes`, and synchronize it.
-fn write_new(path: &Path, bytes: &[u8]) -> AppResult<()> {
-    let mut file = File::create_new(path).map_err(|error| {
-        CommandError(format!("{} could not be created: {error}", path.display()))
-    })?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+/// Save the file of a list, and say how many entries it has and which menu of
+/// the radio writes the same file.
+fn save_list(out: &Path, bytes: &[u8], length: usize, list: &str, menu: u16) -> AppResult<()> {
+    durable_file::create_new(out, bytes, Access::Standard)?;
+    aprintln!(
+        "Wrote {} ({} bytes): {length} {list} list entries, in the form the radio's Menu {menu} writes.",
+        out.display(),
+        bytes.len()
+    );
     Ok(())
 }
 
 fn export_callsign_list(request: &ListRequest) -> AppResult<()> {
     let snapshot = Snapshot::load(&request.backup)?;
-    let (list, _image) = super::callsign_list::captured(&snapshot)?;
-    let bytes = write_callsign_list(&list)?;
-    write_new(&request.out, &bytes)?;
-    output::line(format_args!(
-        "Wrote {} ({} bytes): {} callsign list entries, in the form the radio's Menu 803 writes.",
-        request.out.display(),
-        bytes.len(),
-        list.len()
-    ));
-    Ok(())
+    let list = CallsignList::read(snapshot.configuration())?;
+    let bytes = list.to_card()?.to_bytes()?;
+    save_list(&request.out, &bytes, list.len(), "callsign", 803)
 }
 
-/// The backup's hotspot list with the name and voice code tables its rows
-/// read, after checking the backup captured all of them.
-fn hotspot_list(snapshot: &Snapshot) -> AppResult<(RepeaterList, RepeaterNames)> {
-    let voices_end = REPEATER_GROUP_VOICE_ADDRESS
-        + u32::from(GroupIndex::COUNT) * u32::try_from(VOICE_CODE_SIZE)?;
-    let _voices =
-        snapshot.image_covering(Region::new(REPEATER_COUNTRY_VOICE_ADDRESS, voices_end)?)?;
-    let names_end = REPEATER_GROUP_NAMES_ADDRESS
-        + u32::from(GroupIndex::COUNT) * u32::try_from(REPEATER_TEXT_SIZE)?;
-    let kind = RepeaterListKind::Hotspot;
-    let image = snapshot.image_covering(Region::new(kind.records_address(), names_end)?)?;
+/// The list of `kind` in the backup, with the names and voice codes of its
+/// places.
+fn repeater_list(
+    snapshot: &Snapshot,
+    kind: RepeaterListKind,
+) -> AppResult<(RepeaterList, RepeaterNames)> {
+    let memory = snapshot.configuration();
     Ok((
-        RepeaterList::read(image, kind)?,
-        RepeaterNames::read(image)?,
+        RepeaterList::read(memory, kind)?,
+        RepeaterNames::read(memory)?,
     ))
 }
 
+fn export_repeater_list(request: &ListRequest) -> AppResult<()> {
+    let snapshot = Snapshot::load(&request.backup)?;
+    let (list, names) = repeater_list(&snapshot, RepeaterListKind::Repeater)?;
+    let bytes = list.to_repeater_list(&names)?.to_bytes()?;
+    save_list(&request.out, &bytes, list.len(), "repeater", 802)
+}
+
 fn export_hotspot_list(request: &ListRequest) -> AppResult<()> {
-    let (list, names) = hotspot_list(&Snapshot::load(&request.backup)?)?;
-    let rows = hotspot_rows(&list, &names)?;
-    let bytes = write_hotspot_list(&rows)?;
-    write_new(&request.out, &bytes)?;
-    output::line(format_args!(
-        "Wrote {} ({} bytes): {} hotspot list records, in the form the radio's Menu 804 writes.",
-        request.out.display(),
-        bytes.len(),
-        rows.len()
-    ));
-    if !rows.is_empty() {
-        output::line(format_args!(
+    let snapshot = Snapshot::load(&request.backup)?;
+    let (list, names) = repeater_list(&snapshot, RepeaterListKind::Hotspot)?;
+    let bytes = list.to_hotspot_list(&names)?.to_bytes()?;
+    save_list(&request.out, &bytes, list.len(), "hotspot", 804)?;
+    if !list.is_empty() {
+        aprintln!(
             "The radio has exported no populated hotspot list; the rows use the spellings of its repeater list export."
-        ));
+        );
     }
     Ok(())
 }
 
-/// The configuration of `report`, with the pages of `screen` added when given.
+fn export_startup_picture(request: &PictureRequest) -> AppResult<()> {
+    let snapshot = Snapshot::load(&request.backup)?;
+    let profile = profile::or_in_use(request.profile, &snapshot)?;
+    let bytes = super::startup_picture::captured(&snapshot, profile)?.to_bmp();
+    durable_file::create_new(&request.out, &bytes, Access::Standard)?;
+    aprintln!(
+        "Wrote {} ({} bytes): the start-up picture of {profile}.",
+        request.out.display(),
+        bytes.len()
+    );
+    Ok(())
+}
+
+/// What `report` holds, with the bytes of the file `screen` in place of its
+/// start-up pictures.
 fn configuration(report: &Path, screen: Option<&Path>) -> AppResult<Configuration> {
     let snapshot = Snapshot::load(report)?;
     let captured = snapshot.configuration();
     let Some(screen) = screen else {
         return Ok(captured.clone());
     };
-    let bytes = read_startup_screen(screen)?;
-    let mut pages: Vec<(Page, Vec<u8>)> = captured
+    let screen = read_startup_screen(screen)?;
+    let others = captured
         .pages()
-        .iter()
-        .map(|page| Ok((*page, captured.bytes(page.region())?.to_vec())))
-        .collect::<Result<_, ConfigurationError>>()?;
-    let base = usize::try_from(STARTUP_BITMAP.start())?;
-    for page in STARTUP_BITMAP.pages() {
-        let start = page
-            .address()
-            .as_usize()
-            .checked_sub(base)
-            .ok_or("a startup-screen page precedes the area")?;
-        let data = bytes
-            .get(start..start + page.len())
-            .ok_or("the startup-screen bytes end before the area does")?;
-        pages.push((page, data.to_vec()));
-    }
+        .filter(|(page, _)| !STARTUP_BITMAP.overlaps(page.region()));
+    // Every page of the area has 256 bytes.
+    let screen = STARTUP_BITMAP.pages().into_iter().zip(screen.chunks(256));
     Ok(Configuration::from_pages(
         captured.identity().clone(),
-        pages,
+        others
+            .chain(screen)
+            .map(|(page, bytes)| (page, bytes.to_vec())),
     )?)
 }
 
-/// Read exactly the startup-screen area's bytes from `path`.
+/// Read a file that has exactly the size of the start-up pictures.
 fn read_startup_screen(path: &Path) -> AppResult<Vec<u8>> {
     let expected = usize::try_from(STARTUP_BITMAP.len())?;
     let unreadable = |error: std::io::Error| {
@@ -253,17 +265,19 @@ fn read_startup_screen(path: &Path) -> AppResult<Vec<u8>> {
 }
 
 fn export_d750(request: &D750Request) -> AppResult<()> {
+    let layout = D750Layout::from(request.layout);
     if request.layout == Layout::Radio && request.startup_screen.is_some() {
         return Err(CommandError(format!(
-            "the radio layout ends at image address {STARTUP_SCREEN_START}, before the startup-screen area; give --startup-screen with --layout program"
+            "the radio layout ends at image address {}, before the startup-screen area; give --startup-screen with --layout program",
+            layout.image_size()
         ))
         .into());
     }
     let configuration = configuration(&request.backup, request.startup_screen.as_deref())?;
-    let export = D750Export::new(&configuration, request.layout.into(), request.fill.into())?;
-    let bytes = export.config().to_bytes();
-    write_new(&request.out, &bytes)?;
-    let (layout, unread) = match request.layout {
+    let file = D750File::from_configuration(&configuration, layout, request.fill.into())?;
+    let bytes = file.to_bytes();
+    durable_file::create_new(&request.out, &bytes, Access::Standard)?;
+    let (name, note) = match request.layout {
         Layout::Program => (
             "program",
             "The official program seeds unread bytes from its current model instead; no exported file has been opened by it.",
@@ -273,21 +287,24 @@ fn export_d750(request: &D750Request) -> AppResult<()> {
             "The radio's own export holds its stored values in unread bytes instead; loading an exported file on the radio is unverified.",
         ),
     };
-    output::line(format_args!(
-        "Wrote {} ({} bytes): {layout} layout, header type {}, image byte 0 {:#04X}, {} captured pages.",
+    let image = file.image_bytes();
+    let captured = configuration.pages();
+    let captured = captured.filter(|(page, _)| page.address().as_usize() < image.len());
+    let radio_type = configuration.identity().radio_type.as_str();
+    aprintln!(
+        "Wrote {} ({} bytes): {name} layout, header type {}, image byte 0 {:#04X}, {} captured pages.",
         request.out.display(),
         bytes.len(),
-        String::from_utf8_lossy(&export.config().header().radio_type_bytes()),
-        export.config().image_bytes().first().copied().unwrap_or(0),
-        configuration.pages().len()
-    ));
-    print_uncaptured(&export);
-    output::line(format_args!("{unread}"));
+        radio_type.replace(',', ""),
+        image.first().copied().unwrap_or(0),
+        captured.count()
+    );
+    print_uncaptured(&layout.unread(&configuration), request.fill);
+    aprintln!("{note}");
     Ok(())
 }
 
-fn print_uncaptured(export: &D750Export) {
-    let regions = export.uncaptured();
+fn print_uncaptured(regions: &[Region], fill: Fill) {
     let total: u32 = regions.iter().map(|region| region.len()).sum();
     let listed: Vec<String> = regions
         .iter()
@@ -295,17 +312,17 @@ fn print_uncaptured(export: &D750Export) {
         .map(|region| format!("{:#07X}..{:#07X}", region.start(), region.end()))
         .collect();
     let more = regions.len().saturating_sub(LISTED_REGIONS);
-    output::line(format_args!(
+    aprintln!(
         "{total} bytes in {} uncaptured regions hold the {} fill{}{}.",
         regions.len(),
-        match export.fill() {
-            UncapturedFill::Erased => "erased (0xFF)",
-            UncapturedFill::Zero => "zero (0x00)",
+        match fill {
+            Fill::Erased => "erased (0xFF)",
+            Fill::Zero => "zero (0x00)",
         },
         if listed.is_empty() { "" } else { ": " },
         listed.join(", ")
-    ));
+    );
     if more > 0 {
-        output::line(format_args!("  and {more} more regions."));
+        aprintln!("  and {more} more regions.");
     }
 }

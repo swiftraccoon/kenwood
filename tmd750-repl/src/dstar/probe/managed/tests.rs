@@ -8,7 +8,7 @@ use std::time::Duration;
 use kenwood_tmd750::protocol::mcp::{ACK, Header};
 use kenwood_tmd750::transport::{KENWOOD_VID, TMD750_MAIN_PID, TMD750_PANEL_PID};
 use kenwood_tmd750::{
-    Address, FirmwareIdentity, Identity, MenuFieldSnapshot, Page, RadioModel, RadioType,
+    Address, Configuration, FirmwareIdentity, Identity, Page, RadioModel, RadioType,
 };
 use kenwood_transport::{MockTransport, Transport};
 use serde_json::{Value, json};
@@ -66,8 +66,7 @@ fn plan(before: u8) -> AppResult<TerminalPlan> {
             .ok_or("fixture byte absent")? = value;
     }
     Ok(TerminalPlan::new(
-        &identity,
-        &MenuFieldSnapshot::from_pages(pages)?,
+        &Configuration::from_pages(identity, pages)?,
         TerminalTarget::ReflectorTerminal,
     )?)
 }
@@ -356,24 +355,19 @@ impl Harness {
         let Artifacts {
             directory: capture_directory,
             transcript,
-            ..
         } = Artifacts::create(
             CaptureKind::DstarProbe,
             Some(&directory.path().join("capture")),
             Arc::clone(&cancelled),
         )?;
         let captures = Captures::reserve(&capture_directory, transcript, &cancelled)?;
-        let journal_path = capture_directory.join("terminal-journal.jsonl");
-        let journal = Recorder::named(
-            create_private_file(&journal_path)?,
-            Arc::clone(&cancelled),
-            "terminal-journal.jsonl",
-        );
+        let name = "terminal-journal.jsonl";
+        let journal = Recorder::create(&capture_directory, name, Arc::clone(&cancelled))?;
         let backend = TestBackend {
             scripts: VecDeque::new(),
             observed: Arc::new(Mutex::new(Observed::default())),
             cancelled: Arc::clone(&cancelled),
-            journal: journal_path,
+            journal: capture_directory.join(name),
             now: Duration::ZERO,
         };
         Ok(Self {

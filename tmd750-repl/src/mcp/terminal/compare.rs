@@ -1,47 +1,49 @@
-//! Compares two captured backups byte by byte and labels the changes.
-//!
-//! Labels come from a fixed catalog of field locations; an address outside it
-//! stays in the report as an unclassified change.
+//! `mcp terminal compare`: the bytes that differ between two backups, with the
+//! names of the settings that Terminal Mode uses. Every other byte is counted,
+//! without a name.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
-use kenwood_tmd750::SlotIndex;
-use kenwood_tmd750::memory::{
-    ReflectorTerminalPreflight, StandardConfigurationDiff, TerminalUsbRoute,
-};
+use cli_console::aprintln;
+use kenwood_tmd750::Profile;
+use kenwood_tmd750::memory::{ReflectorTerminalPreflight, TerminalUsbRoute};
 use serde::Serialize;
 
 use self::catalog::{Catalog, FieldLocation};
-use super::super::{IdentityEvidence, write_report};
-use super::{Snapshot, UsbInterface, assess_snapshot, parse_slot};
-use crate::{AppResult, CommandError, capture, output};
+use super::super::IdentityEvidence;
+use super::super::profile::place;
+use super::{Snapshot, UsbInterface, assess_snapshot};
+use crate::capture::save_report;
+use crate::{AppResult, CommandError};
 
 mod catalog;
 #[cfg(test)]
 mod tests;
 
-/// Arguments of `mcp terminal compare`: the two backups and the report path.
+/// Arguments of `mcp terminal compare`.
 #[derive(Debug, Args)]
 pub(super) struct CompareRequest {
-    /// Complete successful configuration backup to treat as the earlier state.
+    /// The `report.json` of the earlier backup.
     #[arg(long, value_name = "REPORT")]
     before: PathBuf,
 
-    /// Complete successful configuration backup to treat as the later state.
+    /// The `report.json` of the later backup.
     #[arg(long, value_name = "REPORT")]
     after: PathBuf,
 
-    /// PM slot for both preflights; byte comparison still includes every slot.
-    #[arg(long, value_parser = parse_slot, value_name = "0..5")]
-    slot: SlotIndex,
+    /// Profile to check in both, pm-off or pm1 to pm5; the bytes of all profiles
+    /// are compared.
+    #[arg(long, value_name = "PROFILE")]
+    profile: Profile,
 
-    /// USB interface the preflights are read for; no endpoint is opened.
+    /// USB port that is to carry the D-STAR data; Menu 986 selects it.
     #[arg(long, value_enum)]
     interface: UsbInterface,
 
-    /// New private JSON report with exact byte changes and interpreted text.
+    /// New JSON file with every byte before and after, and the texts, which the
+    /// program does not print.
     #[arg(long, value_name = "NEW_REPORT.json")]
     output: Option<PathBuf>,
 }
@@ -76,27 +78,30 @@ struct SnapshotEvidence {
 #[derive(Debug, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum AssessmentEvidence {
-    Decoded {
-        captured_active_slot: u8,
-        usb_function: String,
-        gateway_route: String,
-        gateway_mode: String,
-        terminal_mode: String,
-        selected_my_entry: u8,
-        my_callsign: String,
-        rpt1: String,
-        rpt2: String,
-        findings: Vec<String>,
-    },
-    Failed {
-        error: String,
-    },
+    Decoded(Box<DecodedAssessment>),
+    Failed { error: String },
+}
+
+#[derive(Debug, Serialize)]
+struct DecodedAssessment {
+    captured_active_slot: u8,
+    usb_function: String,
+    gateway_route: String,
+    gateway_mode: String,
+    terminal_mode: String,
+    selected_my_entry: u8,
+    my_callsign: String,
+    rpt1: String,
+    rpt2: String,
+    gateway_callsign: String,
+    gateway_repeater_server: String,
+    findings: Vec<String>,
 }
 
 impl From<ReflectorTerminalPreflight> for AssessmentEvidence {
     fn from(value: ReflectorTerminalPreflight) -> Self {
-        Self::Decoded {
-            captured_active_slot: value.captured_active_slot.index(),
+        Self::Decoded(Box::new(DecodedAssessment {
+            captured_active_slot: value.active_profile.index(),
             usb_function: crate::report_labels::usb_function(value.usb_function).to_owned(),
             gateway_route: crate::report_labels::gateway_route(value.gateway_route).to_owned(),
             gateway_mode: crate::report_labels::gateway_mode(value.gateway_mode).to_owned(),
@@ -105,8 +110,10 @@ impl From<ReflectorTerminalPreflight> for AssessmentEvidence {
             my_callsign: value.my_callsign,
             rpt1: value.rpt1,
             rpt2: value.rpt2,
+            gateway_callsign: value.gateway_callsign,
+            gateway_repeater_server: value.gateway_repeater_server,
             findings: value.findings.iter().map(ToString::to_string).collect(),
-        }
+        }))
     }
 }
 
@@ -135,12 +142,13 @@ fn snapshot_evidence(
     snapshot: &Snapshot,
     request: &CompareRequest,
 ) -> SnapshotEvidence {
-    let assessment = assess_snapshot(snapshot, request.slot, request.interface.into()).map_or_else(
-        |error| AssessmentEvidence::Failed {
-            error: error.to_string(),
-        },
-        AssessmentEvidence::from,
-    );
+    let assessment = assess_snapshot(snapshot, request.profile, request.interface.into())
+        .map_or_else(
+            |error| AssessmentEvidence::Failed {
+                error: error.to_string(),
+            },
+            AssessmentEvidence::from,
+        );
     SnapshotEvidence {
         path,
         identity: snapshot.identity().into(),
@@ -148,8 +156,7 @@ fn snapshot_evidence(
     }
 }
 
-/// Load one side of the comparison, reporting failures without echoing the
-/// file's contents.
+/// Load one of the two backups. An error message has nothing of its content.
 fn load_snapshot(path: &Path, side: &str) -> AppResult<Snapshot> {
     Snapshot::load(path).map_err(|error| {
         let detail = redacted_load_failure(error.as_ref());
@@ -183,10 +190,7 @@ fn redacted_load_failure(error: &(dyn std::error::Error + 'static)) -> String {
 fn build_report(request: &CompareRequest) -> AppResult<ComparisonReport> {
     let before = load_snapshot(&request.before, "Before")?;
     let after = load_snapshot(&request.after, "After")?;
-    let diff = StandardConfigurationDiff::between(
-        &before.standard_configuration()?,
-        &after.standard_configuration()?,
-    ).map_err(|_| CommandError(
+    let diff = before.configuration().diff(after.configuration()).map_err(|_| CommandError(
         "Configuration comparison requires identical model, exact firmware, and full radio-type identities with canonical coverage; captured values are not displayed.".to_owned()
     ))?;
     let catalog = Catalog::new()?;
@@ -226,7 +230,7 @@ fn build_report(request: &CompareRequest) -> AppResult<ComparisonReport> {
         format_version: 2,
         operation: "terminal_configuration_comparison",
         software_version: env!("CARGO_PKG_VERSION"),
-        requested_slot: request.slot.index(),
+        requested_slot: request.profile.index(),
         requested_interface: crate::report_labels::usb_route(TerminalUsbRoute::from(
             request.interface,
         ))
@@ -253,28 +257,27 @@ fn build_report(request: &CompareRequest) -> AppResult<ComparisonReport> {
 fn describe(report: &ComparisonReport) -> Vec<String> {
     let mut lines = vec![
         "Offline configuration comparison. Historical reports only; no radio access or settings changes.".to_owned(),
-        format!("Compared {} pages / {} captured bytes across every PM slot; {} bytes differ in {} pages.", report.compared_pages, report.compared_bytes, report.changed_bytes, report.pages.len()),
+        format!("Compared {} pages / {} captured bytes across every profile; {} bytes differ in {} pages.", report.compared_pages, report.compared_bytes, report.changed_bytes, report.pages.len()),
         format!("{} changed bytes are outside the finite Terminal catalog; they remain in the exact comparison.", report.outside_terminal_catalog_bytes),
     ];
     for (label, snapshot) in [("Before", &report.before), ("After", &report.after)] {
         let status = match &snapshot.assessment {
-            AssessmentEvidence::Decoded { findings, .. } => {
-                format!("decoded with {} findings", findings.len())
+            AssessmentEvidence::Decoded(decoded) => {
+                format!("decoded with {} findings", decoded.findings.len())
             }
             AssessmentEvidence::Failed { .. } => {
                 "interpretation failed; raw differences retained, details require private JSON output".to_owned()
             }
         };
-        lines.push(format!("{label} selected-slot preflight: {status}."));
+        lines.push(format!("{label} preflight: {status}."));
     }
     for field in &report.fields {
-        let scope = field
-            .field
-            .slot
-            .map_or_else(|| "global".to_owned(), |slot| format!("PM slot {slot}"));
         lines.push(format!(
-            "Candidate field {} ({scope}): {} changed bytes at field address {}.",
-            field.field.key, field.changed_bytes, field.field.start
+            "Candidate field {}{}: {} changed bytes at field address {}.",
+            field.field.key,
+            place(field.field.profile()),
+            field.changed_bytes,
+            field.field.start
         ));
     }
     for page in &report.pages {
@@ -293,17 +296,15 @@ fn describe(report: &ComparisonReport) -> Vec<String> {
 pub(super) fn run(request: &CompareRequest) -> AppResult<()> {
     let report = build_report(request)?;
     if let Some(path) = &request.output {
-        let mut file = capture::create_private_file(path)?;
-        write_report(&mut file, &report)?;
-        file.sync_all()?;
+        save_report(path, &report)?;
     }
     for line in describe(&report) {
-        output::line(format_args!("{line}"));
+        aprintln!("{line}");
     }
     if request.output.is_some() {
-        output::line(format_args!(
+        aprintln!(
             "Private comparison report saved. It is not a configuration backup or a write plan."
-        ));
+        );
     }
     Ok(())
 }

@@ -1,4 +1,7 @@
-//! Stable closed labels used by capture/report formats, independent of Display.
+//! The words that reports use for values of the library.
+//!
+//! Other programs read them. They do not follow the `Display` of a type, and a
+//! change of one raises the `format_version` of its report.
 
 use kenwood_tmd750::RadioModel;
 use kenwood_tmd750::memory::repeater_list::RepeaterListKind;

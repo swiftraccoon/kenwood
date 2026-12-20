@@ -1,30 +1,30 @@
-//! Memory-channel groups: an offline preview of the flag-table pages a set of
-//! group assignments changes, and one write of those pages over one MCP
-//! session.
-//!
-//! The pages are planned against the source backup and written through the
-//! shared page workflow, which compares each whole page before its write and
-//! reads it back. Each channel must be stored, and a CAT store sets its group
-//! to the channel number's hundreds digit, so assign groups after storing.
+//! `mcp channel-groups`: the group of a memory channel, a byte in the table of
+//! the channel flags.
 
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
-use kenwood_tmd750::memory::{ChannelAccess, ChannelGroupPlan, MemoryGroup};
+use cli_console::aprintln;
+use kenwood_tmd750::memory::MemoryGroup;
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::types::PhysicalChannel;
-use kenwood_tmd750::{PageReplacement, Region};
+use kenwood_tmd750::{Channels, PageReplacement};
 use serde_json::{Map, Value, json};
 
 use super::page_apply::{self, PagePlan, PlanKind};
 use super::snapshot::Snapshot;
 use crate::cat::parse_address;
-use crate::{AppResult, CommandError, output};
+use crate::{AppResult, CommandError};
 
 #[cfg(test)]
 mod tests;
 
-/// Channel-group subcommand: an offline preview, or one guarded live write.
+/// Put memory channels into groups.
+///
+/// The channels must be stored. Storing a channel at the prompt puts it into
+/// the group of its first digit, so store first and set the groups after it.
+/// `mcp channels list` prints the groups and `mcp group-names list` their
+/// names.
 #[derive(Debug, Parser)]
 pub(crate) struct ChannelGroupsRequest {
     #[command(subcommand)]
@@ -33,18 +33,20 @@ pub(crate) struct ChannelGroupsRequest {
 
 #[derive(Debug, Subcommand)]
 enum ChannelGroupsCommand {
-    /// Show the groups a set of assignments changes; never writes.
+    /// Show the groups before and after the change, without a radio.
     Preview(GroupSelection),
-    /// Write the groups in one session, comparing and reading back each page.
+    /// Change the groups of the radio.
+    #[command(after_help = super::WRITE_HELP)]
     Apply(ApplyRequest),
 }
 
 #[derive(Debug, Args)]
+#[command(next_line_help = true)]
 struct GroupSelection {
-    /// Successful standard configuration-backup report.json.
+    /// The `report.json` of a backup; `apply` needs a new one.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// Put stored CHANNEL (000-999) in GROUP (0 to 29); repeatable.
+    /// Put CHANNEL, 000 to 999, into GROUP, 0 to 29; repeatable.
     #[arg(
         long = "set",
         num_args = 2,
@@ -59,15 +61,16 @@ struct GroupSelection {
 pub(super) struct ApplyRequest {
     #[command(flatten)]
     groups: GroupSelection,
-    /// Required. The groups stay on the radio; nothing is rolled back.
+    /// Confirm that the radio is to be written; required.
     #[arg(long, required = true)]
     apply: bool,
-    /// New private capture directory; existing directories are never overwritten.
+    /// New directory for the report and the transcripts [default: a new one below
+    /// ./captures].
     #[arg(long, value_name = "NEW_DIR")]
     output: Option<PathBuf>,
 }
 
-/// One channel's group before and after the edit.
+/// A channel with its group before and after.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Change {
     channel: PhysicalChannel,
@@ -75,50 +78,47 @@ struct Change {
     after: MemoryGroup,
 }
 
-/// A planned set of groups: each channel's change and the pages that change.
+/// A change, worked out from a backup.
 struct Prepared {
     changes: Vec<Change>,
     replacements: Vec<PageReplacement>,
 }
 
-/// The flag table of a backup that captured it.
-fn captured(snapshot: &Snapshot) -> AppResult<&kenwood_tmd750::MemoryImage> {
-    let [flags, _, _] = ChannelAccess::regions()?;
-    snapshot.image_covering(Region::new(flags.start(), flags.end())?)
-}
-
 impl GroupSelection {
-    /// Plan the groups against the backup, before any capture or radio work.
-    ///
-    /// Returns an error when no channel is given, a channel or group is
-    /// invalid or not a stored regular channel, or a channel appears twice.
+    /// Work out the change. Fails without one, for a number that is out of range,
+    /// and for a channel that is not stored or is given twice.
     fn prepare(&self, snapshot: &Snapshot) -> AppResult<Prepared> {
-        let image = captured(snapshot)?;
-        let access = ChannelAccess::from_memory_image(image);
-        let mut assignments = Vec::new();
-        let mut changes = Vec::new();
+        let mut channels = Channels::read(snapshot.configuration())?;
+        let mut changes: Vec<Change> = Vec::new();
         for [channel, group] in self.set.as_chunks::<2>().0 {
-            let channel = PhysicalChannel::from_address(parse_address(channel)?);
+            let channel = PhysicalChannel::from(parse_address(channel)?);
             let group = group
                 .parse()
                 .map_err(|_| CommandError(format!("group {group:?} is not 0 to 29")))
                 .and_then(|index| {
                     MemoryGroup::new(index).map_err(|error| CommandError(error.to_string()))
                 })?;
-            assignments.push((channel, group));
+            if changes.iter().any(|change| change.channel == channel) {
+                return Err(CommandError(format!(
+                    "physical channel {} is assigned a group more than once",
+                    channel.index()
+                ))
+                .into());
+            }
+            let before = channels.entry(channel)?.flag().group();
+            channels.set_group(channel, group)?;
             changes.push(Change {
                 channel,
-                before: access.entry(channel)?.flag().group(),
+                before,
                 after: group,
             });
         }
-        if assignments.is_empty() {
+        if changes.is_empty() {
             return Err(CommandError("give at least one --set CHANNEL GROUP".to_owned()).into());
         }
-        let replacements = ChannelGroupPlan::new(assignments)?.page_replacements(image)?;
         Ok(Prepared {
             changes,
-            replacements,
+            replacements: snapshot.replacements(|memory| channels.store(memory))?,
         })
     }
 }
@@ -188,36 +188,33 @@ fn preview(groups: &GroupSelection) -> AppResult<()> {
     let prepared = groups.prepare(&Snapshot::load(&groups.backup)?)?;
     print_changes(&prepared);
     if prepared.replacements.is_empty() {
-        output::line(format_args!(
-            "The backup already holds these groups; apply would write nothing."
-        ));
+        aprintln!("The backup already holds these groups; apply would write nothing.");
     } else {
         let pages: Vec<String> = prepared
             .replacements
             .iter()
             .map(|replacement| format!("{:#07X}", replacement.page().address().as_u32()))
             .collect();
-        output::line(format_args!(
+        aprintln!(
             "Preview only; mcp channel-groups apply --apply writes pages {}.",
             pages.join(", ")
-        ));
+        );
     }
     Ok(())
 }
 
 fn print_changes(prepared: &Prepared) {
     for change in &prepared.changes {
-        output::line(format_args!(
+        aprintln!(
             "Channel {}: group {} -> {}.",
             change.channel,
             change.before,
             change.after.index()
-        ));
+        );
     }
 }
 
-/// The journal description of an edit: each channel's group before and
-/// after.
+/// The change in the journal: each channel with its group before and after.
 fn description(prepared: &Prepared) -> Map<String, Value> {
     let changes: Vec<Value> = prepared
         .changes

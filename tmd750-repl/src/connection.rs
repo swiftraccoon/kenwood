@@ -1,14 +1,12 @@
-//! One owned transport, either a serial port or, on macOS, a native Bluetooth
-//! RFCOMM connection.
+//! An open connection to the radio: a serial port or, on macOS, native
+//! Bluetooth.
 
 use std::num::NonZeroU32;
 
 use kenwood_tmd750::transport::SerialTransport;
 use kenwood_transport::{Transport, TransportError};
 
-/// One open connection, dispatching `Transport` to the backend it holds.
-///
-/// Endpoint choice and reopen policy stay with the model workflows.
+/// An open connection over one of the two.
 pub(crate) enum Connection {
     Serial(SerialTransport),
     #[cfg(target_os = "macos")]

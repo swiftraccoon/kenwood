@@ -1,141 +1,143 @@
 # tmd750-repl
 
-## Rules
+## Commands and help
 
-- A new `mcp` subcommand adds its variant plus arms in `McpCommand::validate_endpoint_selection` (offline commands return `Ok(())`), `run_offline` (offline commands return `Some`) and the exhaustive `run` match; `prepare_native_write` has a wildcard.
-- `transcript.jsonl` events carry `"bytes":[82,0,0,8,40]` with no spaces; filter on `write_requested` when scanning for host requests, because `read_completed` chunks can look like headers.
-- No direct or transitive `kenwood-thd75` dependency.
-  `tests/dependency_seam.rs` rejects another model's source imports and
-  manifest ownership.
-- MMDVM diagnostic identification comes from `mmdvm::probe`; this binary
-  implements no relay runtime or automatic Bluetooth Terminal startup.
-  Managed diagnostics use the library's checked Terminal plan and page-write
-  primitives over independent USB connectors, with their own capture journal.
-- Post-exit readiness for MCP commands runs the library
-  `radio::readiness::verify_readiness` through `mcp::reconnect::host`
-  (`RecordingHost` writes each enumeration, wait and open to the one
-  verification transcript and synchronizes it in `close`; `SettleHost` does
-  the same for `await_continuous_enumeration`). `mcp::reconnect::readiness`
-  only serializes the library report into the unchanged `ReadinessVerification`
-  JSON; a failure the transcript caused is the `capture` stage. Never add a
-  loop, retry or budget check to the REPL side.
-- Every capture directory is created exclusively, mode 0700, with 0600 files;
-  an existing path is refused rather than overwritten. `--output` names a new
-  directory whose parent must exist.
-- Gates: every `mcp ... apply` and `mcp ... set` workflow reaches the radio
-  only with `--apply` and an explicit endpoint: `--port`, or for `mcp menu
-  apply` and `mcp text set` alone, `--bluetooth`/`--bluetooth-address` with a
-  native backup of that radio. `dstar probe` and `mcp reentry-probe` require
-  `--port` and `--approve-live-test`. `dstar start` rejects
-  `ConfigurationProfile::KenwoodTerminal` before discovery, captures or writes;
-  never substitute a generic MMDVM layout for an unverified Kenwood profile.
-  Do not add a workflow that reaches the radio outside these gates.
-- Native Bluetooth admits `mcp probe`, `mcp backup` without
-  `--position-memory`, `mcp text set` and `mcp menu apply`; the reentry probe
-  is USB-only and is refused before the helper launches. A native write
-  validates its options, native backup and value before selecting a radio,
-  and refuses one whose address differs from the backup's.
-- Write workflows reach their endpoint only through `mcp::link::WriteLink`
-  (`UsbLink` or `NativeLink`): open, reply deadlines, pre-entry check, hold
-  after the exit, post-exit check. Never branch on the transport inside a
-  workflow.
-- Every `mcp ... apply` and `mcp ... set` workflow except `mcp text set` is a
-  page-plan write sharing `mcp::page_apply`: journal, raw transcript
-  synchronization before each write intent, one session, fresh CAT check,
-  report. A new page write adds a `PlanKind` with its report vocabulary and a
-  `PagePlan`, never a parallel workflow; the menu report and journal shapes
-  stay unchanged.
-- Every new native connection gets its `Radio` from `Radio::new_bluetooth`
-  (or, in the shared fixed read, `Some(BLUETOOTH_FIRST_REPLY_TIMEOUT)`), so the
-  first reply may take ten seconds and every later exchange 1.5. The fresh
-  post-exit connection's first reply instead gets
-  `bluetooth_first_reply_timeout_after_exit` of the time since the exiting read
-  returned, never a deadline counted from the reopen. Never raise the regular
-  reply deadline instead, and never give USB the first-reply deadline: the
-  silent-`ID` readiness retry depends on the 1.5 s timeout.
-- `mcp text set` and `mcp menu apply` admit either USB role;
-  `mcp reentry-probe` admits main-unit USB only. They verify post-exit with
-  the bounded silent-`ID` retry backups use
-  (`reconnect::verify_readiness`, or `verify_readiness_gateway_off` with one
-  `GW` query on the matched connection), because the operation-panel endpoint
-  returns within seconds but answers `ID` only once its tuple is ready; a
-  single-attempt check there ends an update at `possibly_changed` even after
-  an acknowledged write.
-- Every MCP entry on the operation-panel endpoint (`mcp probe`, `mcp backup`,
-  `mcp menu apply`, both `mcp text set` sessions) goes through
-  `reconnect::settle_before_entry`, which waits until the endpoint has been
-  enumerated for `SETTLE_QUIET` without a gap, because the panel endpoint
-  re-enumerates once more after first answering `ID` and an entry sent at that
-  moment fails with `ENXIO`; the main-unit endpoint opens at once. A text
-  update's second session settles on either role
-  (`reconnect::await_settled_endpoint`).
-- `mcp menu apply` writes one positional `FIELD VALUE` pair plus any number of
-  `--and FIELD VALUE` pairs in one session; `--slot` binds every per-slot field
-  of the run and is refused when every field is global, and a repeated field
-  is rejected by the plan.
-- New library MCP writes are qualified on hardware through this crate's
-  journaled `mcp text set` workflow, never through an ad-hoc driver, so every
-  run leaves a journal, captures and a report. A new text field adds a
-  `SetTarget` value, an `UpdateKind` and a `PreparedUpdate` variant;
-  `target::Update` is implemented once for every `TextFieldUpdate`, never per
-  field.
-- The CLI tests must not open a radio endpoint.
-- Backup fixtures for `mcp text set` tests come from
-  `snapshot::tests::fixture()`: patch a page's `data` in place (records carry
-  `length` and must keep standard order; removing or appending a segment fails
-  the parser or the order check) and zero byte 2 of the address-8 fragment,
-  the memory-format byte every write path requires. Every standard page is
-  filled with `0x42`: patch any byte a decoder reads canonically (a bool menu
-  field such as `radio.AutoOffset`, zero padding) or the load fails.
-- Hardware-derived policy is imported from the library, never copied:
-  `radio::readiness` constants (`SETTLE`, `READINESS_BUDGET`,
-  `RETRY_INTERVAL`, `MAXIMUM_OPEN_ATTEMPTS`, `EXCHANGE_TIMEOUT`,
-  `SETTLE_QUIET`, ...) and `transport::reenumeration` (`select_pinned`,
-  `is_unambiguous`, `deduplicate_aliases`).
-- Report JSON strings are a contract apart from library names: a library
-  rename maps onto the existing string (`durable_intent`, `unqualified`);
-  changing a string bumps that report's `format_version`, and loaders keep
-  reading older backup formats. Build report strings with a local exhaustive
-  `match` (`mode_label`, `gateway_label`), never a library `Display`.
-- Committed prose states contracts only: no dated bench narrative, no approval
-  vocabulary, no capture paths. `README.md` is the crate's published front page.
+- The help is the reference of the commands. A new command at the prompt gets a
+  line of at most 69 characters in `src/help.rs`, and `parse_command` or
+  `src/cat.rs` its words.
+- The help of an `mcp` command is the doc comment of its request struct. A
+  comment on the variant in `McpCommand` would take its place.
+- A new `mcp` command that needs no radio returns `Some` in `run_offline` and
+  `Ok(())` in `validate_endpoint_selection`. One that needs a radio returns
+  `None` and requires `--port`, and the message in `run_native_mcp` names it.
+- A new `apply` or `set` command has `after_help = WRITE_HELP`, takes the texts
+  of `--backup`, `--apply` and `--output` from its neighbors, and
+  `next_line_help` on its option struct.
+- Every command names a profile with `--profile` and `kenwood_tmd750::Profile`,
+  and prints it as that type does. Where it can be left out,
+  `mcp::profile::or_in_use` takes the one in use. Reports write its number in
+  the field `slot`.
+- `mcp settings` takes every name, value, limit and effect from
+  `kenwood_tmd750::settings`, never from a table here. `command_of` only maps a
+  menu that holds no settings to this program's command for it.
+- Commands in fenced blocks of `README.md` are parsed by a test. Commands in its
+  tables are not.
 
-## Commands
+## Output and sessions
 
-```bash
-cargo run -p tmd750-repl                                    # interactive; USB first, then the unique recognized paired Bluetooth radio
-cargo run -p tmd750-repl -- --bluetooth                     # force Bluetooth; --bluetooth-address ADDRESS pins one device
-cargo run -p tmd750-repl -- --port PATH status              # one-shot command; --baud defaults to 9600
-cargo run -p tmd750-repl -- --port PATH mcp backup|probe --output NEW_DIRECTORY
-cargo run -p tmd750-repl -- mcp menu list|describe|show|preview
-cargo run -p tmd750-repl -- --port PATH mcp menu apply --backup REPORT --apply FIELD VALUE
-cargo run -p tmd750-repl -- --bluetooth mcp menu apply --backup NATIVE_REPORT --apply FIELD VALUE
-cargo run -p tmd750-repl -- mcp text list|show|preview       # set needs --apply and --port or --bluetooth
-cargo run -p tmd750-repl -- mcp terminal preflight|compare
-cargo run -p tmd750-repl -- --port PATH dstar probe --approve-live-test [--output NEW_DIRECTORY]
-cargo run -p tmd750-repl -- dstar start CALL [REFLECTOR]     # rejects the unverified Kenwood configuration before I/O
-```
+- Every message is printed with `aprintln!`, and every warning and error with
+  `aeprintln!`, of `cli-console` in `Layout::Wrapped`; `src/main.rs` denies the
+  print lints. Only the JSON of `mcp menu describe` and the prompt go to stdout
+  directly.
+- A session calls `cli_console::check` before each command: it ends, and closes
+  the connection, when its output can no longer be written.
+- `Request::parse` reads the command line before anything is opened. A wrong one
+  ends the program with exit code 2, a refusal with 1.
+- `execute_command` takes the connection and gives it back, because `watch`
+  hands it to the library's `LiveStatus`.
+- Ctrl-C ends a running `watch` and not the session: a session that takes
+  commands waits for `watch::session_interrupt`, never for
+  `tokio::signal::ctrl_c`.
+- Every write and every action except `rx` goes through
+  `CommandPolicy::admit_mode_write`, which over native Bluetooth needs a fresh
+  Gateway Off reply. Never put a condition in front of `rx`: it stops a
+  transmission.
+- `tx` transmits only through `Radio::transmit_until`, with a time of at most
+  `MAX_TRANSMIT_HOLD` that Ctrl-C cuts short. Never add a transmission without
+  an end. The library sends `RX` itself after an unconfirmed `TX`, so "send rx"
+  is the next action exactly on `Error::ReleaseUnconfirmed`.
 
-- Every `mcp` `list`, `describe`, `show`, `names` and `preview` subcommand,
-  and `mcp terminal preflight|compare`, is offline: it reads the registry or
-  completed backup reports and never enumerates or opens an endpoint.
-- `mcp reentry-probe` requires an explicit `--port` before `mcp` plus
-  `--approve-live-test`.
-- `dstar probe --manage-terminal` additionally requires `--control-port` and
-  `--backup`, and the control endpoint must be the other USB role of the same
+## What may reach the radio
+
+- Every `apply` and `set` reaches the radio only with `--apply` and `--port`.
+  For `mcp menu apply` and `mcp text set` alone, `--bluetooth` or
+  `--bluetooth-address` can replace `--port`, with a native backup of that
   radio.
-- Interactive vocabulary: `help`, `identity` (`id`), `status`, `mode [a|b]
-  [fm|dv|am|nfm]`, `dv [a|b]`, `fm [a|b]` (`normal`), `gateway`, `terminal`,
-  `quit` (`exit`), plus the typed reads, verified writes and transmit actions
-  in `src/cat.rs` (`freq`, `power`, `tuning`, `squelch`, `step`, `up`/`down`,
-  `bands`, GPS, TNC, VOX, Bluetooth, `tx`, `rx`, `send-beacon`, `power-off`
-  and the rest listed by `help`). `dstar start` refuses before connection
-  selection. Every write and every action except `rx` goes through
-  `CommandPolicy::admit_mode_write`, so native Bluetooth requires a fresh
-  Gateway Off reply first; `rx` is never gated, so a keyed transmitter can
-  always be released.
-- `tx` holds only through `Radio::transmit_until` with a deadline raced against
-  Ctrl-C (`TransmitHold`, 1 ms to `MAX_TRANSMIT_HOLD`); never add an unbounded
-  key-up. The library sends `RX` itself after an unconfirmed `TX`, so "send
-  rx" is the next action exactly on `Error::ReleaseUnconfirmed`. `power-off`
-  ends the session.
+- `dstar probe` and `mcp reentry-probe` require `--port` and
+  `--approve-live-test`.
+- `dstar start` refuses `ConfigurationProfile::KenwoodTerminal` before it looks
+  for a radio, creates a file or writes. Never send a generic MMDVM
+  configuration to a Kenwood modem whose configuration is not verified.
+- Do not add a command that reaches the radio outside these conditions.
+- Native Bluetooth takes `mcp probe`, `mcp backup` without `--position-memory`
+  and `--startup-pictures`, `mcp text set` and `mcp menu apply`. The program
+  refuses every other command before it starts the helper.
+- A write over native Bluetooth checks its options, its backup and its value
+  before it looks for a radio, and refuses one whose address is not that of the
+  backup.
+- A new write of the library is tried on a radio with a command of this program,
+  such as `mcp text set`, never with a driver of its own, so that every run
+  leaves a journal, transcripts and a report.
+- No test may open a port or a Bluetooth connection.
+
+## Writes
+
+- A write reaches the radio only through `mcp::link::WriteLink` (`UsbLink` or
+  `NativeLink`): open, reply times, check before programming mode, hold after
+  the exit, check afterwards. Never branch on the connection inside a workflow.
+- Every `apply` and `set` but `mcp text set` hands a `PagePlan` to
+  `mcp::page_apply`. A new one adds a `PlanKind` with its words, never a
+  workflow of its own.
+- `mcp settings apply` hands over `Plan::guarded_replacements`, never
+  `replacements`. The equal pages in it stop the run when something that the
+  plan relied on has changed since the backup.
+- A new field of `mcp text set` adds a `SetTarget`, an `UpdateKind` and a
+  `PreparedUpdate`. `target::Update` is implemented once for every
+  `TextFieldUpdate`, never per field.
+- Before programming mode, `reconnect::settle_before_entry` or `UsbLink` waits
+  until the port of the operation panel has been there for `SETTLE_QUIET`. That
+  port goes away once more after it first answers `ID`, and a command at that
+  moment fails with `ENXIO`.
+- After programming mode over USB, the radio is checked with
+  `reconnect::verify_readiness` or `verify_readiness_gateway_off`, never with a
+  single `ID`: the port of the panel is back within seconds and answers `ID`
+  only later.
+- Both run the library's `radio::readiness` through `mcp::reconnect::host`,
+  which only writes each list of ports, wait and open to the transcript. Never
+  add a loop, a retry or a time limit here.
+- Limits and times that come from the radio are imported from the library, never
+  copied: the constants of `radio::readiness`, and `select_pinned`,
+  `is_unambiguous` and `deduplicate_aliases` of `transport::reenumeration`.
+- A new native connection gets its `Radio` from `Radio::new_bluetooth`, or in
+  the shared fixed read the time `BLUETOOTH_FIRST_REPLY_TIMEOUT`: the first
+  reply may take ten seconds, every later one 1.5.
+- The first reply after programming mode gets
+  `bluetooth_first_reply_timeout_after_exit`, counted from the moment the
+  exiting read returned, never from the new open.
+- Never give USB the time for the first reply, and never raise the regular one:
+  the repeated `ID` of `radio::readiness` depends on 1.5 seconds.
+
+## D-STAR modem
+
+- What the modem is comes from `mmdvm::probe`. This program has no relay and
+  never turns Terminal Mode on by itself.
+- `dstar probe --manage-terminal` uses the library's Terminal plan and page
+  writes over the two USB ports, with a journal of its own.
+- No direct or indirect dependency on `kenwood-thd75`;
+  `tests/dependency_seam.rs` checks the sources and the manifest.
+
+## Reports and files
+
+- A capture directory is always a new one, with mode 0700 and files of mode
+  0600; an existing path is refused. The parent of `--output` must exist.
+- A file that grows during the session comes from `capture::Recorder::create`,
+  before the radio is opened. The report comes from `capture::save_report`,
+  whole and last.
+- The words in a report are a contract with other programs and do not follow the
+  names of the library. Write them with an exhaustive `match`, as
+  `src/report_labels.rs` does, never with a `Display` of the library.
+- A changed word or field raises the `format_version` of its report and goes
+  into `REPORTS.md`. The program reads the present format only.
+
+## Tests
+
+- Backups for tests come from `snapshot::tests::fixture()`. Change the `data` of
+  a page in place: the parser refuses a missing, an additional or a moved
+  segment.
+- A write needs byte 2 of the segment at address 8 to be zero, the byte of the
+  memory format.
+- Every page of the fixture is filled with `0x42`. Set each byte that a decoder
+  checks, such as a bool field or zero padding, or the backup does not load.
+- Write a changed fixture with `snapshot::tests::write_new` and a report with
+  `capture::save_report`, never with `serde_json::to_writer` on a `File`: that
+  makes system calls for every byte of a backup.

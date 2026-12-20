@@ -176,14 +176,10 @@ impl Harness {
     fn new(steps: impl IntoIterator<Item = Step>) -> AppResult<Self> {
         let temporary = tempfile::tempdir()?;
         let cancelled = Arc::new(AtomicBool::new(false));
-        let file = crate::capture::create_private_file(&temporary.path().join("opening.jsonl"))?;
+        let recorder = Recorder::create(temporary.path(), "opening.jsonl", Arc::clone(&cancelled))?;
         Ok(Self {
             temporary,
-            recorder: Some(Recorder::named(
-                file,
-                Arc::clone(&cancelled),
-                "opening.jsonl",
-            )),
+            recorder: Some(recorder),
             backend: FakeBackend {
                 steps: steps.into_iter().collect(),
                 cancelled,

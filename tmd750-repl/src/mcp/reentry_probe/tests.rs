@@ -103,7 +103,6 @@ fn all_evidence_is_exclusively_reserved_with_no_extra_transcript() -> TestResult
     filenames.sort();
     let expected = [
         "post-exit-transcript.jsonl",
-        "report.json",
         "serial-registry.jsonl",
         "session-2-post-exit-transcript.jsonl",
         "session-2-transcript.jsonl",
@@ -113,7 +112,7 @@ fn all_evidence_is_exclusively_reserved_with_no_extra_transcript() -> TestResult
     .map(std::ffi::OsString::from);
     assert_eq!(
         filenames, expected,
-        "all four radio transcripts, journal, observer, and report must be reserved exactly once"
+        "all four radio transcripts, the journal and the observer must be created exactly once"
     );
     assert!(
         reserved.journal.summary().complete,

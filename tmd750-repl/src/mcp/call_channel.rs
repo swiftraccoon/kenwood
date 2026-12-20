@@ -1,29 +1,29 @@
-//! One CALL channel's receive frequency: an offline preview, or one record
-//! write over one MCP session.
+//! `mcp call-channel`: the frequency of a CALL channel.
 //!
-//! Both start from the backup's record of the chosen CALL channel and keep
-//! every other field. `set` writes the record's page through the shared page
-//! workflow, which compares the whole page before the write and reads it
-//! back. In CALL tuning mode `FO` reports the stored record.
+//! The rest of the channel's record stays as it is in the backup. In tuning
+//! mode CALL the radio reports the stored record in its reply to `FO`.
 
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use kenwood_tmd750::PageReplacement;
-use kenwood_tmd750::memory::{CallBand, CallChannel, CallChannelPlan, CallMode, ChannelAccess};
+use cli_console::aprintln;
+use kenwood_tmd750::memory::{CallBand, CallChannel, CallMode};
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::types::{Frequency, StoredChannel};
+use kenwood_tmd750::{Channels, PageReplacement};
 use serde_json::{Map, Value, json};
 
-use super::channels::covered;
 use super::page_apply::{self, PagePlan, PlanKind};
 use super::snapshot::Snapshot;
-use crate::{AppResult, CommandError, output};
+use crate::{AppResult, CommandError};
 
 #[cfg(test)]
 mod tests;
 
-/// CALL channel subcommand: an offline preview, or one guarded live write.
+/// Set the frequency of a CALL channel.
+///
+/// Mode, step, shift and tones of the channel stay as they are.
+/// `mcp channels list` prints the CALL channels of a backup.
 #[derive(Debug, Parser)]
 pub(crate) struct CallChannelRequest {
     #[command(subcommand)]
@@ -32,22 +32,24 @@ pub(crate) struct CallChannelRequest {
 
 #[derive(Debug, Subcommand)]
 enum CallChannelCommand {
-    /// Show one CALL record before and after an edit; never writes.
+    /// Show the channel before and after the change, without a radio.
     Preview(EditRequest),
-    /// Write one edited CALL record, comparing and reading back its page.
+    /// Change the channel of the radio.
+    #[command(after_help = super::WRITE_HELP)]
     Set(SetRequest),
 }
 
 #[derive(Debug, Args)]
+#[command(next_line_help = true)]
 struct EditRequest {
-    /// Successful standard configuration-backup report.json.
+    /// The `report.json` of a backup; `set` needs a new one.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// The CALL channel to edit.
+    /// The CALL channel to change.
     #[arg(long, value_enum)]
     channel: Channel,
-    /// New receive frequency in MHz, inside the channel's band: 136 to 174
-    /// (VHF), 216 to 260 (220 MHz) or 410 to 470 (UHF), upper bound excluded.
+    /// The new receive frequency: 136 to 174 MHz for VHF, 216 to 260 MHz for 220,
+    /// 410 to 470 MHz for UHF, each without the upper limit itself.
     #[arg(long, value_name = "MHZ")]
     frequency: String,
 }
@@ -57,10 +59,11 @@ struct EditRequest {
 pub(super) struct SetRequest {
     #[command(flatten)]
     edit: EditRequest,
-    /// Required. The edited record stays on the radio; nothing is rolled back.
+    /// Confirm that the radio is to be written; required.
     #[arg(long, required = true)]
     apply: bool,
-    /// New private capture directory; existing directories are never overwritten.
+    /// New directory for the report and the transcripts [default: a new one below
+    /// ./captures].
     #[arg(long, value_name = "NEW_DIR")]
     output: Option<PathBuf>,
 }
@@ -68,22 +71,22 @@ pub(super) struct SetRequest {
 /// A CALL channel as the command line names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Channel {
-    /// The VHF FM CALL channel.
+    /// VHF, FM.
     #[value(name = "vhf-fm")]
     VhfFm,
-    /// The VHF DV CALL channel.
+    /// VHF, DV.
     #[value(name = "vhf-dv")]
     VhfDv,
-    /// The 220 MHz FM CALL channel.
+    /// 220 MHz, FM.
     #[value(name = "220-fm")]
     Band220Fm,
-    /// The 220 MHz DV CALL channel.
+    /// 220 MHz, DV.
     #[value(name = "220-dv")]
     Band220Dv,
-    /// The UHF FM CALL channel.
+    /// UHF, FM.
     #[value(name = "uhf-fm")]
     UhfFm,
-    /// The UHF DV CALL channel.
+    /// UHF, DV.
     #[value(name = "uhf-dv")]
     UhfDv,
 }
@@ -102,7 +105,7 @@ impl Channel {
     }
 }
 
-/// The journal spelling of a CALL channel, as the command line names it.
+/// The channel in the journal, spelled as on the command line.
 const fn label(channel: CallChannel) -> &'static str {
     match (channel.band(), channel.mode()) {
         (CallBand::Vhf, CallMode::Fm) => "vhf-fm",
@@ -114,7 +117,7 @@ const fn label(channel: CallChannel) -> &'static str {
     }
 }
 
-/// One planned edit: the channel, its record before and after, and the page.
+/// A change, worked out from a backup.
 struct Prepared {
     channel: CallChannel,
     before: StoredChannel,
@@ -123,27 +126,24 @@ struct Prepared {
 }
 
 impl EditRequest {
-    /// Plan the edit against the backup, before any capture or radio work.
-    ///
-    /// Returns an error when the backup lacks the channel tables or the
-    /// channel's record, or the frequency is outside the channel's band.
+    /// Work out the change. Fails if the frequency is outside the channel's band.
     fn prepare(&self, snapshot: &Snapshot) -> AppResult<Prepared> {
         let channel = self.channel.call_channel();
-        let image = covered(snapshot)?;
-        let entry = ChannelAccess::from_memory_image(image).call_channel(channel)?;
-        let before = entry
+        let mut channels = Channels::read(snapshot.configuration())?;
+        let before = channels
+            .call_channel(channel)?
             .record()
             .cloned()
             .ok_or_else(|| CommandError(format!("the backup holds no {channel} record")))?;
         let mut after = before.clone();
         after.receive_frequency = Frequency::from_mhz_str(&self.frequency)?;
-        let plan = CallChannelPlan::new([(channel, after.clone())])?;
-        let replacement = plan.page_replacements(image)?.into_iter().next();
+        channels.set_call_channel(channel, &after)?;
+        let replacements = snapshot.replacements(|memory| channels.store(memory))?;
         Ok(Prepared {
             channel,
             before,
             after,
-            replacement,
+            replacement: replacements.into_iter().next(),
         })
     }
 }
@@ -214,30 +214,33 @@ fn preview(edit: &EditRequest) -> AppResult<()> {
     let prepared = edit.prepare(&Snapshot::load(&edit.backup)?)?;
     print_edit(&prepared);
     match &prepared.replacement {
-        Some(replacement) => output::line(format_args!(
+        Some(replacement) => aprintln!(
             "Preview only; mcp call-channel set --apply writes page {:#07X}.",
             replacement.page().address().as_u32()
-        )),
-        None => output::line(format_args!(
-            "The backup's record already holds this frequency; set would write nothing."
-        )),
+        ),
+        None => {
+            aprintln!("The backup's record already holds this frequency; set would write nothing.");
+        }
     }
     Ok(())
 }
 
 fn print_edit(prepared: &Prepared) {
-    output::line(format_args!(
+    aprintln!(
         "{} before: {} {}",
-        prepared.channel, prepared.before.receive_frequency, prepared.before.mode
-    ));
-    output::line(format_args!(
+        prepared.channel,
+        prepared.before.receive_frequency,
+        prepared.before.mode
+    );
+    aprintln!(
         "{} after:  {} {}",
-        prepared.channel, prepared.after.receive_frequency, prepared.after.mode
-    ));
+        prepared.channel,
+        prepared.after.receive_frequency,
+        prepared.after.mode
+    );
 }
 
-/// The journal description of an edit: the channel and both receive
-/// frequencies.
+/// The change in the journal: the channel and both frequencies.
 fn description(prepared: &Prepared) -> Map<String, Value> {
     let mut description = Map::new();
     let _previous = description.insert(

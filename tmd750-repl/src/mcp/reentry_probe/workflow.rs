@@ -1,11 +1,10 @@
-//! Runs the two fixed read sessions in order.
-//!
-//! The second session starts only after the first one's exit, close and
-//! transcript synchronization all succeeded.
+//! The two sessions. The second one starts only when the first succeeded and
+//! the radio answered after it.
 
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use cli_console::{aeprintln, aprintln};
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::{DvGatewayMode, McpGatewayOffProbeReport, Radio};
 use kenwood_transport::Transport;
@@ -14,12 +13,11 @@ use serde::Serialize;
 use super::super::reconnect::{self, Backend, ReadinessVerification, SkipReason};
 use super::super::{Failure, ProbeEvidence, close_transport, verification_eligibility};
 use crate::capture::{CaptureTransport, Event, Recorder, TranscriptSummary};
-use crate::output;
 
 #[cfg(test)]
 mod tests;
 
-/// The two transcripts reserved for one session: its MCP read and its CAT check.
+/// The transcripts of one session and of the check after it.
 pub(super) struct Captures {
     pub(super) original: Recorder<File>,
     pub(super) post_exit: Recorder<File>,
@@ -83,16 +81,14 @@ impl Session {
 
     fn print(&self, number: usize) {
         if self.succeeded() {
-            output::line(format_args!(
+            aprintln!(
                 "Session {number}: both fixed reads, MCP exit, original close, fresh matching CAT/Gateway Off, and fresh close captured."
-            ));
+            );
         }
         if let Some(probe) = &self.probe
             && let super::super::Outcome::Failed { stage, error } = &probe.outcome
         {
-            output::error(format_args!(
-                "Session {number} failed at {stage:?}: {error}"
-            ));
+            aeprintln!("Session {number} failed at {stage:?}: {error}");
         }
         for (label, error) in [
             ("open", &self.open_error),
@@ -100,19 +96,19 @@ impl Session {
             ("capture synchronization", &self.synchronization_error),
         ] {
             if let Some(error) = error {
-                output::error(format_args!("Session {number} {label} failed: {error}"));
+                aeprintln!("Session {number} {label} failed: {error}");
             }
         }
         if self.post_exit.gateway_off_evidence().is_none() {
-            output::error(format_args!(
+            aeprintln!(
                 "Session {number} fresh Off verification: {}.",
                 self.post_exit.outcome
-            ));
+            );
         }
     }
 }
 
-/// Records appended to the session journal, each fsynced before the next open.
+/// A record of the journal, which is on the disk before the next open.
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum JournalEvent<'a> {
@@ -125,10 +121,7 @@ pub(super) enum JournalEvent<'a> {
     },
 }
 
-/// Serialized result of the two read-only sessions.
-///
-/// Holds one `Session` record per attempt in order, the journal summary and
-/// any synchronization failure.
+/// The sessions, for the report.
 #[derive(Debug, Serialize)]
 pub(super) struct Workflow {
     sessions: Vec<Session>,
@@ -167,7 +160,7 @@ pub(super) async fn run(
             break;
         }
         let number = result.sessions.len() + 1;
-        output::line(format_args!("Read-only Gateway-Off session {number} of 2."));
+        aprintln!("Read-only Gateway-Off session {number} of 2.");
         let session = run_session(backend, endpoint, baud, captures, cancelled).await;
         session.print(number);
         journal.record(JournalEvent::SessionFinished {

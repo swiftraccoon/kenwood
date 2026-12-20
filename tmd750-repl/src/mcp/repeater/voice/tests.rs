@@ -2,64 +2,33 @@
 //! page an edit writes, its journal description, the refusals and the
 //! endpoint gate.
 
-use std::fs::File;
 use std::path::Path;
 
-use kenwood_tmd750::memory::repeater_list::{
-    REPEATER_COUNTRY_NAMES_ADDRESS, REPEATER_GROUP_NAMES_ADDRESS,
-};
+use kenwood_tmd750::memory::StoredText;
 
 use super::*;
+use crate::mcp::snapshot::tests::{changed_backup, fixture};
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
 
-/// A backup whose name and voice tables are empty except Japan (`JPN`),
-/// India (no code) and group 0, `JA1 : Kanto` (`JA1`).
+/// A backup without names and voice codes except Japan (`JPN`), India (no
+/// code) and group 0, `JA1 : Kanto` (`JA1`).
 fn backup(directory: &Path) -> Result<PathBuf, TestError> {
-    let entries: [(u32, &[u8]); 5] = [
-        (REPEATER_COUNTRY_NAMES_ADDRESS, b"Japan"),
-        (REPEATER_COUNTRY_NAMES_ADDRESS + 16, b"India"),
-        (REPEATER_GROUP_NAMES_ADDRESS, b"JA1 : Kanto"),
-        (REPEATER_COUNTRY_VOICE_ADDRESS, b"JPN"),
-        (REPEATER_GROUP_VOICE_ADDRESS, b"JA1"),
-    ];
-    let stored = |address: u32| {
-        for (start, text) in entries {
-            if let Some(byte) = address
-                .checked_sub(start)
-                .and_then(|offset| text.get(usize::try_from(offset).ok()?))
-            {
-                return Some(*byte);
-            }
+    changed_backup(directory, fixture(), |memory| {
+        for region in RepeaterNames::regions() {
+            memory.bytes_mut(region)?.fill(0);
         }
-        ((0x3600..0x3F00).contains(&address) || (0x4_A000..0x4_C000).contains(&address))
-            .then_some(0)
-    };
-    let mut document = crate::mcp::snapshot::tests::fixture();
-    let segments = document
-        .get_mut("backup")
-        .and_then(|backup| backup.get_mut("segments"))
-        .and_then(Value::as_array_mut)
-        .ok_or("fixture segments")?;
-    for segment in segments {
-        let address = segment
-            .get("address")
-            .and_then(Value::as_u64)
-            .ok_or("segment address")?;
-        let data = segment
-            .get_mut("data")
-            .and_then(Value::as_array_mut)
-            .ok_or("segment data")?;
-        for (offset, byte) in (u32::try_from(address)?..).zip(data.iter_mut()) {
-            if let Some(value) = stored(offset) {
-                *byte = Value::from(value);
-            }
-        }
-    }
-    let path = directory.join("report.json");
-    serde_json::to_writer(File::create_new(&path)?, &document)?;
-    Ok(path)
+        let mut names = RepeaterNames::read(memory)?;
+        let (japan, kanto) = (CountryIndex::new(0)?, GroupIndex::new(0)?);
+        names.set_country(japan, StoredText::new("Japan")?);
+        names.set_country_voice(japan, VoiceCode::new("JPN")?);
+        names.set_country(CountryIndex::new(1)?, StoredText::new("India")?);
+        names.set_group(kanto, StoredText::new("JA1 : Kanto")?);
+        names.set_group_voice(kanto, VoiceCode::new("JA1")?);
+        names.store(memory)?;
+        Ok(())
+    })
 }
 
 fn edit(backup: PathBuf, country: Option<u8>, group: Option<u16>, code: Option<&str>) -> VoiceEdit {
@@ -76,7 +45,7 @@ fn edit(backup: PathBuf, country: Option<u8>, group: Option<u16>, code: Option<&
 fn the_listing_shows_each_named_or_coded_entry() -> TestResult {
     let directory = tempfile::tempdir()?;
     let snapshot = Snapshot::load(&backup(directory.path())?)?;
-    let (names, _image) = captured(&snapshot)?;
+    let names = RepeaterNames::read(snapshot.configuration())?;
     assert_eq!(
         name_lines(&names),
         [

@@ -68,15 +68,15 @@ fn put(patches: &mut BTreeMap<u32, u8>, address: u32, bytes: &[u8]) {
     }
 }
 
-/// A backup whose slot 0 holds the bench VFO memory.
+/// A backup with PM Off in use, which holds the VFO memory of [`vfo_patches`].
 fn backup(directory: &Path) -> Result<PathBuf, TestError> {
     crate::mcp::snapshot::tests::patched_backup(directory, &vfo_patches())
 }
 
-/// The image bytes of [`backup`]'s slot 0 VFO memory: band A's current
-/// record at 145.190 MHz FM, band B's at 223.020 MHz FM.
+/// The image bytes that put PM Off in use and hold its VFO memory: band A's
+/// current record at 145.190 MHz FM, band B's at 223.020 MHz FM.
 pub(crate) fn vfo_patches() -> BTreeMap<u32, u8> {
-    let mut patches = BTreeMap::new();
+    let mut patches = BTreeMap::from([(10, 0), (0x4_F009, 0)]);
     put(&mut patches, 0x5_0100, &CURRENT_A);
     put(&mut patches, 0x5_0128, &CURRENT_B);
     put(&mut patches, 0x5_0154, &[1]);
@@ -117,7 +117,7 @@ fn edit(backup: PathBuf, tune: Option<[&str; 2]>, limits: Option<[&str; 3]>) -> 
     let owned = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect();
     EditRequest {
         backup,
-        slot: 0,
+        profile: None,
         tune: tune.map(|words| owned(&words)),
         limits: limits.map(|words| owned(&words)),
     }
@@ -155,6 +155,26 @@ fn a_tune_inside_the_selected_vfo_band_plans_its_two_records() -> TestResult {
 }
 
 #[test]
+fn an_edit_means_the_profile_in_use_unless_it_names_another() -> TestResult {
+    let mut patches = vfo_patches();
+    let offset = Profile::Pm2.offset();
+    let of_pm2: Vec<_> = patches
+        .range(0x5_0000..)
+        .map(|(address, byte)| (address + offset, *byte))
+        .collect();
+    patches.extend(of_pm2);
+    patches.extend([(0x4_F009, 2)]);
+    let directory = tempfile::tempdir()?;
+    let report = crate::mcp::snapshot::tests::patched_backup(directory.path(), &patches)?;
+    let snapshot = Snapshot::load(&report)?;
+    let mut request = edit(report, Some(["b", "223.040"]), None);
+    assert_eq!(pages(&request.prepare(&snapshot)?), [0x5_4100, 0x5_4300]);
+    request.profile = Some(Profile::PmOff);
+    assert_eq!(pages(&request.prepare(&snapshot)?), [0x5_0100, 0x5_0300]);
+    Ok(())
+}
+
+#[test]
 fn a_tune_into_another_vfo_band_selects_it() -> TestResult {
     let directory = tempfile::tempdir()?;
     let report = backup(directory.path())?;
@@ -171,9 +191,12 @@ fn the_listing_shows_auto_offset_and_each_band_b_step_range_once() -> TestResult
     let directory = tempfile::tempdir()?;
     let report = backup(directory.path())?;
     let snapshot = Snapshot::load(&report)?;
-    let slot = SlotIndex::new(0)?;
-    let (memory, _image) = captured(&snapshot, slot)?;
+    let memory = VfoMemory::read(snapshot.configuration(), Profile::PmOff)?;
     let lines = list_lines(&memory);
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some("PM Off band A: 145.190000 MHz FM, VFO band A 144 MHz.")
+    );
     assert!(
         lines.contains(&"Auto Repeater Offset: on.".to_owned()),
         "{lines:?}"

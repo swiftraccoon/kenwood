@@ -1,24 +1,18 @@
-//! The repeater list's country and group names with their voice codes: an
-//! offline listing, and one voice code edit over one MCP session.
-//!
-//! `set` writes the code's page through the shared page workflow, which
-//! compares the whole page before the write and reads it back.
+//! `mcp repeater names` and `mcp repeater voice`: the countries and groups of
+//! the repeater list, each with a name and a voice code.
 
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
-use kenwood_tmd750::memory::repeater_list::{
-    CountryIndex, GroupIndex, REPEATER_COUNTRY_VOICE_ADDRESS, REPEATER_GROUP_VOICE_ADDRESS,
-    RepeaterNames, VOICE_CODE_SIZE, VoiceCode,
-};
+use cli_console::aprintln;
+use kenwood_tmd750::PageReplacement;
+use kenwood_tmd750::memory::repeater_list::{CountryIndex, GroupIndex, RepeaterNames, VoiceCode};
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::{PageReplacement, Region};
 use serde_json::{Map, Value, json};
 
-use super::tables;
 use crate::mcp::page_apply::{self, PagePlan, PlanKind};
 use crate::mcp::snapshot::Snapshot;
-use crate::{AppResult, CommandError, output};
+use crate::{AppResult, CommandError};
 
 #[cfg(test)]
 mod tests;
@@ -26,12 +20,14 @@ mod tests;
 /// Arguments of `mcp repeater names`.
 #[derive(Debug, Args)]
 pub(super) struct NamesRequest {
-    /// Successful standard configuration-backup report.json.
+    /// The `report.json` of a backup.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
 }
 
-/// Voice code subcommand: an offline preview or one guarded live write.
+/// Change the voice code of a country or a group.
+///
+/// It is a short code such as JPN. How the radio uses it is not known.
 #[derive(Debug, Parser)]
 pub(super) struct VoiceRequest {
     #[command(subcommand)]
@@ -40,27 +36,29 @@ pub(super) struct VoiceRequest {
 
 #[derive(Debug, Subcommand)]
 enum VoiceCommand {
-    /// Show one voice code before and after an edit; never writes.
+    /// Show the code before and after the change, without a radio.
     Preview(VoiceEdit),
-    /// Write one voice code, comparing and reading back its page.
+    /// Change the code on the radio.
+    #[command(after_help = crate::mcp::WRITE_HELP)]
     Set(VoiceSet),
 }
 
 #[derive(Debug, Args)]
+#[command(next_line_help = true)]
 struct VoiceEdit {
-    /// Successful standard configuration-backup report.json.
+    /// The `report.json` of a backup; `set` needs a new one.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// Country index, 0 to 149, as `mcp repeater names` prints it.
+    /// The number of the country in `mcp repeater names`, 0 to 149.
     #[arg(long, value_name = "INDEX", conflicts_with = "group")]
     country: Option<u8>,
-    /// Group index, 0 to 299, as `mcp repeater names` prints it.
+    /// The number of the group in `mcp repeater names`, 0 to 299.
     #[arg(long, value_name = "INDEX")]
     group: Option<u16>,
-    /// Up to four uppercase letters and digits.
+    /// The code, up to four capital letters and digits.
     #[arg(long, conflicts_with = "clear")]
     code: Option<String>,
-    /// Clear the code instead.
+    /// Remove the code.
     #[arg(long)]
     clear: bool,
 }
@@ -70,23 +68,23 @@ struct VoiceEdit {
 struct VoiceSet {
     #[command(flatten)]
     edit: VoiceEdit,
-    /// Required. The edited code stays on the radio; nothing is rolled back.
+    /// Confirm that the radio is to be written; required.
     #[arg(long, required = true)]
     apply: bool,
-    /// New private capture directory; existing directories are never overwritten.
+    /// New directory for the report and the transcripts [default: a new one below
+    /// ./captures].
     #[arg(long, value_name = "NEW_DIR")]
     output: Option<PathBuf>,
 }
 
-/// The table entry an edit names.
+/// A country or a group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Entry {
     Country(CountryIndex),
     Group(GroupIndex),
 }
 
-/// One planned edit: the entry and its name, the code before and after, and
-/// the page writes.
+/// A change, worked out from a backup.
 struct Prepared {
     entry: Entry,
     name: String,
@@ -95,20 +93,8 @@ struct Prepared {
     replacements: Vec<PageReplacement>,
 }
 
-/// The names and voice codes of a backup that captured both.
-fn captured(snapshot: &Snapshot) -> AppResult<(RepeaterNames, &kenwood_tmd750::MemoryImage)> {
-    let end = REPEATER_GROUP_VOICE_ADDRESS
-        + u32::from(GroupIndex::COUNT) * u32::try_from(VOICE_CODE_SIZE)?;
-    let _voices = snapshot.image_covering(Region::new(REPEATER_COUNTRY_VOICE_ADDRESS, end)?)?;
-    let image = snapshot.image_covering(tables()?)?;
-    Ok((RepeaterNames::read(image)?, image))
-}
-
 impl VoiceEdit {
-    /// Plan the edit against the backup, before any capture or radio work.
-    ///
-    /// Returns an error unless exactly one of `--country` and `--group` and
-    /// one of `--code` and `--clear` is given, for a valid index and code.
+    /// Work out the change.
     fn prepare(&self, snapshot: &Snapshot) -> AppResult<Prepared> {
         let entry = match (self.country, self.group) {
             (Some(index), None) => Entry::Country(CountryIndex::new(index)?),
@@ -124,7 +110,7 @@ impl VoiceEdit {
             (None, true) => VoiceCode::EMPTY,
             _ => return Err(CommandError("give --code CODE or --clear".to_owned()).into()),
         };
-        let (mut names, image) = captured(snapshot)?;
+        let mut names = RepeaterNames::read(snapshot.configuration())?;
         let (name, before) = match entry {
             Entry::Country(index) => {
                 let before = *names.country_voice(index);
@@ -142,7 +128,7 @@ impl VoiceEdit {
             name,
             before,
             after,
-            replacements: names.page_replacements(image)?,
+            replacements: snapshot.replacements(|memory| names.store(memory))?,
         })
     }
 }
@@ -206,31 +192,28 @@ fn preview(edit: &VoiceEdit) -> AppResult<()> {
     let prepared = edit.prepare(&Snapshot::load(&edit.backup)?)?;
     print_edit(&prepared);
     if prepared.replacements.is_empty() {
-        output::line(format_args!(
-            "The backup already holds this voice code; set would write nothing."
-        ));
+        aprintln!("The backup already holds this voice code; set would write nothing.");
     } else {
-        output::line(format_args!(
+        aprintln!(
             "Preview only; mcp repeater voice set --apply writes page {:#07X}.",
             prepared
                 .replacements
                 .first()
                 .map_or(0, |replacement| replacement.page().address().as_u32())
-        ));
+        );
     }
     Ok(())
 }
 
 pub(super) fn print_names(request: &NamesRequest) -> AppResult<()> {
-    let (names, _image) = captured(&Snapshot::load(&request.backup)?)?;
-    for line in name_lines(&names) {
-        output::line(format_args!("{line}"));
+    let snapshot = Snapshot::load(&request.backup)?;
+    for line in name_lines(&RepeaterNames::read(snapshot.configuration())?) {
+        aprintln!("{line}");
     }
     Ok(())
 }
 
-/// Every named or coded country and group with its index, name and voice
-/// code.
+/// A line for each country and group that has a name or a code.
 fn name_lines(names: &RepeaterNames) -> Vec<String> {
     let show = |code: &VoiceCode| {
         if code.is_empty() {
@@ -261,15 +244,15 @@ fn print_edit(prepared: &Prepared) {
         Entry::Country(index) => ("Country", u16::from(index.get())),
         Entry::Group(index) => ("Group", index.get()),
     };
-    output::line(format_args!(
+    aprintln!(
         "{table} {index} {}: voice code {:?} -> {:?}.",
         prepared.name,
         prepared.before.as_str(),
         prepared.after.as_str()
-    ));
+    );
 }
 
-/// The journal description of an edit: the entry and its code before and
+/// The change in the journal: the country or group, and its code before and
 /// after.
 fn description(prepared: &Prepared) -> Map<String, Value> {
     let (table, index) = match prepared.entry {

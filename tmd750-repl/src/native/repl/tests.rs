@@ -3,6 +3,7 @@
 //! close performed on every termination.
 
 use std::collections::VecDeque;
+use std::io;
 use std::sync::Mutex;
 
 use kenwood_transport::{MockTransport, TransportError};
@@ -140,11 +141,11 @@ impl Harness {
         close_error: bool,
         cancel_after_reply: Option<(&[u8], usize)>,
     ) -> AppResult<CaptureTransport<Connection, File>> {
-        let recorder = Recorder::named(
-            crate::capture::create_private_file(&self.directory.path().join("transcript.jsonl"))?,
-            Arc::clone(&self.cancelled),
+        let recorder = Recorder::create(
+            self.directory.path(),
             "transcript.jsonl",
-        );
+            Arc::clone(&self.cancelled),
+        )?;
         Ok(CaptureTransport::required(
             Connection {
                 script,
@@ -558,8 +559,7 @@ async fn cancellation_between_status_reads_preserves_the_completed_operation() -
     script.expect(b"ID\r", b"ID TM-D750\r");
     script.expect(b"FV\r", b"FV 1.02\r");
     script.expect(b"TY\r", b"TY K,2,1\r");
-    script.expect(b"MD 0\r", b"MD 0,0\r");
-    let transport = harness.captured(script, false, Some((b"MD 0,0\r", 0)))?;
+    let transport = harness.captured(script, false, Some((b"TY K,2,1\r", 1)))?;
     let mut commands = Commands::Prompt(Input::lines(&["status", "mode"]));
     let evidence = session(transport, &mut commands, &harness.cancelled).await;
     assert!(

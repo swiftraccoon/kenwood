@@ -1,14 +1,22 @@
-//! Startup-only MCP workflows and offline configuration inspection.
+//! `mcp`: everything that goes through the memory of the radio, and the files
+//! made from it.
+//!
+//! In programming mode (MCP) the radio reads and writes its memory in pages and
+//! does nothing else. A command reads a [`backup`], works out new pages from it
+//! without a radio, and hands them to [`page_apply`]; `mcp text set` has a way
+//! of its own, [`text_set`]. After every session the program opens the radio
+//! again and checks that it answers ([`reconnect`]).
 
 use std::fs::File;
 use std::future::Future;
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use cli_console::{aeprintln, aprintln};
 use kenwood_tmd750::transport::SerialCandidate;
 use kenwood_tmd750::{
     Identity, McpProbeExit, McpProbeOutcome, McpProbeReport, McpProbeSegment, McpProbeStage,
@@ -18,10 +26,10 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::AppResult;
 use crate::capture::{
-    Artifacts, CaptureKind, CaptureTransport, Failure, Recorder, TranscriptSummary,
+    Artifacts, CaptureKind, CaptureTransport, Failure, Recorder, TranscriptSummary, save_report,
 };
-use crate::{AppResult, output};
 use reconnect::{Backend, ReadinessVerification, SkipReason, SystemBackend};
 
 pub(crate) mod backup;
@@ -43,11 +51,14 @@ mod menu_apply;
 mod mic_e;
 mod page_apply;
 mod position;
+mod profile;
 pub(crate) mod reconnect;
 mod reentry_probe;
 mod repeater;
 mod restore;
+mod settings;
 pub(crate) mod snapshot;
+mod startup_picture;
 mod terminal;
 mod text;
 mod text_set;
@@ -55,76 +66,73 @@ mod vfo;
 #[cfg(test)]
 mod workflow_tests;
 
-/// MCP workflows; no subcommand accepts an arbitrary address or request.
+/// Settings, memory channels, lists and files of the radio.
+///
+/// `backup` reads the configuration of the radio into a report, and the other
+/// commands work on that report. `apply` and `set` write what changes back to
+/// the radio. `list`, `names`, `describe`, `show`, `preview`, `compare`,
+/// `preflight`, `export` and `dstar-history` need no radio.
 #[derive(Debug, Parser)]
-#[command(name = "mcp", about, color = clap::ColorChoice::Never)]
+#[command(
+    name = "mcp",
+    color = clap::ColorChoice::Never,
+    after_help = "Commands that reach the radio need --port PATH in front of mcp, as in \
+        tmd750-repl --port /dev/cu.usbmodem101 mcp backup. On macOS backup, probe, menu \
+        apply and text set also take --bluetooth there. The radio stops receiving for the \
+        session and starts again after it."
+)]
 struct McpCli {
     #[command(subcommand)]
     command: McpCommand,
 }
 
+/// The end of the help of every command that writes to the radio.
+const WRITE_HELP: &str = "\
+Needs --port PATH in front of mcp, with either USB port of the radio; macOS or Linux; \
+firmware 1.02; and DV Gateway Mode Off (Menu 650).
+
+The radio stops receiving for the session and starts again after it. Before the first \
+write, every page is compared with the backup: if one has changed, nothing is written. \
+Every written page is read back. Nothing is undone after a failure.
+
+When the last line says \"possibly written\", do not repeat the command: make a new \
+backup and compare. After a success, too, make a new backup before the next change.";
+
+// The help of a command is the documentation of its request: a comment on the
+// variant would take its place.
 #[derive(Debug, Subcommand)]
 pub(crate) enum McpCommand {
-    /// Capture two fixed memory fragments, MCP exit, and return to CAT.
-    Probe(ProbeRequest),
-    /// Read the two fixed fragments twice, in successive MCP sessions.
-    ReentryProbe(reentry_probe::Request),
-    /// Back up every standard configuration region, then verify fresh CAT.
     Backup(backup::BackupRequest),
-    /// Discover, inspect, preview, or explicitly apply registered menu fields.
-    Menu(menu::MenuRequest),
-    /// Inspect text offline or explicitly update PM1's name or PM-Off MY1.
-    Text(text::TextRequest),
-    /// Inspect captured Terminal settings offline; never activates the gateway.
-    Terminal(terminal::TerminalRequest),
-    /// List or preview the D-STAR repeater lists offline, or edit one record.
-    Repeater(repeater::RepeaterRequest),
-    /// Preview channel names offline, or write them in one session.
-    ChannelNames(channel_names::ChannelNamesRequest),
-    /// Preview channel group assignments offline, or write them in one
-    /// session.
-    ChannelGroups(channel_groups::ChannelGroupsRequest),
-    /// List or preview the GPS position memory offline, or write an edited
-    /// memory in one session.
-    Position(position::PositionRequest),
-    /// List or preview the D-STAR callsign list offline, or write an edited
-    /// list in one session.
-    CallsignList(callsign_list::CallsignListRequest),
-    /// List every stored channel of a backup offline, CALL and weather
-    /// channels included, or store and clear memory channels in one session.
-    Channels(channels::ChannelsRequest),
-    /// Preview a CALL channel frequency offline, or write it in one session.
-    CallChannel(call_channel::CallChannelRequest),
-    /// List or preview the user Mic-E type code tables offline, or write one
-    /// entry in one session.
-    MicE(mic_e::MicERequest),
-    /// List or preview a slot's VFO memory offline, or write one edit in one
-    /// session.
-    Vfo(vfo::VfoRequest),
-    /// List or preview the DTMF and `EchoLink` memories offline, or write one
-    /// channel in one session.
-    Dtmf(dtmf::DtmfRequest),
-    /// List or preview the memory group names offline, or write them in one
-    /// session.
-    GroupNames(group_names::GroupNamesRequest),
-    /// Preview restoring a backup offline, or write it in one session.
+    Settings(settings::SettingsRequest),
     Restore(restore::RestoreRequest),
-    /// Write a backup's `.d750` file in the program's or the radio's layout,
-    /// or the radio's callsign or hotspot list file, offline.
+    Channels(channels::ChannelsRequest),
+    ChannelNames(channel_names::ChannelNamesRequest),
+    ChannelGroups(channel_groups::ChannelGroupsRequest),
+    GroupNames(group_names::GroupNamesRequest),
+    CallChannel(call_channel::CallChannelRequest),
+    Vfo(vfo::VfoRequest),
+    Repeater(repeater::RepeaterRequest),
+    CallsignList(callsign_list::CallsignListRequest),
+    Position(position::PositionRequest),
+    Dtmf(dtmf::DtmfRequest),
+    MicE(mic_e::MicERequest),
+    StartupPicture(startup_picture::StartupPictureRequest),
     Export(export::ExportRequest),
-    /// List the D-STAR RX history of a `.d750` file or a backup, with the
-    /// positions its calls carried, offline.
     DstarHistory(dstar_history::DstarHistoryRequest),
+    Menu(menu::MenuRequest),
+    Text(text::TextRequest),
+    Terminal(terminal::TerminalRequest),
+    Probe(ProbeRequest),
+    ReentryProbe(reentry_probe::Request),
 }
 
 impl McpCommand {
-    /// Check that `--port` pinned an endpoint before a workflow that reopens it.
-    ///
-    /// Returns `CommandError` naming the subcommand when `explicit_port` is
-    /// false and the subcommand reconnects after the MCP exit.
+    /// Check that `--port` is there for a command that reaches the radio, because
+    /// the program opens the same port again after the session.
     pub(crate) fn validate_endpoint_selection(&self, explicit_port: bool) -> AppResult<()> {
         match self {
             Self::Text(request) => request.validate_endpoint_selection(explicit_port),
+            Self::Settings(request) => request.validate_endpoint_selection(explicit_port),
             Self::Menu(request) => request.validate_endpoint_selection(explicit_port),
             Self::Repeater(request) => request.validate_endpoint_selection(explicit_port),
             Self::ChannelNames(request) => request.validate_endpoint_selection(explicit_port),
@@ -136,6 +144,7 @@ impl McpCommand {
             Self::Vfo(request) => request.validate_endpoint_selection(explicit_port),
             Self::Dtmf(request) => request.validate_endpoint_selection(explicit_port),
             Self::GroupNames(request) => request.validate_endpoint_selection(explicit_port),
+            Self::StartupPicture(request) => request.validate_endpoint_selection(explicit_port),
             Self::Restore(request) => request.validate_endpoint_selection(explicit_port),
             Self::Channels(request) => request.validate_endpoint_selection(explicit_port),
             Self::Terminal(_) | Self::Export(_) | Self::DstarHistory(_) => Ok(()),
@@ -154,13 +163,11 @@ impl McpCommand {
     }
 }
 
-/// Run a subcommand that works from captured files alone.
-///
-/// Returns `None` for subcommands that need an open radio connection, without
-/// enumerating or opening any endpoint.
+/// Run a command that needs no radio; `None` for the others.
 pub(crate) fn run_offline(request: &McpCommand) -> Option<AppResult<()>> {
     match request {
         McpCommand::Text(request) => text::run_offline(request),
+        McpCommand::Settings(request) => settings::run_offline(request),
         McpCommand::Menu(request) => menu::run_offline(request),
         McpCommand::Repeater(request) => repeater::run_offline(request),
         McpCommand::ChannelNames(request) => channel_names::run_offline(request),
@@ -172,6 +179,7 @@ pub(crate) fn run_offline(request: &McpCommand) -> Option<AppResult<()>> {
         McpCommand::Vfo(request) => vfo::run_offline(request),
         McpCommand::Dtmf(request) => dtmf::run_offline(request),
         McpCommand::GroupNames(request) => group_names::run_offline(request),
+        McpCommand::StartupPicture(request) => startup_picture::run_offline(request),
         McpCommand::Restore(request) => restore::run_offline(request),
         McpCommand::Channels(request) => channels::run_offline(request),
         McpCommand::Export(request) => Some(export::run(request)),
@@ -181,24 +189,26 @@ pub(crate) fn run_offline(request: &McpCommand) -> Option<AppResult<()>> {
     }
 }
 
-/// Capture destination for `mcp probe`.
+/// Read 295 bytes, to see that programming mode works.
+///
+/// Reads 40 bytes at address 8 and 255 bytes at address 327681, leaves
+/// programming mode and checks that the radio answers again.
 #[derive(Debug, Parser)]
 pub(crate) struct ProbeRequest {
-    /// New capture directory; its parent must exist. Never overwrite a capture.
-    ///
-    /// If omitted, reserve a unique directory below ./captures/.
+    /// New directory for the report and the transcripts [default: a new one below
+    /// ./captures].
     #[arg(long, value_name = "NEW_DIRECTORY")]
     output: Option<PathBuf>,
 }
 
 impl ProbeRequest {
-    /// Capture directory given on the command line, if any.
+    /// The directory of `--output`.
     pub(crate) fn output(&self) -> Option<&std::path::Path> {
         self.output.as_deref()
     }
 }
 
-/// Parse original OS arguments without lowercasing paths or splitting spaces.
+/// Parse the arguments from `mcp` on.
 pub(crate) fn parse(arguments: &[String]) -> Result<McpCommand, clap::Error> {
     Ok(McpCli::try_parse_from(arguments)?.command)
 }
@@ -236,10 +246,8 @@ pub(crate) struct ProbeEvidence {
 }
 
 impl ProbeEvidence {
-    /// Protocol failure recorded by the MCP exchange, if it failed.
-    ///
-    /// Capture and close failures are reported by their own fields, so `None`
-    /// here does not mean the whole workflow succeeded.
+    /// Why the read failed. Other fields say whether the transcript and the close
+    /// did.
     pub(crate) const fn error(&self) -> Option<&Failure> {
         match &self.outcome {
             Outcome::Failed { error, .. } => Some(error),
@@ -326,7 +334,7 @@ impl From<McpProbeStage> for Stage {
             McpProbeStage::Gateway => Self::Gateway,
             McpProbeStage::Entry => Self::Entry,
             McpProbeStage::GlobalRead => Self::GlobalRead,
-            McpProbeStage::SlotRead => Self::SlotRead,
+            McpProbeStage::ProfileRead => Self::SlotRead,
             McpProbeStage::Exit => Self::Exit,
         }
     }
@@ -361,16 +369,16 @@ impl From<&McpProbeReport> for ProbeEvidence {
 
 #[derive(Debug, thiserror::Error)]
 enum ProbeError {
-    #[error("MCP capture could not be reserved at {path}: {source}")]
-    Capture { path: PathBuf, source: io::Error },
+    #[error("MCP capture could not be reserved: {source}")]
+    Capture { source: io::Error },
     #[error("MCP probe did not complete successfully; inspect {report}")]
     Incomplete { report: PathBuf },
-    #[error("could not finish MCP report {path}: {source}; the transcript may be partial")]
-    Report { path: PathBuf, source: io::Error },
+    #[error("could not finish MCP report: {source}; the transcript may be partial")]
+    Report { source: io::Error },
 }
 
-/// A native Bluetooth write validated and prepared from its native backup,
-/// before any radio is selected; it runs only against the backup's radio.
+/// A write over native Bluetooth, worked out before a radio is looked for. It
+/// goes to the radio of its backup only.
 pub(crate) struct NativeWrite<'a>(NativeWriteKind<'a>);
 
 enum NativeWriteKind<'a> {
@@ -383,11 +391,8 @@ enum NativeWriteKind<'a> {
 }
 
 impl McpCommand {
-    /// Validate `mcp text set` or `mcp menu apply` and prepare it from its
-    /// native Bluetooth backup, without selecting or opening a radio.
-    ///
-    /// Returns `CommandError` on a host without native Bluetooth, for every
-    /// other command, and for any option, backup or field the write rejects.
+    /// Work out `mcp text set` or `mcp menu apply` from a backup that was made over
+    /// native Bluetooth. Every other command fails.
     pub(crate) fn prepare_native_write(&self) -> AppResult<NativeWrite<'_>> {
         if !cfg!(target_os = "macos") {
             return Err(Box::new(crate::CommandError(
@@ -410,8 +415,8 @@ impl McpCommand {
     }
 }
 
-/// Run a prepared native Bluetooth write over the link to `endpoint`, which
-/// must be the radio of its source backup.
+/// Run `write` over native Bluetooth. It fails when `endpoint` is not the radio
+/// of the backup.
 pub(crate) async fn run_native_write(
     endpoint: &crate::native::Endpoint,
     write: NativeWrite<'_>,
@@ -426,7 +431,7 @@ pub(crate) async fn run_native_write(
     }
 }
 
-/// Open only the selected USB connection, capture, close, and publish the report.
+/// Run a command over the USB port `endpoint`.
 pub(crate) async fn run(
     endpoint: &SerialCandidate,
     baud: std::num::NonZeroU32,
@@ -437,6 +442,7 @@ pub(crate) async fn run(
         McpCommand::ReentryProbe(request) => reentry_probe::run(endpoint, baud, request).await,
         McpCommand::Backup(request) => backup::run(endpoint, baud, request).await,
         McpCommand::Text(request) => text::run_selected(endpoint, baud, request).await,
+        McpCommand::Settings(request) => settings::run_selected(endpoint, baud, request).await,
         McpCommand::Menu(request) => menu::run_selected(endpoint, baud, request).await,
         McpCommand::Repeater(request) => repeater::run_selected(endpoint, baud, request).await,
         McpCommand::ChannelNames(request) => {
@@ -446,6 +452,9 @@ pub(crate) async fn run(
             channel_groups::run_selected(endpoint, baud, request).await
         }
         McpCommand::Position(request) => position::run_selected(endpoint, baud, request).await,
+        McpCommand::StartupPicture(request) => {
+            startup_picture::run_selected(endpoint, baud, request).await
+        }
         McpCommand::CallsignList(request) => {
             callsign_list::run_selected(endpoint, baud, request).await
         }
@@ -475,33 +484,16 @@ async fn run_probe(
         request.output.as_deref(),
         Arc::clone(&cancelled),
     )
-    .map_err(|source| ProbeError::Capture {
-        path: request
-            .output
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("captures")),
-        source,
-    })?;
+    .map_err(|source| ProbeError::Capture { source })?;
     let post_exit = artifacts
         .reserve_post_exit(Arc::clone(&cancelled))
-        .map_err(|source| ProbeError::Capture {
-            path: artifacts.directory.clone(),
-            source,
-        })?;
-    output::line(format_args!(
-        "MCP capture: {}.",
-        artifacts.directory.display()
-    ));
-    output::line(format_args!(
-        "Fixed MCP reads only; no settings writes. Ctrl-C requests safe cancellation."
-    ));
-    output::line(format_args!(
-        "Programming mode temporarily interrupts normal radio operation."
-    ));
+        .map_err(|source| ProbeError::Capture { source })?;
+    aprintln!("MCP capture: {}.", artifacts.directory.display());
+    aprintln!("Fixed MCP reads only; no settings writes. Ctrl-C requests safe cancellation.");
+    aprintln!("Programming mode temporarily interrupts normal radio operation.");
     let started_at_utc = OffsetDateTime::now_utc().format(&Rfc3339)?;
     let Artifacts {
         directory,
-        report: mut report_file,
         transcript,
     } = artifacts;
     let mut backend = SystemBackend::new();
@@ -540,11 +532,8 @@ async fn run_probe(
         post_exit_verification: result.post_exit,
     };
     let report_path = directory.join("report.json");
-    write_report(&mut report_file, &report).map_err(|source| ProbeError::Report {
-        path: report_path.clone(),
-        source,
-    })?;
-    output::line(format_args!("MCP report: {}.", report_path.display()));
+    save_report(&report_path, &report).map_err(|source| ProbeError::Report { source })?;
+    aprintln!("MCP report: {}.", report_path.display());
     if report.succeeded() {
         Ok(())
     } else {
@@ -694,16 +683,7 @@ fn verification_eligibility<'a>(
         .ok_or(SkipReason::OriginalProbeIncomplete)
 }
 
-fn write_report(writer: &mut impl Write, report: &impl Serialize) -> io::Result<()> {
-    serde_json::to_writer_pretty(&mut *writer, report)?;
-    writer.write_all(b"\n")?;
-    writer.flush()
-}
-
-/// Deadline for closing one connection (2 s).
-///
-/// On expiry the close is recorded as a failure and the handle is dropped. The
-/// readiness attempt allowance includes this bound.
+/// Time for a connection to close.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 async fn close_transport(transport: &mut impl Transport) -> Option<Failure> {
@@ -714,11 +694,11 @@ async fn close_transport(transport: &mut impl Transport) -> Option<Failure> {
     }
 }
 
-/// Await `probe` to completion, setting `cancelled` if `signal` fires first.
+/// Wait for `probe`, and set `cancelled` when `signal` comes before its end.
 ///
-/// Only the signal future is dropped; `probe` is awaited on both paths, so no
-/// in-flight exchange is cancelled. A signal-registration error is returned
-/// alongside the probe's output.
+/// `probe` always runs to its end, so that no exchange with the radio is cut
+/// off. Returns its output and the error of the signal handler, if there is
+/// one.
 pub(crate) async fn finish_on_interrupt<F, S>(
     probe: F,
     signal: S,
@@ -734,9 +714,9 @@ where
         biased;
         signal_result = &mut signal => {
             cancelled.store(true, Ordering::Relaxed);
-            output::line(format_args!(
+            aprintln!(
                 "Cancellation requested. Finishing complete exchanges and any required restoration or exit verification."
-            ));
+            );
             (probe.await, signal_result.err().as_ref().map(|error| Failure::from_error(error)))
         }
         result = &mut probe => (result, None),
@@ -745,49 +725,43 @@ where
 
 fn print_workflow_result(result: &WorkflowResult) {
     if let Some(error) = &result.open_error {
-        output::error(format_args!(
-            "Original MCP connection could not be opened: {error}"
-        ));
+        aeprintln!("Original MCP connection could not be opened: {error}");
     }
     if let Some(error) = &result.close_error {
-        output::error(format_args!(
-            "Original MCP connection close failed: {error}"
-        ));
+        aeprintln!("Original MCP connection close failed: {error}");
     }
     if let Some(probe) = &result.probe {
         print_probe_result(probe);
     }
     if result.post_exit.succeeded() {
-        output::line(format_args!(
-            "Fresh CAT connection verified: selected USB endpoint and identity tuple match."
-        ));
+        aprintln!("Fresh CAT connection verified: selected USB endpoint and identity tuple match.");
     } else {
-        output::error(format_args!(
+        aeprintln!(
             "Post-exit verification did not complete: {}. No further radio commands will be sent; inspect the report before reconnecting.",
             result.post_exit.outcome
-        ));
+        );
     }
 }
 
 fn print_probe_result(report: &McpProbeReport) {
     match &report.outcome {
-        McpProbeOutcome::AwaitingCatVerification => output::line(format_args!(
+        McpProbeOutcome::AwaitingCatVerification => aprintln!(
             "MCP fragments and exit ACK captured. The original connection is closed without further CAT; the fresh connection is reported separately."
-        )),
-        McpProbeOutcome::Cancelled => output::line(format_args!(
-            "MCP probe cancelled at a complete exchange boundary."
-        )),
+        ),
+        McpProbeOutcome::Cancelled => {
+            aprintln!("MCP probe cancelled at a complete exchange boundary.");
+        }
         McpProbeOutcome::Failed { stage, error } => {
-            output::error(format_args!("MCP probe failed at {stage:?}: {error}"));
+            aeprintln!("MCP probe failed at {stage:?}: {error}");
         }
     }
     if matches!(
         report.exit,
         McpProbeExit::RecoveryRequired | McpProbeExit::NotAcknowledged
     ) {
-        output::error(format_args!(
+        aeprintln!(
             "MCP framing is uncertain. Stop using this connection. No recovery commands or automatic retry will be sent."
-        ));
+        );
     }
 }
 
@@ -833,7 +807,7 @@ mod tests {
         request.validate_endpoint_selection(true)?;
         assert!(
             parse(&["mcp", "probe", "--verify-reconnect"].map(str::to_owned)).is_err(),
-            "obsolete optional verification must not leave a compatibility path"
+            "the check after the session always runs and has no option"
         );
         Ok(())
     }
@@ -941,7 +915,7 @@ mod tests {
             }],
             exit: McpProbeExit::RecoveryRequired,
             outcome: McpProbeOutcome::Failed {
-                stage: McpProbeStage::SlotRead,
+                stage: McpProbeStage::ProfileRead,
                 error: kenwood_transport::TransportError::Read(io::Error::other(
                     "USB disconnected mid-page",
                 ))

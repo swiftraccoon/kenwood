@@ -18,17 +18,18 @@ use kenwood_tmd750::transport::{
     DEFAULT_BAUD, KENWOOD_VID, SerialCandidate, TMD750_MAIN_PID, TMD750_PANEL_PID,
 };
 use kenwood_tmd750::{
-    Address, FirmwareIdentity, Identity, MenuAssignment, MenuFieldSnapshot, MenuUpdatePlan, Page,
-    PageReplacement, RadioModel, RadioType, SlotIndex,
+    Address, Configuration, FirmwareIdentity, Identity, MenuAssignment, MenuUpdatePlan, Page,
+    PageReplacement, Profile, RadioModel, RadioType,
 };
 use kenwood_transport::bluetooth::{BluetoothService, RfcommChannel};
 use kenwood_transport::{MockTransport, Transport, TransportError};
 use serde_json::Value;
 
 use super::{Captures, WorkflowResult, run_workflow};
-use crate::capture::{Recorder, create_private_file};
+use crate::capture::Recorder;
 use crate::mcp::ExitDisposition;
 use crate::mcp::link::{NativeLink, UsbLink};
+use crate::mcp::page_apply::PlanKind;
 use crate::mcp::reconnect::{Backend, PostExit, VerificationOutcome, VerificationStage};
 use crate::native;
 
@@ -427,19 +428,18 @@ fn plan(noop: bool) -> Result<MenuUpdatePlan, TestError> {
         radio_type: RadioType::new("K,2,1")?,
     };
     Ok(MenuUpdatePlan::new(
-        &identity,
-        &MenuFieldSnapshot::from_pages(captured)?,
+        &Configuration::from_pages(identity, captured)?,
         vec![
             MenuAssignment::new("pm.PmName1", None, "")?,
             MenuAssignment::new("pm.PmName2", None, if noop { "" } else { "BASE" })?,
             MenuAssignment::new(
                 "dv.MyCallsignDvGatewayList[0].MyCallsignDvGateway",
-                Some(SlotIndex::new(0)?),
+                Some(Profile::PmOff),
                 if noop { "" } else { "KQ4NIT" },
             )?,
             MenuAssignment::new(
                 "radio.TxEqualizerFmNfm",
-                Some(SlotIndex::new(5)?),
+                Some(Profile::Pm5),
                 if noop { "off" } else { "on" },
             )?,
         ],
@@ -524,13 +524,7 @@ impl Harness {
         let directory = tempfile::tempdir()?;
         let plan = plan(noop)?;
         let capture_failed = Arc::new(AtomicBool::new(false));
-        let reserve = |name| -> Result<Recorder<File>, TestError> {
-            Ok(Recorder::named(
-                create_private_file(&directory.path().join(name))?,
-                Arc::clone(&capture_failed),
-                name,
-            ))
-        };
+        let reserve = |name| Recorder::create(directory.path(), name, Arc::clone(&capture_failed));
         let captures = Captures {
             original: reserve("transcript.jsonl")?,
             post_exit: reserve("post-exit-transcript.jsonl")?,
@@ -734,10 +728,57 @@ async fn stale_later_before_image_prevents_every_write_and_fresh_open() -> TestR
         "a complete comparison mismatch remains safe to exit"
     );
     assert_eq!(
+        result.closing(PlanKind::Menu, Path::new("run")),
+        "menu update stopped; the radio no longer matches the backup and nothing was written. \
+         Take a new backup and repeat the command. Captures are in run"
+    );
+    assert_eq!(
         harness.backend.opens, 1,
         "a refused update must not open another handle"
     );
     assert_released(&harness.events()?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unconfirmed_exit_without_a_write_warns_against_a_retry() -> TestResult {
+    for entered in [false, true] {
+        let mut harness = Harness::new(false)?;
+        let script = if entered {
+            let mut script = entry_script();
+            for (index, replacement) in harness.plan.replacements().iter().enumerate() {
+                let mut actual = replacement.expected().to_vec();
+                if index + 1 == harness.plan.replacements().len() {
+                    *actual.last_mut().ok_or("page empty")? ^= 1;
+                }
+                read(&mut script, replacement.page(), &actual);
+            }
+            script.expect(b"E", b"?");
+            script
+        } else {
+            let mut script = fresh_script(b"FV 1.02\r", b"GW 0\r");
+            script.expect(b"0M PROGRAM\r", b"?\r");
+            script
+        };
+        harness.connection(0)?.mock = script;
+        let result = harness.run().await?;
+        assert!(
+            if entered {
+                matches!(result.exit, ExitDisposition::NotAcknowledged)
+            } else {
+                matches!(result.exit, ExitDisposition::RecoveryRequired)
+            },
+            "{:?}",
+            result.exit
+        );
+        assert_eq!(result.outdated_backup, entered);
+        assert_eq!(
+            result.closing(PlanKind::Menu, Path::new("run")),
+            "menu update incomplete; nothing was written, but the radio may still be in \
+             programming mode. Do not retry until it is back in normal operation. Inspect run"
+        );
+        assert_released(&harness.events()?, 1);
+    }
     Ok(())
 }
 
@@ -768,6 +809,10 @@ async fn current_gateway_and_identity_refuse_programming_entry() -> TestResult {
         assert!(
             matches!(result.exit, ExitDisposition::NotEntered),
             "failed CAT guards must never enter or exit MCP"
+        );
+        assert_eq!(
+            result.closing(PlanKind::Menu, Path::new("run")),
+            "menu update incomplete; nothing was written. Inspect run"
         );
         assert_eq!(
             harness.backend.opens, 1,
@@ -816,6 +861,11 @@ async fn uncertain_write_retains_previous_verification_and_does_not_exit_or_retr
         "incomplete ACK exchange must prohibit speculative exit"
     );
     assert_eq!(
+        result.closing(PlanKind::Menu, Path::new("run")),
+        "menu update incomplete; 2 pages possibly written. Do not retry or restore blindly. \
+         Inspect run"
+    );
+    assert_eq!(
         harness.backend.opens, 1,
         "uncertain protocol state must not trigger reconnection"
     );
@@ -836,6 +886,32 @@ async fn cancellation_before_open_performs_no_radio_operations() -> TestResult {
         harness.events()?.is_empty(),
         "pre-open cancellation must not enumerate or obtain a handle"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_after_the_comparison_exits_without_a_write() -> TestResult {
+    let mut harness = Harness::new(false)?;
+    let mut script = compared_script(&harness.plan);
+    script.expect(b"E", &[ACK]);
+    let last = harness.plan.replacements().last().ok_or("page missing")?;
+    let cancellation = (
+        Header::read_request(last.page()).to_vec(),
+        Arc::clone(&harness.cancelled),
+    );
+    let connection = harness.connection(0)?;
+    connection.mock = script;
+    connection.cancellation = Some(cancellation);
+    let result = harness.run().await?;
+    assert!(
+        matches!(result.exit, ExitDisposition::Acknowledged) && result.possible_pages.is_empty(),
+        "{result:?}"
+    );
+    assert_eq!(
+        result.closing(PlanKind::Menu, Path::new("run")),
+        "menu update incomplete; nothing was written. Inspect run"
+    );
+    assert_released(&harness.events()?, 1);
     Ok(())
 }
 

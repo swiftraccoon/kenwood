@@ -9,7 +9,7 @@ type TestResult = Result<(), TestError>;
 fn pre_write_synchronization_failure_is_sticky() -> TestResult {
     let directory = tempfile::tempdir()?;
     let mut synchronization =
-        RawSynchronization::new(create_private_file(&directory.path().join("raw.jsonl"))?);
+        RawSynchronization::new(File::create_new(directory.path().join("raw.jsonl"))?);
     synchronization.fail_next = true;
     assert!(
         synchronization.synchronize().is_err(),

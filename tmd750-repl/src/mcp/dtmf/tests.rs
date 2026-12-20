@@ -2,10 +2,10 @@
 //! and pages they change, the refusals, the journal description and the
 //! endpoint gate.
 
-use std::fs::File;
 use std::path::Path;
 
 use super::*;
+use crate::mcp::snapshot::tests::{changed_backup, fixture};
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
@@ -13,37 +13,12 @@ type TestResult = Result<(), TestError>;
 /// A backup whose memories are empty except DTMF channel 1, which dials
 /// `123` and is named `Home`.
 fn backup(directory: &Path) -> Result<PathBuf, TestError> {
-    let text = |field: &[u8], offset: u32| field.get(usize::try_from(offset).ok()?).copied();
-    let stored = |address: u32| match address {
-        0x50..0x53 => text(b"123", address - 0x50),
-        0x110..0x114 => text(b"Home", address - 0x110),
-        0x40..0xE0 | 0x100..0x1A0 | 0x200..0x2A0 => Some(0),
-        _ => None,
-    };
-    let mut document = crate::mcp::snapshot::tests::fixture();
-    let segments = document
-        .get_mut("backup")
-        .and_then(|backup| backup.get_mut("segments"))
-        .and_then(Value::as_array_mut)
-        .ok_or("fixture segments")?;
-    for segment in segments {
-        let address = segment
-            .get("address")
-            .and_then(Value::as_u64)
-            .ok_or("segment address")?;
-        let data = segment
-            .get_mut("data")
-            .and_then(Value::as_array_mut)
-            .ok_or("segment data")?;
-        for (offset, byte) in (u32::try_from(address)?..).zip(data.iter_mut()) {
-            if let Some(value) = stored(offset) {
-                *byte = Value::from(value);
-            }
-        }
-    }
-    let path = directory.join("report.json");
-    serde_json::to_writer(File::create_new(&path)?, &document)?;
-    Ok(path)
+    changed_backup(directory, fixture(), |memory| {
+        let mut memories = DtmfMemories::default();
+        memories.set_dtmf(DtmfChannel::new(1)?, DtmfMemoryEntry::new("Home", "123")?);
+        memories.store(memory)?;
+        Ok(())
+    })
 }
 
 fn edit(

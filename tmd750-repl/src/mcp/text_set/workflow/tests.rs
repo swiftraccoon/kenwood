@@ -17,7 +17,7 @@ use kenwood_transport::bluetooth::{BluetoothService, RfcommChannel};
 use kenwood_transport::{MockTransport, Transport, TransportError};
 
 use super::*;
-use crate::capture::{Artifacts, CaptureKind, create_private_file};
+use crate::capture::{Artifacts, CaptureKind};
 use crate::mcp::link::{NativeLink, UsbLink};
 use crate::mcp::reconnect::{Backend, VerificationOutcome, VerificationStage};
 use crate::native;
@@ -521,7 +521,7 @@ impl Harness {
 
     fn fail_capture(&mut self, session: usize, post_exit: bool) -> TestResult {
         let path = self.directory.path().join("failed-transcript.jsonl");
-        drop(create_private_file(&path)?);
+        drop(File::create_new(&path)?);
         let mut recorder = Recorder::named(
             File::open(path)?,
             Arc::clone(&self.capture_failed),

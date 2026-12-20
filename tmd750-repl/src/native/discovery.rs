@@ -1,8 +1,8 @@
-//! Paired-device selection shared by native CAT and D-STAR startup.
+//! Finds the paired radio, without connecting to it.
 //!
-//! Selection returns one exact address and the helper that listed it. A remote
-//! name only nominates a candidate; the CAT identity exchange confirms the
-//! model before any workflow uses the connection.
+//! A helper process lists the paired devices, and exactly one of them must have
+//! a name of the TM-D750. Whether it is one, the first replies over the
+//! connection say. With an address there is no search.
 
 use std::io;
 use std::path::PathBuf;
@@ -25,21 +25,21 @@ use super::Endpoint;
 #[cfg(test)]
 mod tests;
 
-/// What to resolve: an optional exact address and an optional helper binary.
+/// Which radio to take.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Request {
-    /// An exact address, which skips the paired-device inventory.
+    /// The one with this address, without a search.
     pub(crate) address: Option<BluetoothAddress>,
-    /// Use this executable for both paired-device inventory and later opening.
+    /// The program that lists the paired devices and opens the connection, instead
+    /// of this one.
     pub(crate) helper: Option<PathBuf>,
 }
 
-/// Resolve one endpoint address, opening no radio and sending no traffic.
+/// Find the radio of `request`.
 ///
-/// Automatic selection requires exactly one paired device with a recognized
-/// name. The inventory runs on a blocking worker that is always joined, so this
-/// future must be polled to completion; dropping it would abandon that worker.
-/// Cancellation is forwarded to the helper and discards a late result.
+/// Fails when no paired device or more than one has a name of the TM-D750, and
+/// when `cancelled` is set. Poll this to its end: dropped earlier, it leaves
+/// the helper process running.
 #[cfg(target_os = "macos")]
 pub(crate) async fn resolve(request: &Request, cancelled: &AtomicBool) -> AppResult<Endpoint> {
     use kenwood_transport::bluetooth::BluetoothTransport;
@@ -58,7 +58,7 @@ pub(crate) async fn resolve(request: &Request, cancelled: &AtomicBool) -> AppRes
     .await
 }
 
-/// Return a ready `Unsupported` error: discovery needs macOS Bluetooth.
+/// Fails: native Bluetooth exists on macOS only.
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn resolve(
     request: &Request,
@@ -144,11 +144,10 @@ where
     })
 }
 
-/// Select the one paired device the library's TM-D750 names identify.
+/// The one device whose name is one of the TM-D750.
 ///
-/// Returns `CommandError` when no name matches, when several do, or when the
-/// chosen address appears more than once in the inventory, each with the
-/// `--bluetooth-address` next action.
+/// Returns `CommandError` when no name matches, when several do, and when the
+/// address is listed more than once. The message says what to do.
 #[cfg(any(target_os = "macos", test))]
 fn select<'a>(
     devices: impl IntoIterator<Item = (&'a BluetoothAddress, &'a str)>,

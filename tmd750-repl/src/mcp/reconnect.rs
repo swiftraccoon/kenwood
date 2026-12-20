@@ -1,11 +1,10 @@
-//! Read-only CAT verification on a fresh connection after an MCP exit.
+//! Checks over USB, after programming mode, that the same radio answers CAT
+//! again, and waits for the port of the operation panel before programming
+//! mode.
 //!
-//! The library readiness engine waits out the settle delay, polls enumeration
-//! for the selected endpoint, opens it, reads the ID/FV/TY tuple and
-//! optionally one `GW` query, then closes; [`host`] records each of its host
-//! calls in the verification transcript and [`readiness`] serializes its
-//! report. Nothing here re-enters MCP, writes a setting, or reopens a
-//! transport.
+//! The library does both (`kenwood_tmd750::radio::readiness`). [`host`] writes
+//! each enumeration, wait and open to the transcript, and [`readiness`] turns
+//! the library's report into JSON.
 
 pub(crate) use readiness::{ReadinessVerification, verify_readiness, verify_readiness_gateway_off};
 
@@ -39,21 +38,21 @@ mod readiness;
 #[path = "reconnect/readiness_tests.rs"]
 mod readiness_tests;
 
-/// Why an endpoint did not settle within the budget.
+/// Why the wait for the port failed.
 #[derive(Debug)]
 pub(super) enum SettleFailure {
-    /// Cancellation was requested before the endpoint settled.
+    /// Cancelled.
     Cancelled,
-    /// The endpoint was not continuously present for `SETTLE_QUIET` within
-    /// `SETTLE_BUDGET`.
+    /// Within `SETTLE_BUDGET` the port was never there for `SETTLE_QUIET` without a
+    /// gap.
     BudgetExhausted,
-    /// Fresh metadata no longer uniquely selects the endpoint.
+    /// Another port has taken the place of the selected one, or several match it.
     EndpointRejected(ReenumerationRejection),
-    /// Port enumeration failed.
+    /// The ports could not be listed.
     Enumeration(TransportError),
-    /// The transcript could not record the wait.
+    /// The transcript could not be written.
     Capture(std::io::Error),
-    /// Another failure of the library settle wait.
+    /// Another failure of the library.
     Readiness(ReadinessError),
 }
 
@@ -89,35 +88,35 @@ impl std::error::Error for SettleFailure {
     }
 }
 
-/// Host operations a verification needs: open, enumerate, clock and wait.
+/// Lists and opens ports, tells the time and waits. Tests have one without
+/// ports.
 ///
-/// `Send` because the library readiness engine's host futures are `Send`.
-/// Tests supply a backend that touches no serial port.
+/// `Send`, as the library needs for its futures.
 pub(crate) trait Backend: Send {
-    /// Connection returned by `open`; it is never reopened.
+    /// An open connection.
     type Connection: Transport;
-    /// Open exactly the supplied endpoint.
+    /// Open the port `endpoint`.
     fn open(
         &mut self,
         endpoint: &SerialCandidate,
         baud: std::num::NonZeroU32,
     ) -> Result<Self::Connection, TransportError>;
-    /// Observe port metadata without opening any port.
+    /// List the ports without opening one.
     fn enumerate(&mut self) -> Result<Vec<SerialCandidate>, TransportError>;
-    /// Monotonic elapsed time from this backend's origin.
+    /// Time since the start of this backend.
     fn now(&self) -> Duration;
-    /// Wait without radio I/O.
+    /// Wait.
     fn wait(&mut self, duration: Duration) -> impl Future<Output = ()> + Send;
 }
 
-/// [`Backend`] over the host serial layer and the Tokio clock.
+/// The ports and the clock of this computer.
 #[derive(Debug)]
 pub(crate) struct SystemBackend {
     started: Instant,
 }
 
 impl SystemBackend {
-    /// Start the monotonic clock that `now` measures elapsed time from.
+    /// A backend whose time starts now.
     pub(crate) fn new() -> Self {
         Self {
             started: Instant::now(),
@@ -149,70 +148,72 @@ impl Backend for SystemBackend {
     }
 }
 
-/// Why a requested verification was never started.
+/// Why the check after programming mode was not made.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum SkipReason {
-    /// Original connection could not be established.
+    /// The radio could not be opened.
     OriginalOpenFailed,
-    /// Original probe did not produce both complete fragments and exit ACK.
+    /// `mcp probe` did not read everything, or the radio did not acknowledge the
+    /// exit.
     OriginalProbeIncomplete,
-    /// Standard configuration pages or the acknowledged MCP exit are incomplete.
+    /// `mcp backup` did not read every page, or the radio did not acknowledge the
+    /// exit.
     OriginalBackupIncomplete,
-    /// A bounded settings update did not acknowledge its MCP exit.
+    /// The radio did not acknowledge the exit after a write.
     OriginalUpdateIncomplete,
-    /// The update's recovery journal failed an append or a synchronization.
+    /// The journal of the write could not be written.
     OriginalUpdateJournalIncomplete,
-    /// Original connection release did not succeed.
+    /// The connection could not be closed.
     OriginalCloseFailed,
-    /// Original capture was incomplete.
+    /// The transcript could not be written.
     OriginalCaptureIncomplete,
-    /// The link's check before programming entry failed on the original
-    /// connection, so programming was never entered.
+    /// The check before programming mode failed; the radio did not enter it.
     OriginalAdmissionFailed,
-    /// The hold of the original connection after the exit failed to record.
+    /// The time for which the connection stayed open after the exit was not
+    /// recorded.
     PostExitHoldFailed,
-    /// Cancellation was requested before verification began.
+    /// Cancelled.
     Cancelled,
 }
 
-/// A failed step of the fresh, read-only connection attempt.
+/// The step at which the check after programming mode failed.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum VerificationStage {
-    /// Passive enumeration failed or expired.
+    /// The ports could not be listed, or the port did not come back in time.
     Enumeration,
-    /// Fresh metadata did not uniquely retain the selected endpoint.
+    /// Another port has taken the place of the selected one, or several match it.
     EndpointSelection,
-    /// The fresh open failed.
+    /// The port could not be opened.
     Open,
-    /// CAT identity could not be read completely.
+    /// The replies to `ID`, `FV` and `TY` were not complete.
     Identity,
-    /// Complete CAT identity differed from the original tuple.
+    /// They name another model, firmware or type than before.
     IdentityMismatch,
-    /// The requested fresh Gateway state could not be read completely.
+    /// The reply to `GW` was not complete.
     Gateway,
-    /// The fresh Gateway state was not the required Off state.
+    /// DV Gateway Mode is not Off.
     GatewayMismatch,
-    /// The fresh connection could not be closed successfully.
+    /// The port could not be closed.
     Close,
-    /// Writing the transcript, or synchronizing it to storage, failed.
+    /// The transcript could not be written.
     Capture,
-    /// The bounded identity-readiness dispatch window or attempt cap expired.
+    /// The time was over, or the last permitted open had no answer.
     Readiness,
 }
 
-/// Final result of one post-exit verification.
+/// How the check after programming mode ended.
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(super) enum VerificationOutcome {
-    /// Requested fresh CAT observations matched, and the connection closed.
+    /// The same radio answered.
     Matched,
-    /// No fresh connection was eligible to be opened.
+    /// It was not made.
     Skipped { reason: SkipReason },
-    /// Current work finished and no subsequent attempt was started.
+    /// It was cancelled between two attempts.
     Cancelled,
-    /// First failed stage; later close errors stay in the attempt record.
+    /// It failed. A later failure of the close is in the record of the attempt.
     Failed {
         stage: VerificationStage,
         error: Failure,
@@ -228,8 +229,8 @@ impl std::fmt::Display for VerificationOutcome {
                 SkipReason::OriginalOpenFailed => "original connection did not open",
                 SkipReason::OriginalProbeIncomplete => "original MCP probe was incomplete",
                 SkipReason::OriginalBackupIncomplete => "original MCP backup was incomplete",
-                SkipReason::OriginalUpdateIncomplete => "original text update was incomplete",
-                SkipReason::OriginalUpdateJournalIncomplete => "text update journal was incomplete",
+                SkipReason::OriginalUpdateIncomplete => "original update was incomplete",
+                SkipReason::OriginalUpdateJournalIncomplete => "update journal was incomplete",
                 SkipReason::OriginalCloseFailed => "original connection close failed",
                 SkipReason::OriginalCaptureIncomplete => "original capture was incomplete",
                 SkipReason::OriginalAdmissionFailed => {
@@ -287,7 +288,7 @@ enum OperationOutcome {
     Failed { error: Failure },
 }
 
-/// Typed identity serialized in the report's model/firmware/type shape.
+/// An identity that reports show as model, firmware and type.
 #[derive(Debug)]
 struct ObservedIdentity(Identity);
 
@@ -297,9 +298,9 @@ impl Serialize for ObservedIdentity {
     }
 }
 
-/// Observed DV Gateway mode, serialized as a name plus the raw wire byte.
+/// A DV Gateway Mode that reports show as a word and the number of the reply.
 ///
-/// A value with no name serializes as `unqualified` with its byte preserved.
+/// The word is `off`, `terminal` or, for every other mode, `unqualified`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GatewayEvidence(DvGatewayMode);
 
@@ -308,7 +309,7 @@ impl Serialize for GatewayEvidence {
         let name = match self.0 {
             DvGatewayMode::Off => "off",
             DvGatewayMode::Terminal => "terminal",
-            DvGatewayMode::Unnamed(_) => "unqualified",
+            DvGatewayMode::Direct | DvGatewayMode::Unnamed(_) => "unqualified",
         };
         let mut state = serializer.serialize_struct("GatewayEvidence", 2)?;
         state.serialize_field("state", name)?;
@@ -327,25 +328,23 @@ struct ConnectionAttempt {
     close: Option<OperationOutcome>,
 }
 
-/// The post-exit CAT check of one session: the bounded silent-`ID` retry on
-/// either USB role, or a fresh native Bluetooth connection on the pinned
-/// channel.
+/// The check after programming mode, over the connection of the session.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub(super) enum PostExit {
-    /// Up to six opens within the readiness budget.
+    /// Over USB.
     Readiness(Box<ReadinessVerification>),
-    /// One native reopen with the identity tuple and Gateway Off.
+    /// Over native Bluetooth.
     Native(Box<NativeVerification>),
 }
 
 impl PostExit {
-    /// A check that never started, naming `reason`.
+    /// A check that was not made.
     pub(super) fn skipped(reason: SkipReason, transcript: TranscriptSummary) -> Self {
         Self::Readiness(Box::new(ReadinessVerification::skipped(reason, transcript)))
     }
 
-    /// Replace the outcome with `Skipped { reason }`, keeping the variant.
+    /// Set the outcome to `Skipped`.
     pub(super) fn skip(&mut self, reason: SkipReason) {
         let outcome = match self {
             Self::Readiness(verification) => &mut verification.outcome,
@@ -354,7 +353,7 @@ impl PostExit {
         *outcome = VerificationOutcome::Skipped { reason };
     }
 
-    /// True when the outcome is `Matched` and the transcript is complete.
+    /// Whether the radio answered and the transcript is complete.
     pub(super) const fn succeeded(&self) -> bool {
         match self {
             Self::Readiness(verification) => verification.succeeded(),
@@ -362,7 +361,7 @@ impl PostExit {
         }
     }
 
-    /// Identity and Gateway mode read by a check that required Gateway Off.
+    /// What was read, if the check asked for DV Gateway Mode and it is Off.
     pub(super) fn gateway_off_evidence(&self) -> Option<(&Identity, DvGatewayMode)> {
         match self {
             Self::Readiness(verification) => verification.gateway_off_evidence(),
@@ -370,7 +369,7 @@ impl PostExit {
         }
     }
 
-    /// Final outcome of the check.
+    /// How the check ended.
     pub(super) const fn outcome(&self) -> &VerificationOutcome {
         match self {
             Self::Readiness(verification) => &verification.outcome,
@@ -378,7 +377,7 @@ impl PostExit {
         }
     }
 
-    /// Summary of the transcript reserved for the check.
+    /// Whether the transcript of the check is complete.
     #[cfg(all(test, unix))]
     pub(super) const fn transcript(&self) -> &TranscriptSummary {
         match self {
@@ -446,17 +445,12 @@ fn observed_candidates(
         .collect()
 }
 
-/// Wait for the operation-panel endpoint to settle before an MCP entry.
+/// Before programming mode, wait until the port of the operation panel stays.
 ///
-/// About ten seconds after a programming exit, once it first answers `ID`,
-/// the operation-panel endpoint re-enumerates once more, and an entry command
-/// sent at that moment fails with `ENXIO`. This waits through
-/// [`await_settled_endpoint`] on that endpoint and returns at once on the
-/// main-unit endpoint, which re-enumerates before it answers.
-///
-/// # Errors
-///
-/// The failures of [`await_settled_endpoint`].
+/// About ten seconds after the last exit, when it already answers `ID`, that
+/// port goes away once more, and a command at that moment fails with `ENXIO`.
+/// The port of the main unit does so before it answers, so there is no wait for
+/// it.
 pub(super) async fn settle_before_entry(
     backend: &mut impl Backend,
     endpoint: &SerialCandidate,
@@ -470,15 +464,11 @@ pub(super) async fn settle_before_entry(
     }
 }
 
-/// Wait until `endpoint` has been enumerated continuously for `SETTLE_QUIET`.
+/// Wait until the port `endpoint` has been there for `SETTLE_QUIET` without a
+/// gap.
 ///
-/// Runs the library's [`await_continuous_enumeration`], which polls
-/// enumeration every `SETTLE_POLL_INTERVAL`, and records every snapshot and
-/// wait in `recorder`. An absent endpoint restarts the quiet period; a
-/// snapshot that no longer uniquely selects the endpoint, an enumeration
-/// failure, cancellation, an incomplete transcript or the `SETTLE_BUDGET`
-/// expiring ends the wait with the corresponding [`SettleFailure`]. Nothing
-/// is opened.
+/// This is [`await_continuous_enumeration`] of the library, with a record of
+/// every list of ports and every wait in `recorder`.
 pub(super) async fn await_settled_endpoint(
     backend: &mut impl Backend,
     endpoint: &SerialCandidate,
@@ -630,12 +620,8 @@ mod tests {
     #[tokio::test]
     async fn the_main_unit_check_completes_one_captured_identity_and_close() -> TestResult {
         let root = tempfile::tempdir()?;
-        let path = root.path().join("fresh-cat.jsonl");
-        let recorder = Recorder::named(
-            crate::capture::create_private_file(&path)?,
-            Arc::new(AtomicBool::new(false)),
-            "fresh-cat.jsonl",
-        );
+        let name = "fresh-cat.jsonl";
+        let recorder = Recorder::create(root.path(), name, Arc::new(AtomicBool::new(false)))?;
         let mut backend = TestBackend::new(|| {});
         let result = verify_readiness(
             &mut backend,
@@ -650,7 +636,7 @@ mod tests {
         assert_eq!(backend.opens, 1);
         assert_eq!(backend.writes.load(Ordering::Relaxed), 3);
         assert_eq!(backend.closes.load(Ordering::Relaxed), 1);
-        let text = std::fs::read_to_string(path)?;
+        let text = std::fs::read_to_string(root.path().join(name))?;
         assert!(text.contains("close_completed"));
         Ok(())
     }
@@ -731,7 +717,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_sync_failure_after_complete_cat_and_close_fails_the_check() -> TestResult {
-        // The null stream accepts writes but cannot durably synchronize them.
+        // /dev/null takes the writes and refuses the sync.
         let capture_failed = Arc::new(AtomicBool::new(false));
         let recorder = Recorder::named(
             std::fs::OpenOptions::new().write(true).open("/dev/null")?,

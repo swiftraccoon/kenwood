@@ -37,6 +37,7 @@ fn failed_cat() -> cat::Observation {
         gateway: None,
         band_a: None,
         band_b: None,
+        status: None,
         operation_error: Some(failure("ID timed out after 1500ms")),
         close_error: Some(failure("close detail")),
         capture_error: Some(failure("capture detail")),
@@ -66,6 +67,7 @@ fn failed_backup() -> BackupEvidence {
         entry_reply: None,
         segments: Vec::new(),
         position_memory: Vec::new(),
+        startup_pictures: Vec::new(),
         exit: kenwood_tmd750::McpProbeExit::NotEntered,
         outcome: kenwood_tmd750::McpBackupOutcome::Failed {
             stage: kenwood_tmd750::McpBackupStage::Identity,
@@ -443,14 +445,13 @@ async fn execute_with_faults(
         Some(&temporary.path().join("native capture")),
         Arc::clone(&cancelled),
     )?;
+    let fresh = artifacts.reserve_post_exit(Arc::clone(&cancelled))?;
     let fresh = if faults.readonly_settle {
-        Recorder::named(
-            File::open(artifacts.directory.join("report.json"))?,
-            Arc::clone(&cancelled),
-            "post-exit-transcript.jsonl",
-        )
+        let name = "post-exit-transcript.jsonl";
+        let readonly = File::open(artifacts.directory.join(name))?;
+        Recorder::named(readonly, Arc::clone(&cancelled), name)
     } else {
-        artifacts.reserve_post_exit(Arc::clone(&cancelled))?
+        fresh
     };
     let mut backend = FakeBackend {
         fixtures: fixtures.into_iter().collect(),
@@ -504,26 +505,43 @@ fn position(events: &[Seen], expected: &Seen) -> AppResult<usize> {
 #[tokio::test]
 async fn status_has_exact_read_only_schedule_and_retires_its_owner() -> TestResult {
     let mut script = identity(b"FV 1.02\r");
-    script.expect(b"MD 0\r", b"MD 0,0\r");
-    script.expect(b"MD 1\r", b"MD 1,1\r");
-    script.expect(b"GW\r", b"GW 0\r");
+    crate::watch::bench::expect_status(&mut script);
     let (result, events) =
         execute([Fixture::new(script)], Operation::Cat(CatScope::Status)).await?;
     assert!(result.succeeded(), "{result:?}");
     assert_eq!(opens(&events), 1);
     assert_eq!(
-        writes(&events, 0),
-        [
-            b"ID\r".as_slice(),
-            b"FV\r",
-            b"TY\r",
-            b"MD 0\r",
-            b"MD 1\r",
-            b"GW\r"
-        ]
+        writes(&events, 0).len(),
+        28,
+        "the script has every command in order, and nothing else was sent"
     );
     assert!(position(&events, &Seen::Close(0))? < position(&events, &Seen::Drop(0))?);
     assert!(result.fresh_endpoint.is_none());
+
+    let Some(Observation::Cat { evidence }) = &result.original else {
+        return Err(format!("no status was recorded: {result:?}").into());
+    };
+    let status = evidence.status.as_ref().ok_or("nothing to print")?;
+    assert_eq!(
+        status
+            .band(kenwood_tmd750::Band::B)
+            .to_string()
+            .lines()
+            .count(),
+        3
+    );
+    let report = serde_json::to_value(evidence)?;
+    for (field, expected) in [
+        ("band_a", serde_json::json!("FM")),
+        ("band_b", serde_json::json!("DV")),
+        ("gateway", serde_json::json!(0)),
+    ] {
+        assert_eq!(report.get(field), Some(&expected), "{field}");
+    }
+    assert!(
+        report.get("status").is_none(),
+        "the report keeps the fields it has"
+    );
     Ok(())
 }
 
@@ -775,7 +793,7 @@ async fn unsynchronized_open_intent_prevents_backend_access() -> TestResult {
         Some(&temporary.path().join("unwritable")),
         Arc::clone(&cancelled),
     )?;
-    let readonly = File::open(artifacts.directory.join("report.json"))?;
+    let readonly = File::open(artifacts.directory.join("transcript.jsonl"))?;
     let fresh = artifacts.reserve_post_exit(Arc::clone(&cancelled))?;
     let recorder = Recorder::named(readonly, Arc::clone(&cancelled), "transcript.jsonl");
     let mut backend = FakeBackend {
@@ -1014,15 +1032,14 @@ async fn configuration_backup_recovers_on_the_discovered_channel_and_loads_offli
         None,
         false,
     );
-    report.publish(&mut File::create_new(&path)?)?;
+    save_report(&path, &report)?;
     let snapshot = crate::mcp::snapshot::Snapshot::load(&path)?;
     assert_eq!(snapshot.identity().firmware.as_str(), "1.02");
-    let memory = snapshot.menu_snapshot()?;
+    let memory = snapshot.configuration();
     assert_eq!(memory.pages().len(), 1138);
     let name = kenwood_tmd750::memory::menu_field("pm.PmName1").ok_or("PM1 registry field")?;
-    let selection = kenwood_tmd750::ScopedMenuField::new(name, None)?;
     assert_eq!(
-        memory.value(selection)?,
+        memory.field(&name.descriptor, None)?,
         kenwood_schema::DecodedFieldValue::Text("B".repeat(16))
     );
     assert!(crate::mcp::snapshot::Snapshot::load_for_usb_write(&path).is_err());
@@ -1218,7 +1235,7 @@ async fn configuration_pages_cannot_override_a_failed_fresh_owner_retirement() -
         None,
         false,
     );
-    report.publish(&mut File::create_new(&path)?)?;
+    save_report(&path, &report)?;
     assert!(crate::mcp::snapshot::Snapshot::load(&path).is_err());
     Ok(())
 }

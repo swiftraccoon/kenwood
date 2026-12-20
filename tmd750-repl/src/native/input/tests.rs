@@ -355,6 +355,8 @@ mod unix {
     #[cfg(target_os = "macos")]
     #[test]
     fn terminal_sigint_child_fixture() -> TestResult {
+        use cli_console::aprintln;
+
         if std::env::var_os("TMD750_REPL_INPUT_PTY_FIXTURE").is_none() {
             return Ok(());
         }
@@ -377,12 +379,12 @@ mod unix {
                 input.next(&cancelled).await?,
                 Event::Line("status".to_owned())
             );
-            println!("terminal fixture accepted the full line");
+            aprintln!("terminal fixture accepted the full line");
             assert_eq!(
                 input.next(&cancelled).await?,
                 Event::Line("again status".to_owned())
             );
-            println!("terminal fixture retained editable history");
+            aprintln!("terminal fixture retained editable history");
             let cancel = async {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 cancelled.store(true, Ordering::Relaxed);
@@ -418,7 +420,7 @@ mod unix {
             .join()
             .map_err(|_panic| io::Error::other("terminal fixture watchdog failed"))?;
         result?;
-        println!("terminal fixture joined after SIGINT");
+        aprintln!("terminal fixture joined after SIGINT");
         Ok(())
     }
 

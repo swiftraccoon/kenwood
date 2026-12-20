@@ -1,5 +1,8 @@
-//! Native Bluetooth opening by exact address, and the captured CAT and MCP
-//! workflows that run over it.
+//! Connections over native Bluetooth, and the commands that run over them.
+//!
+//! [`discovery`] finds the paired radio, [`opening`] connects to its address,
+//! and [`repl`] and [`workflow`] use the connection. This exists on macOS only:
+//! on other systems every search and every open fails.
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -27,28 +30,27 @@ pub(crate) mod repl;
 mod tests;
 pub(crate) mod workflow;
 
-/// One Bluetooth device to open, selected by address rather than by name.
+/// The Bluetooth device to open.
 #[derive(Clone, Debug)]
 pub(crate) struct Endpoint {
     pub(crate) address: BluetoothAddress,
     pub(crate) helper: Option<PathBuf>,
 }
 
-/// The address and RFCOMM channel one open actually used.
+/// The address and the RFCOMM channel of an open connection.
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Resolved {
     pub(crate) address: String,
     pub(crate) rfcomm_channel: u8,
 }
 
-/// A native connection paired with the address and channel it opened on.
+/// An open connection with its address and channel.
 pub(crate) struct Opened<T> {
     pub(crate) connection: T,
     pub(crate) resolved: Resolved,
 }
 
-/// A failed native open, including the close of any connection that arrived
-/// after the failure was decided.
+/// Why an open failed, and whether a connection that came too late was closed.
 #[derive(Debug)]
 pub(crate) struct OpenFailure {
     pub(crate) error: Failure,
@@ -72,14 +74,14 @@ impl Serialize for OpenFailure {
     }
 }
 
-/// Whether a failure may be retried, decided from `TransportError` variants
-/// rather than from error text.
+/// Whether the open may be tried again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum RetryAdmission {
-    /// Not retryable.
+    /// No.
     Refused,
-    /// A native opening stage that may be attempted once more.
+    /// Yes: no device answered, or the search for the service or the connection to
+    /// its channel failed.
     NativeOpening,
 }
 
@@ -134,34 +136,29 @@ impl OpenFailure {
         }
     }
 
-    /// Whether this process no longer holds the connection.
+    /// Whether this process holds no connection: none was opened, the helper
+    /// process has ended, or the connection that came too late was closed.
     ///
-    /// True for a refusal before dispatch, a typed opening failure whose
-    /// helper was reaped, or a late connection whose close succeeded. Any
-    /// recorded close failure makes this false; the operating system can
-    /// still retain an unconfirmed RFCOMM channel.
+    /// The operating system can still hold the RFCOMM channel.
     pub(crate) const fn host_retirement_confirmed(&self) -> bool {
         self.host_retirement_confirmed && self.close_error.is_none()
     }
 
-    /// Build a failure for a refusal made before any open was dispatched.
+    /// A failure before anything was opened.
     pub(crate) fn before_open(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         let mut failure = Self::from_error(error);
         failure.host_retirement_confirmed = true;
         failure
     }
 
-    /// Record the close of a connection that arrived after this failure.
+    /// Record how the close of a connection went that came after this failure.
     pub(crate) fn record_close(&mut self, error: Option<Failure>) {
         self.host_retirement_confirmed = error.is_none();
         self.close_error = error;
     }
 
-    /// Fold an inner open failure into this outer deadline or cancellation
-    /// failure: adopt its close state and append its message and causes.
-    ///
-    /// Only the bounded native opener folds a late failure, so this is compiled
-    /// where that opener is.
+    /// Add how the open itself failed to this failure, which says that its time was
+    /// over or that it was cancelled.
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn retain_open_failure(&mut self, cause: Self) {
         self.host_retirement_confirmed = cause.host_retirement_confirmed();
@@ -171,11 +168,8 @@ impl OpenFailure {
         self.sources.extend(cause.sources);
     }
 
-    /// Whether this failure is eligible for one retry.
-    ///
-    /// True only when it came from a retryable native opening stage (see
-    /// `retryable_open_stage`) or `TransportError::NotFound`, and no close
-    /// error was recorded for a connection that arrived late.
+    /// Whether the open may be tried once more: its cause allows it, and no
+    /// connection that came too late is still open.
     pub(crate) const fn retry_allowed(&self) -> bool {
         matches!(self.retry_admission, RetryAdmission::NativeOpening) && self.close_error.is_none()
     }
@@ -195,22 +189,20 @@ const fn retryable_open_stage(stage: BluetoothOpenStage) -> bool {
     )
 }
 
-/// Dispatch window for one native open, measured from the helper worker start.
+/// Time for one open.
 ///
-/// Cancellation or expiry refuses a late connection; the worker is still joined
-/// and any late connection closed before return, which can extend completion
-/// beyond this host-policy interval.
+/// A connection that comes later is closed, and the open waits for that before
+/// it fails, so that it can take longer than this.
 pub(crate) const OPEN_BUDGET: Duration = Duration::from_secs(25);
-/// Interval between cancellation and deadline checks while the worker runs.
+/// Time between two looks at the cancellation flag while a helper runs.
 #[cfg(any(target_os = "macos", test))]
 const CANCELLATION_POLL: Duration = Duration::from_millis(10);
-/// Wall-clock budget for the single close of a native connection.
+/// Time for a connection to close.
 pub(crate) const CLOSE_BUDGET: Duration = Duration::from_secs(2);
 
-/// Opens native connections; tests substitute an implementation that never
-/// touches a real device.
+/// Opens connections and waits. Tests have one without Bluetooth.
 pub(crate) trait Backend {
-    type Connection: Transport;
+    type Connection: Transport + 'static;
     async fn open(
         &mut self,
         endpoint: &Endpoint,
@@ -237,8 +229,9 @@ impl Backend for SystemBackend {
     }
 }
 
-/// Run `worker` on a blocking task, joining it even after cancellation or the
-/// budget expires; a connection it returns late is closed, never leaked.
+/// Run `worker` on a blocking task and wait for its end, also after a
+/// cancellation and when `budget` is over. A connection that it returns too
+/// late is closed.
 #[cfg(any(target_os = "macos", test))]
 async fn open_worker<T, F>(
     cancelled: &AtomicBool,
@@ -311,7 +304,8 @@ async fn cancelled_or_deadline(cancelled: &AtomicBool, deadline: tokio::time::In
     }
 }
 
-/// Close `transport` once within `CLOSE_BUDGET`, returning any failure.
+/// Close `transport` within `CLOSE_BUDGET` and return the failure, if there is
+/// one.
 pub(crate) async fn close(transport: &mut impl Transport) -> Option<Failure> {
     match tokio::time::timeout(CLOSE_BUDGET, transport.close()).await {
         Ok(Ok(())) => None,

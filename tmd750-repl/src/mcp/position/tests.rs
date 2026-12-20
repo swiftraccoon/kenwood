@@ -1,19 +1,14 @@
 //! Position memory edits planned from backup reports: the pages they change,
 //! decimal-degree parsing, the refusals and the endpoint gate.
 
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
 
-use kenwood_tmd750::memory::position::POSITION_RECORD_SIZE;
-
 use super::*;
+use crate::mcp::snapshot::tests::{changed_backup, fixture, fixture_with, write_new};
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
-
-/// First byte of the position memory regions.
-const START: u32 = 0x4_C000;
 
 fn position(name: &str) -> Result<StoredPosition, TestError> {
     Ok(StoredPosition::new(
@@ -26,52 +21,13 @@ fn position(name: &str) -> Result<StoredPosition, TestError> {
     ))
 }
 
-/// A backup report holding the standard fixture and a position memory
-/// listing `records` from slot 0, every other slot empty as firmware 1.02
-/// stores it.
+/// A backup that holds the position memory with `records`.
 fn backup(directory: &Path, records: &[StoredPosition]) -> Result<PathBuf, TestError> {
-    let mut bytes = vec![0xFF; 0x1000];
-    for slot in 0..POSITION_MEMORY_ENTRIES {
-        let record = records
-            .get(slot)
-            .map_or([0xFF; POSITION_RECORD_SIZE], StoredPosition::to_bytes);
-        let target = bytes
-            .get_mut(POSITION_RECORD_SIZE * slot..POSITION_RECORD_SIZE * (slot + 1))
-            .ok_or("record inside the span")?;
-        target.copy_from_slice(&record);
-        if records.get(slot).is_none()
-            && let Some(name) = target.get_mut(..9)
-        {
-            name.fill(0);
-        }
-    }
-    for slot in 0..records.len() {
-        *bytes.get_mut(0xF00 + slot).ok_or("index inside the span")? = u8::try_from(slot)?;
-    }
-    let mut segments = Vec::new();
-    for page in regions::POSITION_MEMORY
-        .into_iter()
-        .flat_map(kenwood_tmd750::Region::pages)
-    {
-        let offset = usize::try_from(page.address().as_u32() - START)?;
-        let data = bytes
-            .get(offset..offset + page.len())
-            .ok_or("page inside the span")?;
-        segments.push(json!({
-            "address": page.address().as_u32(),
-            "length": page.len(),
-            "data": data,
-        }));
-    }
-    let mut document = crate::mcp::snapshot::tests::fixture();
-    let _previous = document
-        .pointer_mut("/backup")
-        .and_then(Value::as_object_mut)
-        .ok_or("fixture backup")?
-        .insert("position_memory".to_owned(), Value::Array(segments));
-    let path = directory.join("report.json");
-    serde_json::to_writer(File::create_new(&path)?, &document)?;
-    Ok(path)
+    let document = fixture_with("position_memory", &PositionMemory::regions())?;
+    changed_backup(directory, document, |memory| {
+        PositionMemory::from_entries(records.to_vec())?.store(memory)?;
+        Ok(())
+    })
 }
 
 fn edit(backup: PathBuf, remove: &[usize], add: &[[&str; 3]]) -> EditRequest {
@@ -102,9 +58,8 @@ fn an_add_writes_the_first_record_and_the_index() -> TestResult {
     let snapshot = Snapshot::load(&report)?;
     let prepared = edit(report, &[], &[["HOME", "35.6995", "-139.770667"]]).prepare(&snapshot)?;
     assert_eq!(pages(&prepared), [0x4_C000, 0x4_CF00]);
-    let [added] = prepared.after.entries() else {
-        return Err("one position".into());
-    };
+    assert_eq!(prepared.after.len(), 1);
+    let added = prepared.after.get(0).ok_or("one position")?;
     assert_eq!(added.name.to_string(), "HOME");
     assert_eq!(added.latitude.coordinate(), Coordinate::new(35, 41, 9700)?);
     assert_eq!(added.longitude.hemisphere(), LongitudeHemisphere::West);
@@ -126,7 +81,8 @@ fn a_removal_moves_the_later_positions_down() -> TestResult {
     let snapshot = Snapshot::load(&report)?;
     let prepared = edit(report, &[1], &[]).prepare(&snapshot)?;
     assert_eq!(pages(&prepared), [0x4_C000, 0x4_CF00]);
-    assert_eq!(prepared.after.entries(), [position("WORK")?]);
+    let left = PositionMemory::from_entries(vec![position("WORK")?])?;
+    assert_eq!(prepared.after, left);
     assert_eq!(
         description(&prepared)
             .get("position_memory")
@@ -139,11 +95,8 @@ fn a_removal_moves_the_later_positions_down() -> TestResult {
 #[test]
 fn an_edit_needs_a_position_memory_backup_and_valid_fields() -> TestResult {
     let directory = tempfile::tempdir()?;
-    std::fs::create_dir(directory.path().join("standard"))?;
-    let standard = crate::mcp::snapshot::tests::patched_backup(
-        &directory.path().join("standard"),
-        &BTreeMap::new(),
-    )?;
+    let standard = directory.path().join("standard.json");
+    write_new(&standard, &fixture())?;
     let without = Snapshot::load(&standard)?;
     let refused = edit(standard, &[1], &[]).prepare(&without);
     assert!(
@@ -204,7 +157,7 @@ fn a_report_missing_a_position_page_is_refused() -> TestResult {
         .ok_or("position memory segments")?
         .pop();
     let truncated = directory.path().join("truncated.json");
-    serde_json::to_writer(File::create_new(&truncated)?, &document)?;
+    write_new(&truncated, &document)?;
     let result = Snapshot::load(&truncated);
     assert!(
         matches!(&result, Err(error) if error.to_string().contains("position memory pages")),

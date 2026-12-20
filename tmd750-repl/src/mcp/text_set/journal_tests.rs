@@ -419,35 +419,25 @@ mod unix {
     }
 
     #[test]
-    fn preparation_directory_sync_failure_prevents_every_later_append() -> TestResult {
-        let mut fixture = Fixture::new()?;
-        let update = update()?;
-        fixture.journal.directory = fixture.directory.path().join("missing-directory");
-        let error = fixture
-            .prepare(&update)
-            .err()
-            .ok_or("directory sync failure")?;
-        let prefix = fixture.bytes()?;
-        assert!(
-            !prefix.is_empty(),
-            "preparation must preserve its record before the injected directory-sync failure"
-        );
-        fixture.journal.directory = fixture.directory.path().canonicalize()?;
-        let later = fixture
-            .prepare(&update)
-            .err()
-            .ok_or("sticky directory failure")?;
-        assert_eq!(later.kind(), error.kind());
-        assert_eq!(later.to_string(), error.to_string());
-        assert!(
-            fixture.journal.intent(&update).is_err(),
-            "directory-sync failure must block a later intent"
-        );
-        assert_eq!(fixture.bytes()?, prefix);
-        assert!(
-            fixture.failed.load(Ordering::Relaxed),
-            "directory-sync failure must signal capture failure"
-        );
+    fn a_journal_whose_name_is_not_on_the_disk_is_refused_and_removed() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        // Files can be made in this directory, but it cannot be opened, which
+        // putting a name on the disk needs. It does not hold for every user.
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o300))?;
+        let restricted = File::open(directory.path()).is_err();
+        let result = UpdateJournal::create(directory.path(), Arc::new(AtomicBool::new(false)));
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
+        if restricted {
+            assert!(
+                matches!(&result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied),
+                "a journal that a loss of power can undo must be refused: {result:?}"
+            );
+            assert_eq!(
+                fs::read_dir(directory.path())?.count(),
+                0,
+                "a refused journal must not stay"
+            );
+        }
         Ok(())
     }
 
@@ -568,20 +558,4 @@ mod unix {
         assert_eq!(fixture.bytes()?, prefix);
         Ok(())
     }
-}
-
-#[cfg(not(unix))]
-#[test]
-fn unsupported_platform_refuses_creation_without_touching_the_directory()
--> Result<(), Box<dyn std::error::Error>> {
-    use super::*;
-
-    let directory = tempfile::tempdir()?;
-    let result = UpdateJournal::create(directory.path(), Arc::new(AtomicBool::new(false)));
-    assert!(
-        matches!(&result, Err(error) if error.kind() == io::ErrorKind::Unsupported),
-        "unsupported hosts must fail closed before file creation: {result:?}"
-    );
-    assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
-    Ok(())
 }

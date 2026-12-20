@@ -1,15 +1,16 @@
-//! Static guidance for CAT state checks and guarded Terminal diagnostics.
+//! What the command `terminal` says about DV Gateway Terminal Mode.
 
-/// Explain the current Terminal interface without opening or changing a radio.
+/// The text of the command, in lines that fit on a screen of 80 characters.
 pub(super) const fn instructions() -> &'static str {
-    "TM-D750 Terminal diagnostics; this command writes no setting.\n\
-     dstar start refuses its unsupported Kenwood modem configuration before I/O.\n\
-     Use gateway on the open CAT connection to read the persistent Gateway state.\n\
-     The assigned gateway interface does not accept CAT while active.\n\
-     dstar probe requires an explicit USB endpoint and --approve-live-test.\n\
-     Its --manage-terminal form additionally requires an independent USB\n\
-     control endpoint and a current backup; uncertain framing blocks restoration.\n\
-     A GET_VERSION reply identifies framing, not SET_CONFIG compatibility."
+    "In Terminal Mode a computer uses the D-STAR modem of the radio.\n\
+     This program shows the mode (command gateway) and can ask the modem\n\
+     for its version and status (tmd750-repl dstar probe --help).\n\
+     It cannot start a D-STAR session: how to configure this modem is not\n\
+     known, so dstar start is always refused.\n\
+     Turn the mode on and off at the radio with Menu 650.\n\
+     While it is on, the interface of Menu 986 takes no commands. The\n\
+     other USB port of the radio does.\n\
+     This command writes no setting."
 }
 
 #[cfg(test)]
@@ -17,12 +18,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn guidance_requires_cat_checks_and_the_independent_diagnostic_path() {
-        let guidance = instructions();
-        assert!(guidance.contains("this command writes no setting"));
-        assert!(guidance.contains("Use gateway on the open CAT connection"));
-        assert!(guidance.contains("independent USB"));
-        assert!(guidance.contains("does not accept CAT while active"));
-        assert!(guidance.lines().all(|line| line.chars().count() <= 80));
+    fn the_text_names_the_commands_and_fits_beside_the_time() {
+        let text = instructions();
+        for part in ["command gateway", "dstar probe --help", "dstar start"] {
+            assert!(text.contains(part), "{part}");
+        }
+        for line in text.lines() {
+            let length = "[00:00:00] ".len() + line.chars().count();
+            assert!(length <= 80, "{length} characters: {line}");
+        }
     }
 }

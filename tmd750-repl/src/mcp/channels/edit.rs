@@ -1,46 +1,38 @@
-//! Memory channel stores and clears: an offline preview of the flag, record
-//! and name pages they change, and one write of those pages over one MCP
-//! session.
+//! `mcp channels preview` and `apply`: store and clear channels.
 //!
-//! A store takes band A's or B's current VFO record in PM Off, the record
-//! `FO` reports, or another stored channel's record and lockout, and writes
-//! what a CAT store of that record writes; a clear writes what a CAT clear
-//! leaves. The priority channel, which CAT refuses, takes both. The pages are
-//! planned against the source backup and written through the shared page
-//! workflow, which compares each whole page before its write and reads it
-//! back.
+//! The records get the bytes that the CAT command `ME` writes. Unlike `ME`, a
+//! store keeps the group of the channel, and the priority channel can be
+//! written.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use clap::Args;
-use kenwood_tmd750::PageReplacement;
-use kenwood_tmd750::memory::{ChannelAccess, MemoryChannelPlan};
-use kenwood_tmd750::radio::ChannelWrite;
+use cli_console::aprintln;
+use kenwood_tmd750::memory::vfo::VfoMemory;
 use kenwood_tmd750::transport::SerialCandidate;
-use kenwood_tmd750::types::{
-    Band, CatMemoryChannelRecord, MemoryChannelAddress, PhysicalChannel, SlotIndex,
-};
+use kenwood_tmd750::types::{Band, CatMemoryChannelRecord, MemoryChannelAddress, PhysicalChannel};
+use kenwood_tmd750::{Channels, PageReplacement, Profile};
 use serde_json::{Map, Value, json};
 
-use super::covered;
 use crate::cat::parse_address;
 use crate::mcp::page_apply::{self, PagePlan, PlanKind};
 use crate::mcp::snapshot::Snapshot;
-use crate::mcp::vfo;
-use crate::{AppResult, CommandError, output};
+use crate::{AppResult, CommandError};
 
 #[cfg(test)]
 mod tests;
 
-/// The stores and clears of `mcp channels preview` and `apply`.
+/// Arguments of `mcp channels preview`.
 #[derive(Debug, Args)]
+#[command(next_line_help = true)]
 pub(super) struct EditSelection {
-    /// Successful standard configuration-backup report.json.
+    /// The `report.json` of a backup; `apply` needs a new one.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// Store CHANNEL (000-999, L00-L49, U00-U49 or Pri) from SOURCE: a or b
-    /// for that band's current VFO record in PM Off, or a stored channel;
-    /// repeatable.
+    /// Store CHANNEL from SOURCE; repeatable. SOURCE is a stored channel, or a or b
+    /// for what the VFO of that band holds in the profile PM Off. The name and the
+    /// group of CHANNEL stay; the scan lockout is that of SOURCE, off for a VFO.
     #[arg(
         long = "store",
         num_args = 2,
@@ -48,7 +40,7 @@ pub(super) struct EditSelection {
         action = clap::ArgAction::Append
     )]
     store: Vec<String>,
-    /// Clear CHANNEL and its name; repeatable.
+    /// Clear a channel and its name; repeatable.
     #[arg(long = "clear", value_name = "CHANNEL", action = clap::ArgAction::Append)]
     clear: Vec<String>,
 }
@@ -58,16 +50,17 @@ pub(super) struct EditSelection {
 pub(super) struct ApplyRequest {
     #[command(flatten)]
     edits: EditSelection,
-    /// Required. The channels stay on the radio; nothing is rolled back.
+    /// Confirm that the radio is to be written; required.
     #[arg(long, required = true)]
     apply: bool,
-    /// New private capture directory; existing directories are never overwritten.
+    /// New directory for the report and the transcripts [default: a new one below
+    /// ./captures].
     #[arg(long, value_name = "NEW_DIR")]
     output: Option<PathBuf>,
 }
 
-/// One channel's contents before and after the edit, and the CAT fields of
-/// a stored record.
+/// A channel before and after, with the fields of the new record as the radio
+/// reports them over CAT.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Change {
     address: MemoryChannelAddress,
@@ -76,76 +69,74 @@ struct Change {
     record: Option<String>,
 }
 
-/// A planned edit: each channel's change and the pages that change.
+/// A change, worked out from a backup.
 struct Prepared {
     changes: Vec<Change>,
     replacements: Vec<PageReplacement>,
 }
 
 impl EditSelection {
-    /// Plan the stores and clears against the backup, before any capture or
-    /// radio work.
-    ///
-    /// Returns an error when no channel is given, a channel or source is
-    /// invalid, a source channel is empty, or a channel appears twice.
+    /// Work out the change. Fails without one, for a channel that cannot be or is
+    /// given twice, and for an empty source.
     fn prepare(&self, snapshot: &Snapshot) -> AppResult<Prepared> {
-        let image = covered(snapshot)?;
-        let access = ChannelAccess::from_memory_image(image);
-        let mut writes = Vec::new();
-        for [channel, source] in self.store.as_chunks::<2>().0 {
+        let before = Channels::read(snapshot.configuration())?;
+        let mut after = before.clone();
+        let mut changes = BTreeMap::new();
+        let (pairs, _) = self.store.as_chunks::<2>();
+        let store = pairs
+            .iter()
+            .map(|[channel, source]| (channel, Some(source)));
+        let clear = self.clear.iter().map(|channel| (channel, None));
+        for (channel, source) in store.chain(clear) {
             let address = parse_address(channel)?;
-            let record = source_record(snapshot, &access, source)?;
-            writes.push((address, ChannelWrite::Store(record)));
+            let record = source
+                .map(|source| source_record(snapshot, &before, source))
+                .transpose()?;
+            match &record {
+                Some(record) => after.set(address, record)?,
+                None => after.clear(address),
+            }
+            let empty = || "empty".to_owned();
+            let change = Change {
+                address,
+                before: before
+                    .entry(address)?
+                    .record()
+                    .map_or_else(empty, |record| {
+                        format!("{} {}", record.receive_frequency, record.mode)
+                    }),
+                after: record.as_ref().map_or_else(empty, |record| {
+                    let channel = &record.channel;
+                    format!("{} {}", channel.receive_frequency, channel.mode)
+                }),
+                record: record.as_ref().map(CatMemoryChannelRecord::to_wire_fields),
+            };
+            let place = PhysicalChannel::from(address);
+            if changes.insert(place, change).is_some() {
+                return Err(CommandError(format!(
+                    "memory channel {address} is planned more than once"
+                ))
+                .into());
+            }
         }
-        for channel in &self.clear {
-            let address = parse_address(channel)?;
-            writes.push((address, ChannelWrite::Clear));
-        }
-        if writes.is_empty() {
+        if changes.is_empty() {
             return Err(CommandError(
                 "give at least one --store CHANNEL SOURCE or --clear CHANNEL".to_owned(),
             )
             .into());
         }
-        let plan = MemoryChannelPlan::new(writes)?;
-        let mut changes = Vec::new();
-        for (address, write) in plan.writes() {
-            let entry = access.entry(PhysicalChannel::from_address(address))?;
-            let before = entry.channel().map_or_else(
-                || "empty".to_owned(),
-                |record| format!("{} {}", record.receive_frequency, record.mode),
-            );
-            let (after, record) = match write {
-                ChannelWrite::Store(record) => (
-                    format!(
-                        "{} {}",
-                        record.channel.receive_frequency, record.channel.mode
-                    ),
-                    Some(record.to_wire_fields()),
-                ),
-                ChannelWrite::Clear => ("empty".to_owned(), None),
-            };
-            changes.push(Change {
-                address,
-                before,
-                after,
-                record,
-            });
-        }
-        let replacements = plan.page_replacements(image)?;
         Ok(Prepared {
-            changes,
-            replacements,
+            changes: changes.into_values().collect(),
+            replacements: snapshot.replacements(|memory| after.store(memory))?,
         })
     }
 }
 
-/// The record a store takes from `source`: `a` or `b` for that band's
-/// current VFO record in PM Off, without lockout as a CAT store from `FO`
-/// takes it, or a stored channel's record and lockout.
+/// The record that `source` holds: a stored channel, or the VFO of a band in PM
+/// Off.
 fn source_record(
     snapshot: &Snapshot,
-    access: &ChannelAccess<'_>,
+    channels: &Channels,
     source: &str,
 ) -> AppResult<CatMemoryChannelRecord> {
     let band = match source {
@@ -154,14 +145,14 @@ fn source_record(
         _ => None,
     };
     if let Some(band) = band {
-        let (memory, _) = vfo::captured(snapshot, SlotIndex::new(0)?)?;
+        let memory = VfoMemory::read(snapshot.configuration(), Profile::PmOff)?;
         let record = memory.current(band).cat_record()?;
         return Ok(CatMemoryChannelRecord::from_channel(record, false));
     }
     let address = parse_address(source)?;
-    let entry = access.entry(PhysicalChannel::from_address(address))?;
+    let entry = channels.entry(address)?;
     let record = entry
-        .channel()
+        .record()
         .ok_or_else(|| CommandError(format!("source channel {address} is empty")))?;
     Ok(CatMemoryChannelRecord::from_channel(
         record.cat_record()?,
@@ -204,34 +195,33 @@ pub(super) fn preview(edits: &EditSelection) -> AppResult<()> {
     let prepared = edits.prepare(&Snapshot::load(&edits.backup)?)?;
     print_changes(&prepared);
     if prepared.replacements.is_empty() {
-        output::line(format_args!(
-            "The backup already holds these channels; apply would write nothing."
-        ));
+        aprintln!("The backup already holds these channels; apply would write nothing.");
     } else {
         let pages: Vec<String> = prepared
             .replacements
             .iter()
             .map(|replacement| format!("{:#07X}", replacement.page().address().as_u32()))
             .collect();
-        output::line(format_args!(
+        aprintln!(
             "Preview only; mcp channels apply --apply writes pages {}.",
             pages.join(", ")
-        ));
+        );
     }
     Ok(())
 }
 
 fn print_changes(prepared: &Prepared) {
     for change in &prepared.changes {
-        output::line(format_args!(
+        aprintln!(
             "Channel {}: {} -> {}.",
-            change.address, change.before, change.after
-        ));
+            change.address,
+            change.before,
+            change.after
+        );
     }
 }
 
-/// The journal description of an edit: each channel's contents before and
-/// after, and the CAT fields of each stored record.
+/// The change in the journal.
 fn description(prepared: &Prepared) -> Map<String, Value> {
     let changes: Vec<Value> = prepared
         .changes

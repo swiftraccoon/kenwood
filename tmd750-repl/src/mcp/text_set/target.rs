@@ -1,7 +1,4 @@
-//! Adapter from the library's text field update to the shared workflow.
-//!
-//! The trait and its implementation are private, so no caller can point the
-//! shared workflow at another field, address or value.
+//! The three texts that `mcp text set` writes, as one trait for its sessions.
 
 use std::future::Future;
 use std::num::NonZeroU64;
@@ -21,7 +18,7 @@ use super::journal::UpdateJournal;
 use super::workflow::{CaptureSynchronization, PostExit};
 use crate::AppResult;
 
-/// A validated update, holding the concrete engine for its field.
+/// The write of one text.
 #[derive(Debug)]
 pub(super) enum PreparedUpdate {
     Pm1(Box<Pm1NameUpdate>),
@@ -29,15 +26,15 @@ pub(super) enum PreparedUpdate {
     ChannelName(Box<ChannelNameUpdate>),
 }
 
-/// Which of the writable text fields an update targets.
+/// Which text is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum UpdateKind {
-    /// PM1's display name.
+    /// The name of PM1.
     Pm1Name,
-    /// The MY1 callsign in PM Off.
+    /// The first DV Gateway callsign of PM Off.
     PmOffMy1,
-    /// One memory channel's sixteen-byte name.
+    /// The name of a memory channel.
     ChannelName,
 }
 
@@ -110,10 +107,11 @@ impl UpdateKind {
     }
 }
 
-/// The post-exit facts a guard policy requires before a session is finalized.
+/// What the check after a session must have read before the library counts the
+/// session as done.
 ///
-/// [`NoGuards`] requires the fresh identity read to have completed;
-/// [`PmOffGatewayGuards`] requires the fresh identity and Gateway Off reads.
+/// With [`NoGuards`] that is the identity, with [`PmOffGatewayGuards`] also DV
+/// Gateway Mode Off.
 pub(super) trait FinalGuards: SessionGuards {
     fn final_facts(kind: UpdateKind, evidence: &PostExit) -> AppResult<Self::Final<'_>>;
 }
@@ -147,18 +145,13 @@ impl FinalGuards for PmOffGatewayGuards {
     }
 }
 
-/// The write engine the shared workflow drives.
-///
-/// Exposes the target page, its original and desired bytes, an optional control
-/// page, the current and desired text, the status and the halt switch.
-/// Implemented only by the library's text field update; no implementation
-/// builds a write frame or takes an address from a caller.
+/// A [`TextFieldUpdate`] of the library, whatever its text is.
 pub(super) trait Update: Send + Sync {
     fn kind(&self) -> UpdateKind;
     fn field(&self) -> &'static str;
     fn identity(&self) -> &Identity;
     fn page(&self) -> Page;
-    /// The physical channel whose name changes; `None` for the other fields.
+    /// The channel whose name changes, or `None` for another text.
     fn channel(&self) -> Option<PhysicalChannel>;
     fn original_page(&self) -> &[u8; PAGE_SIZE];
     fn desired_page(&self) -> &[u8; PAGE_SIZE];

@@ -1,35 +1,43 @@
-//! Configuration restore: an offline preview, and one write of every page a
-//! restore changes over one MCP session.
+//! `mcp restore`: write an older backup or a `.d750` file back to the radio.
 //!
-//! The pages are planned from the radio's current standard backup and the
-//! configuration to restore, another standard backup with the same identity
-//! or a `.d750` file for the same radio type, and written through the shared
-//! page workflow, which compares each whole page before its write and reads
-//! it back. Lifecycle settings keep their current values; the preview and the
-//! journal list each one the restored configuration holds differently.
+//! The library's `RestorePlan` compares it with a new backup, takes the pages
+//! that differ, and leaves out the settings with which the radio could lose its
+//! connection or transmit by itself.
 
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
-use kenwood_tmd750::RadioConfig;
-use kenwood_tmd750::file::FILE_SIZE_FULL;
+use cli_console::aprintln;
+use kenwood_tmd750::Profile;
+use kenwood_tmd750::file::{D750File, D750Layout};
+use kenwood_tmd750::memory::Configuration;
 use kenwood_tmd750::memory::restore::RestorePlan;
 use kenwood_tmd750::transport::SerialCandidate;
 use serde_json::{Map, Value, json};
 
 use super::page_apply::{self, PagePlan, PlanKind};
+use super::profile::place;
 use super::snapshot::Snapshot;
-use crate::{AppResult, CommandError, output};
+use crate::{AppResult, CommandError};
 
 #[cfg(test)]
 mod tests;
 
-/// Pages a preview lists by address before summarizing the rest.
+/// Pages that are printed by address; the others are only counted.
 const LISTED_PAGES: usize = 16;
 
-/// Restore subcommand: an offline preview, or one guarded live write.
+/// Write the settings, channels and lists of a backup back.
+///
+/// Takes an older backup or a `.d750` file, compares it with a new backup, and
+/// writes only the pages that differ.
+///
+/// Some settings stay as they are, and are listed by name when they differ: the
+/// profile in use, the network, Bluetooth, USB and the interfaces, DV Gateway
+/// and Terminal Mode, Auto Power Off, and what can make the radio transmit by
+/// itself. The GPS position memory and the start-up pictures are not restored
+/// either.
 #[derive(Debug, Parser)]
 pub(crate) struct RestoreRequest {
     #[command(subcommand)]
@@ -38,51 +46,50 @@ pub(crate) struct RestoreRequest {
 
 #[derive(Debug, Subcommand)]
 enum RestoreCommand {
-    /// Show the pages a restore writes and the settings it keeps; never
-    /// writes.
+    /// Show how much would be written and what would stay, without a radio.
     Preview(RestoreSelection),
-    /// Write the restored pages in one session, comparing and reading back
-    /// each one.
+    /// Write to the radio.
+    #[command(after_help = super::WRITE_HELP)]
     Apply(ApplyRequest),
 }
 
 #[derive(Debug, Args)]
+#[command(next_line_help = true)]
 struct RestoreSelection {
-    /// Successful standard configuration-backup report.json of the radio as
-    /// it is now.
+    /// The `report.json` of a new backup: the radio as it is now.
     #[arg(long, value_name = "REPORT")]
     backup: PathBuf,
-    /// Successful standard configuration-backup report.json to restore, with
-    /// the same model, firmware and type.
+    /// The `report.json` of the backup to restore, made with the same firmware and
+    /// from the same type of radio.
     #[arg(long, value_name = "REPORT", conflicts_with = "from_file")]
     from: Option<PathBuf>,
-    /// `.d750` configuration file to restore, for the same radio type; only
-    /// its bytes in the standard configuration schedule are read.
+    /// The `.d750` file to restore, from the same type of radio. Files of the
+    /// official program have not been tried.
     #[arg(long, value_name = "FILE")]
     from_file: Option<PathBuf>,
 }
 
-/// The configuration a restore takes its bytes from.
+/// What to restore.
 enum Source<'a> {
-    /// A standard backup report.
+    /// The report of a backup.
     Backup(&'a Path),
     /// A `.d750` file.
     File(&'a Path),
 }
 
-/// Read a `.d750` file of at most a full file's length.
-pub(super) fn read_d750(path: &Path) -> AppResult<RadioConfig> {
+/// Read a `.d750` file.
+pub(super) fn read_d750(path: &Path) -> AppResult<Configuration> {
     let unreadable = |error: std::io::Error| {
         CommandError(format!("{} could not be read: {error}", path.display()))
     };
-    let limit = u64::try_from(FILE_SIZE_FULL)?;
+    let limit = u64::try_from(D750Layout::Program.file_size())?;
     let mut bytes = Vec::new();
     let _read = File::open(path)
         .map_err(unreadable)?
         .take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(unreadable)?;
-    Ok(RadioConfig::from_bytes(&bytes)?)
+    Ok(Configuration::from_d750(&D750File::from_bytes(&bytes)?)?)
 }
 
 /// Arguments of `mcp restore apply`.
@@ -90,20 +97,17 @@ pub(super) fn read_d750(path: &Path) -> AppResult<RadioConfig> {
 pub(super) struct ApplyRequest {
     #[command(flatten)]
     selection: RestoreSelection,
-    /// Required. The restored configuration stays on the radio; nothing is
-    /// rolled back.
+    /// Confirm that the radio is to be written; required.
     #[arg(long, required = true)]
     apply: bool,
-    /// New private capture directory; existing directories are never overwritten.
+    /// New directory for the report and the transcripts [default: a new one below
+    /// ./captures].
     #[arg(long, value_name = "NEW_DIR")]
     output: Option<PathBuf>,
 }
 
 impl RestoreSelection {
-    /// The configuration to restore.
-    ///
-    /// Returns an error unless exactly one of `--from` and `--from-file` is
-    /// given.
+    /// What to restore: `--from` or `--from-file`.
     fn source(&self) -> AppResult<Source<'_>> {
         match (&self.from, &self.from_file) {
             (Some(path), None) => Ok(Source::Backup(path)),
@@ -112,22 +116,13 @@ impl RestoreSelection {
         }
     }
 
-    /// Plan the restore against the current backup, before any capture or
-    /// radio work.
-    ///
-    /// Returns an error when the configuration to restore does not load, or
-    /// is not a complete standard backup with the current one's identity or a
-    /// `.d750` file for its radio type.
+    /// Work out what to write.
     fn prepare(&self, current: &Snapshot) -> AppResult<RestorePlan> {
-        Ok(match self.source()? {
-            Source::Backup(path) => RestorePlan::new(
-                current.configuration(),
-                Snapshot::load(path)?.configuration(),
-            )?,
-            Source::File(path) => {
-                RestorePlan::from_d750(current.configuration(), &read_d750(path)?)?
-            }
-        })
+        let saved = match self.source()? {
+            Source::Backup(path) => Snapshot::load(path)?.configuration().clone(),
+            Source::File(path) => read_d750(path)?,
+        };
+        Ok(RestorePlan::new(current.configuration(), &saved, &[])?)
     }
 }
 
@@ -197,19 +192,19 @@ fn preview(selection: &RestoreSelection) -> AppResult<()> {
     let plan = selection.prepare(&Snapshot::load(&selection.backup)?)?;
     print_plan(&plan);
     if plan.replacements().is_empty() {
-        output::line(format_args!(
+        aprintln!(
             "The radio's backup already holds the restored configuration; apply would write nothing."
-        ));
+        );
     } else {
-        output::line(format_args!(
+        aprintln!(
             "Preview only; mcp restore apply --apply writes {} pages.",
             plan.replacements().len()
-        ));
+        );
     }
     Ok(())
 }
 
-/// Bytes the plan's replacements change.
+/// How many bytes change.
 fn changed_bytes(plan: &RestorePlan) -> usize {
     plan.replacements()
         .iter()
@@ -232,30 +227,26 @@ fn print_plan(plan: &RestorePlan) {
         .map(|replacement| format!("{:#07X}", replacement.page().address().as_u32()))
         .collect();
     let more = plan.replacements().len().saturating_sub(LISTED_PAGES);
-    output::line(format_args!(
+    aprintln!(
         "Restore changes {} bytes in {} pages{}{}.",
         changed_bytes(plan),
         plan.replacements().len(),
         if pages.is_empty() { "" } else { ": " },
         pages.join(", ")
-    ));
+    );
     if more > 0 {
-        output::line(format_args!("  and {more} more pages."));
+        aprintln!("  and {more} more pages.");
     }
     for kept in plan.kept() {
-        match kept.slot() {
-            Some(slot) => output::line(format_args!(
-                "Keeps the current {} of slot {}.",
-                kept.field().name(),
-                slot.index()
-            )),
-            None => output::line(format_args!("Keeps the current {}.", kept.field().name())),
-        }
+        aprintln!(
+            "Keeps the current {}{}.",
+            kept.field().name(),
+            place(kept.profile())
+        );
     }
 }
 
-/// The journal description of a restore: the backup or file restored, the
-/// pages and bytes written, and the lifecycle settings kept.
+/// The restore in the journal: from where, how much, and what stays.
 fn description(plan: &RestorePlan, source: &Source<'_>) -> Map<String, Value> {
     let (kind, from) = match source {
         Source::Backup(path) => ("backup", path),
@@ -267,7 +258,7 @@ fn description(plan: &RestorePlan, source: &Source<'_>) -> Map<String, Value> {
         .map(|kept| {
             json!({
                 "field": kept.field().name(),
-                "slot": kept.slot().map(kenwood_tmd750::SlotIndex::index),
+                "slot": kept.profile().map(Profile::index),
             })
         })
         .collect();
