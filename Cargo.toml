@@ -24,6 +24,7 @@ members = [
     "mcp-d75-extract",
     "tmd750",
     "tmd750-repl",
+    "tmd750-fw",
     "mmdvm",
     "mmdvm-core",
     "nmea-codec",
