@@ -5,6 +5,8 @@
 # ok" but CI "bans FAILED". These triples cover every platform we ship
 # to (macOS ARM, macOS x86, Linux x86, Linux ARM, Windows).
 [graph]
+# Include optional dependencies such as Unicorn in local checks and in CI.
+all-features = true
 targets = [
   "x86_64-unknown-linux-gnu",
   "aarch64-unknown-linux-gnu",
@@ -94,7 +96,7 @@ skip = [
   { crate = "nix@0.26" },
 
   # ─────────────────────────────────────────────────────────────────────
-  # thd75-repl directory detection (dirs-next → dirs-sys-next → redox_users)
+  # sextant directory detection (dirs-next → dirs-sys-next → redox_users)
   # ─────────────────────────────────────────────────────────────────────
 
   # winit's Wayland dependencies and dirs-next's Redox support still

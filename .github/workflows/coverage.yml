@@ -22,10 +22,10 @@ jobs:
       # sextant (our GUI D-STAR client) pulls in cpal → alsa-sys on
       # Linux, which requires the ALSA development headers at build
       # time. `--workspace` coverage exercises the full dep graph, unlike
-      # the platform workflows which build crates individually. Same
-      # reason the Docs workflow installs this.
-      - name: Install Linux audio headers (alsa for cpal/sextant)
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      # the platform workflows which build crates individually. The optional
+      # deck emulator also builds the bundled Unicorn engine.
+      - name: Install Linux audio headers and native build tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake libasound2-dev
       # Cargo.lock is intentionally gitignored; resolve it first so
       # rust-cache gets a stable, content-addressed key. The cache holds
       # the instrumented dep builds, which dominate this job's runtime.
@@ -38,12 +38,9 @@ jobs:
       #
       # `--features testing` enables thd75-repl's `script_integration`
       # suite (behind `required-features`), which is otherwise invisible
-      # to coverage. Only `testing` is named, so it does not turn on
-      # `dstar-gateway/hardware-tests` (whose test opens live reflectors)
-      # or the network example features. `--workspace --features testing`
-      # resolves because a single member defines the feature; cargo
-      # enables it only there.
-      - run: cargo llvm-cov --workspace --features testing --lcov --output-path lcov.info
+      # to coverage. The emulator CLI also enables its library's Unicorn
+      # backend. Keep live hardware and network features disabled.
+      - run: cargo llvm-cov --workspace --features testing,tmd750-emu-cli/unicorn --lcov --output-path lcov.info
       - uses: codecov/codecov-action@v5
         with:
           files: lcov.info

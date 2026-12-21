@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
-# Full-workspace gate. Use workspace-level cargo invocations wherever
-# possible so new crates added under `[workspace] members` are picked
-# up automatically without editing this file. `-p <crate>` narrows the
-# heavy cargo steps to one package for the edit loop; the full gate is
-# still the pre-commit bar.
+# The checks before a commit. `--help` lists them and the options. Cargo gets the
+# whole workspace, so a new member needs no change here.
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -29,69 +26,31 @@ while [ $# -gt 0 ]; do
             cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Runs the full-project lint gate: unsafe audit, clippy (including
-the mbelib-rs feature matrix and standalone fuzz workspaces), tests
-(cargo-nextest for executable tests, cargo test --doc for doctests,
-the safe dstar-gateway feature matrix, and native macOS app tests),
-docs, fmt, cargo-audit, cargo-deny,
-cargo-machete, and Apple app builds on macOS. Steps that do not
-contend for the same build cache run in parallel. The base executable
-tests, native Azimuth/Lodestar lanes, and static checks overlap Clippy;
-the isolated rustdoc lanes overlap the small feature-test matrix, and
-full-workspace doctests run in stable crate shards on POSIX hosts.
-Parallel output is buffered and reported per step.
+Checks the whole workspace: format, Clippy, tests, documentation, unsafe code,
+dependencies, shell scripts and TOML files. On macOS it also builds and tests
+Azimuth and Lodestar. Each package is checked with its default features, with all
+of them, and with every feature set that .config/rust-policy.toml lists for it.
 
 Options:
-  -q, --quiet    Suppress output from passing checks. Each step
-                 prints a single "✓ step (<elapsed>s)" line on
-                 success and the full captured stdout+stderr plus
-                 "✗ step (<elapsed>s)" on failure. The final
-                 OK/FAILED summary still prints.
+  -p, --package CRATE  Check one package, for example kenwood-thd75, while you
+                       work on it. The short checks still cover the workspace,
+                       but packages that use CRATE are left out: check
+                       everything before a commit.
+  -q, --quiet          Print one line for each step, and the output of a failed
+                       step.
+      --fix            First format the code and apply what Clippy can fix, then
+                       check.
+  -h, --help           Print this help.
 
-  -p, --package CRATE
-                 Narrow the slow cargo steps (clippy, test, doc)
-                 to one package for a fast edit loop. Use the
-                 PACKAGE name (kenwood-thd75, not thd75). The
-                 mbelib-rs feature-matrix steps run only when the
-                 target is mbelib-rs. Cheap workspace-wide steps
-                 (unsafe audit, fmt, audit/deny/machete, shellcheck,
-                 taplo) always run. A scoped pass does NOT lint the
-                 crates that depend on the target; run the full
-                 gate before committing.
+Variables:
+  LINT_JOBS            Compile jobs at a time (default: one for each processor).
+  LINT_DOCTEST_JOBS    Parts of the doctests that run side by side, 1 to 8
+                       (default: 4, at most LINT_JOBS). Each part has a build
+                       folder in target/doctest-gate/.
+  LINT_XCODE_JOBS      Jobs of each of the two Xcode builds (default: 2).
 
-  --fix          Auto-apply mechanical fixes BEFORE running the
-                 gate: 'cargo fmt --all' and
-                 'cargo clippy --fix --allow-dirty' across the
-                 workspace (or the -p target) and the mbelib-rs
-                 feature matrix. The full gate then runs unchanged
-                 so you can confirm the edits produced a clean
-                 build.
-
-  -h, --help     Show this help.
-
-Environment:
-  LINT_JOBS=N
-                 CPU budget for the Rust compile phases (default:
-                 logical CPU count).
-
-  LINT_DOCTEST_JOBS=N
-                 Full-workspace doctest shards, from 1 to 8
-                 (default: 4, capped by LINT_JOBS). Each shard
-                 keeps a persistent cache under
-                 target/doctest-gate/.
-
-  LINT_XCODE_JOBS=N
-                 Jobs for each parallel Azimuth/Lodestar Xcode lane
-                 on macOS (default: 2). Each lane uses persistent
-                 DerivedData under target/xcode-derived/.
-
-On any failing step, the captured output is saved to
-  .lint-failures/<sanitised-step>.log
-so you can paste it into a bug report without re-running. The
-directory is created on demand and is matched by the repo-wide
-'*.log' gitignore rule.
-
-Exit code is 0 if every step passes, 1 otherwise.
+The output of a failed step is saved in .lint-failures/STEP.log.
+Exit codes: 0 every step passed, 1 a step failed, 2 wrong options.
 EOF
             exit 0
             ;;
@@ -104,8 +63,6 @@ EOF
     shift
 done
 
-# Cargo scope for the slow steps: the whole workspace by default,
-# a single package when -p was given.
 if [ -n "$PKG" ]; then
     SCOPE=(-p "$PKG")
 else
@@ -114,21 +71,83 @@ fi
 
 HOST_KERNEL=$(uname -s 2>/dev/null || true)
 
-# Each crate's fuzz targets intentionally form their own Cargo workspace.
-# Include them in the full gate and when their crate is selected directly.
-FUZZ_MANIFESTS=()
-if [ -z "$PKG" ] || [ "$PKG" = "dstar-gateway-core" ]; then
-    FUZZ_MANIFESTS+=(dstar-gateway-core/fuzz/Cargo.toml)
-fi
-if [ -z "$PKG" ] || [ "$PKG" = "kenwood-thd75" ]; then
-    FUZZ_MANIFESTS+=(thd75/fuzz/Cargo.toml)
-fi
-if [ -z "$PKG" ] || [ "$PKG" = "kenwood-tmd750" ]; then
-    FUZZ_MANIFESTS+=(tmd750/fuzz/Cargo.toml)
+# The folder of all temporary files. It goes at the end, also after Ctrl-C.
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+trap 'exit 130' INT TERM
+
+# ---------- compile jobs ----------
+detect_cpu_count() {
+    local count=""
+    if command -v getconf >/dev/null 2>&1; then
+        count=$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)
+    fi
+    if ! [[ "$count" =~ ^[1-9][0-9]*$ ]] && \
+        command -v nproc >/dev/null 2>&1; then
+        count=$(nproc 2>/dev/null || true)
+    fi
+    if ! [[ "$count" =~ ^[1-9][0-9]*$ ]]; then
+        count=4
+    fi
+    printf '%s\n' "$count"
+}
+
+# End the script, because a variable has a wrong value.
+wrong_value() {
+    echo "$1 must be $2, not '$3'" >&2
+    exit 2
+}
+
+TOTAL_JOBS=${LINT_JOBS:-$(detect_cpu_count)}
+XCODE_JOBS=${LINT_XCODE_JOBS:-2}
+DOCTEST_SHARDS=${LINT_DOCTEST_JOBS:-4}
+[[ "$TOTAL_JOBS" =~ ^[1-9][0-9]*$ ]] || wrong_value LINT_JOBS "1 or more" "$TOTAL_JOBS"
+[[ "$XCODE_JOBS" =~ ^[1-9][0-9]*$ ]] || wrong_value LINT_XCODE_JOBS "1 or more" "$XCODE_JOBS"
+[[ "$DOCTEST_SHARDS" =~ ^[1-8]$ ]] || wrong_value LINT_DOCTEST_JOBS "1 to 8" "$DOCTEST_SHARDS"
+
+# Two Cargo processes do not know of each other's compile jobs, so LINT_JOBS is
+# divided: first between Clippy, which gets two thirds, and the tests, then
+# between the two builds of the pages. A computer with fewer than four jobs builds
+# the pages one after the other. A fuzz workspace has two jobs, and an Xcode build
+# LINT_XCODE_JOBS.
+if [ "$TOTAL_JOBS" -ge 4 ]; then
+    PARALLEL_DOCS=1
+    DOC_JOBS=$((TOTAL_JOBS / 2))
+    MAIN_JOBS=$((TOTAL_JOBS * 2 / 3))
+    TEST_BUILD_JOBS=$((TOTAL_JOBS - MAIN_JOBS))
+else
+    PARALLEL_DOCS=0
+    DOC_JOBS=$TOTAL_JOBS
+    MAIN_JOBS=$TOTAL_JOBS
+    TEST_BUILD_JOBS=1
 fi
 
-# Native applications can only be built by Xcode on macOS. A full Darwin
-# gate covers both apps; a scoped core pass covers its corresponding app.
+# ---------- what to check ----------
+# The fuzz targets of a crate are a Cargo workspace of their own. They are checked
+# with everything and with their crate. The list can be empty, which Bash before
+# 4.4 reports as unset: hence the `+` in the loops over it and over others.
+FUZZ_MANIFESTS=()
+for manifest in */fuzz/Cargo.toml; do
+    if [ -z "$PKG" ] || grep -qxF "name = \"$PKG\"" "${manifest%/fuzz/*}/Cargo.toml"; then
+        FUZZ_MANIFESTS+=("$manifest")
+    fi
+done
+
+# The feature sets that a package is checked with besides its default features,
+# one entry of Cargo arguments for each set. The platform jobs use the same list.
+# All features together do not replace it: packages of one workspace switch
+# features of their dependencies on for each other, and with all its features
+# dstar-gateway has tests that link to live reflectors.
+FEATURE_SETS=()
+feature_list=$(cargo run --quiet -p workspace-policy -- features ${PKG:+"$PKG"})
+while IFS= read -r features; do
+    if [ -n "$features" ]; then
+        FEATURE_SETS+=("$features")
+    fi
+done <<<"$feature_list"
+
+# Only Xcode builds the two apps. Each is checked with everything and with the
+# crate of its core.
 AZIMUTH_APP_GATE=0
 LODESTAR_APP_GATE=0
 if [ "$HOST_KERNEL" = "Darwin" ]; then
@@ -140,59 +159,17 @@ if [ "$HOST_KERNEL" = "Darwin" ]; then
     fi
 fi
 
-# The mbelib-rs feature matrix only adds signal when mbelib-rs is in
-# scope; skip it when the gate is narrowed to some other crate.
-MBELIB_MATRIX=1
-if [ -n "$PKG" ] && [ "$PKG" != "mbelib-rs" ]; then
-    MBELIB_MATRIX=0
-fi
-
-# kenwood-thd75's aprs/dstar client stacks are feature-gated; the
-# workspace passes cover the default (both on) and --all-features.
-# The CAT-only core and each single-feature configuration have their
-# own cfg fallout, so exercise them explicitly when the crate is in
-# scope.
-THD75_MATRIX=1
-if [ -n "$PKG" ] && [ "$PKG" != "kenwood-thd75" ]; then
-    THD75_MATRIX=0
-fi
-
-# The neutral transport core must build without its optional serial backend.
-TRANSPORT_MATRIX=1
-if [ -n "$PKG" ] && [ "$PKG" != "kenwood-transport" ]; then
-    TRANSPORT_MATRIX=0
-fi
-
-# Probe-only consumers must not require the spawned modem or D-STAR runtime.
-MMDVM_MATRIX=1
-if [ -n "$PKG" ] && [ "$PKG" != "mmdvm" ]; then
-    MMDVM_MATRIX=0
-fi
-
-# The mdBook lives under dstar-gateway; only build it when that crate
-# is in scope.
+# The book belongs to dstar-gateway.
 BOOK_BUILD=1
 if [ -n "$PKG" ] && [ "$PKG" != "dstar-gateway" ]; then
     BOOK_BUILD=0
 fi
 
-# The blocking adapter has tests and a doctest that no default workspace
-# member enables. Exercise it explicitly without enabling the live-network
-# hardware-tests or examples-network features.
-DSTAR_BLOCKING_MATRIX=1
-if [ -n "$PKG" ] && [ "$PKG" != "dstar-gateway" ]; then
-    DSTAR_BLOCKING_MATRIX=0
-fi
-
 # ---------- failure log preservation ----------
 FAIL_DIR=.lint-failures
 
-# Derive a filesystem-safe name from a step description. Spaces and
-# slashes become underscores; anything outside [A-Za-z0-9._-] is
-# collapsed into '_' so the result is shell- and path-safe without
-# quoting. Same description always yields the same filename, so a
-# re-run overwrites rather than accumulating `<step>.log.1`,
-# `<step>.log.2`, etc.
+# The file name of a step: every character outside [A-Za-z0-9._-] becomes `_`. A
+# second run writes over the file of the first.
 sanitise() {
     printf '%s' "$1" | sed 's/[^a-zA-Z0-9._-]/_/g'
 }
@@ -203,8 +180,6 @@ save_failure_log() {
     local name
     name=$(sanitise "$desc")
     mkdir -p "$FAIL_DIR"
-    # mv rather than cp: the temp is ours, moving is atomic and
-    # avoids a second disk write.
     mv "$src" "$FAIL_DIR/${name}.log"
     printf '  (output saved to %s/%s.log)\n' "$FAIL_DIR" "$name"
 }
@@ -212,29 +187,24 @@ save_failure_log() {
 # ---------- step runners ----------
 failed=0
 
-# Run a single command as a lint step. Always captures combined
-# output so that on failure we can both display it and persist it
-# to `.lint-failures/`. In quiet mode we only dump the buffer on
-# failure; in the default (streaming) mode we tee it to the
-# terminal live and save the same bytes on failure.
-#
-# `tee` disables cargo's ANSI colours (cargo detects that stdout
-# is a pipe). The trade-off: consistent log files, monochrome
-# terminal. Set `CARGO_TERM_COLOR=always` in your env if you want
-# colours back (the logs will then contain ANSI codes too).
-run() {
-    local desc="$*"
+# Run a command or a function as one step: `run_named NAME COMMAND [ARGUMENT...]`.
+# The output is always captured: a failed step shows it and saves it in
+# `.lint-failures/`. Without `--quiet` it also appears at once. Cargo then writes
+# to a pipe and leaves out colors; `CARGO_TERM_COLOR=always` brings them back, in
+# the saved files too.
+run_named() {
+    local desc="$1"
+    shift
     local start=$SECONDS
     local tmp
-    tmp=$(mktemp)
+    tmp=$(mktemp "$TMP_DIR/step.XXXXXX")
     local ok
     if [ "$QUIET" -eq 1 ]; then
         if "$@" >"$tmp" 2>&1; then ok=1; else ok=0; fi
     else
         echo "── $desc ──"
-        # `pipefail` (set at the top) makes the pipeline exit
-        # with the command's exit code even though tee itself
-        # succeeded, so `ok` reflects the real result.
+        # With `pipefail` the pipeline has the exit code of the command, not of
+        # `tee`.
         if "$@" 2>&1 | tee "$tmp"; then ok=1; else ok=0; fi
     fi
     local elapsed=$((SECONDS - start))
@@ -244,79 +214,44 @@ run() {
         fi
         rm -f "$tmp"
     else
+        printf '✗ %s  (%ds)\n' "$desc" "$elapsed"
         if [ "$QUIET" -eq 1 ]; then
-            printf '✗ %s  (%ds)\n' "$desc" "$elapsed"
             cat "$tmp"
-        else
-            printf '✗ %s  (%ds)\n' "$desc" "$elapsed"
         fi
         save_failure_log "$desc" "$tmp"
         failed=1
     fi
 }
 
-# Variant of `run` for steps whose body is an inline shell function
-# rather than a single command. Same capture and persistence rules.
-run_inline() {
-    local desc="$1"
-    local fn="$2"
-    local start=$SECONDS
-    local tmp
-    tmp=$(mktemp)
-    local ok
-    if [ "$QUIET" -eq 1 ]; then
-        if "$fn" >"$tmp" 2>&1; then ok=1; else ok=0; fi
-    else
-        echo "── $desc ──"
-        if "$fn" 2>&1 | tee "$tmp"; then ok=1; else ok=0; fi
-    fi
-    local elapsed=$((SECONDS - start))
-    if [ "$ok" -eq 1 ]; then
-        if [ "$QUIET" -eq 1 ]; then
-            printf '✓ %s  (%ds)\n' "$desc" "$elapsed"
-        fi
-        rm -f "$tmp"
-    else
-        if [ "$QUIET" -eq 1 ]; then
-            printf '✗ %s  (%ds)\n' "$desc" "$elapsed"
-            cat "$tmp"
-        else
-            printf '✗ %s  (%ds)\n' "$desc" "$elapsed"
-        fi
-        save_failure_log "$desc" "$tmp"
-        failed=1
-    fi
+# The same for a command whose own text is its name.
+run() {
+    run_named "$*" "$@"
 }
 
 # ---------- optional auto-fix pass ----------
-# Runs BEFORE the gate so the gate sees the fixed tree. Failures
-# here still fail the overall run via the normal `failed` path, so
-# e.g. an internal clippy panic during --fix doesn't silently pass.
-# Clippy's --fix is given --allow-dirty so it doesn't refuse to
-# run on a repo with uncommitted changes; the expected workflow is
-# "edit, lint.sh --fix, review diff, commit".
+# It comes before the checks, so that they see the repaired tree. A failure here
+# is a failed step. `--allow-dirty` lets Clippy change files that are not
+# committed: read the diff afterwards.
 #
-# Keep Clippy's compiler-mode fingerprints out of the normal Cargo
-# target directory. Otherwise switching from `cargo clippy` to nextest
-# relinks every test executable, and macOS reassesses all of them with
-# Gatekeeper on every lint run.
+# Clippy has a build folder of its own. In the one of the tests it would make
+# Cargo link every test program again, and macOS check each of them again.
 CLIPPY_TARGET_DIR=target/clippy-gate
 TEST_TARGET_DIR=target/test-gate
 CLIPPY_ENV=(env CARGO_PROFILE_DEV_DEBUG=0)
-TEST_ENV=(env CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0)
+TEST_ENV=(env CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0
+    CARGO_BUILD_JOBS="$TEST_BUILD_JOBS")
 if [ "$FIX" -eq 1 ]; then
     run cargo fmt --all
     run cargo clippy --fix --allow-dirty "${SCOPE[@]}" --all-targets \
         --target-dir "$CLIPPY_TARGET_DIR"
     run cargo clippy --fix --allow-dirty "${SCOPE[@]}" --all-targets --all-features \
         --target-dir "$CLIPPY_TARGET_DIR"
-    if [ "$MBELIB_MATRIX" -eq 1 ]; then
-        run cargo clippy --fix --allow-dirty -p mbelib-rs --all-targets \
-            --features encoder --target-dir "$CLIPPY_TARGET_DIR"
-        run cargo clippy --fix --allow-dirty -p mbelib-rs --all-targets \
-            --features kenwood-tables --target-dir "$CLIPPY_TARGET_DIR"
-    fi
-    for manifest in "${FUZZ_MANIFESTS[@]}"; do
+    for features in ${FEATURE_SETS[@]+"${FEATURE_SETS[@]}"}; do
+        read -r -a words <<<"$features"
+        run cargo clippy --fix --allow-dirty "${words[@]}" --all-targets \
+            --target-dir "$CLIPPY_TARGET_DIR"
+    done
+    for manifest in ${FUZZ_MANIFESTS[@]+"${FUZZ_MANIFESTS[@]}"}; do
         run cargo fmt --manifest-path "$manifest" --all
         run cargo clippy --fix --allow-dirty \
             --manifest-path "$manifest" --all-targets
@@ -325,15 +260,12 @@ fi
 
 # ---------- unsafe audit ----------
 
-# Workspace lint policy forbids unsafe code in ordinary crates. The shared
-# transport and TH-D75 libraries each have one reasoned FFI expectation;
-# their package-level deny applies to every Cargo library, example, and test
-# target. The two UniFFI crates
-# cannot deny unsafe at the crate root because generated scaffolding contains
-# the required C ABI. Their hand-written modules carry
-# `#[forbid(unsafe_code)]`; this source check guards both hand-written source
-# trees and the manual probe files, and prevents any new lint suppression
-# outside the audited Bluetooth transport and Vision OCR modules.
+# The lints of the workspace forbid unsafe code. Two files are excepted: the
+# Bluetooth connection of kenwood-transport and the text recognition of
+# kenwood-thd75, both for macOS. azimuth-core and lodestar-core cannot forbid it
+# for the whole crate, because the code that UniFFI generates needs it, and Cargo
+# does not compile `thd75/probes/`. This check reads the sources of these three,
+# and finds an exception from the lint in any crate.
 check_unsafe_audit() {
     local allowlist='^(\./)?(kenwood-transport/src/bluetooth\.rs|thd75/src/screen/vision\.rs):[0-9]+:'
     local suppressions keyword
@@ -358,7 +290,7 @@ check_unsafe_audit() {
     return 0
 }
 
-run_inline "unsafe audit (workspace-wide)" check_unsafe_audit
+run_named "unsafe audit (workspace-wide)" check_unsafe_audit
 
 # ---------- em-dash ban ----------
 # House style: no em dashes (U+2014) in committed prose, meaning doc
@@ -391,7 +323,7 @@ check_em_dashes() {
         return 1
     fi
     em=$(printf '\342\200\224')
-    file_list=$(mktemp) || return 1
+    file_list=$(mktemp "$TMP_DIR/files.XXXXXX") || return 1
     # Capture first so a failed Git enumeration cannot look like an empty list.
     if ! git ls-files --cached --others --exclude-standard -z >"$file_list"; then
         echo "ERROR: unable to enumerate project files for prose checks."
@@ -418,11 +350,11 @@ check_em_dashes() {
     return 0
 }
 
-run_inline "em-dash ban (tracked and new project files)" check_em_dashes
+run_named "em-dash ban (tracked and new project files)" check_em_dashes
 
 # ---------- required external tools ----------
-# A missing tool is a hard failure; partial gating is worse than no
-# gating because a silent regression could land on push.
+# Without one of the tools the step fails: a check that is left out in silence
+# is worse than none.
 check_required_tools() {
     local missing=()
     local tool
@@ -431,6 +363,20 @@ check_required_tools() {
             missing+=("$tool")
         fi
     done
+    # Cargo builds the emulator Unicorn, unless pkg-config finds it.
+    case "$PKG" in
+        ""|tmd750-emu|tmd750-emu-cli)
+            if ! pkg-config --atleast-version=2 unicorn &>/dev/null; then
+                if ! command -v "${CMAKE:-cmake}" &>/dev/null; then
+                    missing+=("cmake")
+                fi
+                if [ -z "${CMAKE_GENERATOR:-}" ] && ! command -v make &>/dev/null &&
+                    ! command -v ninja &>/dev/null; then
+                    missing+=("make or ninja")
+                fi
+            fi
+            ;;
+    esac
     if [ "$AZIMUTH_APP_GATE" -eq 1 ] || [ "$LODESTAR_APP_GATE" -eq 1 ]; then
         for tool in xcodebuild xcodegen; do
             if ! command -v "$tool" &>/dev/null; then
@@ -443,6 +389,8 @@ check_required_tools() {
         echo "Install with:"
         for tool in "${missing[@]}"; do
             case "$tool" in
+                cmake)         echo "  brew install cmake       # or: apt install cmake" ;;
+                "make or ninja") echo "  brew install ninja       # or: apt install ninja-build" ;;
                 shellcheck)    echo "  brew install shellcheck   # or: apt install shellcheck" ;;
                 taplo)         echo "  cargo install taplo-cli --locked" ;;
                 mdbook)        echo "  cargo install mdbook --locked" ;;
@@ -457,80 +405,62 @@ check_required_tools() {
     return 0
 }
 
-run_inline "required tools present" check_required_tools
+run_named "required tools present" check_required_tools
 
-# Cargo.lock is intentionally ignored, but the security gates and the
-# standalone fuzz workspaces all require one. Materialize missing lockfiles,
-# then resolve each graph before any parallel reader starts. This prevents a
-# later Cargo build from updating a stale lockfile while audit or deny is
-# concurrently inspecting the old graph.
+# The audits read Cargo.lock, which is not in the repository. Each missing one is
+# made here and each old one brought up to date, before jobs run side by side:
+# otherwise Cargo could change it while an audit reads it.
 ensure_lockfiles() {
     local manifest
     if [ ! -f Cargo.lock ]; then
         cargo generate-lockfile
     fi
-    for manifest in "${FUZZ_MANIFESTS[@]}"; do
+    for manifest in ${FUZZ_MANIFESTS[@]+"${FUZZ_MANIFESTS[@]}"}; do
         if [ ! -f "$(dirname "$manifest")/Cargo.lock" ]; then
             cargo generate-lockfile --manifest-path "$manifest"
         fi
     done
 
     cargo metadata --format-version 1 --no-deps --all-features >/dev/null
-    for manifest in "${FUZZ_MANIFESTS[@]}"; do
+    for manifest in ${FUZZ_MANIFESTS[@]+"${FUZZ_MANIFESTS[@]}"}; do
         cargo metadata --manifest-path "$manifest" \
             --format-version 1 --no-deps >/dev/null
     done
 }
 
-run_inline "Cargo lockfiles present" ensure_lockfiles
+run_named "Cargo lockfiles present" ensure_lockfiles
 
 run cargo run --quiet -p workspace-policy -- check
 
 # ---------- parallel job groups ----------
-# Independent checks are separate jobs, not one background subshell
-# containing a serial command list. Output remains buffered per step so
-# parallel work never interleaves terminal output.
+# Checks that do not wait for each other run side by side, each as a job of one
+# group:
 #
-# Five groups use this runner:
-#   static   fmt/audit/deny/machete/shellcheck/taplo/mdbook/fuzz
-#   docs     the two isolated rustdoc feature lanes
-#   test     the base cargo-nextest workspace lane
-#   doctest  stable crate shards, each with its own target directory
-#   native   Azimuth and Lodestar build/test pipelines on macOS
+#   static   format, audit, deny, machete, shellcheck, taplo, mdbook, fuzz
+#   docs     the pages with the default features and with all features
+#   test     the tests of the workspace
+#   doctest  the parts of the doctests, each with a build folder of its own
+#   native   the builds and tests of Azimuth and Lodestar on macOS
 #
-# Every job writes four files keyed by a monotonically increasing id:
-# .desc, .log, .status, and .time. Files carry child state back to the
-# parent without relying on subshell variable assignments.
-BG_DIR=$(mktemp -d)
+# A job writes its result to files that its number names (.desc, .log, .status,
+# .time). `join_group` waits for a group and prints them, so the output of two
+# jobs never mixes.
+BG_DIR=$TMP_DIR/jobs
+mkdir "$BG_DIR"
 BG_NEXT_ID=0
-STATIC_IDS=()
-STATIC_PIDS=()
-STATIC_ACTIVE=0
-DOC_IDS=()
-DOC_PIDS=()
-DOC_ACTIVE=0
-TEST_IDS=()
-TEST_PIDS=()
-TEST_ACTIVE=0
-DOCTEST_IDS=()
-DOCTEST_PIDS=()
-DOCTEST_ACTIVE=0
-NATIVE_IDS=()
-NATIVE_PIDS=()
-NATIVE_ACTIVE=0
+# "GROUP NUMBER PROCESS" of each job that nobody has waited for.
+BG_JOBS=()
 
 stop_bg_pids() {
     local pid attempt alive
 
-    # `start_bg` gives every wrapper and all of its descendants a
-    # dedicated process group. Signal the whole group so interrupting
-    # the gate cannot orphan Cargo, rustc, rustdoc, or test processes.
+    # Each job has a process group of its own. A signal to the group also ends
+    # the compilers and tests that the job has started.
     for pid in "$@"; do
         kill -TERM -- "-$pid" 2>/dev/null || true
     done
 
-    # Give well-behaved children two seconds to clean up, then bound
-    # shutdown time by force-stopping any group that ignored TERM.
+    # They have two seconds to end by themselves.
     attempt=0
     while [ "$attempt" -lt 20 ]; do
         alive=0
@@ -556,33 +486,22 @@ stop_bg_pids() {
 }
 
 cleanup_bg() {
-    if [ "$STATIC_ACTIVE" -eq 1 ]; then
-        stop_bg_pids "${STATIC_PIDS[@]}"
+    local job
+    local pids=()
+    for job in ${BG_JOBS[@]+"${BG_JOBS[@]}"}; do
+        pids+=("${job##* }")
+    done
+    if [ ${#pids[@]} -gt 0 ]; then
+        stop_bg_pids "${pids[@]}"
     fi
-    if [ "$DOC_ACTIVE" -eq 1 ]; then
-        stop_bg_pids "${DOC_PIDS[@]}"
-    fi
-    if [ "$TEST_ACTIVE" -eq 1 ]; then
-        stop_bg_pids "${TEST_PIDS[@]}"
-    fi
-    if [ "$DOCTEST_ACTIVE" -eq 1 ]; then
-        stop_bg_pids "${DOCTEST_PIDS[@]}"
-    fi
-    if [ "$NATIVE_ACTIVE" -eq 1 ]; then
-        stop_bg_pids "${NATIVE_PIDS[@]}"
-    fi
-    rm -rf "$BG_DIR"
+    rm -rf "$TMP_DIR"
 }
 trap cleanup_bg EXIT
-trap 'exit 130' INT TERM
 
 bg_step() {
     local idx="$1"
-    shift 2
+    shift
     local start=$SECONDS
-
-    # Run the command in the wrapper's foreground so it inherits the
-    # dedicated process group created by `start_bg`.
     if "$@" >"$BG_DIR/$idx.log" 2>&1; then
         printf 'ok' >"$BG_DIR/$idx.status"
     else
@@ -591,121 +510,65 @@ bg_step() {
     printf '%s' "$((SECONDS - start))" >"$BG_DIR/$idx.time"
 }
 
+# Start a job: `start_bg GROUP NAME COMMAND [ARGUMENT...]`.
 start_bg() {
     local group="$1"
     local desc="$2"
     shift 2
-    local idx pid
+    local pid
     BG_NEXT_ID=$((BG_NEXT_ID + 1))
-    idx=$BG_NEXT_ID
-    printf '%s' "$desc" >"$BG_DIR/$idx.desc"
+    printf '%s' "$desc" >"$BG_DIR/$BG_NEXT_ID.desc"
 
-    # Bash monitor mode assigns an asynchronous job its own process
-    # group even in this non-interactive script. Disable it immediately
-    # after launch so foreground gate commands retain normal semantics.
+    # In monitor mode Bash gives a job a process group of its own, also in a
+    # script. The steps in the foreground keep the group of the script.
     set -m
-    bg_step "$idx" "$desc" "$@" &
+    bg_step "$BG_NEXT_ID" "$@" &
     pid=$!
     set +m
-    case "$group" in
-        static)
-            STATIC_IDS+=("$idx")
-            STATIC_PIDS+=("$pid")
-            STATIC_ACTIVE=1
-            ;;
-        docs)
-            DOC_IDS+=("$idx")
-            DOC_PIDS+=("$pid")
-            DOC_ACTIVE=1
-            ;;
-        test)
-            TEST_IDS+=("$idx")
-            TEST_PIDS+=("$pid")
-            TEST_ACTIVE=1
-            ;;
-        doctest)
-            DOCTEST_IDS+=("$idx")
-            DOCTEST_PIDS+=("$pid")
-            DOCTEST_ACTIVE=1
-            ;;
-        native)
-            NATIVE_IDS+=("$idx")
-            NATIVE_PIDS+=("$pid")
-            NATIVE_ACTIVE=1
-            ;;
-        *)
-            echo "internal error: unknown background group '$group'" >&2
-            return 2
-            ;;
-    esac
+    BG_JOBS+=("$group $BG_NEXT_ID $pid")
 }
 
-report_bg_ids() {
-    local idx desc status elapsed
-    for idx in "$@"; do
-        desc=$(cat "$BG_DIR/$idx.desc")
-        status=$(cat "$BG_DIR/$idx.status" 2>/dev/null || echo fail)
-        elapsed=$(cat "$BG_DIR/$idx.time" 2>/dev/null || echo '?')
-        if [ "$status" = ok ]; then
-            printf '✓ %s  (%ss)\n' "$desc" "$elapsed"
+# Print the result of the job with this number.
+report_bg() {
+    local idx="$1"
+    local desc status elapsed
+    desc=$(cat "$BG_DIR/$idx.desc")
+    status=$(cat "$BG_DIR/$idx.status" 2>/dev/null || echo fail)
+    elapsed=$(cat "$BG_DIR/$idx.time" 2>/dev/null || echo '?')
+    if [ "$status" = ok ]; then
+        printf '✓ %s  (%ss)\n' "$desc" "$elapsed"
+    else
+        printf '✗ %s  (%ss)\n' "$desc" "$elapsed"
+        cat "$BG_DIR/$idx.log"
+        save_failure_log "$desc" "$BG_DIR/$idx.log"
+        failed=1
+    fi
+}
+
+# Wait for all jobs of a group, then print their results in the order in which
+# they were started.
+join_group() {
+    local group="$1"
+    local job name idx pid
+    local ids=()
+    local others=()
+    for job in ${BG_JOBS[@]+"${BG_JOBS[@]}"}; do
+        read -r name idx pid <<<"$job"
+        if [ "$name" = "$group" ]; then
+            wait "$pid" || true
+            ids+=("$idx")
         else
-            printf '✗ %s  (%ss)\n' "$desc" "$elapsed"
-            cat "$BG_DIR/$idx.log"
-            save_failure_log "$desc" "$BG_DIR/$idx.log"
-            failed=1
+            others+=("$job")
         fi
     done
-}
-
-join_static_group() {
-    local pid
-    for pid in "${STATIC_PIDS[@]}"; do
-        wait "$pid" || true
+    BG_JOBS=(${others[@]+"${others[@]}"})
+    for idx in ${ids[@]+"${ids[@]}"}; do
+        report_bg "$idx"
     done
-    STATIC_ACTIVE=0
-    report_bg_ids "${STATIC_IDS[@]}"
 }
 
-join_doc_group() {
-    local pid
-    for pid in "${DOC_PIDS[@]}"; do
-        wait "$pid" || true
-    done
-    DOC_ACTIVE=0
-    report_bg_ids "${DOC_IDS[@]}"
-}
-
-join_test_group() {
-    local pid
-    for pid in "${TEST_PIDS[@]}"; do
-        wait "$pid" || true
-    done
-    TEST_ACTIVE=0
-    report_bg_ids "${TEST_IDS[@]}"
-}
-
-join_doctest_group() {
-    local pid
-    for pid in "${DOCTEST_PIDS[@]}"; do
-        wait "$pid" || true
-    done
-    DOCTEST_ACTIVE=0
-    report_bg_ids "${DOCTEST_IDS[@]}"
-}
-
-join_native_group() {
-    local pid
-    for pid in "${NATIVE_PIDS[@]}"; do
-        wait "$pid" || true
-    done
-    NATIVE_ACTIVE=0
-    report_bg_ids "${NATIVE_IDS[@]}"
-}
-
-# `cargo fmt --check` is the verification pass; when --fix was given
-# the apply-mode `cargo fmt --all` already ran before these jobs.
 start_bg static "cargo fmt --all -- --check" cargo fmt --all -- --check
-for manifest in "${FUZZ_MANIFESTS[@]}"; do
+for manifest in ${FUZZ_MANIFESTS[@]+"${FUZZ_MANIFESTS[@]}"}; do
     start_bg static \
         "cargo fmt fuzz workspace $(dirname "$manifest")" \
         cargo fmt --manifest-path "$manifest" --all -- --check
@@ -716,16 +579,14 @@ for manifest in "${FUZZ_MANIFESTS[@]}"; do
         --all-targets -- -D warnings -D unsafe-code
 done
 
-# Fetch one advisory database in the gate's temporary directory, then inspect
-# every resolved lockfile from that snapshot. Restored Cargo build artifacts
-# cannot supply this checkout. Concurrent default cargo-audit invocations
-# would each mutate ~/.cargo/advisory-db.
+# One copy of the advisories serves all lock files. Several cargo-audit at a time
+# would all change ~/.cargo/advisory-db.
 check_cargo_audits() {
     local advisory_db="$BG_DIR/advisory-db"
     local manifest
 
     cargo audit --db "$advisory_db" --file Cargo.lock || return 1
-    for manifest in "${FUZZ_MANIFESTS[@]}"; do
+    for manifest in ${FUZZ_MANIFESTS[@]+"${FUZZ_MANIFESTS[@]}"}; do
         cargo audit --db "$advisory_db" --no-fetch \
             --file "$(dirname "$manifest")/Cargo.lock" || return 1
     done
@@ -733,14 +594,13 @@ check_cargo_audits() {
 
 start_bg static "cargo audit resolved lockfiles" check_cargo_audits
 start_bg static "cargo deny check" cargo deny check
-for manifest in "${FUZZ_MANIFESTS[@]}"; do
+for manifest in ${FUZZ_MANIFESTS[@]+"${FUZZ_MANIFESTS[@]}"}; do
     start_bg static \
         "cargo deny fuzz workspace $(dirname "$manifest")" \
         cargo deny --manifest-path "$manifest" check
 done
 
-# `--skip-target-dir` avoids trybuild scratch manifests and concurrent
-# walks through the Cargo/doc/doctest artifact trees.
+# The build folders hold manifests that trybuild has made.
 start_bg static "cargo machete --skip-target-dir ." cargo machete --skip-target-dir .
 
 check_shell_scripts() {
@@ -754,7 +614,7 @@ check_toml_format() {
         echo "ERROR: TOML checks require a Git checkout to exclude ignored scratch."
         return 1
     fi
-    file_list=$(mktemp) || return 1
+    file_list=$(mktemp "$TMP_DIR/files.XXXXXX") || return 1
     if ! git ls-files --cached --others --exclude-standard -z -- '*.toml' >"$file_list"; then
         echo "ERROR: unable to enumerate project files for TOML checks."
         rm -f "$file_list"
@@ -777,111 +637,33 @@ if [ "$BOOK_BUILD" -eq 1 ]; then
     start_bg static "mdbook build dstar-gateway/book" mdbook build dstar-gateway/book
 fi
 
-# Cargo processes do not share a jobserver. Divide LINT_JOBS between Clippy
-# and test compilation in phase one, then between both rustdoc lanes in phase
-# two. Each small fuzz workspace is capped at two jobs above; native cross-builds
-# use the separate LINT_XCODE_JOBS cap. LINT_JOBS remains the escape hatch for
-# constrained or larger builders.
-detect_cpu_count() {
-    local count=""
-    if command -v getconf >/dev/null 2>&1; then
-        count=$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)
-    fi
-    if ! printf '%s' "$count" | grep -Eq '^[1-9][0-9]*$' && \
-        command -v nproc >/dev/null 2>&1; then
-        count=$(nproc 2>/dev/null || true)
-    fi
-    if ! printf '%s' "$count" | grep -Eq '^[1-9][0-9]*$'; then
-        count=4
-    fi
-    printf '%s\n' "$count"
-}
-
-TOTAL_JOBS=${LINT_JOBS:-$(detect_cpu_count)}
-if ! printf '%s' "$TOTAL_JOBS" | grep -Eq '^[1-9][0-9]*$'; then
-    echo "LINT_JOBS must be a positive integer (got '$TOTAL_JOBS')" >&2
-    exit 2
-fi
-
-XCODE_JOBS=${LINT_XCODE_JOBS:-2}
-if ! printf '%s' "$XCODE_JOBS" | grep -Eq '^[1-9][0-9]*$'; then
-    echo "LINT_XCODE_JOBS must be a positive integer (got '$XCODE_JOBS')" >&2
-    exit 2
-fi
-
-# Phase one overlaps the base test suite with Clippy, whose compiler jobs are
-# capped at roughly two thirds of the host. Phase two divides the machine
-# evenly between default and all-feature rustdoc lanes while the small feature
-# test matrix runs. Smaller hosts use serial docs with the full budget.
-PARALLEL_DOCS=0
-if [ "$TOTAL_JOBS" -ge 4 ]; then
-    PARALLEL_DOCS=1
-    DOC_JOBS=$((TOTAL_JOBS / 2))
-    if [ "$DOC_JOBS" -lt 1 ]; then DOC_JOBS=1; fi
-    MAIN_JOBS=$(((TOTAL_JOBS * 2) / 3))
-    if [ "$MAIN_JOBS" -lt 1 ]; then MAIN_JOBS=1; fi
-else
-    DOC_JOBS=$TOTAL_JOBS
-    MAIN_JOBS=$TOTAL_JOBS
-fi
-TEST_BUILD_JOBS=$((TOTAL_JOBS - MAIN_JOBS))
-if [ "$TEST_BUILD_JOBS" -lt 1 ]; then TEST_BUILD_JOBS=1; fi
-TEST_ENV+=(CARGO_BUILD_JOBS="$TEST_BUILD_JOBS")
-
-# The default and all-feature docs use distinct target directories because
-# their feature variants can collide. In the full gate, explicitly selecting
-# both libraries and binaries includes pulsar's and stargazer's same-name bins,
-# which Cargo's implicit selection otherwise skips. Scoped bin-only packages
-# retain Cargo's implicit selection because `--lib` would be an error there.
-doc_default() {
-    if [ -z "$PKG" ]; then
-        env RUSTDOCFLAGS="-D warnings" CARGO_PROFILE_DEV_DEBUG=0 \
-            cargo doc --workspace --lib --bins --no-deps \
-            --document-private-items --jobs "$DOC_JOBS" \
-            --target-dir target/doc-gate/default
-    elif [ "$PKG" = "pulsar" ] || [ "$PKG" = "stargazer" ]; then
-        env RUSTDOCFLAGS="-D warnings" CARGO_PROFILE_DEV_DEBUG=0 \
-            cargo doc -p "$PKG" --lib --bins --no-deps \
-            --document-private-items --jobs "$DOC_JOBS" \
-            --target-dir target/doc-gate/default
-    else
-        env RUSTDOCFLAGS="-D warnings" CARGO_PROFILE_DEV_DEBUG=0 \
-            cargo doc "${SCOPE[@]}" --no-deps --document-private-items \
-            --jobs "$DOC_JOBS" --target-dir target/doc-gate/default
-    fi
-}
-
-doc_all_features() {
-    if [ -z "$PKG" ]; then
-        env RUSTDOCFLAGS="-D warnings" CARGO_PROFILE_DEV_DEBUG=0 \
-            cargo doc --workspace --lib --bins --no-deps \
-            --document-private-items --all-features \
-            --jobs "$DOC_JOBS" --target-dir target/doc-gate/all-features
-    elif [ "$PKG" = "pulsar" ] || [ "$PKG" = "stargazer" ]; then
-        env RUSTDOCFLAGS="-D warnings" CARGO_PROFILE_DEV_DEBUG=0 \
-            cargo doc -p "$PKG" --lib --bins --no-deps \
-            --document-private-items --all-features --jobs "$DOC_JOBS" \
-            --target-dir target/doc-gate/all-features
-    else
-        env RUSTDOCFLAGS="-D warnings" CARGO_PROFILE_DEV_DEBUG=0 \
-            cargo doc "${SCOPE[@]}" --no-deps --document-private-items \
-            --all-features --jobs "$DOC_JOBS" \
-            --target-dir target/doc-gate/all-features
-    fi
+# Build the pages of all libraries and programs: `doc FOLDER [ARGUMENT...]`. Pages
+# with other features need another folder. `--lib --bins` also takes the programs
+# of pulsar and stargazer, which have the names of their libraries and are
+# otherwise left out; on a package without a library `--lib` is an error.
+doc() {
+    local folder="$1"
+    shift
+    local targets=()
+    case "$PKG" in
+        ""|pulsar|stargazer) targets=(--lib --bins) ;;
+    esac
+    env RUSTDOCFLAGS="-D warnings" CARGO_PROFILE_DEV_DEBUG=0 \
+        cargo doc "${SCOPE[@]}" ${targets[@]+"${targets[@]}"} --no-deps \
+        --document-private-items --jobs "$DOC_JOBS" \
+        --target-dir "target/doc-gate/$folder" "$@"
 }
 
 # ---------- native Apple application gates ----------
-# Xcode projects, UniFFI Swift bindings, and XCFrameworks are generated
-# artifacts. Rebuild the complete three-slice frameworks before testing so
-# an old ignored artifact can never make current Rust/Swift integration pass.
-# Two project lanes overlap the Rust gate, while commands inside a project
-# stay serial to share one DerivedData cache without build.db contention.
+# Xcode projects, Swift bindings and frameworks are generated. The frameworks are
+# built again before the tests, because an old one could hide that Rust and Swift
+# do not fit together. The two apps are built side by side, the commands of one
+# app one after the other: they share a build folder.
 
 check_azimuth_generated_plists() {
     local tmp mismatch=0
-    tmp=$(mktemp -d)
-    cp azimuth/project.yml "$tmp/project.yml"
-    touch "$tmp/project-local.yml"
+    tmp=$(mktemp -d "$TMP_DIR/plists.XXXXXX")
+    cp azimuth/project.yml azimuth/Signing.xcconfig "$tmp/"
     cp -R azimuth/Shared azimuth/iPad azimuth/iPadTests azimuth/macOS azimuth/Tests \
         azimuth/Driver "$tmp/"
     if ! xcodegen generate --quiet --only-plists \
@@ -901,9 +683,8 @@ check_azimuth_generated_plists() {
 
 check_lodestar_generated_plists() {
     local tmp mismatch=0
-    tmp=$(mktemp -d)
-    cp lodestar/project.yml "$tmp/project.yml"
-    touch "$tmp/project-local.yml"
+    tmp=$(mktemp -d "$TMP_DIR/plists.XXXXXX")
+    cp lodestar/project.yml lodestar/Signing.xcconfig "$tmp/"
     cp -R lodestar/Shared lodestar/iPad lodestar/macOS lodestar/Tests \
         lodestar/Driver lodestar/USBProbe "$tmp/"
     if ! xcodegen generate --quiet --only-plists \
@@ -995,285 +776,141 @@ fi
 
 # ---------- cargo gates ----------
 
-# The executable suite has its own artifact cache. Its compile jobs are capped
-# to leave Clippy headroom, while test execution overlaps Clippy. Join it before
-# feature variants reuse the same target directory.
+# The tests have a build folder of their own, so they compile and run while Clippy
+# does.
 start_bg test \
     "cargo nextest run ${SCOPE[*]} --all-targets" \
     "${TEST_ENV[@]}" CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
     cargo nextest run "${SCOPE[@]}" --all-targets
 
-# Clippy: every target in scope. `--all-targets` covers tests,
-# examples, and benches; the scope is the workspace by default or a
-# single `-p` package for the edit loop.
 run "${CLIPPY_ENV[@]}" cargo clippy "${SCOPE[@]}" --all-targets --jobs "$MAIN_JOBS" \
     --target-dir "$CLIPPY_TARGET_DIR" -- -D warnings
 
-# Clippy again with every feature on. `--all-targets` does NOT reach a
-# target whose `required-features` are disabled; Cargo skips those
-# silently, with no warning. Without this pass the network-gated
-# dstar-gateway examples, the hardware-tests integration test, and the
-# thd75-repl `testing` module are never compiled by any gate, and rot
-# undetected.
+# `--all-targets` leaves out a target whose `required-features` are off, and says
+# nothing. With all features Clippy also reads the examples and tests that need
+# the network.
 run "${CLIPPY_ENV[@]}" cargo clippy "${SCOPE[@]}" --all-targets --all-features --jobs "$MAIN_JOBS" \
     --target-dir "$CLIPPY_TARGET_DIR" -- -D warnings
 
-# Feature-specific clippy: `--all-features` turns on `kenwood-tables`,
-# which implies `encoder`, so the encoder-only combination is still
-# unexercised above. Run each advertised feature set on its own.
-if [ "$MBELIB_MATRIX" -eq 1 ]; then
-    run "${CLIPPY_ENV[@]}" cargo clippy -p mbelib-rs --all-targets --features encoder \
+for features in ${FEATURE_SETS[@]+"${FEATURE_SETS[@]}"}; do
+    read -r -a words <<<"$features"
+    run "${CLIPPY_ENV[@]}" cargo clippy "${words[@]}" --all-targets \
         --jobs "$MAIN_JOBS" --target-dir "$CLIPPY_TARGET_DIR" -- -D warnings
-    run "${CLIPPY_ENV[@]}" cargo clippy -p mbelib-rs --all-targets --features kenwood-tables \
-        --jobs "$MAIN_JOBS" --target-dir "$CLIPPY_TARGET_DIR" -- -D warnings
-fi
+done
 
-# Verify the transport core without platform serial dependencies enabled.
-if [ "$TRANSPORT_MATRIX" -eq 1 ]; then
-    run "${CLIPPY_ENV[@]}" cargo clippy -p kenwood-transport --all-targets --no-default-features \
-        --jobs "$MAIN_JOBS" --target-dir "$CLIPPY_TARGET_DIR" -- -D warnings
-fi
-
-# Keep all modem feature configurations isolated from workspace feature unions.
-if [ "$MMDVM_MATRIX" -eq 1 ]; then
-    run "${CLIPPY_ENV[@]}" cargo clippy -p mmdvm --all-targets --no-default-features \
-        --jobs "$MAIN_JOBS" --target-dir "$CLIPPY_TARGET_DIR" -- -D warnings
-    for mmdvm_features in runtime probe dstar; do
-        run "${CLIPPY_ENV[@]}" cargo clippy -p mmdvm --all-targets --no-default-features \
-            --features "$mmdvm_features" --jobs "$MAIN_JOBS" --target-dir "$CLIPPY_TARGET_DIR" -- -D warnings
-    done
-fi
-
-# kenwood-thd75 feature matrix: the CAT-only core and each client stack
-# alone. The default and --all-features passes above cover both-on.
-if [ "$THD75_MATRIX" -eq 1 ]; then
-    run "${CLIPPY_ENV[@]}" cargo clippy -p kenwood-thd75 --all-targets --no-default-features \
-        --jobs "$MAIN_JOBS" --target-dir "$CLIPPY_TARGET_DIR" -- -D warnings
-    run "${CLIPPY_ENV[@]}" cargo clippy -p kenwood-thd75 --all-targets --no-default-features \
-        --features aprs --jobs "$MAIN_JOBS" --target-dir "$CLIPPY_TARGET_DIR" -- -D warnings
-    run "${CLIPPY_ENV[@]}" cargo clippy -p kenwood-thd75 --all-targets --no-default-features \
-        --features dstar --jobs "$MAIN_JOBS" --target-dir "$CLIPPY_TARGET_DIR" -- -D warnings
-fi
-
-# Clippy is complete. On normal hosts, start both isolated documentation
-# variants immediately so they can overlap the tail of the base test suite and
-# the small feature-test matrix. Constrained hosts run docs serially later.
+# The pages are built while the rest of the tests runs.
 if [ "$PARALLEL_DOCS" -eq 1 ]; then
-    start_bg docs \
-        "cargo doc ${SCOPE[*]} (default, all libraries and binaries)" \
-        doc_default
-    start_bg docs \
-        "cargo doc ${SCOPE[*]} --all-features (all libraries and binaries)" \
-        doc_all_features
+    start_bg docs "cargo doc ${SCOPE[*]}" doc default
+    start_bg docs "cargo doc ${SCOPE[*]} --all-features" \
+        doc all-features --all-features
 fi
 
-# Supplemental feature tests reuse the base test target, so join that lane
-# before starting them.
-join_test_group
+# The feature sets use the build folder of the first tests.
+join_group test
 
-# Executable tests via cargo-nextest: the workspace has ~100 separate
-# test binaries and `cargo test` executes them strictly one at a time;
-# nextest schedules every test across all cores. `--all-targets` is important:
-# six TH-D75 examples carry synthetic test harnesses whose `cfg(test)` code is
-# otherwise missed by Clippy's normal example compilation. The manual scripts
-# under `thd75/probes/` are deliberately not Cargo targets: many of their test
-# functions write real radios, so the automatic gate only source-audits them.
-# Doctests are not run by nextest and get their own pass below.
-#
-# The default pass runs no features, so any test target behind
-# `required-features` is skipped and must be run explicitly here. This
-# is NOT `--all-features` (as the clippy pass is): enabling every
-# feature would turn on `dstar-gateway/hardware-tests`, whose test
-# opens live reflectors, and `examples-network`. Each test-gating
-# feature is run on its own crate instead. thd75-repl's `testing`
-# feature gates the `script_integration` suite. mbelib-rs's
-# kenwood-tables feature implies encoder, so encoder-only still needs
-# its own run. Its wave-enhance tests are already selected by the
-# workspace pass because sextant enables that feature.
-if [ -z "$PKG" ] || [ "$PKG" = "thd75-repl" ]; then
+# nextest runs the tests of all test programs side by side, `cargo test` one
+# program after the other. `--all-targets` includes the tests in examples. The
+# files in `thd75/probes/` are no Cargo targets, because many of them write to a
+# radio: only the audit of unsafe code reads them.
+for features in ${FEATURE_SETS[@]+"${FEATURE_SETS[@]}"}; do
+    read -r -a words <<<"$features"
     run "${TEST_ENV[@]}" CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
-        cargo nextest run -p thd75-repl --features testing --all-targets
-fi
-if [ "$TRANSPORT_MATRIX" -eq 1 ]; then
-    run "${TEST_ENV[@]}" CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
-        cargo nextest run -p kenwood-transport --no-default-features --all-targets
-fi
-if [ "$MMDVM_MATRIX" -eq 1 ]; then
-    run "${TEST_ENV[@]}" CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
-        cargo nextest run -p mmdvm --no-default-features --all-targets
-    for mmdvm_features in runtime probe dstar; do
-        run "${TEST_ENV[@]}" CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
-            cargo nextest run -p mmdvm --no-default-features --features "$mmdvm_features" --all-targets
-    done
-fi
-if [ "$THD75_MATRIX" -eq 1 ]; then
-    run "${TEST_ENV[@]}" CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
-        cargo nextest run -p kenwood-thd75 --no-default-features --all-targets
-fi
-if [ "$MBELIB_MATRIX" -eq 1 ]; then
-    run "${TEST_ENV[@]}" CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
-        cargo nextest run -p mbelib-rs --features encoder --all-targets
-    run "${TEST_ENV[@]}" CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
-        cargo nextest run -p mbelib-rs --features kenwood-tables --all-targets
-fi
-if [ "$DSTAR_BLOCKING_MATRIX" -eq 1 ]; then
-    run "${TEST_ENV[@]}" CARGO_TARGET_DIR="$TEST_TARGET_DIR" \
-        cargo nextest run -p dstar-gateway --features blocking --all-targets
-fi
+        cargo nextest run "${words[@]}" --all-targets
+done
 
 if [ "$PARALLEL_DOCS" -eq 1 ]; then
-    join_doc_group
+    join_group docs
 else
-    run_inline "cargo doc ${SCOPE[*]} (default, all libraries and binaries)" \
-        doc_default
-    run_inline "cargo doc ${SCOPE[*]} --all-features (all libraries and binaries)" \
-        doc_all_features
+    run_named "cargo doc ${SCOPE[*]}" doc default
+    run_named "cargo doc ${SCOPE[*]} --all-features" doc all-features --all-features
 fi
 
-# Doctests. Cargo/rustdoc cannot cache their merged test executables,
-# and one workspace command runs packages serially. Cargo also has no
-# doctest partition flag.
-#
-# On POSIX-native hosts, every shard still selects `--workspace`,
-# preserving the original command's exact cross-package feature
-# unification and automatic new-member coverage. A transparent RUSTDOC
-# wrapper hashes `--crate-name` and executes each `--test` unit in
-# exactly one shard. Distinct persistent target directories remove
-# Cargo's build lock and retain each shard's dependency cache between
-# lint runs.
+# ---------- doctests ----------
+# nextest does not run doctests. `cargo test --doc` compiles them anew each time
+# and takes one package after the other, so the workspace is divided: each part
+# starts `cargo test --doc --workspace` with a `rustdoc` that skips the crates of
+# the other parts. All parts see the whole workspace, so its features are the
+# same in each, and a new member needs no change here.
+
+# Run doctests: `doc_tests FOLDER [ARGUMENT...]`. For a package without a library,
+# such as sextant, Cargo ends with "no library targets found"; that alone is no
+# failure.
+doc_tests() {
+    local folder="$1"
+    shift
+    local out
+    if out=$(env CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 \
+        cargo test --doc "$@" --target-dir "target/doctest-gate/$folder" 2>&1); then
+        printf '%s\n' "$out"
+        return 0
+    fi
+    printf '%s\n' "$out"
+    if [[ "$out" == *"no library targets found"* ]]; then
+        echo "(this package has no library, so it has no doctests)"
+        return 0
+    fi
+    return 1
+}
+
+# One part: its share of the workspace, then its share of the feature sets.
 doctest_shard() {
     local shard_idx="$1"
     local shard_count="$2"
     local shard_jobs="$3"
-    local target_dir="target/doctest-gate/shard-$shard_idx"
+    local folder="shard-$shard_idx"
     local shard_failed=0
+    local i
+    local words=()
 
-    env \
-        CARGO_PROFILE_TEST_DEBUG=0 \
-        CARGO_PROFILE_DEV_DEBUG=0 \
-        RUSTDOC="$PWD/.config/doctest-shard-rustdoc.sh" \
+    RUSTDOC="$PWD/.config/doctest-shard-rustdoc.sh" \
         KENWOOD_REAL_RUSTDOC="$DOCTEST_REAL_RUSTDOC" \
         KENWOOD_DOCTEST_SHARD_INDEX="$shard_idx" \
         KENWOOD_DOCTEST_SHARD_COUNT="$shard_count" \
-        cargo test --doc --workspace --jobs "$shard_jobs" \
-        --target-dir "$target_dir" || shard_failed=1
+        doc_tests "$folder" --workspace --jobs "$shard_jobs" || shard_failed=1
 
-    # Keep the two mbelib feature combinations from the original gate.
-    # They follow shards 0 and 1, so they add no extra concurrent lane.
-    if [ "$MBELIB_MATRIX" -eq 1 ] && [ "$shard_idx" -eq 0 ]; then
-        env CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 \
-        cargo test --doc -p mbelib-rs --features encoder \
-            --jobs "$shard_jobs" --target-dir "$target_dir" || shard_failed=1
-    fi
-    if [ "$MBELIB_MATRIX" -eq 1 ] && \
-        { [ "$shard_idx" -eq 1 ] || \
-          { [ "$shard_count" -eq 1 ] && [ "$shard_idx" -eq 0 ]; }; }; then
-        env CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 \
-        cargo test --doc -p mbelib-rs --features kenwood-tables \
-            --jobs "$shard_jobs" --target-dir "$target_dir" || shard_failed=1
-    fi
+    for ((i = shard_idx; i < ${#FEATURE_SETS[@]}; i += shard_count)); do
+        read -r -a words <<<"${FEATURE_SETS[$i]}"
+        doc_tests "$folder" "${words[@]}" --jobs "$shard_jobs" || shard_failed=1
+    done
 
     return "$shard_failed"
 }
 
-# An unsharded run uses a persistent scoped doctest directory. A scoped
-# package has nothing to partition; this is also the compatibility path
-# for native Windows Cargo.
-#
-# `cargo test --doc -p <bin-only-pkg>` hard-errors ("no library
-# targets found") instead of no-opping, which would break the -p edit
-# loop on bin-only crates (sextant). Tolerate exactly that error and
-# report the skip; anything else is a real failure.
-doc_tests_unsharded() {
-    local out
-    if out=$(env CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 \
-        cargo test --doc "${SCOPE[@]}" \
-        --target-dir target/doctest-gate/scoped 2>&1); then
-        printf '%s\n' "$out"
-        return 0
-    fi
-    if printf '%s' "$out" | grep -q 'no library targets found'; then
-        printf '%s\n' "$out"
-        echo "(bin-only package: no lib target, so doctests are skipped)"
-        return 0
-    fi
-    printf '%s\n' "$out"
-    return 1
-}
-
 run_unsharded_doctests() {
-    run_inline "cargo test --doc ${SCOPE[*]}" doc_tests_unsharded
-    if [ "$MBELIB_MATRIX" -eq 1 ]; then
-        run "${TEST_ENV[@]}" cargo test --doc -p mbelib-rs \
-            --features encoder --target-dir target/doctest-gate/scoped
-        run "${TEST_ENV[@]}" cargo test --doc -p mbelib-rs \
-            --features kenwood-tables --target-dir target/doctest-gate/scoped
-    fi
-    if [ "$DSTAR_BLOCKING_MATRIX" -eq 1 ]; then
-        run "${TEST_ENV[@]}" cargo test --doc -p dstar-gateway \
-            --features blocking --target-dir target/doctest-gate/scoped
-    fi
+    local features
+    local words=()
+    run_named "cargo test --doc ${SCOPE[*]}" doc_tests scoped "${SCOPE[@]}"
+    for features in ${FEATURE_SETS[@]+"${FEATURE_SETS[@]}"}; do
+        read -r -a words <<<"$features"
+        run_named "cargo test --doc $features" doc_tests scoped "${words[@]}"
+    done
 }
 
-# Native Windows Cargo cannot execute a shebang-only RUSTDOC wrapper,
-# even when lint.sh itself is running under Git Bash. Keep the exact
-# original serial commands there. A single requested/available shard
-# also uses this path because partitioning would add no concurrency.
-DOCTEST_SHARDING_SUPPORTED=1
+# Cargo for Windows cannot start the `rustdoc` that divides the workspace, which
+# is a shell script, also not in Git Bash.
 case "$HOST_KERNEL" in
-    CYGWIN*|MINGW*|MSYS*) DOCTEST_SHARDING_SUPPORTED=0 ;;
+    CYGWIN*|MINGW*|MSYS*) DOCTEST_SHARDS=1 ;;
 esac
+if [ "$DOCTEST_SHARDS" -gt "$TOTAL_JOBS" ]; then
+    DOCTEST_SHARDS=$TOTAL_JOBS
+fi
 
-if [ -n "$PKG" ] || [ "$DOCTEST_SHARDING_SUPPORTED" -eq 0 ]; then
+if [ -n "$PKG" ] || [ "$DOCTEST_SHARDS" -eq 1 ]; then
     run_unsharded_doctests
 else
-    REQUESTED_DOCTEST_SHARDS=${LINT_DOCTEST_JOBS:-4}
-    if ! printf '%s' "$REQUESTED_DOCTEST_SHARDS" | grep -Eq '^[1-8]$'; then
-        echo "LINT_DOCTEST_JOBS must be an integer from 1 to 8" >&2
-        failed=1
-    else
-        DOCTEST_SHARDS=$REQUESTED_DOCTEST_SHARDS
-        if [ "$DOCTEST_SHARDS" -gt "$TOTAL_JOBS" ]; then
-            DOCTEST_SHARDS=$TOTAL_JOBS
-        fi
-
-        if [ "$DOCTEST_SHARDS" -eq 1 ]; then
-            run_unsharded_doctests
-        else
-            if [ -n "${RUSTDOC:-}" ]; then
-                DOCTEST_REAL_RUSTDOC=$RUSTDOC
-            else
-                DOCTEST_REAL_RUSTDOC=$(command -v rustdoc)
-            fi
-            DOCTEST_CARGO_JOBS=$((TOTAL_JOBS / DOCTEST_SHARDS))
-            shard=0
-            while [ "$shard" -lt "$DOCTEST_SHARDS" ]; do
-                start_bg doctest \
-                    "cargo test --doc workspace shard $((shard + 1))/$DOCTEST_SHARDS" \
-                    doctest_shard "$shard" "$DOCTEST_SHARDS" "$DOCTEST_CARGO_JOBS"
-                shard=$((shard + 1))
-            done
-            join_doctest_group
-            if [ "$DSTAR_BLOCKING_MATRIX" -eq 1 ]; then
-                run "${TEST_ENV[@]}" cargo test --doc -p dstar-gateway \
-                    --features blocking \
-                    --target-dir target/doctest-gate/dstar-blocking
-            fi
-        fi
-    fi
+    DOCTEST_REAL_RUSTDOC=${RUSTDOC:-$(command -v rustdoc)}
+    for ((shard = 0; shard < DOCTEST_SHARDS; shard++)); do
+        start_bg doctest \
+            "cargo test --doc --workspace, part $((shard + 1)) of $DOCTEST_SHARDS" \
+            doctest_shard "$shard" "$DOCTEST_SHARDS" "$((TOTAL_JOBS / DOCTEST_SHARDS))"
+    done
+    join_group doctest
 fi
 
-# The native lanes started before Clippy and have overlapped the entire Rust
-# gate. Collect them only after doctests so first-time Apple cross-compiles do
-# not delay unrelated Rust diagnostics.
-if [ "$NATIVE_ACTIVE" -eq 1 ]; then
-    join_native_group
-fi
-
-# ---------- join background statics ----------
-# mdbook / fmt-check / audit / deny / machete / shellcheck / taplo ran
-# concurrently with the cargo chain; collect their verdicts.
-join_static_group
+# The jobs that were started before Clippy: they are printed last, so that a slow
+# Xcode build does not hold back the results of the Rust code.
+join_group native
+join_group static
 
 # ---------- summary ----------
 echo

@@ -30,6 +30,7 @@ jobs:
             echo "PR touches Rust code in dstar-gateway-core, dstar-gateway, or dstar-gateway-server"
             echo "but does not update dstar-gateway/CHANGELOG.md."
             echo ""
-            echo "Add an entry under [Unreleased] describing the change."
+            echo "Say there what changes for a program that uses the crates,"
+            echo "under a heading with the date. The newest date stands first."
             exit 1
           fi

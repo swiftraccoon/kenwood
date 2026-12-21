@@ -75,9 +75,17 @@ cargo test -p <package> --doc                            # doctests; nextest nev
 
 - Shared crates (`kenwood-transport`, `kenwood-schema`, `mmdvm`) are imported canonically; model crates never re-export their types and there are no compatibility adapters.
 - The two MCP live-session engines (TH-D75 and TM-D750) stay separate: framing, retry, entry/exit timing and recovery differ. Do not merge them.
-- The two model libraries share many type names, but the types diverged by design (different `Frequency` domains, tone tables in f64 Hz vs u16 decihertz, field-parser semantics, per-crate `ProtocolError`); only the standard `DCS_CODES` array is byte-identical. Do not fold them into a shared CAT crate; the shared layer is `kenwood-schema`, `kenwood-transport` and `mmdvm`.
+- Keep the two CAT libraries separate. Their `Frequency` domains, field parsers
+  and `ProtocolError` types differ. Both use the `CTCSS_DECIHERTZ` and
+  `DCS_CODES` tables in `kenwood-schema`.
 - `kenwood-tmd750` and `tmd750-repl` never depend on `kenwood-thd75`; seam tests in both crates enforce it.
-- The packet-radio crates form a strict DAG: `aprs-is` depends on `aprs`; `aprs` depends on `ax25-codec` and `kiss-tnc`; those two are leaf crates with no workspace path dependencies. `kiss-tnc`, `ax25-codec` and `aprs` are sans-io and never read the clock; `aprs-is` is the tokio shell and the clock source.
+- Keep the packet-radio dependency graph acyclic. `ax25-codec`, `kiss-tnc` and
+  `nmea-codec` have no workspace dependencies. They and `aprs` perform no I/O
+  and never read the clock.
+- `aprs` and `aprs-is` each use `ax25-codec` and `nmea-codec`. Keep KISS
+  framing in `kiss-tnc` and modem I/O in `kiss-link`. The Tokio client
+  `aprs-is` owns the TCP connection and its clock. `aprs-station` combines
+  the packet port with APRS and gateway rules.
 - `dstar-gateway-core`, `mmdvm-core` and `dmr-rewind-core` are sans-io and never read the clock; their tokio shells `dstar-gateway`, `mmdvm` and `dmr-rewind` own the I/O and the clock.
 - `unsafe_code = "forbid"` is workspace-wide. Hand-written unsafe is confined to `kenwood-transport/src/bluetooth.rs` and `thd75/src/screen/vision.rs`; `lodestar-core` and `azimuth-core` omit the Cargo lint only for generated UniFFI scaffolding. `lint.sh` audits this exact path list.
 - New dependencies need large community support and many active maintainers.
@@ -100,9 +108,9 @@ cargo test -p <package> --doc                            # doctests; nextest nev
 - Scratch source snapshots use a separate Cargo target directory; their path-dependency metadata must not replace the main gate cache.
 - `gh run list --commit <sha>` returns nothing here; list unfiltered with `--json headSha` and filter. A scratch `git worktree` with CRLF-converted files stands in for the Windows runner.
 - nextest flags tests `slow` when the first run after a source change includes the rebuild; rerun before diagnosing.
-- Platform CI runs per-crate `cargo test` with a `working-directory` per crate so each crate compiles with only its own features; there are no separate `cargo check` steps. Docs publishing runs on macOS so native transport API pages exist; the publisher keeps implicit library-over-binary target selection. A successful local render is not a Pages deployment.
+- The Ubuntu, Fedora, macOS and Windows jobs run `workspace-policy ci`: it lints and tests each package by itself, with its default features and with each feature set that `.config/rust-policy.toml` lists for it. `lint.sh` and `ci-local.sh` take their feature sets from the same list. Docs publishing runs on macOS so native transport API pages exist. The publisher keeps implicit library-over-binary target selection. A local render checks the generated pages. Deployment runs on pushes to main.
 - KI4LAX spec comparisons in `thd75/tests/spec_audit.rs` are `#[ignore]`; run them with `THD75_KI4LAX_SPEC=/absolute/path.json cargo test -p kenwood-thd75 --test spec_audit -- --ignored`.
-- `lint.sh` requires `cargo-audit`, `cargo-deny`, `cargo-machete`, `shellcheck`, `taplo` and `mdbook`; a missing tool fails the gate.
+- `lint.sh` requires `cargo-audit`, `cargo-deny`, `cargo-machete`, `cargo-nextest`, `shellcheck`, `taplo` and `mdbook`. The full gate and both TM-D750 emulator gates build the bundled Unicorn engine unless `pkg-config` finds Unicorn 2 or later. The bundled build needs CMake and a native C/C++ toolchain. Use Make or Ninja on Unix and Ninja for MSVC. AArch64 and x86-64 GNU/Linux builds also need `libatomic`.
 - Windows: D-STAR fixtures that touch directory durability go through the explicit durability seam, never a Unix directory open plus sync.
 - `ci-local.sh` runs Ubuntu and Fedora on k8s pods; its macOS step is commented out, so `./lint.sh` covers macOS. Its source snapshot includes the ignored `Cargo.lock`; the pods check that resolved graph, while GitHub CI resolves a fresh one. The script deletes stale pods before starting and reports kubectl errors. macOS `ar` warnings starting `warning: kenwood-thd75@` are harmless. zsh: `$pipestatus` is lowercase and unquoted variables do not word-split (use `xargs` or `${=var}`).
 - `ci-local.sh` catches Linux-only `dead_code` the macOS `lint.sh` cannot: an item used only under `#[cfg(any(target_os = "macos", test))]` is dead in a Linux non-test build and fails `-D warnings`. Gate such helpers with the same `cfg`.
@@ -125,10 +133,15 @@ cargo test -p <package> --doc                            # doctests; nextest nev
 
 ## Documentation gates
 
+- The `tmd750-fw` and `tmd750-emu` libraries doctest their READMEs. The
+  `tmd750-fw-cli` and `tmd750-emu-cli` binary targets parse the README
+  commands in unit tests and exercise behavior in integration tests.
+  Include `tmd750-emu-cli/unicorn` when publishing the workspace docs so
+  the optional emulator API is visible.
 - `cargo doc` resolves intra-doc links only on items it renders, so `lint.sh` runs `--document-private-items`.
 - Removing a `use` can break an intra-doc link that resolved through it; clippy still passes. Link by full path instead.
 - Implicit `cargo doc` selection prefers a library over its same-name binary (`thd75-repl` is the trap); the full gate selects `--lib --bins`. Do not add `--lib` to a bin-only package such as `sextant`.
-- `cargo test --doc` never sees ```` ```text ```` or ```` ```ignore ```` fences, binary crates, or README prose. `thd75`, `thd75-repl`, `tmd750`, `kenwood-transport`, `kenwood-schema`, `ax25-codec`, `kiss-tnc`, `aprs`, `aprs-is`, `mmdvm-core`, `mmdvm`, `dmr-rewind-core`, `dmr-rewind`, `if-dsp`, `mbelib-rs`, `dstar-gateway-core`, `dstar-gateway`, `mcp-d75-extract`, `thd75-listen`, `pulsar`, `lodestar-core` and `azimuth-core` include their README through `#![doc = include_str!]`, so README identifiers need backticks (`clippy::doc_markdown`), a fence that opens a port is ```` ```rust,no_run ````, and relative links must be absolute GitHub URLs. Those READMEs are the published API front pages.
+- Every README included through `#![doc = include_str!]` is a published API front page. Put identifiers in backticks (`clippy::doc_markdown`), use absolute GitHub URLs for repository links and mark Rust examples that open ports with `rust,no_run`. `cargo test --doc` skips binary crates, prose and fences marked `text` or `ignore`.
 - The only mdBook is `dstar-gateway/book`; its `book.toml` sets `create-missing = false`. mdbook does not validate inline `[text](page.md)` links; check them by hand when deleting a page.
 - Generated registries (`thd75/src/memory/menu_fields.rs`, `tmd750/src/memory/menu_fields.rs`) and manifests are never hand-edited; change the generator templates in `mcp-d75-extract/src/rustgen.rs`, regenerate, and keep the untouched artifacts SHA-identical.
 

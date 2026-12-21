@@ -19,8 +19,15 @@ the LLVM shared library required by `rust-objcopy` when toolchain binaries run
 directly from that PATH. Add it to an existing installation with
 `rustup component add llvm-tools-preview --toolchain 1.99.1`.
 
-Install the gate's required tools before running it: `cargo-nextest`,
-`cargo-audit`, `cargo-deny`, `cargo-machete`, `shellcheck`, `taplo` and `mdbook`.
+Install `cargo-nextest`, `cargo-audit`, `cargo-deny`, `cargo-machete`,
+`shellcheck`, `taplo` and `mdbook` before running the gate.
+The gate tests `tmd750-emu` and `tmd750-emu-cli` with their default features
+and with `unicorn`. If `pkg-config` finds Unicorn 2 or later, the bindings link
+the static system library. Otherwise the build compiles the bundled engine
+with CMake and a native C/C++ toolchain. Install Make or Ninja for Unix
+builds and Ninja for MSVC. AArch64 and x86-64 GNU/Linux builds also need
+GCC's `libatomic`.
+
 On macOS, the full gate also needs Xcode and XcodeGen for native application
 builds and tests. Run commands from the workspace root unless a crate requires
 its own working directory.

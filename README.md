@@ -12,111 +12,167 @@
 [![Security](https://img.shields.io/github/actions/workflow/status/swiftraccoon/kenwood/security.yml?label=Security&logo=githubactions)](https://github.com/swiftraccoon/kenwood/actions/workflows/security.yml)
 [![codecov](https://codecov.io/gh/swiftraccoon/kenwood/graph/badge.svg?token=TVW1UKPRMW)](https://codecov.io/gh/swiftraccoon/kenwood)
 
-Rust workspace for Kenwood amateur-radio transceivers: core TH-D75 library, TUI, accessible REPL, plus generic packet-radio, D-STAR reflector, DMR network, and MMDVM protocol stacks usable independently of any specific radio.
+Control a Kenwood TH-D75 or TM-D750 from Rust or a terminal. The TH-D75 also
+has apps for macOS and iPadOS. Without a radio you can decode packets and GPS
+logs, listen to D-STAR reflectors or record DMR calls from BrandMeister.
 
-> **Hardware risk.** This code talks to real radios over CAT, MCP, KISS, and MMDVM. Incorrect memory writes can corrupt radio configuration. Do not use this on a radio you are not prepared to factory-reset or send in for service. No warranty; see [LICENSE](LICENSE).
+> **Hardware risk.** This code changes the settings and memory of real radios.
+> Do not use it on a radio that you are not prepared to reset or to send in for
+> service. No warranty; see [LICENSE](LICENSE).
 
-> **API instability.** Every crate in this workspace is pre-1.0 and pre-release. Public APIs change without notice, often within a single commit. Nothing here is published to crates.io. Pin to a specific git SHA if you need a stable build. `Cargo.lock` is gitignored.
+> **No stable API.** Everything here is experimental and changes without notice.
+> Nothing is on crates.io: name a commit when you depend on a crate.
 
+## Quick start
+
+Install [Rust](https://rustup.rs), connect the radio by USB and turn it on.
+After cloning the repository, choose the command for your radio.
+
+```sh
+git clone https://github.com/swiftraccoon/kenwood
+cd kenwood
+cargo run -p tmd750-repl -- status   # TM-D750: what the radio is doing
+cargo run -p tmd750-repl             # TM-D750: control by typed commands
+cargo run -p thd75-repl              # TH-D75: control by typed commands
+cargo run -p thd75-tui               # TH-D75: full screen
+```
+
+Type `help` at either command prompt or press `?` in the full-screen program.
+For a first Rust program, see the [TM-D750](tmd750/README.md) or
+[TH-D75](thd75/README.md) quick start. Browse the
+[API documentation for all crates](https://swiftraccoon.github.io/kenwood/).
 
 ## Radios
 
-| Radio | Core | TUI | REPL | Status |
-|-------|------|-----|------|--------|
-| TH-D75A/E | [`thd75/`](thd75/) | [`thd75-tui/`](thd75-tui/) | [`thd75-repl/`](thd75-repl/) | experimental |
-| TM-D750 | [`tmd750/`](tmd750/) | Planned | [`tmd750-repl/`](tmd750-repl/) | experimental; USB CAT/MCP and Bluetooth Terminal startup exercised on firmware 1.02 / K,2,1 |
+| | TH-D75 | TM-D750 |
+| --- | --- | --- |
+| Control the radio from Rust | [`kenwood-thd75`](thd75/) | [`kenwood-tmd750`](tmd750/) |
+| Type commands or use a screen reader | [`thd75-repl`](thd75-repl/) | [`tmd750-repl`](tmd750-repl/) |
+| Use a full-screen terminal | [`thd75-tui`](thd75-tui/) | |
+| Firmware accepted for memory writes | `1.03`, `1.03.000` or patched `1.03.AZM` | `1.02`, radio type `K,2,1` |
 
-## Crates
+The [TH-D75 hardware checks](thd75/HARDWARE.md) cover the TH-D75A. The
+TH-D75E has different transmit ranges and remains untested.
 
-Every crate in this workspace is `experimental`: may not compile on
-all platforms, under heavy change, public API and wire formats can
-break between any two commits. Do not depend on anything here
-expecting stability.
+### TH-D75 apps for macOS and iPadOS
 
-| Crate | Purpose | Stability |
-|-------|---------|-----------|
-| [`kenwood-schema/`](kenwood-schema/) | Model-neutral field codecs, finite value domains, and atomic masked-byte planning; no radio I/O or memory-layout policy | experimental |
-| [`kenwood-transport/`](kenwood-transport/) | Model-neutral async byte I/O, strict mocks, explicit serial options, and a bounded Tokio stream adapter; no radio-model or TH-D75 helper dependency | experimental |
-| [`thd75/`](thd75/) | TH-D75 library: CAT, MCP programming, SD-card parsing, transports, high-level `AprsClient` | experimental |
-| [`thd75-tui/`](thd75-tui/) | Terminal UI for the TH-D75 | experimental |
-| [`thd75-repl/`](thd75-repl/) | Screen-reader-friendly REPL (CAT, APRS, D-STAR gateway) | experimental |
-| [`thd75-listen/`](thd75-listen/) | Accessible SSB/CW/AM listener pipeline for the TH-D75's IF-over-USB-audio stream; its executable cannot currently start a session because mandatory initial tuning hits the fail-closed FO write quarantine | experimental |
-| [`if-dsp/`](if-dsp/) | Sans-io DSP for a 12 kHz low-IF stream: channelizer, USB/LSB/CW/AM demodulation, AGC | experimental |
-| [`mcp-d75-extract/`](mcp-d75-extract/) | Extracts the TH-D75 and TM-D750 MCP memory-map manifests (plus both Rust field registries) from the official programming software and diffs them across firmware releases | experimental |
-| [`tmd750/`](tmd750/) | TM-D750 library: CAT identity, MCP region programming with read-back verification, manifest-driven menu fields per Programmable-Memory slot, `.d750` files | experimental |
-| [`tmd750-repl/`](tmd750-repl/) | Screen-reader-friendly TM-D750 REPL with USB/native Bluetooth CAT, guarded MCP settings, and automatic Bluetooth D-STAR startup with independent USB restoration | experimental |
-| [`kiss-tnc/`](kiss-tnc/) | KISS TNC wire framing (`no_std` + `alloc`, sans-io) | experimental |
-| [`ax25-codec/`](ax25-codec/) | AX.25 v2.2 frame codec (`no_std` + `alloc`, sans-io) | experimental |
-| [`aprs/`](aprs/) | APRS parser, digipeater, SmartBeaconing, messaging, station list (std, sans-io) | experimental |
-| [`aprs-is/`](aprs-is/) | APRS-IS TCP client (tokio) | experimental |
-| [`dstar-gateway-core/`](dstar-gateway-core/) | DPlus / DExtra / DCS reflector codecs + typestate client and server sessions (no I/O) | experimental |
-| [`dstar-gateway/`](dstar-gateway/) | Tokio async shell over `dstar-gateway-core` with auth and host-file fetcher | experimental |
-| [`dstar-gateway-server/`](dstar-gateway-server/) | Multi-client D-STAR reflector server with cross-protocol forwarding; ships a `polaris` binary as a standalone local DExtra test reflector | experimental |
-| [`dmr-rewind-core/`](dmr-rewind-core/) | Sans-io codec and authentication primitives for BrandMeister Open DMR Terminal | experimental |
-| [`dmr-rewind/`](dmr-rewind/) | Receive-only Tokio client for self-service BrandMeister Open DMR Terminal subscriptions | experimental |
-| [`pulsar/`](pulsar/) | Software-only DMR recorder: archives BrandMeister AMBE+2 bursts and per-call metadata | experimental |
-| [`mmdvm-core/`](mmdvm-core/) | Sans-io MMDVM modem protocol codec | experimental |
-| [`mmdvm/`](mmdvm/) | Async MMDVM shell, bounded protocol probe, and shared D-STAR voice runtime | experimental |
-| [`mbelib-rs/`](mbelib-rs/) | AMBE 3600×2400 voice codec (decoder default; encoder behind `--features encoder`) | experimental |
-| [`sextant/`](sextant/) | GUI D-STAR reflector client; exercises the laptop-only encode/decode pipeline against a local `polaris` reflector | experimental |
-| [`stargazer/`](stargazer/) | D-STAR reflector recorder and activity survey: listen-only multi-target capture to raw AMBE, WAV, and metadata | experimental |
-| [`lodestar-core/`](lodestar-core/) | UniFFI Rust core for the Lodestar macOS/iPadOS app | experimental |
-| [`azimuth-core/`](azimuth-core/) | UniFFI Rust core for Azimuth: authenticated automation, stale-safe MCP settings, host-owned APRS/KISS, and physical IF-DSP | experimental |
+| App | What it does | Rust library |
+| --- | --- | --- |
+| [Azimuth](azimuth/) | Manages memories, settings and APRS. With firmware `1.03.AZM` it also shows the radio's screen and sends key presses. | [`azimuth-core`](azimuth-core/) |
+| [Lodestar](lodestar/) | Plays calls from D-STAR reflectors without a radio or relays voice in both directions with a TH-D75. | [`lodestar-core`](lodestar-core/) |
 
-## App
+### TM-D750 firmware and emulation
 
-| App | Platform | Source | Status |
-|-----|----------|--------|--------|
-| Lodestar | iPadOS, macOS | [`lodestar/`](lodestar/) (Xcode) + [`lodestar-core/`](lodestar-core/) (Rust via UniFFI) | experimental |
-| Azimuth | M-series iPadOS, macOS | [`azimuth/`](azimuth/) (Xcode) + [`azimuth-core/`](azimuth-core/) (Rust via UniFFI) | experimental |
+| Crate | What it does |
+| --- | --- |
+| [`tmd750-fw`](tmd750-fw/) | Reads firmware releases, verifies images and compares filesystems |
+| [`tmd750-fw-cli`](tmd750-fw-cli/) | Inspects firmware files and extracts components from the command line |
+| [`tmd750-panel`](tmd750-panel/) | Parses commands and configuration files for the Linux operation panel |
+| [`tmd750-emu`](tmd750-emu/) | Runs main-unit firmware on an emulated radio with the `unicorn` feature |
+| [`tmd750-emu-cli`](tmd750-emu-cli/) | Sends commands to the emulated radio and prepares or runs panel programs in QEMU |
 
-Lodestar is a SwiftUI D-STAR gateway app for DPlus / DExtra / DCS reflectors. The macOS build bridges a TH-D75 over native `IOBluetooth` RFCOMM; the iPadOS build drives the radio directly over USB-C through an embedded DriverKit extension on M-series iPads, and keeps relaying while backgrounded. Both also work reflector-only with no radio (TX/RX over IP). iPhone is not supported. Build via XcodeGen: `(cd lodestar && xcodegen generate && open Lodestar.xcodeproj)`.
+### Libraries and tools for both radios
 
-Azimuth is a native iPadOS and macOS app for the TH-D75: a control center and field guide that puts the radio's own screen and keys on your tablet or Mac and adds the views the radio's small display cannot offer. It has six workspaces:
+| Crate | What it does |
+| --- | --- |
+| [`kenwood-transport`](kenwood-transport/) | Provides serial, Bluetooth and scripted test connections |
+| [`kenwood-schema`](kenwood-schema/) | Encodes and decodes memory fields and looks up CTCSS tones and DCS codes by index |
+| [`kenwood-card`](kenwood-card/) | Reads and writes microSD card formats, including repeater lists and screen captures |
+| [`mcp-d75-extract`](mcp-d75-extract/) | Generates menu schemas and Rust field tables from Kenwood's programming software |
 
-- **Radio**: the radio's live color display, mirrored on screen, with all 25 front-panel keys as on-screen controls. Every key press is authenticated and followed by a fresh screen capture, so what you see is what the radio shows.
-- **APRS**: live packet activity from the radio's built-in TNC (decoded and raw), heard stations on a map, counters, and one-tap message or position transmissions that always ask for confirmation first.
-- **IF-DSP**: a spectrum and waterfall view of what Band B is receiving, with USB, LSB, CW, and AM demodulation, signal levels, and loss diagnostics. Retuning happens in small steps that are each read back and verified.
-- **Settings**: the complete catalog of the radio's 400 settings with their live values, and the menu numbers the radio uses for them.
-- **Assistant**: describe a change in plain language; Azimuth proposes the exact settings edits, writes nothing until you approve, and verifies every write against the radio afterwards.
-- **Learn**: a capability center explaining what the radio can do and how Azimuth reaches each feature.
+## Packet radio and GPS
 
-Connections: USB-C on M-series iPads (through an embedded DriverKit extension), USB or a paired Bluetooth radio on a Mac. Azimuth proves it is talking to the intended radio before it will control it, keeps one control link active at a time, and never guesses which attached device is the radio. Reading the full settings snapshot is a separate, explicit step, because the radio restarts when it leaves programming mode; Azimuth reconnects automatically afterwards. When a capture first needs the radio's digital-gateway mode (Menu 650) switched off, Azimuth explains the steps and asks before doing anything; declining leaves the radio untouched, and on iPad, where it cannot perform those steps itself, it explains the manual recovery instead.
+| Crate | What it does |
+| --- | --- |
+| [`ax25-codec`](ax25-codec/) | Reads and writes AX.25 packets as bytes or text (`no_std` with `alloc`) |
+| [`kiss-tnc`](kiss-tnc/) | Encodes and decodes KISS frames (`no_std` with `alloc`) |
+| [`kiss-link`](kiss-link/) | Sends and receives AX.25 packets through a KISS modem with Tokio |
+| [`nmea-codec`](nmea-codec/) | Parses GPS sentences and tracks and calculates distance and bearing |
+| [`aprs`](aprs/) | Reads and builds APRS packets and D-PRS sentences, tracks stations and schedules messages and beacons |
+| [`aprs-is`](aprs-is/) | Connects to APRS-IS servers over TCP |
+| [`aprs-station`](aprs-station/) | Runs a station over a packet port and provides digipeater and Internet gateway rules |
 
-For developers: build the Rust core with `./azimuth-core/scripts/build-xcframework.sh`, then generate the Xcode project with `(cd azimuth && xcodegen generate)`. Details live in [`azimuth/README.md`](azimuth/README.md) and [`azimuth-core/README.md`](azimuth-core/README.md).
+## Digital voice modems
+
+| Crate | What it does |
+| --- | --- |
+| [`mmdvm-core`](mmdvm-core/) | Encodes and decodes MMDVM frames and parses modem version and status replies |
+| [`mmdvm`](mmdvm/) | Runs a modem session with Tokio. The optional `dstar` feature adds D-STAR reception and transmission. |
+
+## Audio and signal processing
+
+| Crate | What it does |
+| --- | --- |
+| [`if-dsp`](if-dsp/) | Demodulates SSB, CW and AM from an intermediate frequency and computes spectra |
+| [`mbelib-rs`](mbelib-rs/) | Decodes D-STAR AMBE 3600×2400 voice frames, with optional encoding and audio enhancement |
+| [`thd75-listen`](thd75-listen/) | Receives SSB, CW and AM over TH-D75 USB audio and D-STAR voice over Bluetooth. Plays DPlus reflectors and D-STAR recordings without a radio. |
+
+## D-STAR reflectors
+
+| Crate | What it does |
+| --- | --- |
+| [`dstar-gateway-core`](dstar-gateway-core/) | Handles DPlus, DExtra and DCS packets, sessions and slow data without I/O |
+| [`dstar-gateway`](dstar-gateway/) | Connects to reflectors with Tokio or the optional `blocking` feature |
+| [`dstar-gateway-server`](dstar-gateway-server/) | Serves all three protocols and includes the `polaris` test reflector |
+| [`sextant`](sextant/) | Lets you listen and talk on a reflector from a desktop computer |
+| [`stargazer`](stargazer/) | Records calls and surveys reflector activity |
+
+## DMR over BrandMeister
+
+| Crate | What it does |
+| --- | --- |
+| [`dmr-rewind-core`](dmr-rewind-core/) | Encodes and decodes REWIND packets without I/O |
+| [`dmr-rewind`](dmr-rewind/) | Receives calls from a BrandMeister server with Tokio |
+| [`pulsar`](pulsar/) | Records talkgroup calls and private calls to selected DMR IDs |
+
+## Shared utilities and development tools
+
+| Crate | What it does |
+| --- | --- |
+| [`cli-console`](cli-console/) | Handles terminal output, log files, environment variables and exit codes |
+| [`durable-file`](durable-file/) | Creates, replaces and locks files |
+| [`recorder-core`](recorder-core/) | Shares archive formats, recording files and reconnect delays between Pulsar and Stargazer |
+| [`checked-newtype`](checked-newtype/) | Implements standard traits for validated values through macros |
+| [`workspace-policy`](workspace-policy/) | Checks the package list, lint settings, feature sets and documentation |
 
 ## Building
 
-Contributor workflow and required checks are in [CONTRIBUTING.md](CONTRIBUTING.md).
-The workspace adopts the Rust Style Guide, Rust API Guidelines and selected
-Google Rust rules through [RUST_STANDARDS.md](RUST_STANDARDS.md).
+`rust-toolchain.toml` selects Rust 1.99.1; the crates need 1.99 or later. On
+Linux the whole workspace also needs the headers of ALSA (`libasound2-dev` or
+`alsa-lib-devel`).
 
-```
+```sh
 cargo build --workspace
 cargo test --workspace
-./lint.sh       # unsafe audit, clippy --all-targets, nextest + doctests, docs, fmt, audit, deny, machete, shellcheck, taplo, mdbook
-./ci-local.sh   # Ubuntu and Fedora CI in k8s pods; lint.sh covers macOS
+./lint.sh                 # every check; `./lint.sh --help` explains them
 ```
 
-Rust 1.99 minimum, with builds and checks pinned to 1.99.1; edition 2024.
-Workspace-level lints enforce `unsafe_code = "forbid"`,
-`missing_docs = "deny"`, and Clippy `all`/`pedantic`/`nursery`/`cargo`. Six crates
-restate the lint tables, which Cargo replaces rather than merges:
-`kenwood-transport` permits its audited native Bluetooth helper, `thd75` permits
-its audited Vision OCR bridge, and `lodestar-core` and `azimuth-core` accommodate
-generated UniFFI scaffolding. `thd75-tui` and `thd75-repl` retain the unsafe ban
-while restating other lint settings. The local gate rejects unsafe syntax
-outside the audited source allowlist.
+[CONTRIBUTING.md](CONTRIBUTING.md) leads from a change to a commit, and
+[RUST_STANDARDS.md](RUST_STANDARDS.md) has the rules for code and documents.
 
 ## License
 
-GPL-2.0-or-later.
+GPL-2.0-or-later. Work of others:
 
-Derived works and attribution:
-
-- [`mmdvm/`](mmdvm/) and [`mmdvm-core/`](mmdvm-core/): portions derived from [MMDVMHost](https://github.com/g4klx/MMDVMHost) by Jonathan Naylor G4KLX (2015–2026, GPL-2.0-or-later).
-- [`dstar-gateway-core/`](dstar-gateway-core/) reflector codec constants and session-transition timing are derived from [ircDDBGateway](https://github.com/g4klx/ircDDBGateway) by Jonathan Naylor G4KLX (GPL-2.0-or-later) and [xlxd](https://github.com/LX3JL/xlxd) by LX3JL and contributors (GPL-2.0-or-later).
-- [`dmr-rewind-core/`](dmr-rewind-core/) independently implements the public BrandMeister REWIND wire format, cross-checked against BrandMeister's [go-brandmeister](https://github.com/BrandMeister/go-brandmeister), [DigestPlay](https://github.com/BrandMeister/DigestPlay), and [callrec](https://github.com/BrandMeister/callrec) interoperability references.
-- [`mbelib-rs/`](mbelib-rs/): Rust port of [mbelib](https://github.com/szechyjs/mbelib) and [DSD](https://github.com/szechyjs/dsd) by szechyjs (originally ISC-licensed; redistributed here under GPL-2.0-or-later per ISC's relicensing allowance). Relicensing pathway follows [mbelib-neo](https://github.com/arancormonk/mbelib-neo) by arancormonk.
-- [`aprs/`](aprs/) SmartBeaconing implementation: algorithm by Tony Arnerich KD7TA and Steve Bragg KA9MVA (HamHUD).
-- KISS protocol specification (Chepponis / Karn, 1987) and AX.25 v2.2 (TAPR, 1998) are referenced as public specifications, not derivations.
+- [`mmdvm`](mmdvm/) and [`mmdvm-core`](mmdvm-core/): parts come from
+  [MMDVMHost](https://github.com/g4klx/MMDVMHost) by Jonathan Naylor G4KLX
+  (2015–2026, GPL-2.0-or-later).
+- [`dstar-gateway-core`](dstar-gateway-core/): constants of the protocols and
+  times of the sessions come from
+  [ircDDBGateway](https://github.com/g4klx/ircDDBGateway) by Jonathan Naylor
+  G4KLX (GPL-2.0-or-later) and [xlxd](https://github.com/LX3JL/xlxd) by LX3JL
+  and contributors (GPL-3.0-or-later).
+- [`mbelib-rs`](mbelib-rs/): a port of
+  [mbelib](https://github.com/szechyjs/mbelib) and
+  [DSD](https://github.com/szechyjs/dsd) by szechyjs (ISC), passed on under the
+  GPL as in [mbelib-neo](https://github.com/arancormonk/mbelib-neo) by
+  arancormonk. The optional encoder has code of OP25 (GPL-3.0-or-later).
+- [`aprs`](aprs/): SmartBeaconing is an algorithm of Tony Arnerich KD7TA and
+  Steve Bragg KA9MVA (HamHUD).
+- [`dmr-rewind-core`](dmr-rewind-core/): written for this repository, and
+  compared with BrandMeister's
+  [go-brandmeister](https://github.com/BrandMeister/go-brandmeister),
+  [DigestPlay](https://github.com/BrandMeister/DigestPlay) and
+  [callrec](https://github.com/BrandMeister/callrec).
+- [`kiss-tnc`](kiss-tnc/) and [`ax25-codec`](ax25-codec/) follow the public
+  specifications of KISS (Chepponis and Karn, 1987) and AX.25 2.2 (TAPR, 1998).

@@ -22,7 +22,7 @@ jobs:
         with:
           components: clippy, rustfmt
       - name: Install native build requirements
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev shellcheck
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake libasound2-dev shellcheck
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest,cargo-audit,cargo-deny,cargo-machete,taplo-cli@0.10.0,mdbook

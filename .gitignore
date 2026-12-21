@@ -36,7 +36,9 @@ thd75_re/
 !README.md
 !/CONTRIBUTING.md
 !/RUST_STANDARDS.md
-!/thd75/AUTOMATION.md
+!/thd75/HARDWARE.md
+!/tmd750-repl/REPORTS.md
+!/tmd750/HARDWARE.md
 !azimuth/README.md
 !azimuth-core/README.md
 
@@ -48,19 +50,19 @@ thd75_re/
 !CLAUDE.md
 CLAUDE.local.md
 
-# dstar-gateway: public docs and ADRs are committed
+# dstar-gateway: its documents are committed
 !dstar-gateway/README.md
 !dstar-gateway/ARCHITECTURE.md
 !dstar-gateway/REFERENCES.md
 !dstar-gateway/CHANGELOG.md
-!dstar-gateway/adr/
-!dstar-gateway/adr/*.md
 !dstar-gateway/book/
 !dstar-gateway/book/book.toml
 !dstar-gateway/book/src/
 !dstar-gateway/book/src/**/*.md
 # but NOT the mdbook build output
 dstar-gateway/book/book/
+# Captured traffic has callsigns and addresses of other people.
+dstar-gateway/tests/conformance/corpus/*/
 
 # DMR REWIND protocol and recorder documentation
 !dmr-rewind-core/README.md
@@ -88,15 +90,20 @@ lodestar/DerivedData/
 /pulsar.toml
 # ML working set derived from recordings (never committed)
 /dataset/
-/lodestar/project-local.yml
+/lodestar/Signing.local.xcconfig
 
 # Azimuth build artifacts (xcframework, generated Swift, Xcode project)
 azimuth/AzimuthCore.xcframework/
 azimuth/Generated/
 azimuth/Azimuth.xcodeproj/
-azimuth/project-local.yml
+azimuth/Signing.local.xcconfig
 azimuth/build/
 azimuth/DerivedData/
 azimuth/.build/
 azimuth/.derived-*/
 azimuth/*.xcworkspace/
+
+# Local paths, firmware keys and masks
+.env
+.env.*
+!.env.example

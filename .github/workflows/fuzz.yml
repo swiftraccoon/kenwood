@@ -3,7 +3,10 @@ name: fuzz
 on:
   pull_request:
     paths:
+      - 'aprs/**'
       - 'dstar-gateway-core/**'
+      - 'kenwood-card/**'
+      - 'nmea-codec/**'
       - 'thd75/**'
       - 'tmd750/**'
       - '.github/workflows/fuzz.yml'
@@ -25,16 +28,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { crate: dstar-gateway-core, target: dplus_decode_server_to_client }
-          - { crate: dstar-gateway-core, target: dplus_decode_client_to_server }
+          - { crate: aprs, target: dprs_parse }
           - { crate: dstar-gateway-core, target: dplus_parse_auth_response }
-          - { crate: dstar-gateway-core, target: dextra_decode_server_to_client }
-          - { crate: dstar-gateway-core, target: dextra_decode_client_to_server }
-          - { crate: dstar-gateway-core, target: dcs_decode_server_to_client }
-          - { crate: dstar-gateway-core, target: dcs_decode_client_to_server }
           - { crate: dstar-gateway-core, target: header_decode }
-          - { crate: dstar-gateway-core, target: slow_data_descramble }
-          - { crate: dstar-gateway-core, target: dprs_parse }
+          - { crate: dstar-gateway-core, target: packet_decode }
+          - { crate: dstar-gateway-core, target: slow_data_collector }
+          - { crate: kenwood-card, target: tables }
+          - { crate: kenwood-card, target: pictures }
+          - { crate: kenwood-card, target: recordings }
+          - { crate: nmea-codec, target: sentences }
           - { crate: thd75, target: cat_parse_line }
           - { crate: thd75, target: mcp_page_response }
           - { crate: thd75, target: stored_channel_from_bytes }
@@ -49,7 +51,7 @@ jobs:
           - { crate: tmd750, target: mic_e_entry_from_bytes }
           - { crate: tmd750, target: voice_code_from_bytes }
           - { crate: tmd750, target: position_record_from_bytes }
-          - { crate: tmd750, target: nmea_parse }
+          - { crate: tmd750, target: startup_picture_from_bmp }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
