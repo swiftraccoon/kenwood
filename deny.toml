@@ -55,6 +55,13 @@ confidence-threshold = 0.8
 allow = ["Ubuntu-font-1.0"]
 name = "epaint_default_fonts"
 
+[[licenses.exceptions]]
+# The optional TM-D750 emulator uses this release of Unicorn for ARM.
+# Its manifest uses the deprecated GPL-2.0 spelling for GPL-2.0-only.
+allow = ["GPL-2.0"]
+name = "unicorn-engine"
+version = "=2.1.2"
+
 [bans]
 multiple-versions = "deny"
 # Path dependencies in this workspace don't carry a `version = "..."`

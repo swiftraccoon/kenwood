@@ -1,0 +1,355 @@
+//! [`UsbRadio`], which has one call for each task, resets, and a status that
+//! is followed.
+
+use std::time::Duration;
+
+use kenwood_tmd750::memory::rx_history::RxHistory;
+use kenwood_tmd750::memory::{
+    AccessPointList, ChannelNameText, PairedDeviceList, ReflectorHostsUrlCopies,
+};
+use kenwood_tmd750::settings::Settings;
+use kenwood_tmd750::types::{
+    Band, CatMemoryChannelRecord, DstarCallsignEntry, DstarCallsignText, DstarSlot, Frequency,
+    MemoryChannelAddress, PowerLevel, ResetKind, SquelchLevel, VolumeLevel,
+};
+use kenwood_tmd750::{
+    Channels, Configuration, LiveStatus, Profile, Setting, StartupPicture, StatusEvent,
+};
+use tmd750_emu::radio::{Connection, Port};
+
+use crate::channels::plain;
+use crate::support::{
+    Failure, TestResult, connect, differences, read_memory, switch_off_and_on, switch_on, usb_radio,
+};
+
+#[tokio::test(start_paused = true)]
+#[ignore = "requires TMD750_V102_RELEASE"]
+async fn changes_are_undone_and_a_backup_is_restored() -> TestResult {
+    let files = tempfile::tempdir()?;
+    let file = |name: &str| files.path().join(name);
+    let emulated = switch_on()?;
+    let memory = read_memory(&emulated).await?;
+    let mut radio = usb_radio(&emulated).await?;
+    let settings = radio.read_settings().await?;
+    let changes = [
+        Setting::PowerOnMessage.to("W1AW")?,
+        Setting::Beep.to("Off")?,
+        Setting::Beep.to("Off")?.in_profile(Profile::Pm3),
+    ];
+
+    let report = radio
+        .change_settings(file("before.d750"), changes.clone())
+        .await?;
+    assert_eq!(report.changed().len(), changes.len(), "{report}");
+    let found = radio.read_settings().await?;
+    assert_eq!(settings.differences(&found), report.changed(), "changed");
+    let beep = radio.read_setting(Setting::Beep).await?;
+    assert!(beep.is_off(), "the beep is {beep}");
+
+    let undo = report.undo().to_vec();
+    let _report = radio.change_settings(file("between.d750"), undo).await?;
+    let undone = radio.read_settings().await?;
+    assert_eq!(settings.differences(&undone), [], "undone");
+
+    let _report = radio.change_settings(file("again.d750"), changes).await?;
+    let report = radio
+        .restore(file("changed.d750"), file("before.d750"))
+        .await?;
+    assert_eq!(report.kept(), [], "nothing is held back");
+    let restored = radio.read_settings().await?;
+    assert_eq!(settings.differences(&restored), [], "restored");
+    drop(radio);
+    assert!(
+        read_memory(&emulated).await? == memory,
+        "every byte is as before"
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "requires TMD750_V102_RELEASE"]
+async fn a_channel_and_a_setting_are_changed_in_one_call() -> TestResult {
+    let files = tempfile::tempdir()?;
+    let file = |name: &str| files.path().join(name);
+    let emulated = switch_on()?;
+    let before = read_memory(&emulated).await?;
+    let mut radio = usb_radio(&emulated).await?;
+
+    let address = MemoryChannelAddress::regular(CHANNEL)?;
+    let record = CatMemoryChannelRecord::from_channel(plain(TUNED)?, true);
+    let name = ChannelNameText::new("Simplex")?;
+    let quiet = Setting::Beep.to("Off")?;
+    let sent = record.clone();
+    let report = radio
+        .change_memory(file("before.d750"), move |memory| {
+            let mut channels = Channels::read(memory)?;
+            channels.set(address, &sent)?;
+            channels.set_name(address, &name);
+            channels.store(memory)?;
+            memory.change_settings([quiet])?;
+            Ok(channels.programmed().count())
+        })
+        .await?;
+    assert_eq!(report.changed().len(), 1, "one setting: {report}");
+    assert!(report.memory_changed(), "{report}");
+    let programmed = *report.value();
+
+    drop(radio);
+    let emulated = switch_off_and_on(emulated)?;
+    let mut radio = usb_radio(&emulated).await?;
+    let mut control = radio.connect().await?;
+    assert_eq!(
+        control.get_memory_channel(address).await?,
+        Some(record),
+        "the radio reads the channel as it was sent"
+    );
+    drop(control);
+    assert!(radio.read_setting(Setting::Beep).await?.is_off(), "quiet");
+    let memory = radio.read_memory(&Channels::regions()).await?;
+    let channels = Channels::read(&memory)?;
+    assert_eq!(channels.entry(address)?.name().to_string(), "Simplex");
+    assert_eq!(channels.programmed().count(), programmed, "no other");
+
+    let _report = radio
+        .restore(file("changed.d750"), file("before.d750"))
+        .await?;
+    drop(radio);
+    let restored = read_memory(&emulated).await?;
+    let differences = differences(&before, &restored)?;
+    assert_eq!(differences, Vec::<String>::new(), "as before");
+    Ok(())
+}
+
+/// A backup leaves these lists out. The firmware sends them all the same, and
+/// a new radio has nothing in them.
+#[tokio::test(start_paused = true)]
+#[ignore = "requires TMD750_V102_RELEASE"]
+async fn the_lists_that_a_backup_leaves_out_are_read() -> TestResult {
+    let emulated = switch_on()?;
+    let mut radio = usb_radio(&emulated).await?;
+    let regions = [
+        PairedDeviceList::regions(),
+        AccessPointList::regions(),
+        ReflectorHostsUrlCopies::regions(),
+        RxHistory::regions(),
+    ];
+    let memory = radio.read_memory(&regions.concat()).await?;
+    let devices = PairedDeviceList::read(&memory)?;
+    assert_eq!(devices.iter().count(), 0, "no paired device");
+    let networks = AccessPointList::read(&memory)?;
+    assert!(
+        networks.iter().all(|(_, network)| network.is_empty()),
+        "no network"
+    );
+    assert!(RxHistory::read(&memory)?.is_empty(), "no received call");
+    let _copies = ReflectorHostsUrlCopies::read(&memory)?;
+    let settings = radio.read_settings().await?;
+    assert_eq!(settings.identity(), memory.identity(), "it still answers");
+    Ok(())
+}
+
+/// A picture in which every point has another color than its neighbors.
+fn picture(first: u32) -> Result<StartupPicture, Failure> {
+    let points = StartupPicture::WIDTH * StartupPicture::HEIGHT;
+    let pixels: Vec<u8> = (first..first + points)
+        .flat_map(|number| {
+            let [red, green, blue, _] = number.wrapping_mul(0x9E37_79B9).to_le_bytes();
+            [red, green, blue]
+        })
+        .collect();
+    Ok(StartupPicture::from_rgb(&pixels)?)
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "requires TMD750_V102_RELEASE"]
+async fn every_profile_keeps_its_start_up_picture() -> TestResult {
+    let files = tempfile::tempdir()?;
+    let file = |name: &str| files.path().join(name);
+    let (first, second) = (picture(0)?, picture(1_000_000)?);
+    let emulated = switch_on()?;
+    let mut radio = usb_radio(&emulated).await?;
+    let black = radio.read_startup_picture().await?;
+    let report = radio
+        .change_startup_picture(file("old.bmp"), &first)
+        .await?;
+    assert!(report.picture_changed(), "{report}");
+    let _report = radio
+        .change_startup_picture_in(Profile::Pm5, file("old-5.bmp"), &second)
+        .await?;
+    let old = StartupPicture::from_bmp(&std::fs::read(file("old.bmp"))?)?;
+    assert!(old == black, "the file holds the old picture");
+
+    drop(radio);
+    let emulated = switch_off_and_on(emulated)?;
+    let mut radio = usb_radio(&emulated).await?;
+    assert!(radio.read_startup_picture().await? == first, "PM Off");
+    let stored = radio.read_startup_picture_in(Profile::Pm5).await?;
+    assert!(stored == second, "PM5");
+    let untouched = radio.read_startup_picture_in(Profile::Pm4).await?;
+    assert!(untouched == black, "PM4");
+    let settings = radio.read_settings().await?;
+    for (profile, is_on) in [
+        (Profile::PmOff, true),
+        (Profile::Pm4, false),
+        (Profile::Pm5, true),
+    ] {
+        let shown = settings.get_in(Setting::CustomStartupScreen, profile);
+        assert_eq!(shown.is_on(), is_on, "{profile}: {shown}");
+    }
+    Ok(())
+}
+
+/// What a radio holds that was changed in many ways and then reset.
+struct AfterReset {
+    /// The memory of the radio when it was new.
+    new: Configuration,
+    memory: Configuration,
+    settings: Settings,
+    frequency: Frequency,
+    callsign: String,
+}
+
+/// A frequency that is not the one of a new radio.
+const TUNED: u32 = 146_520_000;
+/// The channel that is stored.
+const CHANNEL: u16 = 5;
+
+impl AfterReset {
+    fn has_channel(&self) -> Result<bool, Failure> {
+        let channels = Channels::read(&self.memory)?;
+        let entry = channels.entry(MemoryChannelAddress::regular(CHANNEL)?)?;
+        Ok(entry.record().is_some())
+    }
+}
+
+/// Change a new radio, and reset it.
+async fn reset(kind: ResetKind) -> Result<AfterReset, Failure> {
+    let files = tempfile::tempdir()?;
+    let slot = DstarSlot::new(2)?;
+    let emulated = switch_on()?;
+    let new = read_memory(&emulated).await?;
+    let mut usb = usb_radio(&emulated).await?;
+    let _report = usb
+        .change_settings(
+            files.path().join("new.d750"),
+            [
+                Setting::Beep.to("Off")?,
+                Setting::Beep.to("Off")?.in_profile(Profile::Pm3),
+            ],
+        )
+        .await?;
+    let mut radio = usb.connect().await?;
+    radio.set_frequency(Band::A, Frequency::new(TUNED)?).await?;
+    let record = radio.get_channel_record(Band::A).await?;
+    let record = CatMemoryChannelRecord::from_channel(record, false);
+    let _stored = radio
+        .write_memory_channel(MemoryChannelAddress::regular(CHANNEL)?, record)
+        .await?;
+    let callsign = DstarCallsignText {
+        callsign: "W1AW".into(),
+        memo: "D750".into(),
+    };
+    radio
+        .set_dstar_callsign(&DstarCallsignEntry::new(slot, callsign)?)
+        .await?;
+    radio.reset(kind).await?;
+    drop(radio);
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let settings = usb.read_settings().await?;
+    let mut radio = usb.connect().await?;
+    let frequency = radio.get_frequency(Band::A).await?;
+    let callsign = radio.get_dstar_callsign(slot).await?;
+    let callsign = callsign.callsign().to_owned();
+    drop(radio);
+    Ok(AfterReset {
+        new,
+        memory: read_memory(&emulated).await?,
+        settings,
+        frequency,
+        callsign,
+    })
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "requires TMD750_V102_RELEASE"]
+async fn a_vfo_reset_keeps_settings_and_channels() -> TestResult {
+    let after = reset(ResetKind::Vfo).await?;
+    assert_ne!(after.frequency.as_hz(), TUNED, "the VFO is reset");
+    assert!(after.settings.get(Setting::Beep).is_off(), "the settings");
+    assert_eq!(after.callsign, "W1AW", "the callsigns");
+    assert!(after.has_channel()?, "the channels");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "requires TMD750_V102_RELEASE"]
+async fn a_partial_reset_keeps_the_channels() -> TestResult {
+    let after = reset(ResetKind::Partial).await?;
+    assert_ne!(after.frequency.as_hz(), TUNED, "the VFO is reset");
+    let beep = after.settings.get_in(Setting::Beep, Profile::Pm3);
+    assert!(beep.is_on(), "the settings of every profile");
+    assert_eq!(after.callsign, "", "the callsigns");
+    assert!(after.has_channel()?, "the channels");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "requires TMD750_V102_RELEASE"]
+async fn a_full_reset_makes_the_radio_new() -> TestResult {
+    let after = reset(ResetKind::Full).await?;
+    assert!(!after.has_channel()?, "the channels");
+    let differences = differences(&after.new, &after.memory)?;
+    assert_eq!(differences, Vec::<String>::new(), "as in a new radio");
+    Ok(())
+}
+
+/// The next change, which comes within ten seconds.
+async fn next(live: &mut LiveStatus<Connection>) -> Result<StatusEvent, Failure> {
+    let found = tokio::time::timeout(Duration::from_secs(10), live.next()).await?;
+    Ok(found.ok_or("the connection is lost")??)
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "requires TMD750_V102_RELEASE"]
+async fn a_status_shows_what_others_change() -> TestResult {
+    let emulated = switch_on()?;
+    let mut usb = connect(&emulated, Port::PanelUsb).await?;
+    let bluetooth = connect(&emulated, Port::Bluetooth).await?;
+    let mut live = bluetooth.watch().await?;
+    let quiet = tokio::time::timeout(Duration::from_secs(5), live.next()).await;
+    assert!(quiet.is_err(), "nothing has changed: {quiet:?}");
+
+    let from = live.status().band(Band::A).frequency();
+    let to = Frequency::new(TUNED)?;
+    usb.set_frequency(Band::A, to).await?;
+    let band = Band::A;
+    let expected = StatusEvent::Frequency { band, from, to };
+    assert_eq!(next(&mut live).await?, expected, "by command");
+
+    let from = live.status().band(Band::B).power();
+    let to = PowerLevel::Low;
+    usb.set_power_level(Band::B, to).await?;
+    let band = Band::B;
+    let expected = StatusEvent::Power { band, from, to };
+    assert_eq!(next(&mut live).await?, expected, "by command");
+
+    let from = live.status().band(Band::B).squelch();
+    let to = SquelchLevel::new(17)?;
+    emulated.turn_squelch_knob(Band::B, to)?;
+    let expected = StatusEvent::Squelch { band, from, to };
+    assert_eq!(next(&mut live).await?, expected, "at the radio");
+
+    let from = live.status().band(Band::B).volume();
+    let to = VolumeLevel::new(99)?;
+    emulated.turn_volume_knob(Band::B, to)?;
+    let expected = StatusEvent::Volume { band, from, to };
+    assert_eq!(next(&mut live).await?, expected, "at the radio");
+
+    let _storage = emulated.power_off()?;
+    let lost = live.next().await;
+    assert!(matches!(lost, Some(Err(_))), "one error: {lost:?}");
+    let end = live.next().await;
+    assert!(end.is_none(), "then nothing more: {end:?}");
+    Ok(())
+}

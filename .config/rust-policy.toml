@@ -109,6 +109,10 @@ name = "tmd750-fw-cli"
 path = "tmd750-fw-cli"
 
 [[packages]]
+name = "tmd750-emu"
+path = "tmd750-emu"
+
+[[packages]]
 name = "tmd750-panel"
 path = "tmd750-panel"
 

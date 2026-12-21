@@ -1,0 +1,316 @@
+//! The lists that the radio stores. The library writes them in programming
+//! mode, and the firmware keeps and uses them.
+
+use kenwood_tmd750::memory::callsign_list::{CallsignEntry, CallsignList};
+use kenwood_tmd750::memory::dtmf::{DtmfChannel, DtmfEntry, DtmfMemories};
+use kenwood_tmd750::memory::mic_e::{MicEFamily, MicETypeCode, MicETypeCodeTables};
+use kenwood_tmd750::memory::position::{
+    PositionMemory, PositionSymbol, PositionTime, StoredPosition,
+};
+use kenwood_tmd750::memory::repeater_list::{
+    REPEATER_RECORD_SIZE, RepeaterFrequency, RepeaterList, RepeaterListKind, RepeaterRecord,
+    RepeaterShift,
+};
+use kenwood_tmd750::memory::vfo::VfoMemory;
+use kenwood_tmd750::memory::{CallChannel, ChannelNameText, MemoryGroup, StoredText};
+use kenwood_tmd750::types::{
+    Band, CatMemoryChannelRecord, Coordinate, Frequency, Latitude, LatitudeHemisphere, Longitude,
+    LongitudeHemisphere, MemoryChannelAddress, OperatingMode, Profile, SelectableMode,
+    ShiftDirection, StoredCallsign, TransmitSetting, TuningMode,
+};
+use kenwood_tmd750::{Channels, Configuration, Error, ProtocolError};
+use tmd750_emu::radio::{EmulatedRadio, Port};
+
+use crate::channels::plain;
+use crate::support::{
+    Failure, Findings, TestResult, connect, differences, read_memory, switch_on, write_memory,
+};
+
+/// Change the memory, and check that the radio stores it like this.
+async fn write<E: Into<Failure>>(
+    emulated: &EmulatedRadio,
+    before: &Configuration,
+    change: impl FnOnce(&mut Configuration) -> Result<(), E>,
+) -> Result<Configuration, Failure> {
+    let mut expected = before.clone();
+    change(&mut expected).map_err(Into::into)?;
+    let pages = before.replacements(&expected)?;
+    assert_ne!(pages.len(), 0, "there is something to write");
+    let after = write_memory(emulated, &pages).await?;
+    let differences = differences(&expected, &after)?;
+    assert_eq!(differences, Vec::<String>::new(), "stored as written");
+    Ok(after)
+}
+
+fn text<const LENGTH: usize>(text: &str) -> Result<StoredText<LENGTH>, Failure> {
+    Ok(StoredText::new(text)?)
+}
+
+/// A place in the north-west, or in the south-east.
+fn place(is_north_west: bool) -> Result<StoredPosition, Failure> {
+    let (name, latitude, longitude, altitude) = if is_north_west {
+        (
+            "NEWINGTON",
+            LatitudeHemisphere::North,
+            LongitudeHemisphere::West,
+            30,
+        )
+    } else {
+        (
+            "BELOW SEA",
+            LatitudeHemisphere::South,
+            LongitudeHemisphere::East,
+            -80,
+        )
+    };
+    let time = PositionTime::new(2026, 12, 22, 13, 14, 15)?;
+    let symbol = PositionSymbol::new(b'/', b'-')?;
+    Ok(StoredPosition::new(
+        text(name)?,
+        time,
+        Latitude::new(latitude, Coordinate::new(41, 42, 1234)?)?,
+        Longitude::new(longitude, Coordinate::new(72, 43, 567)?)?,
+        altitude,
+        symbol,
+    ))
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "requires TMD750_V102_RELEASE"]
+async fn positions_callsigns_and_codes_are_stored_as_written() -> TestResult {
+    let emulated = switch_on()?;
+    let memory = read_memory(&emulated).await?;
+
+    let mut positions = PositionMemory::read(&memory)?;
+    assert!(positions.is_empty(), "a new radio has no positions");
+    positions.push(place(true)?)?;
+    positions.push(place(false)?)?;
+    let memory = write(&emulated, &memory, |memory| positions.store(memory)).await?;
+    assert_eq!(PositionMemory::read(&memory)?, positions, "positions");
+
+    let callsigns = CallsignList::from_entries(vec![
+        CallsignEntry::new(text("One")?, StoredCallsign::new("W1AW")?, text("first")?)?,
+        CallsignEntry::new(text("Two")?, StoredCallsign::new("K1ZZ")?, text("")?)?,
+    ])?;
+    let memory = write(&emulated, &memory, |memory| callsigns.store(memory)).await?;
+    assert_eq!(CallsignList::read(&memory)?, callsigns, "callsigns");
+
+    let mut codes = DtmfMemories::read(&memory)?;
+    codes.set_dtmf(DtmfChannel::new(0)?, DtmfEntry::new("HOME", "123ABD*#")?);
+    codes.set_echolink(DtmfChannel::new(3)?, DtmfEntry::new("ECHO", "9999")?);
+    let memory = write(&emulated, &memory, |memory| codes.store(memory)).await?;
+    assert_eq!(DtmfMemories::read(&memory)?, codes, "DTMF and EchoLink");
+
+    let mut types = MicETypeCodeTables::read(&memory)?;
+    for family in MicEFamily::ALL {
+        types.set(family, 0, MicETypeCode::new('Q', "Test")?)?;
+    }
+    let memory = write(&emulated, &memory, |memory| types.store(memory)).await?;
+    assert_eq!(
+        MicETypeCodeTables::read(&memory)?,
+        types,
+        "Mic-E type codes"
+    );
+    Ok(())
+}
+
+/// Store channels, among them the priority channel, which a command cannot
+/// store.
+fn set_channels(channels: &mut Channels) -> TestResult {
+    let mut split = plain(440_000_000)?;
+    split.transmit = TransmitSetting::Split(Frequency::new(145_000_000)?);
+    for (address, record, lockout) in [
+        (
+            MemoryChannelAddress::regular(1)?,
+            plain(145_500_000)?,
+            false,
+        ),
+        (MemoryChannelAddress::regular(999)?, split, true),
+        (
+            MemoryChannelAddress::program_scan_lower(3)?,
+            plain(144_000_000)?,
+            false,
+        ),
+        (
+            MemoryChannelAddress::program_scan_upper(3)?,
+            plain(146_000_000)?,
+            false,
+        ),
+        (MemoryChannelAddress::Priority, plain(146_520_000)?, false),
+    ] {
+        let record = CatMemoryChannelRecord::from_channel(record, lockout);
+        channels.set(address, &record)?;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "requires TMD750_V102_RELEASE"]
+async fn channels_with_names_and_groups_are_stored_and_recalled() -> TestResult {
+    let emulated = switch_on()?;
+    let memory = read_memory(&emulated).await?;
+    let mut channels = Channels::read(&memory)?;
+    set_channels(&mut channels)?;
+    let memory = write(&emulated, &memory, |memory| channels.store(memory)).await?;
+
+    let (first, last) = (
+        MemoryChannelAddress::regular(1)?,
+        MemoryChannelAddress::regular(999)?,
+    );
+    let (local, far) = (MemoryGroup::new(0)?, MemoryGroup::new(29)?);
+    channels.set_name(first, &ChannelNameText::new("First")?);
+    channels.set_name(last, &ChannelNameText::new("Last")?);
+    channels.set_group_name(local, &ChannelNameText::new("Local")?);
+    channels.set_group_name(far, &ChannelNameText::new("Far")?);
+    channels.set_group(first, far)?;
+    let memory = write(&emulated, &memory, |memory| channels.store(memory)).await?;
+    assert_eq!(Channels::read(&memory)?, channels, "names and groups");
+
+    let mut findings = Findings::default();
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    radio.set_tuning_mode(Band::B, TuningMode::Memory).await?;
+    for (address, hz) in [
+        (first, 145_500_000),
+        (last, 440_000_000),
+        (MemoryChannelAddress::program_scan_lower(3)?, 144_000_000),
+        (MemoryChannelAddress::program_scan_upper(3)?, 146_000_000),
+    ] {
+        let frequency = Frequency::new(hz)?;
+        let stored = radio.get_memory_channel(address).await;
+        let stored = stored.map(|record| record.map(|record| record.channel.receive_frequency));
+        findings.equal(address, stored, &Some(frequency));
+        let recalled = radio.recall_memory_channel(Band::B, address).await;
+        let _done = findings.value(address, recalled);
+        findings.equal(address, radio.get_frequency(Band::B).await, &frequency);
+    }
+    // The commands do not reach the priority channel.
+    let priority = MemoryChannelAddress::Priority;
+    let stored = radio.get_memory_channel(priority).await;
+    findings.equal(priority, stored, &None);
+    let recalled = radio.recall_memory_channel(Band::B, priority).await;
+    findings.refused(priority, recalled);
+    findings.conclude()
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "requires TMD750_V102_RELEASE"]
+async fn call_channels_are_changed_and_called() -> TestResult {
+    let emulated = switch_on()?;
+    let memory = read_memory(&emulated).await?;
+    let mut channels = Channels::read(&memory)?;
+    let mut frequencies = Vec::new();
+    for channel in CallChannel::ALL {
+        let entry = channels.call_channel(channel)?;
+        let mut record = entry.record().ok_or("a CALL channel is empty")?.clone();
+        let hz = record.receive_frequency.as_hz() + 100_000;
+        record.receive_frequency = Frequency::new(hz)?;
+        channels.set_call_channel(channel, &record)?;
+        frequencies.push(record.receive_frequency);
+    }
+    let _memory = write(&emulated, &memory, |memory| channels.store(memory)).await?;
+
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    let mut called = Vec::new();
+    for hz in [145_000_000, 223_500_000, 440_000_000] {
+        for mode in [SelectableMode::Fm, SelectableMode::Dv] {
+            radio.set_frequency(Band::A, Frequency::new(hz)?).await?;
+            radio.set_operating_mode(Band::A, mode).await?;
+            radio.set_tuning_mode(Band::A, TuningMode::Call).await?;
+            called.push(radio.get_frequency(Band::A).await?);
+            radio.set_tuning_mode(Band::A, TuningMode::Vfo).await?;
+        }
+    }
+    assert_eq!(called, frequencies, "the frequencies in CALL mode");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "requires TMD750_V102_RELEASE"]
+async fn the_stored_vfo_frequencies_are_those_after_a_start() -> TestResult {
+    let emulated = switch_on()?;
+    let memory = read_memory(&emulated).await?;
+    let profile = Profile::PmOff;
+    let (on_a, on_b) = (Frequency::new(146_520_000)?, Frequency::new(446_000_000)?);
+    let mut vfo = VfoMemory::read(&memory, profile)?;
+    let _range = vfo.tune_frequency(Band::A, on_a)?;
+    let _range = vfo.tune_frequency(Band::B, on_b)?;
+    let _memory = write(&emulated, &memory, |memory| vfo.store(memory)).await?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    assert_eq!(radio.get_frequency(Band::A).await?, on_a, "band A");
+    assert_eq!(radio.get_frequency(Band::B).await?, on_b, "band B");
+    Ok(())
+}
+
+/// A repeater whose input is 0.6 or 5 MHz away.
+fn repeater(name: &str, callsign: &str, hz: u32) -> Result<RepeaterRecord, Failure> {
+    let empty = RepeaterRecord::from_bytes([0; REPEATER_RECORD_SIZE])?;
+    let mut record = empty.ok_or("the record says that it is unused")?;
+    let (offset, shift) = if hz < 300_000_000 {
+        (600_000, RepeaterShift::Minus)
+    } else {
+        (5_000_000, RepeaterShift::Plus)
+    };
+    record.set_name(text(name)?);
+    record.set_callsign(StoredCallsign::new(callsign)?)?;
+    record.set_gateway(StoredCallsign::new("W1AW   G")?)?;
+    record.set_frequency(RepeaterFrequency::new(hz)?);
+    record.set_offset(RepeaterFrequency::new(offset)?);
+    record.set_shift(shift);
+    Ok(record)
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "requires TMD750_V102_RELEASE"]
+async fn stored_repeaters_are_used_in_dr_mode() -> TestResult {
+    let emulated = switch_on()?;
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    let without = radio
+        .set_tuning_mode(Band::A, TuningMode::DStarRepeater)
+        .await;
+    assert!(
+        matches!(
+            without,
+            Err(Error::Protocol(ProtocolError::NotAvailable { .. }))
+        ),
+        "there is no repeater to tune to: {without:?}"
+    );
+    drop(radio);
+    let memory = read_memory(&emulated).await?;
+    let repeaters = RepeaterList::from_records(
+        RepeaterListKind::Repeater,
+        vec![
+            repeater("Newington", "W1AW   C", 145_250_000)?,
+            repeater("Hartford", "W1AW   B", 444_150_000)?,
+        ],
+    )?;
+    // Its DR mode is tuned to the first repeater then, which changes other
+    // places of the memory.
+    let mut changed = memory.clone();
+    repeaters.store(&mut changed)?;
+    let memory = write_memory(&emulated, &memory.replacements(&changed)?).await?;
+    let stored = RepeaterList::read(&memory, RepeaterListKind::Repeater)?;
+    assert_eq!(stored, repeaters, "the list");
+
+    let mut radio = connect(&emulated, Port::PanelUsb).await?;
+    for band in [Band::A, Band::B] {
+        radio
+            .set_tuning_mode(band, TuningMode::DStarRepeater)
+            .await?;
+        let record = radio.get_channel_record(band).await?;
+        assert_eq!(
+            record.receive_frequency,
+            Frequency::new(145_250_000)?,
+            "the first one"
+        );
+        assert_eq!(record.shift, ShiftDirection::Minus, "its input is below");
+        assert_eq!(record.mode, OperatingMode::Dr, "the mode");
+        radio.set_tuning_mode(band, TuningMode::Vfo).await?;
+        radio.enter_dstar(band).await?;
+        assert_eq!(
+            radio.get_operating_mode(band).await?,
+            OperatingMode::Dv,
+            "D-STAR"
+        );
+    }
+    Ok(())
+}

@@ -1,0 +1,65 @@
+[package]
+name = "tmd750-emu"
+version = "0.1.0"
+authors = ["swiftraccoon"]
+categories = ["development-tools", "emulators"]
+edition = "2024"
+keywords = ["kenwood", "tmd750", "emulator", "qemu", "ham-radio"]
+license = "GPL-2.0-or-later"
+publish = false
+readme = "README.md"
+repository = "https://github.com/swiftraccoon/kenwood"
+rust-version = "1.99"
+description = "Runs the firmware of the Kenwood TM-D750's main unit on a computer, to try a program without a radio"
+
+[features]
+unicorn = [
+    "dep:checked-newtype",
+    "dep:kenwood-tmd750",
+    "dep:kenwood-transport",
+    "dep:tokio",
+    "dep:unicorn-engine",
+]
+
+[dependencies]
+checked-newtype = { path = "../checked-newtype", optional = true }
+durable-file = { path = "../durable-file" }
+kenwood-tmd750 = { path = "../tmd750", optional = true }
+kenwood-transport = { path = "../kenwood-transport", default-features = false, optional = true }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tmd750-fw = { path = "../tmd750-fw" }
+tmd750-panel = { path = "../tmd750-panel" }
+tokio = { version = "1.54.1", features = ["time"], optional = true }
+# The 2.1.2 ARM bindings refer to RegisterARM64. arch_aarch64 enables both ARM backends.
+unicorn-engine = { version = "=2.1.2", default-features = false, features = [
+    "arch_aarch64",
+], optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# Observe an exited child without releasing its process group identifier.
+rustix = { version = "1.1.6", features = ["process"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+# The serial line of the panel's program in the test of an update.
+rustix = { version = "1.1.6", features = ["pty", "termios"] }
+
+[dev-dependencies]
+ax25-codec = { path = "../ax25-codec" }
+flate2 = "1.1.10"
+kiss-link = { path = "../kiss-link" }
+kiss-tnc = { path = "../kiss-tnc" }
+nmea-codec = { path = "../nmea-codec" }
+tmd750-fw = { path = "../tmd750-fw", features = ["testing"] }
+# A clock that tests move, so that a session takes only its computing time.
+tokio = { version = "1.54.1", features = ["macros", "rt", "test-util"] }
+
+# The library against the radio's own firmware, which the emulated radio runs.
+[[test]]
+name = "radio_firmware"
+required-features = ["unicorn"]
+
+[lints]
+workspace = true

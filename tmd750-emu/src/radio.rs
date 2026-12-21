@@ -1,0 +1,440 @@
+//! A TM-D750 whose main unit runs its own firmware.
+//!
+//! [`EmulatedRadio`] powers up a decrypted deck image. The program of the main
+//! unit runs unchanged, on an emulated processor with the timers, interrupts,
+//! serial ports and flash memory that it uses. A [`Connection`] to one of its
+//! ports is a [`Transport`](kenwood_transport::Transport), so everything in
+//! `kenwood-tmd750` that talks to a radio can talk to this one, and the answer
+//! is the firmware's own.
+//!
+//! The other parts of the radio are stand-ins, which do what the program waits
+//! for and nothing more:
+//!
+//! - The operation panel keeps the clock and the start-up pictures, has a
+//!   volume and a squelch knob for each band, and carries the bytes of its USB
+//!   port and of Bluetooth. It answers the main unit after one millisecond.
+//! - Its GPS receiver reports the sentences that
+//!   [`receive_gps_sentence`](EmulatedRadio::receive_gps_sentence) gives it.
+//! - The radio-frequency board names itself and reports every transmit
+//!   frequency as locked.
+//! - The signal processor receives the packets that
+//!   [`receive_packet`](EmulatedRadio::receive_packet) gives it, and sends
+//!   those of the main unit, which
+//!   [`take_sent_packets`](EmulatedRadio::take_sent_packets) gives out. It
+//!   finds the channel free at all times. It takes every other command and does
+//!   nothing with it.
+//!
+//! There is no signal other than these packets, no microSD card, no sound and
+//! no display, and the USB port of the main unit is missing. An answer from
+//! this radio shows what the main unit's program does. It does not show what a
+//! real radio does with its other parts, and no real radio takes part.
+//!
+//! # Time
+//!
+//! The radio's time follows the clock of Tokio. It is worked out when the
+//! radio or a connection is used, and the calling thread waits for it. In a
+//! test with a paused clock, a session takes only the time of the computation
+//! and goes the same way every time.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use kenwood_tmd750::Radio;
+//! use tmd750_emu::radio::{EmulatedRadio, Port};
+//!
+//! # async fn identify() -> Result<(), Box<dyn std::error::Error>> {
+//! let image = std::fs::read("deck.bin")?;
+//! let emulated = EmulatedRadio::power_on(&image)?;
+//! let mut radio = Radio::new(emulated.connect(Port::PanelUsb).await?);
+//! println!("{:?}", radio.identify().await?);
+//! # Ok(())
+//! # }
+//! ```
+
+use std::fmt;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use kenwood_tmd750::types::{Band, SquelchLevel, VolumeLevel};
+use tokio::time::Instant;
+
+pub use connection::Connection;
+pub use host::EmulatedHost;
+pub use storage::Storage;
+
+use crate::error::{EmuError, Result};
+use crate::panel_update::PanelLine;
+use panel::Knob;
+use storage::Program;
+use unit::Unit;
+
+mod calendar;
+mod clock;
+mod connection;
+mod devices;
+mod dma;
+mod flash;
+mod host;
+mod interrupts;
+mod machine;
+mod panel;
+mod pins;
+mod serial;
+mod signal_processor;
+mod stand_ins;
+mod storage;
+#[cfg(test)]
+mod test_image;
+#[cfg(test)]
+mod tests;
+mod time;
+mod timer;
+mod unit;
+
+/// Time between two looks whether the radio has started.
+const START_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// A port through which a computer reaches an [`EmulatedRadio`]. Both belong
+/// to the operation panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Port {
+    /// The USB port of the operation panel.
+    PanelUsb,
+    /// The serial port over Bluetooth.
+    Bluetooth,
+}
+
+impl fmt::Display for Port {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::PanelUsb => "the USB port of the operation panel",
+            Self::Bluetooth => "the Bluetooth serial port",
+        })
+    }
+}
+
+/// Work for the thread that owns the unit.
+type Task = Box<dyn FnOnce(&mut Unit) + Send>;
+
+/// The thread with the unit. The emulated processor cannot move between
+/// threads, so the work goes to it.
+#[derive(Debug)]
+struct Shared {
+    tasks: Option<mpsc::Sender<Task>>,
+    thread: Option<JoinHandle<()>>,
+    switched_on: Instant,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // The thread ends when nobody can send it work any more.
+        drop(self.tasks.take());
+        if let Some(thread) = self.thread.take() {
+            let _ended = thread.join();
+        }
+    }
+}
+
+/// A TM-D750 whose main unit runs its own firmware. The [module](self) says
+/// what is emulated and what is not.
+///
+/// Clones are handles to the same radio, and every [`Connection`] holds one.
+/// The radio is gone when the last of them is dropped. Use
+/// [`power_off`](Self::power_off) to keep what it has stored.
+///
+/// When the firmware cannot go on, every call returns
+/// [`EmuError::RadioStopped`].
+#[derive(Debug, Clone)]
+pub struct EmulatedRadio {
+    shared: Arc<Shared>,
+}
+
+impl EmulatedRadio {
+    /// Switch on a factory-new radio with this firmware: a whole decrypted
+    /// deck image with its header.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::Image`] when `image` is no such image,
+    /// [`EmuError::InvalidDeck`] when a section of it is too long for the flash,
+    /// [`EmuError::Unicorn`] when the processor cannot be set up, and
+    /// [`EmuError::Stream`] when no thread can be started.
+    pub fn power_on(image: &[u8]) -> Result<Self> {
+        Self::power_on_with(image, Storage::new())
+    }
+
+    /// Switch on a radio with this firmware and with what a radio has stored
+    /// before.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`power_on`](Self::power_on).
+    pub fn power_on_with(image: &[u8], storage: Storage) -> Result<Self> {
+        Self::power_on_with_line_and_storage(image, storage, None)
+    }
+
+    /// Switch on a factory-new radio with this firmware and a serial line to
+    /// the program of the operation panel, in place of the panel stand-in.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`power_on`](Self::power_on).
+    pub fn power_on_with_panel_line(image: &[u8], line: Box<dyn PanelLine + Send>) -> Result<Self> {
+        Self::power_on_with_line_and_storage(image, Storage::new(), Some(line))
+    }
+
+    /// Switch on a radio with this firmware, with what a radio has stored
+    /// before, and with a serial line to the program of the operation panel.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`power_on`](Self::power_on).
+    pub fn power_on_with_panel_line_and_storage(
+        image: &[u8],
+        storage: Storage,
+        line: Box<dyn PanelLine + Send>,
+    ) -> Result<Self> {
+        Self::power_on_with_line_and_storage(image, storage, Some(line))
+    }
+
+    fn power_on_with_line_and_storage(
+        image: &[u8],
+        storage: Storage,
+        line: Option<Box<dyn PanelLine + Send>>,
+    ) -> Result<Self> {
+        let program = Program::from_image(image)?;
+        let (tasks, work) = mpsc::channel::<Task>();
+        let (tell, told) = mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("emulated TM-D750".to_owned())
+            .spawn(move || {
+                let unit = match line {
+                    Some(line) => Unit::power_on_with_line(program, storage, Some(line)),
+                    None => Unit::power_on(program, storage),
+                };
+                match unit {
+                    Ok(mut unit) => {
+                        let _told = tell.send(Ok(()));
+                        for task in work {
+                            task(&mut unit);
+                        }
+                    }
+                    Err(error) => {
+                        let _told = tell.send(Err(error));
+                    }
+                }
+            })?;
+        told.recv().unwrap_or_else(|_closed| Err(thread_ended()))?;
+        Ok(Self {
+            shared: Arc::new(Shared {
+                tasks: Some(tasks),
+                thread: Some(thread),
+                switched_on: Instant::now(),
+            }),
+        })
+    }
+
+    /// Time since the radio was switched on.
+    #[must_use]
+    pub fn uptime(&self) -> Duration {
+        self.shared.switched_on.elapsed()
+    }
+
+    fn now(&self) -> u64 {
+        time::counts(self.uptime())
+    }
+
+    /// Give the unit's thread something to do.
+    fn hand_over(&self, task: impl FnOnce(&mut Unit) + Send + 'static) {
+        if let Some(tasks) = &self.shared.tasks {
+            // Without its thread the radio has stopped, which the next answer
+            // tells.
+            let _sent = tasks.send(Box::new(task));
+        }
+    }
+
+    /// Let the unit's thread work something out, and wait for the answer.
+    fn with<A: Send + 'static>(
+        &self,
+        task: impl FnOnce(&mut Unit) -> Result<A> + Send + 'static,
+    ) -> Result<A> {
+        let (tell, told) = mpsc::sync_channel(1);
+        self.hand_over(move |unit| {
+            let _told = tell.send(task(unit));
+        });
+        told.recv().unwrap_or_else(|_closed| Err(thread_ended()))
+    }
+
+    /// Whether the main unit has finished its start.
+    fn is_ready(&self) -> Result<bool> {
+        let now = self.now();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            Ok(unit.is_ready())
+        })
+    }
+
+    /// How often the main unit has started. It starts again by itself after a
+    /// reset, at the end of a programming session, and once when a new radio
+    /// has filled its memory with defaults.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn starts(&self) -> Result<u32> {
+        let now = self.now();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            Ok(unit.panel().starts())
+        })
+    }
+
+    /// Read memory of the main unit.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run, and
+    /// [`EmuError::Unicorn`] when the processor cannot read the memory.
+    pub fn read_memory(&self, address: u32, size: usize) -> Result<Vec<u8>> {
+        let now = self.now();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            unit.read_memory(address, size)
+        })
+    }
+
+    /// Record the program counters that read an address range.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run, and
+    /// [`EmuError::Unicorn`] when the hook cannot be added.
+    pub fn watch_reads(&self, begin: u32, end: u32) -> Result<Arc<Mutex<Vec<u64>>>> {
+        let now = self.now();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            unit.watch_reads(begin, end)
+        })
+    }
+
+    /// Open a port. There is none while the radio starts, which takes four
+    /// seconds.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::PortInUse`] when another connection has the port,
+    /// and [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn open(&self, port: Port) -> Result<Option<Connection>> {
+        if !self.is_ready()? {
+            return Ok(None);
+        }
+        let start =
+            self.with(move |unit| unit.panel().open(port).ok_or(EmuError::PortInUse { port }))?;
+        Ok(Some(Connection::new(self.clone(), port, start)))
+    }
+
+    /// Wait until the radio has started, and open a port.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`open`](Self::open).
+    pub async fn connect(&self, port: Port) -> Result<Connection> {
+        loop {
+            if let Some(connection) = self.open(port)? {
+                return Ok(connection);
+            }
+            tokio::time::sleep(START_POLL_INTERVAL).await;
+        }
+    }
+
+    /// Turn the volume knob of a band. The radio takes the positions of its
+    /// knobs when they are turned, and all of them again at every start.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn turn_volume_knob(&self, band: Band, level: VolumeLevel) -> Result<()> {
+        self.turn(Knob::Volume, band, level.as_raw())
+    }
+
+    /// Turn the squelch knob of a band, as
+    /// [`turn_volume_knob`](Self::turn_volume_knob) does with the volume.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn turn_squelch_knob(&self, band: Band, level: SquelchLevel) -> Result<()> {
+        self.turn(Knob::Squelch, band, level.as_raw())
+    }
+
+    fn turn(&self, knob: Knob, band: Band, level: u8) -> Result<()> {
+        let now = self.now();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            unit.turn(knob, band.into(), level);
+            Ok(())
+        })
+    }
+
+    /// Let the radio receive a packet over the air: an AX.25 frame without its
+    /// checksum. The main unit decides what to do with it. While it is starting,
+    /// the packet is lost.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::PacketTooLong`] for more than 4,096 bytes, and
+    /// [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn receive_packet(&self, packet: &[u8]) -> Result<()> {
+        let now = self.now();
+        let packet = packet.to_vec();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            unit.receive_packet(&packet)
+        })
+    }
+
+    /// Take the packets that the radio has sent since the last call, as AX.25
+    /// frames without their checksums. One is there as soon as it was on the air
+    /// to its end, at 1,200 bits per second. A new start of the main unit clears
+    /// them.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn take_sent_packets(&self) -> Result<Vec<Vec<u8>>> {
+        let now = self.now();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            Ok(unit.take_sent_packets())
+        })
+    }
+
+    /// Let the GPS receiver report a sentence, which is given here without its
+    /// line end. Nothing happens while the radio has its receiver switched off.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn receive_gps_sentence(&self, sentence: &str) -> Result<()> {
+        let now = self.now();
+        let sentence = sentence.to_owned();
+        self.with(move |unit| {
+            unit.run(now, None)?;
+            unit.receive_gps_sentence(&sentence);
+            Ok(())
+        })
+    }
+
+    /// A computer with this radio at its USB port, for
+    /// `kenwood_tmd750::UsbRadio::find_with`.
+    #[must_use]
+    pub fn host(&self) -> EmulatedHost {
+        EmulatedHost::new(self.clone())
+    }
+
+    /// Switch the radio off, and take out what it keeps. As in a real radio,
+    /// the main unit saves its changes when its supply goes.
+    ///
+    /// Other handles and connections report that the radio has stopped.
+    ///
+    /// # Errors
+    /// Returns [`EmuError::RadioStopped`] when the radio does not run.
+    pub fn power_off(self) -> Result<Storage> {
+        let now = self.now();
+        self.with(move |unit| unit.switch_off(now))
+    }
+}
+
+fn thread_ended() -> EmuError {
+    EmuError::RadioStopped {
+        reason: "its thread has ended".to_owned(),
+    }
+}
