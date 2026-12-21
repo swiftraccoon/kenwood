@@ -118,6 +118,10 @@ the commands that it calls. They are in `work/root`, which is made for the run
 and must not exist. The scripts write each call to
 `work/root/var/log/tmd750-emu/commands.log`.
 
+`head-plan --prepare` creates the files for inspection. On Windows, the
+names under `work/root/sys` use `%3A` for a colon and `%25` for a percent
+sign. The radio uses the original Linux names.
+
 To boot a Linux kernel with this root filesystem, take a kernel that was built
 for the machine `virt` of QEMU, which has no board like that of the radio:
 

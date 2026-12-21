@@ -1,0 +1,58 @@
+[package]
+name = "tmd750-emu-cli"
+version = "0.1.0"
+authors = ["swiftraccoon"]
+categories = ["command-line-utilities", "emulators"]
+edition = "2024"
+keywords = ["kenwood", "tmd750", "emulator", "ham-radio"]
+license = "GPL-2.0-or-later"
+publish = false
+readme = "README.md"
+repository = "https://github.com/swiftraccoon/kenwood"
+rust-version = "1.99"
+description = "Runs the firmware of the Kenwood TM-D750's main unit on a computer, and a program of its operation panel in QEMU"
+
+[features]
+unicorn = [
+    "cli-console/env-file",
+    "dep:durable-file",
+    "dep:kenwood-transport",
+    "dep:tmd750-fw",
+    "dep:tokio",
+    "tmd750-emu/unicorn",
+]
+
+[dependencies]
+clap = { version = "4.6.7", features = ["derive"] }
+cli-console = { path = "../cli-console", features = ["clap"] }
+durable-file = { path = "../durable-file", optional = true }
+kenwood-transport = { path = "../kenwood-transport", default-features = false, optional = true }
+tmd750-emu = { path = "../tmd750-emu" }
+tmd750-fw = { path = "../tmd750-fw", optional = true }
+# `test-util` holds the clock of an emulated radio between two commands.
+tokio = { version = "1.54.1", features = ["rt", "test-util", "time"], optional = true }
+
+[dev-dependencies]
+kenwood-transport = { path = "../kenwood-transport", default-features = false }
+tempfile = "3.27.0"
+tmd750-fw = { path = "../tmd750-fw", features = ["testing"] }
+tokio = { version = "1.54.1", features = ["macros"] }
+
+[[test]]
+name = "firmware"
+required-features = ["unicorn"]
+
+[[test]]
+name = "mcu_run"
+required-features = ["unicorn"]
+
+[[test]]
+name = "radio"
+required-features = ["unicorn"]
+
+[[test]]
+name = "variables"
+required-features = ["unicorn"]
+
+[lints]
+workspace = true
