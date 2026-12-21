@@ -105,6 +105,10 @@ name = "tmd750-fw"
 path = "tmd750-fw"
 
 [[packages]]
+name = "tmd750-fw-cli"
+path = "tmd750-fw-cli"
+
+[[packages]]
 name = "mmdvm"
 path = "mmdvm"
 
