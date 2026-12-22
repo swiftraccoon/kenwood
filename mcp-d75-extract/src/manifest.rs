@@ -1,11 +1,8 @@
-//! The typed v4 manifest and its JSON projection.
+//! The manifest: its types, which are also its JSON.
 //!
-//! Field declaration order is the JSON key order; every v3 key keeps its
-//! position and meaning, and v4 additions (`model`, `release`, `dimensions`,
-//! `writer_class`, `address`, `terms`, provenance keys) sit after the v3
-//! keys they extend. `Option` fields that v3 omitted when absent are skipped
-//! when `None`; `name` and `index_expression` serialize as `null` exactly as
-//! v3 did.
+//! The order of the fields of a struct is the order of the keys. A field that
+//! is `None` is left out, but `name` and `index_expression` are written as
+//! `null`.
 
 use serde::{Deserialize, Serialize};
 
@@ -16,10 +13,10 @@ use crate::{
     TransformKind, ValueType,
 };
 
-/// Manifest format version emitted by this generator.
+/// Version of the JSON format. A manifest with another one is refused.
 pub const SCHEMA_VERSION: u64 = 4;
 
-/// Ordered-object serde adapter for `Vec<(String, V)>` fields.
+/// Reads and writes a list of pairs as a JSON object, in the order of the list.
 pub(crate) mod ordered {
     use std::fmt;
     use std::marker::PhantomData;
@@ -28,7 +25,7 @@ pub(crate) mod ordered {
     use serde::ser::SerializeMap;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    /// Serialize entries as a JSON object in slice order.
+    /// Write the pairs as a JSON object.
     pub(crate) fn serialize<S, V>(entries: &[(String, V)], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -59,7 +56,7 @@ pub(crate) mod ordered {
         }
     }
 
-    /// Deserialize a JSON object into entries in document order.
+    /// Read the pairs in the order of the text.
     pub(crate) fn deserialize<'de, D, V>(deserializer: D) -> Result<Vec<(String, V)>, D::Error>
     where
         D: Deserializer<'de>,
@@ -69,22 +66,22 @@ pub(crate) mod ordered {
     }
 }
 
-/// Role of one direct write.
+/// What a write of the program is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
-    /// Writes a public property: a menu field.
+    /// A setting: the value comes from a public property.
     Field,
-    /// Writes a private field: internal serializer state.
+    /// A value from a private field, which is not a setting.
     Internal,
-    /// Writes a literal.
+    /// A fixed value.
     Constant,
-    /// Fills a range with `0xFF`.
+    /// A range that is filled with `0xFF`.
     Clear,
 }
 
 impl Role {
-    /// The manifest string for this role.
+    /// Return the name in the JSON.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -96,118 +93,120 @@ impl Role {
     }
 }
 
-/// On-image encoding of one write, tagged by `kind` exactly as v3.
+/// How a value stands in the memory image. The JSON names the variant in
+/// `kind`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Codec {
-    /// One byte.
+    /// A number in one byte.
     Byte {
-        /// Decompiled C# type of the written expression, when known.
+        /// Type of the value in the program, if known.
         #[serde(skip_serializing_if = "Option::is_none")]
         csharp_type: Option<String>,
-        /// Classified value type (`byte`, `enum`, `constant`, ...).
+        /// Kind of the value.
         value_type: ValueType,
-        /// Literal expression for constant writes.
+        /// The fixed value as the program writes it, for a constant.
         #[serde(skip_serializing_if = "Option::is_none")]
         value_expression: Option<String>,
-        /// Qualified enum type when the value is enum-valued.
+        /// Name of the [`EnumCatalog`] with the options, for an enum.
         #[serde(skip_serializing_if = "Option::is_none")]
         enum_type: Option<String>,
     },
-    /// One byte holding `0` or `1`.
+    /// One byte that is `0` or `1`.
     Bool {
-        /// Decompiled C# type of the written expression, when known.
+        /// Type of the value in the program, if known.
         #[serde(skip_serializing_if = "Option::is_none")]
         csharp_type: Option<String>,
-        /// Classified value type.
+        /// Kind of the value.
         value_type: ValueType,
-        /// Literal expression for constant writes.
+        /// The fixed value as the program writes it, for a constant.
         #[serde(skip_serializing_if = "Option::is_none")]
         value_expression: Option<String>,
     },
-    /// A raw byte array.
+    /// A sequence of bytes.
     RawBytes {
-        /// Decompiled C# type of the written expression, when known.
+        /// Type of the value in the program, if known.
         #[serde(skip_serializing_if = "Option::is_none")]
         csharp_type: Option<String>,
-        /// Classified value type.
+        /// Kind of the value.
         value_type: ValueType,
-        /// Byte count, inferred from a clear at the same offset or pinned by a value helper.
+        /// Number of bytes. A [`Manifest`] always has it.
         #[serde(skip_serializing_if = "Option::is_none")]
         length: Option<u64>,
-        /// Value encoding pinned by a value helper (`ipv4_dotted_quad`).
+        /// What the bytes mean, if known.
         #[serde(skip_serializing_if = "Option::is_none")]
         encoding: Option<RawEncoding>,
-        /// Literal expression for constant writes.
+        /// The fixed value as the program writes it, for a constant.
         #[serde(skip_serializing_if = "Option::is_none")]
         value_expression: Option<String>,
     },
-    /// A masked value inside one byte.
+    /// Some bits of one byte.
     BitField {
-        /// Lowest bit index.
+        /// Lowest bit, from 0.
         bit: u64,
-        /// Bit count.
+        /// Number of bits. The highest one is at most bit 7.
         width: u64,
-        /// Decompiled C# type of the written expression, when known.
+        /// Type of the value in the program, if known.
         #[serde(skip_serializing_if = "Option::is_none")]
         csharp_type: Option<String>,
-        /// Classified value type.
+        /// Kind of the value.
         value_type: ValueType,
-        /// Literal expression for constant writes.
+        /// The fixed value as the program writes it, for a constant.
         #[serde(skip_serializing_if = "Option::is_none")]
         value_expression: Option<String>,
-        /// Qualified enum type when the value is enum-valued.
+        /// Name of the [`EnumCatalog`] with the options, for an enum.
         #[serde(skip_serializing_if = "Option::is_none")]
         enum_type: Option<String>,
     },
-    /// A little-endian unsigned integer.
+    /// An integer without a sign, lowest byte first. An `int` of the program that
+    /// takes fewer than four bytes is one, too.
     UnsignedLe {
-        /// Byte width.
+        /// Number of bytes, 1 to 8.
         width: u64,
-        /// Decompiled C# type of the written expression.
+        /// Type of the value in the program.
         csharp_type: String,
-        /// Classified value type.
+        /// Kind of the value.
         value_type: ValueType,
-        /// Qualified enum type when the value is enum-valued.
+        /// Name of the [`EnumCatalog`] with the options, for an enum.
         #[serde(skip_serializing_if = "Option::is_none")]
         enum_type: Option<String>,
     },
-    /// A little-endian signed integer.
+    /// An integer with a sign, lowest byte first.
     SignedLe {
-        /// Byte width.
+        /// Number of bytes, 1 to 8.
         width: u64,
-        /// Decompiled C# type of the written expression.
+        /// Type of the value in the program.
         csharp_type: String,
-        /// Classified value type.
+        /// Kind of the value.
         value_type: ValueType,
-        /// Qualified enum type when the value is enum-valued.
+        /// Name of the [`EnumCatalog`] with the options, for an enum.
         #[serde(skip_serializing_if = "Option::is_none")]
         enum_type: Option<String>,
     },
-    /// A fixed-width padded string.
+    /// A text in a fixed number of bytes.
     FixedString {
-        /// `memory_map` or `utf8`.
+        /// Character set.
         encoding: TextEncoding,
-        /// Reserved byte count.
+        /// Number of bytes.
         length: u64,
-        /// Fill byte.
+        /// Byte that fills the space after the text.
         padding: u64,
-        /// Decompiled C# type of the written expression.
+        /// Type of the value in the program.
         csharp_type: String,
-        /// Classified value type.
+        /// Kind of the value.
         value_type: ValueType,
     },
-    /// A range filled with `fill`.
+    /// A range in which every byte gets the same value.
     ClearRange {
-        /// Byte count.
+        /// Number of bytes.
         length: u64,
-        /// Fill value.
+        /// The value.
         fill: u64,
     },
 }
 
 impl Codec {
-    /// The `kind` tag as written in the manifest.
+    /// Return the name of the variant in the JSON, such as `bit_field`.
     #[must_use]
     pub const fn kind(&self) -> &'static str {
         match self {
@@ -222,7 +221,7 @@ impl Codec {
         }
     }
 
-    /// The classified value type, or `None` for clears.
+    /// Return the kind of the value, or `None` for a cleared range.
     #[must_use]
     pub const fn value_type(&self) -> Option<ValueType> {
         match self {
@@ -237,7 +236,7 @@ impl Codec {
         }
     }
 
-    /// The decompiled C# type, when recorded.
+    /// Return the type of the value in the program, if known.
     #[must_use]
     pub fn csharp_type(&self) -> Option<&str> {
         match self {
@@ -252,7 +251,7 @@ impl Codec {
         }
     }
 
-    /// The qualified `<declaring class>.<enum>` type of an enum-valued codec.
+    /// Return the name of the [`EnumCatalog`] with the options, for an enum.
     #[must_use]
     pub fn enum_type(&self) -> Option<&str> {
         match self {
@@ -264,7 +263,8 @@ impl Codec {
         }
     }
 
-    /// Bytes occupied on the image, when the codec fixes it.
+    /// Return the number of bytes in the image. Every codec of a [`Manifest`] has
+    /// one.
     #[must_use]
     pub const fn encoded_length(&self) -> Option<u64> {
         match self {
@@ -276,458 +276,537 @@ impl Codec {
     }
 }
 
-/// Audited value domain of a field.
+/// The values that a field accepts: the stored numbers, not those on the
+/// screen.
+///
+/// `provenance` says where the limits come from:
+///
+/// | Text | Source |
+/// | --- | --- |
+/// | `ui_numeric` | an input field for numbers in the program |
+/// | `ui_numeric_scaled` | the same, but the screen shows the number in another scale |
+/// | `ui_numeric_scaled_with_off` | the same, and 0 means off |
+/// | `ui_choices` | a list in the program |
+/// | `model_validation` | a check in the program |
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Domain {
-    /// Inclusive integer range.
+    /// All numbers from `min` to `max` that are `step` apart.
     Range {
-        /// Smallest accepted value.
+        /// Smallest number.
         min: i64,
-        /// Largest accepted value.
+        /// Largest number.
         max: i64,
-        /// Step between accepted values.
+        /// Distance between two numbers.
         step: u64,
-        /// Where the audit came from (`ui_numeric`, `ui_choices`, `model_validation`, ...).
+        /// Where the limits come from.
         provenance: String,
     },
-    /// Explicit accepted values.
+    /// These numbers only.
     Choices {
-        /// Accepted raw values in audit order.
+        /// The numbers, in rising order.
         allowed_values: Vec<i64>,
-        /// Where the audit came from.
+        /// Where the numbers come from.
         provenance: String,
     },
 }
 
-/// Display-to-storage scaling recorded for encoded coordinate fields.
+/// How to calculate the stored number of a field from the number that people
+/// use.
+///
+/// The stored number is `value * numerator / denominator`, rounded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageTransform {
-    /// Always `scaled_integer`.
+    /// Kind of the calculation.
     pub kind: TransformKind,
-    /// Display unit accepted by the transform.
+    /// Unit of the number that people use, such as `seconds`.
     pub input_unit: String,
-    /// Human-readable encode formula.
+    /// Formula for storing, as text for people.
     pub encode: String,
-    /// Human-readable decode formula.
+    /// Formula for reading, as text for people.
     pub decode: String,
-    /// Multiplier before rounding.
+    /// Factor.
     pub numerator: i64,
-    /// Divisor before rounding.
+    /// Divisor.
     pub denominator: i64,
 }
 
-/// One direct write of a menu serializer or its per-slot detail.
+/// One write of a menu into the memory image.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Operation {
-    /// Position in the menu's combined write order.
+    /// Position in the writes of the menu, from 0.
     pub sequence: u64,
-    /// Field, internal, constant, or clear.
+    /// What the write is for.
     pub role: Role,
-    /// Property or field name; `null` for constants and clears.
+    /// Name of the setting or of the private field; `null` in the JSON for a
+    /// constant and for a clear.
     pub name: Option<String>,
-    /// Class whose writer method contains the call.
+    /// Class of the program that has the write.
     pub writer_class: String,
-    /// All-indices-zero address (v3 `offset`).
+    /// Address for index 0 of every dimension, the same as `address.base`.
     pub offset: u64,
-    /// `offset` as `0x%04X`.
+    /// `offset` as text, see [`offset_hex`].
     pub offset_hex: String,
-    /// Affine address with dimension terms.
+    /// Address in the image.
     pub address: Address,
-    /// On-image codec.
+    /// How the value stands there.
     pub codec: Codec,
-    /// Audited domain, when pinned by the model spec.
+    /// Accepted values, if they are known and not those of an enum.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<Domain>,
-    /// `blob` for large persistent data.
+    /// Set for large data, such as a picture.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub category: Option<crate::FieldCategory>,
-    /// `false` when sparse radio writes must reject the field.
+    /// `false` if a program must not write the field; not set for all others.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub writable: Option<bool>,
-    /// Why the field is not writable.
+    /// Why it must not. Always there with `writable: false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub not_writable_reason: Option<String>,
 }
 
-/// A statement-form call into another serializer from a writer body.
+/// A call of the writer of one menu to the writer of another class.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NestedSerializer {
-    /// Call target as written (`this.m_a`, `u[num3]`, `ObjectList[num6]`).
+    /// The object as the program writes it, such as `this.m_a` or
+    /// `ObjectList[num6]`.
     pub target: String,
-    /// Called method name.
+    /// Name of the called method.
     pub method: String,
-    /// Second argument, when the call passes an index.
+    /// The index that the call passes on, or `null`.
     pub index_expression: Option<String>,
 }
 
-/// Record base layout: `linear`, `linear_with_override`, or `fixed`.
+/// Where the records of a list begin.
+///
+/// Record `n` begins at `base + n * stride`, or at the address that `overrides`
+/// has for `n`. The offset of each of the `terms` is added.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OffsetLayout {
-    /// Layout kind.
+    /// Which of the parts are used.
     pub kind: RecordLayout,
-    /// Slot-zero base of record 0.
+    /// Address of record 0, for index 0 of every dimension.
     pub base: u64,
-    /// Bytes between records, absent for `fixed`.
+    /// Bytes from one record to the next. Not there for [`RecordLayout::Fixed`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stride: Option<u64>,
-    /// Per-index base replacements for `linear_with_override`.
+    /// Records that begin somewhere else: index as decimal text, and address.
     #[serde(default, with = "ordered", skip_serializing_if = "Vec::is_empty")]
     pub overrides: Vec<(String, u64)>,
-    /// Inherited dimension terms.
+    /// The dimensions that move the whole list.
     pub terms: Vec<Term>,
 }
 
-/// One per-record write, relative to the record base.
+/// One write of each record of a list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordField {
-    /// Position in the child writer.
+    /// Position in the writes of the record, from 0.
     pub sequence: u64,
-    /// Field, internal, constant, or clear.
+    /// What the write is for.
     pub role: Role,
-    /// Public name after symbol overrides; `null` for constants.
+    /// Name of the field, or `null` for a constant.
     pub name: Option<String>,
-    /// Offset from the record base.
+    /// Bytes from the start of the record.
     pub relative_offset: u64,
-    /// On-image codec.
+    /// How the value stands there.
     pub codec: Codec,
-    /// Alternative public names from the symbol table.
+    /// Other public names of the value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aliases: Option<Vec<String>>,
-    /// Encoded-storage transform from the symbol table.
+    /// Calculation of the stored number, if it is not the number that people use.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_transform: Option<StorageTransform>,
-    /// Audited domain.
+    /// Accepted values, if they are known and not those of an enum.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<Domain>,
-    /// `false` when the field must not be written.
+    /// `false` if a program must not write the field; not set for all others.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub writable: Option<bool>,
-    /// Why the field is not writable.
+    /// Why it must not. Always there with `writable: false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub not_writable_reason: Option<String>,
 }
 
-/// A record field expanded to one record index.
+/// A field of one record, with its own address and its full name.
+///
+/// The other parts are those of the [`RecordField`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpandedField {
-    /// Record index.
+    /// Index of the record, from 0.
     pub record_index: u64,
-    /// `List[index].Name`.
+    /// Name with the list and the index, such as `StatusTextList[4].StatusText`.
     pub name: String,
-    /// Record class containing the child writer.
+    /// Class of the record.
     pub writer_class: String,
-    /// All-indices-zero address.
+    /// Address for index 0 of every dimension, the same as `address.base`.
     pub offset: u64,
-    /// `offset` as `0x%04X`.
+    /// `offset` as text, see [`offset_hex`].
     pub offset_hex: String,
-    /// Affine address with inherited slot terms.
+    /// Address in the image.
     pub address: Address,
-    /// On-image codec.
+    /// How the value stands there.
     pub codec: Codec,
-    /// Alternative public names.
+    /// Other public names of the value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aliases: Option<Vec<String>>,
-    /// Encoded-storage transform.
+    /// Calculation of the stored number, if it is not the number that people use.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_transform: Option<StorageTransform>,
-    /// Audited domain.
+    /// Accepted values, if they are known and not those of an enum.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<Domain>,
-    /// `false` when the field must not be written.
+    /// `false` if a program must not write the field; not set for all others.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub writable: Option<bool>,
-    /// Why the field is not writable.
+    /// Why it must not. Always there with `writable: false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub not_writable_reason: Option<String>,
 }
 
-/// An extracted public repeated-record list.
+/// A list of the same settings, such as the five status texts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
-    /// Public list property name.
+    /// Name of the list, such as `StatusTextList`.
     pub name: String,
-    /// Record class.
+    /// Class of a record in the program.
     pub source_class: String,
-    /// Source path relative to the project root.
+    /// File of this class, from the directory of the project.
     pub source_file: String,
-    /// Child writer signature.
+    /// Its method that writes a record, with the parameters.
     pub write_method: String,
-    /// Line of the child writer's opening brace.
+    /// Line in which the body of this method begins.
     pub write_method_line: u64,
-    /// Reviewed record count.
+    /// Number of records.
     pub count: u64,
-    /// Base layout.
+    /// Where the records begin.
     pub offset_layout: OffsetLayout,
-    /// Slot-zero base of every record.
+    /// Address of each record, calculated from `offset_layout` for index 0 of every
+    /// dimension.
     pub record_base_offsets: Vec<u64>,
-    /// Writes per record.
+    /// Number of `fields`.
     pub operation_count_per_record: u64,
-    /// Public fields per record.
+    /// Number of `fields` with [`Role::Field`].
     pub field_count_per_record: u64,
-    /// Per-record writes.
+    /// The writes of one record.
     pub fields: Vec<RecordField>,
-    /// Fields expanded over the record index.
+    /// The settings of all records: record 0 first, each in the order of `fields`.
     pub expanded_fields: Vec<ExpandedField>,
 }
 
-/// A cataloged private sub-writer that exposes no public properties.
+/// Data that the program writes without a public name for any part of it.
+///
+/// A manifest says where the data begins, and nothing about its content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivateRecord {
-    /// Spec name (`private_pair_848`).
+    /// Name for this data with its address, such as `private_pair_848`.
     pub name: String,
-    /// Discovered private class.
+    /// Class of the program that writes it.
     pub source_class: String,
-    /// Nested calls into the class from the menu writer.
+    /// How often the writer of the menu calls this class.
     pub call_count: u64,
-    /// Records the writer covers.
+    /// Number of records.
     pub count: u64,
-    /// Base layout.
+    /// Where the records begin.
     pub offset_layout: OffsetLayout,
-    /// Why the writer is not extracted.
+    /// Why its parts are not in the manifest.
     pub unsupported_public_reason: String,
 }
 
-/// Either an extracted record list or a cataloged private writer.
+/// A list with its fields, or private data. In the JSON, the keys make the
+/// difference.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RecordEntry {
-    /// Extracted public record list.
+    /// A list.
     Extracted(Record),
-    /// Cataloged private writer.
+    /// Private data.
     Unsupported(PrivateRecord),
 }
 
-/// One raw enum member with its display metadata.
+/// One choice of a setting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnumOption {
-    /// Raw stored value.
+    /// Stored number.
     pub value: i64,
-    /// Decompiled member name.
+    /// Name in the enum of the program, often one letter.
     pub member: String,
-    /// Language resource key, when combo-backed.
+    /// Key of the label in the language file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource_key: Option<String>,
-    /// English label, when resolvable.
+    /// Text on the screen, in the language of the language file. Without such a
+    /// file, only choices that are numbers have one, and the few that
+    /// [`ModelSpec::choice_labels`](crate::ModelSpec::choice_labels) knows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
 
-/// One enum type used by a menu's codecs.
+/// All choices of a setting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnumCatalog {
-    /// `owner.Enum` qualified name.
+    /// Name with its class, such as `m9.a`. [`Codec::enum_type`] refers to it.
     pub name: String,
-    /// Decompiled enum name.
+    /// Name without the class.
     pub csharp_name: String,
-    /// Underlying C# integer type.
+    /// Integer type of the enum in the program, such as `byte`.
     pub underlying_type: String,
-    /// Members in declaration order.
+    /// The choices, in the order of the program.
     pub options: Vec<EnumOption>,
 }
 
-/// One top-level menu serializer.
+/// The settings of one menu, and the class of the program that writes them.
+///
+/// The TM-D750 keeps most settings once for each Programmable Memory. For
+/// these, the menu has a second class, the detail class.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Menu {
-    /// Spec menu key.
+    /// Short name: `radio`, `gps`, `aprs` or `dv`, for the TM-D750 also `ipnet` and
+    /// `pm`.
     pub menu: String,
-    /// Public container property name.
+    /// Name in the program, such as `RadioMenuData`.
     pub public_name: String,
-    /// Discovered serializer class.
+    /// Class that writes the menu.
     pub csharp_class: String,
-    /// Source path relative to the project root.
+    /// File of this class, from the directory of the project.
     pub source_file: String,
-    /// Writer signature (`a0(m6 A_0)`).
+    /// Its method that writes, with the parameter, such as `a0(m6 A_0)`.
     pub write_method: String,
-    /// Line of the writer's opening brace.
+    /// Line in which the body of this method begins.
     pub write_method_line: u64,
-    /// Discovered per-slot detail class.
+    /// The detail class, if the menu has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail_class: Option<String>,
-    /// Detail writer signature.
+    /// Its method that writes, with the parameter.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail_write_method: Option<String>,
-    /// Line of the detail writer's opening brace.
+    /// Line in which the body of this method begins.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail_write_method_line: Option<u64>,
-    /// Direct writes, serializer first then detail.
+    /// Number of `operations`.
     pub operation_count: u64,
-    /// Writes with role `field`.
+    /// Number of `operations` with [`Role::Field`].
     pub field_count: u64,
-    /// Direct writes.
+    /// The single writes, first those of the class and then those of the detail
+    /// class.
     pub operations: Vec<Operation>,
-    /// Nested serializer calls from the serializer writer body.
+    /// The calls that write lists, private data and the detail class.
     pub nested_serializers: Vec<NestedSerializer>,
-    /// Record lists and private catalog entries.
+    /// The lists, and then the private data.
     pub repeated_records: Vec<RecordEntry>,
-    /// Enum catalogs used by this menu.
+    /// The enums that the settings of this menu use, by name.
     pub enum_types: Vec<EnumCatalog>,
 }
 
-/// Radio identity.
+/// The radio and its programming software.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInfo {
-    /// Spec id (`thd75`, `tmd750`).
+    /// The radio.
     pub radio: RadioModel,
-    /// Marketing name.
+    /// Name of the radio, such as `TH-D75`.
     pub product: String,
-    /// `AssemblyProduct` of the decompiled program.
+    /// Name of the software, which its file must have, too (`AssemblyProduct`).
     pub mcp_product: String,
-    /// Writer image length.
+    /// Size of the memory image in bytes.
     pub image_length: u64,
 }
 
-/// Release identity.
+/// The versions that a manifest is about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseInfo {
-    /// Declared MCP marketing version (`1.03`).
+    /// Version of the software, as given to
+    /// [`BuildOptions::new`](crate::BuildOptions::new).
     pub mcp_version: String,
-    /// `AssemblyVersion` of the decompiled program.
+    /// Version that its file has (`AssemblyVersion`).
     pub assembly_version: String,
-    /// Declared firmware target (`1.03`).
+    /// Firmware of the radio, as given to
+    /// [`BuildOptions::new`](crate::BuildOptions::new).
     pub firmware_target: String,
 }
 
-/// One anchor property of a dimension.
+/// A property through which a class of the program gets the offset of an index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Anchor {
-    /// Public setter property name.
+    /// Name of the property.
     pub property: String,
-    /// Bytes assigned per index.
+    /// Bytes from one index to the next.
     pub stride: u64,
 }
 
-/// One declared index dimension.
+/// An index on which addresses depend.
+///
+/// The TM-D750 has one, `pm_slot`: six slots, which are 8,192 bytes apart, or
+/// 256,000 for the picture that the radio shows when it starts. The TH-D75 has
+/// none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dimension {
-    /// Dimension name (`pm_slot`).
+    /// Name of the index. [`Term::dimension`] refers to it.
     pub name: String,
-    /// Index count.
+    /// How many indices there are; the first one is 0.
     pub count: u64,
-    /// Anchor properties carrying `stride * index`.
+    /// The properties, each with its own distance.
     pub anchors: Vec<Anchor>,
 }
 
-/// One discovered writer method.
+/// A method of the program that writes a menu.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteMethodRef {
-    /// Class name.
+    /// Name of the class.
     pub class: String,
-    /// Method name.
+    /// Name of the method.
     pub method: String,
-    /// Line of the opening brace.
+    /// Line in which its body begins.
     pub line: u64,
 }
 
-/// Language file provenance.
+/// The language file that the labels come from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LanguageFileInfo {
-    /// File name only.
+    /// Name without the directory.
     pub file_name: String,
-    /// SHA-256 of the raw file.
+    /// SHA-256 of the file.
     pub sha256: String,
-    /// Always `UTF-16`.
+    /// Its character set.
     pub encoding: LanguageEncoding,
 }
 
-/// Source provenance including discovered obfuscated anchors.
+/// What was read, and which parts of the program were found.
+///
+/// The program is obfuscated: the names of its classes and methods are other
+/// ones in each version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceInfo {
-    /// Always `ILSpy C# project`.
+    /// Kind of the input.
     pub kind: SourceKind,
-    /// Digest over label-tagged, newline-normalized sources.
+    /// SHA-256 of all C# files with their names, in sorted order and with LF as the
+    /// line break.
     pub normalized_source_sha256: String,
-    /// Menu key to serializer class.
+    /// For each menu, the class that writes it.
     #[serde(with = "ordered")]
     pub serializer_classes: Vec<(String, String)>,
-    /// Memory writer class.
+    /// Class whose methods put a value into the memory image.
     pub writer_class: String,
-    /// Language resource singleton class.
+    /// Class that has the labels.
     pub resource_class: String,
-    /// Menu key to writer method.
+    /// For each menu, the method that writes it.
     #[serde(with = "ordered")]
     pub write_methods: Vec<(String, WriteMethodRef)>,
-    /// Menu key to per-slot detail class.
+    /// For each menu that has one, the detail class.
     #[serde(with = "ordered")]
     pub detail_classes: Vec<(String, String)>,
-    /// Language file provenance when one was supplied.
+    /// The language file, if there was one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language_file: Option<LanguageFileInfo>,
 }
 
-/// Manifest-wide counts.
+/// Counts over all menus.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
     /// Menus.
     pub menu_count: u64,
-    /// Direct writes.
+    /// Single writes.
     pub operation_count: u64,
-    /// Direct writes with role `field`.
+    /// Single writes with [`Role::Field`].
     pub field_count: u64,
-    /// Expanded record fields.
+    /// Settings in lists, in all records together.
     pub expanded_record_field_count: u64,
-    /// `field_count + expanded_record_field_count`.
+    /// The sum of the two numbers before.
     pub total_public_field_count: u64,
-    /// Writable direct and expanded fields.
+    /// Those of them without `writable: false`, which
+    /// [`rust_text`](crate::rust_text) returns.
     pub writable_registry_field_count: u64,
-    /// Constant writes.
+    /// Single writes with [`Role::Constant`].
     pub constant_operation_count: u64,
-    /// Internal writes.
+    /// Single writes with [`Role::Internal`].
     pub internal_operation_count: u64,
-    /// Clears.
+    /// Single writes with [`Role::Clear`].
     pub clear_operation_count: u64,
-    /// Nested serializer calls.
+    /// Calls in [`Menu::nested_serializers`].
     pub nested_serializer_call_count: u64,
-    /// Extracted record lists.
+    /// Lists.
     pub repeated_record_type_count: u64,
-    /// Private catalog entries.
+    /// Entries for private data.
     pub unsupported_public_record_type_count: u64,
-    /// Enum catalogs.
+    /// Enums.
     pub enum_type_count: u64,
-    /// Enum members.
+    /// Their options.
     pub enum_option_count: u64,
-    /// Members with a label.
+    /// Options with a label.
     pub labeled_enum_option_count: u64,
-    /// Members with a resource key.
+    /// Options with a key of the language file.
     pub resource_enum_option_count: u64,
-    /// Combo-backed enum types counted from source expressions. This provenance
-    /// counter cannot be recomputed from the retained menu catalogs alone.
+    /// Enums that the lists on the screens of the program show. The manifest does
+    /// not have all of them, so [`ManifestCandidate::validate`] cannot check this
+    /// number.
     pub combo_enum_type_count: u64,
-    /// Combo option mappings counted from source expressions, including mappings
-    /// outside retained enum catalogs. Validation preserves this provenance count.
+    /// Options of these enums. This number cannot be checked either.
     pub combo_option_mapping_count: u64,
-    /// Declared dimensions.
+    /// Dimensions.
     pub dimension_count: u64,
-    /// Writable fields with at least one dimension term.
+    /// Those of `writable_registry_field_count` whose address depends on a
+    /// dimension.
     pub slot_relative_field_count: u64,
 }
 
-/// Deserializable v4 manifest candidate; call [`Self::validate`] before use.
+/// The content of a manifest before it is checked. All fields can be changed,
+/// and [`validate`](Self::validate) makes a [`Manifest`] of it.
+///
+/// ```
+/// use mcp_d75_extract::Manifest;
+///
+/// # let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../thd75/data/mcp_d75_menu_schema.json");
+/// let manifest = Manifest::from_json(&std::fs::read_to_string(path)?)?;
+/// let mut candidate = manifest.into_candidate();
+/// candidate.release.firmware_target = "1.10".to_owned();
+/// assert_eq!(candidate.validate()?.release().firmware_target, "1.10");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestCandidate {
-    /// Always [`SCHEMA_VERSION`].
+    /// [`SCHEMA_VERSION`].
     pub schema_version: u64,
-    /// Generator crate name.
+    /// Name of this crate.
     pub generator: String,
-    /// Radio identity.
+    /// The radio.
     pub model: ModelInfo,
-    /// Release identity.
+    /// The versions.
     pub release: ReleaseInfo,
-    /// Declared dimensions (empty for the D75).
+    /// The indices on which addresses depend; none for the TH-D75.
     pub dimensions: Vec<Dimension>,
-    /// Source provenance.
+    /// What was read.
     pub source: SourceInfo,
     /// Counts.
     pub summary: Summary,
-    /// Menus in spec roster order.
+    /// The menus, in the order of the [`ModelSpec`](crate::ModelSpec).
     pub menus: Vec<Menu>,
 }
 
-/// A v4 manifest with checked geometry, codecs, domains, catalogs and counts.
+/// The memory layout of a radio, checked.
 ///
-/// Parse JSON with [`Self::from_json`] or validate a [`ManifestCandidate`].
-/// Inspection borrows through the field accessors. Editing consumes
-/// [`Self::into_candidate`] and requires validation again before generation or comparison.
+/// ```
+/// use mcp_d75_extract::Manifest;
+///
+/// # let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../thd75/data/mcp_d75_menu_schema.json");
+/// let manifest = Manifest::from_json(&std::fs::read_to_string(path)?)?;
+/// let beep = manifest
+///     .menus()
+///     .iter()
+///     .flat_map(|menu| &menu.operations)
+///     .find(|write| write.name.as_deref() == Some("Beep"))
+///     .ok_or("no such setting")?;
+/// assert_eq!(beep.offset_hex, "0x1071");
+/// assert_eq!(beep.codec.kind(), "bool");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// However it was created, also with Serde, this is true:
+///
+/// - Names, image size, dimensions and menus are those of the
+///   [`ModelSpec`](crate::ModelSpec) of the radio.
+/// - The classes in [`SourceInfo`] are those of the menus.
+/// - Every address, with every index, lies in the image.
+/// - Every codec fits the kind, the options and the accepted values of its
+///   field.
+/// - The settings of every record follow from their list.
+/// - The counts are right, except the two that [`Summary`] names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "ManifestCandidate")]
 pub struct Manifest {
@@ -742,12 +821,13 @@ pub struct Manifest {
 }
 
 impl ManifestCandidate {
-    /// Validate the complete manifest without normalizing names, offsets or counts.
+    /// Check the content. Nothing is corrected.
     ///
     /// # Errors
     ///
-    /// Returns [`ExtractError::InvalidInput`] for an inconsistent relationship,
-    /// unsupported schema/model, invalid codec or domain, or overflowing geometry.
+    /// Returns [`ExtractError::InvalidInput`] for the first part that does not fit.
+    /// A wrong layout of a list can also be [`ExtractError::UnsupportedLayout`] or
+    /// [`ExtractError::Source`].
     pub fn validate(self) -> Result<Manifest> {
         self.try_into()
     }
@@ -772,12 +852,14 @@ impl TryFrom<ManifestCandidate> for Manifest {
 }
 
 impl Manifest {
-    /// Parse and validate a JSON manifest, retaining JSON line/column errors.
+    /// Read the JSON of a manifest and check it. Keys that are not known are
+    /// ignored.
     ///
     /// # Errors
     ///
-    /// Returns [`ExtractError::Json`] for invalid JSON and
-    /// [`ExtractError::InvalidInput`] for invalid manifest relationships.
+    /// Returns [`ExtractError::Json`] with line and column if the text is not the
+    /// JSON of a manifest, and otherwise the errors of
+    /// [`ManifestCandidate::validate`].
     pub fn from_json(text: &str) -> Result<Self> {
         let candidate: ManifestCandidate =
             serde_json::from_str(text).map_err(|source| ExtractError::Json {
@@ -787,22 +869,23 @@ impl Manifest {
         candidate.validate()
     }
 
-    /// Serialize validated content in manifest key order with a trailing newline.
+    /// Return the JSON, indented and with a line break at the end. The same
+    /// manifest always gives the same text.
     ///
     /// # Errors
     ///
-    /// Returns [`ExtractError::Json`] if JSON serialization fails.
+    /// Returns [`ExtractError::Json`] if the text cannot be made.
     pub fn to_json(&self) -> Result<String> {
         json_text(self)
     }
 
-    /// Return an independent candidate for editing; validation is required again.
+    /// Return a copy that can be changed.
     #[must_use]
     pub fn to_candidate(&self) -> ManifestCandidate {
         self.clone().into_candidate()
     }
 
-    /// Transfer the complete candidate without copying its retained allocations.
+    /// Return the content for changes, without a copy.
     #[must_use]
     pub fn into_candidate(self) -> ManifestCandidate {
         ManifestCandidate {
@@ -817,49 +900,49 @@ impl Manifest {
         }
     }
 
-    /// Schema format version.
+    /// Return the version of the JSON format.
     #[must_use]
     pub const fn schema_version(&self) -> u64 {
         self.schema_version
     }
 
-    /// Generator identity.
+    /// Return the name of the crate that made it.
     #[must_use]
     pub fn generator(&self) -> &str {
         &self.generator
     }
 
-    /// Radio identity and image geometry.
+    /// Return the radio.
     #[must_use]
     pub const fn model(&self) -> &ModelInfo {
         &self.model
     }
 
-    /// Declared and extracted release identifiers.
+    /// Return the versions.
     #[must_use]
     pub const fn release(&self) -> &ReleaseInfo {
         &self.release
     }
 
-    /// Declared dimensions in specification order.
+    /// Return the indices on which addresses depend; none for the TH-D75.
     #[must_use]
     pub fn dimensions(&self) -> &[Dimension] {
         &self.dimensions
     }
 
-    /// Source provenance.
+    /// Return what was read.
     #[must_use]
     pub const fn source(&self) -> &SourceInfo {
         &self.source
     }
 
-    /// Checked aggregate counts.
+    /// Return the counts.
     #[must_use]
     pub const fn summary(&self) -> &Summary {
         &self.summary
     }
 
-    /// Menus in specification order.
+    /// Return the menus, in the order of the [`ModelSpec`](crate::ModelSpec).
     #[must_use]
     pub fn menus(&self) -> &[Menu] {
         &self.menus
@@ -873,17 +956,18 @@ impl std::str::FromStr for Manifest {
     }
 }
 
-/// Format an offset the way v3 did: `0x` plus at least four upper-case hex digits.
+/// Return an address as `0x` and at least four upper-case digits.
+///
+/// ```
+/// assert_eq!(mcp_d75_extract::offset_hex(4_096), "0x1000");
+/// assert_eq!(mcp_d75_extract::offset_hex(10), "0x000A");
+/// ```
 #[must_use]
 pub fn offset_hex(offset: u64) -> String {
     format!("0x{offset:04X}")
 }
 
-/// Serialize the manifest as stable, indented JSON with a trailing newline.
-///
-/// # Errors
-///
-/// Returns an error when serialization fails.
+/// Write the manifest as indented JSON with a line break at the end.
 fn json_text(manifest: &Manifest) -> Result<String> {
     let rendered = serde_json::to_string_pretty(manifest).map_err(|source| ExtractError::Json {
         operation: "serialize",

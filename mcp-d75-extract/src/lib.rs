@@ -2,10 +2,12 @@
 
 use std::fmt::Write as _;
 
+// Only the program uses these packages, and `tempfile` also the tests.
+use {cli_console as _, tempfile as _};
+
 pub use address::{
     Address, Affine, RecordBase, SlotSymbol, SymbolScope, Term, resolve_offset, resolve_record_base,
 };
-pub use cli::{OutputMode, main_with_args, write_output};
 pub use diff::{DiffReport, diff_manifests};
 pub use discovery::{DiscoveredMenu, DiscoveredSummary, discover_project};
 pub use error::{ExtractError, Result};
@@ -17,6 +19,7 @@ pub use manifest::{
     StorageTransform, Summary, WriteMethodRef, offset_hex,
 };
 pub use model::{ModelSpec, THD75, TMD750};
+pub use output::{check_outputs, write_outputs};
 pub use rustgen::rust_text;
 pub use tags::{
     FieldCategory, LanguageEncoding, RadioModel, RawEncoding, RecordLayout, SourceKind,
@@ -25,7 +28,6 @@ pub use tags::{
 
 mod address;
 mod class_index;
-mod cli;
 mod codecs;
 mod csharp;
 mod diff;

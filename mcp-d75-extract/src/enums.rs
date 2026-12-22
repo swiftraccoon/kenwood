@@ -1,12 +1,13 @@
 //! Enum definitions and the per-menu enum catalogs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::class_index::ClassIndex;
 use crate::csharp::Patterns;
 use crate::error::{Result, extract_error};
 use crate::language::ComboOptions;
 use crate::manifest::{EnumCatalog, EnumOption, Menu, RecordEntry, Role};
+use crate::model::ModelSpec;
 
 /// One nested enum declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,22 +68,28 @@ pub(crate) fn parse_enum_definitions(
     Ok(definitions)
 }
 
-/// `(declaring class, enum name)` pairs of the enum-valued field codecs of a
-/// menu, from the qualified names the classifier resolved.
-fn used_enum_types(menu: &Menu) -> Result<BTreeSet<(String, String)>> {
-    let mut used = BTreeSet::new();
-    let mut note = |qualified: &str| -> Result<()> {
+/// Enums of a menu, by declaring class and name, each with the settings that use
+/// it. An enum that only lists use has none.
+fn used_enum_types(menu: &Menu) -> Result<BTreeMap<(String, String), Vec<String>>> {
+    let mut used: BTreeMap<_, Vec<String>> = BTreeMap::new();
+    let mut note = |qualified: &str, setting: Option<String>| -> Result<()> {
         let (owner, enum_name) = qualified
             .rsplit_once('.')
             .ok_or_else(|| extract_error!("enum type {qualified} is not class-qualified"))?;
-        let _fresh = used.insert((owner.to_owned(), enum_name.to_owned()));
+        used.entry((owner.to_owned(), enum_name.to_owned()))
+            .or_default()
+            .extend(setting);
         Ok(())
     };
     for operation in &menu.operations {
         if operation.role == Role::Field
             && let Some(qualified) = operation.codec.enum_type()
         {
-            note(qualified)?;
+            let setting = operation.name.as_ref();
+            note(
+                qualified,
+                setting.map(|name| format!("{}.{name}", menu.menu)),
+            )?;
         }
     }
     for entry in &menu.repeated_records {
@@ -93,28 +100,44 @@ fn used_enum_types(menu: &Menu) -> Result<BTreeSet<(String, String)>> {
             if field.role == Role::Field
                 && let Some(qualified) = field.codec.enum_type()
             {
-                note(qualified)?;
+                note(qualified, None)?;
             }
         }
     }
     Ok(used)
 }
 
+/// Give the choices of a setting the texts of the specification.
+fn label_choices(options: &mut [EnumOption], setting: &str, labels: &[&str]) -> Result<()> {
+    let labeled = options.iter().any(|option| option.label.is_some());
+    if labeled || options.len() != labels.len() {
+        return Err(extract_error!(
+            "the specification has {} texts for the choices of {setting}, but the program has {options:?}",
+            labels.len()
+        ));
+    }
+    for (option, label) in options.iter_mut().zip(labels) {
+        option.label = Some((*label).to_owned());
+    }
+    Ok(())
+}
+
 /// Attach each menu's enum catalogs.
 ///
 /// Enum-valued codecs already carry their qualified `enum_type`; this pass
-/// reads the definitions from the declaring classes and joins the combo-box
-/// labels.
+/// reads the definitions from the declaring classes and joins the labels, those of
+/// the combo boxes or [`ModelSpec::choice_labels`].
 pub(crate) fn attach_enum_catalogs(
     patterns: &Patterns,
     index: &ClassIndex,
     menus: &mut [Menu],
     combos: &ComboOptions,
+    spec: &ModelSpec,
 ) -> Result<()> {
     for menu in menus.iter_mut() {
         let used = used_enum_types(menu)?;
         let mut catalogs = Vec::new();
-        for (owner, enum_name) in &used {
+        for ((owner, enum_name), settings) in &used {
             let class = index
                 .get(owner)
                 .ok_or_else(|| extract_error!("source for enum owner {owner} not found"))?;
@@ -134,6 +157,12 @@ pub(crate) fn attach_enum_catalogs(
                     option.resource_key.clone_from(&meta.resource_key);
                     option.label.clone_from(&meta.label);
                 }
+            }
+            if let Some((setting, labels)) = settings
+                .iter()
+                .find_map(|setting| Some((setting, spec.choice_labels(setting)?)))
+            {
+                label_choices(&mut options, setting, labels)?;
             }
             catalogs.push(EnumCatalog {
                 name: qualified,
@@ -172,6 +201,37 @@ mod tests {
                 .map(|definition| definition.underlying_type.as_str()),
             Some("int")
         );
+        Ok(())
+    }
+
+    fn choices(labels: &[Option<&str>]) -> Vec<EnumOption> {
+        labels
+            .iter()
+            .zip(0..)
+            .map(|(label, value)| EnumOption {
+                value,
+                member: "a".to_owned(),
+                resource_key: None,
+                label: label.map(str::to_owned),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn texts_of_the_specification_fit_all_choices_or_none() -> TestResult {
+        let mut options = choices(&[None, None]);
+        label_choices(&mut options, "radio.Language", &["English", "Japanese"])?;
+        assert_eq!(options, choices(&[Some("English"), Some("Japanese")]));
+
+        for mut other in [
+            choices(&[None]),
+            choices(&[None, None, None]),
+            choices(&[Some("English"), None]),
+        ] {
+            let result = label_choices(&mut other, "radio.Language", &["English", "Japanese"]);
+            let message = result.err().ok_or("took another enum")?.to_string();
+            assert!(message.contains("radio.Language"), "{message}");
+        }
         Ok(())
     }
 }

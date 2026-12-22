@@ -1,8 +1,8 @@
-//! Structural discovery of the obfuscated anchors (spec D4).
+//! Finds the obfuscated classes and methods of a program by their form.
 //!
-//! Every function here yields exactly one candidate or fails naming the
-//! class, method, and line, so a changed decompilation shape stops
-//! extraction instead of silently changing the manifest.
+//! Nothing that fits, or more than one, is an error with the name of the class.
+//! So a changed program stops the extraction and never changes the manifest
+//! unnoticed.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -14,7 +14,7 @@ use crate::error::{Result, extract_error};
 use crate::model::ModelSpec;
 use crate::sources::{Sources, parse_types, read_sources};
 
-/// A located method with its brace-balanced body.
+/// A method with its body.
 #[derive(Debug, Clone)]
 pub(crate) struct MethodRef {
     /// Dotted class name.
@@ -23,7 +23,8 @@ pub(crate) struct MethodRef {
     pub(crate) method: String,
     /// Type of the `A_0` parameter.
     pub(crate) parameter_type: String,
-    /// Manifest signature text, e.g. `a6(n7 A_0)` or `b(n7 A_0, int A_1)`.
+    /// Name and parameters as in the manifest, such as `a6(n7 A_0)` or
+    /// `b(n7 A_0, int A_1)`.
     pub(crate) signature: String,
     /// 1-based line of the opening brace.
     pub(crate) line: usize,
@@ -43,7 +44,8 @@ pub(crate) struct NestedCall {
 }
 
 impl NestedCall {
-    /// `(field, Some(index))` for `field[idx]`, `(field, None)` for `field`; `this.` removed.
+    /// `(field, Some(index))` for `field[idx]`, `(field, None)` for `field`;
+    /// `this.` removed.
     #[must_use]
     pub(crate) fn split_target(&self) -> (String, Option<String>) {
         let bare = self.target.strip_prefix("this.").unwrap_or(&self.target);
@@ -57,44 +59,44 @@ impl NestedCall {
     }
 }
 
-/// A per-slot detail class attached to a menu serializer.
+/// The class with the settings of one slot that belongs to a menu.
 #[derive(Debug, Clone)]
 pub(crate) struct DetailInfo {
     /// Dotted class name.
     pub(crate) class: String,
-    /// The detail's writer method.
+    /// Its method that writes.
     pub(crate) write: MethodRef,
-    /// The serializer's `List<T>` field holding the details.
+    /// Private `List<T>` of the menu class that has one object for each slot.
     pub(crate) list_field: String,
-    /// Slot symbols the detail defines, one per anchor it declares.
+    /// Fields that have the offset of the slot, one for each anchor property.
     pub(crate) slots: Vec<SlotSymbol>,
 }
 
-/// One discovered menu serializer.
+/// The classes and methods of one menu.
 #[derive(Debug, Clone)]
 pub(crate) struct MenuInfo {
-    /// Spec key.
+    /// Short name in the specification.
     pub(crate) key: &'static str,
-    /// Spec container property.
+    /// Public property in the specification.
     pub(crate) property: &'static str,
     /// Serializer class.
     pub(crate) class: String,
     /// Serializer writer.
     pub(crate) write: MethodRef,
-    /// Per-slot detail, when the serializer loops over one.
+    /// The class with the settings of one slot, if the menu has one.
     pub(crate) detail: Option<DetailInfo>,
 }
 
-/// Everything discovered from the sources for one spec.
+/// The obfuscated parts of a program that the extraction depends on.
 #[derive(Debug, Clone)]
 pub(crate) struct Discovered {
-    /// Memory-map container class.
+    /// Class that has the menus.
     pub(crate) container: String,
-    /// Memory writer class (the `A_0` parameter type).
+    /// Class whose methods put a value into the image: the type of `A_0`.
     pub(crate) writer_class: String,
-    /// Language resource singleton class.
+    /// Class that has the labels.
     pub(crate) resource_class: String,
-    /// Menus in spec order.
+    /// The menus, in the order of the specification.
     pub(crate) menus: Vec<MenuInfo>,
 }
 
@@ -219,7 +221,8 @@ fn is_writer(
     Ok(true)
 }
 
-/// Rule D4.2: the unique single-parameter writer method of a class.
+/// Find the only method of a class that writes and has `A_0` as its only
+/// parameter.
 pub(crate) fn find_writer(
     index: &ClassIndex,
     class: &ClassInfo,
@@ -252,14 +255,13 @@ pub(crate) fn find_writer(
     }
 }
 
-/// Rule D4.5 helper: the `(W A_0, int A_1)` child writer named `method`.
+/// Find the method of this name that writes one record: its parameters are
+/// `A_0` and the index `A_1`.
 pub(crate) fn child_writer(
-    patterns: &Patterns,
     class: &ClassInfo,
     method: &str,
     writer_class: &str,
 ) -> Result<MethodRef> {
-    let _ = patterns;
     let signature_pattern = format!(
         r"^\s*public\s+(?:override\s+)?void\s+{}\s*\(\s*{}\s+A_0\s*,\s*int\s+A_1\s*\)",
         regex::escape(method),
@@ -279,7 +281,7 @@ pub(crate) fn child_writer(
     })
 }
 
-/// Rule D4.2: verify the writer class allocates the spec image length.
+/// Check that the writer class creates an image of the known size.
 fn verify_image_length(patterns: &Patterns, writer: &ClassInfo, expected: u64) -> Result<()> {
     let found = patterns
         .byte_array_alloc_re
@@ -296,7 +298,8 @@ fn verify_image_length(patterns: &Patterns, writer: &ClassInfo, expected: u64) -
     }
 }
 
-/// Rule D4.3: the unique `X` in `DisplayMember = X.Instance.`.
+/// Find the class with the labels: the only `X` in
+/// `DisplayMember = X.Instance.`.
 fn resource_class(patterns: &Patterns, sources: &Sources) -> Result<String> {
     let mut names: BTreeSet<String> = BTreeSet::new();
     for (_, source) in sources {
@@ -359,7 +362,8 @@ pub(crate) fn setter_symbol(
     }
 }
 
-/// Rule D4.4: slot symbols for every anchor property a class declares.
+/// Find the fields that have the offset of a slot: those that the anchor
+/// properties of the class set.
 pub(crate) fn slot_symbols(
     patterns: &Patterns,
     class: &ClassInfo,
@@ -500,8 +504,8 @@ fn getter_field(
     }
 }
 
-/// Rule D4.5: map `X[i]` to its public list property, element class, and
-/// backing field, whether `X` is the property or the field.
+/// Find the public list behind `X[i]`, where `X` is the property itself or its
+/// private field.
 pub(crate) fn resolve_list_target(
     patterns: &Patterns,
     class: &ClassInfo,
@@ -607,7 +611,7 @@ fn find_serializer(index: &ClassIndex, property: &str) -> Result<(String, String
     }
 }
 
-/// A per-slot detail candidate found in a serializer's writer body.
+/// A list in a menu class that can be the one with an object for each slot.
 struct DetailCandidate<'a> {
     field: String,
     method: String,
@@ -705,7 +709,7 @@ fn discover_detail(
     }))
 }
 
-/// Discover the container, serializers, writers, resource class, and details.
+/// Find everything in [`Discovered`].
 pub(crate) fn discover(
     index: &ClassIndex,
     sources: &Sources,
@@ -765,30 +769,31 @@ pub(crate) fn discover(
     })
 }
 
-/// One discovered menu in a [`DiscoveredSummary`].
+/// The classes and methods of one menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredMenu {
-    /// Spec menu key.
+    /// Short name of the menu, such as `radio`.
     pub key: String,
-    /// Public container property.
+    /// Name in the program, such as `RadioMenuData`.
     pub property: String,
-    /// Serializer class.
+    /// Class that writes the menu.
     pub class: String,
-    /// Serializer writer signature.
+    /// Its method that writes, with the parameter, such as `a0(m6 A_0)`.
     pub write_method: String,
-    /// Line of the writer's opening brace.
+    /// Line in which the body of this method begins.
     pub write_line: usize,
-    /// Per-slot detail class, when the serializer loops over one.
+    /// Class with the settings of one Programmable Memory, if the menu has one.
     pub detail_class: Option<String>,
-    /// Detail writer signature.
+    /// Its method that writes, with the parameter.
     pub detail_write_method: Option<String>,
-    /// `symbol=anchor*stride` for each slot symbol the detail defines.
+    /// Fields that have the offset of a slot, each with its property and the
+    /// distance of the slots, such as `r=OffsetProgrammableMemoryAddress*8192`.
     pub slot_symbols: Vec<String>,
-    /// Public record list properties the writer (or its detail) iterates.
+    /// Names of the lists that the menu writes.
     pub record_lists: Vec<String>,
 }
 
-/// Public list properties targeted by indexed nested calls in `body`.
+/// Names of the public lists whose records `body` writes.
 fn record_lists(patterns: &Patterns, owner: &ClassInfo, body: &str) -> Result<Vec<String>> {
     let mut lists = Vec::new();
     for call in nested_calls(patterns, body)? {
@@ -802,25 +807,40 @@ fn record_lists(patterns: &Patterns, owner: &ClassInfo, body: &str) -> Result<Ve
     Ok(lists)
 }
 
-/// Obfuscated anchors discovered for one model in an `ILSpy` project.
+/// The obfuscated parts of a program that the extraction depends on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredSummary {
-    /// Memory-map container class.
+    /// Class that has the menus.
     pub container: String,
-    /// Memory writer class.
+    /// Class whose methods put a value into the memory image.
     pub writer_class: String,
-    /// Language resource singleton class.
+    /// Class that has the labels.
     pub resource_class: String,
-    /// Menus in spec order.
+    /// The menus, in the order of the [`ModelSpec`].
     pub menus: Vec<DiscoveredMenu>,
 }
 
-/// Discover a model's anchors in an `ILSpy` project directory.
+/// Find the classes and methods of a program, without its settings.
+///
+/// This shows how far the extraction gets with a new version of the program.
+///
+/// ```
+/// use std::path::Path;
+/// use mcp_d75_extract::{THD75, discover_project};
+///
+/// # let project = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/thd75");
+/// let found = discover_project(Path::new(project), &THD75)?;
+/// assert_eq!(found.writer_class, "m6");
+/// assert_eq!(found.menus[0].write_method, "a0(m6 A_0)");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 ///
 /// # Errors
 ///
-/// Returns an error when the sources cannot be read or when any discovery
-/// rule finds zero or several candidates.
+/// Returns [`ExtractError::Io`](crate::ExtractError::Io) if a file cannot be
+/// read, and [`UnsupportedLayout`](crate::ExtractError::UnsupportedLayout) or
+/// [`Source`](crate::ExtractError::Source) if a file is not UTF-8 or if nothing
+/// or more than one class or method fits.
 pub fn discover_project(source_dir: &Path, spec: &ModelSpec) -> Result<DiscoveredSummary> {
     let patterns = Patterns::new()?;
     let sources = read_sources(source_dir)?;

@@ -1,4 +1,4 @@
-//! Public repeated-record lists and the private sub-writer catalog (spec D5).
+//! The lists of a menu, and the data that it writes without public names.
 
 use crate::address::{
     Address, RecordBase, SlotSymbol, SymbolScope, Term, resolve_offset, resolve_record_base,
@@ -18,7 +18,7 @@ use crate::model::{PrivateWriterSpec, RecordSpec, StorageTransformSpec, SymbolOv
 use crate::operations::{WriteScope, direct_calls};
 use crate::sources::ClassTypes;
 
-/// The class whose writer makes the nested calls, with its slot symbols.
+/// The class that writes the records, and what is known about it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Owner<'a> {
     /// Project class index.
@@ -31,7 +31,8 @@ pub(crate) struct Owner<'a> {
     pub(crate) writer_class: &'a str,
 }
 
-/// The single `int <var> = <expr containing A_1>;` assignment of a child writer.
+/// The single `int <var> = <expr containing A_1>;` assignment of a child
+/// writer.
 fn base_assignment(scope: &WriteScope<'_>, body: &str, label: &str) -> Result<(String, String)> {
     let assignments: Vec<(String, String)> = scope
         .patterns
@@ -108,8 +109,9 @@ fn layout_from(base: &RecordBase) -> OffsetLayout {
     }
 }
 
-/// Slot symbols of `target` plus verification that the owner passes its own
-/// symbols through to them via the private `field` that holds the target.
+/// Find the fields of `target` that have the offset of a slot, and check that
+/// the owner sets them from its own fields, through the private `field` with
+/// the target.
 fn inherited_slots(
     scope: &WriteScope<'_>,
     owner: &Owner<'_>,
@@ -141,14 +143,6 @@ struct FieldContext<'a> {
     types: &'a ClassTypes,
     symbols: &'static [SymbolOverride],
     variable: &'a str,
-}
-
-fn role_override(role: &str) -> Role {
-    match role {
-        "internal" => Role::Internal,
-        "constant" => Role::Constant,
-        _ => Role::Field,
-    }
 }
 
 fn record_field(
@@ -210,7 +204,7 @@ fn record_field(
     }
     let role = override_entry
         .and_then(|entry| entry.role)
-        .map_or(classified.role, role_override);
+        .unwrap_or(classified.role);
     let domain = name.as_deref().and_then(|field_name| {
         context
             .scope
@@ -315,7 +309,7 @@ fn pinned_overrides(
     Ok(vec![(symbol, literal)])
 }
 
-/// Extract one public record list called from the owner's writer.
+/// Extract a public list that the writer of the owner calls.
 pub(crate) fn extract_record(
     scope: &WriteScope<'_>,
     owner: &Owner<'_>,
@@ -336,12 +330,7 @@ pub(crate) fn extract_record(
         .index
         .resolve(owner.class, &target.element_class)
         .ok_or_else(|| extract_error!("record class {} not found", target.element_class))?;
-    let write = child_writer(
-        scope.patterns,
-        record_class,
-        &call.method,
-        owner.writer_class,
-    )?;
+    let write = child_writer(record_class, &call.method, owner.writer_class)?;
     let slots = inherited_slots(scope, owner, &target.field, record_class)?;
     let overrides = pinned_overrides(scope, owner, spec, &target.field, record_class)?;
     let label = format!("{}.{}", record_class.name, write.method);
@@ -395,16 +384,15 @@ pub(crate) fn extract_record(
     })
 }
 
-/// Verify that `expected` is the lowest address a fixed-base private writer
-/// resolves, and return that address's dimension terms.
+/// Check that `expected` is the lowest address that a class without public
+/// settings writes to, and return the dimensions of this address.
 ///
-/// Candidates come from two places: assignments (`num = 880;`,
-/// `num5 = 332812 + this.m_c;`) and the offset argument of every direct
-/// write the codec classifier understands (`A_0.a((byte)this.m_a, 332810 +
-/// this.m_c)`). Loop counters are literal assignments too (`num4 = 0;`), so
-/// a literal-only assignment can confirm the pinned base but never lowers
-/// it; an assignment takes part in the lowest-address check only when it
-/// references a symbol.
+/// An address is in an assignment (`num = 880;`, `num5 = 332812 + this.m_c;`)
+/// or in a direct write (`A_0.a((byte)this.m_a, 332810 + this.m_c)`). One of
+/// them must be the expected one. A lower address is an error in a direct write
+/// and in an assignment of a name alone (`num = this.m_c;`). In other
+/// assignments it is not noticed: the start of a loop (`num4 = 0;`) is an
+/// assignment too.
 fn verify_fixed_base(
     scope: &WriteScope<'_>,
     target: &ClassInfo,
@@ -470,7 +458,8 @@ fn verify_fixed_base(
     Ok(pinned.terms)
 }
 
-/// Catalog one private sub-writer, verifying the spec's pinned base.
+/// Check a class without public settings against its entry in the
+/// specification.
 pub(crate) fn catalog_private(
     scope: &WriteScope<'_>,
     owner: &Owner<'_>,
@@ -495,7 +484,7 @@ pub(crate) fn catalog_private(
     let (field, _) = first.split_target();
     let slots = inherited_slots(scope, owner, &field, target)?;
     let layout = if let Some(stride) = spec.stride {
-        let write = child_writer(scope.patterns, target, &first.method, owner.writer_class)?;
+        let write = child_writer(target, &first.method, owner.writer_class)?;
         let label = format!("{}.{}", target.name, write.method);
         let (_, expression) = base_assignment(scope, &write.body, &label)?;
         let base = resolve_record_base(

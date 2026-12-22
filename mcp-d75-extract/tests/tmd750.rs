@@ -1,6 +1,8 @@
 //! Fixture-driven tests for the TM-D750 model: per-slot addressing.
 
 use clap as _;
+use cli_console as _;
+use durable_file as _;
 use fancy_regex as _;
 use regex as _;
 use serde as _;
@@ -298,6 +300,12 @@ fn object_records_name_inherited_position_symbols() -> TestResult {
     );
     let format = objects.fields.get(10).ok_or("format field missing")?;
     assert_eq!(format.codec.enum_type(), Some("ObjectData.a"));
+    let table = objects.fields.get(12).ok_or("table field missing")?;
+    let Some(Domain::Choices { allowed_values, .. }) = &table.domain else {
+        return Err("the icon table has no finite domain".into());
+    };
+    let tables = br"/0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\".map(i64::from);
+    assert_eq!(*allowed_values, tables);
     let name = objects.fields.get(9).ok_or("name field missing")?;
     assert!(
         matches!(name.codec, Codec::FixedString { length: 9, .. }),
@@ -377,7 +385,7 @@ fn ipv4_helper_values_use_the_pinned_codec() -> TestResult {
 }
 
 #[test]
-fn manifest_round_trips_and_rustgen_emits_slot_terms() -> TestResult {
+fn manifest_round_trips_and_rustgen_emits_the_distance_between_profiles() -> TestResult {
     let manifest = manifest()?;
     let json = manifest.to_json()?;
     assert_eq!(Manifest::from_json(&json)?, manifest);
@@ -392,13 +400,11 @@ fn manifest_round_trips_and_rustgen_emits_slot_terms() -> TestResult {
     assert!(registry.contains(
         "    /// `radio.MeterType`.\n    pub const RADIO_METER_TYPE: Self = Self(&MCP_D750_MENU_FIELD_ENTRIES["
     ));
-    assert!(registry.contains("pub const MCP_D750_IMAGE_LENGTH: usize = 1_929_472;"));
-    assert!(registry.contains("pub const MCP_D750_SLOT_STRIDE: u32 = 8192;"));
     assert!(registry.contains(
-        "FieldDescriptor::with_terms(\n            \"radio.MeterType\",\n            0x50523,\n            &[\n                Term {\n                    dimension: \"pm_slot\",\n                    stride: 8192,\n                },\n            ],"
+        "FieldDescriptor::per_profile(\n            \"radio.MeterType\",\n            0x50523,\n            8192,"
     ));
     assert!(registry.contains("FieldDescriptor::new(\n            \"radio.RepeaterMode\","));
-    assert!(registry.contains("stride: 256_000,"));
+    assert!(registry.contains("            256_000,\n"));
     assert_eq!(
         rust_text(&manifest)?,
         registry,
@@ -408,27 +414,14 @@ fn manifest_round_trips_and_rustgen_emits_slot_terms() -> TestResult {
 }
 
 #[test]
-fn registry_documents_metadata_as_a_catalog() -> TestResult {
+fn the_table_says_that_a_program_must_not_change_every_setting() -> TestResult {
     let registry = rust_text(&manifest()?)?;
-    assert!(
-        registry
-            .contains("Storage metadata for one public MCP-D750 menu or repeated-record field."),
-        "a serializer descriptor is documented as storage metadata"
-    );
-    assert!(
-        registry.contains("[`MenuField::write_policy`]")
-            && registry.contains("[`MenuUpdatePlan`](crate::radio::menu::MenuUpdatePlan)"),
-        "generated docs must point readers at the write policy and the update plan"
-    );
-    assert!(
-        registry.contains("catalog, not an allowlist"),
-        "the registry is documented as a catalog, not an allowlist"
-    );
-    assert!(
-        !registry.contains("All safely writable public fields")
-            && !registry.contains("One writable public MCP-D750"),
-        "obsolete safety claims must not survive regeneration"
-    );
+    for text in [
+        "/// Not all of them are for a program to change, see\n/// [`MenuField::write_policy`].",
+        "/// [`MenuUpdatePlan`](crate::radio::menu::MenuUpdatePlan) changes it.",
+    ] {
+        assert!(registry.contains(text), "{text}");
+    }
     Ok(())
 }
 

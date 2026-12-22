@@ -1,159 +1,150 @@
 # mcp-d75-extract
 
-Extracts the MCP memory-map layout of Kenwood's TH-D75 and TM-D750 from the
-official Memory Control Programs (MCP-D75, MCP-D750) into a deterministic JSON
-manifest, and diffs manifests across firmware releases. It also generates the
-Rust menu-field registries that power the verified menu patching in
-[`kenwood-thd75`](https://github.com/swiftraccoon/kenwood/tree/main/thd75)
-and [`kenwood-tmd750`](https://github.com/swiftraccoon/kenwood/tree/main/tmd750).
+Finds out where a TH-D75 or TM-D750 keeps each menu setting in its memory. It
+reads this from Kenwood's programming software, MCP-D75 or MCP-D750, and saves
+it as a JSON file, the manifest. It also shows what a new version of the
+software has changed. It never talks to a radio.
 
-The programs are .NET applications. `ilspycmd` decompiles them; the extractor
-reads the serializer write methods and records every write as a name, an
-on-image codec, and an affine address: `base + stride * index` over declared
-dimensions. The TM-D750 stores its menu data once per Programmable-Memory
-slot, so its fields carry a `pm_slot` term (six slots, 8192 bytes apart; the
-power-on bitmap uses a 256000-byte stride); the TH-D75 has no dimensions and
-every address is absolute.
+[`kenwood-thd75`] and [`kenwood-tmd750`] are built with a Rust table that it
+writes. The manifests of both radios are in the repository:
+[`mcp_d75_menu_schema.json`] and [`mcp_d750_menu_schema.json`].
 
-Obfuscated identifiers (the memory writer class, the write methods, the
-language-resource singleton, per-slot detail classes, record list backing
-fields) are discovered structurally with an exactly-one-candidate check and
-recorded only as provenance, so a new program build re-extracts without table
-edits. The per-radio specs pin only stable facts: public container property
-names, dimension anchors, record list names and reviewed counts, audited value
-domains.
+[`kenwood-thd75`]: https://github.com/swiftraccoon/kenwood/tree/main/thd75
+[`kenwood-tmd750`]: https://github.com/swiftraccoon/kenwood/tree/main/tmd750
+[`mcp_d75_menu_schema.json`]: https://github.com/swiftraccoon/kenwood/blob/main/thd75/data/mcp_d75_menu_schema.json
+[`mcp_d750_menu_schema.json`]: https://github.com/swiftraccoon/kenwood/blob/main/tmd750/data/mcp_d750_menu_schema.json
 
-## Usage
+## Start
+
+You can try it without Kenwood's software. The tests have a small C# project in
+the same form:
+
+```sh
+cargo run -p mcp-d75-extract -- extract --model thd75 \
+  --source-dir mcp-d75-extract/tests/fixtures/thd75 \
+  --mcp-version 1.03 --firmware 1.03 --output target/sample.json
+```
+
+An entry of `target/sample.json`, shortened:
+
+```json
+{
+  "name": "TxInhibit",
+  "offset_hex": "0x1001",
+  "address": { "base": 4097, "terms": [] },
+  "codec": { "kind": "bool" }
+}
+```
+
+It says that the setting `TxInhibit` is the byte at the address 0x1001, with the
+value 0 or 1.
+
+## Extract a version of the software
+
+You need two things:
+
+- The program and its language file: `MCP-D75.exe` with `English.lng`, or
+  `mcp_d750.exe` with `english.lng`. They are in the file `Data1.cab` in the MSI
+  file of Kenwood's installer. `7z x` unpacks both.
+- `ilspycmd`, the command line of [ILSpy](https://github.com/icsharpcode/ILSpy).
+  It turns the program back into C#.
+
+```sh
+cargo run -p mcp-d75-extract -- extract --model thd75 \
+  --assembly MCP-D75.exe --language-file English.lng \
+  --mcp-version 1.03 --firmware 1.03 --output d75.json
+
+cargo run -p mcp-d75-extract -- extract --model tmd750 \
+  --assembly mcp_d750.exe --language-file english.lng \
+  --mcp-version 1.00 --firmware 1.00 --output d750.json
+```
+
+`extract` never leaves out a setting of a menu that it knows. If it cannot
+calculate an address, or if the program has another form that it does not know,
+it ends with an error that says where, and writes no file.
+
+| Option | Use it to |
+| --- | --- |
+| `--rust-output FILE` | save the Rust table, too |
+| `--source-dir DIR` | read a project that `ilspycmd -p` has already written |
+| `--strict-known-layout` | fail if the number of settings is not that of the known version |
+| `--check` | write nothing, and fail if a file would change |
+
+`extract --help` explains all options.
+
+## Compare two versions
+
+```sh
+cargo run -p mcp-d75-extract -- diff old.json new.json
+```
+
+prints what is new (`+`), gone (`-`) and changed (`~`):
 
 ```text
-mcp-d75-extract extract --model thd75 \
-  --assembly /path/to/MCP-D75.exe --mcp-version 1.03 --firmware 1.03 \
-  --language-file /path/to/English.lng \
-  --output thd75/data/mcp_d75_menu_schema.json \
-  --rust-output thd75/src/memory/menu_fields.rs --strict-known-layout
-
-mcp-d75-extract extract --model tmd750 \
-  --assembly /path/to/mcp_d750.exe --mcp-version 1.00 --firmware 1.00 \
-  --language-file /path/to/english.lng \
-  --output tmd750/data/mcp_d750_menu_schema.json \
-  --rust-output tmd750/src/memory/menu_fields.rs --strict-known-layout
-
-mcp-d75-extract diff old.json new.json
+menu radio: 3 changes
+  + radio.NewSetting 0x1003 bool
+  - radio.TxInhibit 0x1001 bool
+  ~ radio.BeatShift address 0x1000 -> 0x1002
 ```
 
-Pass `--source-dir` with an existing `ILSpy` project instead of `--assembly`.
-`--check` verifies that the committed outputs are current without writing.
-`--strict-known-layout` additionally requires the spec's reviewed per-menu
-operation counts and combo-box mapping counts. The MCP release version and
-the firmware target are declared on the command line because the assembly
-records neither; the assembly version and product name are read from the
-decompiled `Properties/AssemblyInfo.cs`, and the product must match the
-model.
+The exit code is 3 if there is a difference and 0 if there is none.
 
-`diff` prints added, removed, and changed fields (address, codec, domain,
-writability, enum options), record layout changes, and summary deltas. It
-exits 0 when the manifests are identical, 1 when differences were reported,
-and 2 on error. It refuses manifests of different radios.
+## Read a manifest
 
-## Manifest (schema version 4)
+| Key | Content |
+| --- | --- |
+| `model`, `release` | the radio, the size of its memory image, and the versions |
+| `menus` | for each menu, single settings in `operations`, lists of the same settings in `repeated_records` and the options in `enum_types` |
+| `dimensions` | the indices on which addresses depend |
+| `source`, `summary` | the classes that were read, and counts |
+| `schema_version`, `generator` | the version of this format and the name of this crate |
 
-Top level: `schema_version`, `generator`, `model` (radio, product, image
-length), `release` (MCP version, assembly version, firmware target),
-`dimensions`, `source` (normalized source digest and the discovered
-provenance), `summary`, and `menus`. Each menu lists its direct writes in
-serializer-then-detail order; every write and every expanded record field has
-`offset`/`offset_hex` (the all-indices-zero address) and `address {base,
-terms}`. Record lists keep their base layout (`linear`,
-`linear_with_override`) and inherit the slot term; private sub-writers that
-expose no public properties are cataloged, not extracted. Enum-valued codecs
-name their enum's declaring class, and each menu carries the catalogs of the
-enums it uses, joined to the combo-box labels of the language file.
+An address is `base`, plus `stride` times an index for each entry in `terms`. On
+the TH-D75, `terms` is empty. The TM-D750 keeps most settings six times: for PM
+off, which is index 0 of `pm_slot`, and for PM1 to PM5. The copies are 8,192
+bytes apart, those of the power-on picture 256,000 bytes.
 
-The generated Rust registries differ per radio: the TH-D75 registry requires
-absolute addresses and refuses a manifest with dimension terms, while the
-TM-D750 registry carries each field's `pm_slot` term together with the image
-length and slot constants read from the manifest's dimension anchor.
+In Rust, the types have the names of the keys and explain them:
 
-## Failure policy
+```toml
+[dependencies.mcp-d75-extract]
+git = "https://github.com/swiftraccoon/kenwood"
+```
 
-Extraction fails, naming the class, method, and line, whenever an offset does
-not resolve, a discovery has zero or several candidates, a pinned fact does
-not verify against the source, a nested call reaches a class the spec does
-not describe, or a written value has no resolvable type. There are no
-warnings and no extraction output is published before extraction and rendering
-both complete. Decompilation is synchronous and waits for the child process;
-its unsuccessful exit is `ExtractError::Subprocess`.
-
-Writing prepares every output in a temporary file in its destination directory
-and syncs the file contents. Each final replacement is atomic, in JSON-then-Rust
-order. `ExtractError::Publication` retains the destinations already replaced if
-a later replacement fails. Retry the same request to complete the pair. Parent
-directories may be created during preparation; this operation does not promise
-directory-entry durability or an atomic transaction across both files. Check
-mode performs no writes.
-
-## Library workflows
-
-Resolve artificial banked addresses without reading source files:
+This finds the setting `Beep` of PM3. The path begins at the directory of this
+crate.
 
 ```rust
-use std::collections::HashMap;
-use mcp_d75_extract::{SlotSymbol, SymbolScope, resolve_offset};
+use mcp_d75_extract::Manifest;
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let constants = HashMap::new();
-let slots = [SlotSymbol {
-    symbol: "bank_offset".to_owned(),
-    anchor: "BankAddress".to_owned(),
-    dimension: "bank".to_owned(),
-    stride: 256,
-}];
-let scope = SymbolScope { constants: &constants, slots: &slots, overrides: &[] };
-let address = resolve_offset("0x1000 + bank_offset", &scope)?;
-assert_eq!(address.offset(&[("bank", 3)])?, 0x1300);
-# Ok(())
-# }
+let json = std::fs::read_to_string("../tmd750/data/mcp_d750_menu_schema.json")?;
+let manifest = Manifest::from_json(&json)?;
+let beep = manifest
+    .menus()
+    .iter()
+    .flat_map(|menu| &menu.operations)
+    .find(|write| write.name.as_deref() == Some("Beep"))
+    .ok_or("no such setting")?;
+assert_eq!(beep.address.offset(&[("pm_slot", 3)])?, 353_583);
+assert_eq!(beep.codec.kind(), "bool");
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Decode complete checked manifests, inspect their fields, compare releases and
-render a registry. Raw `ManifestCandidate` records are editable inputs;
-`validate` checks their cross-record relationships before producing `Manifest`.
-Its accessors borrow immutable views. `into_candidate` transfers allocations for
-editing; `to_candidate` creates an independent copy. Both require validation
-again before generation or comparison.
-`Manifest::from_json`, `FromStr` and Serde decoding enforce the same boundary:
-model identity, dimensions, source-map agreement, codec widths, domains, record
-expansions and retained derived counts. Closed enums retain the schema's wire
-spellings. The two combo-box counters retain extraction provenance because the
-manifest does not store every source expression needed to recompute them.
-`BuildOptions::new` checks version labels before source I/O; named methods select
-the optional language file and strict-layout checks.
+`build_manifest`, `diff_manifests` and `rust_text` do the work of the commands.
 
-```rust,no_run
-use mcp_d75_extract::{Manifest, OutputMode, diff_manifests, rust_text, write_output};
+## Limits
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let old = Manifest::from_json(&std::fs::read_to_string("old.json")?)?;
-let current: Manifest = std::fs::read_to_string("current.json")?.parse()?;
-let report = diff_manifests(&old, &current)?;
-println!("{report}");
-for menu in current.menus() {
-    println!("{}: {} fields", menu.menu, menu.field_count);
-}
-write_output(std::path::Path::new("registry.rs"), &rust_text(&current)?, OutputMode::Replace)?;
-let json = current.to_json()?;
-assert_eq!(Manifest::from_json(&json)?, current);
-# Ok(())
-# }
-```
+- The known versions are MCP-D75 1.03 (file version 1.0.8717.20367) and MCP-D750
+  1.00 (file version 1.0.9699.22639). If a later version has a new menu, this
+  goes unnoticed: only the menus of these two are read.
+- A manifest has the settings of the menus, not the memory channels. Data that
+  the software writes without a public name is only listed with its address.
+- A manifest says where the software stores a setting. It is not a measurement
+  of a radio.
+- No program of Kenwood and no verbatim output of the decompiler is in the
+  repository. The constants are extracted for interoperability with the format
+  in which the radios are programmed.
+- The API is experimental and changes without notice.
 
-## Tests
-
-`tests/fixtures/thd75/` and `tests/fixtures/tmd750/` are small `ILSpy`-shaped
-projects that reproduce the structural facts the extractor depends on. They
-are pinned inputs: do not regenerate or reformat them. No Kenwood executable
-and no verbatim decompiler output is committed. The constants are extracted
-for interoperability with the radios' own programming format.
-
-Part of the [kenwood](https://github.com/swiftraccoon/kenwood) workspace.
+Part of the [kenwood workspace](https://github.com/swiftraccoon/kenwood).
 License: GPL-2.0-or-later.

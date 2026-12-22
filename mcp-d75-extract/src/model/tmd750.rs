@@ -1,10 +1,17 @@
-//! TM-D750 spec: the reviewed MCP-D750 layout facts.
+//! MCP-D750.
 
 use super::{
-    AnchorSpec, BaseOverride, BlobSpec, DimensionSpec, DirectDomains, MenuSpec, ModelSpec,
-    PrivateWriterSpec, RecordDomains, RecordSpec, ReviewedLayout, StorageTransformSpec,
+    AnchorSpec, BaseOverride, BlobSpec, ChoiceLabels, DimensionSpec, DirectDomains, MenuSpec,
+    ModelSpec, PrivateWriterSpec, RecordDomains, RecordSpec, ReviewedLayout, StorageTransformSpec,
     SymbolOverride, ValueHelperSpec, choices_domain, range_domain,
 };
+use crate::manifest::Role;
+
+/// Where the radio sends data: Menus 982 to 986.
+const INTERFACES: [&str; 3] = ["USB (Main Unit)", "USB (Panel)", "Bluetooth"];
+
+/// How much of the screen a caller takes: Menus 641 and 642.
+const DISPLAY_SIZES: [&str; 2] = ["Half Display", "Entire Display"];
 
 const POSITION_TRANSFORM: StorageTransformSpec = StorageTransformSpec {
     input_unit: "seconds",
@@ -30,15 +37,15 @@ const fn plain(
     }
 }
 
-/// MCP-D750's position writer names its storage fields differently from
-/// MCP-D75's (`aw` altitude, `c` record marker, `g` hemisphere bits, `ax`
-/// channel, `e` name).
+/// Fields of a position. MCP-D750 has other names for them than MCP-D75: `aw`
+/// is the altitude, `c` the kind of the record, `g` north or south, `ax` the
+/// channel and `e` the name.
 const MY_POSITION_SYMBOLS: [SymbolOverride; 13] = [
     SymbolOverride {
         symbol: "c",
         name: "RecordType",
         csharp_type: "byte",
-        role: Some("internal"),
+        role: Some(Role::Internal),
         aliases: &[],
         storage_transform: None,
         not_writable_reason: None,
@@ -83,9 +90,8 @@ const MY_POSITION_SYMBOLS: [SymbolOverride; 13] = [
     plain("base.e", "Name", "string"),
 ];
 
-/// `ObjectData` inherits the position fields of `BasePositionData` and
-/// writes them with the same storage symbols as the position writer; its own
-/// object fields are public properties.
+/// Fields that an APRS object has in common with a position, with the same
+/// names. The others are public properties.
 const OBJECT_SYMBOLS: [SymbolOverride; 9] = [
     plain("g", "NorthSouth", "byte"),
     plain("j", "LatitudeDegree", "byte"),
@@ -182,9 +188,10 @@ fn record_domains() -> RecordDomains {
             range_domain(0, 9999, "model_validation"),
         ));
     }
+    // `/`, the overlay digits and letters, then the alternate table `\`.
     domains.push((
         ("ObjectData", "ObjectTable"),
-        choices_domain((47..58).chain(65..91).collect(), "ui_choices"),
+        choices_domain((47..58).chain(65..91).chain([92]).collect(), "ui_choices"),
     ));
     domains.push((
         ("ObjectData", "ObjectSymbol"),
@@ -193,7 +200,9 @@ fn record_domains() -> RecordDomains {
     domains
 }
 
-/// The TM-D750 spec.
+/// MCP-D750, the programming software of the TM-D750.
+///
+/// Its counts and limits are those of version 1.00.
 pub static TMD750: ModelSpec = ModelSpec {
     id: crate::RadioModel::Tmd750,
     product: "TM-D750",
@@ -395,4 +404,38 @@ pub static TMD750: ModelSpec = ModelSpec {
     ],
     direct_domains,
     record_domains,
+    choice_labels: &[
+        ChoiceLabels {
+            setting: "radio.PcOutputInterfaceGps",
+            labels: &INTERFACES,
+        },
+        ChoiceLabels {
+            setting: "radio.PcOutputInterfaceAprs",
+            labels: &INTERFACES,
+        },
+        ChoiceLabels {
+            setting: "radio.KissModeInterface",
+            labels: &INTERFACES,
+        },
+        ChoiceLabels {
+            setting: "radio.DigitalModeInterface",
+            labels: &INTERFACES,
+        },
+        ChoiceLabels {
+            setting: "radio.DvGatewayInterface",
+            labels: &INTERFACES,
+        },
+        ChoiceLabels {
+            setting: "radio.Language",
+            labels: &["English", "Japanese"],
+        },
+        ChoiceLabels {
+            setting: "dv.SingleDisplaySizeRxNotification",
+            labels: &DISPLAY_SIZES,
+        },
+        ChoiceLabels {
+            setting: "dv.DualDisplaySizeRxNotification",
+            labels: &DISPLAY_SIZES,
+        },
+    ],
 };

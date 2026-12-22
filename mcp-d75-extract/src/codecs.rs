@@ -1,9 +1,10 @@
 //! Classification of the serializer's direct `A_0.<method>(...)` writes.
 //!
 //! The memory writer exposes the same overload family on both radios:
-//! `a(byte|bool|byte[], offset)`, `a(int, int)` (clear), `a(value, bit, offset)`,
-//! `a(value, bit, width, offset)`, `a(uint, width, offset)`, `b(int, width, offset)`,
-//! `c(string, offset, len)` (memory-map encoding), `d(string, offset, len)` (UTF-8).
+//! `a(byte|bool|byte[], offset)`, `a(int, int)` (clear),
+//! `a(value, bit, offset)`, `a(value, bit, width, offset)`,
+//! `a(uint, width, offset)`, `b(int, width, offset)`, `c(string, offset, len)`
+//! (memory-map encoding), `d(string, offset, len)` (UTF-8).
 
 use std::collections::HashMap;
 
@@ -35,7 +36,8 @@ pub(crate) struct ValueMeta {
     pub(crate) identifier: Option<String>,
     /// Declared C# type of that identifier.
     pub(crate) csharp_type: Option<String>,
-    /// `bool`, `byte`, `bytes`, `string`, `int`, `uint`, `enum`, `constant`, or `unknown`.
+    /// `bool`, `byte`, `bytes`, `string`, `int`, `uint`, `enum`, `constant`, or
+    /// `unknown`.
     pub(crate) value_type: ValueType,
     /// Qualified `<declaring class>.<enum>` name when the value is an enum.
     pub(crate) enum_type: Option<String>,

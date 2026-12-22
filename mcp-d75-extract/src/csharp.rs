@@ -51,13 +51,16 @@ pub(crate) struct Patterns {
     pub(crate) enum_comment_re: regex::Regex,
     /// A whole-string double-quoted literal.
     pub(crate) quoted_string_re: regex::Regex,
+    /// The cast before a number, such as `(byte)`.
+    pub(crate) number_cast_re: regex::Regex,
     /// `\bA_0\.` mention counter.
     pub(crate) a0_mention_re: regex::Regex,
     /// Public single-parameter void method (writers and readers).
     pub(crate) single_param_method_re: regex::Regex,
     /// Statement-form direct write `A_0.x(...);` (one per line).
     pub(crate) direct_statement_re: regex::Regex,
-    /// Nested serializer call on one line: `[this.]ident[[idx]].method(A_0[, idx]);`.
+    /// Nested serializer call on one line:
+    /// `[this.]ident[[idx]].method(A_0[, idx]);`.
     pub(crate) nested_call_line_re: fancy_regex::Regex,
     /// Private field declaration with optional `= new T()` initializer.
     pub(crate) private_field_decl_re: regex::Regex,
@@ -120,6 +123,7 @@ impl Patterns {
             format_placeholder_re: compile(r"\{(\d+)(?:,[^}:]+)?(?::[^}]+)?\}")?,
             enum_comment_re: compile(r"(?ms)//.*?$|/\*.*?\*/")?,
             quoted_string_re: compile(r#"^"(.*)"$"#)?,
+            number_cast_re: compile(r"^\(\w+\)\s*\b")?,
             a0_mention_re: compile(r"\bA_0\.")?,
             single_param_method_re: compile(
                 r"(?m)^\s*public\s+(?:override\s+)?void\s+([@\w]+)\s*\(\s*([@\w.]+)\s+A_0\s*\)",
@@ -143,7 +147,8 @@ impl Patterns {
     }
 }
 
-/// Run a fancy-regex match fallibly, mapping engine errors to extraction errors.
+/// Run a fancy-regex match fallibly, mapping engine errors to extraction
+/// errors.
 pub(crate) fn fancy_captures<'t>(
     pattern: &fancy_regex::Regex,
     text: &'t str,

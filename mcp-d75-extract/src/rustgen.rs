@@ -1,9 +1,9 @@
-//! Rendering of the manifest's serializer fields as crate-native Rust descriptors.
+//! Writes the settings of a manifest as a Rust table.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use crate::address::Term;
+use crate::address::Address;
 use crate::error::{Result, extract_error};
 use crate::manifest::{
     Codec, Domain, EnumCatalog, ExpandedField, Manifest, Menu, Operation, RecordEntry, Role,
@@ -13,13 +13,16 @@ use crate::manifest::{
 /// Generator name recorded in the `@generated` header.
 const GENERATOR: &str = env!("CARGO_PKG_NAME");
 
-/// Per-radio registry names, addressing features and documentation.
+/// Per-radio registry names, addressing and documentation.
 struct Target {
     radio: &'static str,
+    /// Name of the radio.
+    name: &'static str,
     prefix: &'static str,
     product: &'static str,
     menus_doc: &'static str,
-    terms: bool,
+    /// Whether a field can have a value for each profile.
+    profiles: bool,
     /// Whether to emit the `MenuFieldId` enum naming every registry entry.
     catalog: bool,
     module_docs: &'static [&'static str],
@@ -30,53 +33,44 @@ struct Target {
 
 const THD75_TARGET: Target = Target {
     radio: "thd75",
+    name: "TH-D75",
     prefix: "MCP_D75",
     product: "MCP-D75",
-    menus_doc: "(`radio`, `gps`, `aprs`, or `dv`)",
-    terms: false,
+    menus_doc: "`radio`, `gps`, `aprs` or `dv`",
+    profiles: false,
     catalog: false,
     module_docs: &[],
-    field_docs: &["/// One writable public MCP-D75 menu or repeated-record field."],
-    descriptor_doc: "Absolute memory offset and on-image codec.",
-    registry_docs: &[
-        "/// All safely writable public fields from the reviewed MCP-D75 serializers.",
-    ],
+    field_docs: &["/// A setting: its place in the memory, its format and its choices."],
+    descriptor_doc: "Name, address and format.",
+    registry_docs: &["/// Every setting that MCP-D75 stores and that a program may change."],
 };
 
 const TMD750_TARGET: Target = Target {
     radio: "tmd750",
+    name: "TM-D750",
     prefix: "MCP_D750",
     product: "MCP-D750",
-    menus_doc: "(`radio`, `gps`, `aprs`, `dv`, `ipnet`, or `pm`)",
-    terms: true,
+    menus_doc: "`radio`, `gps`, `aprs`, `dv`, `ipnet` or `pm`",
+    profiles: true,
     catalog: true,
     module_docs: &[
         "//!",
-        "//! This catalog describes storage, enum labels and slot-relative addressing",
-        "//! extracted from the official program's serializers, not from radio",
-        "//! captures. [`MenuField::write_policy`] classifies each entry as ordinary,",
-        "//! lifecycle-restricted, unresolved or binary; a",
-        "//! [`MenuUpdatePlan`](crate::radio::menu::MenuUpdatePlan) accepts only",
-        "//! ordinary entries.",
+        "//! The table has every setting, also those that a program must not change.",
+        "//! [`MenuField::write_policy`] says which ones a",
+        "//! [`MenuUpdatePlan`](crate::radio::menu::MenuUpdatePlan) takes.",
     ],
     field_docs: &[
-        "/// Storage metadata for one public MCP-D750 menu or repeated-record field.",
+        "/// A setting: its place in the memory, its format and its choices.",
         "///",
-        "/// The descriptor and domains support inspection and offline planning.",
-        "/// [`MenuField::write_policy`] states whether an ordinary",
-        "/// [`MenuUpdatePlan`](crate::radio::menu::MenuUpdatePlan) accepts the field;",
-        "/// that plan also requires the supported identity, Gateway Off, a valid",
-        "/// active PM and complete captured before-image pages.",
+        "/// [`MenuField::write_policy`] says whether a",
+        "/// [`MenuUpdatePlan`](crate::radio::menu::MenuUpdatePlan) changes it.",
     ],
-    descriptor_doc: "Base offset, optional PM-slot address terms, and on-image codec.",
+    descriptor_doc: "Name, address, distance between the profiles, and format.",
     registry_docs: &[
-        "/// Public storage fields represented by the reviewed MCP-D750 serializers.",
+        "/// Every setting that MCP-D750 stores.",
         "///",
-        "/// [`MenuField::write_policy`] distinguishes ordinary settings from",
-        "/// lifecycle-restricted, unresolved and binary fields; this list is a",
-        "/// catalog, not an allowlist. Use",
-        "/// [`MenuUpdatePlan`](crate::radio::menu::MenuUpdatePlan) for guarded",
-        "/// ordinary changes.",
+        "/// Not all of them are for a program to change, see",
+        "/// [`MenuField::write_policy`].",
     ],
 };
 
@@ -128,61 +122,47 @@ pub(crate) fn rust_option_string(value: Option<&str>) -> String {
 /// One writable field of either kind.
 #[derive(Debug, Clone, Copy)]
 enum Field<'a> {
-    Direct(&'a Operation),
+    Direct(&'a str, &'a Operation),
     Expanded(&'a ExpandedField),
 }
 
 impl<'a> Field<'a> {
-    fn name(self) -> String {
+    const fn name(self) -> &'a str {
         match self {
-            Self::Direct(operation) => operation.name.clone().unwrap_or_else(|| "None".to_owned()),
-            Self::Expanded(field) => field.name.clone(),
-        }
-    }
-
-    const fn offset(self) -> u64 {
-        match self {
-            Self::Direct(operation) => operation.offset,
-            Self::Expanded(field) => field.offset,
+            Self::Direct(name, _) => name,
+            Self::Expanded(field) => field.name.as_str(),
         }
     }
 
     const fn codec(self) -> &'a Codec {
         match self {
-            Self::Direct(operation) => &operation.codec,
+            Self::Direct(_, operation) => &operation.codec,
             Self::Expanded(field) => &field.codec,
         }
     }
 
     const fn domain(self) -> Option<&'a Domain> {
         match self {
-            Self::Direct(operation) => operation.domain.as_ref(),
+            Self::Direct(_, operation) => operation.domain.as_ref(),
             Self::Expanded(field) => field.domain.as_ref(),
         }
     }
 
     const fn storage_transform(self) -> Option<&'a StorageTransform> {
         match self {
-            Self::Direct(_) => None,
+            Self::Direct(..) => None,
             Self::Expanded(field) => field.storage_transform.as_ref(),
         }
     }
 
     fn is_blob(self) -> bool {
-        matches!(self, Self::Direct(operation) if operation.category == Some(crate::FieldCategory::Blob))
+        matches!(self, Self::Direct(_, operation) if operation.category == Some(crate::FieldCategory::Blob))
     }
 
-    const fn has_terms(self) -> bool {
+    const fn address(self) -> &'a Address {
         match self {
-            Self::Direct(operation) => !operation.address.is_absolute(),
-            Self::Expanded(field) => !field.address.is_absolute(),
-        }
-    }
-
-    fn terms(self) -> &'a [Term] {
-        match self {
-            Self::Direct(operation) => &operation.address.terms,
-            Self::Expanded(field) => &field.address.terms,
+            Self::Direct(_, operation) => &operation.address,
+            Self::Expanded(field) => &field.address,
         }
     }
 }
@@ -294,7 +274,7 @@ fn bit_field_codec_lines(
             ));
         }
         return Ok(vec![
-            "field_codec(CodecSpec::BitBool {".to_owned(),
+            "FieldCodec::constant(CodecSpec::BitBool {".to_owned(),
             format!("    mask: 0x{mask:02X},"),
             "})".to_owned(),
         ]);
@@ -311,7 +291,7 @@ fn bit_field_codec_lines(
         ));
     }
     Ok(vec![
-        "field_codec(CodecSpec::BitField {".to_owned(),
+        "FieldCodec::constant(CodecSpec::BitField {".to_owned(),
         format!("    mask: 0x{mask:02X},"),
         format!("    shift: {bit},"),
         format!("    min: {minimum},"),
@@ -320,8 +300,8 @@ fn bit_field_codec_lines(
     ])
 }
 
-/// Render a little-endian integer codec, validating any audited domain
-/// against the storage width.
+/// Render a little-endian integer codec, and check that its accepted values fit
+/// into its bytes.
 fn integer_codec_lines(width: u64, domain: Option<&Domain>, signed: bool) -> Result<Vec<String>> {
     let (default_minimum, default_maximum) = rust_integer_bounds(width, signed)?;
     let bounds = domain_bounds(domain)?;
@@ -351,7 +331,7 @@ fn integer_codec_lines(width: u64, domain: Option<&Domain>, signed: bool) -> Res
     };
     let variant = if signed { "Signed" } else { "Unsigned" };
     Ok(vec![
-        format!("field_codec(CodecSpec::{variant} {{"),
+        format!("FieldCodec::constant(CodecSpec::{variant} {{"),
         format!("    width: {width},"),
         "    endian: Endian::Little,".to_owned(),
         format!("    min: {minimum},"),
@@ -378,7 +358,7 @@ fn rust_codec(
                 ));
             }
             Ok(vec![
-                "field_codec(CodecSpec::Byte {".to_owned(),
+                "FieldCodec::constant(CodecSpec::Byte {".to_owned(),
                 format!("    min: {minimum},"),
                 format!("    max: {maximum},"),
                 "})".to_owned(),
@@ -416,7 +396,7 @@ fn rust_codec(
                 crate::TextEncoding::MemoryMap => "StringEncoding::MemoryMap",
             };
             Ok(vec![
-                "field_codec(CodecSpec::FixedString {".to_owned(),
+                "FieldCodec::constant(CodecSpec::FixedString {".to_owned(),
                 format!("    len: {},", rust_decimal(*length)),
                 format!("    encoding: {encoding},"),
                 format!("    padding: {padding},"),
@@ -432,7 +412,7 @@ fn rust_codec(
                 return Err(extract_error!("raw byte field length must be positive"));
             }
             Ok(vec![
-                "field_codec(CodecSpec::Bytes {".to_owned(),
+                "FieldCodec::constant(CodecSpec::Bytes {".to_owned(),
                 format!("    len: {},", rust_decimal(length)),
                 "})".to_owned(),
             ])
@@ -451,8 +431,11 @@ fn writable_manifest_fields<'a>(
     let mut fields = Vec::new();
     for menu in &manifest.menus {
         for operation in &menu.operations {
-            if operation.role == Role::Field && operation.writable.unwrap_or(true) {
-                fields.push((menu, Field::Direct(operation)));
+            if let Some(name) = &operation.name
+                && operation.role == Role::Field
+                && operation.writable.unwrap_or(true)
+            {
+                fields.push((menu, Field::Direct(name, operation)));
             }
         }
         for entry in &menu.repeated_records {
@@ -467,7 +450,7 @@ fn writable_manifest_fields<'a>(
         }
     }
     for (menu, field) in &fields {
-        if !target.terms && field.has_terms() {
+        if !target.profiles && !field.address().is_absolute() {
             return Err(extract_error!(
                 "Rust registry generation for {} requires absolute addresses; {}.{} has dimension terms",
                 target.radio,
@@ -493,132 +476,87 @@ fn rust_storage_transform(transform: Option<&StorageTransform>) -> Result<String
         ));
     }
     Ok(format!(
-        "Some(match StorageTransform::new({}, {}, {}) {{ Some(value) => value, None => unreachable!() }})",
+        "StorageTransform::new({}, {}, {})",
         rust_string(&transform.input_unit),
         transform.numerator,
         transform.denominator
     ))
 }
 
-/// Image length and slot constants for a target with dimension terms;
-/// nothing for a target without them.
-fn slot_constant_lines(manifest: &Manifest, target: &Target) -> Result<Vec<String>> {
-    if !target.terms {
-        return Ok(Vec::new());
-    }
-    let prefix = target.prefix;
-    let slot = manifest
-        .dimensions
-        .iter()
-        .find(|dimension| dimension.name == "pm_slot")
-        .ok_or_else(|| extract_error!("{} manifest declares no pm_slot dimension", target.radio))?;
-    let stride = slot
-        .anchors
-        .iter()
-        .find(|anchor| anchor.property == "OffsetProgrammableMemoryAddress")
-        .map(|anchor| anchor.stride)
-        .ok_or_else(|| {
-            extract_error!("pm_slot dimension has no OffsetProgrammableMemoryAddress anchor")
-        })?;
-    Ok(vec![
-        "/// Bytes in the memory image.".to_owned(),
-        format!(
-            "pub const {prefix}_IMAGE_LENGTH: usize = {};",
-            rust_decimal(manifest.model.image_length)
-        ),
-        "/// Programmable-Memory slots.".to_owned(),
-        format!("pub const {prefix}_SLOT_COUNT: u8 = {};", slot.count),
-        "/// Bytes between one slot's menu block and the next.".to_owned(),
-        format!(
-            "pub const {prefix}_SLOT_STRIDE: u32 = {};",
-            rust_decimal(stride)
-        ),
-    ])
+/// The constructor of a field's descriptor with its name, its address and, for
+/// a field with a value for each profile, the distance between them.
+fn descriptor_lines(name: &str, address: &Address) -> Result<Vec<String>> {
+    let (constructor, stride) = match address.terms.as_slice() {
+        [] => ("new", None),
+        [term] if term.dimension == "pm_slot" => ("per_profile", Some(term.stride)),
+        _ => {
+            return Err(extract_error!(
+                "{name} is addressed by something else than the profile"
+            ));
+        }
+    };
+    let mut lines = vec![
+        format!("        descriptor: FieldDescriptor::{constructor}("),
+        format!("            {},", rust_string(name)),
+        format!("            0x{:X},", address.base),
+    ];
+    lines.extend(stride.map(|stride| format!("            {},", rust_decimal(stride))));
+    Ok(lines)
 }
 
-/// Fixed preamble of the generated registry: header comment, provenance
-/// constants, and the `MenuOption`/`StorageTransform`/`MenuField` types.
-fn registry_header_lines(manifest: &Manifest, target: &Target) -> Result<Vec<String>> {
+/// Fixed beginning of the generated file: header comment, version and digest of
+/// the manifest, and the type `MenuField`.
+fn registry_header_lines(manifest: &Manifest, target: &Target) -> Vec<String> {
     let prefix = target.prefix;
-    let product = target.product;
-    let schema_use = if target.terms {
-        "use super::schema::{FieldDescriptor, Term};"
-    } else {
-        "use super::schema::FieldDescriptor;"
-    };
     let mut lines = vec![
         format!("// @generated by {GENERATOR}; do not edit."),
         format!(
-            "//! {product} menu field registry generated from the reviewed serializer manifest."
+            "//! The settings of the {} as Kenwood's program {} stores them.",
+            target.name, target.product
         ),
     ];
     lines.extend(target.module_docs.iter().map(ToString::to_string));
     lines.extend([
         String::new(),
-        "use kenwood_schema::{CodecSpec, Endian, FieldCodec, StringEncoding};".to_owned(),
+        "use kenwood_schema::{CodecSpec, Endian, FieldCodec, MenuOption, StorageTransform, StringEncoding};".to_owned(),
         String::new(),
-        schema_use.to_owned(),
+        "use super::schema::FieldDescriptor;".to_owned(),
         String::new(),
-        "/// Validate a codec specification in a registry initializer.".to_owned(),
-        "const fn field_codec(spec: CodecSpec) -> FieldCodec {".to_owned(),
-        "    match FieldCodec::new(spec) {".to_owned(),
-        "        Ok(codec) => codec,".to_owned(),
-        "        Err(_) => unreachable!(),".to_owned(),
-        "    }".to_owned(),
-        "}".to_owned(),
-        String::new(),
-        "/// Manifest format version used to generate this registry.".to_owned(),
+        "/// Version of the format of the manifest behind this table.".to_owned(),
         format!(
             "pub const {prefix}_SCHEMA_VERSION: u32 = {};",
             manifest.schema_version
         ),
-        "/// SHA-256 of the normalized reviewed `ILSpy` source project.".to_owned(),
+        "/// SHA-256 of the decompiled program behind this table.".to_owned(),
         format!("pub const {prefix}_SOURCE_SHA256: &str ="),
         format!(
             "    {};",
             rust_string(&manifest.source.normalized_source_sha256)
         ),
-    ]);
-    lines.extend(slot_constant_lines(manifest, target)?);
-    lines.extend([
-        String::new(),
-        format!("/// One raw value in an {product} enum domain."),
-        "#[derive(Debug, Clone, Copy, PartialEq, Eq)]".to_owned(),
-        "pub struct MenuOption {".to_owned(),
-        "    /// Value stored in the memory image.".to_owned(),
-        "    pub raw: u64,".to_owned(),
-        "    /// Original member name from the decompiled enum.".to_owned(),
-        "    pub member: &'static str,".to_owned(),
-        "    /// English display label, when the official UI exposes one.".to_owned(),
-        "    pub label: Option<&'static str>,".to_owned(),
-        "    /// Official language-resource key, when the label is resource-backed.".to_owned(),
-        "    pub resource_key: Option<&'static str>,".to_owned(),
-        "}".to_owned(),
         String::new(),
     ]);
-    lines.extend(storage_transform_lines().iter().map(ToString::to_string));
     lines.extend(target.field_docs.iter().map(ToString::to_string));
     lines.extend([
         "#[derive(Debug, Clone, Copy, PartialEq, Eq)]".to_owned(),
         "pub struct MenuField {".to_owned(),
-        format!("    /// Top-level MCP menu group {}.", target.menus_doc),
+        format!("    /// Menu of the program: {}.", target.menus_doc),
         "    pub menu: &'static str,".to_owned(),
-        "    /// Qualified decompiled enum type, when this field is enum-valued.".to_owned(),
+        "    /// Name of the enum of the program, if the setting has choices.".to_owned(),
         "    pub enum_type: Option<&'static str>,".to_owned(),
         format!("    /// {}", target.descriptor_doc),
         "    pub descriptor: FieldDescriptor,".to_owned(),
-        "    /// Raw enum domain; empty for non-enum fields.".to_owned(),
+        "    /// The choices. Empty for a number, a text or raw bytes.".to_owned(),
         "    pub options: &'static [MenuOption],".to_owned(),
-        "    /// Exact allowed raw values for a non-enum choice domain.".to_owned(),
+        "    /// The accepted numbers, if they are neither choices nor a range.".to_owned(),
         "    pub allowed_values: &'static [u64],".to_owned(),
-        "    /// Explicit display-to-storage scaling, when raw storage is encoded.".to_owned(),
+        "    /// Unit and calculation, if the stored number is not the one people read.".to_owned(),
         "    pub storage_transform: Option<StorageTransform>,".to_owned(),
-        "    /// True for large persistent data blobs rather than scalar menu values.".to_owned(),
+        "    /// `true` for large data, such as a picture.".to_owned(),
         "    pub is_blob: bool,".to_owned(),
         "}".to_owned(),
         String::new(),
         "impl MenuField {".to_owned(),
-        "    /// Find enum metadata for a raw value.".to_owned(),
+        "    /// Return the choice with this stored number.".to_owned(),
         "    #[must_use]".to_owned(),
         "    pub fn option(&self, raw: u64) -> Option<&'static MenuOption> {".to_owned(),
         "        self.options.iter().find(|option| option.raw == raw)".to_owned(),
@@ -626,56 +564,7 @@ fn registry_header_lines(manifest: &Manifest, target: &Target) -> Result<Vec<Str
         "}".to_owned(),
         String::new(),
     ]);
-    Ok(lines)
-}
-
-/// Checked metadata shared by the two registry templates.
-const fn storage_transform_lines() -> &'static [&'static str] {
-    &[
-        "/// Positive scaling between a display value and its stored integer.",
-        "#[derive(Debug, Clone, Copy, PartialEq, Eq)]",
-        "pub struct StorageTransform {",
-        "    input_unit: &'static str,",
-        "    numerator: u32,",
-        "    denominator: u32,",
-        "}",
-        "",
-        "impl StorageTransform {",
-        "    /// Construct positive scaling with a nonempty display unit.",
-        "    ///",
-        "    /// Returns `None` for an empty unit or either zero ratio term.",
-        "    #[must_use]",
-        "    pub const fn new(input_unit: &'static str, numerator: u32, denominator: u32) -> Option<Self> {",
-        "        if input_unit.is_empty() || numerator == 0 || denominator == 0 {",
-        "            return None;",
-        "        }",
-        "        Some(Self {",
-        "            input_unit,",
-        "            numerator,",
-        "            denominator,",
-        "        })",
-        "    }",
-        "",
-        "    /// Unit accepted by the documented transform.",
-        "    #[must_use]",
-        "    pub const fn input_unit(self) -> &'static str {",
-        "        self.input_unit",
-        "    }",
-        "",
-        "    /// Positive encoding multiplier before rounding.",
-        "    #[must_use]",
-        "    pub const fn numerator(self) -> u32 {",
-        "        self.numerator",
-        "    }",
-        "",
-        "    /// Positive encoding divisor before rounding.",
-        "    #[must_use]",
-        "    pub const fn denominator(self) -> u32 {",
-        "        self.denominator",
-        "    }",
-        "}",
-        "",
-    ]
+    lines
 }
 
 /// Render the per-menu enum option constant blocks, filling `option_names`.
@@ -786,30 +675,7 @@ fn menu_field_entry_lines(
         format!("        menu: {},", rust_string(&menu.menu)),
         format!("        enum_type: {},", rust_option_string(enum_type)),
     ];
-    let terms = field.terms();
-    if terms.is_empty() {
-        lines.push("        descriptor: FieldDescriptor::new(".to_owned());
-        lines.push(format!("            {},", rust_string(&name)));
-        lines.push(format!("            0x{:X},", field.offset()));
-    } else {
-        lines.push("        descriptor: FieldDescriptor::with_terms(".to_owned());
-        lines.push(format!("            {},", rust_string(&name)));
-        lines.push(format!("            0x{:X},", field.offset()));
-        lines.push("            &[".to_owned());
-        for term in terms {
-            lines.push("                Term {".to_owned());
-            lines.push(format!(
-                "                    dimension: {},",
-                rust_string(&term.dimension)
-            ));
-            lines.push(format!(
-                "                    stride: {},",
-                rust_decimal(term.stride)
-            ));
-            lines.push("                },".to_owned());
-        }
-        lines.push("            ],".to_owned());
-    }
+    lines.extend(descriptor_lines(&name, field.address())?);
     for codec_line in rust_codec(codec, catalogs, domain)? {
         lines.push(format!("            {codec_line}"));
     }
@@ -827,14 +693,32 @@ fn menu_field_entry_lines(
     Ok(lines)
 }
 
-/// Render the public manifest fields as crate-native Rust descriptors.
+/// Return the Rust source of the table with all settings that can be written.
+///
+/// It is the file `src/memory/menu_fields.rs` of `kenwood-thd75` or
+/// `kenwood-tmd750`, and uses the module `schema` beside it and the crate
+/// `kenwood-schema`. A setting has one address. If the TM-D750 keeps a value for
+/// each profile, the table also has the distance from one profile to the next.
+/// The same manifest always gives the same text.
+///
+/// ```
+/// use mcp_d75_extract::{Manifest, rust_text};
+///
+/// # let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../thd75/data/mcp_d75_menu_schema.json");
+/// let manifest = Manifest::from_json(&std::fs::read_to_string(path)?)?;
+/// let table = rust_text(&manifest)?;
+/// assert!(table.contains("\"radio.BeatShift\""));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 ///
 /// # Errors
 ///
-/// Returns an error for an unsupported model, dimension terms on a TH-D75
-/// field, or missing TM-D750 slot metadata. Also rejects missing enum catalogs
-/// or option domains, unrepresentable codec domains, and a rendered field count
-/// that disagrees with the manifest's summary.
+/// Returns
+/// [`ExtractError::UnsupportedLayout`](crate::ExtractError::UnsupportedLayout)
+/// if the table cannot express something in the manifest: an address that
+/// depends on something other than the profile, an option or a list of accepted
+/// values with a negative number, a yes-or-no field with several bits, or an
+/// enum that two menus use.
 pub fn rust_text(manifest: &Manifest) -> Result<String> {
     let target = match manifest.model.radio {
         crate::RadioModel::Thd75 => &THD75_TARGET,
@@ -843,7 +727,7 @@ pub fn rust_text(manifest: &Manifest) -> Result<String> {
     let catalogs = enum_catalogs(manifest)?;
     let mut option_names: HashMap<String, String> = HashMap::new();
     let mut choice_value_names: Vec<(Vec<i64>, String)> = Vec::new();
-    let mut lines = registry_header_lines(manifest, target)?;
+    let mut lines = registry_header_lines(manifest, target);
     lines.extend(option_constant_lines(manifest, &mut option_names)?);
     lines.extend(choice_domain_lines(
         manifest,
@@ -892,8 +776,9 @@ pub fn rust_text(manifest: &Manifest) -> Result<String> {
     }
     lines.extend([
         String::new(),
-        "/// Look up a field by its `menu.name`, preferring an exact match before".to_owned(),
-        "/// accepting ASCII case-insensitive input.".to_owned(),
+        "/// Return the setting with this name, such as `radio.BeatShift`.".to_owned(),
+        "///".to_owned(),
+        "/// If there is none, upper and lower case make no difference.".to_owned(),
         "#[must_use]".to_owned(),
         "pub fn menu_field(name: &str) -> Option<&'static MenuField> {".to_owned(),
         format!("    {statics}"),
@@ -961,8 +846,7 @@ fn catalog_lines(statics: &str, entries: &str, keys: &[String]) -> Result<Vec<St
         constants.push(constant);
     }
     let mut lines = vec![
-        format!("/// A field of [`{statics}`], named by an associated constant so a field"),
-        "/// is chosen without a string lookup; equality and hashing follow the key.".to_owned(),
+        format!("/// A setting of [`{statics}`], named by a constant."),
         "#[derive(Clone, Copy)]".to_owned(),
         "pub struct MenuFieldId(&'static MenuField);".to_owned(),
         String::new(),
@@ -977,7 +861,7 @@ fn catalog_lines(statics: &str, entries: &str, keys: &[String]) -> Result<Vec<St
     }
     lines.extend([
         String::new(),
-        "    /// Every field, in registry order.".to_owned(),
+        "    /// Every setting, in the order of the table.".to_owned(),
         format!("    pub const ALL: [Self; {}] = [", keys.len()),
     ]);
     lines.extend(
@@ -988,19 +872,19 @@ fn catalog_lines(statics: &str, entries: &str, keys: &[String]) -> Result<Vec<St
     lines.extend([
         "    ];".to_owned(),
         String::new(),
-        "    /// The field's registry entry.".to_owned(),
+        "    /// Return the entry of the table.".to_owned(),
         "    #[must_use]".to_owned(),
         "    pub const fn field(self) -> &'static MenuField {".to_owned(),
         "        self.0".to_owned(),
         "    }".to_owned(),
         String::new(),
-        "    /// The field's `menu.name` key.".to_owned(),
+        "    /// Return the name, such as `radio.BeatShift`.".to_owned(),
         "    #[must_use]".to_owned(),
         "    pub const fn name(self) -> &'static str {".to_owned(),
         "        self.0.descriptor.name".to_owned(),
         "    }".to_owned(),
         String::new(),
-        "    /// The field whose key is exactly `name`.".to_owned(),
+        "    /// Return the setting with exactly this name.".to_owned(),
         "    #[must_use]".to_owned(),
         "    pub fn from_name(name: &str) -> Option<Self> {".to_owned(),
         "        Self::ALL.into_iter().find(|id| id.name() == name)".to_owned(),
@@ -1115,6 +999,42 @@ mod tests {
                 .err()
                 .ok_or("zero-length storage was rendered as Rust")?;
             assert_eq!(error.to_string(), message);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_field_has_one_value_or_one_for_each_profile() -> TestResult {
+        let lines = |dimensions: &[&str]| {
+            let terms = dimensions
+                .iter()
+                .map(|dimension| crate::Term {
+                    dimension: (*dimension).to_owned(),
+                    stride: 8192,
+                })
+                .collect();
+            descriptor_lines("radio.Beep", &Address { base: 0x501, terms })
+        };
+        let name = "            \"radio.Beep\",";
+        assert_eq!(
+            lines(&[])?,
+            [
+                "        descriptor: FieldDescriptor::new(",
+                name,
+                "            0x501,"
+            ]
+        );
+        assert_eq!(
+            lines(&["pm_slot"])?,
+            [
+                "        descriptor: FieldDescriptor::per_profile(",
+                name,
+                "            0x501,",
+                "            8192,"
+            ]
+        );
+        for refused in [&["channel"][..], &["pm_slot", "pm_slot"]] {
+            assert!(lines(refused).is_err(), "{refused:?}");
         }
         Ok(())
     }

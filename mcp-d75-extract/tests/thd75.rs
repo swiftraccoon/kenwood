@@ -1,6 +1,9 @@
 //! Fixture-driven tests for the TH-D75 model.
 
 use clap as _;
+use cli_console::Exit;
+use cli_console::testing::final_error;
+use durable_file as _;
 use fancy_regex as _;
 use regex as _;
 use serde as _;
@@ -11,9 +14,12 @@ use thiserror as _;
 use std::path::{Path, PathBuf};
 
 use mcp_d75_extract::{
-    BuildOptions, Codec, Manifest, Menu, Operation, OutputMode, RecordEntry, Role, SCHEMA_VERSION,
-    THD75, build_manifest, main_with_args, write_output,
+    BuildOptions, Codec, Manifest, Menu, Operation, RecordEntry, Role, SCHEMA_VERSION, THD75,
+    build_manifest, check_outputs, write_outputs,
 };
+
+mod common;
+use common::program;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -364,8 +370,8 @@ fn output_is_deterministic_and_checkable() -> TestResult {
     assert_eq!(first, second);
     let temporary = tempfile::tempdir()?;
     let output = temporary.path().join("schema.json");
-    write_output(&output, &first, OutputMode::Replace)?;
-    write_output(&output, &second, OutputMode::Check)?;
+    write_outputs(&[(&output, &first)])?;
+    check_outputs(&[(&output, &second)])?;
     Ok(())
 }
 
@@ -387,35 +393,29 @@ fn cli_extracts_checks_and_rejects_stale_output() -> TestResult {
         "--output",
         output.to_str().ok_or("output path is not UTF-8")?,
     ];
-    assert_eq!(main_with_args(arguments), 0, "CLI generation run failed");
-    let check_arguments: Vec<&str> = arguments.iter().copied().chain(["--check"]).collect();
-    assert_eq!(
-        main_with_args(check_arguments.clone()),
-        0,
-        "clean --check failed"
-    );
+    let written = program(arguments).output()?;
+    assert_eq!(written.status.code(), Some(0), "generation: {written:?}");
+    let check = || program(arguments).arg("--check").output();
+    let current = check()?;
+    assert_eq!(current.status.code(), Some(0), "clean check: {current:?}");
     std::fs::write(&output, "{}\n")?;
-    assert_eq!(
-        main_with_args(check_arguments),
-        1,
-        "stale --check must fail"
-    );
-    assert_ne!(
-        main_with_args([
-            "extract",
-            "--model",
-            "tm-d710",
-            "--source-dir",
-            ".",
-            "--mcp-version",
-            "1",
-            "--firmware",
-            "1",
-            "--output",
-            "x"
-        ]),
-        0
-    );
+    let error = final_error(&check()?, Exit::Failure)?;
+    assert!(error.starts_with("generated output differs: "), "{error}");
+    let unknown = program([
+        "extract",
+        "--model",
+        "tm-d710",
+        "--source-dir",
+        ".",
+        "--mcp-version",
+        "1",
+        "--firmware",
+        "1",
+        "--output",
+        "x",
+    ])
+    .output()?;
+    let _message = final_error(&unknown, Exit::Usage)?;
     Ok(())
 }
 
@@ -464,8 +464,7 @@ fn rust_registry_is_deterministic_and_checked_by_cli() -> TestResult {
     assert_eq!(rendered, manifest.summary().writable_registry_field_count);
     assert!(first.contains("pub const MCP_D75_SCHEMA_VERSION: u32 = 4;"));
     assert!(first.contains("FieldDescriptor::new(\n            \"radio.BeatShift\","));
-    assert!(first.contains("const fn field_codec(spec: CodecSpec) -> FieldCodec {"));
-    assert!(first.contains("field_codec(CodecSpec::BitBool {"));
+    assert!(first.contains("FieldCodec::constant(CodecSpec::BitBool {"));
     assert!(first.contains("resource_key: Some(\"Edit_Menu_TestBeatShift_Off\")"));
     assert!(first.contains("MyPositionList[4].LongitudeSecondEncoded"));
     let temporary = tempfile::tempdir()?;
@@ -489,11 +488,14 @@ fn rust_registry_is_deterministic_and_checked_by_cli() -> TestResult {
             .to_str()
             .ok_or("rust output path is not UTF-8")?,
     ];
-    assert_eq!(main_with_args(arguments), 0);
+    let written = program(arguments).output()?;
+    assert_eq!(written.status.code(), Some(0), "generation: {written:?}");
     assert_eq!(std::fs::read_to_string(&rust_output)?, first);
-    let check_arguments: Vec<&str> = arguments.iter().copied().chain(["--check"]).collect();
-    assert_eq!(main_with_args(check_arguments.clone()), 0);
+    let check = || program(arguments).arg("--check").output();
+    let current = check()?;
+    assert_eq!(current.status.code(), Some(0), "clean check: {current:?}");
     std::fs::write(&rust_output, format!("{first}// stale\n"))?;
-    assert_eq!(main_with_args(check_arguments), 1);
+    let error = final_error(&check()?, Exit::Failure)?;
+    assert!(error.starts_with("generated output differs: "), "{error}");
     Ok(())
 }

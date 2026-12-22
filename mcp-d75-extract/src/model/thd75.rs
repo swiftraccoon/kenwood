@@ -1,10 +1,10 @@
-//! TH-D75 spec: the reviewed MCP-D75 layout facts.
+//! MCP-D75.
 
 use super::{
-    BlobSpec, MenuSpec, ModelSpec, PaddingOverride, PrivateWriterSpec, RecordSpec, ReviewedLayout,
-    StorageTransformSpec, SymbolOverride, choices_domain, range_domain,
+    BlobSpec, ChoiceLabels, MenuSpec, ModelSpec, PaddingOverride, PrivateWriterSpec, RecordSpec,
+    ReviewedLayout, StorageTransformSpec, SymbolOverride, choices_domain, range_domain,
 };
-use crate::manifest::Domain;
+use crate::manifest::{Domain, Role};
 
 const POSITION_TRANSFORM: StorageTransformSpec = StorageTransformSpec {
     input_unit: "seconds",
@@ -30,7 +30,7 @@ const fn plain(
     }
 }
 
-/// Symbols shared by `MyPositionData` and `ObjectData`, minus the record marker.
+/// Fields that a position and an APRS object have in common.
 const POSITION_SYMBOLS: [SymbolOverride; 11] = [
     plain("e", "Altitude", "int"),
     plain("base.g", "NorthSouth", "byte"),
@@ -66,7 +66,7 @@ const MY_POSITION_SYMBOLS: [SymbolOverride; 14] = [
         symbol: "base.c",
         name: "RecordType",
         csharp_type: "byte",
-        role: Some("internal"),
+        role: Some(Role::Internal),
         aliases: &[],
         storage_transform: None,
         not_writable_reason: None,
@@ -110,6 +110,9 @@ const OBJECT_SYMBOLS: [SymbolOverride; 12] = [
     POSITION_SYMBOLS[10],
     plain("base.e", "Name", "string"),
 ];
+
+/// Where the radio sends data: Menus 981 to 985.
+const INTERFACES: [&str; 2] = ["USB", "Bluetooth"];
 
 fn icon_table() -> Vec<i64> {
     (47..58).chain(65..91).collect()
@@ -237,7 +240,9 @@ fn record_domains() -> Vec<((&'static str, &'static str), Domain)> {
     domains
 }
 
-/// The TH-D75 spec.
+/// MCP-D75, the programming software of the TH-D75.
+///
+/// Its counts and limits are those of version 1.03.
 pub static THD75: ModelSpec = ModelSpec {
     id: crate::RadioModel::Thd75,
     product: "TH-D75",
@@ -357,4 +362,30 @@ pub static THD75: ModelSpec = ModelSpec {
     ],
     direct_domains,
     record_domains,
+    choice_labels: &[
+        ChoiceLabels {
+            setting: "radio.PcOutputInterfaceGps",
+            labels: &INTERFACES,
+        },
+        ChoiceLabels {
+            setting: "radio.PcOutputInterfaceAprs",
+            labels: &INTERFACES,
+        },
+        ChoiceLabels {
+            setting: "radio.KissModeInterface",
+            labels: &INTERFACES,
+        },
+        ChoiceLabels {
+            setting: "radio.DigitalModeInterface",
+            labels: &INTERFACES,
+        },
+        ChoiceLabels {
+            setting: "radio.DvGatewayInterface",
+            labels: &INTERFACES,
+        },
+        ChoiceLabels {
+            setting: "radio.Language",
+            labels: &["English", "Japanese"],
+        },
+    ],
 };

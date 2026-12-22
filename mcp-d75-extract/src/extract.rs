@@ -1,4 +1,5 @@
-//! Manifest assembly: discovery, per-menu extraction, catalogs, checks, summary.
+//! Builds a manifest: finds the classes, reads the writes of every menu, and
+//! adds the options, the labels and the counts.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -25,31 +26,33 @@ use crate::operations::{WriteScope, extract_operations};
 use crate::records::{Owner, catalog_private, extract_record};
 use crate::sources::{Sources, parse_constants, parse_types, read_sources, source_label};
 
-/// Options controlling one extraction run.
+/// Options of [`build_manifest`].
 #[derive(Debug, Clone)]
 pub struct BuildOptions {
-    /// Radio spec.
+    /// The radio.
     pub(crate) model: &'static ModelSpec,
-    /// Declared MCP marketing version.
+    /// Version of the programming software.
     pub(crate) mcp_version: String,
-    /// Declared firmware target.
+    /// Version of the firmware.
     pub(crate) firmware_target: String,
-    /// Optional UTF-16 language file for option labels.
+    /// Language file with the labels.
     pub(crate) language_file: Option<PathBuf>,
-    /// Require the spec's reviewed counts.
+    /// Compare the counts with those of the specification.
     pub(crate) strict_known_layout: bool,
 }
 
 impl BuildOptions {
-    /// Selects a supported model and declared MCP and firmware release labels.
+    /// Create options for a radio and the versions of its programming software and
+    /// its firmware.
     ///
-    /// Labels are nonempty ASCII words without control characters. They are
-    /// caller declarations; the assembly product and version are extracted
-    /// independently from the input project.
+    /// Both versions are written into the manifest as they are. The version that
+    /// the file of the program has is read and stands beside them in
+    /// [`ReleaseInfo`].
     ///
     /// # Errors
     ///
-    /// Returns [`crate::ExtractError::InvalidInput`] for an invalid release label.
+    /// Returns [`crate::ExtractError::InvalidInput`] if a version is empty or has
+    /// another character than printable ASCII. A blank is not allowed.
     pub fn new(
         model: &'static ModelSpec,
         mcp_version: impl Into<String>,
@@ -80,52 +83,61 @@ impl BuildOptions {
         Ok(())
     }
 
-    /// Includes labels from a UTF-16 language file when extracting.
+    /// Take the labels of the options from a language file of the program, such as
+    /// `English.lng`. Without it, only options that are numbers have a label, and
+    /// the few that [`ModelSpec::choice_labels`] knows.
+    ///
+    /// The file is UTF-16 and begins with a byte order mark.
     #[must_use]
     pub fn with_language_file(mut self, path: PathBuf) -> Self {
         self.language_file = Some(path);
         self
     }
 
-    /// Selects whether extraction requires the model's reviewed layout counts.
+    /// Choose whether the program must have the layout of the known version. The
+    /// default is `false`.
+    ///
+    /// With `true`, it is an error if something that the [`ModelSpec`] lists is
+    /// missing, or if the number of writes in a menu, of enums on the screens or of
+    /// their options is another one.
     #[must_use]
     pub const fn with_strict_known_layout(mut self, required: bool) -> Self {
         self.strict_known_layout = required;
         self
     }
 
-    /// Returns the supported radio specification.
+    /// Return the radio.
     #[must_use]
     pub const fn model(&self) -> &'static ModelSpec {
         self.model
     }
 
-    /// Borrows the declared MCP release label.
+    /// Return the version of the programming software.
     #[must_use]
     pub fn mcp_version(&self) -> &str {
         &self.mcp_version
     }
 
-    /// Borrows the declared firmware target label.
+    /// Return the version of the firmware.
     #[must_use]
     pub fn firmware_target(&self) -> &str {
         &self.firmware_target
     }
 
-    /// Borrows the optional language input path.
+    /// Return the path of the language file, if there is one.
     #[must_use]
     pub fn language_file(&self) -> Option<&Path> {
         self.language_file.as_deref()
     }
 
-    /// Returns whether reviewed layout counts are required.
+    /// Check whether the program must have the known layout.
     #[must_use]
     pub const fn strict_known_layout(&self) -> bool {
         self.strict_known_layout
     }
 }
 
-/// Assembly version from `Properties/AssemblyInfo.cs`, after checking the product.
+/// Check the name of the program and return the version that its file has.
 fn assembly_info(patterns: &Patterns, sources: &Sources, spec: &ModelSpec) -> Result<String> {
     let mut products = BTreeSet::new();
     let mut versions = BTreeSet::new();
@@ -180,7 +192,8 @@ fn assembly_info(patterns: &Patterns, sources: &Sources, spec: &ModelSpec) -> Re
     }
 }
 
-/// SHA-256 over label-tagged, newline-normalized sources (unchanged from v3).
+/// SHA-256 over the name and the text of every file, each followed by a zero
+/// byte, in sorted order and with LF as the line break.
 fn normalized_source_digest(sources: &Sources, source_dir: &Path) -> String {
     let mut selected: Vec<(String, &String)> = sources
         .iter()
@@ -197,14 +210,14 @@ fn normalized_source_digest(sources: &Sources, source_dir: &Path) -> String {
     crate::sha256_hex(&digest.finalize())
 }
 
-/// A nested call together with the class and slots it was made from.
+/// A call of another writer, with the class that makes it.
 struct OwnedCall<'a> {
     owner: &'a ClassInfo,
     owner_slots: &'a [SlotSymbol],
     call: NestedCall,
 }
 
-/// Shared inputs of one menu's extraction.
+/// What the extraction of every menu needs.
 struct MenuBuild<'a> {
     patterns: &'a Patterns,
     spec: &'static ModelSpec,
@@ -236,7 +249,7 @@ impl MenuBuild<'_> {
     }
 }
 
-/// True for the serializer's loop over its per-slot detail list.
+/// Check whether a call is the one that writes every slot of the menu.
 fn is_detail_call(
     patterns: &Patterns,
     menu: &MenuInfo,
@@ -257,7 +270,7 @@ fn is_detail_call(
             == Some(detail.class.as_str())
 }
 
-/// Nested calls into one private class, grouped in first-call order.
+/// All calls of one class without public settings.
 struct PrivateGroup<'a> {
     owner: &'a ClassInfo,
     owner_slots: &'a [SlotSymbol],
@@ -265,13 +278,13 @@ struct PrivateGroup<'a> {
     calls: Vec<&'a NestedCall>,
 }
 
-/// The menu's nested calls split into record lists and private groups.
+/// The calls of a menu: its lists, and classes without public settings.
 struct MenuCalls<'a> {
     extracted: Vec<(&'static RecordSpec, Record)>,
     groups: Vec<PrivateGroup<'a>>,
 }
 
-/// Split the menu's nested calls into extracted record lists and private groups.
+/// Extract the lists that a menu writes, and collect its other calls by class.
 fn classify_calls<'a>(
     build: &MenuBuild<'a>,
     menu: &MenuInfo,
@@ -353,7 +366,7 @@ fn classify_calls<'a>(
     Ok(MenuCalls { extracted, groups })
 }
 
-/// Match private groups to the spec's catalog entries by verification.
+/// Find the entry of the specification for every class without public settings.
 fn match_private_groups(
     build: &MenuBuild<'_>,
     menu: &MenuInfo,
@@ -392,7 +405,8 @@ fn match_private_groups(
     Ok(privates)
 }
 
-/// Record entries in manifest order: spec'd lists, then spec'd private writers.
+/// Return the lists of a menu and then its private data, in the order of the
+/// specification.
 fn collect_records(
     build: &MenuBuild<'_>,
     menu: &MenuInfo,
@@ -680,14 +694,32 @@ fn source_info(
     })
 }
 
-/// Extract the full manifest from an `ILSpy` project directory.
+/// Find every setting of a program in its C# source, as `ILSpy` writes it.
+///
+/// All `*.cs` files below `source_dir` are read as UTF-8. A byte order mark is
+/// dropped, and CRLF counts as LF.
+///
+/// ```
+/// use std::path::Path;
+/// use mcp_d75_extract::{BuildOptions, THD75, build_manifest};
+///
+/// # let project = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/thd75");
+/// let options = BuildOptions::new(&THD75, "1.03", "1.03")?;
+/// let manifest = build_manifest(Path::new(project), &options)?;
+/// assert_eq!(manifest.release().assembly_version, "1.0.8717.20367");
+/// assert_eq!(manifest.summary().total_public_field_count, 63);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 ///
 /// # Errors
 ///
-/// Returns an error when the sources cannot be read or decoded, when
-/// discovery finds zero or several candidates for any anchor, when a writer
-/// deviates from the one-line call shape, when a pinned fact fails
-/// verification, or when `strict_known_layout` detects changed counts.
+/// - [`Io`](crate::ExtractError::Io): a file cannot be read
+/// - [`InvalidInput`](crate::ExtractError::InvalidInput): the language file is
+///   not UTF-16 with a byte order mark
+/// - [`UnsupportedLayout`](crate::ExtractError::UnsupportedLayout) or
+///   [`Source`](crate::ExtractError::Source): there is no C# file or one that
+///   is not UTF-8, the program is not that of the radio, or it has a form that
+///   this crate does not know. No write of a menu is left out without an error.
 pub fn build_manifest(source_dir: &Path, options: &BuildOptions) -> Result<Manifest> {
     options.validate()?;
     let spec = options.model;
@@ -735,7 +767,7 @@ pub fn build_manifest(source_dir: &Path, options: &BuildOptions) -> Result<Manif
         &classes,
         &discovered.resource_class,
     )?;
-    attach_enum_catalogs(&patterns, &index, &mut menus, &combos)?;
+    attach_enum_catalogs(&patterns, &index, &mut menus, &combos, spec)?;
     let combo_enum_types = combos
         .keys()
         .map(|(owner, name, _)| (owner.clone(), name.clone()))

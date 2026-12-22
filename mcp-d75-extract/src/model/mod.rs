@@ -1,13 +1,12 @@
-//! Per-radio specs: the stable, reviewable facts the sources alone obscure.
+//! What this crate knows about the programming software of each radio.
 //!
-//! A spec names public container properties, dimension anchors, record list
-//! names and counts, audited domains, and reviewed counts. It never names an
-//! obfuscated identifier; those are discovered (see `discovery`) and recorded
-//! in the manifest's `source` provenance. The one deliberate exception is the
-//! position-record symbol table, which maps the decompiler's private field
-//! names inside the coordinate writers to their public meaning.
+//! [`THD75`] and [`TMD750`] have what the source code does not show: the names
+//! of the menus and lists, numbers of records, accepted values, and the counts
+//! of the known version. The names of obfuscated classes and methods are not
+//! here, because the extraction finds them itself. Only the private fields of a
+//! position are listed by name ([`SymbolOverride`]).
 
-use crate::manifest::{Domain, StorageTransform};
+use crate::manifest::{Domain, Role, StorageTransform};
 
 pub use thd75::THD75;
 pub use tmd750::TMD750;
@@ -15,137 +14,141 @@ pub use tmd750::TMD750;
 mod thd75;
 mod tmd750;
 
-/// One top-level menu serializer: spec key and public container property.
+/// A menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MenuSpec {
-    /// Manifest menu key (`radio`).
+    /// Short name of the menu, such as `radio`.
     pub key: &'static str,
-    /// Public property on the memory-map container (`RadioMenuData`).
+    /// Name in the program, such as `RadioMenuData`.
     pub property: &'static str,
 }
 
-/// A public setter property through which a class receives `stride * index`.
+/// A property through which a class of the program gets the offset of an index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AnchorSpec {
-    /// Property name (`OffsetProgrammableMemoryAddress`).
+    /// Name, such as `OffsetProgrammableMemoryAddress`.
     pub property: &'static str,
-    /// Bytes assigned per index.
+    /// Bytes from one index to the next.
     pub stride: u64,
 }
 
-/// One declared index dimension.
+/// An index on which addresses depend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DimensionSpec {
-    /// Dimension name (`pm_slot`).
+    /// Name, such as `pm_slot`.
     pub name: &'static str,
-    /// Index count.
+    /// How many indices there are; the first one is 0.
     pub count: u64,
-    /// Anchors; the first is mandatory on every per-slot class, the rest optional.
+    /// The properties. A class with the settings of one slot must have the first
+    /// one.
     pub anchors: &'static [AnchorSpec],
 }
 
-/// A pinned literal that an owner assigns to a record's base-address property.
+/// Start address of a list that another class of the program sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BaseOverride {
-    /// Public setter property (`StartAddress`).
+    /// Property that takes the address, such as `StartAddress`.
     pub property: &'static str,
-    /// Literal the owner assigns; verified against the source.
+    /// The address. Another one in the program is an error.
     pub value: u64,
 }
 
-/// One public repeated-record list.
+/// A list of the same settings, such as the five status texts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordSpec {
-    /// Owning menu key.
+    /// Short name of the menu, such as `radio`.
     pub menu: &'static str,
-    /// Public list property (`MyPositionList`).
+    /// Name of the list, such as `MyPositionList`.
     pub list: &'static str,
-    /// Reviewed record count (the writer's loop bound).
+    /// Number of records. The extraction does not compare it with the program.
     pub count: u64,
-    /// Pinned base-address property, when the owner assigns one.
+    /// Start address, if another class sets it.
     pub base_override: Option<BaseOverride>,
 }
 
-/// One private sub-writer that exposes no public menu properties.
+/// Data that the program writes without a public name for any part of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrivateWriterSpec {
-    /// Owning menu key.
+    /// Short name of the menu, such as `radio`.
     pub menu: &'static str,
-    /// Catalog name (`private_pair_848`).
+    /// Name in the manifest, such as `private_pair_848`.
     pub name: &'static str,
-    /// Slot-zero base; verified against the writer's formula or first assignment.
+    /// Where the data begins, for index 0 of every dimension. Another address in
+    /// the program is an error.
     pub base: u64,
-    /// Record stride for indexed writers; `None` for a fixed blob.
+    /// Bytes from one record to the next, or `None` for a single block.
     pub stride: Option<u64>,
-    /// Nested calls the menu writer makes into this class.
+    /// How often the writer of the menu calls the class. Another number is an
+    /// error.
     pub calls: u64,
-    /// Records the writer covers.
+    /// Number of records. The extraction does not compare it with the program.
     pub count: u64,
-    /// Why it is not extracted.
+    /// Why its parts are not in the manifest.
     pub reason: &'static str,
 }
 
-/// A large persistent data field.
+/// Large data, such as a picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlobSpec {
-    /// Public property name.
+    /// Name of the setting.
     pub field: &'static str,
-    /// Whether sparse radio writes may target it.
+    /// Whether a program can write it like a setting.
     pub writable: bool,
-    /// Reason when not writable.
+    /// Why not.
     pub reason: Option<&'static str>,
 }
 
-/// Fill byte for a fixed string whose stored form is not NUL-padded.
+/// A text in a list whose free space is not filled with zeros.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PaddingOverride {
-    /// Record class.
+    /// Class of the record.
     pub class: &'static str,
-    /// Field name.
+    /// Name of the field.
     pub field: &'static str,
-    /// Fill byte.
+    /// Byte that fills the space.
     pub padding: u64,
 }
 
-/// A private helper method wrapping a property before a raw-bytes write.
+/// A setting that the program converts to bytes before it writes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValueHelperSpec {
-    /// Public property passed to the helper.
+    /// Name of the setting.
     pub property: &'static str,
-    /// Bytes the helper produces.
+    /// Number of bytes.
     pub length: u64,
-    /// Manifest encoding tag (`ipv4_dotted_quad`).
+    /// What the bytes mean.
     pub encoding: crate::RawEncoding,
 }
 
-/// Counts pinned by review and checked by `--strict-known-layout`.
+/// Counts of the known version of a program, for
+/// [`BuildOptions::with_strict_known_layout`](crate::BuildOptions::with_strict_known_layout).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReviewedLayout {
-    /// Direct operation count per menu key.
+    /// Single writes of each menu.
     pub operation_counts: &'static [(&'static str, u64)],
-    /// Combo-backed enum types.
+    /// Enums that the lists on the screens of the program show.
     pub combo_enum_types: usize,
-    /// Combo option mappings.
+    /// Options of these enums.
     pub combo_options: usize,
 }
 
-/// Storage transform data in `'static` form.
+/// A [`StorageTransform`] for a constant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageTransformSpec {
-    /// Display unit.
+    /// Unit of the number that people use.
     pub input_unit: &'static str,
-    /// Encode formula.
+    /// Formula for storing, as text for people.
     pub encode: &'static str,
-    /// Decode formula.
+    /// Formula for reading, as text for people.
     pub decode: &'static str,
-    /// Multiplier.
+    /// Factor.
     pub numerator: i64,
     /// Divisor.
     pub denominator: i64,
 }
 
 impl StorageTransformSpec {
-    /// Owned manifest form.
+    /// Return it as the type of the manifest.
     #[must_use]
     pub fn to_manifest(self) -> StorageTransform {
         StorageTransform {
@@ -159,98 +162,112 @@ impl StorageTransformSpec {
     }
 }
 
-/// Public meaning of one decompiled storage symbol inside a record writer.
+/// What a private field means that a record is written from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SymbolOverride {
-    /// Decompiled expression (`base.c`, `e`, `ab`).
+    /// The field as the program writes it, such as `base.c`.
     pub symbol: &'static str,
-    /// Public name.
+    /// Name in the manifest.
     pub name: &'static str,
-    /// C# type used for codec classification.
+    /// Type of the field in the program.
     pub csharp_type: &'static str,
-    /// Role override (`internal` for record markers); `None` keeps `field`.
-    pub role: Option<&'static str>,
-    /// Alternative names.
+    /// What the write is for, if the program does not show it.
+    pub role: Option<Role>,
+    /// Other public names of the value.
     pub aliases: &'static [&'static str],
-    /// Encoded-storage transform.
+    /// Calculation of the stored number, if it is not the number that people use.
     pub storage_transform: Option<StorageTransformSpec>,
-    /// Reason when the field must not be written.
+    /// Why a program must not write the field, if so.
     pub not_writable_reason: Option<&'static str>,
 }
 
-/// Audited domains for direct fields keyed by `menu.Name`.
+/// Accepted values of single settings, by menu and name (`radio.TimeZone`).
 pub type DirectDomains = Vec<(String, Domain)>;
 
-/// Audited domains for record fields keyed by `(class, field)`.
+/// Texts of the choices of a setting that the program does not take from its
+/// language file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChoiceLabels {
+    /// The setting, such as `radio.Language`.
+    pub setting: &'static str,
+    /// The texts, in the order of the enum.
+    pub labels: &'static [&'static str],
+}
+
+/// Accepted values of the settings in lists, by class and name.
 pub type RecordDomains = Vec<((&'static str, &'static str), Domain)>;
 
-/// Everything stable about one radio's MCP program.
+/// What is known about the programming software of one radio.
+///
+/// [`THD75`] and [`TMD750`] are the only ones.
 #[derive(Debug, Clone, Copy)]
 pub struct ModelSpec {
-    /// Spec id used by `--model`.
+    /// The radio.
     pub(crate) id: crate::RadioModel,
-    /// Marketing name.
+    /// Name of the radio.
     pub(crate) product: &'static str,
-    /// Expected `AssemblyProduct`.
+    /// Name that the program must have (`AssemblyProduct`).
     pub(crate) mcp_product: &'static str,
-    /// Writer image length.
+    /// Size of the memory image in bytes.
     pub(crate) image_length: u64,
-    /// Menus in manifest order.
+    /// Menus, in the order of the manifest.
     pub(crate) menus: &'static [MenuSpec],
-    /// Index dimensions.
+    /// Indices on which addresses depend.
     pub(crate) dimensions: &'static [DimensionSpec],
-    /// Public record lists.
+    /// Lists.
     pub(crate) records: &'static [RecordSpec],
-    /// Private sub-writers.
+    /// Data without public names.
     pub(crate) private_writers: &'static [PrivateWriterSpec],
-    /// Blob fields.
+    /// Large data.
     pub(crate) blobs: &'static [BlobSpec],
-    /// Fixed-string padding overrides.
+    /// Texts whose free space is not filled with zeros.
     pub(crate) padding_overrides: &'static [PaddingOverride],
-    /// Helper-wrapped raw-bytes values.
+    /// Settings that the program converts to bytes.
     pub(crate) value_helpers: &'static [ValueHelperSpec],
-    /// Reviewed counts.
+    /// Counts of the known version.
     pub(crate) reviewed: ReviewedLayout,
-    /// Symbol tables per record class.
+    /// Private fields of the records, by class.
     pub(crate) record_symbols: &'static [(&'static str, &'static [SymbolOverride])],
-    /// Audited domains for direct fields keyed by `menu.Name`.
+    /// Accepted values of single settings.
     pub(crate) direct_domains: fn() -> DirectDomains,
-    /// Audited domains for record fields keyed by `(class, field)`.
+    /// Accepted values of the settings in lists.
     pub(crate) record_domains: fn() -> RecordDomains,
+    /// Texts of choices that are not in the language file.
+    pub(crate) choice_labels: &'static [ChoiceLabels],
 }
 
 impl ModelSpec {
-    /// Identifier used by the command-line model selector.
+    /// Return the radio.
     #[must_use]
     pub const fn id(&self) -> crate::RadioModel {
         self.id
     }
 
-    /// Radio product name.
+    /// Return the name of the radio, such as `TH-D75`.
     #[must_use]
     pub const fn product(&self) -> &'static str {
         self.product
     }
 
-    /// Required product identity in the MCP assembly.
+    /// Return the name that the program must have (`AssemblyProduct`).
     #[must_use]
     pub const fn mcp_product(&self) -> &'static str {
         self.mcp_product
     }
 
-    /// Reviewed image length in bytes.
+    /// Return the size of the memory image in bytes.
     #[must_use]
     pub const fn image_length(&self) -> u64 {
         self.image_length
     }
 
-    /// Menu spec by key.
+    /// Return the menu with this short name.
     #[must_use]
     pub fn menu(&self, key: &str) -> Option<&'static MenuSpec> {
         self.menus.iter().find(|menu| menu.key == key)
     }
 
-    /// Record lists owned by a menu, in spec order.
+    /// Return the lists of a menu, in the order of the manifest.
     #[must_use]
     pub fn records_for(&self, menu: &str) -> Vec<&'static RecordSpec> {
         self.records
@@ -259,7 +276,8 @@ impl ModelSpec {
             .collect()
     }
 
-    /// Private writers owned by a menu, in spec order.
+    /// Return the data without public names of a menu, in the order of the
+    /// manifest.
     #[must_use]
     pub fn private_writers_for(&self, menu: &str) -> Vec<&'static PrivateWriterSpec> {
         self.private_writers
@@ -268,13 +286,14 @@ impl ModelSpec {
             .collect()
     }
 
-    /// Blob spec by field name.
+    /// Return the large data with this name.
     #[must_use]
     pub fn blob(&self, field: &str) -> Option<&'static BlobSpec> {
         self.blobs.iter().find(|blob| blob.field == field)
     }
 
-    /// Padding override for `(class, field)`.
+    /// Return the byte that fills the space after a text of a record, if it is not
+    /// zero.
     #[must_use]
     pub fn padding_override(&self, class: &str, field: &str) -> Option<u64> {
         self.padding_overrides
@@ -283,7 +302,7 @@ impl ModelSpec {
             .map(|entry| entry.padding)
     }
 
-    /// Value helper for a public property.
+    /// Return how the program converts a setting to bytes, if it does.
     #[must_use]
     pub fn value_helper(&self, property: &str) -> Option<&'static ValueHelperSpec> {
         self.value_helpers
@@ -291,7 +310,7 @@ impl ModelSpec {
             .find(|helper| helper.property == property)
     }
 
-    /// Symbol table for a record class.
+    /// Return the private fields that are known for a class of records.
     #[must_use]
     pub fn record_symbols(&self, class: &str) -> &'static [SymbolOverride] {
         self.record_symbols
@@ -300,7 +319,8 @@ impl ModelSpec {
             .map_or(&[], |(_, symbols)| symbols)
     }
 
-    /// Audited domain for a direct field.
+    /// Return the accepted values of a single setting, such as `radio.TimeZone`, if
+    /// they are known.
     #[must_use]
     pub fn direct_domain(&self, key: &str) -> Option<Domain> {
         (self.direct_domains)()
@@ -309,7 +329,17 @@ impl ModelSpec {
             .map(|(_, domain)| domain)
     }
 
-    /// Audited domain for a record field.
+    /// Return the texts of the choices of a setting, if they are not in the
+    /// language file and known.
+    #[must_use]
+    pub fn choice_labels(&self, setting: &str) -> Option<&'static [&'static str]> {
+        self.choice_labels
+            .iter()
+            .find(|entry| entry.setting == setting)
+            .map(|entry| entry.labels)
+    }
+
+    /// Return the accepted values of a setting in a list, if they are known.
     #[must_use]
     pub fn record_domain(&self, class: &str, field: &str) -> Option<Domain> {
         (self.record_domains)()
@@ -318,7 +348,7 @@ impl ModelSpec {
             .map(|(_, domain)| domain)
     }
 
-    /// Dimension by name.
+    /// Return the index with this name.
     #[must_use]
     pub fn dimension(&self, name: &str) -> Option<&'static DimensionSpec> {
         self.dimensions
@@ -326,10 +356,10 @@ impl ModelSpec {
             .find(|dimension| dimension.name == name)
     }
 
-    /// True when `property` is a declared dimension anchor setter.
+    /// Check whether a property is one of the [`AnchorSpec`]s.
     ///
-    /// Anchor setters are public properties on per-slot classes, including
-    /// private sub-writers, so they never count as menu properties.
+    /// Every class with settings of a slot has such a property, also the classes
+    /// without public settings, so the extraction does not count it as a setting.
     #[must_use]
     pub fn is_anchor(&self, property: &str) -> bool {
         self.dimensions
@@ -339,7 +369,8 @@ impl ModelSpec {
     }
 }
 
-/// Build an inclusive range domain.
+/// Create a [`Domain`] with all numbers from `min` to `max`. `Domain` lists the
+/// words for `provenance`.
 #[must_use]
 pub fn range_domain(min: i64, max: i64, provenance: &str) -> Domain {
     Domain::Range {
@@ -350,7 +381,7 @@ pub fn range_domain(min: i64, max: i64, provenance: &str) -> Domain {
     }
 }
 
-/// Build an explicit choices domain.
+/// Create a [`Domain`] with these numbers, which must be in rising order.
 #[must_use]
 pub fn choices_domain(values: Vec<i64>, provenance: &str) -> Domain {
     Domain::Choices {
@@ -389,6 +420,42 @@ mod tests {
             TMD750.padding_override("MyCallsignDvGatewayData", "MyCallsignDvGateway"),
             None
         );
+    }
+
+    #[test]
+    fn the_manifests_have_the_texts_of_the_specification() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for (spec, json) in [
+            (
+                &THD75,
+                include_str!("../../../thd75/data/mcp_d75_menu_schema.json"),
+            ),
+            (
+                &TMD750,
+                include_str!("../../../tmd750/data/mcp_d750_menu_schema.json"),
+            ),
+        ] {
+            let manifest = crate::Manifest::from_json(json)?;
+            for entry in spec.choice_labels {
+                let (key, name) = entry.setting.split_once('.').ok_or("no menu")?;
+                let menu = manifest.menus().iter().find(|menu| menu.menu == key);
+                let menu = menu.ok_or_else(|| format!("no menu for {}", entry.setting))?;
+                let choices = menu
+                    .operations
+                    .iter()
+                    .find(|operation| operation.name.as_deref() == Some(name))
+                    .and_then(|operation| operation.codec.enum_type());
+                let texts: Vec<&str> = menu
+                    .enum_types
+                    .iter()
+                    .filter(|catalog| Some(catalog.name.as_str()) == choices)
+                    .flat_map(|catalog| &catalog.options)
+                    .filter_map(|option| option.label.as_deref())
+                    .collect();
+                assert_eq!(texts, entry.labels, "{} {}", spec.product, entry.setting);
+            }
+        }
+        Ok(())
     }
 
     #[test]

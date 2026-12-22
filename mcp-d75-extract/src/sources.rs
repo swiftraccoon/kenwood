@@ -83,7 +83,8 @@ fn first_class_name(patterns: &Patterns, source: &str) -> Option<String> {
         .map(|name| name.as_str().to_owned())
 }
 
-/// Resolve decompiler-emitted static integer length constants (for example `nb.c`).
+/// Resolve decompiler-emitted static integer length constants (for example
+/// `nb.c`).
 pub(crate) fn parse_constants(patterns: &Patterns, sources: &Sources) -> HashMap<String, i64> {
     let mut constants = HashMap::new();
     for (_path, source) in sources {

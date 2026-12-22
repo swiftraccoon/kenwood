@@ -1,11 +1,10 @@
-//! Affine write addresses: a constant base plus stride-scaled dimension indices.
+//! Addresses in the memory image, and the sums from which the program gets
+//! them.
 //!
-//! Decompiled offsets come in three shapes: a literal (`4242`), a literal plus
-//! a per-slot symbol (`329828 + r`), and, inside repeated-record writers, a
-//! base variable plus a literal (`num + 12`). Record base assignments add a
-//! stride term over the loop index `A_1` (`329232 + av + 32 * A_1`). Every
-//! shape is an affine expression over symbols; this module parses them and
-//! resolves symbols through a [`SymbolScope`].
+//! The decompiled program has three forms of an address: a number (`4242`), a
+//! number and the offset of a slot (`329828 + r`) and, in the writer of a list,
+//! the start of the record and a number (`num + 12`). It calculates the start
+//! of a record from the index (`329232 + av + 32 * A_1`).
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -14,26 +13,35 @@ use serde::{Deserialize, Serialize};
 use crate::csharp::compact_expression;
 use crate::error::{Result, extract_error};
 
-/// One stride-scaled index of a declared dimension.
+/// The part of an address that depends on an index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Term {
-    /// Dimension name declared in the manifest's `dimensions` array.
+    /// Name of the index, such as `pm_slot`.
     pub dimension: String,
-    /// Bytes added per index step.
+    /// Bytes from one index to the next.
     pub stride: u64,
 }
 
-/// A write address: `base + sum(term.stride * index(term.dimension))`.
+/// An address in the memory image: `base`, plus `stride * index` for each term.
+///
+/// ```
+/// use mcp_d75_extract::{Address, Term};
+///
+/// let slots = Term { dimension: "pm_slot".to_owned(), stride: 8_192 };
+/// let address = Address { base: 329_825, terms: vec![slots] };
+/// assert_eq!(address.offset(&[("pm_slot", 2)])?, 329_825 + 2 * 8_192);
+/// # Ok::<(), mcp_d75_extract::ExtractError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Address {
-    /// Address when every dimension index is zero.
+    /// Address for index 0 of every dimension.
     pub base: u64,
-    /// Stride-scaled dimension terms; empty for an absolute address.
+    /// One term for each index; none for an address that is always the same.
     pub terms: Vec<Term>,
 }
 
 impl Address {
-    /// An address without dimension terms.
+    /// Create an address that depends on no index.
     #[must_use]
     pub const fn absolute(base: u64) -> Self {
         Self {
@@ -42,18 +50,21 @@ impl Address {
         }
     }
 
-    /// True when the address has no dimension terms.
+    /// Check whether the address depends on no index.
     #[must_use]
     pub const fn is_absolute(&self) -> bool {
         self.terms.is_empty()
     }
 
-    /// Concrete offset for the given `(dimension, index)` pairs.
+    /// Return the address for these indices, each with the name of its dimension.
+    ///
+    /// Other names are ignored. An index is not compared with the number of slots.
     ///
     /// # Errors
     ///
-    /// Returns an error when a term's dimension has no index or the sum
-    /// overflows `u64`.
+    /// Returns
+    /// [`ExtractError::UnsupportedLayout`](crate::ExtractError::UnsupportedLayout)
+    /// if an index is missing or the sum exceeds `u64`.
     pub fn offset(&self, indices: &[(&str, u64)]) -> Result<u64> {
         let mut offset = self.base;
         for term in &self.terms {
@@ -76,14 +87,29 @@ impl Address {
     }
 }
 
-/// A parsed affine expression over the loop index `A_1` and named symbols.
+/// An address as the program writes it: a sum of numbers, names and the index
+/// of a record, which it calls `A_1`.
+///
+/// Blanks and parentheses are ignored. A number is decimal or has the prefix
+/// `0x`, and `A_1` can have a number before it, as in `32 * A_1`. Everything
+/// else is an error, a difference too.
+///
+/// ```
+/// use mcp_d75_extract::Affine;
+///
+/// let sum: Affine = "329232 + this.av + 32 * A_1".parse()?;
+/// assert_eq!(sum.constant, 329_232);
+/// assert_eq!(sum.symbols, ["av"]);
+/// assert_eq!(sum.index_stride, Some(32));
+/// # Ok::<(), mcp_d75_extract::ExtractError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Affine {
-    /// Sum of the integer literals.
+    /// Sum of the numbers.
     pub constant: i64,
-    /// Coefficient of `A_1`, when the expression mentions it.
+    /// Factor of `A_1`, or `None` without an `A_1`.
     pub index_stride: Option<i64>,
-    /// Bare or `this.`-qualified identifiers, in source order, `this.` removed.
+    /// The names in their order, without `this.`.
     pub symbols: Vec<String>,
 }
 
@@ -126,18 +152,8 @@ fn is_identifier(text: &str) -> bool {
         })
 }
 
-/// Parse an affine expression such as `329232 + av + 32 * A_1`.
-///
-/// Whitespace and parentheses are ignored. Accepted terms: integer literals
-/// (decimal or hex), `<n>*A_1`, `A_1`, and identifiers (optionally prefixed
-/// with `this.`, which is removed; qualified names such as `oc.bb` are kept
-/// whole for constant resolution).
-///
-/// # Errors
-///
-/// Returns an error for an empty expression, a subtraction, or any term
-/// that is not one of the accepted shapes, or a constant or stride sum that
-/// overflows `i64`.
+/// Parse a sum; [`Affine`] has the rules. A name can have dots, such as
+/// `oc.bb`.
 pub(crate) fn parse_affine(expression: &str) -> Result<Affine> {
     let compact = compact_expression(expression);
     if compact.is_empty() {
@@ -187,28 +203,28 @@ pub(crate) fn parse_affine(expression: &str) -> Result<Affine> {
     Ok(affine)
 }
 
-/// A per-instance slot symbol: the field written by an anchor property's
-/// setter, and the dimension term it stands for.
+/// A private field of the program that has the offset of a slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotSymbol {
-    /// Field name assigned by the anchor setter (`r`, `av`, `this.m_b` without `this.`).
+    /// Name of the field, without `this.`.
     pub symbol: String,
-    /// Anchor property whose setter assigns the symbol (`OffsetProgrammableMemoryAddress`).
+    /// Property that sets the field, such as `OffsetProgrammableMemoryAddress`.
     pub anchor: String,
-    /// Dimension the symbol indexes.
+    /// Name of the index, such as `pm_slot`.
     pub dimension: String,
-    /// Stride the owning anchor assigns per index.
+    /// Bytes from one index to the next.
     pub stride: u64,
 }
 
-/// Everything an offset expression may reference.
+/// What the names in an address stand for. They are looked up in `slots` first,
+/// then in `overrides` and then in `constants`.
 #[derive(Debug, Clone, Copy)]
 pub struct SymbolScope<'a> {
-    /// `Class.member` static integer constants from the whole project.
+    /// Fixed numbers of the program, by `Class.name`.
     pub constants: &'a HashMap<String, i64>,
-    /// Slot symbols of the class whose method is being read.
+    /// Fields that have the offset of a slot.
     pub slots: &'a [SlotSymbol],
-    /// Pinned literal values of base-override symbols (`StartAddress`).
+    /// Fields with a known start address.
     pub overrides: &'a [(String, u64)],
 }
 
@@ -254,13 +270,30 @@ impl SymbolScope<'_> {
     }
 }
 
-/// Resolve a direct-write offset expression (no `A_1`) to an address.
+/// Calculate the address of a single write from its text in the program.
+///
+/// ```
+/// use std::collections::HashMap;
+/// use mcp_d75_extract::{SlotSymbol, SymbolScope, resolve_offset};
+///
+/// let slots = [SlotSymbol {
+///     symbol: "r".to_owned(),
+///     anchor: "OffsetProgrammableMemoryAddress".to_owned(),
+///     dimension: "pm_slot".to_owned(),
+///     stride: 8_192,
+/// }];
+/// let scope = SymbolScope { constants: &HashMap::new(), slots: &slots, overrides: &[] };
+/// let address = resolve_offset("329825 + r", &scope)?;
+/// assert_eq!(address.offset(&[("pm_slot", 1)])?, 338_017);
+/// # Ok::<(), mcp_d75_extract::ExtractError>(())
+/// ```
 ///
 /// # Errors
 ///
-/// Returns an error when the expression mentions `A_1`, a negative
-/// constant, or a symbol that is neither a slot symbol, a pinned override,
-/// nor a project constant.
+/// Returns
+/// [`ExtractError::UnsupportedLayout`](crate::ExtractError::UnsupportedLayout)
+/// if the text is not an [`Affine`], has `A_1` or an unknown name, uses a
+/// dimension twice, or has a number below 0 or above `u64`.
 pub fn resolve_offset(expression: &str, scope: &SymbolScope<'_>) -> Result<Address> {
     let affine = parse_affine(expression)?;
     if affine.index_stride.is_some() {
@@ -277,27 +310,33 @@ pub fn resolve_offset(expression: &str, scope: &SymbolScope<'_>) -> Result<Addre
     Ok(address)
 }
 
-/// A resolved repeated-record base formula.
+/// Where the records of a list begin.
+///
+/// Record `n` begins at `base + n * stride`, or at the address that `overrides`
+/// has for `n`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordBase {
-    /// Slot-zero base of record 0.
+    /// Address of record 0, for index 0 of every dimension.
     pub base: u64,
-    /// Bytes between consecutive records.
+    /// Bytes from one record to the next.
     pub stride: u64,
-    /// `(index, base)` pairs replacing the linear formula for single records.
+    /// Records that begin somewhere else: index and address.
     pub overrides: Vec<(u64, u64)>,
-    /// Inherited dimension terms (slot symbols) shared by every record.
+    /// The dimensions that move the whole list.
     pub terms: Vec<Term>,
 }
 
 impl RecordBase {
-    /// Slot-zero base address of each record in index order.
+    /// Return the address of each of the first `count` records, for index 0 of
+    /// every dimension.
     ///
     /// # Errors
     ///
-    /// Returns an error when an override index is duplicated or outside `count`, or the
-    /// linear formula overflows, `count` does not fit an allocation, or the
-    /// allocation cannot be reserved. Every override is checked before allocation.
+    /// Returns
+    /// [`ExtractError::UnsupportedLayout`](crate::ExtractError::UnsupportedLayout)
+    /// if `overrides` has an index twice or one that is not below `count`, or if an
+    /// address exceeds `u64`, and another [`ExtractError`](crate::ExtractError) if
+    /// there is not enough memory.
     pub fn bases(&self, count: u64) -> Result<Vec<u64>> {
         let mut bases = Vec::new();
         let length = usize::try_from(count)
@@ -360,8 +399,8 @@ fn resolve_linear(
     Ok((address, stride))
 }
 
-/// Split a compacted piecewise formula `A_1==k?<override>:<linear>` into its
-/// override `(index, expression)` and its linear part.
+/// Split `A_1==k?<address>:<sum>` into the exception for record `k` and the sum
+/// for the others.
 fn split_piecewise(compact: &str, expression: &str) -> Result<(Option<(i64, String)>, String)> {
     let Some((condition, rest)) = compact.split_once('?') else {
         return Ok((None, compact.to_owned()));
@@ -379,17 +418,27 @@ fn split_piecewise(compact: &str, expression: &str) -> Result<(Option<(i64, Stri
     ))
 }
 
-/// Resolve a repeated-record base assignment expression.
+/// Calculate where the records of a list begin from the text in the program.
 ///
-/// Accepted shapes (after whitespace and parentheses removal):
-/// `<affine with A_1>` (linear) and `A_1==<k>?<affine without A_1>:<affine with A_1>`
-/// (linear with one override). Symbols resolve through `scope` exactly as
-/// direct writes do; both branches of a piecewise formula must resolve to
-/// the same dimension terms.
+/// The text is a sum with `A_1`, or such a sum with an exception for one
+/// record:
+///
+/// ```
+/// use std::collections::HashMap;
+/// use mcp_d75_extract::{SymbolScope, resolve_record_base};
+///
+/// let scope = SymbolScope { constants: &HashMap::new(), slots: &[], overrides: &[] };
+/// let records = resolve_record_base("(A_1 == 4) ? 4864 : (4656 + 48 * A_1)", &scope)?;
+/// assert_eq!(records.bases(5)?, [4_656, 4_704, 4_752, 4_800, 4_864]);
+/// # Ok::<(), mcp_d75_extract::ExtractError>(())
+/// ```
 ///
 /// # Errors
 ///
-/// Returns an error for any other shape or an unresolved symbol.
+/// Returns
+/// [`ExtractError::UnsupportedLayout`](crate::ExtractError::UnsupportedLayout)
+/// for any other form, for an unknown name, and if the exception depends on
+/// other dimensions than the sum.
 pub fn resolve_record_base(expression: &str, scope: &SymbolScope<'_>) -> Result<RecordBase> {
     let compact = compact_expression(expression);
     let (override_part, linear_part) = split_piecewise(&compact, expression)?;

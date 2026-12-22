@@ -1,6 +1,9 @@
 //! Golden diff report between the thd75 fixture manifest and an edited copy.
 
 use clap as _;
+use cli_console::Exit;
+use cli_console::testing::{closed_pipe, final_error};
+use durable_file as _;
 use fancy_regex as _;
 use regex as _;
 use serde as _;
@@ -12,8 +15,10 @@ use std::path::{Path, PathBuf};
 
 use mcp_d75_extract::{
     BuildOptions, Manifest, Operation, RecordEntry, THD75, build_manifest, diff_manifests,
-    main_with_args,
 };
+
+mod common;
+use common::program;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -108,7 +113,7 @@ fn reports_added_removed_changed_fields_and_records() -> TestResult {
 }
 
 #[test]
-fn cli_exit_codes_follow_the_report() -> TestResult {
+fn the_program_prints_the_report_and_ends_accordingly() -> TestResult {
     let old = fixture_manifest()?;
     let new = edited(&old)?;
     let temporary = tempfile::tempdir()?;
@@ -118,24 +123,33 @@ fn cli_exit_codes_follow_the_report() -> TestResult {
     std::fs::write(&new_path, new.to_json()?)?;
     let old_text = old_path.to_str().ok_or("path is not UTF-8")?;
     let new_text = new_path.to_str().ok_or("path is not UTF-8")?;
-    assert_eq!(main_with_args(["diff", old_text, old_text]), 0);
-    assert_eq!(main_with_args(["diff", old_text, new_text]), 1);
+    let same = program(["diff", old_text, old_text]).output()?;
+    assert_eq!(same.status.code(), Some(0), "{same:?}");
+    let changed = program(["diff", old_text, new_text]).output()?;
+    assert_eq!(changed.status.code(), Some(3), "{changed:?}");
+    assert_eq!(
+        String::from_utf8(changed.stdout)?,
+        diff_manifests(&old, &new)?.to_string(),
+        "the program prints the whole report"
+    );
+    let unread = program(["diff", old_text, new_text])
+        .stdout(closed_pipe()?)
+        .output()?;
+    let error = final_error(&unread, Exit::Failure)?;
+    assert!(error.starts_with("stdout output failed: "), "{error}");
     let other_radio =
         Manifest::from_json(include_str!("../../tmd750/data/mcp_d750_menu_schema.json"))?;
     let other_path = temporary.path().join("other.json");
     std::fs::write(&other_path, other_radio.to_json()?)?;
-    assert_eq!(
-        main_with_args([
-            "diff",
-            old_text,
-            other_path.to_str().ok_or("path is not UTF-8")?
-        ]),
-        2
-    );
-    assert_eq!(
-        main_with_args(["diff", old_text, "/nonexistent/manifest.json"]),
-        2
-    );
+    let other_text = other_path.to_str().ok_or("path is not UTF-8")?;
+    for (path, reason) in [
+        (other_text, "different radios"),
+        ("/nonexistent/manifest.json", "cannot read manifest"),
+    ] {
+        let failed = program(["diff", old_text, path]).output()?;
+        let error = final_error(&failed, Exit::Failure)?;
+        assert!(error.contains(reason), "{error}");
+    }
     Ok(())
 }
 

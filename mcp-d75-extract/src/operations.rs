@@ -16,7 +16,7 @@ use crate::model::ModelSpec;
 pub(crate) struct WriteScope<'a> {
     /// Compiled patterns.
     pub(crate) patterns: &'a Patterns,
-    /// Model spec (domains, blobs, helpers).
+    /// Specification of the radio.
     pub(crate) spec: &'static ModelSpec,
     /// Project class index (member types, enum declaring classes).
     pub(crate) index: &'a ClassIndex,
@@ -24,7 +24,7 @@ pub(crate) struct WriteScope<'a> {
     pub(crate) constants: &'a HashMap<String, i64>,
     /// Slot symbols of the class being read.
     pub(crate) slots: &'a [SlotSymbol],
-    /// Pinned base-override symbols.
+    /// Fields with a known start address.
     pub(crate) overrides: &'a [(String, u64)],
 }
 
@@ -39,8 +39,10 @@ impl WriteScope<'_> {
     }
 }
 
-/// Every one-line `A_0.<method>(<args>);` statement, checked against the
-/// number of `A_0.` mentions so no write hides in another shape.
+/// Find every `A_0.<method>(<args>);`, each on a line of its own.
+///
+/// It is an error if `A_0.` is found more often, so that no write in another
+/// form is left out.
 pub(crate) fn direct_calls(
     patterns: &Patterns,
     body: &str,
@@ -110,7 +112,8 @@ fn infer_blob_lengths(operations: &mut [Operation]) {
     }
 }
 
-/// Extract the direct writes of `write` in `class`, numbering from `first_sequence`.
+/// Extract the direct writes of `write` in `class`, numbering from
+/// `first_sequence`.
 pub(crate) fn extract_operations(
     scope: &WriteScope<'_>,
     class: &ClassInfo,

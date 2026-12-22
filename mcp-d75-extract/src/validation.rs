@@ -1,4 +1,5 @@
-//! Cross-record manifest validation before projection, generation or comparison.
+//! Checks that the parts of a manifest agree with each other and with the
+//! specification of the radio.
 
 use std::collections::{BTreeMap, BTreeSet};
 

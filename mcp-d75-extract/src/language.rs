@@ -175,7 +175,8 @@ pub(crate) fn language_label(resource_key: &str, sections: &LanguageSections) ->
     None
 }
 
-/// Substitute C# `string.Format` arguments into a label template.
+/// Substitute C# `string.Format` arguments into a label template. A text loses its
+/// quotation marks and a number its cast, as in `(byte)1`.
 pub(crate) fn format_resource_label(
     patterns: &Patterns,
     template: &str,
@@ -199,9 +200,9 @@ pub(crate) fn format_resource_label(
             let Some(argument) = arguments.get(index) else {
                 return whole;
             };
-            let argument = argument.trim();
-            patterns.quoted_string_re.captures(argument).map_or_else(
-                || argument.to_owned(),
+            let argument = patterns.number_cast_re.replace(argument.trim(), "");
+            patterns.quoted_string_re.captures(&argument).map_or_else(
+                || argument.clone().into_owned(),
                 |quoted| {
                     quoted
                         .get(1)
@@ -342,6 +343,20 @@ mod tests {
         };
         assert!(std::error::Error::source(&error).is_some());
         assert!(matches!(error, crate::ExtractError::Source { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn a_label_takes_texts_without_quotation_marks_and_numbers_without_casts() -> TestResult {
+        let patterns = Patterns::new()?;
+        for (arguments, label) in [
+            ("(byte)1", "PM 1"),
+            ("5", "PM 5"),
+            ("\"A\"", "PM A"),
+            ("(count)", "PM (count)"),
+        ] {
+            assert_eq!(format_resource_label(&patterns, "PM {0}", arguments), label);
+        }
         Ok(())
     }
 

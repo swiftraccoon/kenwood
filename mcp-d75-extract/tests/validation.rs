@@ -1,6 +1,8 @@
-//! Adversarial construction and decoding tests for the checked manifest boundary.
+//! A manifest that was changed or damaged is refused.
 
 use clap as _;
+use cli_console as _;
+use durable_file as _;
 use fancy_regex as _;
 use regex as _;
 use serde as _;

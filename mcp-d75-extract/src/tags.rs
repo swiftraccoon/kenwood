@@ -1,8 +1,8 @@
-//! Closed manifest tags shared by extraction and checked decoding.
+//! The words of a manifest that come from a fixed list.
 
 use serde::{Deserialize, Serialize};
 
-/// A supported radio identity in a manifest or extraction request.
+/// A radio whose programming software this crate can read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
 pub enum RadioModel {
     /// Kenwood TH-D75.
@@ -16,7 +16,7 @@ pub enum RadioModel {
 }
 
 impl RadioModel {
-    /// Returns the stable command-line and JSON identifier.
+    /// Return the name in the JSON and on the command line, `thd75` or `tmd750`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -25,7 +25,7 @@ impl RadioModel {
         }
     }
 
-    /// Returns the sealed specification for this radio.
+    /// Return what is known about its programming software.
     #[must_use]
     pub const fn specification(self) -> &'static crate::ModelSpec {
         match self {
@@ -61,32 +61,32 @@ impl std::str::FromStr for RadioModel {
     }
 }
 
-/// Classified serializer value semantics, before or after candidate validation.
+/// Kind of a value in the program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ValueType {
-    /// Boolean source value.
+    /// Yes or no.
     Bool,
-    /// One-byte integer source value.
+    /// A number in one byte.
     Byte,
-    /// Byte-array source value.
+    /// A sequence of bytes.
     Bytes,
-    /// String source value.
+    /// A text.
     String,
-    /// Signed integer source value.
+    /// An integer with a sign.
     Int,
-    /// Unsigned integer source value.
+    /// An integer without a sign.
     Uint,
-    /// Enum source value with a corresponding catalog reference.
+    /// One of the options of an [`EnumCatalog`](crate::EnumCatalog).
     Enum,
-    /// Literal source expression.
+    /// A fixed value.
     Constant,
-    /// Unresolved candidate metadata; checked manifests reject this value.
+    /// Not known. A [`Manifest`](crate::Manifest) never has it.
     Unknown,
 }
 
 impl ValueType {
-    /// Returns the JSON tag for source inspection and diagnostics.
+    /// Return the name in the JSON.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -109,19 +109,20 @@ impl AsRef<str> for ValueType {
     }
 }
 
-/// Encoding of a fixed-width text field.
+/// Character set of a text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextEncoding {
-    /// The radio memory-map text encoding.
+    /// The character set that the program uses for most texts. The Rust table
+    /// accepts printable ASCII for it.
     MemoryMap,
-    /// UTF-8 text.
+    /// UTF-8.
     #[serde(rename = "utf8")]
     Utf8,
 }
 
 impl TextEncoding {
-    /// Returns the persisted encoding name.
+    /// Return the name in the JSON.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -143,36 +144,36 @@ impl AsRef<str> for TextEncoding {
     }
 }
 
-/// An additional interpretation of a raw-byte field.
+/// What the bytes of a field mean.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RawEncoding {
-    /// Four IPv4 octets presented as dotted decimal text.
+    /// The four numbers of an IPv4 address.
     #[serde(rename = "ipv4_dotted_quad")]
     Ipv4DottedQuad,
 }
 
-/// The supported display-to-storage transform family.
+/// Kind of a [`StorageTransform`](crate::StorageTransform).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransformKind {
-    /// Integer storage obtained by rounding a positive rational scaling.
+    /// Multiply, divide and round to an integer.
     ScaledInteger,
 }
 
-/// The record-base expansion formula encoded in a manifest.
+/// Parts of an [`OffsetLayout`](crate::OffsetLayout) that are used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordLayout {
-    /// One fixed base without an index stride.
+    /// Only `base`: there is one record.
     Fixed,
-    /// Base plus stride multiplied by record index.
+    /// `base` and `stride`.
     Linear,
-    /// Linear expansion with explicit replacements for selected indices.
+    /// `base`, `stride` and `overrides`.
     LinearWithOverride,
 }
 
 impl RecordLayout {
-    /// Returns the persisted formula tag.
+    /// Return the name in the JSON.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -195,26 +196,26 @@ impl AsRef<str> for RecordLayout {
     }
 }
 
-/// A field category with an additional storage policy.
+/// Kind of a field that is not a usual setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldCategory {
-    /// A persistent byte blob; its separate write restriction still applies.
+    /// Large data, such as a picture.
     Blob,
 }
 
-/// The source representation read by the extraction pipeline.
+/// What was read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SourceKind {
-    /// An `ILSpy` C# project.
+    /// A C# project that `ILSpy` wrote.
     #[serde(rename = "ILSpy C# project")]
     IlspyCsharpProject,
 }
 
-/// The language-resource file's checked encoding.
+/// Character set of a language file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LanguageEncoding {
-    /// BOM-marked UTF-16, with byte order selected by its BOM.
+    /// UTF-16. The first two bytes of the file give the byte order.
     #[serde(rename = "UTF-16")]
     Utf16,
 }

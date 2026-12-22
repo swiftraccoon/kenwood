@@ -1,10 +1,8 @@
-//! Manifest diff report for firmware-release reviews.
+//! Compares two manifests.
 //!
-//! Two manifests of one radio are compared field by field (direct writes and
-//! expanded record fields), record list by record list, and by their
-//! declared dimensions. Enum catalogs are compared through the options they
-//! attach to a field, never by catalog name: catalog names carry obfuscated
-//! declaring classes that change on every program build.
+//! Options are compared by their numbers and labels and not by the name of the
+//! enum, which has the name of an obfuscated class and changes with every
+//! version.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -15,12 +13,13 @@ use crate::manifest::{
     Codec, Domain, EnumCatalog, Manifest, Menu, OffsetLayout, RecordEntry, Role,
 };
 
-/// A rendered diff report.
+/// The differences between two manifests, as text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffReport {
-    /// Report lines without trailing newlines.
+    /// The lines of the text, without line breaks. `+` is before what is new, `-`
+    /// before what is gone and `~` before what has changed.
     pub lines: Vec<String>,
-    /// Added, removed, and changed items.
+    /// Number of differences, or 0 if there are none.
     pub differences: usize,
 }
 
@@ -33,7 +32,7 @@ impl fmt::Display for DiffReport {
     }
 }
 
-/// One field as the review sees it.
+/// What is compared of a field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FieldView {
     address: Address,
@@ -151,10 +150,9 @@ fn fields_of(menu: &Menu) -> BTreeMap<String, FieldView> {
     };
     let mut fields = BTreeMap::new();
     for operation in &menu.operations {
-        if operation.role != Role::Field {
+        let (Role::Field, Some(name)) = (operation.role, &operation.name) else {
             continue;
-        }
-        let name = operation.name.clone().unwrap_or_else(|| "None".to_owned());
+        };
         drop(fields.insert(
             format!("{}.{name}", menu.menu),
             FieldView {
@@ -320,11 +318,34 @@ fn release_line(label: &str, manifest: &Manifest) -> String {
     )
 }
 
-/// Compare two manifests of the same radio.
+/// Compare the memory layouts of two versions for the same radio.
+///
+/// These are compared:
+///
+/// - the size of the image and the dimensions
+/// - settings by name: address, codec, accepted values, options, and whether a
+///   program can write them
+/// - lists and private data by name: number of records, and where they begin
+///
+/// A new version number or a new class name alone is no difference.
+///
+/// ```
+/// use mcp_d75_extract::{Manifest, diff_manifests};
+///
+/// # let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../thd75/data/mcp_d75_menu_schema.json");
+/// let old = Manifest::from_json(&std::fs::read_to_string(path)?)?;
+/// let mut changed = old.to_candidate();
+/// changed.release.mcp_version = "1.10".to_owned();
+/// let report = diff_manifests(&old, &changed.validate()?)?;
+/// assert_eq!(report.differences, 0);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 ///
 /// # Errors
 ///
-/// Returns an error when the manifests describe different radios.
+/// Returns
+/// [`ExtractError::UnsupportedLayout`](crate::ExtractError::UnsupportedLayout)
+/// if the manifests are of different radios.
 pub fn diff_manifests(old: &Manifest, new: &Manifest) -> Result<DiffReport> {
     if old.model.radio != new.model.radio {
         return Err(extract_error!(
