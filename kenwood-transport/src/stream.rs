@@ -1,55 +1,8 @@
-//! Adapter bridging [`crate::Transport`] to tokio's
-//! [`AsyncRead`] + [`AsyncWrite`] contracts.
+//! A [`Transport`] as a Tokio stream.
 //!
-//! [`crate::Transport`] exposes asynchronous methods that exclusively borrow
-//! one connection. This adapter converts that interface into the poll-based
-//! [`tokio::io::AsyncRead`] and [`tokio::io::AsyncWrite`] contracts used by
-//! byte-stream consumers. It does not add framing or protocol behavior.
-//!
-//! # Implementation strategy
-//!
-//! A **pump task** owns the inner transport and serializes reads and
-//! writes via [`tokio::select!`]. The adapter communicates with the
-//! pump via two mpsc channels:
-//!
-//! - **Write channel** (`adapter → pump`): bounded write requests carrying a
-//!   completion acknowledgement.
-//! - **Read channel** (`pump → adapter`): byte buffers read from the
-//!   transport, one `Vec<u8>` per [`crate::Transport::read`] call.
-//!
-//! The pump task's `select!` interleaves read and write operations on
-//! the same `T`, so a pending read never blocks an outgoing write. An accepted
-//! transport write runs to completion before reading resumes. This mirrors the
-//! serialization that
-//! [`tokio::io::split`] provides for types that support an explicit
-//! half-split, without requiring `T` to support one.
-//!
-//! [`AsyncWrite::poll_write`] reserves bounded channel capacity before it
-//! accepts bytes. [`AsyncWrite::poll_flush`] waits for every accepted
-//! request's acknowledgement, so `Ok(())` means the underlying
-//! [`crate::Transport::write`] calls have completed. For native Bluetooth this
-//! means helper-pipe acceptance, not RFCOMM completion; for serial it means the
-//! backend's write and flush, not independent hardware-drain or peer receipt.
-//! The adapter adds no stronger delivery guarantee. Shutdown flushes first,
-//! closes the request channel, and waits for the pump to return. The same pump
-//! result lets [`StreamAdapter::shutdown_and_recover`] recover `T`
-//! after a clean exit without dummy replacement channels; terminal transport
-//! errors remain errors rather than being discarded during recovery.
-//! Neither stream shutdown nor recovery calls [`crate::Transport::close`].
-//!
-//! # Task ownership
-//!
-//! The pump uses [`tokio::spawn`]. [`crate::Transport`] requires `Send`, so the
-//! adapter does not require a [`tokio::task::LocalSet`]. Platform-specific
-//! transports must keep any thread-affine resources behind their own safe
-//! ownership boundary.
-//!
-//! Dropping an adapter closes its channels but does not join the pump. An
-//! accepted transport write is not canceled by channel closure and can remain
-//! pending indefinitely. Retain and await the consuming recovery future when
-//! ownership matters; see its [cancellation contract](StreamAdapter::shutdown_and_recover).
-//! Recovery discards unread adapter buffers rather than returning them with
-//! the transport.
+//! [`StreamAdapter`] is for code that takes [`AsyncRead`] and [`AsyncWrite`],
+//! such as `mmdvm` or a codec of `tokio-util`. It passes the bytes on
+//! unchanged.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -66,24 +19,19 @@ use crate::error::TransportError;
 
 use super::Transport;
 
-/// Channel capacity for outbound write buffers.
-///
-/// At most 64 requests wait behind the active write. Capacity is reserved
-/// before accepting each request, providing backpressure if the pump falls
-/// behind. This bounds request count, not the byte length of a single write.
+/// How many writes can wait behind the one in progress. This does not limit
+/// their length in bytes.
 const WRITE_CHANNEL_CAPACITY: usize = 64;
 
-/// Channel capacity for inbound read buffers.
-///
-/// Read chunks are up to [`READ_CHUNK_SIZE`] bytes each, yielding 32 KiB of
-/// queued read capacity before the pump waits for the consumer.
+/// How many chunks of up to [`READ_CHUNK_SIZE`] bytes can wait for the reader.
+/// The pump stops reading while there are that many.
 const READ_CHANNEL_CAPACITY: usize = 64;
 
-/// Size of each scratch buffer the pump task uses for one
-/// [`Transport::read`] call.
+/// Size of the buffer that the pump passes to [`Transport::read`].
 const READ_CHUNK_SIZE: usize = 512;
 
-/// Shared terminal I/O failure, including its original source chain.
+/// The error that ended the pump. Every [`io::Error`] made from it has the
+/// original error as its source.
 #[derive(Debug, Clone)]
 struct IoFailure {
     source: Arc<io::Error>,
@@ -129,8 +77,7 @@ struct WriteRequest {
     completion: oneshot::Sender<Result<(), IoFailure>>,
 }
 
-/// Poll-aware owner of the bounded write sender and an optional capacity
-/// reservation.
+/// The sender of write requests, with the place it has reserved in the queue.
 struct WriteChannel {
     sender: Option<mpsc::Sender<WriteRequest>>,
     reservation: Option<ReserveWriteSlot>,
@@ -203,48 +150,30 @@ struct PumpExit<T> {
     failure: Option<IoFailure>,
 }
 
-/// Failure returned while recovering a transport from a stream adapter.
+/// Why a [`StreamAdapter`] did not end cleanly.
 ///
-/// A transport-level pump failure still leaves ownership of the transport in
-/// [`Self::transport`], allowing caller-selected cleanup or recovery while
-/// retaining the failure's [`io::ErrorKind`], display text and typed source
-/// chain. Each returned [`io::Error`] wraps the shared original error; callers
-/// can traverse [`std::error::Error::source`] to inspect its causes. A pump-task panic cannot preserve `T`
-/// because unwinding has already dropped it, so `transport` is `None` on that
-/// path.
+/// It contains the transport, so that you can close it or connect again, and
+/// the error, which keeps its kind, its text and its
+/// [source](std::error::Error::source).
 ///
-/// # Examples
-///
-/// A failed read and successful cleanup are separate outcomes. This executable
-/// example uses only a mock, including the EOF that causes pump failure:
-///
-/// ```rust
-/// use std::io;
+/// ```
 /// use kenwood_transport::{MockTransport, StreamAdapter, Transport};
 /// use tokio::io::{AsyncReadExt, AsyncWriteExt};
 ///
-/// #[tokio::main(flavor = "current_thread")]
-/// async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-///     let mut mock = MockTransport::new();
-///     mock.expect_eof(b"PING\r");
-///     mock.pend_when_empty();
-///     let mut stream = StreamAdapter::new(mock);
-///     stream.write_all(b"PING\r").await?;
-///     let mut reply = [0_u8; 1];
-///     let operation_error = stream.read_exact(&mut reply).await.err()
-///         .ok_or("scripted EOF must fail the read")?;
-///     assert_eq!(operation_error.kind(), io::ErrorKind::UnexpectedEof);
+/// #[tokio::main]
+/// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+///     let mut device = MockTransport::new();
+///     device.expect_eof(b"PING\r"); // the connection ends instead of an answer
+///     device.pend_when_empty();
 ///
-///     let recovery_error = stream.shutdown_and_recover().await.err()
-///         .ok_or("pump failure must remain a recovery error")?;
-///     let (transport, pump_error) = recovery_error.into_parts();
-///     assert_eq!(pump_error.kind(), io::ErrorKind::UnexpectedEof);
-///     let mut transport = transport.ok_or("EOF must preserve the mock owner")?;
-///     transport.assert_complete();
-///     let close_result = transport.close().await;
-///     assert!(close_result.is_ok(), "independent mock close: {close_result:?}");
-///     // A successful close did not turn the preceding read into success.
-///     assert_eq!(operation_error.kind(), io::ErrorKind::UnexpectedEof);
+///     let mut stream = StreamAdapter::new(device);
+///     stream.write_all(b"PING\r").await?;
+///     assert!(stream.read_exact(&mut [0; 5]).await.is_err());
+///
+///     let failure = stream.shutdown_and_recover().await.err().ok_or("no error")?;
+///     let (device, error) = failure.into_parts();
+///     assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+///     device.ok_or("the task panicked")?.close().await?;
 ///     Ok(())
 /// }
 /// ```
@@ -254,17 +183,14 @@ pub struct StreamRecoveryError<T> {
 }
 
 impl<T> StreamRecoveryError<T> {
-    /// Borrow the recovered transport, if the pump returned it.
+    /// Return the transport, or `None` if the task that owned it panicked.
     #[must_use]
     pub const fn transport(&self) -> Option<&T> {
         self.transport.as_ref()
     }
 
-    /// Separate the recoverable transport from the shared I/O failure.
-    ///
-    /// The error retains its kind, display text and original typed source
-    /// chain. `None` means the pump task panicked and `T` was dropped
-    /// during unwinding.
+    /// Return the transport and the error. The transport is `None` if the task that
+    /// owned it panicked.
     #[must_use]
     pub fn into_parts(self) -> (Option<T>, io::Error) {
         (self.transport, self.source)
@@ -314,35 +240,50 @@ fn load_terminal_failure(slot: &TerminalFailure) -> Option<IoFailure> {
     current.clone()
 }
 
-/// Adapter that presents a [`crate::Transport`] as a tokio
-/// [`AsyncRead`] + [`AsyncWrite`] + [`Send`] + [`Unpin`] duplex stream.
+/// A [`Transport`] that is read with [`AsyncRead`] and written with
+/// [`AsyncWrite`]. [`tokio::io::split`] lets two tasks do so at the same time.
 ///
-/// The Tokio I/O implementations require `T: Unpin`. Construction and typed
-/// transport recovery remain available without that additional bound.
+/// A task owns the transport. It writes what it is given and reads in between,
+/// so a read that waits does not hold up a write.
 ///
-/// See the [module-level docs](self) for the pump-task architecture
-/// and rationale.
+/// - A finished write is in a queue. When 64 writes wait there, the next one
+///   waits too.
+/// - [`flush`](tokio::io::AsyncWriteExt::flush) waits until
+///   [`Transport::write`] has returned for all of them, and returns its error
+///   if one failed.
+/// - Received bytes wait for the reader: the results of up to 64 reads, each of
+///   at most 512 bytes. After that, the task stops reading until some are
+///   taken.
+/// - The end of the connection is an error of the kind
+///   [`UnexpectedEof`](io::ErrorKind::UnexpectedEof). After the first error,
+///   every call returns it, but bytes that were received before can still be
+///   read.
+/// - [`shutdown`](tokio::io::AsyncWriteExt::shutdown) flushes and ends the
+///   task. It does not close the transport.
+///
+/// To get the transport back, use
+/// [`shutdown_and_recover`](Self::shutdown_and_recover). When the adapter is
+/// dropped, the task writes what is in the queue and then drops the transport.
+/// Nobody gets the error of such a write, and one that never finishes keeps the
+/// task and the connection.
+///
+/// Reading and writing need a transport that is [`Unpin`].
 pub struct StreamAdapter<T: Transport + 'static> {
-    /// Buffered bytes from the latest read that didn't fit in the
-    /// caller's [`ReadBuf`]. Drained first by [`Self::poll_read`]
-    /// before pulling more from [`Self::read_rx`].
+    /// Bytes of the last chunk that did not fit into the buffer of the reader.
     leftover: Vec<u8>,
-    /// Inbound byte buffers from the pump task.
+    /// Chunks from the pump.
     read_rx: Option<mpsc::Receiver<Vec<u8>>>,
-    /// Poll-aware bounded channel for outbound write requests.
+    /// Write requests to the pump.
     write_channel: WriteChannel,
-    /// Completion acknowledgements for accepted writes, in acceptance order.
+    /// Results to come for the accepted writes, in their order.
     write_completions: VecDeque<WriteCompletion>,
-    /// First terminal pump failure, shared with both I/O halves.
+    /// The error that ended the pump.
     terminal_failure: TerminalFailure,
-    /// Whether shutdown has closed the outbound channel.
+    /// Whether the queue of writes is closed.
     shutdown_started: bool,
-    /// Join handle for the pump task. Dropping the adapter closes channels but
-    /// detaches this task; a pending accepted write can keep it alive. Retaining
-    /// and awaiting [`Self::shutdown_and_recover`] is required to recover `T`.
+    /// The pump, until its result is known. It runs on if the handle is dropped.
     pump: Option<JoinHandle<PumpExit<T>>>,
-    /// Pump result retained when `poll_shutdown` joins it before
-    /// [`Self::shutdown_and_recover`] consumes the adapter.
+    /// The result of the pump, if `poll_shutdown` has already waited for it.
     pump_result: Option<Result<PumpExit<T>, IoFailure>>,
 }
 
@@ -357,15 +298,11 @@ impl<T: Transport + 'static> std::fmt::Debug for StreamAdapter<T> {
 }
 
 impl<T: Transport + 'static> StreamAdapter<T> {
-    /// Wrap an existing transport.
-    ///
-    /// Spawns the pump task on the current Tokio runtime.
-    ///
-    /// See the [module-level docs](self) for the pump-task ownership model.
+    /// Start the task that owns `inner`.
     ///
     /// # Panics
     ///
-    /// Panics if called without an active Tokio runtime.
+    /// Panics outside a Tokio runtime.
     #[must_use]
     pub fn new(inner: T) -> Self {
         let (write_tx, write_rx) = mpsc::channel::<WriteRequest>(WRITE_CHANNEL_CAPACITY);
@@ -389,61 +326,48 @@ impl<T: Transport + 'static> StreamAdapter<T> {
         }
     }
 
-    /// Recover the inner transport after the adapter's consumer has
-    /// finished with it.
+    /// End the task and return the transport, which is still open.
     ///
-    /// Closes the write channel and awaits the pump's [`JoinHandle`] to recover
-    /// the inner `T`. Any writes already accepted by [`AsyncWrite::poll_write`]
-    /// are completed before a successful return. The transport is returned
-    /// without calling [`Transport::close`] or [`Transport::reopen`]; the caller
-    /// owns any subsequent connection or protocol transition.
-    /// All unread adapter data, including queued chunks and a partially
-    /// consumed chunk, is discarded. Bytes still in `T` are not drained.
+    /// The writes in the queue are carried out first, unless one of them or a read
+    /// fails.
     ///
-    /// # Cancellation safety
+    /// Received bytes that were not read are lost. What the transport itself has
+    /// not read yet stays there.
     ///
-    /// This consuming future is **not cancellation-safe**. Dropping it while
-    /// awaiting the pump detaches that task and loses access to its transport.
-    /// It has no intrinsic deadline; an accepted, stalled transport write can
-    /// prevent completion indefinitely. Do not pass the owned future directly
-    /// to a timeout or discard it as a losing `select!` branch. Retain the
-    /// future, observe a deadline through a mutable borrow, and continue awaiting
-    /// it before claiming ownership was recovered. A caller deadline alone
-    /// cannot safely force an arbitrary transport write to finish.
+    /// # Cancellation
     ///
-    /// # Errors
+    /// Do not drop this future: the transport would be lost, although its
+    /// connection can stay open. A write that never finishes makes it wait forever.
+    /// To stop waiting after a time without losing the transport, pass a reference
+    /// to the timeout:
     ///
-    /// Returns [`StreamRecoveryError`] if the pump task panicked or
-    /// exited because of a transport error. A transport-level failure retains
-    /// `T` for recovery; a task panic cannot.
-    ///
-    /// # Examples
-    ///
-    /// Retain the recovery future even when the caller's observation window
-    /// expires; this example uses only a mock.
-    ///
-    /// ```rust
+    /// ```
     /// use std::time::Duration;
-    /// use kenwood_transport::{MockTransport, StreamAdapter, Transport};
+    /// use kenwood_transport::{MockTransport, StreamAdapter};
     ///
-    /// #[tokio::main(flavor = "current_thread")]
-    /// async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    ///     let mut mock = MockTransport::new();
-    ///     mock.pend_when_empty();
-    ///     let stream = StreamAdapter::new(mock);
-    ///     let recovery = stream.shutdown_and_recover();
-    ///     tokio::pin!(recovery);
-    ///     let mut transport = match tokio::time::timeout(
-    ///         Duration::from_secs(1), &mut recovery,
-    ///     ).await {
+    /// #[tokio::main]
+    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    ///     let mut device = MockTransport::new();
+    ///     device.pend_when_empty();
+    ///
+    ///     let mut recovery = Box::pin(StreamAdapter::new(device).shutdown_and_recover());
+    ///     let limit = Duration::from_secs(1);
+    ///     let device = match tokio::time::timeout(limit, &mut recovery).await {
     ///         Ok(result) => result?,
-    ///         Err(_elapsed) => recovery.await?, // Still own and join the future.
+    ///         Err(_) => {
+    ///             eprintln!("the last write is still not finished");
+    ///             recovery.await?
+    ///         }
     ///     };
-    ///     transport.assert_complete();
-    ///     transport.close().await?;
+    ///     device.assert_complete();
     ///     Ok(())
     /// }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamRecoveryError`] if reading or writing has failed or the
+    /// connection has ended. The transport is in it, unless the task panicked.
     pub async fn shutdown_and_recover(mut self) -> Result<T, StreamRecoveryError<T>> {
         self.begin_shutdown();
         drop(self.read_rx.take());
@@ -557,7 +481,7 @@ fn pump_join_failure(error: tokio::task::JoinError) -> IoFailure {
     IoFailure::from_error(io::Error::other(error))
 }
 
-/// Convert a [`TransportError`] to [`io::Error`] for the tokio traits.
+/// Turn an error of a transport into one of Tokio's traits.
 fn transport_err_to_io(err: TransportError) -> io::Error {
     match err {
         TransportError::Disconnected(e) => io::Error::new(io::ErrorKind::BrokenPipe, e),
@@ -585,19 +509,14 @@ fn transport_err_to_io(err: TransportError) -> io::Error {
     }
 }
 
-/// Background task that owns the transport and serializes reads and
-/// writes via [`tokio::select!`].
-///
-/// Exits and returns the transport when:
-/// - The write channel is closed by the adapter (normal shutdown).
-/// - A read or write fails (transport error).
-/// - The read receiver closes (consumer lost interest).
-///
-/// On a clean exit the transport is returned for recovery. A terminal failure
-/// travels with it so [`StreamAdapter::shutdown_and_recover`] cannot
-/// silently reinterpret a failed pump as a clean recovery.
+/// What the pump does next.
 enum PumpAction {
+    /// Go on, with a chunk for which the reader had no room yet.
     Continue(Option<Vec<u8>>),
+    /// Stop reading, because the reader has gone, and carry out what is in the
+    /// queue of writes.
+    Finish,
+    /// End, with the error if there was one.
     Exit(Option<IoFailure>),
 }
 
@@ -629,11 +548,7 @@ async fn dispatch_pending_read<T: Transport>(
 
         permit = read_tx.reserve() => {
             let Ok(permit) = permit else {
-                tracing::debug!(
-                    target: "kenwood_transport::stream",
-                    "read consumer closed; pump exiting"
-                );
-                return PumpAction::Exit(None);
+                return PumpAction::Finish;
             };
             if let Some(bytes) = unsent.take() {
                 permit.send(bytes);
@@ -678,13 +593,7 @@ fn handle_read_result(
             match read_tx.try_send(slice.to_vec()) {
                 Ok(()) => PumpAction::Continue(None),
                 Err(mpsc::error::TrySendError::Full(bytes)) => PumpAction::Continue(Some(bytes)),
-                Err(mpsc::error::TrySendError::Closed(_bytes)) => {
-                    tracing::debug!(
-                        target: "kenwood_transport::stream",
-                        "read consumer closed; pump exiting"
-                    );
-                    PumpAction::Exit(None)
-                }
+                Err(mpsc::error::TrySendError::Closed(_bytes)) => PumpAction::Finish,
             }
         }
         Err(error) => {
@@ -705,6 +614,12 @@ fn terminal_read_failure(terminal_failure: &TerminalFailure, error: io::Error) -
     PumpAction::Exit(Some(failure))
 }
 
+/// The pump: owns the transport and does one thing at a time, a write if there
+/// is one and a read otherwise.
+///
+/// A new write drops a waiting read, but a write is always finished. The pump
+/// ends when an operation fails, or when the adapter has closed the queue of
+/// writes and all of them are carried out.
 async fn pump_task<T: Transport>(
     mut transport: T,
     mut write_rx: mpsc::Receiver<WriteRequest>,
@@ -749,9 +664,24 @@ async fn pump_task<T: Transport>(
 
         match action {
             PumpAction::Continue(bytes) => pending_read = bytes,
+            PumpAction::Finish => break,
             PumpAction::Exit(failure) => return PumpExit { transport, failure },
         }
     }
+
+    tracing::debug!(
+        target: "kenwood_transport::stream",
+        "read consumer closed; pump writes what is queued"
+    );
+    let mut failure = None;
+    while failure.is_none()
+        && let Some(request) = write_rx.recv().await
+    {
+        failure = perform_write(&mut transport, request, &terminal_failure)
+            .await
+            .err();
+    }
+    PumpExit { transport, failure }
 }
 
 async fn perform_write<T: Transport>(
@@ -993,6 +923,33 @@ mod tests {
         }
     }
 
+    /// A device whose first read finishes at the moment in which `meanwhile`
+    /// runs.
+    struct ReadAtTheEnd<F> {
+        meanwhile: Option<F>,
+        written: Vec<u8>,
+    }
+
+    impl<F: FnOnce() + Send + Sync> Transport for ReadAtTheEnd<F> {
+        fn write(&mut self, data: &[u8]) -> impl Future<Output = Result<(), TransportError>> {
+            self.written.extend_from_slice(data);
+            std::future::ready(Ok(()))
+        }
+
+        async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+            let Some(meanwhile) = self.meanwhile.take() else {
+                return std::future::pending().await;
+            };
+            meanwhile();
+            buf.fill(b'!');
+            Ok(1)
+        }
+
+        fn close(&mut self) -> impl Future<Output = Result<(), TransportError>> {
+            std::future::ready(Ok(()))
+        }
+    }
+
     #[derive(Debug, Default)]
     struct WakeCounter(AtomicUsize);
 
@@ -1034,14 +991,14 @@ mod tests {
     #[test]
     fn bluetooth_helper_error_keeps_io_kind_and_context() {
         let error = IoFailure::from_error(transport_err_to_io(TransportError::BluetoothHelper {
-            context: "launching /Applications/AzimuthBluetoothHelper".to_owned(),
+            context: "launching /Applications/BluetoothHelper".to_owned(),
             source: io::Error::new(io::ErrorKind::PermissionDenied, "sandbox denied exec"),
         }))
         .to_error();
 
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(
-            error.to_string().contains("AzimuthBluetoothHelper"),
+            error.to_string().contains("BluetoothHelper"),
             "helper context was not preserved: {error}"
         );
         assert!(
@@ -1221,6 +1178,61 @@ mod tests {
                 Ok(())
             })
             .await
+    }
+
+    #[tokio::test]
+    async fn a_read_that_finishes_during_the_shutdown_loses_no_write() -> TestResult {
+        let (write_tx, write_rx) = mpsc::channel(1);
+        let (read_tx, read_rx) = mpsc::channel(1);
+        let (completion, completed) = oneshot::channel();
+        let device = ReadAtTheEnd {
+            meanwhile: Some(move || {
+                // What the adapter does for a write and a shutdown.
+                let bytes = b"PING\r".to_vec();
+                drop(write_tx.try_send(WriteRequest { bytes, completion }));
+                drop((write_tx, read_rx));
+            }),
+            written: Vec::new(),
+        };
+
+        let exit = pump_task(device, write_rx, read_tx, TerminalFailure::default()).await;
+        assert_eq!(exit.transport.written, b"PING\r", "the write in the queue");
+        assert!(exit.failure.is_none(), "the pump failed");
+        assert!(completed.await?.is_ok(), "the write failed");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_pump_writes_until_the_queue_is_closed_when_the_reader_has_gone() -> TestResult {
+        let mut mock = MockTransport::new();
+        mock.queue_read(b"first");
+        mock.queue_read(b"second");
+        mock.expect(b"PING\r", b"");
+        mock.expect(b"QUIT\r", b"");
+        mock.pend_when_empty();
+        let (write_tx, write_rx) = mpsc::channel(2);
+        let (read_tx, read_rx) = mpsc::channel(1);
+        let failure = TerminalFailure::default();
+        let pump = tokio::spawn(pump_task(mock, write_rx, read_tx, failure));
+
+        // The reader leaves while the pump waits with the second chunk.
+        while read_rx.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        drop(read_rx);
+        tokio::task::yield_now().await;
+        for bytes in [b"PING\r", b"QUIT\r"] {
+            let (completion, completed) = oneshot::channel();
+            let bytes = bytes.to_vec();
+            write_tx.try_send(WriteRequest { bytes, completion })?;
+            assert!(completed.await?.is_ok(), "the write failed");
+        }
+        drop(write_tx);
+
+        let exit = pump.await?;
+        assert!(exit.failure.is_none(), "the pump failed");
+        exit.transport.assert_complete();
+        Ok(())
     }
 
     #[tokio::test]

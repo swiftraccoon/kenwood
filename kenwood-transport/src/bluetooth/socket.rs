@@ -1,11 +1,14 @@
-//! Cancellation-safe ownership of an RFCOMM stream during an outbound write.
+//! Writing to a socket that must not be used after a write that was not
+//! finished.
 
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::TransportError;
 
-/// Take ownership before the first await. Only a completed write returns
-/// the socket to the caller, since a cancelled write may have sent a prefix.
+/// Write `data`, and close the socket unless that succeeds.
+///
+/// The socket leaves its place before the first await. A write that was dropped
+/// can have sent a part of `data`, and does not put it back.
 pub(super) async fn write_frame<S: AsyncWrite + Unpin>(
     socket: &mut Option<S>,
     data: &[u8],

@@ -1,14 +1,8 @@
-//! Exclusive asynchronous serial byte streams with explicit host line policy.
+//! Serial ports, on macOS, Linux and Windows.
 //!
-//! Every endpoint uses eight data bits, no parity, and one stop bit (8N1).
-//! Unix descriptors request exclusive access; Windows serial opens are
-//! exclusive by the platform API. Callers supply every variable setting.
-//! This module does not enumerate devices, recognize names, choose a radio,
-//! retry opens, or infer that an open endpoint is ready for a protocol.
-//!
-//! Available on supported host platforms with the `serial` feature, enabled
-//! by default. Start with [`SerialOptions`] and [`SerialTransport::open`];
-//! see [`SerialTransport`] for completion, cancellation and close semantics.
+//! A port is a path such as `/dev/cu.usbmodem101`, `/dev/ttyACM0` or `COM5`.
+//! This module does not list the ports of a computer and does not find out what
+//! is connected to one.
 
 use std::num::NonZeroU32;
 
@@ -17,14 +11,14 @@ use tokio_serial::{DataBits, Parity, SerialPort, SerialPortBuilder, SerialStream
 
 use crate::{Transport, TransportError};
 
-/// Host-side serial flow control.
+/// How the two sides stop each other while one of them is busy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlowControl {
-    /// No flow control.
+    /// Not at all.
     None,
-    /// RTS/CTS hardware flow control.
+    /// With the lines RTS and CTS.
     Hardware,
-    /// XON/XOFF software flow control.
+    /// With the characters XON and XOFF.
     Software,
 }
 
@@ -38,15 +32,14 @@ impl FlowControl {
     }
 }
 
-/// Whether opening an endpoint explicitly changes a modem-control line.
+/// What opening a port does with one of its control lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineState {
-    /// Do not request a line change. The operating system may still change
-    /// the line during open.
+    /// Leave the line as it is. The operating system can still change it.
     Preserve,
-    /// Request the asserted state.
+    /// Switch the line on.
     Assert,
-    /// Request the deasserted state.
+    /// Switch the line off.
     Deassert,
 }
 
@@ -60,30 +53,30 @@ impl LineState {
     }
 }
 
-/// How [`Transport::close`] releases the serial descriptor.
+/// What [`Transport::close`] does before it closes a port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseMode {
-    /// Request asynchronous stream shutdown before dropping the descriptor.
+    /// Flush the port.
     Shutdown,
-    /// Release the descriptor without a stream shutdown request.
+    /// Nothing.
     Drop,
 }
 
-/// Complete variable configuration for an exclusive 8N1 serial endpoint.
+/// The settings of a serial port. There are always 8 data bits, no parity and 1
+/// stop bit.
 ///
-/// There is deliberately no default radio preset. A model-specific caller
-/// chooses the baud, flow control, modem lines, and close policy together.
+/// There is no default, because the right values depend on the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SerialOptions {
-    /// Nonzero host line-coding baud rate.
+    /// Baud rate. [`Transport::set_baud_rate`] changes it later.
     pub baud: NonZeroU32,
-    /// Host flow control, independent of explicit DTR/RTS requests.
+    /// Flow control.
     pub flow_control: FlowControl,
-    /// DTR policy applied during open and, when explicit, again afterward.
+    /// The line DTR, set while the port is opened and once more after that.
     pub dtr: LineState,
-    /// RTS policy applied after open when explicit.
+    /// The line RTS, set after the port was opened.
     pub rts: LineState,
-    /// How this descriptor is released by [`Transport::close`].
+    /// What happens before the port is closed.
     pub close_mode: CloseMode,
 }
 
@@ -104,59 +97,66 @@ impl SerialOptions {
     }
 }
 
-/// An exclusively owned asynchronous serial descriptor.
+/// An open serial port, which no other program can open meanwhile.
 ///
-/// Available with the `serial` feature, enabled by default.
+/// A write is finished when the port has taken all bytes and was flushed. An
+/// empty write only flushes. None of the operations has a deadline.
 ///
-/// Writes complete only after all supplied bytes and the stream flush
-/// complete according to the serial backend. That boundary is the backend's
-/// flush, not line drain or peer receipt; only errors the backend surfaces can
-/// be reported. Canceling a write may leave a transmitted prefix; no retry is
-/// performed. Reads expose received bytes without protocol interpretation.
-/// Closing takes ownership of the descriptor before awaiting shutdown, so
-/// cancellation still drops it and leaves this transport closed.
-/// Read, write and asynchronous shutdown have no intrinsic deadline. An
-/// ordinary async timeout can cancel their pending futures, but does not
-/// preempt the synchronous host work performed by open or a baud change.
+/// [`close`](Transport::close) closes the port even if its future is dropped or
+/// it returns an error. After that, reading and writing return
+/// [`TransportError::Disconnected`], and closing again succeeds. The transport
+/// cannot reopen the port: open a new one, and find out again which device
+/// answers.
 ///
-/// A short read is normal. An open descriptor forwards zero-length reads and
-/// EOF according to its stream backend; a closed descriptor returns
-/// [`TransportError::Disconnected`] even for an empty buffer. An empty write
-/// still performs the stream flush. Reads and writes after close starts fail;
-/// a repeated close succeeds without replacing an earlier close error.
+/// At the level `trace` of `tracing`, all bytes that pass the port are logged.
 ///
-/// [`Transport::reopen`] is unsupported: it returns
-/// [`TransportError::ReopenUnsupported`], so the caller opens a fresh transport
-/// and re-establishes protocol identity itself.
+/// ```no_run
+/// use std::num::NonZeroU32;
+/// use kenwood_transport::serial::{CloseMode, FlowControl, LineState, SerialOptions};
+/// use kenwood_transport::{SerialTransport, Transport};
+///
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut port = SerialTransport::open("/dev/ttyACM0", SerialOptions {
+///     baud: NonZeroU32::new(9_600).ok_or("no baud rate")?,
+///     flow_control: FlowControl::Hardware,
+///     dtr: LineState::Assert,
+///     rts: LineState::Assert,
+///     close_mode: CloseMode::Shutdown,
+/// })?;
+/// port.write(b"PING\r").await?;
+/// port.close().await?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct SerialTransport {
-    /// `None` after close starts, including while shutdown is pending.
+    /// `None` as soon as closing has begun.
     port: Option<SerialStream>,
-    /// Caller-selected path, retained for error context only.
+    /// Path of the port, for errors and the log.
     path: String,
-    /// Last successfully applied host baud rate.
+    /// The baud rate that the port accepted last.
     baud: NonZeroU32,
-    /// Caller-selected descriptor-release policy.
+    /// What happens before the port is closed.
     close_mode: CloseMode,
 }
 
 impl SerialTransport {
-    /// Open exactly `path` with the supplied exclusive 8N1 configuration.
+    /// Open the port at `path`.
     ///
-    /// This synchronous host operation must run within an I/O-enabled Tokio
-    /// runtime. It performs no radio handshake and has no intrinsic deadline.
-    /// Any explicit modem-line error fails the open and releases the descriptor.
+    /// This blocks the thread until the operating system has opened the port, which
+    /// has no deadline. It sends nothing to the device. If a line cannot be set,
+    /// the port is closed again.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::Open`] when no Tokio runtime is active, the
-    /// endpoint cannot be opened, or an explicit modem-line request fails.
-    /// Operating-system error kinds and messages are preserved.
+    /// Returns [`TransportError::Open`] when there is no Tokio runtime, when the
+    /// port cannot be opened or when a line cannot be set.
     ///
     /// # Panics
     ///
-    /// Panics if an endpoint opens successfully inside a Tokio runtime whose
-    /// I/O driver is disabled. Enable I/O when constructing the runtime.
+    /// Panics in a Tokio runtime without I/O. Build it with
+    /// [`enable_io`](tokio::runtime::Builder::enable_io) or
+    /// [`enable_all`](tokio::runtime::Builder::enable_all).
     pub fn open(path: &str, options: SerialOptions) -> Result<Self, TransportError> {
         if tokio::runtime::Handle::try_current().is_err() {
             return Err(open_error(
@@ -187,10 +187,6 @@ impl SerialTransport {
 }
 
 impl Transport for SerialTransport {
-    /// Write all bytes, then flush the serial stream backend.
-    ///
-    /// See the [type contract](Self) for the completion boundary, cancellation
-    /// and deadline behavior.
     async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
         tracing::trace!(path = %self.path, raw = ?data, "serial write requested");
         write_flushed(self.port_mut()?, data).await?;
@@ -198,11 +194,6 @@ impl Transport for SerialTransport {
         Ok(())
     }
 
-    /// Read a stream prefix without an intrinsic deadline or protocol framing.
-    ///
-    /// This follows [`Transport::read`]'s cancellation contract. Backend read
-    /// errors use [`TransportError::Read`]; closed access uses
-    /// [`TransportError::Disconnected`].
     async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, TransportError> {
         let count = self
             .port_mut()?
@@ -216,11 +207,6 @@ impl Transport for SerialTransport {
         Ok(count)
     }
 
-    /// Take the descriptor, optionally request shutdown, and then drop it.
-    ///
-    /// Pending-future cancellation still drops the taken descriptor. A
-    /// shutdown error is [`TransportError::Disconnected`]; this transport stays
-    /// closed even on that error. There is no intrinsic shutdown deadline.
     async fn close(&mut self) -> Result<(), TransportError> {
         tracing::info!(path = %self.path, "serial close requested");
         close_port(&mut self.port, self.close_mode).await?;
@@ -228,11 +214,14 @@ impl Transport for SerialTransport {
         Ok(())
     }
 
-    /// Apply a nonzero baud rate without changing the endpoint identity.
+    /// Change the baud rate.
     ///
-    /// Closed access returns [`TransportError::Disconnected`]. An OS
-    /// failure returns [`TransportError::Open`], retaining the last successful
-    /// rate. This synchronous host call has no intrinsic deadline.
+    /// This blocks the thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Open`] if the port refuses the rate, and
+    /// [`TransportError::Disconnected`] if it is closed.
     fn set_baud_rate(&mut self, baud: NonZeroU32) -> Result<(), TransportError> {
         let path = self.path.clone();
         let previous_baud = self.baud;
@@ -246,7 +235,7 @@ impl Transport for SerialTransport {
     }
 }
 
-/// Explicit post-open modem-line operations, in DTR then RTS order.
+/// The lines that are set after opening, DTR first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModemLine {
     Dtr,

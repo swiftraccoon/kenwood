@@ -1,43 +1,44 @@
-//! Platform-independent validated Bluetooth selection and service values.
-//!
-//! Every constructor in this module validates syntax only. None consults the
-//! host pairing list, and none reports device presence or reachability.
+//! Addresses, names, channels and the list of paired devices. Nothing here uses
+//! Bluetooth.
 
-use std::fmt;
-use std::str::FromStr;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 
+use checked_newtype::{
+    checked_integer_traits, checked_string_traits, checked_text_traits, forward_formats,
+};
+
 use crate::TransportError;
 use crate::error::BluetoothParameterKind;
 
-/// Sticky thread-safe cancellation for one bounded native helper operation.
+/// Stops an opening, or a list of devices, from another thread.
 ///
-/// Available on every platform with `native-bluetooth`. All clones share one
-/// flag, initially clear. A canceled token cannot be reset or reused for a new
-/// successful operation. It cancels discovery and opening only; close an
-/// already returned connection explicitly. Canceling does not join the blocking
-/// worker, so the caller retains that worker and joins it.
+/// Clones share one flag. Once it is set it stays set, so create a new one for
+/// the next attempt. It does not close a connection that is already open.
 #[derive(Debug, Clone, Default)]
 pub struct BluetoothOpenCancellation {
     requested: Arc<AtomicBool>,
 }
 
 impl BluetoothOpenCancellation {
-    /// Create a clear cancellation flag shared by any later clones.
+    /// Create a flag that is not set.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Request cancellation, including before an operation starts.
+    /// Set the flag. This can also be done before the operation starts.
+    ///
+    /// The operation then returns [`TransportError::BluetoothOpenInterrupted`]. If
+    /// it was already complete, it still returns its connection, which you have to
+    /// close.
     pub fn cancel(&self) {
         self.requested.store(true, Ordering::Release);
     }
 
-    /// Whether cancellation has been requested; requests are never cleared.
+    /// Return whether the flag is set.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.requested.load(Ordering::Acquire)
@@ -53,54 +54,30 @@ impl BluetoothOpenCancellation {
     }
 }
 
-/// Exact Bluetooth address, stored in uppercase hyphen-separated form.
+/// The address of a Bluetooth device.
 ///
-/// Available on every platform with `native-bluetooth`. Parsing accepts exactly
-/// six two-digit ASCII hexadecimal octets, separated consistently by either
-/// colons or hyphens. Hexadecimal letters may have either case. Mixed separators,
-/// whitespace, omitted zeroes and non-ASCII digits are rejected.
+/// It is six hexadecimal numbers of two digits, with colons or with hyphens
+/// between them. Upper and lower case are the same.
 ///
-/// # Examples
+/// ```
+/// use kenwood_transport::bluetooth::BluetoothAddress;
 ///
-/// Validation and normalization are entirely offline, including on non-macOS
-/// hosts. No native helper is started:
-///
-/// ```rust
-/// use kenwood_transport::TransportError;
-/// use kenwood_transport::bluetooth::{BluetoothAddress, BluetoothDeviceName, RfcommChannel};
-///
-/// fn main() -> Result<(), TransportError> {
-///     let address: BluetoothAddress = "aa:bb:cc:dd:ee:ff".parse()?;
-///     assert_eq!(address.as_str(), "AA-BB-CC-DD-EE-FF");
-///     assert!("AA:BB-CC-DD-EE-FF".parse::<BluetoothAddress>().is_err());
-///     assert!(BluetoothDeviceName::new(address.as_str()).is_err());
-///     let name = BluetoothDeviceName::new("Bench radio")?;
-///     assert_eq!(name.as_str(), "Bench radio");
-///     assert_eq!(RfcommChannel::new(1)?.get(), 1);
-///     assert!(RfcommChannel::new(31).is_err());
-///     Ok(())
-/// }
+/// let address: BluetoothAddress = "00:11:22:aa:bb:cc".parse()?;
+/// assert_eq!(address.as_str(), "00-11-22-AA-BB-CC");
+/// assert!("00:11-22-AA-BB-CC".parse::<BluetoothAddress>().is_err());
+/// # Ok::<(), kenwood_transport::TransportError>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BluetoothAddress(String);
 
 impl BluetoothAddress {
-    /// Canonical uppercase hyphen-separated address text.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl FromStr for BluetoothAddress {
-    type Err = TransportError;
-
-    /// Parse the complete address grammar documented on [`BluetoothAddress`].
+    /// Accept an address.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::BluetoothParameter`] for any invalid address.
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
+    /// Returns [`TransportError::BluetoothParameter`] for any other text, also one
+    /// with both separators or with blanks around it.
+    pub fn new(value: &str) -> Result<Self, TransportError> {
         let separator = value.as_bytes().get(2).copied();
         if value.len() != 17
             || !matches!(separator, Some(b':' | b'-'))
@@ -124,19 +101,15 @@ impl FromStr for BluetoothAddress {
                 .collect(),
         ))
     }
-}
 
-impl fmt::Display for BluetoothAddress {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
+    /// Return the address in upper case, with hyphens.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
-impl AsRef<str> for BluetoothAddress {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
+checked_text_traits!(BluetoothAddress, TransportError);
 
 impl From<BluetoothAddress> for String {
     fn from(value: BluetoothAddress) -> Self {
@@ -144,25 +117,26 @@ impl From<BluetoothAddress> for String {
     }
 }
 
-/// Nonempty Bluetooth display name; ambiguity is refused during native selection.
+/// The name of a paired Bluetooth device, as the computer shows it.
 ///
-/// Available on every platform with `native-bluetooth`. Names contain 1 through
-/// 1,024 UTF-8 bytes and no Unicode control characters. Text that parses as a
-/// [`BluetoothAddress`] is rejected. Case, spaces and other non-control Unicode
-/// characters are retained exactly; there is no trimming or normalization.
+/// Upper and lower case and blanks count.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BluetoothDeviceName(String);
 
 impl BluetoothDeviceName {
-    /// Validate a display name without consulting paired devices.
+    /// Accept a name of 1 to 1,024 bytes of UTF-8.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::BluetoothParameter`] for an empty name, more
-    /// than 1,024 UTF-8 bytes, a Unicode control character, or text accepted by
-    /// [`BluetoothAddress`]. An address must use an exact-address selector.
-    pub fn new(value: impl Into<String>) -> Result<Self, TransportError> {
-        let value = value.into();
+    /// Returns [`TransportError::BluetoothParameter`] for another length, for a
+    /// control character and for a [`BluetoothAddress`]. Select a device by its
+    /// address with [`BluetoothDeviceSelector::Address`].
+    pub fn new(value: &str) -> Result<Self, TransportError> {
+        Self::validate(value)?;
+        Ok(Self(value.to_owned()))
+    }
+
+    fn validate(value: &str) -> Result<(), TransportError> {
         if value.is_empty()
             || value.len() > 1024
             || value.chars().any(char::is_control)
@@ -170,75 +144,30 @@ impl BluetoothDeviceName {
         {
             Err(invalid(BluetoothParameterKind::DisplayName, value))
         } else {
-            Ok(Self(value))
+            Ok(())
         }
     }
 
-    /// The exact validated name text, with case and spacing unchanged.
+    /// Return the name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-impl AsRef<str> for BluetoothDeviceName {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
+checked_string_traits!(BluetoothDeviceName, TransportError);
 
-impl From<BluetoothDeviceName> for String {
-    fn from(value: BluetoothDeviceName) -> Self {
-        value.0
-    }
-}
-
-impl TryFrom<String> for BluetoothDeviceName {
-    type Error = TransportError;
-
-    /// Consume and validate display-name text through [`BluetoothDeviceName::new`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same validation errors as [`BluetoothDeviceName::new`].
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl fmt::Display for BluetoothDeviceName {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl FromStr for BluetoothDeviceName {
-    type Err = TransportError;
-
-    /// Validate the display-name grammar described on [`BluetoothDeviceName`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same validation errors as [`BluetoothDeviceName::new`].
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::new(value)
-    }
-}
-
-/// Explicit exact-address or display-name selection for one paired device.
-///
-/// Available on every platform with `native-bluetooth`. Construction performs
-/// no enumeration. Native opening applies the selection without fallback.
+/// Which paired device to connect to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BluetoothDeviceSelector {
-    /// An exact address never falls back to name matching.
+    /// The device with this address.
     Address(BluetoothAddress),
-    /// A name must match exactly one paired record.
+    /// The device with this name. No other paired device may have the same.
     Name(BluetoothDeviceName),
 }
 
 impl BluetoothDeviceSelector {
-    /// Exact selector text passed to the isolated helper.
+    /// Return the address or the name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         match self {
@@ -254,18 +183,18 @@ impl AsRef<str> for BluetoothDeviceSelector {
     }
 }
 
-/// Validated RFCOMM server channel in the Bluetooth domain 1 through 30.
+/// The number of an RFCOMM channel, from 1 to 30.
 ///
-/// Available on every platform with `native-bluetooth`.
+/// A device offers each of its services on a channel of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RfcommChannel(u8);
 
 impl RfcommChannel {
-    /// Validate one RFCOMM server channel without opening a connection.
+    /// Accept a number from 1 to 30.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::BluetoothParameter`] outside 1 through 30.
+    /// Returns [`TransportError::BluetoothParameter`] for another number.
     pub fn new(value: u8) -> Result<Self, TransportError> {
         if (1..=30).contains(&value) {
             Ok(Self(value))
@@ -277,84 +206,30 @@ impl RfcommChannel {
         }
     }
 
-    /// Raw validated server-channel number.
+    /// Return the number.
     #[must_use]
     pub const fn get(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for RfcommChannel {
-    type Error = TransportError;
+checked_integer_traits!(RfcommChannel, u8, get, TransportError);
+forward_formats!(RfcommChannel, get: Display);
 
-    /// Validate a channel through [`RfcommChannel::new`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TransportError::BluetoothParameter`] outside 1 through 30.
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<RfcommChannel> for u8 {
-    fn from(value: RfcommChannel) -> Self {
-        value.get()
-    }
-}
-
-impl fmt::Display for RfcommChannel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::Binary for RfcommChannel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Binary::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::Octal for RfcommChannel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Octal::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::LowerHex for RfcommChannel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::LowerHex::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::UpperHex for RfcommChannel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::UpperHex::fmt(&self.0, formatter)
-    }
-}
-
-/// Service resolution policy for a single bounded native open.
-///
-/// Available on every platform with `native-bluetooth`; the native backend
-/// that applies this policy is macOS-only. Neither policy retries an open.
+/// Which channel of a device to open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BluetoothService {
-    /// Use an explicitly selected channel and retain the baseband wakeup.
-    ///
-    /// The caller supplies the channel number, typically one returned by a
-    /// previous successful open of the same device. No service discovery runs
-    /// and the channel is never substituted.
+    /// This channel, for example the one that an earlier connection has reported.
+    /// The services of the device are asked for only to wake its connection, and
+    /// the answer is not used.
     FixedChannel(RfcommChannel),
-    /// Await a fresh SDP callback and resolve the Serial Port service UUID 0x1101.
+    /// The channel of its service Serial Port (UUID 0x1101), which the device is
+    /// asked for each time. The device must have exactly one such service.
     SerialPort,
 }
 
-/// One paired device, identified by its exact address rather than its name.
-///
-/// Available on every platform with `native-bluetooth`. Both fields come from
-/// the host pairing cache, so the device need not be connected or reachable.
-/// Display names are reported as the host holds them and need not satisfy the
-/// grammar of a caller-created [`BluetoothDeviceName`].
+/// A device from the list of paired devices. It can be switched off or far
+/// away.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairedBluetoothDevice {
     pub(super) address: BluetoothAddress,
@@ -362,13 +237,15 @@ pub struct PairedBluetoothDevice {
 }
 
 impl PairedBluetoothDevice {
-    /// Canonical exact address suitable for an unambiguous selector.
+    /// Return the address.
     #[must_use]
     pub const fn address(&self) -> &BluetoothAddress {
         &self.address
     }
 
-    /// Human-readable paired-device name for diagnostics only.
+    /// Return the name that the computer has for the device, or its address if
+    /// there is none. Select a device by its address, because this need not be a
+    /// valid [`BluetoothDeviceName`].
     #[must_use]
     pub fn display_name(&self) -> &str {
         &self.display_name
@@ -435,7 +312,7 @@ mod tests {
         for value in ["", "AA-BB-CC-DD-EE-FF", "Radio\0name", "Radio\nname"] {
             assert!(BluetoothDeviceName::new(value).is_err());
         }
-        assert!(BluetoothDeviceName::new("a".repeat(1025)).is_err());
+        assert!(BluetoothDeviceName::new(&"a".repeat(1025)).is_err());
         assert_eq!(
             BluetoothDeviceName::new("Field 日本")?.as_str(),
             "Field 日本"

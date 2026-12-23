@@ -1,4 +1,4 @@
-//! Compile the optional isolated native Bluetooth helper for macOS only.
+//! Compiles the shim for Bluetooth on macOS.
 
 fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_OS");

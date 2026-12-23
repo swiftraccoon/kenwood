@@ -17,171 +17,145 @@ pub mod mock;
 pub mod serial;
 pub mod stream;
 
-/// An asynchronous, exclusively owned byte connection.
+/// A connection that carries bytes in both directions and has one owner.
 ///
-/// Implementations provide I/O and connection ownership, not protocol framing,
-/// device identification, operating-mode transitions or retry policy. A
-/// successful operation reaches its backend's documented completion boundary
-/// and no further: never peer receipt or command acceptance.
+/// It has no messages: one read can return a part of an answer, or more than
+/// one answer. It has no deadlines either: put `tokio::time::timeout` around a
+/// call, and look up at the method what a dropped call leaves behind. The
+/// documentation of each type says what it adds to this.
 ///
-/// The trait imposes no common I/O deadline. Callers own protocol deadlines,
-/// preserve operation and cleanup errors separately, and consult the concrete
-/// backend before canceling an operation or treating a closed connection as
-/// fully released.
+/// Implement the trait to use a connection of your own with code that takes any
+/// transport. Its methods return `impl Future`, so it serves as a bound of
+/// generic functions, and there is no `dyn Transport`.
 ///
-/// Implement this trait for application-specific byte connections. It uses
-/// statically dispatched futures, so it is intended for generic bounds rather
-/// than trait objects. The [crate examples](crate) show mock exchanges and the
-/// Tokio stream adapter.
+/// ```
+/// use kenwood_transport::{Transport, TransportError};
+/// use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+///
+/// /// A Tokio stream, such as a `TcpStream`, as a transport.
+/// struct Stream<S>(S);
+///
+/// impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> Transport for Stream<S> {
+///     async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
+///         self.0.write_all(data).await.map_err(TransportError::Write)?;
+///         self.0.flush().await.map_err(TransportError::Write)
+///     }
+///
+///     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+///         self.0.read(buf).await.map_err(TransportError::Read)
+///     }
+///
+///     async fn close(&mut self) -> Result<(), TransportError> {
+///         self.0.shutdown().await.map_err(TransportError::Disconnected)
+///     }
+/// }
+/// ```
 pub trait Transport: Send + Sync {
-    /// Whether this connection is known to depend on Bluetooth.
+    /// Return whether the connection uses Bluetooth.
     ///
-    /// Bluetooth backends return `true` so a model driver can refuse to
-    /// disable its own control link. Wrappers must forward the underlying
-    /// value. The default covers other and unidentified transports, so
-    /// `false` alone cannot establish USB connectivity.
+    /// A program needs this before it switches off the Bluetooth of a device, since
+    /// it would cut its own connection. `false` can also mean that the type does
+    /// not know. A type that wraps another one passes on the answer of that one.
     fn uses_bluetooth(&self) -> bool {
         false
     }
 
-    /// Whether the serial endpoint was identified as a USB device.
+    /// Return whether the connection is a serial port that is known to be a USB
+    /// device.
     ///
-    /// Return `true` only for a known USB serial connection. The default
-    /// covers other and unidentified endpoints, including opaque serial
-    /// paths. Wrappers should forward the underlying value. Callers must
-    /// verify the attached device's identity separately after reopening.
+    /// `false` can also mean that the type does not know: `SerialTransport` opens
+    /// any path and returns `false`. A type that wraps another one passes on the
+    /// answer of that one.
     fn uses_usb_serial(&self) -> bool {
         false
     }
 
-    /// Submit all supplied bytes according to the backend's completion contract.
+    /// Write all of `data`.
     ///
-    /// Linux RFCOMM completes socket submission. Serial completes its write
-    /// and the stream flush behind it. macOS native
-    /// Bluetooth completes a write to the helper's stdin pipe, not an RFCOMM
-    /// write-completion callback. The mock matches one scripted write and
-    /// queues its response. [`StreamAdapter`] preserves these boundaries.
+    /// `Ok` means that the backend has taken every byte; each type says what that
+    /// is. It never means that the device has received them, which only its answer
+    /// can tell. What an empty `data` does depends on the type.
     ///
-    /// Empty writes are backend-specific: they can flush a serial stream,
-    /// consume a mock expectation, or be a native no-op.
+    /// # Cancellation
     ///
-    /// # Cancellation safety
-    ///
-    /// A dropped future may already have transmitted a prefix, so a resend can
-    /// duplicate bytes on the wire. Canceling a pending native Bluetooth write
-    /// retires the Linux socket or invalidates the macOS helper.
+    /// After an error, or when the future was dropped, the device can have received
+    /// the beginning of `data`. Bring it to a known state before you send the same
+    /// bytes again. Both kinds of Bluetooth connection end in this case.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::Write`] for a backend write failure, or an
-    /// implementation-specific connection error. An error does not identify
-    /// how many bytes, if any, reached the peer.
+    /// Returns [`TransportError::Write`] if writing fails. A closed serial port or
+    /// Linux socket returns [`TransportError::Disconnected`].
     fn write(&mut self, data: &[u8]) -> impl Future<Output = Result<(), TransportError>> + Send;
 
-    /// Read available bytes into `buf`, returning the initialized byte count.
+    /// Wait for bytes and read them into `buf`.
     ///
-    /// A short read is normal and does not delimit a protocol message. For a
-    /// nonempty buffer, `Ok(0)` represents EOF; a backend may instead report
-    /// EOF as an error. Serial and Linux RFCOMM forward EOF, macOS Bluetooth reports
-    /// [`TransportError::Read`] with [`std::io::ErrorKind::UnexpectedEof`],
-    /// and the mock returns its explicitly scripted EOF. [`StreamAdapter`]
-    /// treats either form as terminal.
+    /// Returns how many there are, which says nothing about the length of a
+    /// message. With a nonempty `buf`, `Ok(0)` means that the connection has ended;
+    /// Bluetooth on macOS reports the end as an error instead. An empty `buf` reads
+    /// nothing and does not tell whether the connection has ended.
     ///
-    /// An empty buffer performs no transfer, so it never reports EOF: native
-    /// Bluetooth returns zero immediately, serial can still reject a closed
-    /// descriptor, and a mock still follows its pending read script. Use a
-    /// nonempty buffer for actual I/O. Serial and native reads have no intrinsic
-    /// deadline. An empty mock script returns `WouldBlock` unless configured
-    /// to remain pending; scripted hangs require a caller-owned timeout.
+    /// An implementation must not return more than `buf.len()`. [`StreamAdapter`]
+    /// ends with an error then.
     ///
-    /// # Cancellation safety
+    /// # Cancellation
     ///
-    /// This future must be cancellation-safe: if it is dropped while pending,
-    /// the next call must still be able to deliver every byte that was not
-    /// returned to the caller. [`StreamAdapter`] deliberately races a pending
-    /// read against outbound work so one blocked read cannot prevent a write;
-    /// that race cancels and recreates the losing read future.
-    ///
-    /// Returning a count larger than `buf.len()` violates this trait's
-    /// contract. Consumers treat that as terminal transport corruption rather
-    /// than indexing beyond the initialized region.
+    /// A dropped future loses no byte: the next call returns what the dropped one
+    /// would have. Every implementation must keep to this, because
+    /// [`StreamAdapter`] drops a waiting read whenever there is something to write.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::Read`] for a backend read failure, or an
-    /// implementation-specific connection error. Previously returned bytes
-    /// remain the caller's responsibility after an error.
-    /// A mock reports [`std::io::ErrorKind::InvalidInput`] when its scripted
-    /// delay exceeds the monotonic clock's representable range.
+    /// Returns [`TransportError::Read`] if reading fails. A closed serial port or
+    /// Linux socket returns [`TransportError::Disconnected`].
     fn read(
         &mut self,
         buf: &mut [u8],
     ) -> impl Future<Output = Result<usize, TransportError>> + Send;
 
-    /// Attempt to close the connection and report the backend's cleanup result.
+    /// Close the connection and return how that went.
     ///
-    /// Closing releases the backend's connection: it flushes no protocol
-    /// exchange, restores no device mode, and cancels no native operation the
-    /// operating system still owns. Preserve this result independently of any
-    /// preceding I/O error.
+    /// This sends no command, so the device stays in its mode. Call it after a
+    /// failed read or write too, and keep both errors: they tell different things.
+    /// Dropping a transport closes the connection as well but reports nothing.
     ///
-    /// # Cancellation and execution
+    /// # Cancellation
     ///
-    /// There is no trait-wide deadline or cancellation guarantee. Serial takes
-    /// its descriptor before awaiting shutdown, so cancellation still leaves
-    /// it closed. Linux RFCOMM drops the socket. macOS Bluetooth performs bounded synchronous helper cleanup
-    /// in one poll; an async timeout cannot preempt that poll. Its Drop path
-    /// can block similarly. Mock close only clears pending responses and
-    /// retains future scripted exchanges; it models no physical resource.
-    ///
-    /// Repeated serial/mock and Linux RFCOMM closes succeed. macOS close retains its first
-    /// cleanup outcome, including failure, and repeats it on every later call.
+    /// Depends on the type. A serial port is closed even if the future is dropped;
+    /// a Linux socket and a mock close at once; macOS closes without yielding, so a
+    /// timeout has no effect.
     ///
     /// # Errors
     ///
-    /// Serial shutdown reports [`TransportError::Disconnected`]; native cleanup
-    /// reports [`TransportError::BluetoothClose`]. Other implementations may
-    /// provide their own connection errors.
+    /// A serial port returns [`TransportError::Disconnected`] if it cannot be
+    /// flushed. Bluetooth on macOS returns [`TransportError::BluetoothClose`]
+    /// unless the channel is known to be closed. The transport is unusable after an
+    /// error too.
     fn close(&mut self) -> impl Future<Output = Result<(), TransportError>> + Send;
 
-    /// Change the transport baud rate.
+    /// Change the baud rate.
     ///
-    /// The caller supplies the protocol's required rate. Transports without a
-    /// configurable baud rate may use this default no-op implementation.
+    /// A connection without a baud rate does nothing and returns `Ok`.
     ///
     /// # Errors
     ///
-    /// The serial backend returns [`TransportError::Open`] if the baud rate
-    /// cannot be applied, and [`TransportError::Disconnected`] if
-    /// its descriptor is closed. The default implementation always succeeds;
-    /// other implementations define their own errors.
-    ///
-    /// # Examples
-    ///
-    /// Zero cannot cross the transport boundary:
-    ///
-    /// ```compile_fail
-    /// use kenwood_transport::{MockTransport, Transport};
-    /// let mut transport = MockTransport::new();
-    /// let _result = transport.set_baud_rate(0);
-    /// ```
+    /// A serial port returns [`TransportError::Open`] if it refuses the rate, and
+    /// [`TransportError::Disconnected`] if it is closed.
     fn set_baud_rate(&mut self, _baud: NonZeroU32) -> Result<(), TransportError> {
         Ok(())
     }
 
-    /// Re-establish a dropped connection using its original identity.
+    /// Connect again to the same device, after the connection was closed or lost.
     ///
-    /// Implementations own their platform's full recovery sequence,
-    /// including any mandatory release/settle delays. The default declines:
-    /// transports that cannot recover their own connection report
-    /// [`TransportError::ReopenUnsupported`], and the caller must build a fresh
-    /// transport instead. Reopening restores the byte connection only; no
-    /// protocol handshake or mode command is sent.
+    /// This sends no command. What answers can be in another state than before, or
+    /// be another device on the same port: find out before you go on. An
+    /// implementation also waits as long as its system needs between closing and
+    /// opening.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::ReopenUnsupported`] if this transport cannot
-    /// reopen; implementation-specific errors otherwise.
+    /// Returns [`TransportError::ReopenUnsupported`] if the type cannot do this,
+    /// which is the default. Create a new transport then.
     fn reopen(&mut self) -> impl Future<Output = Result<(), TransportError>> + Send {
         async { Err(TransportError::ReopenUnsupported) }
     }

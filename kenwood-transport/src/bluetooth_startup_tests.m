@@ -69,7 +69,7 @@ static SInt32 startup_fixture_pump(double seconds) {
     return YES;
 }
 - (NSString *)addressString {
-    return @"7c-b8-da-a0-e2-75";
+    return @"00-11-22-33-44-55";
 }
 - (IOReturn)performSDPQuery:(id)target {
     StartupFixture *fixture = &g_startup_fixture;

@@ -48,7 +48,7 @@ static SInt32 failure_fixture_pump(double seconds) {
 @end
 @implementation FailureTestDevice
 - (BOOL)isConnected { return YES; }
-- (NSString *)addressString { return @"7c-b8-da-a0-e2-75"; }
+- (NSString *)addressString { return @"00-11-22-33-44-55"; }
 - (IOReturn)performSDPQuery:(id)target {
     return target == nil ? kIOReturnSuccess : kIOReturnBadArgument;
 }

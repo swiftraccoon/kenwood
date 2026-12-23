@@ -1,15 +1,15 @@
-//! Errors reported by byte transports and their platform backends.
+//! The errors of all transports.
 
 use thiserror::Error;
 
-/// Bluetooth input whose constructor rejected the supplied value.
+/// Which value of a Bluetooth connection is not valid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BluetoothParameterKind {
-    /// Exact six-octet Bluetooth address.
+    /// The address of a device.
     Address,
-    /// Nonempty paired-device display name.
+    /// The name of a device.
     DisplayName,
-    /// RFCOMM server channel from 1 through 30.
+    /// The number of an RFCOMM channel.
     RfcommChannel,
 }
 
@@ -23,38 +23,32 @@ impl std::fmt::Display for BluetoothParameterKind {
     }
 }
 
-/// Host-observed stage at which one native Bluetooth opening attempt failed.
+/// The step at which opening a Bluetooth connection on macOS failed.
 ///
-/// A stage names the helper operation that failed on this host, not a cause in
-/// the peer's firmware. Every deadline stage refers to the one absolute opening
-/// deadline shared by startup processing, service discovery and RFCOMM opening.
+/// It says what this computer saw, not what is wrong with the device. All steps
+/// share one deadline of 20 seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BluetoothOpenStage {
-    /// The opening deadline expired during the startup run-loop slice, before
-    /// the service-discovery query was issued.
+    /// The deadline passed before the services of the device were asked for.
     StartupDeadline,
-    /// The helper could not allocate its native opening context or delegates.
+    /// The helper had no memory for the connection.
     ContextAllocation,
-    /// The framework rejected dispatch of the service-discovery query.
+    /// macOS refused to ask the device for its services.
     SdpStart,
-    /// The service-discovery callback reported failure, or the device never
-    /// reported a connected baseband.
+    /// Asking for the services failed, or the device was not connected after it.
     SdpCompletion,
-    /// The opening deadline expired while waiting for the service-discovery
-    /// callback, or before the RFCOMM opening request was dispatched.
+    /// The deadline passed before the services were known.
     SdpDeadline,
-    /// Service records did not resolve to exactly one Serial Port channel in
-    /// the range 1 to 30.
+    /// The device does not have exactly one Serial Port service, or that service
+    /// has no channel from 1 to 30.
     ServiceResolution,
-    /// The framework rejected dispatch of the RFCOMM opening request.
+    /// macOS refused to open the channel.
     RfcommStart,
-    /// The RFCOMM open callback reported failure, or the channel closed before
-    /// that callback fired.
+    /// Opening the channel failed, or the channel closed again at once.
     RfcommCompletion,
-    /// The opening deadline expired before the RFCOMM open callback fired.
+    /// The deadline passed before the channel was open.
     RfcommDeadline,
-    /// The opened channel was absent or carried a channel number other than
-    /// the requested one.
+    /// There is no open channel, or it has another number than requested.
     RfcommEndpoint,
 }
 
@@ -75,103 +69,103 @@ impl std::fmt::Display for BluetoothOpenStage {
     }
 }
 
-/// Why native channel release could not be confirmed within its cleanup bound.
+/// Why a Bluetooth channel on macOS is not known to be closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BluetoothCloseFailure {
-    /// The channel-closed callback did not arrive, or detaching the callback
-    /// delegate failed.
+    /// macOS did not report that the channel is closed.
     ChannelUnconfirmed,
-    /// The helper exited with an unsuccessful code or signal.
+    /// The helper process ended with an error.
     HelperExited {
-        /// Process exit code, absent when termination was signal-driven.
+        /// Exit code, or `None` if a signal ended the process.
         code: Option<i32>,
     },
-    /// Cleanup had to terminate the helper instead of confirming native close.
+    /// The helper process did not end by itself and was killed.
     ForcedTermination,
-    /// The helper has not been reaped yet, so its channel release is unconfirmed.
+    /// The helper process was killed, and its end was not yet seen. Until then,
+    /// every other Bluetooth call fails with [`std::io::ErrorKind::WouldBlock`].
     ReapPending,
 }
 
-/// Errors originating from the transport layer (serial port / Bluetooth).
+/// Why an operation of a [`Transport`](crate::Transport) failed.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum TransportError {
-    /// A native opening attempt failed at a known host-observed stage.
+    /// A Bluetooth connection on macOS could not be opened.
     #[error("Bluetooth open failed during {stage}")]
     BluetoothOpen {
-        /// Helper operation at which the attempt failed.
+        /// The step that failed.
         stage: BluetoothOpenStage,
     },
-    /// An opening failure plus an unconfirmed native channel close.
+    /// A Bluetooth connection on macOS could not be opened, and closing what was
+    /// open failed too.
     ///
-    /// Produced only after the helper writes a complete failure record and is
-    /// reaped with the exit status that record names. The helper process is
-    /// gone, but the RFCOMM channel may still be open in the operating system
-    /// and any operation the OS still owns is not cancelled. This crate never
-    /// retries after this error.
+    /// The helper process has ended, but the channel can still be open in the
+    /// operating system.
     #[error(
         "Bluetooth open failed during {stage}; native cleanup unconfirmed: {cleanup:?} (helper reaped)"
     )]
     BluetoothOpenWithCleanup {
-        /// Helper operation at which the attempt failed, unchanged by cleanup.
+        /// The step of opening that failed.
         stage: BluetoothOpenStage,
-        /// Cleanup failure recorded while abandoning the attempt; it has its
-        /// own cause and did not produce `stage`.
+        /// Why closing failed. It has its own cause and is not the reason for `stage`.
         cleanup: BluetoothCloseFailure,
     },
-    /// A typed Bluetooth selector or channel could not be constructed.
+    /// An address, a name or a channel number is not valid.
     #[error("invalid Bluetooth {parameter}: {value:?}")]
     BluetoothParameter {
-        /// Parameter whose domain was violated.
+        /// Which of them.
         parameter: BluetoothParameterKind,
-        /// Rejected input, retained without normalization.
+        /// Rejected value.
         value: String,
     },
 
-    /// Native Bluetooth release failed or could not be confirmed.
+    /// A Bluetooth channel on macOS is not known to be closed.
     #[error("Bluetooth channel closure unconfirmed: {failure:?}")]
     BluetoothClose {
-        /// Why bounded cleanup could not confirm the close.
+        /// The reason.
         failure: BluetoothCloseFailure,
     },
-    /// A direct RFCOMM socket could not connect to the selected peer.
+    /// A Bluetooth connection on Linux could not be opened.
     #[error("RFCOMM connection failed: {0}")]
     RfcommConnect(#[source] std::io::Error),
 
-    /// Failed to open the serial port at the given path.
+    /// A serial port could not be opened, or refused a setting.
     #[error("failed to open serial port at {path}")]
     Open {
-        /// The filesystem path that could not be opened.
+        /// Path of the port.
         path: String,
-        /// The underlying I/O error.
+        /// The error of the operating system.
         source: std::io::Error,
     },
 
-    /// The isolated macOS Bluetooth helper could not select one paired radio,
-    /// be prepared or launched, or complete its readiness handshake.
+    /// The helper process for Bluetooth on macOS could not do its work.
+    ///
+    /// [`std::io::ErrorKind::WouldBlock`] means that another connection, list or
+    /// check is still in use, [`std::io::ErrorKind::TimedOut`] that a deadline
+    /// passed.
     #[error("Bluetooth helper failed during {context}")]
     BluetoothHelper {
-        /// Operation or resource that failed.
+        /// What was being done.
         context: String,
-        /// The underlying process or pipe error.
+        /// The error of the process or of its pipes.
         source: std::io::Error,
     },
 
-    /// More than one paired Bluetooth device has the requested display name.
+    /// Several paired devices have the requested name. Use the address.
     #[error(
         "multiple paired Bluetooth devices have the requested name; pass an exact Bluetooth address instead"
     )]
     BluetoothDeviceNameAmbiguous,
 
-    /// A caller cancelled a bounded macOS Bluetooth discovery or open.
+    /// A Bluetooth call was cancelled.
     #[error("Bluetooth helper open was interrupted")]
     BluetoothOpenInterrupted,
 
-    /// No matching device was found.
+    /// There is no such device.
     #[error("no matching device found")]
     NotFound,
 
-    /// The transport connection was lost.
+    /// The connection is closed or was lost.
     #[error("transport connection lost")]
     Disconnected(
         /// The underlying I/O error.
@@ -179,7 +173,7 @@ pub enum TransportError {
         std::io::Error,
     ),
 
-    /// A transport write failed.
+    /// Writing failed.
     #[error("transport write failed")]
     Write(
         /// The underlying I/O error.
@@ -187,7 +181,7 @@ pub enum TransportError {
         std::io::Error,
     ),
 
-    /// A transport read failed.
+    /// Reading failed.
     #[error("transport read failed")]
     Read(
         /// The underlying I/O error.
@@ -195,12 +189,7 @@ pub enum TransportError {
         std::io::Error,
     ),
 
-    /// The transport cannot re-establish its own connection.
-    ///
-    /// Returned by the default [`Transport::reopen`] implementation.
-    /// Callers must build a fresh transport instead.
-    ///
-    /// [`Transport::reopen`]: crate::Transport::reopen
+    /// The transport cannot open its connection again. Create a new one.
     #[error("this transport cannot reopen its connection")]
     ReopenUnsupported,
 }

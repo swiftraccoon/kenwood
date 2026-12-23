@@ -14,10 +14,11 @@ description = "Model-neutral async byte transports and Tokio stream adapters"
 
 [features]
 default = ["serial"]
-native-bluetooth = ["dep:bluer", "dep:cc"]
+native-bluetooth = ["dep:bluer", "dep:cc", "dep:checked-newtype"]
 serial = ["dep:tokio-serial"]
 
 [dependencies]
+checked-newtype = { path = "../checked-newtype", optional = true }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "macros", "sync", "io-util", "time"] }
 tokio-serial = { version = "5.5.0", optional = true }

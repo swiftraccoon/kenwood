@@ -1,28 +1,12 @@
-//! Native Bluetooth endpoints, Linux RFCOMM sockets and isolated macOS helpers.
+//! Bluetooth connections to a paired device, on macOS and Linux.
 //!
-//! Linux callers use `RfcommTransport` with an explicit address and channel.
+//! | Platform | Connection | What it needs |
+//! | --- | --- | --- |
+//! | macOS | `BluetoothTransport` | an address or a name, and a [`BluetoothService`] |
+//! | Linux | `RfcommTransport` | an address and a channel |
 //!
-//! # macOS
-//!
-//! Opens `IOBluetoothRFCOMMChannel` directly, without the OS serial-device
-//! layer. This module selects and opens an endpoint; identifying the radio and
-//! framing its protocol are the caller's job.
-//!
-//! `IOBluetooth` writes can block forever when RFCOMM flow-control credit
-//! stalls, including its nominally asynchronous API (which blocks the main
-//! dispatch queue later). The framework therefore runs in a killable helper
-//! process. The parent communicates with it through non-blocking raw byte
-//! pipes and never calls an `IOBluetooth` write or close routine itself.
-//!
-//! Each construction makes one bounded attempt and never retries; retry and
-//! recovery policy belong to the caller. Neither the device's baseband nor any
-//! system Bluetooth process is torn down as part of open or cleanup.
-//!
-//! This module requires `native-bluetooth`. Its validated selectors are
-//! portable; `BluetoothTransport` exists only on macOS. Start with
-//! [`BluetoothAddress`] for offline normalization/validation and
-//! [`BluetoothService`] for explicit service policy. Native callers must also
-//! follow the transport type's process-wide exclusivity and cleanup contracts.
+//! The other types exist on every platform. An open connection does not tell
+//! which device it is or what state that is in: ask the device.
 
 #[cfg(target_os = "macos")]
 pub use inner::BluetoothTransport;
@@ -44,7 +28,7 @@ pub use linux::RfcommTransport;
 #[cfg(target_os = "macos")]
 #[expect(
     unsafe_code,
-    reason = "The macOS transport uses a small audited C ABI to anchor the Objective-C constructor, configure pipe flags, and install the child's liveness descriptor. Each unsafe call documents its ownership or fd invariant."
+    reason = "The Objective-C shim is called to keep its constructor in the executable, to set flags of pipes and to pass on the pipe that the helper watches."
 )]
 mod inner {
     use std::io::{self, Read as _, Write as _};
@@ -78,8 +62,7 @@ mod inner {
         fn bt_helper_prepare_liveness_fd(source_fd: i32, target_fd: i32) -> i32;
     }
 
-    /// Private launch sentinel recognized by the Objective-C constructor
-    /// before the selected helper reaches ordinary `main`.
+    /// Variable that tells the constructor in the shim to act as the helper.
     const HELPER_SENTINEL_ENV: &str = "KENWOOD_BT_HELPER_PROCESS_V2";
     const HELPER_SENTINEL_VALUE: &str = "4d7f29c8b35a";
     const HELPER_DEVICE_ENV: &str = "KENWOOD_BT_HELPER_DEVICE";
@@ -90,159 +73,167 @@ mod inner {
     const HELPER_LIVENESS_FD_ENV: &str = "KENWOOD_BT_HELPER_LIVENESS_FD";
     const HELPER_LIVENESS_FD: i32 = 3;
 
-    /// Prefix emitted by the helper after RFCOMM is open and before it
-    /// enables radio ingress on stdout.
+    /// First output of the helper when the channel is open. Address and channel
+    /// follow, then what the device sends.
     const HELPER_READY_MAGIC: &[u8; 16] = b"KENWBT-READY-v2!";
 
-    /// Failed-open prefix followed by one stage byte and one cleanup byte.
+    /// First output of the helper when opening failed. One byte for the step and
+    /// one for the cleanup follow.
     const HELPER_OPEN_FAILURE_MAGIC: &[u8; 16] = b"KENWBT-ERROR-v1!";
 
-    /// Maximum time one helper attempt waits for RFCOMM open.
-    /// Two seconds of scheduling margin sit above the native single
-    /// 20-second SDP/baseband/channel-open deadline.
+    /// Deadline for opening. The helper gives up after 20 seconds, which leaves it
+    /// 2 more to report that.
     const HELPER_OPEN_TIMEOUT: Duration = Duration::from_secs(22);
 
-    /// Cold App Sandbox initialization of `IOBluetooth` can exceed five
-    /// seconds before `pairedDevices` returns. Give the signed helper's
-    /// ready/list/exit observation cycle the same budget as one RFCOMM open;
-    /// synchronous launch and additional cleanup are separate.
+    /// Deadline for the list of paired devices. In a sandboxed app, the first use
+    /// of `IOBluetooth` can take more than five seconds.
     const HELPER_ENUMERATION_TIMEOUT: Duration = Duration::from_secs(22);
 
-    /// The no-radio helper packaging probe performs only process launch,
-    /// constructor dispatch, and one short pipe echo.
+    /// Deadline for checking a helper: it starts and returns a few bytes.
     const HELPER_VALIDATION_TIMEOUT: Duration = Duration::from_secs(5);
 
-    /// Sentinel-gated native helper mode used only to validate packaging and
-    /// process/pipe lifecycle without consulting `IOBluetooth`.
+    /// Mode in which the helper returns its input and does not touch `IOBluetooth`.
     const HELPER_ECHO_TEST_MODE: &str = "echo-v1";
 
-    /// Fixed challenge proving that both helper pipe directions are live.
-    const HELPER_VALIDATION_CHALLENGE: &[u8] = b"AZIMUTH-BT-HELPER-v1";
+    /// What the helper has to return in this mode.
+    const HELPER_VALIDATION_CHALLENGE: &[u8] = b"kenwood-transport";
 
-    /// Maximum paired records accepted from one signed helper invocation.
+    /// How many paired devices the helper may report.
     const MAX_PAIRED_DEVICES: usize = 64;
 
-    /// Bluetooth names are normally limited to 248 bytes. This larger bound
-    /// tolerates framework formatting while keeping the helper payload finite.
+    /// Longest name of a paired device. Bluetooth itself allows 248 bytes; the rest
+    /// is for what the framework adds.
     const MAX_PAIRED_DISPLAY_NAME_BYTES: usize = 1024;
 
-    /// Four length bytes, one exact address, and one bounded display name per
-    /// record, followed by the four-byte terminator.
+    /// Longest report: for each device four bytes of lengths, the address and the
+    /// name, and four zero bytes at the end.
     const MAX_PAIRED_PAYLOAD_BYTES: usize =
         MAX_PAIRED_DEVICES * (4 + 17 + MAX_PAIRED_DISPLAY_NAME_BYTES) + 4;
 
-    /// Native helper exit for a display name shared by multiple paired radios.
+    /// Exit code of the helper if several paired devices have the name.
     const HELPER_EXIT_AMBIGUOUS_DEVICE_NAME: i32 = 87;
 
-    /// Native helper exit when the paired-device set exceeds the wire bound.
+    /// Exit code of the helper if there are more than [`MAX_PAIRED_DEVICES`].
     const HELPER_EXIT_TOO_MANY_PAIRED_DEVICES: i32 = 88;
 
-    /// Poll cadence for non-blocking helper pipes.
+    /// How often a pipe of the helper is looked at while it is empty or full.
     const PIPE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-    /// Maximum time to reap a helper after its stdout has already reached EOF.
+    /// How long to wait for the exit code after the helper has closed its output.
     ///
-    /// Pipe EOF can become observable just before `try_wait` publishes the
-    /// process exit status. Waiting briefly preserves the native exit-code 71
-    /// classification without allowing a helper that merely closed stdout to
-    /// stall construction indefinitely.
+    /// The end of the output can be seen a moment before the exit code. The limit
+    /// is for a helper that closes its output and goes on running.
     const HELPER_EOF_EXIT_BUDGET: Duration = Duration::from_millis(250);
 
-    /// Deadline checked when a direct transport write encounters pipe
-    /// backpressure. Successful non-blocking chunks neither yield nor recheck
-    /// this clock, so one call can run longer than this bound.
+    /// Deadline for a write. It is looked at only while the pipe is full, so a
+    /// write that always finds room can take longer.
     const PIPE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-    /// POSIX guarantees atomic non-blocking pipe writes through `PIPE_BUF`;
-    /// macOS reports 512 bytes; chunking accepts arbitrary logical frames.
+    /// `PIPE_BUF` on macOS: a write of up to this length goes into the pipe whole
+    /// or not at all.
     const MACOS_PIPE_BUF: usize = 512;
 
-    /// Healthy helpers get a short EOF-driven graceful-close opportunity
-    /// after the parent drops both pipes.
+    /// How long the helper may take to close the channel after the end of its
+    /// input.
     const GRACEFUL_EXIT_BUDGET: Duration = Duration::from_millis(600);
 
-    /// Maximum synchronous time spent checking that SIGKILL reaped the
-    /// helper. A detached waiter owns the child after this additional bound.
+    /// How long to wait for the end of a helper that was killed. After that, a
+    /// thread waits for it.
     const SYNC_REAP_BUDGET: Duration = Duration::from_millis(100);
 
-    /// Preserve one native helper owner per process, independent of the
-    /// selected address. Opening, paired-device inventory and launch validation
-    /// all take this one lease.
+    /// Whether a helper is in use: for a connection, a list or a check.
     static HELPER_PROCESS_SLOT_RESERVED: AtomicBool = AtomicBool::new(false);
 
-    /// Native macOS Bluetooth transport using an isolated `IOBluetooth` helper.
+    /// A Bluetooth connection on macOS, to one service of one paired device.
     ///
-    /// Available only on macOS with the `native-bluetooth` feature. Opening
-    /// selects a paired address/service, not a model or protocol. The helper
-    /// owns all native objects; this parent owns its pipes and process lifetime.
+    /// macOS can block a program forever in its calls for Bluetooth. These calls
+    /// therefore run in a helper process, which can be killed. The helper is your
+    /// own program, started a second time: it does its work before `main`, which it
+    /// never reaches. An app in the App Sandbox passes another, separately signed
+    /// executable to
+    /// [`open_with_helper_executable`](Self::open_with_helper_executable).
     ///
-    /// # Process-wide exclusivity
+    /// ```no_run
+    /// use kenwood_transport::bluetooth::{
+    ///     BluetoothDeviceSelector, BluetoothOpenCancellation, BluetoothService,
+    ///     BluetoothTransport,
+    /// };
     ///
-    /// Every open, paired-device inventory and helper-launch validation shares
-    /// one process-global lease, including operations for different addresses.
-    /// A live transport holds it until its helper is reaped. Deferred cleanup
-    /// retains the lease in its reaper, even after the transport is dropped.
-    /// Overlap fails with [`TransportError::BluetoothHelper`] whose source kind
-    /// is [`io::ErrorKind::WouldBlock`]; it does not wait or try another helper.
-    /// Discover and validate before opening, never alongside a held connection.
+    /// let cancellation = BluetoothOpenCancellation::new();
+    /// let flag = cancellation.clone(); // for a thread that calls `flag.cancel()`
+    /// let device = BluetoothTransport::open(
+    ///     &BluetoothDeviceSelector::Address("00:11:22:33:44:55".parse()?),
+    ///     BluetoothService::SerialPort,
+    ///     &cancellation,
+    /// )?;
+    /// println!("connected to channel {}", device.channel());
+    /// # Ok::<(), kenwood_transport::TransportError>(())
+    /// ```
     ///
-    /// # I/O completion and cancellation
+    /// # One helper at a time
     ///
-    /// A successful write means all bytes entered the helper's stdin pipe.
-    /// It does not acknowledge an RFCOMM completion, peer receipt or a radio
-    /// command. [`crate::StreamAdapter`] flush retains exactly this boundary.
-    /// Reading protocol responses back is the caller's job. Pipe backpressure
-    /// is checked against a five-second write deadline, which does not preempt
-    /// uninterrupted synchronous progress. Canceling a pending write retires
-    /// the helper because an unknown prefix may already have been sent; open a
-    /// fresh transport before the next exchange.
+    /// While a connection is open, or a list or a check is running, every other
+    /// call returns [`TransportError::BluetoothHelper`] with
+    /// [`io::ErrorKind::WouldBlock`], even for another device. List the devices
+    /// before you connect to one. After a connection was closed or dropped, this
+    /// goes on until its helper has ended.
     ///
-    /// Reads have no intrinsic deadline and honor [`Transport::read`]'s
-    /// cancellation contract. EOF is a read error with `UnexpectedEof`, not
-    /// `Ok(0)` for a nonempty buffer. Empty reads return zero and empty writes
-    /// succeed even after close.
+    /// # Blocking calls
     ///
-    /// # Execution and cleanup
+    /// [`open`](Self::open), [`paired_devices`](Self::paired_devices) and
+    /// [`validate_helper_launch_with_executable`](Self::validate_helper_launch_with_executable)
+    /// block their thread. In async code, run them in a blocking task of Tokio, as
+    /// [the example of the crate](crate#connect-over-bluetooth) does. Await the
+    /// task even after you have cancelled it: it can still return a connection.
     ///
-    /// Open and inventory are synchronous. Async callers must use a retained,
-    /// joined blocking worker and keep its cancellation token. A returned
-    /// transport must still be closed if the caller no longer wants it;
-    /// dropping the worker's join handle does not retire the helper.
+    /// # Reading and writing
     ///
-    /// [`Transport::close`] is async-shaped but performs synchronous helper
-    /// teardown without yielding: a 600 ms graceful wait, then up to 100 ms
-    /// of synchronous reap checking when necessary. An async timeout cannot
-    /// interrupt that poll. Run explicit close on a retained, joined blocking
-    /// worker. Drop transfers the child, pipes and process lease to a retirement
-    /// worker and never waits for helper exit. The lease remains held until reap.
+    /// A finished write means that the pipe to the helper has taken all bytes.
+    /// While the pipe is full, a write waits, and it fails 5 seconds after its
+    /// start. A write that fails or is dropped ends the connection, because the
+    /// device can have a part of the command. Closing then returns
+    /// [`BluetoothCloseFailure::ReapPending`].
     ///
-    /// Explicit close retains its first outcome, including failure, for later
-    /// calls. Preserve it separately from I/O errors. Only a successful close
-    /// result confirms native closure: `ChannelUnconfirmed`, forced termination
-    /// and pending reaping all leave the RFCOMM channel possibly open in the
-    /// operating system. Drop returns no result at all.
+    /// Reads wait without a deadline. The end of the connection is a
+    /// [`TransportError::Read`] with [`io::ErrorKind::UnexpectedEof`]. Empty reads
+    /// and writes do nothing, even after the end.
+    ///
+    /// The transport cannot reopen its connection.
+    ///
+    /// # Closing
+    ///
+    /// [`close`](Transport::close) gives the helper 600 ms to close the channel.
+    /// Then it kills the helper and waits for its end for up to 100 ms. This blocks
+    /// the thread as well, so a timeout around it has no effect. Later calls return
+    /// the first result again. Only `Ok` means that the channel is closed; after an
+    /// error it can still be open in the operating system.
+    ///
+    /// Dropping the transport does the same in a thread of its own and reports
+    /// nothing.
+    ///
+    /// # Looking for a fault
+    ///
+    /// With `KENWOOD_BT_TRACE=1` in the environment of your program, the helper
+    /// writes each of its steps to the standard error output, with its process ID.
     pub struct BluetoothTransport {
+        /// The helper, until it is handed over for its end.
         child: Option<Child>,
         helper_stdin: Option<ChildStdin>,
         helper_stdout: Option<ChildStdout>,
-        /// Parent-owned write end of a dedicated liveness pipe. The helper's
-        /// watchdog exits the process if this end disappears, even when its
-        /// main thread is wedged inside `IOBluetooth`.
+        /// Our end of a pipe that the helper watches. When it closes, the helper exits,
+        /// even if its main thread hangs in `IOBluetooth`.
         parent_liveness: Option<OwnedFd>,
-        /// Cleared synchronously by every failed/cancelled write guard and by
-        /// EOF/close, so a killed helper cannot look reusable before reap.
+        /// Cleared at the first failed or dropped write, at the end of the output and
+        /// at closing, so that nobody uses a helper that is about to end.
         helper_healthy: bool,
-        /// Held until this helper has exited (including by the detached
-        /// reaper), preventing two helpers from competing for one SPP channel.
+        /// Released when the helper has ended.
         process_slot: Option<HelperProcessSlot>,
-        /// Exact address and channel reported by the successful native open.
+        /// Address that the helper has reported.
         address: BluetoothAddress,
         channel: RfcommChannel,
-        /// Cleanup result retained after the child leaves this transport.
+        /// Result of the first close.
         close_outcome: Option<Result<(), BluetoothCloseFailure>>,
-        /// Signed executable that hosts the killable native helper. Apps in
-        /// App Sandbox use a separately signed inheriting helper; command-line
-        /// clients use their current executable.
+        /// The executable that was started as the helper.
         helper_executable: PathBuf,
     }
 
@@ -337,30 +328,17 @@ mod inner {
     }
 
     impl BluetoothTransport {
-        /// Validate one signed helper's launch and bidirectional pipe lifecycle.
+        /// Check that an executable can serve as the helper, without using Bluetooth.
         ///
-        /// This runs the helper's private sentinel-gated `echo-v1` mode with a
-        /// fixed challenge. It verifies constructor dispatch, readiness
-        /// framing, both pipe directions, clean exit, and bounded teardown. It
-        /// deliberately does not initialize `IOBluetooth`, enumerate paired
-        /// devices, or open a radio, so packaging validation is independent of
-        /// ambient Bluetooth state.
-        /// This synchronous call requires the type's [exclusive helper
-        /// lease](BluetoothTransport#process-wide-exclusivity), so it cannot
-        /// run while a native connection or another helper operation is held.
-        /// Readiness and echo polling use a five-second deadline after launch.
-        /// EOF can be followed by a separate 250 ms exit-observation wait;
-        /// failure cleanup also has its own bounds. Process launch and the
-        /// short blocking challenge write are not preempted by this deadline,
-        /// so the whole call can run longer than five seconds.
+        /// This starts it, sends it a few bytes and compares what it returns. It takes
+        /// up to about 5 seconds. Do it before the first connection: only one helper
+        /// can run.
         ///
         /// # Errors
         ///
-        /// Returns [`TransportError::BluetoothHelper`] if the path is relative,
-        /// the helper cannot launch, its readiness or echo is invalid, it does
-        /// not exit cleanly, or a readiness/echo/exit observation deadline expires.
-        /// A busy process-wide lease is a helper error with source kind
-        /// [`io::ErrorKind::WouldBlock`].
+        /// Returns [`TransportError::BluetoothHelper`] if the path is not absolute, if
+        /// the executable cannot be started, if it returns something else or ends with
+        /// an error, if the 5 seconds have passed or if another helper is in use.
         pub fn validate_helper_launch_with_executable(
             helper_executable: impl AsRef<Path>,
         ) -> Result<(), TransportError> {
@@ -368,27 +346,19 @@ mod inner {
             validate_helper_launch(&helper_executable, HELPER_VALIDATION_TIMEOUT)
         }
 
-        /// Enumerate paired Bluetooth devices for later exact-address selection.
+        /// List the devices that are paired with this Mac.
         ///
-        /// Discovery runs in the same isolated native helper used for RFCOMM,
-        /// but it performs no radio I/O. Each returned device carries the
-        /// exact Bluetooth address required for unambiguous later selection.
-        /// The helper invocation, record count, field sizes, and total payload
-        /// are independently bounded. Repeated records with the same normalized
-        /// address and byte-identical display name coalesce in first-seen order;
-        /// conflicting names remain invalid. The record bound applies before
-        /// coalescing, including every repeated record.
-        /// This synchronous operation has a 22-second discovery deadline plus
-        /// bounded cleanup. Use a joined blocking worker in async code. It
-        /// requires the type's [exclusive helper lease](BluetoothTransport#process-wide-exclusivity);
-        /// perform inventory before opening a connection.
+        /// They need not be switched on, and nothing is sent to them. The call takes up
+        /// to about 22 seconds. A device that macOS lists twice under the same name is
+        /// returned once.
         ///
         /// # Errors
         ///
-        /// Returns [`TransportError::BluetoothHelper`] if the current
-        /// executable cannot be located, the helper cannot be launched, the
-        /// discovery deadline expires, or its framed response is invalid.
-        /// A busy process-wide lease uses source kind [`io::ErrorKind::WouldBlock`].
+        /// Returns [`TransportError::BluetoothHelper`] if the helper cannot do this.
+        /// The kind [`io::ErrorKind::TimedOut`] can mean that macOS waits for your
+        /// permission to use Bluetooth, [`io::ErrorKind::WouldBlock`] that another
+        /// helper is in use. More than 64 entries, or one address with two names, are
+        /// an error too.
         pub fn paired_devices() -> Result<Vec<PairedBluetoothDevice>, TransportError> {
             let executable = std::env::current_exe().map_err(|source| {
                 bluetooth_helper_error("locating the current executable", source)
@@ -396,21 +366,13 @@ mod inner {
             Self::paired_devices_with_helper_executable(executable)
         }
 
-        /// Enumerate paired devices through a specific signed helper.
-        ///
-        /// Sandboxed applications should pass their separately signed,
-        /// sandbox-inheriting helper executable. The path must be absolute and
-        /// the executable must contain this crate's native helper constructor.
-        /// This operation does not open RFCOMM or send any bytes to a radio.
-        /// It has the same synchronous execution, 22-second discovery deadline
-        /// and process-wide exclusivity as [`Self::paired_devices`].
+        /// List the paired devices with another executable as the helper, see
+        /// [`open_with_helper_executable`](Self::open_with_helper_executable).
         ///
         /// # Errors
         ///
-        /// Returns [`TransportError::BluetoothHelper`] if the path or helper
-        /// lifecycle is invalid, discovery exceeds its bound, or the helper's
-        /// device framing is malformed.
-        /// Overlap with any live helper uses source kind [`io::ErrorKind::WouldBlock`].
+        /// Returns the errors of [`paired_devices`](Self::paired_devices), also if the
+        /// path is not absolute.
         pub fn paired_devices_with_helper_executable(
             helper_executable: impl AsRef<Path>,
         ) -> Result<Vec<PairedBluetoothDevice>, TransportError> {
@@ -420,21 +382,13 @@ mod inner {
             )
         }
 
-        /// Enumerate paired devices with synchronous cancellation.
-        ///
-        /// This has the same bounds and identity semantics as
-        /// [`Self::paired_devices_with_helper_executable`]. A sticky
-        /// cancellation request terminates an active helper and returns
-        /// [`TransportError::BluetoothOpenInterrupted`].
-        /// The blocking worker must still be joined. A cancellation request by
-        /// itself neither releases the helper nor frees its process-wide lease.
+        /// List the paired devices with another executable as the helper, until
+        /// `cancellation` is set.
         ///
         /// # Errors
         ///
-        /// Returns the ordinary discovery errors or
-        /// [`TransportError::BluetoothOpenInterrupted`] when cancelled.
-        /// A busy process-wide lease remains a helper error with source kind
-        /// [`io::ErrorKind::WouldBlock`].
+        /// Returns the errors of [`paired_devices`](Self::paired_devices), or
+        /// [`TransportError::BluetoothOpenInterrupted`] if it was cancelled.
         pub fn paired_devices_with_helper_executable_cancellable(
             helper_executable: impl AsRef<Path>,
             cancellation: &BluetoothOpenCancellation,
@@ -444,32 +398,21 @@ mod inner {
             enumerate_paired_devices(&helper_executable, cancellation)
         }
 
-        /// Open one explicitly selected paired device through a fresh helper.
+        /// Connect to a paired device.
         ///
-        /// This performs one attempt, never a scan, retry, or radio command.
-        /// Native discovery and opening share a 22-second parent deadline.
-        /// Call this synchronous function on a joined blocking task when used
-        /// by an async application, and retain its sticky cancellation token.
-        /// Its [process-wide lease](BluetoothTransport#process-wide-exclusivity)
-        /// excludes simultaneous inventory, validation or another open, even
-        /// for a different device. Complete those operations before opening.
+        /// This is one attempt of up to about 22 seconds.
         ///
         /// # Errors
         ///
-        /// Returns [`TransportError::NotFound`] for an absent device,
-        /// [`TransportError::BluetoothDeviceNameAmbiguous`] when a display name
-        /// matches more than one paired device,
-        /// [`TransportError::BluetoothOpen`] carrying the
-        /// [`BluetoothOpenStage`] that failed, and
-        /// [`TransportError::BluetoothOpenInterrupted`] on cancellation. A
-        /// malformed helper handshake or a launch failure is
-        /// [`TransportError::BluetoothHelper`]. When the helper also writes a
-        /// framed cleanup failure and is reaped with the exit status that
-        /// record names, the error is
-        /// [`TransportError::BluetoothOpenWithCleanup`]; an unframed cleanup
-        /// exit is [`TransportError::BluetoothClose`]. No failure is retried.
-        /// A busy process-wide lease is a helper error with source kind
-        /// [`io::ErrorKind::WouldBlock`].
+        /// | Error | Reason |
+        /// | --- | --- |
+        /// | [`TransportError::NotFound`] | no paired device has this address or name |
+        /// | [`TransportError::BluetoothDeviceNameAmbiguous`] | several paired devices have this name |
+        /// | [`TransportError::BluetoothOpen`] | the step of the [`BluetoothOpenStage`] failed |
+        /// | [`TransportError::BluetoothOpenWithCleanup`] | a step failed, and the channel can still be open |
+        /// | [`TransportError::BluetoothClose`] | the attempt failed, and the channel can still be open |
+        /// | [`TransportError::BluetoothOpenInterrupted`] | `cancellation` was set |
+        /// | [`TransportError::BluetoothHelper`] | the helper did not start or gave a wrong reply, or its kind is [`io::ErrorKind::WouldBlock`]: another helper is in use |
         pub fn open(
             selector: &BluetoothDeviceSelector,
             service: BluetoothService,
@@ -481,22 +424,19 @@ mod inner {
             Self::open_with_helper_executable(selector, service, executable, cancellation)
         }
 
-        /// Open one selected endpoint through a separately signed helper.
+        /// Connect to a paired device with another executable as the helper.
         ///
-        /// The absolute executable must link this native constructor and remain
-        /// available for the operation. No model default or retry is inferred.
-        /// An exact-address selection is compared with the address and channel
-        /// the helper reports before any radio bytes are exposed.
-        /// Cancellation and the original deadline are checked again before
-        /// ownership is returned; late helpers undergo bounded retirement.
-        /// This is the same synchronous, process-exclusive operation as
-        /// [`Self::open`], including its deadline and joined-worker obligations.
+        /// An app in the App Sandbox needs this. The executable must be signed to
+        /// inherit the sandbox of the app, and must be linked with this crate and its
+        /// feature `native-bluetooth`. [`validate_helper_launch_with_executable`]
+        /// checks it.
+        ///
+        /// [`validate_helper_launch_with_executable`]: Self::validate_helper_launch_with_executable
         ///
         /// # Errors
         ///
-        /// Returns the same bounded open errors as [`Self::open`], or rejects
-        /// an invalid helper path before launch.
-        /// Overlap uses a helper error with source kind [`io::ErrorKind::WouldBlock`].
+        /// Returns the errors of [`open`](Self::open), and
+        /// [`TransportError::BluetoothHelper`] if the path is not absolute.
         pub fn open_with_helper_executable(
             selector: &BluetoothDeviceSelector,
             service: BluetoothService,
@@ -575,29 +515,28 @@ mod inner {
             .admit_open(deadline, cancellation)
         }
 
-        /// Re-check cancellation and the deadline before returning ownership.
+        /// Return the connection, unless the attempt was cancelled or too late
+        /// meanwhile.
         fn admit_open(
             mut self,
             deadline: Instant,
             cancellation: &BluetoothOpenCancellation,
         ) -> Result<Self, TransportError> {
             if let Err(error) = check_open_completion(deadline, cancellation) {
-                // A late result still owns its helper and lease. Retire them
-                // through the existing bounded cleanup path before returning
-                // the original cancellation or deadline failure.
                 self.terminate_helper(false);
                 return Err(error);
             }
             Ok(self)
         }
 
-        /// Exact paired address reported by the successful native open.
+        /// Return the address of the device.
         #[must_use]
         pub const fn address(&self) -> &BluetoothAddress {
             &self.address
         }
 
-        /// Actual successfully opened RFCOMM channel.
+        /// Return the number of the open channel. Pass it to
+        /// [`BluetoothService::FixedChannel`] to connect to the same one again.
         #[must_use]
         pub const fn channel(&self) -> RfcommChannel {
             self.channel
@@ -605,9 +544,8 @@ mod inner {
 
         fn terminate_helper(&mut self, graceful: bool) {
             self.helper_healthy = false;
-            // Stdin EOF asks the helper to exit. Keep its stdout reader alive
-            // until reap so in-flight ingress cannot manufacture EPIPE while
-            // the native channel is closing. SIGKILL still bounds backpressure.
+            // The end of its input asks the helper to exit. Its output stays open
+            // until it has, so that bytes that still arrive do not make it fail.
             drop(self.helper_stdin.take());
             if let Some(child) = self.child.take() {
                 self.close_outcome = Some(terminate_child_checked(
@@ -669,10 +607,7 @@ mod inner {
         Ok(parsed)
     }
 
-    /// Re-check cancellation and the absolute deadline after a completed step.
-    ///
-    /// Returns the cancellation error, or a helper error with
-    /// [`io::ErrorKind::TimedOut`] once `deadline` has passed.
+    /// Return an error if the operation was cancelled or its deadline has passed.
     fn check_open_completion(
         deadline: Instant,
         cancellation: &BluetoothOpenCancellation,
@@ -1150,10 +1085,6 @@ mod inner {
             true
         }
 
-        /// Submit the complete byte slice to the helper's stdin pipe.
-        ///
-        /// See the [type's I/O contract](BluetoothTransport#io-completion-and-cancellation)
-        /// for pipe backpressure, partial writes, empty input and cancellation.
         async fn write(&mut self, data: &[u8]) -> Result<(), TransportError> {
             if data.is_empty() {
                 return Ok(());
@@ -1224,11 +1155,6 @@ mod inner {
             Ok(())
         }
 
-        /// Read helper output without an intrinsic deadline or framing.
-        ///
-        /// Pending reads are cancellation-safe. For nonempty buffers, pipe
-        /// EOF retires the helper and reports a read error with `UnexpectedEof`.
-        /// The independent cleanup outcome remains available through close.
         async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, TransportError> {
             if buffer.is_empty() {
                 return Ok(0);
@@ -1266,11 +1192,6 @@ mod inner {
             }
         }
 
-        /// Perform synchronous bounded cleanup and return its retained outcome.
-        ///
-        /// This future does not yield, so a Tokio timeout cannot preempt its
-        /// poll. See the [execution and cleanup contract](BluetoothTransport#execution-and-cleanup)
-        /// for wait budgets, deferred reaping and independent cleanup failures.
         fn close(&mut self) -> impl Future<Output = Result<(), TransportError>> {
             std::future::poll_fn(move |_| {
                 tracing::info!(pid = ?self.child.as_ref().map(Child::id), "closing Bluetooth RFCOMM helper");
@@ -1300,11 +1221,10 @@ mod inner {
         }
     }
 
-    /// Exclusive lease for the one live RFCOMM helper this process permits.
+    /// The right to run the one helper of this process.
     ///
-    /// When synchronous reap exceeds its bound, this value moves to the
-    /// detached waiter so the slot is not released until the old process is
-    /// actually gone.
+    /// It goes with the helper to whoever waits for its end, and is free again when
+    /// it is dropped.
     struct HelperProcessSlot;
 
     impl HelperProcessSlot {
@@ -1332,13 +1252,11 @@ mod inner {
         }
     }
 
-    /// Kill-on-cancel guard for a potentially partial logical pipe write.
+    /// Ends the helper if a write is not finished.
     ///
-    /// Tokio timeouts cancel by dropping the transport future. If that occurs
-    /// between 512-byte chunks, leaving the helper alive could let it consume
-    /// a truncated radio command. Killing the process closes both byte streams
-    /// and makes this transport fail closed. A caller must explicitly acquire
-    /// a fresh endpoint; the shared transport never reopens itself.
+    /// A write has several parts, and can be dropped between two of them. The
+    /// helper would then send the beginning of a command to the device and wait for
+    /// the rest.
     struct HelperWriteCancellation<'transport> {
         child: &'transport mut Option<Child>,
         process_slot: &'transport mut Option<HelperProcessSlot>,
@@ -1505,18 +1423,18 @@ mod inner {
         }
     }
 
-    /// Read the helper's two-byte failed-open record: stage code and cleanup flag.
+    /// Read what the helper says after [`HELPER_OPEN_FAILURE_MAGIC`].
     ///
-    /// The record is accepted only when stdout reaches EOF with no trailing
-    /// bytes and the reaped child's exit status matches the code the record
-    /// names (or 89 when the cleanup flag is set).
+    /// It must be two bytes and nothing more, and the exit code of the helper must
+    /// be the step that they name, or 89 if they say that the channel can still be
+    /// open.
     fn await_helper_open_failure_until(
         child: &mut Child,
         stdout: &mut ChildStdout,
         deadline: Instant,
         cancellation: &BluetoothOpenCancellation,
     ) -> Result<TransportError, TransportError> {
-        // The extra byte detects any trailing data without unbounded buffering.
+        // Two bytes, and one more to notice that there are too many.
         let mut record = [0_u8; 3];
         let mut offset = 0;
         loop {
@@ -1654,7 +1572,7 @@ mod inner {
         }
     }
 
-    /// Helpers whose detached waiter could not start remain exclusively owned.
+    /// Helpers that no thread waits for, because it could not be started.
     static PENDING_REAPS: Mutex<Vec<PendingReap>> = Mutex::new(Vec::new());
 
     struct PendingReap {
@@ -1662,7 +1580,7 @@ mod inner {
         slot: Option<HelperProcessSlot>,
     }
 
-    /// Resources retained through fallback retirement, including the stdout reader.
+    /// What a thread needs to end a helper. The output stays open until then.
     struct DeferredRetirement {
         child: Child,
         slot: Option<HelperProcessSlot>,
@@ -1671,7 +1589,7 @@ mod inner {
         graceful: bool,
     }
 
-    /// Transfer cleanup without joining, sleeping or waiting for a resource.
+    /// End a helper in a thread of its own, without waiting.
     fn retire_child(retirement: DeferredRetirement) {
         let (sender, receiver) = mpsc::sync_channel::<DeferredRetirement>(1);
         let worker = std::thread::Builder::new()
@@ -1697,7 +1615,7 @@ mod inner {
         }
     }
 
-    /// A failed worker handoff kills promptly and retains the exclusive lease.
+    /// Kill a helper for which no thread could be started, and keep it.
     fn retain_failed_retirement(mut retirement: DeferredRetirement) {
         drop(retirement.liveness.take());
         let _kill = retirement.child.kill();
@@ -1746,7 +1664,7 @@ mod inner {
         }
     }
 
-    /// Best-effort cleanup used when an earlier operation already failed.
+    /// End a helper after another error, which is the one to report.
     fn terminate_child(
         child: Child,
         process_slot: Option<HelperProcessSlot>,
@@ -1756,12 +1674,11 @@ mod inner {
         let _outcome = terminate_child_checked(child, process_slot, parent_liveness, graceful);
     }
 
-    /// Retire the helper without ever blocking the caller in `wait`.
+    /// End a helper and return whether it had closed its channel.
     ///
-    /// Polls `try_wait` through the graceful budget when `graceful` is set, then
-    /// kills the child and polls again through the reap budget. A child that
-    /// exits after the kill is [`BluetoothCloseFailure::ForcedTermination`]; one
-    /// still running afterwards is handed to a detached reaper thread and the
+    /// With `graceful`, it has [`GRACEFUL_EXIT_BUDGET`] to do so. Then it is
+    /// killed, which is [`BluetoothCloseFailure::ForcedTermination`]. If it is
+    /// still there after [`SYNC_REAP_BUDGET`], a thread waits for it, and the
     /// result is [`BluetoothCloseFailure::ReapPending`].
     fn terminate_child_checked(
         mut child: Child,
@@ -1798,8 +1715,8 @@ mod inner {
             }
         }
 
-        // Spawn before transferring ownership. Every failed transfer is retained
-        // for bounded try_wait polling before a later helper reservation.
+        // The thread starts before it gets the child, so that the child is not
+        // lost if it cannot start.
         let (sender, receiver) = mpsc::sync_channel::<PendingReap>(1);
         let waiter = std::thread::Builder::new()
             .name(format!("kenwood-bt-reaper-{}", child.id()))
@@ -1856,12 +1773,12 @@ mod inner {
             BluetoothOpenCancellation, BluetoothTransport, GRACEFUL_EXIT_BUDGET,
             HELPER_CONTROL_ENV, HELPER_EOF_EXIT_BUDGET, HELPER_EXIT_AMBIGUOUS_DEVICE_NAME,
             HELPER_LIVENESS_FD, HELPER_LIVENESS_FD_ENV, HELPER_READY_MAGIC, HELPER_SENTINEL_ENV,
-            HELPER_SENTINEL_VALUE, HELPER_TEST_ENV, HELPER_VALIDATION_CHALLENGE, HelperProcessSlot,
-            HelperWriteCancellation, SYNC_REAP_BUDGET, TransportError, await_helper_ready,
-            await_helper_ready_cancellable, bt_device_identifier_matches_display_name,
-            bt_helper_link_anchor, create_liveness_pipe, helper_exit_error, new_helper_command,
-            parse_paired_device_payload, prepare_liveness_fd, set_nonblocking, terminate_child,
-            validate_helper_echo_until, validate_helper_executable,
+            HELPER_SENTINEL_VALUE, HELPER_TEST_ENV, HelperProcessSlot, HelperWriteCancellation,
+            SYNC_REAP_BUDGET, TransportError, await_helper_ready, await_helper_ready_cancellable,
+            bt_device_identifier_matches_display_name, bt_helper_link_anchor, create_liveness_pipe,
+            helper_exit_error, new_helper_command, parse_paired_device_payload,
+            prepare_liveness_fd, set_nonblocking, terminate_child, validate_helper_echo_until,
+            validate_helper_executable,
         };
         use crate::bluetooth::{
             BluetoothAddress, BluetoothDeviceSelector, BluetoothService, RfcommChannel,
@@ -1869,10 +1786,8 @@ mod inner {
 
         type TestResult = Result<(), Box<dyn Error>>;
 
-        /// Isolate fixtures that reserve the actual process-global helper lease.
-        ///
-        /// Hold this guard until the fixture's child is reaped and its lease is
-        /// released. Helpers created with no lease remain independently parallel.
+        /// Held by each test that takes the one helper slot of the process, until
+        /// its child has ended and the slot is free again.
         static PROCESS_SLOT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
         #[test]
@@ -2770,37 +2685,6 @@ mod inner {
         }
 
         #[test]
-        fn tui_reconnect_has_no_main_thread_response_bridge() {
-            let main = include_str!("../../thd75-tui/src/main.rs");
-            let radio_task = include_str!("../../thd75-tui/src/radio_task.rs");
-
-            assert!(!main.contains("CFRunLoopRunInMode"));
-            assert!(!main.contains("bt_req_rx"));
-            assert!(!radio_task.contains("recv_timeout"));
-            assert!(!radio_task.contains("BT requires main thread"));
-            assert!(radio_task.contains("tokio::task::spawn_blocking"));
-        }
-
-        #[test]
-        fn lodestar_uses_the_same_process_isolation_boundary() {
-            let swift = include_str!("../../lodestar/Shared/Transport/IOBluetoothTransport.swift");
-            let native = include_str!("../../lodestar/Shared/Transport/IOBluetoothHelper.m");
-
-            assert!(!swift.contains("closeConnection()"));
-            assert!(!swift.contains("import IOBluetooth"));
-            assert!(!swift.contains("IOBluetoothRFCOMMChannel"));
-            assert!(swift.contains("lodestar_bt_helper_spawn"));
-            assert!(swift.contains("lodestar_bt_helper_terminate"));
-            assert!(swift.contains("BluetoothHelperPipeReader"));
-            assert!(native.contains("#include \"../../../kenwood-transport/src/bluetooth_mac.m\""));
-            assert!(native.contains("F_DUPFD_CLOEXEC"));
-            assert!(native.contains("child_liveness_text"));
-            assert!(native.contains("posix_spawn("));
-            assert!(native.contains("waitpid("));
-            assert!(!native.contains("closeConnection"));
-        }
-
-        #[test]
         fn process_slot_rejects_concurrent_helpers_and_releases_on_drop() -> TestResult {
             let _isolation = PROCESS_SLOT_TEST_LOCK
                 .lock()
@@ -2818,7 +2702,7 @@ mod inner {
 
         #[test]
         fn relative_custom_helper_path_is_rejected_before_launch() -> TestResult {
-            let relative = Path::new("AzimuthBluetoothHelper");
+            let relative = Path::new("BluetoothHelper");
             let Err(TransportError::BluetoothHelper { context, source }) =
                 BluetoothTransport::open_with_helper_executable(
                     &BluetoothDeviceSelector::Address("00-11-22-33-44-55".parse()?),
@@ -2830,7 +2714,7 @@ mod inner {
                 return Err("relative Bluetooth helper path was accepted".into());
             };
 
-            assert!(context.contains("AzimuthBluetoothHelper"));
+            assert!(context.contains("BluetoothHelper"), "{context}");
             assert_eq!(source.kind(), io::ErrorKind::InvalidInput);
             assert_eq!(
                 source.to_string(),
@@ -2841,8 +2725,7 @@ mod inner {
 
         #[test]
         fn custom_helper_command_uses_exact_validated_executable() -> TestResult {
-            let helper =
-                Path::new("/Applications/Azimuth.app/Contents/MacOS/AzimuthBluetoothHelper");
+            let helper = Path::new("/Applications/Example.app/Contents/MacOS/BluetoothHelper");
             let validated = validate_helper_executable(helper)?;
             let command = new_helper_command(
                 &validated,
@@ -3078,7 +2961,6 @@ mod inner {
                 &mut stdout,
                 Instant::now() + Duration::from_secs(1),
             )?;
-            assert_eq!(HELPER_VALIDATION_CHALLENGE, b"AZIMUTH-BT-HELPER-v1");
             assert!(child.try_wait()?.is_some());
             Ok(())
         }
@@ -3133,7 +3015,7 @@ mod inner {
         }
 
         #[test]
-        fn legacy_empty_stdout_cannot_authorize_retry_after_the_original_deadline() -> TestResult {
+        fn exit_71_after_the_deadline_does_not_report_an_absent_device() -> TestResult {
             let mut child = Command::new("/bin/sh")
                 .args(["-c", "exec 1>&-; read -r gate; exit 71"])
                 .stdin(Stdio::piped())
@@ -3141,19 +3023,18 @@ mod inner {
                 .spawn()?;
             let Some(mut stdout) = child.stdout.take() else {
                 terminate_child(child, None, None, false);
-                return Err("legacy deadline fixture has no stdout".into());
+                return Err("late helper has no stdout".into());
             };
             let Some(mut stdin) = child.stdin.take() else {
                 terminate_child(child, None, None, false);
-                return Err("legacy deadline fixture has no stdin".into());
+                return Err("late helper has no stdin".into());
             };
-            // Observe EOF before starting the deadline, independent of child
-            // startup scheduling. The child's exit stays blocked on the stdin
-            // this test holds.
+            // The deadline begins when the output has ended, however long the
+            // child took to start. The child exits when it gets a line of input.
             let eof = stdout.read(&mut [0_u8; 1]);
             if !matches!(eof, Ok(0)) {
                 terminate_child(child, None, None, false);
-                return Err("legacy fixture did not close stdout".into());
+                return Err("late helper did not close stdout".into());
             }
             let releaser = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(80));
@@ -3167,10 +3048,10 @@ mod inner {
             );
             let release = releaser.join();
             terminate_child(child, None, None, false);
-            release.map_err(|_panic| "legacy fixture release worker panicked")??;
+            release.map_err(|_panic| "the thread that lets the helper exit panicked")??;
             assert!(
                 matches!(result, Err(TransportError::BluetoothHelper { .. })),
-                "late legacy helper was retry-eligible: {result:?}"
+                "a helper that exited after the deadline counts as an absent device: {result:?}"
             );
             Ok(())
         }

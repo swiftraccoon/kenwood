@@ -45,8 +45,7 @@
 static const uint8_t kReadyMagic[] = "KENWBT-READY-v2!";
 static const uint8_t kOpenFailureMagic[] = "KENWBT-ERROR-v1!";
 
-// The selected identifier matched more than one paired device name. Keep
-// this distinct from 71, whose process-local open race is retried once.
+// Several paired devices have the requested name. 71 means that none has it.
 #define BT_HELPER_EXIT_AMBIGUOUS_DEVICE_NAME 87
 #define BT_HELPER_EXIT_TOO_MANY_PAIRED_DEVICES 88
 #define BT_HELPER_EXIT_CLOSE_UNCONFIRMED 89
@@ -303,10 +302,10 @@ static int start_parent_liveness_watchdog(int fd) {
     pthread_mutex_lock(&g_context_mutex);
     if (_ctx) {
         if (_ctx->output_fd >= 0) {
-            // stdout deliberately remains blocking. If the parent stops
-            // draining, only this disposable helper can stall; close/timeout
-            // SIGKILLs it. Dropping or partially forwarding bytes here would
-            // corrupt the CAT/MCP stream while pretending the link was healthy.
+            // stdout stays blocking. If the parent stops reading, only this
+            // helper can stall, and the close or a timeout of the parent
+            // SIGKILLs it. Dropping bytes here, or forwarding only some of
+            // them, would corrupt the stream unnoticed.
             if (write_all(_ctx->output_fd, data, length) != 0) {
                 _ctx->state = -1;
             }
@@ -444,8 +443,8 @@ static IOReturn begin_rfcomm_channel(id device, RfcommContext *ctx,
     // The imported Objective-C out parameter is autoreleasing. ARC performs
     // writeback into the strong local; the context then retains that object.
     // A bridge to CF does not create a separately owned reference to consume.
-    // Do not add CFBridgingRelease/CFRelease based on the legacy retained-out
-    // prose: an additional release can invalidate a pending autorelease entry.
+    // Do not add CFBridgingRelease/CFRelease: one more release can invalidate
+    // a pending autorelease entry.
     ctx->channel = channel;
     return result;
 }
@@ -590,9 +589,8 @@ static int device_identifier_is_exact_address(const char *identifier) {
     return 1;
 }
 
-// Shared by production selection and the Rust regression test. An address is
-// identity-bearing even when another paired device was given that exact text
-// as its display name, so it must never enter the name-matching path.
+// Also called by a Rust test. An address names one device, even when another
+// paired device has that text as its name, so it is never compared with names.
 int bt_device_identifier_matches_display_name(const char *identifier,
                                                const char *display_name) {
     if (!identifier || !display_name ||
@@ -684,9 +682,9 @@ static RfcommContext *open_selected_device(IOBluetoothDevice *device,
 
         // A connected baseband is valid and may be shared by other Bluetooth
         // profiles. Never tear it down as an RFCOMM cleanup step.
-        // Fixed-channel callers retain the established nil-target baseband
-        // wakeup. SerialPort callers instead require successful completion of
-        // this helper's fresh SDP query before using any service record.
+        // With a fixed channel, the SDP query has no target and only wakes the
+        // baseband. For the Serial Port service, the callback of this query
+        // must report success before any service record is used.
         // Startup processing, both branches and RFCOMM opening share one
         // native deadline.
         SdpQueryDelegate *sdp = resolve_serial_port ? [[SdpQueryDelegate alloc] init] : nil;
@@ -916,10 +914,8 @@ static int write_paired_device_record(IOBluetoothDevice *device) {
     return 0;
 }
 
-// Production helper control modes use the same early constructor as the raw
-// radio stream. Enumeration returns every bounded paired device using only its
-// exact address and display name. Radio identity is established later, after
-// the user or same-radio recovery policy chooses an exact address.
+// The mode "paired" writes the address and the name of every paired device. It
+// does not find out what a device is: the caller chooses one by its address.
 static int run_control_helper(const char *mode) {
     if (write_all(STDOUT_FILENO, kReadyMagic, sizeof(kReadyMagic) - 1) != 0) {
         return 79;

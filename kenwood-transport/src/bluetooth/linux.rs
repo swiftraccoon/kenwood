@@ -1,4 +1,4 @@
-//! Direct Linux Bluetooth Classic streams.
+//! Bluetooth connections on Linux.
 
 use std::io;
 use std::time::Duration;
@@ -10,26 +10,29 @@ use super::socket::{closed, write_frame};
 use super::{BluetoothAddress, RfcommChannel};
 use crate::{Transport, TransportError};
 
-/// A Linux RFCOMM socket pinned to one address and channel.
+/// A Bluetooth connection on Linux, to one channel of one device.
 ///
-/// Opening and reopening each make one 20-second attempt using the system's
-/// adapter and pairing policy. This deadline includes waiting for the kernel
-/// to report an active RFCOMM connection. Closing drops the socket without
-/// disconnecting other profiles. Reads are cancellation-safe. A successful write means the
-/// socket accepted every byte. Failure or cancellation during a write retires
-/// the socket because a prefix might have been accepted. The caller sets I/O
-/// deadlines. An immediate reopen can return
-/// [`TransportError::RfcommConnect`] with [`io::ErrorKind::ResourceBusy`].
+/// It uses a socket of the kernel, so no `/dev/rfcomm0` is needed. Pair the
+/// device first. You must know the channel, because this type does not ask the
+/// device for its services.
+///
+/// A finished write means that the socket has taken all bytes. A write that
+/// fails or is dropped closes the socket, because the device can have a part of
+/// the command. Reads wait without a deadline.
+///
+/// [`close`](Transport::close) drops the socket. Other connections to the
+/// device, such as sound, stay open. [`reopen`](Transport::reopen) connects to
+/// the same address and channel.
 ///
 /// ```no_run
+/// use kenwood_transport::Transport;
 /// use kenwood_transport::bluetooth::{RfcommChannel, RfcommTransport};
-/// use kenwood_transport::{Transport, TransportError};
 ///
-/// # async fn example() -> Result<(), TransportError> {
-/// let mut link = RfcommTransport::connect(
-///     "00:11:22:33:44:55".parse()?, RfcommChannel::new(2)?,
-/// ).await?;
-/// link.close().await?;
+/// # async fn example() -> Result<(), kenwood_transport::TransportError> {
+/// let address = "00:11:22:33:44:55".parse()?;
+/// let mut device = RfcommTransport::connect(address, RfcommChannel::new(2)?).await?;
+/// device.write(b"PING\r").await?;
+/// device.close().await?;
 /// # Ok(())
 /// # }
 /// ```
@@ -41,15 +44,20 @@ pub struct RfcommTransport {
 }
 
 impl RfcommTransport {
-    /// Connect directly without discovery. Cancellation drops the pending socket.
+    /// Connect to a channel of a device.
+    ///
+    /// This is one attempt of up to 20 seconds. Dropping the future ends it.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::RfcommConnect`] on timeout or socket failure.
+    /// Returns [`TransportError::RfcommConnect`] with the error of the socket.
+    /// [`io::ErrorKind::TimedOut`] means that the 20 seconds have passed. Shortly
+    /// after a connection was closed, a new one can fail with
+    /// [`io::ErrorKind::ResourceBusy`]: wait a moment and try again.
     ///
     /// # Panics
     ///
-    /// Requires a Tokio runtime with I/O and time enabled.
+    /// Panics outside a Tokio runtime with I/O and time.
     pub async fn connect(
         address: BluetoothAddress,
         channel: RfcommChannel,
@@ -63,7 +71,7 @@ impl RfcommTransport {
         Ok(link)
     }
 
-    /// Address retained across closes and reconnects.
+    /// Return the address of the device.
     #[must_use]
     pub const fn address(&self) -> &BluetoothAddress {
         &self.address
@@ -123,8 +131,10 @@ impl Transport for RfcommTransport {
     }
 }
 
-// A writable socket can already report the requested peer while
-// RFCOMM_CONNINFO still returns ENOTCONN. Keep the stream private until ready.
+/// Ask every 10 ms whether the kernel has the connection.
+///
+/// A socket can be writable and name its peer while `RFCOMM_CONNINFO` still
+/// returns `ENOTCONN`.
 async fn wait_for_connection(mut check: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     loop {
         match check() {

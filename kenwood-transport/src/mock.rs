@@ -1,10 +1,4 @@
-//! FIFO byte-exchange fixtures for testing without hardware or a native helper.
-//!
-//! [`MockTransport`] is available with every feature configuration. Use
-//! [`MockTransport::expect`] for exact writes, partial or delayed read scripts
-//! for framing/deadline tests, and [`MockTransport::expect_reopen`] for
-//! caller-owned recovery policy. The mock models no descriptor lifecycle:
-//! close and reopen change only the script.
+//! A connection without a device, for tests.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -15,40 +9,52 @@ use crate::error::TransportError;
 
 use super::Transport;
 
-/// A scripted outcome for a single [`MockTransport::read`] call.
+/// What one [`MockTransport::read`] does.
 #[derive(Debug, Clone)]
 enum MockRead {
-    /// Deliver these bytes.
+    /// Return these bytes.
     Data(Vec<u8>),
-    /// Wait for the given duration, then deliver these bytes.
-    /// Models a response with real wire latency (needed when the
-    /// consumer correlates a response to a write it must make first).
+    /// Return these bytes after a time.
     Delayed { bytes: Vec<u8>, delay: Duration },
-    /// Return `Ok(0)`: transport EOF (device unplugged / port closed).
+    /// Return `Ok(0)`, the end of the connection.
     Eof,
-    /// Never resolve: a wedged link. Pair with a timeout in the test.
+    /// Wait forever.
     Hang,
 }
 
-/// Scripted writes, read outcomes, and reopen results without hardware.
+/// A connection that follows a script, for tests without a device.
 ///
-/// Each write is checked as one complete FIFO expectation unless
-/// [`Self::expect_any_write`] enables unscripted writes. A mismatched write
-/// returns an error and consumes the mismatched expectation; always check the
-/// write result rather than relying only on [`Self::assert_complete`]. Small
-/// read buffers preserve the response tail for subsequent reads.
+/// Each step names the bytes of the next write and what the device answers. A
+/// write of other bytes returns an error and uses up its step, so check the
+/// result of every write. Reads return the answers, in parts if the buffer is
+/// small.
 ///
-/// With no queued response, reads return [`std::io::ErrorKind::WouldBlock`]
-/// unless [`Self::pend_when_empty`] requests a pending future. Empty-buffer
-/// reads still follow the script.
-/// A scripted hang has no intrinsic deadline. Use caller-owned timeouts for
-/// hangs and delayed data, while preserving the read cancellation contract.
+/// With nothing to read, a read returns [`std::io::ErrorKind::WouldBlock`].
+/// After [`pend_when_empty`](Self::pend_when_empty) it waits forever, like a
+/// quiet line.
 ///
-/// Close clears queued read outcomes and succeeds, but retains future expected
-/// exchanges and reopen results. It does not track a closed/open descriptor
-/// state: later writes need no preceding reopen. Reopen consumes its separate
-/// result script and otherwise succeeds.
-/// The [crate example](crate#script-an-exchange) shows an exact exchange.
+/// Closing drops the answers that were not read and keeps the remaining steps,
+/// for code that connects again. The mock does not check whether it is open.
+///
+/// ```
+/// use std::time::Duration;
+/// use kenwood_transport::{MockTransport, Transport};
+///
+/// #[tokio::main]
+/// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+///     let mut device = MockTransport::new();
+///     device.expect_partial_then_hang(b"PING\r", b"PO");
+///
+///     device.write(b"PING\r").await?;
+///     let mut buffer = [0; 64];
+///     assert_eq!(device.read(&mut buffer).await?, 2);
+///     let rest = device.read(&mut buffer);
+///     assert!(tokio::time::timeout(Duration::from_millis(10), rest).await.is_err());
+///
+///     device.assert_complete();
+///     Ok(())
+/// }
+/// ```
 #[derive(Debug)]
 pub struct MockTransport {
     exchanges: VecDeque<(Vec<u8>, Vec<MockRead>)>,
@@ -56,18 +62,15 @@ pub struct MockTransport {
     writes: Vec<Vec<u8>>,
     accept_any_write: bool,
     pend_when_empty: bool,
-    /// When the front `Delayed` entry started waiting. Persists
-    /// across cancelled read futures so the delay makes progress even
-    /// if the consumer keeps cancelling reads (e.g. a biased select
-    /// with a busy write branch).
+    /// When the delay of the first entry began. It outlives a dropped read, so that
+    /// the time passes even for a reader that keeps dropping its reads.
     delay_started: Option<tokio::time::Instant>,
-    /// Scripted outcomes for [`Transport::reopen`] calls, consumed
-    /// FIFO. An empty queue means reopen succeeds.
+    /// Results of the next [`Transport::reopen`] calls. Without one, it succeeds.
     reopen_script: VecDeque<Result<(), TransportError>>,
 }
 
 impl MockTransport {
-    /// Create a new empty mock transport with no expected exchanges.
+    /// Create a mock without a script.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -81,21 +84,15 @@ impl MockTransport {
         }
     }
 
-    /// Queue the outcome of the next [`Transport::reopen`] call.
-    ///
-    /// Outcomes are consumed FIFO; when the queue is empty, `reopen`
-    /// succeeds. Lets tests model reopen-fails-then-succeeds flows.
+    /// Add the result of the next [`Transport::reopen`]. Without one, it succeeds.
     pub fn expect_reopen(&mut self, outcome: Result<(), TransportError>) {
         self.reopen_script.push_back(outcome);
     }
 
-    /// Queue an expected command/response exchange.
+    /// Expect the write of `command` and answer it with `response`.
     ///
-    /// When `write()` is called with `command`, the corresponding `response`
-    /// is queued for subsequent `read()` calls, split when the caller's buffer
-    /// is smaller than the response. An empty `response` means
-    /// "expect the write, queue nothing" (use [`Self::expect_eof`] to
-    /// model a disconnect instead).
+    /// An empty `response` is no answer. To end the connection instead, use
+    /// [`expect_eof`](Self::expect_eof).
     pub fn expect<'input>(
         &mut self,
         command: impl Into<Cow<'input, [u8]>>,
@@ -111,12 +108,10 @@ impl MockTransport {
             .push_back((command.into().into_owned(), reads));
     }
 
-    /// Queue an expected command followed by several read chunks,
-    /// delivered at most one chunk per `read()` call. A small caller buffer
-    /// splits a chunk across reads without dropping its suffix.
+    /// Expect the write of `command` and answer it in several pieces, at most one
+    /// for each read.
     ///
-    /// Models unsolicited traffic arriving on the stream before the expected
-    /// response. The iterator transfers each chunk's allocation into the script.
+    /// This can be an answer that arrives in parts, or other traffic before it.
     pub fn expect_reads<'input, B: Into<Cow<'input, [u8]>>>(
         &mut self,
         command: B,
@@ -127,24 +122,20 @@ impl MockTransport {
             .push_back((command.into().into_owned(), reads));
     }
 
-    /// Queue an expected command whose next `read()` reports EOF
-    /// (`Ok(0)`), i.e. the device disappeared mid-command.
+    /// Expect the write of `command` and end the connection: the next read returns
+    /// `Ok(0)`.
     pub fn expect_eof<'input, B: Into<Cow<'input, [u8]>>>(&mut self, command: B) {
         self.exchanges
             .push_back((command.into().into_owned(), vec![MockRead::Eof]));
     }
 
-    /// Queue an expected command whose `read()` never resolves, i.e. a
-    /// wedged link. The caller's timeout machinery must fire.
+    /// Expect the write of `command` and never answer. The next read waits forever.
     pub fn expect_hang<'input, B: Into<Cow<'input, [u8]>>>(&mut self, command: B) {
         self.exchanges
             .push_back((command.into().into_owned(), vec![MockRead::Hang]));
     }
 
-    /// Queue an expected command whose response begins with `partial` and
-    /// then never completes.
-    ///
-    /// Models a truncated frame on a live but wedged transport.
+    /// Expect the write of `command`, answer with `partial` and then stay silent.
     pub fn expect_partial_then_hang<'input>(
         &mut self,
         command: impl Into<Cow<'input, [u8]>>,
@@ -156,11 +147,11 @@ impl MockTransport {
         ));
     }
 
-    /// Queue an expected command whose response begins, wedges, and then
-    /// leaves `late` bytes queued after the blocked read is cancelled.
+    /// Expect the write of `command`, answer with `partial` and stay silent until
+    /// the waiting read is dropped. The read after that returns `late`.
     ///
-    /// Models a truncated exchange whose delayed tail can be mistaken for a
-    /// later command's response.
+    /// This is an answer that arrives after its deadline, where a program can take
+    /// the rest for the answer to its next command.
     pub fn expect_partial_then_hang_with_late<'input>(
         &mut self,
         command: impl Into<Cow<'input, [u8]>>,
@@ -177,24 +168,25 @@ impl MockTransport {
         ));
     }
 
-    /// Load expected exchanges from a fixture file.
+    /// Load a script from a text file.
     ///
-    /// The file format uses `> ` prefixed lines for commands and `< ` prefixed
-    /// lines for responses. Literal `\r` sequences are converted to `0x0D`.
-    /// Text is otherwise retained as UTF-8; no other escape sequence is decoded.
+    /// A line that begins with `> ` is a command, and the next line that begins
+    /// with `< ` is its answer. `\r` stands for a carriage return. There is no
+    /// other escape sequence.
     ///
-    /// Parsing is deliberately lenient, not fixture validation. Unrecognized
-    /// lines and responses without a pending command are ignored. A new
-    /// command replaces an unmatched earlier command, and an unmatched final
-    /// command is discarded. Only the first response consumes each pending
-    /// command. Consequently malformed or empty input can produce an empty
-    /// script that passes [`Self::assert_complete`]. Tests must establish their
-    /// expected writes and response contents independently.
+    /// ```text
+    /// > PING\r
+    /// < PONG\r
+    /// ```
+    ///
+    /// Other lines are ignored, and so are a command without an answer and a second
+    /// answer. A file with a mistake can thus give an empty script, for which
+    /// [`assert_complete`](Self::assert_complete) succeeds. Compare
+    /// [`writes`](Self::writes) with what you expect.
     ///
     /// # Errors
     ///
-    /// Returns an error if the file cannot be read as UTF-8. Malformed fixture
-    /// records do not return an error.
+    /// Returns an error if the file cannot be read or is not UTF-8.
     pub fn from_fixture(path: impl AsRef<Path>) -> Result<Self, std::io::Error> {
         let content = std::fs::read_to_string(path)?;
         let mut mock = Self::new();
@@ -215,20 +207,17 @@ impl MockTransport {
         Ok(mock)
     }
 
-    /// Queue data to be returned by a subsequent `read()` without
-    /// requiring a preceding `write()`.
-    ///
-    /// Useful for unsolicited incoming data and stale late responses.
-    /// Multiple calls queue multiple chunks in call order. A small read buffer
-    /// splits a chunk across calls while retaining its suffix.
+    /// Add bytes to read that no command asked for.
     pub fn queue_read<'input, B: Into<Cow<'input, [u8]>>>(&mut self, data: B) {
         self.pending
             .push_back(MockRead::Data(data.into().into_owned()));
     }
 
-    /// Queue data delivered by a subsequent `read()` only after the
-    /// given delay. Models wire latency so the consumer can perform
-    /// the write this data responds to before it arrives.
+    /// Add bytes to read that arrive after `delay`. The time begins with the first
+    /// read that waits for them.
+    ///
+    /// If the clock cannot represent the end of the delay, that read returns
+    /// [`std::io::ErrorKind::InvalidInput`].
     pub fn queue_read_delayed<'input, B: Into<Cow<'input, [u8]>>>(
         &mut self,
         data: B,
@@ -240,46 +229,38 @@ impl MockTransport {
         });
     }
 
-    /// Accept otherwise-unscripted subsequent `write()` calls without
-    /// validation.
+    /// Accept writes that are not in the script. They get no answer.
     ///
-    /// A write that exactly matches the next scripted exchange still consumes
-    /// that exchange and queues its response. Any other write succeeds without
-    /// consuming the script or queuing data. This permits tests to ignore a
-    /// variable number of write-only frames while retaining a later exact
-    /// request/response boundary.
+    /// A write that is the next step of the script still counts as this step.
     pub const fn expect_any_write(&mut self) {
         self.accept_any_write = true;
     }
 
-    /// Make `read()` pend forever (like an idle serial port) instead
-    /// of failing with `WouldBlock` when no scripted read is queued.
+    /// Let a read with nothing to return wait forever, instead of returning
+    /// [`std::io::ErrorKind::WouldBlock`].
     ///
-    /// Required for consumers with an always-reading pump task such as
-    /// [`crate::StreamAdapter`] that treats a read error as a dead transport.
-    /// The whole read script must be queued up front, so use
-    /// [`Self::queue_read_delayed`] to sequence responses after the
-    /// writes they answer.
+    /// A [`StreamAdapter`](crate::StreamAdapter) needs this, because it reads all
+    /// the time and ends at an error. Once it owns the mock, nothing can be added
+    /// to the script.
     pub const fn pend_when_empty(&mut self) {
         self.pend_when_empty = true;
     }
 
-    /// Every write presented to this transport, in wire order.
+    /// Return all bytes that were written, one entry for each write, also those
+    /// that the script did not expect.
     #[must_use]
     pub fn writes(&self) -> &[Vec<u8>] {
         &self.writes
     }
 
-    /// Panic if any expected write exchanges remain unconsumed.
+    /// Check that every expected write came.
     ///
-    /// This checks only the FIFO of expected writes. It does not check unread
-    /// response bytes, prior write errors, close calls, or the separate reopen
-    /// script. Assert response contents and operation results explicitly, and
-    /// use [`Self::assert_reopen_script_complete`] when scripting reopen.
+    /// This says nothing about answers that were not read, writes that failed, or
+    /// [`assert_reopen_script_complete`](Self::assert_reopen_script_complete).
     ///
     /// # Panics
     ///
-    /// Panics if there are remaining exchanges that were not exercised.
+    /// Panics if a step of the script is left.
     pub fn assert_complete(&self) {
         assert!(
             self.exchanges.is_empty(),
@@ -288,11 +269,11 @@ impl MockTransport {
         );
     }
 
-    /// Panic if any scripted reopen outcomes remain unconsumed.
+    /// Check that every result of [`expect_reopen`](Self::expect_reopen) was used.
     ///
     /// # Panics
     ///
-    /// Panics when the code under test did not perform every expected reopen.
+    /// Panics if one is left.
     pub fn assert_reopen_script_complete(&self) {
         assert!(
             self.reopen_script.is_empty(),
@@ -301,8 +282,7 @@ impl MockTransport {
         );
     }
 
-    /// Copy one transport-sized prefix and preserve the unread suffix for the
-    /// next read, matching stream-oriented serial and RFCOMM transports.
+    /// Copy as much of `data` as fits, and keep the rest for the next read.
     fn deliver_data(&mut self, data: &[u8], buf: &mut [u8]) -> Result<usize, TransportError> {
         let len = data.len().min(buf.len());
         let source = data.get(..len).ok_or_else(|| {
@@ -325,7 +305,7 @@ impl MockTransport {
         Ok(len)
     }
 
-    /// Apply one mock write and enqueue its scripted responses.
+    /// Take one write and add the answer of its step.
     fn write_exchange(&mut self, data: &[u8]) -> Result<(), TransportError> {
         tracing::debug!(bytes = data.len(), "mock: write");
         self.writes.push(data.to_vec());
@@ -381,17 +361,11 @@ impl Transport for MockTransport {
 
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
         if self.pending.is_empty() && self.pend_when_empty {
-            // Nothing can enqueue more data once the consumer owns
-            // this transport, so pend like an idle line until the test
-            // tears the task down.
             tracing::debug!("mock: read pending forever (script exhausted)");
             std::future::pending::<()>().await;
         }
-        // Cancellation safety: consumers may drop this read future
-        // mid-await (e.g. a select! with a busy write branch). Sleep
-        // for a Delayed entry BEFORE popping it, and measure the
-        // delay from its first attempt so cancelled reads still make
-        // progress toward delivery.
+        // The entry stays in the queue during the delay, so that it is not lost when
+        // this read is dropped.
         if let Some(MockRead::Delayed { delay, .. }) = self.pending.front() {
             let delay = *delay;
             let started = *self
@@ -410,7 +384,7 @@ impl Transport for MockTransport {
                 tracing::debug!(bytes = len, "mock: delayed read");
                 return Ok(len);
             }
-            // Unreachable: front was Delayed and nothing else pops.
+            // Not reached: the first entry is still the delayed one.
             return Ok(0);
         }
 
@@ -428,7 +402,7 @@ impl Transport for MockTransport {
                 Ok(len)
             }
             MockRead::Delayed { .. } => {
-                // Handled above via the peek path; unreachable here.
+                // Not reached: handled above.
                 Ok(0)
             }
             MockRead::Eof => {
@@ -445,9 +419,7 @@ impl Transport for MockTransport {
     fn close(&mut self) -> impl Future<Output = Result<(), TransportError>> {
         std::future::poll_fn(move |_| {
             tracing::debug!("mock: closing transport");
-            // In-flight response bytes die with the connection, but
-            // scripted future exchanges survive: they model traffic the
-            // test expects after a reopen (reconnect flows close first).
+            // The steps stay, for a test that connects again.
             self.pending.clear();
             self.delay_started = None;
             std::task::Poll::Ready(Ok(()))
