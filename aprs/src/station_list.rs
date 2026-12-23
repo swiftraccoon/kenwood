@@ -1,6 +1,4 @@
-//! Bounded heard-station tracking with immutable entries and caller-supplied time.
-//!
-//! See the [station storage example](crate#beacon-scheduling-and-station-storage).
+//! The stations that were heard, and what they last reported.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, hash_map};
@@ -8,26 +6,24 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use ax25_codec::{Ax25Address, DigipeaterPath};
+use checked_newtype::{checked_value_traits, finite_float_traits, forward_formats};
+use nmea_codec::Position;
 
 use crate::packet::AprsData;
 use crate::position::AprsPosition;
-use crate::units::{Latitude, Longitude};
 use crate::weather::{AprsPositionlessWeatherReport, AprsWeather};
 
-/// Spherical distance model's mean Earth radius in kilometres.
-const EARTH_RADIUS_KM: f64 = 6_371.0;
-
-/// Invalid station-query radius, rejected before traversal or allocation.
+/// What is wrong with a [`StationRadius`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StationRadiusError {
-    /// Radius is NaN or infinite.
+    /// It is infinite or no number.
     NonFinite {
-        /// Rejected kilometres.
+        /// The value.
         kilometers: f64,
     },
-    /// Radius is below zero.
+    /// It is negative.
     Negative {
-        /// Rejected kilometres.
+        /// The value.
         kilometers: f64,
     },
 }
@@ -37,27 +33,27 @@ impl std::fmt::Display for StationRadiusError {
         match self {
             Self::NonFinite { kilometers } => write!(
                 formatter,
-                "station radius must be finite; received {kilometers} kilometres"
+                "station radius must be finite; received {kilometers} kilometers"
             ),
             Self::Negative { kilometers } => write!(
                 formatter,
-                "station radius must be nonnegative; received {kilometers} kilometres"
+                "station radius must be nonnegative; received {kilometers} kilometers"
             ),
         }
     }
 }
 impl std::error::Error for StationRadiusError {}
 
-/// A finite, nonnegative station-query radius in kilometres.
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+/// A distance in kilometers for [`StationList::nearby`].
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StationRadius(f64);
 impl StationRadius {
-    /// Validate a radius, accepting zero and every finite nonnegative value.
+    /// Make a radius of kilometers.
     ///
     /// # Errors
     ///
-    /// Returns [`StationRadiusError::NonFinite`] for NaN/infinity or
-    /// [`StationRadiusError::Negative`] for a negative value.
+    /// Returns [`StationRadiusError`] for a number that is negative or infinite,
+    /// and for NaN.
     pub fn new(kilometers: f64) -> Result<Self, StationRadiusError> {
         if !kilometers.is_finite() {
             return Err(StationRadiusError::NonFinite { kilometers });
@@ -67,41 +63,37 @@ impl StationRadius {
         }
         Ok(Self(kilometers))
     }
-    /// Return the checked radius in kilometres.
+    /// Return the radius in kilometers.
     #[must_use]
     pub const fn kilometers(self) -> f64 {
         self.0
     }
 }
-impl TryFrom<f64> for StationRadius {
-    type Error = StationRadiusError;
-    fn try_from(value: f64) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-impl From<StationRadius> for f64 {
-    fn from(value: StationRadius) -> Self {
-        value.0
-    }
-}
 
-impl std::fmt::Display for StationRadius {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, formatter)
-    }
-}
-impl std::fmt::LowerExp for StationRadius {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::LowerExp::fmt(&self.0, formatter)
-    }
-}
-impl std::fmt::UpperExp for StationRadius {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::UpperExp::fmt(&self.0, formatter)
-    }
-}
+checked_value_traits!(StationRadius, f64, kilometers, StationRadiusError);
+finite_float_traits!(StationRadius, kilometers);
+forward_formats!(StationRadius, kilometers: Display, LowerExp, UpperExp);
 
-/// A bounded map of stations, keyed by complete callsign and SSID.
+/// The stations that were heard, up to a number of them and an age. Each SSID
+/// of a callsign is a station of its own.
+///
+/// ```
+/// use aprs::{AprsData, StationList};
+/// use ax25_codec::DigipeaterPath;
+/// use std::num::NonZeroUsize;
+/// use std::time::{Duration, Instant};
+///
+/// let capacity = NonZeroUsize::new(500).ok_or("zero")?;
+/// let mut stations = StationList::new(capacity, Duration::from_hours(1));
+/// let data = AprsData::from_bytes(b">Monitoring")?;
+/// let _station =
+///     stations.update(&"W1AW-3".parse()?, &data, &DigipeaterPath::empty(), Instant::now());
+///
+/// for station in stations.recent() {
+///     println!("{} {}", station.address(), station.last_status().unwrap_or_default());
+/// }
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug)]
 pub struct StationList {
     stations: HashMap<Ax25Address, StationEntry>,
@@ -109,71 +101,79 @@ pub struct StationList {
     max_age: Duration,
 }
 
-/// One station's latest processed data and nonregressing heard timestamp.
-///
-/// Instances come from [`StationList`]. Immutable access keeps their address
-/// consistent with the map key. A cloned entry is an independent snapshot.
+/// What a station last reported, and when and how often it was heard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StationEntry {
     address: Ax25Address,
     last_heard: Instant,
-    position: Option<AprsPosition>,
+    last_position_report: Option<AprsPosition>,
     last_status: Option<String>,
     last_weather: Option<AprsWeather>,
-    last_positionless_weather: Option<AprsPositionlessWeatherReport>,
+    /// Few stations send one, and it is large.
+    last_positionless_weather: Option<Box<AprsPositionlessWeatherReport>>,
     packet_count: u32,
     last_path: DigipeaterPath,
 }
 
 impl StationEntry {
-    /// Borrow the complete station identity, including its SSID.
+    /// Return the address of the station.
     #[must_use]
     pub const fn address(&self) -> &Ax25Address {
         &self.address
     }
-    /// Return the greatest supplied heard timestamp for this station.
+    /// Return when the station was last heard.
     #[must_use]
     pub const fn last_heard(&self) -> Instant {
         self.last_heard
     }
-    /// Borrow the latest station position; object/item positions remain separate.
+    /// Return the last position of the station.
     #[must_use]
-    pub const fn position(&self) -> Option<&AprsPosition> {
-        self.position.as_ref()
+    pub fn position(&self) -> Option<Position> {
+        self.last_position_report
+            .as_ref()
+            .map(AprsPosition::position)
     }
-    /// Borrow the latest station status text.
+    /// Return the last position report of the station about itself, not one of an
+    /// object or item.
+    #[must_use]
+    pub const fn last_position_report(&self) -> Option<&AprsPosition> {
+        self.last_position_report.as_ref()
+    }
+    /// Return the text of the last status.
     #[must_use]
     pub fn last_status(&self) -> Option<&str> {
         self.last_status.as_deref()
     }
-    /// Borrow the latest embedded or standalone weather observation.
+    /// Return the last weather, from a report with or without a position.
     #[must_use]
     pub const fn last_weather(&self) -> Option<&AprsWeather> {
         self.last_weather.as_ref()
     }
-    /// Borrow the latest standalone report, retaining its timestamp and comment.
+    /// Return the last weather report without a position.
     #[must_use]
-    pub const fn last_positionless_weather(&self) -> Option<&AprsPositionlessWeatherReport> {
-        self.last_positionless_weather.as_ref()
+    pub fn last_positionless_weather(&self) -> Option<&AprsPositionlessWeatherReport> {
+        self.last_positionless_weather.as_deref()
     }
-    /// Return the packet counter, saturating at `u32::MAX`.
+    /// Return how many packets of the station were heard. The count stops at
+    /// `u32::MAX`.
     #[must_use]
     pub const fn packet_count(&self) -> u32 {
         self.packet_count
     }
-    /// Borrow the last complete validated digipeater path.
+    /// Return the path of the last packet.
     #[must_use]
     pub const fn last_path(&self) -> &DigipeaterPath {
         &self.last_path
     }
-    /// Return elapsed age, saturating to zero for a regressing caller clock.
+    /// Return how long ago the station was last heard, or zero if `now` is
+    /// before that.
     #[must_use]
     pub fn age(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.last_heard)
     }
 }
 
-/// Borrowed station entries in unspecified map order, without allocation.
+/// The stations of a [`StationList`] in no particular order.
 #[derive(Debug, Clone)]
 pub struct StationIter<'a>(hash_map::Values<'a, Ax25Address, StationEntry>);
 impl<'a> Iterator for StationIter<'a> {
@@ -200,10 +200,9 @@ impl<'a> IntoIterator for &'a StationList {
 }
 
 impl StationList {
-    /// Create a list with positive capacity and a caller-defined maximum age.
+    /// Make an empty list for at most `max_entries` stations.
     ///
-    /// No clock is read. A zero maximum age expires every entry whose heard
-    /// timestamp is at or before a subsequent purge call; future entries remain.
+    /// [`Self::purge_expired`] removes those that were not heard for `max_age`.
     #[must_use]
     pub fn new(max_entries: NonZeroUsize, max_age: Duration) -> Self {
         Self {
@@ -212,26 +211,28 @@ impl StationList {
             max_age,
         }
     }
-    /// Record a parsed packet and its validated source/path at caller time.
+    /// Record a packet that was heard at `now`, and return its station.
     ///
-    /// The payload/path follow processing order. A regressing clock cannot
-    /// shorten the heard timestamp or expiry interval. Counters saturate.
-    /// A new station beyond capacity evicts the oldest timestamp; ties have
-    /// unspecified order. Retained station records never exceed capacity.
+    /// Positions, status texts and weather are kept. Any other packet only says
+    /// that the station was heard. A new station in a full list takes the place
+    /// of the one that was heard longest ago.
     pub fn update(
         &mut self,
         source: &Ax25Address,
         data: &AprsData,
         path: &DigipeaterPath,
         now: Instant,
-    ) {
+    ) -> &StationEntry {
+        if self.stations.len() >= self.max_entries.get() && !self.stations.contains_key(source) {
+            self.evict_oldest();
+        }
         let entry = self
             .stations
             .entry(source.clone())
             .or_insert_with(|| StationEntry {
                 address: source.clone(),
                 last_heard: now,
-                position: None,
+                last_position_report: None,
                 last_status: None,
                 last_weather: None,
                 last_positionless_weather: None,
@@ -244,74 +245,62 @@ impl StationList {
             entry.last_path.clone_from(path);
         }
         match data {
-            AprsData::Position(position) => {
-                if let Some(weather) = position.weather() {
+            AprsData::Position(report) => {
+                if let Some(weather) = report.weather() {
                     entry.last_weather = Some(weather.clone());
                 }
-                entry.position = Some(position.clone());
+                entry.last_position_report = Some(report.clone());
             }
             AprsData::Status(status) => entry.last_status = Some(status.text().to_owned()),
             AprsData::PositionlessWeather(report) => {
                 entry.last_weather = Some(report.weather().clone());
-                entry.last_positionless_weather = Some(report.clone());
+                entry.last_positionless_weather = Some(Box::new(report.clone()));
             }
-            AprsData::Message(_)
-            | AprsData::Object(_)
-            | AprsData::Item(_)
-            | AprsData::Telemetry(_)
-            | AprsData::Query(_)
-            | AprsData::ThirdParty { .. }
-            | AprsData::Grid(_)
-            | AprsData::RawGps(_)
-            | AprsData::StationCapabilities(_)
-            | AprsData::AgreloDfJr(_)
-            | AprsData::UserDefined { .. }
-            | AprsData::InvalidOrTest(_)
-            | AprsData::RawWeather { .. } => {}
+            // Every other packet says of its station only that it was heard.
+            _ => {}
         }
-        if self.stations.len() > self.max_entries.get() {
-            self.evict_oldest();
-        }
+        entry
     }
-    /// Borrow one complete station identity.
+    /// Return the station with this address.
     #[must_use]
     pub fn get(&self, address: &Ax25Address) -> Option<&StationEntry> {
         self.stations.get(address)
     }
-    /// Borrow entries in unspecified map order, without allocation.
+    /// Return the stations in no particular order.
     #[must_use]
     pub fn iter(&self) -> StationIter<'_> {
         StationIter(self.stations.values())
     }
-    /// Allocate a borrowed-entry view sorted newest first; timestamp ties are unspecified.
+    /// Return the stations, the one that was heard last first.
     #[must_use]
     pub fn recent(&self) -> Vec<&StationEntry> {
         let mut entries: Vec<_> = self.iter().collect();
         entries.sort_by_key(|entry| Reverse(entry.last_heard));
         entries
     }
-    /// Borrow stations within an inclusive spherical radius, without allocating.
-    ///
-    /// Only stations with a position are considered. Coordinates and radius
-    /// are validated before traversal; distances use a 6371 km spherical Earth.
+    /// Return the stations at most `radius` away from `position`, in no
+    /// particular order. A station that has not sent its position is not among
+    /// them.
     pub fn nearby(
         &self,
-        latitude: Latitude,
-        longitude: Longitude,
+        position: Position,
         radius: StationRadius,
     ) -> impl Iterator<Item = &StationEntry> {
         self.iter().filter(move |entry| {
-            entry.position.as_ref().is_some_and(|position| {
-                haversine_km(
-                    latitude.as_degrees(),
-                    longitude.as_degrees(),
-                    position.latitude().as_degrees(),
-                    position.longitude().as_degrees(),
-                ) <= radius.kilometers()
-            })
+            entry
+                .position()
+                .is_some_and(|there| position.distance_km(there) <= radius.kilometers())
         })
     }
-    /// Remove entries at or past maximum age, retaining future timestamps on clock reversal.
+    /// Return when [`Self::purge_expired`] has a station to remove, if no packet
+    /// comes before, or `None` for an empty list.
+    #[must_use]
+    pub fn next_expiry(&self) -> Option<Instant> {
+        self.iter()
+            .filter_map(|entry| entry.last_heard.checked_add(self.max_age))
+            .min()
+    }
+    /// Remove the stations that were not heard for the time in [`Self::new`].
     pub fn purge_expired(&mut self, now: Instant) {
         let max_age = self.max_age;
         self.stations.retain(|_, entry| {
@@ -319,12 +308,12 @@ impl StationList {
                 .is_none_or(|age| age < max_age)
         });
     }
-    /// Return the number of retained entries.
+    /// Return the number of stations.
     #[must_use]
     pub fn len(&self) -> usize {
         self.stations.len()
     }
-    /// Return whether the list has no entries.
+    /// Return whether there are no stations.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.stations.is_empty()
@@ -341,14 +330,6 @@ impl StationList {
     }
 }
 
-fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let d_lat = (lat2 - lat1).to_radians();
-    let d_lon = (lon2 - lon1).to_radians();
-    let a = (lat1.to_radians().cos() * lat2.to_radians().cos())
-        .mul_add((d_lon / 2.0).sin().powi(2), (d_lat / 2.0).sin().powi(2));
-    2.0 * EARTH_RADIUS_KM * a.clamp(0.0, 1.0).sqrt().asin()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,15 +341,18 @@ mod tests {
             age,
         ))
     }
-    fn position(latitude: f64, longitude: f64) -> Result<AprsData, crate::AprsError> {
+    fn position(latitude: f64, longitude: f64) -> Result<AprsData, nmea_codec::CoordinateError> {
         Ok(AprsData::Position(AprsPosition::new(
-            Latitude::new(latitude)?,
-            Longitude::new(longitude)?,
+            Position::new(latitude, longitude)?,
             AprsSymbol::CAR,
         )))
     }
+    /// Record a packet that came without a digipeater.
+    fn hear(stations: &mut StationList, source: &Ax25Address, data: &AprsData, now: Instant) {
+        let _entry = stations.update(source, data, &DigipeaterPath::empty(), now);
+    }
     #[test]
-    fn typed_identity_path_and_immutable_iteration_preserve_state() -> TestResult {
+    fn a_station_is_known_by_its_whole_address_and_has_its_last_path() -> TestResult {
         let mut stations = list(100, Duration::from_secs(60))?;
         assert!(stations.is_empty());
         let first = Ax25Address::new("N0CALL", 1)?;
@@ -376,23 +360,27 @@ mod tests {
         let now = Instant::now();
         let data = position(35.0, -97.0)?;
         let path = DigipeaterPath::new(vec![ax25_codec::RouteEntry::new("WIDE1", 1)?])?;
-        stations.update(&first, &data, &path, now);
-        stations.update(&second, &data, &DigipeaterPath::empty(), now);
-        stations.update(&first, &data, &path, now);
-        let entry = stations.get(&first).ok_or("first SSID")?;
+        hear(&mut stations, &first, &data, now);
+        hear(&mut stations, &second, &data, now);
+        let entry = stations.update(&first, &data, &path, now);
         assert_eq!(entry.address(), &first);
         assert_eq!(entry.packet_count(), 2);
         assert_eq!(entry.last_path(), &path);
-        assert!(entry.position().is_some());
+        assert_eq!(
+            entry.position(),
+            Some(Position::new(35.0, -97.0)?),
+            "position of the last report"
+        );
         assert_eq!(
             entry.age(now + Duration::from_secs(10)),
             Duration::from_secs(10)
         );
-        let empty = DigipeaterPath::empty();
-        stations.update(&first, &data, &empty, now);
+        hear(&mut stations, &first, &data, now);
+        let entry = stations.get(&first).ok_or("first SSID")?;
         assert_eq!(
-            stations.get(&first).ok_or("retained first")?.last_path(),
-            &empty
+            entry.last_path(),
+            &DigipeaterPath::empty(),
+            "path of the last packet"
         );
         assert_eq!(stations.iter().len(), 2);
         assert_eq!((&stations).into_iter().count(), 2);
@@ -411,101 +399,131 @@ mod tests {
         let mut stations = list(10, Duration::from_secs(60))?;
         let source = Ax25Address::new("W1AW", 0)?;
         let now = Instant::now();
-        let empty = DigipeaterPath::empty();
-        stations.update(&source, &position(35.0, -97.0)?, &empty, now);
-        stations.update(&source, &AprsData::from_bytes(b">Sunny")?, &empty, now);
-        stations.update(
-            &source,
-            &AprsData::from_bytes(b"_10092345c180s010g...t072h55")?,
-            &empty,
-            now,
-        );
-        stations.update(
-            &source,
-            &AprsData::from_bytes(b":W1AW     :Hello")?,
-            &empty,
-            now,
-        );
+        hear(&mut stations, &source, &position(35.0, -97.0)?, now);
+        for information in [
+            b">Sunny".as_slice(),
+            b"_10092345c180s010g...t072h55",
+            b":W1AW     :Hello",
+        ] {
+            hear(
+                &mut stations,
+                &source,
+                &AprsData::from_bytes(information)?,
+                now,
+            );
+        }
         let entry = stations.get(&source).ok_or("station")?;
-        assert_eq!(entry.last_status(), Some("Sunny"));
-        assert!(entry.last_weather().is_some());
-        assert!(entry.last_positionless_weather().is_some());
-        assert!(entry.position().is_some());
-        assert_eq!(entry.packet_count(), 4);
+        assert_eq!(entry.last_status(), Some("Sunny"), "the status is kept");
+        assert!(entry.last_weather().is_some(), "the weather is kept");
+        assert!(
+            entry.last_positionless_weather().is_some(),
+            "the report of the weather is kept"
+        );
+        assert_eq!(
+            entry.position(),
+            Some(Position::new(35.0, -97.0)?),
+            "the position stays"
+        );
+        assert_eq!(
+            entry.last_position_report().map(AprsPosition::symbol),
+            Some(AprsSymbol::CAR),
+            "the report of the position stays"
+        );
+        assert_eq!(entry.packet_count(), 4, "every packet counts");
         Ok(())
     }
     #[test]
-    fn capacity_recent_order_and_expiry_use_nonregressing_time() -> TestResult {
+    fn a_new_station_takes_the_place_of_the_one_heard_longest_ago() -> TestResult {
         let mut stations = list(2, Duration::from_secs(60))?;
         let base = Instant::now();
-        let empty = DigipeaterPath::empty();
         let first = Ax25Address::new("FIRST", 0)?;
         let second = Ax25Address::new("SECOND", 0)?;
         let third = Ax25Address::new("THIRD", 0)?;
         let data = position(35.0, -97.0)?;
-        stations.update(&first, &data, &empty, base);
-        stations.update(&second, &data, &empty, base + Duration::from_secs(10));
-        stations.update(&third, &data, &empty, base + Duration::from_secs(20));
-        assert!(stations.get(&first).is_none());
-        assert_eq!(stations.len(), 2);
-        assert_eq!(
-            stations.recent().first().ok_or("recent station")?.address(),
-            &third
+        hear(&mut stations, &first, &data, base);
+        hear(
+            &mut stations,
+            &second,
+            &data,
+            base + Duration::from_secs(10),
         );
-        stations.update(&second, &data, &empty, base);
+        hear(&mut stations, &third, &data, base + Duration::from_secs(20));
+        let recent: Vec<_> = stations.recent().iter().map(|e| e.address()).collect();
+        assert_eq!(recent, [&third, &second], "the first station had to go");
+
+        // A known station keeps its place and the later time.
+        hear(&mut stations, &second, &data, base);
+        let entry = stations.get(&second).ok_or("second station")?;
         assert_eq!(
-            stations.get(&second).ok_or("second station")?.last_heard(),
-            base + Duration::from_secs(10)
+            entry.last_heard(),
+            base + Duration::from_secs(10),
+            "the later time stays"
         );
-        stations.purge_expired(base);
-        assert_eq!(stations.len(), 2);
-        stations.purge_expired(base + Duration::from_secs(69));
-        assert!(stations.get(&second).is_some());
-        stations.purge_expired(base + Duration::from_secs(70));
-        assert!(stations.get(&second).is_none());
-        assert_eq!(stations.len(), 1);
-        stations.purge_expired(base + Duration::from_secs(80));
-        assert!(stations.is_empty());
-        let mut immediate = list(1, Duration::ZERO)?;
-        immediate.update(&first, &data, &empty, base + Duration::from_secs(1));
-        immediate.purge_expired(base);
-        assert_eq!(immediate.len(), 1);
-        immediate.purge_expired(base + Duration::from_secs(1));
-        assert!(immediate.is_empty());
+        assert_eq!(stations.len(), 2, "a known station needs no new place");
+
+        // A new station is listed even when the clock has gone back.
+        hear(&mut stations, &first, &data, base);
+        let recent: Vec<_> = stations.recent().iter().map(|e| e.address()).collect();
+        assert_eq!(recent, [&third, &first], "the second station had to go");
         Ok(())
     }
     #[test]
-    fn nearby_requires_finite_domains_and_keeps_antipodes_finite() -> TestResult {
+    fn stations_expire_at_the_maximum_age() -> TestResult {
+        let mut stations = list(2, Duration::from_secs(60))?;
+        let base = Instant::now();
+        let early = Ax25Address::new("EARLY", 0)?;
+        let late = Ax25Address::new("LATE", 0)?;
+        let data = position(35.0, -97.0)?;
+        assert_eq!(stations.next_expiry(), None, "there is no station");
+        hear(&mut stations, &early, &data, base + Duration::from_secs(10));
+        hear(&mut stations, &late, &data, base + Duration::from_secs(20));
+        for (seconds, expected, next) in [
+            (0, 2, Some(70)),
+            (69, 2, Some(70)),
+            (70, 1, Some(80)),
+            (79, 1, Some(80)),
+            (80, 0, None),
+        ] {
+            stations.purge_expired(base + Duration::from_secs(seconds));
+            assert_eq!(stations.len(), expected, "after {seconds} s");
+            let next = next.map(|next| base + Duration::from_secs(next));
+            assert_eq!(stations.next_expiry(), next, "after {seconds} s");
+        }
+
+        let mut immediate = list(1, Duration::ZERO)?;
+        hear(&mut immediate, &early, &data, base + Duration::from_secs(1));
+        immediate.purge_expired(base);
+        assert_eq!(immediate.len(), 1, "an earlier time removes nothing");
+        immediate.purge_expired(base + Duration::from_secs(1));
+        assert!(immediate.is_empty(), "the maximum age is zero");
+        Ok(())
+    }
+    #[test]
+    fn nearby_stations_are_at_most_the_radius_away() -> TestResult {
         for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1] {
-            assert!(StationRadius::new(value).is_err());
+            assert!(StationRadius::new(value).is_err(), "{value}");
         }
         let mut stations = list(3, Duration::from_secs(60))?;
         let now = Instant::now();
-        let empty = DigipeaterPath::empty();
         let close = Ax25Address::new("CLOSE", 0)?;
         let far = Ax25Address::new("FAR", 0)?;
-        stations.update(&close, &position(35.01, -97.01)?, &empty, now);
-        stations.update(&far, &position(40.0, -80.0)?, &empty, now);
-        let nearby: Vec<_> = stations
-            .nearby(
-                Latitude::new(35.0)?,
-                Longitude::new(-97.0)?,
-                StationRadius::new(10.0)?,
-            )
-            .collect();
-        assert_eq!(nearby.len(), 1);
-        assert_eq!(nearby.first().ok_or("nearby station")?.address(), &close);
-        assert!(haversine_km(35.0, -97.0, 35.0, -97.0).abs() < 0.001);
-        assert!((haversine_km(40.7128, -74.0060, 51.5074, -0.1278) - 5_570.0).abs() < 50.0);
-        for (lat, lon) in [(0.0, 0.0), (35.264_389, 45.0), (89.999_999, 179.999_999)] {
-            let distance = haversine_km(lat, lon, -lat, lon - 180.0);
-            assert!(distance.is_finite());
-            assert!(
-                std::f64::consts::PI
-                    .mul_add(-EARTH_RADIUS_KM, distance)
-                    .abs()
-                    < 0.001
-            );
+        let silent = Ax25Address::new("SILENT", 0)?;
+        hear(&mut stations, &close, &position(35.01, -97.01)?, now);
+        hear(&mut stations, &far, &position(40.0, -80.0)?, now);
+        hear(
+            &mut stations,
+            &silent,
+            &AprsData::from_bytes(b">Sunny")?,
+            now,
+        );
+        let here = Position::new(35.0, -97.0)?;
+        // CLOSE is 1.44 km away.
+        for (kilometers, expected) in [(1.4, vec![]), (1.5, vec![&close])] {
+            let nearby: Vec<_> = stations
+                .nearby(here, StationRadius::new(kilometers)?)
+                .map(StationEntry::address)
+                .collect();
+            assert_eq!(nearby, expected, "{kilometers}");
         }
         Ok(())
     }

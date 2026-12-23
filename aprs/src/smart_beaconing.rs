@@ -1,47 +1,4 @@
-//! `SmartBeaconing` algorithm for adaptive APRS beacon timing.
-//!
-//! Implements the `HamHUD` `SmartBeaconing` algorithm v2.1 originated
-//! by Tony Arnerich (KD7TA) and refined by Steve Bragg (KA9MVA), which
-//! adjusts beacon interval based on speed and heading changes:
-//!
-//! - Stopped or slow: beacon every `slow_rate` seconds.
-//! - Between the thresholds: interval = `fast_rate * high_speed / speed`.
-//! - Fast: beacon every `fast_rate` seconds.
-//! - Course change: immediate beacon if heading changed more than the
-//!   **speed-dependent** turn threshold, computed as:
-//!
-//!   ```text
-//!   turn_threshold = min(120°, turn_min + (turn_slope * 10) / speed_kmh)
-//!   ```
-//!
-//! This makes slow-moving stations less likely to emit turn-triggered
-//! beacons from small steering inputs, while fast-moving stations
-//! beacon on relatively small heading changes.
-//!
-//! Per Operating Tips §14 and User Manual Chapter 14, the TH-D75 exposes
-//! seven `SmartBeaconing` parameters via Menu 530-535. Low/high speed share
-//! Menu 530:
-//!
-//! | Menu | Name        | V1.03 default             | Field             |
-//! |-----:|-------------|---------------------------|-------------------|
-//! | 530  | Low Speed   | 5 in Menu 970 speed unit  | `low_speed()`     |
-//! | 530  | High Speed  | 70 in Menu 970 speed unit | `high_speed()`    |
-//! | 531  | Slow Rate   | 30 min                    | `slow_rate_secs()` |
-//! | 532  | Fast Rate   | 120 s                     | `fast_rate_secs()` |
-//! | 533  | Turn Angle  | 28°                       | `turn_minimum()`  |
-//! | 534  | Turn Slope  | 26                        | `turn_slope()`    |
-//! | 535  | Turn Time   | 60 s                      | `turn_time_secs()` |
-//!
-//! This runtime type uses km/h. Its default represents a TH-D75A V1.03
-//! default configuration (Menu 970 = mi/h) converted without changing its
-//! physical thresholds or corner-pegging behavior.
-//!
-//! # Time handling
-//!
-//! Per the crate-level convention, this module is sans-io and never calls
-//! `std::time::Instant::now()` internally. Every stateful method accepts
-//! a `now: Instant` parameter; callers (typically the tokio shell) read
-//! the wall clock once per iteration and thread it down.
+//! When a moving station sends its position.
 
 use std::time::{Duration, Instant};
 
@@ -50,97 +7,90 @@ use thiserror::Error;
 use crate::error::AprsError;
 use crate::units::{Heading, Speed};
 
-/// Why a set of `SmartBeaconing` parameters cannot define a valid schedule.
+/// Which parameters of `SmartBeaconing` do not fit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum SmartBeaconingConfigError {
-    /// The low-speed threshold was zero.
+    /// The low speed is zero.
     #[error("low speed must be positive")]
     ZeroLowSpeed,
-    /// The high-speed threshold preceded the low-speed threshold.
+    /// The high speed is below the low speed.
     #[error("high speed must be greater than or equal to low speed")]
     ReversedSpeedThresholds,
-    /// The stopped/slow beacon interval was zero.
+    /// The slow rate is zero.
     #[error("slow beacon interval must be nonzero")]
     ZeroSlowInterval,
-    /// The high-speed beacon interval was zero.
+    /// The fast rate is zero.
     #[error("fast beacon interval must be nonzero")]
     ZeroFastInterval,
-    /// The turn-slope coefficient was non-finite or negative.
+    /// The turn slope is negative, infinite or no number.
     #[error("turn slope must be finite and non-negative")]
     InvalidTurnSlope,
-    /// The maximum turn-threshold adjustment overflowed.
+    /// The turn slope is so great that the turn at low speed is infinite.
     #[error("turn-slope calculation exceeds the finite degree range")]
     TurnAdjustmentOverflow,
-    /// The minimum turn angle exceeded the algorithm's ceiling.
+    /// The smallest turn is above 120 degrees.
     #[error("minimum turn angle must not exceed 120 degrees")]
     TurnMinimumTooLarge,
-    /// An interpolated interval could exceed the whole-second result type.
+    /// The time between two beacons at low speed is above `u32::MAX` seconds.
     #[error("interpolated interval exceeds the u32 second range")]
     IntervalOverflow,
 }
 
-/// Named candidate values checked by [`SmartBeaconingConfig::new`].
+/// The parameters of [`SmartBeaconing`].
+///
+/// | Field | TH-D75 menu | Default |
+/// |---|---|---|
+/// | `low_speed` | 530, Low Speed | 5 mph |
+/// | `high_speed` | 530, High Speed | 70 mph |
+/// | `slow_rate_secs` | 531, Slow Rate | 30 minutes |
+/// | `fast_rate_secs` | 532, Fast Rate | 120 seconds |
+/// | `turn_minimum` | 533, Turn Angle | 28 degrees |
+/// | `turn_slope` | 534, Turn Slope | 26 for speeds in mph |
+/// | `turn_time_secs` | 535, Turn Time | 60 seconds |
+///
+/// The defaults are those of a TH-D75A with firmware 1.03. Its menus count
+/// speeds in the unit of Menu 970, here mph.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SmartBeaconingParameters {
-    /// Positive threshold below which the slow interval applies.
+    /// The speed below which the slow rate applies. It is above zero.
     pub low_speed: Speed,
-    /// Threshold at or above which the fast interval applies.
+    /// The speed from which on the fast rate applies.
     pub high_speed: Speed,
-    /// Nonzero stopped/slow beacon interval in seconds.
+    /// The seconds between two beacons of a station that is slow or stands. Not
+    /// zero.
     pub slow_rate_secs: u32,
-    /// Nonzero high-speed beacon interval in seconds.
+    /// The seconds between two beacons of a fast station. Not zero.
     pub fast_rate_secs: u32,
-    /// Finite non-negative turn coefficient for a km/h denominator.
+    /// How much greater a turn has to be at low speed, for speeds in km/h. That
+    /// is the value of a radio that shows mph times 1.609344.
     pub turn_slope: f64,
-    /// Minimum turn angle, at most 120 degrees.
+    /// The turn that is a reason for a beacon at very high speed, at most 120
+    /// degrees.
     pub turn_minimum: Heading,
-    /// Minimum seconds between turn beacons; zero permits immediate turns.
+    /// The seconds after a beacon in which a turn is no reason for the next one.
     pub turn_time_secs: u32,
 }
 
-/// Configuration for the `SmartBeaconing` algorithm.
-///
-/// Matches the TH-D75 Menu 530-535 settings and the `HamHUD`
-/// `SmartBeaconing` v2.1 parameter set after normalization to km/h.
+/// Parameters of [`SmartBeaconing`] that fit together. The default is in the
+/// table of [`SmartBeaconingParameters`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SmartBeaconingConfig {
-    /// Speed threshold below which `slow_rate` is used, in km/h.
-    /// TH-D75A V1.03 default: 5 mph = 8.04672 km/h (Menu 530).
     low_speed: Speed,
-    /// Speed at/above which `fast_rate` is used, in km/h.
-    /// TH-D75A V1.03 default: 70 mph = 112.65408 km/h (Menu 530).
     high_speed: Speed,
-    /// Beacon interval when stopped/slow (seconds). Default: 1800 (30 min).
-    /// Corresponds to TH-D75 Menu 531 (Slow Rate).
     slow_rate_secs: u32,
-    /// Beacon interval at high speed (seconds). V1.03 default: 120.
-    /// Corresponds to TH-D75 Menu 532 (Fast Rate).
     fast_rate_secs: u32,
-    /// Turn-slope coefficient normalized for a km/h denominator in
-    /// `turn_min + (turn_slope * 10) / speed_kmh`. TH-D75A V1.03 default:
-    /// 26 × 1.609344 = 41.842944. Corresponds to Menu 534.
     turn_slope: f64,
-    /// Minimum heading change for a turn beacon, in degrees. Applied as
-    /// the `turn_min` term in the threshold formula. Default: 28.
-    /// Corresponds to TH-D75 Menu 533 (Turn Angle).
     turn_minimum: Heading,
-    /// Minimum time between turn-triggered beacons (seconds). Default: 60.
-    /// Corresponds to TH-D75 Menu 535 (Turn Time).
     turn_time_secs: u32,
 }
 
 impl SmartBeaconingConfig {
-    /// Create a validated `SmartBeaconing` configuration.
-    ///
-    /// `turn_slope` is normalized for a km/h denominator. The low threshold
-    /// must be positive and no greater than the high threshold, beacon rates
-    /// must be nonzero, and the minimum turn angle must not exceed the
-    /// algorithm's 120-degree ceiling.
+    /// Check the parameters.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsError::InvalidSmartBeaconingConfig`] when the values
-    /// cannot define a finite, nonzero beacon schedule.
+    /// Returns [`AprsError::InvalidSmartBeaconingConfig`] with the parameter
+    /// that does not fit.
     pub fn new(parameters: SmartBeaconingParameters) -> Result<Self, AprsError> {
         let SmartBeaconingParameters {
             low_speed,
@@ -209,43 +159,44 @@ impl SmartBeaconingConfig {
         })
     }
 
-    /// Return the low-speed threshold.
+    /// Return the speed below which the slow rate applies.
     #[must_use]
     pub const fn low_speed(&self) -> Speed {
         self.low_speed
     }
 
-    /// Return the high-speed threshold.
+    /// Return the speed from which on the fast rate applies.
     #[must_use]
     pub const fn high_speed(&self) -> Speed {
         self.high_speed
     }
 
-    /// Return the slow beacon interval in seconds.
+    /// Return the seconds between two beacons of a slow station.
     #[must_use]
     pub const fn slow_rate_secs(&self) -> u32 {
         self.slow_rate_secs
     }
 
-    /// Return the fast beacon interval in seconds.
+    /// Return the seconds between two beacons of a fast station.
     #[must_use]
     pub const fn fast_rate_secs(&self) -> u32 {
         self.fast_rate_secs
     }
 
-    /// Return the turn-slope coefficient normalized for km/h.
+    /// Return the turn slope for speeds in km/h.
     #[must_use]
     pub const fn turn_slope(&self) -> f64 {
         self.turn_slope
     }
 
-    /// Return the minimum turn angle.
+    /// Return the smallest turn that is a reason for a beacon.
     #[must_use]
     pub const fn turn_minimum(&self) -> Heading {
         self.turn_minimum
     }
 
-    /// Return the minimum interval between turn-triggered beacons.
+    /// Return the seconds after a beacon in which a turn is no reason for the
+    /// next one.
     #[must_use]
     pub const fn turn_time_secs(&self) -> u32 {
         self.turn_time_secs
@@ -294,65 +245,80 @@ impl From<SmartBeaconingConfig> for SmartBeaconingParameters {
     }
 }
 
-/// Reason a `SmartBeacon` was triggered at a given moment.
-///
-/// Returned by [`SmartBeaconing::beacon_reason`]. Useful for logging or
-/// UI display: `SmartBeaconing` has three distinct trigger conditions,
-/// and users often want to know which one fired.
+/// Why a beacon is due.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BeaconReason {
-    /// First beacon of the session, with nothing sent yet.
+    /// None was sent yet.
     First,
-    /// Time-based interval elapsed since the previous beacon.
+    /// The time for the speed is over since the last one.
     TimeExpired,
-    /// Heading change exceeded the (speed-dependent) turn threshold.
+    /// The station has turned.
     Turn,
 }
 
-/// `SmartBeaconing` runtime state.
-///
-/// The algorithm starts in [`BeaconState::Uninitialized`] and transitions
-/// to [`BeaconState::Running`] the first time a beacon is recorded via
-/// [`SmartBeaconing::beacon_sent_with`]. The state holds the last
-/// beacon's heading and speed so subsequent turn-threshold checks have
-/// the reference data they need.
+/// What [`SmartBeaconing`] knows about the last beacon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BeaconState {
-    /// No beacon has been sent yet; the first call to `should_beacon` /
-    /// `beacon_reason` will return `Some(BeaconReason::First)`.
+    /// None was sent yet.
     Uninitialized,
-    /// At least one beacon has been sent. Carries the timestamp and
-    /// the (heading, speed) recorded at that beacon.
+    /// One was sent.
     Running {
-        /// When the last beacon was transmitted.
+        /// When it was sent.
         last_beacon_time: Instant,
-        /// Validated heading at the last beacon, or `None` if the caller used
-        /// [`SmartBeaconing::beacon_sent`] or explicitly recorded that no
-        /// heading measurement was available.
+        /// The heading of the station at that time, if it was known.
         last_heading: Option<Heading>,
-        /// Speed in km/h at the last beacon, or `None` if unknown.
+        /// The speed of the station at that time, if it was known.
         last_speed: Option<Speed>,
     },
 }
 
-/// `SmartBeaconing` algorithm for adaptive APRS position beacon timing.
+/// Decides when a moving station sends its position: more often the faster it
+/// goes, and early after a turn.
 ///
-/// Adjusts beacon interval based on speed and heading changes:
-/// - Stopped or slow: beacon every `slow_rate` seconds
-/// - Fast: beacon every `fast_rate` seconds
-/// - Course change: immediate beacon if heading changed > `turn_threshold`
+/// This is version 2.1 of the algorithm of the `HamHUD`, by Tony Arnerich
+/// (KD7TA) and Steve Bragg (KA9MVA). The parameters are those of
+/// [`SmartBeaconingParameters`].
 ///
-/// Per Operating Tips §14: `SmartBeaconing` settings are Menu 530-535.
+/// | Speed | Time between two beacons |
+/// |---|---|
+/// | below `low_speed` | `slow_rate_secs` |
+/// | below `high_speed` | `fast_rate_secs` × `high_speed` / speed |
+/// | from `high_speed` on | `fast_rate_secs` |
+///
+/// Above `low_speed`, a turn is a reason for a beacon as soon as
+/// `turn_time_secs` are over since the last one. The faster the station is, the
+/// smaller a turn can be:
+///
+/// ```text
+/// turn_minimum + 10 * turn_slope / speed in km/h, at most 120 degrees
+/// ```
+///
+/// ```
+/// use aprs::{BeaconReason, Heading, SmartBeaconing, SmartBeaconingConfig, Speed};
+/// use std::time::{Duration, Instant};
+///
+/// let mut beacon = SmartBeaconing::new(SmartBeaconingConfig::default());
+/// let speed = Speed::from_kmh(50.0)?;
+/// let north = Some(Heading::new(0.0)?);
+/// let start = Instant::now();
+/// assert_eq!(beacon.beacon_reason(speed, north, start), Some(BeaconReason::First));
+/// // Transmit the position, then:
+/// beacon.beacon_sent_with(speed, north, start);
+///
+/// let later = start + Duration::from_secs(61);
+/// let east = Some(Heading::new(90.0)?);
+/// assert_eq!(beacon.beacon_reason(speed, north, later), None);
+/// assert_eq!(beacon.beacon_reason(speed, east, later), Some(BeaconReason::Turn));
+/// # Ok::<(), aprs::AprsError>(())
+/// ```
 #[derive(Debug)]
 pub struct SmartBeaconing {
-    /// Algorithm parameters.
     config: SmartBeaconingConfig,
-    /// Runtime state machine.
     state: BeaconState,
 }
 
 impl SmartBeaconing {
-    /// Create a new `SmartBeaconing` instance with the given configuration.
+    /// Make one that has sent no beacon yet.
     #[must_use]
     pub const fn new(config: SmartBeaconingConfig) -> Self {
         Self {
@@ -361,40 +327,29 @@ impl SmartBeaconing {
         }
     }
 
-    /// Return a snapshot of the current state machine.
+    /// Return what is known about the last beacon.
     #[must_use]
     pub const fn state(&self) -> &BeaconState {
         &self.state
     }
 
-    /// Return the validated algorithm parameters.
+    /// Return the parameters.
     #[must_use]
     pub const fn config(&self) -> &SmartBeaconingConfig {
         &self.config
     }
 
-    /// Check if a beacon should be sent now, given current speed and heading.
-    ///
-    /// `None` for `heading` means that no heading measurement is available,
-    /// so only the time-based rules can trigger.
-    ///
-    /// `now` is the current wall-clock time, injected by the caller so
-    /// this module remains sans-io.
+    /// Return whether a beacon is due at `now`, as [`Self::beacon_reason`]
+    /// decides.
     #[must_use]
     pub fn should_beacon(&self, speed: Speed, heading: Option<Heading>, now: Instant) -> bool {
         self.beacon_reason(speed, heading, now).is_some()
     }
 
-    /// Classify why (if at all) a beacon is due at the current speed and
-    /// heading. Returns `None` if no beacon should be sent yet, otherwise
-    /// a [`BeaconReason`] identifying which condition tripped.
+    /// Return why a beacon is due at `now` for a station with this speed and
+    /// heading, or `None` if none is due.
     ///
-    /// [`Speed`] and [`Heading`] reject non-finite or out-of-range sensor
-    /// values before they enter the state machine. `None` means no heading
-    /// measurement is available for turn detection.
-    ///
-    /// `now` is the current wall-clock time, injected by the caller so
-    /// this module remains sans-io.
+    /// Without a heading, now or at the last beacon, a turn is no reason.
     #[must_use]
     pub fn beacon_reason(
         &self,
@@ -402,7 +357,6 @@ impl SmartBeaconing {
         heading: Option<Heading>,
         now: Instant,
     ) -> Option<BeaconReason> {
-        // First beacon: always send.
         let BeaconState::Running {
             last_beacon_time,
             last_heading,
@@ -435,15 +389,8 @@ impl SmartBeaconing {
         None
     }
 
-    /// Compute the current turn threshold (in degrees) for the given speed
-    /// using the `HamHUD` formula:
-    ///
-    /// ```text
-    /// turn_threshold = min(120°, turn_min + (turn_slope * 10) / speed_kmh)
-    /// ```
-    ///
-    /// Returns `None` at or below the low-speed threshold, where turn
-    /// beacons are disabled.
+    /// Return how many degrees a turn needs at `speed` to be a reason for a
+    /// beacon, or `None` up to the low speed, where a turn is none.
     #[must_use]
     pub fn current_turn_threshold(&self, speed: Speed) -> Option<f64> {
         if speed <= self.config.low_speed {
@@ -456,11 +403,8 @@ impl SmartBeaconing {
         )
     }
 
-    /// Mark that a beacon was just sent. Updates the internal state
-    /// with the supplied time, preserving any previously-recorded heading
-    /// and speed.
-    ///
-    /// `now` is the wall-clock time at which the beacon was sent.
+    /// Record a beacon that was sent at `now`, with the speed and heading of the
+    /// one before.
     pub const fn beacon_sent(&mut self, now: Instant) {
         let (previous_heading, previous_speed) = match self.state {
             BeaconState::Uninitialized => (None, None),
@@ -477,12 +421,7 @@ impl SmartBeaconing {
         };
     }
 
-    /// Mark that a beacon was just sent with the given speed and heading.
-    ///
-    /// `None` for `heading` records that no heading measurement was
-    /// available for this beacon.
-    ///
-    /// `now` is the wall-clock time at which the beacon was sent.
+    /// Record a beacon that was sent at `now`.
     pub const fn beacon_sent_with(&mut self, speed: Speed, heading: Option<Heading>, now: Instant) {
         self.state = BeaconState::Running {
             last_beacon_time: now,
@@ -491,9 +430,8 @@ impl SmartBeaconing {
         };
     }
 
-    /// Get the current recommended interval in seconds.
-    ///
-    /// Based on the last known speed, or `slow_rate` if no speed data.
+    /// Return the seconds between two beacons at the speed of the last one, or
+    /// the slow rate if that is not known.
     #[must_use]
     pub fn current_interval_secs(&self) -> u32 {
         match &self.state {
@@ -505,12 +443,7 @@ impl SmartBeaconing {
         }
     }
 
-    /// Compute the beacon interval for a given speed.
-    ///
-    /// V1.03 uses `fast_rate * high_speed / speed` between the low/high
-    /// thresholds. Below low speed it uses `slow_rate`; at or above high
-    /// speed it uses `fast_rate`.
-    ///
+    /// The seconds between two beacons at `speed`.
     fn compute_interval(&self, speed: Speed) -> u32 {
         if speed.as_kmh() <= 0.0 || speed < self.config.low_speed {
             return self.config.slow_rate_secs;
@@ -525,16 +458,15 @@ impl SmartBeaconing {
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "validated configuration bounds this finite positive value to u32, and the \
-                      radio stores whole-second intervals"
+            reason = "SmartBeaconingConfig accepts no values for which this is above u32::MAX, \
+                      and an interval has whole seconds"
         )]
         let interval = interval.round() as u32;
         interval
     }
 }
 
-/// Compute the absolute heading change between two headings (0-360),
-/// accounting for the wraparound at 360/0.
+/// The degrees between two headings, 0 to 180.
 fn heading_delta(a: Heading, b: Heading) -> f64 {
     let mut delta = (b.as_degrees() - a.as_degrees()).abs();
     if delta > 180.0 {
@@ -614,13 +546,12 @@ mod tests {
         assert_eq!(sb.current_turn_threshold(speed(0.0)), None);
         assert_eq!(sb.current_turn_threshold(speed(5.0)), None);
 
-        // V1.03 manual example: 30 + (24 * 10) / 60 = 34 degrees.
+        // The example of the manual: 30 + (24 * 10) / 60 = 34.
         let t60 = sb
             .current_turn_threshold(speed(60.0))
             .unwrap_or_else(|| unreachable!("60 km/h is above the low threshold"));
         assert!((t60 - 34.0).abs() < 1e-9);
 
-        // At 10 km/h: 30 + 24 = 54 degrees.
         let t10 = sb
             .current_turn_threshold(speed(10.0))
             .unwrap_or_else(|| unreachable!("10 km/h is above the low threshold"));
@@ -645,7 +576,7 @@ mod tests {
         let sb = SmartBeaconing::new(SmartBeaconingConfig::default());
         assert_eq!(sb.compute_interval(speed(0.0)), 1800);
         assert_eq!(sb.compute_interval(speed(8.0)), 1800);
-        // At exactly Low Speed, V1.03 applies the inverse-speed formula.
+        // The formula begins at the low speed itself.
         assert_eq!(sb.compute_interval(speed(8.046_72)), 1680);
     }
 
@@ -713,11 +644,9 @@ mod tests {
     fn no_beacon_immediately_after_send() {
         let t0 = Instant::now();
         let mut sb = SmartBeaconing::new(SmartBeaconingConfig::default());
-        // First beacon is always true.
         assert!(sb.should_beacon(speed(0.0), measured_heading(0.0), t0));
         sb.beacon_sent_with(speed(0.0), measured_heading(0.0), t0);
 
-        // Immediately after, should not beacon (interval not elapsed).
         assert!(!sb.should_beacon(speed(0.0), measured_heading(0.0), t0));
     }
 
@@ -729,7 +658,6 @@ mod tests {
 
     #[test]
     fn heading_delta_wraparound() {
-        // 350 to 10 = 20 degrees, not 340.
         assert!((heading_delta(heading(350.0), heading(10.0)) - 20.0).abs() < f64::EPSILON);
         assert!((heading_delta(heading(10.0), heading(350.0)) - 20.0).abs() < f64::EPSILON);
     }
@@ -745,11 +673,9 @@ mod tests {
         let t0 = Instant::now();
         let mut sb = SmartBeaconing::new(immediate_turn_config());
 
-        // Send initial beacon heading north.
         assert!(sb.should_beacon(speed(3.0), measured_heading(0.0), t0));
         sb.beacon_sent_with(speed(3.0), measured_heading(0.0), t0);
 
-        // Large heading change but at low speed: should NOT trigger.
         assert!(!sb.should_beacon(speed(3.0), measured_heading(90.0), t0));
     }
 
@@ -758,12 +684,9 @@ mod tests {
         let t0 = Instant::now();
         let mut sb = SmartBeaconing::new(immediate_turn_config());
 
-        // Send initial beacon heading north above High Speed.
         assert!(sb.should_beacon(speed(120.0), measured_heading(0.0), t0));
         sb.beacon_sent_with(speed(120.0), measured_heading(0.0), t0);
 
-        // Course change above turn_threshold (28 deg) at high speed
-        // should trigger an immediate beacon.
         assert!(sb.should_beacon(speed(120.0), measured_heading(45.0), t0));
     }
 
@@ -772,11 +695,9 @@ mod tests {
         let t0 = Instant::now();
         let mut sb = SmartBeaconing::new(immediate_turn_config());
 
-        // Send initial beacon heading north above High Speed.
         assert!(sb.should_beacon(speed(120.0), measured_heading(0.0), t0));
         sb.beacon_sent_with(speed(120.0), measured_heading(0.0), t0);
 
-        // Course change below turn_threshold (28 deg) should NOT trigger.
         assert!(!sb.should_beacon(speed(120.0), measured_heading(20.0), t0));
     }
 
@@ -787,7 +708,6 @@ mod tests {
         assert!(sb.should_beacon(speed(0.0), measured_heading(0.0), t0));
         sb.beacon_sent_with(speed(0.0), measured_heading(0.0), t0);
 
-        // At low speed, slow_rate is 1800 secs. Advance past interval.
         let later = t0 + Duration::from_secs(1801);
         assert_eq!(
             sb.beacon_reason(speed(0.0), measured_heading(0.0), later),
@@ -892,7 +812,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_turn_configurations_preserve_typed_reasons() -> TestResult {
+    fn a_turn_setting_out_of_range_is_refused_with_the_reason() -> TestResult {
         let valid = SmartBeaconingParameters::from(SmartBeaconingConfig::default());
         let candidates = [
             (
@@ -945,20 +865,16 @@ mod tests {
     fn turn_time_gates_turn_beacon() {
         let t0 = Instant::now();
         let mut sb = SmartBeaconing::new(SmartBeaconingConfig::default());
-        // Default turn_time_secs is 60; less than 60 secs and the turn
-        // beacon is suppressed even when the angle threshold is met.
+        // The turn time is 60 seconds.
         assert!(sb.should_beacon(speed(120.0), measured_heading(0.0), t0));
         sb.beacon_sent_with(speed(120.0), measured_heading(0.0), t0);
 
-        // 5 seconds after the beacon, a 45-degree turn should NOT fire:
-        // the turn_time_secs gate is still closed.
         let t5 = t0 + Duration::from_secs(5);
         assert_eq!(
             sb.beacon_reason(speed(120.0), measured_heading(45.0), t5),
             None,
         );
 
-        // 61 seconds after, the gate is open and the turn beacon fires.
         let t61 = t0 + Duration::from_secs(61);
         assert_eq!(
             sb.beacon_reason(speed(120.0), measured_heading(45.0), t61),

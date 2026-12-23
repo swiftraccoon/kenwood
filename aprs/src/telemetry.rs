@@ -1,219 +1,105 @@
-//! APRS telemetry data reports (APRS 1.0.1 ch. 13).
+//! Telemetry reports and the descriptions of their channels (APRS 1.2, chapter
+//! 13).
 
 use std::fmt;
 
+use checked_newtype::{
+    checked_integer_traits, checked_string_traits, forward_formats, full_range_integer_traits,
+};
 use thiserror::Error;
 
 use crate::error::AprsError;
-use crate::message::MAX_APRS_MESSAGE_TEXT_LEN;
-use crate::text::decode_wire_ascii;
+use crate::text::{
+    AprsTextError, AprsTextField, MessageText, free_text, validate_printable_ascii, validate_text,
+    without_line_end,
+};
 
-/// Errors produced while constructing typed APRS telemetry values.
+/// What is wrong with a part of a telemetry report or of the description of its
+/// channels.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum TelemetryValueError {
-    /// A numeric telemetry sequence exceeded its three-digit wire field.
+    /// The number of a report is above 999.
     #[error("APRS telemetry sequence must be 0..=999 (got {value})")]
     SequenceOutOfRange {
-        /// The rejected sequence number.
+        /// The number.
         value: u16,
     },
 
-    /// An analog reading exceeded its three-digit wire field.
+    /// An analog reading is above 999.
     #[error("APRS telemetry analog value must be 0..=999 (got {value})")]
     AnalogValueOutOfRange {
-        /// The rejected analog reading.
+        /// The reading.
         value: u16,
     },
 
-    /// `Some(comment)` must contain at least one byte; `None` represents no comment.
-    #[error("APRS telemetry comment must not be empty")]
-    EmptyComment,
+    /// A comment, a project title or the name or unit of a channel is not a
+    /// text that it can be.
+    #[error(transparent)]
+    Text(#[from] AprsTextError),
 
-    /// A telemetry comment contained a character that APRS cannot encode.
-    #[error(
-        "APRS telemetry comment contains non-ASCII character {character:?} at byte index {index}"
-    )]
-    NonAsciiComment {
-        /// The UTF-8 byte index at which the character begins.
-        index: usize,
-        /// The character that cannot be represented.
-        character: char,
-    },
-
-    /// A telemetry comment contained an ASCII control byte or DEL.
-    #[error(
-        "APRS telemetry comment contains non-printable ASCII byte {byte:#04X} at byte index {index}"
-    )]
-    NonPrintableComment {
-        /// The zero-based byte index.
-        index: usize,
-        /// The rejected ASCII byte.
-        byte: u8,
-    },
-
-    /// A `PARM.` or `UNIT.` definition omitted the required A1 field.
+    /// There is no name or unit, not even for the first channel.
     #[error("APRS telemetry definition must contain at least the A1 field")]
     EmptyDefinitionFields,
 
-    /// A `PARM.` or `UNIT.` definition contained fields beyond B8.
+    /// There are more names or units than channels.
     #[error("APRS telemetry definition has {actual} fields; maximum is {maximum}")]
     TooManyDefinitionFields {
-        /// The maximum number of A1-A5 and B1-B8 fields.
+        /// The number of channels, 13.
         maximum: usize,
-        /// The caller-provided field count.
+        /// How many names or units there are.
         actual: usize,
     },
 
-    /// The required first definition field, A1, was empty.
-    #[error("APRS telemetry definition field {channel} must not be empty")]
-    EmptyDefinitionField {
-        /// The empty channel field.
-        channel: TelemetryChannel,
-    },
-
-    /// A definition field exceeded its position-specific wire width.
-    #[error(
-        "APRS telemetry definition field {channel} is {actual} bytes; maximum is {maximum} bytes"
-    )]
-    DefinitionFieldTooLong {
-        /// The channel whose field was too long.
-        channel: TelemetryChannel,
-        /// The maximum permitted field length, excluding its comma.
-        maximum: usize,
-        /// The caller-provided encoded length.
-        actual: usize,
-    },
-
-    /// A definition field contained a character APRS cannot encode.
-    #[error(
-        "APRS telemetry definition field {channel} contains non-ASCII character {character:?} at byte index {index}"
-    )]
-    NonAsciiDefinitionField {
-        /// The channel whose field was invalid.
-        channel: TelemetryChannel,
-        /// The UTF-8 byte index at which the character begins.
-        index: usize,
-        /// The character that cannot be represented.
-        character: char,
-    },
-
-    /// A definition field contained an ASCII control byte or DEL.
-    #[error(
-        "APRS telemetry definition field {channel} contains non-printable ASCII byte {byte:#04X} at byte index {index}"
-    )]
-    NonPrintableDefinitionField {
-        /// The channel whose field was invalid.
-        channel: TelemetryChannel,
-        /// The zero-based byte index.
-        index: usize,
-        /// The rejected ASCII byte.
-        byte: u8,
-    },
-
-    /// A definition field contained a comma or APRS message delimiter.
-    #[error(
-        "APRS telemetry definition field {channel} contains reserved character {character:?} at byte index {index}"
-    )]
-    ReservedDefinitionCharacter {
-        /// The channel whose field was invalid.
-        channel: TelemetryChannel,
-        /// The zero-based byte index.
-        index: usize,
-        /// The reserved delimiter.
-        character: char,
-    },
-
-    /// An `EQNS.` definition contained no coefficient fields.
+    /// There is no coefficient.
     #[error("APRS telemetry equation definition must contain at least one coefficient")]
     EmptyEquationCoefficients,
 
-    /// An `EQNS.` definition contained fields beyond A5's `c` coefficient.
+    /// There are more coefficients than three for each analog channel.
     #[error("APRS telemetry equation definition has {actual} coefficients; maximum is {maximum}")]
     TooManyEquationCoefficients {
-        /// The maximum number of coefficient fields.
+        /// How many there can be, 15.
         maximum: usize,
-        /// The caller-provided coefficient count.
+        /// How many there are.
         actual: usize,
     },
 
-    /// An equation coefficient could not be represented as a finite number.
+    /// A coefficient is infinite or no number.
     #[error("APRS telemetry equation coefficient at index {index} must be finite")]
     NonFiniteEquationCoefficient {
-        /// The zero-based coefficient index.
+        /// Where the coefficient is, counted from 0.
         index: usize,
     },
 
-    /// Canonical coefficient text would exceed an APRS message body.
+    /// The coefficients have too many digits for a message.
     #[error("APRS telemetry equation definition is {actual} bytes; maximum is {maximum} bytes")]
     EquationDefinitionTooLong {
-        /// The maximum APRS message-text length.
+        /// The bytes that the text of a message can have.
         maximum: usize,
-        /// The encoded `EQNS.` body length.
+        /// The bytes of the text with these coefficients.
         actual: usize,
-    },
-
-    /// A BITS project title exceeded its spec-defined width.
-    #[error("APRS telemetry project title is {actual} bytes; maximum is {maximum} bytes")]
-    ProjectTitleTooLong {
-        /// The maximum permitted title length.
-        maximum: usize,
-        /// The caller-provided encoded length.
-        actual: usize,
-    },
-
-    /// A BITS project title contained a character APRS cannot encode.
-    #[error(
-        "APRS telemetry project title contains non-ASCII character {character:?} at byte index {index}"
-    )]
-    NonAsciiProjectTitle {
-        /// The UTF-8 byte index at which the character begins.
-        index: usize,
-        /// The character that cannot be represented.
-        character: char,
-    },
-
-    /// A BITS project title contained an ASCII control byte or DEL.
-    #[error(
-        "APRS telemetry project title contains non-printable ASCII byte {byte:#04X} at byte index {index}"
-    )]
-    NonPrintableProjectTitle {
-        /// The zero-based byte index.
-        index: usize,
-        /// The rejected ASCII byte.
-        byte: u8,
-    },
-
-    /// A BITS project title contained an APRS message delimiter.
-    #[error(
-        "APRS telemetry project title contains reserved character {character:?} at byte index {index}"
-    )]
-    ReservedProjectTitleCharacter {
-        /// The zero-based byte index.
-        index: usize,
-        /// The reserved delimiter.
-        character: char,
     },
 }
 
-/// All eight telemetry digital channels, with B1 in the most significant bit.
+/// A bit for each of the eight digital channels. Channel B1 is the most
+/// significant one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TelemetryBits(u8);
 
 impl TelemetryBits {
-    /// Retains all eight channel bits; every byte is valid.
+    /// Make the bits of a byte.
     #[must_use]
-    pub const fn from_bits(bits: u8) -> Self {
+    pub const fn new(bits: u8) -> Self {
         Self(bits)
     }
 
-    /// Returns B1 through B8 packed most-significant bit first.
+    /// Return the bits as a byte.
     #[must_use]
     pub const fn bits(self) -> u8 {
         self.0
     }
 
-    /// Returns a digital channel's state, or `None` for an analog channel.
+    /// Return the bit of a digital channel, or `None` for an analog one.
     #[must_use]
     pub const fn channel(self, channel: TelemetryChannel) -> Option<bool> {
         let shift = match channel {
@@ -235,17 +121,7 @@ impl TelemetryBits {
     }
 }
 
-impl From<u8> for TelemetryBits {
-    fn from(value: u8) -> Self {
-        Self::from_bits(value)
-    }
-}
-
-impl From<TelemetryBits> for u8 {
-    fn from(value: TelemetryBits) -> Self {
-        value.bits()
-    }
-}
+full_range_integer_traits!(TelemetryBits, u8, bits);
 
 impl fmt::Display for TelemetryBits {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -253,31 +129,16 @@ impl fmt::Display for TelemetryBits {
     }
 }
 
-impl fmt::Binary for TelemetryBits {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Binary::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::LowerHex for TelemetryBits {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::LowerHex::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::UpperHex for TelemetryBits {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::UpperHex::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::Octal for TelemetryBits {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Octal::fmt(&self.0, formatter)
-    }
-}
-
-/// Finite coefficients of one analog channel's `a*x*x + b*x + c` equation.
+/// The coefficients that make a value of the reading `x` of an analog channel:
+/// `a * x * x + b * x + c`.
+///
+/// ```
+/// use aprs::TelemetryEquation;
+///
+/// let equation = TelemetryEquation::new(0.0, 0.5, -20.0)?;
+/// assert_eq!(equation.value(100.0), 30.0);
+/// # Ok::<(), aprs::TelemetryValueError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TelemetryEquation {
     a: f64,
@@ -286,10 +147,12 @@ pub struct TelemetryEquation {
 }
 
 impl TelemetryEquation {
-    /// Checks all three coefficients without constraining their physical units.
+    /// Make an equation.
     ///
     /// # Errors
-    /// Returns [`TelemetryValueError::NonFiniteEquationCoefficient`] for NaN or infinity.
+    ///
+    /// Returns [`TelemetryValueError::NonFiniteEquationCoefficient`] for a
+    /// coefficient that is infinite or no number.
     pub fn new(a: f64, b: f64, c: f64) -> Result<Self, TelemetryValueError> {
         if let Some(index) = [a, b, c].iter().position(|value| !value.is_finite()) {
             return Err(TelemetryValueError::NonFiniteEquationCoefficient { index });
@@ -297,28 +160,30 @@ impl TelemetryEquation {
         Ok(Self { a, b, c })
     }
 
-    /// Returns the quadratic coefficient.
+    /// Return the coefficient of `x * x`.
     #[must_use]
     pub const fn a(self) -> f64 {
         self.a
     }
-    /// Returns the linear coefficient.
+    /// Return the coefficient of `x`.
     #[must_use]
     pub const fn b(self) -> f64 {
         self.b
     }
-    /// Returns the constant coefficient.
+    /// Return the constant.
     #[must_use]
     pub const fn c(self) -> f64 {
         self.c
     }
+
+    /// Return the value of a reading.
+    #[must_use]
+    pub const fn value(self, reading: f64) -> f64 {
+        self.a.mul_add(reading, self.b).mul_add(reading, self.c)
+    }
 }
 
-/// One of the five analog or eight digital APRS telemetry channels.
-///
-/// APRS 1.0.1 §13 p.69 assigns different definition-field widths to each
-/// position. The widths returned by [`Self::definition_field_max_len`] exclude
-/// the leading comma counted in the spec table for A2 through B8.
+/// One of the five analog and eight digital channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TelemetryChannel {
     /// Analog channel A1.
@@ -350,7 +215,7 @@ pub enum TelemetryChannel {
 }
 
 impl TelemetryChannel {
-    /// Channels in their A1-A5, B1-B8 wire order.
+    /// The channels in the order in which a packet has them.
     pub const ALL: [Self; 13] = [
         Self::Analog1,
         Self::Analog2,
@@ -367,8 +232,8 @@ impl TelemetryChannel {
         Self::Digital8,
     ];
 
-    /// Maximum definition label/unit length for this channel, excluding the
-    /// comma preceding A2 through B8.
+    /// Return how many characters the name and the unit of this channel can have
+    /// (APRS 1.0.1 p.69, without the comma that is counted there).
     #[must_use]
     pub const fn definition_field_max_len(self) -> usize {
         match self {
@@ -378,25 +243,6 @@ impl TelemetryChannel {
             Self::Analog5 | Self::Digital2 => 4,
             Self::Digital3 | Self::Digital4 | Self::Digital5 => 3,
             Self::Digital6 | Self::Digital7 | Self::Digital8 => 2,
-        }
-    }
-
-    const fn from_index(index: usize) -> Option<Self> {
-        match index {
-            0 => Some(Self::Analog1),
-            1 => Some(Self::Analog2),
-            2 => Some(Self::Analog3),
-            3 => Some(Self::Analog4),
-            4 => Some(Self::Analog5),
-            5 => Some(Self::Digital1),
-            6 => Some(Self::Digital2),
-            7 => Some(Self::Digital3),
-            8 => Some(Self::Digital4),
-            9 => Some(Self::Digital5),
-            10 => Some(Self::Digital6),
-            11 => Some(Self::Digital7),
-            12 => Some(Self::Digital8),
-            _ => None,
         }
     }
 }
@@ -421,11 +267,7 @@ impl fmt::Display for TelemetryChannel {
     }
 }
 
-/// A three-character APRS telemetry report sequence.
-///
-/// The wire value is either a zero-padded number in `000..=999` or the
-/// special literal `MIC`. Its representation is private so an out-of-range
-/// number cannot reach a builder.
+/// The number of a telemetry report to send, 0 to 999, or `MIC` in its place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TelemetrySequence(TelemetrySequenceValue);
 
@@ -436,19 +278,18 @@ enum TelemetrySequenceValue {
 }
 
 impl TelemetrySequence {
-    /// Smallest numeric sequence value.
+    /// The smallest number.
     pub const MIN: u16 = 0;
-    /// Largest numeric sequence value.
+    /// The greatest number.
     pub const MAX: u16 = 999;
-    /// The special three-byte `MIC` sequence token.
+    /// The letters `MIC` in the place of a number.
     pub const MIC: Self = Self(TelemetrySequenceValue::Mic);
 
-    /// Create a numeric telemetry sequence.
+    /// Make a number.
     ///
     /// # Errors
     ///
-    /// Returns [`TelemetryValueError::SequenceOutOfRange`] when `value` is
-    /// greater than 999.
+    /// Returns [`TelemetryValueError::SequenceOutOfRange`] above 999.
     pub const fn new(value: u16) -> Result<Self, TelemetryValueError> {
         if value > Self::MAX {
             return Err(TelemetryValueError::SequenceOutOfRange { value });
@@ -456,7 +297,7 @@ impl TelemetrySequence {
         Ok(Self(TelemetrySequenceValue::Number(value)))
     }
 
-    /// Return the numeric sequence, or `None` for [`Self::MIC`].
+    /// Return the number, or `None` for [`Self::MIC`].
     #[must_use]
     pub const fn as_number(self) -> Option<u16> {
         match self.0 {
@@ -465,7 +306,7 @@ impl TelemetrySequence {
         }
     }
 
-    /// Return whether this is the special `MIC` sequence.
+    /// Return whether it is [`Self::MIC`].
     #[must_use]
     pub const fn is_mic(self) -> bool {
         matches!(self.0, TelemetrySequenceValue::Mic)
@@ -489,26 +330,23 @@ impl TryFrom<u16> for TelemetrySequence {
     }
 }
 
-/// One APRS telemetry analog-channel reading in `000..=999`.
+/// The reading of an analog channel in a report to send, 0 to 999.
 ///
-/// APRS 1.0.1 defines `000..=255`. The APRS 1.2 proposal page describes
-/// expanding this field to `000..=999`; this crate retains that established
-/// project compatibility while still enforcing the three-byte field width.
+/// APRS 1.0.1 ends at 255. APRS 1.2 uses all three digits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TelemetryAnalogValue(u16);
 
 impl TelemetryAnalogValue {
-    /// Smallest analog reading.
+    /// The smallest reading.
     pub const MIN: u16 = 0;
-    /// Largest analog reading supported by this crate.
+    /// The greatest reading.
     pub const MAX: u16 = 999;
 
-    /// Create an analog-channel reading.
+    /// Make a reading.
     ///
     /// # Errors
     ///
-    /// Returns [`TelemetryValueError::AnalogValueOutOfRange`] when `value` is
-    /// greater than 999.
+    /// Returns [`TelemetryValueError::AnalogValueOutOfRange`] above 999.
     pub const fn new(value: u16) -> Result<Self, TelemetryValueError> {
         if value > Self::MAX {
             return Err(TelemetryValueError::AnalogValueOutOfRange { value });
@@ -516,7 +354,7 @@ impl TelemetryAnalogValue {
         Ok(Self(value))
     }
 
-    /// Return the numeric analog reading.
+    /// Return the reading.
     #[must_use]
     pub const fn value(self) -> u16 {
         self.0
@@ -529,140 +367,83 @@ impl fmt::Display for TelemetryAnalogValue {
     }
 }
 
-impl TryFrom<u16> for TelemetryAnalogValue {
-    type Error = TelemetryValueError;
+checked_integer_traits!(TelemetryAnalogValue, u16, value, TelemetryValueError);
 
-    fn try_from(value: u16) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
+forward_formats!(TelemetryAnalogValue, value: LowerExp, UpperExp);
 
-impl From<TelemetryAnalogValue> for u16 {
-    fn from(value: TelemetryAnalogValue) -> Self {
-        value.0
-    }
-}
-
-macro_rules! telemetry_analog_format {
-    ($($trait:ident),+ $(,)?) => { $(
-        impl fmt::$trait for TelemetryAnalogValue {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::$trait::fmt(&self.0, formatter)
-            }
-        }
-    )+ };
-}
-
-telemetry_analog_format!(Binary, Octal, LowerHex, UpperHex, LowerExp, UpperExp);
-
-/// A non-empty printable-ASCII comment following a telemetry digital value.
-///
-/// The wire format has no separator before this comment. The first eight
-/// bytes after analog channel 5 are always the digital value; every remaining
-/// byte belongs to the comment.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// The text at the end of a telemetry report to send: printable ASCII of any
+/// length.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TelemetryComment(String);
 
 impl TelemetryComment {
-    /// Create a telemetry comment.
+    /// Make a comment.
     ///
     /// # Errors
     ///
-    /// Returns [`TelemetryValueError`] if `value` is empty or contains
-    /// anything other than printable ASCII.
+    /// Returns [`TelemetryValueError::Text`] with what is wrong.
     pub fn new(value: &str) -> Result<Self, TelemetryValueError> {
-        validate_comment(value)?;
+        Self::validate(value)?;
         Ok(Self(value.to_owned()))
     }
 
-    /// Return the comment text.
+    fn validate(value: &str) -> Result<(), TelemetryValueError> {
+        validate_printable_ascii(value, AprsTextField::TelemetryComment, usize::MAX, true)?;
+        Ok(())
+    }
+
+    /// Return the text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-impl AsRef<str> for TelemetryComment {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
+checked_string_traits!(TelemetryComment, TelemetryValueError);
 
-impl fmt::Display for TelemetryComment {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl TryFrom<&str> for TelemetryComment {
-    type Error = TelemetryValueError;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl TryFrom<String> for TelemetryComment {
-    type Error = TelemetryValueError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        validate_comment(&value)?;
-        Ok(Self(value))
-    }
-}
-
-impl From<TelemetryComment> for String {
-    fn from(value: TelemetryComment) -> Self {
-        value.0
-    }
-}
-
-/// An ordered prefix of A1-A5 and B1-B8 labels for `PARM.` or `UNIT.`.
+/// The names or the units of the channels to send, in the order of
+/// [`TelemetryChannel::ALL`]. The list can stop after any channel, and all but
+/// the first can be empty.
 ///
-/// APRS 1.0.1 §13 p.69 permits the list to stop after any field. Empty fields
-/// after A1 are preserved so callers can skip an intermediate channel without
-/// fabricating labels or trailing fields. Each field is checked against its
-/// position-specific byte width and against APRS message delimiters.
+/// ```
+/// use aprs::TelemetryLabels;
+///
+/// let names = TelemetryLabels::new(&["Battery", "Temp"])?;
+/// assert_eq!(names.to_string(), "Battery,Temp");
+/// # Ok::<(), aprs::TelemetryValueError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TelemetryLabels(Vec<String>);
 
 impl TelemetryLabels {
-    /// Maximum number of fields: five analog plus eight digital channels.
-    pub const MAX_FIELDS: usize = 13;
+    /// The number of channels.
+    pub const MAX_FIELDS: usize = TelemetryChannel::ALL.len();
+    /// The bytes of the message with the longest names, one more than
+    /// [`MessageText::MAX_LEN`].
+    pub const MAX_BODY_LEN: usize = 68;
 
-    /// Create a telemetry label/unit prefix from exact wire-field values.
+    /// Make a list.
     ///
-    /// The first value names A1 and must be non-empty. Later empty values are
-    /// meaningful and are retained. Omit trailing fields by ending the slice.
+    /// A name or unit is printable ASCII without `,`, `|`, `~` and `{`, and has
+    /// at most [`TelemetryChannel::definition_field_max_len`] characters.
     ///
     /// # Errors
     ///
-    /// Returns [`TelemetryValueError`] if the list is empty, contains more
-    /// than 13 fields, or a field violates its positional width, printable
-    /// ASCII representation, or delimiter rules.
+    /// Returns [`TelemetryValueError`] for no names or units, for more than
+    /// there are channels, and for a text that is not allowed.
     pub fn new(fields: &[&str]) -> Result<Self, TelemetryValueError> {
         validate_definition_fields(fields)?;
         let owned = fields.iter().map(|field| (*field).to_owned()).collect();
         Ok(Self(owned))
     }
 
-    /// Create a telemetry label/unit prefix without copying owned strings.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`Self::new`].
-    pub fn from_strings(fields: Vec<String>) -> Result<Self, TelemetryValueError> {
-        validate_definition_fields(&fields)?;
-        Ok(Self(fields))
-    }
-
-    /// Return the exact ordered fields, including explicit empty fields.
+    /// Return the names or units.
     #[must_use]
     pub fn as_slice(&self) -> &[String] {
         &self.0
     }
 
-    /// Iterates over the exact prefix, including explicit empty fields.
+    /// Go through the names or units.
     pub fn iter(&self) -> std::slice::Iter<'_, String> {
         self.0.iter()
     }
@@ -702,11 +483,17 @@ impl fmt::Display for TelemetryLabels {
     }
 }
 
+/// Makes a list of strings without copying them.
+///
+/// # Errors
+///
+/// As [`TelemetryLabels::new`].
 impl TryFrom<Vec<String>> for TelemetryLabels {
     type Error = TelemetryValueError;
 
     fn try_from(fields: Vec<String>) -> Result<Self, Self::Error> {
-        Self::from_strings(fields)
+        validate_definition_fields(&fields)?;
+        Ok(Self(fields))
     }
 }
 
@@ -716,50 +503,37 @@ impl From<TelemetryLabels> for Vec<String> {
     }
 }
 
-/// A non-empty ordered prefix of `EQNS.` coefficient fields.
-///
-/// The coefficient order is A1 `(a,b,c)`, then A2 through A5. APRS 1.0.1
-/// §13 p.70 permits the list to stop after any coefficient, so this type does
-/// not synthesize missing zeroes or require complete triples. Values must be
-/// finite and their canonical text must fit the 67-byte APRS message body.
+/// The coefficients of the [equations](TelemetryEquation) of the analog
+/// channels to send: `a`, `b` and `c` of the first channel, then those of the
+/// second. The list can stop after any coefficient.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TelemetryEquationCoefficients(Vec<f64>);
 
 impl TelemetryEquationCoefficients {
-    /// Maximum coefficient count: three coefficients for five channels.
+    /// Three coefficients for each of five channels.
     pub const MAX_COUNT: usize = 15;
-    /// Maximum complete `EQNS.` message-body length.
-    pub const MAX_BODY_LEN: usize = MAX_APRS_MESSAGE_TEXT_LEN;
+    /// The bytes that the message with the coefficients can have.
+    pub const MAX_BODY_LEN: usize = MessageText::MAX_LEN;
 
-    /// Create a coefficient prefix from floating-point values.
+    /// Make a list.
     ///
     /// # Errors
     ///
-    /// Returns [`TelemetryValueError`] if the slice is empty, contains more
-    /// than 15 coefficients, contains a non-finite value, or its canonical
-    /// `EQNS.` representation would exceed 67 bytes.
+    /// Returns [`TelemetryValueError`] for no coefficients or more than 15, for
+    /// one that is infinite or no number, and if their digits do not fit in a
+    /// message.
     pub fn new(values: &[f64]) -> Result<Self, TelemetryValueError> {
         validate_equation_coefficients(values)?;
         Ok(Self(values.to_vec()))
     }
 
-    /// Create a coefficient prefix without copying an owned vector.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`Self::new`].
-    pub fn from_values(values: Vec<f64>) -> Result<Self, TelemetryValueError> {
-        validate_equation_coefficients(&values)?;
-        Ok(Self(values))
-    }
-
-    /// Return the exact coefficient prefix.
+    /// Return the coefficients.
     #[must_use]
     pub fn as_slice(&self) -> &[f64] {
         &self.0
     }
 
-    /// Iterates over the supplied coefficient prefix in wire order.
+    /// Go through the coefficients.
     pub fn iter(&self) -> std::slice::Iter<'_, f64> {
         self.0.iter()
     }
@@ -799,11 +573,17 @@ impl fmt::Display for TelemetryEquationCoefficients {
     }
 }
 
+/// Makes a list of a vector without copying it.
+///
+/// # Errors
+///
+/// As [`TelemetryEquationCoefficients::new`].
 impl TryFrom<Vec<f64>> for TelemetryEquationCoefficients {
     type Error = TelemetryValueError;
 
     fn try_from(values: Vec<f64>) -> Result<Self, Self::Error> {
-        Self::from_values(values)
+        validate_equation_coefficients(&values)?;
+        Ok(Self(values))
     }
 }
 
@@ -826,263 +606,270 @@ impl From<TelemetryEquation> for [f64; 3] {
     }
 }
 
-/// A BITS telemetry project title of zero to 23 printable ASCII bytes.
-///
-/// Commas are retained because only the first comma separates the bit-sense
-/// value from the title. APRS message delimiters `|`, `~`, and `{` are
-/// rejected so the definition cannot be reinterpreted as another wire field.
+/// The name of the project in a message to send: up to 23 printable ASCII
+/// characters without `|`, `~` and `{`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TelemetryProjectTitle(String);
 
 impl TelemetryProjectTitle {
-    /// Maximum project-title length from APRS 1.0.1 §13 p.70.
+    /// The most characters that a title can have.
     pub const MAX_LEN: usize = 23;
 
-    /// Create a telemetry project title.
+    /// Make a title.
     ///
     /// # Errors
     ///
-    /// Returns [`TelemetryValueError`] if `value` exceeds 23 bytes, contains
-    /// anything other than printable ASCII, or contains an APRS message
-    /// delimiter.
+    /// Returns [`TelemetryValueError::Text`] with what is wrong.
     pub fn new(value: &str) -> Result<Self, TelemetryValueError> {
-        validate_project_title(value)?;
+        Self::validate(value)?;
         Ok(Self(value.to_owned()))
     }
 
-    /// Return the exact validated title.
+    fn validate(value: &str) -> Result<(), TelemetryValueError> {
+        validate_text(
+            value,
+            AprsTextField::TelemetryProjectTitle,
+            Self::MAX_LEN,
+            b"|~{",
+        )?;
+        Ok(())
+    }
+
+    /// Return the title as text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-impl AsRef<str> for TelemetryProjectTitle {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
+checked_string_traits!(TelemetryProjectTitle, TelemetryValueError);
 
-impl fmt::Display for TelemetryProjectTitle {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl TryFrom<&str> for TelemetryProjectTitle {
-    type Error = TelemetryValueError;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl TryFrom<String> for TelemetryProjectTitle {
-    type Error = TelemetryValueError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        validate_project_title(&value)?;
-        Ok(Self(value))
-    }
-}
-
-impl From<TelemetryProjectTitle> for String {
-    fn from(title: TelemetryProjectTitle) -> Self {
-        title.0
-    }
-}
-
-/// A parsed APRS telemetry data report.
+/// A received telemetry report: the readings of five analog and eight digital
+/// channels. What they mean is in the messages of a [`TelemetryDefinition`].
 ///
-/// Format: `T#seq,val1,val2,val3,val4,val5,ddddddddcomment`, with the
-/// comma after `MIC` optionally omitted on receive. The model contains exactly
-/// five analog channels because every valid report carries all five.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// To send one, use a [`TelemetryReport`](crate::TelemetryReport).
+///
+/// ```
+/// use aprs::AprsTelemetry;
+///
+/// let report = AprsTelemetry::from_bytes(b"T#005,199,-7.3,,91,0,1010Garden")?;
+/// assert_eq!(report.sequence(), Some(5));
+/// assert_eq!(report.analog(), [Some(199.0), Some(-7.3), None, Some(91.0), Some(0.0)]);
+/// let [first, second, .., last] = report.digital();
+/// assert_eq!([first, second, last], [Some(true), Some(false), None]);
+/// assert_eq!(report.comment(), "Garden");
+/// # Ok::<(), aprs::AprsError>(())
+/// ```
+#[derive(Debug, Clone, PartialEq)]
 pub struct AprsTelemetry {
-    /// Three-character numeric or `MIC` sequence.
-    sequence: TelemetrySequence,
-    /// Exactly five analog-channel readings.
-    analog: [TelemetryAnalogValue; 5],
-    /// Eight digital-channel bits packed most-significant bit first.
-    digital: TelemetryBits,
-    /// Optional printable-ASCII text following the digital bits.
-    comment: Option<TelemetryComment>,
+    sequence: Option<u32>,
+    analog: [Option<f64>; 5],
+    digital: [Option<bool>; 8],
+    comment: String,
 }
+
+// A reading is never NaN.
+impl Eq for AprsTelemetry {}
 
 impl AprsTelemetry {
-    /// Creates one complete checked five-channel report.
-    #[must_use]
-    pub const fn new(
-        sequence: TelemetrySequence,
-        analog: [TelemetryAnalogValue; 5],
-        digital: TelemetryBits,
-        comment: Option<TelemetryComment>,
-    ) -> Self {
-        Self {
-            sequence,
-            analog,
-            digital,
-            comment,
-        }
-    }
-
-    /// Returns the numeric or `MIC` sequence.
-    #[must_use]
-    pub const fn sequence(&self) -> TelemetrySequence {
-        self.sequence
-    }
-    /// Borrows the five analog readings in channel order.
-    #[must_use]
-    pub const fn analog(&self) -> &[TelemetryAnalogValue; 5] {
-        &self.analog
-    }
-    /// Returns the eight digital channel states.
-    #[must_use]
-    pub const fn digital(&self) -> TelemetryBits {
-        self.digital
-    }
-    /// Borrows the trailing printable comment when present.
-    #[must_use]
-    pub const fn comment(&self) -> Option<&TelemetryComment> {
-        self.comment.as_ref()
-    }
-
-    /// Decodes `T#`, an exact three-byte sequence, five three-digit analogs,
-    /// eight digital bits and an optional printable-ASCII comment.
-    /// Both `MIC` separator forms are accepted; numeric sequences require a comma.
+    /// Read the information of a telemetry report:
+    /// `T#005,199,000,255,073,123,01101001` and a comment.
+    ///
+    /// The analog readings can have any number of digits, a point and a minus.
+    /// One of them can be empty, and there can be fewer than eight digital
+    /// channels. A text that is no reading begins the comment.
+    ///
+    /// `MIC` can stand in the place of the number of the report, with or without
+    /// the comma behind it.
     ///
     /// # Errors
-    /// Returns [`AprsError::InvalidFormat`] for invalid framing or fields and
-    /// [`AprsError::InvalidTextByte`] for non-ASCII bytes.
+    ///
+    /// Returns [`AprsError::InvalidFormat`] if the information does not begin
+    /// with `T#`, a number up to [`u32::MAX`] and a comma, or with `T#MIC`.
     pub fn from_bytes(info: &[u8]) -> Result<Self, AprsError> {
-        parse_aprs_telemetry(info)
-    }
-}
-
-/// Parse an APRS telemetry data report.
-///
-/// Numeric sequences are exactly three decimal bytes. `MIC` sequences accept
-/// both spec-defined forms: `T#MIC,aaa,...` and `T#MICaaa,...`. Every report
-/// must then contain exactly five three-digit analog fields and eight binary
-/// digital bytes. Any remaining printable ASCII is preserved as `comment`.
-///
-/// # Errors
-///
-/// Returns [`AprsError::InvalidFormat`] for a malformed prefix, sequence,
-/// field count, analog field, digital field, or comment control byte.
-/// Non-ASCII input is reported as [`AprsError::InvalidTextByte`].
-fn parse_aprs_telemetry(info: &[u8]) -> Result<AprsTelemetry, AprsError> {
-    if info.first() != Some(&b'T') || info.get(1) != Some(&b'#') {
-        return Err(AprsError::InvalidFormat);
-    }
-
-    let body_bytes = info.get(2..).ok_or(AprsError::InvalidFormat)?;
-    let body = decode_wire_ascii(crate::AprsWireTextField::TelemetryBody, body_bytes)?;
-    let sequence_wire = body.get(..3).ok_or(AprsError::InvalidFormat)?;
-    let after_sequence = body.get(3..).ok_or(AprsError::InvalidFormat)?;
-
-    let (sequence, fields) = if sequence_wire == "MIC" {
-        (
-            TelemetrySequence::MIC,
-            after_sequence.strip_prefix(',').unwrap_or(after_sequence),
-        )
-    } else {
-        let number = parse_three_decimal_bytes(sequence_wire)?;
-        let sequence = TelemetrySequence::new(number).map_err(|_| AprsError::InvalidFormat)?;
-        let fields = after_sequence
-            .strip_prefix(',')
+        let (sequence, mut text) = without_line_end(info)
+            .strip_prefix(b"T#")
+            .and_then(read_sequence)
             .ok_or(AprsError::InvalidFormat)?;
-        (sequence, fields)
-    };
-
-    // Five `aaa,` fields followed by eight digital bytes occupy 28 bytes.
-    // Anything after byte 28 is the optional comment, including commas or
-    // bytes that happen to be `0`/`1`.
-    if fields.len() < 28 {
-        return Err(AprsError::InvalidFormat);
+        let mut report = Self {
+            sequence,
+            analog: [None; 5],
+            digital: [None; 8],
+            comment: String::new(),
+        };
+        for channel in &mut report.analog {
+            let Some((reading, rest)) = read_analog_channel(text) else {
+                report.comment = free_text(text);
+                return Ok(report);
+            };
+            *channel = reading;
+            text = rest;
+        }
+        (report.digital, text) = read_digital_channels(text);
+        report.comment = free_text(text);
+        Ok(report)
     }
-    for comma_index in [3usize, 7, 11, 15, 19] {
-        if fields.as_bytes().get(comma_index) != Some(&b',') {
-            return Err(AprsError::InvalidFormat);
+
+    /// Return the number of the report, or `None` for `MIC`.
+    #[must_use]
+    pub const fn sequence(&self) -> Option<u32> {
+        self.sequence
+    }
+    /// Return the readings of the analog channels A1 to A5, `None` for a channel
+    /// that the report leaves out.
+    #[must_use]
+    pub const fn analog(&self) -> [Option<f64>; 5] {
+        self.analog
+    }
+    /// Return the digital channels B1 to B8, `None` for a channel that the
+    /// report leaves out.
+    #[must_use]
+    pub const fn digital(&self) -> [Option<bool>; 8] {
+        self.digital
+    }
+    /// Return the comment, empty if there is none.
+    #[must_use]
+    pub fn comment(&self) -> &str {
+        &self.comment
+    }
+}
+
+/// Read the number of a report and the comma behind it, or `MIC` with or
+/// without one. Returns the text behind them.
+fn read_sequence(text: &[u8]) -> Option<(Option<u32>, &[u8])> {
+    if let Some(rest) = text.strip_prefix(b"MIC") {
+        return Some((None, rest.strip_prefix(b",").unwrap_or(rest)));
+    }
+    let mut parts = text.splitn(2, |byte| *byte == b',');
+    let (number, rest) = (parts.next()?, parts.next()?);
+    if !number.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let number = str::from_utf8(number).ok()?.parse().ok()?;
+    Some((Some(number), rest))
+}
+
+/// Read what stands in front of the next comma, or of the end: a reading, or
+/// nothing for a channel that is left out. Returns the text behind the comma,
+/// or `None` if something else stands there.
+fn read_analog_channel(text: &[u8]) -> Option<(Option<f64>, &[u8])> {
+    let mut parts = text.splitn(2, |byte| *byte == b',');
+    let (reading, rest) = (parts.next()?, parts.next().unwrap_or_default());
+    let reading = str::from_utf8(reading).ok()?.trim();
+    if reading.is_empty() {
+        return Some((None, rest));
+    }
+    Some((Some(decimal(reading)?), rest))
+}
+
+/// Read the digital channels at the start of `text`: up to eight digits `0` or
+/// `1`. Returns the text behind them.
+fn read_digital_channels(mut text: &[u8]) -> ([Option<bool>; 8], &[u8]) {
+    let mut channels = [None; 8];
+    for channel in &mut channels {
+        let (is_set, rest) = match text {
+            [b'0', rest @ ..] => (false, rest),
+            [b'1', rest @ ..] => (true, rest),
+            _ => break,
+        };
+        *channel = Some(is_set);
+        text = rest;
+    }
+    (channels, text)
+}
+
+/// Read a finite number, which can have a sign, a point and an exponent.
+fn decimal(text: &str) -> Option<f64> {
+    text.parse().ok().filter(|number: &f64| number.is_finite())
+}
+
+/// What a station tells about the channels of its [telemetry](AprsTelemetry),
+/// in a message whose text begins with a keyword.
+///
+/// ```
+/// use aprs::{AprsMessage, AprsTelemetry, TelemetryDefinition};
+///
+/// let report = AprsTelemetry::from_bytes(b"T#005,199,000,255,073,123,01101001")?;
+/// let [Some(reading), ..] = report.analog() else {
+///     return Err("no reading".into());
+/// };
+///
+/// let message = AprsMessage::from_bytes(b":N0CALL   :EQNS.0,0.5,-20,0,1,0")?;
+/// let Some(TelemetryDefinition::Equations([Some(equation), ..])) =
+///     TelemetryDefinition::from_text(message.text())
+/// else {
+///     return Err("no equation".into());
+/// };
+/// assert_eq!(equation.value(reading), 79.5);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub enum TelemetryDefinition {
+    /// `PARM.`: the names of the channels in the order of
+    /// [`TelemetryChannel::ALL`]. The list can stop before the last channel, and
+    /// a name can be empty.
+    Parameters(Vec<String>),
+    /// `UNIT.`: the units of the channels, in a list like that of the names.
+    Units(Vec<String>),
+    /// `EQNS.`: the equations of the analog channels A1 to A5. It is `None` for
+    /// a channel whose coefficients are left out or are no numbers. If the list
+    /// stops within an equation, the rest of its coefficients are 0.
+    Equations([Option<TelemetryEquation>; 5]),
+    /// `BITS.`: when a digital channel is active, and the name of the project.
+    Bits {
+        /// For each digital channel B1 to B8, the value that means active, or
+        /// `None` if the message leaves it out.
+        bits: [Option<bool>; 8],
+        /// The name of the project, empty if there is none.
+        title: String,
+    },
+}
+
+impl TelemetryDefinition {
+    /// Read a definition from the [text](crate::AprsMessage::text) of a message.
+    /// What a list has behind its last channel is left out.
+    ///
+    /// Returns `None` when the text does not begin with one of the four
+    /// keywords.
+    #[must_use]
+    pub fn from_text(text: &str) -> Option<Self> {
+        let (keyword, body) = text.split_once('.')?;
+        let names = || {
+            body.split(',')
+                .take(TelemetryChannel::ALL.len())
+                .map(str::to_owned)
+                .collect()
+        };
+        match keyword {
+            "PARM" => Some(Self::Parameters(names())),
+            "UNIT" => Some(Self::Units(names())),
+            "EQNS" => {
+                let coefficients: Vec<_> = body.split(',').collect();
+                let mut equations = coefficients.chunks(3).map(read_equation);
+                Some(Self::Equations(std::array::from_fn(|_| {
+                    equations.next().flatten()
+                })))
+            }
+            "BITS" => {
+                let (bits, rest) = read_digital_channels(body.as_bytes());
+                let title = body.get(body.len() - rest.len()..)?;
+                Some(Self::Bits {
+                    bits,
+                    title: title.strip_prefix(',').unwrap_or(title).to_owned(),
+                })
+            }
+            _ => None,
         }
     }
-
-    let analog = [
-        parse_analog(fields.get(0..3).ok_or(AprsError::InvalidFormat)?)?,
-        parse_analog(fields.get(4..7).ok_or(AprsError::InvalidFormat)?)?,
-        parse_analog(fields.get(8..11).ok_or(AprsError::InvalidFormat)?)?,
-        parse_analog(fields.get(12..15).ok_or(AprsError::InvalidFormat)?)?,
-        parse_analog(fields.get(16..19).ok_or(AprsError::InvalidFormat)?)?,
-    ];
-
-    let digital_wire = fields.get(20..28).ok_or(AprsError::InvalidFormat)?;
-    let digital = parse_digital(digital_wire)?;
-    let comment_wire = fields.get(28..).ok_or(AprsError::InvalidFormat)?;
-    let comment = if comment_wire.is_empty() {
-        None
-    } else {
-        Some(TelemetryComment::new(comment_wire).map_err(|_| AprsError::InvalidFormat)?)
-    };
-
-    Ok(AprsTelemetry {
-        sequence,
-        analog,
-        digital: TelemetryBits::from_bits(digital),
-        comment,
-    })
 }
 
-fn parse_analog(wire: &str) -> Result<TelemetryAnalogValue, AprsError> {
-    let value = parse_three_decimal_bytes(wire)?;
-    TelemetryAnalogValue::new(value).map_err(|_| AprsError::InvalidFormat)
-}
-
-fn parse_three_decimal_bytes(wire: &str) -> Result<u16, AprsError> {
-    let bytes = wire.as_bytes();
-    if bytes.len() != 3 || !bytes.iter().all(u8::is_ascii_digit) {
-        return Err(AprsError::InvalidFormat);
+/// Read the one to three coefficients of a channel.
+fn read_equation(coefficients: &[&str]) -> Option<TelemetryEquation> {
+    let mut values = [0.0; 3];
+    for (value, text) in values.iter_mut().zip(coefficients) {
+        *value = decimal(text.trim())?;
     }
-    let mut digits = bytes.iter().copied();
-    let hundreds = digits.next().ok_or(AprsError::InvalidFormat)? - b'0';
-    let tens = digits.next().ok_or(AprsError::InvalidFormat)? - b'0';
-    let ones = digits.next().ok_or(AprsError::InvalidFormat)? - b'0';
-    Ok(u16::from(hundreds) * 100 + u16::from(tens) * 10 + u16::from(ones))
-}
-
-fn parse_digital(wire: &str) -> Result<u8, AprsError> {
-    if wire.len() != 8 {
-        return Err(AprsError::InvalidFormat);
-    }
-    let mut value = 0u8;
-    for byte in wire.bytes() {
-        value <<= 1;
-        match byte {
-            b'0' => {}
-            b'1' => value |= 1,
-            _ => return Err(AprsError::InvalidFormat),
-        }
-    }
-    Ok(value)
-}
-
-fn validate_comment(value: &str) -> Result<(), TelemetryValueError> {
-    if value.is_empty() {
-        return Err(TelemetryValueError::EmptyComment);
-    }
-    if let Some((index, character)) = value
-        .char_indices()
-        .find(|(_, character)| !character.is_ascii())
-    {
-        return Err(TelemetryValueError::NonAsciiComment { index, character });
-    }
-    if let Some((index, byte)) = value
-        .bytes()
-        .enumerate()
-        .find(|(_, byte)| !(b' '..=b'~').contains(byte))
-    {
-        return Err(TelemetryValueError::NonPrintableComment { index, byte });
-    }
-    Ok(())
+    TelemetryEquation::try_from(values).ok()
 }
 
 fn validate_definition_fields<S: AsRef<str>>(fields: &[S]) -> Result<(), TelemetryValueError> {
@@ -1096,18 +883,8 @@ fn validate_definition_fields<S: AsRef<str>>(fields: &[S]) -> Result<(), Telemet
         });
     }
 
-    for (index, field) in fields.iter().enumerate() {
-        let field = field.as_ref();
-        let Some(channel) = TelemetryChannel::from_index(index) else {
-            return Err(TelemetryValueError::TooManyDefinitionFields {
-                maximum: TelemetryLabels::MAX_FIELDS,
-                actual: fields.len(),
-            });
-        };
-        if channel == TelemetryChannel::Analog1 && field.is_empty() {
-            return Err(TelemetryValueError::EmptyDefinitionField { channel });
-        }
-        validate_definition_field(field, channel)?;
+    for (field, channel) in fields.iter().zip(TelemetryChannel::ALL) {
+        validate_definition_field(field.as_ref(), channel)?;
     }
     Ok(())
 }
@@ -1116,49 +893,11 @@ fn validate_definition_field(
     value: &str,
     channel: TelemetryChannel,
 ) -> Result<(), TelemetryValueError> {
-    if let Some((index, character)) = value
-        .char_indices()
-        .find(|(_, character)| !character.is_ascii())
-    {
-        return Err(TelemetryValueError::NonAsciiDefinitionField {
-            channel,
-            index,
-            character,
-        });
+    let field = AprsTextField::TelemetryDefinition(channel);
+    if channel == TelemetryChannel::Analog1 && value.is_empty() {
+        return Err(AprsTextError::Empty { field }.into());
     }
-
-    let maximum = channel.definition_field_max_len();
-    if value.len() > maximum {
-        return Err(TelemetryValueError::DefinitionFieldTooLong {
-            channel,
-            maximum,
-            actual: value.len(),
-        });
-    }
-
-    if let Some((index, byte)) = value
-        .bytes()
-        .enumerate()
-        .find(|(_, byte)| !(b' '..=b'~').contains(byte))
-    {
-        return Err(TelemetryValueError::NonPrintableDefinitionField {
-            channel,
-            index,
-            byte,
-        });
-    }
-
-    if let Some((index, byte)) = value
-        .bytes()
-        .enumerate()
-        .find(|(_, byte)| b",|~{".contains(byte))
-    {
-        return Err(TelemetryValueError::ReservedDefinitionCharacter {
-            channel,
-            index,
-            character: char::from(byte),
-        });
-    }
+    validate_text(value, field, channel.definition_field_max_len(), b",|~{")?;
     Ok(())
 }
 
@@ -1196,8 +935,7 @@ fn validate_equation_coefficients(values: &[f64]) -> Result<(), TelemetryValueEr
     Ok(())
 }
 
-/// Format one finite coefficient in the canonical representation used by the
-/// transmit API. Integer-valued coefficients omit a redundant `.0` suffix.
+/// The text of a coefficient, without `.0` at the end of a whole number.
 fn format_telemetry_float(value: f64) -> String {
     if value.fract() == 0.0 && value.abs() < 1e15 {
         #[expect(
@@ -1210,62 +948,14 @@ fn format_telemetry_float(value: f64) -> String {
     value.to_string()
 }
 
-fn validate_project_title(value: &str) -> Result<(), TelemetryValueError> {
-    if let Some((index, character)) = value
-        .char_indices()
-        .find(|(_, character)| !character.is_ascii())
-    {
-        return Err(TelemetryValueError::NonAsciiProjectTitle { index, character });
-    }
-
-    if value.len() > TelemetryProjectTitle::MAX_LEN {
-        return Err(TelemetryValueError::ProjectTitleTooLong {
-            maximum: TelemetryProjectTitle::MAX_LEN,
-            actual: value.len(),
-        });
-    }
-
-    if let Some((index, byte)) = value
-        .bytes()
-        .enumerate()
-        .find(|(_, byte)| !(b' '..=b'~').contains(byte))
-    {
-        return Err(TelemetryValueError::NonPrintableProjectTitle { index, byte });
-    }
-
-    if let Some((index, byte)) = value
-        .bytes()
-        .enumerate()
-        .find(|(_, byte)| b"|~{".contains(byte))
-    {
-        return Err(TelemetryValueError::ReservedProjectTitleCharacter {
-            index,
-            character: char::from(byte),
-        });
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    fn analog(
-        [value_1, value_2, value_3, value_4, value_5]: [u16; 5],
-    ) -> Result<[TelemetryAnalogValue; 5], TelemetryValueError> {
-        Ok([
-            TelemetryAnalogValue::new(value_1)?,
-            TelemetryAnalogValue::new(value_2)?,
-            TelemetryAnalogValue::new(value_3)?,
-            TelemetryAnalogValue::new(value_4)?,
-            TelemetryAnalogValue::new(value_5)?,
-        ])
-    }
-
     #[test]
-    fn typed_values_enforce_ranges_and_wire_format() -> TestResult {
+    fn a_sequence_and_a_reading_have_a_range_and_three_digits() -> TestResult {
         let zero = TelemetrySequence::new(0)?;
         let maximum = TelemetrySequence::new(999)?;
         assert_eq!(zero.to_string(), "000");
@@ -1289,11 +979,11 @@ mod tests {
     }
 
     #[test]
-    fn digital_channel_order_and_equation_domains_are_explicit() -> TestResult {
-        let first = TelemetryBits::from_bits(0x80);
+    fn the_first_digital_channel_is_the_highest_bit() -> TestResult {
+        let first = TelemetryBits::new(0x80);
         assert_eq!(first.channel(TelemetryChannel::Digital1), Some(true));
         assert_eq!(first.channel(TelemetryChannel::Digital8), Some(false));
-        let last = TelemetryBits::from_bits(1);
+        let last = TelemetryBits::new(1);
         assert_eq!(last.channel(TelemetryChannel::Digital1), Some(false));
         assert_eq!(last.channel(TelemetryChannel::Digital8), Some(true));
         assert_eq!(first.channel(TelemetryChannel::Analog1), None);
@@ -1320,28 +1010,36 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_comment_requires_nonempty_printable_ascii() -> TestResult {
+    fn a_comment_to_send_is_printable_ascii() -> TestResult {
         let comment = TelemetryComment::new(" pump 1,OK")?;
-        assert_eq!(comment.as_str(), " pump 1,OK");
-        assert_eq!(comment.to_string(), " pump 1,OK");
+        assert_eq!(comment.as_str(), " pump 1,OK", "text of the comment");
+        assert_eq!(comment.to_string(), " pump 1,OK", "display of the comment");
         assert_eq!(
-            TelemetryComment::new(""),
-            Err(TelemetryValueError::EmptyComment)
+            TelemetryComment::new("")?,
+            TelemetryComment::default(),
+            "a report needs no comment"
         );
-        assert_eq!(
-            TelemetryComment::new("A\n"),
-            Err(TelemetryValueError::NonPrintableComment {
-                index: 1,
-                byte: b'\n',
-            })
-        );
-        assert_eq!(
-            TelemetryComment::new("Aé"),
-            Err(TelemetryValueError::NonAsciiComment {
-                index: 1,
-                character: 'é',
-            })
-        );
+        let field = AprsTextField::TelemetryComment;
+        for (text, error) in [
+            (
+                "A\n",
+                AprsTextError::NonPrintableAscii {
+                    field,
+                    index: 1,
+                    byte: b'\n',
+                },
+            ),
+            (
+                "Aé",
+                AprsTextError::NonAscii {
+                    field,
+                    index: 1,
+                    character: 'é',
+                },
+            ),
+        ] {
+            assert_eq!(TelemetryComment::new(text), Err(error.into()), "{text:?}");
+        }
         Ok(())
     }
 
@@ -1369,7 +1067,7 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_labels_preserve_exact_prefix_and_positional_maxima() -> TestResult {
+    fn labels_have_a_greatest_length_for_each_channel() -> TestResult {
         let labels = TelemetryLabels::new(&[
             "AAAAAAA", "BBBBBB", "CCCCC", "DDDDD", "EEEE", "FFFFF", "GGGG", "HHH", "III", "JJJ",
             "KK", "LL", "MM",
@@ -1377,6 +1075,11 @@ mod tests {
         assert_eq!(
             labels.to_string(),
             "AAAAAAA,BBBBBB,CCCCC,DDDDD,EEEE,FFFFF,GGGG,HHH,III,JJJ,KK,LL,MM"
+        );
+        assert_eq!(
+            format!("PARM.{labels}").len(),
+            TelemetryLabels::MAX_BODY_LEN,
+            "every field has its longest text"
         );
 
         let skipped = TelemetryLabels::new(&["A", "", "B", ""])?;
@@ -1390,12 +1093,13 @@ mod tests {
                 *field = "X".repeat(maximum + 1);
             }
             assert_eq!(
-                TelemetryLabels::from_strings(fields),
-                Err(TelemetryValueError::DefinitionFieldTooLong {
-                    channel,
+                TelemetryLabels::try_from(fields),
+                Err(AprsTextError::TooLong {
+                    field: AprsTextField::TelemetryDefinition(channel),
                     maximum,
                     actual: maximum + 1,
-                })
+                }
+                .into())
             );
         }
         Ok(())
@@ -1409,50 +1113,65 @@ mod tests {
         );
         assert_eq!(
             TelemetryLabels::new(&["", "A2"]),
-            Err(TelemetryValueError::EmptyDefinitionField {
-                channel: TelemetryChannel::Analog1,
-            })
+            Err(AprsTextError::Empty {
+                field: AprsTextField::TelemetryDefinition(TelemetryChannel::Analog1),
+            }
+            .into())
         );
 
         let too_many = vec![String::from("A"); TelemetryLabels::MAX_FIELDS + 1];
         assert_eq!(
-            TelemetryLabels::from_strings(too_many),
+            TelemetryLabels::try_from(too_many),
             Err(TelemetryValueError::TooManyDefinitionFields {
                 maximum: 13,
                 actual: 14,
             })
         );
+        let field = AprsTextField::TelemetryDefinition(TelemetryChannel::Analog2);
+        let refused = TelemetryLabels::new(&["A", "é"]);
         assert_eq!(
-            TelemetryLabels::new(&["A", "é"]),
-            Err(TelemetryValueError::NonAsciiDefinitionField {
-                channel: TelemetryChannel::Analog2,
+            refused,
+            Err(AprsTextError::NonAscii {
+                field,
                 index: 0,
                 character: 'é',
-            })
+            }
+            .into())
+        );
+        assert_eq!(
+            refused.map_err(|error| error.to_string()),
+            Err(
+                "APRS telemetry definition field A2 contains non-ASCII character 'é' \
+                 at byte index 0"
+                    .to_owned()
+            ),
+            "the text of the error names the channel"
         );
         assert_eq!(
             TelemetryLabels::new(&["A", "B\n"]),
-            Err(TelemetryValueError::NonPrintableDefinitionField {
-                channel: TelemetryChannel::Analog2,
+            Err(AprsTextError::NonPrintableAscii {
+                field,
                 index: 1,
                 byte: b'\n',
-            })
+            }
+            .into())
         );
         for character in [',', '|', '~', '{'] {
             let value = format!("B{character}C");
             assert_eq!(
                 TelemetryLabels::new(&["A", &value]),
-                Err(TelemetryValueError::ReservedDefinitionCharacter {
-                    channel: TelemetryChannel::Analog2,
+                Err(AprsTextError::ReservedCharacter {
+                    field,
                     index: 1,
                     character,
-                })
+                }
+                .into())
             );
         }
     }
 
     #[test]
-    fn telemetry_equation_coefficients_are_finite_bounded_prefixes() -> TestResult {
+    fn there_are_one_to_fifteen_finite_coefficients() -> TestResult {
         let coefficients = TelemetryEquationCoefficients::new(&[0.0, 5.2, -32.0])?;
         assert_eq!(coefficients.to_string(), "0,5.2,-32");
         assert_eq!(coefficients.as_slice(), &[0.0, 5.2, -32.0]);
@@ -1479,7 +1198,7 @@ mod tests {
                     actual,
                 }) if actual > 67
             ),
-            "a coefficient whose canonical text exceeds the message body must be rejected",
+            "one number is longer than a message",
         );
         Ok(())
     }
@@ -1493,151 +1212,320 @@ mod tests {
         );
         let maximum = "P".repeat(TelemetryProjectTitle::MAX_LEN);
         assert_eq!(TelemetryProjectTitle::new(&maximum)?.as_str(), maximum);
+        let field = AprsTextField::TelemetryProjectTitle;
         assert_eq!(
             TelemetryProjectTitle::new(&"P".repeat(TelemetryProjectTitle::MAX_LEN + 1)),
-            Err(TelemetryValueError::ProjectTitleTooLong {
+            Err(AprsTextError::TooLong {
+                field,
                 maximum: 23,
                 actual: 24,
-            })
+            }
+            .into())
         );
         assert_eq!(
             TelemetryProjectTitle::new("Aé"),
-            Err(TelemetryValueError::NonAsciiProjectTitle {
+            Err(AprsTextError::NonAscii {
+                field,
                 index: 1,
                 character: 'é',
-            })
+            }
+            .into())
         );
         assert_eq!(
             TelemetryProjectTitle::new("A\r"),
-            Err(TelemetryValueError::NonPrintableProjectTitle {
+            Err(AprsTextError::NonPrintableAscii {
+                field,
                 index: 1,
                 byte: b'\r',
-            })
+            }
+            .into())
         );
         for character in ['|', '~', '{'] {
             let value = format!("A{character}");
             assert_eq!(
                 TelemetryProjectTitle::new(&value),
-                Err(TelemetryValueError::ReservedProjectTitleCharacter {
+                Err(AprsTextError::ReservedCharacter {
+                    field,
                     index: 1,
                     character,
-                })
+                }
+                .into())
+            );
+        }
+        Ok(())
+    }
+
+    /// The digital channels of digits such as `101`. The others are left out.
+    fn digital(digits: &str) -> [Option<bool>; 8] {
+        let mut channels = digits.chars().map(|digit| digit == '1');
+        std::array::from_fn(|_| channels.next())
+    }
+
+    #[test]
+    fn a_report_has_a_number_readings_and_a_comment() -> TestResult {
+        let five = [199.0, 0.0, 255.0, 73.0, 123.0].map(Some);
+        for (text, sequence, analog, bits, comment) in [
+            (
+                "005,199,000,255,073,123,01101001",
+                Some(5),
+                five,
+                "01101001",
+                "",
+            ),
+            (
+                "MIC199,000,255,073,123,01101001",
+                None,
+                five,
+                "01101001",
+                "",
+            ),
+            (
+                "MIC,199,000,255,073,123,01101001",
+                None,
+                five,
+                "01101001",
+                "",
+            ),
+            (
+                "151,45.7,2.3,190.0,91.0,-7.3,00001100",
+                Some(151),
+                [45.7, 2.3, 190.0, 91.0, -7.3].map(Some),
+                "00001100",
+                "",
+            ),
+            (
+                "4294967295,1000,.5,5.,-0.25,1e3,11111111 pump,OK",
+                Some(u32::MAX),
+                [1000.0, 0.5, 5.0, -0.25, 1000.0].map(Some),
+                "11111111",
+                " pump,OK",
+            ),
+            (
+                "1, 10, 20, 30, 40, 50,101010101",
+                Some(1),
+                [10.0, 20.0, 30.0, 40.0, 50.0].map(Some),
+                "10101010",
+                "1",
+            ),
+        ] {
+            let report = AprsTelemetry::from_bytes(format!("T#{text}").as_bytes())?;
+            assert_eq!(report.sequence(), sequence, "{text}");
+            assert_eq!(report.analog(), analog, "{text}");
+            assert_eq!(report.digital(), digital(bits), "{text}");
+            assert_eq!(report.comment(), comment, "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_report_can_leave_out_channels() -> TestResult {
+        for (text, analog, bits) in [
+            (
+                "042,10,,30, ,50,1010",
+                [Some(10.0), None, Some(30.0), None, Some(50.0)],
+                "1010",
+            ),
+            ("042,,,,,,1", [None; 5], "1"),
+            ("042,", [None; 5], ""),
+            ("042,10,20", [Some(10.0), Some(20.0), None, None, None], ""),
+            ("042,1,2,3,4,5", [1.0, 2.0, 3.0, 4.0, 5.0].map(Some), ""),
+        ] {
+            let report = AprsTelemetry::from_bytes(format!("T#{text}").as_bytes())?;
+            assert_eq!(report.sequence(), Some(42), "{text}");
+            assert_eq!(report.analog(), analog, "{text}");
+            assert_eq!(report.digital(), digital(bits), "{text}");
+            assert_eq!(report.comment(), "", "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_text_in_the_place_of_a_reading_begins_the_comment() -> TestResult {
+        for (readings, comment) in [
+            ("", "Pump on"),
+            ("10,", "20 C,30,1010"),
+            ("10,", "1-1"),
+            ("10,20,", "inf,1"),
+            ("10,20,30,", "NaN"),
+            ("10,20,30,40,", "\u{FFFD}"),
+            ("10,20,30,40,50,", "Pump on"),
+            ("10,20,30,40,50,1010", "2"),
+        ] {
+            let mut info = format!("T#042,{readings}{comment}").into_bytes();
+            if comment == "\u{FFFD}" {
+                info.truncate(info.len() - comment.len());
+                info.push(0xFF);
+            }
+            let report = AprsTelemetry::from_bytes(&info)?;
+            assert_eq!(report.comment(), comment, "{}", info.escape_ascii());
+            let mut expected = readings.split_terminator(',').map(str::parse);
+            for reading in report.analog() {
+                assert_eq!(
+                    reading,
+                    expected.next().transpose()?,
+                    "{}",
+                    info.escape_ascii()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_report_begins_with_its_number() {
+        for info in [
+            "T001,001,002,003,004,005,00000000",
+            "T#",
+            "T#001",
+            "T#,001,002,003,004,005,00000000",
+            "T#ABC,001,002,003,004,005,00000000",
+            "T#mic,001,002,003,004,005,00000000",
+            "T#+01,001,002,003,004,005,00000000",
+            "T#-01,001,002,003,004,005,00000000",
+            "T#1.0,001,002,003,004,005,00000000",
+            "T#4294967296,001,002,003,004,005,00000000",
+        ] {
+            assert_eq!(
+                AprsTelemetry::from_bytes(info.as_bytes()),
+                Err(AprsError::InvalidFormat),
+                "{info}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_definition_has_names_and_units_of_any_length() {
+        for (text, expected) in [
+            (
+                "Battery,Btemp,ATemp,Pres,Alt,Camra,Chut,Sun,10m,ATV",
+                vec![
+                    "Battery", "Btemp", "ATemp", "Pres", "Alt", "Camra", "Chut", "Sun", "10m",
+                    "ATV",
+                ],
+            ),
+            (
+                "Battery voltage,Außentemperatur",
+                vec!["Battery voltage", "Außentemperatur"],
+            ),
+            ("°C,%", vec!["°C", "%"]),
+            (",B,", vec!["", "B", ""]),
+            ("", vec![""]),
+            (
+                "a,b,c,d,e,f,g,h,i,j,k,l,m,n",
+                vec![
+                    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
+                ],
+            ),
+        ] {
+            let expected: Vec<String> = expected.into_iter().map(str::to_owned).collect();
+            assert_eq!(
+                TelemetryDefinition::from_text(&format!("PARM.{text}")),
+                Some(TelemetryDefinition::Parameters(expected.clone())),
+                "{text}"
+            );
+            assert_eq!(
+                TelemetryDefinition::from_text(&format!("UNIT.{text}")),
+                Some(TelemetryDefinition::Units(expected)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_definition_has_an_equation_for_each_analog_channel() -> TestResult {
+        let equation = |a, b, c| TelemetryEquation::new(a, b, c).map(Some);
+        let one = equation(0.0, 1.0, 0.0)?;
+        for (text, expected) in [
+            (
+                "0,5.2,0,0,.53,-32,3,4.39,49,-32,3,18,1,2,3",
+                [
+                    equation(0.0, 5.2, 0.0)?,
+                    equation(0.0, 0.53, -32.0)?,
+                    equation(3.0, 4.39, 49.0)?,
+                    equation(-32.0, 3.0, 18.0)?,
+                    equation(1.0, 2.0, 3.0)?,
+                ],
+            ),
+            (
+                "0, 0.10, 0,1e-3,-2",
+                [
+                    equation(0.0, 0.1, 0.0)?,
+                    equation(0.001, -2.0, 0.0)?,
+                    None,
+                    None,
+                    None,
+                ],
+            ),
+            ("0,1,0,,,,0,1,0", [one, None, one, None, None]),
+            ("0,1,0,0,hello,0,0,1,0", [one, None, one, None, None]),
+            ("NaN,1,0,inf,1,0,0,1", [None, None, one, None, None]),
+            ("", [None; 5]),
+            // One more than there are.
+            ("0,1,0,0,1,0,0,1,0,0,1,0,0,1,0,7", [one; 5]),
+        ] {
+            assert_eq!(
+                TelemetryDefinition::from_text(&format!("EQNS.{text}")),
+                Some(TelemetryDefinition::Equations(expected)),
+                "{text}"
             );
         }
         Ok(())
     }
 
     #[test]
-    fn parse_telemetry_full_and_comment_losslessly() -> TestResult {
-        let info = b"T#123,100,200,300,400,500,101010101, pump,OK";
-        let telemetry = parse_aprs_telemetry(info)?;
-        assert_eq!(telemetry.sequence, TelemetrySequence::new(123)?);
-        assert_eq!(telemetry.analog, analog([100, 200, 300, 400, 500])?);
-        assert_eq!(telemetry.digital.bits(), 0b1010_1010);
-        assert_eq!(
-            telemetry.comment.as_ref().map(TelemetryComment::as_str),
-            Some("1, pump,OK")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn parse_telemetry_accepts_both_mic_separator_forms() -> TestResult {
-        for info in [
-            b"T#MIC,001,002,003,004,005,11111111".as_slice(),
-            b"T#MIC001,002,003,004,005,11111111".as_slice(),
+    fn a_definition_has_the_active_values_and_the_project() {
+        for (text, bits, title) in [
+            (
+                "10110000,WX station, north",
+                "10110000",
+                "WX station, north",
+            ),
+            (
+                "10110000,A project with a longer name",
+                "10110000",
+                "A project with a longer name",
+            ),
+            ("10110000Großer Ballon", "10110000", "Großer Ballon"),
+            ("11111111", "11111111", ""),
+            ("101,Balloon", "101", "Balloon"),
+            (",Balloon", "", "Balloon"),
+            ("", "", ""),
         ] {
-            let telemetry = parse_aprs_telemetry(info)?;
-            assert_eq!(telemetry.sequence, TelemetrySequence::MIC);
-            assert_eq!(telemetry.analog, analog([1, 2, 3, 4, 5])?);
-            assert_eq!(telemetry.digital.bits(), 0xFF);
-            assert_eq!(telemetry.comment, None);
+            assert_eq!(
+                TelemetryDefinition::from_text(&format!("BITS.{text}")),
+                Some(TelemetryDefinition::Bits {
+                    bits: digital(bits),
+                    title: title.to_owned(),
+                }),
+                "{text}"
+            );
         }
-        Ok(())
     }
 
     #[test]
-    fn parse_telemetry_zero_values() -> TestResult {
-        let telemetry = parse_aprs_telemetry(b"T#000,000,000,000,000,000,00000000")?;
-        assert_eq!(telemetry.sequence, TelemetrySequence::new(0)?);
-        assert_eq!(telemetry.analog, analog([0, 0, 0, 0, 0])?);
-        assert_eq!(telemetry.digital.bits(), 0);
-        assert_eq!(telemetry.comment, None);
-        Ok(())
-    }
-
-    #[test]
-    fn parse_telemetry_rejects_partial_or_malformed_analog_fields() {
-        for info in [
-            b"T#001,010,020,030".as_slice(),
-            b"T#001,010,020,030,040,00000000".as_slice(),
-            b"T#001,10,020,030,040,050,00000000".as_slice(),
-            b"T#001,1000,020,030,040,050,00000000".as_slice(),
-            b"T#001,01X,020,030,040,050,00000000".as_slice(),
-            b"T#001,010,,030,040,050,00000000".as_slice(),
+    fn a_text_without_a_keyword_is_no_definition() {
+        for text in [
+            "",
+            "hello world",
+            "PARM",
+            "parm.A",
+            "PARMS.A",
+            "Meet at 8. Bring food",
         ] {
+            assert_eq!(TelemetryDefinition::from_text(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_equation_makes_a_value_of_a_reading() -> TestResult {
+        let equation = TelemetryEquation::new(2.0, -3.0, 0.5)?;
+        for (reading, value) in [(0.0, 0.5), (1.0, -0.5), (-2.0, 14.5), (10.0, 170.5)] {
             assert!(
-                matches!(parse_aprs_telemetry(info), Err(AprsError::InvalidFormat)),
-                "malformed analog report must be rejected: {info:?}",
+                (equation.value(reading) - value).abs() < 1e-9,
+                "{reading}: {}",
+                equation.value(reading)
             );
         }
-    }
-
-    #[test]
-    fn parse_telemetry_rejects_malformed_sequence() {
-        for info in [
-            b"T#01,001,002,003,004,005,00000000".as_slice(),
-            b"T#0001,001,002,003,004,005,00000000".as_slice(),
-            b"T#ABC,001,002,003,004,005,00000000".as_slice(),
-            b"T#mic,001,002,003,004,005,00000000".as_slice(),
-            b"T#001001,002,003,004,005,00000000".as_slice(),
-        ] {
-            assert!(
-                matches!(parse_aprs_telemetry(info), Err(AprsError::InvalidFormat)),
-                "malformed sequence must be rejected: {info:?}",
-            );
-        }
-    }
-
-    #[test]
-    fn parse_telemetry_requires_eight_binary_digital_bytes() {
-        for info in [
-            b"T#001,001,002,003,004,005,0000000".as_slice(),
-            b"T#001,001,002,003,004,005,0000000X".as_slice(),
-            b"T#001,001,002,003,004,005,00002000".as_slice(),
-        ] {
-            assert!(
-                matches!(parse_aprs_telemetry(info), Err(AprsError::InvalidFormat)),
-                "malformed digital field must be rejected: {info:?}",
-            );
-        }
-    }
-
-    #[test]
-    fn parse_telemetry_rejects_non_ascii_body_without_replacement() {
-        assert_eq!(
-            parse_aprs_telemetry(b"T#001,001,002,003,004,005,00000000\xFF"),
-            Err(AprsError::InvalidTextByte {
-                field: crate::AprsWireTextField::TelemetryBody,
-                index: 32,
-                byte: 0xFF,
-            }),
-        );
-    }
-
-    #[test]
-    fn parse_telemetry_rejects_comment_control_bytes() {
-        assert_eq!(
-            parse_aprs_telemetry(b"T#001,001,002,003,004,005,00000000ok\r"),
-            Err(AprsError::InvalidFormat)
-        );
-    }
-
-    #[test]
-    fn parse_telemetry_invalid_prefix() {
-        assert_eq!(
-            parse_aprs_telemetry(b"T001,001,002,003,004,005,00000000"),
-            Err(AprsError::InvalidFormat)
-        );
+        Ok(())
     }
 }

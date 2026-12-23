@@ -1,238 +1,141 @@
 # aprs
 
-APRS information-field codecs, checked outgoing reports, messaging, relay
-policy, beacon scheduling and heard-station storage. The crate performs no I/O
-and reads no clock. Callers supply monotonic `Instant` values for expiry and
-scheduling, retain returned work through transport cancellation, and record
-transmission completion after a successful write.
+Reads and makes APRS packets: positions, messages, objects, weather, telemetry
+and status. It also sends messages again until they are acknowledged, repeats
+packets as a digipeater, and lists the stations that were heard. No I/O and no
+clock.
 
-## Packet construction and parsing
+## Quick start
 
-`AprsFrameHeader` owns the source, selected software identity and relay path.
-Its consuming methods transfer those values into an `Ax25Packet`; corresponding
-methods without `_packet` produce a KISS data frame. Report bodies borrow checked
-text when immediate encoding suffices. `ObjectReport`, `ItemReport` and
-`MiceReport` name their fields and retain owned text without copying it.
+Read a received packet:
 
 ```rust
-use aprs::{AprsData, AprsFrameHeader, AprsSymbol, Latitude, Longitude,
-    PositionReportText, Tocall};
-use ax25_codec::{Ax25Address, DigipeaterPath};
+use aprs::AprsData;
+use ax25_codec::Ax25Packet;
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let source: Ax25Address = "N0CALL-7".parse()?;
-let packet = AprsFrameHeader::new(source, Tocall::new("APTEST")?, DigipeaterPath::empty())
-    .position_report_packet(Latitude::new(49.058333)?, Longitude::new(-72.029167)?,
-        AprsSymbol::HOUSE, &PositionReportText::new("Station")?);
-let AprsData::Position(position) = AprsData::from_bytes(packet.information())? else {
-    return Err("expected a position".into());
+let packet = Ax25Packet::from_text(b"N0CALL-7>APZ001,WIDE1-1:!4903.50N/07201.75W>Mobile")?;
+let destination = packet.header.destination.callsign.as_str();
+let text = match AprsData::from_bytes_with_destination(packet.information(), destination)? {
+    AprsData::Position(report) => format!("at {}: {}", report.position(), report.comment()),
+    AprsData::Message(message) => format!("to {}: {}", message.addressee(), message.text()),
+    other => format!("{other:?}"),
 };
-assert!((position.latitude().as_degrees() - 49.058333).abs() < 0.00001);
-assert_eq!(position.comment(), "Station");
-# Ok(())
-# }
+assert_eq!(text, "at 49.058333, -72.029167: Mobile");
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-`AprsData::from_bytes_with_destination` also decodes Mic-E, whose latitude and
-message selector occupy the destination address. The ordinary parser returns
-`AprsError::MicERequiresDestination` for that format. `MiceReport::new` rejects
-longitudes that round to 180 degrees because the Mic-E degree table ends at 179.
-Compressed observations retain motion, radio range or altitude in named checked
-variants. DAO observations preserve datum identity and encoded precision.
+The destination is needed because a Mic-E packet has its latitude there.
 
-Named object reports and Mic-E reports retain the data needed for encoding:
+Make a packet with a position:
 
 ```rust
-use aprs::{AprsData, AprsFrameHeader, AprsReportTimestamp, AprsSymbol, Course,
-    Latitude, Longitude, MiceReport, MiceSpeed, MiceStatusText, ObjectName,
-    ObjectReport, PositionReport, PositionReportText, ReportState, Tocall};
-use ax25_codec::DigipeaterPath;
+use aprs::{AprsFrameHeader, AprsSymbol, PositionReport, standard_path};
+use nmea_codec::Position;
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let report = ObjectReport::new(ObjectName::new("WX SITE")?, ReportState::Live,
-    AprsReportTimestamp::day_hour_minute_utc(9, 23, 45)?,
-    PositionReport::new(Latitude::new(49.0)?, Longitude::new(-72.0)?,
-        AprsSymbol::HOUSE, PositionReportText::new("Weather station")?));
-let packet = AprsFrameHeader::new("N0CALL".parse()?, Tocall::new("APTEST")?,
-    DigipeaterPath::empty()).object_packet(&report);
-let AprsData::Object(object) = AprsData::from_bytes(packet.information())? else {
-    return Err("expected an object".into());
-};
-assert_eq!(object.name().as_str(), "WX SITE");
-
-let report = MiceReport::new(Latitude::new(49.0)?, Longitude::new(-72.0)?,
-    MiceSpeed::new(20)?, Course::new(90)?, AprsSymbol::CAR,
-    MiceStatusText::new("Mobile")?)?;
-let packet = report.to_packet("N0CALL-7".parse()?, DigipeaterPath::empty());
-let data = AprsData::from_bytes_with_destination(packet.information(),
-    packet.header.destination.callsign.as_str())?;
-assert!(matches!(data, AprsData::Position(_)));
-# Ok(())
-# }
+let header = AprsFrameHeader::new("N0CALL-7".parse()?, "APZ001".parse()?, standard_path());
+let packet = header.position_report(&PositionReport {
+    position: Position::new(49.058333, -72.029167)?,
+    symbol: AprsSymbol::CAR,
+    comment: "Mobile".parse()?,
+});
+assert_eq!(
+    packet.to_string(),
+    "N0CALL-7>APZ001,WIDE1-1,WIDE2-1:!4903.50N/07201.75W>Mobile"
+);
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-## Messages and transmission state
+`N0CALL-7` stands for your callsign, and `APZ001` names your program. `APZ` is
+free for experiments.
 
-`DirectMessageAddressee` and `BulletinAddressee` enforce destination-dependent
-text grammar. Direct text reserves `{` for an ID trailer; bulletin text retains
-it literally. `MessageControl` distinguishes acknowledgement from rejection and
-retains a checked `MessageId`. Received messages and their IDs are immutable.
+A packet is an `Ax25Packet` of
+[`ax25-codec`](https://github.com/swiftraccoon/kenwood/tree/main/ax25-codec).
+[`kiss-tnc`](https://github.com/swiftraccoon/kenwood/tree/main/kiss-tnc) takes
+its bytes to and from a radio, and
+[`aprs-is`](https://github.com/swiftraccoon/kenwood/tree/main/aprs-is) receives
+packets from the internet. A `Position` is that of
+[`nmea-codec`](https://github.com/swiftraccoon/kenwood/tree/main/nmea-codec),
+which reads it from a GPS receiver.
+
+## Messages
+
+`AprsMessenger` sends a message until the other station acknowledges it, and
+finds the messages that came before. The program transmits the packets and
+passes the time:
 
 ```rust
-use aprs::{AprsFrameHeader, AprsMessenger, DirectMessageAddressee, MessageText, Tocall};
-use ax25_codec::DigipeaterPath;
+use aprs::{AprsData, AprsFrameHeader, AprsMessenger, DirectMessageAddressee, standard_path};
+use ax25_codec::{Ax25Address, Ax25Packet};
 use std::time::Instant;
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-# let write_frame = |_frame: &[u8]| -> std::io::Result<()> { Ok(()) };
-let now = Instant::now(); // The application supplies time to the protocol core.
-let header = AprsFrameHeader::new("N0CALL-7".parse()?, Tocall::new("APTEST")?,
-    DigipeaterPath::empty());
+let station: Ax25Address = "N0CALL-7".parse()?;
+let header = AprsFrameHeader::new(station.clone(), "APZ001".parse()?, standard_path());
 let mut messenger = AprsMessenger::new(header);
-let id = messenger.queue_message(&DirectMessageAddressee::new("W1AW-3")?,
-    &MessageText::new("Hello")?)?;
-if let Some((pending_id, frame)) = messenger.peek_frame_to_send(now) {
-    assert_eq!(pending_id, id);
-    write_frame(&frame)?;
-    let attempt = messenger.commit_send(&pending_id, now)?;
-    assert_eq!(attempt.get(), 1);
+messenger.queue_message(&"W1AW-3".parse()?, &"Hello".parse()?)?;
+
+// At once, and whenever `messenger.next_due` says so:
+if let Some((id, packet)) = messenger.packet_to_send(Instant::now()) {
+    assert_eq!(packet.information(), b":W1AW-3   :Hello{1");
+    // Transmit `packet`, then:
+    messenger.commit_send(&id, Instant::now())?;
 }
-# Ok(())
-# }
+
+// With each received packet:
+let packet = Ax25Packet::from_text(b"W1AW-3>APZ001::N0CALL-7 :Hi{21")?;
+if let AprsData::Message(message) = AprsData::from_bytes(packet.information())?
+    && message.is_to(&station)
+{
+    let sender = DirectMessageAddressee::try_from(&packet.header.source)?;
+    messenger.process_incoming(&sender, &message);
+    if let Some(id) = message.message_id() {
+        let answer = messenger.build_ack(&sender, id);
+        assert_eq!(answer.information(), b":W1AW-3   :ack21");
+        // Transmit `answer`.
+    }
+    if messenger.is_new_incoming(&sender, &message, Instant::now()) {
+        assert_eq!(message.text(), "Hi");
+        // Show the message.
+    }
+}
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Queue and incoming-history capacities are explicit host policy. Full queues
-return typed capacity errors. Cancellation before `commit_send` leaves the
-attempt eligible. Acknowledgements match complete sender and recipient
-addresses, including SSIDs. Exhausted messages remain pending for one retry
-interval after the final recorded attempt, allowing its acknowledgement to
-arrive. Clock reversal retains pending and deduplication state.
+- A message goes out at once and then every 30 seconds, five times at most.
+  `MessengerConfig` changes that. `cleanup_expired` returns the messages that
+  nobody acknowledged.
+- Acknowledge every copy of a message, because the sender may have missed the
+  first answer. Show only the first copy.
+- `{` begins the ID of a message, so the text cannot have it. In a bulletin it
+  is text.
 
-Receive compatibility preserves malformed ID trailers as literal printable
-text. `PARM.` and `UNIT.` accept the 68-byte chapter-13 body limit; ordinary
-messages and bulletins use 67 bytes. Weather bulletins retain their
-variable-width chapter-14 bodies.
+## What to use
 
-## Weather and telemetry
+Each of these has an example in its documentation.
 
-Weather measurements name their units and enforce wire-field ranges. Missing
-measurements remain absent; construction never clamps them into valid-looking
-values. Telemetry reports contain exactly five checked analog readings and an
-explicit eight-channel `TelemetryBits` value.
+| To | Use |
+|---|---|
+| send the position of a moving station in few bytes | `MiceReport`, `AprsFrameHeader::position_compressed` |
+| send it when it is worth it, depending on speed and turns | `SmartBeaconing` |
+| place something else on the map | `ObjectReport`, `ItemReport` |
+| send a status or a bulletin | `AprsFrameHeader::status`, `bulletin` |
+| send weather | `AprsWeather`, `WeatherReport` |
+| send telemetry | `TelemetryReport` |
+| know what received telemetry means | `TelemetryDefinition` |
+| ask other stations for a report, or answer them | `AprsQuery` |
+| read or write the position of a D-STAR radio (D-PRS) | `dprs::DprsPacket` |
+| repeat packets for others | `Digipeater` |
+| list the stations that were heard, and those near a place | `StationList` |
 
-```rust
-use aprs::{AprsFrameHeader, AprsPositionlessWeatherReport, AprsTelemetry,
-    AprsWeather, AprsWeatherTimestamp, Fahrenheit, TelemetryAnalogValue,
-    TelemetryBits, TelemetrySequence, Tocall};
-use ax25_codec::DigipeaterPath;
+## Limits
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let mut weather = AprsWeather::new();
-weather.set_temperature(Some(Fahrenheit::new(72)?));
-let timestamp = AprsWeatherTimestamp::month_day_hour_minute_utc(10, 9, 23, 45)?;
-let report = AprsPositionlessWeatherReport::new(timestamp, weather);
-let packet = AprsFrameHeader::new("N0CALL".parse()?, Tocall::new("APTEST")?,
-    DigipeaterPath::empty()).weather_packet(&report);
-let decoded = AprsPositionlessWeatherReport::from_bytes(packet.information())?;
-assert_eq!(decoded.timestamp(), timestamp);
-let reading = TelemetryAnalogValue::new(123)?;
-let telemetry = AprsTelemetry::new(TelemetrySequence::new(42)?, [reading; 5],
-    TelemetryBits::from_bits(0b10101010), None);
-assert_eq!(telemetry.digital().to_string(), "10101010");
-# Ok(())
-# }
-```
+- The formats are those of [APRS 1.0.1](https://www.aprs.org/doc/APRS101.PDF),
+  with these of [later proposals](https://www.aprs.org/aprs12.html):
+  acknowledgements in replies, analog telemetry up to 999 (any number if it is
+  received), and the added digits of [`!DAO!`](https://www.aprs.org/datum.txt),
+  which are read and not written.
+- Texts to send are ASCII, those of messages at most 67 bytes. Received texts
+  are UTF-8 of any length.
+- The API is experimental and changes without notice.
 
-`TelemetryLabels` retains an exact checked prefix of channel names or units.
-`TelemetryEquationCoefficients` retains up to fifteen finite coefficients,
-including a partial final triple. `TelemetryEquation` names a complete triple.
-The established three-digit analog-value extension accepts values through 999;
-APRS 1.0.1 defines values through 255. This extension is described individually
-rather than asserting blanket APRS 1.2 conformance.
-
-## Relay decisions
-
-`DigipeaterAliases` names the three alias mechanisms. `DigipeaterLimits` bounds
-retained duplicate identities and delayed relays; exhaustion returns a typed
-`DigiAction::CapacityExceeded`. A returned relay changes protocol decision state;
-the caller retains it until transport writing succeeds or explicitly abandons it.
-
-```rust
-use aprs::{AprsFrameHeader, AprsSymbol, DigiAction, DigipeaterAliases,
-    DigipeaterConfig, Latitude, Longitude, PositionReportText, Tocall};
-use ax25_codec::{DigipeaterPath, RouteEntry};
-use std::time::{Duration, Instant};
-
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let packet = AprsFrameHeader::new("N0CALL".parse()?, Tocall::new("APTEST")?,
-    DigipeaterPath::new(vec![RouteEntry::new("WIDE1", 1)?])?)
-    .position_report_packet(Latitude::EQUATOR, Longitude::PRIME_MERIDIAN,
-        AprsSymbol::HOUSE, &PositionReportText::default());
-let aliases = DigipeaterAliases {
-    uidigipeat: vec!["WIDE1-1".parse()?],
-    ..DigipeaterAliases::default()
-};
-let mut relay = DigipeaterConfig::new("N1GATE".parse()?, aliases);
-relay.set_viscous_delay(Duration::ZERO);
-let now = Instant::now();
-assert!(matches!(relay.process(&packet, now), DigiAction::Relay { .. }));
-assert!(matches!(relay.process(&packet, now), DigiAction::Duplicate));
-# Ok(())
-# }
-```
-
-## Beacon scheduling and station storage
-
-`SmartBeaconingConfig` validates the supplied thresholds and formulas. Its
-defaults are application policy. `SmartBeaconing` selects work from supplied
-speed, heading and time; `beacon_sent_with` records a completed transmission.
-
-```rust
-use aprs::{SmartBeaconing, SmartBeaconingConfig, Speed};
-use std::time::Instant;
-
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let now = Instant::now();
-let stopped = Speed::from_kmh(0.0)?;
-let mut beacon = SmartBeaconing::new(SmartBeaconingConfig::default());
-assert!(beacon.should_beacon(stopped, None, now));
-beacon.beacon_sent_with(stopped, None, now);
-assert!(!beacon.should_beacon(stopped, None, now));
-# Ok(())
-# }
-```
-
-`StationList` has a nonzero capacity and supplied-time expiry. It keys observations
-by complete `Ax25Address`, provides allocation-free borrowed iteration, and
-retains last-heard time across a clock reversal.
-
-```rust
-use aprs::{AprsData, StationList};
-use ax25_codec::{Ax25Address, DigipeaterPath};
-use std::num::NonZeroUsize;
-use std::time::{Duration, Instant};
-
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let source: Ax25Address = "W1AW-3".parse()?;
-let data = AprsData::from_bytes(b">Monitoring")?;
-let mut stations = StationList::new(NonZeroUsize::new(16).ok_or("capacity")?,
-    Duration::from_secs(600));
-stations.update(&source, &data, &DigipeaterPath::empty(), Instant::now());
-assert_eq!(stations.iter().count(), 1);
-assert_eq!(stations.get(&source).ok_or("station missing")?.address(), &source);
-# Ok(())
-# }
-```
-
-## Scope and references
-
-AX.25 framing belongs to
-[`ax25-codec`](https://github.com/swiftraccoon/kenwood/tree/main/ax25-codec), KISS
-to [`kiss-tnc`](https://github.com/swiftraccoon/kenwood/tree/main/kiss-tnc), and
-Internet sockets and connection time to
-[`aprs-is`](https://github.com/swiftraccoon/kenwood/tree/main/aprs-is).
-
-Protocol contracts follow [APRS 1.0.1](https://www.aprs.org/doc/APRS101.PDF),
-individually supported [extensions](https://www.aprs.org/aprs12.html), and the
-[DAO specification](https://www.aprs.org/datum.txt). Public API remains
-experimental and unpublished. License: GPL-2.0-or-later.
+Part of the [kenwood workspace](https://github.com/swiftraccoon/kenwood).
+License: GPL-2.0-or-later.

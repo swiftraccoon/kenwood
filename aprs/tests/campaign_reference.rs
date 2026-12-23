@@ -1,30 +1,34 @@
-//! Reference payloads for APRS on-air validation.
+//! The same position in each form, as a test on the air sends it.
 //!
-//! Builds each transmit format an on-air validation session exercises
-//! with canonical inputs, pins the encodings (exact bytes where the
-//! format is deterministic, parse-roundtrip where not), and prints the
-//! payloads for byte-level comparison against what APRS-IS receives.
-//!
-//! Show the reference strings with:
+//! This prints the packets, to compare them with what APRS-IS shows:
 //! `cargo nextest run -p aprs --test campaign_reference --no-capture`
 
 use aprs::{
-    AprsData, AprsFrameHeader, AprsSymbol, CompressedPositionText, Course, Latitude, Longitude,
-    MiceMessage, MiceReport, MiceSpeed, MiceStatusText, PositionReportText, Speed, StatusText,
-    Tocall,
+    AprsData, AprsFrameHeader, AprsSymbol, CompressedPositionText, Course, MiceMessage, MiceReport,
+    MiceSpeed, MiceStatusText, PositionReport, PositionReportText, Speed, StatusText,
 };
 use ax25_codec::{Ax25Address, DigipeaterPath};
-use kiss_tnc as _;
+use checked_newtype as _;
+use nmea_codec::{CoordinateError, Position};
 use proptest as _;
 use thiserror as _;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-const LAT: f64 = 35.30;
-const LON: f64 = -82.46;
+const fn reference_position() -> Result<Position, CoordinateError> {
+    Position::new(35.26, -97.74)
+}
 
 fn source() -> Result<Ax25Address, Box<dyn std::error::Error>> {
     Ok(Ax25Address::new("N0CALL", 7)?)
+}
+
+fn header() -> Result<AprsFrameHeader, Box<dyn std::error::Error>> {
+    Ok(AprsFrameHeader::new(
+        source()?,
+        "APZ001".parse()?,
+        DigipeaterPath::empty(),
+    ))
 }
 
 fn reference_text() -> Result<PositionReportText, Box<dyn std::error::Error>> {
@@ -40,15 +44,17 @@ fn mice_reference_text() -> Result<MiceStatusText, Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn uncompressed_reference_is_exact() -> TestResult {
-    let pkt = AprsFrameHeader::new(source()?, Tocall::th_d75(), DigipeaterPath::empty())
-        .position_report_packet(
-            Latitude::new(LAT)?,
-            Longitude::new(LON)?,
-            AprsSymbol::CAR,
-            &reference_text()?,
-        );
-    assert_eq!(pkt.information(), b"!3518.00N/08227.60W>ref".to_vec());
+fn an_uncompressed_position_is_sent_like_this() -> TestResult {
+    let pkt = header()?.position_report(&PositionReport {
+        position: reference_position()?,
+        symbol: AprsSymbol::CAR,
+        comment: reference_text()?,
+    });
+    assert_eq!(
+        pkt.information(),
+        b"!3515.60N/09744.40W>ref".to_vec(),
+        "information as it is sent"
+    );
     println!(
         "uncompressed info: {}",
         String::from_utf8_lossy(pkt.information())
@@ -57,23 +63,24 @@ fn uncompressed_reference_is_exact() -> TestResult {
 }
 
 #[test]
-fn compressed_reference_roundtrips() -> TestResult {
-    let pkt = AprsFrameHeader::new(source()?, Tocall::th_d75(), DigipeaterPath::empty())
-        .position_compressed_packet(
-            Latitude::new(LAT)?,
-            Longitude::new(LON)?,
-            AprsSymbol::CAR,
-            &compressed_reference_text()?,
-        );
-    assert_eq!(
-        pkt.information().first().copied().ok_or("empty info")?,
-        b'!'
+fn a_compressed_position_is_sent_like_this() -> TestResult {
+    let pkt = header()?.position_compressed(
+        reference_position()?,
+        AprsSymbol::CAR,
+        &compressed_reference_text()?,
     );
-    let parsed = AprsData::from_bytes(pkt.information())?;
-    assert!(
-        matches!(&parsed, AprsData::Position(p)
-            if (p.latitude().as_degrees() - LAT).abs() < 0.001 && (p.longitude().as_degrees() - LON).abs() < 0.001),
-        "compressed roundtrip drifted: {parsed:?}"
+    assert_eq!(
+        pkt.information(),
+        br"!/<^$[5hz1>   ref".to_vec(),
+        "information as it is sent"
+    );
+    let AprsData::Position(report) = AprsData::from_bytes(pkt.information())? else {
+        return Err("no position".into());
+    };
+    assert_eq!(
+        report.position().to_string(),
+        "35.260001, -97.740002",
+        "position that was read back"
     );
     println!(
         "compressed info: {}",
@@ -83,10 +90,9 @@ fn compressed_reference_roundtrips() -> TestResult {
 }
 
 #[test]
-fn mice_reference_roundtrips() -> TestResult {
+fn a_mice_report_is_sent_like_this() -> TestResult {
     let report = MiceReport::new(
-        Latitude::new(LAT)?,
-        Longitude::new(LON)?,
+        reference_position()?,
         MiceSpeed::new(25)?,
         Course::new(90)?,
         AprsSymbol::CAR,
@@ -95,14 +101,31 @@ fn mice_reference_roundtrips() -> TestResult {
     .with_message(MiceMessage::OffDuty);
     let pkt = report.to_packet(source()?, DigipeaterPath::empty());
     let dest = pkt.header.destination.to_string();
-    let parsed = AprsData::from_bytes_with_destination(pkt.information(), &dest)?;
-    assert!(
-        matches!(&parsed, AprsData::Position(p)
-            if (p.latitude().as_degrees() - LAT).abs() < 0.01
-                && (p.longitude().as_degrees() - LON).abs() < 0.01
-                && p.speed().map(Speed::as_knots) == Some(25.0)
-                && p.course().map(Course::as_degrees) == Some(90)),
-        "Mic-E roundtrip drifted: {parsed:?}"
+    assert_eq!(dest, "SUQU6P", "latitude and message");
+    assert_eq!(
+        pkt.information(),
+        b"`}HD\x1eNv>/ref".to_vec(),
+        "information as it is sent"
+    );
+    let AprsData::Position(report) =
+        AprsData::from_bytes_with_destination(pkt.information(), &dest)?
+    else {
+        return Err("no position".into());
+    };
+    assert_eq!(
+        report.position().to_string(),
+        "35.260000, -97.740000",
+        "position that was read back"
+    );
+    assert_eq!(
+        report.speed().map(Speed::as_knots),
+        Some(25.0),
+        "speed that was read back"
+    );
+    assert_eq!(
+        report.course().map(Course::as_degrees),
+        Some(90),
+        "course that was read back"
     );
     println!("mice destination: {dest}");
     println!("mice info: {}", String::from_utf8_lossy(pkt.information()));
@@ -110,13 +133,9 @@ fn mice_reference_roundtrips() -> TestResult {
 }
 
 #[test]
-fn status_reference_is_exact() -> TestResult {
-    // The trailing carriage return is part of the documented status
-    // wire format (`>text\r`), so the on-air comparison must expect it.
-    let text = StatusText::new("ref")?;
-    let pkt = AprsFrameHeader::new(source()?, Tocall::th_d75(), DigipeaterPath::empty())
-        .status_packet(&text);
-    assert_eq!(pkt.information(), b">ref\r".to_vec());
+fn a_status_is_sent_like_this() -> TestResult {
+    let pkt = header()?.status(&StatusText::new("ref")?);
+    assert_eq!(pkt.information(), b">ref".to_vec());
     println!(
         "status info: {}",
         String::from_utf8_lossy(pkt.information())

@@ -1,62 +1,47 @@
-//! APRS packet wrapper, data enum, data extensions, and PHG field.
+//! The information of an APRS packet.
 //!
-//! This module contains the top-level [`AprsData`] enum (one variant per
-//! APRS data type identifier), the [`AprsData::from_bytes`] dispatcher, and a
-//! handful of shared primitive types: [`AprsDataExtension`], [`Phg`],
-//! [`PhgDirectivity`], [`PositionAmbiguity`],
-//! [`AprsReportTimestamp`] and [`TelemetryDefinition`].
-//!
-//! Shared workflows cover [packet parsing](crate#packet-construction-and-parsing)
-//! and [telemetry](crate#weather-and-telemetry).
+//! [`AprsData`] has a variant for each kind of report, and
+//! [`AprsData::from_bytes`] reads them. The types that several reports share
+//! are here too: timestamps, the [ambiguity](PositionAmbiguity) of a position
+//! and the [extensions](AprsDataExtension) in a comment.
 
 use core::fmt;
 
+use ax25_codec::PacketText;
+use checked_newtype::{checked_integer_traits, checked_string_traits, full_range_integer_traits};
+use nmea_codec::{Position, Sentence};
+
 use crate::error::{AprsError, AprsWireTextField};
-use crate::item::{AprsItem, AprsObject, AprsQuery};
+use crate::item::{AprsItem, AprsObject};
 use crate::message::{AnnouncementLetter, AprsMessage, BulletinGroup, BulletinNumber};
 use crate::position::AprsPosition;
+use crate::query::AprsQuery;
 use crate::status::AprsStatus;
-use crate::telemetry::{
-    AprsTelemetry, TelemetryBits, TelemetryEquationCoefficients, TelemetryLabels,
-    TelemetryProjectTitle,
-};
-use crate::text::decode_wire_ascii;
+use crate::telemetry::AprsTelemetry;
+use crate::text::{decode_wire_ascii, without_line_end};
 use crate::units::{Course, Speed};
 use crate::weather::AprsPositionlessWeatherReport;
 
-// ---------------------------------------------------------------------------
-// PositionAmbiguity
-// ---------------------------------------------------------------------------
-
-/// APRS position ambiguity level (APRS 1.0.1 §8.1.6).
+/// How many digits of its latitude and longitude a report leaves out, to tell
+/// only roughly where the station is (APRS 1.0.1 chapter 6).
 ///
-/// Stations can deliberately reduce their reported precision by
-/// replacing trailing latitude/longitude digits with spaces. Each level
-/// masks one more trailing digit:
-///
-/// | Level | Example               | Effective precision |
-/// |-------|-----------------------|---------------------|
-/// | 0     | `4903.50N`            | 0.01 minute         |
-/// | 1     | `4903.5 N`            | 0.1 minute          |
-/// | 2     | `4903.  N`            | 1 minute            |
-/// | 3     | `490 .  N`            | 10 minutes          |
-/// | 4     | `49  .  N`            | 1 degree            |
+/// The report has a space for each of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PositionAmbiguity {
-    /// No ambiguity: full DDMM.HH precision.
+    /// None: `4903.50N`, to a hundredth of a minute.
     None,
-    /// Last digit of hundredths-of-a-minute masked (0.1' precision).
+    /// One: `4903.5 N`, to a tenth of a minute.
     OneDigit,
-    /// Whole hundredths-of-a-minute masked (1' precision).
+    /// Two: `4903.  N`, to a minute.
     TwoDigits,
-    /// Tens of minutes masked (10' precision).
+    /// Three: `490 .  N`, to ten minutes.
     ThreeDigits,
-    /// Whole minutes masked (1° precision).
+    /// Four: `49  .  N`, to a degree.
     FourDigits,
 }
 
 impl PositionAmbiguity {
-    /// Return how many trailing minute digits the report omits.
+    /// Return the number of digits that are left out, 0 to 4.
     #[must_use]
     pub const fn masked_digits(self) -> u8 {
         match self {
@@ -78,36 +63,31 @@ impl PositionAmbiguity {
     }
 }
 
-// ---------------------------------------------------------------------------
-// AprsReportTimestamp
-// ---------------------------------------------------------------------------
-
-/// Calendar component or wire-shape failure in an APRS timestamp.
+/// What is wrong with a timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TimestampError {
-    /// A report timestamp is not exactly seven bytes.
+    /// The time of a report does not have seven characters.
     ReportLength,
-    /// A positionless-weather timestamp is not exactly eight bytes.
+    /// The time of a weather report without a position does not have eight
+    /// characters.
     WeatherLength,
-    /// A report timestamp lacks the z, slash or h suffix.
+    /// The time of a report does not end in `z`, `/` or `h`.
     UnknownSuffix,
-    /// Status reports require the day/hour/minute UTC form.
+    /// The time of a status is not day, hour and minute in UTC.
     StatusFormat,
-    /// A two-digit component is truncated.
-    Truncated,
-    /// A component contains a nondecimal byte.
+    /// A number has another character than a digit.
     NonDecimal,
-    /// Month is outside 1 through 12.
+    /// The month is not 1 to 12.
     Month,
-    /// Day is outside 1 through 31.
+    /// The day is not 1 to 31.
     Day,
-    /// Day does not occur in the supplied month, allowing February 29.
+    /// The month does not have this day. February has 29.
     DayForMonth,
-    /// Hour is greater than 23.
+    /// The hour is above 23.
     Hour,
-    /// Minute is greater than 59.
+    /// The minute is above 59.
     Minute,
-    /// Second is greater than 59.
+    /// The second is above 59.
     Second,
 }
 
@@ -118,7 +98,6 @@ impl fmt::Display for TimestampError {
             Self::WeatherLength => "weather timestamp must be exactly 8 bytes",
             Self::UnknownSuffix => "7-byte timestamp must end in 'z', '/', or 'h'",
             Self::StatusFormat => "status timestamp must use DDHHMMz day/hour/minute UTC format",
-            Self::Truncated => "timestamp is too short",
             Self::NonDecimal => "timestamp components must be decimal digits",
             Self::Month => "month must be 1-12",
             Self::Day => "day must be 1-31",
@@ -131,23 +110,16 @@ impl fmt::Display for TimestampError {
 }
 impl std::error::Error for TimestampError {}
 
-/// A validated seven-byte APRS timestamp used by position and object reports
-/// (APRS 1.0.1 §6.1).
+/// The time in a position or object report (APRS 1.0.1 chapter 6).
 ///
-/// Three formats are defined on the wire:
+/// | Text | Means | Made by |
+/// |---|---|---|
+/// | `092345z` | day 9, 23:45 UTC | [`Self::day_hour_minute_utc`] |
+/// | `092345/` | day 9, 23:45 local time | [`Self::day_hour_minute_local`] |
+/// | `234517h` | 23:45:17 UTC | [`Self::hour_minute_second_utc`] |
 ///
-/// | Suffix | Meaning | Digits |
-/// |--------|---------|--------|
-/// | `z`    | Day / hour / minute, zulu | DDHHMM |
-/// | `/`    | Day / hour / minute, local| DDHHMM |
-/// | `h`    | Hour / minute / second, zulu | HHMMSS |
-///
-/// Its fields are private so an out-of-range calendar component cannot
-/// reach an encoder. Use one of the named constructors or [`Self::from_wire`].
-/// Status reports accept only the DHM-UTC subset, represented separately by
-/// [`crate::AprsStatusTimestamp`].
-/// The distinct eight-byte `MMDDHHMM` timestamp used only by positionless
-/// weather reports is represented by [`AprsWeatherTimestamp`].
+/// A status has an [`AprsStatusTimestamp`](crate::AprsStatusTimestamp) and a
+/// weather report without a position an [`AprsWeatherTimestamp`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AprsReportTimestamp(AprsReportTimestampValue);
 
@@ -158,24 +130,24 @@ enum AprsReportTimestampValue {
     HourMinuteSecondUtc { hour: u8, minute: u8, second: u8 },
 }
 
-/// The wire format carried by an [`AprsReportTimestamp`].
+/// Which form an [`AprsReportTimestamp`] has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AprsReportTimestampFormat {
-    /// Day, hour, and minute in UTC (`DDHHMMz`).
+    /// Day, hour and minute in UTC, `DDHHMMz`.
     DayHourMinuteUtc,
-    /// Day, hour, and minute in local time (`DDHHMM/`).
+    /// Day, hour and minute in local time, `DDHHMM/`.
     DayHourMinuteLocal,
-    /// Hour, minute, and second in UTC (`HHMMSSh`).
+    /// Hour, minute and second in UTC, `HHMMSSh`.
     HourMinuteSecondUtc,
 }
 
 impl AprsReportTimestamp {
-    /// Create a day/hour/minute UTC timestamp (`DDHHMMz`).
+    /// Make the time `DDHHMMz` in UTC.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsError::InvalidTimestamp`] unless `day` is 1-31,
-    /// `hour` is 0-23, and `minute` is 0-59.
+    /// Returns [`AprsError::InvalidTimestamp`] unless `day` is 1 to 31, `hour`
+    /// 0 to 23 and `minute` 0 to 59.
     pub fn day_hour_minute_utc(day: u8, hour: u8, minute: u8) -> Result<Self, AprsError> {
         validate_day_hour_minute(day, hour, minute)?;
         Ok(Self(AprsReportTimestampValue::DayHourMinuteUtc {
@@ -185,12 +157,11 @@ impl AprsReportTimestamp {
         }))
     }
 
-    /// Create a day/hour/minute local-time timestamp (`DDHHMM/`).
+    /// Make the time `DDHHMM/` in the local time of the station.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsError::InvalidTimestamp`] unless `day` is 1-31,
-    /// `hour` is 0-23, and `minute` is 0-59.
+    /// As [`Self::day_hour_minute_utc`].
     pub fn day_hour_minute_local(day: u8, hour: u8, minute: u8) -> Result<Self, AprsError> {
         validate_day_hour_minute(day, hour, minute)?;
         Ok(Self(AprsReportTimestampValue::DayHourMinuteLocal {
@@ -200,12 +171,12 @@ impl AprsReportTimestamp {
         }))
     }
 
-    /// Create an hour/minute/second UTC timestamp (`HHMMSSh`).
+    /// Make the time `HHMMSSh` in UTC.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsError::InvalidTimestamp`] unless `hour` is 0-23 and
-    /// `minute` and `second` are 0-59.
+    /// Returns [`AprsError::InvalidTimestamp`] unless `hour` is 0 to 23, and
+    /// `minute` and `second` 0 to 59.
     pub const fn hour_minute_second_utc(
         hour: u8,
         minute: u8,
@@ -227,7 +198,7 @@ impl AprsReportTimestamp {
         }))
     }
 
-    /// Return the timestamp's APRS wire format.
+    /// Return which form it has.
     #[must_use]
     pub const fn format(self) -> AprsReportTimestampFormat {
         match self.0 {
@@ -242,50 +213,9 @@ impl AprsReportTimestamp {
             }
         }
     }
-
-    /// Format this timestamp as its exact seven-byte APRS wire representation.
-    #[must_use]
-    pub fn to_wire_string(self) -> String {
-        self.to_string()
-    }
-
-    /// Parse an APRS timestamp from its wire-format string.
-    ///
-    /// Accepts the three spec-defined seven-byte report forms (APRS 1.0.1
-    /// §6 pp.22-23):
-    ///
-    /// | Length | Suffix | Variant                  | Spec form  |
-    /// |-------:|--------|--------------------------|------------|
-    /// | 7      | `z`    | day/hour/minute UTC      | `DDHHMMz`  |
-    /// | 7      | `/`    | day/hour/minute local    | `DDHHMM/`  |
-    /// | 7      | `h`    | hour/minute/second UTC   | `HHMMSSh`  |
-    ///
-    /// All non-suffix bytes must be ASCII digits. Range checks per
-    /// spec: day 1..=31, hour 0..=23, minute 0..=59, and second 0..=59.
-    /// Zero day and out-of-range clock fields are rejected.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AprsError::InvalidTimestamp`] for a malformed shape,
-    /// non-decimal component, unknown suffix, or out-of-range component.
-    pub fn from_wire(wire: &str) -> Result<Self, AprsError> {
-        match wire.len() {
-            7 => {
-                let p0 = parse_timestamp_pair(wire, 0)?;
-                let p1 = parse_timestamp_pair(wire, 2)?;
-                let p2 = parse_timestamp_pair(wire, 4)?;
-                match wire.as_bytes().get(6).copied() {
-                    Some(b'z') => Self::day_hour_minute_utc(p0, p1, p2),
-                    Some(b'/') => Self::day_hour_minute_local(p0, p1, p2),
-                    Some(b'h') => Self::hour_minute_second_utc(p0, p1, p2),
-                    _ => Err(AprsError::InvalidTimestamp(TimestampError::UnknownSuffix)),
-                }
-            }
-            _ => Err(AprsError::InvalidTimestamp(TimestampError::ReportLength)),
-        }
-    }
 }
 
+/// Writes the seven characters.
 impl fmt::Display for AprsReportTimestamp {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
@@ -304,19 +234,30 @@ impl fmt::Display for AprsReportTimestamp {
     }
 }
 
+/// Reads the seven characters of one of the three forms.
+///
+/// # Errors
+///
+/// Returns [`AprsError::InvalidTimestamp`] with what is wrong.
 impl core::str::FromStr for AprsReportTimestamp {
     type Err = AprsError;
 
-    fn from_str(wire: &str) -> Result<Self, Self::Err> {
-        Self::from_wire(wire)
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (&[first, second, third], &[form]) = text.as_bytes().as_chunks() else {
+            return Err(AprsError::InvalidTimestamp(TimestampError::ReportLength));
+        };
+        let (first, second, third) = (two_digits(first)?, two_digits(second)?, two_digits(third)?);
+        match form {
+            b'z' => Self::day_hour_minute_utc(first, second, third),
+            b'/' => Self::day_hour_minute_local(first, second, third),
+            b'h' => Self::hour_minute_second_utc(first, second, third),
+            _ => Err(AprsError::InvalidTimestamp(TimestampError::UnknownSuffix)),
+        }
     }
 }
 
-/// A validated positionless-weather timestamp (`MMDDHHMM`).
-///
-/// APRS reserves this unsuffixed eight-byte UTC form for positionless
-/// weather reports. Keeping it separate from [`AprsReportTimestamp`] prevents
-/// builders from emitting it in position, object, or status frames.
+/// The time in a weather report without a position: month, day, hour and minute
+/// in UTC, `MMDDHHMM`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AprsWeatherTimestamp {
     month: u8,
@@ -326,13 +267,13 @@ pub struct AprsWeatherTimestamp {
 }
 
 impl AprsWeatherTimestamp {
-    /// Create a month/day/hour/minute UTC weather timestamp.
+    /// Make a time in UTC.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsError::InvalidTimestamp`] unless `month` is 1-12,
-    /// `day` exists in that month (allowing February 29 because the wire
-    /// format has no year), `hour` is 0-23, and `minute` is 0-59.
+    /// Returns [`AprsError::InvalidTimestamp`] unless `month` is 1 to 12 and
+    /// has the `day`, `hour` is 0 to 23 and `minute` 0 to 59. There is no year,
+    /// so February has 29 days.
     pub fn month_day_hour_minute_utc(
         month: u8,
         day: u8,
@@ -358,32 +299,9 @@ impl AprsWeatherTimestamp {
             minute,
         })
     }
-
-    /// Parse an exact eight-byte `MMDDHHMM` timestamp.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AprsError::InvalidTimestamp`] for the wrong length,
-    /// non-decimal bytes, or out-of-range components.
-    pub fn from_wire(wire: &str) -> Result<Self, AprsError> {
-        if wire.len() != 8 {
-            return Err(AprsError::InvalidTimestamp(TimestampError::WeatherLength));
-        }
-        Self::month_day_hour_minute_utc(
-            parse_timestamp_pair(wire, 0)?,
-            parse_timestamp_pair(wire, 2)?,
-            parse_timestamp_pair(wire, 4)?,
-            parse_timestamp_pair(wire, 6)?,
-        )
-    }
-
-    /// Format this timestamp as its exact eight-byte wire representation.
-    #[must_use]
-    pub fn to_wire_string(self) -> String {
-        self.to_string()
-    }
 }
 
+/// Writes the eight digits.
 impl fmt::Display for AprsWeatherTimestamp {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -394,26 +312,34 @@ impl fmt::Display for AprsWeatherTimestamp {
     }
 }
 
+/// Reads the eight digits `MMDDHHMM`.
+///
+/// # Errors
+///
+/// Returns [`AprsError::InvalidTimestamp`] with what is wrong.
 impl core::str::FromStr for AprsWeatherTimestamp {
     type Err = AprsError;
 
-    fn from_str(wire: &str) -> Result<Self, Self::Err> {
-        Self::from_wire(wire)
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (&[month, day, hour, minute], []) = text.as_bytes().as_chunks() else {
+            return Err(AprsError::InvalidTimestamp(TimestampError::WeatherLength));
+        };
+        Self::month_day_hour_minute_utc(
+            two_digits(month)?,
+            two_digits(day)?,
+            two_digits(hour)?,
+            two_digits(minute)?,
+        )
     }
 }
 
-fn parse_timestamp_pair(wire: &str, index: usize) -> Result<u8, AprsError> {
-    let bytes = wire.as_bytes();
-    let high = *bytes
-        .get(index)
-        .ok_or(AprsError::InvalidTimestamp(TimestampError::Truncated))?;
-    let low = *bytes
-        .get(index + 1)
-        .ok_or(AprsError::InvalidTimestamp(TimestampError::Truncated))?;
-    if !high.is_ascii_digit() || !low.is_ascii_digit() {
-        return Err(AprsError::InvalidTimestamp(TimestampError::NonDecimal));
+/// Read a number of two digits.
+const fn two_digits([tens, ones]: [u8; 2]) -> Result<u8, AprsError> {
+    if tens.is_ascii_digit() && ones.is_ascii_digit() {
+        Ok((tens - b'0') * 10 + (ones - b'0'))
+    } else {
+        Err(AprsError::InvalidTimestamp(TimestampError::NonDecimal))
     }
-    Ok((high - b'0') * 10 + (low - b'0'))
 }
 
 const fn validate_day_hour_minute(day: u8, hour: u8, minute: u8) -> Result<(), AprsError> {
@@ -429,64 +355,33 @@ const fn validate_day_hour_minute(day: u8, hour: u8, minute: u8) -> Result<(), A
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Phg and AprsDataExtension
-// ---------------------------------------------------------------------------
-
-/// Antenna directivity code from a PHG extension.
-///
-/// APRS 1.0.1 §7.1 reserves the 4th digit of a `PHGNhgd` field for
-/// directivity, with the following mapping (paraphrased from the spec's
-/// Table 7-2):
-///
-/// | Code | Direction                  | Degrees |
-/// |------|----------------------------|---------|
-/// | `0`  | Omni-directional           | n/a     |
-/// | `1`  | North-East                 | 45      |
-/// | `2`  | East                       | 90      |
-/// | `3`  | South-East                 | 135     |
-/// | `4`  | South                      | 180     |
-/// | `5`  | South-West                 | 225     |
-/// | `6`  | West                       | 270     |
-/// | `7`  | North-West                 | 315     |
-/// | `8`  | North                      | 360     |
-/// | `9`  | Undefined (treat as omni)  | n/a     |
-///
-/// Use [`Self::from_code`] to construct from the raw `0..=9` ASCII
-/// digit value, [`Self::to_degrees`] to recover degrees from cardinal
-/// codes, and [`Self::is_omni`] to test for omni semantics
-/// (both [`Self::Omni`] and [`Self::Undefined`] are treated as omni
-/// in receive-side range-circle code).
+/// The direction in which an antenna sends best, the last digit of a [`Phg`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PhgDirectivity {
-    /// Omni-directional antenna (code `0`).
+    /// `0`: all directions.
     Omni,
-    /// Directional antenna, 45° (north-east, code `1`).
+    /// `1`: 45 degrees.
     NorthEast,
-    /// Directional antenna, 90° (east, code `2`).
+    /// `2`: 90 degrees.
     East,
-    /// Directional antenna, 135° (south-east, code `3`).
+    /// `3`: 135 degrees.
     SouthEast,
-    /// Directional antenna, 180° (south, code `4`).
+    /// `4`: 180 degrees.
     South,
-    /// Directional antenna, 225° (south-west, code `5`).
+    /// `5`: 225 degrees.
     SouthWest,
-    /// Directional antenna, 270° (west, code `6`).
+    /// `6`: 270 degrees.
     West,
-    /// Directional antenna, 315° (north-west, code `7`).
+    /// `7`: 315 degrees.
     NorthWest,
-    /// Directional antenna, 360° (north, code `8`). Equivalent to 0° on
-    /// the compass; spec preserves the literal "360" reading from the
-    /// wire so receivers can distinguish a station that filled in the
-    /// `8` digit from one that filled in `0` (omni).
+    /// `8`: 360 degrees.
     North,
-    /// Spec-reserved "undefined" directivity (code `9`). Treat as omni
-    /// for range-circle calculations; surface for diagnostic logging.
+    /// `9`: not defined. It counts as all directions.
     Undefined,
 }
 
 impl PhgDirectivity {
-    /// Return the original numeric directivity code, from zero through nine.
+    /// Return the digit, 0 to 9.
     #[must_use]
     pub const fn code(self) -> u8 {
         match self {
@@ -502,31 +397,9 @@ impl PhgDirectivity {
             Self::Undefined => 9,
         }
     }
-    /// Parse a directivity code (`0..=9`) into the typed enum.
-    ///
-    /// Returns `None` for any code outside that range.
-    #[must_use]
-    pub const fn from_code(code: u8) -> Option<Self> {
-        match code {
-            0 => Some(Self::Omni),
-            1 => Some(Self::NorthEast),
-            2 => Some(Self::East),
-            3 => Some(Self::SouthEast),
-            4 => Some(Self::South),
-            5 => Some(Self::SouthWest),
-            6 => Some(Self::West),
-            7 => Some(Self::NorthWest),
-            8 => Some(Self::North),
-            9 => Some(Self::Undefined),
-            _ => None,
-        }
-    }
 
-    /// Recover the directivity in compass degrees.
-    ///
-    /// Returns `None` for [`Self::Omni`] and [`Self::Undefined`] (no
-    /// single bearing applies). All other variants return the spec-
-    /// defined 45° increments.
+    /// Return the direction in degrees, 45 for north-east to 360 for north, or
+    /// `None` for [`Self::Omni`] and [`Self::Undefined`].
     #[must_use]
     pub const fn to_degrees(self) -> Option<u16> {
         match self {
@@ -542,21 +415,39 @@ impl PhgDirectivity {
         }
     }
 
-    /// Whether range-circle calculators should treat this directivity as
-    /// omni-directional. Both [`Self::Omni`] (explicit) and
-    /// [`Self::Undefined`] (spec-reserved code `9`) return `true`.
+    /// Return whether it counts as all directions: [`Self::Omni`] and
+    /// [`Self::Undefined`].
     #[must_use]
     pub const fn is_omni(self) -> bool {
         matches!(self, Self::Omni | Self::Undefined)
     }
 }
 
+/// Makes a directivity of its digit.
+///
+/// # Errors
+///
+/// Returns [`AprsError::InvalidFormat`] above 9.
 impl TryFrom<u8> for PhgDirectivity {
     type Error = AprsError;
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::from_code(value).ok_or(AprsError::InvalidFormat)
+
+    fn try_from(digit: u8) -> Result<Self, Self::Error> {
+        match digit {
+            0 => Ok(Self::Omni),
+            1 => Ok(Self::NorthEast),
+            2 => Ok(Self::East),
+            3 => Ok(Self::SouthEast),
+            4 => Ok(Self::South),
+            5 => Ok(Self::SouthWest),
+            6 => Ok(Self::West),
+            7 => Ok(Self::NorthWest),
+            8 => Ok(Self::North),
+            9 => Ok(Self::Undefined),
+            _ => Err(AprsError::InvalidFormat),
+        }
     }
 }
+
 impl From<PhgDirectivity> for u8 {
     fn from(value: PhgDirectivity) -> Self {
         value.code()
@@ -581,16 +472,27 @@ impl fmt::Display for PhgDirectivity {
     }
 }
 
-/// Power-Height-Gain-Directivity data (APRS 1.0.1 Chapter 7).
+/// Power, height, gain and directivity of a station: `PHG` and four characters
+/// in its comment, from which maps draw how far it reaches (APRS 1.0.1 chapter
+/// 7).
 ///
-/// PHG provides station RF characteristics for range-circle calculations.
-/// The four codes in a `PHGNhgd` extension map to physical
-/// quantities via the spec's Table 7-1 / 7-2:
+/// | Character | Means |
+/// |---|---|
+/// | first, `0` to `9` | power: its square in watts |
+/// | second, `0` and all behind it in ASCII | height `h`: 10 × 2^h feet above the average terrain |
+/// | third, `0` to `9` | gain in decibels |
+/// | fourth, `0` to `9` | [`PhgDirectivity`] |
 ///
-/// - `N` (power) → `N² watts` (e.g. `5` → 25 W).
-/// - `h` (height) → `10 × 2ʰ feet` above average terrain (e.g. `3` → 80 ft).
-/// - `g` (gain) → `g dB` direct (no scaling).
-/// - `d` (directivity) → see [`PhgDirectivity`].
+/// ```
+/// use aprs::Phg;
+///
+/// let phg = Phg::try_from(*b"5132")?;
+/// assert_eq!(phg.power_watts(), 25);
+/// assert_eq!(phg.height_feet(), 20.0);
+/// assert_eq!(phg.gain_db(), 3);
+/// assert_eq!(phg.directivity().to_degrees(), Some(90));
+/// # Ok::<(), aprs::AprsError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Phg {
     power_digit: u8,
@@ -600,14 +502,54 @@ pub struct Phg {
 }
 
 impl Phg {
-    /// Decode the four wire codes following `PHG`, preserving every ASCII height.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AprsError::InvalidFormat`] unless power/gain/directivity are
-    /// decimal digits and height is an ASCII byte at or above `0`.
-    pub fn from_bytes(codes: [u8; 4]) -> Result<Self, AprsError> {
-        let [power, height, gain, directivity] = codes;
+    /// Return the power in watts, 0 to 81.
+    #[must_use]
+    pub fn power_watts(self) -> u32 {
+        let code = u32::from(self.power_digit);
+        code * code
+    }
+    /// Return the exponent `h` of the height, 10 × 2^h feet.
+    #[must_use]
+    pub const fn height_exponent(self) -> u8 {
+        self.height_exponent
+    }
+    /// Return the height in feet above the average terrain.
+    #[must_use]
+    pub fn height_feet(self) -> f64 {
+        10.0 * 2.0_f64.powi(i32::from(self.height_exponent))
+    }
+    /// Return the height as [`Self::height_feet`] does, or `None` when it does
+    /// not fit, which is the case for exponents above 28.
+    #[must_use]
+    pub const fn height_feet_u32(self) -> Option<u32> {
+        if self.height_exponent <= 28 {
+            Some(10_u32 << self.height_exponent)
+        } else {
+            None
+        }
+    }
+    /// Return the gain of the antenna in decibels.
+    #[must_use]
+    pub const fn gain_db(self) -> u8 {
+        self.gain_db
+    }
+    /// Return the directivity of the antenna.
+    #[must_use]
+    pub const fn directivity(self) -> PhgDirectivity {
+        self.directivity
+    }
+}
+
+/// Reads the four characters behind `PHG`.
+///
+/// # Errors
+///
+/// Returns [`AprsError::InvalidFormat`] for a character that is not in the
+/// table of [`Phg`].
+impl TryFrom<[u8; 4]> for Phg {
+    type Error = AprsError;
+
+    fn try_from([power, height, gain, directivity]: [u8; 4]) -> Result<Self, Self::Error> {
         if !power.is_ascii_digit()
             || !gain.is_ascii_digit()
             || !directivity.is_ascii_digit()
@@ -619,56 +561,12 @@ impl Phg {
             power_digit: power - b'0',
             height_exponent: height - b'0',
             gain_db: gain - b'0',
-            directivity: PhgDirectivity::from_code(directivity - b'0')
-                .ok_or(AprsError::InvalidFormat)?,
+            directivity: PhgDirectivity::try_from(directivity - b'0')?,
         })
-    }
-    /// Return the encoded transmitter power in watts.
-    #[must_use]
-    pub fn power_watts(self) -> u32 {
-        let code = u32::from(self.power_digit);
-        code * code
-    }
-    /// Return the encoded height exponent in `10 × 2^h` feet above average terrain.
-    #[must_use]
-    pub const fn height_exponent(self) -> u8 {
-        self.height_exponent
-    }
-    /// Return height in feet above average terrain; every ASCII exponent fits f64.
-    #[must_use]
-    pub fn height_feet(self) -> f64 {
-        10.0 * 2.0_f64.powi(i32::from(self.height_exponent))
-    }
-    /// Return height as u32, or None when its representation exceeds u32.
-    ///
-    /// Exponents above 28 remain valid PHG data and are available through
-    /// [`Self::height_exponent`] and [`Self::height_feet`].
-    #[must_use]
-    pub const fn height_feet_u32(self) -> Option<u32> {
-        if self.height_exponent <= 28 {
-            Some(10_u32 << self.height_exponent)
-        } else {
-            None
-        }
-    }
-    /// Return antenna gain in decibels.
-    #[must_use]
-    pub const fn gain_db(self) -> u8 {
-        self.gain_db
-    }
-    /// Return the encoded antenna directivity.
-    #[must_use]
-    pub const fn directivity(self) -> PhgDirectivity {
-        self.directivity
     }
 }
 
-impl TryFrom<[u8; 4]> for Phg {
-    type Error = AprsError;
-    fn try_from(value: [u8; 4]) -> Result<Self, Self::Error> {
-        Self::from_bytes(value)
-    }
-}
+/// Writes the four characters behind `PHG`.
 impl From<Phg> for [u8; 4] {
     fn from(value: Phg) -> Self {
         [
@@ -680,7 +578,7 @@ impl From<Phg> for [u8; 4] {
     }
 }
 
-/// A course and speed expressed in their checked geographic domains.
+/// A course and a speed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CourseSpeed {
     course: Course,
@@ -688,33 +586,34 @@ pub struct CourseSpeed {
 }
 
 impl CourseSpeed {
-    /// Combine a validated course and nonnegative finite speed.
+    /// Put a course and a speed together.
     #[must_use]
     pub const fn new(course: Course, speed: Speed) -> Self {
         Self { course, speed }
     }
-    /// Return the course, including the wire value zero when reported.
+    /// Return the course.
     #[must_use]
     pub const fn course(self) -> Course {
         self.course
     }
-    /// Return speed without rounding away compressed-format precision.
+    /// Return the speed.
     #[must_use]
     pub const fn speed(self) -> Speed {
         self.speed
     }
 }
 
-/// One base-91 datum identifier in a DAO extension.
+/// The first character of a [`DaoExtension`], which names the map datum of the
+/// position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DaoDatum(u8);
 
 impl DaoDatum {
-    /// Validate a datum byte in ASCII `!` through `{`.
+    /// Make a datum of a character from `!` to `{`.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsError::InvalidFormat`] outside the base-91 range.
+    /// Returns [`AprsError::InvalidFormat`] for any other byte.
     pub const fn new(byte: u8) -> Result<Self, AprsError> {
         if byte >= b'!' && byte <= b'{' {
             Ok(Self(byte))
@@ -722,41 +621,35 @@ impl DaoDatum {
             Err(AprsError::InvalidFormat)
         }
     }
-    /// Return the transmitted datum byte, preserving case and local identifiers.
+    /// Return the character.
     #[must_use]
     pub const fn as_byte(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for DaoDatum {
-    type Error = AprsError;
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-impl From<DaoDatum> for u8 {
-    fn from(value: DaoDatum) -> Self {
-        value.0
-    }
-}
+checked_integer_traits!(DaoDatum, u8, as_byte, AprsError);
 
-/// Precision interpretation selected by the DAO datum byte.
+/// What the two digits of a [`DaoExtension`] mean. The [datum](DaoDatum)
+/// decides it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaoPrecision {
-    /// Both precision characters are spaces: datum identity only.
+    /// There are spaces instead of digits: the extension names the datum alone.
     None,
-    /// Uppercase datum: one decimal thousandth-of-minute digit per coordinate.
+    /// The datum is an uppercase letter: decimal digits for thousandths of a
+    /// minute.
     Decimal,
-    /// Lowercase datum: one base-91 fraction of a hundredth of a minute.
+    /// The datum is a lowercase letter: base-91 digits for parts of a hundredth
+    /// of a minute.
     Base91,
-    /// A local/other datum with preserved base-91 bytes and no defined scale.
+    /// The datum is no letter: digits whose scale is not defined.
     Unspecified,
 }
 
-/// A datum-first `!DAO!` precision extension with immutable wire identity.
+/// `!DAO!` in a comment: the map datum of the position and one more digit for
+/// its latitude and longitude ([proposal](https://www.aprs.org/datum.txt)).
 ///
-/// See the [primary precision/datum proposal](https://www.aprs.org/datum.txt).
+/// [`AprsPosition::position`] has the digits already.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DaoExtension {
     datum: DaoDatum,
@@ -766,14 +659,49 @@ pub struct DaoExtension {
 }
 
 impl DaoExtension {
-    /// Decode exactly `!`, datum, latitude precision, longitude precision, `!`.
+    /// Return the datum.
+    #[must_use]
+    pub const fn datum(self) -> DaoDatum {
+        self.datum
+    }
+    /// Return what the digits mean.
+    #[must_use]
+    pub const fn precision(self) -> DaoPrecision {
+        self.precision
+    }
+    /// Return `position` with the digits of this extension behind the hundredths
+    /// of a minute of its latitude and longitude.
     ///
-    /// # Errors
-    ///
-    /// Returns [`AprsError::InvalidFormat`] for delimiters, invalid datum,
-    /// mismatched null characters, or precision characters outside their encoding.
-    pub fn from_bytes(bytes: [u8; 5]) -> Result<Self, AprsError> {
-        let [start, datum, latitude, longitude, end] = bytes;
+    /// It is `position` itself for [`DaoPrecision::None`] and
+    /// [`DaoPrecision::Unspecified`].
+    #[must_use]
+    pub fn refine(self, position: Position) -> Position {
+        // The part of a hundredth of a minute that a digit stands for.
+        let part = |digit: u8| match self.precision {
+            DaoPrecision::Decimal => f64::from(digit - b'0') / 10.0,
+            DaoPrecision::Base91 => f64::from(digit - b'!') / 91.0,
+            DaoPrecision::None | DaoPrecision::Unspecified => 0.0,
+        };
+        // A coordinate and its digits have the same sign.
+        let extend = |degrees: f64, digit| degrees + (part(digit) / 6_000.0).copysign(degrees);
+        Position::new(
+            extend(position.latitude.degrees(), self.latitude),
+            extend(position.longitude.degrees(), self.longitude),
+        )
+        .unwrap_or(position)
+    }
+}
+
+/// Reads the five characters, with both exclamation marks.
+///
+/// # Errors
+///
+/// Returns [`AprsError::InvalidFormat`] without the exclamation marks, for a
+/// character that is no datum, and for digits that do not fit the datum.
+impl TryFrom<[u8; 5]> for DaoExtension {
+    type Error = AprsError;
+
+    fn try_from([start, datum, latitude, longitude, end]: [u8; 5]) -> Result<Self, Self::Error> {
         if start != b'!' || end != b'!' {
             return Err(AprsError::InvalidFormat);
         }
@@ -803,86 +731,55 @@ impl DaoExtension {
             precision,
         })
     }
-    /// Return the exact datum identifier, including its precision-selecting case.
-    #[must_use]
-    pub const fn datum(self) -> DaoDatum {
-        self.datum
-    }
-    /// Return the precision encoding.
-    #[must_use]
-    pub const fn precision(self) -> DaoPrecision {
-        self.precision
-    }
-    /// Return latitude's nonnegative increment in degrees, or None for datum-only/undefined scale.
-    #[must_use]
-    pub fn latitude_offset_degrees(self) -> Option<f64> {
-        self.offset(self.latitude)
-    }
-    /// Return longitude's nonnegative increment in degrees, or None for datum-only/undefined scale.
-    #[must_use]
-    pub fn longitude_offset_degrees(self) -> Option<f64> {
-        self.offset(self.longitude)
-    }
-    /// Return all five original bytes, without allocating.
-    #[must_use]
-    pub const fn to_bytes(self) -> [u8; 5] {
-        [b'!', self.datum.0, self.latitude, self.longitude, b'!']
-    }
-    fn offset(self, byte: u8) -> Option<f64> {
-        match self.precision {
-            DaoPrecision::Decimal => Some(f64::from(byte - b'0') / 60_000.0),
-            DaoPrecision::Base91 => Some(f64::from(byte - b'!') / (91.0 * 6_000.0)),
-            DaoPrecision::None | DaoPrecision::Unspecified => None,
-        }
-    }
 }
 
-impl TryFrom<[u8; 5]> for DaoExtension {
-    type Error = AprsError;
-    fn try_from(value: [u8; 5]) -> Result<Self, Self::Error> {
-        Self::from_bytes(value)
-    }
-}
+/// Writes the five characters, with both exclamation marks.
 impl From<DaoExtension> for [u8; 5] {
     fn from(value: DaoExtension) -> Self {
-        value.to_bytes()
+        [b'!', value.datum.0, value.latitude, value.longitude, b'!']
     }
 }
 
-/// Parsed APRS data extensions from the position comment field.
+/// The values that a position report has in its comment (APRS 1.2, chapters 6
+/// and 7).
 ///
-/// Position reports can carry structured data in the comment string
-/// after the coordinates. This struct captures the extensions defined
-/// in APRS101 Chapters 6-7.
+/// ```
+/// use aprs::AprsPosition;
+///
+/// let report = AprsPosition::from_bytes(b"!4903.50N/07201.75W>088/036/A=001234 on the road")?;
+/// let values = report.extensions();
+/// assert_eq!(values.altitude_feet(), Some(1_234));
+/// assert_eq!(values.course_speed().map(|motion| motion.course().as_degrees()), Some(88));
+/// # Ok::<(), aprs::AprsError>(())
+/// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AprsDataExtension {
-    /// Course in degrees (0-360) and speed in knots, from CSE/SPD.
     course_speed: Option<CourseSpeed>,
-    /// Power, Height, Gain, Directivity (PHG).
     phg: Option<Phg>,
-    /// Altitude in feet (from `/A=NNNNNN` in comment).
     altitude_ft: Option<i32>,
-    /// DAO precision extension (`!DAO!` for extra lat/lon digits).
     dao: Option<DaoExtension>,
 }
 
 impl AprsDataExtension {
-    /// Return the initial course/speed extension when present.
+    /// Return the course and speed, `088/036` in degrees and knots at the start
+    /// of the comment.
     #[must_use]
     pub const fn course_speed(&self) -> Option<CourseSpeed> {
         self.course_speed
     }
-    /// Return decoded power/height/gain/directivity.
+    /// Return the power, height, gain and directivity, `PHG5132` anywhere in the
+    /// comment.
     #[must_use]
     pub const fn phg(&self) -> Option<Phg> {
         self.phg
     }
-    /// Return altitude in feet from the comment or compressed-position body.
+    /// Return the altitude in feet, `/A=001234` anywhere in the comment, or that
+    /// of a compressed position.
     #[must_use]
     pub const fn altitude_feet(&self) -> Option<i32> {
         self.altitude_ft
     }
-    /// Return datum identity and precision encoding without applying a datum transform.
+    /// Return the datum and digits, `!DAO!` anywhere in the comment.
     #[must_use]
     pub const fn dao(&self) -> Option<DaoExtension> {
         self.dao
@@ -891,21 +788,13 @@ impl AprsDataExtension {
         self.altitude_ft = Some(altitude);
         self
     }
+    pub(crate) const fn without_course_speed(mut self) -> Self {
+        self.course_speed = None;
+        self
+    }
 
-    /// Parse data extensions from an APRS position comment string.
-    ///
-    /// Extracts CSE/SPD, PHG, altitude (`/A=NNNNNN`), and DAO (`!DAO!`)
-    /// extensions per APRS101 Chapters 6-7.
-    ///
-    /// # Parameters
-    ///
-    /// - `comment`: The comment string after the APRS position fields.
-    ///
-    /// # Returns
-    ///
-    /// An [`AprsDataExtension`] with each field populated if found.
-    #[must_use]
-    pub fn from_comment(comment: &str) -> Self {
+    /// Read the values in `comment`, the text behind the position and symbol.
+    pub(crate) fn from_comment(comment: &str) -> Self {
         let course_speed = parse_cse_spd(comment);
         let phg = parse_phg(comment);
         let altitude_ft = parse_altitude(comment);
@@ -920,11 +809,8 @@ impl AprsDataExtension {
     }
 }
 
-/// Parse CSE/SPD from the first 7 characters of the comment.
-///
-/// Format: `DDD/SSS` where DDD is 3-digit course (000-360) and SSS is
-/// 3-digit speed in knots. Per APRS101 Chapter 7, this must be at the
-/// start of the comment and use the exact `NNN/NNN` format.
+/// Read `DDD/SSS` at the start of the comment: a course of 0 to 360 degrees and
+/// a speed in knots.
 fn parse_cse_spd(comment: &str) -> Option<CourseSpeed> {
     let bytes = comment.as_bytes();
     let header = bytes.get(..7)?;
@@ -947,43 +833,15 @@ fn parse_cse_spd(comment: &str) -> Option<CourseSpeed> {
     ))
 }
 
-/// Parse a PHG extension from the comment string.
-///
-/// Format: `PHGNhgd` anywhere in the comment, where:
-///
-/// - `N` is an ASCII digit `'0'..='9'` (power).
-/// - `h` is any ASCII character `'0'` and above (height), spec-allowed
-///   to extend beyond `'9'` for balloons, aircraft, and satellites.
-///   Its exponent is preserved by [`Phg`].
-/// - `g` is an ASCII digit `'0'..='9'` (gain, direct in dB).
-/// - `d` is an ASCII digit `'0'..='9'` (directivity); mapped via
-///   [`PhgDirectivity::from_code`].
-///
-/// Returns `None` if `PHG` is absent or any field fails its validation
-/// rule. Large height exponents remain available even when a u32 cannot
-/// represent the corresponding feet value.
+/// Read the four characters behind the first `PHG` in the comment.
 fn parse_phg(comment: &str) -> Option<Phg> {
-    let idx = comment.find("PHG")?;
-    let rest = comment.get(idx + 3..)?;
-    let first_four = rest.get(..4)?.as_bytes();
-
-    // Power, gain, and directivity must be ASCII digits; only the
-    // height byte is allowed to extend beyond `'9'` per spec.
-    let p_byte = *first_four.first()?;
-    let h_byte = *first_four.get(1)?;
-    let g_byte = *first_four.get(2)?;
-    let d_byte = *first_four.get(3)?;
-    if !p_byte.is_ascii_digit() || !g_byte.is_ascii_digit() || !d_byte.is_ascii_digit() {
-        return None;
-    }
-
-    Phg::from_bytes([p_byte, h_byte, g_byte, d_byte]).ok()
+    let (_, rest) = comment.split_once("PHG")?;
+    let characters: &[u8; 4] = rest.as_bytes().first_chunk()?;
+    Phg::try_from(*characters).ok()
 }
 
-/// Parse altitude extension from the comment string.
-///
-/// Format: `/A=NNNNNN` anywhere in the comment (6-digit altitude in feet,
-/// can be negative with a leading minus sign in the 6-digit field).
+/// Read the six characters behind the first `/A=` in the comment: feet, with a
+/// minus sign in front of them for a negative altitude.
 fn parse_altitude(comment: &str) -> Option<i32> {
     let idx = comment.find("/A=")?;
     let rest = comment.get(idx + 3..)?;
@@ -991,299 +849,103 @@ fn parse_altitude(comment: &str) -> Option<i32> {
     val_str.parse::<i32>().ok()
 }
 
-/// Parse a DAO extension from the comment string.
-///
-/// The first component identifies the datum and precision encoding. Invalid
-/// candidates are skipped while searching for a complete later extension.
+/// Read the first `!DAO!` in the comment that is valid.
 fn parse_dao(comment: &str) -> Option<DaoExtension> {
     comment.as_bytes().windows(5).find_map(|window| {
-        let bytes: [u8; 5] = window.try_into().ok()?;
-        DaoExtension::from_bytes(bytes).ok()
+        let characters: [u8; 5] = window.try_into().ok()?;
+        DaoExtension::try_from(characters).ok()
     })
 }
 
-// ---------------------------------------------------------------------------
-// MessageKind
-// ---------------------------------------------------------------------------
-
-/// APRS message kind (per APRS 1.0.1 §14 and bulletin sections).
-///
-/// Distinguishes direct station-to-station messages from the various
-/// bulletin and announcement forms based on the addressee prefix. The
-/// spec defines five distinct bulletin-family forms at §14 pp.73-74,
-/// and a "BLN" addressee that starts with a *letter* (announcement)
-/// is structurally different from one that starts with a *digit*
-/// (general or group bulletin).
+/// Whether a message is for a station or a bulletin for all, which its
+/// addressee decides (APRS 1.0.1 chapter 14).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MessageKind {
-    /// Direct station-to-station message.
+    /// A message to one station.
     Direct,
-    /// Numeric general bulletin (addressee `BLN0`-`BLN9`, i.e. exactly
-    /// the `BLN` prefix followed by a single ASCII digit).
+    /// A bulletin, `BLN0` to `BLN9`.
     Bulletin {
-        /// Bulletin number (0-9).
+        /// The number of the bulletin.
         number: BulletinNumber,
     },
-    /// Group bulletin (addressee `BLN<digit><group>` per APRS 1.0.1
-    /// §14 p.74: `BLN` prefix, then a single digit ID, then a 1-5
-    /// character group name, e.g. `BLN4WX` for weather group bulletin number 4).
+    /// A bulletin for a group, for example `BLN4WX` for the group `WX`.
     GroupBulletin {
-        /// Bulletin number (0-9).
+        /// The number of the bulletin.
         number: BulletinNumber,
-        /// Group identifier (1-5 visible ASCII characters).
+        /// The name of the group.
         group: BulletinGroup,
     },
-    /// Announcement (addressee `BLNA`-`BLNZ`, i.e. exactly the `BLN`
-    /// prefix followed by a single uppercase ASCII letter). Per APRS
-    /// 1.0.1 §14 p.73, announcements are transmitted less frequently
-    /// than general bulletins and are intended for less time-sensitive
-    /// content. Distinct from `GroupBulletin` (which has a multi-char
-    /// group identifier) and `Bulletin` (which is numeric).
+    /// An announcement, `BLNA` to `BLNZ`. It is less urgent than a bulletin and
+    /// sent less often.
     Announcement {
-        /// Announcement letter (A-Z).
+        /// The letter of the announcement.
         letter: AnnouncementLetter,
     },
-    /// National Weather Service bulletin (addressee `NWS-*`, `SKY-*`,
-    /// `CWA-*`, `BOM-*`).
+    /// A bulletin of a weather service: the addressee begins with `NWS-`,
+    /// `SKY-`, `CWA-` or `BOM-`.
     NwsBulletin,
-    /// A complete `ack`/`rej` control body followed by a validated ID,
-    /// without a separate message-ID trailer.
+    /// The acknowledgement or rejection of a message
+    /// ([`AprsMessage::control`]).
     AckRej,
 }
 
-// ---------------------------------------------------------------------------
-// TelemetryDefinition
-// ---------------------------------------------------------------------------
-
-/// Telemetry parameter definitions sent as APRS messages.
-///
-/// Per APRS 1.0.1 §13.2, a station that emits telemetry frames can send
-/// four additional parameter-definition messages to tell receivers how
-/// to interpret the analog and digital channels. These messages use the
-/// standard APRS message format (`:ADDRESSEE:PARM.…`) with a well-known
-/// keyword prefix.
-#[derive(Debug, Clone, PartialEq)]
-pub enum TelemetryDefinition {
-    /// `PARM.P1,P2,P3,P4,P5,B1,B2,B3,B4,B5,B6,B7,B8`: human-readable
-    /// names for 5 analog + 8 digital channels.
-    Parameters(TelemetryLabels),
-    /// `UNIT.U1,U2,U3,U4,U5,B1,B2,B3,B4,B5,B6,B7,B8`: unit labels.
-    Units(TelemetryLabels),
-    /// `EQNS.a1,b1,c1,a2,b2,c2,...`: an exact prefix of up to fifteen
-    /// calibration coefficients for `y = a*x² + b*x + c`.
-    Equations(TelemetryEquationCoefficients),
-    /// `BITS.b1b2b3b4b5b6b7b8,project_title`: active-bit mask plus
-    /// project title.
-    Bits {
-        /// Eight digital-channel polarity bits, most significant channel first.
-        bits: TelemetryBits,
-        /// Free-form project title (up to 23 characters).
-        title: TelemetryProjectTitle,
-    },
-}
-
-impl TelemetryDefinition {
-    /// Try to parse a telemetry parameter-definition message from the
-    /// text portion of an [`AprsMessage`] (everything after the second
-    /// `:` in the wire frame).
-    ///
-    /// Returns `Ok(None)` when the text doesn't start with a known keyword.
-    /// Parsing examines at most 13 labels or 15 coefficients before rejecting
-    /// excess fields. Missing trailing coefficients remain omitted, including
-    /// a final partial triple; malformed/nonfinite supplied fields are errors.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AprsError::InvalidFormat`] for malformed recognized definitions,
-    /// excessive fields, invalid positional widths, nonfinite coefficients or
-    /// an invalid bit mask/title. PARM/UNIT retain the documented 68-byte maximum
-    /// layout adaptation; other definition bodies are at most 67 bytes.
-    pub fn from_text(text: &str) -> Result<Option<Self>, AprsError> {
-        let trimmed = text.trim_end_matches(['\r', '\n']);
-        if let Some(rest) = trimmed.strip_prefix("PARM.") {
-            if trimmed.len() > 68 {
-                return Err(AprsError::InvalidFormat);
-            }
-            return Ok(Some(Self::Parameters(parse_telemetry_labels(rest)?)));
-        }
-        if let Some(rest) = trimmed.strip_prefix("UNIT.") {
-            if trimmed.len() > 68 {
-                return Err(AprsError::InvalidFormat);
-            }
-            return Ok(Some(Self::Units(parse_telemetry_labels(rest)?)));
-        }
-        if let Some(rest) = trimmed.strip_prefix("EQNS.") {
-            if trimmed.len() > 67 {
-                return Err(AprsError::InvalidFormat);
-            }
-            return Ok(Some(Self::Equations(parse_telemetry_equations(rest)?)));
-        }
-        if let Some(rest) = trimmed.strip_prefix("BITS.") {
-            if trimmed.len() > 67 {
-                return Err(AprsError::InvalidFormat);
-            }
-            let (bits, title) = rest.split_once(',').unwrap_or((rest, ""));
-            // APRS 1.0.1 §13 p.70: the bit-sense field is exactly 8 binary
-            // digits (`b1..b8`). Reject any other length (e.g. an empty
-            // mask from a bare "BITS.") or non-binary content rather than
-            // surfacing a malformed zero-length active-bit mask.
-            if bits.len() != 8 || !bits.bytes().all(|b| b == b'0' || b == b'1') {
-                return Err(AprsError::InvalidFormat);
-            }
-            let mask = bits
-                .bytes()
-                .fold(0_u8, |mask, bit| (mask << 1) | (bit - b'0'));
-            return Ok(Some(Self::Bits {
-                bits: TelemetryBits::from_bits(mask),
-                title: TelemetryProjectTitle::new(title).map_err(|_| AprsError::InvalidFormat)?,
-            }));
-        }
-        Ok(None)
-    }
-}
-
-/// Parse a comma-separated label list for `PARM.` / `UNIT.`.
-fn parse_telemetry_labels(s: &str) -> Result<TelemetryLabels, AprsError> {
-    let mut fields = [""; 13];
-    let mut count = 0;
-    for field in s.split(',') {
-        let slot = fields.get_mut(count).ok_or(AprsError::InvalidFormat)?;
-        *slot = field;
-        count += 1;
-    }
-    TelemetryLabels::new(fields.get(..count).ok_or(AprsError::InvalidFormat)?)
-        .map_err(|_| AprsError::InvalidFormat)
-}
-
-/// Parse the exact nonempty prefix of at most 15 finite coefficients.
-///
-/// The wire format is 15 comma-separated decimal values per APRS 1.0.1
-/// §13 p.70: three coefficients (a, b, c) for each of five analog
-/// telemetry channels. The equation is `y = a·v² + b·v + c` where `v`
-/// is the raw channel value.
-///
-/// A malformed supplied field rejects the complete definition; omitted tail
-/// fields and a final partial triple remain distinct from supplied zeros.
-fn parse_telemetry_equations(s: &str) -> Result<TelemetryEquationCoefficients, AprsError> {
-    let mut values = [0.0; 15];
-    let mut count = 0;
-    for field in s.split(',') {
-        let slot = values.get_mut(count).ok_or(AprsError::InvalidFormat)?;
-        *slot = field
-            .trim()
-            .parse::<f64>()
-            .map_err(|_| AprsError::InvalidFormat)?;
-        count += 1;
-    }
-    TelemetryEquationCoefficients::new(values.get(..count).ok_or(AprsError::InvalidFormat)?)
-        .map_err(|_| AprsError::InvalidFormat)
-}
-
-// ---------------------------------------------------------------------------
-// AprsData and AprsPacket
-// ---------------------------------------------------------------------------
-
-/// A four- or six-character Maidenhead locator from an APRS grid report.
+/// A Maidenhead locator with four or six characters, for example `EM13` or
+/// `EM13qc`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MaidenheadGrid(String);
 
 impl MaidenheadGrid {
-    /// Validate field letters A-R, square digits and optional subsquare a-x.
-    ///
-    /// Letters are checked case-insensitively; the received ASCII case is retained.
+    /// Read a locator: two letters `A` to `R`, two digits, and if there are six
+    /// characters two letters `A` to `X`. The case does not matter and is kept.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsError::InvalidFormat`] for another length or character layout.
+    /// Returns [`AprsError::InvalidFormat`] for any other text.
     pub fn new(value: &str) -> Result<Self, AprsError> {
         Self::validate(value)?;
         Ok(Self(value.to_owned()))
     }
 
     fn validate(value: &str) -> Result<(), AprsError> {
-        let bytes = value.as_bytes();
-        let valid = match bytes {
-            [field_lon, field_lat, square_lon, square_lat] => {
-                (b'A'..=b'R').contains(&field_lon.to_ascii_uppercase())
-                    && (b'A'..=b'R').contains(&field_lat.to_ascii_uppercase())
-                    && square_lon.is_ascii_digit()
-                    && square_lat.is_ascii_digit()
-            }
-            [
-                field_lon,
-                field_lat,
-                square_lon,
-                square_lat,
-                subsquare_lon,
-                subsquare_lat,
-            ] => {
-                (b'A'..=b'R').contains(&field_lon.to_ascii_uppercase())
-                    && (b'A'..=b'R').contains(&field_lat.to_ascii_uppercase())
-                    && square_lon.is_ascii_digit()
-                    && square_lat.is_ascii_digit()
-                    && (b'a'..=b'x').contains(&subsquare_lon.to_ascii_lowercase())
-                    && (b'a'..=b'x').contains(&subsquare_lat.to_ascii_lowercase())
-            }
-            _ => false,
+        let (field, rest) = value
+            .as_bytes()
+            .split_at_checked(2)
+            .ok_or(AprsError::InvalidFormat)?;
+        let (square, subsquare) = rest.split_at_checked(2).ok_or(AprsError::InvalidFormat)?;
+        let has_letters = |pair: &[u8], last: u8| {
+            pair.iter()
+                .all(|letter| (b'A'..=last).contains(&letter.to_ascii_uppercase()))
         };
-        if valid {
+        if matches!(subsquare.len(), 0 | 2)
+            && has_letters(field, b'R')
+            && square.iter().all(u8::is_ascii_digit)
+            && has_letters(subsquare, b'X')
+        {
             Ok(())
         } else {
             Err(AprsError::InvalidFormat)
         }
     }
-    /// Borrow the exact validated locator.
+    /// Return the locator as text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
-impl std::str::FromStr for MaidenheadGrid {
-    type Err = AprsError;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::new(value)
-    }
-}
-impl TryFrom<&str> for MaidenheadGrid {
-    type Error = AprsError;
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-impl TryFrom<String> for MaidenheadGrid {
-    type Error = AprsError;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::validate(&value)?;
-        Ok(Self(value))
-    }
-}
-impl AsRef<str> for MaidenheadGrid {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-impl fmt::Display for MaidenheadGrid {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-impl From<MaidenheadGrid> for String {
-    fn from(value: MaidenheadGrid) -> Self {
-        value.0
-    }
-}
 
-/// Legacy raw-weather identifier; its payload remains uninterpreted.
+checked_string_traits!(MaidenheadGrid, AprsError);
+
+/// The first character of [raw weather data](AprsData::RawWeather).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RawWeatherFormat {
-    /// The `#` identifier.
+    /// `#`.
     Hash,
-    /// The `*` identifier.
+    /// `*`.
     Asterisk,
 }
 
 impl RawWeatherFormat {
-    /// Return the original data-type identifier.
+    /// Return the character.
     #[must_use]
     pub const fn as_byte(self) -> u8 {
         match self {
@@ -1308,629 +970,516 @@ impl From<RawWeatherFormat> for u8 {
     }
 }
 
-/// An opaque one-byte user-defined experiment identifier, preserving all octets.
+/// The byte that says who defined [user-defined data](AprsData::UserDefined).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ExperimentId(u8);
 impl ExperimentId {
-    /// Preserve one received identifier byte, including unknown extensions.
+    /// Make an identifier. Every byte is one.
     #[must_use]
-    pub const fn from_byte(byte: u8) -> Self {
+    pub const fn new(byte: u8) -> Self {
         Self(byte)
     }
-    /// Return the exact identifier octet.
+    /// Return the byte.
     #[must_use]
     pub const fn as_byte(self) -> u8 {
         self.0
     }
 }
-impl From<u8> for ExperimentId {
-    fn from(value: u8) -> Self {
-        Self(value)
-    }
+
+full_range_integer_traits!(ExperimentId, u8, as_byte);
+
+/// A packet that another station has passed on, for example an `IGate` from the
+/// Internet to the radio (APRS 1.0.1 chapter 17).
+///
+/// [`AprsData::from_bytes_with_destination`] reads its information. The names
+/// are text, because a name on APRS-IS, such as `N0CALL-WX`, need not be an
+/// AX.25 address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThirdPartyPacket {
+    /// The name of the station that sent the packet.
+    pub source: String,
+    /// The name that the packet was sent to.
+    pub destination: String,
+    /// The names behind the destination, each with its asterisk if it has one.
+    /// The last two are normally the network, `TCPIP` for APRS-IS, and the
+    /// station that passed the packet on.
+    pub path: Vec<String>,
+    /// The information of the packet.
+    pub information: Vec<u8>,
 }
-impl From<ExperimentId> for u8 {
-    fn from(value: ExperimentId) -> Self {
-        value.0
+
+/// What a packet of the data type `$` holds.
+///
+/// Both forms begin with the `$`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawGps {
+    /// A sentence of a GPS receiver.
+    Sentence(Sentence),
+    /// Any other text: the readings of an Ultimeter 2000 weather station, or a
+    /// sentence that [`Sentence::parse`] refuses.
+    Text(String),
+}
+
+impl RawGps {
+    /// Return the text of the packet, from its `$`.
+    #[must_use]
+    pub const fn as_str(&self) -> &str {
+        match self {
+            Self::Sentence(sentence) => sentence.as_str(),
+            Self::Text(text) => text.as_str(),
+        }
     }
 }
 
-/// A parsed APRS data frame, covering all major APRS data types.
+/// Writes [`RawGps::as_str`].
+impl fmt::Display for RawGps {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// The information of a packet: what a station reports. Its first character
+/// decides the variant.
 ///
-/// Per APRS101.PDF, the data type is determined by the first byte of the
-/// AX.25 information field. Structured variants retain checked values;
-/// uninterpreted extension formats retain their original payload bytes.
+/// ```
+/// use aprs::AprsData;
+///
+/// let AprsData::Status(status) = AprsData::from_bytes(b">Monitoring")? else {
+///     return Err("another report".into());
+/// };
+/// assert_eq!(status.text(), "Monitoring");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// # Free text
+///
+/// Comments, status texts and the texts of messages can have any length and are
+/// UTF-8 (APRS 1.2, chapter 5). U+FFFD takes the place of bytes that are none,
+/// which older stations send, and of control characters. The packet still has
+/// the bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AprsData {
-    /// Position report (uncompressed, compressed, or Mic-E).
+    /// `!`, `=`, `/` or `@`, and Mic-E reports: the position of the station.
     Position(AprsPosition),
-    /// APRS message addressed to a specific station.
+    /// `:`: a message to a station, or a bulletin.
     Message(AprsMessage),
-    /// Status report (free-form text, optionally with Maidenhead grid).
+    /// `>`: a status text.
     Status(AprsStatus),
-    /// Object report (named, with position and timestamp).
+    /// `;`: the position of an object.
     Object(AprsObject),
-    /// Item report (named, with position, no timestamp).
+    /// `)`: the position of an item.
     Item(AprsItem),
-    /// Standalone positionless weather report with its mandatory timestamp.
+    /// `_`: weather without a position. Weather with a position is
+    /// [`Self::Position`] ([`AprsPosition::weather`]).
     PositionlessWeather(AprsPositionlessWeatherReport),
-    /// Telemetry report (analog values and digital status).
+    /// `T`: telemetry.
     Telemetry(AprsTelemetry),
-    /// Query (position, status, message, or direction finding).
+    /// `?`: a query to all stations. One to a single station is a
+    /// [`Self::Message`] ([`AprsMessage::query`]).
     Query(AprsQuery),
-    /// Third-party traffic: a packet originating elsewhere and
-    /// forwarded by an intermediate station (APRS 1.0.1 §17). The
-    /// `header` carries the original `source>dest,path` and the
-    /// `payload` the original info field.
-    ThirdParty {
-        /// Raw `source>dest,path` header text from the third-party
-        /// wrapper.
-        header: String,
-        /// Original APRS info field as bytes (no further parsing).
-        payload: Vec<u8>,
-    },
-    /// Maidenhead grid locator (data type `[`). The string form is the
-    /// 4-6 character grid square, e.g. `"EM13qc"` or `"FM18lv"`.
+    /// `}`: a packet of another station that the sender passes on.
+    ThirdParty(ThirdPartyPacket),
+    /// `[`: a Maidenhead locator.
     Grid(MaidenheadGrid),
-    /// Raw GPS sentence / Ultimeter 2000 data (data type `$`).
-    ///
-    /// APRS 1.0.1 §5.2: anything starting with `$GP`, `$GN`, `$GL`,
-    /// `$GA` (GPS/GNSS NMEA) or other `$`-prefixed instrument data.
-    /// Holds the full NMEA sentence minus the leading `$`.
-    RawGps(String),
-    /// Station capabilities report (data type `<`).
-    ///
-    /// APRS 1.0.1 §15.2: comma-separated `TOKEN=value` tuples
-    /// describing what the station supports (`IGATE`, `MSG_CNT`,
-    /// `LOC_CNT`, etc.), stored as a list of pairs.
+    /// `$`: a sentence of a GPS receiver, or other text that begins so.
+    RawGps(RawGps),
+    /// `<`: what the station can do, as names and values (APRS 1.0.1 chapter
+    /// 15). `<IGATE,MSG_CNT=43` gives `IGATE` with an empty value and `MSG_CNT`
+    /// with `43`.
     StationCapabilities(Vec<(String, String)>),
-    /// Agrelo `DFjr` (direction-finding) data (data type `%`).
-    ///
-    /// The library does not interpret the binary format; it preserves
-    /// the raw payload bytes for callers that do.
+    /// `%`: the bytes behind it, data of an Agrelo `DFjr` direction finder.
     AgreloDfJr(Vec<u8>),
-    /// User-defined APRS data (data type `{`).
-    ///
-    /// APRS 1.0.1 §18: format is `{<experiment_id><type><data>` where
-    /// the experiment ID is one character. It is split out for
-    /// convenience; callers that understand the experiment can parse
-    /// the rest.
+    /// `{`: data in a format that a user defined (APRS 1.0.1 chapter 18).
     UserDefined {
-        /// One-character experiment identifier (immediately follows `{`).
+        /// The byte behind the `{`, which says who defined the format.
         experiment: ExperimentId,
-        /// Everything after the experiment ID.
+        /// The bytes behind that.
         data: Vec<u8>,
     },
-    /// Invalid/test frame (data type `,`).
-    ///
-    /// Used for test beacons and frames that should be ignored by
-    /// normal receivers. The payload is preserved for diagnostics.
+    /// `,`: the bytes behind it, invalid or test data that a receiver ignores.
     InvalidOrTest(Vec<u8>),
-    /// Raw weather data from legacy commercial weather stations
-    /// (data types `#` Peet Bros U-II, `*` Peet Bros U-II under a
-    /// different ID per APRS 1.0.1 §12 p.62 Table).
-    ///
-    /// Addendum 1.1 deprecates these formats ("not recommended on RF;
-    /// please use the Complete Weather Report format instead") but
-    /// receivers must tolerate them. The library does not attempt to
-    /// parse the proprietary ASCII-hex payload; downstream code can
-    /// either decode it via a dedicated Peet Bros parser or log it
-    /// for diagnostic purposes.
+    /// `#` or `*`: data of a Peet Bros U-II weather station (APRS 1.0.1 chapter
+    /// 12). APRS 1.1 recommends not to send it by radio.
     RawWeather {
-        /// Original data-type identifier byte (`b'#'` or `b'*'`).
+        /// The first character.
         data_type: RawWeatherFormat,
-        /// Everything after the type byte, byte-for-byte.
+        /// The bytes behind it.
         payload: Vec<u8>,
     },
-}
-
-/// A decoded APRS payload without an AX.25 routing envelope.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AprsPacket {
-    /// Decoded APRS data payload.
-    pub data: AprsData,
 }
 
 impl AprsData {
-    /// Parse one complete AX.25 information field, without reading a clock or I/O.
+    /// Read the information of a packet.
+    ///
+    /// Use [`Self::from_bytes_with_destination`] for received packets, because
+    /// they can be Mic-E reports.
+    ///
+    /// Many modems add a carriage return or line feed to a packet. It is no part
+    /// of a report, so only the variants with a `Vec<u8>` keep it.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsError::MicERequiresDestination`] for Mic-E identifiers;
-    /// [`Self::from_bytes_with_destination`] accepts their required destination.
-    /// Other malformed recognized fields propagate their documented parse error;
-    /// an empty or unknown type returns [`AprsError::InvalidFormat`].
+    /// Returns [`AprsError::MicERequiresDestination`] for a Mic-E report,
+    /// [`AprsError::InvalidFormat`] for no bytes and for a first character that
+    /// APRS does not define, and otherwise the error of the type in the variant.
     pub fn from_bytes(info: &[u8]) -> Result<Self, AprsError> {
-        parse_aprs_data(info)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// parse_aprs_data dispatcher
-// ---------------------------------------------------------------------------
-
-/// Parse any APRS data frame from an AX.25 information field.
-///
-/// Dispatches based on the data type identifier (first byte) to the
-/// appropriate parser. For Mic-E positions, use
-/// [`AprsPosition::from_mice_bytes`] directly since it also requires
-/// the destination address.
-///
-/// **Prefer [`AprsData::from_bytes_with_destination`] when the AX.25
-/// destination address is available**, since it handles all data types
-/// including Mic-E.
-///
-/// # Supported data types
-///
-/// | Byte | Type | Parser |
-/// |------|------|--------|
-/// | `!`, `=` | Position (no timestamp) | [`AprsPosition::from_bytes`] |
-/// | `/`, `@` | Position (with timestamp) | [`AprsPosition::from_bytes`] |
-/// | `:` | Message | Inline |
-/// | `>` | Status | Inline |
-/// | `;` | Object | Inline |
-/// | `)` | Item | Inline |
-/// | `_` | Positionless weather | Inline |
-/// | `` ` ``, `'` | Mic-E | Returns error (use [`AprsPosition::from_mice_bytes`]) |
-///
-/// # Errors
-///
-/// Returns [`AprsError`] if the format is unrecognized or data is invalid.
-fn parse_aprs_data(info: &[u8]) -> Result<AprsData, AprsError> {
-    let first = *info.first().ok_or(AprsError::InvalidFormat)?;
-
-    match first {
-        // Position reports (uncompressed and compressed)
-        b'!' | b'=' | b'/' | b'@' => AprsPosition::from_bytes(info).map(AprsData::Position),
-        // Message
-        b':' => AprsMessage::from_bytes(info).map(AprsData::Message),
-        // Status
-        b'>' => AprsStatus::from_bytes(info).map(AprsData::Status),
-        // Object
-        b';' => AprsObject::from_bytes(info).map(AprsData::Object),
-        // Item
-        b')' => AprsItem::from_bytes(info).map(AprsData::Item),
-        // Positionless weather
-        b'_' => AprsPositionlessWeatherReport::from_bytes(info).map(AprsData::PositionlessWeather),
-        // Telemetry
-        b'T' => AprsTelemetry::from_bytes(info).map(AprsData::Telemetry),
-        // Query
-        b'?' => AprsQuery::from_bytes(info).map(AprsData::Query),
-        // Third-party traffic (APRS 1.0.1 §17): `}source>dest,path:payload`
-        b'}' => parse_aprs_third_party(info),
-        // Maidenhead grid locator (APRS 1.0.1 §5.6): `[EM13qc`
-        b'[' => parse_aprs_grid(info),
-        // Raw GPS / NMEA / Ultimeter (APRS 1.0.1 §5.2): `$GPRMC,...`
-        b'$' => parse_aprs_raw_gps(info),
-        // Station capabilities (APRS 1.0.1 §15.2): `<IGATE,MSG_CNT=10,LOC_CNT=0`
-        b'<' => parse_aprs_capabilities(info),
-        // Agrelo DFjr direction-finding data (APRS 1.0.1 §5.5): `%...`
-        b'%' => Ok(AprsData::AgreloDfJr(info.get(1..).unwrap_or(&[]).to_vec())),
-        // User-defined data (APRS 1.0.1 §18): `{<expid><type><data>`
-        b'{' => parse_aprs_user_defined(info),
-        // Invalid/test data (APRS 1.0.1 §5.7): `,...`
-        b',' => Ok(AprsData::InvalidOrTest(
-            info.get(1..).unwrap_or(&[]).to_vec(),
-        )),
-        // Raw weather formats from legacy commercial stations
-        // (APRS 1.0.1 §12 p.62 Table: `#` Peet Bros U-II, `*` Peet
-        // Bros U-II again under a different ID, second `$` Ultimeter
-        // 2000). Addendum 1.1 line 156-157 deprecates these
-        // ("not recommended on RF") but says receivers MUST tolerate
-        // them. We surface the raw payload via `RawWeather` so
-        // downstream code can choose to parse Peet Bros format
-        // separately or just log the bytes.
-        b'#' | b'*' => Ok(AprsData::RawWeather {
-            data_type: RawWeatherFormat::try_from(first)?,
-            payload: info.get(1..).unwrap_or(&[]).to_vec(),
-        }),
-        // Mic-E identifiers need the destination supplied to from_bytes_with_destination.
-        b'`' | b'\'' | 0x1C | 0x1D => Err(AprsError::MicERequiresDestination),
-        // All other types are unrecognized.
-        _ => Err(AprsError::InvalidFormat),
-    }
-}
-
-/// Parse an APRS third-party traffic frame (data type `}`).
-///
-/// Format: `}source>dest,path:payload`. The outer envelope identifies
-/// the station that forwarded the packet, and the inner fields carry
-/// the original packet exactly as it appeared on its origin transport
-/// (typically APRS-IS).
-fn parse_aprs_third_party(info: &[u8]) -> Result<AprsData, AprsError> {
-    if info.first() != Some(&b'}') {
-        return Err(AprsError::InvalidFormat);
-    }
-    let body = info.get(1..).ok_or(AprsError::InvalidFormat)?;
-    let Some(colon) = body.iter().position(|&b| b == b':') else {
-        return Err(AprsError::InvalidFormat);
-    };
-    let header_bytes = body.get(..colon).ok_or(AprsError::InvalidFormat)?;
-    let payload = body
-        .get(colon + 1..)
-        .ok_or(AprsError::InvalidFormat)?
-        .to_vec();
-    let header = decode_wire_ascii(AprsWireTextField::ThirdPartyHeader, header_bytes)?.to_owned();
-    Ok(AprsData::ThirdParty { header, payload })
-}
-
-/// Parse an APRS Maidenhead grid locator frame (data type `[`).
-///
-/// Format: `[<4-6 chars>`. The locator is left-padded / right-trimmed.
-fn parse_aprs_grid(info: &[u8]) -> Result<AprsData, AprsError> {
-    if info.first() != Some(&b'[') {
-        return Err(AprsError::InvalidFormat);
-    }
-    let tail = info.get(1..).unwrap_or(&[]);
-    let body = decode_wire_ascii(AprsWireTextField::MaidenheadGrid, tail)?
-        .trim_end_matches(['\r', '\n', ' ']);
-    Ok(AprsData::Grid(MaidenheadGrid::new(body)?))
-}
-
-/// Parse an APRS raw GPS / NMEA frame (data type `$`).
-///
-/// Per APRS 1.0.1 §5.2, the frame is a full NMEA sentence including the
-/// leading `$`. The body is preserved without the leading `$` (so the
-/// caller still sees `GPRMC,...` etc.).
-fn parse_aprs_raw_gps(info: &[u8]) -> Result<AprsData, AprsError> {
-    if info.first() != Some(&b'$') {
-        return Err(AprsError::InvalidFormat);
-    }
-    let tail = info.get(1..).unwrap_or(&[]);
-    let body = decode_wire_ascii(AprsWireTextField::NmeaSentence, tail)?
-        .trim_end_matches(['\r', '\n'])
-        .to_owned();
-    Ok(AprsData::RawGps(body))
-}
-
-/// Parse an APRS station capabilities frame (data type `<`).
-///
-/// Per APRS 1.0.1 §15.2, the body is a comma-separated list of tokens,
-/// each of the form `KEY` (flag) or `KEY=value`. Whitespace around the
-/// delimiters is not permitted in the spec but is trimmed anyway for
-/// tolerance.
-fn parse_aprs_capabilities(info: &[u8]) -> Result<AprsData, AprsError> {
-    if info.first() != Some(&b'<') {
-        return Err(AprsError::InvalidFormat);
-    }
-    let tail = info.get(1..).unwrap_or(&[]);
-    let body = decode_wire_ascii(AprsWireTextField::StationCapabilities, tail)?
-        .trim_end_matches(['\r', '\n']);
-    let mut tokens: Vec<(String, String)> = Vec::new();
-    for entry in body.split(',') {
-        let entry = entry.trim();
-        if entry.is_empty() {
-            continue;
-        }
-        if let Some((k, v)) = entry.split_once('=') {
-            tokens.push((k.trim().to_owned(), v.trim().to_owned()));
-        } else {
-            tokens.push((entry.to_owned(), String::new()));
+        let (&data_type, body) = info.split_first().ok_or(AprsError::InvalidFormat)?;
+        match data_type {
+            b'!' | b'=' | b'/' | b'@' => AprsPosition::from_bytes(info).map(Self::Position),
+            b':' => AprsMessage::from_bytes(info).map(Self::Message),
+            b'>' => AprsStatus::from_bytes(info).map(Self::Status),
+            b';' => AprsObject::from_bytes(info).map(Self::Object),
+            b')' => AprsItem::from_bytes(info).map(Self::Item),
+            b'_' => AprsPositionlessWeatherReport::from_bytes(info).map(Self::PositionlessWeather),
+            b'T' => AprsTelemetry::from_bytes(info).map(Self::Telemetry),
+            b'?' => AprsQuery::from_bytes(info).map(Self::Query),
+            b'}' => parse_third_party(body).map(Self::ThirdParty),
+            b'[' => parse_grid(without_line_end(body)).map(Self::Grid),
+            b'$' => parse_raw_gps(without_line_end(info)).map(Self::RawGps),
+            b'<' => parse_capabilities(without_line_end(body)).map(Self::StationCapabilities),
+            b'%' => Ok(Self::AgreloDfJr(body.to_vec())),
+            b'{' => {
+                let (&experiment, data) = body.split_first().ok_or(AprsError::InvalidFormat)?;
+                Ok(Self::UserDefined {
+                    experiment: ExperimentId::new(experiment),
+                    data: data.to_vec(),
+                })
+            }
+            b',' => Ok(Self::InvalidOrTest(body.to_vec())),
+            b'#' | b'*' => Ok(Self::RawWeather {
+                data_type: RawWeatherFormat::try_from(data_type)?,
+                payload: body.to_vec(),
+            }),
+            b'`' | b'\'' | 0x1C | 0x1D => Err(AprsError::MicERequiresDestination),
+            _ => Err(AprsError::InvalidFormat),
         }
     }
-    Ok(AprsData::StationCapabilities(tokens))
-}
 
-/// Parse an APRS user-defined frame (data type `{`).
-///
-/// Per APRS 1.0.1 §18, the frame is `{<experiment_id>[<type>]<data>`.
-/// The experiment ID is the first character after `{`.
-fn parse_aprs_user_defined(info: &[u8]) -> Result<AprsData, AprsError> {
-    if info.first() != Some(&b'{') {
-        return Err(AprsError::InvalidFormat);
+    /// Read the information of a packet that was sent to `destination`.
+    ///
+    /// A Mic-E report has its latitude in the callsign of the destination, not
+    /// that of a station.
+    ///
+    /// ```
+    /// use aprs::AprsData;
+    /// use ax25_codec::Ax25Packet;
+    ///
+    /// let packet = Ax25Packet::from_text(b"N0CALL-7>APRS:!4903.50N/07201.75W>Mobile")?;
+    /// let destination = packet.header.destination.callsign.as_str();
+    /// let data = AprsData::from_bytes_with_destination(packet.information(), destination)?;
+    /// assert!(matches!(data, AprsData::Position(_)));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`AprsPosition::from_mice_bytes`] for a Mic-E
+    /// report, and those of [`Self::from_bytes`] for all others.
+    pub fn from_bytes_with_destination(info: &[u8], destination: &str) -> Result<Self, AprsError> {
+        match info.first() {
+            Some(b'`' | b'\'' | 0x1C | 0x1D) => {
+                AprsPosition::from_mice_bytes(destination, info).map(Self::Position)
+            }
+            _ => Self::from_bytes(info),
+        }
     }
-    let experiment = ExperimentId::from_byte(*info.get(1).ok_or(AprsError::InvalidFormat)?);
-    let data = info.get(2..).unwrap_or(&[]).to_vec();
-    Ok(AprsData::UserDefined { experiment, data })
+
+    /// Return the position in the packet: that of the station itself, or of the
+    /// object or item that it reports.
+    #[must_use]
+    pub const fn position_report(&self) -> Option<&AprsPosition> {
+        match self {
+            Self::Position(report) => Some(report),
+            Self::Object(object) => Some(&object.report),
+            Self::Item(item) => Some(&item.report),
+            _ => None,
+        }
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+fn parse_third_party(body: &[u8]) -> Result<ThirdPartyPacket, AprsError> {
+    let text = PacketText::parse(body)?;
+    Ok(ThirdPartyPacket {
+        source: text.source().to_owned(),
+        destination: text.destination().to_owned(),
+        path: text.path().map(str::to_owned).collect(),
+        information: text.information().to_vec(),
+    })
+}
+
+fn parse_grid(body: &[u8]) -> Result<MaidenheadGrid, AprsError> {
+    let text = decode_wire_ascii(AprsWireTextField::MaidenheadGrid, body)?;
+    MaidenheadGrid::new(text.trim_end_matches(' '))
+}
+
+fn parse_raw_gps(info: &[u8]) -> Result<RawGps, AprsError> {
+    let text = decode_wire_ascii(AprsWireTextField::RawGps, info)?;
+    Ok(Sentence::parse(text).map_or_else(|_| RawGps::Text(text.to_owned()), RawGps::Sentence))
+}
+
+/// Read names, some with a value behind `=`, that commas separate.
+fn parse_capabilities(body: &[u8]) -> Result<Vec<(String, String)>, AprsError> {
+    let text = decode_wire_ascii(AprsWireTextField::StationCapabilities, body)?;
+    Ok(text
+        .split(',')
+        .map(str::trim)
+        .filter(|capability| !capability.is_empty())
+        .map(|capability| capability.split_once('=').unwrap_or((capability, "")))
+        .map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned()))
+        .collect())
+}
 
 #[cfg(test)]
 mod tests {
+    use ax25_codec::PacketTextError;
+    use nmea_codec::RawSentence;
+
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    // ---- parse_aprs_data dispatch tests ----
-
     #[test]
-    fn dispatch_position() {
-        let info = b"!4903.50N/07201.75W-Test";
+    fn the_first_byte_selects_the_kind_of_a_report() -> TestResult {
+        let read = AprsData::from_bytes;
         assert!(
-            matches!(parse_aprs_data(info), Ok(AprsData::Position(_))),
-            "expected Position variant",
+            matches!(read(b"!4903.50N/07201.75W-Test")?, AprsData::Position(_)),
+            "position"
         );
-    }
-
-    #[test]
-    fn dispatch_message() {
-        let info = b":N0CALL   :Hello{1";
         assert!(
-            matches!(parse_aprs_data(info), Ok(AprsData::Message(_))),
-            "expected Message variant",
+            matches!(read(b":N0CALL   :Hello{1")?, AprsData::Message(_)),
+            "message"
         );
-    }
-
-    #[test]
-    fn dispatch_status() {
-        let info = b">Status text";
         assert!(
-            matches!(parse_aprs_data(info), Ok(AprsData::Status(_))),
-            "expected Status variant",
+            matches!(read(b">Status text")?, AprsData::Status(_)),
+            "status"
         );
-    }
-
-    #[test]
-    fn dispatch_object() {
-        let info = b";OBJNAME  *092345z4903.50N/07201.75W-";
-        assert!(
-            matches!(parse_aprs_data(info), Ok(AprsData::Object(_))),
-            "expected Object variant",
-        );
-    }
-
-    #[test]
-    fn dispatch_item() {
-        let info = b")ITEM!4903.50N/07201.75W-";
-        assert!(
-            matches!(parse_aprs_data(info), Ok(AprsData::Item(_))),
-            "expected Item variant",
-        );
-    }
-
-    #[test]
-    fn dispatch_weather() {
-        let info = b"_01011234c180s005g...t072";
-        assert!(
-            matches!(parse_aprs_data(info), Ok(AprsData::PositionlessWeather(_))),
-            "expected PositionlessWeather variant",
-        );
-    }
-
-    #[test]
-    fn dispatch_third_party() -> TestResult {
-        let info = b"}W1AW>APK005,TCPIP:!4903.50N/07201.75W-from IS";
-        let result = parse_aprs_data(info)?;
         assert!(
             matches!(
-                &result,
-                AprsData::ThirdParty { header, payload }
-                    if header == "W1AW>APK005,TCPIP"
-                        && payload == b"!4903.50N/07201.75W-from IS"
+                read(b";OBJNAME  *092345z4903.50N/07201.75W-")?,
+                AprsData::Object(_)
             ),
-            "expected ThirdParty, got {result:?}",
+            "object"
         );
-        Ok(())
-    }
-
-    #[test]
-    fn dispatch_third_party_rejects_non_ascii_header_without_replacement() {
-        let info = b"}\xFF>APK005:!4903.50N/07201.75W-";
-        assert_eq!(
-            parse_aprs_data(info),
-            Err(AprsError::InvalidTextByte {
-                field: AprsWireTextField::ThirdPartyHeader,
-                index: 0,
-                byte: 0xFF,
-            }),
-        );
-    }
-
-    #[test]
-    fn dispatch_grid_locator() -> TestResult {
-        let info = b"[EM13qc";
-        let result = parse_aprs_data(info)?;
         assert!(
-            matches!(&result, AprsData::Grid(g) if g.as_str() == "EM13qc"),
-            "expected Grid, got {result:?}",
+            matches!(read(b")ITEM!4903.50N/07201.75W-")?, AprsData::Item(_)),
+            "item"
+        );
+        assert!(
+            matches!(
+                read(b"_01011234c180s005g...t072")?,
+                AprsData::PositionlessWeather(_)
+            ),
+            "weather without a position"
+        );
+        for refused in [b"".as_slice(), b"~text", b"{"] {
+            assert_eq!(
+                read(refused),
+                Err(AprsError::InvalidFormat),
+                "{}",
+                refused.escape_ascii()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_mice_report_needs_the_destination() -> TestResult {
+        for data_type in [b'`', b'\'', 0x1C, 0x1D] {
+            let info = [data_type, 125, 73, 58, 40, 40, 40, b'>', b'/'];
+            assert_eq!(
+                AprsData::from_bytes(&info),
+                Err(AprsError::MicERequiresDestination),
+                "data type {data_type:#04x} alone"
+            );
+            assert_eq!(
+                AprsData::from_bytes_with_destination(&info, "SUQU5P")?,
+                AprsData::Position(AprsPosition::from_mice_bytes("SUQU5P", &info)?),
+                "data type {data_type:#04x} with its destination"
+            );
+        }
+        for info in [b"!4903.50N/07201.75W-Test".as_slice(), b""] {
+            assert_eq!(
+                AprsData::from_bytes_with_destination(info, "APRS"),
+                AprsData::from_bytes(info),
+                "every other report is read without the destination"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_report_that_is_not_read_further_keeps_its_bytes() -> TestResult {
+        for (info, expected) in [
+            (
+                b"%\x01\x02\x03\xFF\r".as_slice(),
+                AprsData::AgreloDfJr(vec![1, 2, 3, 0xFF, b'\r']),
+            ),
+            (
+                b"{Adata payload\n",
+                AprsData::UserDefined {
+                    experiment: ExperimentId::new(b'A'),
+                    data: b"data payload\n".to_vec(),
+                },
+            ),
+            (
+                b",test frame\r\n",
+                AprsData::InvalidOrTest(b"test frame\r\n".to_vec()),
+            ),
+            (
+                b"#0123*4567",
+                AprsData::RawWeather {
+                    data_type: RawWeatherFormat::Hash,
+                    payload: b"0123*4567".to_vec(),
+                },
+            ),
+            (
+                b"*0123 4567",
+                AprsData::RawWeather {
+                    data_type: RawWeatherFormat::Asterisk,
+                    payload: b"0123 4567".to_vec(),
+                },
+            ),
+        ] {
+            assert_eq!(
+                AprsData::from_bytes(info)?,
+                expected,
+                "{}",
+                info.escape_ascii()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_third_party_packet_is_divided_into_its_parts() -> TestResult {
+        let packet = AprsData::from_bytes(b"}N0CALL-WX>APRS,TCPIP,W1AW*:>Colons: \xFF\r")?;
+        assert_eq!(
+            packet,
+            AprsData::ThirdParty(ThirdPartyPacket {
+                source: "N0CALL-WX".to_owned(),
+                destination: "APRS".to_owned(),
+                path: vec!["TCPIP".to_owned(), "W1AW*".to_owned()],
+                information: b">Colons: \xFF\r".to_vec(),
+            }),
+            "the information keeps its colons and its bytes"
+        );
+        for (info, separator) in [
+            (b"}W1AW>APRS,TCPIP*".as_slice(), ':'),
+            (b"}W1AW,TCPIP*:>text", '>'),
+            (b"}", ':'),
+        ] {
+            assert_eq!(
+                AprsData::from_bytes(info),
+                Err(PacketTextError::MissingSeparator(separator).into()),
+                "{}",
+                info.escape_ascii()
+            );
+        }
+        let not_text = AprsData::from_bytes(b"}\xFF>APRS:>text");
+        assert!(
+            matches!(
+                not_text,
+                Err(AprsError::InvalidThirdPartyPacket(
+                    PacketTextError::NotText(_)
+                ))
+            ),
+            "{not_text:?}"
         );
         Ok(())
     }
 
     #[test]
-    fn dispatch_grid_rejects_non_ascii_without_replacement() {
+    fn a_grid_locator_has_two_or_three_pairs_in_their_ranges() -> TestResult {
+        for locator in [
+            "AA00", "IO91", "RR99", "aa00", "IO91SX", "AA00aa", "RR99xx", "AA00XX", "Aa00bX",
+        ] {
+            assert_eq!(
+                MaidenheadGrid::new(locator)?.as_str(),
+                locator,
+                "the letters keep their case"
+            );
+            assert_eq!(
+                AprsData::from_bytes(format!("[{locator} \r").as_bytes())?,
+                AprsData::Grid(MaidenheadGrid::new(locator)?),
+                "{locator}"
+            );
+        }
+        for refused in [
+            "", "AB", "ABC", "AA0", "AA00!", "AA00a", "AA00aaa", "SA00", "AS00", "AAaa", "AA0a",
+            "AA00!!", "AA00ya", "AA00ay", "AA00YA", "éA00",
+        ] {
+            assert_eq!(
+                MaidenheadGrid::new(refused),
+                Err(AprsError::InvalidFormat),
+                "{refused}"
+            );
+        }
         assert_eq!(
-            parse_aprs_data(b"[EM13\xFFc"),
+            AprsData::from_bytes(b"[EM13\xFFc"),
             Err(AprsError::InvalidTextByte {
                 field: AprsWireTextField::MaidenheadGrid,
                 index: 4,
                 byte: 0xFF,
             }),
+            "the error names the byte"
         );
-    }
 
-    #[test]
-    fn dispatch_grid_4char() -> TestResult {
-        let info = b"[FM18";
-        let result = parse_aprs_data(info)?;
+        let owned = String::from("Aa00bX");
+        let allocation = owned.as_ptr();
+        let grid = MaidenheadGrid::try_from(owned)?;
+        assert_eq!(grid.as_str().as_ptr(), allocation, "the text is not copied");
         assert!(
-            matches!(&result, AprsData::Grid(g) if g.as_str() == "FM18"),
-            "expected Grid, got {result:?}",
+            MaidenheadGrid::try_from(String::from("ZZ00")).is_err(),
+            "Z is behind the last field"
         );
         Ok(())
     }
 
     #[test]
-    fn dispatch_grid_invalid_rejected() {
-        assert!(parse_aprs_data(b"[XX12").is_err(), "X > R rejected");
-        assert!(parse_aprs_data(b"[AB").is_err(), "too short rejected");
-    }
-
-    #[test]
-    fn dispatch_grid_five_char_rejected() {
-        // Maidenhead locators consist of complete two-character pairs.
-        assert!(
-            parse_aprs_data(b"[AA00!").is_err(),
-            "5-char locator must be rejected",
-        );
-    }
-
-    #[test]
-    fn dispatch_grid_four_char_accepted() -> TestResult {
-        let result = parse_aprs_data(b"[AA00")?;
-        assert!(
-            matches!(&result, AprsData::Grid(g) if g.as_str() == "AA00"),
-            "expected Grid(AA00), got {result:?}",
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn dispatch_grid_six_char_accepted() -> TestResult {
-        let result = parse_aprs_data(b"[FN20qa")?;
-        assert!(
-            matches!(&result, AprsData::Grid(g) if g.as_str() == "FN20qa"),
-            "expected Grid(FN20qa), got {result:?}",
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn dispatch_grid_six_char_bad_subsquare_rejected() {
-        // Right length but the sub-square pair is not a-x letters.
-        assert!(
-            parse_aprs_data(b"[AA00!!").is_err(),
-            "6-char with non-letter sub-square must be rejected",
-        );
-    }
-
-    #[test]
-    fn dispatch_raw_gps() -> TestResult {
-        let info = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W";
-        let result = parse_aprs_data(info)?;
-        assert!(
-            matches!(
-                &result,
-                AprsData::RawGps(s) if s.starts_with("GPRMC,") && s.contains("4807.038")
-            ),
-            "expected RawGps, got {result:?}",
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn dispatch_capabilities_parses_tokens() -> TestResult {
-        let info = b"<IGATE,MSG_CNT=10,LOC_CNT=42";
-        let result = parse_aprs_data(info)?;
-        let AprsData::StationCapabilities(tokens) = result else {
-            return Err("expected StationCapabilities".into());
+    fn a_raw_gps_packet_holds_a_sentence_or_text() -> TestResult {
+        let sentence = RawSentence::new("GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,,,")?;
+        let read = AprsData::from_bytes(format!("{sentence}\r\n").as_bytes())?;
+        let AprsData::RawGps(RawGps::Sentence(Sentence::Rmc(rmc))) = &read else {
+            return Err(format!("expected an RMC sentence, got {read:?}").into());
         };
-        assert_eq!(tokens.len(), 3);
-        assert_eq!(tokens.first(), Some(&("IGATE".to_owned(), String::new())));
+        assert_eq!(rmc.raw(), &sentence, "the sentence as it was sent");
+        assert_eq!(rmc.speed_knots(), Some(22.4), "the fields of the sentence");
+
+        for text in [
+            "$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,,,",
+            "$GPGLL,4807.038,N,01131.000,E,123519,A*00",
+            "$ULTW0031003702CE0069----000086A00001----011901CC00000005",
+        ] {
+            assert_eq!(
+                AprsData::from_bytes(text.as_bytes())?,
+                AprsData::RawGps(RawGps::Text(text.to_owned())),
+                "{text}"
+            );
+        }
         assert_eq!(
-            tokens.get(1),
-            Some(&("MSG_CNT".to_owned(), "10".to_owned()))
+            AprsData::from_bytes(b"$GP\xFF"),
+            Err(AprsError::InvalidTextByte {
+                field: AprsWireTextField::RawGps,
+                index: 3,
+                byte: 0xFF,
+            }),
+            "the error names the byte"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn capabilities_are_names_with_or_without_a_value() -> TestResult {
+        let read = AprsData::from_bytes(b"<IGATE,MSG_CNT=10,, LOC_CNT = 42\r\n")?;
+        let expected = [("IGATE", ""), ("MSG_CNT", "10"), ("LOC_CNT", "42")]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()));
         assert_eq!(
-            tokens.get(2),
-            Some(&("LOC_CNT".to_owned(), "42".to_owned()))
+            read,
+            AprsData::StationCapabilities(expected.to_vec()),
+            "empty entries and spaces are left out"
         );
         Ok(())
     }
-
-    #[test]
-    fn dispatch_agrelo_df() -> TestResult {
-        let info = b"%\x01\x02\x03\x04";
-        let result = parse_aprs_data(info)?;
-        assert!(
-            matches!(&result, AprsData::AgreloDfJr(bytes) if bytes == &vec![1u8, 2, 3, 4]),
-            "expected AgreloDfJr, got {result:?}",
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn dispatch_user_defined() -> TestResult {
-        let info = b"{Adata payload";
-        let result = parse_aprs_data(info)?;
-        assert!(
-            matches!(
-                &result,
-                AprsData::UserDefined { experiment, data }
-                    if experiment.as_byte() == b'A' && data == b"data payload"
-            ),
-            "expected UserDefined, got {result:?}",
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn dispatch_invalid_or_test() -> TestResult {
-        let info = b",test frame";
-        let result = parse_aprs_data(info)?;
-        assert!(
-            matches!(&result, AprsData::InvalidOrTest(bytes) if bytes == b"test frame"),
-            "expected InvalidOrTest, got {result:?}",
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn dispatch_raw_weather_peet_bros_hash() -> TestResult {
-        // Peet Bros U-II raw weather format `#...`.
-        // Receivers must tolerate per APRS 1.1; the library surfaces
-        // it as RawWeather rather than rejecting with InvalidFormat.
-        let info = b"#0123*4567";
-        let result = parse_aprs_data(info)?;
-        assert!(
-            matches!(
-                &result,
-                AprsData::RawWeather { data_type, payload }
-                    if *data_type == RawWeatherFormat::Hash && payload == b"0123*4567"
-            ),
-            "expected RawWeather(#), got {result:?}",
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn dispatch_raw_weather_peet_bros_star() -> TestResult {
-        // Second Peet Bros identifier (`*`), same tolerance rule.
-        let info = b"*0123 4567";
-        let result = parse_aprs_data(info)?;
-        assert!(
-            matches!(
-                &result,
-                AprsData::RawWeather { data_type, payload }
-                    if *data_type == RawWeatherFormat::Asterisk && payload == b"0123 4567"
-            ),
-            "expected RawWeather(*), got {result:?}",
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn dispatch_mice_returns_error() {
-        // Mic-E needs destination address, can't parse from info alone
-        let info = &[0x60u8, 125, 73, 58, 40, 40, 40, b'>', b'/'];
-        assert!(
-            matches!(
-                parse_aprs_data(info),
-                Err(AprsError::MicERequiresDestination)
-            ),
-            "expected MicERequiresDestination",
-        );
-    }
-
-    // ---- Timestamp tests ----
-
-    #[test]
-    fn aprs_timestamp_dhm_zulu_format() -> TestResult {
-        let ts = AprsReportTimestamp::day_hour_minute_utc(9, 23, 45)?;
-        assert_eq!(ts.to_wire_string(), "092345z");
-        Ok(())
-    }
-
-    #[test]
-    fn aprs_timestamp_hms_format() -> TestResult {
-        let ts = AprsReportTimestamp::hour_minute_second_utc(12, 0, 1)?;
-        assert_eq!(ts.to_wire_string(), "120001h");
-        Ok(())
-    }
-
-    // ---- Extensions parser tests ----
 
     #[test]
     fn parse_extensions_cse_spd() -> TestResult {
@@ -1955,22 +1504,18 @@ mod tests {
 
     #[test]
     fn parse_extensions_cse_spd_invalid_course() {
-        // Course 999 > 360 is invalid.
         let ext = AprsDataExtension::from_comment("999/050");
         assert!(ext.course_speed.is_none());
     }
 
     #[test]
     fn parse_extensions_cse_spd_not_at_start() {
-        // CSE/SPD must be at position 0.
         let ext = AprsDataExtension::from_comment("xx088/036");
         assert!(ext.course_speed.is_none());
     }
 
     #[test]
     fn parse_extensions_phg() -> TestResult {
-        // PHG5132: power=5²=25 W, height=10×2¹=20 feet above average terrain.
-        // gain=3 dB, directivity code 2 → East (90°).
         let ext = AprsDataExtension::from_comment("PHG5132");
         let phg = ext.phg.ok_or("phg missing")?;
         assert_eq!(phg.power_watts(), 25);
@@ -1983,8 +1528,6 @@ mod tests {
 
     #[test]
     fn parse_extensions_phg_omni() -> TestResult {
-        // PHG2360: power=2²=4 W, height=10×2³=80 ft, gain=6 dB,
-        // directivity code 0 → Omni.
         let ext = AprsDataExtension::from_comment("PHG2360");
         let phg = ext.phg.ok_or("phg missing")?;
         assert_eq!(phg.power_watts(), 4);
@@ -2006,8 +1549,6 @@ mod tests {
 
     #[test]
     fn phg_directivity_undefined_is_omni() {
-        // Spec code 9 maps to Undefined, which displays as "undef"
-        // but should be treated as omni for range-circle math.
         let d = PhgDirectivity::Undefined;
         assert_eq!(d.to_degrees(), None);
         assert!(d.is_omni());
@@ -2015,7 +1556,6 @@ mod tests {
 
     #[test]
     fn phg_directivity_all_codes_round_trip() -> TestResult {
-        // Every code in the primary table retains its direction and label.
         let expectations: [(u8, PhgDirectivity, Option<u16>, &str); 10] = [
             (0, PhgDirectivity::Omni, None, "omni"),
             (1, PhgDirectivity::NorthEast, Some(45), "NE"),
@@ -2029,8 +1569,7 @@ mod tests {
             (9, PhgDirectivity::Undefined, None, "undef"),
         ];
         for (code, expected, degrees, label) in expectations {
-            let parsed = PhgDirectivity::from_code(code)
-                .ok_or_else(|| format!("code {code} did not parse"))?;
+            let parsed = PhgDirectivity::try_from(code)?;
             assert_eq!(parsed, expected, "code {code} parsed to wrong variant");
             assert_eq!(parsed.to_degrees(), degrees, "code {code} wrong degrees");
             assert_eq!(format!("{parsed}"), label, "code {code} wrong display");
@@ -2040,17 +1579,19 @@ mod tests {
 
     #[test]
     fn phg_directivity_rejects_out_of_range() {
-        assert!(PhgDirectivity::from_code(10).is_none());
-        assert!(PhgDirectivity::from_code(99).is_none());
-        assert!(PhgDirectivity::from_code(u8::MAX).is_none());
+        for code in 10..=u8::MAX {
+            assert_eq!(
+                PhgDirectivity::try_from(code),
+                Err(AprsError::InvalidFormat),
+                "code {code}"
+            );
+        }
     }
 
     #[test]
     fn phg_height_extends_beyond_9() -> TestResult {
-        // Regression guard (APRS 1.0.1 §7 p.28): the height
-        // digit may be any ASCII character `'0'` and above, allowing
-        // balloons/satellites to encode heights beyond 5 120 ft (the
-        // `'9'` cap). Earlier code rejected `':'` via `is_ascii_digit`.
+        // The characters behind `9` are for balloons and satellites (APRS 1.0.1
+        // p.28).
         let ext = AprsDataExtension::from_comment("PHG5:30");
         let phg = ext.phg.ok_or("phg missing")?;
         assert!(
@@ -2062,7 +1603,6 @@ mod tests {
 
     #[test]
     fn phg_height_balloon_range() -> TestResult {
-        // `';'` (h=11) is 20 480 feet above average terrain.
         let ext = AprsDataExtension::from_comment("PHG3;30");
         let phg = ext.phg.ok_or("phg missing")?;
         assert!((phg.height_feet() - 20_480.0).abs() < f64::EPSILON);
@@ -2071,87 +1611,78 @@ mod tests {
 
     #[test]
     fn phg_height_rejects_below_zero_ascii() {
-        // Bytes below ASCII `'0'` (e.g. ` ` = 32) are not valid PHG
-        // height codes and must produce None.
         let ext = AprsDataExtension::from_comment("PHG5 30");
         assert!(ext.phg.is_none(), "space height should be rejected");
     }
 
-    // ---- AprsReportTimestamp::from_wire round-trip ----
-
     #[test]
-    fn aprs_timestamp_parse_dhm_zulu() -> TestResult {
-        let ts = AprsReportTimestamp::from_wire("092345z")?;
-        assert_eq!(ts, AprsReportTimestamp::day_hour_minute_utc(9, 23, 45)?);
-        assert_eq!(ts.format(), AprsReportTimestampFormat::DayHourMinuteUtc);
-        assert_eq!(ts.to_wire_string(), "092345z");
-        Ok(())
-    }
-
-    #[test]
-    fn aprs_timestamp_parse_dhm_local() -> TestResult {
-        let ts = AprsReportTimestamp::from_wire("110000/")?;
-        assert_eq!(ts, AprsReportTimestamp::day_hour_minute_local(11, 0, 0)?);
-        assert_eq!(ts.format(), AprsReportTimestampFormat::DayHourMinuteLocal);
-        assert_eq!(ts.to_wire_string(), "110000/");
-        Ok(())
-    }
-
-    #[test]
-    fn aprs_timestamp_parse_hms() -> TestResult {
-        let ts = AprsReportTimestamp::from_wire("234517h")?;
-        assert_eq!(ts, AprsReportTimestamp::hour_minute_second_utc(23, 45, 17)?);
-        assert_eq!(ts.format(), AprsReportTimestampFormat::HourMinuteSecondUtc);
-        assert_eq!(ts.to_wire_string(), "234517h");
-        Ok(())
-    }
-
-    #[test]
-    fn aprs_weather_timestamp_parse_mdhm() -> TestResult {
-        let ts = AprsWeatherTimestamp::from_wire("10092345")?;
-        assert_eq!(
-            ts,
-            AprsWeatherTimestamp::month_day_hour_minute_utc(10, 9, 23, 45)?,
-        );
-        assert_eq!(ts.to_wire_string(), "10092345");
-        Ok(())
-    }
-
-    #[test]
-    fn aprs_timestamp_parse_rejects_malformed() {
-        // Wrong length
-        assert!(AprsReportTimestamp::from_wire("123456").is_err());
-        assert!(AprsReportTimestamp::from_wire("1234567890").is_err());
-        // Unknown suffix
-        assert!(AprsReportTimestamp::from_wire("123456X").is_err());
-        // Non-digit
-        assert!(AprsReportTimestamp::from_wire("1A2345z").is_err());
-        // Out-of-range day (0 or > 31)
-        assert!(AprsReportTimestamp::from_wire("002345z").is_err());
-        assert!(AprsReportTimestamp::from_wire("322345z").is_err());
-        // Out-of-range hour
-        assert!(AprsReportTimestamp::from_wire("092445z").is_err());
-        // Out-of-range minute
-        assert!(AprsReportTimestamp::from_wire("092360z").is_err());
-        // The eight-byte weather form is not a report timestamp.
-        assert!(AprsReportTimestamp::from_wire("00091234").is_err());
-        assert!(AprsReportTimestamp::from_wire("13091234").is_err());
-    }
-
-    #[test]
-    fn aprs_timestamp_round_trip_all_variants() -> TestResult {
-        // Build each variant, format to wire, parse back, expect identity.
-        let cases = [
-            AprsReportTimestamp::day_hour_minute_utc(9, 23, 45)?,
-            AprsReportTimestamp::day_hour_minute_local(15, 12, 0)?,
-            AprsReportTimestamp::hour_minute_second_utc(23, 45, 17)?,
-        ];
-        for original in cases {
-            let wire = original.to_wire_string();
-            let parsed = AprsReportTimestamp::from_wire(&wire)?;
-            assert_eq!(parsed, original, "round-trip mismatch for {original:?}");
+    fn a_time_is_read_as_it_is_written() -> TestResult {
+        for (text, time, format) in [
+            (
+                "092345z",
+                AprsReportTimestamp::day_hour_minute_utc(9, 23, 45)?,
+                AprsReportTimestampFormat::DayHourMinuteUtc,
+            ),
+            (
+                "110000/",
+                AprsReportTimestamp::day_hour_minute_local(11, 0, 0)?,
+                AprsReportTimestampFormat::DayHourMinuteLocal,
+            ),
+            (
+                "120001h",
+                AprsReportTimestamp::hour_minute_second_utc(12, 0, 1)?,
+                AprsReportTimestampFormat::HourMinuteSecondUtc,
+            ),
+        ] {
+            assert_eq!(text.parse(), Ok(time), "{text} is read");
+            assert_eq!(time.to_string(), text, "{text} is written");
+            assert_eq!(time.format(), format, "form of {text}");
         }
+        let time = AprsWeatherTimestamp::month_day_hour_minute_utc(10, 9, 23, 45)?;
+        assert_eq!("10092345".parse(), Ok(time), "a weather report is read");
+        assert_eq!(time.to_string(), "10092345", "a weather report is written");
         Ok(())
+    }
+
+    #[test]
+    fn a_time_in_another_form_is_refused() {
+        for (text, error) in [
+            ("", TimestampError::ReportLength),
+            ("123456", TimestampError::ReportLength),
+            ("10092345", TimestampError::ReportLength),
+            ("1234567890", TimestampError::ReportLength),
+            ("123456X", TimestampError::UnknownSuffix),
+            ("1A2345z", TimestampError::NonDecimal),
+            ("+92345z", TimestampError::NonDecimal),
+            ("é2345z", TimestampError::NonDecimal),
+            ("002345z", TimestampError::Day),
+            ("322345/", TimestampError::Day),
+            ("092445z", TimestampError::Hour),
+            ("092360z", TimestampError::Minute),
+            ("240000h", TimestampError::Hour),
+            ("236000h", TimestampError::Minute),
+            ("235960h", TimestampError::Second),
+        ] {
+            assert_eq!(
+                text.parse::<AprsReportTimestamp>(),
+                Err(AprsError::InvalidTimestamp(error)),
+                "{text:?}"
+            );
+        }
+        for (text, error) in [
+            ("0101123", TimestampError::WeatherLength),
+            ("010112345", TimestampError::WeatherLength),
+            ("01AA1234", TimestampError::NonDecimal),
+            ("13011234", TimestampError::Month),
+            ("02301234", TimestampError::DayForMonth),
+            ("01012400", TimestampError::Hour),
+        ] {
+            assert_eq!(
+                text.parse::<AprsWeatherTimestamp>(),
+                Err(AprsError::InvalidTimestamp(error)),
+                "{text:?}"
+            );
+        }
     }
 
     #[test]
@@ -2169,9 +1700,6 @@ mod tests {
         assert!(AprsWeatherTimestamp::month_day_hour_minute_utc(13, 1, 0, 0).is_err());
         assert!(AprsWeatherTimestamp::month_day_hour_minute_utc(2, 30, 0, 0).is_err());
         assert!(AprsWeatherTimestamp::month_day_hour_minute_utc(4, 31, 0, 0).is_err());
-        assert!(AprsWeatherTimestamp::from_wire("0101123").is_err());
-        assert!(AprsWeatherTimestamp::from_wire("010112345").is_err());
-        assert!(AprsWeatherTimestamp::from_wire("01AA1234").is_err());
     }
 
     #[test]
@@ -2183,11 +1711,11 @@ mod tests {
         assert!((phg.height_feet() - 5_368_709_120.0).abs() < f64::EPSILON);
         assert_eq!(phg.height_feet_u32(), None);
         assert!(
-            Phg::from_bytes([b'5', 127, b'3', b'0'])?
+            Phg::try_from([b'5', 127, b'3', b'0'])?
                 .height_feet()
                 .is_finite()
         );
-        assert!(Phg::from_bytes([b'5', 128, b'3', b'0']).is_err());
+        assert!(Phg::try_from([b'5', 128, b'3', b'0']).is_err());
         Ok(())
     }
 
@@ -2214,19 +1742,8 @@ mod tests {
         let dao = AprsDataExtension::from_comment("text !W23! more")
             .dao()
             .ok_or("dao missing")?;
-        assert_eq!(dao.to_bytes(), *b"!W23!");
+        assert_eq!(<[u8; 5]>::from(dao), *b"!W23!");
         assert_eq!(dao.precision(), DaoPrecision::Decimal);
-        assert!(
-            (dao.latitude_offset_degrees().ok_or("latitude precision")? - 2.0 / 60_000.0).abs()
-                < 1e-15
-        );
-        assert!(
-            (dao.longitude_offset_degrees()
-                .ok_or("longitude precision")?
-                - 3.0 / 60_000.0)
-                .abs()
-                < 1e-15
-        );
         Ok(())
     }
 
@@ -2235,20 +1752,70 @@ mod tests {
         let dao = AprsDataExtension::from_comment("!wAb!")
             .dao()
             .ok_or("dao missing")?;
-        assert_eq!(dao.to_bytes(), *b"!wAb!");
+        assert_eq!(<[u8; 5]>::from(dao), *b"!wAb!");
         assert_eq!(dao.precision(), DaoPrecision::Base91);
-        assert!(
-            (dao.latitude_offset_degrees().ok_or("latitude precision")? - 32.0 / (91.0 * 6_000.0))
-                .abs()
-                < 1e-15
-        );
-        assert!(
-            (dao.longitude_offset_degrees()
-                .ok_or("longitude precision")?
-                - 65.0 / (91.0 * 6_000.0))
-                .abs()
-                < 1e-15
-        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_position_report_is_about_a_station_an_object_or_an_item() -> TestResult {
+        let place = Position::new(35.25, -97.75)?;
+        for (info, position) in [
+            (b"!3515.00N/09745.00W>".as_slice(), Some(place)),
+            (b";EVENT    *092345z3515.00N/09745.00W>", Some(place)),
+            (b")MARKER!3515.00N/09745.00W>", Some(place)),
+            (b">at 3515.00N/09745.00W", None),
+        ] {
+            let data = AprsData::from_bytes(info)?;
+            assert_eq!(
+                data.position_report().map(AprsPosition::position),
+                position,
+                "{data:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_dao_extension_moves_a_position_away_from_the_equator_and_greenwich() -> TestResult {
+        // 49 degrees 3.50 minutes north and 72 degrees 1.75 minutes west.
+        let north_west = (49.0 + 3.50 / 60.0, -(72.0 + 1.75 / 60.0));
+        for (extension, position, (latitude, longitude)) in [
+            // 3.502 and 1.753 minutes.
+            (
+                b"!W23!",
+                north_west,
+                (49.0 + 3.502 / 60.0, -(72.0 + 1.753 / 60.0)),
+            ),
+            (
+                b"!W23!",
+                (-north_west.0, -north_west.1),
+                (-(49.0 + 3.502 / 60.0), 72.0 + 1.753 / 60.0),
+            ),
+            // 32 and 65 of 91 parts of a hundredth of a minute.
+            (
+                b"!wAb!",
+                north_west,
+                (
+                    49.0 + (3.50 + 0.01 * 32.0 / 91.0) / 60.0,
+                    -(72.0 + (1.75 + 0.01 * 65.0 / 91.0) / 60.0),
+                ),
+            ),
+            // Only a datum, digits of an unknown scale, and beyond the pole.
+            (b"!W  !", north_west, north_west),
+            (b"!123!", north_west, north_west),
+            (b"!W23!", (90.0, 0.0), (90.0, 0.0)),
+        ] {
+            let refined =
+                DaoExtension::try_from(*extension)?.refine(Position::new(position.0, position.1)?);
+            let expected = Position::new(latitude, longitude)?;
+            // A tenth of a millimeter.
+            assert!(
+                refined.distance_km(expected) < 1e-7,
+                "{}: {refined} is not {expected}",
+                extension.escape_ascii()
+            );
+        }
         Ok(())
     }
 
@@ -2272,170 +1839,22 @@ mod tests {
         assert!(ext.dao.is_none());
     }
 
-    // ---- TelemetryDefinition tests ----
-
-    #[test]
-    fn telemetry_definition_parm() -> TestResult {
-        let def =
-            TelemetryDefinition::from_text("PARM.Volts,Temp,Humid,Wind,Rain,Door,Lit,Hot,,,,,")?
-                .ok_or("missing")?;
-        let TelemetryDefinition::Parameters(p) = def else {
-            return Err("expected Parameters".into());
-        };
-        assert_eq!(p.as_slice().first().map(String::as_str), Some("Volts"));
-        assert_eq!(p.as_slice().get(4).map(String::as_str), Some("Rain"));
-        assert_eq!(p.as_slice().get(5).map(String::as_str), Some("Door"));
-        assert_eq!(p.as_slice().get(7).map(String::as_str), Some("Hot"));
-        assert!(
-            TelemetryDefinition::from_text("PARM.Volts,Temp,Humid,Wind,Rain,Door,Light,Heat")
-                .is_err()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn telemetry_definition_unit() -> TestResult {
-        let def = TelemetryDefinition::from_text("UNIT.Vdc,C,%,mph,in,open,lit,on,,,,,")?
-            .ok_or("missing")?;
-        let TelemetryDefinition::Units(p) = def else {
-            return Err("expected Units".into());
-        };
-        assert_eq!(p.as_slice().get(1).map(String::as_str), Some("C"));
-        Ok(())
-    }
-
-    #[test]
-    fn telemetry_definition_eqns() -> TestResult {
-        let def = TelemetryDefinition::from_text("EQNS.0,0.1,0,0,0.5,0,0,1,0,0,2,0,0,3,0")?
-            .ok_or("missing")?;
-        let TelemetryDefinition::Equations(eqs) = def else {
-            return Err("expected Equations".into());
-        };
-        assert_eq!(
-            eqs.as_slice(),
-            &[
-                0.0, 0.1, 0.0, 0.0, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 3.0, 0.0
-            ]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn telemetry_definition_eqns_strict_rejects_malformed_slot() {
-        for text in [
-            "EQNS.0,0.1,0,0,hello,0,0,1,0,0,2,0,0,3,0",
-            "EQNS.NaN",
-            "EQNS.inf",
-            "EQNS.1,,2",
-        ] {
-            assert!(
-                TelemetryDefinition::from_text(text).is_err(),
-                "accepted {text}"
-            );
-        }
-    }
-
-    #[test]
-    fn telemetry_definition_eqns_strict_rejects_missing_slot() -> TestResult {
-        // A short input retains its exact prefix, including a partial triple.
-        let def = TelemetryDefinition::from_text("EQNS.0,0.1,0,0,0.5,0,2")?.ok_or("missing")?;
-        let TelemetryDefinition::Equations(eqs) = def else {
-            return Err("expected Equations".into());
-        };
-        assert_eq!(eqs.as_slice(), &[0.0, 0.1, 0.0, 0.0, 0.5, 0.0, 2.0]);
-        Ok(())
-    }
-
-    #[test]
-    fn telemetry_definition_bits() -> TestResult {
-        let def = TelemetryDefinition::from_text("BITS.11111111,WX station telemetry")?
-            .ok_or("missing")?;
-        let TelemetryDefinition::Bits { bits, title } = def else {
-            return Err("expected Bits".into());
-        };
-        assert_eq!(bits.bits(), 255);
-        assert_eq!(title.as_str(), "WX station telemetry");
-        Ok(())
-    }
-
-    #[test]
-    fn telemetry_definition_bits_exactly_eight() -> TestResult {
-        // APRS 1.0.1 §13 p.70: the bit-sense field is exactly 8 binary
-        // digits. A correct 8-digit mask parses.
-        let def = TelemetryDefinition::from_text("BITS.10110000,Title")?.ok_or("expected Bits")?;
-        let TelemetryDefinition::Bits { bits, title } = def else {
-            return Err("expected Bits".into());
-        };
-        assert_eq!(bits.bits(), 0b1011_0000);
-        assert_eq!(title.as_str(), "Title");
-        Ok(())
-    }
-
-    #[test]
-    fn telemetry_definition_bits_rejects_empty_mask() {
-        // A bare "BITS." has no active-bit mask and must be rejected.
-        assert!(TelemetryDefinition::from_text("BITS.").is_err());
-    }
-
-    #[test]
-    fn telemetry_definition_bits_rejects_short_mask() {
-        // Fewer than 8 digits is malformed.
-        assert!(TelemetryDefinition::from_text("BITS.101").is_err());
-    }
-
-    #[test]
-    fn telemetry_definition_bits_rejects_non_binary() {
-        // Right length but a non-binary digit is malformed.
-        assert!(TelemetryDefinition::from_text("BITS.10110002,Title").is_err());
-    }
-
-    #[test]
-    fn telemetry_definition_unknown_returns_none() {
-        assert_eq!(TelemetryDefinition::from_text("hello world"), Ok(None));
-    }
-
-    #[test]
-    fn telemetry_definitions_enforce_bounded_positional_records() -> TestResult {
-        assert!(TelemetryDefinition::from_text("PARM.a,b,c,d,e,f,g,h,i,j,k,l,m,n").is_err());
-        assert!(TelemetryDefinition::from_text("EQNS.0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0").is_err());
-        let labels = TelemetryDefinition::from_text("PARM.A,,C")?.ok_or("labels")?;
-        let TelemetryDefinition::Parameters(labels) = labels else {
-            return Err("parameters".into());
-        };
-        assert_eq!(labels.as_slice(), &["A", "", "C"]);
-        for locator in ["aa00", "AA00XX", "Aa00bX", "IO91SX"] {
-            assert_eq!(MaidenheadGrid::new(locator)?.as_str(), locator);
-        }
-        let owned = String::from("Aa00bX");
-        let allocation = owned.as_ptr();
-        let grid = MaidenheadGrid::try_from(owned)?;
-        assert_eq!(grid.as_str().as_ptr(), allocation);
-        assert!(MaidenheadGrid::try_from(String::from("ZZ00")).is_err());
-        Ok(())
-    }
-
     #[test]
     fn dao_null_unknown_datum_and_malformed_candidates_are_distinct() -> TestResult {
-        let null = DaoExtension::from_bytes(*b"!W  !")?;
+        let null = DaoExtension::try_from(*b"!W  !")?;
         assert_eq!(null.datum().as_byte(), b'W');
         assert_eq!(null.precision(), DaoPrecision::None);
-        assert_eq!(null.latitude_offset_degrees(), None);
-        let unknown = DaoExtension::from_bytes(*b"!123!")?;
+        let unknown = DaoExtension::try_from(*b"!123!")?;
         assert_eq!(unknown.precision(), DaoPrecision::Unspecified);
-        assert_eq!(unknown.to_bytes(), *b"!123!");
-        assert_eq!(unknown.longitude_offset_degrees(), None);
+        assert_eq!(<[u8; 5]>::from(unknown), *b"!123!");
         for bytes in [*b"!W2 !", *b"!WAB!", *b"!w|b!", *b"xW23!"] {
-            assert!(
-                DaoExtension::from_bytes(bytes).is_err(),
-                "accepted {bytes:?}"
-            );
+            assert!(DaoExtension::try_from(bytes).is_err(), "accepted {bytes:?}");
         }
+        let later = AprsDataExtension::from_comment("!WAB! !W23!").dao();
         assert_eq!(
-            AprsDataExtension::from_comment("!WAB! !W23!")
-                .dao()
-                .ok_or("later DAO")?
-                .to_bytes(),
-            *b"!W23!"
+            later.map(<[u8; 5]>::from),
+            Some(*b"!W23!"),
+            "a text that is no extension is passed over"
         );
         Ok(())
     }

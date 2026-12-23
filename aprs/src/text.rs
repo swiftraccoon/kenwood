@@ -1,44 +1,50 @@
-//! Validated text values for APRS on-air fields.
-//!
-//! APRS text fields are byte-oriented ASCII, not arbitrary UTF-8 strings.
-//! These types validate complete caller-provided values and never truncate or
-//! silently replace bytes.
+//! The texts that packets to send can have, and how the texts of received ones
+//! are read. A text to send that does not fit is an error, never cut or
+//! changed.
 
 use std::fmt;
 
+use ax25_codec::MAX_INFORMATION_LEN;
+use checked_newtype::checked_string_traits;
 use thiserror::Error;
 
 use crate::error::AprsError;
+use crate::telemetry::TelemetryChannel;
 use crate::units::MessageId;
 
-/// Identifies the APRS field that failed text validation.
+/// The text that an [`AprsTextError`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AprsTextField {
-    /// The unpadded semantic value of a message addressee field.
+    /// A [`MessageAddressee`].
     MessageAddressee,
-    /// The body of an APRS message, excluding any message ID trailer.
+    /// A [`MessageText`].
     MessageText,
-    /// The body of an APRS bulletin or announcement.
+    /// A [`BulletinText`].
     BulletinText,
-    /// An untimestamped APRS status body.
+    /// A [`StatusText`].
     StatusText,
-    /// The text portion of a timestamped APRS status body.
+    /// A [`TimestampedStatusText`].
     TimestampedStatusText,
-    /// A trailing APRS positionless-weather station comment.
+    /// A [`WeatherComment`].
     WeatherComment,
-    /// Free text trailing an uncompressed APRS position, object, or item report.
+    /// A [`PositionReportText`].
     PositionReportText,
-    /// Free text trailing an APRS compressed-position report.
+    /// A [`CompressedPositionText`].
     CompressedPositionText,
-    /// Status text trailing the mandatory Mic-E position bytes.
+    /// A [`MiceStatusText`].
     MiceStatusText,
-    /// The semantic value of a fixed-width APRS object name.
+    /// An [`ObjectName`].
     ObjectName,
-    /// The semantic value of a variable-width APRS item name.
+    /// An [`ItemName`].
     ItemName,
-    /// An unrecognized query body after its leading `?`.
-    QueryText,
+    /// A [`TelemetryComment`](crate::TelemetryComment).
+    TelemetryComment,
+    /// The name or the unit of a channel in
+    /// [`TelemetryLabels`](crate::TelemetryLabels).
+    TelemetryDefinition(TelemetryChannel),
+    /// A [`TelemetryProjectTitle`](crate::TelemetryProjectTitle).
+    TelemetryProjectTitle,
 }
 
 impl fmt::Display for AprsTextField {
@@ -55,554 +61,532 @@ impl fmt::Display for AprsTextField {
             Self::MiceStatusText => "APRS Mic-E status text",
             Self::ObjectName => "APRS object name",
             Self::ItemName => "APRS item name",
-            Self::QueryText => "APRS query text",
+            Self::TelemetryComment => "APRS telemetry comment",
+            Self::TelemetryDefinition(channel) => {
+                return write!(f, "APRS telemetry definition field {channel}");
+            }
+            Self::TelemetryProjectTitle => "APRS telemetry project title",
         })
     }
 }
 
-/// A precise validation failure for an APRS text value.
-///
-/// All indices are zero-based byte indices in the caller-provided string.
+/// What is wrong with a text. Every `index` counts bytes from 0.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum AprsTextError {
-    /// A field whose APRS representation requires a value was empty.
+    /// The text is empty and must not be.
     #[error("{field} must not be empty")]
     Empty {
-        /// The field being validated.
+        /// Which text it is.
         field: AprsTextField,
     },
 
-    /// The encoded ASCII value was shorter than its on-air minimum width.
+    /// The text is too short.
     #[error("{field} is {actual} bytes; minimum is {minimum} bytes")]
     TooShort {
-        /// The field being validated.
+        /// Which text it is.
         field: AprsTextField,
-        /// The minimum permitted encoded length.
+        /// The bytes that it needs.
         minimum: usize,
-        /// The caller-provided encoded length.
+        /// The bytes that it has.
         actual: usize,
     },
 
-    /// The encoded ASCII value would exceed its on-air field width.
+    /// The text is too long.
     #[error("{field} is {actual} bytes; maximum is {maximum} bytes")]
     TooLong {
-        /// The field being validated.
+        /// Which text it is.
         field: AprsTextField,
-        /// The maximum permitted encoded length.
+        /// The bytes that it can have.
         maximum: usize,
-        /// The caller-provided encoded length.
+        /// The bytes that it has.
         actual: usize,
     },
 
-    /// A Unicode character cannot be represented in an APRS ASCII field.
+    /// A character is not ASCII.
     #[error("{field} contains non-ASCII character {character:?} at byte index {index}")]
     NonAscii {
-        /// The field being validated.
+        /// Which text it is.
         field: AprsTextField,
-        /// The UTF-8 byte index at which the character begins.
+        /// Where the character begins.
         index: usize,
-        /// The character that cannot be represented.
+        /// The character.
         character: char,
     },
 
-    /// An ASCII control byte or DEL appeared where printable ASCII is required.
+    /// A byte is a control character.
     #[error("{field} contains non-printable ASCII byte {byte:#04X} at byte index {index}")]
     NonPrintableAscii {
-        /// The field being validated.
+        /// Which text it is.
         field: AprsTextField,
-        /// The zero-based byte index.
+        /// Where the byte is.
         index: usize,
-        /// The invalid ASCII byte.
+        /// The byte.
         byte: u8,
     },
 
-    /// APRS reserves a printable character for another wire-level purpose.
+    /// A character has another meaning at this place of a packet.
     #[error("{field} contains reserved character {character:?} at byte index {index}")]
     ReservedCharacter {
-        /// The field being validated.
+        /// Which text it is.
         field: AprsTextField,
-        /// The zero-based byte index.
+        /// Where the character is.
         index: usize,
-        /// The reserved character.
+        /// The character.
         character: char,
     },
 
-    /// A semantic addressee included a space used for on-air field padding.
+    /// The addressee of a message has a space.
     #[error(
         "APRS message addressee contains padding space at byte index {index}; provide the unpadded value"
     )]
     AmbiguousAddresseePadding {
-        /// The zero-based index of the space.
+        /// Where the space is.
         index: usize,
     },
 
-    /// A semantic object name ended in a space used for fixed-width padding.
+    /// The name of an object ends in a space.
     #[error(
         "APRS object name ends with ambiguous padding space at byte index {index}; remove trailing spaces"
     )]
     AmbiguousObjectNamePadding {
-        /// The zero-based index of the final space.
+        /// Where the last space is.
         index: usize,
     },
 }
 
-/// An APRS message addressee before padding to its nine-byte on-air field.
-///
-/// APRS uses this field for more than AX.25 callsigns: `ALL`, `QST`, `CQ`,
-/// `BLN` bulletin/announcement/group identifiers, weather bulletin names,
-/// and application names are all legitimate. Validation therefore accepts
-/// any visible ASCII rather than imposing callsign syntax. Spaces are
-/// rejected because they are wire padding and would make the semantic value
-/// ambiguous.
+/// Whom a message is for: one to nine ASCII characters without spaces. That is
+/// a station with its SSID, a group such as `CQ` or `ALL`, or a bulletin such
+/// as `BLN1`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MessageAddressee(String);
 
 impl MessageAddressee {
-    /// Maximum encoded length of an unpadded addressee.
+    /// The most bytes that an addressee can have.
     pub const MAX_LEN: usize = 9;
 
-    /// Create a message addressee from its unpadded semantic value.
+    /// Make an addressee.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsTextError`] if `value` is empty, exceeds nine bytes,
-    /// contains non-ASCII/non-printable data, or contains a padding space.
+    /// Returns [`AprsTextError`] with what is wrong.
     pub fn new(value: &str) -> Result<Self, AprsTextError> {
-        validate_message_addressee(value)?;
+        Self::validate(value)?;
         Ok(Self(value.to_owned()))
     }
 
-    /// Return the unpadded addressee.
+    fn validate(value: &str) -> Result<(), AprsTextError> {
+        validate_printable_ascii(value, AprsTextField::MessageAddressee, Self::MAX_LEN, false)?;
+
+        if let Some(index) = value.bytes().position(|byte| byte == b' ') {
+            return Err(AprsTextError::AmbiguousAddresseePadding { index });
+        }
+        Ok(())
+    }
+
+    /// Return the addressee as text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// A message body excluding its optional `{message-id` trailer.
-///
-/// APRS 1.0.1 permits zero to 67 printable ASCII bytes. `|` and `~` are
-/// reserved for telemetry, while `{` starts the separately encoded message
-/// ID trailer, so none may occur in this value.
+/// The text of a message to a station: up to 67 printable ASCII characters
+/// without `|`, `~` and `{`. The `{` begins the ID of the message.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MessageText(String);
 
 impl MessageText {
-    /// Maximum encoded message-body length.
+    /// The most bytes that a text can have.
     pub const MAX_LEN: usize = 67;
 
-    /// Create an APRS message body.
+    /// Make a text.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsTextError`] if `value` exceeds 67 bytes, is not printable
-    /// ASCII, or contains one of the reserved characters `|`, `~`, or `{`.
+    /// Returns [`AprsTextError`] with what is wrong.
     pub fn new(value: &str) -> Result<Self, AprsTextError> {
-        validate_message_text(value)?;
+        Self::validate(value)?;
         Ok(Self(value.to_owned()))
     }
 
-    /// Create an APRS acknowledgement control-frame body (`ack<ID>`).
-    ///
-    /// The fixed prefix is printable ASCII and a [`MessageId`] contains one
-    /// to five ASCII alphanumerics, so the resulting four-to-eight-byte body
-    /// always satisfies this type's invariant.
+    fn validate(value: &str) -> Result<(), AprsTextError> {
+        validate_text(value, AprsTextField::MessageText, Self::MAX_LEN, b"|~{")
+    }
+
+    /// Make the text that acknowledges a message, `ack` and its ID.
     #[must_use]
     pub fn acknowledgement(message_id: &MessageId) -> Self {
         Self(format!("ack{message_id}"))
     }
 
-    /// Create an APRS rejection control-frame body (`rej<ID>`).
-    ///
-    /// The fixed prefix is printable ASCII and a [`MessageId`] contains one
-    /// to five ASCII alphanumerics, so the resulting four-to-eight-byte body
-    /// always satisfies this type's invariant.
+    /// Make the text that refuses a message, `rej` and its ID.
     #[must_use]
     pub fn rejection(message_id: &MessageId) -> Self {
         Self(format!("rej{message_id}"))
     }
 
-    /// Return the validated message body.
+    /// Return the text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// A bulletin or announcement body.
-///
-/// APRS 1.0.1 distinguishes bulletin/announcement bodies from directed
-/// message bodies: both permit up to 67 printable ASCII bytes and reserve
-/// `|` and `~`, but `{` is ordinary bulletin text rather than an optional
-/// message-ID delimiter. Use this type with
-/// [`crate::AprsFrameHeader::bulletin_packet`] instead of [`MessageText`].
+/// The text of a bulletin or announcement: up to 67 printable ASCII characters
+/// without `|` and `~`. It can have a `{`, since a bulletin has no ID.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BulletinText(String);
 
 impl BulletinText {
-    /// Maximum encoded bulletin-body length.
+    /// The most bytes that a text can have.
     pub const MAX_LEN: usize = 67;
 
-    /// Create an APRS bulletin or announcement body.
+    /// Make a text.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsTextError`] if `value` exceeds 67 bytes, is not printable
-    /// ASCII, or contains either reserved character `|` or `~`.
+    /// Returns [`AprsTextError`] with what is wrong.
     pub fn new(value: &str) -> Result<Self, AprsTextError> {
-        validate_bulletin_text(value)?;
+        Self::validate(value)?;
         Ok(Self(value.to_owned()))
     }
 
-    /// Return the validated bulletin body.
+    fn validate(value: &str) -> Result<(), AprsTextError> {
+        validate_text(value, AprsTextField::BulletinText, Self::MAX_LEN, b"|~")
+    }
+
+    /// Return the text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// An untimestamped APRS status body.
-///
-/// APRS 1.0.1 permits zero to 62 printable ASCII bytes in this form. Use a
-/// separate timestamp field when constructing a timestamped status; its text
-/// limit is 55 bytes rather than the limit represented by this type.
+/// The text of a status without a time: up to 62 printable ASCII characters
+/// without `|` and `~`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StatusText(String);
 
 impl StatusText {
-    /// Maximum encoded length of an untimestamped status body.
+    /// The most bytes that a text can have.
     pub const MAX_LEN: usize = 62;
 
-    /// Create an untimestamped APRS status body.
+    /// Make a text.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsTextError`] if `value` exceeds 62 bytes, is not printable
-    /// ASCII, or contains the reserved character `|` or `~`.
+    /// Returns [`AprsTextError`] with what is wrong.
     pub fn new(value: &str) -> Result<Self, AprsTextError> {
-        validate_status_text(value)?;
+        Self::validate(value)?;
         Ok(Self(value.to_owned()))
     }
 
-    /// Return the validated status body.
+    fn validate(value: &str) -> Result<(), AprsTextError> {
+        validate_text(value, AprsTextField::StatusText, Self::MAX_LEN, b"|~")
+    }
+
+    /// Return the text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// The text portion of a timestamped APRS status body.
-///
-/// A status timestamp occupies seven of the format's 62 available bytes, so
-/// this value permits at most 55 printable ASCII bytes. Keeping this limit in
-/// the type prevents a timestamped-status builder from emitting an overlong
-/// report.
+/// The text of a status with a time: up to 55 printable ASCII characters
+/// without `|` and `~`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TimestampedStatusText(String);
 
 impl TimestampedStatusText {
-    /// Maximum encoded text length after a seven-byte status timestamp.
+    /// The most bytes that a text can have.
     pub const MAX_LEN: usize = 55;
 
-    /// Create the text portion of a timestamped APRS status.
+    /// Make a text.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsTextError`] if `value` exceeds 55 bytes, is not printable
-    /// ASCII, or contains the reserved character `|` or `~`.
+    /// Returns [`AprsTextError`] with what is wrong.
     pub fn new(value: &str) -> Result<Self, AprsTextError> {
-        validate_timestamped_status_text(value)?;
+        Self::validate(value)?;
         Ok(Self(value.to_owned()))
     }
 
-    /// Return the validated timestamped-status text.
+    fn validate(value: &str) -> Result<(), AprsTextError> {
+        validate_text(
+            value,
+            AprsTextField::TimestampedStatusText,
+            Self::MAX_LEN,
+            b"|~",
+        )
+    }
+
+    /// Return the text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// A trailing comment or station-type suffix on a positionless weather report.
+/// The text behind a weather report without a position, often the kind of the
+/// station: printable ASCII of any length.
 ///
-/// APRS text is byte-oriented printable ASCII. The weather grammar does not
-/// assign a fixed width to this suffix, so this type validates representation
-/// without silently truncating caller input. The empty string represents a
-/// report with no trailing comment. A non-empty comment may not begin with a
-/// weather-field tag because a strict decoder must interpret that byte as
-/// another tagged measurement rather than as free text.
+/// It does not begin with `c`, `s`, `g`, `t`, `r`, `p`, `P`, `h`, `b`, `L`, `l`
+/// or `#`, which begin a [measurement](crate::AprsWeather).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WeatherComment(String);
 
 impl WeatherComment {
-    /// Create a weather comment from its exact on-air text.
+    /// Make a comment.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsTextError`] if `value` contains non-ASCII/non-printable
-    /// bytes or begins with a weather-field tag.
+    /// Returns [`AprsTextError`] with what is wrong.
     pub fn new(value: &str) -> Result<Self, AprsTextError> {
-        validate_weather_comment(value)?;
+        Self::validate(value)?;
         Ok(Self(value.to_owned()))
     }
 
-    /// Return the exact validated comment text.
+    fn validate(value: &str) -> Result<(), AprsTextError> {
+        validate_printable_ascii(value, AprsTextField::WeatherComment, usize::MAX, true)?;
+        if let Some(&byte) = value.as_bytes().first()
+            && matches!(
+                byte,
+                b'c' | b's' | b'g' | b't' | b'r' | b'p' | b'P' | b'h' | b'b' | b'L' | b'l' | b'#'
+            )
+        {
+            return Err(AprsTextError::ReservedCharacter {
+                field: AprsTextField::WeatherComment,
+                index: 0,
+                character: char::from(byte),
+            });
+        }
+        Ok(())
+    }
+
+    /// Return the text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// Free text trailing an uncompressed APRS position, object, or item report.
+/// The text behind a position in degrees and minutes, also in an object or
+/// item: up to 43 printable ASCII characters without `|` and `~`.
 ///
-/// APRS 1.0.1 limits position, object, and item content after the symbol code
-/// to 43 characters. That content includes any data extension and trailing
-/// prose.
-///
-/// APRS text is byte-oriented. This type accepts the empty string and visible
-/// seven-bit ASCII (`0x20..=0x7E`) exactly as supplied. It rejects controls,
-/// DEL, non-ASCII text, and overlength input without replacing or truncating
-/// anything. APRS also reserves `|` and `~` for TNC channel switching, so
-/// neither byte is representable here.
+/// It can begin with values that receivers read, such as `088/036` for the
+/// course and speed ([`AprsDataExtension`](crate::AprsDataExtension)).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PositionReportText(String);
 
 impl PositionReportText {
-    /// Maximum text length after an uncompressed position symbol code.
+    /// The most bytes that a text can have.
     pub const MAX_LEN: usize = 43;
 
-    /// Create position-report text from its exact on-air representation.
+    /// Make a text.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsTextError`] if `value` exceeds 43 bytes, contains a
-    /// non-ASCII byte, an ASCII control byte or DEL, or contains reserved
-    /// `|`/`~` channel-switching delimiters.
+    /// Returns [`AprsTextError`] with what is wrong.
     pub fn new(value: &str) -> Result<Self, AprsTextError> {
-        validate_position_report_text(value)?;
+        Self::validate(value)?;
         Ok(Self(value.to_owned()))
     }
 
-    /// Return the exact validated text.
+    fn validate(value: &str) -> Result<(), AprsTextError> {
+        validate_text(
+            value,
+            AprsTextField::PositionReportText,
+            Self::MAX_LEN,
+            b"|~",
+        )
+    }
+
+    /// Return the text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// Free text trailing an APRS compressed-position report.
-///
-/// A compressed position has three fixed `csT` data-extension bytes after its
-/// symbol code. Those bytes consume three of the 43 characters available after
-/// the symbol, leaving at most 40 bytes for trailing text.
-///
-/// The value is stored exactly as supplied and must be printable seven-bit
-/// ASCII. Controls, DEL, non-ASCII text, `|`, and `~` are rejected without
-/// replacement or truncation.
+/// The text behind a compressed position: up to 40 printable ASCII characters
+/// without `|` and `~`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CompressedPositionText(String);
 
 impl CompressedPositionText {
-    /// Maximum text length after a compressed position's fixed `csT` bytes.
+    /// The most bytes that a text can have.
     pub const MAX_LEN: usize = 40;
 
-    /// Create compressed-position text from its exact on-air representation.
+    /// Make a text.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsTextError`] if `value` exceeds 40 bytes, contains a
-    /// non-ASCII byte, an ASCII control byte or DEL, or contains reserved
-    /// `|`/`~` channel-switching delimiters.
+    /// Returns [`AprsTextError`] with what is wrong.
     pub fn new(value: &str) -> Result<Self, AprsTextError> {
-        validate_compressed_position_text(value)?;
+        Self::validate(value)?;
         Ok(Self(value.to_owned()))
     }
 
-    /// Return the exact validated text.
+    fn validate(value: &str) -> Result<(), AprsTextError> {
+        validate_text(
+            value,
+            AprsTextField::CompressedPositionText,
+            Self::MAX_LEN,
+            b"|~",
+        )
+    }
+
+    /// Return the text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// Status text trailing the nine mandatory bytes of a Mic-E information field.
-///
-/// AX.25 permits a 256-octet information field. The Mic-E data type, longitude,
-/// speed/course, symbol code, and symbol table occupy nine bytes, leaving at
-/// most 247 bytes for status text. APRS 1.0.1 also forbids Mic-E status text
-/// from beginning with either printable telemetry flag (grave accent or
-/// apostrophe) or byte `0x1D`; `0x1D` is already excluded by the
-/// printable-ASCII requirement.
-///
-/// The value is stored exactly as supplied. It is never replaced or truncated,
-/// and `|` and `~` are rejected as reserved channel-switching delimiters.
+/// The text of a Mic-E report: up to 247 printable ASCII characters without `|`
+/// and `~`. It does not begin with `` ` `` or `'`, which receivers can take for
+/// telemetry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MiceStatusText(String);
 
 impl MiceStatusText {
-    /// Maximum status-text length within a 256-octet Mic-E information field.
-    pub const MAX_LEN: usize = 247;
+    /// The most bytes that a text can have: the nine bytes in front of it fill
+    /// up [`MAX_INFORMATION_LEN`].
+    pub const MAX_LEN: usize = MAX_INFORMATION_LEN - 9;
 
-    /// Create Mic-E status text from its exact on-air representation.
+    /// Make a text.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsTextError`] if `value` exceeds 247 bytes, contains a
-    /// non-ASCII byte, an ASCII control byte or DEL, contains reserved `|`/`~`,
-    /// or begins with a grave accent or apostrophe telemetry flag.
+    /// Returns [`AprsTextError`] with what is wrong.
     pub fn new(value: &str) -> Result<Self, AprsTextError> {
-        validate_mice_status_text(value)?;
+        Self::validate(value)?;
         Ok(Self(value.to_owned()))
     }
 
-    /// Return the exact validated status text.
+    fn validate(value: &str) -> Result<(), AprsTextError> {
+        validate_text(value, AprsTextField::MiceStatusText, Self::MAX_LEN, b"|~")?;
+        if let Some(character @ ('`' | '\'')) = value.chars().next() {
+            return Err(AprsTextError::ReservedCharacter {
+                field: AprsTextField::MiceStatusText,
+                index: 0,
+                character,
+            });
+        }
+        Ok(())
+    }
+
+    /// Return the text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// Printable-ASCII text of an unrecognized APRS query, without its leading `?`.
-///
-/// Empty text and extension syntax are retained. No selector grammar is inferred.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct QueryText(String);
-
-impl QueryText {
-    /// Checks the query's text encoding without interpreting extension syntax.
-    ///
-    /// # Errors
-    /// Returns [`AprsTextError`] for non-ASCII or control characters.
-    pub fn new(value: &str) -> Result<Self, AprsTextError> {
-        validate_query_text(value)?;
-        Ok(Self(value.to_owned()))
-    }
-
-    /// Borrows the exact extension query text.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-/// An APRS object name before padding to its fixed nine-byte on-air field.
-///
-/// Object names are case-sensitive and may contain printable ASCII bytes.
-/// Trailing spaces are rejected because the fixed-width wire field uses them
-/// as padding; accepting one would make distinct semantic names serialize to
-/// the same packet and an all-space value would parse back as empty.
+/// The name of an object: one to nine printable ASCII characters, the last one
+/// no space. `Fire` and `FIRE` are two objects.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ObjectName(String);
 
 impl ObjectName {
-    /// Maximum encoded object-name length before wire padding.
+    /// The most bytes that a name can have.
     pub const MAX_LEN: usize = 9;
 
-    /// Create an APRS object name.
+    /// Make a name.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsTextError`] if `value` is empty, exceeds nine bytes,
-    /// contains anything other than printable ASCII, or ends in a padding
-    /// space.
+    /// Returns [`AprsTextError`] with what is wrong.
     pub fn new(value: &str) -> Result<Self, AprsTextError> {
-        validate_object_name(value)?;
+        Self::validate(value)?;
         Ok(Self(value.to_owned()))
     }
 
-    /// Return the unpadded object name.
+    fn validate(value: &str) -> Result<(), AprsTextError> {
+        validate_printable_ascii(value, AprsTextField::ObjectName, Self::MAX_LEN, false)?;
+        if value.ends_with(' ') {
+            return Err(AprsTextError::AmbiguousObjectNamePadding {
+                index: value.len() - 1,
+            });
+        }
+        Ok(())
+    }
+
+    /// Return the name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// An APRS item name before its live (`!`) or killed (`_`) delimiter.
-///
-/// Item names contain three to nine printable ASCII bytes. The delimiter
-/// characters are excluded because either one would terminate the name on
-/// the wire.
+/// The name of an item: three to nine printable ASCII characters without `!`
+/// and `_`, which end the name in the packet.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ItemName(String);
 
 impl ItemName {
-    /// Minimum encoded item-name length.
+    /// The fewest bytes that a name can have.
     pub const MIN_LEN: usize = 3;
-    /// Maximum encoded item-name length.
+    /// The most bytes that a name can have.
     pub const MAX_LEN: usize = 9;
 
-    /// Create an APRS item name.
+    /// Make a name.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsTextError`] if `value` is shorter than three bytes,
-    /// exceeds nine bytes, contains anything other than printable ASCII, or
-    /// contains the reserved delimiter `!` or `_`.
+    /// Returns [`AprsTextError`] with what is wrong.
     pub fn new(value: &str) -> Result<Self, AprsTextError> {
-        validate_item_name(value)?;
+        Self::validate(value)?;
         Ok(Self(value.to_owned()))
     }
 
-    /// Return the validated item name.
+    fn validate(value: &str) -> Result<(), AprsTextError> {
+        validate_text(value, AprsTextField::ItemName, Self::MAX_LEN, b"!_")?;
+        if value.len() < Self::MIN_LEN {
+            return Err(AprsTextError::TooShort {
+                field: AprsTextField::ItemName,
+                minimum: Self::MIN_LEN,
+                actual: value.len(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Return the name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-macro_rules! impl_text_value_traits {
-    ($type:ident, $validate:ident) => {
-        impl AsRef<str> for $type {
-            fn as_ref(&self) -> &str {
-                self.as_str()
-            }
-        }
+checked_string_traits!(MessageAddressee, AprsTextError);
+checked_string_traits!(MessageText, AprsTextError);
+checked_string_traits!(BulletinText, AprsTextError);
+checked_string_traits!(StatusText, AprsTextError);
+checked_string_traits!(TimestampedStatusText, AprsTextError);
+checked_string_traits!(WeatherComment, AprsTextError);
+checked_string_traits!(PositionReportText, AprsTextError);
+checked_string_traits!(CompressedPositionText, AprsTextError);
+checked_string_traits!(MiceStatusText, AprsTextError);
+checked_string_traits!(ObjectName, AprsTextError);
+checked_string_traits!(ItemName, AprsTextError);
 
-        impl fmt::Display for $type {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(self.as_str())
-            }
-        }
-
-        impl TryFrom<&str> for $type {
-            type Error = AprsTextError;
-
-            fn try_from(value: &str) -> Result<Self, Self::Error> {
-                Self::new(value)
-            }
-        }
-
-        impl TryFrom<String> for $type {
-            type Error = AprsTextError;
-
-            fn try_from(value: String) -> Result<Self, Self::Error> {
-                $validate(&value)?;
-                Ok(Self(value))
-            }
-        }
-
-        impl From<$type> for String {
-            fn from(value: $type) -> Self {
-                value.0
-            }
-        }
-    };
+/// Return the information of a packet without the line end that many modems
+/// add. The reader of every report begins with this.
+pub(crate) const fn without_line_end(mut information: &[u8]) -> &[u8] {
+    while let [rest @ .., b'\r' | b'\n'] = information {
+        information = rest;
+    }
+    information
 }
 
-impl_text_value_traits!(MessageAddressee, validate_message_addressee);
-impl_text_value_traits!(MessageText, validate_message_text);
-impl_text_value_traits!(BulletinText, validate_bulletin_text);
-impl_text_value_traits!(StatusText, validate_status_text);
-impl_text_value_traits!(TimestampedStatusText, validate_timestamped_status_text);
-impl_text_value_traits!(WeatherComment, validate_weather_comment);
-impl_text_value_traits!(PositionReportText, validate_position_report_text);
-impl_text_value_traits!(CompressedPositionText, validate_compressed_position_text);
-impl_text_value_traits!(MiceStatusText, validate_mice_status_text);
-impl_text_value_traits!(ObjectName, validate_object_name);
-impl_text_value_traits!(ItemName, validate_item_name);
-impl_text_value_traits!(QueryText, validate_query_text);
+/// Read the [free text](crate::AprsData#free-text) in a received report.
+pub(crate) fn free_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace(char::is_control, "\u{FFFD}")
+}
 
-/// Decode a seven-bit ASCII field without replacing malformed wire bytes.
+/// Read a part of a received packet that has a meaning, which is ASCII.
 pub(crate) fn decode_wire_ascii(
     field: crate::AprsWireTextField,
     bytes: &[u8],
@@ -616,158 +600,11 @@ pub(crate) fn decode_wire_ascii(
         return Err(AprsError::InvalidTextByte { field, index, byte });
     }
 
-    // Every ASCII byte sequence is UTF-8. Retain a defensive error mapping
-    // so this helper remains total if its validation changes.
     std::str::from_utf8(bytes).map_err(|_| AprsError::InvalidFormat)
 }
 
-fn validate_query_text(value: &str) -> Result<(), AprsTextError> {
-    validate_printable_ascii(value, AprsTextField::QueryText, usize::MAX, true)
-}
-
-fn validate_message_addressee(value: &str) -> Result<(), AprsTextError> {
-    validate_printable_ascii(
-        value,
-        AprsTextField::MessageAddressee,
-        MessageAddressee::MAX_LEN,
-        false,
-    )?;
-
-    if let Some(index) = value.bytes().position(|byte| byte == b' ') {
-        return Err(AprsTextError::AmbiguousAddresseePadding { index });
-    }
-    Ok(())
-}
-
-fn validate_message_text(value: &str) -> Result<(), AprsTextError> {
-    const RESERVED: &[u8] = b"|~{";
-
-    validate_printable_ascii(
-        value,
-        AprsTextField::MessageText,
-        MessageText::MAX_LEN,
-        true,
-    )?;
-    validate_not_reserved(value, AprsTextField::MessageText, RESERVED)
-}
-
-fn validate_bulletin_text(value: &str) -> Result<(), AprsTextError> {
-    const RESERVED: &[u8] = b"|~";
-
-    validate_printable_ascii(
-        value,
-        AprsTextField::BulletinText,
-        BulletinText::MAX_LEN,
-        true,
-    )?;
-    validate_not_reserved(value, AprsTextField::BulletinText, RESERVED)
-}
-
-fn validate_status_text(value: &str) -> Result<(), AprsTextError> {
-    const RESERVED: &[u8] = b"|~";
-
-    validate_printable_ascii(value, AprsTextField::StatusText, StatusText::MAX_LEN, true)?;
-    validate_not_reserved(value, AprsTextField::StatusText, RESERVED)
-}
-
-fn validate_timestamped_status_text(value: &str) -> Result<(), AprsTextError> {
-    const RESERVED: &[u8] = b"|~";
-
-    validate_printable_ascii(
-        value,
-        AprsTextField::TimestampedStatusText,
-        TimestampedStatusText::MAX_LEN,
-        true,
-    )?;
-    validate_not_reserved(value, AprsTextField::TimestampedStatusText, RESERVED)
-}
-
-fn validate_weather_comment(value: &str) -> Result<(), AprsTextError> {
-    validate_printable_ascii(value, AprsTextField::WeatherComment, usize::MAX, true)?;
-    if let Some(&byte) = value.as_bytes().first()
-        && matches!(
-            byte,
-            b'c' | b's' | b'g' | b't' | b'r' | b'p' | b'P' | b'h' | b'b' | b'L' | b'l'
-        )
-    {
-        return Err(AprsTextError::ReservedCharacter {
-            field: AprsTextField::WeatherComment,
-            index: 0,
-            character: char::from(byte),
-        });
-    }
-    Ok(())
-}
-
-fn validate_position_report_text(value: &str) -> Result<(), AprsTextError> {
-    const RESERVED: &[u8] = b"|~";
-
-    validate_printable_ascii(
-        value,
-        AprsTextField::PositionReportText,
-        PositionReportText::MAX_LEN,
-        true,
-    )?;
-    validate_not_reserved(value, AprsTextField::PositionReportText, RESERVED)
-}
-
-fn validate_compressed_position_text(value: &str) -> Result<(), AprsTextError> {
-    const RESERVED: &[u8] = b"|~";
-
-    validate_printable_ascii(
-        value,
-        AprsTextField::CompressedPositionText,
-        CompressedPositionText::MAX_LEN,
-        true,
-    )?;
-    validate_not_reserved(value, AprsTextField::CompressedPositionText, RESERVED)
-}
-
-fn validate_mice_status_text(value: &str) -> Result<(), AprsTextError> {
-    const RESERVED: &[u8] = b"|~";
-
-    validate_printable_ascii(
-        value,
-        AprsTextField::MiceStatusText,
-        MiceStatusText::MAX_LEN,
-        true,
-    )?;
-    validate_not_reserved(value, AprsTextField::MiceStatusText, RESERVED)?;
-    if let Some(character @ ('`' | '\'')) = value.chars().next() {
-        return Err(AprsTextError::ReservedCharacter {
-            field: AprsTextField::MiceStatusText,
-            index: 0,
-            character,
-        });
-    }
-    Ok(())
-}
-
-fn validate_object_name(value: &str) -> Result<(), AprsTextError> {
-    validate_printable_ascii(value, AprsTextField::ObjectName, ObjectName::MAX_LEN, false)?;
-    if value.ends_with(' ') {
-        return Err(AprsTextError::AmbiguousObjectNamePadding {
-            index: value.len() - 1,
-        });
-    }
-    Ok(())
-}
-
-fn validate_item_name(value: &str) -> Result<(), AprsTextError> {
-    const RESERVED: &[u8] = b"!_";
-
-    validate_printable_ascii(value, AprsTextField::ItemName, ItemName::MAX_LEN, true)?;
-    if value.len() < ItemName::MIN_LEN {
-        return Err(AprsTextError::TooShort {
-            field: AprsTextField::ItemName,
-            minimum: ItemName::MIN_LEN,
-            actual: value.len(),
-        });
-    }
-    validate_not_reserved(value, AprsTextField::ItemName, RESERVED)
-}
-
-fn validate_printable_ascii(
+/// Check for printable ASCII of a certain length.
+pub(crate) fn validate_printable_ascii(
     value: &str,
     field: AprsTextField,
     maximum: usize,
@@ -807,11 +644,15 @@ fn validate_printable_ascii(
     Ok(())
 }
 
-fn validate_not_reserved(
+/// Check a text that may be empty for printable ASCII, for its length, and for
+/// characters that have another meaning in its place.
+pub(crate) fn validate_text(
     value: &str,
     field: AprsTextField,
+    maximum: usize,
     reserved: &[u8],
 ) -> Result<(), AprsTextError> {
+    validate_printable_ascii(value, field, maximum, true)?;
     if let Some((index, byte)) = value
         .bytes()
         .enumerate()
@@ -833,7 +674,7 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn addressee_preserves_aprs_special_conventions() -> TestResult {
+    fn an_addressee_can_be_a_station_a_group_or_a_bulletin() -> TestResult {
         for value in [
             "N0CALL-15",
             "ALL",
@@ -904,7 +745,7 @@ mod tests {
             );
         }
 
-        assert_eq!(MessageText::new("?APRSH N0QBF")?.as_str(), "?APRSH N0QBF");
+        assert_eq!(MessageText::new("?APRSHN0CALL")?.as_str(), "?APRSHN0CALL");
         assert_eq!(
             MessageText::new("closing } is text")?.as_str(),
             "closing } is text"
@@ -913,7 +754,7 @@ mod tests {
     }
 
     #[test]
-    fn message_control_text_constructors_preserve_validated_id() -> TestResult {
+    fn an_acknowledgement_and_a_rejection_end_with_the_id() -> TestResult {
         let shortest = MessageId::new("1")?;
         assert_eq!(MessageText::acknowledgement(&shortest).as_str(), "ack1");
         assert_eq!(MessageText::rejection(&shortest).as_str(), "rej1");
@@ -1032,7 +873,7 @@ mod tests {
                 character: 'é',
             }),
         );
-        for character in ['c', 's', 'g', 't', 'r', 'p', 'P', 'h', 'b', 'L', 'l'] {
+        for character in ['c', 's', 'g', 't', 'r', 'p', 'P', 'h', 'b', 'L', 'l', '#'] {
             let value = format!("{character}omment");
             assert_eq!(
                 WeatherComment::new(&value),
@@ -1047,7 +888,7 @@ mod tests {
     }
 
     #[test]
-    fn position_report_text_enforces_exact_wire_capacity() -> TestResult {
+    fn the_text_of_a_position_report_has_a_greatest_length() -> TestResult {
         assert_eq!(PositionReportText::new("")?.as_str(), "");
 
         let maximum = "x".repeat(PositionReportText::MAX_LEN);
@@ -1359,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn conversion_and_display_traits_preserve_validated_value() -> TestResult {
+    fn a_text_converts_from_and_to_a_string() -> TestResult {
         let addressee = MessageAddressee::try_from("BLN4WX")?;
         assert_eq!(addressee.to_string(), "BLN4WX");
         assert_eq!(addressee.as_ref(), "BLN4WX");

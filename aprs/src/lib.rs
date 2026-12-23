@@ -1,64 +1,67 @@
 #![doc = include_str!("../README.md")]
 
-// `proptest` is a dev-dependency used by `tests/adversarial_parse.rs`
-// (the never-panics net over the parse entry points). Each test target
-// is its own compilation unit that sees every dev-dep, so the lib test
-// target must acknowledge it or `unused_crate_dependencies` fires.
+// Only the files in `tests` use it.
 #[cfg(test)]
 use proptest as _;
 
 pub use digipeater::{
-    DEFAULT_DEDUP_TTL, DEFAULT_VISCOUS_DELAY, DigiAction, DigipeaterAlias, DigipeaterAliasError,
-    DigipeaterAliases, DigipeaterCapacityError, DigipeaterConfig, DigipeaterLimits,
-    DigipeaterQueue,
+    DigiAction, Digipeater, DigipeaterAlias, DigipeaterAliasError, DigipeaterAliases,
+    DigipeaterLimits, DigipeaterQueue,
 };
 pub use error::{AprsError, AprsWireTextField};
-pub use item::{AprsItem, AprsObject, AprsQuery, ReportState};
+pub use item::{AprsItem, AprsObject, ReportState};
 pub use message::{
     AnnouncementLetter, AprsMessage, BulletinAddressee, BulletinGroup, BulletinNumber,
-    DirectMessageAddressee, MAX_APRS_MESSAGE_TEXT_LEN, MessageControl, MessageValueError,
+    DirectMessageAddressee, MessageControl, MessageValueError,
 };
 pub use messenger::{
-    AprsMessenger, INCOMING_DEDUP_WINDOW, MAX_RETRIES, MessengerConfig, RETRY_INTERVAL,
+    AprsMessenger, INCOMING_DEDUP_WINDOW, MAX_ATTEMPTS, MessengerConfig, RETRY_INTERVAL,
 };
-pub use mic_e::{MiceMessage, MiceTelemetry, MiceTelemetryError};
+pub use mic_e::{MiceMessage, MiceTelemetry};
 pub use packet::{
-    AprsData, AprsDataExtension, AprsPacket, AprsReportTimestamp, AprsReportTimestampFormat,
+    AprsData, AprsDataExtension, AprsReportTimestamp, AprsReportTimestampFormat,
     AprsWeatherTimestamp, CourseSpeed, DaoDatum, DaoExtension, DaoPrecision, ExperimentId,
-    MaidenheadGrid, MessageKind, Phg, PhgDirectivity, PositionAmbiguity, RawWeatherFormat,
-    TelemetryDefinition, TimestampError,
+    MaidenheadGrid, MessageKind, Phg, PhgDirectivity, PositionAmbiguity, RawGps, RawWeatherFormat,
+    ThirdPartyPacket, TimestampError,
 };
 pub use position::{
     AprsPosition, CompressedAltitude, CompressedPositionData, CompressedRange, PositionMotion,
 };
-pub use reports::{AprsFrameHeader, ItemReport, MiceReport, ObjectReport, PositionReport};
+pub use query::{AprsQuery, QueryArea, QueryText};
+pub use reports::{
+    AprsFrameHeader, ItemReport, MiceReport, ObjectReport, PositionReport, TelemetryReport,
+    WeatherReport, standard_path,
+};
 pub use smart_beaconing::{
     BeaconReason, BeaconState, SmartBeaconing, SmartBeaconingConfig, SmartBeaconingConfigError,
     SmartBeaconingParameters,
 };
 pub use station_list::{StationEntry, StationIter, StationList, StationRadius, StationRadiusError};
-pub use status::{AprsStatus, AprsStatusTimestamp, MAX_APRS_STATUS_TEXT_LEN};
+pub use status::{AprsStatus, AprsStatusTimestamp};
 pub use telemetry::{
     AprsTelemetry, TelemetryAnalogValue, TelemetryBits, TelemetryChannel, TelemetryComment,
-    TelemetryEquation, TelemetryEquationCoefficients, TelemetryLabels, TelemetryProjectTitle,
-    TelemetrySequence, TelemetryValueError,
+    TelemetryDefinition, TelemetryEquation, TelemetryEquationCoefficients, TelemetryLabels,
+    TelemetryProjectTitle, TelemetrySequence, TelemetryValueError,
 };
 pub use text::{
     AprsTextError, AprsTextField, BulletinText, CompressedPositionText, ItemName, MessageAddressee,
-    MessageText, MiceStatusText, ObjectName, PositionReportText, QueryText, StatusText,
-    TimestampedStatusText, WeatherComment,
+    MessageText, MiceStatusText, ObjectName, PositionReportText, StatusText, TimestampedStatusText,
+    WeatherComment,
 };
 pub use units::{
-    AprsSymbol, CoordinateError, Course, CourseError, Fahrenheit, Heading, Latitude, Longitude,
-    MessageId, MessageIdError, MiceSpeed, Speed, SpeedError, SymbolError, SymbolOverlay,
-    SymbolTable, SymbolTableError, TemperatureError, Tocall,
+    AprsSymbol, Course, CourseError, Fahrenheit, Heading, MessageId, MessageIdError, MiceSpeed,
+    Speed, SpeedError, SymbolError, SymbolOverlay, SymbolTable, SymbolTableError, TemperatureError,
+    Tocall,
 };
 pub use weather::{
-    AprsPositionlessWeatherReport, AprsWeather, BarometricPressure, Humidity, Luminosity,
+    AprsPositionlessWeatherReport, AprsWeather, BarometricPressure, Humidity, Luminosity, Snowfall,
     ThreeDigitWeatherValue, WeatherValueError, WindDirection,
 };
 
+pub mod dprs;
+
 mod build;
+mod coordinates;
 mod digipeater;
 mod error;
 mod item;
@@ -67,6 +70,7 @@ mod messenger;
 mod mic_e;
 mod packet;
 mod position;
+mod query;
 mod reports;
 mod smart_beaconing;
 mod station_list;

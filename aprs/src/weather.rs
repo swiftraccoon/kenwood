@@ -1,65 +1,66 @@
-//! APRS weather reports (APRS 1.0.1 ch. 12).
-//!
-//! Covers both standalone positionless weather frames (data type `_`)
-//! and weather data embedded in a position report when the symbol code
-//! is `_` (weather station).
+//! Weather, with a position and without one (APRS 1.2, chapter 12).
 
 use std::fmt;
+use std::str::FromStr;
 
+use checked_newtype::{checked_integer_traits, checked_value_traits, forward_formats};
 use thiserror::Error;
 
 use crate::error::{AprsError, AprsWireTextField};
-use crate::packet::AprsWeatherTimestamp;
-use crate::text::{WeatherComment, decode_wire_ascii};
+use crate::packet::{AprsWeatherTimestamp, CourseSpeed};
+use crate::text::{decode_wire_ascii, free_text, without_line_end};
 use crate::units::Fahrenheit;
 
-/// Errors produced while constructing typed APRS weather values.
+/// A measurement is out of its range.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum WeatherValueError {
-    /// Wind direction exceeded the APRS degree range.
+    /// A [`WindDirection`] is above 360 degrees.
     #[error("APRS wind direction must be 0..=360 degrees (got {value})")]
     WindDirectionOutOfRange {
-        /// Rejected direction in degrees.
+        /// The direction in degrees.
         value: u16,
     },
-    /// A three-digit weather measurement exceeded its wire field.
+    /// A [`ThreeDigitWeatherValue`] is above 999.
     #[error("APRS three-digit weather value must be 0..=999 (got {value})")]
     ThreeDigitValueOutOfRange {
-        /// Rejected measurement.
+        /// The measurement.
         value: u16,
     },
-    /// Humidity was outside the representable percentage range.
+    /// A [`Humidity`] is not 1 to 100 percent.
     #[error("APRS humidity must be 1..=100 percent (got {value})")]
     HumidityOutOfRange {
-        /// Rejected percentage.
+        /// The humidity in percent.
         value: u8,
     },
-    /// Barometric pressure exceeded its five-digit wire field.
+    /// A [`BarometricPressure`] is above 9,999.9 hPa.
     #[error("APRS barometric pressure must be 0..=99999 tenths of hPa (got {value})")]
     PressureOutOfRange {
-        /// Rejected pressure in tenths of hPa.
+        /// The pressure in tenths of a hectopascal.
         value: u32,
     },
-    /// Luminosity exceeded the combined `L`/`l` representation.
-    #[error("APRS luminosity must be 0..=1999 watts per square metre (got {value})")]
+    /// A [`Luminosity`] is above 1,999 W/m².
+    #[error("APRS luminosity must be 0..=1999 watts per square meter (got {value})")]
     LuminosityOutOfRange {
-        /// Rejected luminosity in watts per square metre.
+        /// The luminosity in watts per square meter.
         value: u16,
     },
+    /// A [`Snowfall`] is negative, above 999 inches or no number.
+    #[error("APRS snowfall must be 0 to 999 inches")]
+    SnowfallOutOfRange,
 }
 
-/// Wind direction in APRS's `000..=360` degree range.
+/// The direction of the wind, 0 to 360 degrees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WindDirection(u16);
 
 impl WindDirection {
-    /// Minimum representable direction.
+    /// The smallest direction.
     pub const MIN: u16 = 0;
-    /// Maximum representable direction.
+    /// The greatest direction.
     pub const MAX: u16 = 360;
 
-    /// Create a wind direction.
+    /// Make a direction of degrees.
     ///
     /// # Errors
     ///
@@ -78,21 +79,18 @@ impl WindDirection {
     }
 }
 
-/// A non-negative APRS weather measurement carried in three decimal bytes.
-///
-/// This representation is shared by wind speed, gust, and the three rainfall
-/// totals. Their units remain documented on the containing [`AprsWeather`]
-/// accessor while this type enforces the common `000..=999` wire invariant.
+/// The speed of the wind in mph, rain in hundredths of an inch, or the count of
+/// a rain gauge: 0 to 999.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ThreeDigitWeatherValue(u16);
 
 impl ThreeDigitWeatherValue {
-    /// Minimum representable value.
+    /// The smallest measurement.
     pub const MIN: u16 = 0;
-    /// Maximum representable value.
+    /// The greatest measurement.
     pub const MAX: u16 = 999;
 
-    /// Create a three-digit weather value.
+    /// Make a measurement.
     ///
     /// # Errors
     ///
@@ -104,31 +102,29 @@ impl ThreeDigitWeatherValue {
         Ok(Self(value))
     }
 
-    /// Return the measurement value.
+    /// Return the measurement.
     #[must_use]
     pub const fn value(self) -> u16 {
         self.0
     }
 }
 
-/// Relative humidity in the APRS range `1..=100` percent.
-///
-/// One hundred percent is encoded as `00` on air; zero percent has no distinct
-/// APRS representation and is rejected rather than being changed to one.
+/// The relative humidity, 1 to 100 percent. APRS cannot say 0 percent: the
+/// digits `00` mean 100.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Humidity(u8);
 
 impl Humidity {
-    /// Minimum representable humidity.
+    /// The smallest humidity.
     pub const MIN: u8 = 1;
-    /// Maximum representable humidity.
+    /// The greatest humidity.
     pub const MAX: u8 = 100;
 
-    /// Create a humidity percentage.
+    /// Make a humidity of percent.
     ///
     /// # Errors
     ///
-    /// Returns [`WeatherValueError::HumidityOutOfRange`] outside `1..=100`.
+    /// Returns [`WeatherValueError::HumidityOutOfRange`] for 0 and above 100.
     pub const fn new(value: u8) -> Result<Self, WeatherValueError> {
         if value < Self::MIN || value > Self::MAX {
             return Err(WeatherValueError::HumidityOutOfRange { value });
@@ -136,24 +132,25 @@ impl Humidity {
         Ok(Self(value))
     }
 
-    /// Return the humidity percentage.
+    /// Return the humidity in percent.
     #[must_use]
     pub const fn percent(self) -> u8 {
         self.0
     }
 }
 
-/// Barometric pressure in tenths of millibars/hPa (`00000..=99999`).
+/// The air pressure in tenths of a hectopascal (millibar): 10,132 is 1013.2
+/// hPa.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BarometricPressure(u32);
 
 impl BarometricPressure {
-    /// Minimum representable pressure.
+    /// The smallest pressure.
     pub const MIN: u32 = 0;
-    /// Maximum representable pressure.
+    /// The greatest pressure.
     pub const MAX: u32 = 99_999;
 
-    /// Create a barometric pressure.
+    /// Make a pressure of tenths of a hectopascal.
     ///
     /// # Errors
     ///
@@ -165,27 +162,24 @@ impl BarometricPressure {
         Ok(Self(value))
     }
 
-    /// Return pressure in tenths of hPa.
+    /// Return the pressure in tenths of a hectopascal.
     #[must_use]
     pub const fn tenths_hpa(self) -> u32 {
         self.0
     }
 }
 
-/// Luminosity in watts per square metre.
-///
-/// APRS uses `L000..L999` for values below 1000 and `l000..l999` for
-/// `1000..=1999`; the lowercase tag contributes the thousands offset.
+/// The luminosity in watts per square meter, 0 to 1,999.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Luminosity(u16);
 
 impl Luminosity {
-    /// Minimum representable luminosity.
+    /// The smallest luminosity.
     pub const MIN: u16 = 0;
-    /// Maximum representable luminosity across the `L` and `l` forms.
+    /// The greatest luminosity.
     pub const MAX: u16 = 1_999;
 
-    /// Create a luminosity measurement.
+    /// Make a luminosity of watts per square meter.
     ///
     /// # Errors
     ///
@@ -197,96 +191,159 @@ impl Luminosity {
         Ok(Self(value))
     }
 
-    /// Return luminosity in watts per square metre.
+    /// Return the luminosity in watts per square meter.
     #[must_use]
     pub const fn watts_per_square_meter(self) -> u16 {
         self.0
     }
 }
 
-macro_rules! impl_weather_integer_traits {
-    ($type:ident, $integer:ty, $accessor:ident) => {
-        impl TryFrom<$integer> for $type {
-            type Error = WeatherValueError;
-
-            fn try_from(value: $integer) -> Result<Self, Self::Error> {
-                Self::new(value)
-            }
-        }
-
-        impl From<$type> for $integer {
-            fn from(value: $type) -> Self {
-                value.$accessor()
-            }
-        }
-
-        impl fmt::Display for $type {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Display::fmt(&self.0, formatter)
-            }
-        }
-        impl fmt::Binary for $type {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Binary::fmt(&self.0, formatter)
-            }
-        }
-        impl fmt::Octal for $type {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Octal::fmt(&self.0, formatter)
-            }
-        }
-        impl fmt::LowerHex for $type {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::LowerHex::fmt(&self.0, formatter)
-            }
-        }
-        impl fmt::UpperHex for $type {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::UpperHex::fmt(&self.0, formatter)
-            }
-        }
-    };
+/// The snow of the last 24 hours in inches, 0 to 999.
+///
+/// A report has three characters for it. A number below 1 has two digits behind
+/// its point there, one below 10 has one, and others have none.
+///
+/// ```
+/// use aprs::Snowfall;
+///
+/// assert_eq!(Snowfall::new(0.254)?.to_string(), ".25");
+/// assert_eq!(Snowfall::new(1.5)?.to_string(), "1.5");
+/// assert_eq!(Snowfall::new(12.0)?.to_string(), "012");
+/// # Ok::<(), aprs::WeatherValueError>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Snowfall {
+    hundredths: u32,
 }
 
-impl_weather_integer_traits!(WindDirection, u16, degrees);
-impl_weather_integer_traits!(ThreeDigitWeatherValue, u16, value);
-impl_weather_integer_traits!(Humidity, u8, percent);
-impl_weather_integer_traits!(BarometricPressure, u32, tenths_hpa);
-impl_weather_integer_traits!(Luminosity, u16, watts_per_square_meter);
+impl Snowfall {
+    /// The smallest snowfall.
+    pub const MIN: f64 = 0.0;
+    /// The greatest snowfall.
+    pub const MAX: f64 = 999.0;
 
-/// An APRS weather report.
+    /// Make a snowfall of inches. It is rounded to what a report can say.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WeatherValueError::SnowfallOutOfRange`] for a negative number,
+    /// for one above 999 and for NaN.
+    pub fn new(inches: f64) -> Result<Self, WeatherValueError> {
+        if !(Self::MIN..=Self::MAX).contains(&inches) {
+            return Err(WeatherValueError::SnowfallOutOfRange);
+        }
+        let [hundredths, tenths] = [100.0, 10.0].map(|parts| (inches * parts).round());
+        let hundredths = if hundredths < 100.0 {
+            hundredths
+        } else if tenths < 100.0 {
+            tenths * 10.0
+        } else {
+            inches.round() * 100.0
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a whole number from 0 to 99,900"
+        )]
+        let hundredths = hundredths as u32;
+        Ok(Self { hundredths })
+    }
+
+    /// Return the snowfall in inches.
+    #[must_use]
+    pub fn inches(self) -> f64 {
+        f64::from(self.hundredths) / 100.0
+    }
+}
+
+/// The three characters of the snowfall in a report.
+impl fmt::Display for Snowfall {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inches = self.hundredths / 100;
+        match self.hundredths % 100 {
+            0 => write!(formatter, "{inches:03}"),
+            hundredths if inches == 0 => write!(formatter, ".{hundredths:02}"),
+            hundredths => write!(formatter, "{inches}.{}", hundredths / 10),
+        }
+    }
+}
+
+checked_value_traits!(Snowfall, f64, inches, WeatherValueError);
+checked_integer_traits!(WindDirection, u16, degrees, WeatherValueError);
+checked_integer_traits!(ThreeDigitWeatherValue, u16, value, WeatherValueError);
+checked_integer_traits!(Humidity, u8, percent, WeatherValueError);
+checked_integer_traits!(BarometricPressure, u32, tenths_hpa, WeatherValueError);
+checked_integer_traits!(Luminosity, u16, watts_per_square_meter, WeatherValueError);
+
+forward_formats!(WindDirection, degrees: Display);
+forward_formats!(ThreeDigitWeatherValue, value: Display);
+forward_formats!(Humidity, percent: Display);
+forward_formats!(BarometricPressure, tenths_hpa: Display);
+forward_formats!(Luminosity, watts_per_square_meter: Display);
+
+/// What a weather station measures. Every measurement can be missing.
 ///
-/// Weather data can be embedded in a position report or sent as a
-/// standalone positionless weather report (data type `_`). The TH-D75
-/// displays weather station data in the station list.
+/// In a packet it is a letter and a number, or dots or spaces in place of a
+/// number that is not known:
 ///
-/// All fields are optional; weather stations may report any subset.
+/// | Letter | Characters | Measurement |
+/// |---|---|---|
+/// | `c` | 3 | direction of the wind in degrees |
+/// | `s` | 3 | speed of the wind in mph |
+/// | `g` | 3 | gust in mph |
+/// | `t` | 3 | temperature in degrees Fahrenheit, `-05` if negative |
+/// | `r` | 3 | rain in the last hour, in hundredths of an inch |
+/// | `p` | 3 | rain in the last 24 hours |
+/// | `P` | 3 | rain since midnight |
+/// | `h` | 2 | humidity in percent, `00` for 100 |
+/// | `b` | 5 | pressure in tenths of a hectopascal |
+/// | `L` | 3 | luminosity in watts per square meter, up to 999 |
+/// | `l` | 3 | luminosity from 1,000 on, less 1,000 |
+/// | `s` | 3 | [snowfall](Snowfall) in inches |
+/// | `#` | 3 | count of the rain gauge, without a unit |
+///
+/// The first four come first, in this order. The others follow in any order. In
+/// a report with a position, `220/004` stands in the place of `c220s004`, also
+/// in mph. (Chapter 7 of APRS 1.2 names knots for this form.)
+///
+/// Reading ends at the first text that is none of these, or that says again
+/// what the report said before. The comment begins there. An `s` is the speed
+/// of the wind only in front of the temperature, and once.
+///
+/// ```
+/// use aprs::{
+///     AprsFrameHeader, AprsWeather, Fahrenheit, SymbolTable, WindDirection, standard_path,
+/// };
+/// use nmea_codec::Position;
+///
+/// let mut weather = AprsWeather::new();
+/// weather.set_wind_direction(Some(WindDirection::new(220)?));
+/// weather.set_temperature(Some(Fahrenheit::new(77)?));
+///
+/// let header = AprsFrameHeader::new("N0CALL".parse()?, "APZ001".parse()?, standard_path());
+/// let position = Position::new(49.058333, -72.029167)?;
+/// let packet = header.position_weather(position, SymbolTable::Primary, &weather);
+/// assert_eq!(packet.information(), b"!4903.50N/07201.75W_220/...g...t077");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AprsWeather {
-    /// Wind direction in degrees (0-360).
     wind_direction: Option<WindDirection>,
-    /// Wind speed in mph.
     wind_speed: Option<ThreeDigitWeatherValue>,
-    /// Wind gust in mph (peak in last 5 minutes).
     wind_gust: Option<ThreeDigitWeatherValue>,
-    /// Temperature in degrees Fahrenheit.
     temperature: Option<Fahrenheit>,
-    /// Rainfall in last hour (hundredths of an inch).
     rain_1h: Option<ThreeDigitWeatherValue>,
-    /// Rainfall in last 24 hours (hundredths of an inch).
     rain_24h: Option<ThreeDigitWeatherValue>,
-    /// Rainfall since midnight (hundredths of an inch).
     rain_since_midnight: Option<ThreeDigitWeatherValue>,
-    /// Humidity in percent (1-100). Raw APRS `00` is converted to 100.
     humidity: Option<Humidity>,
-    /// Barometric pressure in tenths of millibars/hPa.
     pressure: Option<BarometricPressure>,
-    /// Luminosity in watts per square metre.
     luminosity: Option<Luminosity>,
+    snowfall: Option<Snowfall>,
+    rain_counter: Option<ThreeDigitWeatherValue>,
 }
 
 impl AprsWeather {
-    /// Create an empty report with every measurement absent.
+    /// Make a report without measurements.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -300,474 +357,430 @@ impl AprsWeather {
             humidity: None,
             pressure: None,
             luminosity: None,
+            snowfall: None,
+            rain_counter: None,
         }
     }
 
-    /// Return wind direction in degrees.
+    /// Return the direction of the wind.
     #[must_use]
     pub const fn wind_direction(&self) -> Option<WindDirection> {
         self.wind_direction
     }
 
-    /// Set or clear wind direction.
+    /// Set the direction of the wind.
     pub const fn set_wind_direction(&mut self, value: Option<WindDirection>) {
         self.wind_direction = value;
     }
 
-    /// Return sustained one-minute wind speed in mph.
+    /// Return the speed of the wind in mph, the mean of a minute.
     #[must_use]
     pub const fn wind_speed(&self) -> Option<ThreeDigitWeatherValue> {
         self.wind_speed
     }
 
-    /// Set or clear sustained wind speed.
+    /// Set the speed of the wind in mph.
     pub const fn set_wind_speed(&mut self, value: Option<ThreeDigitWeatherValue>) {
         self.wind_speed = value;
     }
 
-    /// Return peak five-minute wind gust in mph.
+    /// Return the highest speed of the wind in the last five minutes, in mph.
     #[must_use]
     pub const fn wind_gust(&self) -> Option<ThreeDigitWeatherValue> {
         self.wind_gust
     }
 
-    /// Set or clear wind gust.
+    /// Set the highest speed of the wind in the last five minutes, in mph.
     pub const fn set_wind_gust(&mut self, value: Option<ThreeDigitWeatherValue>) {
         self.wind_gust = value;
     }
 
-    /// Return temperature in degrees Fahrenheit.
+    /// Return the temperature.
     #[must_use]
     pub const fn temperature(&self) -> Option<Fahrenheit> {
         self.temperature
     }
 
-    /// Set or clear temperature.
+    /// Set the temperature.
     pub const fn set_temperature(&mut self, value: Option<Fahrenheit>) {
         self.temperature = value;
     }
 
-    /// Return rainfall during the last hour in hundredths of an inch.
+    /// Return the rain in the last hour, in hundredths of an inch.
     #[must_use]
     pub const fn rain_1h(&self) -> Option<ThreeDigitWeatherValue> {
         self.rain_1h
     }
 
-    /// Set or clear last-hour rainfall.
+    /// Set the rain in the last hour, in hundredths of an inch.
     pub const fn set_rain_1h(&mut self, value: Option<ThreeDigitWeatherValue>) {
         self.rain_1h = value;
     }
 
-    /// Return rainfall during the last 24 hours in hundredths of an inch.
+    /// Return the rain in the last 24 hours, in hundredths of an inch.
     #[must_use]
     pub const fn rain_24h(&self) -> Option<ThreeDigitWeatherValue> {
         self.rain_24h
     }
 
-    /// Set or clear last-24-hour rainfall.
+    /// Set the rain in the last 24 hours, in hundredths of an inch.
     pub const fn set_rain_24h(&mut self, value: Option<ThreeDigitWeatherValue>) {
         self.rain_24h = value;
     }
 
-    /// Return rainfall since midnight in hundredths of an inch.
+    /// Return the rain since midnight, in hundredths of an inch.
     #[must_use]
     pub const fn rain_since_midnight(&self) -> Option<ThreeDigitWeatherValue> {
         self.rain_since_midnight
     }
 
-    /// Set or clear rainfall since midnight.
+    /// Set the rain since midnight, in hundredths of an inch.
     pub const fn set_rain_since_midnight(&mut self, value: Option<ThreeDigitWeatherValue>) {
         self.rain_since_midnight = value;
     }
 
-    /// Return relative humidity.
+    /// Return the humidity.
     #[must_use]
     pub const fn humidity(&self) -> Option<Humidity> {
         self.humidity
     }
 
-    /// Set or clear humidity.
+    /// Set the humidity.
     pub const fn set_humidity(&mut self, value: Option<Humidity>) {
         self.humidity = value;
     }
 
-    /// Return barometric pressure in tenths of hPa.
+    /// Return the air pressure.
     #[must_use]
     pub const fn pressure(&self) -> Option<BarometricPressure> {
         self.pressure
     }
 
-    /// Set or clear barometric pressure.
+    /// Set the air pressure.
     pub const fn set_pressure(&mut self, value: Option<BarometricPressure>) {
         self.pressure = value;
     }
 
-    /// Return luminosity in watts per square metre.
+    /// Return the luminosity.
     #[must_use]
     pub const fn luminosity(&self) -> Option<Luminosity> {
         self.luminosity
     }
 
-    /// Set or clear luminosity.
+    /// Set the luminosity.
     pub const fn set_luminosity(&mut self, value: Option<Luminosity>) {
         self.luminosity = value;
     }
+
+    /// Return the snow of the last 24 hours.
+    #[must_use]
+    pub const fn snowfall(&self) -> Option<Snowfall> {
+        self.snowfall
+    }
+
+    /// Set the snow of the last 24 hours.
+    pub const fn set_snowfall(&mut self, value: Option<Snowfall>) {
+        self.snowfall = value;
+    }
+
+    /// Return the count of the rain gauge. APRS does not say how much rain a
+    /// step is.
+    #[must_use]
+    pub const fn rain_counter(&self) -> Option<ThreeDigitWeatherValue> {
+        self.rain_counter
+    }
+
+    /// Set the count of the rain gauge.
+    pub const fn set_rain_counter(&mut self, value: Option<ThreeDigitWeatherValue>) {
+        self.rain_counter = value;
+    }
 }
 
-/// A standalone APRS positionless-weather report (data type `_`).
+/// A received weather report without a position, but with the time of the
+/// measurement. The station sends its position in another packet.
 ///
-/// Unlike weather embedded in a position report, this wire form always
-/// carries an eight-byte [`AprsWeatherTimestamp`]. The wrapper preserves
-/// that mandatory timestamp and any trailing station comment instead of
-/// reducing the frame to measurements alone.
+/// To send one, use a [`WeatherReport`](crate::WeatherReport).
+///
+/// ```
+/// use aprs::AprsPositionlessWeatherReport;
+///
+/// let report = AprsPositionlessWeatherReport::from_bytes(b"_10090556c220s004g005t077h50")?;
+/// assert_eq!(report.timestamp().to_string(), "10090556");
+/// assert_eq!(report.weather().humidity().map(|humidity| humidity.percent()), Some(50));
+/// # Ok::<(), aprs::AprsError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AprsPositionlessWeatherReport {
-    /// Required month/day/hour/minute UTC timestamp.
     timestamp: AprsWeatherTimestamp,
-    /// Decoded weather measurements.
     weather: AprsWeather,
-    comment: WeatherComment,
+    comment: String,
 }
 
 impl AprsPositionlessWeatherReport {
-    /// Return the required UTC month/day/hour/minute timestamp.
+    /// Read the information of a weather report without a position: `_`, the time
+    /// `MMDDHHMM`, the [measurements](AprsWeather) and a comment.
+    ///
+    /// APRS asks for the first four measurements. A report without them is read
+    /// too.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AprsError::InvalidFormat`] without the `_` and for a report that
+    /// ends within the time, and [`AprsError::InvalidTimestamp`] or
+    /// [`AprsError::InvalidTextByte`] for the time.
+    pub fn from_bytes(info: &[u8]) -> Result<Self, AprsError> {
+        let (timestamp, text) = without_line_end(info)
+            .strip_prefix(b"_")
+            .and_then(|body| body.split_first_chunk::<8>())
+            .ok_or(AprsError::InvalidFormat)?;
+        let timestamp = decode_wire_ascii(AprsWireTextField::WeatherTimestamp, timestamp)?;
+        let timestamp = timestamp.parse()?;
+        let mut weather = AprsWeather::new();
+        let comment = weather.read_measurements(text, false);
+        Ok(Self {
+            timestamp,
+            weather,
+            comment: free_text(comment),
+        })
+    }
+
+    /// Return the time of the measurement.
     #[must_use]
     pub const fn timestamp(&self) -> AprsWeatherTimestamp {
         self.timestamp
     }
 
-    /// Return the decoded weather measurements.
+    /// Return the measurements.
     #[must_use]
     pub const fn weather(&self) -> &AprsWeather {
         &self.weather
     }
 
-    /// Create a report without a trailing station comment.
-    #[must_use]
-    pub fn new(timestamp: AprsWeatherTimestamp, weather: AprsWeather) -> Self {
-        Self {
-            timestamp,
-            weather,
-            comment: WeatherComment::default(),
-        }
-    }
-
-    /// Create a report with an exact validated trailing station comment.
-    #[must_use]
-    pub const fn with_comment(
-        timestamp: AprsWeatherTimestamp,
-        weather: AprsWeather,
-        comment: WeatherComment,
-    ) -> Self {
-        Self {
-            timestamp,
-            weather,
-            comment,
-        }
-    }
-
-    /// Return the trailing station comment or type suffix.
+    /// Return the comment, often the kind of the station, or an empty text if
+    /// there is none.
     #[must_use]
     pub fn comment(&self) -> &str {
-        self.comment.as_str()
-    }
-
-    /// Return the typed trailing comment.
-    #[must_use]
-    pub const fn comment_value(&self) -> &WeatherComment {
         &self.comment
     }
 }
 
+/// What the number behind a letter is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Measurement {
+    WindDirection,
+    WindSpeed,
+    WindGust,
+    Temperature,
+    Rain1h,
+    Rain24h,
+    RainSinceMidnight,
+    Humidity,
+    Pressure,
+    Luminosity,
+    Snowfall,
+    RainCounter,
+}
+
 impl AprsWeather {
-    /// Try to extract weather data embedded in a position report's comment.
+    /// Read the weather in a position report. `wind` is that of a compressed
+    /// position, and `comment` the text behind the position.
     ///
-    /// Per APRS 1.0.1 §12.1, a "complete weather report" is a position report
-    /// with symbol code `_` (weather station) whose comment begins with the
-    /// CSE/SPD extension format `DDD/SSS` encoding wind direction and speed,
-    /// followed by the remaining weather fields (`gGGG tTTT rRRR …`) in the
-    /// standard order.
-    ///
-    /// Returns `Ok(None)` if the symbol is not `_` or the comment does not start
-    /// with a `DDD/SSS` extension. Once a weather-shaped extension is recognized,
-    /// malformed, out-of-range, duplicate, or reordered fields are rejected.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AprsError::InvalidFormat`] when a recognized weather extension
-    /// violates its fixed-width field grammar or ordering.
-    pub fn from_position_comment(
-        symbol_code: char,
-        comment: &str,
-    ) -> Result<Option<Self>, AprsError> {
-        if symbol_code != '_' {
-            return Ok(None);
+    /// Returns `None` if there is no measurement.
+    pub(crate) fn from_position_report(wind: Option<CourseSpeed>, comment: &str) -> Option<Self> {
+        let mut weather = Self::new();
+        if let Some(wind) = wind {
+            weather.set_compressed_wind(wind);
         }
-        let bytes = comment.as_bytes();
-        let Some(header) = bytes.get(..7) else {
-            return Ok(None);
-        };
-        if header.get(3) != Some(&b'/') {
-            return Ok(None);
-        }
-        let dir_bytes = header.get(..3).ok_or(AprsError::InvalidFormat)?;
-        let speed_bytes = header.get(4..7).ok_or(AprsError::InvalidFormat)?;
-        if !is_unsigned_or_placeholder(dir_bytes) || !is_unsigned_or_placeholder(speed_bytes) {
-            return Ok(None);
-        }
-
-        let wind_direction = parse_unsigned_field(dir_bytes)?
-            .map(|value| {
-                let value = u16::try_from(value).map_err(|_| AprsError::InvalidFormat)?;
-                WindDirection::new(value).map_err(|_| AprsError::InvalidFormat)
-            })
-            .transpose()?;
-        let wind_speed = parse_unsigned_field(speed_bytes)?
-            .map(|value| {
-                let value = u16::try_from(value).map_err(|_| AprsError::InvalidFormat)?;
-                ThreeDigitWeatherValue::new(value).map_err(|_| AprsError::InvalidFormat)
-            })
-            .transpose()?;
-        let tail = bytes.get(7..).ok_or(AprsError::InvalidFormat)?;
-        let (mut weather, _) = parse_weather_fields(tail)?;
-        weather.set_wind_direction(wind_direction);
-        weather.set_wind_speed(wind_speed);
-        Ok(Some(weather))
+        let behind_wind = weather.read_wind(comment.as_bytes());
+        let has_wind = wind.is_some() || behind_wind.is_some();
+        let text = behind_wind.unwrap_or(comment.as_bytes());
+        let rest = weather.read_measurements(text, has_wind);
+        (has_wind || rest.len() < text.len()).then_some(weather)
     }
-}
 
-impl AprsPositionlessWeatherReport {
-    /// Parse a positionless APRS weather report (`_MMDDHHMMdata`).
-    ///
-    /// Weather data uses single-letter field tags followed by fixed-width
-    /// numeric values. Common fields:
-    /// - `c` = wind direction (3 digits, degrees)
-    /// - `s` = wind speed (3 digits, mph)
-    /// - `g` = gust (3 digits, mph)
-    /// - `t` = temperature (3 digits, Fahrenheit, may be negative)
-    /// - `r` = rain last hour (3 digits, hundredths of inch)
-    /// - `p` = rain last 24h (3 digits, hundredths of inch)
-    /// - `P` = rain since midnight (3 digits, hundredths of inch)
-    /// - `h` = humidity (2 digits, 00=100%)
-    /// - `b` = barometric pressure (5 digits, tenths of mbar)
-    /// - `L`/`l` = luminosity below/above 1000 watts per square metre
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AprsError::InvalidFormat`] for an invalid prefix, missing
-    /// mandatory `c`/`s`/`g`/`t` tag, malformed fixed-width value, out-of-range
-    /// measurement, or duplicate/reordered tag.
-    pub fn from_bytes(info: &[u8]) -> Result<Self, AprsError> {
-        if info.first() != Some(&b'_') {
-            return Err(AprsError::InvalidFormat);
+    /// Read `220/004` at the start of `text`, the direction and speed of the
+    /// wind. Returns the text behind it.
+    fn read_wind<'text>(&mut self, text: &'text [u8]) -> Option<&'text [u8]> {
+        let (direction, text) = number_field(text, 3, WindDirection::new)?;
+        let (speed, text) = number_field(text.strip_prefix(b"/")?, 3, ThreeDigitWeatherValue::new)?;
+        self.wind_direction = direction;
+        self.wind_speed = speed;
+        Some(text)
+    }
+
+    /// Take the wind that a compressed position has in the place of the course
+    /// and speed, in knots like these (APRS 1.2, chapter 9).
+    fn set_compressed_wind(&mut self, wind: CourseSpeed) {
+        self.wind_direction = WindDirection::new(wind.course().as_degrees()).ok();
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a whole number from 0 to 1,172"
+        )]
+        let speed = wind.speed().as_mph().round() as u16;
+        self.wind_speed = ThreeDigitWeatherValue::new(speed).ok();
+    }
+
+    /// Read the measurements at the start of `text` up to the first text that is
+    /// none, as the documentation of the type says. `has_wind` is whether the
+    /// report has the wind in front of `text`. Returns the text that is left.
+    fn read_measurements<'text>(&mut self, mut text: &'text [u8], has_wind: bool) -> &'text [u8] {
+        let mut given = Vec::new();
+        if has_wind {
+            given.extend([Measurement::WindDirection, Measurement::WindSpeed]);
         }
-        let timestamp_bytes = info.get(1..9).ok_or(AprsError::InvalidFormat)?;
-        let timestamp_wire =
-            decode_wire_ascii(AprsWireTextField::WeatherTimestamp, timestamp_bytes)?;
-        let timestamp = AprsWeatherTimestamp::from_wire(timestamp_wire)?;
-        let data = info.get(9..).ok_or(AprsError::InvalidFormat)?;
-        for (offset, required_tag) in [(0, b'c'), (4, b's'), (8, b'g'), (12, b't')] {
-            if data.get(offset) != Some(&required_tag) {
-                return Err(AprsError::InvalidFormat);
+        while let Some((&letter, number)) = text.split_first() {
+            let measurement = match letter {
+                b'c' => Measurement::WindDirection,
+                b's' if given.contains(&Measurement::WindSpeed)
+                    || given.contains(&Measurement::Temperature) =>
+                {
+                    Measurement::Snowfall
+                }
+                b's' => Measurement::WindSpeed,
+                b'g' => Measurement::WindGust,
+                b't' => Measurement::Temperature,
+                b'r' => Measurement::Rain1h,
+                b'p' => Measurement::Rain24h,
+                b'P' => Measurement::RainSinceMidnight,
+                b'h' => Measurement::Humidity,
+                b'b' => Measurement::Pressure,
+                b'L' | b'l' => Measurement::Luminosity,
+                b'#' => Measurement::RainCounter,
+                _ => break,
+            };
+            if given.contains(&measurement) {
+                break;
+            }
+            let Some(rest) = self.read_number(measurement, letter, number) else {
+                break;
+            };
+            given.push(measurement);
+            text = rest;
+        }
+        text
+    }
+
+    /// Read the number of a measurement at the start of `text`. Returns the text
+    /// behind it, or `None` if there is no such number.
+    fn read_number<'text>(
+        &mut self,
+        measurement: Measurement,
+        letter: u8,
+        text: &'text [u8],
+    ) -> Option<&'text [u8]> {
+        let rest;
+        match measurement {
+            Measurement::WindDirection => {
+                (self.wind_direction, rest) = number_field(text, 3, WindDirection::new)?;
+            }
+            Measurement::WindSpeed => {
+                (self.wind_speed, rest) = number_field(text, 3, ThreeDigitWeatherValue::new)?;
+            }
+            Measurement::WindGust => {
+                (self.wind_gust, rest) = number_field(text, 3, ThreeDigitWeatherValue::new)?;
+            }
+            Measurement::Temperature => {
+                (self.temperature, rest) = match text.strip_prefix(b"-") {
+                    Some(text) => number_field(text, 2, |degrees: i16| Fahrenheit::new(-degrees))?,
+                    None => number_field(text, 3, Fahrenheit::new)?,
+                };
+            }
+            Measurement::Rain1h => {
+                (self.rain_1h, rest) = number_field(text, 3, ThreeDigitWeatherValue::new)?;
+            }
+            Measurement::Rain24h => {
+                (self.rain_24h, rest) = number_field(text, 3, ThreeDigitWeatherValue::new)?;
+            }
+            Measurement::RainSinceMidnight => {
+                (self.rain_since_midnight, rest) =
+                    number_field(text, 3, ThreeDigitWeatherValue::new)?;
+            }
+            Measurement::Humidity => {
+                // Two digits hold 100 percent as `00`. A station that sends
+                // `100` cannot mean 10 percent.
+                (self.humidity, rest) = match text.strip_prefix(b"100") {
+                    Some(rest) => (Humidity::new(100).ok(), rest),
+                    None => number_field(text, 2, |percent| {
+                        Humidity::new(if percent == 0 { 100 } else { percent })
+                    })?,
+                };
+            }
+            Measurement::Pressure => {
+                (self.pressure, rest) = number_field(text, 5, BarometricPressure::new)?;
+            }
+            Measurement::Luminosity => {
+                let base = if letter == b'l' { 1_000 } else { 0 };
+                (self.luminosity, rest) =
+                    number_field(text, 3, |watts: u16| Luminosity::new(base + watts))?;
+            }
+            Measurement::Snowfall => (self.snowfall, rest) = snowfall_field(text)?,
+            Measurement::RainCounter => {
+                (self.rain_counter, rest) = number_field(text, 3, ThreeDigitWeatherValue::new)?;
             }
         }
-        let (weather, consumed) = parse_weather_fields(data)?;
-        let comment_bytes = data.get(consumed..).ok_or(AprsError::InvalidFormat)?;
-        let comment = decode_wire_ascii(AprsWireTextField::WeatherComment, comment_bytes)?;
-        let comment = WeatherComment::new(comment).map_err(|_| AprsError::InvalidFormat)?;
-        Ok(Self::with_comment(timestamp, weather, comment))
+        Some(rest)
     }
 }
 
-/// Parse APRS weather data fields from a byte slice.
+/// Read a number of `width` digits at the start of `text`, and make a
+/// measurement of it. Returns the measurement and the text behind it, or `None`
+/// if something else stands there.
 ///
-/// Weather fields are a contiguous sequence of `<tag><value>` pairs. APRS
-/// permits later parameters in differing orders, but this crate deliberately
-/// implements a strict canonical profile: wind direction, wind speed, gust,
-/// temperature, rain 1h, rain 24h, rain since midnight, humidity, pressure,
-/// then luminosity. The public positionless parser additionally requires the
-/// first four tags, as APRS 1.0.1 §12 mandates; all dots or all spaces encode
-/// a required field whose measurement is absent.
-///
-/// The parser walks the buffer from the start, consumes known tag/value pairs,
-/// and advances. It stops on the first unknown tag, leaving the suffix as a
-/// comment. A *known* tag is never reclassified as comment text: truncated or
-/// malformed values are errors. Tags must be strictly increasing in the order
-/// above, which also rejects duplicates.
-///
-/// Callers outside this crate use
-/// [`AprsPositionlessWeatherReport::from_bytes`] (which validates the leading
-/// `_` + 8-byte timestamp and then delegates here) to avoid mistaking
-/// non-weather bytes for weather data.
-fn parse_weather_fields(data: &[u8]) -> Result<(AprsWeather, usize), AprsError> {
-    let mut wx = AprsWeather::default();
-    let mut i = 0;
-    let mut last_order = None;
-    while let Some(&tag) = data.get(i) {
-        let (width, order) = match tag {
-            b'c' => (3, 0),
-            b's' => (3, 1),
-            b'g' => (3, 2),
-            b't' => (3, 3),
-            b'r' => (3, 4),
-            b'p' => (3, 5),
-            b'P' => (3, 6),
-            b'h' => (2, 7),
-            b'b' => (5, 8),
-            b'L' | b'l' => (3, 9),
-            // Unknown byte: assume start of comment / type suffix.
-            _ => break,
-        };
-        if last_order.is_some_and(|previous| order <= previous) {
-            return Err(AprsError::InvalidFormat);
-        }
-        let val_bytes = data
-            .get(i + 1..i + 1 + width)
-            .ok_or(AprsError::InvalidFormat)?;
-        match tag {
-            b'c' => {
-                let value = parse_unsigned_field(val_bytes)?
-                    .map(|value| {
-                        let value = u16::try_from(value).map_err(|_| AprsError::InvalidFormat)?;
-                        WindDirection::new(value).map_err(|_| AprsError::InvalidFormat)
-                    })
-                    .transpose()?;
-                wx.set_wind_direction(value);
-            }
-            b's' => {
-                wx.set_wind_speed(parse_three_digit_field(val_bytes)?);
-            }
-            b'g' => {
-                wx.set_wind_gust(parse_three_digit_field(val_bytes)?);
-            }
-            b't' => {
-                wx.set_temperature(parse_temperature_field(val_bytes)?);
-            }
-            b'r' => {
-                wx.set_rain_1h(parse_three_digit_field(val_bytes)?);
-            }
-            b'p' => {
-                wx.set_rain_24h(parse_three_digit_field(val_bytes)?);
-            }
-            b'P' => {
-                wx.set_rain_since_midnight(parse_three_digit_field(val_bytes)?);
-            }
-            b'h' => {
-                let value = parse_unsigned_field(val_bytes)?
-                    .map(|value| {
-                        let raw = u8::try_from(value).map_err(|_| AprsError::InvalidFormat)?;
-                        let percent = if raw == 0 { 100 } else { raw };
-                        Humidity::new(percent).map_err(|_| AprsError::InvalidFormat)
-                    })
-                    .transpose()?;
-                wx.set_humidity(value);
-            }
-            b'b' => {
-                let value = parse_unsigned_field(val_bytes)?
-                    .map(|value| {
-                        BarometricPressure::new(value).map_err(|_| AprsError::InvalidFormat)
-                    })
-                    .transpose()?;
-                wx.set_pressure(value);
-            }
-            b'L' | b'l' => {
-                let value = parse_unsigned_field(val_bytes)?
-                    .map(|value| {
-                        let raw = u16::try_from(value).map_err(|_| AprsError::InvalidFormat)?;
-                        let watts = if tag == b'l' {
-                            raw.checked_add(1_000).ok_or(AprsError::InvalidFormat)?
-                        } else {
-                            raw
-                        };
-                        Luminosity::new(watts).map_err(|_| AprsError::InvalidFormat)
-                    })
-                    .transpose()?;
-                wx.set_luminosity(value);
-            }
-            _ => unreachable!("weather tag was classified above"),
-        }
-        last_order = Some(order);
-        i += 1 + width;
+/// The measurement is `None` for dots or spaces, and for a number that is out
+/// of its range.
+fn number_field<N: FromStr, M, E>(
+    text: &[u8],
+    width: usize,
+    measurement: impl FnOnce(N) -> Result<M, E>,
+) -> Option<(Option<M>, &[u8])> {
+    let (field, rest) = text.split_at_checked(width)?;
+    if is_unknown(field) {
+        return Some((None, rest));
     }
-    Ok((wx, i))
+    if !field.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let number = str::from_utf8(field).ok()?.parse().ok()?;
+    Some((measurement(number).ok(), rest))
 }
 
-/// Whether a field has a valid unsigned or no-data lexical shape.
-fn is_unsigned_or_placeholder(bytes: &[u8]) -> bool {
-    bytes.iter().all(u8::is_ascii_digit)
-        || bytes.iter().all(|byte| *byte == b'.')
-        || bytes.iter().all(|byte| *byte == b' ')
-}
-
-/// Parse an exact-width unsigned decimal field or an all-dot/all-space
-/// no-data placeholder.
-fn parse_unsigned_field(bytes: &[u8]) -> Result<Option<u32>, AprsError> {
-    if bytes.iter().all(|byte| *byte == b'.') || bytes.iter().all(|byte| *byte == b' ') {
-        return Ok(None);
+/// Read a snowfall as [`number_field`] reads other numbers. One of the three
+/// characters can be a point.
+fn snowfall_field(text: &[u8]) -> Option<(Option<Snowfall>, &[u8])> {
+    let (field, rest) = text.split_at_checked(3)?;
+    if is_unknown(field) {
+        return Some((None, rest));
     }
-    if !bytes.iter().all(u8::is_ascii_digit) {
-        return Err(AprsError::InvalidFormat);
-    }
-    let mut value = 0u32;
-    for byte in bytes {
-        value = value
-            .checked_mul(10)
-            .and_then(|current| current.checked_add(u32::from(*byte - b'0')))
-            .ok_or(AprsError::InvalidFormat)?;
-    }
-    Ok(Some(value))
-}
-
-fn parse_three_digit_field(bytes: &[u8]) -> Result<Option<ThreeDigitWeatherValue>, AprsError> {
-    parse_unsigned_field(bytes)?
-        .map(|value| {
-            let value = u16::try_from(value).map_err(|_| AprsError::InvalidFormat)?;
-            ThreeDigitWeatherValue::new(value).map_err(|_| AprsError::InvalidFormat)
-        })
-        .transpose()
-}
-
-fn parse_temperature_field(bytes: &[u8]) -> Result<Option<Fahrenheit>, AprsError> {
-    if bytes.iter().all(|byte| *byte == b'.') || bytes.iter().all(|byte| *byte == b' ') {
-        return Ok(None);
-    }
-    if bytes.len() != 3 {
-        return Err(AprsError::InvalidFormat);
-    }
-    let value = if bytes.iter().all(u8::is_ascii_digit) {
-        let raw = parse_unsigned_field(bytes)?.ok_or(AprsError::InvalidFormat)?;
-        i16::try_from(raw).map_err(|_| AprsError::InvalidFormat)?
-    } else if bytes.first() == Some(&b'-')
-        && bytes
-            .get(1..)
-            .is_some_and(|digits| digits.iter().all(u8::is_ascii_digit))
+    if !field
+        .iter()
+        .all(|byte| byte.is_ascii_digit() || *byte == b'.')
     {
-        let magnitude = parse_unsigned_field(bytes.get(1..).ok_or(AprsError::InvalidFormat)?)?
-            .ok_or(AprsError::InvalidFormat)?;
-        if magnitude == 0 {
-            return Err(AprsError::InvalidFormat);
-        }
-        -i16::try_from(magnitude).map_err(|_| AprsError::InvalidFormat)?
-    } else {
-        return Err(AprsError::InvalidFormat);
-    };
-    Fahrenheit::new(value)
-        .map(Some)
-        .map_err(|_| AprsError::InvalidFormat)
+        return None;
+    }
+    let inches = str::from_utf8(field).ok()?.parse().ok()?;
+    Some((Snowfall::new(inches).ok(), rest))
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+/// Whether a field says that the measurement is not known: all dots or all
+/// spaces.
+fn is_unknown(field: &[u8]) -> bool {
+    field.iter().all(|&byte| byte == b'.') || field.iter().all(|&byte| byte == b' ')
+}
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use ax25_codec::DigipeaterPath;
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    use super::*;
+    use crate::reports::{AprsFrameHeader, WeatherReport};
+    use crate::text::WeatherComment;
+    use crate::units::{Course, Speed};
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
     #[test]
-    fn typed_weather_values_enforce_wire_ranges() -> TestResult {
+    fn weather_values_have_the_ranges_of_their_fields() -> TestResult {
         assert_eq!(WindDirection::new(360)?.degrees(), 360);
         assert!(matches!(
             WindDirection::new(361),
@@ -816,7 +829,40 @@ mod tests {
     }
 
     #[test]
-    fn empty_weather_default_is_valid_and_absent() {
+    fn a_snowfall_is_rounded_to_three_characters() -> TestResult {
+        for (inches, rounded, text) in [
+            (0.0, 0.0, "000"),
+            (0.004, 0.0, "000"),
+            (0.254, 0.25, ".25"),
+            (0.5, 0.5, ".50"),
+            (0.994, 0.99, ".99"),
+            (0.996, 1.0, "001"),
+            (1.0, 1.0, "001"),
+            (1.26, 1.3, "1.3"),
+            (9.94, 9.9, "9.9"),
+            (9.96, 10.0, "010"),
+            (12.4, 12.0, "012"),
+            (999.0, 999.0, "999"),
+        ] {
+            let snowfall = Snowfall::new(inches)?;
+            assert!(
+                (snowfall.inches() - rounded).abs() < 1e-9,
+                "{inches}: {snowfall:?}"
+            );
+            assert_eq!(snowfall.to_string(), text, "{inches}");
+        }
+        for inches in [-0.1, 999.1, f64::INFINITY, f64::NAN] {
+            assert_eq!(
+                Snowfall::new(inches),
+                Err(WeatherValueError::SnowfallOutOfRange),
+                "{inches}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_weather_has_no_measurement() {
         let weather = AprsWeather::default();
         assert_eq!(weather, AprsWeather::new());
         assert_eq!(weather.wind_direction(), None);
@@ -829,251 +875,264 @@ mod tests {
         assert_eq!(weather.humidity(), None);
         assert_eq!(weather.pressure(), None);
         assert_eq!(weather.luminosity(), None);
+        assert_eq!(weather.snowfall(), None);
+        assert_eq!(weather.rain_counter(), None);
     }
 
-    #[test]
-    fn parse_weather_positionless_full_preserves_every_field() -> TestResult {
-        let report = AprsPositionlessWeatherReport::from_bytes(
-            b"_01011234c180s005g010t075r001p010P020h55b10135L875Dvs",
-        )?;
-        assert_eq!(report.timestamp().to_wire_string(), "01011234");
-        assert_eq!(
-            report
-                .weather()
-                .wind_direction()
-                .map(WindDirection::degrees),
-            Some(180)
+    /// The measurements as a report to send has them, in the order of the table.
+    fn in_order(weather: &AprsWeather) -> TestResult<String> {
+        let header = AprsFrameHeader::new(
+            "N0CALL".parse()?,
+            "APZ001".parse()?,
+            DigipeaterPath::empty(),
         );
-        assert_eq!(
-            report
-                .weather
-                .wind_speed()
-                .map(ThreeDigitWeatherValue::value),
-            Some(5)
-        );
-        assert_eq!(
-            report
-                .weather
-                .wind_gust()
-                .map(ThreeDigitWeatherValue::value),
-            Some(10)
-        );
-        assert_eq!(report.weather.temperature().map(Fahrenheit::get), Some(75));
-        assert_eq!(
-            report.weather.rain_1h().map(ThreeDigitWeatherValue::value),
-            Some(1)
-        );
-        assert_eq!(
-            report.weather.rain_24h().map(ThreeDigitWeatherValue::value),
-            Some(10)
-        );
-        assert_eq!(
-            report
-                .weather
-                .rain_since_midnight()
-                .map(ThreeDigitWeatherValue::value),
-            Some(20)
-        );
-        assert_eq!(report.weather.humidity().map(Humidity::percent), Some(55));
-        assert_eq!(
-            report
-                .weather
-                .pressure()
-                .map(BarometricPressure::tenths_hpa),
-            Some(10_135)
-        );
-        assert_eq!(
-            report
-                .weather
-                .luminosity()
-                .map(Luminosity::watts_per_square_meter),
-            Some(875)
-        );
-        assert_eq!(report.comment(), "Dvs");
-        Ok(())
+        let packet = header.weather(&WeatherReport {
+            timestamp: "01011234".parse()?,
+            weather: weather.clone(),
+            comment: WeatherComment::default(),
+        });
+        let report = str::from_utf8(packet.information())?;
+        Ok(report
+            .strip_prefix("_01011234")
+            .ok_or("no weather report")?
+            .to_owned())
     }
 
-    #[test]
-    fn parse_weather_lowercase_luminosity_adds_thousands_offset() -> TestResult {
-        let report = AprsPositionlessWeatherReport::from_bytes(b"_01011234c...s...g...t...l234")?;
-        assert_eq!(
-            report
-                .weather
-                .luminosity()
-                .map(Luminosity::watts_per_square_meter),
-            Some(1_234)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn parse_weather_missing_fields_and_humidity_100() -> TestResult {
-        let report = AprsPositionlessWeatherReport::from_bytes(b"_01011234c...s   g...t072h00")?;
-        assert_eq!(report.weather.wind_direction(), None);
-        assert_eq!(report.weather.wind_speed(), None);
-        assert_eq!(report.weather.temperature().map(Fahrenheit::get), Some(72));
-        assert_eq!(report.weather.humidity().map(Humidity::percent), Some(100));
-        Ok(())
-    }
-
-    #[test]
-    fn parse_weather_stops_only_on_unknown_comment_tag() -> TestResult {
-        let report = AprsPositionlessWeatherReport::from_bytes(b"_01011234c...s...g...t072Jim")?;
-        assert_eq!(report.weather.temperature().map(Fahrenheit::get), Some(72));
-        assert_eq!(report.comment(), "Jim");
-        Ok(())
-    }
-
-    #[test]
-    fn parse_weather_fields_allow_ordered_gaps() -> TestResult {
-        let (weather, consumed) = parse_weather_fields(b"t072h50")?;
-        assert_eq!(weather.temperature().map(Fahrenheit::get), Some(72));
-        assert_eq!(weather.wind_direction(), None);
-        assert_eq!(weather.humidity().map(Humidity::percent), Some(50));
-        assert_eq!(consumed, 7);
-        Ok(())
-    }
-
-    #[test]
-    fn parse_weather_rejects_malformed_known_tags() {
-        for info in [
-            b"_01011234c-12s...g...t...".as_slice(),
-            b"_01011234c12".as_slice(),
-            b"_01011234c. .s...g...t...".as_slice(),
-            b"_01011234c...s12".as_slice(),
-            b"_01011234c...s1x2g...t...".as_slice(),
-            b"_01011234c...s...g12".as_slice(),
-            b"_01011234c...s...g1x2t...".as_slice(),
-            b"_01011234c...s...g...t12".as_slice(),
-            b"_01011234c...s...g...t+72".as_slice(),
-            b"_01011234c...s...g...t-00".as_slice(),
-            b"_01011234c...s...g...t...r12".as_slice(),
-            b"_01011234c...s...g...t...p12".as_slice(),
-            b"_01011234c...s...g...t...P12".as_slice(),
-            b"_01011234c...s...g...t...h1".as_slice(),
-            b"_01011234c...s...g...t...b1234".as_slice(),
-            b"_01011234c...s...g...t...L12".as_slice(),
-            b"_01011234c...s...g...t...l12".as_slice(),
-            b"_01011234c...s...g...t...r1x2".as_slice(),
-            b"_01011234c...s...g...t...p1x2".as_slice(),
-            b"_01011234c...s...g...t...P1x2".as_slice(),
-            b"_01011234c...s...g...t...h-1".as_slice(),
-            b"_01011234c...s...g...t...b10x35".as_slice(),
-            b"_01011234c...s...g...t...L8x5".as_slice(),
-            b"_01011234c...s...g...t...l8x5".as_slice(),
-            b"_01011234c...s...g...t072canada".as_slice(),
-        ] {
-            assert!(
-                matches!(
-                    AprsPositionlessWeatherReport::from_bytes(info),
-                    Err(AprsError::InvalidFormat)
-                ),
-                "malformed known field accepted: {info:?}",
-            );
-        }
-    }
-
-    #[test]
-    fn parse_weather_rejects_duplicate_and_reordered_tags() {
-        for info in [
-            b"_01011234c180s...g...t...c090".as_slice(),
-            b"_01011234c...s...g...t...L500l200".as_slice(),
-            b"_01011234c...s...g...t...g005".as_slice(),
-            b"_01011234c...s...g...t...b10135h55".as_slice(),
-        ] {
-            assert!(
-                matches!(
-                    AprsPositionlessWeatherReport::from_bytes(info),
-                    Err(AprsError::InvalidFormat)
-                ),
-                "duplicate/reordered weather field accepted: {info:?}",
-            );
-        }
-    }
-
-    #[test]
-    fn positionless_weather_requires_mandatory_core_tags() {
-        for info in [
-            b"_01011234".as_slice(),
-            b"_01011234c...".as_slice(),
-            b"_01011234c...s...".as_slice(),
-            b"_01011234c...s...g...".as_slice(),
-            b"_01011234c...s...t...".as_slice(),
-        ] {
-            assert!(
-                matches!(
-                    AprsPositionlessWeatherReport::from_bytes(info),
-                    Err(AprsError::InvalidFormat)
-                ),
-                "positionless report missing required core tag was accepted: {info:?}",
-            );
-        }
-    }
-
-    #[test]
-    fn extract_position_weather_preserves_typed_values() -> TestResult {
-        let dotted = AprsWeather::from_position_comment('_', ".../...g005t072h50b10132")?
-            .ok_or("dotted wind must still parse as weather")?;
-        assert_eq!(dotted.wind_direction(), None);
-        assert_eq!(dotted.wind_speed(), None);
-        assert_eq!(
-            dotted.wind_gust().map(ThreeDigitWeatherValue::value),
-            Some(5)
-        );
-        assert_eq!(dotted.temperature().map(Fahrenheit::get), Some(72));
-
-        let populated =
-            AprsWeather::from_position_comment('_', "220/004g005t077r000p000P000h50b09900L999")?
-                .ok_or("digit wind must parse")?;
-        assert_eq!(
-            populated.wind_direction().map(WindDirection::degrees),
-            Some(220)
-        );
-        assert_eq!(
-            populated.wind_speed().map(ThreeDigitWeatherValue::value),
-            Some(4)
-        );
-        assert_eq!(
-            populated.pressure().map(BarometricPressure::tenths_hpa),
-            Some(9_900)
-        );
-        assert_eq!(
-            populated
-                .luminosity()
-                .map(Luminosity::watts_per_square_meter),
-            Some(999)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn extract_position_weather_distinguishes_non_extension_and_invalid_weather() -> TestResult {
-        assert_eq!(AprsWeather::from_position_comment('_', "abc/defghi")?, None);
-        assert_eq!(
-            AprsWeather::from_position_comment('>', "220/004g005")?,
-            None
-        );
-        assert!(AprsWeather::from_position_comment('_', "361/004g005").is_err());
-        assert!(AprsWeather::from_position_comment('_', "220/004t077g005").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn parse_weather_fully_dotted_spec_example() -> TestResult {
+    fn assert_measurements(text: &str, expected: &str, comment: &str) -> TestResult {
         let report =
-            AprsPositionlessWeatherReport::from_bytes(b"_10090556c...s...g...t...P012Jim")?;
-        assert_eq!(report.weather.wind_direction(), None);
-        assert_eq!(report.weather.wind_speed(), None);
-        assert_eq!(report.weather.wind_gust(), None);
-        assert_eq!(report.weather.temperature(), None);
-        assert_eq!(
-            report
-                .weather
-                .rain_since_midnight()
-                .map(ThreeDigitWeatherValue::value),
-            Some(12)
-        );
-        assert_eq!(report.comment(), "Jim");
+            AprsPositionlessWeatherReport::from_bytes(format!("_01011234{text}").as_bytes())?;
+        assert_eq!(in_order(report.weather())?, expected, "weather of {text}");
+        assert_eq!(report.comment(), comment, "comment of {text}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_report_has_a_time_measurements_and_a_comment() -> TestResult {
+        let report = AprsPositionlessWeatherReport::from_bytes(
+            b"_01011234c180s005g010t075r001p011P020h55b10135L875s1.5#042Dvs",
+        )?;
+        assert_eq!(report.timestamp().to_string(), "01011234");
+        assert_eq!(report.comment(), "Dvs");
+        let weather = report.weather();
+        let three_digits = |value| ThreeDigitWeatherValue::new(value).map(Some);
+        assert_eq!(weather.wind_direction(), Some(WindDirection::new(180)?));
+        assert_eq!(weather.wind_speed(), three_digits(5)?);
+        assert_eq!(weather.wind_gust(), three_digits(10)?);
+        assert_eq!(weather.temperature(), Some(Fahrenheit::new(75)?));
+        assert_eq!(weather.rain_1h(), three_digits(1)?);
+        assert_eq!(weather.rain_24h(), three_digits(11)?);
+        assert_eq!(weather.rain_since_midnight(), three_digits(20)?);
+        assert_eq!(weather.humidity(), Some(Humidity::new(55)?));
+        assert_eq!(weather.pressure(), Some(BarometricPressure::new(10_135)?));
+        assert_eq!(weather.luminosity(), Some(Luminosity::new(875)?));
+        assert_eq!(weather.snowfall(), Some(Snowfall::new(1.5)?));
+        assert_eq!(weather.rain_counter(), three_digits(42)?);
+        Ok(())
+    }
+
+    #[test]
+    fn measurements_behind_the_temperature_have_any_order() -> TestResult {
+        let expected = "c180s005g010t075r001p011P020h55b10135L875s.25#042";
+        for text in [
+            expected,
+            "c180s005g010t075#042s.25L875b10135h55P020p011r001",
+            "c180s005g010t075h55b10135r001s.25p011L875P020#042",
+            // The gust in another place than APRS asks for.
+            "c180s005t075s.25g010b10135h55P020p011r001#042L875",
+        ] {
+            assert_measurements(text, expected, "")?;
+            assert_measurements(&format!("{text}Davis"), expected, "Davis")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_measurement_that_is_not_known_has_dots_or_spaces() -> TestResult {
+        for text in [
+            "c...s...g...t...",
+            "c   s   g   t   ",
+            "c...s   g...t...r...p   P...h..b.....L...s   #...",
+        ] {
+            assert_measurements(text, "c...s...g...t...", "")?;
+        }
+        // There is no such direction.
+        assert_measurements("c999s004g005t077", "c...s004g005t077", "")
+    }
+
+    #[test]
+    fn s_is_the_speed_of_the_wind_and_behind_the_temperature_snow() -> TestResult {
+        for (text, expected) in [
+            ("c220s004g005t028s012", "c220s004g005t028s012"),
+            ("c...s...g...t028s...", "c...s...g...t028"),
+            ("s004g005t028", "c...s004g005t028"),
+            ("t028s012", "c...s...g...t028s012"),
+            ("c220s004s1.5", "c220s004g...t...s1.5"),
+            ("t028s0.5", "c...s...g...t028s.50"),
+            ("t028s10.", "c...s...g...t028s010"),
+        ] {
+            assert_measurements(text, expected, "")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_temperature_has_three_digits_or_a_minus_and_two() -> TestResult {
+        for (field, degrees) in [
+            ("104", 104),
+            ("007", 7),
+            ("-07", -7),
+            ("-99", -99),
+            ("-00", 0),
+        ] {
+            let info = format!("_01011234c...s...g...t{field}");
+            let report = AprsPositionlessWeatherReport::from_bytes(info.as_bytes())?;
+            let temperature = report.weather().temperature().map(Fahrenheit::get);
+            assert_eq!(temperature, Some(degrees), "{field}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_humidity_of_100_percent_has_two_zeros_or_three_digits() -> TestResult {
+        for (text, percent) in [("h00", 100), ("h100", 100), ("h10", 10), ("h01", 1)] {
+            let info = format!("_01011234c...s...g...t...{text}b10132");
+            let report = AprsPositionlessWeatherReport::from_bytes(info.as_bytes())?;
+            let weather = report.weather();
+            assert_eq!(
+                weather.humidity().map(Humidity::percent),
+                Some(percent),
+                "{text}"
+            );
+            assert_eq!(
+                weather.pressure().map(BarometricPressure::tenths_hpa),
+                Some(10_132),
+                "the measurement behind {text}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_luminosity_from_1000_watts_has_another_letter() -> TestResult {
+        for (text, watts) in [("L000", 0), ("L999", 999), ("l000", 1_000), ("l999", 1_999)] {
+            let info = format!("_01011234c...s...g...t...{text}");
+            let report = AprsPositionlessWeatherReport::from_bytes(info.as_bytes())?;
+            let luminosity = report.weather().luminosity();
+            assert_eq!(
+                luminosity.map(Luminosity::watts_per_square_meter),
+                Some(watts),
+                "{text}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_comment_begins_at_the_first_text_that_is_no_measurement() -> TestResult {
+        for comment in [
+            // The letter of no measurement.
+            "Garden",
+            " 2 m above ground",
+            "x123h50",
+            // Not a number, or not as many digits as it has.
+            "r12",
+            "r1x2h50",
+            "p+12",
+            "P-12",
+            "h5",
+            "h-1",
+            "b1013",
+            "b10x35h50",
+            "L12",
+            "l8x5",
+            "#1",
+            "#-01",
+            "s1..",
+            "s1e1",
+            "s-.5",
+            "rain",
+            // Said before.
+            "c090",
+            "g005h50",
+            "g...",
+            "t073",
+        ] {
+            let text = format!("c180s005g010t072{comment}");
+            assert_measurements(&text, "c180s005g010t072", comment)?;
+        }
+        for (text, expected, comment) in [
+            ("", "c...s...g...t...", ""),
+            ("c", "c...s...g...t...", "c"),
+            ("c-12s005", "c...s...g...t...", "c-12s005"),
+            ("c. .s005", "c...s...g...t...", "c. .s005"),
+            ("c180s005g010t+72h50", "c180s005g010t...", "t+72h50"),
+            ("c180s005g010t--1", "c180s005g010t...", "t--1"),
+            ("c180s005g010t7", "c180s005g010t...", "t7"),
+            ("c...s...g...t...L500l200", "c...s...g...t...L500", "l200"),
+            ("c...s...g...t...s012s013", "c...s...g...t...s012", "s013"),
+            ("c...s...g...t...h50h51", "c...s...g...t...h50", "h51"),
+        ] {
+            assert_measurements(text, expected, comment)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_position_report_has_the_wind_first() -> TestResult {
+        for (comment, expected) in [
+            (
+                "220/004g005t077r000p000P000h50b09900wRSW",
+                "c220s004g005t077r000p000P000h50b09900",
+            ),
+            ("220/004b09900g005", "c220s004g005t...b09900"),
+            // The wind is known, so this is snow.
+            ("220/004s1.5t028", "c220s004g...t028s1.5"),
+            (".../...g005t077", "c...s...g005t077"),
+            ("   /   ", "c...s...g...t..."),
+            ("999/004t077", "c...s004g...t077"),
+            // Some stations send no wind, or as in a report without a position.
+            ("g005t077b09900", "c...s...g005t077b09900"),
+            ("c220s004g005t077", "c220s004g005t077"),
+        ] {
+            let weather = AprsWeather::from_position_report(None, comment).ok_or("no weather")?;
+            assert_eq!(in_order(&weather)?, expected, "{comment}");
+        }
+        for comment in [
+            "",
+            "Weather station",
+            "abc/defg005",
+            "220/0x4g005",
+            "220/00",
+        ] {
+            assert_eq!(
+                AprsWeather::from_position_report(None, comment),
+                None,
+                "{comment}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_compressed_position_has_the_wind_in_knots() -> TestResult {
+        let wind = |knots| -> TestResult<_> {
+            Ok(Some(CourseSpeed::new(
+                Course::new(88)?,
+                Speed::from_knots(knots)?,
+            )))
+        };
+        for (knots, comment, expected) in [
+            (36.2, "g005t077", "c088s042g005t077"),
+            (0.0, "", "c088s000g...t..."),
+            // The text says it in miles per hour.
+            (36.2, "220/004g005", "c220s004g005t..."),
+            // More than 999 miles per hour.
+            (1_017.0, "t077", "c088s...g...t077"),
+        ] {
+            let weather =
+                AprsWeather::from_position_report(wind(knots)?, comment).ok_or("no weather")?;
+            assert_eq!(in_order(&weather)?, expected, "{knots} knots, {comment}");
+        }
         Ok(())
     }
 
@@ -1096,20 +1155,12 @@ mod tests {
     }
 
     #[test]
-    fn weather_ascii_errors_identify_the_exact_wire_field_and_index() {
+    fn a_byte_that_is_not_ascii_is_reported_with_its_field_and_place() {
         assert_eq!(
             AprsPositionlessWeatherReport::from_bytes(b"_0101\xFF234c...s...g...t..."),
             Err(AprsError::InvalidTextByte {
                 field: AprsWireTextField::WeatherTimestamp,
                 index: 4,
-                byte: 0xFF
-            }),
-        );
-        assert_eq!(
-            AprsPositionlessWeatherReport::from_bytes(b"_01011234c...s...g...t...D\xFF"),
-            Err(AprsError::InvalidTextByte {
-                field: AprsWireTextField::WeatherComment,
-                index: 1,
                 byte: 0xFF
             }),
         );

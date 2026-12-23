@@ -1,43 +1,27 @@
-//! APRS protocol error type.
+//! The errors of this crate.
 
 use thiserror::Error;
 
-/// The byte-oriented APRS field rejected while decoding ASCII.
+/// The part of a received packet that [`AprsError::InvalidTextByte`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AprsWireTextField {
-    /// Nine-byte padded message destination.
+    /// The nine characters of the addressee of a message.
     MessageAddressee,
-    /// Message body and trailers.
-    MessageBody,
-    /// Nine-byte padded object name.
+    /// The nine characters of the name of an object.
     ObjectName,
-    /// Object observation timestamp.
+    /// The time of an object.
     ObjectTimestamp,
-    /// Query text after its data-type byte.
+    /// A query behind its `?`.
     QueryBody,
-    /// Status text and optional timestamp.
-    StatusBody,
-    /// Telemetry report after `T#`.
-    TelemetryBody,
-    /// Position observation timestamp.
+    /// The time of a position report.
     PositionTimestamp,
-    /// Uncompressed-position comment.
-    UncompressedPositionComment,
-    /// Compressed-position comment.
-    CompressedPositionComment,
-    /// Mic-E trailing comment.
-    MiceComment,
-    /// Positionless-weather observation timestamp.
+    /// The time of a weather report without a position.
     WeatherTimestamp,
-    /// Positionless-weather trailing comment.
-    WeatherComment,
-    /// Third-party packet's encapsulated header.
-    ThirdPartyHeader,
-    /// Maidenhead grid report.
+    /// A Maidenhead locator.
     MaidenheadGrid,
-    /// NMEA sentence transported in APRS.
-    NmeaSentence,
-    /// Station-capability keys and values.
+    /// A line of a GPS receiver, from its `$` on.
+    RawGps,
+    /// What a station can do.
     StationCapabilities,
 }
 
@@ -45,141 +29,116 @@ impl std::fmt::Display for AprsWireTextField {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::MessageAddressee => "APRS message addressee",
-            Self::MessageBody => "APRS message body",
             Self::ObjectName => "APRS object name",
             Self::ObjectTimestamp => "APRS object timestamp",
             Self::QueryBody => "APRS query body",
-            Self::StatusBody => "APRS status body",
-            Self::TelemetryBody => "APRS telemetry body",
             Self::PositionTimestamp => "APRS position timestamp",
-            Self::UncompressedPositionComment => "APRS uncompressed-position comment",
-            Self::CompressedPositionComment => "APRS compressed-position comment",
-            Self::MiceComment => "APRS Mic-E comment",
             Self::WeatherTimestamp => "APRS weather timestamp",
-            Self::WeatherComment => "APRS weather comment",
-            Self::ThirdPartyHeader => "APRS third-party header",
             Self::MaidenheadGrid => "APRS Maidenhead grid",
-            Self::NmeaSentence => "APRS NMEA sentence",
+            Self::RawGps => "APRS raw GPS text",
             Self::StationCapabilities => "APRS station capabilities",
         })
     }
 }
 
-/// Errors produced by APRS parsing, building, and stateful algorithms.
+/// What is wrong with a packet or a value, or why the
+/// [messenger](crate::AprsMessenger) cannot do something.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum AprsError {
-    /// The info field is too short or has an unrecognized data type.
+    /// The information does not have the form of its type, or its type is
+    /// unknown.
     #[error("invalid APRS format")]
     InvalidFormat,
-    /// The position coordinates could not be parsed.
+    /// A latitude or longitude cannot be read, or is not on the earth.
     #[error("invalid APRS coordinates")]
     InvalidCoordinates,
-    /// Mic-E data requires the AX.25 destination address for decoding.
+    /// A Mic-E report has its latitude in the destination of the packet. Read it
+    /// with
+    /// [`AprsData::from_bytes_with_destination`](crate::AprsData::from_bytes_with_destination).
     #[error("Mic-E data requires destination address; use AprsData::from_bytes_with_destination")]
     MicERequiresDestination,
-    /// The rounded Mic-E longitude reaches 180 degrees, outside the degree table.
+    /// A Mic-E report cannot have this longitude: rounded to a hundredth of a
+    /// minute, it is 180 degrees.
     #[error("Mic-E longitude must round below 180 degrees at hundredth-minute precision")]
     UnrepresentableMiceLongitude,
-    /// The messenger's bounded pending queue has no available message slot.
+    /// As many messages wait for their acknowledgement as the configuration
+    /// allows.
     #[error("APRS pending message capacity {capacity} is full")]
     PendingMessageCapacity {
-        /// Maximum number of pending messages allowed by the configuration.
+        /// How many messages can wait.
         capacity: std::num::NonZeroU16,
     },
-    /// The bounded incoming-history map cannot retain another live identity.
-    #[error("APRS incoming message capacity {capacity} is full")]
-    IncomingMessageCapacity {
-        /// Maximum live source/message-ID pairs retained for deduplication.
-        capacity: std::num::NonZeroUsize,
-    },
-    /// Retry or incoming deduplication timing is zero.
+    /// An interval of the messenger is zero.
     #[error("APRS messenger intervals must be nonzero")]
     InvalidMessengerInterval,
-    /// A commit refers to a message that is no longer pending.
+    /// No message with this ID waits for its acknowledgement.
     #[error("APRS message is no longer pending")]
     UnknownPendingMessage,
-    /// A commit precedes its retry interval, including regressing supplied time.
+    /// The message was sent less than a retry interval ago.
     #[error("APRS message is not eligible for another transmission yet")]
     MessageRetryNotDue,
-    /// A commit would exceed the configured transmission-attempt limit.
+    /// The message was sent as often as the configuration allows.
     #[error("APRS message transmission attempts are exhausted")]
     MessageAttemptsExhausted,
-    /// An optional Mic-E telemetry block had the wrong width or invalid hex.
-    #[error("invalid Mic-E telemetry: {0}")]
-    InvalidMiceTelemetry(#[source] crate::MiceTelemetryError),
-    /// Text exceeds the destination and definition's complete body limit.
-    #[error("APRS message text is {actual} bytes; maximum is {maximum}")]
-    MessageTooLong {
-        /// Observed text bytes, excluding message-ID trailers.
-        actual: usize,
-        /// Body limit selected by the destination and definition grammar.
-        maximum: usize,
-    },
 
-    /// A textual wire field contained a byte outside seven-bit ASCII.
+    /// A part of a received packet that is no
+    /// [free text](crate::AprsData#free-text) has a byte that is not ASCII.
     #[error("{field} contains non-ASCII byte {byte:#04X} at byte index {index}")]
     InvalidTextByte {
-        /// Name of the wire field being decoded.
+        /// The part of the packet.
         field: AprsWireTextField,
-        /// Zero-based byte index within that field.
+        /// Where the byte is in this part, counted from 0.
         index: usize,
-        /// Byte that cannot be represented by the APRS text field.
+        /// The byte.
         byte: u8,
     },
 
-    // --- Validation variants for wire newtypes ---
-    /// Latitude is not finite or outside `-90.0..=90.0`.
-    #[error("invalid latitude: {0}")]
-    InvalidLatitude(#[source] crate::CoordinateError),
-
-    /// Longitude is not finite or outside `-180.0..=180.0`.
-    #[error("invalid longitude: {0}")]
-    InvalidLongitude(#[source] crate::CoordinateError),
-
-    /// Speed value is out of range.
+    /// A speed is out of range.
     #[error("invalid speed: {0}")]
     InvalidSpeed(#[source] crate::SpeedError),
 
-    /// A `SmartBeaconing` configuration violates an algorithm invariant.
+    /// The parameters of `SmartBeaconing` do not fit together.
     #[error("invalid SmartBeaconing configuration: {0}")]
     InvalidSmartBeaconingConfig(#[source] crate::SmartBeaconingConfigError),
 
-    /// Course is outside `0..=360` degrees.
+    /// A course or heading is not 0 to 360 degrees.
     #[error("invalid course: {0}")]
     InvalidCourse(#[source] crate::CourseError),
 
-    /// Message ID is empty, too long, or contains non-alphanumeric bytes.
+    /// A message ID is not one to five letters and digits.
     #[error("invalid message ID: {0}")]
     InvalidMessageId(#[source] crate::MessageIdError),
 
-    /// Temperature (Fahrenheit) is outside `-99..=999`.
+    /// A temperature is not -99 to 999 degrees Fahrenheit.
     #[error("invalid temperature: {0}")]
     InvalidTemperature(#[source] crate::TemperatureError),
 
-    /// Symbol table code is not `/`, `\`, `0-9`, or `A-Z`.
+    /// The table of a symbol is not `/`, `\`, a digit or an uppercase letter.
     #[error("invalid symbol table: {0}")]
     InvalidSymbolTable(#[source] crate::SymbolTableError),
 
-    /// APRS symbol code is outside the printable ASCII range.
+    /// The code of a symbol is not printable ASCII.
     #[error("invalid APRS symbol: {0}")]
     InvalidSymbol(#[source] crate::SymbolError),
 
-    /// Tocall string does not satisfy callsign format rules.
+    /// The name of a program is not a callsign.
     #[error("invalid tocall: {0}")]
     InvalidTocall(#[source] ax25_codec::Ax25Error),
 
-    /// Digipeater alias base failed AX.25 callsign validation.
+    /// A digipeater alias is not one to five letters and digits.
     #[error("invalid digipeater alias: {0}")]
     InvalidDigipeaterAlias(#[source] crate::DigipeaterAliasError),
 
-    /// Object name does not satisfy the APRS 1.0.1 §11 p.58 rule of
-    /// "fixed 9-character" identifier (≤ 9 bytes of printable ASCII).
+    /// The name of an object is not a text it can have.
     #[error("invalid APRS object name: {0}")]
     InvalidObjectName(#[source] crate::AprsTextError),
 
-    /// A report or positionless-weather timestamp failed shape or range
-    /// validation.
+    /// The packet inside of a third-party packet cannot be read.
+    #[error("invalid third-party packet: {0}")]
+    InvalidThirdPartyPacket(#[from] ax25_codec::PacketTextError),
+
+    /// A time cannot be read, or does not exist.
     #[error("invalid APRS timestamp: {0}")]
     InvalidTimestamp(#[source] crate::TimestampError),
 }
