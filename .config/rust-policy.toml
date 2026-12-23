@@ -69,6 +69,10 @@ name = "ax25-codec"
 path = "ax25-codec"
 
 [[packages]]
+name = "kiss-link"
+path = "kiss-link"
+
+[[packages]]
 name = "kiss-tnc"
 path = "kiss-tnc"
 

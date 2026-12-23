@@ -1,0 +1,29 @@
+[package]
+name = "kiss-link"
+version = "0.1.0"
+authors = ["swiftraccoon"]
+categories = ["asynchronous", "hardware-support"]
+edition = "2024"
+keywords = ["kiss", "ax25", "tnc", "ham-radio", "amateur-radio"]
+license = "GPL-2.0-or-later"
+publish = false
+readme = "README.md"
+repository = "https://github.com/swiftraccoon/kenwood"
+rust-version = "1.99"
+description = "Sends and receives packets through a modem in KISS mode"
+
+[dependencies]
+ax25-codec = { path = "../ax25-codec" }
+checked-newtype = { path = "../checked-newtype" }
+kenwood-transport = { path = "../kenwood-transport", default-features = false }
+kiss-tnc = { path = "../kiss-tnc" }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["sync", "time"] }
+tracing = "0.1.44"
+
+[dev-dependencies]
+kenwood-transport = { path = "../kenwood-transport" }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true
