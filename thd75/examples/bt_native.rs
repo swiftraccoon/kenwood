@@ -1,26 +1,31 @@
-//! Test native Bluetooth RFCOMM transport.
+//! Opens the paired radio `TH-D75` over Bluetooth three times and prints its
+//! model each time. Runs on macOS only.
+//!
+//! ```text
+//! cargo run -p kenwood-thd75 --example bt_native
+//! ```
 
-// Deps visible to every kenwood-thd75 example target but unused here.
-// Acknowledged so `unused_crate_dependencies` stays silent without
-// weakening the lint.
-use aprs as _;
-use aprs_is as _;
+// `unused_crate_dependencies` wants a use of every dependency.
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
 use tokio_serial as _;
 use tracing as _;
 
-// Used only by the macOS `main` below; on other targets the stub `main` leaves
-// them unused, so acknowledge them there to keep `unused_crate_dependencies` quiet.
+// Only the macOS `main` uses these.
 #[cfg(not(target_os = "macos"))]
 use {kenwood_thd75 as _, tokio as _};
 

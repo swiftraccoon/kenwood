@@ -9,15 +9,18 @@ use proptest::test_runner::TestCaseError;
 // Deps visible to every kenwood-thd75 test target but unused here.
 // Acknowledged so `unused_crate_dependencies` stays silent without
 // weakening the lint.
-use ::aprs as _;
-use aprs_is as _;
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use serde_json as _;
 use thiserror as _;
 use tokio as _;
@@ -72,14 +75,14 @@ proptest! {
 
     // ToneCode round-trip
     #[test]
-    fn tone_code_round_trip(idx in 0u8..=ToneCode::MAX_INDEX) {
+    fn tone_code_round_trip(idx in 0u8..=ToneCode::MAX) {
         let tc = ToneCode::new(idx).map_err(to_test_err)?;
         prop_assert_eq!(tc.as_raw(), idx);
     }
 
     // DcsCode round-trip
     #[test]
-    fn dcs_code_round_trip(idx in 0u8..DcsCode::COUNT) {
+    fn dcs_code_round_trip(idx in 0u8..=DcsCode::MAX) {
         let dc = DcsCode::new(idx).map_err(to_test_err)?;
         prop_assert_eq!(dc.as_raw(), idx);
     }
@@ -155,7 +158,7 @@ proptest! {
     // with arbitrary payload data.
     #[test]
     fn kiss_frame_round_trip(
-        command in (0u8..7).prop_filter_map("known command", KissCommand::from_byte),
+        command in (0u8..7).prop_filter_map("known command", |byte| KissCommand::try_from(byte).ok()),
         data in proptest::collection::vec(any::<u8>(), 0..100),
     ) {
         let frame = KissFrame { port: KissPort::ZERO, command, data };

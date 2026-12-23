@@ -1,37 +1,33 @@
-//! Connect and control the radio via Bluetooth SPP.
+//! Prints the state of a radio over Bluetooth. It changes nothing.
 //!
-//! Uses native RFCOMM on macOS or Linux and supports serial RFCOMM ports
-//! on Linux and Windows. Use Menu 934 for PC pairing.
-//!
-//! Usage:
 //! ```text
-//! # macOS: optionally pass an exact paired-device name or address
-//! cargo run -p kenwood-thd75 --example bluetooth
-//! cargo run -p kenwood-thd75 --example bluetooth -- TH-D75
-//!
-//! # Linux: pass an exact paired address for a direct socket
-//! cargo run -p kenwood-thd75 --example bluetooth -- 00:11:22:33:44:55
-//!
-//! # Linux/Windows: pass the RFCOMM serial port
-//! cargo run -p kenwood-thd75 --example bluetooth -- /dev/rfcomm0
-//! cargo run -p kenwood-thd75 --example bluetooth -- COM7
+//! cargo run -p kenwood-thd75 --example bluetooth -- [DEVICE]
 //! ```
 //!
-//! Do not use `/dev/cu.TH-D75` on macOS: Apple's Bluetooth serial
-//! driver drops data for this radio. The native transport bypasses it.
+//! Pair the radio with the computer first (Menu 934).
+//!
+//! | System | DEVICE | Default |
+//! | --- | --- | --- |
+//! | macOS | name or address of a paired radio | `TH-D75` |
+//! | Linux | address of a paired radio, or an RFCOMM port | `/dev/rfcomm0` |
+//! | Windows | COM port of the radio, such as `COM5` | none |
+//!
+//! On macOS do not use `/dev/cu.TH-D75`. Apple's serial driver for Bluetooth
+//! loses data from this radio.
 
-// Deps visible to every kenwood-thd75 example target but unused here.
-// Acknowledged so `unused_crate_dependencies` stays silent without
-// weakening the lint.
-use aprs as _;
-use aprs_is as _;
+// `unused_crate_dependencies` wants a use of every dependency.
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -75,7 +71,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "pass the Bluetooth serial port, for example COM7",
+                "pass the Bluetooth serial port, for example COM5",
             )
         })?;
 
@@ -92,7 +88,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn inspect_radio<T: Transport>(transport: T) -> Result<(), Box<dyn std::error::Error>> {
     let mut radio = Radio::new(transport);
 
-    // Identify.
     let info = radio.identify().await?;
     println!("Model:    {}", info.model);
 
@@ -111,7 +106,7 @@ async fn inspect_radio<T: Transport>(transport: T) -> Result<(), Box<dyn std::er
         let gateway = radio.read_gateway().await?;
         println!("DV Gateway: {gateway}");
     } else {
-        println!("DV Gateway: unavailable (bare GW is not qualified for this firmware)");
+        println!("DV Gateway: not readable with this firmware");
     }
 
     let gps_settings = radio.get_gps_settings().await?;
@@ -125,19 +120,14 @@ async fn inspect_radio<T: Transport>(transport: T) -> Result<(), Box<dyn std::er
         }
     );
 
-    // Read state from both bands.
     for band in [Band::A, Band::B] {
         let freq = radio.get_frequency(band).await?;
         let mode = radio.get_operating_mode(band).await?;
         println!("Band {band}: {freq} {mode}");
     }
 
-    // Check Bluetooth state (should be on since we are connected via BT).
     let bt_on = radio.get_bluetooth().await?;
     println!("\nBluetooth: {}", if bt_on { "ON" } else { "OFF" });
-
-    println!("\nNote: this example stays in normal CAT mode.");
-    println!("MCP reads are explicit programming operations, not passive inspection.");
 
     radio.disconnect().await?;
     println!("Disconnected.");

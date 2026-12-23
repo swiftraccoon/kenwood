@@ -1,4 +1,4 @@
-//! Explicit slot moves, bulk changes and memory-group labels.
+//! Changes of several channels at once, and of the names of groups.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,14 +11,14 @@ use crate::protocol::programming::GROUP_NAMES_START;
 use crate::types::ChannelDisplayName;
 
 impl ChannelPlan {
-    /// Replace the decoded fields of multiple programmed slots, retaining
-    /// each destination's unidentified bits. Every selected slot participates
-    /// in the page comparison if any slot changes.
+    /// Replaces several channels in use. The unknown bits of each stay as they are.
     ///
     /// # Errors
     ///
-    /// Rejects repeated slots, empty replacements, vacant destinations and
-    /// malformed records before returning a plan.
+    /// [`ChannelPlanError::Empty`] if there is no channel under one of the numbers,
+    /// [`ChannelPlanError::EmptyReplacement`] if a new entry is empty,
+    /// [`ChannelPlanError::RepeatedChannel`] if a number comes twice and
+    /// [`ChannelPlanError::Memory`] for a malformed channel.
     pub fn edit_many(
         current: &MemoryImage,
         entries: &[ChannelEntry],
@@ -41,11 +41,13 @@ impl ChannelPlan {
         Self::plan(current, changes.into_values().collect())
     }
 
-    /// Clear exactly the selected programmed slots in a single plan.
+    /// Deletes several channels.
     ///
     /// # Errors
     ///
-    /// Rejects repeated, empty or malformed slots.
+    /// [`ChannelPlanError::Empty`] if there is no channel under one of the numbers,
+    /// [`ChannelPlanError::RepeatedChannel`] if one comes twice and
+    /// [`ChannelPlanError::Memory`] for a malformed channel.
     pub fn delete_many(
         current: &MemoryImage,
         selected: &[RegularChannel],
@@ -58,15 +60,34 @@ impl ChannelPlan {
         Self::plan(current, changes)
     }
 
-    /// Move each programmed source to its paired destination simultaneously.
-    /// A destination may be occupied only when it is also a source, so
-    /// swaps and cycles preserve all records. A vacated source becomes
-    /// empty. Group, lockout and opaque fields travel with the channel.
+    /// Moves channels, each pair from its first number to its second.
+    ///
+    /// All moves happen at once, so two pairs can swap two channels. A channel
+    /// takes everything along, also its group and scan lockout. Its old number
+    /// becomes empty if no other channel moves there. The second number must be
+    /// empty or the first number of another pair.
+    ///
+    /// This swaps the channels 10 and 90:
+    ///
+    /// ```rust
+    /// use kenwood_thd75::{MemoryImage, RegularChannel};
+    /// use kenwood_thd75::memory::channel_plan::ChannelPlan;
+    ///
+    /// # fn swap(image: &mut MemoryImage) -> Result<(), Box<dyn std::error::Error>> {
+    /// let left = RegularChannel::new(10)?;
+    /// let right = RegularChannel::new(90)?;
+    /// let plan = ChannelPlan::reorder(image, &[(left, right), (right, left)])?;
+    /// plan.apply_to_image(image)?;
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
-    /// Rejects repeated sources, repeated destinations, empty sources,
-    /// malformed slots and occupied destinations outside the source set.
+    /// [`ChannelPlanError::Empty`] if there is no channel under a first number,
+    /// [`ChannelPlanError::Occupied`] if a second number is in use and does not
+    /// move, [`ChannelPlanError::RepeatedChannel`] if a first or a second number
+    /// comes twice and [`ChannelPlanError::Memory`] for a malformed channel.
     pub fn reorder(
         current: &MemoryImage,
         moves: &[(RegularChannel, RegularChannel)],
@@ -98,13 +119,14 @@ impl ChannelPlan {
         Self::build(current, changes, true)
     }
 
-    /// Sort the selected programmed channels into those same slot numbers,
-    /// leaving every unselected slot in place. Equal keys retain ascending
-    /// source-slot order regardless of the order supplied by the caller.
+    /// Sorts the channels `selected` among their own numbers. All other channels
+    /// stay where they are.
     ///
     /// # Errors
     ///
-    /// Rejects repeated, empty or malformed slots.
+    /// [`ChannelPlanError::Empty`] if there is no channel under one of the numbers,
+    /// [`ChannelPlanError::RepeatedChannel`] if one comes twice and
+    /// [`ChannelPlanError::Memory`] for a malformed channel.
     pub fn sort(
         current: &MemoryImage,
         selected: &[RegularChannel],
@@ -124,15 +146,21 @@ impl ChannelPlan {
         Self::reorder(current, &moves)
     }
 
-    /// Keep `keep` and remove only the explicitly listed members of its
-    /// duplicate set. Matching uses receive frequency and mode, so inspect
-    /// differing names, shifts, tones and lockout settings before applying.
-    /// The keeper's complete pages are compared before the first write.
+    /// Deletes the channels `remove`, which must have the receive frequency and
+    /// mode of the channel `keep`.
+    ///
+    /// [`ChannelAccess::duplicate_groups`](crate::memory::ChannelAccess::duplicate_groups)
+    /// finds them. Look at their names, offsets, tones and scan lockout first,
+    /// since these may differ. Duplicates that `remove` does not name stay.
     ///
     /// # Errors
     ///
-    /// Rejects an empty removal list, repeated slots, the keeper in the
-    /// removal list, mismatched frequency or mode and empty or malformed slots.
+    /// [`ChannelPlanError::NoDuplicatesSelected`] if `remove` is empty,
+    /// [`ChannelPlanError::NotDuplicate`] if a channel has another frequency or
+    /// mode, [`ChannelPlanError::RepeatedChannel`] if a number comes twice or
+    /// `remove` names `keep`, [`ChannelPlanError::Empty`] if there is no channel
+    /// under one of the numbers and [`ChannelPlanError::Memory`] for a malformed
+    /// one.
     pub fn resolve_duplicates(
         current: &MemoryImage,
         keep: RegularChannel,
@@ -160,13 +188,13 @@ impl ChannelPlan {
         Self::plan(current, planned)
     }
 
-    /// Rename selected memory groups. An empty name clears a label without
-    /// changing group membership. Unchanged selections guard their entire
-    /// page when at least one label changes.
+    /// Names groups. An empty name removes the name. The channels stay in their
+    /// groups.
     ///
     /// # Errors
     ///
-    /// Rejects repeated group numbers and malformed selected labels.
+    /// [`ChannelPlanError::RepeatedGroup`] if a group comes twice,
+    /// [`ChannelPlanError::Memory`] if its old name is malformed.
     pub fn rename_groups(
         current: &MemoryImage,
         labels: &[(MemoryGroup, ChannelDisplayName)],
@@ -208,13 +236,13 @@ impl ChannelPlan {
         })
     }
 
-    /// Restore selected group labels from another image, leaving group
-    /// assignments and other labels intact.
+    /// Takes the names of the groups `selected` from `backup`. The channels stay in
+    /// their groups.
     ///
     /// # Errors
     ///
-    /// Rejects repeated group numbers and malformed selected labels in
-    /// either image.
+    /// [`ChannelPlanError::RepeatedGroup`] if a group comes twice,
+    /// [`ChannelPlanError::Memory`] if a name is malformed in either image.
     pub fn restore_groups(
         current: &MemoryImage,
         backup: &MemoryImage,
@@ -233,6 +261,7 @@ impl ChannelPlan {
     }
 }
 
+/// The numbers in ascending order.
 fn unique(selected: &[RegularChannel]) -> Result<BTreeSet<RegularChannel>, ChannelPlanError> {
     let mut numbers = BTreeSet::new();
     for &number in selected {
@@ -243,6 +272,7 @@ fn unique(selected: &[RegularChannel]) -> Result<BTreeSet<RegularChannel>, Chann
     Ok(numbers)
 }
 
+/// The page of the name of a group.
 pub(super) fn group_page(group: MemoryGroup) -> WritableMcpPage {
     let page = u16::try_from(usize::from(group) / NAMES_PER_PAGE)
         .unwrap_or_else(|_| unreachable!("memory groups fit in u16"));

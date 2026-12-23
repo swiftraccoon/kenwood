@@ -1,4 +1,4 @@
-//! Wire-order checks for an exact-screen MENU round trip.
+//! Checks the commands of `guarded_round_trip` and their order.
 
 use super::{
     COMMAND_GUARDED_KEY, COMMAND_KEY, COMMAND_SNAPSHOT, FrontPanelKey, GuardedKeyOutcomeKind,

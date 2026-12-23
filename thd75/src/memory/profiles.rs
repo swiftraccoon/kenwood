@@ -1,36 +1,48 @@
-//! Named local display, sound and measurement preferences.
+//! Sets of display, sound and unit settings, to switch the radio between them.
 //!
-//! A profile captures only the selected menu values. The four names are
-//! independent slots with no built-in settings. Profiles change neither
-//! radio identity nor communications settings. They use one MCP page,
-//! preserving every byte outside the selected fields.
+//! An [`OperatingProfile`] holds one or more of the 16 settings in
+//! [`ProfileField`]. A [`ProfileStore`] saves four of them, under the names
+//! `home`, `mobile`, `travel` and `emergency`. These are only names: none comes
+//! with settings, and `emergency` sends no alert.
 //!
-//! # Examples
+//! 1. [`OperatingProfile::capture`] takes the settings from a backup,
+//!    [`OperatingProfile::capture_live`] from the radio.
+//! 2. [`ProfileStore::save`] saves them.
+//! 3. [`OperatingProfile::preview`] compares them with the radio.
+//! 4. [`ProfilePlan::apply_journaled`] writes those that differ.
+//! 5. [`ProfileStore::rollback`] brings the old settings back, or
+//!    [`ProfileStore::accept`] keeps the new ones. Until then no other profile
+//!    can be applied.
 //!
 //! ```rust,no_run
 //! use kenwood_thd75::memory::profiles::{OperatingProfile, ProfileField, ProfileSlot, ProfileStore};
 //! use kenwood_thd75::{MemoryImage, Radio};
 //! use kenwood_transport::Transport;
 //!
-//! # async fn example<T: Transport>(radio: &mut Radio<T>, backup: &MemoryImage)
-//! #     -> Result<(), Box<dyn std::error::Error>> {
-//! let store = ProfileStore::for_user()?;
+//! # async fn example<T: Transport>(radio: &mut Radio<T>) -> Result<(), Box<dyn std::error::Error>> {
+//! let backup = MemoryImage::open("radio.d75")?;
 //! let fields = [ProfileField::Brightness, ProfileField::Beep];
-//! let home = OperatingProfile::capture(ProfileSlot::Home, backup, &fields)?;
+//! let home = OperatingProfile::capture(ProfileSlot::Home, &backup, &fields)?;
+//! let store = ProfileStore::for_user()?;
 //! store.save(&home)?;
-//! let preview = home.preview(radio).await?;
-//! for change in preview.changes() {
-//!     println!("{} from {} to {}", change.field, change.before, change.after);
+//!
+//! let plan = home.preview(radio).await?;
+//! for change in plan.changes() {
+//!     println!("{}: {} -> {}", change.field.label(), change.before, change.after);
 //! }
-//! // After review, apply that exact preview. Keep the radio controls idle.
-//! let _written = preview.apply_journaled(radio, &store).await?;
-//! // A later process can also inspect and reverse this pending change.
-//! if let Some(reviewed) = store.pending()? {
-//!     let _outcome = store.rollback(radio, &reviewed).await?;
+//! let written = plan.apply_journaled(radio, &store).await?;
+//!
+//! // This takes the change back, also after a restart of the program.
+//! if let Some(pending) = store.pending()? {
+//!     let outcome = store.rollback(radio, &pending).await?;
 //! }
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! All 16 settings stand in the page `0x10` of the memory. A change writes this
+//! page and keeps everything else on it. Charge the battery and save a full
+//! backup before the first change.
 
 use std::fmt;
 
@@ -53,85 +65,92 @@ pub use storage::{ProfileRollback, ProfileStore};
 #[cfg(test)]
 mod tests;
 
+/// The page of the memory that holds all settings of profiles.
 fn preference_page() -> WritableMcpPage {
     WritableMcpPage::new(0x10)
         .unwrap_or_else(|_| unreachable!("page 16 holds writable radio preferences"))
 }
 
-/// Profile selection, storage, preflight or programming failure.
+/// Why a profile cannot be made, saved, applied or taken back.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProfileError {
-    /// The supplied name has no corresponding slot.
+    /// A text is no [`ProfileSlot`].
     #[error("select home, mobile, travel or emergency")]
     UnknownSlot,
-    /// The supplied key is outside the preference list.
+    /// A text is no [`ProfileField`].
     #[error("unknown profile field, review the available preference names")]
     UnknownField,
-    /// At least one setting must be selected.
+    /// No setting is chosen.
     #[error("select at least one profile preference")]
     Empty,
-    /// A preference was listed more than once.
+    /// A setting is chosen twice.
     #[error("duplicate profile preference {0}")]
     Duplicate(ProfileField),
-    /// The catalog no longer matches the supported location or width.
+    /// The setting stands at another address or has another size than profiles
+    /// expect.
     #[error("unsupported profile preference {0}")]
     UnsupportedField(ProfileField),
-    /// A selected setting failed catalog validation or patch planning.
+    /// A stored number is no value of its menu.
     #[error(transparent)]
     Schema(#[from] SchemaError),
-    /// A profile was requested from a vacant slot.
+    /// There is no profile under this name.
     #[error("no saved {0} profile")]
     Missing(ProfileSlot),
-    /// Saving would overwrite an existing profile.
+    /// There is a profile under this name already.
     #[error("{0} already exists, review it before replacement")]
     Occupied(ProfileSlot),
-    /// The selected slot no longer contains the reviewed preferences.
+    /// The saved profile is another one than the one given.
     #[error("saved profile changed, review it again")]
     SlotChanged,
-    /// A file is malformed, truncated or uses an unknown version.
+    /// A file is damaged, cut off or of another version.
     #[error("invalid profile file, check the selected slot and backup")]
     InvalidFile,
-    /// A profile change awaits resolution.
+    /// An earlier change waits for [`ProfileStore::rollback`] or
+    /// [`ProfileStore::accept`].
     #[error("review the pending profile change before applying another")]
     Pending,
-    /// The reviewed rollback was removed or replaced.
+    /// The file of the change is gone or is another one than the one given.
     #[error("profile journal changed, review it again")]
     JournalChanged,
-    /// The journal was created before a successful live comparison.
+    /// The program ended before the page was compared with the radio, so there is
+    /// nothing to bring back. Look at the settings of the radio, then call
+    /// [`ProfileStore::accept`].
     #[error("page comparison incomplete, check the backup before accepting current settings")]
     Unconfirmed,
-    /// Only previews obtained directly from the connected radio can be applied.
+    /// The plan comes from an image. Only a plan from [`OperatingProfile::preview`]
+    /// can be applied.
     #[error("preview the saved profile on the connected radio first")]
     LiveRequired,
-    /// The radio's serial number or model differs from the preview or journal.
+    /// The radio has another serial number or model code.
     #[error("profile change belongs to another radio")]
     DifferentRadio,
-    /// The live page matches neither complete recorded state.
+    /// The page in the radio is neither as before nor as after the change. Compare
+    /// the radio with a backup.
     #[error("profile page changed, compare the radio with the original backup")]
     StalePage,
-    /// A private profile file could not be created, locked, read or synced.
+    /// A file cannot be made, locked, read or synced.
     #[error(transparent)]
     Storage(#[from] RecoveryError),
-    /// A radio check or page read failed.
+    /// The radio did not answer who it is, has another firmware, or the page could
+    /// not be read.
     #[error(transparent)]
     Radio(#[from] Error),
-    /// Comparison, journal confirmation, programming, verification or exit failed.
+    /// Comparing or writing the page failed, or the exit from programming mode.
     #[error(transparent)]
     Exchange(#[from] McpPageExchangeError),
-    /// The radio exchange failed before writing and removing its journal
-    /// also failed. Inspect both errors before reconnecting.
+    /// Nothing was written, and the file of the change could not be removed.
     #[error("{exchange}. Could not remove the unused journal: {cleanup}")]
     ExchangeAndCleanup {
-        /// The original radio error, including MCP exit status.
+        /// Why nothing was written.
         #[source]
         exchange: Box<McpPageExchangeError>,
-        /// Failure to remove the journal or sync the directory.
+        /// Why the file could not be removed.
         cleanup: Box<RecoveryError>,
     },
 }
 
-/// A named, nonempty set of unique menu preferences in canonical field order.
+/// Settings to apply together, with the name under which they are saved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperatingProfile {
     slot: ProfileSlot,
@@ -139,14 +158,14 @@ pub struct OperatingProfile {
 }
 
 impl OperatingProfile {
-    /// Capture selected preferences from a complete memory image. Unselected
-    /// values are never decoded. Pass [`ProfileField::ALL`] for every setting.
+    /// Takes the settings `fields` from an image. [`ProfileField::ALL`] takes
+    /// all 16. Settings that `fields` does not name are not read.
     ///
     /// # Errors
     ///
-    /// Returns [`ProfileError::Empty`] or [`ProfileError::Duplicate`] for an
-    /// invalid selection and [`ProfileError::Schema`] for any selected
-    /// value outside its writable menu domain.
+    /// [`ProfileError::Empty`] if `fields` is empty, [`ProfileError::Duplicate`] if
+    /// it names a setting twice and [`ProfileError::Schema`] if a stored number is
+    /// no value of its menu.
     pub fn capture(
         slot: ProfileSlot,
         image: &MemoryImage,
@@ -155,15 +174,16 @@ impl OperatingProfile {
         Self::from_page(slot, image_page(image), selection(fields)?)
     }
 
-    /// Capture the selected preferences in one read-only MCP session after
-    /// checking the model, firmware and serial number. Saves no file.
+    /// Takes the settings `fields` from the radio. It checks model and firmware and
+    /// reads one page in programming mode. It saves no file.
     ///
     /// # Errors
     ///
-    /// Validates the selection before I/O. Returns the errors of
-    /// [`Self::capture`] or [`ProfileError::Radio`] for preflight or read
-    /// failures. After cancellation during MCP, follow
-    /// [`Radio::recover_from_interrupted_mcp`] before further traffic.
+    /// As for [`capture`](Self::capture), and [`ProfileError::Radio`] if the radio
+    /// has another firmware or the page cannot be read.
+    ///
+    /// If the future is dropped, call [`Radio::recover_from_interrupted_mcp`]
+    /// before anything else.
     pub async fn capture_live<T: Transport>(
         slot: ProfileSlot,
         radio: &mut Radio<T>,
@@ -190,24 +210,24 @@ impl OperatingProfile {
         Ok(Self { slot, values })
     }
 
-    /// Name of this set of preferences.
+    /// The name of the profile.
     #[must_use]
     pub const fn slot(&self) -> ProfileSlot {
         self.slot
     }
 
-    /// Iterate over the selected fields and validated values in file order.
+    /// The settings with their values, in the order of [`ProfileField::ALL`].
     pub fn values(&self) -> impl ExactSizeIterator<Item = (ProfileField, ProfileValue)> + '_ {
         self.values.iter().map(|&value| (value.field(), value))
     }
 
-    /// Compare with an offline image. Only a live [`Self::preview`] may
-    /// subsequently be applied.
+    /// Compares the profile with an image. The result only shows the differences;
+    /// to apply a profile, use [`preview`](Self::preview).
     ///
     /// # Errors
     ///
-    /// Returns [`ProfileError::Schema`] if a selected current setting
-    /// cannot be restored through the writable menu domain.
+    /// [`ProfileError::Schema`] if a stored number in the image is no value of its
+    /// menu.
     pub fn plan(&self, image: &MemoryImage) -> Result<ProfilePlan, ProfileError> {
         Ok(ProfilePlan {
             identity: None,
@@ -215,13 +235,17 @@ impl OperatingProfile {
         })
     }
 
-    /// Check the radio identity and read the complete preference page.
-    /// Keeps an independent copy for comparison before programming.
+    /// Compares the profile with the radio. It checks model and firmware, asks for
+    /// the serial number and reads one page in programming mode.
     ///
     /// # Errors
     ///
-    /// Returns radio and schema errors as in [`Self::capture_live`].
-    /// Cancellation during the read has the same MCP recovery requirement.
+    /// [`ProfileError::Radio`] if the radio has another firmware or the page cannot
+    /// be read, [`ProfileError::Schema`] if a stored number in the radio is no
+    /// value of its menu.
+    ///
+    /// If the future is dropped, call [`Radio::recover_from_interrupted_mcp`]
+    /// before anything else.
     pub async fn preview<T: Transport>(
         &self,
         radio: &mut Radio<T>,
@@ -272,6 +296,7 @@ impl OperatingProfile {
     }
 }
 
+/// The settings in ascending order, each once.
 fn selection(fields: &[ProfileField]) -> Result<Vec<ProfileField>, ProfileError> {
     if fields.is_empty() {
         return Err(ProfileError::Empty);
@@ -285,6 +310,7 @@ fn selection(fields: &[ProfileField]) -> Result<Vec<ProfileField>, ProfileError>
     Ok(chosen.into_iter().collect())
 }
 
+/// The page of an image that holds the settings.
 fn image_page(image: &MemoryImage) -> &[u8; PAGE_SIZE] {
     let (pages, _) = image.as_raw().as_chunks::<PAGE_SIZE>();
     pages
@@ -292,18 +318,19 @@ fn image_page(image: &MemoryImage) -> &[u8; PAGE_SIZE] {
         .unwrap_or_else(|| unreachable!("complete memory image includes page 16"))
 }
 
-/// One changed setting, including both values shown for review.
+/// A setting that a profile changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ProfileChange {
-    /// Preference key.
+    /// The setting.
     pub field: ProfileField,
-    /// Value read from the destination.
+    /// Its value in the radio.
     pub before: ProfileValue,
-    /// Value selected by the profile.
+    /// Its value in the profile.
     pub after: ProfileValue,
 }
 
+/// A profile, compared with the page of an image or a radio.
 #[derive(Clone, PartialEq, Eq)]
 struct Prepared {
     profile: OperatingProfile,
@@ -321,7 +348,8 @@ impl fmt::Debug for Prepared {
     }
 }
 
-/// Reviewed differences and the exact page guard for one profile.
+/// What a profile changes. [`OperatingProfile::preview`] makes one that can be
+/// applied, [`OperatingProfile::plan`] one to look at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfilePlan {
     identity: Option<SerialInformation>,
@@ -329,25 +357,26 @@ pub struct ProfilePlan {
 }
 
 impl ProfilePlan {
-    /// Selected profile name.
+    /// The name of the profile.
     #[must_use]
     pub const fn slot(&self) -> ProfileSlot {
         self.prepared.profile.slot()
     }
 
-    /// Identity observed during live preview. Offline plans return `None`.
+    /// Serial number and model code of the radio, or `None` if the plan comes from
+    /// an image.
     #[must_use]
     pub const fn identity(&self) -> Option<&SerialInformation> {
         self.identity.as_ref()
     }
 
-    /// Differences in profile field order.
+    /// The settings that change, in the order of [`ProfileField::ALL`].
     #[must_use]
     pub fn changes(&self) -> &[ProfileChange] {
         &self.prepared.changes
     }
 
-    /// Complete pages that require programming.
+    /// The page that will be written, or none if nothing changes.
     #[must_use]
     pub const fn pages(&self) -> &[WritableMcpPage] {
         if self.is_empty() {
@@ -357,7 +386,7 @@ impl ProfilePlan {
         }
     }
 
-    /// Whether all selected values already match.
+    /// Whether nothing changes.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.prepared.changes.is_empty()

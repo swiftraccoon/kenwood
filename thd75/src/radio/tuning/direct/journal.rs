@@ -1,4 +1,4 @@
-//! Persist a verified VFO preflight before FQ or a saved-mode change.
+//! Direct tuning with a journal.
 
 use super::{
     Band, DirectTuneError, DirectTuneReceipt, DirectVfo, Frequency, Interval, Radio,
@@ -10,8 +10,8 @@ use crate::recovery::{
 };
 
 impl DirectVfo {
-    // Every direct-tune precondition that can vary independently of band,
-    // identity and receive frequency. Never interpret these bytes as CAT.
+    // The settings that must be the same before the way back: all but the band, the
+    // radio and the receive frequency. The bytes are no CAT text.
     fn guard(&self) -> [u8; 32] {
         let channel = &self.channel;
         let bits = channel.unidentified_code_bits;
@@ -79,16 +79,20 @@ impl Tune {
 }
 
 impl<T: Transport> Radio<T> {
-    /// Run [`Self::direct_tune`] with a restart journal. Saves the complete
-    /// checked VFO state before the frequency write. An unchanged target
-    /// creates no file. Keep the journal for [`RecoveryJournal::recover`]
-    /// or call [`RecoveryJournal::discard`] to keep the tuned frequency.
+    /// Does the same as [`direct_tune`](Self::direct_tune), and saves the old
+    /// settings in a [journal](crate::recovery) before it changes the frequency.
+    ///
+    /// The file stays after the change; see [`RecoveryJournal`]. If the band has
+    /// the new frequency already, no file is made.
     ///
     /// # Errors
     ///
-    /// Returns [`RecoveryError::Pending`] before radio I/O for an existing
-    /// file. Storage errors prevent writing. CAT errors and cancellation
-    /// after dispatch leave the journal available for explicit recovery.
+    /// Returns [`RecoveryError::Pending`], before anything is sent, if the file
+    /// exists, and other errors of the file before the frequency is changed. An
+    /// error of [`direct_tune`](Self::direct_tune) comes as
+    /// [`RecoveryError::DirectTune`]. If the frequency can have changed, also
+    /// because the future was dropped, the file is there for
+    /// [`RecoveryJournal::recover`].
     pub async fn direct_tune_journaled(
         &mut self,
         band: Band,
@@ -105,15 +109,16 @@ impl<T: Transport> Radio<T> {
         Ok(receipt)
     }
 
-    /// Run [`Self::direct_tune_223`] with the complete original page 7
-    /// and VFO saved before the first mode or frequency write. Recovery
-    /// accepts the original page or the exact temporary DV selection.
+    /// Does the same as [`direct_tune_223`](Self::direct_tune_223), and saves the
+    /// old settings and the memory page with the saved mode in a
+    /// [journal](crate::recovery) before it changes them.
     ///
     /// # Errors
     ///
-    /// Storage errors and cancellation follow [`Self::direct_tune_journaled`].
-    /// Propagates the USB, battery, mode and readback checks of
-    /// [`Self::direct_tune_223`] through [`RecoveryError::DirectTune`].
+    /// Returns the errors of
+    /// [`direct_tune_journaled`](Self::direct_tune_journaled). An error of
+    /// [`direct_tune_223`](Self::direct_tune_223) comes as
+    /// [`RecoveryError::DirectTune`].
     pub async fn direct_tune_223_journaled(
         &mut self,
         target: Frequency,

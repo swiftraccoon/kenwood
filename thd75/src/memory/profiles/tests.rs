@@ -1,4 +1,5 @@
-//! Profile capture, bounded files and exact radio exchanges.
+//! Making and saving profiles, writing them to a scripted radio and taking them
+//! back.
 
 use super::*;
 use crate::protocol::programming::{self, ACK, TOTAL_SIZE};

@@ -1,67 +1,56 @@
-//! Allowlisted raw-CAT hardware verification for the TH-D75.
-//!
-//! This runner deliberately bypasses the typed command serializers and
-//! parsers being audited. It has no arbitrary-command mode.
-//!
-//! Read-only baseline:
+//! Sends a fixed list of 61 CAT commands that only read, and records each
+//! answer byte by byte. It does not use the parsers of the library, so that its
+//! records can check them.
 //!
 //! ```text
 //! cargo run -p kenwood-thd75 --example hardware_audit -- \
-//!   baseline --port /dev/cu.usbmodem101 \
-//!   --capture-root /private/path/thd75-audit
-//! ```
-//!
-//! On macOS, the same fixed read-only allowlist can use the native RFCOMM
-//! transport and can machine-check its on-wire preflight without reading stdin:
-//!
-//! ```text
+//!   baseline --port /dev/cu.usbmodem101 --capture-root /private/path/thd75-audit
 //! cargo run -p kenwood-thd75 --example hardware_audit -- \
 //!   baseline --bluetooth TH-D75 --machine-checked-read-only \
 //!   --capture-root /private/path/thd75-audit
-//! ```
-//!
-//! Exact V1.03.AZM automation-firmware baseline (machine-checked only):
-//!
-//! ```text
 //! cargo run -p kenwood-thd75 --example hardware_audit -- \
 //!   baseline --automation --bluetooth TH-D75 \
 //!   --machine-checked-read-only --capture-root /private/path/thd75-audit
 //! ```
 //!
-//! This profile first proves the complete V1.03.AZM image and ABI through
-//! `Radio::qualify_automation`, reopens the same transport identity, and
-//! uses that fresh connection for the fixed CAT audit. The CAT allowlist is
-//! the stock 61-frame baseline minus only bare `GM` and bare `GW`, whose
-//! handlers V1.03.AZM deliberately repurposes.
+//! The radio must be of the type `K,2`, with automatic reports off, TNC off,
+//! manual beacon, VOX off and received audio on the USB audio output. The
+//! program checks this first.
 //!
-//! The compiled containment implementation is deliberately disabled for bench
-//! execution until a private MCP pre-image can exist before its first write.
+//! - `--bluetooth` needs macOS.
+//! - Without `--machine-checked-read-only` you confirm a list of conditions at
+//!   the terminal, such as TX Inhibit and low power.
+//! - `--automation` is for the firmware `1.03.AZM`. It leaves out bare `GM` and
+//!   `GW`, which do something else there.
+//!
+//! The program makes a new directory below the capture root with
+//! `private.jsonl`, `sanitized.jsonl` (without callsigns, positions and names)
+//! and `manifest.json`. `make-safe` is switched off and returns an error.
 
-// Dependencies visible to every kenwood-thd75 example target but unused here.
-// Acknowledged so `unused_crate_dependencies` stays silent without weakening
-// the lint configuration.
-use aprs as _;
-use aprs_is as _;
+// `unused_crate_dependencies` wants a use of every dependency.
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use kenwood_card as _;
 use kenwood_schema as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use thiserror as _;
 use tokio_serial as _;
 use tracing as _;
 
 use std::error::Error;
-use std::fs::{DirBuilder, File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufWriter, Write};
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use durable_file::Access;
 use kenwood_thd75::Radio;
 use kenwood_thd75::protocol::Codec;
 use kenwood_thd75::radio::automation::AutomationAbi;
@@ -504,8 +493,7 @@ async fn main() -> AuditResult<()> {
     let config = parse_args()?;
     if config.mode == Mode::MakeSafe {
         return Err(invalid_input(
-            "make-safe is disabled by the backup-before-first-write rule; establish containment \
-             through the radio UI and run the read-only baseline",
+            "make-safe is switched off; change the settings on the radio and run baseline",
         ));
     }
     validate_endpoint(&config.endpoint)?;
@@ -688,11 +676,8 @@ fn invalid_input(message: impl Into<String>) -> AuditError {
 }
 
 fn create_capture(path: &Path) -> AuditResult<BufWriter<File>> {
-    let mut options = OpenOptions::new();
-    let configured = options.write(true).create_new(true);
-    #[cfg(unix)]
-    let configured = configured.mode(0o600);
-    Ok(BufWriter::new(configured.open(path)?))
+    let file = durable_file::create_empty(path, Access::Private)?;
+    Ok(BufWriter::new(file))
 }
 
 #[derive(Debug)]
@@ -756,43 +741,24 @@ fn create_capture_files(root: &Path) -> AuditResult<CaptureFiles> {
     if !root.is_absolute() {
         return Err(invalid_input("--capture-root must be an absolute path"));
     }
-    let created_root = match std::fs::symlink_metadata(root) {
-        Ok(metadata) if metadata.file_type().is_dir() => false,
+    match std::fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.file_type().is_dir() => {}
         Ok(_) => {
             return Err(invalid_input(
                 "--capture-root must be a real directory, not a file or symlink",
             ));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let mut builder = DirBuilder::new();
-            let configured = builder.recursive(true);
-            #[cfg(unix)]
-            let configured = configured.mode(0o700);
-            configured.create(root)?;
-            true
+            durable_file::create_directories(root, Access::Private)?;
         }
         Err(error) => return Err(Box::new(error)),
-    };
-    #[cfg(unix)]
-    if created_root && std::fs::metadata(root)?.mode() & 0o777 != 0o700 {
-        return Err(invalid_input(
-            "a newly created capture root must have mode 0700",
-        ));
     }
-    #[cfg(not(unix))]
-    let _ = created_root;
     let resolved_root = root.canonicalize()?;
     validate_capture_root_privacy(&resolved_root)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     let capture_id = format!("{now}-{}", std::process::id());
     let session_dir = resolved_root.join(&capture_id);
-    #[cfg(unix)]
-    let mut builder = DirBuilder::new();
-    #[cfg(not(unix))]
-    let builder = DirBuilder::new();
-    #[cfg(unix)]
-    let builder = builder.mode(0o700);
-    builder.create(&session_dir)?;
+    durable_file::create_directory(&session_dir, Access::Private)?;
 
     let private = create_capture(&session_dir.join("private.jsonl"))?;
     let sanitized = create_capture(&session_dir.join("sanitized.jsonl"))?;
@@ -950,7 +916,7 @@ async fn run_selected_profile(
     automation_attestation: &mut Option<AutomationAttestation>,
 ) -> AuditResult<()> {
     if config.profile == BaselineProfile::Automation {
-        println!("Exact-attesting V1.03.AZM before the raw CAT audit...");
+        println!("Checking that the radio runs V1.03.AZM...");
         let (mut radio, abi) = match qualify_automation_on_endpoint(&config.endpoint).await {
             Ok(qualified) => qualified,
             Err(error) => {
@@ -1153,15 +1119,11 @@ fn write_capture_manifest(
         },
     });
 
+    let mut text = serde_json::to_vec_pretty(&manifest)?;
+    text.push(b'\n');
     let manifest_path = captures.session_dir.join("manifest.json");
-    let mut options = OpenOptions::new();
-    let configured = options.write(true).create_new(true);
-    #[cfg(unix)]
-    let configured = configured.mode(0o600);
-    let mut file = BufWriter::new(configured.open(manifest_path)?);
-    serde_json::to_writer_pretty(&mut file, &manifest)?;
-    file.write_all(b"\n")?;
-    durable_flush(&mut file)
+    durable_file::create_new(manifest_path, text, Access::Private)?;
+    Ok(())
 }
 
 fn automation_attestation_manifest(
@@ -2834,17 +2796,16 @@ fn confirm_ui_checked(endpoint: &Endpoint) -> AuditResult<()> {
         ));
     }
     let required = format!("RADIO UI CHECKED {}", endpoint.value());
-    println!("Before the endpoint is opened, attest that all of these are currently true:");
+    println!("Check on the radio that all of these are true:");
     for assertion in OPERATOR_ASSERTIONS {
         println!("  - {assertion}");
     }
-    println!("This records an operator attestation, not independent verification.");
     println!("Type exactly: {required}");
     io::stdout().flush()?;
     let entered = read_confirmation_line()?;
     if entered != required {
         return Err(invalid_input(
-            "UI checklist attestation did not match; no port was opened",
+            "the phrase did not match; no port was opened",
         ));
     }
     Ok(())

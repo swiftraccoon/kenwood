@@ -1,28 +1,117 @@
-//! Pure-logic CAT (Computer Aided Transceiver) command codec.
+//! The CAT commands: the texts with which a computer controls the radio.
 //!
-//! This module handles serialization and parsing of the TH-D75's serial
-//! command protocol. Commands are ASCII text terminated by carriage return
-//! (`\r`), with parameters separated by commas. The protocol layer has no
-//! async or I/O dependencies; it operates purely on byte slices.
+//! A program uses the methods of [`Radio`](crate::radio::Radio), which send the
+//! commands and check the answers. This module only makes the text of a
+//! [`Command`] and reads that of a [`Response`], for tools that work with
+//! recorded traffic:
 //!
-//! The standard CAT command set is represented as [`Command`] and [`Response`]
-//! variants. Use [`serialize`] and [`parse`] for offline wire inspection,
-//! capture tooling, and protocol tests. Live radio operations go through the
-//! operation-specific methods on [`Radio`](crate::radio::Radio), which add
-//! firmware qualification, response correlation, and any required multi-step
-//! sequencing. Unverified factory-service mnemonics are deliberately absent;
-//! the established MCP entry command remains paired with its dedicated binary
-//! programming implementation.
+//! ```rust
+//! use kenwood_thd75::protocol::{Command, Response, parse, serialize};
+//! use kenwood_thd75::types::{Band, SquelchLevel};
+//!
+//! let command = Command::SetSquelch {
+//!     band: Band::A,
+//!     level: SquelchLevel::new(3)?,
+//! };
+//! assert_eq!(serialize(&command), b"SQ 0,3\r");
+//!
+//! let Response::Frequency { frequency, .. } = parse(b"FQ 0,0145230000")? else {
+//!     return Err("not a frequency".into());
+//! };
+//! assert_eq!(frequency.as_hz(), 145_230_000);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! [`Codec`] cuts the received bytes into answers. [`programming`] has the
+//! other language of the radio, with which programs read and write its memory.
+//!
+//! # Form
+//!
+//! A command is two letters, then a space and values with commas between them
+//! if it has any, and a carriage return. A band is 0 for A and 1 for B. The
+//! radio answers with the same letters and the values: `SQ 0` gives `SQ 0,3`,
+//! and `SQ 0,5` gives `SQ 0,5` when it is done.
+//!
+//! There are two other answers: `?` if the radio refuses the command, and `N`
+//! if it cannot do it in its present state.
+//!
+//! # Commands
+//!
+//! | Command | What | Read | Set | Values |
+//! |---|---|---|---|---|
+//! | `AE` | serial number and model code | `AE` | | [`SerialInformation`] |
+//! | `AG` | volume, with three digits | `AG` | `AG 015` | [`AfGainLevel`] |
+//! | `AI` | reports of changes, without a question | `AI` | `AI 1` | 0 off, 1 on |
+//! | `AS` | speed of packet data | `AS` | `AS 0` | [`PacketDataRate`] |
+//! | `BC` | operation band | `BC` | `BC 0` | [`Band`] |
+//! | `BE` | transmits an APRS beacon | | `BE` | |
+//! | `BL` | charge of the battery | `BL` | | [`BatteryLevel`](crate::types::BatteryLevel) |
+//! | `BS` | antenna for medium and short wave | `BS` | `BS 0` | [`AntennaInput`] |
+//! | `BT` | Bluetooth | `BT` | `BT 1` | 0 off, 1 on |
+//! | `BY` | squelch open | `BY 0` | | 0 no, 1 yes |
+//! | `CS` | own APRS callsign | `CS` | `CS N0CALL-9` | [`AprsCallsign`] |
+//! | `DC` | one of six own D-STAR callsigns, with its memo | `DC 1` | `DC 1,N0CALL  ,D75A` | [`DstarSlot`], [`DstarCallsign`], [`DstarMemo`] |
+//! | `DL` | one or both bands on the display | `DL` | `DL 0` | [`BandMode`] |
+//! | `DS` | own D-STAR callsign in use | `DS` | `DS 1` | [`DstarSlot`] |
+//! | `DW` | goes one step down | | `DW` | |
+//! | `FO` | frequency with all settings | `FO 0` | | [`CatChannelRecord`] |
+//! | `FQ` | frequency | `FQ 0` | `FQ 0,0145230000` | [`Frequency`] |
+//! | `FR` | FM broadcast receiver | `FR` | | 0 off, 1 on |
+//! | `FS` | step of fine tuning | `FS` | | [`FineStep`] |
+//! | `FT` | fine tuning | `FT` | `FT 1` | 0 off, 1 on |
+//! | `FV` | firmware version | `FV` | | [`FirmwareIdentity`] |
+//! | `GM` | transceiver or GPS receiver | `GM` | | [`GpsRadioMode`] |
+//! | `GP` | GPS receiver and its output | `GP` | `GP 1,0` | [`GpsSettings`] |
+//! | `GS` | sentences of the GPS output | `GS` | `GS 1,0,0,0,1,0` | [`NmeaSentences`] |
+//! | `GW` | DV Gateway mode | `GW` | | [`DvGatewayMode`] |
+//! | `ID` | model | `ID` | | [`RadioModel`] |
+//! | `IO` | signal for the computer over USB | `IO` | `IO 0` | [`UsbAudioOutput`] |
+//! | `LC` | light of the display | `LC` | `LC 2` | [`BacklightControl`] |
+//! | `MD` | mode | `MD 0` | `MD 0,1` | [`OperatingMode`] |
+//! | `ME` | a channel | `ME 021` | | [`CatMemoryChannelRecord`] |
+//! | `MR` | recalled channel | `MR 0` | `MR 0,021` | [`CurrentMemorySelector`], [`MemoryChannelAddress`] |
+//! | `MS` | position that the radio sends | `MS` | `MS 0` | [`MyPositionSelection`] |
+//! | `PC` | transmit power | `PC 0` | `PC 0,1` | [`PowerLevel`] |
+//! | `PS` | power | `PS` | | 0 off, 1 on |
+//! | `PT` | when the radio sends beacons | `PT` | `PT 0` | [`BeaconMode`] |
+//! | `RA` | attenuator | `RA 0` | `RA 0,1` | 0 off, 1 on |
+//! | `RT` | clock | `RT` | | [`RadioClock`] |
+//! | `RX` | ends a transmission | | `RX` | |
+//! | `SD` | microSD card in the radio | `SD` | | 0 no, 1 yes |
+//! | `SF` | tuning step | `SF 0` | `SF 0,A` | [`StepSize`] |
+//! | `SH` | width of a receive filter | `SH 0` | `SH 0,2` | [`FilterMode`], [`FilterWidthIndex`] |
+//! | `SM` | strength of the signal | `SM 0` | | [`SMeterReading`] |
+//! | `SQ` | squelch | `SQ 0` | `SQ 0,3` | [`SquelchLevel`] |
+//! | `TN` | mode and band of the TNC | `TN` | `TN 2,0` | [`TncMode`], [`TncDataBand`] |
+//! | `TX` | transmits | | `TX` | |
+//! | `TY` | region and hardware variant | `TY` | | [`RadioType`] |
+//! | `UP` | goes one step up | | `UP` | |
+//! | `VD` | delay of VOX | `VD` | `VD 1` | [`VoxDelay`] |
+//! | `VG` | sensitivity of VOX | `VG` | `VG 4` | [`VoxGain`] |
+//! | `VM` | VFO, memory, call or D-STAR repeater | `VM 0` | `VM 0,1` | [`TuningMode`] |
+//! | `VX` | VOX | `VX` | `VX 1` | 0 off, 1 on |
+//!
+//! The patched firmware `1.03.AZM` uses `GM` and `GW` for other things, so
+//! their values cannot be read there.
+//!
+//! These commands are left out:
+//!
+//! - `0M PROGRAM` switches to [`programming`] mode.
+//! - `0G` and `0E` enter and leave the service mode of the factory.
+//! - `US` writes something of unknown meaning.
+//! - `SR` with 0, 1 or 2 sets how a scan resumes: time, carrier or seek. This
+//!   is unverified; a published list of the commands calls it a reset. The
+//!   library writes Menus 130 and 131 instead.
 
 use crate::error::ProtocolError;
 use crate::types::{
     AfGainLevel, AntennaInput, AprsCallsign, BacklightControl, Band, BandMode, BeaconMode,
-    CatChannelRecord, CatMemoryChannelRecord, CurrentMemorySelector, DstarCallsign, DstarSlot,
-    DstarSuffix, DvGatewayMode, FilterMode, FilterWidthIndex, FineStep, FirmwareIdentity,
-    Frequency, GpsRadioMode, GpsSettings, MemoryChannelAddress, MemoryReadOffset,
-    MyPositionSelection, NmeaSentence, NmeaSentences, OperatingMode, PacketDataRate, PowerLevel,
-    RadioClock, RadioModel, RadioType, ReadLen, SMeterReading, SerialInformation, SquelchLevel,
-    StepSize, TncDataBand, TncMode, TuningMode, UsbAudioOutput, VoxDelay, VoxGain,
+    CatChannelRecord, CatMemoryChannelRecord, CurrentMemorySelector, DstarCallsign, DstarMemo,
+    DstarSlot, DvGatewayMode, FilterMode, FilterWidthIndex, FineStep, FirmwareIdentity, Frequency,
+    GpsRadioMode, GpsSettings, MemoryChannelAddress, MemoryReadOffset, MyPositionSelection,
+    NmeaSentence, NmeaSentences, OperatingMode, PacketDataRate, PowerLevel, RadioClock, RadioModel,
+    RadioType, ReadLen, SMeterReading, SerialInformation, SquelchLevel, StepSize, TncDataBand,
+    TncMode, TuningMode, UsbAudioOutput, VoxDelay, VoxGain,
 };
 
 pub use codec::Codec;
@@ -46,900 +135,722 @@ mod tone;
 mod user;
 mod vfo;
 
-/// A typed CAT wire command.
+/// A CAT command with its values.
 ///
-/// This public enum is the offline protocol AST consumed by [`serialize`]. It
-/// is not a generic live-radio execution API: callers should use the matching
-/// operation-specific method on [`Radio`](crate::radio::Radio), whose contract
-/// can enforce the invariants for that operation.
+/// [`serialize`] makes its text. To send a command, use the methods of
+/// [`Radio`](crate::radio::Radio), which check the state of the radio before it
+/// and the answer after it.
 #[derive(Debug, Clone)]
 pub enum Command {
-    // === Core (FQ, FO, FV, PS, ID, PC, BC, VM, FR) ===
-    /// Get frequency (FQ read).
-    ///
-    /// Returns the current frequency data for the target band.
-    /// Works in any mode.
+    // Frequency, power and band
+    /// Reads the frequency of a band, in every tuning mode: `FQ band`.
     GetFrequency {
-        /// Target band.
+        /// The band.
         band: Band,
     },
-    /// Request a VFO frequency using only the band and ten decimal digits.
+    /// Sets the frequency of a VFO: `FQ band,frequency`, with ten digits.
     ///
-    /// [`Radio::direct_tune`](crate::radio::Radio::direct_tune) constructs
-    /// this command after checking the radio and current VFO settings.
+    /// [`Radio::direct_tune`](crate::radio::Radio::direct_tune) makes this command
+    /// after it has read the settings of the VFO.
     #[non_exhaustive]
     SetFrequency {
-        /// Band and target checked against the current VFO record.
+        /// The band and the new frequency.
         change: VfoFrequencyChange,
     },
-    /// Get full frequency and settings (FO read).
-    ///
-    /// Returns full channel data including tone, shift, and step settings.
-    /// Works in any mode.
+    /// Reads the frequency of a band with its tones, offset and steps, in every
+    /// tuning mode: `FO band`.
     GetFrequencyFull {
-        /// Target band.
+        /// The band.
         band: Band,
     },
-    /// Get firmware version (FV).
+    /// Reads the firmware version: `FV`.
     GetFirmwareVersion,
-    /// Get power on/off status (PS read).
+    /// Reads whether the radio is on: `PS`.
     GetPowerStatus,
-    /// Get radio model ID (ID).
+    /// Reads the model: `ID`.
     GetRadioId,
-    /// Get power level (PC read).
+    /// Reads the transmit power of a band: `PC band`.
     GetPowerLevel {
-        /// Target band.
+        /// The band.
         band: Band,
     },
-    /// Set power level (PC write).
+    /// Sets the transmit power of a band: `PC band,level`.
     SetPowerLevel {
-        /// Target band.
+        /// The band.
         band: Band,
-        /// Power level to set.
+        /// The power.
         level: PowerLevel,
     },
-    /// Get the current active band (BC bare read).
+    /// Reads the operation band, on which the keys and the commands `UP`, `DW` and
+    /// `TX` act: `BC`.
     GetBand,
-    /// Set the active band (BC write).
-    ///
-    /// # Warning
-    /// This is an ACTION command that switches the radio's active band.
+    /// Sets the operation band: `BC band`.
     SetBand {
-        /// Target band.
+        /// The band.
         band: Band,
     },
-    /// Get tuning mode (VM read).
-    ///
-    /// `VM` reports VFO (0), memory (1), call (2) or D-STAR repeater (3).
-    /// Works in any tuning mode. The response is used to update the
-    /// [`Radio`](crate::radio::Radio) cached tuning-mode state.
+    /// Reads whether a band is in VFO, memory, call or D-STAR repeater mode:
+    /// `VM band`.
     GetTuningMode {
-        /// Target band.
+        /// The band.
         band: Band,
     },
-    /// Set tuning mode (VM write).
+    /// Puts a band into VFO, memory, call or D-STAR repeater mode: `VM band,mode`.
     ///
-    /// `VM` selects VFO (0), memory (1), call (2) or D-STAR repeater (3).
-    /// This is an ACTION command that changes the radio's tuning mode.
-    /// Prefer [`Radio::tune_channel`](crate::radio::Radio::tune_channel) for
-    /// memory recall and [`Radio::direct_tune`](crate::radio::Radio::direct_tune)
-    /// for direct VFO tuning.
+    /// [`Radio::tune_channel`](crate::radio::Radio::tune_channel) recalls a channel
+    /// in any mode, [`Radio::direct_tune`](crate::radio::Radio::direct_tune) sets a
+    /// frequency.
     SetTuningMode {
-        /// Target band.
+        /// The band.
         band: Band,
-        /// Tuning mode.
+        /// The mode.
         mode: TuningMode,
     },
-    /// Get FM radio on/off state (FR read).
+    /// Reads whether the FM broadcast receiver is on: `FR`.
     GetFmRadio,
 
-    // === VFO (AG, SQ, SM, MD, FS, FT, SH, UP, RA) ===
-    /// Get the global AF gain level (AG bare read).
-    ///
-    /// Hardware observation: bare `AG\r` returns the global 0-200 gain
-    /// level. Band-indexed `AG band\r` returns `?`. Read is bare only.
+    // Receiver
+    /// Reads the volume, which both bands share: `AG`. The radio refuses `AG band`.
     GetAfGain,
-    /// Set AF gain level (AG write).
-    ///
-    /// Exact wire format: `AG AAA` (AAA: 000-200, three decimal digits).
-    /// AF gain is global; firmware rejects band-indexed writes.
+    /// Sets the volume, with three digits: `AG 015`.
     SetAfGain {
-        /// Global AF gain level (0-200).
+        /// The volume, 0 to 200.
         level: AfGainLevel,
     },
-    /// Get squelch level (SQ read).
+    /// Reads the squelch of a band: `SQ band`.
     GetSquelch {
-        /// Target band.
+        /// The band.
         band: Band,
     },
-    /// Set squelch level (SQ write).
-    ///
-    /// Sends `SQ band,level\r`, where level is 0 through 6.
+    /// Sets the squelch of a band: `SQ band,level`.
     SetSquelch {
-        /// Target band.
+        /// The band.
         band: Band,
-        /// Squelch level (0-6 on D75).
+        /// The squelch, 0 to 6.
         level: SquelchLevel,
     },
-    /// Get S-meter reading (SM read).
+    /// Reads the strength of the signal on a band: `SM band`.
     GetSmeter {
-        /// Target band.
+        /// The band.
         band: Band,
     },
-    /// Get operating mode (MD read).
+    /// Reads the mode of a band: `MD band`.
     GetOperatingMode {
-        /// Target band.
+        /// The band.
         band: Band,
     },
-    /// Set operating mode (MD write).
-    ///
-    /// # Tuning-mode requirement
-    /// Radio must be in VFO mode on the target band. Setting the
-    /// operating mode (FM/DV/NFM/AM) only applies to the current VFO.
+    /// Sets the mode of a band, which must be in VFO mode: `MD band,mode`.
     SetOperatingMode {
-        /// Target band.
+        /// The band.
         band: Band,
-        /// Operating mode to set.
+        /// The mode.
         mode: OperatingMode,
     },
-    /// Get fine step (FS bare read).
-    ///
-    /// Firmware-verified: FS = Fine Step. Bare `FS\r` returns `FS value`
-    /// (single value, no band). Band-indexed reads are not supported.
+    /// Reads the step of fine tuning: `FS`, without a band.
     GetFineStep,
-    /// Get Fine Tune state (FT bare read, no band parameter).
+    /// Reads whether fine tuning is on: `FT`, without a band.
     GetFineTune,
-    /// Set Fine Tune state (FT write).
-    ///
-    /// Fine Tune applies only to AM operation on Band B.
+    /// Switches fine tuning on or off: `FT 1`. It works on Band B in LSB, USB, CW
+    /// and AM.
     SetFineTune {
-        /// Whether Fine Tune is enabled.
+        /// Whether it is to be on.
         enabled: bool,
     },
-    /// Get filter width by mode index (SH read).
-    ///
-    /// Per Operating Tips §5.10: SSB high-cut 2.2–3.0 kHz (Menu 120),
-    /// CW bandwidth 0.3–2.0 kHz (Menu 121), AM high-cut 3.0–7.5 kHz
-    /// (Menu 122). `mode_index`: 0 = SSB, 1 = CW, 2 = AM.
+    /// Reads the width of a receive filter: `SH filter`, with 0 for SSB (Menu 120),
+    /// 1 for CW (Menu 121) and 2 for AM (Menu 122).
     GetFilterWidth {
-        /// Receiver filter mode.
+        /// The filter.
         mode: FilterMode,
     },
-    /// Set filter width by mode index (SH write).
-    ///
-    /// Sets the IF receive filter width for the specified mode. The width
-    /// value maps to the filter selection index for that mode (see
-    /// [`GetFilterWidth`](Command::GetFilterWidth) for mode descriptions).
+    /// Sets the width of a receive filter: `SH filter,width`.
     SetFilterWidth {
-        /// Mode-qualified filter width index.
+        /// The filter and its width.
         width: FilterWidthIndex,
     },
-    /// Step frequency up by one increment (UP action).
-    ///
-    /// # Mode requirement
-    /// Radio should be in VFO mode for frequency stepping. In Memory mode,
-    /// this steps through memory channels instead.
-    ///
-    /// # Warning
-    /// This is an ACTION command that changes the radio's active frequency.
-    /// There is no undo -- the previous frequency is not preserved.
+    /// Goes one step up on the operation band: `UP`, without a band. In memory mode
+    /// this is the next channel.
     FrequencyUp,
-    /// Tune frequency down by one step (DW action).
-    ///
-    /// The firmware accepts only bare `DW`; it acts on the current context.
+    /// Goes one step down on the operation band: `DW`, without a band.
     FrequencyDown,
-    /// Get attenuator state (RA read).
+    /// Reads whether the attenuator of a band is on: `RA band`.
     GetAttenuator {
-        /// Target band.
+        /// The band.
         band: Band,
     },
-    /// Set attenuator on/off (RA write).
+    /// Switches the attenuator of a band on or off: `RA band,1`.
     SetAttenuator {
-        /// Target band.
+        /// The band.
         band: Band,
-        /// Whether attenuator is enabled.
+        /// Whether it is to be on.
         enabled: bool,
     },
 
-    // === Control (AI, BY, DL, RX, TX, LC, IO, BL, VD, VG, VX) ===
-    /// Get auto-info notification mode (bare AI read).
+    // The radio as a whole
+    /// Reads whether the radio reports changes by itself: `AI`.
     GetAutoInfo,
-    /// Set auto-info notification mode (AI write).
+    /// Switches the reports of changes on or off: `AI 1`. The answer is `AI 1` or
+    /// only `AI`.
     SetAutoInfo {
-        /// Whether auto-info is enabled.
+        /// Whether they are to be on.
         enabled: bool,
     },
-    /// Get busy state (BY read).
+    /// Reads whether the squelch of a band is open: `BY band`.
     GetBusy {
-        /// Target band.
+        /// The band.
         band: Band,
     },
-    /// Get the single-band or dual-band selection (DL read).
+    /// Reads whether the radio shows one or both bands: `DL`.
     GetBandMode,
-    /// Set the single-band or dual-band selection (DL write).
+    /// Shows one or both bands: `DL mode`.
     SetBandMode {
-        /// Band presentation to select.
+        /// One or both.
         mode: BandMode,
     },
-    /// Switch the current operating context to receive mode (bare RX action).
-    /// The radio acknowledges success by echoing bare `RX`.
+    /// Ends a transmission: `RX`.
     Receive,
-    /// Key the transmitter (TX action).
+    /// **Transmits** on the operation band: `TX`.
     ///
-    /// # Safety
-    /// **This transmits on air.** Ensure you are authorized to transmit on
-    /// the current frequency, have proper identification, and comply with
-    /// all applicable regulations. Use [`Command::Receive`] to return to receive mode.
-    /// The radio acknowledges success by echoing bare `TX`.
+    /// The radio goes on until [`Receive`](Self::Receive) or its time-out timer
+    /// (Menu 111) ends it. Make sure that you may transmit there.
     Transmit,
-    /// Get LCD backlight control mode (LC read).
+    /// Reads when the display is lit: `LC`.
     GetBacklightControl,
-    /// Set LCD backlight control mode (LC write).
+    /// Sets when the display is lit: `LC mode`.
     SetBacklightControl {
-        /// Backlight mode (0=Manual, 1=On, 2=Auto, 3=Auto DC-IN).
+        /// When it is lit.
         mode: BacklightControl,
     },
-    /// Get USB audio output selection (IO read).
+    /// Reads which signal goes to the computer over USB: `IO`.
     GetUsbAudioOutput,
-    /// Set USB audio output selection (IO write).
+    /// Sets which signal goes to the computer over USB: `IO output`.
     SetUsbAudioOutput {
-        /// USB output to select.
+        /// The signal.
         output: UsbAudioOutput,
     },
-    /// Get battery level (BL read).
-    ///
-    /// Returns 0=Empty (Red), 1=1/3 (Yellow), 2=2/3 (Green),
-    /// 3=Full (Green), 4=Charging, or the semantically unidentified runtime
-    /// state 5. Charging was observed on hardware while USB power was
-    /// connected.
+    /// Reads the charge of the battery: `BL`.
     GetBatteryLevel,
-    /// Get VOX delay (VD read).
-    ///
-    /// # Mode requirement
-    /// VOX must be enabled (`VX 1`) for VD read/write to succeed.
-    /// Returns `N` (not available) when VOX is off.
+    /// Reads the delay of VOX: `VD`. While VOX is off, the radio answers `N`.
     GetVoxDelay,
-    /// Set VOX delay (VD write).
-    ///
-    /// # Mode requirement
-    /// VOX must be enabled (`VX 1`) for VD writes to succeed.
-    /// Returns `N` (not available) when VOX is off. Enable VOX first
-    /// with [`SetVox`](Command::SetVox), then set the delay, then
-    /// optionally disable VOX again.
+    /// Sets the delay of VOX: `VD delay`. While VOX is off, the radio answers `N`;
+    /// switch it on first with [`SetVox`](Self::SetVox).
     SetVoxDelay {
-        /// VOX delay selected from the radio's seven discrete durations.
+        /// The delay, one of seven.
         delay: VoxDelay,
     },
-    /// Get VOX gain (VG read).
-    ///
-    /// # Mode requirement
-    /// VOX must be enabled (`VX 1`) for VG read/write to succeed.
-    /// Returns `N` (not available) when VOX is off.
+    /// Reads the sensitivity of VOX: `VG`. While VOX is off, the radio answers `N`.
     GetVoxGain,
-    /// Set VOX gain (VG write).
-    ///
-    /// # Mode requirement
-    /// VOX must be enabled (`VX 1`) for VG writes to succeed.
-    /// Returns `N` (not available) when VOX is off.
+    /// Sets the sensitivity of VOX: `VG gain`. While VOX is off, the radio answers
+    /// `N`; switch it on first with [`SetVox`](Self::SetVox).
     SetVoxGain {
-        /// VOX gain (0-9).
+        /// The sensitivity, 0 to 9.
         gain: VoxGain,
     },
-    /// Get VOX state (VX read).
+    /// Reads whether VOX is on: `VX`.
     GetVox,
-    /// Set VOX on/off (VX write).
+    /// Switches VOX on or off: `VX 1`.
     SetVox {
-        /// Whether VOX is enabled.
+        /// Whether it is to be on.
         enabled: bool,
     },
 
-    // === Memory (ME, MR) ===
-    /// Get the current memory channel number for a band (MR read).
-    ///
-    /// Hardware-verified: `MR band\r` returns `MR selector`; the response
-    /// does not repeat the request band. Example: `MR 0\r` may return
-    /// `MR 021`, while special memories use selectors such as `L00` or `Pri`.
-    ///
-    /// This is a READ that queries which channel is active, not an action.
+    // Channels
+    /// Reads which channel a band has recalled: `MR band`. The answer does not name
+    /// the band.
     GetCurrentChannel {
-        /// Target band.
+        /// The band.
         band: Band,
     },
-    /// Get memory channel data (ME read).
+    /// Reads a channel: `ME channel`, with three characters such as `007` or `L00`.
     GetMemoryChannel {
-        /// Exact memory-channel address.
+        /// The channel.
         selector: MemoryChannelAddress,
     },
-    /// Recall memory channel: switches the radio's active channel (MR write).
+    /// Recalls a channel on a band, which must be in memory mode:
+    /// `MR band,channel`.
     ///
-    /// # Mode requirement
-    /// Radio must be in Memory mode on the target band.
-    /// Use [`Radio::tune_channel`](crate::radio::Radio::tune_channel)
-    /// for automatic mode handling.
-    ///
-    /// # Warning
-    /// This is an ACTION command that changes the radio's active channel.
-    /// Format is `MR band,channel`. Despite the "get" in the name of the
-    /// Kenwood documentation, this command changes radio state.
+    /// [`Radio::tune_channel`](crate::radio::Radio::tune_channel) also changes the
+    /// mode.
     RecallMemoryChannel {
-        /// Target band.
+        /// The band.
         band: Band,
-        /// Exact memory-channel address.
+        /// The channel.
         selector: MemoryChannelAddress,
     },
-    // === TNC / D-STAR / Clock (TN, DC, RT) ===
-    /// Get TNC mode (TN bare read).
-    ///
-    /// Hardware-verified: bare `TN\r` returns `TN mode,data-band`.
-    /// Band-indexed `TN band\r` returns `?` (rejected).
-    ///
-    /// Hardware readback confirms that TN returns TNC mode data (for example,
-    /// `TN 0,0`).
-    ///
-    /// See [`TncMode`] for the supported wire values.
+
+    // TNC, D-STAR callsigns and clock
+    /// Reads the mode and the band of the TNC: `TN`. The radio refuses `TN band`.
     GetTncMode,
-    /// Set TNC mode (TN write).
-    ///
-    /// Wire format: `TN mode,data_band\r`.
-    ///
-    /// See [`TncMode`] for the supported wire values.
+    /// Sets the mode and the band of the TNC: `TN mode,band`.
     SetTncMode {
-        /// TNC operating mode (APRS/NAVITRA/KISS/MMDVM).
+        /// The mode.
         mode: TncMode,
-        /// TNC data band.
+        /// The band.
         data_band: TncDataBand,
     },
-    /// Get D-STAR callsign data for a slot (DC read).
-    ///
-    /// Hardware-verified: `DC slot\r` where slot is 1-6.
-    /// `DC 0` returns `N` (not available). Slots 1-6 return callsign
-    /// data in format `DC slot,callsign,suffix`.
-    ///
-    /// Hardware readback confirms that DC addresses D-STAR callsign slots.
+    /// Reads one of the six own callsigns for D-STAR (Menu 610): `DC slot`. To
+    /// `DC 0` the radio answers `N`.
     GetDstarCallsign {
-        /// Callsign slot (1-6). Slot 0 returns `N`.
+        /// The slot, 1 to 6.
         slot: DstarSlot,
     },
-    /// Set D-STAR callsign for a slot (DC write).
-    ///
-    /// Wire format: `DC slot,callsign,suffix\r` where slot is 1-6,
-    /// callsign is 8 characters (space-padded), and suffix is up to
-    /// 4 characters.
+    /// Sets one of the six own callsigns for D-STAR (Menu 610):
+    /// `DC slot,callsign,memo`, filled up with spaces to 8 and 4 characters. An
+    /// empty callsign with an empty memo erases the slot.
     SetDstarCallsign {
-        /// Callsign slot (1-6).
+        /// The slot, 1 to 6.
         slot: DstarSlot,
-        /// Validated callsign, encoded as exactly eight space-padded bytes.
+        /// The callsign.
         callsign: DstarCallsign,
-        /// Validated suffix, encoded as exactly four space-padded bytes.
-        suffix: DstarSuffix,
+        /// Its memo.
+        memo: DstarMemo,
     },
-    /// Get real-time clock (RT bare read).
-    ///
-    /// Hardware-verified: bare `RT\r` returns `RT YYMMDDHHmmss`.
-    /// Band-indexed `RT band\r` returns `?` (rejected).
-    ///
-    /// Hardware readback confirms that RT returns the radio's real-time clock.
+    /// Reads the clock: `RT`. The radio refuses `RT band`.
     GetRealTimeClock,
 
-    // === Scan (SF, BS) ===
-    /// Get step size for a band (SF read, band-indexed).
-    ///
-    /// Firmware-verified: SF = Step Size. `SF band\r` returns `SF band,step`.
-    /// Both `SF 0` and `SF 1` confirmed working.
+    // Tuning step and antenna
+    /// Reads the tuning step of a band: `SF band`.
     GetStepSize {
-        /// Target band.
+        /// The band.
         band: Band,
     },
-    /// Set step size for a band (SF write).
-    ///
-    /// Firmware-verified: `SF band,step\r` (band 0-1, step index 0-11).
+    /// Sets the tuning step of a band: `SF band,step`, with a digit from `0` to
+    /// `B`.
     SetStepSize {
-        /// Target band.
+        /// The band.
         band: Band,
-        /// Step size to set (0-11).
+        /// The step.
         step: StepSize,
     },
-    /// Get the MW/SW receive antenna selection (BS read).
+    /// Reads the antenna for medium and short wave: `BS`.
     GetAntennaInput,
-    /// Select the MW/SW receive antenna (BS write).
+    /// Sets the antenna for medium and short wave: `BS input`.
     SetAntennaInput {
-        /// Antenna input to select.
+        /// The antenna.
         input: AntennaInput,
     },
 
-    // === APRS (AS, AE, BE, PT, MS, CS) ===
-    /// Get the packet-data rate (AS read).
-    ///
-    /// Returns 0 = 1200 bps, 1 = 9600 bps.
+    // APRS and serial number
+    /// Reads the speed of packet data: `AS`.
     GetPacketDataRate,
-    /// Set the packet-data rate (AS write).
-    ///
-    /// Values: 0 = 1200 bps, 1 = 9600 bps.
+    /// Sets the speed of packet data: `AS rate`.
     SetPacketDataRate {
-        /// Packet-data rate.
+        /// The speed.
         data_rate: PacketDataRate,
     },
-
-    // === Serial Info (AE) ===
-    /// Get serial number and model code (AE read).
-    ///
-    /// Despite the AE mnemonic (historically "APRS Extended"), this command
-    /// returns the radio's serial number and model code.
+    /// Reads the serial number and the model code: `AE`.
     GetSerialInfo,
-    /// Get beacon TX control mode (PT read).
+    /// Reads when the radio sends beacons: `PT`.
     GetBeaconMode,
-    /// Set beacon TX control mode (PT write).
+    /// Sets when the radio sends beacons: `PT mode`. In all modes but manual it
+    /// then **transmits** by itself.
     SetBeaconMode {
-        /// Beacon transmission mode.
+        /// When it sends them.
         mode: BeaconMode,
     },
-    /// Get the selected APRS/GPS My Position entry (MS read).
+    /// Reads which position the radio sends: `MS`.
     GetMyPositionSelection,
-    /// Set the selected APRS/GPS My Position entry (MS write).
+    /// Sets which position the radio sends: `MS position`.
     SetMyPositionSelection {
-        /// Validated My Position selection (0-5).
+        /// 0 for GPS, 1 to 5 for a stored position.
         selection: MyPositionSelection,
     },
-    /// Get the APRS My Callsign value stored at MCP `aprs.MyCallsign` (CS read).
+    /// Reads the own APRS callsign: `CS`.
     GetAprsCallsign,
-    /// Set the APRS My Callsign value (CS write, canonical AX.25 identity).
+    /// Sets the own APRS callsign: `CS callsign`.
     SetAprsCallsign {
-        /// Validated APRS callsign, optionally including an SSID.
+        /// The callsign, with or without an SSID.
         callsign: AprsCallsign,
     },
-    /// Trigger one APRS beacon transmission (BE action).
-    ///
-    /// This command can transmit over amateur-radio spectrum. The radio
-    /// returns `N` when its TNC is not ready for an APRS beacon.
+    /// **Transmits** an APRS beacon: `BE`. While its TNC is not ready, the radio
+    /// answers `N`.
     TransmitAprsBeacon,
 
-    // === D-STAR (DS, GW) ===
-    /// Get active D-STAR callsign slot (DS read).
+    // D-STAR
+    /// Reads which own callsign for D-STAR the radio transmits: `DS`.
     GetDstarSlot,
-    /// Set active D-STAR callsign slot (DS write).
+    /// Sets which own callsign for D-STAR the radio transmits: `DS slot`.
     SetDstarSlot {
-        /// D-STAR memory slot (1-6).
+        /// The slot, 1 to 6.
         slot: DstarSlot,
     },
-    /// Get gateway (GW read).
+    /// Reads the DV Gateway mode: `GW`.
     GetGateway,
 
-    // === GPS (GP, GM, GS) ===
-    /// Get GPS settings (GP read).
-    ///
-    /// Returns GPS enabled and PC output enabled flags.
+    // GPS
+    /// Reads whether the GPS receiver and its output are on: `GP`.
     GetGpsSettings,
-    /// Set GPS settings (GP write).
-    ///
-    /// Sets GPS enabled and PC output enabled flags.
+    /// Switches the GPS receiver and its output on or off: `GP receiver,output`.
     SetGpsSettings {
-        /// Complete two-field GPS receiver settings.
+        /// Both.
         settings: GpsSettings,
     },
-    /// Get GPS/Radio mode status (GM bare read).
+    /// Reads whether the radio is a transceiver or a GPS receiver: `GM`.
     ///
-    /// # Warning
-    /// Only use bare `GM\r` (no parameter). Sending `GM 1\r` **reboots the
-    /// radio** into GPS-only mode. This command only supports the bare read.
+    /// The library has no command to set it: `GM 1` restarts the radio as a GPS
+    /// receiver, which answers no command.
     GetGpsMode,
-    /// Get GPS NMEA sentence enable flags (GS read).
-    ///
-    /// Returns the validated selection of GGA, GLL, GSA, GSV, RMC, and VTG.
+    /// Reads which sentences the GPS output has: `GS`.
     GetGpsSentences,
-    /// Set GPS NMEA sentence enable flags (GS write).
-    ///
-    /// Sets the validated, nonempty NMEA sentence selection.
+    /// Sets which sentences the GPS output has: `GS gga,gll,gsa,gsv,rmc,vtg`, each
+    /// 0 or 1.
     SetGpsSentences {
-        /// NMEA sentence types to output.
+        /// The sentences, at least one.
         sentences: NmeaSentences,
     },
 
-    // === Bluetooth (BT) ===
-    /// Get Bluetooth state (BT read).
+    // Bluetooth
+    /// Reads whether Bluetooth is on: `BT`.
     GetBluetooth,
-    /// Set Bluetooth on/off (BT write).
+    /// Switches Bluetooth on or off: `BT 1`.
     SetBluetooth {
-        /// Whether Bluetooth is enabled.
+        /// Whether it is to be on.
         enabled: bool,
     },
 
-    // === SD (SD) ===
-    /// Query SD-card presence (SD read).
-    ///
-    /// MCP programming mode is entered by the distinct private
-    /// `0M PROGRAM` command, not by `SD PROGRAM`.
+    // microSD card
+    /// Reads whether a microSD card is in the radio: `SD`.
     GetSdCard,
 
-    // === Memory read (requires modified firmware) ===
-    /// Offline `GM` memory-read request with individually checked wire fields.
-    ///
-    /// [`memread`] defines its grammar and the separate qualified execution
-    /// boundary that checks complete ranges before I/O.
+    // Patched firmware
+    /// Reads the memory of a radio with a patched firmware: `GM offset,length`. See
+    /// [`memread`].
     ReadMemory {
-        /// Offset into the readable window. Not an absolute address.
+        /// The first byte, counted from the start of the memory.
         offset: MemoryReadOffset,
-        /// Number of bytes to read, 1 to 256.
+        /// Number of bytes, 1 to 256.
         len: ReadLen,
     },
 
-    // === Radio type (TY) ===
-    /// Get radio type/region code (TY read).
-    ///
-    /// Returns a typed region and opaque hardware-variant nibble (e.g.,
-    /// `TY K,2` for the United States region, variant 2).
+    // Region
+    /// Reads the region and the hardware variant: `TY`.
     GetRadioType,
 }
 
-/// A parsed response from the radio.
+/// An answer of the radio, as [`parse`] reads it.
+///
+/// After `AI 1` the radio also sends these without a question, when something
+/// changes on it.
 #[derive(Debug, Clone)]
 pub enum Response {
-    // === Core ===
-    /// Frequency response (FQ).
+    // Frequency, power and band
+    /// The frequency of a band: `FQ 0,0145230000`.
     Frequency {
-        /// Band the frequency is on.
+        /// The band.
         band: Band,
-        /// Current receive frequency.
+        /// The receive frequency.
         frequency: Frequency,
     },
-    /// Full frequency and settings response (FO).
+    /// The frequency of a band with all its settings: `FO` and 21 values.
     FrequencyFull {
-        /// Band the data is for.
+        /// The band.
         band: Band,
-        /// Lossless shared FO/ME channel record.
+        /// The settings.
         channel: CatChannelRecord,
     },
-    /// Firmware version response (FV).
+    /// The firmware version: `FV 1.03`.
     FirmwareVersion {
-        /// Exact bounded firmware identity.
+        /// The version.
         version: FirmwareIdentity,
     },
-    /// Power status response (PS).
+    /// Whether the radio is on: `PS 1`.
     PowerStatus {
-        /// Whether the radio is on.
+        /// Whether it is on.
         on: bool,
     },
-    /// Radio model ID response (ID).
+    /// The model: `ID TH-D75`.
     RadioId {
-        /// Exact TH-D75 model identity.
+        /// The model.
         model: RadioModel,
     },
-    /// Power level response (PC).
+    /// The transmit power of a band: `PC 0,1`.
     PowerLevel {
-        /// Band the level is for.
+        /// The band.
         band: Band,
-        /// Current power level.
+        /// The power.
         level: PowerLevel,
     },
-    /// Band response (BC read).
+    /// The operation band: `BC 0`.
     Band {
-        /// Current active band.
+        /// The band.
         band: Band,
     },
-    /// Tuning-mode response (VM).
-    ///
-    /// `VM` reports VFO (0), memory (1), call (2) or D-STAR repeater (3).
+    /// Whether a band is in VFO, memory, call or D-STAR repeater mode: `VM 0,1`.
     TuningMode {
-        /// Band the mode is for.
+        /// The band.
         band: Band,
-        /// Tuning mode.
+        /// The mode.
         mode: TuningMode,
     },
-    /// FM radio on/off response (FR).
+    /// Whether the FM broadcast receiver is on: `FR 0`.
     FmRadio {
-        /// Whether FM radio is enabled.
+        /// Whether it is on.
         enabled: bool,
     },
 
-    // === VFO ===
-    /// AF gain response (AG).
-    ///
-    /// Firmware validation and hardware reads establish the global range
-    /// `000` through `200`.
+    // Receiver
+    /// The volume of both bands: `AG 015`.
     AfGain {
-        /// Gain level (0-200). Global, not per-band.
+        /// The volume, 0 to 200.
         level: AfGainLevel,
     },
-    /// Squelch level response (SQ).
+    /// The squelch of a band: `SQ 0,3`.
     Squelch {
-        /// Band the squelch is for.
+        /// The band.
         band: Band,
-        /// Squelch level (0-6).
+        /// The squelch, 0 to 6.
         level: SquelchLevel,
     },
-    /// S-meter reading response (SM).
+    /// The strength of the signal on a band: `SM 0,5`.
     Smeter {
-        /// Band the reading is for.
+        /// The band.
         band: Band,
-        /// S-meter level (0-5).
+        /// The strength, 0 to 5.
         level: SMeterReading,
     },
-    /// Operating mode response (MD).
+    /// The mode of a band: `MD 0,1`.
     OperatingMode {
-        /// Band the mode is for.
+        /// The band.
         band: Band,
-        /// Current operating mode.
+        /// The mode.
         mode: OperatingMode,
     },
-    /// Fine step response (FS).
-    ///
-    /// Firmware-verified: bare `FS\r` returns `FS value` (single value, no band).
+    /// The step of fine tuning: `FS 0`.
     FineStep {
-        /// Current fine step setting.
+        /// The step.
         step: FineStep,
     },
-    /// Fine Tune state response (FT).
+    /// Whether fine tuning is on: `FT 0`.
     FineTune {
-        /// Whether Fine Tune is enabled.
+        /// Whether it is on.
         enabled: bool,
     },
-    /// Filter width response (SH).
+    /// The width of a receive filter: `SH 0,1`.
     FilterWidth {
-        /// Mode-qualified filter width index.
+        /// The filter and its width.
         width: FilterWidthIndex,
     },
-    /// Attenuator state response (RA).
+    /// Whether the attenuator of a band is on: `RA 0,1`.
     Attenuator {
-        /// Band the state is for.
+        /// The band.
         band: Band,
-        /// Whether attenuator is enabled.
+        /// Whether it is on.
         enabled: bool,
     },
 
-    // === Control ===
-    /// Auto-info mode response (AI).
+    // The radio as a whole
+    /// Whether the radio reports changes by itself: `AI 1`.
     AutoInfo {
-        /// Whether auto-info is enabled.
+        /// Whether it does.
         enabled: bool,
     },
-    /// Bare acknowledgment emitted by some firmware after an AI write.
-    ///
-    /// This carries no state and must not be interpreted as `AI 0`.
+    /// `AI` without a value: some firmware answers a set so. It does not say
+    /// whether the reports are on.
     AutoInfoAck,
-    /// Busy state response (BY).
+    /// Whether the squelch of a band is open: `BY 0,1`.
     Busy {
-        /// Band the state is for.
+        /// The band.
         band: Band,
-        /// Whether the channel is busy.
+        /// Whether it is open.
         busy: bool,
     },
-    /// Single-band or dual-band selection response (DL).
+    /// Whether the radio shows one or both bands: `DL 0`.
     BandMode {
-        /// Current band presentation.
+        /// One or both.
         mode: BandMode,
     },
-    /// Frequency down acknowledgement (DW).
+    /// The radio went one step down: `DW`.
     FrequencyDownAck,
-    /// Frequency up acknowledgement (UP).
+    /// The radio went one step up: `UP`.
     FrequencyUpAck,
-    /// Receive-mode action acknowledgement (RX).
+    /// The radio receives: `RX`.
     ReceiveAck,
-    /// Transmit-mode action acknowledgement (TX).
+    /// The radio transmits: `TX`.
     TransmitAck,
-    /// LCD backlight control mode response (LC).
+    /// When the display is lit: `LC 2`.
     BacklightControl {
-        /// Current backlight mode.
+        /// When it is lit.
         mode: BacklightControl,
     },
-    /// USB audio output selection response (IO).
+    /// The signal that goes to the computer over USB: `IO 0`.
     UsbAudioOutput {
-        /// Current USB output selection.
+        /// The signal.
         output: UsbAudioOutput,
     },
-    /// Battery level response (BL).
-    ///
-    /// 0=Empty (Red), 1=1/3 (Yellow), 2=2/3 (Green), 3=Full (Green),
-    /// 4=Charging (USB power connected).
+    /// The charge of the battery: `BL 3`. As a report it can have a band before it,
+    /// `BL 0,3`.
     BatteryLevel {
-        /// Battery charge level (0–4, where 4 = charging).
+        /// The charge.
         level: crate::types::BatteryLevel,
     },
-    /// VOX delay response (VD).
+    /// The delay of VOX: `VD 1`.
     VoxDelay {
-        /// Current VOX delay selected from the radio's seven discrete durations.
+        /// The delay.
         delay: VoxDelay,
     },
-    /// VOX gain response (VG).
+    /// The sensitivity of VOX: `VG 4`.
     VoxGain {
-        /// Current VOX gain (0-9).
+        /// The sensitivity, 0 to 9.
         gain: VoxGain,
     },
-    /// VOX state response (VX).
+    /// Whether VOX is on: `VX 0`.
     Vox {
-        /// Whether VOX is enabled.
+        /// Whether it is on.
         enabled: bool,
     },
 
-    // === Memory ===
-    /// Memory channel data response (ME).
+    // Channels
+    /// A channel: `ME` and 23 values.
     MemoryChannel {
-        /// Exact memory-channel address returned by the radio.
+        /// The channel.
         selector: MemoryChannelAddress,
-        /// Lossless ME record, including split and scan-lockout state.
+        /// Its settings.
         record: CatMemoryChannelRecord,
     },
-    /// Memory recall echo response (MR write acknowledgment).
-    ///
-    /// When `MR band,channel` is sent as a write/recall, the radio echoes
-    /// back the band and channel as acknowledgment.
+    /// A band has recalled a channel: `MR 0,021`.
     MemoryRecallAck {
-        /// Target band.
+        /// The band.
         band: Band,
-        /// Exact memory-channel address echoed by the radio.
+        /// The channel.
         selector: MemoryChannelAddress,
     },
-    /// Current memory selector response (MR read).
-    ///
-    /// Hardware-verified: an `MR band\r` request returns only the selected
-    /// memory (`MR 021`, `MR L00`, `MR Pri`, and so on). The request band is
-    /// not present in this frame and must not be inferred from the selector.
+    /// The channel that a band has recalled: `MR 021`, `MR L00` or `MR Pri`. The
+    /// answer does not name the band.
     CurrentChannel {
-        /// Selector returned by the bandless MR response.
+        /// The channel.
         selector: CurrentMemorySelector,
     },
-    // === TNC / D-STAR / Clock ===
-    /// TNC mode response (TN).
-    ///
-    /// Hardware-verified: bare `TN\r` returns `TN mode,data_band`.
-    /// Example: `TN 0,0`.
-    ///
-    /// See [`TncMode`] for the supported wire values.
+
+    // TNC, D-STAR callsigns and clock
+    /// The mode and the band of the TNC: `TN 0,0`.
     TncMode {
-        /// TNC operating mode.
+        /// The mode.
         mode: TncMode,
-        /// TNC data band.
+        /// The band.
         data_band: TncDataBand,
     },
-    /// D-STAR callsign data response (DC).
-    ///
-    /// Hardware-verified: `DC slot\r` returns `DC slot,callsign,suffix`.
-    /// Example: `DC 1,KQ4NIT  ,D75A`.
+    /// One of the six own callsigns for D-STAR: `DC 1,N0CALL  ,D75A`, or `DC 3,,`
+    /// if there is none.
     DstarCallsign {
-        /// Callsign slot (1-6).
+        /// The slot, 1 to 6.
         slot: DstarSlot,
-        /// Validated callsign with wire padding removed.
+        /// The callsign, without the spaces at its end.
         callsign: DstarCallsign,
-        /// Validated callsign suffix with wire padding removed.
-        suffix: DstarSuffix,
+        /// Its memo, without the spaces at its end.
+        memo: DstarMemo,
     },
-    /// Real-time clock response (RT).
-    ///
-    /// Hardware-verified: bare `RT\r` returns `RT YYMMDDHHmmss`.
-    /// The exact `RT ------------` response represents an unavailable clock.
+    /// The clock: `RT 240104095700` for 2024-01-04 09:57:00, or `RT ------------`
+    /// if it is not set.
     RealTimeClock {
-        /// Calendar-valid date/time or the explicit unavailable state.
+        /// Date and time, or that there are none.
         clock: RadioClock,
     },
 
-    // === Scan ===
-    /// Step size response (SF).
-    ///
-    /// Firmware-verified: SF = Step Size. Format: `band,step` where band is 0/1
-    /// and step is the step size index (0-11).
+    // Tuning step and antenna
+    /// The tuning step of a band: `SF 0,0`, with a digit from `0` to `B`.
     StepSize {
-        /// Band the step is for.
+        /// The band.
         band: Band,
-        /// Current step size.
+        /// The step.
         step: StepSize,
     },
-    /// MW/SW receive antenna selection response (BS).
+    /// The antenna for medium and short wave: `BS 1`.
     AntennaInput {
-        /// Current receive antenna input.
+        /// The antenna.
         input: AntennaInput,
     },
 
-    // === APRS and A-prefixed identity ===
-    /// Packet-data rate response (AS).
-    ///
-    /// Values: 0 = 1200 bps, 1 = 9600 bps.
+    // APRS and serial number
+    /// The speed of packet data: `AS 0`.
     PacketDataRate {
-        /// Current packet-data rate.
+        /// The speed.
         data_rate: PacketDataRate,
     },
-    /// Serial number and model code response (AE).
-    ///
-    /// Despite the AE mnemonic (historically "APRS Extended"), this command
-    /// returns the radio's serial number and model code.
-    /// Format: `serial,model_code` (e.g., `C3C10368,K01`).
+    /// The serial number and the model code: `AE SYN00001,K01`.
     SerialInformation(SerialInformation),
-    /// Beacon TX control mode response (PT).
+    /// When the radio sends beacons: `PT 0`.
     BeaconMode {
-        /// Beacon transmission mode.
+        /// When it sends them.
         mode: BeaconMode,
     },
-    /// APRS/GPS My Position selection response (MS).
+    /// The position that the radio sends: `MS 0`.
     MyPositionSelection {
-        /// Current validated selection (0-5).
+        /// 0 for GPS, 1 to 5 for a stored position.
         selection: MyPositionSelection,
     },
-    /// APRS My Callsign response (CS).
+    /// The own APRS callsign: `CS N0CALL-9`, or `CS` if there is none.
     AprsCallsign {
-        /// Current APRS station callsign, or `None` when the slot is empty.
+        /// The callsign, or `None` if there is none.
         callsign: Option<AprsCallsign>,
     },
-    /// Bare acknowledgement for an accepted APRS beacon transmit action (BE).
+    /// The radio sends an APRS beacon: `BE`.
     AprsBeaconTransmitAck,
 
-    // === D-STAR ===
-    /// Active D-STAR callsign slot response (DS).
+    // D-STAR
+    /// The own callsign for D-STAR that the radio transmits: `DS 1`.
     DstarSlot {
-        /// Active D-STAR memory slot (1-6).
+        /// The slot, 1 to 6.
         slot: DstarSlot,
     },
-    /// DV Gateway mode response (GW).
+    /// The DV Gateway mode: `GW 0`.
     Gateway {
-        /// DV Gateway mode.
+        /// The mode.
         value: DvGatewayMode,
     },
 
-    // === GPS ===
-    /// GPS settings response (GP).
-    ///
-    /// Two boolean fields: GPS enabled and PC output enabled.
-    /// Format: `gps_enabled,pc_output` (e.g., `0,0`).
+    // GPS
+    /// Whether the GPS receiver and its output are on: `GP 1,0`.
     GpsSettings {
-        /// Complete two-field GPS receiver settings.
+        /// Both.
         settings: GpsSettings,
     },
-    /// GPS/Radio mode status response (GM).
-    ///
-    /// 0 = Normal transceiver mode, 1 = GPS receiver mode.
-    /// Only the wire values 0 and 1 are valid.
+    /// Whether the radio is a transceiver, `GM 0`, or a GPS receiver, `GM 1`.
     GpsMode {
-        /// GPS/Radio operating mode.
+        /// Which of the two.
         mode: GpsRadioMode,
     },
-    /// GPS NMEA sentence enable flags response (GS).
-    ///
-    /// Validated, nonempty set of NMEA sentence types to output.
+    /// The sentences of the GPS output: `GS 1,0,0,0,1,0` for GGA, GLL, GSA, GSV,
+    /// RMC and VTG.
     GpsSentences {
-        /// NMEA sentence types selected by the radio.
+        /// The sentences, at least one.
         sentences: NmeaSentences,
     },
 
-    // === Bluetooth ===
-    /// Bluetooth state response (BT).
+    // Bluetooth
+    /// Whether Bluetooth is on: `BT 1`.
     Bluetooth {
-        /// Whether Bluetooth is enabled.
+        /// Whether it is on.
         enabled: bool,
     },
 
-    // === SD ===
-    /// SD-card presence response (SD).
-    ///
-    /// MCP programming mode uses the distinct private `0M PROGRAM` command.
+    // microSD card
+    /// Whether a microSD card is in the radio: `SD 1`.
     SdCard {
-        /// Whether an SD card is present.
+        /// Whether there is one.
         present: bool,
     },
 
-    // === Memory read (requires modified firmware) ===
-    /// Bytes read from the radio's readable memory window.
-    ///
-    /// The radio echoes the requested offset in its reply, and this is that
-    /// echoed value rather than anything the host supplied, so comparing it
-    /// against the request detects a stale or mis-routed answer.
+    // Patched firmware
+    /// Bytes from the memory of a radio with a patched firmware. See [`memread`].
     MemoryData {
-        /// Offset echoed back by the radio.
+        /// The first byte, as the radio repeats it. Compare it with the question to
+        /// notice a late answer.
         offset: MemoryReadOffset,
-        /// The bounded, nonempty decoded bytes.
+        /// The bytes.
         bytes: memread::MemoryReadData,
     },
 
-    // === Extra (TY) ===
-    /// Radio type/region code response (TY).
-    ///
-    /// Returns the radio's typed region and opaque hardware-variant nibble.
-    /// Example: `TY K,2` (K = United States region, variant 2).
+    // Region
+    /// The region and the hardware variant: `TY K,2`.
     RadioType(RadioType),
 
-    // === Special ===
-    /// Error response (`?\r`).
+    // Refusals
+    /// `?`: the radio refuses the command.
     Error,
-    /// Not available response (`N\r`): command not supported in current mode.
+    /// `N`: the radio cannot do this in its present state.
     NotAvailableInCurrentMode,
 }
 
-/// Get the CAT mnemonic for a command (for logging).
+/// The two letters of a command, such as `FQ`.
 #[must_use]
 pub const fn command_name(cmd: &Command) -> &'static str {
     match cmd {
@@ -998,10 +909,7 @@ pub const fn command_name(cmd: &Command) -> &'static str {
     }
 }
 
-/// Serialize a command to wire format (bytes ending with `\r`).
-///
-/// Converts a [`Command`] into the byte sequence expected by the radio's
-/// CAT protocol. Each serialized command ends with a carriage return.
+/// The text of a command, with the carriage return at its end.
 #[must_use]
 #[expect(
     clippy::too_many_lines,
@@ -1014,7 +922,7 @@ pub fn serialize(cmd: &Command) -> Vec<u8> {
     tracing::debug!(command = %cmd_mnemonic, "serializing command");
 
     let body = match cmd {
-        // Core
+        // Frequency, power and band
         Command::GetFrequency { band } => {
             format!("FQ {}", u8::from(*band))
         }
@@ -1043,12 +951,10 @@ pub fn serialize(cmd: &Command) -> Vec<u8> {
         }
         Command::GetFmRadio => "FR".to_owned(),
 
-        // VFO
+        // Receiver
         Command::GetAfGain => "AG".to_owned(),
         Command::SetAfGain { level } => {
-            // The radio expects bare `AG AAA\r`. Band-indexed
-            // `AG band,level` is rejected with `?`; the exact global domain
-            // is 000-200.
+            // Three digits and no band: the radio refuses `AG band,level`.
             format!("AG {:03}", level.as_raw())
         }
         Command::GetSquelch { band } => format!("SQ {}", u8::from(*band)),
@@ -1074,7 +980,7 @@ pub fn serialize(cmd: &Command) -> Vec<u8> {
             format!("RA {},{}", u8::from(*band), u8::from(*enabled))
         }
 
-        // Control
+        // The radio as a whole
         Command::GetAutoInfo => "AI".to_owned(),
         Command::SetAutoInfo { enabled } => format!("AI {}", u8::from(*enabled)),
         Command::GetBusy { band } => format!("BY {}", u8::from(*band)),
@@ -1094,7 +1000,7 @@ pub fn serialize(cmd: &Command) -> Vec<u8> {
         Command::GetVox => "VX".to_owned(),
         Command::SetVox { enabled } => format!("VX {}", u8::from(*enabled)),
 
-        // Memory
+        // Channels
         Command::GetCurrentChannel { band } => {
             format!("MR {}", u8::from(*band))
         }
@@ -1104,7 +1010,8 @@ pub fn serialize(cmd: &Command) -> Vec<u8> {
         Command::RecallMemoryChannel { band, selector } => {
             format!("MR {},{selector}", u8::from(*band))
         }
-        // TNC / D-STAR / Clock
+
+        // TNC, D-STAR callsigns and clock
         Command::GetTncMode => "TN".to_owned(),
         Command::SetTncMode { mode, data_band } => {
             format!("TN {},{}", u8::from(*mode), u8::from(*data_band))
@@ -1113,16 +1020,16 @@ pub fn serialize(cmd: &Command) -> Vec<u8> {
         Command::SetDstarCallsign {
             slot,
             callsign,
-            suffix,
+            memo,
         } => format!(
             "DC {},{:<8},{:<4}",
             slot.as_raw(),
             callsign.as_str(),
-            suffix.as_str()
+            memo.as_str()
         ),
         Command::GetRealTimeClock => "RT".to_owned(),
 
-        // Scan
+        // Tuning step and antenna
         Command::GetStepSize { band } => format!("SF {}", u8::from(*band)),
         Command::SetStepSize { band, step } => {
             format!("SF {},{:X}", u8::from(*band), u8::from(*step))
@@ -1132,7 +1039,7 @@ pub fn serialize(cmd: &Command) -> Vec<u8> {
             format!("BS {}", input.as_raw())
         }
 
-        // APRS
+        // APRS and serial number
         Command::GetPacketDataRate => "AS".to_owned(),
         Command::SetPacketDataRate { data_rate } => format!("AS {}", u8::from(*data_rate)),
         Command::GetSerialInfo => "AE".to_owned(),
@@ -1174,13 +1081,13 @@ pub fn serialize(cmd: &Command) -> Vec<u8> {
         Command::GetBluetooth => "BT".to_owned(),
         Command::SetBluetooth { enabled } => format!("BT {}", u8::from(*enabled)),
 
-        // SD
+        // microSD card
         Command::GetSdCard => "SD".to_owned(),
 
-        // Memory read (requires modified firmware)
+        // Patched firmware
         Command::ReadMemory { offset, len } => memread::serialize_read(*offset, *len),
 
-        // Extra
+        // Region
         Command::GetRadioType => "TY".to_owned(),
     };
 
@@ -1190,13 +1097,21 @@ pub fn serialize(cmd: &Command) -> Vec<u8> {
     bytes
 }
 
-/// Parse a response frame (without trailing `\r`) into a typed [`Response`].
+/// Reads an answer without its carriage return, as [`Codec::next_frame`]
+/// returns it.
 ///
 /// # Errors
 ///
-/// Returns [`ProtocolError::UnknownCommand`] if the mnemonic is not
-/// recognized. Returns [`ProtocolError::FieldParse`] for recognised
-/// commands whose payload parsing is not yet implemented.
+/// [`ProtocolError::UnknownCommand`] if no command has these letters.
+///
+/// [`ProtocolError::MalformedFrame`] if the answer has a character that is not
+/// printable ASCII, does not begin with two capital letters or digits, or has
+/// no space between them and the values.
+///
+/// [`ProtocolError::FieldCount`] or [`ProtocolError::FieldParse`] if the values
+/// do not fit the command.
+///
+/// [`ProtocolError::FrameTooLong`] above 64 KiB.
 pub fn parse(frame: &[u8]) -> Result<Response, ProtocolError> {
     if frame.len() > Codec::MAX_BUFFERED_BYTES {
         return Err(ProtocolError::FrameTooLong {
@@ -1206,13 +1121,11 @@ pub fn parse(frame: &[u8]) -> Result<Response, ProtocolError> {
         });
     }
 
-    // Error response
     if frame == b"?" {
         tracing::debug!(mnemonic = "?", "parsing error response");
         return Ok(Response::Error);
     }
 
-    // Not-available response
     if frame == b"N" {
         tracing::debug!(mnemonic = "N", "parsing not-available response");
         return Ok(Response::NotAvailableInCurrentMode);
@@ -1231,15 +1144,11 @@ pub fn parse(frame: &[u8]) -> Result<Response, ProtocolError> {
         ProtocolError::MalformedFrame(frame.to_vec())
     })?;
 
-    // Extract the two-character mnemonic.
     if frame_str.len() < 2 {
         tracing::warn!(frame = %frame_str, "frame too short to contain mnemonic");
         return Err(ProtocolError::MalformedFrame(frame.to_vec()));
     }
 
-    // Char-boundary-safe: a valid-UTF-8 frame starting with a
-    // multi-byte character has no 2-byte mnemonic; reject it rather
-    // than panicking on the slice.
     let Some(mnemonic) = frame_str.get(..2) else {
         tracing::warn!(frame = %frame_str, "frame mnemonic is not two ASCII bytes");
         return Err(ProtocolError::MalformedFrame(frame.to_vec()));
@@ -1253,9 +1162,8 @@ pub fn parse(frame: &[u8]) -> Result<Response, ProtocolError> {
     }
     tracing::debug!(mnemonic = %mnemonic, "parsing response");
 
-    // A payload is separated from its two-byte mnemonic by exactly one ASCII
-    // space. Do not normalize missing separators, tabs, or repeated spaces:
-    // doing so can turn malformed wire data into a different valid response.
+    // One space stands before the values. Anything else is an error: a
+    // damaged answer that is repaired here could become another valid one.
     let payload = match frame.get(2..) {
         Some([]) => "",
         Some([b' ', payload @ ..]) => std::str::from_utf8(payload)
@@ -1263,7 +1171,7 @@ pub fn parse(frame: &[u8]) -> Result<Response, ProtocolError> {
         Some(_) | None => return Err(ProtocolError::MalformedFrame(frame.to_vec())),
     };
 
-    // Try each sub-parser in turn.
+    // Each parser returns `None` for a command that is not its own.
     let result = core::parse_core(mnemonic, payload)
         .or_else(|| vfo::parse_vfo(mnemonic, payload))
         .or_else(|| control::parse_control(mnemonic, payload))
@@ -1272,9 +1180,8 @@ pub fn parse(frame: &[u8]) -> Result<Response, ProtocolError> {
         .or_else(|| scan::parse_scan(mnemonic, payload))
         .or_else(|| aprs::parse_aprs(mnemonic, payload))
         .or_else(|| dstar::parse_dstar(mnemonic, payload))
-        // Memory read must precede the GPS parser: both answer to `GM`, and
-        // the GPS parser always returns `Some`, so it would short-circuit the
-        // chain. This parser declines on shape, letting GPS replies through.
+        // Before GPS, which takes every `GM`. This parser returns `None` for
+        // an answer that does not have the form of a memory read.
         .or_else(|| memread::parse_memread(mnemonic, payload))
         .or_else(|| gps::parse_gps(mnemonic, payload))
         .or_else(|| bluetooth::parse_bluetooth(mnemonic, payload))
@@ -1318,17 +1225,14 @@ mod tests {
 
     #[test]
     fn parse_multibyte_utf8_frame_is_error_not_panic() {
-        // A valid-UTF-8 frame whose first character is multi-byte
-        // ("€" = 3 bytes) lands mid-character at byte index 2; the
-        // mnemonic extraction must reject it, not panic.
+        // `€` has three bytes, so the first two are no whole character.
         let r = parse("€X 1".as_bytes());
         assert!(r.is_err(), "non-ASCII mnemonic must be an error: {r:?}");
     }
 
     #[test]
     fn parse_mr_multibyte_payload_is_error_not_panic() {
-        // The MR payload splitter indexes bytes 0 and 1..; a
-        // multi-byte first character must not panic it.
+        // `€` stands where the parser expects the number of the band.
         let r = parse("MR €,005".as_bytes());
         assert!(r.is_err(), "non-ASCII MR payload must be an error: {r:?}");
     }
@@ -1366,10 +1270,10 @@ mod tests {
     fn serialize_set_dstar_callsign() -> TestResult {
         let bytes = serialize(&Command::SetDstarCallsign {
             slot: DstarSlot::new(1)?,
-            callsign: DstarCallsign::new("KQ4NIT")?,
-            suffix: DstarSuffix::new("D75A")?,
+            callsign: DstarCallsign::new("N0CALL")?,
+            memo: DstarMemo::new("D75A")?,
         });
-        assert_eq!(bytes, b"DC 1,KQ4NIT  ,D75A\r");
+        assert_eq!(bytes, b"DC 1,N0CALL  ,D75A\r");
         Ok(())
     }
 
@@ -1392,14 +1296,11 @@ mod tests {
 
     #[test]
     fn all_mnemonics_recognized() -> TestResult {
-        // All standard mnemonics whose response semantics are identified.
         let mnemonics = [
             "AI", "AG", "BC", "BY", "DL", "DW", "ME", "MR", "PC", "RX", "SQ", "SH", "TX", "UP",
             "VM", "FQ", "FO", "PS", "FV", "ID", "CS", "TN", "BL", "GP", "GM", "SM", "RA", "BT",
             "FS", "FT", "MD", "SF", "VD", "VG", "VX", "IO", "BS", "LC", "GS", "MS", "PT", "AS",
-            "DC", "DS", "RT", "FR", "GW", "SD", "AE", "BE",
-            // Extra mnemonics not in main dispatch table
-            "TY",
+            "DC", "DS", "RT", "FR", "GW", "SD", "AE", "BE", "TY",
         ];
         assert_eq!(mnemonics.len(), 51);
         for mnemonic in &mnemonics {
@@ -1408,7 +1309,7 @@ mod tests {
             if let Err(ProtocolError::UnknownCommand(_)) = result {
                 return Err(format!("Mnemonic '{mnemonic}' not recognized by parser").into());
             }
-            // Other errors (FieldParse, etc.) are OK; the test only checks recognition
+            // Other errors are fine: `0` does not fit every command.
         }
         Ok(())
     }

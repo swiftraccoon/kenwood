@@ -1,5 +1,7 @@
-//! Band B at 223 MHz can reload a different mode on either FQ or UP.
-//! The active VFO and the saved step/mode pair are independent.
+//! Tunes Band B in DV at 223 MHz.
+//!
+//! There `FQ` and `UP` can make the radio load a saved mode, which may be
+//! another one than the VFO has.
 
 use super::{
     Band, DirectTuneError, DirectTuneReceipt, DirectVfo, Frequency, Interval, OperatingMode, Radio,
@@ -10,11 +12,11 @@ use crate::radio::programming::McpPageExchange;
 use crate::types::BatteryLevel;
 use kenwood_transport::Transport;
 
-/// MCP page containing the saved Band B step and mode pairs.
+/// The memory page with the saved steps and modes of Band B.
 const MODE_PAGE: u16 = 7;
-/// Byte within page 7 containing the nominal step for 223 MHz.
+/// The byte of this page with the step for 223 MHz.
 const STEP: usize = 0x38;
-/// Byte within page 7 containing the mode loaded on a frequency change.
+/// The byte of this page with the mode for 223 MHz.
 const MODE: usize = 0x39;
 
 pub(super) fn restoration(
@@ -39,30 +41,31 @@ pub(super) fn restoration(
 }
 
 impl<T: Transport> Radio<T> {
-    /// Tune Band B in DV on a 20 kHz grid from 223.000 to 223.060 MHz inclusive.
+    /// Changes the frequency of Band B in DV, from 223.000 to 223.060 MHz in steps
+    /// of 20 kHz.
     ///
-    /// Requires K01 firmware `1.03.AZM`, USB serial, single display, the
-    /// selected simplex VFO with reverse off, both steps at 20 kHz and the
-    /// settings of [`Self::direct_tune`]. Start with a backup and leave the
-    /// controls idle. The battery must report two thirds, full or charging.
+    /// A new frequency can make the radio load a saved mode here. This therefore
+    /// reads page 7 of the memory first, in [programming
+    /// mode](crate::radio::programming#programming-mode), which restarts the USB
+    /// connection. If the saved mode, byte `0x739`, is FM, this selects DV, changes
+    /// the frequency, and writes FM back to that byte, which restarts the USB
+    /// connection again. If the band has the new frequency already, this only
+    /// checks the settings.
     ///
-    /// A change reads MCP page 7 and rechecks CAT after the USB reset. If
-    /// the saved mode at `0x739` is FM, reselects DV with `MD` before the
-    /// frequency write. After checking the result, restores the saved FM
-    /// byte only if the complete page matches the expected DV selection.
-    /// Checks page readback and verifies the VFO again after the second reset.
-    /// A saved DV mode needs only the initial page read. An unchanged target
-    /// needs only CAT reads.
+    /// Besides the settings for [`direct_tune`](Self::direct_tune), this needs:
     ///
-    /// [`Self::restore_direct_tune`] uses this same procedure in reverse.
+    /// - a USB connection;
+    /// - the display of a single band;
+    /// - simplex, reverse off, and 20 kHz as receive and transmit step;
+    /// - a battery at two thirds or more, or charging over USB.
+    ///
+    /// Save a backup of the memory first, and do not use the radio meanwhile.
     ///
     /// # Errors
     ///
-    /// Returns [`DirectTuneError`] on a failed precondition, exchange or
-    /// readback. A changed VFO or page stops the operation. Failure or
-    /// cancellation after mode selection can leave the saved mode or
-    /// frequency changed. Follow any link recovery instructions before
-    /// comparing the VFO and page 7 with the backup.
+    /// Returns a [`DirectTuneError`]. After
+    /// [`DirectTuneError::ModeMemoryRecovery`], and if the future is dropped, the
+    /// saved mode can have changed too. Then compare page 7 with the backup.
     pub async fn direct_tune_223(
         &mut self,
         target: Frequency,

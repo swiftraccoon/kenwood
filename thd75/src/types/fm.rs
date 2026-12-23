@@ -1,49 +1,28 @@
-//! FM broadcast radio types.
+//! The broadcast FM receiver, 76.0 to 108.0 MHz in steps of 50 or 100 kHz.
 //!
-//! The TH-D75 has a built-in wideband FM broadcast receiver. The user manual
-//! gives its inclusive tuning range as 76.0-108.0 MHz, while the operating
-//! tips describe broadcast station centers through 107.9 MHz. This type uses
-//! the user manual's inclusive storage domain.
+//! There are two ways to hear a station:
 //!
-//! # Reception methods (per Operating Tips §5.10.7)
+//! - Band B in the mode WFM, tuned to 76-108 MHz.
+//! - FM radio mode (Menu 700). It runs beside the two bands, APRS and D-STAR,
+//!   and is silent while a band receives and for the time in Menu 701 after
+//!   that (1 to 10 seconds, default 3;
+//!   [`AutoMuteReturnDelay`](crate::types::AutoMuteReturnDelay)).
 //!
-//! There are two ways to receive FM broadcast:
+//! [`Radio::get_fm_radio`](crate::Radio::get_fm_radio) reads whether FM radio
+//! mode is on and
+//! [`Radio::set_fm_radio_via_mcp`](crate::Radio::set_fm_radio_via_mcp) switches
+//! it: the radio answers `N` when the command `FR` tries to. No command changes
+//! the ten station memories (Menu 710).
 //!
-//! 1. **Band B frequency selection**: Tune Band B to the FM broadcast
-//!    band and select WFM mode. This uses the normal Band B receiver.
-//! 2. **FM Radio mode** (Menu No. 700): A dedicated FM radio mode that
-//!    runs concurrently with APRS and D-STAR operations. When a signal
-//!    is received on the amateur bands, FM Radio audio is muted; it
-//!    returns automatically after a configurable timeout (Menu No. 701).
+//! FM radio mode cannot be switched on while Band B is in the range LF/MF, HF,
+//! 50 or FMBC, or while priority scan, the weather alert or the IF or Detect
+//! output is on. While it is on, Menus 105, 134, 200, 203, 204, 210 and 220 are
+//! blocked, and the display shows `WFM`.
 //!
-//! # Operation (per User Manual Chapter 21)
-//!
-//! - Frequency range: 76.0-108.0 MHz (WFM)
-//! - 10 memory channels (FM0-FM9) with assignable names
-//! - Direct frequency input supported via `[ENT]` and number keys
-//! - `[MODE]` toggles between FM Radio mode (VFO tuning) and FM Radio
-//!   Memory mode (FM0-FM9 recall). Cannot switch to memory mode if no
-//!   stations are registered.
-//! - `[A/B]` starts seek scanning; "\<\<Tuned\>\>" is displayed when a
-//!   station is found
-//! - FM Radio cannot be enabled when Band B is set to LF/MF, HF, 50,
-//!   or FMBC bands, or when Priority Scan, WX Alert, or IF/Detect
-//!   output mode is active.
-//! - When FM Radio mode is on, Menu No. 105, 134, 200, 203, 204, 210,
-//!   and 220 cannot be accessed.
-//!
-//! The FM radio state is readable through the FR CAT command. The radio
-//! answers `N` to FR writes, so changes use Menu 700's exact MCP cell through
-//! `Radio::set_fm_radio_via_mcp`. FM memory channels are managed
-//! through the radio's menu system or MCP software; no CAT command programs
-//! an individual FM memory channel.
-//!
-//! When FM radio mode is active, the display shows "WFM" (Wide FM) and
-//! the radio uses the wideband FM demodulator. The LED control setting
-//! has a separate "FM Radio" option for controlling LED behavior during
-//! FM broadcast reception.
-//!
-//! See TH-D75 User Manual, Chapter 21: FM Radio.
+//! At the radio, `[ENT]` and the number keys enter a frequency, `[MODE]`
+//! changes between tuning and the station memories (if there are any), and
+//! `[A/B]` searches for the next station and then shows `<<Tuned>>`. Menu 181
+//! has a setting of its own for the LED.
 
 use std::fmt;
 
@@ -51,41 +30,31 @@ use crate::error::ValidationError;
 
 use super::Frequency;
 
-/// FM broadcast radio frequency range lower bound (76.0 MHz).
+/// Lowest frequency, 76.0 MHz.
 pub const FM_RADIO_MIN: Frequency = Frequency::new(76_000_000);
 
-/// FM broadcast radio frequency range upper bound (108.0 MHz).
+/// Highest frequency, 108.0 MHz.
 pub const FM_RADIO_MAX: Frequency = Frequency::new(108_000_000);
 
-/// Number of FM radio memory channels available.
+/// Number of station memories.
 pub const FM_RADIO_CHANNEL_COUNT: u8 = 10;
 
-/// An FM broadcast radio memory channel (FM0-FM9).
-///
-/// The TH-D75 provides 10 memory channels for storing FM broadcast
-/// station frequencies. These are separate from the 1000 regular
-/// memory channels.
+/// One of the ten station memories, FM0 to FM9 (Menu 710).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FmRadioChannel {
-    /// Channel number (0-9, displayed as FM0-FM9).
     number: u8,
-    /// Station frequency in Hz (76,000,000 - 108,000,000).
-    /// The radio tunes in 50/100 kHz steps in the FM broadcast band.
     frequency: Frequency,
-    /// Station name (up to 8 UTF-8 encoded bytes).
     name: String,
 }
 
 impl FmRadioChannel {
-    /// Create a new FM radio channel.
+    /// Checks number, frequency and name of a station.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::FmRadioChannelOutOfRange`] outside FM0-FM9,
-    /// [`ValidationError::FmRadioFrequencyOutOfRange`] outside 76-108 MHz
-    /// inclusive, or [`ValidationError::FmRadioNameTooLong`] when `name`
-    /// exceeds eight UTF-8 encoded bytes. Fields are private, so validation
-    /// cannot be bypassed after construction.
+    /// - [`ValidationError::FmRadioChannelOutOfRange`] for a number above 9.
+    /// - [`ValidationError::FmRadioFrequencyOutOfRange`] outside 76.0 to 108.0 MHz.
+    /// - [`ValidationError::FmRadioNameTooLong`] for a name above 8 bytes.
     pub fn new(number: u8, frequency: Frequency, name: String) -> Result<Self, ValidationError> {
         if number >= FM_RADIO_CHANNEL_COUNT {
             return Err(ValidationError::FmRadioChannelOutOfRange { channel: number });
@@ -105,25 +74,25 @@ impl FmRadioChannel {
         })
     }
 
-    /// Channel number (0-9).
+    /// Number of the memory, 0 to 9.
     #[must_use]
     pub const fn number(&self) -> u8 {
         self.number
     }
 
-    /// Station frequency in Hz.
+    /// Frequency of the station.
     #[must_use]
     pub const fn frequency(&self) -> Frequency {
         self.frequency
     }
 
-    /// Station name (may be empty).
+    /// Name of the station, up to 8 bytes; may be empty.
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// Returns the frequency in MHz as a floating-point value.
+    /// Frequency of the station in MHz.
     #[must_use]
     pub fn frequency_mhz(&self) -> f64 {
         self.frequency.as_mhz()
@@ -133,34 +102,19 @@ impl FmRadioChannel {
 impl fmt::Display for FmRadioChannel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.name.is_empty() {
-            write!(f, "FM{}: {:.1} MHz", self.number, self.frequency_mhz())
+            write!(f, "FM{}: {}", self.number, self.frequency)
         } else {
-            write!(
-                f,
-                "FM{}: {:.1} MHz ({})",
-                self.number,
-                self.frequency_mhz(),
-                self.name
-            )
+            write!(f, "FM{}: {} ({})", self.number, self.frequency, self.name)
         }
     }
 }
 
-/// FM radio operating mode.
-///
-/// The TH-D75's FM broadcast receiver can operate in two modes:
-/// direct frequency tuning or memory channel recall.
-///
-/// Per User Manual Chapter 21: the auto-mute return time (Menu No. 701,
-/// 1-10 seconds, default 3) controls how long after an amateur-band
-/// signal ends before the FM radio audio resumes.
+/// How FM radio mode chooses a station.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FmRadioMode {
-    /// Direct frequency tuning: tune to any frequency in the
-    /// 76-108 MHz FM broadcast band using the dial or up/down keys.
+    /// By its frequency.
     Tuning,
-    /// Memory channel mode: recall one of the 10 FM memory
-    /// channels (FM0-FM9).
+    /// From the ten memories FM0 to FM9.
     Memory,
 }
 
@@ -216,30 +170,22 @@ mod tests {
 
     #[test]
     fn fm_channel_display_with_name() -> Result<(), Box<dyn std::error::Error>> {
-        let ch = FmRadioChannel::new(3, Frequency::new(101_100_000), "KFLY".to_owned())?;
-        let s = format!("{ch}");
-        assert!(s.contains("FM3"));
-        assert!(s.contains("101.1"));
-        assert!(s.contains("KFLY"));
+        let ch = FmRadioChannel::new(3, Frequency::new(101_150_000), "KFLY".to_owned())?;
+        assert_eq!(ch.to_string(), "FM3: 101.150 MHz (KFLY)");
         Ok(())
     }
 
     #[test]
     fn fm_channel_display_without_name() -> Result<(), Box<dyn std::error::Error>> {
         let ch = FmRadioChannel::new(0, Frequency::new(88_500_000), String::new())?;
-        let s = format!("{ch}");
-        assert!(s.contains("FM0"));
-        assert!(s.contains("88.5"));
-        assert!(!s.contains('('));
+        assert_eq!(ch.to_string(), "FM0: 88.500 MHz");
         Ok(())
     }
 
     #[test]
     fn fm_channel_boundary_frequencies() {
-        // Lower bound
         let low = FmRadioChannel::new(0, FM_RADIO_MIN, String::new());
         assert!(low.is_ok());
-        // Upper bound
         let high = FmRadioChannel::new(0, FM_RADIO_MAX, String::new());
         assert!(high.is_ok());
     }

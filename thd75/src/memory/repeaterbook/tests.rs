@@ -1,4 +1,4 @@
-//! Offline export parsing and selective channel planning.
+//! Reading an export, and comparing, correcting and adding channels with it.
 
 use super::*;
 
@@ -362,15 +362,43 @@ fn input_uses_split_reverse_and_special_shift_with_checked_arithmetic() -> TestR
 
 #[test]
 fn every_code_round_trips_as_a_frequency_or_dcs_value() -> TestResult {
-    for index in 0..=ToneCode::MAX_INDEX {
+    for index in 0..=ToneCode::MAX {
         let value = AccessTone::Analog(ToneCode::new(index)?);
         assert_eq!(AccessTone::parse(&value.to_string()), Some(value));
     }
-    for index in 0..=DcsCode::MAX_INDEX {
+    for index in 0..=DcsCode::MAX {
         let value = AccessTone::Dcs(DcsCode::new(index)?);
         assert_eq!(AccessTone::parse(&value.to_string()), Some(value));
     }
-    for invalid in ["100.000000000000001", "+100", "1e2", "d23", "D+23", "D999"] {
+    for (text, index) in [
+        ("67", 0),
+        ("067.000", 0),
+        ("88.50", 8),
+        (" 100.0 ", 12),
+        ("1750", ToneCode::MAX),
+    ] {
+        let tone = AccessTone::Analog(ToneCode::new(index)?);
+        assert_eq!(AccessTone::parse(text), Some(tone), "{text:?}");
+    }
+    for invalid in [
+        "100.000000000000001",
+        "88.05",
+        "88.51",
+        "88.",
+        ".5",
+        "88.5.0",
+        "88,5",
+        "+100",
+        "-100",
+        "1e2",
+        "99.9",
+        "6553.6",
+        "65603",
+        "d23",
+        "D+23",
+        "D024",
+        "D999",
+    ] {
         assert_eq!(AccessTone::parse(invalid), None, "{invalid}");
     }
     Ok(())
@@ -397,5 +425,22 @@ fn independent_input_correction_can_keep_an_incompatible_signaling_pair() -> Tes
     assert!(!check.input_differs() && check.tone_differs(), "{check:?}");
     let existing = AccessTone::Dcs(DcsCode::new(0)?);
     assert_eq!((check.uplink(), check.downlink()), (existing, existing));
+    Ok(())
+}
+
+#[test]
+fn correction_parses_its_three_words_in_either_case() -> TestResult {
+    for (word, correction) in [
+        ("input", Correction::Input),
+        ("Tone", Correction::Tone),
+        ("BOTH", Correction::Both),
+    ] {
+        assert_eq!(word.parse::<Correction>()?, correction, "{word}");
+    }
+    let unknown = "all".parse::<Correction>();
+    assert!(
+        matches!(&unknown, Err(ValidationError::InvalidTextValue { value, .. }) if value == "all"),
+        "{unknown:?}"
+    );
     Ok(())
 }

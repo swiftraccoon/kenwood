@@ -1,4 +1,4 @@
-//! Retained AE serial/model identity checks at CAT recovery boundaries.
+//! Checks that a connection leads to the same radio when it is opened again.
 
 use crate::error::Error;
 use crate::protocol::{self, Response};
@@ -8,7 +8,7 @@ use kenwood_transport::Transport;
 use super::{CatState, LinkState, Radio};
 
 impl<T: Transport> Radio<T> {
-    /// Retain the first observed identity and refuse any replacement.
+    /// Keeps the first serial number and model code, and refuses any other.
     pub(super) fn retain_serial_information(
         &mut self,
         information: &SerialInformation,
@@ -31,8 +31,9 @@ impl<T: Transport> Radio<T> {
         Ok(())
     }
 
-    /// Compare the reopened link with an identity observed before recovery.
-    /// The caller keeps CAT blocked throughout this strict exchange.
+    /// Reads `AE` and compares it with the first reply, if there was one.
+    ///
+    /// The caller keeps CAT blocked meanwhile.
     pub(super) async fn prove_retained_serial_information(&mut self) -> Result<(), Error> {
         if self.serial_information.is_none() {
             return Ok(());
@@ -57,7 +58,7 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Refuse automatic streaming writes without a previously observed serial.
+    /// Refuses to write settings again if the serial number was never read.
     pub(super) const fn require_restore_identity(&self) -> Result<(), Error> {
         if self.serial_information.is_none()
             && (self.auto_info_enabled
@@ -664,12 +665,8 @@ mod tests {
     async fn mode_exit_recovery_does_not_reopen_after_failed_close() -> TestResult {
         let mut inner = MockTransport::new();
         inner.expect(b"ID\r", b"ID OTHER\r");
-        inner.expect(b"\r", b"");
-        inner.expect(b"\r", b"");
-        inner.expect(&[0x03], b"");
         inner.expect(&[0xC0, 0xFF, 0xC0], b"");
-        inner.expect(b"\rTC 1\r", b"");
-        inner.expect(b"TN 0,0\r", b"");
+        inner.expect(b"TN\r", b"TN 0,0\r");
         inner.expect(b"ID\r", b"ID OTHER\r");
         inner.pend_when_empty();
         let mut radio = Radio::new(FailedCloseTransport {

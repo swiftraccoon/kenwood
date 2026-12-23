@@ -1,4 +1,7 @@
-//! Versioned, bounded records. Fixed-width fields use little endian byte order.
+//! The bytes of a journal: a version, the radio, the change and a CRC-32.
+//!
+//! Numbers are little-endian. A journal for channels gets [`COMPARED`] added at
+//! its end when every page of the radio was compared.
 
 use std::collections::BTreeMap;
 
@@ -13,18 +16,20 @@ use crate::protocol::programming::{
 use crate::types::{Band, Frequency, MemoryGroup, ModelCode, RegularChannel, SerialNumber};
 
 const MAGIC: &[u8; 8] = b"THD75JR\x01";
-// The largest batch uses 32 flag steps, 167 data and 63 name pages.
+// The largest change of channels has 32 steps for flags, 167 for channels and
+// 63 for names.
 pub(super) const LIMIT: u64 = 140_000;
 pub(crate) const COMPARED: &[u8; 8] = b"COMPARED";
 
-/// Exact confirmation bytes following a checksummed journal record.
+/// How much of [`COMPARED`] stands at the end of a journal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ComparisonMarker(&'static [u8]);
 
 impl ComparisonMarker {
-    /// Try the intact record first. Its checksum can itself end in a
-    /// marker prefix. An interrupted append is reviewable only when the
-    /// entire preceding record still passes its checksum.
+    /// Separates the journal from the marker.
+    ///
+    /// The longest record is tried first, since a checksum can end like a part of
+    /// the marker. The checksum must be right in each case.
     pub(crate) fn split(bytes: &[u8]) -> Option<(&[u8], Self)> {
         (0..=COMPARED.len()).find_map(|length| {
             let marker = COMPARED.get(..length)?;
@@ -33,7 +38,7 @@ impl ComparisonMarker {
         })
     }
 
-    /// Only the complete comparison marker permits page restoration.
+    /// Whether the marker is complete, so that the radio can have been changed.
     pub(crate) const fn complete(self) -> bool {
         self.0.len() == COMPARED.len()
     }
@@ -168,8 +173,9 @@ fn channels(mut input: &[u8]) -> Result<Vec<McpPageExchange>, RecoveryError> {
     Ok(steps)
 }
 
-// Exclude the padding at the end of each channel-data page and every
-// non-regular record sharing the final flag, data, name or group page.
+// How many bytes of a page a change of regular channels and group names can
+// write: not the end of a page with channels, and not the other records on the
+// last page of the flags, channels, names and group names.
 fn editable_length(index: u16) -> Option<usize> {
     let (base, count, per_page, size) = if index >= GROUP_NAMES_START {
         (

@@ -1,85 +1,60 @@
-//! Band selection for the TH-D75 transceiver.
+//! The two bands of the radio.
 
 use std::fmt;
 
 use crate::error::ValidationError;
 
-/// Selectable receiver band in the TH-D75 CAT protocol.
+/// One of the two receivers, which the display shows as an upper and a lower
+/// line.
 ///
-/// CAT commands identify the upper and lower receivers as `0` and `1`.
-/// The radio's frequency-range selections within those receivers are not
-/// additional CAT bands.
+/// | | Band A | Band B |
+/// |-|--------|--------|
+/// | Line of the display | upper | lower |
+/// | Number in commands | 0 | 1 |
+/// | Receives | 136-174, 216-260 (TH-D75A only) and 410-470 MHz | 0.1-524 MHz |
+/// | Modes | FM, NFM, DV, DR | all |
 ///
-/// # Band architecture (per Kenwood Operating Tips §1.1, §5.9; User Manual Chapter 5)
+/// The radio transmits at 144-148, 222-225 and 430-450 MHz (TH-D75A) or at
+/// 144-146 and 430-440 MHz (TH-D75E).
 ///
-/// - **Band A** (upper display): Amateur-only TX/RX at 144 MHz, 220 MHz
-///   (TH-D75A only), and 430 MHz. Supports FM and DV modes.
-///   Pressing and holding `[Left]/[Right]` cycles: 144 <-> 220 <-> 430 MHz.
-///   Band A uses a double super heterodyne receiver (1st IF 57.15 MHz,
-///   2nd IF 450 kHz) with VCO/PLL IC800 and IF IC IC900 (AK2365AU).
-/// - **Band B** (lower display): Wideband RX from 0.1-524 MHz. Supports
-///   FM, DV, AM, LSB, USB, CW, NFM, WFM (FM Radio mode only), and DR.
-///   Band B has an independent receiver chain with its own VCO/PLL IC700,
-///   IF IC IC1002 (AK2365AU), and a third IF stage at 10.8 kHz via 3rd
-///   mixer IC1001 for AM/SSB/CW demodulation. 1st IF is 58.05 MHz, 2nd
-///   IF is 450 kHz. This independent hardware allows both bands to
-///   receive simultaneously.
-///   Pressing and holding `[Left]/[Right]` cycles: 430 <-> UHF(470-524) <->
-///   LF/MF(0.1-1.71) <-> HF(1.71-29.7) <-> 50(29.7-76) <-> FMBC(76-108) <->
-///   118(108-136) <-> 144(136-174) <-> VHF(174-216/230) <-> 200/300(216/230-410) <-> 430 MHz.
+/// Both bands receive at the same time, two D-STAR signals as well. The pairs
+/// are VHF with UHF, UHF with VHF and UHF with UHF; the TH-D75A also has VHF
+/// with 220 MHz, 220 MHz with VHF and UHF with 220 MHz. `[F]`, `[A/B]` switches
+/// between two bands and one on the display, as does
+/// [`BandMode`](crate::types::BandMode).
 ///
-/// Both bands share the MAIN MPU (IC2005, OMAP-L138), CODEC (IC2011),
-/// and SUB MPU (IC1103) which controls the VCO/PLLs and IF ICs via SPI.
-/// The VCO/PLL reference clocks are TCXO1 57.6 MHz (X600) and TCXO2
-/// 55.95 MHz (X601), selected by analog switches IC604/IC605.
+/// # Frequency ranges
 ///
-/// Per service manual §2.1.5, the Band B VCO/PLL (IC700) is also used
-/// for transmission on all bands. Band A's VCO/PLL (IC800) handles
-/// Band A 1st local oscillation only.
+/// `[Left]` or `[Right]`, pressed and held, moves to the next range. Band A has
+/// 144, 220 (TH-D75A only) and 430 MHz, Band B these:
 ///
-/// # Hardware signal path (per service manual §2.1.3, §2.1.4)
-///
-/// ```text
-/// Band A RX: ANT → LNA Q404/Q406 → BPF → 1st MIX Q400 → IF 57.15MHz
-///            → MCF XF1 → IF AMP Q900 → IC900 → 2nd IF 450kHz → CODEC IC2011
-///
-/// Band B RX: ANT → LNA Q404/Q406 → BPF → 1st MIX Q500 → IF 58.05MHz
-///            → MCF XF2 → IF AMP Q1000 → IC1002 → 2nd IF 450kHz → CODEC IC2011
-///            (AM/SSB/CW: → 3rd MIX IC1001 → 3rd IF 10.8kHz → CODEC)
-///
-/// TX (all):  CODEC IC2011 → MOD AMP IC2027 → SUB MPU IC1103 → Band B
-///            VCO/PLL IC700 → RF AMP Q201 → PRE DRV IC201 → DRV AMP Q212
-///            → FINAL AMP Q217/Q218 → ANT
-/// ```
-///
-/// Band A is the CTRL/PTT band by default. Band B supports all
-/// demodulation modes including SSB/CW with DSP and an IF receive filter.
-///
-/// # Dual/Single band display (per User Manual Chapter 5)
-///
-/// Press `[F]`, `[A/B]` to toggle between dual-band (both A and B visible)
-/// and single-band (only the selected band visible) display modes.
-///
-/// # Two-wave simultaneous reception (per User Manual Chapter 2)
-///
-/// Supported band combinations: `VxU`, `UxV`, `UxU` (both models), plus
-/// `Vx220M`, `220MxV`, `Ux220M` (TH-D75A only). D-STAR 2-wave simultaneous
-/// reception is also supported.
+/// | Range | MHz |
+/// |-------|-----|
+/// | LF/MF | 0.1-1.71 |
+/// | HF | 1.71-29.7 |
+/// | 50 | 29.7-76 |
+/// | FMBC | 76-108 |
+/// | 118 | 108-136 |
+/// | 144 | 136-174 |
+/// | VHF | 174-216 or 174-230, depending on the model |
+/// | 200/300 | 216-410 or 230-410 |
+/// | 430 | 410-470 |
+/// | UHF | 470-524 |
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[doc(alias = "band-index")]
 #[doc(alias = "rf-band")]
 pub enum Band {
-    /// Band A: amateur TX/RX (144/220/430 MHz). Index 0.
+    /// The upper line of the display. Stored number 0.
     A = 0,
-    /// Band B: wideband RX (0.1–524 MHz, all modes). Index 1.
+    /// The lower line of the display. Stored number 1.
     B = 1,
 }
 
 impl Band {
-    /// Number of selectable CAT bands.
+    /// Number of bands.
     pub const COUNT: u8 = 2;
 
-    /// Every selectable CAT band, in wire-value order.
+    /// Both bands.
     pub const ALL: [Self; Self::COUNT as usize] = [Self::A, Self::B];
 }
 

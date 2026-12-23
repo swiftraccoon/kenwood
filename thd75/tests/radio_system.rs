@@ -11,15 +11,18 @@ use kenwood_transport::MockTransport;
 // Deps visible to every kenwood-thd75 test target but unused here.
 // Acknowledged so `unused_crate_dependencies` stays silent without
 // weakening the lint.
-use aprs as _;
-use aprs_is as _;
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -32,11 +35,11 @@ type BoxErr = Box<dyn std::error::Error>;
 #[tokio::test]
 async fn serial_information_is_typed_at_the_radio_boundary() -> TestResult {
     let mut mock = MockTransport::new();
-    mock.expect(b"AE\r", b"AE C3C10368,K01\r");
+    mock.expect(b"AE\r", b"AE SYN00001,K01\r");
     let mut radio = Radio::new(mock);
 
     let information = radio.get_serial_information().await?;
-    assert_eq!(information.serial_number().as_str(), "C3C10368");
+    assert_eq!(information.serial_number().as_str(), "SYN00001");
     assert_eq!(information.model_code().as_str(), "K01");
     Ok(())
 }
@@ -65,7 +68,8 @@ fn build_w_response(page: u16, data: &[u8]) -> Result<Vec<u8>, BoxErr> {
 }
 
 /// Set up `MockTransport` exchanges for a single-page `modify_memory_page`
-/// call: enter MCP, read page, ACK, write modified page, ACK, exit.
+/// call: model and firmware, enter MCP, read page, ACK, write modified page,
+/// ACK, exit.
 ///
 /// `original` is the 256-byte page content the mock will return on read.
 /// `expected` is the 256-byte page content the mock expects on write.
@@ -76,6 +80,8 @@ fn mock_modify_page_sequence(
     expected: &[u8; 256],
 ) -> Result<(), BoxErr> {
     // Enter programming mode.
+    mock.expect(b"ID\r", b"ID TH-D75\r");
+    mock.expect(b"FV\r", b"FV 1.03\r");
     mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
 
     // Read page.

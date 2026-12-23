@@ -1,427 +1,370 @@
-//! Error types for the kenwood-thd75 library.
+//! Errors of this library.
 //!
-//! This module defines an error hierarchy that mirrors the library's
-//! architecture:
+//! The methods of [`Radio`](crate::Radio) return [`enum@Error`]. It holds the
+//! errors of the layers below:
 //!
-//! 1. **[`enum@Error`]**: the top-level enum returned by all public API
-//!    methods. It wraps the lower-level categories below, plus
-//!    radio-specific conditions like [`Error::CommandRejected`] (`?` response),
-//!    [`Error::NotAvailableInCurrentMode`] (`N` response), [`Error::Timeout`], and
-//!    MCP memory-related errors.
+//! | Error | Meaning |
+//! | --- | --- |
+//! | [`TransportError`] | The connection could not be opened, or it failed. |
+//! | [`ProtocolError`] | The radio sent something that cannot be read. |
+//! | [`ValidationError`] | A value is out of range. Nothing was sent. |
 //!
-//! 2. **[`TransportError`]**: failures in the serial/Bluetooth I/O
-//!    layer. These occur when opening, reading from, or writing to the
-//!    serial port. A `TransportError` generally means the physical link
-//!    is broken or was never established. Wrapped by
-//!    [`Error::Transport`].
-//!
-//! 3. **[`ProtocolError`]**: failures in CAT command framing and
-//!    parsing. These occur when the radio sends a response that cannot
-//!    be decoded: wrong field count, unparseable field value, unknown
-//!    command prefix, or a malformed frame (e.g., missing `\r`
-//!    terminator). Wrapped by [`Error::Protocol`].
-//!
-//! 4. **[`ValidationError`]**: failures when a caller-supplied value
-//!    is outside the valid range for its type (e.g., band index > 1,
-//!    tone code > 49, power level > 3). These are raised **before** any
-//!    I/O occurs, during construction of typed wrappers. Wrapped by
-//!    [`Error::Validation`].
-//!
-//! 5. **[`kiss_tnc::KissError`]**: failures while decoding the binary KISS
-//!    stream. Malformed and oversized frames retain their precise decoder
-//!    error and are wrapped by [`Error::Kiss`].
-//!
-//! Wrapped lower-level error types implement `From` conversion into
-//! [`enum@Error`], so the `?` operator propagates them naturally.
+//! [`Error::requires_recovery`] tells whether the radio takes no commands until
+//! [`Radio::recover_cat`](crate::Radio::recover_cat) has succeeded.
 
 use std::time::Duration;
 
 use crate::protocol::programming::{McpPage, WritableMcpPage};
 
 use kenwood_transport::TransportError;
+use kiss_link::KissLinkError;
 use thiserror::Error;
 
-/// The wire operation in progress when an MCP deadline expired.
+/// The step of a programming session that took too long, see
+/// [`Error::McpTimeout`].
 ///
-/// Reply counts include only bytes returned by the transport. A timed-out
-/// write may have sent any prefix of the request, including the entire frame.
+/// If it was a write, the radio may have any part of it, or all.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
 #[non_exhaustive]
 pub enum McpTransfer {
-    /// Sending the programming command.
+    /// Sending `0M PROGRAM`.
     #[error("sending the MCP entry command")]
     EntryWrite,
-    /// Waiting for the complete three-byte programming acknowledgement.
+    /// Waiting for the reply `0M\r`.
     #[error("waiting for the MCP entry reply ({received}/3 bytes received)")]
     EntryReply {
-        /// Length of the matching prefix of `0M\r`.
+        /// How many of its 3 bytes arrived.
         received: usize,
     },
-    /// Sending a five-byte page read request.
+    /// Requesting a page.
     #[error("requesting MCP page 0x{0:04X}")]
     ReadRequest(McpPage),
-    /// Receiving a page header and its 256-byte payload.
+    /// Receiving a page.
     #[error("receiving MCP page 0x{page:04X} ({received}/261 bytes received)")]
     PageReply {
-        /// Page requested by the host.
+        /// The page that was requested.
         page: McpPage,
-        /// Bytes received, including the header.
+        /// How many of the 261 bytes arrived: 5 bytes of header and 256 of data.
         received: usize,
     },
-    /// Sending the host acknowledgement of the returned page.
+    /// Confirming a page that was read.
     #[error("acknowledging MCP page 0x{0:04X}")]
     ReadAckWrite(McpPage),
-    /// Waiting for the radio acknowledgement of the completed page read.
+    /// Waiting for the reply to that confirmation.
     #[error("waiting for the read ACK for MCP page 0x{0:04X}")]
     ReadAckReply(McpPage),
-    /// Sending a 261-byte page write.
+    /// Sending a page to write.
     #[error("writing MCP page 0x{0:04X}")]
     PageWrite(WritableMcpPage),
-    /// Waiting for the radio acknowledgement of the page write.
+    /// Waiting for the confirmation of a written page.
     #[error("waiting for the write ACK for MCP page 0x{0:04X}")]
     WriteAckReply(WritableMcpPage),
-    /// Sending the one-shot exit byte.
+    /// Sending the `E` that ends the session.
     #[error("sending the MCP exit command")]
     ExitWrite,
-    /// Waiting for the radio acknowledgement of the exit byte.
+    /// Waiting for the reply to the `E`.
     #[error("waiting for the MCP exit ACK")]
     ExitReply,
 }
 
-/// Top-level error type for all radio operations.
+/// What can go wrong with a radio.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// Transient Terminal entry has no verified CAT command for this model.
+    /// There is no known CAT command that makes the radio a D-STAR modem for one
+    /// session. Use `DstarGateway::start_gateway_mode` with a radio in Reflector
+    /// Terminal mode.
     #[cfg(feature = "dstar")]
     #[error("transient Terminal entry is unavailable, use an active D-STAR gateway connection")]
     TransientMmdvmUnsupported,
-    /// The shared D-STAR modem runtime failed during a model-owned lifecycle.
+    /// The D-STAR modem failed.
     #[cfg(feature = "dstar")]
     #[error(transparent)]
     Dstar(#[from] ::mmdvm::dstar::DstarError),
-    /// The modem task failed while shutting down, retaining its loss summary.
+    /// The task of the modem has failed. The connection is lost.
     #[cfg(feature = "dstar")]
     #[error(transparent)]
     MmdvmShutdown(#[from] ::mmdvm::ShutdownFailure),
-    /// Reclaiming the radio failed after the modem task completed.
+    /// The modem ended, but the radio could not be taken back.
     #[cfg(feature = "dstar")]
     #[error("recovering the radio after MMDVM shutdown failed: {error}")]
     MmdvmRecovery {
-        /// Authoritative queued-frame loss and retained unread events.
+        /// What was left in the modem.
         summary: ::mmdvm::ShutdownSummary,
-        /// Transport reclamation or mode-exit failure.
+        /// The reason.
         #[source]
         error: Box<Self>,
     },
-    /// D-STAR startup failed, with its independent shutdown/restoration outcome.
+    /// A D-STAR gateway did not start.
     #[cfg(feature = "dstar")]
     #[error("D-STAR startup failed: {initialization}; cleanup failure: {cleanup:?}")]
     DstarStartup {
-        /// Typed initialization failure.
+        /// The reason.
         #[source]
         initialization: Box<Self>,
-        /// Independent cleanup failure, when cleanup did not complete.
+        /// Why the radio could not be taken back, if that failed too.
         cleanup: Option<Box<Self>>,
-        /// Completed modem shutdown observations, when available.
+        /// What was left in the modem, if it ended.
         shutdown: Option<::mmdvm::ShutdownSummary>,
     },
-    /// A failed modem pump was followed by an independent reopen failure.
+    /// The connection failed during an MMDVM session, and could not be opened
+    /// again.
     #[cfg(feature = "dstar")]
     #[error("MMDVM pump failed ({pump}); reopening the transport failed ({reopen})")]
     MmdvmPumpRecovery {
-        /// Original pump failure.
+        /// The failure during the session.
         pump: std::io::Error,
-        /// Independent reopen failure.
+        /// Why the connection could not be opened again.
         #[source]
         reopen: TransportError,
     },
-    /// A transport-layer (serial/Bluetooth) error occurred.
+    /// The connection could not be opened, or it failed.
     #[error(transparent)]
     Transport(#[from] TransportError),
 
-    /// A protocol-layer error occurred while parsing or encoding a command.
+    /// The radio sent something that cannot be read.
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
 
-    /// A validation error occurred on a user-supplied value.
+    /// A value is out of range. Nothing was sent.
     #[error(transparent)]
     Validation(#[from] ValidationError),
 
-    /// A received KISS frame was malformed or exceeded the framing limit.
-    #[cfg(feature = "aprs")]
+    /// The connection failed in KISS mode.
     #[error(transparent)]
-    Kiss(#[from] kiss_tnc::KissError),
+    Kiss(#[from] KissLinkError),
 
-    /// A KISS Return command requires consuming the session through `exit`.
-    #[cfg(feature = "aprs")]
-    #[error("use the consuming KISS exit operation for the Return command")]
-    KissReturnRequiresExit,
-
-    /// A KISS write failed, timed out, or was cancelled after submission began.
-    #[cfg(feature = "aprs")]
-    #[error("KISS write boundary is uncertain; consume the session and recover CAT framing")]
-    KissWriteAmbiguous,
-
-    /// Configuring KISS parameters failed and the consuming exit also failed.
-    #[cfg(feature = "aprs")]
-    #[error("KISS configuration failed ({configuration}); exit failed ({cleanup})")]
-    KissStartupCleanup {
-        /// Original parameter-write failure.
-        configuration: Box<Self>,
-        /// Independent exit failure.
-        #[source]
-        cleanup: Box<Self>,
-    },
-
-    /// An APRS-IS packet line was malformed or used noncanonical AX.25
-    /// identities.
-    #[cfg(feature = "aprs")]
-    #[error(transparent)]
-    AprsIsLine(#[from] aprs_is::AprsIsLineError),
-
-    /// An APRS information field was malformed for its declared data type.
-    #[error(transparent)]
-    AprsPacket(#[from] aprs::AprsError),
-
-    /// An automatic message response cannot use the received sender as a
-    /// direct-message destination.
-    #[cfg(feature = "aprs")]
-    #[error(transparent)]
-    AprsMessageValue(#[from] aprs::MessageValueError),
-
-    /// The APRS client was constructed receive-only and cannot transmit.
-    #[cfg(feature = "aprs")]
-    #[error(
-        "APRS client is receive-only; construct its configuration with a \
-         station identity to transmit"
-    )]
-    ReceiveOnly,
-
-    /// Wrapping an APRS-IS packet as a third-party RF packet would exceed the
-    /// AX.25 information-field limit.
-    #[error(
-        "APRS-IS third-party packet is too large for RF: {actual} information bytes (max {maximum})"
-    )]
-    AprsThirdPartyInformationTooLong {
-        /// Length after adding the third-party `TCPIP,IGATE*` wrapper.
-        actual: usize,
-        /// AX.25 information-field maximum (`256`).
-        maximum: usize,
-    },
-
-    /// Comparing two state snapshots failed.
+    /// Memory reads cannot be compared, or a list of offsets is not valid.
     #[error(transparent)]
     Verify(#[from] crate::verify::VerifyError),
 
-    /// The radio rejected the command with `?\r`.
+    /// The radio does not know the command or its value (`?`).
     #[error("radio rejected the {mnemonic} command (`?` response)")]
     CommandRejected {
-        /// CAT mnemonic of the rejected command (e.g. `FQ`, `VM`).
+        /// The command, such as `FQ`.
         mnemonic: String,
     },
 
-    /// Recalling a memory channel was refused because the channel is
-    /// empty (0 Hz receive frequency); recalling it would leave the
-    /// radio in an unusable state.
+    /// The memory channel is empty. The library does not select it, because the
+    /// radio could not be used then.
     #[error("memory channel {channel} is empty")]
     EmptyMemoryChannel {
-        /// The empty channel.
+        /// The channel.
         channel: crate::types::RegularChannel,
     },
 
-    /// The radio returned "not available" (`N\r`): command not supported in current mode.
+    /// The radio does not do this in its present mode (`N`).
     #[error("{mnemonic} command not available in current radio mode")]
     NotAvailableInCurrentMode {
-        /// CAT mnemonic of the refused command (e.g. `ID`, `UP`).
+        /// The command, such as `UP`.
         mnemonic: String,
     },
 
-    /// A same-session MCP read found Menu 983 routing KISS to a host interface
-    /// other than the requested one. The guarded operation performed zero writes.
+    /// The packets of KISS mode go to the interface that Menu 983 names, and that
+    /// is not the one of this connection.
+    ///
+    /// Connect over that interface, or set the menu to the one that you use.
+    #[error(
+        "KISS mode uses the interface that Menu 983 names, and that is not this one; set the \
+         menu to USB or Bluetooth, whichever the computer is connected over"
+    )]
+    KissOnOtherPort,
+
+    /// KISS mode was to be turned on for a program on the other interface, but
+    /// Menu 983 names the interface of this connection.
+    ///
+    /// Set the menu to the interface of that program.
+    #[error(
+        "KISS mode uses the interface that Menu 983 names, and that is the one of this \
+         connection; set the menu to the one of the program that sends and receives the packets"
+    )]
+    KissOnThisPort,
+
+    /// The radio refused KISS mode, because one of its bands is in DV or DR mode.
+    #[error("KISS mode needs FM, and band {band} is in DV or DR mode")]
+    KissNeedsFm {
+        /// The data band, or the band that is selected at the radio.
+        band: crate::types::Band,
+    },
+
+    /// Menu 983 selects another interface for KISS. Nothing was written.
     #[error(
         "Menu 983 routes KISS to raw interface {actual}, not the requested {expected} interface; no setting was changed"
     )]
     KissInterfaceMismatch {
-        /// Host interface the caller requested.
+        /// The interface that was asked for.
         expected: crate::types::PcOutputInterface,
-        /// Live raw Menu 983 value read in the guarded MCP transaction.
+        /// The stored value of Menu 983: 0 is USB, 1 is Bluetooth.
         actual: u8,
     },
 
-    /// A same-session MCP read found Menu 506 outside the strict A/B domain.
-    /// The guarded operation performed zero writes.
+    /// Menu 506 names neither Band A nor Band B. Nothing was written.
     #[error("Menu 506 has invalid raw TNC data band {actual}; no setting was changed")]
     InvalidTncDataBand {
-        /// Live raw Menu 506 value read in the guarded MCP transaction.
+        /// The stored value of Menu 506.
         actual: u8,
     },
 
-    /// A mode write returned a semantic rejection and its required readback
-    /// also failed, so the resulting radio state is unknown.
+    /// The radio refused a mode, and reading the mode afterwards failed. The mode
+    /// is unknown.
     #[error(
         "operating-mode write for band {band} requested {requested} and returned {rejection}; \
          immediate readback also failed: {readback}"
     )]
     OperatingModeWriteUnconfirmed {
-        /// Band targeted by the write.
+        /// The band.
         band: crate::types::Band,
-        /// Operating mode requested by the caller.
+        /// The mode that was asked for.
         requested: crate::types::OperatingMode,
-        /// Semantic response returned for the write (`?` or `N`).
+        /// How the radio refused it.
         rejection: Box<Self>,
-        /// Failure that prevented immediate state readback.
+        /// Why the mode could not be read.
         #[source]
         readback: Box<Self>,
     },
 
-    /// The selected control link depends on Bluetooth. The library refused
-    /// to disable it before sending the affected write.
+    /// This would switch Bluetooth off, which the connection uses. Nothing was
+    /// sent.
     #[error("use USB control to turn Bluetooth off")]
     BluetoothControlActive,
 
-    /// A high-level CAT operation is unavailable because this firmware
-    /// repurposes the command mnemonic for a different protocol.
+    /// The firmware uses this command for something else. The command was not sent.
     #[error("CAT command {command} is unavailable on firmware {firmware}")]
     CommandUnavailableOnFirmware {
-        /// The colliding CAT command mnemonic.
+        /// The command, `GM` or `GW`.
         command: &'static str,
-        /// Exact firmware identity returned by `FV`.
+        /// The firmware version (`FV`).
         firmware: crate::types::FirmwareIdentity,
     },
 
-    /// A command timed out waiting for a response.
+    /// The radio did not answer, or did not take the data, within this time.
     #[error("command timed out after {0:?}")]
     Timeout(Duration),
 
-    /// One MCP wire operation exceeded its deadline. The session cannot
-    /// issue another page command. Inspect the cleanup result before reuse.
+    /// A step of a programming session took too long.
     #[error("timed out after {timeout:?} while {transfer}")]
     McpTimeout {
-        /// Operation and any partial reply count, without memory contents.
+        /// The step.
         transfer: McpTransfer,
-        /// Deadline for this operation, excluding earlier transfers.
+        /// Its time limit.
         timeout: Duration,
     },
 
-    /// A CAT exchange or binary-mode transition ended at an uncertain boundary.
+    /// An earlier command has no complete reply, or the radio speaks another
+    /// protocol.
     ///
-    /// A command future may have been cancelled after its write began, or a
-    /// binary-mode entry/exit command may have reached the radio without a
-    /// correlated reply. Ordinary CAT traffic is blocked until the transport
-    /// is recovered and an isolated TH-D75 identity exchange succeeds.
+    /// Nothing was sent, because the late reply could be taken for the reply to
+    /// this command. Call [`Radio::recover_cat`](crate::Radio::recover_cat).
     #[error(
         "the CAT stream has an unresolved in-flight exchange or binary-mode transition; \
          call Radio::recover_cat before sending another command"
     )]
     CatRecoveryRequired,
 
-    /// A complete AE response differs from the first identity observed by this
-    /// radio handle. Ordinary CAT commands remain blocked; the original
-    /// identity is retained for subsequent recovery attempts.
+    /// Another radio answered than before (`AE`). CAT commands stay blocked until
+    /// the first radio answers again.
     #[error("radio identity changed: expected {expected:?}, observed {actual:?}")]
     RadioIdentityMismatch {
-        /// Original checked serial number and model code.
+        /// The first radio.
         expected: Box<crate::types::SerialInformation>,
-        /// Different checked serial number or model code just received.
+        /// The one that answered.
         actual: Box<crate::types::SerialInformation>,
     },
 
-    /// Cached AI/GPS restoration requires an AE identity observed before the
-    /// connection was reopened. No cached-state write was sent.
+    /// The settings of the radio must be written again after a reconnect, but its
+    /// serial number was never read, so this could be another radio. Nothing was
+    /// written. Call
+    /// [`Radio::get_serial_information`](crate::Radio::get_serial_information) once
+    /// after you connect.
     #[error("cached streaming state cannot be restored without a previously observed AE identity")]
     RecoveryIdentityRequired,
 
-    /// A caller attempted to wrap a CAT-ready transport as a binary session
-    /// before a mode transition or a binary link diagnosis completed on it.
+    /// The radio is not known to speak KISS or MMDVM on this connection. Switch the
+    /// mode, or call [`Radio::probe_silent_link`](crate::Radio::probe_silent_link).
     #[error(
         "no complete binary-mode exchange has succeeded on this link; complete a mode transition \
          or a binary link diagnosis first"
     )]
     BinaryModeNotProven,
 
-    /// The radio has not been identified yet; call `identify()` first.
+    /// No method of this library returns this.
     #[error("radio not identified; call identify() first")]
     NotIdentified,
 
-    /// A write was attempted to a protected memory region (factory calibration).
+    /// The page holds the factory calibration, which this library never writes.
     #[error("write to protected page 0x{page:04X} denied (factory calibration region)")]
     McpWriteProtected {
-        /// The page address that was denied.
+        /// The page.
         page: McpPage,
     },
 
-    /// The radio did not ACK a write command.
+    /// The radio did not confirm that it wrote a page.
     #[error("write to page 0x{page:04X} not acknowledged (expected ACK 0x06, got 0x{got:02X})")]
     McpWriteNotAcknowledged {
-        /// The page address that was being written.
+        /// The page.
         page: WritableMcpPage,
-        /// The byte received instead of ACK.
+        /// The byte that came instead of `0x06`.
         got: u8,
     },
 
-    /// An MCP write's read-back verification found a differing byte.
-    ///
-    /// The radio acknowledged the write, but reading the page back
-    /// shows the byte did not land. The cached memory image is left
-    /// unpatched.
+    /// A page has other bytes than those that were written, although the radio
+    /// confirmed the write.
     #[error(
         "MCP verify mismatch on page 0x{page:04X} at offset 0x{offset:02X}: \
          wrote 0x{expected:02X}, read back 0x{actual:02X}"
     )]
     McpVerifyMismatch {
-        /// The page address that was written.
+        /// The page.
         page: WritableMcpPage,
-        /// The first differing byte offset within the page.
+        /// Where in the page the first different byte is.
         offset: usize,
         /// The byte that was written.
         expected: u8,
-        /// The byte the read-back returned.
+        /// The byte that the page has.
         actual: u8,
     },
 
-    /// The supplied memory image has an invalid size.
+    /// The memory image has the wrong length. Nothing was sent.
     #[error("invalid memory image size: {actual} bytes (expected {expected})")]
     McpInvalidImageSize {
-        /// The actual size in bytes.
+        /// Its length in bytes.
         actual: usize,
-        /// The expected size in bytes.
+        /// The right length in bytes.
         expected: usize,
     },
 
-    /// An MCP page read returned data for a different page than the one
-    /// requested (a stale duplicate response from an earlier retry).
-    /// Accepting it would silently shift the rest of the dump.
+    /// The radio sent another page than the requested one, twice.
     #[error("MCP page mismatch: requested 0x{requested:04X}, radio answered 0x{answered:04X}")]
     McpPageMismatch {
         /// The page that was requested.
         requested: McpPage,
-        /// The page the radio's response was for.
+        /// The page that came.
         answered: McpPage,
     },
 
-    /// The radio did not complete the ACK handshake for an MCP page read.
+    /// The radio did not confirm the end of a page read.
     #[error(
         "read of page 0x{page:04X} not acknowledged by radio \
          (expected ACK 0x06, got 0x{got:02X})"
     )]
     McpPageReadNotAcknowledged {
-        /// The page contained in the complete `W` response.
+        /// The page.
         page: McpPage,
-        /// The byte received instead of ACK.
+        /// The byte that came instead of `0x06`.
         got: u8,
     },
 
-    /// A requested MCP page lies outside the radio's memory image.
+    /// There is no such page. Nothing was sent.
     #[error("MCP page 0x{page:04X} out of range (page count: {total_pages})")]
     McpPageOutOfRange {
-        /// The invalid page number.
+        /// The page number.
         page: u16,
-        /// The number of pages in the radio's memory image.
+        /// The number of pages that the memory has.
         total_pages: u16,
     },
 
-    /// A schema-generated patch was aimed at an unqualified live target.
+    /// The names and places of the menu settings do not fit this radio. Nothing was
+    /// written.
     #[error(
         "MCP-D75 schema patches support only {expected_model} vendor firmware \
          {expected_firmware} (accepted exact CAT FV identities: \
@@ -429,292 +372,281 @@ pub enum Error {
          firmware {actual_firmware}"
     )]
     McpUnsupportedSchemaTarget {
-        /// Model required by the generated schema.
+        /// The model that they fit.
         expected_model: &'static str,
-        /// Canonical vendor firmware release required by the schema.
+        /// The firmware that they fit.
         expected_firmware: &'static str,
-        /// Exact CAT `FV` strings accepted for that vendor release.
+        /// The versions (`FV`) under which this firmware reports itself.
         accepted_firmware_identities: &'static [&'static str],
-        /// Model reported by the connected radio.
+        /// The model of this radio.
         actual_model: crate::types::RadioModel,
-        /// Firmware reported by the connected radio.
+        /// The firmware version of this radio.
         actual_firmware: crate::types::FirmwareIdentity,
     },
 
-    /// The radio answered an MCP exit command with a byte other than ACK.
-    ///
-    /// The exit was not confirmed, so the programming session remains in an
-    /// unknown state until a CAT exchange succeeds on a fresh connection or
-    /// the radio is recovered.
+    /// The radio did not confirm the end of a programming session. It may still be
+    /// in programming mode.
     #[error("MCP exit not acknowledged (expected ACK 0x06, got 0x{got:02X})")]
     McpExitNotAcknowledged {
-        /// The byte received instead of ACK.
+        /// The byte that came instead of `0x06`.
         got: u8,
     },
 
-    /// MCP cleanup failed and normal CAT operation is unconfirmed.
+    /// A programming session did not end with a radio that answers CAT commands.
     ///
-    /// The retained cause distinguishes an unresolved binary boundary,
-    /// transport failure, and a different AE identity. Ordinary CAT and new
-    /// MCP operations remain blocked until the required recovery succeeds.
+    /// CAT commands stay blocked until
+    /// [`Radio::recover_cat`](crate::Radio::recover_cat) succeeds.
     #[error(
         "MCP cleanup failed: {cleanup}; normal CAT restoration is unconfirmed; \
          resolve the reported recovery failure before retrying"
     )]
     McpCleanupNotProved {
-        /// The cleanup or reconnect failure.
+        /// The reason.
         #[source]
         cleanup: Box<Self>,
     },
 
-    /// Both an MCP operation and its cleanup failed.
+    /// A programming session failed, and so did its end.
     ///
-    /// Both errors are retained for diagnosis. When `cleanup` contains
-    /// [`Error::McpCleanupNotProved`], normal CAT remains unconfirmed and its
-    /// nested cause identifies the required recovery.
+    /// If `cleanup` is [`Error::McpCleanupNotProved`], CAT commands stay blocked
+    /// until [`Radio::recover_cat`](crate::Radio::recover_cat) succeeds.
     #[error("MCP operation failed: {operation}; cleanup also failed: {cleanup}")]
     McpOperationAndCleanupFailed {
-        /// The original transfer, entry, or write failure.
+        /// Why the session failed.
         operation: Box<Self>,
-        /// The subsequent cleanup or reconnect failure.
+        /// Why the end failed.
         #[source]
         cleanup: Box<Self>,
     },
 
-    /// CAT framing could not be restored after leaving a binary radio mode.
-    ///
-    /// Both attempts are retained: the first tried to prove CAT on the
-    /// existing transport, and the second closed and reopened that transport
-    /// before trying again. Callers must treat the radio as not restored and
-    /// establish a new connection or explicitly retry recovery.
+    /// The radio does not answer CAT commands, neither on the old connection nor on
+    /// a new one. CAT commands stay blocked.
     #[error(
         "CAT restoration failed in place: {in_place}; the reconnect attempt also failed: {reconnect}"
     )]
     CatRestorationFailed {
-        /// Failure from the in-place CAT identity exchange.
+        /// What went wrong on the old connection.
         in_place: Box<Self>,
-        /// Failure from closing, reopening, sending the universal mode-exit
-        /// preamble, or proving the isolated CAT identity exchange.
+        /// What went wrong with the new one.
         #[source]
         reconnect: Box<Self>,
     },
 
-    /// An MCP exit byte may already have reached the radio.
-    ///
-    /// Sending `E` twice has undefined framing semantics, so recovery must
-    /// settle and prove CAT operation without retransmitting the exit byte.
+    /// The `E` that ends a programming session may have been sent already. It is
+    /// not sent twice.
     #[error("MCP exit was already attempted; refusing to send a second exit byte")]
     McpExitAlreadySent,
 
-    /// An MCP programming session was interrupted (its future was
-    /// cancelled mid-transfer). The radio may still be in PROG MCP mode
-    /// where CAT commands do not work, so call
-    /// `Radio::recover_from_interrupted_mcp` first.
+    /// A programming session was interrupted, for example because its future was
+    /// dropped. The radio may still be in programming mode. Call
+    /// [`Radio::recover_from_interrupted_mcp`](crate::Radio::recover_from_interrupted_mcp).
     #[error(
         "MCP session interrupted; radio may be in programming mode; call \
          Radio::recover_from_interrupted_mcp first"
     )]
     McpInterrupted,
 
-    /// An MCP command or ACK handshake ended without a confirmed byte boundary.
+    /// A programming session stopped in the middle of an exchange.
     ///
-    /// Sending the raw exit byte could complete a partial frame or consume a
-    /// stale acknowledgement. The transport is closed and the radio must be
-    /// power-cycled before any further protocol traffic.
+    /// What the radio waits for is unknown, so nothing was sent to end the session,
+    /// and the connection is closed. Switch the radio off and on, open a new
+    /// connection, and make a new [`Radio`](crate::Radio): this one cannot be used
+    /// again.
     #[error(
         "MCP wire boundary is ambiguous; the connection was closed without sending an exit byte; \
-         fully power-cycle the radio before reconnecting"
+         fully power-cycle the radio, then open a new connection"
     )]
     McpWireBoundaryUnproved,
 
-    /// A GM memory read was requested before the installed patched target was
-    /// attested on this connection.
+    /// The [`MemoryReader`](crate::radio::memory_read::MemoryReader) is no longer
+    /// valid, or it does not read the working memory.
     #[error(
         "GM memory reads require a live MemoryReader; call \
          Radio::qualify_mem_read_for with the expected patched target first"
     )]
     MemoryReadNotQualified,
 
-    /// An automation operation was attempted without a live qualified
-    /// [`AutomationSession`](crate::radio::automation::AutomationSession), or
-    /// after that session was poisoned by an incomplete operation.
+    /// The [`AutomationSession`](crate::radio::automation::AutomationSession) is no
+    /// longer valid. Call [`Radio::recover_cat`](crate::Radio::recover_cat), and
+    /// open a new session.
     #[error(
         "radio automation requires a live qualified AutomationSession; \
          reconnect and call Radio::qualify_automation"
     )]
     AutomationNotQualified,
 
-    /// A strict GM or recovery identity exchange failed or was cancelled after
-    /// it may have put bytes in flight. Reopening and completing the required
-    /// identity checks excludes a delayed tail before ordinary commands resume.
+    /// A memory read, or the check who answers, was not completed. CAT commands
+    /// stay blocked until [`Radio::recover_cat`](crate::Radio::recover_cat)
+    /// succeeds.
     #[error(
         "the CAT stream is poisoned by an incomplete strict memory or recovery identity exchange; \
          call Radio::recover_cat before sending any more commands"
     )]
     MemoryReadStreamPoisoned,
 
-    /// A GM read would leave the window qualified for the installed patch.
+    /// The memory that is read has no such bytes. Nothing was sent.
     #[error(
         "GM read 0x{offset:06X}+{length} exceeds the qualified {target} window \
          with exclusive bound 0x{bound:06X}"
     )]
     MemoryReadOutOfRange {
-        /// Stable target name, such as `low NOR V1.03`.
+        /// The memory, such as `low NOR V1.03`.
         target: &'static str,
-        /// Requested offset.
+        /// The first byte.
         offset: u32,
-        /// Requested byte count.
+        /// The number of bytes.
         length: u16,
-        /// One past the last qualified byte.
+        /// The offset after the last byte that can be read.
         bound: u32,
     },
 
-    /// Every bounded automation snapshot attempt observed a valid unstable frame.
-    ///
-    /// This is a clean semantic result rather than a malformed strict-GM
-    /// exchange; the qualified automation session remains usable.
+    /// The screen changed during every attempt to read it. Try again: the session
+    /// goes on.
     #[error("radio screen remained unstable across {attempts} bounded capture attempts")]
     AutomationScreenUnstable {
-        /// Number of host snapshot commands attempted.
+        /// The number of attempts.
         attempts: u8,
     },
 
-    /// A stepped-tuning operation requires the band in VFO tuning mode.
+    /// The band shows a memory channel, the call channel or a repeater. A step
+    /// would select the next one instead of changing the frequency.
     #[error(
         "stepped tuning requires band {band} in VFO tuning mode so the selected memory, call, \
          or DR repeater channel is never changed; current tuning mode is {current:?}"
     )]
     VfoTuningRequired {
-        /// Band whose tuning mode was checked.
+        /// The band.
         band: crate::types::Band,
-        /// Tuning mode that band reported.
+        /// What it shows.
         current: crate::types::TuningMode,
     },
 
-    /// An IF-tap snapshot belongs to another radio or a completed session.
+    /// The saved settings do not belong to an open session of this radio.
     #[error("IF-tap snapshot does not match this radio's pending restoration")]
     IfTapSnapshotMismatch,
 
-    /// An earlier IF-tap session still has settings to restore.
+    /// The settings from before an earlier session are not set back yet. Call
+    /// [`Radio::restore_if_tap`](crate::Radio::restore_if_tap) first.
     #[error("restore the pending IF-tap settings before entering another session")]
     IfTapRestorePending,
 
-    /// The USB audio output did not engage as requested.
+    /// The radio sends another signal over USB than the selected one. The IF and
+    /// the detector signal need Band B and the display of a single band.
     #[error(
         "USB audio output {requested:?} did not engage (read back {actual:?}); IF and Detect \
          output require Single Band mode on Band B"
     )]
     IfTapNotEngaged {
-        /// Output selection that was written.
+        /// The selected signal.
         requested: crate::types::UsbAudioOutput,
-        /// Output selection the radio reported afterwards.
+        /// The signal that it sends.
         actual: crate::types::UsbAudioOutput,
     },
 
-    /// Stepping Band B in DV through 223 MHz can reload the saved FM mode.
+    /// Band B is in DV, and the way touches 223.000 to 223.060 MHz, where the radio
+    /// can load a saved FM mode. Use
+    /// [`Radio::direct_tune_223`](crate::Radio::direct_tune_223).
     #[error("use the USB saved-mode check for Band B DV from 223.000 through 223.060 MHz")]
     RetuneNeedsModeCheck,
 
-    /// A stepped retune target is not a whole number of tuning steps away.
+    /// The frequency cannot be reached with whole steps.
     #[error(
         "retune target {target} is not a whole number of {step} steps from {current}; \
          change the tuning step or pick an on-step target"
     )]
     RetuneOffStep {
-        /// Frequency before the retune.
+        /// Where the band is.
         current: crate::types::Frequency,
-        /// Requested target frequency.
+        /// Where it should go.
         target: crate::types::Frequency,
-        /// Tuning step the radio reported.
+        /// Its tuning step.
         step: crate::types::StepSize,
     },
 
-    /// A stepped retune would need more UP/DW steps than the bound allows.
+    /// The frequency is too many steps away.
     #[error("retune needs {steps_required} steps (maximum {maximum}); tune the radio closer first")]
     RetuneSpanTooLarge {
-        /// Steps the walk would require.
+        /// The steps that it would take.
         steps_required: u32,
-        /// Upper bound on steps per retune call.
+        /// The limit.
         maximum: u32,
     },
 
-    /// A stepped retune finished on a different frequency than requested.
-    #[error(
-        "retune landed on {actual} instead of {requested}; the USB audio output remains on \
-         the audio path"
-    )]
+    /// A step had no effect several times, or did not lead closer.
+    #[error("the radio stopped at {actual} on the way to {requested}")]
     RetuneNotVerified {
-        /// Frequency the caller requested.
+        /// Where the band should go.
         requested: crate::types::Frequency,
-        /// Frequency the radio reported after stepping.
+        /// Where it is now.
         actual: crate::types::Frequency,
     },
 
-    /// A menu-field schema operation failed before or after MCP I/O.
+    /// A menu setting cannot be read or cannot have this value.
     #[error(transparent)]
     Schema(#[from] crate::memory::SchemaError),
 
-    /// A compare-exchange MCP batch failed; the nested error retains which
-    /// pages may already have changed.
+    /// Pages were not exchanged. The error inside names those that may have
+    /// changed.
     #[error(transparent)]
     McpPageExchange(#[from] crate::radio::programming::McpPageExchangeError),
 
-    /// A sparse detached MCP update failed; the nested error retains which
-    /// page writes may have started and which were read-back verified.
+    /// Pages were not changed by a method with `detached` in its name. The error
+    /// inside names those that may have changed.
     #[error(transparent)]
     DetachedMcpPageUpdate(#[from] crate::radio::programming::DetachedMcpPageUpdateError),
 
-    /// A bulk write failed after a page write may have started.
+    /// A write of several pages failed after the first one had started.
     ///
-    /// The progress survives wrapping by [`Self::McpOperationAndCleanupFailed`];
-    /// use [`Self::mcp_write_progress`] to inspect it through combined errors.
+    /// [`Self::mcp_write_progress`] finds the pages also if this error is inside
+    /// another one.
     #[error("MCP bulk write failed after {} possible writes ({} verified): {source}", progress.possibly_written_pages().len(), progress.verified_written_pages().len())]
     McpWriteProgress {
-        /// Ordered potentially changed and read-back-verified pages.
+        /// The pages that may be written, and those that are.
         progress: crate::radio::programming::McpWriteProgress,
-        /// The original write or verification failure.
+        /// The reason.
         #[source]
         source: Box<Self>,
     },
 
-    /// Two copies of a page were supplied for one menu snapshot.
+    /// A page occurs twice.
     #[error("duplicate MCP snapshot page 0x{page:04X}")]
     McpSnapshotDuplicatePage {
-        /// Page supplied more than once.
+        /// The page.
         page: McpPage,
     },
 
-    /// A menu-patch compare-exchange referenced a page absent from the
-    /// caller's snapshot, so no expected bytes exist to compare against.
+    /// A setting is to be written that was not read into the snapshot. Nothing was
+    /// written.
     #[error(
         "menu patch touches page 0x{page:04X}, which the supplied snapshot never read; \
          re-read the snapshot with every patched field included"
     )]
     McpSnapshotPageMissing {
-        /// The patched page missing from the snapshot.
+        /// Its page.
         page: WritableMcpPage,
     },
 
-    /// The link never answered an MMDVM probe after a verified route-and-mode update.
+    /// The menus for Reflector Terminal mode are set, but the radio did not speak
+    /// MMDVM in time. Do not write them again: this only restarts the radio.
     #[error(
         "the radio did not answer MMDVM probes within {window:?} after Menu 985 and Menu 650 \
          were read-back verified for this connection; do not repeat the memory update, because \
          another attempt only reboots the radio again"
     )]
     TerminalModeNotEngaged {
-        /// Transition window that elapsed without MMDVM proof.
+        /// How long the library waited.
         window: Duration,
     },
 }
 
 impl Error {
-    /// Whether this failure means the physical link should be treated as
-    /// down.
+    /// Returns `true` if the connection failed or a reply did not come.
     ///
-    /// True for transport-layer failures and command timeouts; the remedy is
-    /// [`Radio::reconnect`](crate::radio::Radio::reconnect) (or rebuilding
-    /// the transport). Semantic radio replies such as
-    /// [`Error::CommandRejected`] leave the link healthy and return false.
+    /// [`Radio::reconnect`](crate::radio::Radio::reconnect) opens the connection
+    /// again. If a programming session was interrupted, use
+    /// [`Radio::recover_cat`](crate::radio::Radio::recover_cat) instead. A command
+    /// that the radio refused, such as [`Error::CommandRejected`], leaves the
+    /// connection as it is.
     ///
     /// # Examples
     ///
@@ -725,7 +657,6 @@ impl Error {
     /// assert!(Error::Timeout(Duration::from_secs(5)).is_link_lost());
     /// let rejected = Error::CommandRejected { mnemonic: "FQ".to_string() };
     /// assert!(!rejected.is_link_lost());
-    /// assert!(Error::CatRecoveryRequired.requires_recovery());
     /// ```
     #[must_use]
     pub fn is_link_lost(&self) -> bool {
@@ -754,12 +685,8 @@ impl Error {
                         ::mmdvm::ShellError::Io(_) | ::mmdvm::ShellError::SessionClosed
                     )
             ),
+            Self::Kiss(error) => !matches!(error, KissLinkError::Ended),
             Self::McpCleanupNotProved { cleanup } => cleanup.is_link_lost(),
-            #[cfg(feature = "aprs")]
-            Self::KissStartupCleanup {
-                configuration,
-                cleanup,
-            } => configuration.is_link_lost() || cleanup.is_link_lost(),
             Self::McpOperationAndCleanupFailed { operation, cleanup } => {
                 operation.is_link_lost() || cleanup.is_link_lost()
             }
@@ -774,35 +701,30 @@ impl Error {
         }
     }
 
-    /// Whether this failure leaves the CAT stream refusing ordinary commands
-    /// until an explicit recovery API runs.
+    /// Returns `true` if CAT commands are blocked until a recovery, or if
+    /// [`is_link_lost`](Self::is_link_lost) is `true`.
     ///
-    /// True for every error that reports a poisoned or unresolved stream
-    /// boundary, and for everything [`Error::is_link_lost`] covers (a failed
-    /// or timed-out exchange leaves the request/response boundary
-    /// unresolved). The remedy is
-    /// [`Radio::recover_cat`](crate::radio::Radio::recover_cat) or
-    /// [`Radio::reconnect`](crate::radio::Radio::reconnect).
-    ///
-    /// This classifies the error value itself. A [`Error::Protocol`] frame
-    /// error can also poison the handle without being classified here;
+    /// Call [`Radio::recover_cat`](crate::radio::Radio::recover_cat). This looks
+    /// only at the error. An [`Error::Protocol`], for example, can also block the
+    /// commands, so ask
     /// [`Radio::cat_recovery_required`](crate::radio::Radio::cat_recovery_required)
-    /// remains the authoritative live-state check.
+    /// if you have the radio.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use kenwood_thd75::error::Error;
+    ///
+    /// assert!(Error::CatRecoveryRequired.requires_recovery());
+    /// ```
     #[must_use]
     pub fn requires_recovery(&self) -> bool {
         if self.is_link_lost() {
             return true;
         }
         match self {
-            #[cfg(feature = "aprs")]
-            Self::KissWriteAmbiguous => true,
             #[cfg(feature = "dstar")]
             Self::MmdvmRecovery { error, .. } => error.requires_recovery(),
-            #[cfg(feature = "aprs")]
-            Self::KissStartupCleanup {
-                configuration,
-                cleanup,
-            } => configuration.requires_recovery() || cleanup.requires_recovery(),
             Self::CatRecoveryRequired
             | Self::RadioIdentityMismatch { .. }
             | Self::RecoveryIdentityRequired
@@ -820,7 +742,10 @@ impl Error {
         }
     }
 
-    /// Ordered bulk-write progress, including through a combined cleanup error.
+    /// Returns which pages a failed write had reached.
+    ///
+    /// Finds an [`Error::McpWriteProgress`], also inside an
+    /// [`Error::McpOperationAndCleanupFailed`].
     #[must_use]
     pub fn mcp_write_progress(&self) -> Option<&crate::radio::programming::McpWriteProgress> {
         match self {
@@ -831,618 +756,571 @@ impl Error {
     }
 }
 
-/// Errors in the CAT protocol layer (framing, field parsing, etc.).
+/// What cannot be read in a reply of the radio.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ProtocolError {
-    /// The radio returned an unknown command identifier.
+    /// The reply begins with no known command.
     #[error("unknown command: {0}")]
     UnknownCommand(
-        /// The unrecognised command string.
+        /// Its first two characters.
         String,
     ),
 
-    /// A command response had the wrong number of fields.
+    /// The reply has the wrong number of fields.
     #[error("command {command}: expected {expected} fields, got {actual}")]
     FieldCount {
-        /// The two-letter command identifier.
+        /// The command.
         command: String,
-        /// The expected number of fields.
+        /// The right number.
         expected: usize,
-        /// The actual number of fields received.
+        /// The number in the reply.
         actual: usize,
     },
 
-    /// A single field in a command response could not be parsed.
+    /// A field of the reply has a value that cannot be read.
     #[error("command {command}: failed to parse field {field}: {detail}")]
     FieldParse {
-        /// The two-letter command identifier.
+        /// The command.
         command: String,
-        /// The name or index of the problematic field.
+        /// The name or the number of the field.
         field: String,
-        /// A human-readable description of the parse failure.
+        /// What is wrong with it.
         detail: String,
     },
 
-    /// The response did not match the expected command.
+    /// The reply is not the expected one, for example because it belongs to another
+    /// command.
     #[error("unexpected response: expected {expected}, got {actual:?}")]
     UnexpectedResponse {
-        /// The expected command prefix.
+        /// What was expected.
         expected: String,
-        /// The raw bytes actually received.
+        /// What came.
         actual: Vec<u8>,
     },
 
-    /// A received frame was not valid (e.g. missing terminator).
+    /// The reply is no line of printable ASCII that begins with a command.
     #[error("malformed frame: {0:?}")]
     MalformedFrame(
-        /// The raw bytes of the malformed frame.
+        /// The bytes that came.
         Vec<u8>,
     ),
 
-    /// Unconsumed CAT input exceeded the codec's bounded framing buffer.
+    /// Too many bytes came without the end of a line.
     ///
-    /// The codec becomes poisoned when this occurs and the transport stream
-    /// must be reopened or otherwise brought to a proven frame boundary before
-    /// the codec is cleared. This prevents a suffix of an oversized frame from
-    /// being mistaken for a fresh response.
+    /// After this error a [`Codec`](crate::protocol::Codec) refuses all input until
+    /// [`clear`](crate::protocol::Codec::clear), so that the rest of the long line
+    /// is not taken for a reply.
     #[error(
         "CAT framing buffer would exceed {maximum} bytes: {buffered} buffered + {incoming} incoming"
     )]
     FrameTooLong {
-        /// Maximum unconsumed byte count accepted by the codec.
+        /// The limit in bytes.
         maximum: usize,
-        /// Bytes buffered before the rejected feed.
+        /// How many bytes were kept already.
         buffered: usize,
-        /// Bytes in the rejected feed.
+        /// How many came in addition.
         incoming: usize,
     },
 
-    /// An MCP `W` response did not have the exact required frame size.
+    /// A page from the memory of the radio has the wrong length.
     #[error("W response has {actual} bytes, expected exactly {expected}")]
     WriteResponseSize {
-        /// The actual byte count received.
+        /// Its length in bytes, with the header.
         actual: usize,
-        /// The exact byte count required (marker + 4-byte address + page).
+        /// The right length: 1 byte for the `W`, 4 for the address and 256 of data.
         expected: usize,
     },
 
-    /// An MCP write response carried a marker byte other than `'W'`.
+    /// A page from the memory of the radio does not begin with `W`.
     #[error("expected W response marker, got 0x{got:02X}")]
     WriteResponseBadMarker {
-        /// The byte received in place of the `W` marker.
+        /// The first byte.
         got: u8,
     },
 
-    /// An MCP `W` response carried a nonzero byte offset.
+    /// The address of a page from the memory of the radio is not the start of a
+    /// page.
     #[error("expected zero W response offset, got 0x{got:04X}")]
     WriteResponseNonzeroOffset {
-        /// The unexpected big-endian offset from address bytes 3-4.
+        /// The offset within the page.
         got: u16,
     },
 }
 
-/// Errors raised when a user-supplied value fails validation.
+/// A value that is out of range.
+///
+/// The types in [`types`](crate::types) return it when a value is made. If a
+/// CAT reply has such a value, the error is [`ProtocolError::FieldParse`].
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ValidationError {
-    /// Digital voice/repeater modes cannot produce the requested analog tap.
+    /// The IF output needs an analog mode.
     #[error("IF tap requires an analog operating mode, got {mode}")]
     IfTapDigitalMode {
-        /// Rejected digital operating mode.
+        /// The mode.
         mode: crate::types::OperatingMode,
     },
-    /// A duration cannot form an absolute deadline on this platform.
+    /// The duration is too long for the clock of this computer.
     #[error("duration {duration:?} cannot be represented as an absolute deadline")]
     UnrepresentableDuration {
-        /// Requested duration.
+        /// The duration.
         duration: Duration,
     },
-    /// An Internet-to-RF `IGate` eligibility period is zero or exceeds a
-    /// protocol-defined maximum.
-    #[error("invalid Internet-to-RF IGate {field} period {value:?}: {detail}")]
-    IGatePeriodOutOfRange {
-        /// Eligibility period being configured.
-        field: &'static str,
-        /// Rejected duration.
-        value: Duration,
-        /// Exact valid domain.
-        detail: &'static str,
-    },
 
-    /// A memory channel display name exceeds its 16-byte storage field.
+    /// The name of a memory channel is longer than 16 bytes.
     #[error("channel display name is {len} bytes long (maximum is 16)")]
     ChannelDisplayNameTooLong {
-        /// The actual encoded length in bytes.
+        /// Its length in bytes.
         len: usize,
     },
 
-    /// A memory channel display name contains a byte outside printable ASCII.
+    /// The name of a memory channel has a character other than printable ASCII.
     #[error(
         "channel display name byte at offset {offset} is 0x{value:02X} \
          (expected printable ASCII 0x20-0x7E)"
     )]
     InvalidChannelDisplayNameByte {
-        /// Zero-based byte offset of the invalid value.
+        /// Its place, from 0.
         offset: usize,
-        /// The invalid byte.
+        /// The byte.
         value: u8,
     },
 
-    /// A power-on message exceeds its 16-byte display and storage field.
+    /// The power-on message is longer than 16 bytes.
     #[error("power-on message is {len} bytes long (maximum is 16)")]
     PowerOnMessageTooLong {
-        /// Actual encoded length in bytes.
+        /// Its length in bytes.
         len: usize,
     },
 
-    /// A power-on message contains a byte the TH-D75 cannot display as text.
+    /// The power-on message has a character other than printable ASCII.
     #[error(
         "power-on message byte at offset {offset} is 0x{value:02X} \
          (expected printable ASCII 0x20-0x7E)"
     )]
     InvalidPowerOnMessageByte {
-        /// Zero-based byte offset of the invalid value.
+        /// Its place, from 0.
         offset: usize,
-        /// Invalid byte.
+        /// The byte.
         value: u8,
     },
 
-    /// A NUL-padded power-on-message field contains data after its terminator.
+    /// The stored power-on message has bytes after its end.
     #[error(
         "power-on message has nonzero byte 0x{value:02X} at offset {offset} \
          after its NUL terminator at offset {terminator_offset}"
     )]
     PowerOnMessageDataAfterNul {
-        /// Zero-based byte offset of the first NUL terminator.
+        /// Where it ends, from 0.
         terminator_offset: usize,
-        /// Zero-based byte offset of the unexpected value.
+        /// The place of the first such byte, from 0.
         offset: usize,
-        /// Unexpected nonzero byte.
+        /// The byte.
         value: u8,
     },
 
-    /// A CAT `ID` response names a radio other than the exact TH-D75 model
-    /// this crate controls.
+    /// The radio is not a TH-D75 (`ID`).
     #[error("unsupported radio model identity {model:?} (expected exact TH-D75)")]
     UnsupportedRadioModel {
-        /// Rejected CAT model identity.
+        /// What it calls itself.
         model: String,
     },
 
-    /// A CAT firmware identity does not fit its fixed one-to-eight-byte field.
+    /// The firmware version is empty or longer than 8 bytes (`FV`).
     #[error("firmware identity is {len} bytes long (expected 1-{max})")]
     FirmwareIdentityLength {
-        /// Actual encoded length.
+        /// Its length in bytes.
         len: usize,
-        /// Maximum encoded length.
+        /// The limit in bytes.
         max: usize,
     },
 
-    /// A CAT firmware identity contains whitespace, non-ASCII, or a control
-    /// byte instead of one visible ASCII token.
+    /// The firmware version has a space or a character other than printable ASCII.
     #[error(
         "firmware identity byte at offset {offset} is 0x{value:02X} \
          (expected visible ASCII 0x21-0x7E)"
     )]
     InvalidFirmwareIdentityByte {
-        /// Zero-based byte offset of the invalid value.
+        /// Its place, from 0.
         offset: usize,
-        /// Invalid byte.
+        /// The byte.
         value: u8,
     },
 
-    /// A fixed-width CAT identity field has the wrong encoded length.
+    /// The serial number or the model code has the wrong length (`AE`).
     #[error("{field} is {actual} bytes long (expected exactly {expected})")]
     IdentityFieldLength {
-        /// Stable English field name used in diagnostics.
+        /// Which of them.
         field: &'static str,
-        /// Actual encoded length.
+        /// Its length in bytes.
         actual: usize,
-        /// Required encoded length.
+        /// The right length in bytes.
         expected: usize,
     },
 
-    /// A fixed-width CAT identity contains a byte that cannot occur in its
-    /// comma-separated printable-ASCII field.
+    /// The serial number or the model code has a comma or a character other than
+    /// printable ASCII (`AE`).
     #[error(
         "{field} byte at offset {offset} is 0x{value:02X} \
          (expected printable ASCII 0x20-0x7E other than comma)"
     )]
     InvalidIdentityFieldByte {
-        /// Stable English field name used in diagnostics.
+        /// Which of them.
         field: &'static str,
-        /// Zero-based byte offset of the invalid value.
+        /// Its place, from 0.
         offset: usize,
-        /// Invalid byte.
+        /// The byte.
         value: u8,
     },
 
-    /// A CAT `TY` response contains a market/region code the firmware cannot
-    /// emit.
+    /// The code of the region is not `0`, `E`, `J` or `K` (`TY`).
     #[error("unknown radio region code {code:?} (expected 0, E, J, or K)")]
     UnknownRadioRegion {
-        /// Rejected exact field value.
+        /// The code.
         code: String,
     },
 
-    /// A hardware-variant value cannot fit the single hexadecimal digit used
-    /// by the CAT `TY` response.
+    /// The hardware variant is above 15 (`TY`).
     #[error("hardware variant {value} is out of range (expected 0-15)")]
     HardwareVariantOutOfRange {
-        /// Rejected numeric value.
+        /// The value.
         value: u8,
     },
 
-    /// A memory channel display-name field contains data after its NUL terminator.
+    /// The stored name of a memory channel has bytes after its end.
     #[error(
         "channel display name has nonzero byte 0x{value:02X} at offset {offset} \
          after its NUL terminator"
     )]
     ChannelDisplayNameDataAfterNul {
-        /// Zero-based byte offset of the unexpected value.
+        /// The place of the first such byte, from 0.
         offset: usize,
-        /// The unexpected nonzero byte.
+        /// The byte.
         value: u8,
     },
 
-    /// A callsign or callsign suffix exceeds its fixed-width byte field.
+    /// A callsign or its memo is too long.
     #[error("callsign field too long ({len} bytes, max {max})")]
     CallsignTooLong {
-        /// The actual encoded length.
+        /// Its length in bytes.
         len: usize,
-        /// The maximum allowed length.
+        /// The limit in bytes.
         max: usize,
     },
 
-    /// A D-STAR callsign or suffix contains a byte unsafe for its CAT field.
+    /// A D-STAR callsign or its memo has a comma or a character other than
+    /// printable ASCII.
     #[error(
         "D-STAR {field} byte at offset {offset} is 0x{value:02X} \
          (expected printable ASCII other than comma)"
     )]
     InvalidDstarCallsignByte {
-        /// Field containing the invalid byte (`callsign` or `suffix`).
+        /// Which of them: `callsign` or `memo`.
         field: &'static str,
-        /// Zero-based byte offset of the invalid value.
+        /// Its place, from 0.
         offset: usize,
-        /// The invalid byte.
+        /// The byte.
         value: u8,
     },
 
-    /// A NUL-padded D-STAR identity field contains data in its padding.
+    /// A stored D-STAR callsign has bytes after its end, or a space there.
     #[error(
-        "D-STAR {field} padding byte at offset {offset} is 0x{value:02X} \
+        "D-STAR callsign padding byte at offset {offset} is 0x{value:02X} \
          (expected NUL padding)"
     )]
     InvalidDstarCallsignPadding {
-        /// Field containing the invalid padding.
-        field: &'static str,
-        /// Zero-based byte offset of the invalid padding byte.
+        /// The place of the first such byte, from 0.
         offset: usize,
-        /// Invalid byte found after the first NUL.
+        /// The byte.
         value: u8,
     },
 
-    /// The channel number is outside the valid range.
+    /// There is no such channel.
     #[error("channel {channel} out of range (max {max})")]
     ChannelOutOfRange {
-        /// The invalid channel number.
+        /// The number.
         channel: u16,
-        /// The maximum valid channel number.
+        /// The highest channel number.
         max: u16,
     },
 
-    /// A memory-group index is outside the radio's 30 groups.
+    /// There is no such memory group. They have the numbers 0 to 29.
     #[error("memory group {group} out of range (max 29)")]
     MemoryGroupOutOfRange {
-        /// The invalid group index.
+        /// The number.
         group: u8,
     },
 
-    /// A memory-channel band code is not one of the values verified in radio images.
+    /// The flag of a memory channel has an unknown band. Known are 0, 1, 2 and 5.
     #[error(
         "memory channel band code 0x{marker:02X} is invalid (expected 0x00, 0x01, 0x02, or 0x05)"
     )]
     MemoryChannelBandOutOfRange {
-        /// The invalid three-bit band code.
+        /// The number of the band.
         marker: u8,
     },
 
-    /// A stored-channel flag record does not have its required four-byte width.
+    /// The flag of a memory channel does not have 4 bytes.
     #[error("stored channel flag must be exactly 4 bytes, got {actual}")]
     StoredChannelFlagLength {
-        /// Number of bytes supplied by the caller.
+        /// Its length in bytes.
         actual: usize,
     },
 
-    /// A KISS timing value is outside its radio-supported ten-millisecond domain.
-    #[error(
-        "{parameter} {milliseconds} ms is invalid (expected 0-{maximum_milliseconds} ms in 10 ms steps)"
-    )]
-    InvalidKissTiming {
-        /// Name of the KISS control being validated.
-        parameter: &'static str,
-        /// Requested duration in milliseconds.
-        milliseconds: u16,
-        /// Largest duration accepted for this control.
-        maximum_milliseconds: u16,
-    },
-
-    /// A three-character ME/MR memory selector is not in the firmware's
-    /// accepted selector domain.
+    /// The radio has no channel with these three characters (`ME`, `MR`).
     #[error("invalid memory selector {selector:?}: {detail}")]
     InvalidMemorySelector {
-        /// Rejected selector text.
+        /// The characters.
         selector: String,
-        /// Human-readable accepted-domain description.
+        /// What is allowed.
         detail: &'static str,
     },
 
-    /// A real-time-clock payload is not a valid `YYMMDDHHmmss` value.
+    /// The time of the radio is no valid `YYMMDDHHmmss`.
     #[error("invalid radio date/time {value:?}: {detail}")]
     InvalidRadioDateTime {
-        /// Rejected wire value.
+        /// The text.
         value: String,
-        /// Human-readable validation failure.
+        /// What is wrong with it.
         detail: &'static str,
     },
 
-    /// An FM broadcast-memory channel index is outside FM0-FM9.
+    /// There is no such FM broadcast channel. They have the numbers 0 to 9.
     #[error("FM radio channel {channel} out of range (must be 0-9)")]
     FmRadioChannelOutOfRange {
-        /// Rejected zero-based channel index.
+        /// The number.
         channel: u8,
     },
 
-    /// An FM broadcast-memory frequency is outside 76-108 MHz inclusive.
+    /// The frequency of an FM broadcast channel is not within 76 to 108 MHz.
     #[error(
         "FM radio frequency {frequency_hz} Hz out of range \
          (must be 76000000-108000000 Hz)"
     )]
     FmRadioFrequencyOutOfRange {
-        /// Rejected frequency in hertz.
+        /// The frequency in hertz.
         frequency_hz: u32,
     },
 
-    /// An FM broadcast-memory station name exceeds its eight-byte field.
+    /// The name of an FM broadcast channel is longer than 8 bytes.
     #[error("FM radio station name is {len} bytes long (maximum is 8)")]
     FmRadioNameTooLong {
-        /// Actual UTF-8 encoded length.
+        /// Its length in bytes.
         len: usize,
     },
 
-    /// A voice-message name exceeds its eight-byte field.
+    /// The name of a voice message is longer than 8 bytes.
     #[error("voice message name is {len} bytes long (maximum is 8)")]
     VoiceMessageNameTooLong {
-        /// Actual UTF-8 encoded length.
+        /// Its length in bytes.
         len: usize,
     },
 
-    /// A voice recording duration exceeds its selected channel's capacity.
+    /// A voice message is longer than its channel allows.
     #[error(
         "voice message channel {channel} duration is {seconds} seconds \
          (maximum is {maximum})"
     )]
     VoiceMessageDurationOutOfRange {
-        /// One-based voice-message channel number.
+        /// The channel, from 1.
         channel: u8,
-        /// Rejected duration in seconds.
+        /// Its length in seconds.
         seconds: u8,
-        /// Maximum duration accepted by that channel.
+        /// The limit in seconds.
         maximum: u8,
     },
 
-    /// A voice-message repeat interval is above 60 seconds.
+    /// The repeat interval of a voice message is longer than 60 seconds.
     #[error("voice repeat interval {seconds} seconds out of range (must be 0-60)")]
     VoiceRepeatIntervalOutOfRange {
-        /// Rejected interval in seconds.
+        /// The interval in seconds.
         seconds: u8,
     },
 
-    /// A CW sidetone pitch is outside the stepped menu domain.
+    /// The CW pitch is not 400 to 1000 Hz in steps of 100 Hz.
     #[error("CW pitch {hz} Hz is invalid (must be 400-1000 Hz in 100 Hz steps)")]
     CwPitchOutOfRange {
-        /// Rejected pitch in hertz.
+        /// The pitch in hertz.
         hz: u16,
     },
 
-    /// A DTMF memory-slot index is outside 0-9.
+    /// There is no such DTMF memory. They have the numbers 0 to 9.
     #[error("DTMF memory slot {index} out of range (must be 0-9)")]
     DtmfSlotOutOfRange {
-        /// Rejected zero-based slot index.
+        /// The number.
         index: u8,
     },
 
-    /// A DTMF memory name exceeds its sixteen-byte field.
+    /// The name of a DTMF memory is longer than 16 bytes.
     #[error("DTMF memory name is {len} bytes long (maximum is 16)")]
     DtmfNameTooLong {
-        /// Actual UTF-8 encoded length.
+        /// Its length in bytes.
         len: usize,
     },
 
-    /// A DTMF auto-dial sequence exceeds sixteen digits.
+    /// A DTMF memory has more than 16 digits.
     #[error("DTMF digit sequence is {len} bytes long (maximum is 16)")]
     DtmfDigitsTooLong {
-        /// Actual encoded length.
+        /// The number of digits.
         len: usize,
     },
 
-    /// A DTMF auto-dial sequence contains a character outside the keypad.
+    /// A DTMF memory has a character other than `0` to `9`, `A` to `D`, `*` and
+    /// `#`.
     #[error(
         "DTMF digit at byte offset {offset} is {value:?} \
          (expected 0-9, A-D, *, or #)"
     )]
     InvalidDtmfDigit {
-        /// Byte offset of the rejected character.
+        /// Its place in bytes, from 0.
         offset: usize,
-        /// Rejected character.
+        /// The character.
         value: char,
     },
 
-    /// An `EchoLink` memory-slot index is outside 0-9.
+    /// There is no such `EchoLink` memory. They have the numbers 0 to 9.
     #[error("EchoLink memory slot {index} out of range (must be 0-9)")]
     EchoLinkSlotOutOfRange {
-        /// Rejected zero-based slot index.
+        /// The number.
         index: u8,
     },
 
-    /// An `EchoLink` station name exceeds its eight-byte field.
+    /// The name of an `EchoLink` memory is longer than 8 bytes.
     #[error("EchoLink station name is {len} bytes long (maximum is 8)")]
     EchoLinkNameTooLong {
-        /// Actual UTF-8 encoded length.
+        /// Its length in bytes.
         len: usize,
     },
 
-    /// An `EchoLink` DTMF code exceeds eight digits.
+    /// The code of an `EchoLink` memory has more than 8 digits.
     #[error("EchoLink DTMF code is {len} bytes long (maximum is 8)")]
     EchoLinkCodeTooLong {
-        /// Actual encoded length.
+        /// The number of digits.
         len: usize,
     },
 
-    /// An `EchoLink` code contains a character outside the DTMF keypad.
+    /// The code of an `EchoLink` memory has a character other than `0` to `9`, `A`
+    /// to `D`, `*` and `#`.
     #[error(
         "EchoLink DTMF digit at byte offset {offset} is {value:?} \
          (expected 0-9, A-D, *, or #)"
     )]
     InvalidEchoLinkCodeDigit {
-        /// Byte offset of the rejected character.
+        /// Its place in bytes, from 0.
         offset: usize,
-        /// Rejected character.
+        /// The character.
         value: char,
     },
 
-    /// A wireless remote-control code is not exactly three encoded bytes.
+    /// The code for the wireless remote control does not have 3 digits.
     #[error("wireless remote-control code is {len} bytes long (expected exactly 3)")]
     RemoteControlCodeLength {
-        /// Actual UTF-8 encoded length.
+        /// Its length in bytes.
         len: usize,
     },
 
-    /// A validated integer-backed type received a value outside its domain.
-    ///
-    /// This complements [`ValidationError::SettingOutOfRange`] for domains
-    /// whose values do not fit in `u8`.
+    /// A number is out of range.
     #[error("{name} value {value} out of range ({detail})")]
     IntegerOutOfRange {
-        /// Stable English name of the validated value.
+        /// What it stands for, such as `track-log interval`.
         name: &'static str,
-        /// Rejected integer value.
+        /// The number.
         value: i64,
-        /// Human-readable accepted-domain description.
+        /// What is allowed.
         detail: &'static str,
     },
 
-    /// A validated text field has an encoded length outside its domain.
+    /// A text is too long or too short.
     #[error("{name} is {len} bytes long ({detail})")]
     TextLengthOutOfRange {
-        /// Stable English name of the validated text field.
+        /// What it stands for, such as `position name`.
         name: &'static str,
-        /// Rejected encoded length in bytes.
+        /// Its length in bytes.
         len: usize,
-        /// Human-readable accepted-length description.
+        /// What is allowed.
         detail: &'static str,
     },
 
-    /// A validated text field contains a byte outside its character domain.
+    /// A text has a byte that is not allowed.
     #[error("{name} byte at offset {offset} is 0x{value:02X} ({detail})")]
     InvalidTextByte {
-        /// Stable English name of the validated text field.
+        /// What the text stands for.
         name: &'static str,
-        /// Zero-based byte offset of the rejected value.
+        /// The place of the byte, from 0.
         offset: usize,
-        /// Rejected byte.
+        /// The byte.
         value: u8,
-        /// Human-readable accepted-character description.
+        /// What is allowed.
         detail: &'static str,
     },
 
-    /// A validated character is outside its accepted character set.
+    /// A character is not allowed.
     #[error("{name} character {value:?} is invalid ({detail})")]
     InvalidCharacter {
-        /// Stable English name of the validated character.
+        /// What it stands for.
         name: &'static str,
-        /// Rejected character.
+        /// The character.
         value: char,
-        /// Human-readable accepted-character description.
+        /// What is allowed.
         detail: &'static str,
     },
 
-    /// A validated textual value has invalid structure beyond one byte.
+    /// A text does not have the right form.
     #[error("{name} value {value:?} is invalid ({detail}; {reason})")]
     InvalidTextValue {
-        /// Stable English name of the validated value.
+        /// What it stands for.
         name: &'static str,
-        /// Rejected text.
+        /// The text.
         value: String,
-        /// Human-readable accepted-domain description.
+        /// What is allowed.
         detail: &'static str,
-        /// Specific reason reported by the underlying parser.
+        /// What is wrong with it.
         reason: String,
     },
 
-    /// A validated collection contains too many entries.
+    /// A list has too few or too many entries.
     #[error("{name} contains {len} entries ({detail})")]
     CollectionLengthOutOfRange {
-        /// Stable English name of the validated collection.
+        /// What it stands for.
         name: &'static str,
-        /// Rejected entry count.
+        /// The number of entries.
         len: usize,
-        /// Human-readable accepted-count description.
+        /// What is allowed.
         detail: &'static str,
     },
 
-    /// A wireless remote-control code contains a non-decimal character.
+    /// The code for the wireless remote control has a character that is no digit.
     #[error(
         "wireless remote-control code digit at byte offset {offset} is {value:?} \
          (expected 0-9)"
     )]
     InvalidRemoteControlCodeDigit {
-        /// Byte offset of the rejected character.
+        /// Its place in bytes, from 0.
         offset: usize,
-        /// Rejected character.
+        /// The character.
         value: char,
     },
 
-    /// A settings/configuration enum value is outside its valid range.
-    ///
-    /// Used for MCP binary settings types (backlight, EQ, language, etc.)
-    /// where adding a dedicated variant per type would be excessive.
+    /// A setting does not have this value.
     #[error("{name} value {value} out of range ({detail})")]
     SettingOutOfRange {
-        /// The setting type name (e.g., "backlight control").
+        /// The setting, such as `backlight control`.
         name: &'static str,
-        /// The invalid raw value.
+        /// The number of the value.
         value: u8,
-        /// Human-readable valid range description (e.g., "must be 0-2").
+        /// What is allowed, such as `must be 0-2`.
         detail: &'static str,
     },
 
-    /// A memory-read request parameter is outside the range the radio accepts.
-    ///
-    /// Used by `MemoryReadOffset` and `ReadLen`, whose valid ranges are wider
-    /// than the `u8` that [`ValidationError::SettingOutOfRange`] carries.
+    /// A place or a length for reading the memory (`GM`) is out of range.
     #[error("{name} value {value:#X} out of range ({detail})")]
     MemoryParamOutOfRange {
-        /// The parameter name, e.g. "memory-read offset", "read length".
+        /// Which of them, such as `read length`.
         name: &'static str,
-        /// The invalid raw value.
+        /// The number.
         value: u32,
-        /// Human-readable valid range description, e.g. "must be 0-0xFFFFFF".
-        detail: &'static str,
-    },
-
-    /// A runtime APRS wire-format value failed validation.
-    ///
-    /// Used by the `aprs` and `ax25-codec` crates for typed primitives
-    /// such as `Callsign`, `Latitude`, `Longitude`, `Course`, and
-    /// `MessageId` where the failing value may be too wide to fit in a
-    /// `u8`.
-    #[error("{field} out of range: {detail}")]
-    AprsWireOutOfRange {
-        /// Field name, e.g. `"Latitude"`, `"Callsign byte"`.
-        field: &'static str,
-        /// Human-readable explanation (e.g. `"length 7 exceeds max 6"`).
+        /// What is allowed.
         detail: &'static str,
     },
 }
@@ -1454,8 +1332,7 @@ mod tests {
 
     #[test]
     fn validation_error_display() {
-        // 50 (the 1750 Hz tone burst) is VALID, so the message must
-        // state the real accepted range.
+        // The code 50, the tone burst of 1750 Hz, is valid.
         let err = ValidationError::SettingOutOfRange {
             name: "tone code",
             value: 51,
@@ -1503,9 +1380,7 @@ mod tests {
 
     #[test]
     fn operating_mode_error_message_covers_full_range() {
-        // OperatingMode accepts 0-9 (including WFM=8 and CW-R=9); the message
-        // must not claim 0-7. The construction lives in `types::mode`; this
-        // pins the shared variant's rendering of that domain text.
+        // The modes are 0 to 9, with WFM as 8 and CW-R as 9.
         let err = ValidationError::SettingOutOfRange {
             name: "operating mode",
             value: 10,
@@ -1577,14 +1452,20 @@ mod tests {
         assert!(matches!(err, Error::Protocol(_)));
     }
 
-    #[cfg(feature = "aprs")]
     #[test]
-    fn error_from_kiss() {
-        let err: Error = kiss_tnc::KissError::FrameTooLong.into();
-        assert!(matches!(
-            err,
-            Error::Kiss(kiss_tnc::KissError::FrameTooLong)
-        ));
+    fn a_kiss_connection_that_has_ended_is_not_a_lost_one() {
+        assert!(
+            Error::from(KissLinkError::Closed).is_link_lost(),
+            "the other side has closed it"
+        );
+        assert!(
+            Error::from(KissLinkError::Failed).is_link_lost(),
+            "it has failed before"
+        );
+        assert!(
+            !Error::from(KissLinkError::Ended).is_link_lost(),
+            "KISS mode was ended"
+        );
     }
 
     #[test]
@@ -1593,7 +1474,7 @@ mod tests {
         assert!(err.to_string().contains("5s"));
     }
 
-    /// Sample semantic rejection for classification tests.
+    /// Makes the error of a refused command.
     fn rejected() -> Error {
         Error::CommandRejected {
             mnemonic: "FQ".to_string(),
@@ -1671,8 +1552,7 @@ mod tests {
             }
             .requires_recovery()
         );
-        // A command-phase timeout leaves the exchange boundary unresolved,
-        // so it is both link loss and a recovery-required state.
+        // The reply can still come after a timeout, so CAT must be blocked as well.
         assert!(Error::Timeout(Duration::from_secs(5)).requires_recovery());
         assert!(!rejected().requires_recovery());
         assert!(!Error::NotIdentified.requires_recovery());

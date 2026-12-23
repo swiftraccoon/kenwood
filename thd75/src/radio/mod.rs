@@ -1,12 +1,10 @@
-//! High-level async API for controlling a Kenwood TH-D75 transceiver.
+//! The connection to a radio, and its commands.
 //!
-//! The [`Radio`] struct provides ergonomic methods for all radio operations,
-//! organized by subsystem: frequency control, channel memory, audio settings,
-//! APRS (Automatic Packet Reporting System), D-STAR (Digital Smart
-//! Technologies for Amateur Radio), GPS, scanning, and system configuration.
-//!
-//! Generic over [`Transport`], allowing use with
-//! USB serial, Bluetooth SPP, or mock transports for testing.
+//! [`Radio`] sends one CAT command per method and returns the reply. Its
+//! methods stand in one module for each subject: frequencies and modes in
+//! [`freq`], memory channels in [`memory`], sound in [`audio`], and so on. What
+//! needs the connection for itself has a session type, such as
+//! [`programming::McpSession`] or [`raw_protocol_session::RawProtocolSession`].
 
 use std::time::Duration;
 
@@ -15,23 +13,22 @@ use kenwood_transport::{Transport, TransportError};
 use crate::error::{Error, ProtocolError};
 use crate::protocol::{self, Codec, Command, Response, command_name};
 use crate::types::{
-    Band, FirmwareIdentity, RadioModel, SerialInformation, TncDataBand, TuningMode,
+    Band, FirmwareIdentity, RadioModel, SerialInformation, TncDataBand, TncState, TuningMode,
 };
+#[cfg(feature = "dstar")]
 pub use recovery::DesyncedRadio;
 use response_correlation::correlate;
 
 pub mod aprs;
 pub mod audio;
 pub mod automation;
-#[cfg(any(feature = "aprs", feature = "dstar", test))]
 mod cat_restore_state;
 pub mod diagnostics;
 pub mod dstar;
 pub mod freq;
 pub mod gps;
 pub mod if_tap;
-#[cfg(feature = "aprs")]
-pub mod kiss_session;
+pub mod kiss;
 pub mod live_gps;
 mod mcp_offsets;
 pub mod memory;
@@ -54,10 +51,10 @@ pub mod system;
 pub mod terminal_mode;
 pub mod tuning;
 
-/// Default timeout for command execution (5 seconds).
+/// Time limit for the write of a command, and again for its reply.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Policy for a silent identity query on a freshly opened connection.
+/// What to do when a radio that was just opened again does not answer `ID`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReopenPolicy {
     SingleAttempt,
@@ -72,46 +69,45 @@ impl ReopenPolicy {
     };
 }
 
-/// Complete wall-clock budget for a read-only exact CAT identity fast path.
+/// Time limit for the first `ID`, before KISS mode is ended.
 const CAT_IDENTITY_FAST_PATH_LIMIT: Duration = Duration::from_secs(2);
 
-/// Required idle interval after the packet-mode recovery preamble.
+/// How long the line must stay silent after the end of KISS mode.
 const CAT_RECOVERY_QUIET_WINDOW: Duration = Duration::from_millis(500);
 
-/// Hard wall-clock bound for draining replies and binary residue produced by
-/// the recovery preamble.
+/// How long to wait for this silence.
 const CAT_RECOVERY_DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
-/// Hard byte bound for recovery residue. Packet-mode exit replies are tiny;
-/// crossing this bound means the line is still actively owned by another
-/// protocol and must not be presented as CAT-ready.
+/// How many bytes may come before the silence. If more comes, another protocol
+/// still runs on the connection.
 const CAT_RECOVERY_DRAIN_BYTE_LIMIT: usize = 64 * 1024;
 
-/// Exact firmware identity used by the Azimuth automation build.
+/// The version of the Azimuth automation firmware, as `FV` returns it.
 pub const AZIMUTH_AUTOMATION_FIRMWARE: &str = "1.03.AZM";
 
-/// Exact vendor firmware identities observed with the standard bare `GM` and
-/// `GW` command meanings.
+/// The versions of Kenwood's firmware, as `FV` returns them, on which a bare
+/// `GM` and a bare `GW` read settings.
 pub const STANDARD_CAT_FIRMWARE_IDENTITIES: &[&str] = &["1.03", "1.03.000"];
 
-/// CAT command profile selected from the radio's exact firmware identity.
+/// What the CAT commands `GM` and `GW` do on the firmware of the radio.
 ///
-/// The Azimuth automation firmware deliberately repurposes bare `GM` and
-/// `GW`, so high-level stock operations using those mnemonics must not put
-/// them on the wire. Unrecognized identities are also denied those commands;
-/// a future or custom image must not inherit stock meanings by default.
+/// On Kenwood's firmware a bare `GM` reads the GPS mode and a bare `GW` the DV
+/// gateway mode. The firmware `1.03.AZM` uses both names for other functions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirmwareProfile {
-    /// Standard Kenwood CAT command meanings.
+    /// They read settings. The version is one of
+    /// [`STANDARD_CAT_FIRMWARE_IDENTITIES`].
     StandardCat,
-    /// Azimuth automation commands occupy the stock bare `GM`/`GW` slots.
+    /// They control the screen and the keys. The version is
+    /// [`AZIMUTH_AUTOMATION_FIRMWARE`].
     AzimuthAutomation,
-    /// Firmware whose colliding CAT command meanings have not been qualified.
+    /// Unknown, because the version is any other. The library sends neither of
+    /// them.
     Unknown,
 }
 
 impl FirmwareProfile {
-    /// Classify one exact CAT `FV` response value.
+    /// Returns the profile for a version that `FV` returned.
     #[must_use]
     pub fn from_identity(identity: &FirmwareIdentity) -> Self {
         match identity.as_str() {
@@ -121,99 +117,99 @@ impl FirmwareProfile {
         }
     }
 
-    /// Whether bare `GM` retains its stock GPS-mode meaning.
+    /// Returns whether a bare `GM` reads the GPS mode.
     #[must_use]
     pub const fn supports_bare_gps_mode(self) -> bool {
         matches!(self, Self::StandardCat)
     }
 
-    /// Whether bare `GW` retains its stock gateway-mode meaning.
+    /// Returns whether a bare `GW` reads the DV gateway mode.
     #[must_use]
     pub const fn supports_bare_gateway(self) -> bool {
         matches!(self, Self::StandardCat)
     }
 }
 
-/// Information returned by [`Radio::identify`].
+/// What [`Radio::identify`] returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RadioInfo {
-    /// Exact TH-D75 model identity.
+    /// The model that the radio reports.
     pub model: RadioModel,
 }
 
-/// Observed link health. Use [`Radio::cat_recovery_required`] separately
-/// before attempting CAT across an interrupted exchange or binary session.
+/// Whether the radio answers, as far as the last exchanges show.
+///
+/// [`Radio::cat_recovery_required`] tells whether it accepts the next command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkState {
-    /// The transport is open. No successful CAT response has been observed.
+    /// The connection is open, and no command was answered yet.
     Unverified,
-    /// A successful CAT response, recovery or binary exchange established framing.
-    /// Call [`Radio::identify`] to verify the model.
+    /// The radio answered. [`Radio::identify`] checks that it is a TH-D75.
     Up,
-    /// An exchange failed or recovery is in progress.
+    /// A command got no complete reply, or the connection is being restored.
     Down,
 }
 
-/// Host-side safety phase for an MCP programming session.
+/// Where a programming session stands, as far as the host knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum McpPhase {
-    /// No unresolved MCP session; normal CAT traffic is permitted.
+    /// There is none, and CAT commands may be sent.
     #[default]
     Inactive,
-    /// MCP entry or binary transfer may be active; an exit has not begun.
+    /// The radio may be in programming mode, and no exit byte was sent.
     Active,
-    /// The raw exit byte may have reached the radio and must not be resent.
+    /// The exit byte may have reached the radio. It must not be sent again.
     ExitSent,
 }
 
-/// Whether the MCP byte stream is between complete exchanges.
+/// Whether the last exchange of a programming session is complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum McpWireBoundary {
-    /// No MCP command, response, or ACK handshake is partially in flight.
+    /// It is, so the next request may be sent.
     #[default]
     Quiescent,
-    /// Entry was acknowledged. Page and exit traffic must wait until this
-    /// deadline even if the caller cancels and starts recovery.
+    /// The radio acknowledged the entry. Nothing may be sent before this time, not
+    /// by a recovery either.
     Switching(tokio::time::Instant),
-    /// A command or handshake was polled but did not reach its exact terminal
-    /// response; sending another byte could corrupt the radio's parser.
+    /// It is not. The radio could take the next byte as a part of it.
     Ambiguous,
 }
 
-/// Whether ordinary CAT framing has a proved request/response boundary.
+/// Whether a CAT command may be sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum CatState {
-    /// No command or binary transition is unresolved.
+    /// Yes. Every earlier command got its reply.
     #[default]
     Ready,
-    /// A complete binary-protocol response or a correlated CAT transition
-    /// proved that ownership may move into the corresponding typed binary
-    /// session. Ordinary CAT remains blocked.
+    /// No, because the radio runs this binary protocol. The session type for it may
+    /// take the connection over.
     BinaryProven(BinaryProtocolProof),
-    /// A write may have landed without a correlated terminal response.
+    /// No, because an earlier command got no complete reply, and the reply could
+    /// still come.
     RecoveryRequired,
 }
 
-/// Exact binary protocol proved on the selected transport.
+/// The binary protocol that the radio runs, and how this is known.
 ///
-/// `CatState::BinaryProven` blocks CAT generically; this companion proof stops
-/// one binary protocol from consuming a transition or diagnosis established
-/// for another protocol.
+/// A session type accepts only its own protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BinaryProtocolProof {
-    /// A complete MMDVM response or exact `TN 3,x` echo proved MMDVM framing.
+    /// The radio sent a complete MMDVM reply, or repeated `TN 3,x`.
     Mmdvm {
-        /// Band from an owned transient TN transition; absent for a persistent
-        /// link proved only by MMDVM diagnosis.
+        /// The band in `TN 3,x`. `None` if a probe found the protocol, because then
+        /// Menu 650 selected it.
         data_band: Option<TncDataBand>,
     },
-    /// An exact `TN 2,x` echo proved KISS framing for the selected band.
-    #[cfg(feature = "aprs")]
-    Kiss(TncDataBand),
+    /// The radio repeated `TN 2,x`, and this connection has the packets.
+    Kiss {
+        /// The band in `TN 2,x`.
+        data_band: TncDataBand,
+        /// What the TNC did before.
+        tnc_before: TncState,
+    },
 }
 
-/// Marks the link down if an in-flight CAT future is dropped before it proves
-/// one correlated terminal response.
+/// Sets the link state to `Down` when a command is dropped before its reply.
 struct CatExchangeGuard {
     link_state_tx: tokio::sync::watch::Sender<LinkState>,
     armed: bool,
@@ -240,16 +236,55 @@ impl Drop for CatExchangeGuard {
     }
 }
 
-/// High-level async API for controlling a Kenwood TH-D75.
+/// A TH-D75 on an open connection.
 ///
-/// Generic over the transport layer: works with USB serial,
-/// Bluetooth SPP, or mock transport for testing.
+/// `T` is the connection, for example a
+/// [`SerialTransport`](crate::transport::SerialTransport).
 ///
-/// The `Radio` struct tracks the tuning mode of each band when VM
-/// commands are sent through it, enabling mode-compatibility warnings.
-/// [`tune_channel`](Radio::tune_channel) performs verified memory-mode
-/// management and recall. Arbitrary `FO` writes are not exposed because their
-/// exact write and read-back behavior has not been qualified.
+/// # Examples
+///
+/// ```rust,no_run
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// use kenwood_thd75::transport::{SerialEndpoint, SerialTransport};
+/// use kenwood_thd75::types::{Band, PcOutputInterface};
+/// use kenwood_thd75::Radio;
+///
+/// let ports = SerialTransport::discover_usb()?;
+/// let port = SerialEndpoint::unique(ports, PcOutputInterface::Usb)?.ok_or("no radio")?;
+/// let mut radio = Radio::new(port.open(SerialTransport::DEFAULT_BAUD)?);
+/// println!("{}", radio.get_frequency(Band::A).await?);
+/// radio.disconnect().await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors of a CAT command
+///
+/// Each method that sends a CAT command can return these errors. Its own
+/// documentation names only what it adds to them.
+///
+/// | Error | Meaning |
+/// | --- | --- |
+/// | [`CommandRejected`](Error::CommandRejected) | The radio answered `?`: it does not accept the command or the value. |
+/// | [`NotAvailableInCurrentMode`](Error::NotAvailableInCurrentMode) | The radio answered `N`: the command does not work in its present mode. |
+/// | [`Timeout`](Error::Timeout) | The write or the reply took too long, see [`set_timeout`](Self::set_timeout). |
+/// | [`Transport`](Error::Transport) | The connection failed. |
+/// | [`Protocol`](Error::Protocol) | The reply is not one that this command can have. |
+/// | [`CatRecoveryRequired`](Error::CatRecoveryRequired) | An earlier command got no complete reply. This one was not sent. |
+/// | [`MemoryReadStreamPoisoned`](Error::MemoryReadStreamPoisoned) | An earlier memory read or identity check was not completed. This command was not sent. |
+/// | [`McpInterrupted`](Error::McpInterrupted) | A programming session was interrupted. This command was not sent. |
+///
+/// After `?` or `N` the next command can follow. After a timeout, a failure of
+/// the connection, an unreadable reply, or a future that was dropped before its
+/// reply came, the library sends no further command: the late reply could be
+/// taken for the answer to it.
+/// [`cat_recovery_required`](Self::cat_recovery_required) is then `true`, and
+/// [`recover_cat`](Self::recover_cat) restores the connection.
+///
+/// # Timing
+///
+/// At least 5 ms pass between two commands. The write and the reply have a
+/// limit of 5 seconds each.
 pub struct Radio<T: Transport> {
     pub(crate) transport: T,
     health: diagnostics::LinkHealth,
@@ -257,54 +292,44 @@ pub struct Radio<T: Transport> {
     pub(crate) codec: Codec,
     pub(crate) notifications: tokio::sync::broadcast::Sender<Response>,
     pub(crate) timeout: Duration,
-    /// Last exact firmware identity returned by a successful `FV` command.
+    /// The last reply to `FV`. A reopened connection clears it.
     pub(crate) firmware_version: Option<FirmwareIdentity>,
-    /// First complete AE identity observed on this radio handle.
+    /// The model in the last reply to `ID` on this connection.
+    pub(crate) model: Option<RadioModel>,
+    /// The first reply to `AE`. Later ones must be equal.
     pub(crate) serial_information: Option<SerialInformation>,
-    /// Cached tuning mode for band A. `None` until a VM command is observed.
+    /// Tuning mode of Band A in the last reply to `VM`.
     pub(crate) tuning_mode_a: Option<TuningMode>,
-    /// Cached tuning mode for band B. `None` until a VM command is observed.
+    /// Tuning mode of Band B in the last reply to `VM`.
     pub(crate) tuning_mode_b: Option<TuningMode>,
-    /// Timestamp of the last command sent, used to maintain the observed
-    /// minimum 5 ms gap between CAT commands.
+    /// When the last command was sent, for the pause of 5 ms before the next.
     last_cmd_time: Option<tokio::time::Instant>,
-    /// Set when a command timed out: the radio's response may still be
-    /// in flight and must be drained before the next command, or a
-    /// retry with the same mnemonic would consume the stale answer.
+    /// A command timed out, and its reply may still come. What arrives before the
+    /// next command goes to the subscribers.
     desynced: bool,
-    /// A write future or binary-mode transition ended without a proved CAT
-    /// boundary. Unlike `desynced`, this must never be cleared by a short stale
-    /// reply drain; only an isolated identity proof may make CAT reusable.
+    /// Whether CAT commands may be sent. After an open exchange only a complete
+    /// `ID` exchange on a silent line makes this `Ready` again.
     pub(crate) cat_state: CatState,
-    /// A strict GM or recovery identity exchange failed or was cancelled with bytes potentially in
-    /// flight. Unlike an ordinary timeout, this cannot be cleared by a short
-    /// stale-input drain; only a fresh transport or a completed strict
-    /// exchange can make the stream trustworthy again.
+    /// A memory read or the identity check of a recovery was not completed. A new
+    /// connection or a complete check clears this.
     pub(crate) gm_poisoned: bool,
-    /// MCP safety phase. Any phase other than `Inactive` blocks CAT; the
-    /// `ExitSent` phase additionally prevents recovery from sending a second
-    /// raw exit byte after cancellation.
+    /// CAT commands are refused unless this is `Inactive`.
     pub(crate) mcp_phase: McpPhase,
-    /// Framing boundary within an active MCP session.
+    /// Whether the last exchange of the programming session is complete.
     pub(crate) mcp_wire_boundary: McpWireBoundary,
-    /// The CAT timeout saved while an MCP session temporarily raises
-    /// it; restored on session end or interrupted-session recovery.
+    /// The time limit of CAT commands, while a programming session uses another.
     pub(crate) mcp_saved_timeout: Option<Duration>,
-    /// An MCP exit error retained across cancellation while reset settling
-    /// or CAT reconnection is still in progress.
+    /// The error of a failed exit, until the connection is restored.
     pub(crate) mcp_pending_exit_error: Option<Error>,
-    /// Publishes link-health transitions; see [`Radio::link_state`].
+    /// Sends what [`Radio::link_state`] receives.
     link_state_tx: tokio::sync::watch::Sender<LinkState>,
-    /// Whether auto-info was enabled by the caller; re-asserted by
-    /// [`Radio::reconnect`].
+    /// Whether [`Radio::reconnect`] switches auto-info on again.
     pub(crate) auto_info_enabled: bool,
-    /// Last successful GPS receiver settings, re-asserted by
-    /// [`Radio::reconnect`].
+    /// The GPS settings that [`Radio::reconnect`] writes again.
     pub(crate) gps_settings: Option<crate::types::GpsSettings>,
-    /// Last successful NMEA sentence selection, re-asserted by
-    /// [`Radio::reconnect`].
+    /// The NMEA sentences that [`Radio::reconnect`] selects again.
     pub(crate) gps_sentences: Option<crate::types::NmeaSentences>,
-    /// Original settings retained across IF-tap entry/restoration cancellation.
+    /// The settings from before an IF session, until they are restored.
     pub(crate) if_tap_saved: Option<if_tap::IfTapSavedState>,
 }
 
@@ -327,11 +352,10 @@ impl<T: Transport> std::fmt::Debug for Radio<T> {
 }
 
 impl<T: Transport> Radio<T> {
-    /// Build pristine host-side CAT state around one already-open transport.
+    /// Creates the state for an open connection, without I/O.
     ///
-    /// This constructor performs no I/O. Callers that are crossing a raw
-    /// protocol boundary must independently reopen and identify the radio
-    /// before exposing the returned value.
+    /// A caller that comes from another protocol opens the connection again and
+    /// checks `ID` before it passes the value on.
     fn from_transport(transport: T) -> Self {
         let (tx, _rx) = tokio::sync::broadcast::channel(64);
         let (link_tx, _link_rx) = tokio::sync::watch::channel(LinkState::Unverified);
@@ -343,6 +367,7 @@ impl<T: Transport> Radio<T> {
             notifications: tx,
             timeout: DEFAULT_TIMEOUT,
             firmware_version: None,
+            model: None,
             serial_information: None,
             tuning_mode_a: None,
             tuning_mode_b: None,
@@ -362,51 +387,42 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Create host-side CAT state around an already-open transport.
+    /// Creates a `Radio` on an open connection, without I/O.
     ///
-    /// This constructor performs no I/O and does not verify the radio or
-    /// recover a transport left in a packet mode. Use
-    /// [`Self::connect_with_tnc_exit`] when a transient `TN`-selected packet
-    /// mode may still own the link.
+    /// Whether a radio answers shows at the first command. If another program may
+    /// have left the radio in KISS mode, use
+    /// [`connect_with_tnc_exit`](Self::connect_with_tnc_exit).
     #[must_use]
     pub fn new(transport: T) -> Self {
         tracing::info!("creating radio state");
         Self::from_transport(transport)
     }
 
-    /// Connect with a read-only CAT proof and packet-mode recovery fallback.
+    /// Creates a `Radio` and makes sure that it answers CAT commands.
     ///
-    /// The method first requires a quiet line and one exact `ID TH-D75`
-    /// response within a two-second wall-clock budget. A radio already in CAT
-    /// therefore receives no mode-changing recovery write, preserving its live
-    /// `TN` data band. Only when that strict proof fails does it send the same
-    /// exit sequence used by Kenwood's desktop software:
+    /// First it waits for 500 ms of silence, sends `ID`, and waits again. If this
+    /// succeeds within two seconds, it sends nothing else, so the TNC keeps its
+    /// mode. Otherwise it ends the KISS mode that another program may have left on,
+    /// and checks `ID` again:
     ///
-    /// 1. Two empty frames
-    /// 2. 300ms delay
-    /// 3. ETX byte (0x03)
-    /// 4. KISS Return frame (`C0 FF C0`), the exit the KISS protocol
-    ///    itself defines. A radio left in KISS mode (e.g. by a crashed
-    ///    APRS session) ignores every ASCII byte below, so this frame
-    ///    is the only thing that can bring it back; to a radio in CAT
-    ///    mode the three bytes are line noise flushed by the next
-    ///    leading `\r`.
-    /// 5. `\rTC 1\r` (TNC exit command)
-    /// 6. `TN 0,0\r` (returns from transient `TN`-selected packet modes)
+    /// | Sent | Then |
+    /// | --- | --- |
+    /// | `C0 FF C0`, `TN\r` | wait for the answer, at most 1 second |
+    /// | if none comes: `C0 C0 FF C0`, `TN\r` | wait for the answer |
     ///
-    /// This preamble targets transient APRS, KISS, and MMDVM modes selected by
-    /// `TN`. It cannot disable persistent DV Gateway / Reflector Terminal
-    /// Mode selected by Menu No. 650; that mode keeps the link's CAT parser
-    /// unavailable until the setting is changed through another control path.
-    /// After the fallback it again requires a quiet line and exact TH-D75
-    /// identity. Success therefore proves that ordinary CAT is answering.
+    /// The second line is for a program that was stopped in the middle of a frame;
+    /// the module [`kiss`] says more. If the radio was not in KISS mode, it answers
+    /// `?`, and `TN\r` is sent once more. After KISS mode the TNC is off, and Menu
+    /// 506 keeps the data band of that program.
+    ///
+    /// This does not end the DV Gateway or Reflector Terminal mode of Menu 650. In
+    /// these modes the interface that Menu 985 selects does not answer CAT
+    /// commands.
     ///
     /// # Errors
     ///
-    /// Returns an error if neither the read-only fast path nor the fallback can
-    /// prove exact CAT identity, a preamble write fails, the transport
-    /// disconnects during the bounded residue drain, or the line never reaches
-    /// a complete quiet window.
+    /// Returns an error if the radio does not answer after that, if a write fails,
+    /// or if the line does not get silent within 5 seconds or 64 KiB.
     pub async fn connect_with_tnc_exit(transport: T) -> Result<Self, Error> {
         tracing::info!("creating radio with read-only CAT proof and packet-mode fallback");
         let mut radio = Self::new(transport);
@@ -414,22 +430,22 @@ impl<T: Transport> Radio<T> {
         Ok(radio)
     }
 
-    /// Prepare CAT or retain this exact transport for binary diagnosis.
+    /// Does what [`connect_with_tnc_exit`](Self::connect_with_tnc_exit) does, on an
+    /// existing `Radio`.
     ///
-    /// Unlike [`Self::connect_with_tnc_exit`], this method retains the `Radio`
-    /// owner when an attempted CAT preparation fails. A caller that needs to
-    /// distinguish a persistent binary mode may then call
-    /// [`Self::probe_silent_link`]. Once wire preparation begins, failure keeps
-    /// ordinary CAT unavailable until that probe succeeds or CAT recovery is
-    /// retried.
+    /// If it fails, the caller still has the connection and can ask
+    /// [`probe_silent_link`](Self::probe_silent_link) why the radio does not
+    /// answer. CAT commands stay blocked until this method or
+    /// [`recover_cat`](Self::recover_cat) succeeds.
     ///
     /// # Errors
     ///
-    /// Returns an error without performing I/O across an unresolved MCP or GM
-    /// boundary; such a precondition error preserves the prior protocol state
-    /// for its dedicated recovery path. Otherwise, returns the failure from
-    /// exact CAT proof, recovery writes, transport ownership, or the bounded
-    /// residue drain.
+    /// Returns the errors of `connect_with_tnc_exit`, and
+    /// [`Error::RadioIdentityMismatch`] if the serial number is not the one that
+    /// was read before. Returns [`Error::McpInterrupted`] or
+    /// [`Error::MemoryReadStreamPoisoned`], without I/O, if a programming session
+    /// or a memory read was interrupted; use [`recover_cat`](Self::recover_cat)
+    /// then.
     pub async fn prepare_cat_or_retain_for_diagnosis(&mut self) -> Result<(), Error> {
         if self.mcp_phase != McpPhase::Inactive
             || self.mcp_saved_timeout.is_some()
@@ -439,9 +455,8 @@ impl<T: Transport> Radio<T> {
         }
         self.require_unpoisoned_gm_stream()?;
 
-        // Arm the fail-closed state before the first await. Any cancellation or
-        // failed proof therefore leaves ordinary CAT unavailable while this
-        // owner is retained for binary diagnosis.
+        // Set before the first `await`, so that CAT stays blocked if this fails or is
+        // cancelled.
         self.cat_state = CatState::RecoveryRequired;
         self.desynced = true;
         self.live_gps.clear();
@@ -464,55 +479,33 @@ impl<T: Transport> Radio<T> {
         match fast_path {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(error)) => {
-                tracing::debug!(%error, "read-only CAT identity fast path failed; running packet-mode recovery");
+                tracing::debug!(%error, "read-only CAT identity fast path failed; ending KISS mode");
             }
             Err(_elapsed) => {
                 tracing::debug!(
                     timeout_ms = CAT_IDENTITY_FAST_PATH_LIMIT.as_millis(),
-                    "read-only CAT identity fast path timed out; running packet-mode recovery"
+                    "read-only CAT identity fast path timed out; ending KISS mode"
                 );
             }
         }
 
         self.codec.clear();
-        self.last_cmd_time = None;
-        self.send_cat_recovery_preamble().await?;
+        let tnc = self.end_kiss_mode().await?;
+        tracing::debug!(?tnc, "the radio answers after the end of KISS mode");
+        // A late answer or report could be taken for the reply to the next `ID`.
+        self.drain_cat_recovery_residue().await?;
+        self.codec.clear();
         self.prove_isolated_cat_identity().await
     }
 
-    /// Send the universal packet-mode exit sequence without assuming which
-    /// protocol currently owns the transport.
-    async fn send_cat_recovery_preamble(&mut self) -> Result<(), Error> {
-        // A quiet radio need not answer these writes, but every write must
-        // complete. A failed write means the recovery sequence did not reach
-        // a trustworthy boundary.
-        self.write_cat_recovery_bytes(b"\r").await?;
-        self.write_cat_recovery_bytes(b"\r").await?;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-
-        self.write_cat_recovery_bytes(&[0x03]).await?;
-        self.write_cat_recovery_bytes(&[0xC0, 0xFF, 0xC0]).await?;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        self.write_cat_recovery_bytes(b"\rTC 1\r").await?;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        self.write_cat_recovery_bytes(b"TN 0,0\r").await?;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-
-        // Replies vary with the starting mode and may be split across several
-        // reads. Drain until a complete quiet window, rather than discarding a
-        // single chunk and letting a queued stale frame satisfy the caller's
-        // next CAT proof.
-        self.drain_cat_recovery_residue().await?;
-        self.codec.clear();
-        self.last_cmd_time = None;
-        Ok(())
-    }
-
-    async fn write_cat_recovery_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    /// Writes bytes that are no command, or that no command waits for.
+    async fn write_within_limit(&mut self, bytes: &[u8]) -> Result<(), Error> {
         tokio::time::timeout(self.timeout, self.transport.write(bytes))
             .await
             .map_err(|_| Error::Timeout(self.timeout))?
-            .map_err(Error::Transport)
+            .map_err(Error::Transport)?;
+        self.last_cmd_time = Some(tokio::time::Instant::now());
+        Ok(())
     }
 
     async fn drain_cat_recovery_residue(&mut self) -> Result<(), Error> {
@@ -567,24 +560,23 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Subscribe to auto-info notifications.
+    /// Returns a receiver for what the radio reports by itself.
     ///
-    /// When auto-info is enabled (`set_auto_info(true)`), the radio pushes
-    /// unsolicited status updates. Command exchanges and [`Self::monitor`]
-    /// route updates through a 64-entry broadcast channel. Subscribing alone
-    /// starts no background reader. A subscriber
-    /// that falls behind receives [`tokio::sync::broadcast::error::RecvError::Lagged`].
+    /// It reports changes after [`set_auto_info`](Self::set_auto_info) with `true`.
+    /// A report is received while a command waits for its reply, or by
+    /// [`monitor`](Self::monitor); nothing is read in between. The channel holds 64
+    /// reports. A receiver that falls behind gets
+    /// [`RecvError::Lagged`](tokio::sync::broadcast::error::RecvError::Lagged).
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Response> {
         self.notifications.subscribe()
     }
 
-    /// Verify the radio identity. Sends the ID command and checks the response.
+    /// Reads the model (`ID`), which must be a TH-D75.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] with [`ProtocolError::UnexpectedResponse`]
-    /// if the radio does not return a `RadioId` response.
-    /// Returns [`Error::Transport`] if communication fails.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
+    /// [`Error::Protocol`] also stands for another model.
     pub async fn identify(&mut self) -> Result<RadioInfo, Error> {
         tracing::info!("identifying radio");
         let response = self.execute(Command::GetRadioId).await?;
@@ -600,30 +592,30 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Set the separate write and response-read timeout for CAT exchanges.
+    /// Sets the time limit for the write of a command, and again for its reply.
     ///
-    /// Each wait defaults to five seconds and returns [`Error::Timeout`] when
-    /// it expires. Command pacing and stale-response draining precede these
-    /// waits, so this value is not an overall operation deadline.
+    /// The default is 5 seconds. The pause between commands, and the reading of
+    /// late replies, do not count.
     pub const fn set_timeout(&mut self, duration: Duration) {
         self.timeout = duration;
     }
 
-    /// Return the last exact firmware identity observed from `FV`, if any.
+    /// Returns the last firmware version that `FV` returned on this connection.
     #[must_use]
     pub const fn cached_firmware_version(&self) -> Option<&FirmwareIdentity> {
         self.firmware_version.as_ref()
     }
 
-    /// Return the cached CAT command profile, if firmware has been queried.
+    /// Returns the profile of
+    /// [`cached_firmware_version`](Self::cached_firmware_version).
     #[must_use]
     pub fn cached_firmware_profile(&self) -> Option<FirmwareProfile> {
         self.cached_firmware_version()
             .map(FirmwareProfile::from_identity)
     }
 
-    /// Query firmware once when necessary and reject a repurposed high-level
-    /// command before its colliding mnemonic reaches the wire.
+    /// Reads the firmware version unless it is known, and refuses a command that
+    /// has another meaning on it.
     pub(crate) async fn require_firmware_command(
         &mut self,
         command: &'static str,
@@ -640,8 +632,7 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Keep at least five milliseconds between the previous CAT write and
-    /// the next one, including strict identity checks and MCP entry.
+    /// Waits until 5 ms have passed since the last command.
     async fn wait_for_cat_spacing(&self) {
         if let Some(last) = self.last_cmd_time {
             let spacing = Duration::from_millis(5);
@@ -651,55 +642,32 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Execute one typed CAT command and return its correlated response.
+    /// Sends a command and returns its reply.
     ///
-    /// This is the shared implementation boundary for the radio module's
-    /// public, operation-specific methods. It is deliberately crate-private:
-    /// exposing the complete [`Command`] enum here would let callers bypass
-    /// firmware qualification, write verification, and multi-command
-    /// sequencing enforced by those methods.
+    /// This stays private to the crate. The public methods check the firmware, read
+    /// back what they write, and send some commands in a fixed order; a caller with
+    /// a [`Command`] could go around that.
     ///
-    /// Before sending, this method checks whether the command is compatible
-    /// with the cached band mode. A mismatch remains diagnostic rather than
-    /// fatal because a few qualified operations intentionally cross modes.
-    ///
-    /// After a successful response, mode state is automatically updated
-    /// when VM commands are observed.
-    ///
-    /// Frames buffered before dispatch are routed to subscribers first.
-    /// A partial frame has one command timeout to complete before the
-    /// separate write and reply deadlines begin.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::CommandRejected`] if the radio replies with `?`.
-    /// Returns [`Error::NotAvailableInCurrentMode`] if the radio replies with `N`.
-    /// Returns [`Error::Timeout`] if no response arrives within the configured timeout.
-    /// Returns [`Error::Transport`] if the connection is lost or I/O fails.
-    /// Returns [`Error::Protocol`] if the response cannot be parsed.
+    /// What arrived before the command goes to the subscribers. An incomplete line
+    /// gets one time limit to become complete, before the limits for the write and
+    /// the reply begin.
     pub(crate) async fn execute(&mut self, cmd: Command) -> Result<Response, Error> {
         let cmd_name = command_name(&cmd);
         tracing::debug!(cmd = %cmd_name, "executing command");
 
-        // 0. Refuse CAT while an interrupted MCP session may have left
-        //    the radio in PROG MCP mode (binary protocol, CAT dead).
+        // The radio may be in programming mode, where it does not know CAT.
         if self.mcp_phase != McpPhase::Inactive {
             return Err(Error::McpInterrupted);
         }
 
         self.require_cat_ready()?;
 
-        // The repurposed GM command is available only through the borrowed
-        // reader returned by `qualify_mem_read_for`. A raw command has no proof
-        // token and must never reach the wire.
+        // Only a `MemoryReader` may send this, after it has checked the firmware.
         if matches!(cmd, Command::ReadMemory { .. }) {
             return Err(Error::MemoryReadNotQualified);
         }
 
-        // Once FV has identified the Azimuth automation build, do not let raw
-        // callers bypass the same GM/GW collision guard used by the typed
-        // helpers. Those bare mnemonics are automation opcodes on that image,
-        // not the stock GPS/gateway reads.
+        // On other firmware `GM` and `GW` do something else.
         if let Some(firmware) = &self.firmware_version {
             let profile = FirmwareProfile::from_identity(firmware);
             let blocked = match &cmd {
@@ -715,18 +683,14 @@ impl<T: Transport> Radio<T> {
             }
         }
 
-        // 0.5. Warn if the command is likely to fail in the current mode.
         if let Some(warning) = self.check_tuning_mode_compatibility(&cmd) {
             tracing::warn!(cmd = %cmd_name, warning, "command may fail in current mode");
         }
 
-        // 1. Enforce the observed 5 ms minimum inter-command spacing.
         self.wait_for_cat_spacing().await;
 
-        // 1.5. After a timeout, the previous command's response may
-        //      still arrive late. Drain and reroute it BEFORE sending
-        //      a new command, or a retry with the same mnemonic would
-        //      consume the stale answer as its own.
+        // The reply to a command that timed out could be taken for the reply to this
+        // one.
         if self.desynced {
             if let Err(error) = self.drain_stale_input().await {
                 let _ = self.link_state_tx.send_replace(LinkState::Down);
@@ -737,7 +701,6 @@ impl<T: Transport> Radio<T> {
             self.finish_idle_frames().await?;
         }
 
-        // 2. Serialize command to wire format.
         let wire = protocol::serialize(&cmd);
         let start = tokio::time::Instant::now();
         let result = self.exchange(&cmd, &wire).await;
@@ -749,16 +712,11 @@ impl<T: Transport> Radio<T> {
     async fn exchange(&mut self, cmd: &Command, wire: &[u8]) -> Result<Response, Error> {
         let cmd_name = command_name(cmd);
         let timeout_dur = self.timeout;
-        // 3. Write to transport, bounded by the command timeout: a
-        //    dying link can wedge inside a blocking platform write
-        //    (macOS IOBluetooth `writeSync:` against a rebooting radio
-        //    never returns), and an unbounded await here would hang
-        //    the whole command loop instead of surfacing a timeout.
+        // The time limit counts for the write too: on macOS a Bluetooth write to a
+        // radio that restarts never returns.
         tracing::trace!(cmd = %cmd_name, wire = ?wire, "TX");
-        // Set this before the write await. If the caller drops this future at
-        // any point from here through response correlation, the field remains
-        // set and every later CAT operation is refused. This closes the gap an
-        // outer timeout, select, or task abort would otherwise leave.
+        // Set before the first `await`: if the caller drops this future, every later
+        // command is refused until a recovery.
         self.cat_state = CatState::RecoveryRequired;
         let mut exchange_guard = CatExchangeGuard::new(self.link_state_tx.clone());
         match tokio::time::timeout(timeout_dur, self.transport.write(wire)).await {
@@ -777,17 +735,13 @@ impl<T: Transport> Radio<T> {
         }
         self.last_cmd_time = Some(tokio::time::Instant::now());
 
-        // 4. Read response bytes (loop until codec has a complete frame),
-        //    wrapped in a timeout. With AI mode enabled, unsolicited
-        //    notifications may arrive interleaved with command responses.
-        //    Match the frame's mnemonic to the command we sent; route
-        //    mismatches to the notification broadcast channel.
+        // What the radio reports by itself can come before the reply. It goes to the
+        // subscribers.
         let result = tokio::time::timeout(timeout_dur, self.read_matched_response(cmd)).await;
 
         match result {
             Ok(inner) => {
-                // A transport-level failure during the read means the
-                // link itself is gone, not just this command.
+                // The connection failed, not only this command.
                 let framing_failed = matches!(
                     &inner,
                     Err(Error::Protocol(ProtocolError::FrameTooLong { .. }))
@@ -806,23 +760,17 @@ impl<T: Transport> Radio<T> {
                         )
                 );
                 if aligned_terminal {
-                    // Clear synchronously, with no await after the correlated
-                    // response proof. A malformed matching frame remains
-                    // recovery-required because its trailing bytes cannot be
-                    // distinguished from a later response.
+                    // No `await` may follow. A reply that cannot be parsed leaves CAT blocked,
+                    // because the bytes after it could belong to it or to the next reply.
                     self.cat_state = CatState::Ready;
                     exchange_guard.disarm();
                 }
-                // 4. Track mode changes only from the exact VM response that
-                //    completed this command.
                 self.record_response(&inner);
                 inner
             }
             Err(_elapsed) => {
                 tracing::error!(cmd = %cmd_name, timeout = ?timeout_dur, "command timed out");
-                // The response (whole or partial) may still arrive.
-                // Drop any partial frame now and drain the rest before
-                // the next command (see `desynced`).
+                // The reply may still come; see `desynced`.
                 self.codec.clear();
                 self.desynced = true;
                 Err(Error::Timeout(timeout_dur))
@@ -840,7 +788,7 @@ impl<T: Transport> Radio<T> {
         });
     }
 
-    /// Feed one nonempty transport read into the shared CAT framing buffer.
+    /// Waits for bytes from the connection and adds them to the codec.
     async fn read_cat_chunk(&mut self) -> Result<(), Error> {
         let mut buf = [0u8; 1024];
         let n = self
@@ -865,13 +813,12 @@ impl<T: Transport> Radio<T> {
         self.codec.feed(chunk).map_err(Error::Protocol)
     }
 
-    /// Read frames until one answers `cmd`.
+    /// Reads lines until one of them answers `cmd`.
     ///
-    /// `?`/`N` are always taken as answers to the in-flight command.
-    /// Anything else that doesn't match the command's mnemonic, identifying
-    /// fields, or exact setter echo is unsolicited: parse successes go to
-    /// subscribers, failures are dropped as diagnostics, and neither
-    /// is ever fatal to the in-flight command.
+    /// `?` and `N` always do. Any other line must have the name of the command, its
+    /// band or channel, and for a write the written value. What does not match was
+    /// reported by the radio itself: it goes to the subscribers if it can be
+    /// parsed, and never makes the command fail.
     async fn read_matched_response(&mut self, cmd: &Command) -> Result<Response, Error> {
         let cmd_name = command_name(cmd);
         let expected_mnemonic = cmd_name;
@@ -881,14 +828,12 @@ impl<T: Transport> Radio<T> {
                 if self.live_gps.consume(&frame) {
                     continue;
                 }
-                // Frames are CR-terminated ASCII: "MNEMONIC PAYLOAD\r"
-                // e.g. "FQ 0,0145520000\r", "BY 1,1\r", "?\r", "N\r".
-                // Extract the 2-letter mnemonic before the space.
+                // A line is ASCII without its final `\r`: a name of two letters, and mostly a
+                // space and values, such as `FQ 0,0145520000`.
                 let frame_mnemonic = frame.get(..2);
 
                 tracing::trace!(cmd = %cmd_name, frame = ?frame, "RX");
 
-                // Error/not-available are always responses to the current command.
                 if frame == b"?" {
                     return Err(Error::CommandRejected {
                         mnemonic: expected_mnemonic.to_string(),
@@ -921,8 +866,6 @@ impl<T: Transport> Radio<T> {
                     continue;
                 }
 
-                // Our mnemonic: a parse failure here IS a real
-                // protocol error.
                 let response = protocol::parse(&frame).map_err(Error::Protocol)?;
 
                 let correlation = correlate(cmd, &response);
@@ -942,8 +885,8 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Drain to a quiet window and route all parseable frames, including
-    /// unattributed `?` and `N`, to the notification channel.
+    /// Reads until 2 ms pass without a byte, and passes every line on to the
+    /// subscribers, `?` and `N` too.
     async fn drain_stale_input(&mut self) -> Result<(), Error> {
         let mut buf = [0u8; 1024];
         loop {
@@ -986,17 +929,16 @@ impl<T: Transport> Radio<T> {
                     let _previous = self.link_state_tx.send_replace(LinkState::Down);
                     return Err(Error::Transport(error));
                 }
-                // No bytes arrived within the quiet-window deadline, so the
-                // stale-input drain is complete.
                 Err(_elapsed) => break,
             }
         }
         self.finish_idle_frames().await
     }
 
-    /// Returns the cached tuning mode for a band, if known.
+    /// Returns the tuning mode of a band in the last reply to `VM`.
     ///
-    /// Returns `None` until the first VM command for that band is observed.
+    /// `None` means that `VM` was not used on this connection. This does no I/O; a
+    /// change on the radio itself is not noticed.
     #[must_use]
     pub const fn cached_tuning_mode(&self, band: Band) -> Option<TuningMode> {
         match band {
@@ -1005,10 +947,8 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Check if a command is likely to fail in the current cached tuning mode.
-    ///
-    /// Returns a human-readable warning string if a mismatch is detected,
-    /// or `None` if the command is compatible (or the mode is unknown).
+    /// Returns a warning for the log if the tuning mode, as far as it is known,
+    /// does not fit the command.
     const fn check_tuning_mode_compatibility(&self, cmd: &Command) -> Option<&'static str> {
         match cmd {
             Command::RecallMemoryChannel { band, .. } => match self.cached_tuning_mode(*band) {
@@ -1021,12 +961,13 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Update the link and cached state only on successful correlated responses.
+    /// Keeps the values of a successful reply that later commands need.
     fn record_response(&mut self, response: &Result<Response, Error>) {
         let Ok(response) = response else { return };
         self.record_cat_response();
         match response {
             Response::TuningMode { band, mode } => self.update_cached_tuning_mode(*band, *mode),
+            Response::RadioId { model } => self.model = Some(*model),
             Response::FirmwareVersion { version } => self.firmware_version = Some(version.clone()),
             Response::GpsSettings { settings } if !settings.enabled() || !settings.pc_output() => {
                 self.live_gps.clear();
@@ -1035,7 +976,6 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Update the cached tuning mode for a band.
     fn update_cached_tuning_mode(&mut self, band: Band, mode: TuningMode) {
         match band {
             Band::A => {
@@ -1049,27 +989,25 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Disconnect from the radio, consuming the `Radio` instance.
+    /// Closes the connection. The radio stays as it is.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Transport`] if closing the connection fails.
+    /// Returns [`Error::Transport`] if the connection does not close.
     pub async fn disconnect(mut self) -> Result<(), Error> {
         tracing::info!("disconnecting from radio");
         self.transport.close().await.map_err(Error::Transport)
     }
 
-    /// Test-only assertion that an incomplete strict GM exchange blocks every
-    /// direct transport write. Production raw I/O is available only through
-    /// the consuming [`raw_protocol_session::RawProtocolSession`].
+    /// Writes to the connection as a command would, but only for tests. Programs
+    /// use a [`raw_protocol_session::RawProtocolSession`].
     #[cfg(test)]
     pub(crate) async fn transport_write(&mut self, data: &[u8]) -> Result<(), Error> {
         self.require_cat_ready()?;
         self.transport.write(data).await.map_err(Error::Transport)
     }
 
-    /// Refuse ordinary CAT and raw probes until every hard stream boundary is
-    /// independently recovered.
+    /// Returns an error if an earlier exchange must be recovered first.
     pub(crate) const fn require_cat_ready(&self) -> Result<(), Error> {
         if self.gm_poisoned {
             return Err(Error::MemoryReadStreamPoisoned);
@@ -1082,13 +1020,11 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Report whether ordinary CAT commands require explicit link recovery.
+    /// Returns `true` if CAT commands are refused until a recovery.
     ///
-    /// This state is stronger than inspecting the most recent error. For
-    /// example, a malformed response can return [`Error::Protocol`] while
-    /// still leaving an ambiguous frame tail that makes the next command
-    /// unsafe. Applications with long-lived radio handles should reconnect
-    /// when this returns `true` before attempting another CAT operation.
+    /// Ask this and not the last error. After an [`Error::Protocol`], for example,
+    /// the rest of an unreadable reply can still come.
+    /// [`recover_cat`](Self::recover_cat) selects the right recovery.
     #[must_use]
     pub const fn cat_recovery_required(&self) -> bool {
         !matches!(self.cat_state, CatState::Ready)
@@ -1097,8 +1033,7 @@ impl<T: Transport> Radio<T> {
             || !matches!(self.mcp_wire_boundary, McpWireBoundary::Quiescent)
     }
 
-    /// Refuse every non-reconnect I/O path after an incomplete strict memory
-    /// or recovery identity exchange.
+    /// Returns an error if a memory read or an identity check was not completed.
     pub(crate) const fn require_unpoisoned_gm_stream(&self) -> Result<(), Error> {
         if self.gm_poisoned {
             Err(Error::MemoryReadStreamPoisoned)
@@ -1107,61 +1042,62 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Close before an internal reopen while retaining ownership of `T`.
+    /// Closes the connection but keeps `T`, which can open it again.
     async fn close_transport(&mut self) -> Result<(), Error> {
         tracing::info!("closing transport for reconnect");
         self.transport.close().await.map_err(Error::Transport)
     }
 
-    /// Watch link-health transitions.
+    /// Returns a receiver for changes of the link state.
     ///
-    /// The initial value is [`LinkState::Unverified`]. A successful CAT
-    /// reply moves it to [`LinkState::Up`]. An interrupted command marks
-    /// the link [`LinkState::Down`] until recovery succeeds.
+    /// It starts as [`LinkState::Unverified`]. The first reply makes it
+    /// [`LinkState::Up`]. A command without a complete reply makes it
+    /// [`LinkState::Down`], until a recovery succeeds.
     #[must_use]
     pub fn link_state(&self) -> tokio::sync::watch::Receiver<LinkState> {
         self.link_state_tx.subscribe()
     }
 
-    /// Re-establish a dropped link on the same transport identity.
+    /// Opens the connection again after it was lost.
     ///
-    /// Closes what remains of the old connection, asks the transport to
-    /// [`reopen`](kenwood_transport::Transport::reopen), verifies the
-    /// radio answers with the exact TH-D75 model identity, and compares its
-    /// AE serial/model response with the first response observed through
-    /// [`Self::get_serial_information`]. Cached auto-information and GPS
-    /// streaming state is restored only after that AE comparison succeeds.
-    /// A handle without an observed AE identity can reconnect when no cached
-    /// streaming state needs restoration; that path checks only the model.
+    /// This closes the connection, lets the transport
+    /// [`reopen`](kenwood_transport::Transport::reopen) it, and checks the model
+    /// (`ID`). If [`get_serial_information`](Self::get_serial_information) was
+    /// called before, the serial number must be the same. Then it writes again what
+    /// this `Radio` had set: auto-info, the GPS settings and the NMEA sentences.
+    /// The command that was interrupted is not sent again.
     ///
-    /// On Linux USB serial with a retained AE identity, a completed `ID`
-    /// write followed by zero bytes through the reply deadline permits
-    /// up to two further attempts. Each has a four-second deadline. It
-    /// closes the transport for 500 ms, reopens it and requires 500 ms of
-    /// silence before sending `ID`. The reply deadline is the configured
-    /// timeout capped at two seconds. An exact `ID TH-D75\r` reply must
-    /// be followed by another 500 ms of silence before the AE check.
-    /// A partial reply, failed write or uncertain MCP boundary prevents
-    /// further attempts. No interrupted user command is replayed.
+    /// A write after the reconnect must not reach another radio. If one of these
+    /// settings was made, or auto-info was read as on, the serial number must
+    /// therefore be known: call `get_serial_information` once after you connect.
+    ///
+    /// On Linux, a TH-D75 on USB sometimes stays silent after it was opened. If the
+    /// serial number is known and `ID` gets no reply at all, this method tries up
+    /// to two more times: close, wait 500 ms, open, wait for 500 ms of silence,
+    /// `ID`. Each attempt takes at most 4 seconds, and waits for the reply no
+    /// longer than 2 seconds.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Transport`] if transport close or reopen fails, or
-    /// any error from the identity and state-restore commands. Returns
-    /// [`Error::RadioIdentityMismatch`] for a different AE identity, or
-    /// [`Error::RecoveryIdentityRequired`] if cached streaming state requires
-    /// replay without a previously observed AE identity. Both leave ordinary
-    /// CAT commands blocked and send no cached-state writes.
+    /// - [`Error::Transport`]: the connection could not be closed or opened.
+    /// - [`Error::RadioIdentityMismatch`]: another radio answered.
+    /// - [`Error::RecoveryIdentityRequired`]: settings must be written again, but
+    ///   the serial number was never read.
+    /// - [`Error::McpInterrupted`]: a programming session was interrupted. Use
+    ///   [`recover_cat`](Self::recover_cat).
+    ///
+    /// It also returns the [errors of a CAT command](Self#errors-of-a-cat-command).
+    /// If the radio could not be identified, no setting was written and CAT
+    /// commands stay blocked.
     pub async fn reconnect(&mut self) -> Result<(), Error> {
         self.reopen_and_identify().await?;
         self.restore_state_after_reconnect().await
     }
 
-    /// Reopen the transport and prove that the new link answers CAT.
+    /// Opens the connection again and checks who answers.
     ///
-    /// Kept separate from cached-state restoration so MCP recovery can
-    /// clear its programming-mode poison at the exact point identity is
-    /// proved, before any optional AI/GPS state is re-applied.
+    /// The settings are written separately, because a recovery of programming mode
+    /// must end the session in between.
     async fn reopen_and_identify(&mut self) -> Result<(), Error> {
         self.reopen_and_identify_with(ReopenPolicy::HOST).await
     }
@@ -1173,24 +1109,16 @@ impl<T: Transport> Radio<T> {
         }
         self.health.reconnects = self.health.reconnects.saturating_add(1);
         self.live_gps.clear();
-        // Keep the public stream poisoned across every await. The private
-        // identity exchanges below are the only operations allowed to bypass
-        // this gate. Cancellation cannot expose an in-flight identity reply to
-        // a later public command.
+        // CAT stays blocked across every `await`. If this future is dropped, the reply
+        // to an identity check cannot reach a later command.
         self.gm_poisoned = true;
         self.desynced = true;
         self.cat_state = CatState::RecoveryRequired;
         let _ = self.link_state_tx.send_replace(LinkState::Down);
-        // A reopened transport may resolve to a different physical radio or a
-        // newly flashed image. Cached firmware and VFO qualifications must not
-        // cross that boundary.
-        self.firmware_version = None;
-        self.tuning_mode_a = None;
-        self.tuning_mode_b = None;
+        // The radio may be another one, or have new firmware.
+        self.forget_connection();
         self.close_transport().await?;
         self.transport.reopen().await.map_err(Error::Transport)?;
-        // Fresh link: drop any half-parsed frame and stale-response
-        // bookkeeping from the dead connection.
         self.codec.clear();
         self.desynced = false;
         self.last_cmd_time = None;
@@ -1199,18 +1127,24 @@ impl<T: Transport> Radio<T> {
         self.prove_retained_serial_information().await?;
         self.require_restore_identity()?;
 
-        // No await may appear between proof and clearing the poison.
+        // No `await` may stand between the check and this.
         self.desynced = false;
         self.gm_poisoned = false;
         self.cat_state = CatState::Ready;
         Ok(())
     }
 
-    /// Restore caller-selected streaming state after CAT identity is proved.
+    /// Drops what the radio said about itself on the old connection.
+    fn forget_connection(&mut self) {
+        self.firmware_version = None;
+        self.model = None;
+        self.tuning_mode_a = None;
+        self.tuning_mode_b = None;
+    }
+
+    /// Writes auto-info, GPS settings and NMEA sentences again.
     ///
-    /// General [`Radio::reconnect`] semantics remain all-or-nothing: the
-    /// link is announced as up only after every requested state restore
-    /// succeeds.
+    /// The link state becomes `Up` only after all of them succeeded.
     async fn restore_state_after_reconnect(&mut self) -> Result<(), Error> {
         if self.auto_info_enabled {
             self.set_auto_info(true).await?;
@@ -1336,15 +1270,8 @@ mod tests {
                 Ok(())
             }
         }
-        fn read(
-            &mut self,
-            _buffer: &mut [u8],
-        ) -> impl Future<Output = Result<usize, TransportError>> {
-            std::future::poll_fn(|_| {
-                std::task::Poll::Ready(Err(TransportError::Read(std::io::Error::from(
-                    std::io::ErrorKind::WouldBlock,
-                ))))
-            })
+        async fn read(&mut self, _buffer: &mut [u8]) -> Result<usize, TransportError> {
+            std::future::pending().await
         }
         fn close(&mut self) -> impl Future<Output = Result<(), TransportError>> {
             std::future::ready(Ok(()))
@@ -1352,25 +1279,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn cat_recovery_preamble_bounds_every_write_phase() -> TestResult {
+    async fn ending_kiss_mode_bounds_every_write() -> TestResult {
         let deadline = Duration::from_millis(10);
-        for blocked_after in 0..6 {
+        for blocked_after in 0..4 {
             let mut radio = Radio::new(RecoveryWriteTransport {
                 attempted: 0,
                 blocked_after,
             });
             radio.timeout = deadline;
             let result =
-                tokio::time::timeout(Duration::from_secs(2), radio.send_cat_recovery_preamble())
-                    .await?;
+                tokio::time::timeout(Duration::from_secs(2), radio.end_kiss_mode()).await?;
             assert!(
                 matches!(result, Err(Error::Timeout(timeout)) if timeout == deadline),
-                "phase {blocked_after}: {result:?}"
+                "write {blocked_after}: {result:?}"
             );
             assert_eq!(
                 radio.transport.attempted,
                 blocked_after + 1,
-                "a timed-out write stops the preamble"
+                "nothing is sent after a write that timed out"
             );
         }
         Ok(())
@@ -1473,7 +1399,6 @@ mod tests {
         let mock = MockTransport::new();
         let radio = Radio::new(mock);
         let _rx = radio.subscribe();
-        // Just verify it compiles and doesn't panic
         Ok(())
     }
 
@@ -1548,7 +1473,6 @@ mod tests {
         let radio = Radio::new(mock);
         let _rx1 = radio.subscribe();
         let _rx2 = radio.subscribe();
-        // Sending to the broadcast channel should succeed with 2 receivers
         let receiver_count = radio
             .notifications
             .send(Response::AutoInfo { enabled: true })
@@ -1603,10 +1527,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_with_tnc_exit_propagates_preamble_write_failure() {
-        // A mock with no expectations rejects every write: the
-        // TNC-exit recovery preamble never reaches the radio. That
-        // must not be reported as a successful TNC-exit connection.
+    async fn connect_with_tnc_exit_propagates_a_write_failure() {
+        // This mock refuses every write, so nothing reaches the radio. That must be an
+        // error.
         let result = Radio::connect_with_tnc_exit(MockTransport::new()).await;
         assert!(
             result.is_err(),
@@ -1618,12 +1541,8 @@ mod tests {
     async fn connect_with_tnc_exit_drains_every_queued_residue_chunk() -> TestResult {
         let mut mock = MockTransport::new();
         mock.expect(b"ID\r", b"N\r");
-        mock.expect(b"\r", b"");
-        mock.expect(b"\r", b"");
-        mock.expect(&[0x03], b"");
         mock.expect(&[0xC0, 0xFF, 0xC0], b"");
-        mock.expect(b"\rTC 1\r", b"");
-        mock.expect_reads(b"TN 0,0\r", [b"TN 0,0\r".to_vec(), b"ID TH-D75\r".to_vec()]);
+        mock.expect_reads(b"TN\r", [b"TN 0,0\r".to_vec(), b"ID TH-D75\r".to_vec()]);
         mock.expect(b"ID\r", b"ID TH-D75\r");
         mock.expect(b"ID\r", b"ID TH-D75\r");
         mock.pend_when_empty();
@@ -1636,18 +1555,15 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn failed_cat_recovery_retains_the_radio_for_binary_diagnosis() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(b"ID\r", b"?\r");
-        mock.expect(b"\r", b"");
-        mock.expect(b"\r", b"");
-        mock.expect(&[0x03], b"");
+        mock.expect(b"ID\r", b"");
         mock.expect(&[0xC0, 0xFF, 0xC0], b"");
-        mock.expect(b"\rTC 1\r", b"");
-        mock.expect(b"TN 0,0\r", b"");
-        mock.expect(b"ID\r", b"?\r");
-        mock.expect(b"\xE0\x03\x00", b"\xE0\x0E\x00\x01MMDVM 2018");
+        mock.expect(b"TN\r", b"");
+        mock.expect(&[0xC0, 0xC0, 0xFF, 0xC0], b"");
+        mock.expect(b"TN\r", b"");
+        mock.expect(b"\xE0\x03\x00", b"\xE0\x12\x00\x01TH-D75 RTM1.00");
         mock.pend_when_empty();
 
         let mut radio = Radio::new(mock);
@@ -1681,9 +1597,8 @@ mod tests {
 
     #[tokio::test]
     async fn nmea_interleave_does_not_fail_command() -> TestResult {
-        // With GPS PC output enabled, NMEA sentences interleave with
-        // CAT responses on the same stream. They must be skipped, not
-        // kill the in-flight command.
+        // While the GPS output is on, sentences come between the replies to commands.
+        // They must be skipped.
         let mut mock = MockTransport::new();
         mock.expect_reads(
             b"MD 0\r",
@@ -1732,8 +1647,8 @@ mod tests {
             "hung link must time out: {first:?}"
         );
 
-        // Even a complete late response cannot make a same-mnemonic retry
-        // safe: CAT has no request IDs that could bind it to the old command.
+        // A reply has no number. This late one would be taken for the reply to the next
+        // `SQ`, so no command may be sent.
         radio.transport.queue_read(b"SQ 0,2\r");
         let blocked = radio.execute(Command::GetSquelch { band: Band::A }).await;
         assert!(matches!(blocked, Err(Error::CatRecoveryRequired)));
@@ -1976,8 +1891,8 @@ mod tests {
     #[tokio::test]
     async fn parse_failure_of_matching_response_is_protocol_error() -> TestResult {
         let mut mock = MockTransport::new();
-        // Squelch level 9 is out of range (0-6). OUR response failing
-        // to parse is a real protocol error, unlike unsolicited noise.
+        // There is no squelch level 9. This is an error, because it is the reply to the
+        // command and not a report.
         mock.expect(b"SQ 0\r", b"SQ 0,9\r");
         let mut radio = Radio::new(mock);
         let result = radio.execute(Command::GetSquelch { band: Band::A }).await;
@@ -1990,8 +1905,8 @@ mod tests {
 
     #[tokio::test]
     async fn band_mismatched_response_routed_as_unsolicited() -> TestResult {
-        // AI pushes carry the same mnemonics as reads (MD/FQ/SQ/BY).
-        // A band-B push must not answer a band-A query.
+        // A report has the same name as the reply. The one for Band B must not answer
+        // the command for Band A.
         let mut mock = MockTransport::new();
         mock.expect_reads(b"MD 0\r", [b"MD 1,1\r".to_vec(), b"MD 0,0\r".to_vec()]);
         let mut radio = Radio::new(mock);

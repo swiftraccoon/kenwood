@@ -1,13 +1,12 @@
-//! Deterministic TH-D75 V1.03 screen-selection semantics.
+//! Finds the selected row and the check boxes on a menu page.
 //!
-//! The stock V1.03 menu UI marks the active row with one exact RGB565 color.
-//! Detecting that color in the authenticated framebuffer provides a stronger
-//! selected-value oracle than OCR alone: OCR supplies the text, while the
-//! pixels prove which row the radio highlighted.
+//! The colors and places are those of the firmware 1.03. The bar on the
+//! selected row has a color of its own, so the pixels tell which row is
+//! selected, and [`vision`](super::vision) reads what stands there.
 
 use super::{SCREEN_HEIGHT, SCREEN_WIDTH, ScreenFrame};
 
-/// English category labels used to recognize the V1.03 top-level Menu.
+/// The English names of the groups on the first page of the menu.
 pub const TOP_MENU_CATEGORY_LABELS: [&str; 11] = [
     "TX/RX",
     "MEM",
@@ -22,15 +21,21 @@ pub const TOP_MENU_CATEGORY_LABELS: [&str; 11] = [
     "Configuration",
 ];
 
-/// Volatile full-width rows of the V1.03 dual-band operating screen, half-open.
+/// The rows of pixels that [`masked_home_bytes`] leaves out, because they
+/// change without a key. Each pair is the first row and the one after the last.
 pub const HOME_MASK_EXCLUDED_ROWS: [(usize, usize); 3] = [(0, 20), (31, 45), (131, 145)];
-/// Volatile meter rectangle as left, top, width and height in LCD pixels.
+/// The S-meter, which [`masked_home_bytes`] leaves out: left, top, width and
+/// height in pixels.
 pub const HOME_MASK_SIGNAL_METER_RECT: (usize, usize, usize, usize) = (0, 90, 151, 11);
-/// Pixel count remaining after masking volatile rows and the meter.
+/// How many pixels [`masked_home_bytes`] returns.
 pub const HOME_MASK_INCLUDED_PIXELS: usize = 30_019;
 
-/// Stable V1.03 dual-band home pixels in row-major little-endian RGB565.
-/// Verify the home layout and frequency labels independently before comparing.
+/// Returns the pixels of the home screen that stay the same without a key.
+///
+/// With these you can compare two pictures of the home screen with both bands,
+/// although the clock or the S-meter differs. The result has two bytes per
+/// pixel, as in the picture. This function does not check which screen `frame`
+/// shows.
 #[must_use]
 pub fn masked_home_bytes(frame: &ScreenFrame) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(HOME_MASK_INCLUDED_PIXELS * 2);
@@ -57,8 +62,11 @@ pub fn masked_home_bytes(frame: &ScreenFrame) -> Vec<u8> {
     bytes
 }
 
-/// Whether an authenticated menu route contains private values in its display.
-/// Redact the selected text and body even if OCR misses the page title.
+/// Returns whether a menu page shows private data, such as a callsign or the
+/// address of a Bluetooth device.
+///
+/// These are Menus 516, 651, 934, 935 and 946. Leave the texts of such a page
+/// out of a log, also when its title was not recognized.
 #[must_use]
 pub const fn requires_menu_redaction(route: crate::radio::automation::GuardedDecimalRoute) -> bool {
     matches!(
@@ -67,17 +75,14 @@ pub const fn requires_menu_redaction(route: crate::radio::automation::GuardedDec
     )
 }
 
-/// Exact RGB565 value used by V1.03 for a selected menu row.
+/// The color of the bar on the selected row of a menu, as RGB565.
 ///
-/// Converting this value with [`ScreenFrame::to_rgb888`] yields
-/// `(128, 208, 248)`.
+/// As RGB888 it is `(128, 208, 248)`.
 pub const V103_SELECTION_RGB565: u16 = 0x869F;
 
-/// Minimum matching pixels required for one row to count as selected.
+/// How many pixels of a row must have this color.
 ///
-/// Menu selection bars span nearly the complete 240-pixel width. Keeping the
-/// threshold well below that width tolerates glyphs drawn over the bar while
-/// rejecting isolated palette-colored icons.
+/// The bar is almost as wide as the screen, but the text covers a part of it.
 pub const V103_SELECTION_MIN_PIXELS_PER_ROW: usize = 80;
 
 const V103_CHECKBOX_LEFT: usize = 7;
@@ -86,20 +91,20 @@ const V103_FIRST_ROW_CENTER: usize = 32;
 const V103_ROW_PITCH: usize = 24;
 const V103_CHECKBOX_HALF_HEIGHT: usize = 9;
 
-/// Visible checked state of one V1.03 checkbox-list row.
+/// The state of a check box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckboxState {
-    /// A red check glyph is present inside the checkbox.
+    /// There is a red check mark in it.
     Checked,
-    /// A checkbox outline is present without a red check glyph.
+    /// There is none.
     Unchecked,
 }
 
-/// Read one of the six visible V1.03 checkbox rows from exact pixels.
+/// Returns the state of the check box in one of the six rows of a list.
 ///
-/// `visible_slot` is zero-based and describes the row's current on-screen
-/// position, not its logical index in a scrollable list. Unknown pixels and
-/// slots below the six-row viewport return `None` rather than guessing.
+/// `visible_slot` is the row on the screen, from 0 to 5. In a list that
+/// scrolls, this is not the number of the entry. The result is `None` for a
+/// higher number, and if no check box is there.
 #[must_use]
 pub fn v103_checkbox_state(frame: &ScreenFrame, visible_slot: usize) -> Option<CheckboxState> {
     if visible_slot >= 6 {
@@ -139,14 +144,12 @@ pub fn v103_checkbox_state(frame: &ScreenFrame, visible_slot: usize) -> Option<C
     }
 }
 
-/// Return the visible slot and state of the selected V1.03 checkbox row.
+/// Returns the selected row of a list with check boxes, and the state of its
+/// box.
 ///
-/// This combines the exact selection-band and checkbox-pixel oracles. It
-/// fails closed unless the frame contains exactly one selection band, that
-/// band contains exactly one of the six fixed row centers, and the checkbox
-/// at that center has a recognized checked or unchecked glyph. The returned
-/// slot is its current on-screen position; it is not the row's logical index
-/// in a scrollable list.
+/// The number is the row on the screen, from 0 to 5, as for
+/// [`v103_checkbox_state`]. The result is `None` unless one row is selected and
+/// has a check box.
 #[must_use]
 pub fn v103_selected_checkbox(frame: &ScreenFrame) -> Option<(usize, CheckboxState)> {
     let bands = v103_selection_bands(frame);
@@ -164,7 +167,7 @@ pub fn v103_selected_checkbox(frame: &ScreenFrame) -> Option<(usize, CheckboxSta
     Some((slot, v103_checkbox_state(frame, slot)?))
 }
 
-/// One contiguous horizontal selection band in framebuffer coordinates.
+/// The bar on the selected row of a menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SelectionBand {
     top: usize,
@@ -172,25 +175,28 @@ pub struct SelectionBand {
 }
 
 impl SelectionBand {
-    /// First included framebuffer row.
+    /// Returns its first row of pixels.
     #[must_use]
     pub const fn top(self) -> usize {
         self.top
     }
 
-    /// First framebuffer row below the band.
+    /// Returns the row of pixels below it.
     #[must_use]
     pub const fn bottom_exclusive(self) -> usize {
         self.bottom_exclusive
     }
 
-    /// Number of framebuffer rows in the band.
+    /// Returns its height in pixels.
     #[must_use]
     pub const fn height(self) -> usize {
         self.bottom_exclusive - self.top
     }
 
-    /// Whether a normalized top-origin vertical center lies in this band.
+    /// Returns whether a height on the screen is within the bar.
+    ///
+    /// `y` is 0 at the top of the screen and 1 at the bottom, as in
+    /// [`NormalizedBounds`](super::vision::NormalizedBounds).
     #[must_use]
     pub fn contains_normalized_y(self, y: f32) -> bool {
         if !y.is_finite() || !(0.0..=1.0).contains(&y) {
@@ -207,10 +213,9 @@ impl SelectionBand {
     }
 }
 
-/// Find every exact V1.03 selected-row band in a screen frame.
+/// Returns the bars on the selected rows, from top to bottom.
 ///
-/// The result is ordered from top to bottom. Ordinary menu screens contain
-/// one band; screens with no selected row return an empty vector.
+/// A menu page has one. A screen without a selection has none.
 #[must_use]
 pub fn v103_selection_bands(frame: &ScreenFrame) -> Vec<SelectionBand> {
     let mut selected_rows = [false; SCREEN_HEIGHT];
@@ -254,8 +259,8 @@ pub fn v103_selection_bands(frame: &ScreenFrame) -> Vec<SelectionBand> {
     bands
 }
 
+/// Returns the texts whose middle is on one of the bars.
 #[cfg(any(target_os = "macos", doc))]
-/// Return OCR observations whose vertical centers lie in a selected band.
 #[must_use]
 pub fn selected_text<'observation>(
     observations: &'observation [super::vision::TextObservation],

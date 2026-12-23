@@ -1,67 +1,49 @@
-//! Wireless remote control types (TH-D75A only).
+//! Remote control of another Kenwood transceiver by radio, with the TH-D75A
+//! only.
 //!
-//! The TH-D75A supports wireless remote control of a Kenwood multi-band
-//! mobile transceiver via DTMF signaling. A "control" radio sends
-//! DTMF commands over air to a "target" radio, which decodes them and
-//! executes the corresponding function. Access is protected by a
-//! 3-digit secret access code (Menu No. 946, range 000-999).
+//! The TH-D75A sends DTMF tones to a mobile transceiver that has the function
+//! Remote Control and the same secret code (Menu 946). In the United States,
+//! the FCC allows such codes in the 440 MHz band only.
 //!
-//! Per User Manual Chapter 25:
+//! The tones are `AXXX#YA#`: `XXX` is the secret code, `Y` one of these
+//! commands:
 //!
-//! - FCC rules permit sending control codes only on the 440 MHz band.
-//! - The target mobile transceiver must have both the secret number and
-//!   Remote Control functions.
-//! - The DTMF format is `AXXX#YA#` where `XXX` is the 3-digit secret
-//!   code and `Y` is a single-digit control command.
-//!
-//! # Remote control commands (per User Manual Chapter 25)
-//!
-//! | RM# | Name | Operation |
-//! |-----|------|-----------|
-//! | RM0 | LOW | Toggle TX power |
-//! | RM1 | On | DCS ON / Reverse ON / Tone Alert ON |
-//! | RM2 | TONE On | Tone ON |
-//! | RM3 | CTCSS On | CTCSS ON |
-//! | RM4 | Off | DCS OFF / Reverse OFF / Tone Alert OFF |
-//! | RM5 | TONE Off | Tone OFF |
-//! | RM6 | CTCSS Off | CTCSS OFF |
-//! | RM7 | CALL | Call mode ON |
-//! | RM8 | VFO | VFO mode ON |
-//! | RM9 | MR | Memory mode ON |
-//! | RMA | Freq. Enter | Frequency or channel direct entry |
-//! | RMB | Tone Select | DCS code / Tone freq / CTCSS freq setup |
-//! | RMC | REPEATER On | Repeater ON |
-//! | RMD | REPEATER Off | Repeater OFF |
-//! | RM\* | DOWN | Step frequency/channel down |
-//! | RM# | UP | Step frequency/channel up |
-//!
-//! [`RemoteControlCode`] models the three-digit value stored by Menu No. 946.
+//! | Y | Name on the display | What the other radio does |
+//! |---|---------------------|---------------------------|
+//! | 0 | LOW | changes its transmit power |
+//! | 1 | On | DCS on, reverse on, tone alert on |
+//! | 2 | TONE On | tone on |
+//! | 3 | CTCSS On | CTCSS on |
+//! | 4 | Off | DCS off, reverse off, tone alert off |
+//! | 5 | TONE Off | tone off |
+//! | 6 | CTCSS Off | CTCSS off |
+//! | 7 | CALL | goes to the call channel |
+//! | 8 | VFO | goes to VFO mode |
+//! | 9 | MR | goes to memory mode |
+//! | A | Freq. Enter | takes a frequency or channel number |
+//! | B | Tone Select | takes a DCS code, a tone or a CTCSS tone |
+//! | C | REPEATER On | repeater on |
+//! | D | REPEATER Off | repeater off |
+//! | \* | DOWN | one step or channel down |
+//! | # | UP | one step or channel up |
 
 use crate::error::ValidationError;
 
-// ---------------------------------------------------------------------------
-// Wireless control code
-// ---------------------------------------------------------------------------
-
-/// Wireless remote-control secret code (Menu No. 946).
-///
-/// The user manual and MCP memory schema agree that this is exactly three
-/// decimal digits (`000` through `999`).
+/// Secret code of the remote control: three digits, `000` to `999` (Menu 946).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RemoteControlCode(String);
 
 impl RemoteControlCode {
-    /// Required code length in encoded bytes.
+    /// Digits of a code.
     pub const LEN: usize = 3;
 
-    /// Creates a wireless remote-control secret code.
+    /// Checks a code.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::RemoteControlCodeLength`] unless `code` is
-    /// exactly three encoded bytes, or
-    /// [`ValidationError::InvalidRemoteControlCodeDigit`] at the first
-    /// non-decimal character.
+    /// [`ValidationError::RemoteControlCodeLength`] unless `code` has three bytes,
+    /// [`ValidationError::InvalidRemoteControlCodeDigit`] at the first character
+    /// that is not a digit.
     pub fn new(code: &str) -> Result<Self, ValidationError> {
         if code.len() != Self::LEN {
             return Err(ValidationError::RemoteControlCodeLength { len: code.len() });
@@ -75,16 +57,12 @@ impl RemoteControlCode {
         Ok(Self(code.to_owned()))
     }
 
-    /// Returns the three-digit code.
+    /// The three digits.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

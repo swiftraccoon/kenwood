@@ -1,24 +1,26 @@
-//! GPS (Global Positioning System) settings and data types.
+//! GPS settings and stored positions.
 //!
-//! The TH-D75 has a built-in GPS receiver that provides position data in
-//! NMEA (National Marine Electronics Association) format. GPS data is used
-//! for APRS position beaconing, D-STAR position reporting, waypoint
-//! navigation, track logging, and manual position storage.
+//! | Menu | Setting | Type |
+//! |------|---------|------|
+//! | 400 | receiver on or off; default on | [`GpsSettings`] |
+//! | 401 | position that the radio sends; default GPS | [`MyPositionSelection`](crate::types::MyPositionSelection) |
+//! | 403 | transceiver or GPS receiver; default transceiver | [`GpsRadioMode`](crate::types::GpsRadioMode) |
+//! | 404 | battery saver of the receiver; default automatic | [`GpsBatterySaver`] |
+//! | 405 | output to a computer; default off | [`GpsSettings`] |
+//! | 406 | sentences of this output; default GGA and RMC | [`NmeaSentences`] |
+//! | 410, 412-414 | track log; default off | [`TrackLogSettings`] |
+//! | 973 | how the radio shows coordinates | [`CoordinateFormat`] |
+//! | 974 | how the radio shows a grid square | [`GridSquareFormat`] |
 //!
-//! The types in this module mirror individual TH-D75 storage or CAT domains.
-//! They deliberately do not combine unrelated GPS, APRS, and D-STAR settings
-//! into one aggregate.
+//! Menu 981 sends the output to USB or Bluetooth.
+
+use checked_newtype::checked_integer_traits;
+use nmea_codec::Position;
 
 use crate::error::ValidationError;
 
-// ---------------------------------------------------------------------------
-// Top-level GPS settings
-// ---------------------------------------------------------------------------
-
-/// Live built-in GPS and PC-output state carried by the `GP` CAT command.
-///
-/// Other GPS menu settings have independent storage and wire domains and are
-/// intentionally not part of this value.
+/// Whether the GPS receiver is on (Menu 400) and whether its data go to a
+/// computer (Menu 405). The command `GP` reads and sets both together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct GpsSettings {
     enabled: bool,
@@ -26,7 +28,7 @@ pub struct GpsSettings {
 }
 
 impl GpsSettings {
-    /// Creates a state with the built-in GPS and PC output disabled.
+    /// Both off.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -35,62 +37,55 @@ impl GpsSettings {
         }
     }
 
-    /// Select whether the built-in GPS receiver is enabled.
+    /// Switches the receiver on or off.
     #[must_use]
     pub const fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
     }
 
-    /// Select whether GPS data is sent to the selected PC output port.
+    /// Switches the output on or off.
     #[must_use]
     pub const fn with_pc_output(mut self, pc_output: bool) -> Self {
         self.pc_output = pc_output;
         self
     }
 
-    /// Returns whether the built-in GPS receiver is enabled.
+    /// Whether the receiver is on.
     #[must_use]
     pub const fn enabled(self) -> bool {
         self.enabled
     }
 
-    /// Returns whether the radio outputs GPS data to the selected PC port.
+    /// Whether the data go to a computer.
     #[must_use]
     pub const fn pc_output(self) -> bool {
         self.pc_output
     }
 
-    /// Returns the documented TH-D75 factory state for Menu 400 and 405.
+    /// The values of a new radio: receiver on, output off.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self::new().with_enabled(true)
     }
 }
 
-// ---------------------------------------------------------------------------
-// Battery saver
-// ---------------------------------------------------------------------------
-
-/// GPS receiver battery-saver interval (Menu 404).
-///
-/// The numeric choices are minutes of GPS off-time. `Auto` progressively
-/// increases that off-time from one to eight minutes as documented by the
-/// TH-D75 user manual.
+/// How long the GPS receiver is off, again and again, to save the battery (Menu
+/// 404, default `Auto`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GpsBatterySaver {
-    /// Battery saver disabled.
+    /// Never. Stored number 0.
     Off = 0,
-    /// One-minute off-time.
+    /// 1 minute. Stored number 1.
     OneMinute = 1,
-    /// Two-minute off-time.
+    /// 2 minutes. Stored number 2.
     TwoMinutes = 2,
-    /// Four-minute off-time.
+    /// 4 minutes. Stored number 3.
     FourMinutes = 3,
-    /// Eight-minute off-time.
+    /// 8 minutes. Stored number 4.
     EightMinutes = 4,
-    /// Automatically increase the off-time from one to eight minutes.
+    /// 1 minute at first, then longer and longer, up to 8. Stored number 5.
     Auto = 5,
 }
 
@@ -120,24 +115,20 @@ impl From<GpsBatterySaver> for u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// NMEA sentences
-// ---------------------------------------------------------------------------
-
-/// A selectable NMEA 0183 sentence emitted by GPS PC output (Menu 406).
+/// A NMEA 0183 sentence that the radio can send to a computer (Menu 406).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NmeaSentence {
-    /// Global Positioning System Fix Data.
+    /// `$GPGGA`: position, altitude and quality of the fix. Bit 0.
     Gga,
-    /// Geographic Position (latitude and longitude).
+    /// `$GPGLL`: position. Bit 1.
     Gll,
-    /// DOP and active satellites.
+    /// `$GPGSA`: accuracy and the satellites in use. Bit 2.
     Gsa,
-    /// Satellites in view.
+    /// `$GPGSV`: satellites in view. Bit 3.
     Gsv,
-    /// Recommended Minimum Specific GNSS Data.
+    /// `$GPRMC`: position, time, speed and direction. Bit 4.
     Rmc,
-    /// Course over ground and ground speed.
+    /// `$GPVTG`: direction and speed. Bit 5.
     Vtg,
 }
 
@@ -153,7 +144,7 @@ impl NmeaSentence {
         }
     }
 
-    /// Returns the three-letter sentence identifier without `$GP`.
+    /// The name without `$GP`, such as `GGA`.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -167,52 +158,49 @@ impl NmeaSentence {
     }
 }
 
-/// Nonempty NMEA sentence selection for GPS PC output.
-///
-/// Only bits 0 through 5 are defined by Menu 406 and the `GS` CAT command.
-/// The radio's UI requires at least one sentence to remain selected.
+/// The sentences that the radio sends to a computer (Menu 406): at least one
+/// [`NmeaSentence`]. The command `GS` reads and sets them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NmeaSentences(u8);
 
 impl NmeaSentences {
     const VALID_BITS: u8 = 0x3F;
 
-    /// Returns all six supported NMEA sentences selected.
+    /// All six sentences.
     #[must_use]
     pub const fn all() -> Self {
         Self(Self::VALID_BITS)
     }
 
-    /// Returns the documented factory selection: GGA and RMC.
+    /// The sentences of a new radio: GGA and RMC.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self(NmeaSentence::Gga.bit() | NmeaSentence::Rmc.bit())
     }
 
-    /// Returns the six-bit radio representation.
+    /// The stored number, with one bit for each sentence.
     #[must_use]
     pub const fn bits(self) -> u8 {
         self.0
     }
 
-    /// Returns whether `sentence` is selected.
+    /// Whether the radio sends `sentence`.
     #[must_use]
     pub const fn contains(self, sentence: NmeaSentence) -> bool {
         self.0 & sentence.bit() != 0
     }
 
-    /// Returns a selection with `sentence` enabled.
+    /// Adds a sentence.
     #[must_use]
     pub const fn with(self, sentence: NmeaSentence) -> Self {
         Self(self.0 | sentence.bit())
     }
 
-    /// Returns a selection with `sentence` disabled.
+    /// Removes a sentence.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] when
-    /// removing the sentence would leave the selection empty.
+    /// [`ValidationError::SettingOutOfRange`] if none would remain.
     pub const fn without(self, sentence: NmeaSentence) -> Result<Self, ValidationError> {
         let bits = self.0 & !sentence.bit();
         if bits == 0 {
@@ -226,8 +214,7 @@ impl NmeaSentences {
         }
     }
 
-    /// Builds a typed selection from the six ordered fields carried by the
-    /// `GS` protocol response: GGA, GLL, GSA, GSV, RMC, and VTG.
+    /// Reads the six fields of the command `GS`, in the order of the bits.
     pub(crate) const fn try_from_flags(
         [gga, gll, gsa, gsv, rmc, vtg]: [bool; 6],
     ) -> Result<Self, ValidationError> {
@@ -271,14 +258,11 @@ impl From<NmeaSentences> for u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Track log
-// ---------------------------------------------------------------------------
-
-/// Track log recording settings.
+/// Settings of the track log (Menus 410, 412, 413 and 414). The log has the GPS
+/// position even while the beacons carry a stored one (Menu 401).
 ///
-/// The TH-D75 records GPS track logs to the microSD card at
-/// `/KENWOOD/TH-D75/GPS_LOG/` in NMEA format (`.nme` files).
+/// The radio writes the log to its microSD card, as NMEA text in `.nme` files
+/// in `KENWOOD/TH-D75/GPS_LOG`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TrackLogSettings {
     enabled: bool,
@@ -288,7 +272,7 @@ pub struct TrackLogSettings {
 }
 
 impl TrackLogSettings {
-    /// Creates track-log settings from independently validated fields.
+    /// Settings from their four parts.
     #[must_use]
     pub const fn new(
         enabled: bool,
@@ -304,31 +288,31 @@ impl TrackLogSettings {
         }
     }
 
-    /// Returns whether track-log recording is enabled (Menu 410).
+    /// Whether the log is on (Menu 410).
     #[must_use]
     pub const fn enabled(self) -> bool {
         self.enabled
     }
 
-    /// Returns the acquisition method (Menu 412).
+    /// When the radio writes a position (Menu 412).
     #[must_use]
     pub const fn record_method(self) -> TrackRecordMethod {
         self.record_method
     }
 
-    /// Returns the stored time interval (Menu 413).
+    /// Time between two positions (Menu 413).
     #[must_use]
     pub const fn interval(self) -> TrackIntervalSeconds {
         self.interval
     }
 
-    /// Returns the stored distance in hundredths of the Menu 970 unit.
+    /// Distance between two positions (Menu 414).
     #[must_use]
     pub const fn distance(self) -> TrackDistanceHundredths {
         self.distance
     }
 
-    /// Returns the documented TH-D75 factory track-log settings.
+    /// The settings of a new radio: off, by time, 10 seconds, 0.01.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self::new(
@@ -340,15 +324,15 @@ impl TrackLogSettings {
     }
 }
 
-/// Track log recording trigger method.
+/// When the track log writes a position (Menu 412, default `Time`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TrackRecordMethod {
-    /// Record at a fixed time interval.
+    /// After the time in Menu 413. Stored number 0.
     Time = 0,
-    /// Record when the distance threshold is exceeded.
+    /// After the distance in Menu 414. Stored number 1.
     Distance = 1,
-    /// Record with APRS beacon transmissions.
+    /// With each APRS beacon. Stored number 2.
     Beacon = 2,
 }
 
@@ -375,26 +359,26 @@ impl From<TrackRecordMethod> for u8 {
     }
 }
 
-/// Track-log time interval in seconds (Menu 413, raw `2..=1800`).
+/// Time between two positions in the track log: 2 to 1800 seconds (Menu 413,
+/// default 10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TrackIntervalSeconds(u16);
 
 impl TrackIntervalSeconds {
-    /// Minimum accepted interval in seconds.
+    /// Shortest time in seconds.
     pub const MIN: u16 = 2;
-    /// Maximum accepted interval in seconds.
+    /// Longest time in seconds.
     pub const MAX: u16 = 1800;
 
     const fn new_unchecked(seconds: u16) -> Self {
         Self(seconds)
     }
 
-    /// Creates an interval in the radio's accepted range.
+    /// Checks a time in seconds.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::IntegerOutOfRange`] unless `seconds` is in
-    /// `2..=1800`.
+    /// [`ValidationError::IntegerOutOfRange`] unless `seconds` is 2 to 1800.
     pub const fn new(seconds: u16) -> Result<Self, ValidationError> {
         if seconds >= Self::MIN && seconds <= Self::MAX {
             Ok(Self(seconds))
@@ -407,7 +391,7 @@ impl TrackIntervalSeconds {
         }
     }
 
-    /// Returns the interval in seconds, identical to its MCP value.
+    /// The time in seconds.
     #[must_use]
     pub const fn as_seconds(self) -> u16 {
         self.0
@@ -420,29 +404,28 @@ impl From<TrackIntervalSeconds> for u16 {
     }
 }
 
-/// Track-log distance in hundredths of the selected Menu 970 unit.
+/// Distance between two positions in the track log: 0.01 to 9.99 (Menu 414,
+/// default 0.01), in miles, kilometers or nautical miles, as Menu 970 says.
 ///
-/// Raw `1` means `0.01`, while raw `999` means `9.99`. The unit is selected
-/// elsewhere and may be miles, kilometres, or nautical miles.
+/// The number counts hundredths: 1 is 0.01, 999 is 9.99.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TrackDistanceHundredths(u16);
 
 impl TrackDistanceHundredths {
-    /// Minimum encoded distance (`0.01` selected units).
+    /// Shortest distance, 0.01.
     pub const MIN: u16 = 1;
-    /// Maximum encoded distance (`9.99` selected units).
+    /// Longest distance, 9.99.
     pub const MAX: u16 = 999;
 
     const fn new_unchecked(hundredths: u16) -> Self {
         Self(hundredths)
     }
 
-    /// Creates a distance accepted by the radio.
+    /// Checks a distance in hundredths.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::IntegerOutOfRange`] unless `hundredths` is
-    /// in `1..=999`.
+    /// [`ValidationError::IntegerOutOfRange`] unless `hundredths` is 1 to 999.
     pub const fn new(hundredths: u16) -> Result<Self, ValidationError> {
         if hundredths >= Self::MIN && hundredths <= Self::MAX {
             Ok(Self(hundredths))
@@ -455,7 +438,7 @@ impl TrackDistanceHundredths {
         }
     }
 
-    /// Returns the encoded hundredths of the selected unit.
+    /// The distance in hundredths.
     #[must_use]
     pub const fn as_hundredths(self) -> u16 {
         self.0
@@ -468,26 +451,23 @@ impl From<TrackDistanceHundredths> for u16 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// My Position
-// ---------------------------------------------------------------------------
-
-/// Zero-based record index in the five-entry MCP My Position list.
+/// Number of a stored own position, counted from 0: 0 is `My Position 1` on the
+/// radio, 4 is `My Position 5`.
 ///
-/// The numeric [`crate::types::MyPositionSelection`] selector has six
-/// choices and is independent of this storage index.
+/// [`MyPositionSelection`](crate::types::MyPositionSelection) chooses which of
+/// them the radio sends, and counts from 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MyPositionSlot(u8);
 
 impl MyPositionSlot {
-    /// Number of My Position records in the memory image.
+    /// Number of positions.
     pub const COUNT: u8 = 5;
 
-    /// Create a record index in storage order.
+    /// Checks a number.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] for indices outside `0..=4`.
+    /// [`ValidationError::SettingOutOfRange`] above 4.
     pub const fn new(index: u8) -> Result<Self, ValidationError> {
         if index < Self::COUNT {
             Ok(Self(index))
@@ -500,103 +480,75 @@ impl MyPositionSlot {
         }
     }
 
-    /// Return the zero-based index into the stored records.
+    /// The number.
     #[must_use]
     pub const fn index(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for MyPositionSlot {
-    type Error = ValidationError;
+checked_integer_traits!(MyPositionSlot, u8, index, ValidationError);
 
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<MyPositionSlot> for u8 {
-    fn from(slot: MyPositionSlot) -> Self {
-        slot.index()
-    }
-}
-
-/// One of the radio's five stored "My Position" values.
+/// One of the five stored own positions, `My Position 1` to `My Position 5`.
+/// The radio can send it instead of the position from GPS.
 ///
-/// The TH-D75 provides 5 "My Position" slots ("My Position 1" through
-/// "My Position 5") for storing known locations. These can be used as
-/// manual position references when GPS is unavailable.
-///
-/// Per Operating Tips §5.14.4: the radio also has 100 general-purpose
-/// position memory slots (separate from these 5 "My Position" entries)
-/// that store latitude, longitude, altitude, timestamp, name, and APRS
-/// icon. A position memory entry can be copied to one of these "My
-/// Position" slots (§5.14.5) or to an APRS Object for transmission.
+/// The radio also has 100 position memories with time and icon. On the radio,
+/// one of them can be copied to an own position or to an APRS object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MyPosition {
     name: PositionName,
-    latitude: aprs::Latitude,
-    longitude: aprs::Longitude,
+    position: Position,
     altitude: PositionAltitudeMeters,
 }
 
 impl MyPosition {
-    /// Creates a stored My Position value from validated components.
+    /// A position from its parts.
     #[must_use]
     pub const fn new(
         name: PositionName,
-        latitude: aprs::Latitude,
-        longitude: aprs::Longitude,
+        position: Position,
         altitude: PositionAltitudeMeters,
     ) -> Self {
         Self {
             name,
-            latitude,
-            longitude,
+            position,
             altitude,
         }
     }
 
-    /// Returns the fixed-width position name.
+    /// The name.
     #[must_use]
     pub const fn name(&self) -> &PositionName {
         &self.name
     }
 
-    /// Returns the validated latitude.
+    /// Latitude and longitude.
     #[must_use]
-    pub const fn latitude(&self) -> aprs::Latitude {
-        self.latitude
+    pub const fn position(&self) -> Position {
+        self.position
     }
 
-    /// Returns the validated longitude.
-    #[must_use]
-    pub const fn longitude(&self) -> aprs::Longitude {
-        self.longitude
-    }
-
-    /// Returns the validated altitude.
+    /// The altitude.
     #[must_use]
     pub const fn altitude(&self) -> PositionAltitudeMeters {
         self.altitude
     }
 }
 
-/// Position memory name (up to 8 characters).
+/// Name of a stored position: up to 8 ASCII characters.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct PositionName(String);
 
 impl PositionName {
-    /// Maximum length of a position name.
+    /// Most characters of a name.
     pub const MAX_LEN: usize = 8;
 
-    /// Creates a new position name.
+    /// Checks a name.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::TextLengthOutOfRange`] if the name exceeds
-    /// eight bytes, or [`ValidationError::InvalidTextByte`] at the first
-    /// non-ASCII or NUL byte. Spaces are retained exactly as supplied.
+    /// [`ValidationError::TextLengthOutOfRange`] above 8 bytes,
+    /// [`ValidationError::InvalidTextByte`] for a NUL or a character outside ASCII.
     pub fn new(name: &str) -> Result<Self, ValidationError> {
         if name.len() > Self::MAX_LEN {
             return Err(ValidationError::TextLengthOutOfRange {
@@ -620,29 +572,28 @@ impl PositionName {
         Ok(Self(name.to_owned()))
     }
 
-    /// Returns the name as a string slice.
+    /// The text of the name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// Altitude stored by a My Position record, in whole metres.
+/// Altitude of a stored position: -500 to 15,000 whole meters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PositionAltitudeMeters(i32);
 
 impl PositionAltitudeMeters {
-    /// Minimum altitude accepted by the stock MCP schema.
+    /// Lowest altitude in meters.
     pub const MIN: i32 = -500;
-    /// Maximum altitude accepted by the stock MCP schema.
+    /// Highest altitude in meters.
     pub const MAX: i32 = 15_000;
 
-    /// Creates an altitude in the radio's accepted range.
+    /// Checks an altitude in meters.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::IntegerOutOfRange`] unless `meters` is in
-    /// `-500..=15000`.
+    /// [`ValidationError::IntegerOutOfRange`] unless `meters` is -500 to 15,000.
     pub const fn new(meters: i32) -> Result<Self, ValidationError> {
         if meters >= Self::MIN && meters <= Self::MAX {
             Ok(Self(meters))
@@ -655,7 +606,7 @@ impl PositionAltitudeMeters {
         }
     }
 
-    /// Returns whole metres, identical to the signed MCP value.
+    /// The altitude in meters.
     #[must_use]
     pub const fn as_meters(self) -> i32 {
         self.0
@@ -668,20 +619,13 @@ impl From<PositionAltitudeMeters> for i32 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Coordinate display format
-// ---------------------------------------------------------------------------
-
-/// Latitude/longitude display format.
-///
-/// Controls how coordinates are displayed on the radio's screen.
-/// Configured in the "Units" menu section.
+/// How the radio shows latitude and longitude (Menu 973, default `Dmm`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CoordinateFormat {
-    /// Degrees, decimal minutes (DD MM.MMM').
+    /// Degrees and minutes, `dd°mm.mm'`. Stored number 0.
     Dmm = 0,
-    /// Degrees, minutes, seconds (DD MM'SS").
+    /// Degrees, minutes and seconds, `dd°mm'ss.s"`. Stored number 1.
     Dms = 1,
 }
 
@@ -707,15 +651,16 @@ impl From<CoordinateFormat> for u8 {
     }
 }
 
-/// Grid display format configured in the radio Units menu.
+/// Which grid square the radio shows (Menu 974, default `Maidenhead`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GridSquareFormat {
-    /// Maidenhead grid locator.
+    /// Maidenhead grid, such as `FN31`. Stored number 0.
     Maidenhead = 0,
-    /// Search-and-rescue conventional grid.
+    /// Search and rescue grid, `SAR Grid (CONV)` on the radio. Stored number 1.
     SarConv = 1,
-    /// Search-and-rescue cellular grid.
+    /// Search and rescue grid by cells, `SAR Grid (CELL)` on the radio. Stored
+    /// number 2.
     SarCell = 2,
 }
 
@@ -741,10 +686,6 @@ impl From<GridSquareFormat> for u8 {
         format as Self
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -894,14 +835,12 @@ mod tests {
     #[test]
     fn position_memory_reuses_validated_coordinates_and_altitude()
     -> Result<(), Box<dyn std::error::Error>> {
-        let latitude = aprs::Latitude::new(35.6762)?;
-        let longitude = aprs::Longitude::new(139.6503)?;
+        let position = Position::new(35.6762, 139.6503)?;
         let altitude = PositionAltitudeMeters::new(40)?;
-        let memory = MyPosition::new(PositionName::new(" Tokyo ")?, latitude, longitude, altitude);
+        let memory = MyPosition::new(PositionName::new(" Tokyo ")?, position, altitude);
 
         assert_eq!(memory.name().as_str(), " Tokyo ");
-        assert_eq!(memory.latitude(), latitude);
-        assert_eq!(memory.longitude(), longitude);
+        assert_eq!(memory.position(), position, "position");
         assert_eq!(memory.altitude(), altitude);
         assert!(PositionAltitudeMeters::new(-501).is_err());
         assert_eq!(PositionAltitudeMeters::new(-500)?.as_meters(), -500);

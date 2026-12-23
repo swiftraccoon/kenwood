@@ -1,33 +1,61 @@
-//! Guarded programming of regular memory channels and group names.
+//! Adding, changing, moving and deleting channels, and naming groups.
 //!
-//! A [`ChannelPlan`] copies complete 256-byte pages for the selected slots.
-//! Each slot has three records, often sharing pages with other channels.
-//! Even a rename compares all three pages before writing. A batch that
-//! moves or removes slots retires the affected flags first, writes the
-//! data and names, then publishes new flags. Each write requires a matching
-//! readback. The radio cannot commit a batch atomically.
-//!
-//! # Examples
+//! A [`ChannelPlan`] is made from a copy of the memory and shows what will
+//! change. Then it writes the changes to the copy or to the radio:
 //!
 //! ```rust,no_run
 //! use kenwood_thd75::{ChannelDisplayName, Radio, RegularChannel};
-//! use kenwood_thd75::memory::{MemoryImage, channel_plan::ChannelPlan};
+//! use kenwood_thd75::memory::channel_plan::ChannelPlan;
 //! use kenwood_transport::Transport;
 //!
-//! # async fn example<T: Transport>(radio: &mut Radio<T>, current: &MemoryImage)
-//! #     -> Result<(), Box<dyn std::error::Error>> {
-//! let number = RegularChannel::new(42)?;
-//! let entry = current.channels().get(number)?
-//!     .with_name(ChannelDisplayName::new("LOCAL")?);
-//! let plan = ChannelPlan::edit(current, &entry)?;
-//! let mut preview = current.clone();
-//! plan.apply_to_image(&mut preview)?;
+//! # async fn rename<T: Transport>(radio: &mut Radio<T>) -> Result<(), Box<dyn std::error::Error>> {
+//! let mut image = radio.read_configuration().await?;
+//! let channel = image.channels().get(RegularChannel::new(42)?)?;
+//! let renamed = channel.with_name(ChannelDisplayName::new("LOCAL")?);
+//!
+//! let plan = ChannelPlan::edit(&image, &renamed)?;
+//! for change in plan.changes() {
+//!     println!("{} -> {}", change.before().name(), change.after().name());
+//! }
 //! let receipt = plan.apply(radio).await?;
-//! // Restore the original bytes only if the radio and channel records still match.
-//! let restored = receipt.rollback(radio).await?;
+//! plan.apply_to_image(&mut image)?;
+//!
+//! // This takes the change back.
+//! let written = receipt.rollback(radio).await?;
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! | To | Use |
+//! |---|---|
+//! | add a channel | [`ChannelDraft::new`], [`ChannelPlan::create`] |
+//! | change a channel | [`ChannelDraft::from_entry`], [`ChannelPlan::edit`] |
+//! | add or change channels with words such as `shift=minus` | [`ChannelFields`] |
+//! | copy or delete | [`ChannelPlan::copy`], [`ChannelPlan::delete`], [`ChannelPlan::delete_many`] |
+//! | move, swap or sort | [`ChannelPlan::reorder`], [`ChannelPlan::sort`] |
+//! | remove duplicates | [`ChannelAccess::duplicate_groups`](super::ChannelAccess::duplicate_groups), [`ChannelPlan::resolve_duplicates`] |
+//! | take channels from a backup | [`ChannelPlan::restore`] |
+//! | name groups | [`ChannelPlan::rename_groups`], [`ChannelPlan::restore_groups`] |
+//! | add or correct repeaters from a list | [`RepeaterBook`](super::repeaterbook::RepeaterBook) |
+//!
+//! # How a plan is written
+//!
+//! The radio keeps the flag, the settings and the name of a channel in three
+//! pages of 256 bytes, which hold other channels too. A plan therefore writes
+//! whole pages:
+//!
+//! 1. It compares all pages of its channels with the radio, also those of
+//!    chosen channels that stay the same. If one differs from the image that
+//!    the plan was made from, it writes nothing.
+//!    [`MemoryImage::refresh_channel_pages`] brings an older image up to date.
+//! 2. It marks channels that are moved or deleted as empty, writes settings and
+//!    names, and writes the new flags last.
+//! 3. It reads each page again after writing it.
+//!
+//! The radio cannot take all pages at once, so an error can leave a part of the
+//! changes. [`ChannelWriteFailure::recovery`] finds the way back.
+//! [`ChannelPlan::apply_journaled`] keeps a file, for the case that the program
+//! ends in between. Keep the image from before the change until all is done.
 
 use std::collections::BTreeSet;
 
@@ -44,56 +72,72 @@ use super::{ChannelEntry, MemoryError, MemoryImage};
 
 mod batch;
 mod draft;
+mod fields;
 mod transfer;
 pub use draft::ChannelDraft;
+pub use fields::{ChannelFieldError, ChannelFields, ChannelKey, unescape_word};
 pub use transfer::{ChannelProgramError, ChannelReceipt, ChannelWriteFailure};
 
 #[cfg(test)]
 mod tests;
 
-/// A channel selection, snapshot or proposed replacement could not be used.
+/// Why a change of channels cannot be planned, or not made in an image.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ChannelPlanError {
-    /// The selected slot could not be decoded or encoded.
+    /// A channel or a name is malformed.
     #[error(transparent)]
     Memory(#[from] MemoryError),
-    /// Creating this slot would overwrite a programmed channel.
+    /// The place of a new, copied or moved channel is in use.
     #[error("channel {0} is already programmed")]
     Occupied(RegularChannel),
-    /// Editing or deleting requires a programmed slot.
+    /// There is no channel under this number.
     #[error("channel {0} is empty")]
     Empty(RegularChannel),
-    /// The replacement for a creation or edit is an empty slot.
+    /// The new entry of a channel is empty. To delete it, use
+    /// [`ChannelPlan::delete`].
     #[error("supply a programmed replacement for channel {0}")]
     EmptyReplacement(RegularChannel),
-    /// The same slot appears twice as a source or twice as a destination.
+    /// [`ChannelFields::create`] lacks a setting that a new channel needs.
+    #[error("creating channel {channel} needs {key} ({})", key.accepts())]
+    MissingField {
+        /// Number of the new channel.
+        channel: RegularChannel,
+        /// The setting.
+        key: ChannelKey,
+    },
+    /// [`ChannelFields::edit`] has `shift` without `offset` for a channel with an
+    /// odd split. Such a channel has a transmit frequency instead of an offset.
+    #[error("channel {0} has its own transmit frequency, so shift needs offset")]
+    OffsetRequired(RegularChannel),
+    /// The same channel is named twice.
     #[error("channel {0} appears twice in the selection")]
     RepeatedChannel(RegularChannel),
-    /// Two names were supplied for the same memory group.
+    /// The same group is named twice.
     #[error("group {0} appears twice in the selection")]
     RepeatedGroup(MemoryGroup),
-    /// A duplicate resolution selected no removals.
+    /// [`ChannelPlan::resolve_duplicates`] has no channel to remove.
     #[error("select at least one duplicate channel to remove")]
     NoDuplicatesSelected,
-    /// A removal differs in receive frequency or mode from the keeper.
+    /// A channel to remove differs in receive frequency or mode from the one to
+    /// keep.
     #[error("channel {remove} differs in frequency or mode from channel {keep}")]
     NotDuplicate {
-        /// Programmed slot that must survive.
+        /// The channel to keep.
         keep: RegularChannel,
-        /// Proposed removal that failed comparison.
+        /// The channel that is no duplicate of it.
         remove: RegularChannel,
     },
-    /// A full destination page differs from the expected snapshot.
+    /// A page of the plan has changed since the plan was made.
     #[error("channel page 0x{0:04X} changed, refresh the snapshot")]
     StalePage(WritableMcpPage),
 }
 
-/// A preview and its exact page comparisons for one or more regular slots.
+/// Changes of channels or names of groups. The [module](self) shows how to use
+/// one.
 ///
-/// The plan owns its bytes. Editing the source image later cannot change
-/// the values compared on [`Self::apply`]. See the
-/// [module example](crate::memory::channel_plan).
+/// A plan has its own copy of the pages that it changes, so it stays the same
+/// when the image changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelPlan {
     changes: Vec<ChannelChange>,
@@ -102,13 +146,13 @@ pub struct ChannelPlan {
 }
 
 impl ChannelPlan {
-    /// Program an empty slot from a complete typed entry.
+    /// Adds a channel under a number that is empty.
     ///
     /// # Errors
     ///
-    /// Returns [`ChannelPlanError::Occupied`] for an existing channel,
-    /// [`ChannelPlanError::EmptyReplacement`] for an empty entry or
-    /// [`ChannelPlanError::Memory`] for a malformed record.
+    /// [`ChannelPlanError::Occupied`] if the number is in use,
+    /// [`ChannelPlanError::EmptyReplacement`] if `entry` is empty and
+    /// [`ChannelPlanError::Memory`] for a malformed channel.
     pub fn create(current: &MemoryImage, entry: &ChannelEntry) -> Result<Self, ChannelPlanError> {
         let number = entry.number();
         if !entry.is_programmed() {
@@ -121,38 +165,35 @@ impl ChannelPlan {
         Self::plan(current, vec![ChannelChange::new(before, entry.clone())])
     }
 
-    /// Replace the known settings of a programmed channel. Unidentified
-    /// bits in the flags, signaling codes and cross-tone fields come from
-    /// the original slot. For a rename use [`ChannelEntry::with_name`].
+    /// Replaces a channel in use, as [`edit_many`](Self::edit_many) does for
+    /// several.
     ///
     /// # Errors
     ///
-    /// Returns [`ChannelPlanError::Empty`] for an unoccupied slot,
-    /// [`ChannelPlanError::EmptyReplacement`] for an empty candidate or
-    /// [`ChannelPlanError::Memory`] for a malformed record.
+    /// [`ChannelPlanError::Empty`] if there is no channel under this number,
+    /// [`ChannelPlanError::EmptyReplacement`] if `entry` is empty and
+    /// [`ChannelPlanError::Memory`] for a malformed channel.
     pub fn edit(current: &MemoryImage, entry: &ChannelEntry) -> Result<Self, ChannelPlanError> {
         Self::edit_many(current, std::slice::from_ref(entry))
     }
 
-    /// Erase one programmed channel using [`ChannelEntry::empty`].
+    /// Deletes a channel.
     ///
     /// # Errors
     ///
-    /// Returns [`ChannelPlanError::Empty`] for an unoccupied slot or
-    /// [`ChannelPlanError::Memory`] for a malformed record.
+    /// [`ChannelPlanError::Empty`] if there is no channel under this number,
+    /// [`ChannelPlanError::Memory`] for a malformed one.
     pub fn delete(current: &MemoryImage, number: RegularChannel) -> Result<Self, ChannelPlanError> {
         Self::delete_many(current, &[number])
     }
 
-    /// Copy all three records, including group, lockout and unidentified
-    /// bits, from a programmed source to an empty destination. Both slots
-    /// participate in the page comparison before the first write.
+    /// Copies a channel to an empty number, with its group and scan lockout.
     ///
     /// # Errors
     ///
-    /// Returns [`ChannelPlanError::Empty`] for a vacant source,
-    /// [`ChannelPlanError::Occupied`] for a programmed destination or
-    /// [`ChannelPlanError::Memory`] for a malformed record.
+    /// [`ChannelPlanError::Empty`] if `source` is empty,
+    /// [`ChannelPlanError::Occupied`] if `destination` is in use and
+    /// [`ChannelPlanError::Memory`] for a malformed channel.
     pub fn copy(
         current: &MemoryImage,
         source: RegularChannel,
@@ -185,16 +226,12 @@ impl ChannelPlan {
         }
     }
 
-    /// Restore the three exact records of each selected slot from `backup`,
-    /// including opaque bits. An empty backup slot clears a programmed
-    /// destination. Duplicate selections are coalesced in channel order.
-    /// Unselected slots and page padding always come from `current`.
-    /// When any slot changes, even the selected slots that already match
-    /// the backup must still match at application time.
+    /// Takes the channels `selected` from `backup`, byte for byte. A channel that
+    /// is empty there is deleted. A number that comes twice counts once.
     ///
     /// # Errors
     ///
-    /// Returns [`ChannelPlanError::Memory`] if any selected record is malformed.
+    /// [`ChannelPlanError::Memory`] if one of them is malformed in either image.
     pub fn restore(
         current: &MemoryImage,
         backup: &MemoryImage,
@@ -218,6 +255,8 @@ impl ChannelPlan {
         Self::build(current, changes, false)
     }
 
+    /// Puts the pages in the order in which they are written. With `moving`, every
+    /// channel that changes is marked as empty first.
     fn build(
         current: &MemoryImage,
         mut changes: Vec<ChannelChange>,
@@ -253,8 +292,8 @@ impl ChannelPlan {
                 let _removed = retire.insert(flag);
             }
         }
-        // Retire moved and deleted slots before replacing their data.
-        // Publish new flags only after verifying the new data and names.
+        // Moved and deleted channels become empty before their settings change,
+        // and the new flags come last.
         for &flag in &retire {
             exchanges.push(exchange(flag, current, &candidate));
         }
@@ -282,26 +321,26 @@ impl ChannelPlan {
         })
     }
 
-    /// Changed slots in channel order. Group labels have a separate preview.
+    /// The channels that change, by number.
     #[must_use]
     pub fn changes(&self) -> &[ChannelChange] {
         &self.changes
     }
 
-    /// Changed memory-group labels in group-number order.
+    /// The groups whose names change, by number.
     #[must_use]
     pub fn group_changes(&self) -> &[GroupNameChange] {
         &self.group_changes
     }
 
-    /// Whether applying this plan performs no radio I/O.
+    /// Whether nothing changes.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.exchanges.is_empty()
     }
 
-    /// Page numbers in write order, excluding compare-only pages. A flag
-    /// page may appear twice when removing and adding slots in the same batch.
+    /// The pages that will be written, in this order. A page of flags comes twice
+    /// if channels on it are emptied first.
     pub fn writes(&self) -> impl Iterator<Item = WritableMcpPage> + '_ {
         self.exchanges
             .iter()
@@ -309,12 +348,12 @@ impl ChannelPlan {
             .map(McpPageExchange::page)
     }
 
-    /// Apply to an offline image after comparing all affected pages.
+    /// Makes the changes in an image.
     ///
     /// # Errors
     ///
-    /// Returns [`ChannelPlanError::StalePage`] on any mismatch and leaves
-    /// the complete image unchanged.
+    /// [`ChannelPlanError::StalePage`] if a page of the plan differs there from the
+    /// image that the plan was made from. The image then stays as it is.
     pub fn apply_to_image(&self, image: &mut MemoryImage) -> Result<(), ChannelPlanError> {
         check_pages(&self.exchanges, image)?;
         let (pages, _) = image.as_raw_mut().as_chunks_mut::<PAGE_SIZE>();
@@ -328,6 +367,7 @@ impl ChannelPlan {
     }
 }
 
+/// The pages of the flag, the settings and the name of a channel.
 fn channel_pages(number: RegularChannel) -> [WritableMcpPage; 3] {
     [
         (CHANNEL_FLAGS_START, PAGE_SIZE / FLAG_RECORD_SIZE),

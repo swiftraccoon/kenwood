@@ -1,48 +1,39 @@
-//! Explicit link recovery for a [`Radio`].
-//!
-//! Wraps a [`Radio`] and drives [`Radio::reconnect`] under a
-//! [`ReconnectPolicy`] when the link drops, broadcasting typed
-//! [`LinkEvent`]s for status displays. Commands still flow through one
-//! exclusive handle ([`RadioLinkRecovery::radio`]) and nothing is ever
-//! replayed on the caller's behalf.
+//! Connects to a radio again, with a pause before each attempt.
 
 use std::num::NonZeroU32;
 use std::time::Duration;
+
+use checked_newtype::checked_integer_traits;
 
 use crate::error::Error;
 use crate::radio::{LinkState, Radio};
 use crate::session::ReconnectPolicy;
 use kenwood_transport::Transport;
 
-/// Broadcast capacity for [`LinkEvent`]s. Slow subscribers that fall
-/// further behind than this lag (tokio broadcast semantics) skip old
-/// events rather than blocking recovery.
+/// How many events a receiver holds. The oldest are lost if it reads too
+/// slowly.
 const EVENT_CAPACITY: usize = 16;
 
-/// Why a reconnect-attempt limit could not be constructed.
+/// Why there is no such [`ReconnectAttemptLimit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ReconnectAttemptLimitError {
-    /// Zero would prevent every reconnect attempt.
+    /// It is zero, so there would be no attempt.
     #[error("reconnect attempt limit must be at least one")]
     Zero,
 }
 
-/// A validated, nonzero limit on reconnect attempts in one healing run.
-///
-/// The limit is inclusive: a value of three permits attempts 1, 2, and 3.
-/// Values through [`u32::MAX`] are representable, and zero is rejected rather
-/// than silently changed into a different policy.
+/// How often one [`RadioLinkRecovery::recover`] tries to connect, at least
+/// once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ReconnectAttemptLimit(NonZeroU32);
 
 impl ReconnectAttemptLimit {
-    /// Creates a nonzero reconnect-attempt limit.
+    /// Takes the number of attempts.
     ///
     /// # Errors
     ///
-    /// Returns [`ReconnectAttemptLimitError::Zero`] when `maximum_attempts` is
-    /// zero.
+    /// Returns [`ReconnectAttemptLimitError::Zero`] for 0.
     pub const fn new(maximum_attempts: u32) -> Result<Self, ReconnectAttemptLimitError> {
         let Some(maximum_attempts) = NonZeroU32::new(maximum_attempts) else {
             return Err(ReconnectAttemptLimitError::Zero);
@@ -50,7 +41,7 @@ impl ReconnectAttemptLimit {
         Ok(Self(maximum_attempts))
     }
 
-    /// Returns the inclusive maximum number of attempts.
+    /// Returns the number of attempts.
     #[must_use]
     pub const fn as_raw(self) -> u32 {
         self.0.get()
@@ -63,56 +54,50 @@ impl From<NonZeroU32> for ReconnectAttemptLimit {
     }
 }
 
-impl TryFrom<u32> for ReconnectAttemptLimit {
-    type Error = ReconnectAttemptLimitError;
+checked_integer_traits!(
+    ReconnectAttemptLimit,
+    u32,
+    as_raw,
+    ReconnectAttemptLimitError
+);
 
-    fn try_from(maximum_attempts: u32) -> Result<Self, Self::Error> {
-        Self::new(maximum_attempts)
-    }
-}
-
-/// A link-recovery event broadcast by [`RadioLinkRecovery::recover`].
+/// What [`RadioLinkRecovery::recover`] does at the moment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkEvent {
-    /// The link was observed down; healing is starting.
+    /// The connection is lost, and the attempts begin.
     Lost,
-    /// A reconnect attempt is about to run after the given delay.
+    /// There is a pause, and then an attempt.
     Reconnecting {
-        /// 1-based attempt number.
+        /// The number of the attempt, from 1.
         attempt: u32,
-        /// Backoff delay waited before this attempt.
+        /// The pause before it.
         next_delay: Duration,
     },
-    /// The link is healthy again.
+    /// The radio answers again.
     Restored,
-    /// Every allowed attempt failed; the caller decides what's next.
+    /// The last attempt has failed.
     GaveUp {
-        /// How many attempts were made.
+        /// How many there were.
         attempts: u32,
     },
 }
 
-/// Explicit recovery for a dropped radio link with backoff.
+/// A radio, and what is needed to connect to it again.
 ///
-/// The recovery wrapper owns the [`Radio`]; commands flow through
-/// [`radio`](Self::radio) so there is exactly one command path.
-/// Recovery is explicitly driven: call [`recover`](Self::recover) after a
-/// command fails or when [`Radio::link_state`] reports
-/// [`LinkState::Down`].
+/// Send commands through [`radio`](Self::radio). If one of them fails, call
+/// [`recover`](Self::recover), and then send it again yourself.
 ///
 /// ```no_run
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// use kenwood_thd75::radio::Radio;
+/// use kenwood_thd75::Radio;
 /// use kenwood_thd75::session::{
 ///     RadioLinkRecovery, ReconnectAttemptLimit, ReconnectPolicy,
 /// };
 /// use kenwood_thd75::transport::SerialTransport;
 ///
-/// let port = SerialTransport::open("/dev/cu.usbmodem1101")?;
-/// let radio = Radio::new(port);
-/// let attempt_limit = ReconnectAttemptLimit::new(5)?;
-/// let mut recovery = RadioLinkRecovery::new(radio, ReconnectPolicy::default(), attempt_limit);
-/// let _events = recovery.events();
+/// let radio = Radio::new(SerialTransport::open("/dev/ttyACM0")?);
+/// let limit = ReconnectAttemptLimit::new(5)?;
+/// let mut recovery = RadioLinkRecovery::new(radio, ReconnectPolicy::default(), limit);
 ///
 /// if recovery.radio().get_firmware_version().await.is_err() {
 ///     recovery.recover().await?;
@@ -128,11 +113,8 @@ pub struct RadioLinkRecovery<T: Transport> {
 }
 
 impl<T: Transport> RadioLinkRecovery<T> {
-    /// Wraps `radio` with a reconnect `policy` and an `attempt_limit`.
-    ///
-    /// The limit bounds one [`recover`](Self::recover) run; the policy itself
-    /// only shapes the delays. Its validated type makes zero-attempt recovery
-    /// impossible to construct.
+    /// Takes a radio, the pauses, and the limit for each
+    /// [`recover`](Self::recover).
     #[must_use]
     pub fn new(
         radio: Radio<T>,
@@ -148,46 +130,42 @@ impl<T: Transport> RadioLinkRecovery<T> {
         }
     }
 
-    /// Returns the inclusive reconnect-attempt limit for each healing run.
+    /// Returns how often one [`recover`](Self::recover) tries to connect.
     #[must_use]
     pub const fn attempt_limit(&self) -> ReconnectAttemptLimit {
         self.attempt_limit
     }
 
-    /// Subscribe to link-recovery events.
+    /// Returns a receiver of the events from now on.
+    ///
+    /// It holds 16 events. If more come before you read them, the oldest are lost.
     #[must_use]
     pub fn events(&self) -> tokio::sync::broadcast::Receiver<LinkEvent> {
         self.events_tx.subscribe()
     }
 
-    /// The owned radio: the one and only command path.
+    /// Returns the radio, to send commands.
     pub const fn radio(&mut self) -> &mut Radio<T> {
         &mut self.radio
     }
 
-    /// Give the radio back, dropping the recovery wrapper.
+    /// Returns the radio alone.
     #[must_use]
     pub fn into_inner(self) -> Radio<T> {
         self.radio
     }
 
-    /// Drive reconnect attempts until the link is restored or the
-    /// attempt budget is spent.
+    /// Connects to the radio again if the connection is lost.
     ///
-    /// A no-op until a link failure is observed. Emits [`LinkEvent::Lost`]
-    /// once, then per attempt a [`LinkEvent::Reconnecting`] followed by
-    /// the backoff sleep and a [`Radio::reconnect`]. Success resets the
-    /// policy and emits [`LinkEvent::Restored`]; exhausting the budget
-    /// emits [`LinkEvent::GaveUp`] and returns the last error.
-    ///
-    /// Event attempt numbers are exact, 1-based counts that restart for each
-    /// call and never exceed [`Self::attempt_limit`]. The nonzero limit also
-    /// guarantees the loop returns on the final failed `u32` attempt before
-    /// another increment could overflow.
+    /// It is lost if [`Radio::link_state`] is [`LinkState::Down`]; otherwise this
+    /// does nothing. Each attempt, also the first, is a pause and then a
+    /// [`Radio::reconnect`]. The pause is the [next
+    /// one](ReconnectPolicy::next_delay) of the policy. It begins again with the
+    /// first one after a success, but not after a failure.
     ///
     /// # Errors
     ///
-    /// The final reconnect error when every allowed attempt failed.
+    /// Returns the error of the last attempt that the limit allows.
     pub async fn recover(&mut self) -> Result<(), Error> {
         if *self.radio.link_state().borrow() != LinkState::Down {
             return Ok(());
@@ -225,7 +203,7 @@ impl<T: Transport> RadioLinkRecovery<T> {
     }
 
     fn emit(&self, event: LinkEvent) {
-        // No subscribers is fine; events are advisory.
+        // An error only says that nobody listens.
         let _ = self.events_tx.send(event);
     }
 }

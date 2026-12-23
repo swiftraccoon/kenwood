@@ -1,7 +1,4 @@
-//! D-STAR (Digital Smart Technologies for Amateur Radio) commands: DS and GW.
-//!
-//! Provides parsing of responses for the D-STAR-related CAT protocol
-//! commands. Serialization is handled inline by the main dispatcher.
+//! Answers to the D-STAR commands `DS` and `GW`.
 
 use crate::error::ProtocolError;
 use crate::types::radio_params::{DstarSlot, DvGatewayMode};
@@ -9,9 +6,7 @@ use crate::types::radio_params::{DstarSlot, DvGatewayMode};
 use super::Response;
 use super::fields::decimal_u8;
 
-/// Parse a D-STAR command response from mnemonic and payload.
-///
-/// Returns `None` if the mnemonic is not a D-STAR command.
+/// Reads an answer to one of these commands, `None` for any other.
 pub(crate) fn parse_dstar(
     mnemonic: &str,
     payload: &str,

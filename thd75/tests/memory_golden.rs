@@ -25,6 +25,7 @@ use kenwood_thd75::memory::dstar::{
     DstarRepeaterLabelError,
 };
 use kenwood_thd75::memory::{MemoryImage, SettingsAccess};
+use kenwood_thd75::protocol::programming::{BT_START, DSTAR_CALLSIGN_START, PAGE_SIZE};
 // `ChannelMode` is the shared 0..8 operating-mode domain. MCP/SD-card records
 // pack it into byte 0x09, while FO/ME carries the same value as a text field.
 use kenwood_thd75::types::settings::{
@@ -40,16 +41,19 @@ use kenwood_thd75::types::{
 };
 
 // Deps visible to this compilation unit but unused here.
-use aprs as _;
-use aprs_is as _;
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -82,32 +86,32 @@ fn assert_valid_stored_tone_nibble(channel: &StoredChannel, context: &str) -> Te
     Ok(())
 }
 
-/// The retained radio image disproves the old claim that `0x4D000` is a
-/// 100-byte GPS waypoint index. It starts with paired-device records: two
-/// recognizable Bluetooth device names separated by binary metadata. Under
-/// the former `0xFF`-means-unused heuristic, these bytes would falsely expose
-/// all 100 positions as waypoints.
+/// The paired Bluetooth devices begin on the page `BT_START`, behind the D-STAR
+/// lists. Each has 28 bytes, with its name from byte 8.
 #[test]
-fn offset_4d000_is_paired_device_data_not_a_waypoint_index() -> TestResult {
+fn paired_devices_begin_where_the_dstar_lists_end() -> TestResult {
     let image = load_dump()?;
-    let alleged_index = image
-        .as_raw()
-        .get(0x4_D000..0x4_D064)
-        .ok_or("fixture is missing the 0x4D000 paired-device region")?;
-
-    assert_eq!(
-        alleged_index.get(8..20),
-        Some(b"MacBook Pro\0".as_slice()),
-        "first record contains a Bluetooth device name"
-    );
-    assert_eq!(
-        alleged_index.get(0x24..0x2E),
-        Some(b"B.B. Link\0".as_slice()),
-        "second record contains another Bluetooth device name"
+    let start = usize::from(BT_START) * PAGE_SIZE;
+    let devices = image.as_raw().get(start..).ok_or("no paired devices")?;
+    assert!(
+        devices
+            .get(8..)
+            .is_some_and(|name| name.starts_with(b"MacBook Pro\0")),
+        "name of the first device"
     );
     assert!(
-        alleged_index.iter().all(|&byte| byte != 0xFF),
-        "the disproven index heuristic would misreport 100 occupied waypoint slots"
+        devices
+            .get(28 + 8..)
+            .is_some_and(|name| name.starts_with(b"B.B. Link\0")),
+        "name of the second device"
+    );
+
+    let dstar = image.dstar();
+    let lists = dstar.repeater_callsign_region()?;
+    assert_eq!(
+        usize::from(DSTAR_CALLSIGN_START) * PAGE_SIZE + lists.as_bytes().len(),
+        start,
+        "the D-STAR lists hold none of the devices"
     );
     Ok(())
 }

@@ -1,24 +1,59 @@
-//! Validated value types for TH-D75 commands, memory records, and settings.
+//! The values of the radio: frequencies, channels, modes and menu settings.
 //!
-//! Scalar types reject values outside their established wire or menu domains
-//! at construction time. Composite record types use those scalars for known
-//! fields and preserve unidentified storage bits that have no established
-//! semantic interpretation. Broader operating constraints that
-//! depend on radio state remain explicit fallible operations rather than
-//! being hidden by lossy normalization.
+//! | For | Module |
+//! |-----|--------|
+//! | Band, frequency, mode, step, power | [`band`], [`frequency`], [`mode`] |
+//! | Memory channels, their names and groups | [`channel`], [`channel_display_name`] |
+//! | Tones, repeater, scan | [`tone`], [`repeater`], [`scan`] |
+//! | Squelch, volume, filter, VOX, battery, TNC and other values of CAT commands | [`radio_params`] |
+//! | Menus for display, sound, keys, units and interfaces | [`settings`] |
+//! | Clock and identity of the radio | [`system`], [`identity`] |
+//! | APRS | [`aprs`], [`aprs_icon`] |
+//! | D-STAR | [`dstar`] |
+//! | GPS receiver, saved positions, track log | [`gps`] |
+//! | CW, DTMF, `EchoLink`, broadcast FM | [`cw`], [`dtmf`], [`echolink`], [`fm`] |
+//! | Voice messages, weather alert, remote control | [`voice`], [`weather`], [`wireless`] |
+//! | What Bluetooth offers | [`bluetooth`] |
 //!
-//! Retained values without a proven user-facing meaning use `Unidentified`
-//! in their semantic name. When byte position is the only established fact,
-//! the identifier states that exact byte and bit range instead (for example,
-//! `ChannelByte0eBits3To2`). These forms preserve wire data without assigning
-//! an unestablished meaning.
+//! # How the types work
 //!
-//! Menu numbers referenced throughout this module correspond to the
-//! TH-D75 menu system as documented in User Manual Chapter 6 (Menu Mode).
-//! The full menu table covers Menu No. 100-999 across categories:
-//! TX/RX, Memory, Audio File, GPS, APRS, Digital (D-STAR), FM
-//! Broadcasting, SD Card, and Configuration.
+//! - A type holds only values that the radio takes. `new` and `TryFrom` check
+//!   the input and return a [`ValidationError`](crate::error::ValidationError)
+//!   that names the setting, the value and the allowed range.
+//! - Most settings have a *stored number*, the one in the memory of the radio.
+//!   `TryFrom<u8>` makes a value from it, `u8::from` or `as_raw` returns it.
+//!   CAT commands use the same number unless the type says otherwise.
+//! - `ALL` lists the choices in the order of their stored numbers and `COUNT`
+//!   is how many there are. `MIN` and `MAX` are the limits of a range.
+//! - `Display` writes a choice as the menu shows it. Types that a user types in
+//!   also have `FromStr`.
+//! - `factory_default` is the setting of a new radio. `Default` is an empty,
+//!   neutral or switched-off value and says nothing about the radio.
+//! - `Stored` in a name means: as in the memory of the radio. `Cat` means: as
+//!   in a CAT command. `Unidentified` and names such as `ChannelByte0eBits3To2`
+//!   hold bits of unknown meaning, so that a record keeps them when it is
+//!   written back.
+//!
+//! Menu numbers are those of the radio, 100 to 999.
 
+pub use aprs::{
+    AltnetAddress, AprsCallsign, AprsLock, AprsNetwork, AprsNetworkType, AprsSettings,
+    AutoReplyCallsignPrefix, AutoReplyDelay, AutoReplySettings, AutoReplyTarget, BeaconControl,
+    BeaconInterval, BulletinGroupCode, BulletinGroupCodes, DcdSense, DigipeaterFunction,
+    DisplayArea, FloodAlias, InterruptTime, MessageGroupCode, MessageGroupCodes, NavitraGroupCode,
+    NavitraGroupMode, NavitraMessage, NavitraMessageSlot, NavitraSettings, NewNPacketPath,
+    NotificationSettings, Others1PacketPath, Others2PacketPath, Others3PacketPath, PacketFilter,
+    PacketFilterDistance, PacketFilterFlags, PacketFilterPositionLimit, PacketPath,
+    PacketPathAbbreviation, PacketPathHops, PositionAmbiguity, PositionComment, QsyDistance,
+    QsyLimitDistance, QsySettings, RegionPacketPath, RelayPacketPath, ReplyMessage, RxBeep,
+    StatusTextSlot, StoredAprsMessage, StoredDigipeaterSettings, StoredFastRateSeconds,
+    StoredHighSpeed, StoredLowSpeed, StoredSlowRateMinutes, StoredSmartBeaconingSettings,
+    StoredStatusText, StoredTurnAngleDegrees, StoredTurnSlope, StoredTurnTimeSeconds, TncDataBand,
+    TraceAlias, TxDelay, UiCheckSeconds, UiDigiAlias, UiFloodSubstitution, UserPhrase,
+    VoiceAlertMode, VoiceAlertSettings, WaypointFormat, WaypointNameLength, WaypointOutput,
+    WaypointSettings,
+};
+pub use aprs_icon::{AprsIcon, AprsSymbolCode, AprsSymbolTable};
 pub use band::Band;
 pub use channel::{
     CatChannelRecord, CatMemoryChannelRecord, ChannelByte0eBits3To2, ChannelCodeUnidentifiedBits,
@@ -27,13 +62,27 @@ pub use channel::{
     StoredChannelFlag, StoredChannelSlot,
 };
 pub use channel_display_name::{ChannelDisplayName, RegularChannel};
-pub use dstar::DstarCallsignEntry;
+pub use cw::{CwDelay, CwPitch, CwSettings};
+pub use dstar::{
+    DigitalSquelch, DigitalSquelchCode, DigitalSquelchType, DstarCallsign, DstarCallsignEntry,
+    DstarGpsAutoTxInterval, DstarGpsDataTxSentence, DstarGpsDataTxSentences,
+    DstarGpsDataTxSettings, DstarMemo, DstarMessage, EmrVolume,
+};
+pub use dtmf::{
+    DtmfDigits, DtmfMemory, DtmfName, DtmfPause, DtmfSettings, DtmfSlot, is_valid_dtmf,
+};
+pub use echolink::{EchoLinkCode, EchoLinkMemory, EchoLinkName, EchoLinkSlot};
+pub use fm::{FM_RADIO_CHANNEL_COUNT, FM_RADIO_MAX, FM_RADIO_MIN, FmRadioChannel, FmRadioMode};
 pub use frequency::Frequency;
+pub use gps::{
+    CoordinateFormat, GpsBatterySaver, GpsSettings, GridSquareFormat, MyPosition, NmeaSentence,
+    NmeaSentences, PositionAltitudeMeters, PositionName, TrackDistanceHundredths,
+    TrackIntervalSeconds, TrackLogSettings, TrackRecordMethod,
+};
 pub use identity::{
     FirmwareIdentity, HardwareVariant, ModelCode, RadioModel, RadioRegion, RadioType,
     SerialInformation, SerialNumber,
 };
-pub use kiss::{KissDuplex, KissParams, KissPersistence, KissSlotTime, KissTxDelay, KissTxTail};
 pub use mode::{ChannelMode, OperatingMode, PowerLevel, ShiftDirection, StepSize};
 pub use radio_params::{
     AfGainLevel, AntennaInput, BandMode, BatteryLevel, BeaconMode, DstarSlot, DvGatewayMode,
@@ -41,50 +90,8 @@ pub use radio_params::{
     MemoryReadTarget, MyPositionSelection, PacketDataRate, ReadLen, SMeterReading, SquelchLevel,
     TncControlMode, TncMode, TncState, TuningMode, UsbAudioOutput, VoxDelay, VoxGain,
 };
-pub use tone::{CTCSS_FREQUENCIES, CtcssCode, DCS_CODES, DcsCode, ToneCode, ToneMode};
-
-// APRS subsystem re-exports.
-pub use aprs::{
-    AltnetAddress, AprsCallsign, AprsIcon, AprsLock, AprsNetwork, AprsNetworkType, AprsSettings,
-    AprsSymbolCode, AprsSymbolTable, AutoReplyCallsignPrefix, AutoReplyDelay, AutoReplySettings,
-    AutoReplyTarget, BeaconControl, BeaconInterval, BulletinGroupCode, BulletinGroupCodes,
-    DcdSense, DigipeaterFunction, DisplayArea, FloodAlias, InterruptTime, MessageGroupCode,
-    MessageGroupCodes, NavitraGroupCode, NavitraGroupMode, NavitraMessage, NavitraMessageSlot,
-    NavitraSettings, NewNPacketPath, NotificationSettings, Others1PacketPath, Others2PacketPath,
-    Others3PacketPath, PacketFilter, PacketFilterDistance, PacketFilterFlags,
-    PacketFilterPositionLimit, PacketPath, PacketPathAbbreviation, PacketPathHops,
-    PositionAmbiguity, PositionComment, QsyDistance, QsyLimitDistance, QsySettings,
-    RegionPacketPath, RelayPacketPath, ReplyMessage, RxBeep, StatusTextSlot, StoredAprsMessage,
-    StoredDigipeaterSettings, StoredFastRateSeconds, StoredHighSpeed, StoredLowSpeed,
-    StoredSlowRateMinutes, StoredSmartBeaconingSettings, StoredStatusText, StoredTurnAngleDegrees,
-    StoredTurnSlope, StoredTurnTimeSeconds, TncDataBand, TraceAlias, TxDelay, UiCheckSeconds,
-    UiDigiAlias, UiFloodSubstitution, UserPhrase, VoiceAlertMode, VoiceAlertSettings,
-    WaypointFormat, WaypointNameLength, WaypointOutput, WaypointSettings,
-};
-
-// D-STAR subsystem re-exports.
-pub use dstar::{
-    CallsignEntry, CallsignEntryError, CallsignListMemo, CallsignListName, CallsignListTextError,
-    DestinationSelect, DigitalSquelch, DigitalSquelchCode, DigitalSquelchType, DstarCallsign,
-    DstarGpsAutoTxInterval, DstarGpsDataTxSentence, DstarGpsDataTxSentences,
-    DstarGpsDataTxSettings, DstarMessage, DstarMessageError, DstarSuffix, DvDrMode, EmrVolume,
-    Module, QsoDirection, ReflectorCallsign, ReflectorCommand, RouteSelect,
-};
-
-// GPS subsystem re-exports.
-pub use gps::{
-    CoordinateFormat, GpsBatterySaver, GpsSettings, GridSquareFormat, MyPosition, NmeaSentence,
-    NmeaSentences, PositionAltitudeMeters, PositionName, TrackDistanceHundredths,
-    TrackIntervalSeconds, TrackLogSettings, TrackRecordMethod,
-};
-
-// FM broadcast radio re-exports.
-pub use fm::{FM_RADIO_CHANNEL_COUNT, FM_RADIO_MAX, FM_RADIO_MIN, FmRadioChannel, FmRadioMode};
-
-// Scan re-exports.
+pub use repeater::{RepeaterSettings, ToneBurstHold};
 pub use scan::{ScanResumeMethod, ScanType, VisualRange, VisualScanRange};
-
-// Settings re-exports.
 pub use settings::{
     AltitudeRainUnit, AmHighCut, AudioBalance, AudioSettings, AutoMuteReturnDelay, AutoPowerOff,
     BackgroundColor, BacklightControl, BacklightTimer, BatterySaverInterval, BeatShift,
@@ -97,31 +104,13 @@ pub use settings::{
     UsbFunction, VoiceAnnounceMode, VoiceGuideSpeed,
 };
 pub use system::{RADIO_CLOCK_UNAVAILABLE_WIRE, RadioClock, RadioDateTime};
-
-// CW (Morse code) re-exports.
-pub use cw::{CwDelay, CwPitch, CwSettings};
-
-// DTMF re-exports.
-pub use dtmf::{
-    DtmfDigits, DtmfMemory, DtmfName, DtmfPause, DtmfSettings, DtmfSlot, is_valid_dtmf,
-};
-
-// EchoLink re-exports.
-pub use echolink::{EchoLinkCode, EchoLinkMemory, EchoLinkName, EchoLinkSlot};
-
-// FM repeater re-exports.
-pub use repeater::{RepeaterSettings, ToneBurstHold};
-
-// Voice message re-exports.
+pub use tone::{CtcssCode, DcsCode, ToneCode, ToneMode};
 pub use voice::{RepeatInterval, VoiceChannel, VoiceMessage, VoiceMessageName};
-
-// Weather alert re-exports (TH-D75A only).
 pub use weather::{WeatherAutoScan, WeatherSettings};
-
-// Wireless remote control re-exports.
 pub use wireless::RemoteControlCode;
 
 pub mod aprs;
+pub mod aprs_icon;
 pub mod band;
 pub mod bluetooth;
 pub mod channel;
@@ -134,7 +123,6 @@ pub mod fm;
 pub mod frequency;
 pub mod gps;
 pub mod identity;
-pub mod kiss;
 pub mod mode;
 pub mod radio_params;
 pub mod repeater;

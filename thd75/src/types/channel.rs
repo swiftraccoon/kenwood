@@ -1,63 +1,85 @@
-//! Channel URCALL and memory types for the TH-D75 transceiver.
+//! Memory channels: addresses, groups, and the records of commands and memory.
 //!
-//! This module contains three exact channel representations:
+//! | Type | Is |
+//! |------|----|
+//! | [`MemoryChannelAddress`] | the address of a channel in the commands `ME` and `MR` |
+//! | [`MemoryGroup`] | one of the 30 groups of channels |
+//! | [`CatChannelRecord`] | the settings of a VFO or a channel, as `FO` and `ME` answer them |
+//! | [`CatMemoryChannelRecord`] | the whole answer of `ME`: a memory channel |
+//! | [`StoredChannel`] | the settings of a channel in the memory and in a `.d75` file |
+//! | [`StoredChannelFlag`] | whether that channel is used, its group and its scan lockout |
 //!
-//! - [`CatChannelRecord`]: the 20 shared textual fields returned by `FO` and
-//!   `ME`.
-//! - [`CatMemoryChannelRecord`]: an `ME` record plus its split and scan-lockout
-//!   fields.
-//! - [`StoredChannel`]: the 40-byte stored memory format (MCP/SD card), used
-//!   by the memory and SD card modules for binary image parsing.
+//! # The channels of the radio
 //!
-//! CAT records are comma-separated text and never have a binary form. Stored
-//! records use semantic types for established fields and exact typed storage
-//! for bits whose meanings have not yet been established.
+//! | Address | Channels |
+//! |---------|----------|
+//! | `000`-`999` | 1000 regular channels |
+//! | `L00`-`L49`, `U00`-`U49` | lower and upper limits of 50 program scans |
+//! | `Pri` | the priority channel |
+//! | `A01`-`A10` | weather channels (TH-D75A only) |
+//! | `T01`-`T30` | a regional bank of unknown use |
 //!
-//! # Memory architecture (per User Manual Chapter 8)
+//! There is also a call channel for each band and mode.
 //!
-//! A total of 1101 memory channels are available:
+//! - A channel has a repeater offset or, as an *odd split*, its own transmit
+//!   frequency. The display marks an odd split with `+-`.
+//! - Menu 202 chooses which channels the knob recalls: all, or those of the
+//!   present frequency range (`Current Band`). Memory scan and group link scan
+//!   follow it.
+//! - `[F]`, `[VFO]` copies a channel into the VFO. With reverse on, the
+//!   transmit frequency of an odd split becomes the VFO frequency.
 //!
-//! - **0-999**: standard memory channels (simplex, repeater, or odd-split)
-//! - **L0/U0 through L49/U49**: 100 program scan edge memories (50 pairs)
-//! - **Pri**: 1 priority scan memory channel
-//! - **A1-A10**: weather channels (TH-D75A only)
-//! - **C**: call channels (one per band/mode combination)
+//! # Layout of a stored channel
 //!
-//! Each channel can store: RX frequency, TX frequency (odd-split),
-//! step size, offset direction, tone/CTCSS/DCS/cross-tone settings,
-//! shift, reverse, lockout, demodulation mode, fine mode, memory name
-//! (up to 16 characters), and D-STAR digital squelch/callsign data.
+//! A [`StoredChannel`] has 40 bytes. Numbers are little-endian, callsigns are
+//! filled up with zero bytes.
 //!
-//! Memory channels can be used as simplex/repeater (one frequency +
-//! optional offset) or odd-split (separate TX/RX frequencies for
-//! non-standard repeater offsets). Odd-split channels show "+-" on
-//! the display.
+//! | Byte | Bits | Holds |
+//! |------|------|-------|
+//! | `0x00`-`0x03` | | receive frequency in Hz |
+//! | `0x04`-`0x07` | | repeater offset or transmit frequency in Hz |
+//! | `0x08` | 7:4 | receive step |
+//! | | 3:0 | transmit step |
+//! | `0x09` | 7:4 | mode |
+//! | | 3 | set for NFM only |
+//! | | 2 | fine tuning on |
+//! | | 1:0 | fine step |
+//! | `0x0A` | 7:4 | tone mode: 8 tone, 4 CTCSS, 2 DCS, 1 cross tone, 0 off |
+//! | | 3 | reverse |
+//! | | 2 | odd split |
+//! | | 1:0 | shift direction |
+//! | `0x0B` | | tone |
+//! | `0x0C` | 7:6 | unknown |
+//! | | 5:0 | CTCSS tone |
+//! | `0x0D` | 7 | unknown |
+//! | | 6:0 | DCS code |
+//! | `0x0E` | 7:6 | unknown |
+//! | | 5:4 | cross-tone type |
+//! | | 3:2 | unknown |
+//! | | 1:0 | type of digital squelch |
+//! | `0x0F`-`0x16` | | URCALL |
+//! | `0x17`-`0x1E` | | RPT1 |
+//! | `0x1F`-`0x26` | | RPT2 |
+//! | `0x27` | 7 | unknown |
+//! | | 6:0 | code of the digital squelch |
 //!
-//! # Memory groups (per Operating Tips §5.11, User Manual Chapter 8)
+//! A [`StoredChannelFlag`] has 4 bytes:
 //!
-//! The TH-D75 supports 30 memory groups (GRP-0 through GRP-29). By
-//! default, channels 0-99 belong to GRP-0, 100-199 to GRP-1, and so on
-//! up to 900-999 in GRP-9. Groups 10-29 are empty by default. Each group
-//! can be given a name of up to 16 characters via Menu No. 201.
-//! Groups without any registered channels are skipped during group
-//! switching.
+//! | Byte | Bits | Holds |
+//! |------|------|-------|
+//! | `0` | 7:0 | `0xFF` if the channel is empty |
+//! | | 2:0 | frequency range: 0 VHF, 1 220 MHz, 2 UHF, 5 50 MHz |
+//! | `1` | 0 | scan lockout |
+//! | `2` | 7:0 | group |
+//! | `3` | 7:0 | `0xFF` |
 //!
-//! # Memory recall (per User Manual Chapter 8)
-//!
-//! Menu No. 202 controls the recall method:
-//! - `All Bands`: recall all programmed memory channels.
-//! - `Current Band`: recall only channels with frequencies in the
-//!   current frequency band. This also affects memory scan and group
-//!   link scan.
-//!
-//! # Memory shift (per User Manual Chapter 8)
-//!
-//! Memory channel or call channel contents can be copied to VFO via
-//! `[F]`, `[VFO]`. The entire contents (frequency, mode, tone, etc.)
-//! are transferred. To copy the TX frequency from an odd-split channel,
-//! turn on Reverse first.
+//! A record that is read, changed and written back keeps its unknown bits.
 
 use std::fmt;
+use std::num::ParseIntError;
+use std::str::FromStr;
+
+use checked_newtype::{checked_integer_traits, forward_formats};
 
 use crate::error::{ProtocolError, ValidationError};
 use crate::types::RegularChannel;
@@ -66,25 +88,30 @@ use crate::types::frequency::Frequency;
 use crate::types::mode::{ChannelMode, ShiftDirection, StepSize};
 use crate::types::tone::{CtcssCode, DcsCode, ToneCode, ToneMode};
 
-/// A memory group in the inclusive range 0-29.
+/// One of the 30 groups of memory channels, 0 to 29.
+///
+/// In a new radio, channels 0-99 belong to group 0, 100-199 to group 1, and so
+/// on to group 9; groups 10-29 are empty, and the radio skips empty groups.
+/// Menu 201 gives a group a name of up to 16 characters, Menu 203 links groups
+/// for the group link scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MemoryGroup(u8);
 
 impl MemoryGroup {
-    /// Lowest memory-group index.
+    /// First group.
     pub const MIN: u8 = 0;
 
-    /// Highest memory-group index.
+    /// Last group.
     pub const MAX: u8 = 29;
 
-    /// Number of memory groups.
+    /// Number of groups.
     pub const COUNT: usize = 30;
 
-    /// Construct a memory-group index.
+    /// Checks a group number.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::MemoryGroupOutOfRange`] above group 29.
+    /// [`ValidationError::MemoryGroupOutOfRange`] above 29.
     pub const fn new(group: u8) -> Result<Self, ValidationError> {
         if group <= Self::MAX {
             Ok(Self(group))
@@ -93,29 +120,40 @@ impl MemoryGroup {
         }
     }
 
-    /// Return the zero-based group index.
+    /// The group number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 
-    /// Iterate over every memory group in numeric order.
+    /// All groups, 0 to 29.
     pub fn all() -> impl ExactSizeIterator<Item = Self> + DoubleEndedIterator {
         (Self::MIN..=Self::MAX).map(Self)
     }
 }
 
-impl TryFrom<u8> for MemoryGroup {
-    type Error = ValidationError;
+checked_integer_traits!(MemoryGroup, u8, as_raw, ValidationError);
+forward_formats!(MemoryGroup, as_raw: Display);
 
-    fn try_from(group: u8) -> Result<Self, Self::Error> {
+impl FromStr for MemoryGroup {
+    type Err = ValidationError;
+
+    /// Reads a decimal group number.
+    ///
+    /// # Errors
+    ///
+    /// [`ValidationError::InvalidTextValue`] for text that is no number,
+    /// [`ValidationError::MemoryGroupOutOfRange`] above 29.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let group =
+            text.parse()
+                .map_err(|error: ParseIntError| ValidationError::InvalidTextValue {
+                    name: "memory group",
+                    value: text.to_owned(),
+                    detail: "must be a number from 0 to 29",
+                    reason: error.to_string(),
+                })?;
         Self::new(group)
-    }
-}
-
-impl From<MemoryGroup> for u8 {
-    fn from(group: MemoryGroup) -> Self {
-        group.as_raw()
     }
 }
 
@@ -125,32 +163,26 @@ impl From<MemoryGroup> for usize {
     }
 }
 
-impl fmt::Display for MemoryGroup {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, formatter)
-    }
-}
-
-/// Band marker stored in a populated memory channel's flag record.
+/// The frequency range of a channel, as its [`StoredChannelFlag`] names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemoryChannelBand {
-    /// VHF channel band code (`0x00`).
+    /// VHF. Stored number 0.
     Vhf,
-    /// 220 MHz channel band code (`0x01`).
+    /// 220 MHz. Stored number 1.
     Band220,
-    /// UHF channel band code (`0x02`).
+    /// UHF. Stored number 2.
     Uhf,
-    /// 50 MHz channel band code (`0x05`).
+    /// 50 MHz. Stored number 5.
     Band50MHz,
 }
 
 impl MemoryChannelBand {
-    /// Decode the three-bit band code stored at the bottom of flag byte zero.
+    /// The range for a stored number.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::MemoryChannelBandOutOfRange`] for a code
-    /// that has not been verified in a physical TH-D75 memory image.
+    /// [`ValidationError::MemoryChannelBandOutOfRange`] for any number but 0, 1, 2
+    /// and 5.
     pub const fn from_wire_code(marker: u8) -> Result<Self, ValidationError> {
         match marker {
             0x00 => Ok(Self::Vhf),
@@ -161,7 +193,7 @@ impl MemoryChannelBand {
         }
     }
 
-    /// Return the three-bit code used by the radio's memory-channel flag.
+    /// The stored number.
     #[must_use]
     pub const fn to_wire_code(self) -> u8 {
         match self {
@@ -187,13 +219,10 @@ impl From<MemoryChannelBand> for u8 {
     }
 }
 
-/// Lossless four-byte flag record for a regular memory channel.
+/// Whether a memory channel is used and, if so, its frequency range, its group
+/// and its scan lockout.
 ///
-/// Physical radio images prove that byte zero is not a standalone band
-/// value: channel 1 in the validation fixture stores `0x08` while remaining
-/// a VHF memory. Only its low three bits are decoded as the band code. Every
-/// other bit is retained verbatim so reading and writing a channel cannot
-/// erase fields whose meaning has not yet been established.
+/// The [module](self) has the layout of its 4 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StoredChannelFlag {
     wire: [u8; Self::WIRE_SIZE],
@@ -211,18 +240,17 @@ enum StoredChannelFlagState {
 }
 
 impl StoredChannelFlag {
-    /// Width of a memory-channel flag record.
+    /// Bytes of a flag in the memory.
     pub const WIRE_SIZE: usize = 4;
 
     const BAND_CODE_MASK: u8 = 0x07;
     const SCAN_LOCKOUT_MASK: u8 = 0x01;
     const EMPTY_MARKER: u8 = 0xFF;
 
-    /// Construct the canonical empty-channel flag with group byte zero.
+    /// The flag of an empty channel, with group 0.
     ///
-    /// Use [`Self::empty_for_regular_channel`] when clearing a regular slot;
-    /// physical radio images retain the channel's default group byte even
-    /// while byte zero marks the slot empty.
+    /// [`Self::empty_for_regular_channel`] is the one for a regular channel, where
+    /// the group byte stays set.
     #[must_use]
     pub const fn empty() -> Self {
         Self {
@@ -231,7 +259,8 @@ impl StoredChannelFlag {
         }
     }
 
-    /// Construct the observed empty flag for a regular channel.
+    /// The flag of an empty regular channel. It holds the group that the channel
+    /// has in a new radio: group 0 for channels 0-99 to group 9 for 900-999.
     #[must_use]
     pub const fn empty_for_regular_channel(channel: RegularChannel) -> Self {
         let [default_group, _] = (channel.as_raw() / 100).to_le_bytes();
@@ -241,7 +270,7 @@ impl StoredChannelFlag {
         }
     }
 
-    /// Construct a canonical programmed-channel flag.
+    /// The flag of a channel that is used.
     #[must_use]
     pub const fn programmed(
         band: MemoryChannelBand,
@@ -267,18 +296,14 @@ impl StoredChannelFlag {
         }
     }
 
-    /// Decode and retain an exact flag record from a radio image.
-    ///
-    /// Empty records are retained without interpreting their other bytes.
-    /// Programmed records validate the proven band code and memory-group
-    /// fields while keeping all unknown bits intact.
+    /// Reads a flag from its 4 bytes. The other bytes of an empty channel are kept,
+    /// not checked.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::MemoryChannelBandOutOfRange`] for an
-    /// unverified programmed-channel band code, or
-    /// [`ValidationError::MemoryGroupOutOfRange`] for a programmed channel
-    /// whose group is outside 0-29.
+    /// If the channel is used: [`ValidationError::MemoryChannelBandOutOfRange`] for
+    /// an unknown frequency range, [`ValidationError::MemoryGroupOutOfRange`] for a
+    /// group above 29.
     pub fn try_from_wire(wire: [u8; Self::WIRE_SIZE]) -> Result<Self, ValidationError> {
         let state = if wire[0] == Self::EMPTY_MARKER {
             StoredChannelFlagState::Empty
@@ -292,19 +317,19 @@ impl StoredChannelFlag {
         Ok(Self { wire, state })
     }
 
-    /// Return whether the memory slot is empty.
+    /// Whether the channel is empty.
     #[must_use]
     pub const fn is_empty(self) -> bool {
         matches!(self.state, StoredChannelFlagState::Empty)
     }
 
-    /// Return whether the memory slot is programmed.
+    /// Whether the channel is used.
     #[must_use]
     pub const fn is_programmed(self) -> bool {
         !self.is_empty()
     }
 
-    /// Return the stored band for a programmed slot.
+    /// The frequency range, `None` for an empty channel.
     #[must_use]
     pub const fn band(self) -> Option<MemoryChannelBand> {
         match self.state {
@@ -313,7 +338,7 @@ impl StoredChannelFlag {
         }
     }
 
-    /// Return the group assigned to a programmed slot.
+    /// The group, `None` for an empty channel.
     #[must_use]
     pub const fn group(self) -> Option<MemoryGroup> {
         match self.state {
@@ -322,7 +347,7 @@ impl StoredChannelFlag {
         }
     }
 
-    /// Return whether a programmed slot is locked out of normal scans.
+    /// Whether scans skip the channel, `None` for an empty channel.
     #[must_use]
     pub const fn scan_lockout(self) -> Option<bool> {
         match self.state {
@@ -331,7 +356,7 @@ impl StoredChannelFlag {
         }
     }
 
-    /// Carry the unassigned bits of a programmed flag through a typed edit.
+    /// This flag with the unknown bits of `original`.
     pub(crate) const fn preserving_opaque_bits(mut self, original: Self) -> Self {
         self.wire[0] =
             (self.wire[0] & Self::BAND_CODE_MASK) | (original.wire[0] & !Self::BAND_CODE_MASK);
@@ -341,7 +366,7 @@ impl StoredChannelFlag {
         self
     }
 
-    /// Return the exact bytes read from, or to be written to, the radio.
+    /// The 4 bytes of the flag, with the unknown bits as they were read.
     #[must_use]
     pub const fn to_wire_bytes(self) -> [u8; Self::WIRE_SIZE] {
         self.wire
@@ -362,13 +387,8 @@ impl TryFrom<&[u8]> for StoredChannelFlag {
     }
 }
 
-/// Exact three-character address accepted by ME reads and MR recalls.
-///
-/// A memory address is not always a decimal channel number. Firmware accepts
-/// program-scan edges (`L00`-`L49` and `U00`-`U49`) and regional banks
-/// (`T01`-`T30` and `A01`-`A10`) in addition to ordinary channels `000`-`999`.
-/// The `Pri` label is deliberately absent: firmware emits it from an MR read,
-/// but its shared input parser does not accept it as an ME or MR address.
+/// The kinds of addresses that `ME` and `MR` accept. `Pri` is not among them:
+/// the radio answers it, but does not take it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum MemoryChannelAddressValue {
     Channel(RegularChannel),
@@ -378,26 +398,37 @@ enum MemoryChannelAddressValue {
     RegionalA(u8),
 }
 
-/// Validated address of a readable or recallable memory channel.
+/// The address of a memory channel in the commands `ME` (read) and `MR`
+/// (recall).
 ///
-/// The representation is private so out-of-range forms such as `L50` or
-/// `T00`, and the output-only `Pri` label cannot reach the infallible CAT
-/// serializer.
+/// Its text has three characters, such as `007` or `L00`; the [module](self)
+/// lists all of them.
+///
+/// ```
+/// use kenwood_thd75::types::{MemoryChannelAddress, RegularChannel};
+///
+/// let channel = MemoryChannelAddress::from(RegularChannel::new(7)?);
+/// assert_eq!(channel.to_string(), "007");
+///
+/// let limit = MemoryChannelAddress::try_from("L00")?;
+/// assert_eq!(limit, MemoryChannelAddress::program_lower(0)?);
+/// # Ok::<(), kenwood_thd75::error::ValidationError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MemoryChannelAddress(MemoryChannelAddressValue);
 
 impl MemoryChannelAddress {
-    /// Construct an ordinary memory-channel address.
+    /// A regular channel, `000` to `999`.
     #[must_use]
     pub const fn regular(channel: RegularChannel) -> Self {
         Self(MemoryChannelAddressValue::Channel(channel))
     }
 
-    /// Construct a lower program-scan edge (`L00`-`L49`).
+    /// The lower limit of a program scan, `L00` to `L49`.
     ///
     /// # Errors
     ///
-    /// Returns a validation error above index 49.
+    /// [`ValidationError::SettingOutOfRange`] above 49.
     pub const fn program_lower(index: u8) -> Result<Self, ValidationError> {
         if index <= 49 {
             Ok(Self(MemoryChannelAddressValue::ProgramLower(index)))
@@ -410,11 +441,11 @@ impl MemoryChannelAddress {
         }
     }
 
-    /// Construct an upper program-scan edge (`U00`-`U49`).
+    /// The upper limit of a program scan, `U00` to `U49`.
     ///
     /// # Errors
     ///
-    /// Returns a validation error above index 49.
+    /// [`ValidationError::SettingOutOfRange`] above 49.
     pub const fn program_upper(index: u8) -> Result<Self, ValidationError> {
         if index <= 49 {
             Ok(Self(MemoryChannelAddressValue::ProgramUpper(index)))
@@ -427,11 +458,11 @@ impl MemoryChannelAddress {
         }
     }
 
-    /// Construct a regional `T` selector (`T01`-`T30`).
+    /// A channel of the bank `T01` to `T30`.
     ///
     /// # Errors
     ///
-    /// Returns a validation error outside 1-30.
+    /// [`ValidationError::SettingOutOfRange`] outside 1 to 30.
     pub const fn regional_t(index: u8) -> Result<Self, ValidationError> {
         if index >= 1 && index <= 30 {
             Ok(Self(MemoryChannelAddressValue::RegionalT(index)))
@@ -444,11 +475,11 @@ impl MemoryChannelAddress {
         }
     }
 
-    /// Construct a regional `A` selector (`A01`-`A10`).
+    /// A weather channel, `A01` to `A10`.
     ///
     /// # Errors
     ///
-    /// Returns a validation error outside 1-10.
+    /// [`ValidationError::SettingOutOfRange`] outside 1 to 10.
     pub const fn regional_a(index: u8) -> Result<Self, ValidationError> {
         if index >= 1 && index <= 10 {
             Ok(Self(MemoryChannelAddressValue::RegionalA(index)))
@@ -461,7 +492,7 @@ impl MemoryChannelAddress {
         }
     }
 
-    /// Return the ordinary numeric channel, if this is `000`-`999`.
+    /// The channel number, `None` if this is no regular channel.
     #[must_use]
     pub const fn regular_channel(self) -> Option<RegularChannel> {
         match self {
@@ -544,21 +575,17 @@ impl fmt::Display for MemoryChannelAddress {
     }
 }
 
-/// Selector reported by an MR current-channel read.
-///
-/// The radio can report its priority channel as `Pri` even though `Pri` is not
-/// accepted by the memory-address input parser. Keeping that output-only state
-/// separate prevents it from being fed back into an ME read or MR recall.
+/// The channel that a band has recalled, as `MR` answers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CurrentMemorySelector {
-    /// An address that can also be read or recalled.
+    /// A channel that `ME` and `MR` can also address.
     Address(MemoryChannelAddress),
-    /// The output-only priority-channel label (`Pri`).
+    /// The priority channel (`Pri`), which no command can address.
     Priority,
 }
 
 impl CurrentMemorySelector {
-    /// Return an address suitable for ME reads and MR recalls, if available.
+    /// The address for `ME` and `MR`, `None` for the priority channel.
     #[must_use]
     pub const fn address(self) -> Option<MemoryChannelAddress> {
         match self {
@@ -567,7 +594,7 @@ impl CurrentMemorySelector {
         }
     }
 
-    /// Return the ordinary numeric channel, if this is `000`-`999`.
+    /// The channel number, `None` if this is no regular channel.
     #[must_use]
     pub const fn regular_channel(self) -> Option<RegularChannel> {
         match self.address() {
@@ -619,13 +646,11 @@ impl fmt::Display for CurrentMemorySelector {
     }
 }
 
-/// Exact unidentified high bits carried alongside channel code indices.
+/// The bits of unknown meaning beside the CTCSS, DCS and digital squelch codes
+/// of a channel.
 ///
-/// Firmware copies and formats the complete CTCSS, DCS, and digital-squelch
-/// code bytes. Their established indices occupy `0x0C[5:0]`, `0x0D[6:0]`,
-/// and `0x27[6:0]`; the remaining high bits have no established meaning. This
-/// type preserves those bits without inventing semantic labels or weakening
-/// validation of the known indices.
+/// `FO`, `ME` and the memory carry them; a channel keeps them when it is
+/// written back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ChannelCodeUnidentifiedBits {
     ctcss_code_bits_7_to_6: u8,
@@ -634,12 +659,12 @@ pub struct ChannelCodeUnidentifiedBits {
 }
 
 impl ChannelCodeUnidentifiedBits {
-    /// Construct the exact unidentified code bits.
+    /// Takes the two bits above the CTCSS code and the one above each of the other
+    /// codes.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] if the CTCSS component
-    /// does not fit its two-bit field.
+    /// [`ValidationError::SettingOutOfRange`] if the two bits are above 3.
     pub const fn new(
         ctcss_code_bits_7_to_6: u8,
         dcs_code_bit_7: bool,
@@ -660,19 +685,19 @@ impl ChannelCodeUnidentifiedBits {
         }
     }
 
-    /// Return the exact value from CTCSS-code bits 7:6.
+    /// The two bits above the CTCSS code, 0 to 3.
     #[must_use]
     pub const fn ctcss_code_bits_7_to_6(self) -> u8 {
         self.ctcss_code_bits_7_to_6
     }
 
-    /// Return the exact value from DCS-code bit 7.
+    /// The bit above the DCS code.
     #[must_use]
     pub const fn dcs_code_bit_7(self) -> bool {
         self.dcs_code_bit_7
     }
 
-    /// Return the exact value from digital-squelch-code bit 7.
+    /// The bit above the digital squelch code.
     #[must_use]
     pub const fn digital_squelch_code_bit_7(self) -> bool {
         self.digital_squelch_code_bit_7
@@ -697,12 +722,13 @@ impl ChannelCodeUnidentifiedBits {
     }
 }
 
-/// Meaning of a channel record's context-dependent transmit value.
+/// What a channel says about its transmit frequency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChannelTransmitValue {
-    /// A repeater offset from the receive frequency.
+    /// Distance from the receive frequency; [`ShiftDirection`] says whether above
+    /// or below.
     RepeaterOffset(Frequency),
-    /// An independent absolute transmit frequency for an odd split.
+    /// The transmit frequency itself (odd split).
     SplitTransmitFrequency(Frequency),
 }
 
@@ -717,65 +743,66 @@ impl fmt::Display for ChannelTransmitValue {
     }
 }
 
-/// Complete typed representation of the 20 shared FO/ME CAT fields.
+/// The settings that the answers of `FO` (a VFO) and `ME` (a memory channel)
+/// have in common.
 ///
-/// CAT records are textual protocol records, not the radio's 40-byte MCP
-/// memory layout. Keeping this type independent from [`StoredChannel`] avoids
-/// fabricating bytes that CAT never returns and makes every transmitted field
-/// visible by name.
+/// The answers hold no channel name and no RPT1 and RPT2; [`StoredChannel`] has
+/// the repeaters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatChannelRecord {
-    /// Receive frequency in hertz.
+    /// Receive frequency.
     pub receive_frequency: Frequency,
-    /// Repeater offset or absolute transmit frequency, depending on context.
+    /// Repeater offset, or the transmit frequency if the channel is an odd split.
     pub transmit_offset_or_frequency: Frequency,
-    /// Receive tuning step.
+    /// Tuning step for receiving.
     pub receive_step: StepSize,
-    /// Transmit tuning step.
+    /// Tuning step for transmitting.
     pub transmit_step: StepSize,
-    /// Operating mode encoded in the CAT channel record.
+    /// Mode.
     pub mode: ChannelMode,
-    /// Whether fine tuning is enabled.
+    /// Whether fine tuning is on.
     pub fine_tuning: bool,
-    /// Fine-tuning step.
+    /// Step of fine tuning.
     pub fine_step: FineStep,
-    /// The single active tone-signaling mode.
+    /// Which kind of tone or code is in use.
     pub tone_mode: ToneMode,
-    /// Whether repeater reverse is enabled.
+    /// Whether the receive and the transmit frequency are exchanged.
     pub reverse: bool,
-    /// Repeater shift direction. Split is reported separately by ME.
+    /// Direction of the repeater offset. An odd split stands in
+    /// [`CatMemoryChannelRecord::split`].
     pub shift: ShiftDirection,
-    /// Transmit tone or tone-burst index.
+    /// Tone or 1750 Hz burst to transmit.
     pub tone_code: ToneCode,
-    /// Receive CTCSS decoder index; unidentified high bits are stored below.
+    /// CTCSS tone of the squelch.
     pub ctcss_code: CtcssCode,
-    /// DCS code index; its unidentified high bit is stored below.
+    /// DCS code.
     pub dcs_code: DcsCode,
-    /// Exact cross-tone field, including its two unidentified high bits.
+    /// What is transmitted and what opens the squelch in the mode
+    /// [`ToneMode::CrossTone`].
     pub cross_tone: CrossToneField,
-    /// D-STAR destination callsign.
+    /// D-STAR destination callsign (URCALL).
     pub ur_call: DstarCallsign,
-    /// Per-channel D-STAR squelch selection.
+    /// Type of the D-STAR squelch.
     pub digital_squelch: DigitalSquelchType,
-    /// Per-channel D-STAR squelch code; its unidentified high bit is stored below.
+    /// Code of the D-STAR squelch.
     pub digital_squelch_code: DigitalSquelchCode,
-    /// Exact unidentified high bits carried by the three code fields.
+    /// Bits of unknown meaning beside the three codes.
     pub unidentified_code_bits: ChannelCodeUnidentifiedBits,
 }
 
-/// Complete ME memory-channel response.
+/// A memory channel as `ME` answers it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatMemoryChannelRecord {
-    /// Shared FO/ME channel fields.
+    /// The settings that `FO` answers as well.
     pub channel: CatChannelRecord,
-    /// Whether the stored transmit frequency is an independent split.
+    /// Whether the channel has its own transmit frequency (odd split).
     pub split: bool,
-    /// Whether scanning skips this memory channel.
+    /// Whether scans skip the channel.
     pub scan_lockout: bool,
 }
 
 impl CatMemoryChannelRecord {
-    /// Interpret the shared transmit field using this ME record's split flag.
+    /// The transmit field as offset or as frequency.
     #[must_use]
     pub const fn transmit_value(&self) -> ChannelTransmitValue {
         if self.split {
@@ -786,40 +813,26 @@ impl CatMemoryChannelRecord {
     }
 }
 
-// ===========================================================================
-// Stored channel types (MCP / SD card binary format)
-// ===========================================================================
-
-/// Cross-tone type as stored in MCP/SD-card byte 0x0E bits \[5:4\].
+/// What a channel transmits and what opens its squelch in cross-tone mode, for
+/// repeaters that use two kinds of tone.
 ///
-/// Determines how different tone/DCS codes are applied to TX vs RX
-/// when cross-tone mode is active.
-///
-/// Per User Manual Chapter 10: cross tone allows separate signaling
-/// types for TX and RX when accessing a repeater that uses different
-/// encode/decode signaling. Activated by pressing `[TONE]` 4 times.
-///
-/// | Value | Encode (TX) | Decode (RX) | Display icon |
-/// |-------|-------------|-------------|--------------|
-/// | 0 | DCS | Off | D/O |
-/// | 1 | Tone | DCS | T/D |
-/// | 2 | DCS | CTCSS | D/C |
-/// | 3 | Tone | CTCSS | T/C |
+/// `[TONE]`, pressed four times, switches cross tone on. The display shows the
+/// letters of the variants.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CrossToneType {
-    /// DCS encode (TX), Off decode (RX). Display: D/O (value 0).
+    /// Sends a DCS code, squelch without tone (`D/O`). Stored number 0.
     DcsOff = 0,
-    /// Tone encode (TX), DCS decode (RX). Display: T/D (value 1).
+    /// Sends a tone, squelch waits for a DCS code (`T/D`). Stored number 1.
     ToneDcs = 1,
-    /// DCS encode (TX), CTCSS decode (RX). Display: D/C (value 2).
+    /// Sends a DCS code, squelch waits for a CTCSS tone (`D/C`). Stored number 2.
     DcsCtcss = 2,
-    /// Tone encode (TX), CTCSS decode (RX). Display: T/C (value 3).
+    /// Sends a tone, squelch waits for a CTCSS tone (`T/C`). Stored number 3.
     ToneCtcss = 3,
 }
 
 impl CrossToneType {
-    /// Number of valid cross-tone type values (0-3).
+    /// Number of types.
     pub const COUNT: u8 = 4;
 }
 
@@ -847,24 +860,20 @@ impl From<CrossToneType> for u8 {
     }
 }
 
-/// Exact four-bit cross-tone field used by FO/ME and stored byte `0x0E`.
-///
-/// The low two bits select the documented [`CrossToneType`]. Firmware emits
-/// the complete hexadecimal nibble, but the meaning of its upper two bits has
-/// not been established. This type preserves those bits instead of silently
-/// masking them or assigning an unsupported meaning.
+/// The [`CrossToneType`] of a channel together with two bits of unknown
+/// meaning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CrossToneField(u8);
 
 impl CrossToneField {
-    /// Largest value representable by the four-bit wire field.
+    /// Highest number.
     pub const MAX: u8 = 0x0F;
 
-    /// Construct an exact cross-tone wire field.
+    /// Checks a number: bits 1:0 are the type, bits 3:2 are unknown.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] above `0x0F`.
+    /// [`ValidationError::SettingOutOfRange`] above 15.
     pub const fn new(raw: u8) -> Result<Self, ValidationError> {
         if raw <= Self::MAX {
             Ok(Self(raw))
@@ -877,13 +886,13 @@ impl CrossToneField {
         }
     }
 
-    /// Return the complete four-bit wire value.
+    /// All four bits.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 
-    /// Return the documented cross-tone selection from the low two bits.
+    /// The type, from bits 1:0.
     #[must_use]
     pub const fn tone_type(self) -> CrossToneType {
         let low_bits = self.0 & 0x03;
@@ -898,26 +907,14 @@ impl CrossToneField {
         }
     }
 
-    /// Return the preserved, unidentified upper two bits as a value `0..=3`.
+    /// The unknown bits 3:2, as 0 to 3.
     #[must_use]
     pub const fn unidentified_bits(self) -> u8 {
         self.0 >> 2
     }
 }
 
-impl TryFrom<u8> for CrossToneField {
-    type Error = ValidationError;
-
-    fn try_from(raw: u8) -> Result<Self, Self::Error> {
-        Self::new(raw)
-    }
-}
-
-impl From<CrossToneField> for u8 {
-    fn from(field: CrossToneField) -> Self {
-        field.as_raw()
-    }
-}
+checked_integer_traits!(CrossToneField, u8, as_raw, ValidationError);
 
 impl From<CrossToneType> for CrossToneField {
     fn from(tone_type: CrossToneType) -> Self {
@@ -925,23 +922,20 @@ impl From<CrossToneType> for CrossToneField {
     }
 }
 
-/// Exact value stored in MCP/SD-card byte `0x0E` bits 3:2.
-///
-/// Retained radio images use all four possible values, but the repository has
-/// no controlled serializer diff proving their semantic labels. The raw
-/// two-bit value remains typed and range-checked without inventing a meaning.
+/// Bits 3:2 of byte `0x0E` of a stored channel. Their meaning is unknown;
+/// radios use all four values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ChannelByte0eBits3To2(u8);
 
 impl ChannelByte0eBits3To2 {
-    /// Number of values representable by the two-bit field.
+    /// Number of values.
     pub const COUNT: u8 = 4;
 
-    /// Construct the exact two-bit field.
+    /// Checks the two bits.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] above `3`.
+    /// [`ValidationError::SettingOutOfRange`] above 3.
     pub const fn new(raw: u8) -> Result<Self, ValidationError> {
         if raw < Self::COUNT {
             Ok(Self(raw))
@@ -954,56 +948,55 @@ impl ChannelByte0eBits3To2 {
         }
     }
 
-    /// Return the exact two-bit value.
+    /// The two bits, 0 to 3.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for ChannelByte0eBits3To2 {
-    type Error = ValidationError;
+checked_integer_traits!(ChannelByte0eBits3To2, u8, as_raw, ValidationError);
 
-    fn try_from(raw: u8) -> Result<Self, Self::Error> {
-        Self::new(raw)
-    }
-}
-
-impl From<ChannelByte0eBits3To2> for u8 {
-    fn from(bits: ChannelByte0eBits3To2) -> Self {
-        bits.as_raw()
-    }
-}
-
-/// Fine tuning step size stored at byte 0x09 bits \[1:0\].
+/// Step of fine tuning: 20, 100, 500 or 1000 Hz.
 ///
-/// Used in conjunction with the fine-mode flag (byte 0x09 bit 2) for
-/// sub-kHz frequency adjustment.
+/// Fine tuning works on Band B in LSB, USB, CW and AM. `[F]`, `[MHz]` switches
+/// it on. The display then also shows the 100 Hz digit, and the normal step,
+/// the MHz mode and the MHz scan are off. Switching it off keeps the frequency;
+/// the next change uses the normal step. Each frequency range has its own fine
+/// step.
 ///
-/// Per User Manual Chapter 12: fine tuning is available only on Band B
-/// in LSB, USB, CW, or AM modes. It does not work on Band A, or in
-/// FM/DV modes. Activated via `[F]`, `[MHz]` -> On. While fine tuning
-/// is active, the 100 Hz digit appears on the display, and step size,
-/// MHz mode, and MHz scan are disabled. Turning fine tuning off does
-/// not change the current frequency, but the next frequency change
-/// uses the normal step size. The fine step can be set independently
-/// per frequency band.
+/// The Operating Tips name a step of 200 Hz; the radio has 500 Hz.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FineStep {
-    /// 20 Hz fine step (value 0).
+    /// 20 Hz. Stored number 0.
     Hz20 = 0,
-    /// 100 Hz fine step (value 1).
+    /// 100 Hz. Stored number 1.
     Hz100 = 1,
-    /// 500 Hz fine step (value 2).
+    /// 500 Hz. Stored number 2.
     Hz500 = 2,
-    /// 1000 Hz fine step (value 3).
+    /// 1000 Hz. Stored number 3.
     Hz1000 = 3,
 }
 
 impl FineStep {
-    /// Number of valid fine step values (0-3).
+    /// Number of steps.
     pub const COUNT: u8 = 4;
+
+    /// All steps, the smallest first.
+    pub const ALL: [Self; Self::COUNT as usize] =
+        [Self::Hz20, Self::Hz100, Self::Hz500, Self::Hz1000];
+
+    /// The step in Hz.
+    #[must_use]
+    pub const fn as_hz(self) -> u32 {
+        match self {
+            Self::Hz20 => 20,
+            Self::Hz100 => 100,
+            Self::Hz500 => 500,
+            Self::Hz1000 => 1_000,
+        }
+    }
 }
 
 impl TryFrom<u8> for FineStep {
@@ -1032,90 +1025,86 @@ impl From<FineStep> for u8 {
 
 impl fmt::Display for FineStep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Hz20 => f.write_str("20 Hz"),
-            Self::Hz100 => f.write_str("100 Hz"),
-            Self::Hz500 => f.write_str("500 Hz"),
-            Self::Hz1000 => f.write_str("1000 Hz"),
-        }
+        write!(f, "{} Hz", self.as_hz())
     }
 }
 
-/// Exact 40-byte channel record used by MCP programming and `.d75` files.
+/// The settings of a memory channel as the memory and a `.d75` file hold them.
 ///
-/// Established wire fields have semantic types. Redundant and constrained
-/// bits are derived during serialization and validated during parsing;
-/// unidentified code bits are retained exactly without semantic guesses.
+/// [`MemoryImage::channels`](crate::MemoryImage::channels) reads them from a
+/// backup. Name, group and scan lockout stand elsewhere in the memory: see
+/// [`ChannelDisplayName`](crate::types::ChannelDisplayName) and
+/// [`StoredChannelFlag`]. The [module](self) has the layout of the 40 bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredChannel {
-    /// Receive frequency in hertz (bytes `0x00..0x04`).
+    /// Receive frequency.
     pub receive_frequency: Frequency,
-    /// Repeater offset or absolute split transmit frequency (bytes `0x04..0x08`).
+    /// Repeater offset, or the transmit frequency if `split` is set.
+    /// [`Self::transmit_value`] tells them apart.
     pub transmit_offset_or_frequency: Frequency,
-    /// Receive tuning step (byte `0x08` high nibble).
+    /// Tuning step for receiving.
     pub receive_step: StepSize,
-    /// Transmit tuning step (byte `0x08` low nibble).
+    /// Tuning step for transmitting.
     pub transmit_step: StepSize,
-    /// Stored operating mode (byte `0x09` high nibble).
+    /// Mode.
     pub mode: ChannelMode,
-    /// Whether fine tuning is enabled (byte `0x09` bit 2).
+    /// Whether fine tuning is on.
     pub fine_tuning: bool,
-    /// Fine-tuning step (byte `0x09` bits 1:0).
+    /// Step of fine tuning.
     pub fine_step: FineStep,
-    /// The single active tone-signaling mode (byte `0x0A` high nibble).
+    /// Which kind of tone or code is in use.
     pub tone_mode: ToneMode,
-    /// Whether repeater reverse is enabled (byte `0x0A` bit 3).
+    /// Whether the receive and the transmit frequency are exchanged.
     pub reverse: bool,
-    /// Whether the transmit value is an independent frequency (byte `0x0A` bit 2).
+    /// Whether the channel has its own transmit frequency (odd split).
     pub split: bool,
-    /// Repeater shift direction (byte `0x0A` bits 1:0).
+    /// Direction of the repeater offset.
     pub shift: ShiftDirection,
-    /// Transmit tone or tone-burst index (byte `0x0B`).
+    /// Tone or 1750 Hz burst to transmit.
     pub tone_code: ToneCode,
-    /// Receive CTCSS decoder index (byte `0x0C` bits 5:0).
+    /// CTCSS tone of the squelch.
     pub ctcss_code: CtcssCode,
-    /// DCS code index (byte `0x0D` bits 6:0).
+    /// DCS code.
     pub dcs_code: DcsCode,
-    /// Exact cross-tone field, including unidentified bits (byte `0x0E` high nibble).
+    /// What is transmitted and what opens the squelch in the mode
+    /// [`ToneMode::CrossTone`].
     pub cross_tone: CrossToneField,
-    /// Exact, semantically unidentified value from byte `0x0E` bits 3:2.
+    /// Two bits of unknown meaning.
     pub byte_0e_bits_3_to_2: ChannelByte0eBits3To2,
-    /// Per-channel D-STAR squelch selection (byte `0x0E` bits 1:0).
+    /// Type of the D-STAR squelch.
     pub digital_squelch: DigitalSquelchType,
-    /// D-STAR destination callsign (bytes `0x0F..0x17`).
+    /// D-STAR destination callsign (URCALL).
     pub ur_call: DstarCallsign,
-    /// D-STAR first repeater callsign (bytes `0x17..0x1F`).
+    /// D-STAR access repeater (RPT1).
     pub rpt1: DstarCallsign,
-    /// D-STAR second repeater callsign (bytes `0x1F..0x27`).
+    /// D-STAR link repeater or gateway (RPT2).
     pub rpt2: DstarCallsign,
-    /// Per-channel D-STAR squelch code (byte `0x27` bits 6:0).
+    /// Code of the D-STAR squelch.
     pub digital_squelch_code: DigitalSquelchCode,
-    /// Exact unidentified high bits from bytes `0x0C`, `0x0D`, and `0x27`.
+    /// Bits of unknown meaning beside the three codes.
     pub unidentified_code_bits: ChannelCodeUnidentifiedBits,
 }
 
 impl StoredChannel {
-    /// Size of one packed stored record.
+    /// Bytes of a stored channel.
     pub const BYTE_SIZE: usize = 40;
 
-    /// Keep unidentified bits from a programmed slot when editing its settings.
+    /// Takes the unknown bits of `original`.
     pub(crate) const fn preserve_opaque_bits(&mut self, original: &Self) {
         self.unidentified_code_bits = original.unidentified_code_bits;
         self.byte_0e_bits_3_to_2 = original.byte_0e_bits_3_to_2;
         self.cross_tone = CrossToneField((self.cross_tone.0 & 3) | (original.cross_tone.0 & !3));
     }
 
-    /// Validate the receive-frequency marker for a programmed slot.
+    /// Checks that this can be the record of a channel that is used.
     ///
-    /// A `StoredChannel` can be decoded without its separate flag record, so
-    /// [`Self::from_bytes`] accepts the zero and erased markers used by empty
-    /// storage. Once a flag classifies the record as programmed, those markers
-    /// are invalid.
+    /// [`Self::from_bytes`] does not know the flag of the channel and also takes
+    /// the records of empty channels.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::IntegerOutOfRange`] when the receive
-    /// frequency is zero or the erased `u32::MAX` marker.
+    /// [`ValidationError::IntegerOutOfRange`] if the receive frequency is 0 or
+    /// `u32::MAX`, as in an empty record.
     pub const fn validate_programmed(&self) -> Result<(), ValidationError> {
         let frequency = self.receive_frequency.as_hz();
         if frequency == 0 || frequency == u32::MAX {
@@ -1129,13 +1118,12 @@ impl StoredChannel {
         }
     }
 
-    /// Parse one exact stored-channel record.
+    /// Reads a channel from its 40 bytes.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtocolError::FieldParse`] when the length is not exactly
-    /// 40 bytes, a constrained field contains an invalid value, or the
-    /// redundant NFM marker contradicts the stored mode.
+    /// [`ProtocolError::FieldParse`] unless there are 40 bytes and each field holds
+    /// a number that the radio uses. The NFM bit must agree with the mode.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ProtocolError> {
         let actual_length = bytes.len();
         let bytes: &[u8; Self::BYTE_SIZE] = bytes.try_into().map_err(|_| {
@@ -1246,7 +1234,7 @@ impl StoredChannel {
         })
     }
 
-    /// Serialize this channel to the exact 40-byte stored representation.
+    /// The 40 bytes of the channel.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; Self::BYTE_SIZE] {
         let mut bytes = [0_u8; Self::BYTE_SIZE];
@@ -1297,7 +1285,7 @@ impl StoredChannel {
         }
     }
 
-    /// Interpret the stored transmit field using this record's split flag.
+    /// The transmit field as offset or as frequency.
     #[must_use]
     pub const fn transmit_value(&self) -> ChannelTransmitValue {
         if self.split {
@@ -1308,14 +1296,11 @@ impl StoredChannel {
     }
 }
 
-/// Exact channel-data storage classified by its separate flag record.
+/// The 40 bytes of a channel record: a [`StoredChannel`] if the channel is
+/// used, else the bytes as they are.
 ///
-/// Programmed slots contain a [`StoredChannel`] whose receive frequency cannot
-/// be either empty-storage marker. Unprogrammed slots retain their
-/// uninterpreted 40 bytes because physical radio images use erased `0xFF`
-/// records that are intentionally not valid programmed-channel data. Private
-/// state variants prevent callers from pairing a programmed classification
-/// with an empty frequency marker.
+/// The records of unused channels are mostly filled with `0xFF`, which is no
+/// valid channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredChannelData(StoredChannelDataState);
 
@@ -1326,12 +1311,12 @@ enum StoredChannelDataState {
 }
 
 impl StoredChannelData {
-    /// Classify a decoded channel as programmed.
+    /// The record of a channel that is used.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::IntegerOutOfRange`] when the receive
-    /// frequency is zero or the erased `u32::MAX` marker.
+    /// [`ValidationError::IntegerOutOfRange`] if the receive frequency is 0 or
+    /// `u32::MAX`.
     pub fn new_programmed(channel: StoredChannel) -> Result<Self, ValidationError> {
         channel.validate_programmed()?;
         Ok(Self(StoredChannelDataState::Programmed(channel)))
@@ -1341,12 +1326,12 @@ impl StoredChannelData {
         Self(StoredChannelDataState::Unprogrammed(bytes))
     }
 
-    /// Decode or retain one exact record according to its flag.
+    /// Reads a record. `flag` says whether the channel is used.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtocolError`] if the record length is not exactly 40 bytes
-    /// or a programmed record contains an invalid field.
+    /// [`ProtocolError::FieldParse`] unless there are 40 bytes, and if a channel
+    /// that is used has an invalid field.
     pub fn from_bytes(bytes: &[u8], flag: StoredChannelFlag) -> Result<Self, ProtocolError> {
         if flag.is_programmed() {
             let channel = StoredChannel::from_bytes(bytes)?;
@@ -1366,7 +1351,7 @@ impl StoredChannelData {
         }
     }
 
-    /// Return the decoded channel when the slot is programmed.
+    /// The channel, `None` if it is not used.
     #[must_use]
     pub const fn programmed(&self) -> Option<&StoredChannel> {
         match &self.0 {
@@ -1375,7 +1360,7 @@ impl StoredChannelData {
         }
     }
 
-    /// Return the preserved bytes when the slot is unprogrammed.
+    /// The bytes of an unused channel, `None` if it is used.
     #[must_use]
     pub const fn unprogrammed_bytes(&self) -> Option<&[u8; StoredChannel::BYTE_SIZE]> {
         match &self.0 {
@@ -1384,7 +1369,7 @@ impl StoredChannelData {
         }
     }
 
-    /// Serialize or return the exact 40-byte stored representation.
+    /// The 40 bytes of the record.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; StoredChannel::BYTE_SIZE] {
         match &self.0 {
@@ -1394,13 +1379,10 @@ impl StoredChannelData {
     }
 }
 
-/// One physical MCP channel-data slot paired with its exact flag record.
+/// One of the 1,152 channel records of the memory, with its flag.
 ///
-/// The physical index is the zero-based position in the radio's 1,152-record
-/// channel-data region. Indices 0-999 correspond to regular memories; the
-/// remaining indices belong to special memories and therefore must not be
-/// coerced into [`RegularChannel`]. Empty slots retain their uninterpreted
-/// data bytes through [`StoredChannelData::unprogrammed_bytes`].
+/// Records 0 to 999 are the regular channels. The special channels have the
+/// others.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredChannelSlot {
     physical_index: usize,
@@ -1421,31 +1403,31 @@ impl StoredChannelSlot {
         }
     }
 
-    /// Return the zero-based index in the physical channel-data region.
+    /// Number of the record, 0 to 1151.
     #[must_use]
     pub const fn physical_index(&self) -> usize {
         self.physical_index
     }
 
-    /// Return the exact four-byte flag associated with this data slot.
+    /// The flag of the channel.
     #[must_use]
     pub const fn flag(&self) -> StoredChannelFlag {
         self.flag
     }
 
-    /// Return the decoded programmed record or preserved empty-slot bytes.
+    /// The settings of the channel.
     #[must_use]
     pub const fn data(&self) -> &StoredChannelData {
         &self.data
     }
 
-    /// Return whether the associated flag marks this slot as programmed.
+    /// Whether the channel is used.
     #[must_use]
     pub const fn is_programmed(&self) -> bool {
         self.flag.is_programmed()
     }
 
-    /// Consume the slot and return its physical index, exact flag, and data.
+    /// Number of the record, flag and settings.
     #[must_use]
     pub const fn into_parts(self) -> (usize, StoredChannelFlag, StoredChannelData) {
         (self.physical_index, self.flag, self.data)
@@ -1812,6 +1794,37 @@ mod tests {
             assert_eq!(u8::from(value), raw);
         }
         assert!(FineStep::try_from(FineStep::COUNT).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fine_steps_ascend_in_wire_order_and_display_their_hertz() {
+        for ((raw, step), hertz) in (0_u8..).zip(FineStep::ALL).zip([20, 100, 500, 1_000]) {
+            assert_eq!(u8::from(step), raw, "wire value of {step}");
+            assert_eq!(step.as_hz(), hertz, "size of step {raw}");
+            assert_eq!(step.to_string(), format!("{hertz} Hz"), "display");
+        }
+    }
+
+    #[test]
+    fn memory_group_parses_only_numbers_of_the_thirty_groups() -> TestResult {
+        for group in MemoryGroup::all() {
+            assert_eq!(group.to_string().parse::<MemoryGroup>()?, group, "{group}");
+        }
+        assert!(
+            matches!(
+                "30".parse::<MemoryGroup>(),
+                Err(ValidationError::MemoryGroupOutOfRange { group: 30 })
+            ),
+            "group 30 was accepted"
+        );
+        for text in ["", "one", "-1", "256"] {
+            let parsed = text.parse::<MemoryGroup>();
+            assert!(
+                matches!(&parsed, Err(ValidationError::InvalidTextValue { value, .. }) if value == text),
+                "{text:?} gave {parsed:?}"
+            );
+        }
         Ok(())
     }
 }

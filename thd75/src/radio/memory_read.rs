@@ -1,10 +1,14 @@
-//! Reading a patched radio's live memory over CAT.
+//! Reads the memory of a radio with one of two modified builds of firmware
+//! 1.03.
 //!
-//! The normal-mode `GM` mnemonic is safe only on a firmware image carrying one
-//! exact V1.03 patch. [`Radio::qualify_mem_read_for`] performs a strict,
-//! byte-exact attestation and returns a borrowed [`MemoryReader`]. Raw
-//! commands remain unreachable through the public API, and the crate-private
-//! command executor rejects memory reads without that borrowed capability.
+//! In these builds the CAT command `GM` returns bytes of the memory:
+//! [`MemoryReadTarget`] says which. They report their version as `1.03`, as
+//! Kenwood's firmware does, on which `GM` is another command. Use this module
+//! only with a radio that you know to have such a build. The firmware
+//! `1.03.AZM` is not one of them.
+//!
+//! [`Radio::qualify_mem_read_for`] checks the firmware and returns a
+//! [`MemoryReader`]. Nothing else sends the command.
 
 use std::time::Duration;
 
@@ -19,13 +23,13 @@ use super::{LinkState, McpPhase, McpWireBoundary, Radio, ReopenPolicy};
 const EXPECTED_MODEL_FRAME: &[u8] = b"ID TH-D75\r";
 const EXPECTED_FIRMWARE_FRAME: &[u8] = b"FV 1.03\r";
 const GM_QUIET_WINDOW: Duration = Duration::from_millis(500);
-/// Extra USB opens permitted after a silent identity query.
+/// How often a silent USB port is opened again.
 const USB_ID_RETRIES: usize = 2;
-/// Time with the old USB descriptor closed before each new attempt.
+/// How long the port stays closed before that.
 const USB_CLOSED_INTERVAL: Duration = Duration::from_millis(500);
-/// Maximum reply wait for an extra USB identity query.
+/// Time limit for the reply to `ID` after that.
 const USB_ID_REPLY_LIMIT: Duration = Duration::from_secs(2);
-/// Deadline for each additional USB close, reopen, quiet checks and query.
+/// Time limit for one such attempt, from the close to the reply.
 const USB_ID_ATTEMPT_LIMIT: Duration = Duration::from_secs(4);
 const MAX_GM_FRAME_LEN: usize = 523;
 
@@ -35,10 +39,8 @@ struct PatchAttestation {
     expected: &'static [u8],
 }
 
-/// Main-firmware offset in the CPU-visible low-NOR window.
-///
-/// DDR maps the running main image at offset zero, while low NOR starts with
-/// the 2 MiB bootloader/FLDM window and maps the main image after it.
+/// Where the firmware begins in the flash memory. In the working memory it
+/// begins at 0.
 const LOW_NOR_FIRMWARE_OFFSET: u32 = 0x20_0000;
 const BASE_ATTESTATION_FIRMWARE_OFFSET: u32 = 0x06_F8A0;
 const DISPATCH_ATTESTATION: &[u8] = &[0x01, 0xEC, 0x02, 0xC0, 0x47, 0x4D, 0x00, 0x00];
@@ -67,10 +69,10 @@ const COMMON_PATCH_ATTESTATIONS: &[PatchAttestation] = &[
     },
 ];
 
-/// DDR offset containing the fixed screen-capture bitmap header.
+/// Place of [`PROBE_EXPECTED_HEADER`] in the working memory.
 pub const DDR_PROBE_OFFSET: MemoryReadOffset = MemoryReadOffset::new_const(0x17_D1BC);
 
-/// Complete fixed bitmap header at [`DDR_PROBE_OFFSET`].
+/// The header of the bitmap files that the radio writes for a screen capture.
 pub const PROBE_EXPECTED_HEADER: [u8; 54] = [
     0x42, 0x4D, 0x76, 0xFA, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00, 0x28, 0x00,
     0x00, 0x00, 0xF0, 0x00, 0x00, 0x00, 0xB4, 0x00, 0x00, 0x00, 0x01, 0x00, 0x18, 0x00, 0x00, 0x00,
@@ -83,11 +85,12 @@ pub const PROBE_EXPECTED: [u8; 16] = [
     0x42, 0x4D, 0x76, 0xFA, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00, 0x28, 0x00,
 ];
 
-/// Exclusive capability for one attested patched memory target.
+/// Reads the memory of a radio.
 ///
-/// The reader borrows the radio, so reconnecting, entering MCP/TNC modes, or
-/// using raw transport I/O requires dropping this capability first. A failed or
-/// cancelled read poisons it; reconnect and qualify again before further use.
+/// It borrows the [`Radio`]: drop it to send other commands. After a read that
+/// failed or was dropped, every further read returns
+/// [`Error::MemoryReadNotQualified`]. Then call [`Radio::recover_cat`], and
+/// check the firmware again.
 pub struct MemoryReader<'a, T: Transport> {
     radio: &'a mut Radio<T>,
     target: MemoryReadTarget,
@@ -105,29 +108,28 @@ impl<T: Transport> std::fmt::Debug for MemoryReader<'_, T> {
 }
 
 impl<T: Transport> MemoryReader<'_, T> {
-    /// Returns the exact backend proved by attestation.
+    /// Returns which memory this reads.
     #[must_use]
     pub const fn target(&self) -> MemoryReadTarget {
         self.target
     }
 
-    /// Reports whether no prior reader operation poisoned this capability.
+    /// Returns `false` after a read that failed or was dropped.
     #[must_use]
     pub const fn is_valid(&self) -> bool {
         self.valid
     }
 
-    /// Reads `len` bytes at `offset`.
-    ///
-    /// The request is rejected before I/O unless it is inside this reader's
-    /// qualified target. The reply must use the radio's exact uppercase form,
-    /// echo the requested offset, and contain exactly the requested byte count.
+    /// Returns `len` bytes, starting at `offset` (`GM`).
     ///
     /// # Errors
     ///
-    /// Returns [`Error::MemoryReadNotQualified`] after a prior failed or
-    /// cancelled operation, [`Error::MemoryReadOutOfRange`] outside the
-    /// qualified target, or a transport/protocol error for an invalid exchange.
+    /// - [`Error::MemoryReadOutOfRange`] if the bytes go beyond
+    ///   [`MemoryReadTarget::bound`]. Nothing was sent.
+    /// - [`Error::MemoryReadNotQualified`] if [`is_valid`](Self::is_valid) is
+    ///   `false`.
+    /// - [`Error::Protocol`] if the reply is not for this request.
+    /// - [`Error::Timeout`] or [`Error::Transport`] if no complete reply came.
     pub async fn read_bytes(
         &mut self,
         offset: MemoryReadOffset,
@@ -136,9 +138,8 @@ impl<T: Transport> MemoryReader<'_, T> {
         self.require_valid()?;
         self.validate_range(offset, len)?;
 
-        // These assignments occur before the first await. Dropping this future
-        // with a reply in flight therefore leaves both stream and capability
-        // poisoned rather than silently reusable.
+        // Set before the first `await`: if this future is dropped, the reply can still
+        // come.
         self.valid = false;
         self.radio.gm_poisoned = true;
         self.radio.desynced = true;
@@ -151,14 +152,13 @@ impl<T: Transport> MemoryReader<'_, T> {
         result
     }
 
-    /// Reads a contiguous range in requests of at most 256 bytes.
-    ///
-    /// The complete range is validated before the first request is sent.
+    /// Returns `total` bytes, starting at `start`, in requests of up to 256 bytes.
     ///
     /// # Errors
     ///
-    /// Returns a validation error for a zero or out-of-range request, plus any
-    /// error from [`Self::read_bytes`].
+    /// Returns [`Error::Validation`] if `total` is 0 or the bytes go beyond
+    /// [`MemoryReadTarget::bound`]; nothing was sent then. Otherwise as
+    /// [`read_bytes`](Self::read_bytes).
     pub async fn read_bytes_range(
         &mut self,
         start: MemoryReadOffset,
@@ -174,15 +174,14 @@ impl<T: Transport> MemoryReader<'_, T> {
         Ok(output)
     }
 
-    /// Captures DDR windows in their given order.
+    /// Reads parts of the working memory, for [`StateSnapshot::diff`].
     ///
-    /// Low-NOR readers reject this operation before I/O because
-    /// [`StateSnapshot`] and its runtime offset maps describe mutable DDR.
+    /// A window is an offset and a number of bytes.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::MemoryReadNotQualified`] for low NOR or a poisoned
-    /// reader, plus any error from [`Self::read_bytes_range`].
+    /// Returns [`Error::MemoryReadNotQualified`] if this reads the flash memory,
+    /// and the errors of [`read_bytes_range`](Self::read_bytes_range).
     pub async fn capture_snapshot(
         &mut self,
         windows: &[(MemoryReadOffset, u32)],
@@ -196,14 +195,22 @@ impl<T: Transport> MemoryReader<'_, T> {
         Ok(StateSnapshot::from_windows(captured)?)
     }
 
-    /// Samples DDR at fixed strides.
+    /// Reads `sample_len` bytes at every `stride` bytes of a part of the working
+    /// memory.
     ///
-    /// Every sample is planned and target-checked before the first I/O.
+    /// Use it to find where a large range changes. `total` is the length of the
+    /// range in bytes. `stride` counts from the start of one sample to the start of
+    /// the next.
     ///
     /// # Errors
     ///
-    /// Returns a validation error for a zero stride, zero range, or any sample
-    /// crossing the DDR bound. Low-NOR and poisoned readers fail before I/O.
+    /// - [`Error::Validation`] if `total` or `stride` is 0.
+    /// - [`Error::MemoryReadOutOfRange`] if the range or a sample goes beyond
+    ///   [`MemoryReadTarget::bound`].
+    /// - [`Error::MemoryReadNotQualified`] if this reads the flash memory.
+    ///
+    /// After these three nothing was sent. The other errors are those of
+    /// [`read_bytes`](Self::read_bytes).
     pub async fn sample_range(
         &mut self,
         start: MemoryReadOffset,
@@ -292,9 +299,11 @@ impl<T: Transport> MemoryReader<'_, T> {
 }
 
 impl<T: Transport> Radio<T> {
-    /// Prove that a freshly reopened transport returned one exact TH-D75
-    /// identity frame. This deliberately bypasses the public GM poison gate
-    /// while leaving the poison set until the caller observes success.
+    /// Checks with `ID` that a TH-D75 answers on the connection that was opened
+    /// again.
+    ///
+    /// CAT commands stay blocked; the caller releases them. If `policy` allows it,
+    /// a USB port without any reply is opened again.
     pub(super) async fn prove_reopened_thd75_identity(
         &mut self,
         policy: ReopenPolicy,
@@ -316,9 +325,8 @@ impl<T: Transport> Radio<T> {
             return Err(Error::Timeout(self.timeout));
         }
 
-        // Only an isolated identity check may follow the silent read.
-        // The caller still checks the retained AE identity before restoring
-        // streaming state or allowing ordinary CAT commands.
+        // Only the identity check is repeated. The caller still compares the serial
+        // number before it writes settings or allows commands.
         let reply_timeout = self.timeout.min(USB_ID_REPLY_LIMIT);
         for retry in 1..=USB_ID_RETRIES {
             tracing::warn!(
@@ -336,7 +344,7 @@ impl<T: Transport> Radio<T> {
         Err(Error::Timeout(reply_timeout))
     }
 
-    /// Return false only for a successful write with no reply bytes.
+    /// Returns `false` if `ID` was written and no byte came back.
     async fn retry_usb_identity(&mut self, reply_timeout: Duration) -> Result<bool, Error> {
         self.close_transport().await?;
         tokio::time::sleep(USB_CLOSED_INTERVAL).await;
@@ -354,18 +362,21 @@ impl<T: Transport> Radio<T> {
         Ok(true)
     }
 
-    /// Attests one exact V1.03 patch target and returns its exclusive reader.
+    /// Checks that the radio has the modified build for `target`, and returns a
+    /// reader.
     ///
-    /// The literal first `GM` operation reads the target-specific base
-    /// instruction. No target data is read until that byte matches. Every
-    /// attestation reply is byte-exact and every checked `GM` is followed by an
-    /// exact identity response plus a 500 ms quiet line.
+    /// **The check needs `GM` itself, so call this only for a radio that you know
+    /// to have such a build.** It reads one byte of the firmware first, and goes on
+    /// only if this byte is the expected one. Then it compares other parts of the
+    /// firmware. After each read it waits until the radio has been silent for 500
+    /// ms, so the check takes 6.5 seconds or more.
     ///
     /// # Errors
     ///
-    /// Returns an error without a capability if the stream is dirty or
-    /// desynchronized, or if any identity, patch, data, stability, or boundary
-    /// check fails.
+    /// Returns [`Error::Protocol`] if a reply is not the expected one, and the
+    /// [errors of a CAT command](Radio#errors-of-a-cat-command). If the check
+    /// failed or was dropped, CAT commands stay blocked until
+    /// [`Radio::recover_cat`] succeeds.
     pub async fn qualify_mem_read_for(
         &mut self,
         target: MemoryReadTarget,
@@ -380,9 +391,7 @@ impl<T: Transport> Radio<T> {
     }
 
     async fn attest_memory_read(&mut self, target: MemoryReadTarget) -> Result<(), Error> {
-        // A strict GM proof must start at a known CAT frame boundary. In
-        // particular, it cannot be used to clear an ambiguous ordinary CAT
-        // exchange or to escape a proven binary session.
+        // An earlier exchange must be complete: this check cannot repair one.
         self.require_cat_ready()?;
 
         if self.mcp_phase != McpPhase::Inactive {
@@ -404,8 +413,9 @@ impl<T: Transport> Radio<T> {
             ));
         }
 
-        // Set before the first await. Cancellation or any failed proof requires
-        // a fresh transport; a short ordinary stale-input drain is insufficient.
+        // Set before the first `await`: after a failure or a drop, a late reply could
+        // be taken for the reply to another command. Only opening the connection again
+        // helps.
         self.gm_poisoned = true;
         self.desynced = true;
         let result = async {
@@ -434,7 +444,7 @@ impl<T: Transport> Radio<T> {
         };
         let base_offset = Self::patch_attestation_offset(target, BASE_ATTESTATION_FIRMWARE_OFFSET);
 
-        // This is deliberately the first GM request.
+        // One byte first, because the radio may have another firmware.
         let discriminator = target_base.get(..1).ok_or_else(|| {
             Self::strict_protocol_error("a target base attestation byte", target_base.to_vec())
         })?;
@@ -598,12 +608,7 @@ impl<T: Transport> Radio<T> {
             }
     }
 
-    /// Resolve one flat main-firmware offset in the selected reader's address
-    /// space.
-    ///
-    /// The DDR reader starts at the running image (`0xC0000000 + offset`).
-    /// The low-NOR reader starts at NOR zero and therefore reaches the same
-    /// instruction after the 2 MiB bootloader/FLDM prefix.
+    /// Returns where a byte of the firmware is in the memory that `target` reads.
     const fn patch_attestation_offset(target: MemoryReadTarget, firmware_offset: u32) -> u32 {
         match target {
             MemoryReadTarget::DdrV103 => firmware_offset,
@@ -661,8 +666,7 @@ impl<T: Transport> Radio<T> {
             .ok_or(Error::Timeout(self.timeout))
     }
 
-    /// Return `None` only after a completed write and a reply deadline
-    /// with zero bytes received. Write and partial reply timeouts are errors.
+    /// Returns `None` if the request was written and no byte came back in time.
     async fn strict_cat_reply(
         &mut self,
         request: &[u8],

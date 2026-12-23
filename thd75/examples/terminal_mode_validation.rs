@@ -1,37 +1,36 @@
-//! Live validation of the Reflector Terminal Mode lifecycle.
+//! Tests Reflector Terminal Mode on a radio. In this mode the radio is a D-STAR
+//! modem on one interface.
 //!
-//! Two directions, run separately:
-//!
-//! - `--off-via-bluetooth`: with the radio in terminal mode bound to USB,
-//!   connect over native Bluetooth (the port that still answers CAT), write
-//!   Menu 650 off through [`Radio::disable_dv_gateway_detached`], then poll
-//!   the USB port until CAT identity answers again.
-//! - `--enter-via-usb`: with the radio in normal CAT mode, run
-//!   [`Radio::enter_reflector_terminal_mode`] over USB and report the MMDVM
-//!   proof or the transition timeout.
-//! - `--inspect-via-bluetooth`: read the stored Menu 650 and Menu 985 bytes
-//!   over the CAT-capable Bluetooth side without changing either setting.
-//!
-//! Usage:
 //! ```text
-//! cargo run -p kenwood-thd75 --example terminal_mode_validation -- --off-via-bluetooth
-//! cargo run -p kenwood-thd75 --example terminal_mode_validation -- --enter-via-usb /dev/cu.usbmodem101
+//! cargo run -p kenwood-thd75 --example terminal_mode_validation -- --enter-via-usb PORT
 //! cargo run -p kenwood-thd75 --example terminal_mode_validation -- --inspect-via-bluetooth
+//! cargo run -p kenwood-thd75 --example terminal_mode_validation -- --off-via-bluetooth [PORT]
 //! ```
+//!
+//! - `--enter-via-usb` sets Menu 985 to USB and Menu 650 to Reflector Terminal
+//!   Mode. The radio restarts, and the program checks that the modem answers.
+//! - `--inspect-via-bluetooth` prints both settings.
+//! - `--off-via-bluetooth` turns Menu 650 off. The radio restarts. With PORT
+//!   the program waits up to 60 s until the radio answers CAT commands there.
+//!
+//! The last two use Bluetooth, because USB does not answer CAT commands in this
+//! mode. They need macOS and the paired radio `TH-D75`. All three use
+//! programming mode.
 
-// Deps visible to every kenwood-thd75 example target but unused here.
-// Acknowledged so `unused_crate_dependencies` stays silent without
-// weakening the lint.
-use aprs as _;
-use aprs_is as _;
+// `unused_crate_dependencies` wants a use of every dependency.
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -47,11 +46,11 @@ use kenwood_thd75::transport::SerialTransport;
 use kenwood_thd75::types::PcOutputInterface;
 use kenwood_thd75::{Radio, TerminalModeTransition};
 
-/// How long to wait for CAT to return after the Menu 650 off reboot.
+/// Time for the radio to restart and answer CAT commands.
 #[cfg(target_os = "macos")]
 const CAT_RETURN_WINDOW: Duration = Duration::from_secs(60);
 
-/// Delay between CAT reconnect attempts during the reboot wait.
+/// Time between two attempts to connect.
 #[cfg(target_os = "macos")]
 const CAT_RETURN_POLL: Duration = Duration::from_secs(3);
 
@@ -79,7 +78,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-/// Read the two persistent terminal-mode selectors without changing them.
+/// Prints Menus 650 and 985.
 #[cfg(target_os = "macos")]
 async fn inspect_via_bluetooth() -> Result<(), Box<dyn std::error::Error>> {
     use kenwood_thd75::transport::BluetoothTransport;
@@ -122,7 +121,7 @@ fn inspect_via_bluetooth() -> std::future::Ready<Result<(), Box<dyn std::error::
     ))
 }
 
-/// Write Menu 650 off over Bluetooth, then wait for USB CAT to return.
+/// Turns Menu 650 off over Bluetooth, then waits for CAT on USB.
 #[cfg(target_os = "macos")]
 async fn off_via_bluetooth(usb_port: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     use kenwood_thd75::transport::BluetoothTransport;
@@ -138,9 +137,9 @@ async fn off_via_bluetooth(usb_port: Option<&str>) -> Result<(), Box<dyn std::er
         info.model
     );
 
-    println!("[3/4] Writing Menu 650 (DV Gateway) off via detached MCP update...");
+    println!("[3/4] Turning Menu 650 (DV Gateway) off...");
     let update = radio.disable_dv_gateway_detached().await?;
-    println!("      detached update result: {update:?}");
+    println!("      result: {update:?}");
     drop(radio.disconnect().await);
 
     let Some(usb_port) = usb_port else {
@@ -163,7 +162,7 @@ async fn off_via_bluetooth(usb_port: Option<&str>) -> Result<(), Box<dyn std::er
             continue;
         };
         let Ok(mut radio) = Radio::connect_with_tnc_exit(transport).await else {
-            println!("      preamble not accepted yet...");
+            println!("      CAT not answering yet...");
             continue;
         };
         match radio.identify().await {
@@ -180,7 +179,7 @@ async fn off_via_bluetooth(usb_port: Option<&str>) -> Result<(), Box<dyn std::er
     }
 }
 
-/// Stub so the example still compiles on platforms without `IOBluetooth`.
+/// Only macOS has the Bluetooth transport that this uses.
 #[cfg(not(target_os = "macos"))]
 fn off_via_bluetooth(
     _usb_port: Option<&str>,
@@ -190,7 +189,7 @@ fn off_via_bluetooth(
     ))
 }
 
-/// Enter Reflector Terminal Mode over USB and report the MMDVM proof.
+/// Enters Reflector Terminal Mode over USB.
 async fn enter_via_usb(port: &str) -> Result<(), Box<dyn std::error::Error>> {
     println!("[1/3] Connecting over USB {port}...");
     let transport = SerialTransport::open(port)?;
@@ -209,7 +208,7 @@ async fn enter_via_usb(port: &str) -> Result<(), Box<dyn std::error::Error>> {
         .await
     {
         Ok(radio) => {
-            println!("PASS: the link is positively proved to speak MMDVM.");
+            println!("PASS: the radio answers the D-STAR modem protocol (MMDVM).");
             println!("      The radio's screen should show TERM.");
             drop(radio);
             Ok(())

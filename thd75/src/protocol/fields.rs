@@ -1,11 +1,11 @@
-//! Exact parsers for the lexical building blocks used by CAT responses.
+//! Reads the single values of an answer.
 //!
-//! Rust's general-purpose numeric parsers accept forms such as a leading `+`.
-//! The TH-D75 wire protocol does not. Keeping the ASCII grammar here prevents
-//! individual command parsers from accidentally broadening it.
+//! The parsers for numbers in the standard library also take forms that the
+//! radio never sends, such as `+1`.
 
 use crate::error::ProtocolError;
 
+/// The error for a value that does not fit.
 fn field_error(command: &str, field: &str, detail: String) -> ProtocolError {
     ProtocolError::FieldParse {
         command: command.to_owned(),
@@ -14,7 +14,7 @@ fn field_error(command: &str, field: &str, detail: String) -> ProtocolError {
     }
 }
 
-/// Parse a nonempty, unsigned decimal `u8` using ASCII digits only.
+/// A number of one or more digits.
 pub(super) fn decimal_u8(value: &str, command: &str, field: &str) -> Result<u8, ProtocolError> {
     if value.is_empty() || !value.as_bytes().iter().all(u8::is_ascii_digit) {
         return Err(field_error(
@@ -38,7 +38,7 @@ pub(super) fn decimal_u8(value: &str, command: &str, field: &str) -> Result<u8, 
     })
 }
 
-/// Parse exactly `WIDTH` unsigned decimal digits into a `u8`.
+/// A number of `WIDTH` digits.
 pub(super) fn fixed_decimal_u8<const WIDTH: usize>(
     value: &str,
     command: &str,
@@ -54,11 +54,8 @@ pub(super) fn fixed_decimal_u8<const WIDTH: usize>(
     decimal_u8(value, command, field)
 }
 
-/// Parse the firmware's zero-padded decimal format for one byte.
-///
-/// The formatter pads to at least `MINIMUM_WIDTH` characters but does not
-/// truncate larger values. For example, a minimum width of two emits `08` and
-/// `128`, while rejecting noncanonical forms such as `8` and `0128`.
+/// A number with zeros before it up to `MINIMUM_WIDTH` digits. A larger one is
+/// longer: with two digits, `08` and `128` are right, `8` and `0128` are not.
 pub(super) fn zero_padded_decimal_u8<const MINIMUM_WIDTH: usize>(
     value: &str,
     command: &str,
@@ -85,7 +82,7 @@ pub(super) fn zero_padded_decimal_u8<const MINIMUM_WIDTH: usize>(
     Ok(parsed)
 }
 
-/// Parse the exact CAT Boolean digits `0` and `1`.
+/// `0` or `1`.
 pub(super) fn boolean(value: &str, command: &str, field: &str) -> Result<bool, ProtocolError> {
     match value {
         "0" => Ok(false),
@@ -98,7 +95,7 @@ pub(super) fn boolean(value: &str, command: &str, field: &str) -> Result<bool, P
     }
 }
 
-/// Require the empty payload returned for a bare action command.
+/// No value, the answer to a command that only does something.
 pub(super) fn empty_payload(payload: &str, command: &str) -> Result<(), ProtocolError> {
     if payload.is_empty() {
         Ok(())
@@ -111,30 +108,37 @@ pub(super) fn empty_payload(payload: &str, command: &str) -> Result<(), Protocol
     }
 }
 
-/// Parse one uppercase hexadecimal digit.
+/// The value of an uppercase hexadecimal digit. The radio sends no lowercase
+/// ones.
+pub(super) const fn upper_hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// One uppercase hexadecimal digit.
 pub(super) fn upper_hex_nibble(
     value: &str,
     command: &str,
     field: &str,
 ) -> Result<u8, ProtocolError> {
-    let parsed = match value.as_bytes() {
-        [byte @ b'0'..=b'9'] => byte - b'0',
-        [byte @ b'A'..=b'F'] => byte - b'A' + 10,
-        _ => {
-            return Err(field_error(
-                command,
-                field,
-                format!("expected one uppercase hexadecimal digit, got {value:?}"),
-            ));
-        }
+    let digit = match value.as_bytes() {
+        [byte] => upper_hex_digit(*byte),
+        _ => None,
     };
-    Ok(parsed)
+    digit.ok_or_else(|| {
+        field_error(
+            command,
+            field,
+            format!("expected one uppercase hexadecimal digit, got {value:?}"),
+        )
+    })
 }
 
-/// Split a comma-separated payload into exactly `COUNT` borrowed fields.
-///
-/// This performs no allocation and rejects both missing and additional
-/// fields before any command-specific parsing begins.
+/// Cuts the values at the commas. There must be `COUNT` of them; a value can be
+/// empty.
 pub(super) fn split_exact<'a, const COUNT: usize>(
     payload: &'a str,
     command: &str,

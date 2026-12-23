@@ -1,13 +1,4 @@
-//! Make a guarded, read-only backup of the complete TH-D75 MCP image.
-//!
-//! The backup is intentionally restricted to the supported USB radio and
-//! firmware used by this bench. Before entering programming mode it reads the
-//! raw CAT identity and checks five CAT-readable safety settings. By default,
-//! the operator must separately attest the UI and peripheral conditions before
-//! the port is opened. `--machine-checked-read-only` explicitly records that
-//! this manual attestation was skipped and proceeds only when the limited CAT
-//! subset is safe for a read-only MCP operation. In either mode, the operator
-//! must confirm the exact port and output path at a terminal.
+//! Saves the complete memory of the radio in a new file that only you can read.
 //!
 //! ```text
 //! cargo run -p kenwood-thd75 --example config_backup -- \
@@ -15,31 +6,41 @@
 //!   --output /absolute/private/directory/thd75-backup.bin
 //! ```
 //!
-//! Add `--machine-checked-read-only` to skip the manual UI checklist without
-//! claiming those unobservable conditions were verified.
+//! It changes nothing in the radio, but the radio enters programming mode,
+//! shows `PROG MCP` and then restarts its USB connection. The file holds
+//! callsigns, positions and messages.
 //!
-//! The existing output parent must be a canonical, owner-private 0700
-//! directory, and the final output name must not exist. A new empty
-//! same-directory 0600 staging file proves ownership and write access before
-//! the port is opened. Backup bytes are not written to it until the MCP
-//! operation has completed, the transport has been closed, and a fresh
-//! connection to the same explicit USB path returns the identical raw
-//! `ID`/`FV`/`TY` identity. The staged bytes are synced, read back exactly,
-//! SHA-256 checked, then published under the final name with an atomic
-//! no-clobber hard link.
+//! You need:
+//!
+//! - macOS or Linux, the radio on USB, radio type `K,2`, firmware `1.03` or
+//!   `1.03.AZM`;
+//! - in the radio: automatic reports off, TNC off, manual beacon, VOX off, and
+//!   received audio on the USB audio output. The program checks this;
+//! - a directory of your own with mode 0700, given by its real path without a
+//!   symbolic link. If it is in a git worktree, git must ignore it. The file
+//!   must not exist yet.
+//!
+//! The program asks twice: first whether a list of other conditions is met,
+//! such as TX Inhibit and low power, then whether to read from this port into
+//! this file. Each time you type the phrase that it prints.
+//! `--machine-checked-read-only` leaves the first question out and accepts
+//! every beacon method.
+//!
+//! After the read the program connects again and compares the identity and the
+//! settings. Then it writes the file, reads it back and prints its SHA-256.
 
-// Dependencies visible to every kenwood-thd75 example target but unused here.
-// Acknowledged so `unused_crate_dependencies` stays silent without weakening
-// the lint configuration.
-use aprs as _;
-use aprs_is as _;
+// `unused_crate_dependencies` wants a use of every dependency.
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use kenwood_card as _;
 use kenwood_schema as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -47,14 +48,15 @@ use tokio_serial as _;
 use tracing as _;
 
 use std::error::Error as StdError;
-use std::fs::{File, OpenOptions};
-use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{self, IsTerminal, Read, Seek, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use durable_file::{Access, Writer};
 use kenwood_thd75::Radio;
 use kenwood_thd75::error::Error as RadioError;
 use kenwood_thd75::protocol::{Codec, programming};
@@ -70,7 +72,6 @@ const DRAIN_TOTAL_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_UNSOLICITED_BYTES: usize = 64 * 1024;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
-const TEMP_NAME_ATTEMPTS: u32 = 128;
 const SHA256_ROUND_CONSTANTS: [u32; 64] = [
     0x428a_2f98,
     0x7137_4491,
@@ -149,9 +150,9 @@ const OPERATOR_ASSERTIONS: &[&str] = &[
     "headphones and amplified speakers are disconnected",
     "the TUI, REPL, and every other process that could own or use the port are closed",
 ];
-const CAT_SAFETY_SCOPE: &str = "The CAT subset checks only Auto Information, packet/TNC mode, \
-    APRS Beacon TX Method, VOX, and the AF/IF output selection. It does not verify TX Inhibit, \
-    scan state, RF power, callsign correctness, antenna routing, or attached audio hardware.";
+const CAT_SAFETY_SCOPE: &str = "The program checks automatic reports, TNC mode, beacon method, \
+    VOX and the USB audio output. It cannot check TX Inhibit, scanning, RF power, the callsign, \
+    the antenna or connected audio devices.";
 
 const ID_COMMANDS: &[&[u8]] = &[b"ID\r", b"FV\r", b"TY\r"];
 const CAT_SAFETY_COMMANDS: &[&[u8]] = &[b"AI\r", b"TN\r", b"PT\r", b"VX\r", b"IO\r"];
@@ -189,10 +190,7 @@ struct OutputTarget {
 #[derive(Debug)]
 struct StagedOutput {
     target: OutputTarget,
-    temporary_path: PathBuf,
-    file: File,
-    final_link_created: bool,
-    committed: bool,
+    writer: Writer,
 }
 
 impl OutputTarget {
@@ -218,7 +216,6 @@ impl OutputTarget {
         reject_symlinked_ancestors(&parent)?;
         ensure_private_parent(&parent)?;
         validate_git_privacy(&parent)?;
-        ensure_output_absent(final_path)?;
 
         let directory = File::open(&parent)?;
         let target = Self {
@@ -251,45 +248,18 @@ impl OutputTarget {
 
     fn stage(self) -> BackupResult<StagedOutput> {
         self.ensure_unchanged()?;
-        ensure_output_absent(&self.final_path)?;
-        let final_name = self
-            .final_path
-            .file_name()
-            .ok_or_else(|| invalid_input("the backup output path needs a file name"))?;
-
-        for attempt in 0..TEMP_NAME_ATTEMPTS {
-            let mut temporary_name = std::ffi::OsString::from(".");
-            temporary_name.push(final_name);
-            temporary_name.push(format!(".partial.{}.{}", std::process::id(), attempt));
-            let temporary_path = self.parent.join(temporary_name);
-
-            let mut options = OpenOptions::new();
-            let configured = options.read(true).write(true).create_new(true);
-            #[cfg(unix)]
-            let configured = configured.mode(0o600);
-            match configured.open(&temporary_path) {
-                Ok(file) => {
-                    let staged = StagedOutput {
-                        target: self,
-                        temporary_path,
-                        file,
-                        final_link_created: false,
-                        committed: false,
-                    };
-                    staged.validate_staged_file()?;
-                    staged.target.ensure_unchanged()?;
-                    ensure_output_absent(&staged.target.final_path)?;
-                    return Ok(staged);
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(Box::new(error)),
-            }
+        let writer = Writer::create_new(&self.final_path, Access::Private)?;
+        #[cfg(unix)]
+        if writer.file().metadata()?.uid() != self.directory.metadata()?.uid() {
+            return Err(invalid_input(
+                "the backup parent directory must belong to the user who makes the backup",
+            ));
         }
-
-        Err(invalid_input(format!(
-            "could not reserve a private same-directory staging file after {TEMP_NAME_ATTEMPTS} \
-             attempts"
-        )))
+        self.ensure_unchanged()?;
+        Ok(StagedOutput {
+            target: self,
+            writer,
+        })
     }
 }
 
@@ -300,132 +270,39 @@ struct PublishedOutput {
 }
 
 impl StagedOutput {
-    fn validate_staged_file(&self) -> BackupResult<()> {
-        let metadata = self.file.metadata()?;
-        if !metadata.file_type().is_file() {
-            return Err(invalid_input("the staging output is not a regular file"));
-        }
-        #[cfg(unix)]
-        {
-            let directory_metadata = self.target.directory.metadata()?;
-            if metadata.mode() & 0o777 != 0o600
-                || metadata.nlink() != 1
-                || metadata.uid() != directory_metadata.uid()
-            {
-                return Err(invalid_input(
-                    "the staging output must be a new owner-matched 0600 file with one link",
-                ));
-            }
-        }
-        Ok(())
-    }
-
     fn publish(mut self, image: &[u8]) -> BackupResult<PublishedOutput> {
-        let source_sha256 = sha256_bytes(image)?;
-        self.file.write_all(image)?;
-        self.file.sync_all()?;
-        self.validate_staged_file()?;
-
-        let stored_len = usize::try_from(self.file.metadata()?.len())
-            .map_err(|_| invalid_input("stored backup length does not fit usize"))?;
-        if stored_len != programming::TOTAL_SIZE || stored_len != image.len() {
-            return Err(invalid_input(format!(
-                "staged backup has {stored_len} bytes; expected {}",
-                programming::TOTAL_SIZE
-            )));
-        }
-
-        let readback_position = self.file.seek(SeekFrom::Start(0))?;
-        if readback_position != 0 {
-            return Err(invalid_input(
-                "could not seek the staged backup to its first byte",
-            ));
-        }
-        let mut readback = Vec::with_capacity(stored_len);
-        let readback_len = self.file.read_to_end(&mut readback)?;
-        if readback_len != stored_len {
-            return Err(invalid_input(
-                "the staged backup readback ended at an unexpected length",
-            ));
-        }
-        let readback_sha256 = sha256_bytes(&readback)?;
-        if readback_sha256 != source_sha256 {
-            return Err(invalid_input(format!(
-                "staged backup SHA-256 mismatch: memory={source_sha256}, file={readback_sha256}"
-            )));
-        }
-        if readback != image {
-            return Err(invalid_input(
-                "staged backup bytes differ from the in-memory MCP image despite equal length",
-            ));
-        }
+        let sha256 = sha256_bytes(image)?;
+        self.writer.write_all(image)?;
+        let mut staged = self.writer.file();
+        staged.rewind()?;
+        verify_readback(staged, image)?;
 
         self.target.ensure_unchanged()?;
-        ensure_output_absent(&self.target.final_path)?;
-        match std::fs::hard_link(&self.temporary_path, &self.target.final_path) {
-            Ok(()) => self.final_link_created = true,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                return Err(invalid_input(
-                    "the final backup name appeared before publication; it was not overwritten",
-                ));
-            }
-            Err(error) => return Err(Box::new(error)),
-        }
-        self.target.directory.sync_all()?;
-
-        validate_same_regular_file(
-            &self.file,
-            &self.target.final_path,
-            programming::TOTAL_SIZE,
-            2,
-        )?;
-        std::fs::remove_file(&self.temporary_path)?;
-        self.target.directory.sync_all()?;
+        self.writer.finish()?;
         self.target.ensure_unchanged()?;
-        validate_same_regular_file(
-            &self.file,
-            &self.target.final_path,
-            programming::TOTAL_SIZE,
-            1,
-        )?;
-
-        let mut published_file = File::open(&self.target.final_path)?;
-        validate_same_regular_file(
-            &self.file,
-            &self.target.final_path,
-            programming::TOTAL_SIZE,
-            1,
-        )?;
-        let mut published_readback = Vec::with_capacity(stored_len);
-        let published_readback_len = published_file.read_to_end(&mut published_readback)?;
-        if published_readback_len != stored_len {
-            return Err(invalid_input(
-                "the final-name backup readback ended at an unexpected length",
-            ));
-        }
-        let published_sha256 = sha256_bytes(&published_readback)?;
-        if published_sha256 != source_sha256 || published_readback != image {
-            return Err(invalid_input(
-                "the atomically published backup failed final-name readback verification",
-            ));
-        }
-
-        self.committed = true;
+        verify_readback(&File::open(&self.target.final_path)?, image)?;
         Ok(PublishedOutput {
-            path: self.target.final_path.clone(),
-            sha256: source_sha256,
+            path: self.target.final_path,
+            sha256,
         })
     }
 }
 
-impl Drop for StagedOutput {
-    fn drop(&mut self) {
-        remove_if_same_file(&self.temporary_path, &self.file);
-        if self.final_link_created && !self.committed {
-            remove_if_same_file(&self.target.final_path, &self.file);
-        }
-        drop(self.target.directory.sync_all());
+/// Reads the backup file from its current position to its end and compares it
+/// with the image.
+fn verify_readback(mut file: &File, image: &[u8]) -> BackupResult<()> {
+    let mut readback = Vec::with_capacity(image.len());
+    let length = file.read_to_end(&mut readback)?;
+    let expected = sha256_bytes(image)?;
+    let found = sha256_bytes(&readback)?;
+    if length != programming::TOTAL_SIZE || found != expected || readback != image {
+        return Err(invalid_input(format!(
+            "the backup file holds {length} bytes with SHA-256 {found}; expected {} bytes with \
+             SHA-256 {expected}",
+            programming::TOTAL_SIZE
+        )));
     }
+    Ok(())
 }
 
 #[tokio::main]
@@ -439,14 +316,7 @@ async fn main() -> BackupResult<()> {
     validate_usb_port(&config.port)?;
     let staged_output = OutputTarget::prepare(&config.output)?.stage()?;
     if config.machine_checked_read_only {
-        println!(
-            "Manual UI state was not attested. Continuing only with exact identity and the \
-             machine-readable CAT safety subset."
-        );
-        println!(
-            "Machine-only policy requires packet/TNC Off and a documented beacon method; it does \
-             not claim the beacon method is Manual."
-        );
+        println!("Leaving out the list of conditions. The beacon method can be any.");
         println!("{CAT_SAFETY_SCOPE}");
     } else {
         confirm_ui_checked(&config.port)?;
@@ -583,12 +453,12 @@ async fn main() -> BackupResult<()> {
 
     let published = postflight?;
     println!(
-        "Saved an exact {}-byte MCP image to {} (SHA-256 {}).",
+        "Saved {} bytes to {} (SHA-256 {}).",
         image.len(),
         published.path.display(),
         published.sha256
     );
-    println!("Independent post-operation identity and CAT safety bytes matched the preflight.");
+    println!("The identity and the settings of the radio are the same as before.");
     Ok(())
 }
 
@@ -665,17 +535,6 @@ fn output_parent(path: &Path) -> BackupResult<&Path> {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .ok_or_else(|| invalid_input("the backup output path needs a parent directory"))
-}
-
-fn ensure_output_absent(path: &Path) -> BackupResult<()> {
-    match std::fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Ok(_) => Err(invalid_input(format!(
-            "the final backup path already exists and will not be overwritten: {}",
-            path.display()
-        ))),
-        Err(error) => Err(Box::new(error)),
-    }
 }
 
 fn reject_symlinked_ancestors(path: &Path) -> BackupResult<()> {
@@ -773,47 +632,6 @@ fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
 #[cfg(not(unix))]
 const fn same_file(_left: &std::fs::Metadata, _right: &std::fs::Metadata) -> bool {
     false
-}
-
-fn validate_same_regular_file(
-    open_file: &File,
-    path: &Path,
-    expected_len: usize,
-    expected_links: u64,
-) -> BackupResult<()> {
-    #[cfg(not(unix))]
-    let _ = expected_links;
-    let path_metadata = std::fs::symlink_metadata(path)?;
-    let handle_metadata = open_file.metadata()?;
-    let stored_len = usize::try_from(path_metadata.len())
-        .map_err(|_| invalid_input("published backup length does not fit usize"))?;
-    if path_metadata.file_type().is_symlink()
-        || !path_metadata.file_type().is_file()
-        || !same_file(&path_metadata, &handle_metadata)
-        || stored_len != expected_len
-    {
-        return Err(invalid_input(format!(
-            "published backup path does not name the verified {expected_len}-byte staging file"
-        )));
-    }
-    #[cfg(unix)]
-    if path_metadata.mode() & 0o777 != 0o600 || path_metadata.nlink() != expected_links {
-        return Err(invalid_input(format!(
-            "published backup must remain mode 0600 with exactly {expected_links} link(s)"
-        )));
-    }
-    Ok(())
-}
-
-fn remove_if_same_file(path: &Path, open_file: &File) {
-    let path_metadata = std::fs::symlink_metadata(path);
-    let handle_metadata = open_file.metadata();
-    if let (Ok(path_metadata), Ok(handle_metadata)) = (path_metadata, handle_metadata)
-        && path_metadata.file_type().is_file()
-        && same_file(&path_metadata, &handle_metadata)
-    {
-        drop(std::fs::remove_file(path));
-    }
 }
 
 fn sha256_bytes(bytes: &[u8]) -> BackupResult<String> {
@@ -955,13 +773,12 @@ fn confirm_ui_checked(port: &str) -> BackupResult<()> {
         ));
     }
     let expected = format!("RADIO UI CHECKED {port}");
-    println!("Before the port is opened, attest that all of these are currently true:");
+    println!("Check on the radio that all of these are true:");
     for assertion in OPERATOR_ASSERTIONS {
         println!("  - {assertion}");
     }
     println!("{CAT_SAFETY_SCOPE}");
-    println!("The checklist remains an operator attestation, not independent verification.");
-    println!("Type this exact phrase, then press Enter:");
+    println!("Type this phrase, then press Enter:");
     println!("{expected}");
     print!("> ");
     io::stdout().flush()?;
@@ -996,10 +813,10 @@ fn confirm_backup(config: &Config) -> BackupResult<()> {
     }
 
     let expected = confirmation_phrase(config);
-    println!("The five independently read CAT safety settings passed.");
+    println!("The five settings are as required.");
     println!("{CAT_SAFETY_SCOPE}");
-    println!("This will enter read-only MCP programming mode.");
-    println!("Type this exact phrase, then press Enter:");
+    println!("The radio now enters programming mode. Nothing is written to it.");
+    println!("Type this phrase, then press Enter:");
     println!("{expected}");
     print!("> ");
     io::stdout().flush()?;
@@ -1028,7 +845,7 @@ async fn run_preflight<T: Transport>(
     transport: &mut T,
     codec: &mut Codec,
 ) -> BackupResult<(RawIdentity, CatSafetySubset)> {
-    println!("Reading raw CAT identity and the limited CAT safety subset...");
+    println!("Reading the identity and five settings of the radio...");
     let identity = read_raw_identity(transport, codec).await?;
     validate_expected_identity(&identity)?;
     let cat_safety = read_cat_safety_subset(transport, codec).await?;
@@ -1468,6 +1285,12 @@ mod tests {
         fn path(&self) -> &Path {
             &self.0
         }
+
+        fn names(&self) -> io::Result<Vec<std::ffi::OsString>> {
+            std::fs::read_dir(&self.0)?
+                .map(|entry| Ok(entry?.file_name()))
+                .collect()
+        }
     }
 
     #[cfg(unix)]
@@ -1622,24 +1445,20 @@ mod tests {
         let directory = PrivateTestDirectory::create("stage")?;
         let final_path = directory.path().join("backup.bin");
         let staged = OutputTarget::prepare(&final_path)?.stage()?;
-        let temporary_path = staged.temporary_path.clone();
 
         assert!(
             !final_path.try_exists()?,
             "staging must not reserve the final output name"
         );
-        assert!(
-            temporary_path.try_exists()?,
+        assert_eq!(
+            directory.names()?.len(),
+            1,
             "the private staging file must exist while staged"
         );
         drop(staged);
         assert!(
-            !temporary_path.try_exists()?,
-            "dropping an unpublished stage must remove its temporary file"
-        );
-        assert!(
-            !final_path.try_exists()?,
-            "dropping an unpublished stage must leave no final output"
+            directory.names()?.is_empty(),
+            "dropping an unpublished stage must leave neither the staging file nor an output"
         );
         Ok(())
     }
@@ -1657,10 +1476,14 @@ mod tests {
         assert_eq!(published.path, final_path);
         assert_eq!(published.sha256.len(), 64);
         assert_eq!(std::fs::read(&published.path)?, image);
-        let entries = std::fs::read_dir(directory.path())?.collect::<Result<Vec<_>, _>>()?;
         assert_eq!(
-            entries.len(),
-            1,
+            std::fs::metadata(&published.path)?.mode() & 0o777,
+            0o600,
+            "only the user may read the backup"
+        );
+        assert_eq!(
+            directory.names()?,
+            ["backup.bin"],
             "successful publication must remove the staging name"
         );
         Ok(())
@@ -1672,13 +1495,8 @@ mod tests {
         let directory = PrivateTestDirectory::create("no-clobber")?;
         let final_path = directory.path().join("backup.bin");
         let staged = OutputTarget::prepare(&final_path)?.stage()?;
-        let temporary_path = staged.temporary_path.clone();
         let sentinel = b"belongs to another creator";
-        let mut options = OpenOptions::new();
-        let mut existing = options.write(true).create_new(true).open(&final_path)?;
-        existing.write_all(sentinel)?;
-        existing.sync_all()?;
-        drop(existing);
+        std::fs::write(&final_path, sentinel)?;
 
         let image = vec![0x5a; programming::TOTAL_SIZE];
         assert!(
@@ -1686,9 +1504,14 @@ mod tests {
             "publication must fail when the final name appears after staging"
         );
         assert_eq!(std::fs::read(&final_path)?, sentinel);
-        assert!(
-            !temporary_path.try_exists()?,
+        assert_eq!(
+            directory.names()?,
+            ["backup.bin"],
             "failed no-clobber publication must remove only its own staging file"
+        );
+        assert!(
+            OutputTarget::prepare(&final_path)?.stage().is_err(),
+            "an existing backup must be refused before the port is opened"
         );
         Ok(())
     }

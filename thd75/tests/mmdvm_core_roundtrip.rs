@@ -9,15 +9,18 @@ use mmdvm_core::{Command, MMDVM_FRAME_START, MmdvmFrame};
 
 // Acknowledge dev-deps the integration test binary pulls transitively
 // so `-D unused-crate-dependencies` doesn't fire.
-use aprs as _;
-use aprs_is as _;
+use aprs_station as _;
 use ax25_codec as _;
-use encoding_rs as _;
+use checked_newtype as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_thd75 as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -74,26 +77,13 @@ fn voice_frame_survives_mmdvm_wire_roundtrip() -> TestResult {
         slow_data: [0x30, 0x07, 0xFA],
     };
 
-    let mut data = [0u8; 12];
-    data.get_mut(..9)
-        .ok_or("data[..9] in range")?
-        .copy_from_slice(&original.ambe);
-    data.get_mut(9..12)
-        .ok_or("data[9..12] in range")?
-        .copy_from_slice(&original.slow_data);
-
-    let frame = MmdvmFrame::with_payload(Command::DSTAR_DATA, data.to_vec())?;
+    let frame = MmdvmFrame::with_payload(Command::DSTAR_DATA, original.to_bytes().to_vec())?;
     let wire = frame.to_bytes();
     let (decoded_frame, _) = MmdvmFrame::from_bytes(&wire)?.ok_or("expected full frame")?;
     assert_eq!(decoded_frame.command(), Command::DSTAR_DATA);
 
-    let payload = decoded_frame.payload();
-    let mut ambe = [0u8; 9];
-    ambe.copy_from_slice(payload.get(..9).ok_or("payload[..9] missing")?);
-    let mut slow_data = [0u8; 3];
-    slow_data.copy_from_slice(payload.get(9..12).ok_or("payload[9..12] missing")?);
-    assert_eq!(ambe, original.ambe);
-    assert_eq!(slow_data, original.slow_data);
+    let payload = decoded_frame.payload().try_into()?;
+    assert_eq!(VoiceFrame::from_bytes(payload), original, "the same frame");
     Ok(())
 }
 

@@ -1,21 +1,24 @@
 //! Integration tests for selected audio, packet, D-STAR, and system CAT methods.
 
 use kenwood_thd75::radio::Radio;
-use kenwood_thd75::types::{DstarCallsign, DstarSlot, DstarSuffix};
+use kenwood_thd75::types::{DstarCallsign, DstarCallsignEntry, DstarMemo, DstarSlot};
 use kenwood_transport::MockTransport;
 
 // Deps visible to every kenwood-thd75 test target but unused here.
 // Acknowledged so `unused_crate_dependencies` stays silent without
 // weakening the lint.
-use aprs as _;
-use aprs_is as _;
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -54,26 +57,21 @@ async fn get_tnc_mode() -> TestResult {
 #[tokio::test]
 async fn get_dstar_callsign() -> TestResult {
     let mut mock = MockTransport::new();
-    mock.expect(b"DC 1\r", b"DC 1,KQ4NIT  ,D75A\r");
+    mock.expect(b"DC 1\r", b"DC 1,N0CALL  ,D75A\r");
     let mut radio = Radio::new(mock);
     let entry = radio.get_dstar_callsign(DstarSlot::new(1)?).await?;
-    assert_eq!(entry.callsign, DstarCallsign::new("KQ4NIT")?);
-    assert_eq!(entry.suffix, DstarSuffix::new("D75A")?);
+    assert_eq!(entry.callsign, DstarCallsign::new("N0CALL")?);
+    assert_eq!(entry.memo, DstarMemo::new("D75A")?);
     Ok(())
 }
 
 #[tokio::test]
 async fn set_dstar_callsign_uses_validated_fixed_width_fields() -> TestResult {
     let mut mock = MockTransport::new();
-    mock.expect(b"DC 1,KQ4NIT  ,    \r", b"DC 1,KQ4NIT  ,    \r");
+    mock.expect(b"DC 1,N0CALL  ,    \r", b"DC 1,N0CALL  ,    \r");
     let mut radio = Radio::new(mock);
-    radio
-        .set_dstar_callsign(
-            DstarSlot::new(1)?,
-            DstarCallsign::new("KQ4NIT")?,
-            DstarSuffix::default(),
-        )
-        .await?;
+    let entry = DstarCallsignEntry::new(DstarCallsign::new("N0CALL")?, DstarMemo::default());
+    radio.set_dstar_callsign(DstarSlot::new(1)?, &entry).await?;
     Ok(())
 }
 

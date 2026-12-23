@@ -1,33 +1,20 @@
-//! Typed IF-tap session: the Menu 102 USB-audio-output lifecycle.
+//! Sends the intermediate frequency (IF) or the detector signal of Band B to
+//! the computer, and sets the radio back afterwards.
 //!
-//! The TH-D75 can route Band B's intermediate-frequency signal (or its
-//! detector output) to the USB audio interface. Engaging that tap requires a
-//! specific radio state (Single Band mode on Band B) and, once engaged,
-//! frequency and band writes are rejected until the output drops back to the
-//! normal audio path. This module owns that whole lifecycle so applications
-//! do not each re-implement the save / configure / verify / restore
-//! choreography:
+//! | Step | Method |
+//! | --- | --- |
+//! | Switch to the signal | [`Radio::enter_if_tap`] |
+//! | Tune Band B meanwhile | [`IfTapSession::step_to_frequency`] |
+//! | Set the radio back | [`IfTapSession::exit`] |
 //!
-//! - [`Radio::enter_if_tap`] guards preconditions (Band B must be in VFO
-//!   tuning mode so a selected memory, call, or weather channel is never
-//!   changed), snapshots every setting it will touch, applies the requested
-//!   configuration, and proves engagement by reading the output selection
-//!   back. Every configured value is independently read back after its setter
-//!   response. On a mid-configure failure the already-applied settings are
-//!   rolled back before the error is returned.
-//! - [`IfTapSession::step_to_frequency`] retunes with the qualified UP/DW
-//!   stepping commands, dropping the tap to the audio path first (frequency
-//!   writes are rejected while the IF tap is engaged) and re-engaging it
-//!   afterwards.
-//! - [`IfTapSession::exit`] restores the snapshot in the hardware-required
-//!   order: the output selection is forced to the audio path first, the saved
-//!   tuning step is restored before the saved Band B frequency is walked back,
-//!   the saved output selection is re-applied last, and every failure is
-//!   reported per step in a typed [`IfTapRestoreReport`].
+//! The computer sees the USB audio output of the radio (Menu 102) as an audio
+//! input "ADC stream IN", mono, 48 kHz. The IF is centered on 12 kHz and
+//! reaches from about 3 to 19.5 kHz. It comes only from the VHF and UHF
+//! receiver, not from the one for MW and SW. An open squelch gives noise even
+//! without a signal.
 //!
-//! Long-lived applications that cannot keep a borrow alive can detach the
-//! snapshot with [`IfTapSession::into_saved_state`] and restore later through
-//! [`Radio::restore_if_tap`].
+//! Meanwhile the speaker plays the same signal, and Band A is hidden and
+//! silent. The radio refuses `FO` and `BC` while the IF is on.
 
 use std::sync::Arc;
 
@@ -43,7 +30,7 @@ pub use super::tuning::{MAX_RETUNE_STALLS, MAX_RETUNE_STEPS};
 
 use super::tuning::preflight_walk;
 
-/// Requested IF-tap configuration for [`Radio::enter_if_tap`].
+/// What [`Radio::enter_if_tap`] sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IfTapConfig {
     operating_mode: OperatingMode,
@@ -53,12 +40,11 @@ pub struct IfTapConfig {
 }
 
 impl IfTapConfig {
-    /// Configuration that engages the intermediate-frequency output with the
-    /// squelch held open and the tuning step left untouched.
+    /// Selects the IF, this mode, and an open squelch. The tuning step stays.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::IfTapDigitalMode`] for DV or DR.
+    /// Returns [`ValidationError::IfTapDigitalMode`] for DV and DR.
     pub const fn new(operating_mode: OperatingMode) -> Result<Self, ValidationError> {
         if matches!(operating_mode, OperatingMode::Dv | OperatingMode::Dr) {
             return Err(ValidationError::IfTapDigitalMode {
@@ -73,44 +59,38 @@ impl IfTapConfig {
         })
     }
 
-    /// Also change the Band B tuning step for this session.
-    ///
-    /// The original step is always saved and restored, including when this
-    /// option is not used. Without this option, entry leaves the live step
-    /// untouched.
+    /// Also sets the tuning step of Band B.
     #[must_use]
     pub const fn with_step(mut self, step: StepSize) -> Self {
         self.step = Some(step);
         self
     }
 
-    /// Use a squelch level other than fully open.
+    /// Sets this squelch level instead of an open squelch.
     #[must_use]
     pub const fn with_squelch(mut self, squelch: SquelchLevel) -> Self {
         self.squelch = squelch;
         self
     }
 
-    /// Engage the demodulated Detect output instead of the IF output.
+    /// Selects the detector signal instead of the IF.
     #[must_use]
     pub const fn with_detect_output(mut self) -> Self {
         self.output = UsbAudioOutput::Detect;
         self
     }
 
-    /// The USB audio output this configuration engages.
+    /// Returns the selected output.
     #[must_use]
     pub const fn output(self) -> UsbAudioOutput {
         self.output
     }
 }
 
-/// Snapshot of the radio settings [`Radio::enter_if_tap`] touches.
+/// The settings of the radio before [`Radio::enter_if_tap`].
 ///
-/// Restored by [`IfTapSession::exit`] or [`Radio::restore_if_tap`]. The
-/// original tuning step is always captured, even when entry leaves it
-/// untouched. Its private session token binds restoration and retuning to the
-/// same radio and pending snapshot. Completed restoration invalidates copies.
+/// They belong to one session of one [`Radio`]. After everything is set back,
+/// the radio refuses them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IfTapSavedState {
     lease: Arc<()>,
@@ -124,36 +104,34 @@ pub struct IfTapSavedState {
 }
 
 impl IfTapSavedState {
-    /// Band B frequency captured before the IF tap was configured.
+    /// Returns the frequency of Band B before the session.
     #[must_use]
     pub const fn band_b_frequency(&self) -> Frequency {
         self.band_b_frequency
     }
 }
 
-/// One step of the ordered IF-tap restore sequence.
+/// The steps of [`Radio::restore_if_tap`], in the order in which they run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IfTapRestoreStep {
-    /// Match the supplied snapshot to this radio's pending restoration.
+    /// Checks that the settings belong to the open session of this radio.
     MatchSnapshot,
-    /// Forcing the USB audio output to the normal audio path first, so the
-    /// remaining writes are not rejected by an engaged tap.
+    /// Selects the received sound, because the radio refuses some of the next steps
+    /// while the IF is on.
     ForceAudioOutput,
-    /// Restoring the saved Band B tuning step before frequency restoration,
-    /// so the saved frequency is evaluated on its original tuning raster.
+    /// Sets the tuning step of Band B, which the way back to the frequency needs.
     StepSize,
-    /// Restoring and read-back-verifying the saved Band B frequency through
-    /// the qualified UP/DW step walk.
+    /// Tunes Band B back, step by step.
     Frequency,
-    /// Restoring the saved Band B squelch level.
+    /// Sets the squelch level of Band B.
     Squelch,
-    /// Restoring the saved Band B operating mode.
+    /// Sets the mode of Band B.
     OperatingMode,
-    /// Restoring the saved single/dual band selection.
+    /// Shows one band or both.
     BandMode,
-    /// Restoring the saved active band.
+    /// Selects the active band.
     ActiveBand,
-    /// Re-applying the saved USB audio output selection last.
+    /// Selects the old output, if it was not the received sound.
     SavedOutput,
 }
 
@@ -173,12 +151,10 @@ impl std::fmt::Display for IfTapRestoreStep {
     }
 }
 
-/// Per-step outcome of an IF-tap restore.
+/// What [`Radio::restore_if_tap`] could not set back.
 ///
-/// Restoration is best effort: a failed step is recorded and the remaining
-/// steps still run, except after link loss or an ambiguous CAT boundary,
-/// where the remaining steps are reported as not attempted instead of being
-/// issued against an unsafe stream.
+/// After a failed step the next ones still run. They are left out if the
+/// connection is lost or CAT commands are blocked.
 #[derive(Debug)]
 #[must_use = "a restore report may carry failed or skipped steps"]
 pub struct IfTapRestoreReport {
@@ -194,50 +170,48 @@ impl IfTapRestoreReport {
         }
     }
 
-    /// Whether every restore step completed.
+    /// Returns whether everything is set back.
     #[must_use]
     pub const fn is_complete(&self) -> bool {
         self.failures.is_empty() && self.not_attempted.is_empty()
     }
 
-    /// Steps that ran and failed, with their errors.
+    /// Returns the steps that failed, with their errors.
     #[must_use]
     pub fn failures(&self) -> &[(IfTapRestoreStep, Error)] {
         &self.failures
     }
 
-    /// Steps skipped after link loss or an ambiguous CAT boundary.
+    /// Returns the steps that were left out.
     #[must_use]
     pub fn not_attempted(&self) -> &[IfTapRestoreStep] {
         &self.not_attempted
     }
 }
 
-/// IF-tap entry failure, its rollback result, and retained restoration state.
+/// Why [`Radio::enter_if_tap`] failed, and what is not set back.
 #[derive(Debug, thiserror::Error)]
 #[error("entering the IF tap failed: {source}")]
 pub struct IfTapEnterError {
-    /// The failure that stopped entry.
+    /// The first error.
     #[source]
     pub source: Box<Error>,
-    /// Outcome of rolling back the settings that had already been applied.
+    /// What happened when the old settings were set back. It is complete if nothing
+    /// had been changed.
     pub rollback: IfTapRestoreReport,
-    /// The snapshot taken before configuration, retained only when the
-    /// rollback did not complete, so the caller can retry
-    /// [`Radio::restore_if_tap`] later. `None` accompanies a completed rollback
-    /// or rejection before a new snapshot was taken. An existing restoration
-    /// remains available through [`Radio::pending_if_tap_state`].
+    /// The old settings, if `rollback` is not complete. Pass them to
+    /// [`Radio::restore_if_tap`].
+    ///
+    /// If an earlier session was still open, this is `None`, and
+    /// [`Radio::pending_if_tap_state`] has its settings.
     pub snapshot: Option<IfTapSavedState>,
 }
 
-/// A live IF-tap session over a borrowed [`Radio`].
+/// A radio that sends the IF or the detector signal of Band B.
 ///
-/// Created by [`Radio::enter_if_tap`]. Dropping the session without calling
-/// [`exit`](Self::exit) performs no restore (an async restore cannot run in
-/// `Drop`). [`Radio::pending_if_tap_state`] retains the original settings after
-/// session drop or cancellation. Detach with [`into_saved_state`](Self::into_saved_state)
-/// when the borrow cannot live long enough, then restore later with
-/// [`Radio::restore_if_tap`].
+/// End it with [`exit`](Self::exit). Dropping it sets nothing back, but
+/// [`Radio::pending_if_tap_state`] keeps the old settings. To use the radio for
+/// other things meanwhile, call [`into_saved_state`](Self::into_saved_state).
 #[derive(Debug)]
 pub struct IfTapSession<'radio, T: Transport> {
     radio: &'radio mut Radio<T>,
@@ -246,84 +220,85 @@ pub struct IfTapSession<'radio, T: Transport> {
 }
 
 impl<T: Transport> IfTapSession<'_, T> {
-    /// The snapshot that [`exit`](Self::exit) will restore.
+    /// Returns the old settings.
     #[must_use]
     pub const fn saved_state(&self) -> &IfTapSavedState {
         &self.saved
     }
 
-    /// Inspect the radio while this session retains its original snapshot.
+    /// Returns the radio, for its methods without I/O.
     #[must_use]
     pub const fn radio(&self) -> &Radio<T> {
         self.radio
     }
 
-    /// Select and read back an audio output while retaining restoration.
+    /// Selects another output, which [`step_to_frequency`](Self::step_to_frequency)
+    /// then also returns to.
     ///
     /// # Errors
     ///
-    /// Returns the setter/readback error or [`Error::IfTapNotEngaged`].
+    /// Returns [`Error::IfTapNotEngaged`] if the radio has another output
+    /// afterwards, and the [errors of a CAT
+    /// command](Radio#errors-of-a-cat-command).
     pub async fn set_output(&mut self, output: UsbAudioOutput) -> Result<UsbAudioOutput, Error> {
         engage_output(self.radio, output).await?;
         self.config.output = output;
         Ok(output)
     }
 
-    /// Set and read back Band B's step; exit still restores the original step.
+    /// Sets the tuning step of Band B. [`exit`](Self::exit) sets the old one back.
     ///
     /// # Errors
     ///
-    /// Returns the CAT error or a mismatching readback.
+    /// Returns [`Error::Protocol`] if the radio has another step afterwards, and
+    /// the [errors of a CAT command](Radio#errors-of-a-cat-command).
     pub async fn set_step(&mut self, step: StepSize) -> Result<(), Error> {
         self.radio.write_and_verify_if_tap_step(step).await
     }
 
-    /// Detach the snapshot without restoring, for callers that cannot keep
-    /// this borrow alive. Restore later with [`Radio::restore_if_tap`].
+    /// Ends the session and returns the old settings. The radio stays as it is.
+    ///
+    /// Later tune with [`Radio::retune_if_tap`], and set the radio back with
+    /// [`Radio::restore_if_tap`].
     #[must_use]
     pub fn into_saved_state(self) -> IfTapSavedState {
         self.saved
     }
 
-    /// Retune Band B to `target` using the qualified UP/DW stepping commands.
+    /// Tunes Band B, and returns the frequency that it reached.
     ///
-    /// Frequency writes are rejected while the tap is engaged, so this drops
-    /// the USB audio output to the audio path, steps to the target, verifies
-    /// the result by reading the frequency back, and re-engages the
-    /// configured output (proving engagement by readback).
-    ///
-    /// Returns the verified frequency.
+    /// The output is the received sound meanwhile, because the radio does not tune
+    /// while the IF is on. `target` must be a whole number of tuning steps away,
+    /// and at most [`MAX_RETUNE_STEPS`]. This is checked twice: from the present
+    /// frequency, and with the old tuning step from the frequency before the
+    /// session, so that [`exit`](Self::exit) can go back.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::RetuneOffStep`] when `target` is not a whole number
-    /// of current tuning steps from the current frequency or saved tuning
-    /// steps from the saved frequency, and
-    /// [`Error::RetuneSpanTooLarge`] when it is more than
-    /// [`MAX_RETUNE_STEPS`] steps from either one. Bounding every target
-    /// against the saved frequency ensures that a sequence of individually
-    /// short retunes cannot leave the eventual restore beyond the same
-    /// verified-walk limit. Neither preflight failure changes radio state.
-    /// Returns [`Error::RetuneNotVerified`] when the stepped result reads
-    /// back different from `target`, and [`Error::IfTapNotEngaged`] when
-    /// re-engaging the tap fails. After any error past the
-    /// preflight checks the USB audio output may be left on the audio path;
-    /// the session remains valid, and [`exit`](Self::exit) still restores
-    /// every saved setting.
+    /// - [`Error::RetuneOffStep`] or [`Error::RetuneSpanTooLarge`]: `target` cannot
+    ///   be reached. Nothing was changed.
+    /// - [`Error::VfoTuningRequired`]: Band B is no longer in VFO mode. Nothing was
+    ///   changed.
+    /// - [`Error::RetuneNotVerified`]: [`MAX_RETUNE_STALLS`] steps in a row changed
+    ///   nothing, or a step did not lead closer.
+    /// - [`Error::IfTapNotEngaged`]: the radio did not return to the output.
+    /// - The [errors of a CAT command](Radio#errors-of-a-cat-command).
+    ///
+    /// After the last three the output can still be the received sound. The session
+    /// goes on.
     pub async fn step_to_frequency(&mut self, target: Frequency) -> Result<Frequency, Error> {
         self.radio
             .retune_if_tap(&self.saved, target, self.config.output())
             .await
     }
 
-    /// Restore the saved settings in the hardware-required order and give the
-    /// radio borrow back.
+    /// Sets the radio back, see [`Radio::restore_if_tap`].
     pub async fn exit(self) -> IfTapRestoreReport {
         self.radio.restore_if_tap(self.saved).await
     }
 }
 
-/// Write the requested output selection and prove it engaged by readback.
+/// Selects an output and reads it back.
 async fn engage_output<T: Transport>(
     radio: &mut Radio<T>,
     output: UsbAudioOutput,
@@ -364,10 +339,11 @@ fn verify_if_tap_value<Value: std::fmt::Debug + PartialEq>(
 }
 
 impl<T: Transport> Radio<T> {
-    /// The original IF-tap settings retained before the first configuration write.
+    /// Returns the settings from before [`enter_if_tap`](Self::enter_if_tap), as
+    /// long as they are not all set back.
     ///
-    /// Entry or restoration cancellation leaves this snapshot available. Clone
-    /// it and call [`Self::restore_if_tap`] after recovering any CAT ambiguity.
+    /// They are there from the first change, also if the future or the session is
+    /// dropped. Pass a clone to [`restore_if_tap`](Self::restore_if_tap).
     #[must_use]
     pub const fn pending_if_tap_state(&self) -> Option<&IfTapSavedState> {
         self.if_tap_saved.as_ref()
@@ -378,16 +354,19 @@ impl<T: Transport> Radio<T> {
             .as_ref()
             .is_some_and(|pending| Arc::ptr_eq(&pending.lease, &saved.lease))
     }
-    /// Enter the IF tap: guard preconditions, snapshot the touched settings,
-    /// apply `config`, and prove the output engaged.
+    /// Sends the IF or the detector signal of Band B to the USB audio output.
     ///
-    /// Band B must be in VFO tuning mode so the selected memory, call, or
-    /// weather channel is never changed. The applied sequence is: active
-    /// band to B, Single Band mode, tuning step (only when configured),
-    /// operating mode, squelch, then the output selection. The original Band
-    /// B step is always part of the snapshot even when entry does not change
-    /// it. Every setter is followed by its independent getter and an exact
-    /// comparison (IF and Detect output require Single Band mode on Band B).
+    /// Band B must be in VFO mode. This saves the settings that it is about to
+    /// change, and then sets one after the other, and reads each back:
+    ///
+    /// 1. Band B as the active band;
+    /// 2. the display of a single band;
+    /// 3. the tuning step, if the configuration has one;
+    /// 4. the mode;
+    /// 5. the squelch level;
+    /// 6. the output.
+    ///
+    /// After an error it sets the old settings back.
     ///
     /// # Examples
     ///
@@ -397,7 +376,7 @@ impl<T: Transport> Radio<T> {
     /// # use kenwood_thd75::types::{Frequency, OperatingMode};
     /// # use kenwood_thd75::IfTapConfig;
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// let transport = SerialTransport::open("/dev/cu.usbmodem1234")?;
+    /// let transport = SerialTransport::open("/dev/cu.usbmodem101")?;
     /// let mut radio = Radio::new(transport);
     ///
     /// let mut session = radio
@@ -406,7 +385,7 @@ impl<T: Transport> Radio<T> {
     /// session
     ///     .step_to_frequency(Frequency::from_mhz_str("145.240")?)
     ///     .await?;
-    /// // ... capture the 12 kHz IF from the "ADC stream IN" device ...
+    /// // Record the audio input "ADC stream IN" here.
     /// let report = session.exit().await;
     /// assert!(report.is_complete());
     /// # Ok(())
@@ -415,9 +394,12 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`IfTapEnterError`] wrapping the underlying failure. When
-    /// configuration had already changed settings, they are rolled back
-    /// first and the rollback outcome is reported alongside the error.
+    /// Returns an [`IfTapEnterError`]. Its source is
+    ///
+    /// - [`Error::IfTapRestorePending`] if an earlier session was not set back;
+    /// - [`Error::VfoTuningRequired`] if Band B is not in VFO mode;
+    /// - [`Error::IfTapNotEngaged`] if the radio has another output afterwards;
+    /// - one of the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn enter_if_tap(
         &mut self,
         config: IfTapConfig,
@@ -474,7 +456,7 @@ impl<T: Transport> Radio<T> {
         })
     }
 
-    /// Apply the IF-tap configuration; the caller owns rollback on failure.
+    /// Sets the configuration. After an error the caller sets the radio back.
     async fn configure_if_tap(&mut self, config: IfTapConfig) -> Result<(), Error> {
         self.write_and_verify_if_tap_band(Band::B).await?;
         self.write_and_verify_if_tap_band_mode(BandMode::Single)
@@ -488,39 +470,16 @@ impl<T: Transport> Radio<T> {
         engage_output(self, config.output()).await
     }
 
-    /// Retune Band B under an engaged IF tap using the qualified UP/DW
-    /// stepping commands.
+    /// Tunes Band B while the IF or the detector signal is on.
     ///
-    /// This is the detached-snapshot counterpart of
-    /// [`IfTapSession::step_to_frequency`], for callers that hold an
-    /// [`IfTapSavedState`] instead of a borrowed session. The matching
-    /// `saved` snapshot is required so every target can be proved close
-    /// enough to restore. It drops the USB audio output to the audio path
-    /// (frequency stepping is rejected while the tap is engaged), walks to
-    /// `target` one step at a time, and re-engages `engaged_output` with a
-    /// readback proof.
-    ///
-    /// Every step is individually verified by a frequency readback before
-    /// the next step is sent. On hardware, the radio acknowledges rapid
-    /// consecutive step commands but can swallow all except the last, so a
-    /// fire-and-forget burst lands short.
-    /// The verified walk retries a swallowed step and fails closed after
-    /// [`MAX_RETUNE_STALLS`] consecutive steps that produce no movement.
-    ///
-    /// Returns the verified frequency.
+    /// This does the same as [`IfTapSession::step_to_frequency`], for a session
+    /// that ended with [`IfTapSession::into_saved_state`]. The output is
+    /// `engaged_output` afterwards.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::RetuneOffStep`] when `target` is not a whole number
-    /// of tuning steps from either the current or saved frequency, and
-    /// [`Error::RetuneSpanTooLarge`] when it is more than
-    /// [`MAX_RETUNE_STEPS`] steps from either one; neither changes any radio
-    /// state. Checking the saved frequency prevents cumulative retunes from
-    /// exceeding the restore walk's bound.
-    /// Returns [`Error::RetuneNotVerified`] when the walk cannot make
-    /// verified progress, and [`Error::IfTapNotEngaged`] when re-engaging the
-    /// tap fails. After any error past the preflight checks the USB audio
-    /// output may be left on the audio path.
+    /// Returns [`Error::IfTapSnapshotMismatch`] if `saved` does not belong to the
+    /// open session of this radio, and otherwise the errors of `step_to_frequency`.
     pub async fn retune_if_tap(
         &mut self,
         saved: &IfTapSavedState,
@@ -549,8 +508,7 @@ impl<T: Transport> Radio<T> {
             return Ok(current);
         }
 
-        // Frequency stepping is rejected while the tap is engaged; drop to
-        // the audio path first.
+        // The radio does not tune while the IF is on.
         engage_output(self, UsbAudioOutput::Audio).await?;
         let landed = self
             .verified_step_walk(Band::B, current, target, step)
@@ -559,18 +517,16 @@ impl<T: Transport> Radio<T> {
         Ok(landed)
     }
 
-    /// Restore an IF-tap snapshot in the hardware-required order.
+    /// Sets everything back that [`enter_if_tap`](Self::enter_if_tap) has changed.
     ///
-    /// The output selection is forced to the audio path first (frequency and
-    /// band writes are rejected while the tap is engaged), the saved tuning
-    /// step is restored before the saved Band B frequency is restored and
-    /// verified through the qualified UP/DW walk,
-    /// the saved output selection is re-applied last, and every saved setting
-    /// in between is written and independently read back. Restoration is best
-    /// effort: a failed setter, getter, or comparison is recorded and the
-    /// remaining steps still run, unless the failure reports link loss or
-    /// leaves the CAT boundary ambiguous, in which case the remaining steps
-    /// are reported as not attempted.
+    /// [`IfTapRestoreStep`] lists the steps in their order. Each value is read
+    /// back. The report tells which steps failed or were left out; in that case
+    /// [`pending_if_tap_state`](Self::pending_if_tap_state) keeps the settings for
+    /// another try.
+    ///
+    /// If `saved` does not belong to the open session of this radio, nothing is
+    /// sent, and the report has the step [`IfTapRestoreStep::MatchSnapshot`] with
+    /// [`Error::IfTapSnapshotMismatch`].
     pub async fn restore_if_tap(&mut self, saved: IfTapSavedState) -> IfTapRestoreReport {
         let mut report = IfTapRestoreReport::empty();
         let mut steps = vec![
@@ -639,17 +595,14 @@ impl<T: Transport> Radio<T> {
         report
     }
 
-    /// Restore Band B through the currently configured step while the IF
-    /// output is on the normal audio path.
+    /// Tunes Band B back. The output must be the received sound.
     async fn restore_if_tap_frequency(&mut self, target: Frequency) -> Result<(), Error> {
         let current = self.get_frequency(Band::B).await?;
         if current == target {
             return Ok(());
         }
-        // UP/DW always acts on the active band. A detached caller can change
-        // that selection while the tap is active, so prove Band B again before
-        // issuing the first step. The final ActiveBand restore below still
-        // returns the operator to the original selection.
+        // `UP` and `DW` act on the active band, which may have changed meanwhile. The
+        // step `ActiveBand` selects the old one later.
         if self.get_band().await? != Band::B {
             self.write_and_verify_if_tap_band(Band::B).await?;
         }
@@ -746,8 +699,8 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    /// Queue the full happy-path enter script: VFO guard, seven saves (step
-    /// included), configure writes, and the engagement proof.
+    /// Expects a complete `enter_if_tap`: the check for VFO mode, the seven old
+    /// settings, the new ones, and the output.
     fn queue_enter_script(mock: &mut MockTransport) {
         queue_snapshot(mock);
         mock.expect(b"BC 1\r", b"BC 1\r");
@@ -970,8 +923,7 @@ mod tests {
     #[tokio::test]
     async fn default_config_restores_step_mutated_through_the_live_session() -> TestResult {
         let mut mock = MockTransport::new();
-        // Snapshot includes the original 12.5 kHz step, but default entry
-        // deliberately sends no SF setter before configuring mode/squelch.
+        // The step is read, 12.5 kHz, but not set: the configuration has none.
         mock.expect(b"VM 1\r", b"VM 1,0\r");
         mock.expect(b"BC\r", b"BC 0\r");
         mock.expect(b"DL\r", b"DL 0\r");
@@ -991,9 +943,8 @@ mod tests {
         mock.expect(b"IO 1\r", b"IO 1\r");
         mock.expect(b"IO\r", b"IO 1\r");
 
-        // A caller is allowed to mutate the borrowed radio. Retuning uses the
-        // new 5 kHz live raster while also bounding the target against the
-        // saved 12.5 kHz restore raster.
+        // The caller sets a step of 5 kHz. The target must be a whole number of these
+        // steps away, and of the old ones from the old frequency.
         mock.expect(b"SF 1,0\r", b"SF 1,0\r");
         mock.expect(b"SF 1\r", b"SF 1,0\r");
         mock.expect(b"FQ 1\r", b"FQ 1,0145000000\r");
@@ -1015,8 +966,7 @@ mod tests {
         mock.expect(b"IO 1\r", b"IO 1\r");
         mock.expect(b"IO\r", b"IO 1\r");
 
-        // Exit restores 12.5 kHz before walking back to the original
-        // frequency, then restores every remaining setting.
+        // The old step is set first, because the way back needs it.
         mock.expect(b"IO 0\r", b"IO 0\r");
         mock.expect(b"IO\r", b"IO 0\r");
         mock.expect(b"SF 1,5\r", b"SF 1,5\r");
@@ -1099,8 +1049,8 @@ mod tests {
         mock.expect(b"SF 1\r", b"SF 1,5\r");
         mock.expect(b"BC 1\r", b"BC 1\r");
         mock.expect(b"BC\r", b"BC 1\r");
-        // Single Band selection is rejected; the rollback must restore the
-        // full snapshot in the documented order.
+        // The radio refuses the display of a single band. Everything must be set back,
+        // in the order of `IfTapRestoreStep`.
         mock.expect(b"DL 1\r", b"?\r");
         mock.expect(b"DL\r", b"DL 0\r");
         mock.expect(b"IO 0\r", b"IO 0\r");
@@ -1150,14 +1100,13 @@ mod tests {
         mock.expect(b"FQ 1\r", b"FQ 1,0145000000\r");
         mock.expect(b"SF 1\r", b"SF 1,5\r");
 
-        // The first configure write is unavailable and an immediate readback
-        // proves that it did not change the active band.
+        // The radio refuses the first setting, and its active band is still the old
+        // one.
         mock.expect(b"BC 1\r", b"N\r");
         mock.expect(b"BC\r", b"BC 0\r");
 
-        // Restore still proves every saved field. Semantic setter rejections
-        // are accepted only when their immediate getter exactly matches the
-        // snapshot; no value is inferred from `N` alone.
+        // A refused setting counts as set back only if the radio then returns the old
+        // value.
         mock.expect(b"IO 0\r", b"IO 0\r");
         mock.expect(b"IO\r", b"IO 0\r");
         mock.expect(b"SF 1,5\r", b"N\r");
@@ -1259,8 +1208,8 @@ mod tests {
         mock.expect(b"SF 1\r", b"SF 1,5\r");
         mock.expect(b"BC 1\r", b"BC 1\r");
         mock.expect(b"BC\r", b"BC 1\r");
-        // Configure fails at Single Band selection; during rollback the
-        // squelch restore is also rejected, leaving the rollback incomplete.
+        // The radio refuses the display of a single band, and then the old squelch
+        // level.
         mock.expect(b"DL 1\r", b"?\r");
         mock.expect(b"DL\r", b"DL 0\r");
         mock.expect(b"IO 0\r", b"IO 0\r");
@@ -1295,9 +1244,8 @@ mod tests {
     async fn exit_restores_in_the_hardware_required_order() -> TestResult {
         let mut mock = MockTransport::new();
         queue_enter_script(&mut mock);
-        // Restore order: audio path first, step, verified frequency, squelch,
-        // mode, band mode, active band; the saved output was Audio, so no
-        // final IO write.
+        // The order of `IfTapRestoreStep`. The old output was the received sound, so it
+        // is not selected again at the end.
         mock.expect(b"IO 0\r", b"IO 0\r");
         mock.expect(b"IO\r", b"IO 0\r");
         mock.expect(b"SF 1,5\r", b"SF 1,5\r");
@@ -1432,9 +1380,8 @@ mod tests {
 
     #[tokio::test]
     async fn step_to_frequency_retries_a_swallowed_step() -> TestResult {
-        // Hardware-observed: the radio can acknowledge a step command
-        // without moving the VFO. The walk must notice the stall via the
-        // per-step readback and try again.
+        // The radio can confirm a step without moving the VFO. The library must notice
+        // this and repeat the step.
         let mut mock = MockTransport::new();
         queue_enter_script(&mut mock);
         mock.expect(b"FQ 1\r", b"FQ 1,0145000000\r");
@@ -1716,7 +1663,7 @@ mod tests {
     async fn detached_repeated_retunes_cannot_outgrow_restore_bound() -> TestResult {
         let mut mock = MockTransport::new();
 
-        // First move one step from the saved frequency.
+        // One step away from the old frequency.
         mock.expect(b"FQ 1\r", b"FQ 1,0145000000\r");
         mock.expect(b"SF 1\r", b"SF 1,0\r");
         mock.expect(b"VM 1\r", b"VM 1,0\r");
@@ -1728,10 +1675,9 @@ mod tests {
         mock.expect(b"IO 1\r", b"IO 1\r");
         mock.expect(b"IO\r", b"IO 1\r");
 
-        // The next target is exactly 1,000 steps from the current frequency,
-        // but 1,001 from the saved frequency. It must be rejected before the
-        // output is changed, or a later restore could not use the bounded
-        // verified walk.
+        // This target is 1,000 steps from the present frequency, but 1,001 from the old
+        // one: the way back would be too long. It must be refused before the output
+        // changes.
         mock.expect(b"FQ 1\r", b"FQ 1,0145005000\r");
         mock.expect(b"SF 1\r", b"SF 1,0\r");
         let mut radio = Radio::new(mock);

@@ -20,15 +20,18 @@ use kenwood_thd75::protocol::programming::TOTAL_SIZE;
 use serde_json::Value;
 
 // Deps visible to every `kenwood-thd75` test target but unused here.
-use aprs as _;
-use aprs_is as _;
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use thiserror as _;
 use tokio as _;
@@ -552,7 +555,7 @@ fn assert_pinned_summary(schema: &Value) -> TestResult {
         ),
         ("enum_type_count", 96, "enum type"),
         ("enum_option_count", 643, "enum option"),
-        ("labeled_enum_option_count", 616, "labeled enum option"),
+        ("labeled_enum_option_count", 628, "labeled enum option"),
         ("resource_enum_option_count", 349, "resource enum option"),
         ("combo_enum_type_count", 87, "combo enum type"),
         ("combo_option_mapping_count", 655, "combo option mapping"),

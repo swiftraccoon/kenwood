@@ -1,13 +1,28 @@
-//! Allowed single-interval VFO frequency writes.
+//! The frequency changes that `FQ` can make.
 
 use crate::types::{Band, CatChannelRecord, Frequency, StepSize};
 
-/// A short `FQ` write checked against the source VFO's interval and receive grid.
+/// A new frequency for a VFO, made by
+/// [`Radio::direct_tune`](crate::radio::Radio::direct_tune).
 ///
-/// The driver constructs this from the current `FO` record. Both frequencies
-/// must use one supported interval on the same band. On K01 `1.03.AZM` over
-/// USB, jumping from 145.240 to 446.000 MHz on Band B changed the saved mode
-/// at image offset `0x639` even after returning to 145.240 MHz.
+/// The old and the new frequency lie in the same range of this table, and both
+/// are multiples of the tuning step:
+///
+/// | Band | Range (MHz) | Tuning step (kHz) |
+/// |---|---|---|
+/// | A | 146.6 to 147 | 5 |
+/// | A | 222 to 223.92 | 20 |
+/// | A | 445 to 447 | 12.5, 25 |
+/// | B | 145.1 to 145.5 | 5, 10, 20 |
+/// | B | 174 to 216 | 25, 50 |
+/// | B | 223 to 223.06 | 20 |
+/// | B | 445 to 447 | 5 |
+///
+/// The upper limit is not part of a range, except 223.06 MHz.
+///
+/// With other changes the radio can change more than the frequency. A jump from
+/// 145.240 to 446.000 MHz on Band B also changed the saved mode at `0x639` of
+/// the memory, and the way back did not restore it (firmware `1.03.AZM`, USB).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VfoFrequencyChange {
     band: Band,
@@ -15,7 +30,8 @@ pub struct VfoFrequencyChange {
 }
 
 impl VfoFrequencyChange {
-    /// Construct only after checking the live source record.
+    /// A change from the settings that `FO` has answered, `None` if the table does
+    /// not allow it.
     pub(crate) fn new(band: Band, source: &CatChannelRecord, target: Frequency) -> Option<Self> {
         let origin = source.receive_frequency;
         let step = source.receive_step;
@@ -27,21 +43,22 @@ impl VfoFrequencyChange {
         .then_some(Self { band, target })
     }
 
-    /// Band selected for this change.
+    /// The band.
     #[must_use]
     pub const fn band(self) -> Band {
         self.band
     }
 
-    /// Receive frequency requested by this change.
+    /// The new frequency.
     #[must_use]
     pub const fn target(self) -> Frequency {
         self.target
     }
 }
 
-// Keep both frequencies inside one TH-D75A automatic repeater offset
-// interval (User Manual, chapter 7, Menu 141).
+/// A range in the table of [`VfoFrequencyChange`]. Each lies in one section of
+/// the automatic repeater offset of the TH-D75A (User Manual, chapter 7, Menu
+/// 141).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Interval {
     VhfA,
@@ -54,6 +71,7 @@ pub(crate) enum Interval {
 }
 
 impl Interval {
+    /// The range of a frequency.
     pub(crate) const fn at(band: Band, frequency: Frequency) -> Option<Self> {
         match (band, frequency.as_hz()) {
             (Band::A, 146_600_000..147_000_000) => Some(Self::VhfA),
@@ -67,6 +85,7 @@ impl Interval {
         }
     }
 
+    /// Whether the range allows a tuning step.
     pub(crate) const fn supports(self, step: StepSize) -> bool {
         match self {
             Self::VhfA | Self::UhfB => matches!(step, StepSize::Hz5000),

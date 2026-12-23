@@ -1,27 +1,31 @@
-//! Monitor TH-D75 band updates over a serial port or native Linux Bluetooth.
+//! Prints frequency, mode, S-meter and squelch of both bands at every change.
 //!
-//! Temporarily enable auto-information and read a meter only on a
-//! squelch opening. Press Ctrl+C to restore the previous setting.
+//! ```text
+//! cargo run -p kenwood-thd75 --example monitor -- [PORT]
+//! ```
 //!
-//! Run `cargo run -p kenwood-thd75 --example monitor` for one detected
-//! USB port or append `-- /dev/ttyACM0` to choose a serial port. On Linux
-//! an exact paired address selects native RFCOMM channel 2.
+//! Without PORT it uses the one TH-D75 that is connected over USB. On Linux,
+//! PORT can also be the Bluetooth address of a paired radio.
+//!
+//! The program turns on the reports of the radio (`AI 1`). Press Ctrl+C to
+//! stop; this sets them back.
 
 use std::io;
 
-// Deps visible to every kenwood-thd75 example target but unused here.
-// Acknowledged so `unused_crate_dependencies` stays silent without
-// weakening the lint.
-use aprs as _;
-use aprs_is as _;
+// `unused_crate_dependencies` wants a use of every dependency.
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_transport::Transport;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;

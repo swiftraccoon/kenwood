@@ -1,36 +1,16 @@
-//! Voice message memory types.
+//! The four voice messages of the radio.
 //!
-//! The TH-D75 provides 4 voice message memory channels for recording
-//! and playing back short audio messages. Channel 1 supports up to
-//! 30 seconds of audio; channels 2-4 support up to 15 seconds each.
-//! Recorded messages can be transmitted, played back locally, or set
-//! to repeat at a configurable interval.
+//! | Menu | Setting |
+//! |------|---------|
+//! | 310 | list of the messages, to record, play and clear them |
+//! | 311 | whether the speaker plays a message while the radio sends it; default on |
+//! | 312 | message that answers a D-STAR call by itself: off (default) or 1 to 4 |
 //!
-//! Per User Manual Chapter 22 and the menu table:
-//!
-//! - Menu No. 310: Voice message list.
-//! - Menu No. 311: TX monitor (Off/On, default: On) -- hear your own
-//!   transmitted voice message through the speaker.
-//! - Menu No. 312: Digital auto reply -- automatically reply to D-STAR
-//!   calls with a voice message (Off / Voice Message 1-4, default: Off).
-//!
-//! These types model voice message settings from Chapter 22 of the
-//! TH-D75 user manual.
+//! Message 1 holds 30 seconds, the others 15 seconds each.
 
 use crate::error::ValidationError;
 
-// ---------------------------------------------------------------------------
-// Voice message channel
-// ---------------------------------------------------------------------------
-
-/// Voice message memory channel.
-///
-/// The TH-D75 has 4 voice message channels:
-/// - Channel 1: up to 30 seconds recording
-/// - Channels 2-4: up to 15 seconds recording each
-///
-/// Messages can be recorded from the microphone, played back through
-/// the speaker, transmitted on air, or cleared individually.
+/// One of the four voice messages.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VoiceMessage {
     channel: VoiceChannel,
@@ -41,13 +21,12 @@ pub struct VoiceMessage {
 }
 
 impl VoiceMessage {
-    /// Creates a voice-message record whose duration fits its channel.
+    /// Checks the length of a message.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::VoiceMessageDurationOutOfRange`] when the
-    /// duration exceeds 30 seconds for channel 1 or 15 seconds for channels
-    /// 2 through 4.
+    /// [`ValidationError::VoiceMessageDurationOutOfRange`] above 30 seconds for
+    /// message 1 and above 15 seconds for the others.
     pub fn new(
         channel: VoiceChannel,
         name: VoiceMessageName,
@@ -72,52 +51,52 @@ impl VoiceMessage {
         })
     }
 
-    /// Returns the voice-message channel.
+    /// Number of the message.
     #[must_use]
     pub const fn channel(&self) -> VoiceChannel {
         self.channel
     }
 
-    /// Returns the validated message name.
+    /// Its name.
     #[must_use]
     pub const fn name(&self) -> &VoiceMessageName {
         &self.name
     }
 
-    /// Returns the recorded duration in seconds, or zero for an empty slot.
+    /// Its length in seconds, 0 if nothing is recorded.
     #[must_use]
     pub const fn duration_secs(&self) -> u8 {
         self.duration_secs
     }
 
-    /// Returns whether repeat playback is enabled.
+    /// Whether the radio repeats it.
     #[must_use]
     pub const fn repeat(&self) -> bool {
         self.repeat
     }
 
-    /// Returns the repeat interval.
+    /// The pause before a repetition.
     #[must_use]
     pub const fn repeat_interval(&self) -> RepeatInterval {
         self.repeat_interval
     }
 }
 
-/// Voice message channel number (1-4).
+/// Number of a voice message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VoiceChannel {
-    /// Channel 1 (up to 30 seconds).
+    /// Message 1, up to 30 seconds.
     Ch1,
-    /// Channel 2 (up to 15 seconds).
+    /// Message 2, up to 15 seconds.
     Ch2,
-    /// Channel 3 (up to 15 seconds).
+    /// Message 3, up to 15 seconds.
     Ch3,
-    /// Channel 4 (up to 15 seconds).
+    /// Message 4, up to 15 seconds.
     Ch4,
 }
 
 impl VoiceChannel {
-    /// Returns the 1-based channel number.
+    /// The number, 1 to 4.
     #[must_use]
     pub const fn number(self) -> u8 {
         match self {
@@ -128,7 +107,7 @@ impl VoiceChannel {
         }
     }
 
-    /// Returns the maximum recording duration in seconds for this channel.
+    /// Longest recording in seconds.
     #[must_use]
     pub const fn max_duration_secs(self) -> u8 {
         match self {
@@ -138,20 +117,19 @@ impl VoiceChannel {
     }
 }
 
-/// Voice message name (up to 8 UTF-8 encoded bytes).
+/// Name of a voice message, up to 8 bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct VoiceMessageName(String);
 
 impl VoiceMessageName {
-    /// Maximum length of a voice message name.
+    /// Most bytes of a name.
     pub const MAX_LEN: usize = 8;
 
-    /// Creates a new voice message name.
+    /// Checks the length of a name.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::VoiceMessageNameTooLong`] if `text` exceeds
-    /// eight UTF-8 encoded bytes.
+    /// [`ValidationError::VoiceMessageNameTooLong`] above 8 bytes.
     pub fn new(text: &str) -> Result<Self, ValidationError> {
         if text.len() <= Self::MAX_LEN {
             Ok(Self(text.to_owned()))
@@ -160,30 +138,26 @@ impl VoiceMessageName {
         }
     }
 
-    /// Returns the name as a string slice.
+    /// The text of the name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// Repeat playback interval in seconds (0-60).
-///
-/// When repeat playback is enabled, the voice message replays after
-/// waiting for the configured interval.
+/// Pause before a voice message is repeated, 0 to 60 seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct RepeatInterval(u8);
 
 impl RepeatInterval {
-    /// Maximum repeat interval in seconds.
+    /// Longest pause in seconds.
     pub const MAX: u8 = 60;
 
-    /// Creates a new repeat interval.
+    /// Checks a pause in seconds.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::VoiceRepeatIntervalOutOfRange`] if the value
-    /// exceeds 60 seconds.
+    /// [`ValidationError::VoiceRepeatIntervalOutOfRange`] above 60.
     pub const fn new(seconds: u8) -> Result<Self, ValidationError> {
         if seconds <= Self::MAX {
             Ok(Self(seconds))
@@ -192,16 +166,12 @@ impl RepeatInterval {
         }
     }
 
-    /// Returns the interval in seconds.
+    /// The pause in seconds.
     #[must_use]
     pub const fn as_seconds(self) -> u8 {
         self.0
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

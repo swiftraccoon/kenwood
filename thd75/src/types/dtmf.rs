@@ -1,68 +1,48 @@
-//! DTMF (Dual-Tone Multi-Frequency) settings and memory types.
+//! DTMF settings and memories.
 //!
-//! DTMF is the tone signaling system used by touch-tone telephones and
-//! amateur radio for dialing, auto-patching, and remote control. The
-//! TH-D75 supports 10 DTMF memory channels (Menu No. 163) for storing
-//! digit sequences, plus 10 dedicated `EchoLink` memory channels (Menu
-//! No. 164), configurable encode speed, pause time, and TX hold behavior.
+//! | Menu | Setting |
+//! |------|---------|
+//! | 160 | length of a tone, see [`DtmfToneDuration`]; default 100 ms |
+//! | 161 | length of a pause, see [`DtmfPause`]; default 500 ms |
+//! | 162 | TX hold: the radio goes on transmitting for 2 seconds after a DTMF key; default off |
+//! | 163 | ten memories, see [`DtmfMemory`] |
+//! | 164 | ten `EchoLink` memories, see [`echolink`](crate::types::echolink) |
+//! | 961 | locks the DTMF keys while `[PTT]` is pressed; default off |
 //!
-//! Per User Manual Chapter 11:
-//!
-//! - **Manual dialing**: press `[PTT]` then press keypad keys to send
-//!   DTMF tones in real time.
-//! - **Automatic dialer**: store up to 16 digits per channel with an
-//!   optional name (up to 16 characters). Transmit by pressing `[PTT]`,
-//!   then `[ENT]`, selecting a channel, then `[ENT]` again.
-//! - **DTMF Hold** (Menu No. 162): when enabled, the transmitter stays
-//!   keyed for 2 seconds after each keypress without holding `[PTT]`.
-//! - **DTMF Key Lock** (Menu No. 961): locks DTMF keys to prevent
-//!   accidental transmission while PTT is held.
-//! - **Encode speed** (Menu No. 160): 50 / 100 / 150 ms per digit.
-//!   Some repeaters may not respond correctly at fast speed.
-//! - **Pause time** (Menu No. 161): 100-2000 ms between digit groups.
-//!
-//! These types model DTMF settings from the TH-D75's menu system
-//! (Chapter 11 of the user manual).
+//! To send digits, press `[PTT]` and then the number keys. To send a memory,
+//! press `[PTT]`, then `[ENT]`, choose the memory and press `[ENT]` again.
 
 use crate::error::ValidationError;
 
 use super::settings::DtmfToneDuration;
 
-// ---------------------------------------------------------------------------
-// DTMF memory slot
-// ---------------------------------------------------------------------------
-
-/// A DTMF memory slot.
-///
-/// The TH-D75 provides 10 DTMF memory slots (0-9), each storing a
-/// name and a sequence of DTMF digits for the auto dialer function.
-/// Valid DTMF digits are `0`-`9`, `A`-`D`, `*`, and `#`.
+/// One of the ten DTMF memories (Menu 163).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DtmfMemory {
-    /// Slot index (0-9).
+    /// Number of the memory.
     pub slot: DtmfSlot,
-    /// Memory name (up to 16 UTF-8 encoded bytes).
+    /// Its name.
     pub name: DtmfName,
-    /// DTMF digit sequence.
+    /// The digits that it sends.
     pub digits: DtmfDigits,
 }
 
-/// DTMF memory slot index (0-9).
+/// Number of a DTMF memory, 0 to 9.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DtmfSlot(u8);
 
 impl DtmfSlot {
-    /// Maximum slot index.
+    /// Last memory.
     pub const MAX: u8 = 9;
 
-    /// Total number of DTMF memory slots.
+    /// Number of memories.
     pub const COUNT: usize = 10;
 
-    /// Creates a new DTMF memory slot index.
+    /// Checks a number.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::DtmfSlotOutOfRange`] if the index exceeds 9.
+    /// [`ValidationError::DtmfSlotOutOfRange`] above 9.
     pub const fn new(index: u8) -> Result<Self, ValidationError> {
         if index <= Self::MAX {
             Ok(Self(index))
@@ -71,27 +51,26 @@ impl DtmfSlot {
         }
     }
 
-    /// Returns the slot index.
+    /// The number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-/// DTMF memory name (up to 16 UTF-8 encoded bytes).
+/// Name of a DTMF memory, up to 16 bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct DtmfName(String);
 
 impl DtmfName {
-    /// Maximum length of a DTMF memory name.
+    /// Most bytes of a name.
     pub const MAX_LEN: usize = 16;
 
-    /// Creates a new DTMF memory name.
+    /// Checks the length of a name.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::DtmfNameTooLong`] if `text` exceeds sixteen
-    /// UTF-8 encoded bytes.
+    /// [`ValidationError::DtmfNameTooLong`] above 16 bytes.
     pub fn new(text: &str) -> Result<Self, ValidationError> {
         if text.len() <= Self::MAX_LEN {
             Ok(Self(text.to_owned()))
@@ -100,31 +79,27 @@ impl DtmfName {
         }
     }
 
-    /// Returns the name as a string slice.
+    /// The text of the name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// DTMF digit sequence (valid characters: `0`-`9`, `A`-`D`, `*`, `#`).
-///
-/// The maximum length of a DTMF digit sequence on the TH-D75 is 16
-/// characters.
+/// The digits of a DTMF memory: up to 16 of `0`-`9`, `A`-`D`, `*` and `#`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct DtmfDigits(String);
 
 impl DtmfDigits {
-    /// Maximum length of a DTMF digit sequence.
+    /// Most digits.
     pub const MAX_LEN: usize = 16;
 
-    /// Creates a new DTMF digit sequence after validating all characters.
+    /// Checks a row of digits. Letters must be capitals.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::DtmfDigitsTooLong`] if the sequence exceeds
-    /// sixteen encoded bytes, or [`ValidationError::InvalidDtmfDigit`] at the
-    /// first character outside `0`-`9`, `A`-`D`, `*`, and `#`.
+    /// [`ValidationError::DtmfDigitsTooLong`] above 16 digits,
+    /// [`ValidationError::InvalidDtmfDigit`] at the first other character.
     pub fn new(digits: &str) -> Result<Self, ValidationError> {
         if digits.len() > Self::MAX_LEN {
             return Err(ValidationError::DtmfDigitsTooLong { len: digits.len() });
@@ -135,48 +110,41 @@ impl DtmfDigits {
         Ok(Self(digits.to_owned()))
     }
 
-    /// Returns the digit sequence as a string slice.
+    /// The digits.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    /// Returns the number of digits in the sequence.
+    /// Number of digits.
     #[must_use]
     pub const fn len(&self) -> usize {
         self.0.len()
     }
 
-    /// Returns `true` if the digit sequence is empty.
+    /// Whether there are no digits.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 }
 
-// ---------------------------------------------------------------------------
-// DTMF settings
-// ---------------------------------------------------------------------------
-
-/// DTMF encoder and dialer settings.
-///
-/// Controls the speed at which DTMF tones are generated, the pause
-/// duration between digit groups, TX hold behavior, and whether DTMF
-/// can be transmitted on a busy channel.
+/// DTMF settings as one value: Menus 160, 161 and 162.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DtmfSettings {
-    /// DTMF tone encode speed.
+    /// Length of a tone (Menu 160).
     pub encode_speed: DtmfToneDuration,
-    /// Pause time between DTMF digit groups.
+    /// Length of a pause (Menu 161).
     pub pause_time: DtmfPause,
-    /// TX hold -- keep transmitter keyed between DTMF digit groups.
+    /// Whether the radio goes on transmitting for 2 seconds after a DTMF key (Menu
+    /// 162).
     pub tx_hold: bool,
-    /// Allow DTMF transmission on a busy (occupied) channel.
+    /// Whether DTMF is sent on a busy channel. The TH-D75 has no menu for it.
     pub tx_on_busy: bool,
 }
 
 impl DtmfSettings {
-    /// Returns the documented TH-D75 factory DTMF settings.
+    /// The settings of a new radio: tones of 100 ms, pauses of 500 ms, no TX hold.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self {
@@ -188,30 +156,27 @@ impl DtmfSettings {
     }
 }
 
-/// DTMF pause time between digit groups.
-///
-/// When a DTMF sequence contains a pause marker, the transmitter
-/// waits for the configured duration before continuing.
+/// Length of a pause in a dialed number (Menu 161, default 500 ms).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DtmfPause {
-    /// 100 ms pause.
+    /// 100 ms.
     Ms100,
-    /// 250 ms pause.
+    /// 250 ms.
     Ms250,
-    /// 500 ms pause.
+    /// 500 ms.
     Ms500,
-    /// 750 ms pause.
+    /// 750 ms.
     Ms750,
-    /// 1000 ms pause.
+    /// 1000 ms.
     Ms1000,
-    /// 1500 ms pause.
+    /// 1500 ms.
     Ms1500,
-    /// 2000 ms pause.
+    /// 2000 ms.
     Ms2000,
 }
 
 impl DtmfPause {
-    /// Every pause interval, in ascending MCP menu-value order.
+    /// All lengths, in the order of their stored numbers 0 to 6.
     pub const ALL: [Self; 7] = [
         Self::Ms100,
         Self::Ms250,
@@ -223,21 +188,11 @@ impl DtmfPause {
     ];
 }
 
-// ---------------------------------------------------------------------------
-// Validation helper
-// ---------------------------------------------------------------------------
-
-/// Returns `true` if the character is a valid DTMF digit.
-///
-/// Valid DTMF digits are: `0`-`9`, `A`-`D`, `*`, and `#`.
+/// Whether DTMF has a tone for the character: `0`-`9`, `A`-`D`, `*` or `#`.
 #[must_use]
 pub const fn is_valid_dtmf(c: char) -> bool {
     matches!(c, '0'..='9' | 'A'..='D' | '*' | '#')
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

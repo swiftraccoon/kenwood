@@ -1,32 +1,19 @@
-//! Reflector Terminal Mode lifecycle: Menu 985 routing plus Menu 650 mode.
+//! Switches the Reflector Terminal mode of the radio on and off (Menu 650).
 //!
-//! Enabling Reflector Terminal Mode is not an ordinary setting write: the
-//! Menu 985 and Menu 650 live only in MCP memory, an enabling update reboots
-//! the radio, and the rebooted firmware first answers CAT for tens of seconds
-//! before the gateway application takes over and the link switches to the
-//! MMDVM protocol (hardware-verified: CAT alive around +10 s, dead around
-//! +49 s, MMDVM answering afterwards). This module owns that whole transition
-//! so applications stop hand-coding raw MCP offsets and reboot polling:
+//! In this mode the radio is a D-STAR modem. On the interface that Menu 985
+//! selects, it speaks the MMDVM protocol instead of CAT.
+//! [`Radio::enter_reflector_terminal_mode`] sets both menus, waits, and returns
+//! a radio that is ready for a `DstarGateway` or an `MmdvmSession`.
 //!
-//! - [`Radio::set_reflector_terminal_mode_detached`] performs one qualified,
-//!   schema-gated MCP transaction that binds Menu 985 to the caller-selected
-//!   host interface and enables Menu 650. Both bytes are read back before the
-//!   detached exit; the reboot is expected, so a normal CAT reconnect would
-//!   race it. Both offsets are pinned to the generated menu registry by test.
-//! - [`Radio::enter_reflector_terminal_mode`] composes the write with the
-//!   reboot wait: it polls the same transport identity with MMDVM probes,
-//!   reopening between attempts, until terminal mode answers or the window
-//!   elapses. On success the returned radio's link is positively proved to
-//!   speak MMDVM; hand it to
-//!   [`DstarGateway`](crate::dstar_gateway::DstarGateway) or
-//!   [`MmdvmSession`](crate::radio::mmdvm_session) entry points, never to
-//!   ordinary CAT.
+//! The mode stays on until Menu 650 is `Off`. Set it in the menu of the radio,
+//! or call [`Radio::disable_dv_gateway_detached`] over the interface that still
+//! speaks CAT.
 //!
-//! Once either terminal-setting write may have reached the radio, this module
-//! never hands the handle back for ordinary CAT: the firmware can still switch
-//! to MMDVM tens of seconds later, so an early-boot CAT answer proves nothing.
-//! Failure paths after that point close the connection and report `None` for
-//! the radio.
+//! After the menus are written the radio restarts. It then answers CAT commands
+//! again for a while, from about 10 to 49 seconds after the write, before it
+//! changes to MMDVM. That CAT works in this time therefore means nothing, and
+//! after a write that may have reached the radio, an error closes the
+//! connection instead of returning the radio.
 
 use std::time::Duration;
 
@@ -39,35 +26,33 @@ use kenwood_transport::Transport;
 
 use super::Radio;
 
-/// Generated registry name of the Menu 650 DV gateway mode field.
+/// Name of Menu 650 in the list of settings.
 const GATEWAY_MODE_FIELD_NAME: &str = "dv.DvGatewayModeDvGateway";
 
-/// Generated registry name of Menu 985's DV Gateway interface field.
+/// Name of Menu 985 in the list of settings.
 const GATEWAY_INTERFACE_FIELD_NAME: &str = "radio.DvGatewayInterface";
 
-/// Generated registry name of Menu 983's KISS interface field.
+/// Name of Menu 983 in the list of settings.
 const KISS_INTERFACE_FIELD_NAME: &str = "radio.KissModeInterface";
 
-/// Generated registry name of Menu 506's TNC data-band field.
+/// Name of Menu 506 in the list of settings.
 const TNC_DATA_BAND_FIELD_NAME: &str = "aprs.TncDataBand";
 
-/// MCP offset of Menu 983's KISS interface byte.
+/// Offset of Menu 983 in the memory.
 const KISS_INTERFACE_OFFSET: usize = 0x1090;
 
-/// MCP offset of Menu 506's TNC data-band byte.
+/// Offset of Menu 506 in the memory.
 const TNC_DATA_BAND_OFFSET: usize = 0x120B;
 
-/// MCP offset of Menu 985's DV Gateway interface byte.
+/// Offset of Menu 985 in the memory.
 const GATEWAY_INTERFACE_OFFSET: usize = 0x1093;
 
-/// MCP offset of the Menu 650 DV gateway mode byte.
+/// Offset of Menu 650 in the memory.
 ///
-/// Kept equal to the generated registry entry for
-/// [`GATEWAY_MODE_FIELD_NAME`]; the `registry_pins_the_gateway_offset` test
-/// enforces the equality so a regenerated registry cannot silently diverge.
+/// A test compares these four offsets with the list of settings.
 const GATEWAY_MODE_OFFSET: usize = 0x1CA0;
 
-/// MCP page containing the gateway mode byte.
+/// Page of Menu 650.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "GATEWAY_MODE_OFFSET / PAGE_SIZE is 0x1C, far inside the u16 page space; the \
@@ -75,10 +60,10 @@ const GATEWAY_MODE_OFFSET: usize = 0x1CA0;
 )]
 const GATEWAY_MODE_PAGE: u16 = (GATEWAY_MODE_OFFSET / programming::PAGE_SIZE) as u16;
 
-/// Byte index of the gateway mode value within its page.
+/// Offset of Menu 650 in its page.
 const GATEWAY_MODE_BYTE: usize = GATEWAY_MODE_OFFSET % programming::PAGE_SIZE;
 
-/// MCP page containing the Menu 985 interface byte.
+/// Page of Menu 985.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "GATEWAY_INTERFACE_OFFSET / PAGE_SIZE is 0x10 and the registry pin test keeps the \
@@ -86,63 +71,63 @@ const GATEWAY_MODE_BYTE: usize = GATEWAY_MODE_OFFSET % programming::PAGE_SIZE;
 )]
 const GATEWAY_INTERFACE_PAGE: u16 = (GATEWAY_INTERFACE_OFFSET / programming::PAGE_SIZE) as u16;
 
-/// Byte index of the Menu 985 interface value within its page.
+/// Offset of Menu 985 in its page.
 const GATEWAY_INTERFACE_BYTE: usize = GATEWAY_INTERFACE_OFFSET % programming::PAGE_SIZE;
 
-/// MCP page containing the Menu 983 KISS interface byte.
+/// Page of Menu 983.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "KISS_INTERFACE_OFFSET / PAGE_SIZE is 0x10 and the registry pin test keeps the offset inside the image"
 )]
 const KISS_INTERFACE_PAGE: u16 = (KISS_INTERFACE_OFFSET / programming::PAGE_SIZE) as u16;
 
-/// Byte index of Menu 983 within its page.
+/// Offset of Menu 983 in its page.
 const KISS_INTERFACE_BYTE: usize = KISS_INTERFACE_OFFSET % programming::PAGE_SIZE;
 
-/// MCP page containing the Menu 506 TNC data-band byte.
+/// Page of Menu 506.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "TNC_DATA_BAND_OFFSET / PAGE_SIZE is 0x12 and the registry pin test keeps the offset inside the image"
 )]
 const TNC_DATA_BAND_PAGE: u16 = (TNC_DATA_BAND_OFFSET / programming::PAGE_SIZE) as u16;
 
-/// Byte index of Menu 506 within its page.
+/// Offset of Menu 506 in its page.
 const TNC_DATA_BAND_BYTE: usize = TNC_DATA_BAND_OFFSET % programming::PAGE_SIZE;
 
-/// Same-session proof produced while conditionally disabling DV Gateway for
-/// an APRS retry.
+/// What [`Radio::disable_dv_gateway_for_kiss_interface_detached`] found and
+/// did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AprsCurrentModeRecoveryUpdate {
-    /// Whether Menu 650 changed or was already Off.
+    /// Whether Menu 650 was changed, or was `Off` already.
     pub update: DetachedMcpPageUpdate,
-    /// Strict Menu 506 A/B value read before any write.
+    /// The band of the TNC (Menu 506).
     pub data_band: TncDataBand,
 }
 
-/// Why a terminal-mode transition policy could not be constructed.
+/// Why [`TerminalModeTransition::new`] refused its arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum TerminalModeTransitionError {
-    /// The window cannot form an absolute deadline on this platform.
+    /// The clock of this computer cannot represent the time limit.
     #[error("terminal-mode transition window {window:?} cannot form an absolute deadline")]
     UnrepresentableWindow {
-        /// Requested transition window.
+        /// The time limit.
         window: Duration,
     },
-    /// The poll interval is zero or longer than the transition window.
+    /// The pause is zero, or longer than the time limit.
     #[error(
         "terminal-mode poll interval {poll_interval:?} must be nonzero and no longer than the \
          transition window {window:?}"
     )]
     InvalidPollInterval {
-        /// Requested poll interval.
+        /// The pause.
         poll_interval: Duration,
-        /// Requested transition window.
+        /// The time limit.
         window: Duration,
     },
 }
 
-/// Timing policy for the reboot-to-MMDVM transition wait.
+/// How long [`Radio::enter_reflector_terminal_mode`] waits for the radio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalModeTransition {
     window: Duration,
@@ -150,22 +135,21 @@ pub struct TerminalModeTransition {
 }
 
 impl TerminalModeTransition {
-    /// Hardware-verified default: terminal mode engages slowly after the
-    /// reboot (CAT can answer for tens of seconds first), so probe every
-    /// three seconds for up to ninety seconds.
+    /// Asks the radio every 3 seconds, for up to 90 seconds.
     pub const RECOMMENDED: Self = Self {
         window: Duration::from_secs(90),
         poll_interval: Duration::from_secs(3),
     };
 
-    /// Build a custom transition policy.
+    /// Sets the time limit (`window`) and the pause before each question
+    /// (`poll_interval`).
     ///
     /// # Errors
     ///
-    /// Returns [`TerminalModeTransitionError::InvalidPollInterval`] when the
-    /// poll interval is zero or exceeds the window, or
-    /// [`TerminalModeTransitionError::UnrepresentableWindow`] when the window
-    /// cannot form an absolute deadline on this platform.
+    /// - [`TerminalModeTransitionError::InvalidPollInterval`]: `poll_interval` is
+    ///   zero or longer than `window`.
+    /// - [`TerminalModeTransitionError::UnrepresentableWindow`]: the clock of this
+    ///   computer cannot represent `window`.
     pub fn new(
         window: Duration,
         poll_interval: Duration,
@@ -185,13 +169,13 @@ impl TerminalModeTransition {
         })
     }
 
-    /// Total time allowed for the radio to start answering MMDVM.
+    /// Returns the time limit.
     #[must_use]
     pub const fn window(self) -> Duration {
         self.window
     }
 
-    /// Delay between MMDVM probes.
+    /// Returns the pause before each question.
     #[must_use]
     pub const fn poll_interval(self) -> Duration {
         self.poll_interval
@@ -199,25 +183,19 @@ impl TerminalModeTransition {
 }
 
 impl<T: Transport> Radio<T> {
-    /// Bind Reflector Terminal Mode to one host interface and enable it.
+    /// Switches Reflector Terminal mode on (Menu 650) for one interface (Menu 985).
     ///
-    /// The connected radio is first proved to be the exact MCP-D75 schema
-    /// target ([`Radio::verify_mcp_schema_target`]). Menu 985 is set to
-    /// `interface` and Menu 650 is set to Reflector Terminal in one sparse MCP
-    /// session. Both pages are read before either is written, changed pages
-    /// are verified by read-back, and the session exits detached whenever
-    /// either setting changed. If both already match, no write occurs and CAT
-    /// is restored normally. Prefer
-    /// [`Radio::enter_reflector_terminal_mode`], which owns that wait.
+    /// This writes the menus in [programming
+    /// mode](super::programming#programming-mode) and does not wait for the new
+    /// mode. Prefer
+    /// [`enter_reflector_terminal_mode`](Self::enter_reflector_terminal_mode),
+    /// which does. If both menus have these values already, nothing is written.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::McpUnsupportedSchemaTarget`] before any MCP entry for
-    /// an unqualified model or firmware, and MCP entry, page, exit, or
-    /// recovery errors from the detached update. The structured error reports
-    /// which selector pages may have been written and which were read-back
-    /// verified. An ambiguous binary exchange is already closed without an
-    /// exit byte and requires a radio power cycle.
+    /// Returns [`Error::McpUnsupportedSchemaTarget`], before anything is written,
+    /// for a radio or a firmware that this library does not know, and otherwise the
+    /// [errors of a session](super::programming#errors-of-a-session).
     pub async fn set_reflector_terminal_mode_detached(
         &mut self,
         interface: PcOutputInterface,
@@ -227,19 +205,16 @@ impl<T: Transport> Radio<T> {
             .await
     }
 
-    /// Configure Menu 985 and Menu 650 without repeating schema preflight.
+    /// Does the same as
+    /// [`set_reflector_terminal_mode_detached`](Self::set_reflector_terminal_mode_detached),
+    /// without a check of the radio and its firmware.
     ///
-    /// For callers that have already proved the exact MCP-D75 schema target
-    /// on this connection (their own [`Radio::verify_mcp_schema_target`]
-    /// call, typically because they also needed the identity for messaging).
-    /// Prefer [`Radio::set_reflector_terminal_mode_detached`], which verifies
-    /// first.
+    /// Call [`verify_mcp_schema_target`](Self::verify_mcp_schema_target) on this
+    /// connection before.
     ///
     /// # Errors
     ///
-    /// MCP entry, page, exit, or recovery errors from the detached update. An
-    /// ambiguous binary exchange is already closed without an exit byte and
-    /// requires a radio power cycle.
+    /// Returns the [errors of a session](super::programming#errors-of-a-session).
     pub async fn set_reflector_terminal_mode_detached_unverified(
         &mut self,
         interface: PcOutputInterface,
@@ -267,25 +242,33 @@ impl<T: Transport> Radio<T> {
         .map_err(Error::from)
     }
 
-    /// Disable DV Gateway mode with a detached, schema-qualified MCP update.
+    /// Sets Menu 650 (DV Gateway) to `Off`, which ends Reflector Terminal mode.
     ///
-    /// Menu 985 is deliberately left unchanged because no interface owns the
-    /// gateway after Menu 650 is Off. If Menu 650 is already Off, no flash
-    /// write occurs and the normal MCP exit restores CAT.
+    /// This writes the menu in [programming
+    /// mode](super::programming#programming-mode), so it needs an interface on
+    /// which the radio still speaks CAT. Menu 985 stays as it is. If Menu 650 is
+    /// `Off` already, nothing is written.
     ///
     /// # Errors
     ///
-    /// Returns schema preflight, MCP entry, page, exit, or recovery errors.
+    /// Returns [`Error::McpUnsupportedSchemaTarget`], before anything is written,
+    /// for a radio or a firmware that this library does not know, and otherwise the
+    /// [errors of a session](super::programming#errors-of-a-session).
     pub async fn disable_dv_gateway_detached(&mut self) -> Result<DetachedMcpPageUpdate, Error> {
         self.verify_mcp_schema_target().await?;
         self.disable_dv_gateway_detached_unverified().await
     }
 
-    /// Disable DV Gateway mode after the caller already proved the schema.
+    /// Does the same as
+    /// [`disable_dv_gateway_detached`](Self::disable_dv_gateway_detached), without
+    /// a check of the radio and its firmware.
+    ///
+    /// Call [`verify_mcp_schema_target`](Self::verify_mcp_schema_target) on this
+    /// connection before.
     ///
     /// # Errors
     ///
-    /// Returns MCP entry, page, exit, or recovery errors.
+    /// Returns the [errors of a session](super::programming#errors-of-a-session).
     pub async fn disable_dv_gateway_detached_unverified(
         &mut self,
     ) -> Result<DetachedMcpPageUpdate, Error> {
@@ -303,20 +286,23 @@ impl<T: Transport> Radio<T> {
         .map_err(Error::from)
     }
 
-    /// Prove live Menu 983 routing and strict Menu 506 TNC band, then
-    /// conditionally disable DV Gateway in one MCP transaction.
+    /// Sets Menu 650 (DV Gateway) to `Off` if KISS uses `expected_interface` (Menu
+    /// 983), and returns the band of the TNC (Menu 506).
     ///
-    /// The exact schema is proved before MCP entry. The Menu 983, Menu 506, and
-    /// Menu 650 pages are all read before preconditions are evaluated or any
-    /// write can start. A route mismatch or invalid Menu 506 value exits with
-    /// zero writes; a valid match changes only Menu 650 when it is not already
-    /// Off.
+    /// Use this before a KISS session, when Reflector Terminal mode may still be
+    /// on. All three menus are read before one is written.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::KissInterfaceMismatch`] or
-    /// [`Error::InvalidTncDataBand`] (wrapped by the detached MCP operation
-    /// error) after a zero-write cleanup, plus schema and MCP failures.
+    /// - [`Error::McpUnsupportedSchemaTarget`]: this library does not know the
+    ///   radio or its firmware.
+    /// - [`Error::KissInterfaceMismatch`]: KISS uses the other interface.
+    /// - [`Error::InvalidTncDataBand`]: Menu 506 has neither band.
+    /// - The [errors of a session](super::programming#errors-of-a-session).
+    ///
+    /// After the first three, nothing was written. The second and the third come
+    /// inside [`Error::DetachedMcpPageUpdate`], as the `source` of its variant
+    /// `Operation`.
     pub async fn disable_dv_gateway_for_kiss_interface_detached(
         &mut self,
         expected_interface: PcOutputInterface,
@@ -326,13 +312,16 @@ impl<T: Transport> Radio<T> {
             .await
     }
 
-    /// Same-session Menu 983/Menu 506 proof and conditional Menu 650 disable
-    /// after the caller has already proved the exact MCP schema target.
+    /// Does the same as
+    /// [`disable_dv_gateway_for_kiss_interface_detached`](Self::disable_dv_gateway_for_kiss_interface_detached),
+    /// without a check of the radio and its firmware.
+    ///
+    /// Call [`verify_mcp_schema_target`](Self::verify_mcp_schema_target) on this
+    /// connection before.
     ///
     /// # Errors
     ///
-    /// Returns a typed route mismatch with zero writes, or a detached MCP
-    /// operation/cleanup failure.
+    /// Returns the errors of that method, except the first.
     pub async fn disable_dv_gateway_for_kiss_interface_detached_unverified(
         &mut self,
         expected_interface: PcOutputInterface,
@@ -390,62 +379,55 @@ impl<T: Transport> Radio<T> {
         Ok(AprsCurrentModeRecoveryUpdate { update, data_band })
     }
 
-    /// Put the radio into Reflector Terminal Mode and prove its link speaks
-    /// MMDVM.
+    /// Switches Reflector Terminal mode on, and waits until the radio speaks MMDVM.
     ///
-    /// Composes the schema preflight, the detached Menu 985 / Menu 650 update, and the
-    /// reboot wait: the same transport identity is probed with MMDVM
-    /// `GET_VERSION` frames, reopening between attempts, until terminal mode
-    /// answers or `transition.window()` elapses. The caller must explicitly
-    /// provide the physical host interface it owns; Menu 985 is written and
-    /// verified together with Menu 650 before the reboot. Even when both
-    /// stored bytes already match, the wait still runs: the MCP exit reset the
-    /// radio, and an early-boot CAT answer proves nothing about the mode the
-    /// firmware settles into.
+    /// `interface` must be the one that this connection uses. This writes Menus 985
+    /// and 650, and then opens the connection and asks for the MMDVM version again
+    /// and again, as `transition` says. It also waits if both menus had these
+    /// values already.
     ///
-    /// On success the returned radio is positively proved to speak MMDVM.
-    /// Do not issue ordinary CAT on it.
+    /// The returned radio takes no CAT commands. Pass it to a `DstarGateway`, or
+    /// call `into_mmdvm_session`. The mode stays on afterwards; the [module](self)
+    /// tells how to switch it off.
     ///
     /// # Examples
     ///
     /// ```rust,no_run
     /// # use kenwood_thd75::radio::Radio;
     /// # use kenwood_thd75::transport::SerialTransport;
+    /// # use kenwood_thd75::types::PcOutputInterface;
     /// # use kenwood_thd75::TerminalModeTransition;
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// let transport = SerialTransport::open("/dev/cu.usbmodem1234")?;
+    /// let transport = SerialTransport::open("/dev/cu.usbmodem101")?;
     /// let radio = Radio::connect_with_tnc_exit(transport).await?;
     ///
-    /// match radio
+    /// let modem = radio
     ///     .enter_reflector_terminal_mode(
-    ///         kenwood_thd75::types::PcOutputInterface::Usb,
+    ///         PcOutputInterface::Usb,
     ///         TerminalModeTransition::RECOMMENDED,
     ///     )
     ///     .await
-    /// {
-    ///     Ok(radio) => { /* hand the MMDVM-proved radio to DstarGateway */ drop(radio); }
-    ///     Err(failure) => {
-    ///         let (radio, error) = *failure;
-    ///         if let Some(radio) = radio {
-    ///             // Preflight failure: the radio is still usable for CAT.
-    ///             drop(radio.disconnect().await);
-    ///         }
-    ///         return Err(error.into());
-    ///     }
-    /// }
+    ///     .map_err(|failure| failure.1)?;
+    /// # drop(modem);
     /// # Ok(())
     /// # }
     /// ```
     ///
     /// # Errors
     ///
-    /// Returns a boxed pair of the optional radio and error.
-    /// A completed schema rejection before MCP entry returns the radio
-    /// (`Some`) only while its CAT boundary remains proved. A failed or
-    /// malformed identity exchange closes the connection and returns `None`,
-    /// as does every MCP entry, update, cleanup, or transition failure;
-    /// [`Error::TerminalModeNotEngaged`] reports an expired transition window
-    /// after both stored selectors were read-back verified.
+    /// Returns the error with the radio, if CAT commands still work, or with
+    /// `None`.
+    ///
+    /// - [`Error::McpUnsupportedSchemaTarget`]: this library does not know the
+    ///   radio or its firmware. Nothing was written.
+    /// - [`Error::TerminalModeNotEngaged`]: the menus are set, but the radio did
+    ///   not speak MMDVM in time. Do not write them again: this only restarts the
+    ///   radio.
+    /// - The [errors of a CAT command](Self#errors-of-a-cat-command) and the
+    ///   [errors of a session](super::programming#errors-of-a-session).
+    ///
+    /// Once the menus may have been written, the radio is `None` and the connection
+    /// is closed.
     pub async fn enter_reflector_terminal_mode(
         mut self,
         interface: PcOutputInterface,
@@ -482,8 +464,8 @@ impl<T: Transport> Radio<T> {
                 );
             }
             Ok(DetachedMcpPageUpdate::UnchangedCatReady) => {
-                // The MCP exit still reset the radio; the CAT proof from the
-                // unchanged path can be the early boot window only.
+                // The radio has restarted all the same. CAT can work now because the radio has
+                // not changed to its mode yet.
                 tracing::info!(
                     %interface,
                     "Menu 985 route and Menu 650 mode already matched; waiting for MMDVM after \
@@ -491,8 +473,8 @@ impl<T: Transport> Radio<T> {
                 );
             }
             Err(error) => {
-                // The page operation may have landed even though it errored.
-                // Never hand this handle back for ordinary CAT.
+                // The menus may be written. The radio can then leave CAT at any moment, so do
+                // not return it.
                 drop(self.disconnect().await);
                 return Err(Box::new((None, error)));
             }
@@ -509,8 +491,8 @@ impl<T: Transport> Radio<T> {
             )));
         };
         loop {
-            // Inner scope: the pinned step future borrows `self`, and the
-            // borrow must end before an outcome arm can move `self` out.
+            // This block ends the borrow of `self` by `step`, so that `self` can be
+            // returned.
             let outcome = {
                 let step = async {
                     tokio::time::sleep(transition.poll_interval()).await;
@@ -557,7 +539,7 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    /// The same probe bytes the diagnostics module sends.
+    /// The question for the version of the modem.
     const PROBE: [u8; 3] = [MMDVM_FRAME_START, 0x03, Command::GET_VERSION.get()];
 
     #[test]
@@ -647,9 +629,8 @@ mod tests {
         Ok(())
     }
 
-    /// Queue the schema preflight plus one two-page detached update that
-    /// changes Menu 985 from USB to Bluetooth and Menu 650 from Off to
-    /// Reflector Terminal.
+    /// Expects the check of the firmware, and a session that sets Menu 985 from
+    /// `USB` to `Bluetooth` and Menu 650 from `Off` to `Reflector TERM Mode`.
     fn queue_changed_gateway_write(mock: &mut MockTransport) -> TestResult {
         mock.expect(b"ID\r", b"ID TH-D75\r");
         mock.expect(b"FV\r", b"FV 1.03\r");
@@ -701,7 +682,7 @@ mod tests {
         Ok(())
     }
 
-    /// Build one MCP `W` response frame for a full page.
+    /// Makes the `W` frame with which the radio returns a page.
     fn build_w_response(page: u16, data: &[u8; programming::PAGE_SIZE]) -> Vec<u8> {
         let [addr_hi, addr_lo] = page.to_be_bytes();
         let mut response = vec![b'W', addr_hi, addr_lo, 0x00, 0x00];
@@ -713,8 +694,8 @@ mod tests {
     async fn enter_binds_menu_985_enables_menu_650_then_proves_mmdvm() -> TestResult {
         let mut mock = MockTransport::new();
         queue_changed_gateway_write(&mut mock)?;
-        // First probe: no answer; the transport is reopened. Second probe:
-        // terminal mode answers.
+        // There is no answer at first. After the connection was opened again, the modem
+        // answers.
         mock.expect(&PROBE, b"");
         mock.expect_reopen(Ok(()));
         mock.expect(&PROBE, b"\xE0\x12\x00\x01TH-D75 RTM1.00");
@@ -737,7 +718,7 @@ mod tests {
     async fn enter_times_out_and_never_returns_the_radio() -> TestResult {
         let mut mock = MockTransport::new();
         queue_changed_gateway_write(&mut mock)?;
-        // Every probe inside the two-poll window goes unanswered.
+        // The time limit allows two questions, and neither is answered.
         mock.expect(&PROBE, b"");
         mock.expect_reopen(Ok(()));
         mock.expect(&PROBE, b"");
@@ -816,8 +797,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unverified_detached_setter_skips_the_identity_exchanges() -> TestResult {
+    async fn the_radio_is_checked_once_on_each_connection() -> TestResult {
         let mut mock = MockTransport::new();
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"FV\r", b"FV 1.03\r");
         mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
         let mut interface = [0_u8; programming::PAGE_SIZE];
         interface[GATEWAY_INTERFACE_BYTE] = u8::from(PcOutputInterface::Bluetooth);
@@ -837,14 +820,30 @@ mod tests {
         mock.expect(&[programming::EXIT], &[programming::ACK]);
         mock.expect_reopen(Ok(()));
         mock.expect(b"ID\r", b"ID TH-D75\r");
+        // The exit replaced the connection, so the next update asks again.
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"FV\r", b"FV 1.04\r");
         let mut radio = Radio::new(mock);
 
+        radio.verify_mcp_schema_target().await?;
         let update = radio
             .set_reflector_terminal_mode_detached_unverified(PcOutputInterface::Bluetooth)
             .await?;
         assert!(
             matches!(update, DetachedMcpPageUpdate::UnchangedCatReady),
-            "the unverified setter must go straight to MCP: {update:?}"
+            "the radio passed the check on this connection: {update:?}"
+        );
+        let refused = radio
+            .set_reflector_terminal_mode_detached_unverified(PcOutputInterface::Bluetooth)
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(Error::DetachedMcpPageUpdate(
+                    crate::radio::programming::DetachedMcpPageUpdateError::Entry { ref source }
+                )) if matches!(**source, Error::McpUnsupportedSchemaTarget { .. })
+            ),
+            "a new connection must be checked again: {refused:?}"
         );
         radio.transport.assert_complete();
         Ok(())
@@ -853,6 +852,8 @@ mod tests {
     #[tokio::test]
     async fn kiss_route_mismatch_exits_cat_ready_with_zero_writes() -> TestResult {
         let mut mock = MockTransport::new();
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"FV\r", b"FV 1.03\r");
         mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
         let kiss_page = programming::McpPage::new(KISS_INTERFACE_PAGE)?;
         let mut interface = [0_u8; programming::PAGE_SIZE];
@@ -914,6 +915,8 @@ mod tests {
     async fn invalid_tnc_data_band_exits_cat_ready_with_zero_writes() -> TestResult {
         for invalid_band in [2_u8, 3_u8] {
             let mut mock = MockTransport::new();
+            mock.expect(b"ID\r", b"ID TH-D75\r");
+            mock.expect(b"FV\r", b"FV 1.03\r");
             mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
             let mut interface = [0_u8; programming::PAGE_SIZE];
             interface[KISS_INTERFACE_BYTE] = u8::from(PcOutputInterface::Bluetooth);
@@ -978,6 +981,8 @@ mod tests {
     #[tokio::test]
     async fn matching_kiss_route_changes_only_menu_650() -> TestResult {
         let mut mock = MockTransport::new();
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"FV\r", b"FV 1.03\r");
         mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
         let mut interface = [0_u8; programming::PAGE_SIZE];
         interface[KISS_INTERFACE_BYTE] = u8::from(PcOutputInterface::Bluetooth);
@@ -1051,7 +1056,7 @@ mod tests {
             programming::build_read_command(programming::McpPage::new(GATEWAY_MODE_PAGE)?);
         mock.expect(&mode_read, build_w_response(GATEWAY_MODE_PAGE, &mode));
         mock.expect(&[programming::ACK], &[programming::ACK]);
-        // Unchanged: normal exit with CAT restoration.
+        // Nothing changed, so this must connect again.
         mock.expect(&[programming::EXIT], &[programming::ACK]);
         mock.expect_reopen(Ok(()));
         mock.expect(b"ID\r", b"ID TH-D75\r");

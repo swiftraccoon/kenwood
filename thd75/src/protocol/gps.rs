@@ -1,10 +1,4 @@
-//! GPS commands: GP, GM, GS.
-//!
-//! Provides parsing of responses for the 3 GPS-related CAT protocol
-//! commands:
-//! - GP: GPS settings (enabled + PC output)
-//! - GM: GPS/Radio mode (single value)
-//! - GS: validated GPS NMEA sentence selection
+//! Answers to the GPS commands `GM`, `GP` and `GS`.
 
 use crate::error::ProtocolError;
 use crate::types::{GpsRadioMode, GpsSettings, NmeaSentences};
@@ -12,9 +6,7 @@ use crate::types::{GpsRadioMode, GpsSettings, NmeaSentences};
 use super::Response;
 use super::fields::{boolean, decimal_u8, split_exact};
 
-/// Parse a GPS command response from mnemonic and payload.
-///
-/// Returns `None` if the mnemonic is not a GPS command.
+/// Reads an answer to one of these commands, `None` for any other.
 pub(crate) fn parse_gps(mnemonic: &str, payload: &str) -> Option<Result<Response, ProtocolError>> {
     match mnemonic {
         "GP" => Some(parse_gp(payload)),
@@ -24,9 +16,7 @@ pub(crate) fn parse_gps(mnemonic: &str, payload: &str) -> Option<Result<Response
     }
 }
 
-/// Parse GP (GPS settings): `gps_enabled,pc_output`.
-///
-/// Two comma-separated values, each 0 or 1.
+/// `GP`: whether the receiver and its output are on, each 0 or 1.
 fn parse_gp(payload: &str) -> Result<Response, ProtocolError> {
     let [gps_str, pc_str] = split_exact::<2>(payload, "GP")?;
     let gps_enabled = boolean(gps_str, "GP", "gps_enabled")?;
@@ -38,9 +28,7 @@ fn parse_gp(payload: &str) -> Result<Response, ProtocolError> {
     })
 }
 
-/// Parse GM (GPS mode): single value (0=Normal, 1=GPS Receiver).
-///
-/// The radio accepts only wire values 0 and 1.
+/// `GM`: 0 for a transceiver, 1 for a GPS receiver.
 fn parse_gm(payload: &str) -> Result<Response, ProtocolError> {
     let raw = decimal_u8(payload, "GM", "mode")?;
     let mode = GpsRadioMode::try_from(raw).map_err(|e| ProtocolError::FieldParse {
@@ -51,10 +39,7 @@ fn parse_gm(payload: &str) -> Result<Response, ProtocolError> {
     Ok(Response::GpsMode { mode })
 }
 
-/// Parse GS (GPS NMEA sentences): `gga,gll,gsa,gsv,rmc,vtg`.
-///
-/// Six comma-separated values, each 0 or 1. The radio's documented invariant
-/// requires at least one sentence to remain selected.
+/// `GS`: GGA, GLL, GSA, GSV, RMC and VTG, each 0 or 1. At least one is 1.
 #[expect(
     clippy::similar_names,
     reason = "NMEA 0183 sentence type codes (gga/gll/gsa/gsv/rmc/vtg) are 3-char \

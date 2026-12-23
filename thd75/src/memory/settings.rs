@@ -1,27 +1,35 @@
-//! Typed access to the system settings region of the memory image.
+//! Menu settings in the memory, addresses `0x0000` to `0x1FFF`.
 //!
-//! The system settings occupy bytes `0x0000`-`0x1FFF` (32 pages, 8,192
-//! bytes). This region stores the radio's global configuration
-//! including band state, menu settings, and configuration strings.
+//! [`MemoryImage::settings`](super::MemoryImage::settings) reads them,
+//! [`MemoryImage::settings_mut`](super::MemoryImage::settings_mut) changes
+//! them:
 //!
-//! # Offset provenance
+//! ```
+//! use kenwood_thd75::MemoryImage;
+//! use kenwood_thd75::protocol::programming::TOTAL_SIZE;
+//! use kenwood_thd75::types::AutoPowerOff;
 //!
-//! The MCP-D75 field registry ([`MCP_D75_MENU_FIELDS`](super::MCP_D75_MENU_FIELDS))
-//! supplies the menu offsets and codecs. Tests bind the offset constants to
-//! their registry fields and check selected values against a physical TH-D75
-//! memory dump (`tests/memory_golden.rs`).
+//! let mut image = MemoryImage::from_raw(vec![0; TOTAL_SIZE])?;
+//! image.settings_mut().set_auto_power_off(AutoPowerOff::Min30)?;
+//! assert_eq!(image.settings().auto_power_off()?, AutoPowerOff::Min30);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 //!
-//! | Region | Offsets | Source |
-//! |--------|---------|--------|
-//! | Band state (power level, attenuator, dual band) | `0x0359`, `0x035C`, `0x0396` | Hardware verified (registry has no field below `0x1000`) |
-//! | Radio menu block | `0x1000`-`0x10DF` | MCP-D75 registry |
-//! | APRS lock bits | `0x120A` | MCP-D75 registry (`aprs.*`) |
-//! | TNC, waypoint output, status text, beacon control and packet path | `0x120C`-`0x141C` | MCP-D75 registry (`aprs.*`) |
-//! | DV EMR volume | `0x1A03` | MCP-D75 registry (`dv.*`) |
+//! These are the settings that have a type of their own.
+//! [`MemoryImage::menu_setting`](super::MemoryImage::menu_setting) reads every
+//! setting by its name, such as `radio.BeatShift`, and
+//! [`PatchPlanner`](super::PatchPlanner) changes it.
 //!
-//! Two registry cells are shared bit bytes: the key-lock configuration
-//! pair at `0x1084` and the APRS lock triple at `0x120A`. Their setters
-//! perform masked read-modify-write so unrelated bits survive.
+//! | Address | Holds |
+//! |---------|-------|
+//! | `0x0359`, `0x035C`, `0x0396` | power and attenuator of Band A, one or two bands |
+//! | `0x1000`-`0x10DF` | menus of the radio (`radio.*`) |
+//! | `0x120A`-`0x141C` | APRS menus (`aprs.*`) |
+//! | `0x1A03` | EMR volume (`dv.*`) |
+//!
+//! The first three have no name in
+//! [`MCP_D75_MENU_FIELDS`](super::MCP_D75_MENU_FIELDS); they were found on a
+//! radio.
 
 use crate::error::ValidationError;
 use crate::protocol::programming;
@@ -47,30 +55,31 @@ use crate::types::{
 };
 use kenwood_schema::DecodedFieldValue;
 
-/// Failure to decode a typed setting through the generated MCP-D75 menu registry.
+/// Why [`SettingsAccess`] cannot give a setting of the APRS menus.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StoredMenuError {
-    /// The image lacks the field or violates its storage codec or menu domain.
+    /// The image lacks the field, or the field holds no value of the menu.
     #[error(transparent)]
     Schema(#[from] super::SchemaError),
-    /// The stored value cannot be represented by the requested radio type.
+    /// The type of the setting refuses the stored value.
     #[error("invalid stored setting {field}: {source}")]
     InvalidValue {
-        /// Name of the setting in the generated registry.
+        /// Name of the setting, such as `aprs.PacketPathAbbr`.
         field: String,
-        /// Domain rule that rejected the decoded value.
+        /// Why its type refuses the value.
         source: ValidationError,
     },
-    /// The registry lacks the expected field, representation or menu choice.
+    /// [`MCP_D75_MENU_FIELDS`](super::MCP_D75_MENU_FIELDS) has no such field, or
+    /// one of another kind.
     #[error("unexpected MCP-D75 menu definition for {field}")]
     RegistryMismatch {
-        /// Name of the setting expected by the reader.
+        /// Name of the setting.
         field: String,
     },
 }
 
-/// Decode a field using its registered codec and the full writable menu domain.
+/// Reads the field named `field`; only values that the menu offers are taken.
 pub(super) fn stored_menu_value(
     image: &[u8],
     field: &str,
@@ -81,7 +90,7 @@ pub(super) fn stored_menu_value(
     Ok(entry.read(image)?)
 }
 
-/// Validate fixed-width storage before applying a radio-specific text constructor.
+/// Reads the text field named `field` and makes a value from it with `parse`.
 pub(super) fn stored_menu_text<T>(
     image: &[u8],
     field: &str,
@@ -98,30 +107,27 @@ pub(super) fn stored_menu_text<T>(
     })
 }
 
-/// An invalid or unavailable value in the settings region of an MCP image.
-///
-/// Unlike live CAT parsing, settings access reads bytes that may have come
-/// from a damaged or incompatible image. Callers must be able to distinguish
-/// that state from a legitimate minimum or default selection.
+/// Why a setting of the memory cannot be read or written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SettingsValueError {
-    /// The complete memory image did not contain a required setting byte.
+    /// The image has no byte at this address. A [`MemoryImage`](super::MemoryImage)
+    /// has all of them.
     MissingByte {
-        /// Registry setting name.
+        /// Name of the setting, such as `radio.Beep`.
         setting: &'static str,
-        /// Absolute byte offset in the MCP image.
+        /// Address of the byte.
         offset: usize,
     },
-    /// A stored byte was outside the setting's declared domain.
+    /// The byte is no value of the setting.
     InvalidValue {
-        /// Registry setting name.
+        /// Name of the setting.
         setting: &'static str,
-        /// Absolute byte offset in the MCP image.
+        /// Address of the byte.
         offset: usize,
-        /// Invalid stored byte.
+        /// The byte.
         value: u8,
-        /// Human-readable accepted domain.
+        /// Which values the setting has.
         detail: &'static str,
     },
 }
@@ -147,40 +153,24 @@ impl std::fmt::Display for SettingsValueError {
 
 impl std::error::Error for SettingsValueError {}
 
-// ---------------------------------------------------------------------------
-// System settings region (0x0000 - 0x1FFF)
-// ---------------------------------------------------------------------------
-
-/// Byte offset of the system settings region.
+/// First address of the settings.
 const SETTINGS_OFFSET: usize = 0x0000;
 
-/// Size of the system settings region in bytes.
+/// Bytes of the settings.
 const SETTINGS_SIZE: usize = (programming::SETTINGS_END as usize + 1
     - programming::SETTINGS_START as usize)
     * programming::PAGE_SIZE;
 
-// ---------------------------------------------------------------------------
-// Hardware-verified band-state offsets (outside registry scope)
-//
-// Each of these offsets was confirmed on a real TH-D75 by toggling the
-// setting individually and identifying the changed byte in the MCP
-// image. The MCP-D75 registry has no field below 0x1000, so these do
-// not conflict with any serializer cell (a unit test below asserts
-// that).
-// ---------------------------------------------------------------------------
+// --- Below the menus, without a name ---
 
-/// Hardware-verified offset for Band A power level (1 byte, 0=Hi, 1=Mid, 2=Lo, 3=EL).
+/// Power of Band A (0 High, 1 Medium, 2 Low, 3 EL).
 const POWER_LEVEL_A_OFFSET: usize = 0x0359;
 
-/// Hardware-verified offset for Band A attenuator on/off (1 byte, 0=off, 1=on).
+/// Attenuator of Band A (0 off, 1 on).
 const ATTENUATOR_A_OFFSET: usize = 0x035C;
 
-/// Hardware-verified offset for dual-band display (1 byte, 0=single, 1=dual).
+/// Bands on the display (0 one, 1 two).
 const DUAL_BAND_OFFSET: usize = 0x0396;
-
-// ---------------------------------------------------------------------------
-// Registry-mapped menu offsets (`radio.*` unless noted)
-// ---------------------------------------------------------------------------
 
 // --- TX/RX ---
 /// `radio.BeatShift` (1 byte, 0-7 = Type 1-8).
@@ -259,45 +249,46 @@ const VOICE_VOLUME_OFFSET: usize = 0x1074;
 const VOICE_SPEED_OFFSET: usize = 0x1097;
 
 // --- Battery / power ---
-/// `radio.BatterySaver` (1 byte, 0=Off, 1-9 select the saver interval 0.2-5.0 s).
+/// `radio.BatterySaver` (1 byte, 0=Off, 1-9 select the saver interval 0.2-5.0
+/// s).
 const BATTERY_SAVER_OFFSET: usize = 0x1076;
 /// `radio.AutoPowerOff` (1 byte, 0=Off, 1=15 min, 2=30 min, 3=60 min).
 const AUTO_POWER_OFF_OFFSET: usize = 0x1077;
 
 // --- Bluetooth ---
-/// `radio.BluetoothOnOff` (1 byte, 0=off, 1=on). Hardware verified.
+/// `radio.BluetoothOnOff` (1 byte, 0=off, 1=on).
 const BLUETOOTH_OFFSET: usize = 0x1078;
 /// `radio.BluetoothAutoConnect` (1 byte, 0=off, 1=on).
 const BT_AUTO_CONNECT_OFFSET: usize = 0x1079;
 
 // --- PF keys ---
-/// `radio.Pf1PfKey` (1 byte; official writable domain 0-30 with gaps).
+/// `radio.Pf1PfKey` (1 byte, 0-30 with gaps).
 const PF_KEY1_OFFSET: usize = 0x107A;
-/// `radio.Pf2PfKey` (1 byte; official writable domain 0-30 with gaps).
+/// `radio.Pf2PfKey` (1 byte, 0-30 with gaps).
 const PF_KEY2_OFFSET: usize = 0x107B;
 
 // --- Locks ---
-/// Shared bit byte: `radio.KeyLockTypeKeyLock` (bit `0x01`) and
-/// `radio.KeyLockTypeFrequencyLock` (bit `0x02`).
+/// `radio.KeyLockTypeKeyLock` (bit `0x01`) and `radio.KeyLockTypeFrequencyLock`
+/// (bit `0x02`).
 const KEY_LOCK_OFFSET: usize = 0x1084;
-/// Bit owned by `radio.KeyLockTypeKeyLock` within `0x1084`.
+/// Bit of `radio.KeyLockTypeKeyLock`.
 const KEY_LOCK_KEY_MASK: u8 = 0x01;
-/// Bit owned by `radio.KeyLockTypeFrequencyLock` within `0x1084`.
+/// Bit of `radio.KeyLockTypeFrequencyLock`.
 const KEY_LOCK_FREQUENCY_MASK: u8 = 0x02;
 /// `radio.VolumeLockOnOff` (1 byte, 0=off, 1=on).
 const VOLUME_LOCK_OFFSET: usize = 0x1087;
-/// Shared bit byte for the APRS key-lock checkbox set: `aprs.Frequency`
-/// (bit `0x01`), `aprs.Ptt` (bit `0x02`), `aprs.AprsKey` (bit `0x04`).
+/// `aprs.Frequency` (bit `0x01`), `aprs.Ptt` (bit `0x02`) and `aprs.AprsKey`
+/// (bit `0x04`).
 const APRS_LOCK_OFFSET: usize = 0x120A;
-/// Packet rate stored in `aprs.TncDataSpeed`.
+/// `aprs.TncDataSpeed` (1 byte, 0=1200, 1=9600 bps).
 const PACKET_DATA_RATE_OFFSET: usize = 0x120C;
-/// Beacon trigger stored in `aprs.BeaconTxMethod`.
+/// `aprs.BeaconTxMethod` (1 byte, 0=Manual, 1=PTT, 2=Auto, 3=SmartBeaconing).
 const BEACON_MODE_OFFSET: usize = 0x136A;
-/// Bit owned by `aprs.Frequency` within `0x120A`.
+/// Bit of `aprs.Frequency`.
 const APRS_LOCK_FREQUENCY_MASK: u8 = 0x01;
-/// Bit owned by `aprs.Ptt` within `0x120A`.
+/// Bit of `aprs.Ptt`.
 const APRS_LOCK_PTT_MASK: u8 = 0x02;
-/// Bit owned by `aprs.AprsKey` within `0x120A`.
+/// Bit of `aprs.AprsKey`.
 const APRS_LOCK_KEY_MASK: u8 = 0x04;
 
 // --- Units ---
@@ -327,51 +318,39 @@ const LANGUAGE_OFFSET: usize = 0x1092;
 const EMR_VOLUME_LEVEL_OFFSET: usize = 0x1A03;
 
 // --- Strings ---
-/// `radio.PowerOnMessage` (16 bytes, NUL-padded).
+/// `radio.PowerOnMessage` (16 bytes, filled up with zero bytes).
 const POWER_ON_MESSAGE_OFFSET: usize = 0x10C0;
-/// Size of the power-on message field.
+/// Bytes of the power-on message.
 const POWER_ON_MESSAGE_SIZE: usize = PowerOnMessage::WIRE_LEN;
 
-// ---------------------------------------------------------------------------
-// SettingsAccess (read-only)
-// ---------------------------------------------------------------------------
-
-/// Read-only access to the system settings region.
+/// Reads menu settings from a [`MemoryImage`](super::MemoryImage).
 ///
-/// Provides raw byte access and typed field accessors for the settings
-/// region at bytes `0x0000`-`0x1FFF`. Menu-setting offsets come from
-/// the MCP-D75 field registry; the band-state trio below `0x1000` is
-/// hardware-verified (see the module docs for provenance).
+/// Each method names the menu and, in code font, the field in
+/// [`MCP_D75_MENU_FIELDS`](super::MCP_D75_MENU_FIELDS).
 #[derive(Debug)]
 pub struct SettingsAccess<'a> {
     image: &'a [u8],
 }
 
 impl<'a> SettingsAccess<'a> {
-    /// Create a new settings accessor borrowing the raw image.
     pub(crate) const fn new(image: &'a [u8]) -> Self {
         Self { image }
     }
 
-    /// Get the raw system settings bytes (0x0000-0x1FFF).
-    ///
-    /// Returns `None` if the image is too small.
+    /// The 8,192 bytes from `0x0000` to `0x1FFF`, `None` if the image is shorter.
     #[must_use]
     pub fn as_raw(&self) -> Option<&[u8]> {
         let end = SETTINGS_OFFSET + SETTINGS_SIZE;
         self.image.get(SETTINGS_OFFSET..end)
     }
 
-    /// Get the power-on message (`radio.PowerOnMessage`, up to 16 bytes).
-    ///
-    /// MCP offset `0x10C0`. The semantic text is printable ASCII
-    /// (`0x20`-`0x7E`) and the remainder of the fixed field is NUL-padded.
+    /// Text that the radio shows when it is switched on (Menu 903,
+    /// `radio.PowerOnMessage`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the image is incomplete, a semantic
-    /// byte is outside printable ASCII, or bytes after the first NUL are
-    /// nonzero.
+    /// [`SettingsValueError`] if the image lacks a byte, for a character that is
+    /// not printable ASCII, and for bytes after the first zero byte.
     pub fn power_on_message(&self) -> Result<PowerOnMessage, SettingsValueError> {
         let end = POWER_ON_MESSAGE_OFFSET + POWER_ON_MESSAGE_SIZE;
         let bytes = self.image.get(POWER_ON_MESSAGE_OFFSET..end).ok_or(
@@ -419,10 +398,8 @@ impl<'a> SettingsAccess<'a> {
         })
     }
 
-    /// Read an arbitrary byte range from the settings region.
-    ///
-    /// The offset is relative to the start of the image (MCP byte
-    /// address). Returns `None` if the range extends past the image.
+    /// `len` bytes from the address `offset`, `None` if the image has fewer. The
+    /// addresses may lie outside of the settings.
     #[must_use]
     pub fn read_bytes(&self, offset: usize, len: usize) -> Option<&[u8]> {
         let end = offset.checked_add(len)?;
@@ -481,52 +458,38 @@ impl<'a> SettingsAccess<'a> {
         Ok(self.setting_byte(setting, offset)? & mask != 0)
     }
 
-    // -----------------------------------------------------------------------
-    // TX/RX
-    // -----------------------------------------------------------------------
-
-    /// Read the beat-shift type (`radio.BeatShift`).
-    ///
-    /// MCP offset `0x1000`.
+    /// RX beat shift (Menu 101, `radio.BeatShift`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn beat_shift(&self) -> Result<BeatShift, SettingsValueError> {
         self.setting_value("radio.BeatShift", BEAT_SHIFT_OFFSET, "must be 0-7")
     }
 
-    /// Read TX inhibit (`radio.TxInhibit`).
-    ///
-    /// MCP offset `0x1001`.
+    /// Whether the radio refuses to transmit (Menu 110, `radio.TxInhibit`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or is not 0 or 1.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn tx_inhibit(&self) -> Result<bool, SettingsValueError> {
         self.setting_bool("radio.TxInhibit", TX_INHIBIT_OFFSET)
     }
 
-    /// Read the TX timeout selection (`radio.TimeOutTimer`).
-    ///
-    /// MCP offset `0x1003`. Indexes the table 0.5, 1.0, 1.5, 2.0, 2.5,
-    /// 3.0, 3.5, 4.0, 4.5, 5.0, 10.0 minutes, NOT a minute count.
+    /// Longest transmission (Menu 111, `radio.TimeOutTimer`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn timeout_timer(&self) -> Result<TransmitTimeout, SettingsValueError> {
         self.setting_value("radio.TimeOutTimer", TIMEOUT_TIMER_OFFSET, "must be 0-10")
     }
 
-    /// Read microphone sensitivity (`radio.MicSensitivity`).
-    ///
-    /// MCP offset `0x1006`. The encoding is inverted versus intuition:
-    /// **0=High, 1=Medium, 2=Low**.
+    /// Sensitivity of the microphone (Menu 112, `radio.MicSensitivity`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn mic_sensitivity(
         &self,
     ) -> Result<crate::types::settings::MicSensitivity, SettingsValueError> {
@@ -537,61 +500,49 @@ impl<'a> SettingsAccess<'a> {
         )
     }
 
-    /// Read the SSB high-cut filter (`radio.SsbHighCut`).
-    ///
-    /// MCP offset `0x1008`.
+    /// Upper limit of the SSB filter (Menu 120, `radio.SsbHighCut`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn ssb_high_cut(&self) -> Result<SsbHighCut, SettingsValueError> {
         self.setting_value("radio.SsbHighCut", SSB_HIGH_CUT_OFFSET, "must be 0-4")
     }
 
-    /// Read the CW filter width (`radio.CwWidth`).
-    ///
-    /// MCP offset `0x1009`. The D75 menu calls this "CW Width".
+    /// Width of the CW filter (Menu 121, `radio.CwWidth`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn cw_width(&self) -> Result<CwFilterWidth, SettingsValueError> {
         self.setting_value("radio.CwWidth", CW_WIDTH_OFFSET, "must be 0-4")
     }
 
-    /// Read the AM high-cut filter (`radio.AmHighCut`).
-    ///
-    /// MCP offset `0x100A`.
+    /// Upper limit of the AM filter (Menu 122, `radio.AmHighCut`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn am_high_cut(&self) -> Result<AmHighCut, SettingsValueError> {
         self.setting_value("radio.AmHighCut", AM_HIGH_CUT_OFFSET, "must be 0-3")
     }
 
-    // -----------------------------------------------------------------------
-    // Scan
-    // -----------------------------------------------------------------------
-
-    /// Read the analog scan-resume method (`radio.ScanResumeAnalog`).
-    ///
-    /// MCP offset `0x100C`.
+    /// When a scan goes on after an analog signal (Menu 130,
+    /// `radio.ScanResumeAnalog`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn scan_resume(&self) -> Result<ScanResumeMethod, SettingsValueError> {
         self.setting_value("radio.ScanResumeAnalog", SCAN_RESUME_OFFSET, "must be 0-2")
     }
 
-    /// Read the digital scan-resume method (`radio.ScanResumeDigital`).
-    ///
-    /// MCP offset `0x100D`.
+    /// When a scan goes on after a digital signal (Menu 131,
+    /// `radio.ScanResumeDigital`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn digital_scan_resume(&self) -> Result<ScanResumeMethod, SettingsValueError> {
         self.setting_value(
             "radio.ScanResumeDigital",
@@ -600,13 +551,11 @@ impl<'a> SettingsAccess<'a> {
         )
     }
 
-    /// Read the time-operated scan restart time (`radio.TimeRestart`).
-    ///
-    /// MCP offset `0x100E`.
+    /// Wait of the method `Time` (Menu 132, `radio.TimeRestart`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn scan_restart_time(&self) -> Result<ScanRestartDelay, SettingsValueError> {
         self.setting_value(
             "radio.TimeRestart",
@@ -615,14 +564,11 @@ impl<'a> SettingsAccess<'a> {
         )
     }
 
-    /// Read the carrier-operated scan restart time
-    /// (`radio.CarrierRestart`).
-    ///
-    /// MCP offset `0x100F`.
+    /// Wait of the method `Carrier` (Menu 133, `radio.CarrierRestart`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn scan_restart_carrier(&self) -> Result<ScanRestartDelay, SettingsValueError> {
         self.setting_value(
             "radio.CarrierRestart",
@@ -631,55 +577,39 @@ impl<'a> SettingsAccess<'a> {
         )
     }
 
-    // -----------------------------------------------------------------------
-    // Repeater
-    // -----------------------------------------------------------------------
-
-    /// Read repeater auto offset (`radio.AutoOffset`).
-    ///
-    /// MCP offset `0x1018`.
+    /// Whether the radio sets the repeater offset by the frequency (Menu 141,
+    /// `radio.AutoOffset`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or is not 0 or 1.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn repeater_auto_offset(&self) -> Result<bool, SettingsValueError> {
         self.setting_bool("radio.AutoOffset", REPEATER_AUTO_OFFSET_OFFSET)
     }
 
-    /// Read the CALL key function (`radio.CallKey`).
-    ///
-    /// MCP offset `0x1019`.
+    /// Function of the key `[CALL]` (Menu 142, `radio.CallKey`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn repeater_call_key(&self) -> Result<RepeaterCallKey, SettingsValueError> {
         self.setting_value("radio.CallKey", REPEATER_CALL_KEY_OFFSET, "must be 0-1")
     }
 
-    // -----------------------------------------------------------------------
-    // VOX
-    // -----------------------------------------------------------------------
-
-    /// Read VOX enabled (`radio.Vox`).
-    ///
-    /// MCP offset `0x101B`. Hardware verified.
+    /// Whether VOX is on (Menu 150, `radio.Vox`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or is not 0 or 1.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn vox_enabled(&self) -> Result<bool, SettingsValueError> {
         self.setting_bool("radio.Vox", VOX_ENABLED_OFFSET)
     }
 
-    /// Read VOX gain (`radio.VoxGain`, 0-9).
-    ///
-    /// MCP offset `0x101C`. Hardware verified.
+    /// Sensitivity of VOX (Menu 151, `radio.VoxGain`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] rather than silently clamping an invalid
-    /// stored byte or inventing a value for an incomplete image.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn vox_gain(&self) -> Result<VoxGain, SettingsValueError> {
         let raw = self.setting_byte("radio.VoxGain", VOX_GAIN_OFFSET)?;
         VoxGain::new(raw).map_err(|_| SettingsValueError::InvalidValue {
@@ -690,15 +620,11 @@ impl<'a> SettingsAccess<'a> {
         })
     }
 
-    /// Read the VOX delay selection (`radio.VoxDelay`, raw index 0-6).
-    ///
-    /// MCP offset `0x101D`. Indexes the table 250, 500, 750, 1000,
-    /// 1500, 2000, 3000 ms, NOT a 100 ms unit count.
+    /// Delay of VOX (Menu 152, `radio.VoxDelay`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] rather than silently clamping an invalid
-    /// stored byte or inventing a value for an incomplete image.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn vox_delay(&self) -> Result<VoxDelay, SettingsValueError> {
         let raw = self.setting_byte("radio.VoxDelay", VOX_DELAY_OFFSET)?;
         VoxDelay::new(raw).map_err(|_| SettingsValueError::InvalidValue {
@@ -709,39 +635,30 @@ impl<'a> SettingsAccess<'a> {
         })
     }
 
-    /// Read VOX TX-on-busy (`radio.VoxTxOnBusy`).
-    ///
-    /// MCP offset `0x101E`.
+    /// Whether VOX transmits while the frequency is busy (Menu 153,
+    /// `radio.VoxTxOnBusy`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or is not 0 or 1.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn vox_tx_on_busy(&self) -> Result<bool, SettingsValueError> {
         self.setting_bool("radio.VoxTxOnBusy", VOX_TX_ON_BUSY_OFFSET)
     }
 
-    // -----------------------------------------------------------------------
-    // DTMF
-    // -----------------------------------------------------------------------
-
-    /// Read DTMF tone duration (`radio.DtmfSpeed`).
-    ///
-    /// MCP offset `0x101F`.
+    /// Length of a DTMF tone (Menu 160, `radio.DtmfSpeed`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn dtmf_speed(&self) -> Result<DtmfToneDuration, SettingsValueError> {
         self.setting_value("radio.DtmfSpeed", DTMF_SPEED_OFFSET, "must be 0-2")
     }
 
-    /// Read DTMF pause time (`radio.DtmfPauseTime`).
-    ///
-    /// MCP offset `0x1020`.
+    /// Pause in a DTMF number (Menu 161, `radio.DtmfPauseTime`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn dtmf_pause_time(&self) -> Result<DtmfPause, SettingsValueError> {
         let raw = self.setting_byte("radio.DtmfPauseTime", DTMF_PAUSE_TIME_OFFSET)?;
         match raw {
@@ -761,28 +678,21 @@ impl<'a> SettingsAccess<'a> {
         }
     }
 
-    /// Read DTMF TX hold (`radio.DtmfTxHold`).
-    ///
-    /// MCP offset `0x1021`.
+    /// Whether the radio keeps transmitting for 2 seconds after a DTMF key (Menu
+    /// 162, `radio.DtmfTxHold`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or is not 0 or 1.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn dtmf_tx_hold(&self) -> Result<bool, SettingsValueError> {
         self.setting_bool("radio.DtmfTxHold", DTMF_TX_HOLD_OFFSET)
     }
 
-    // -----------------------------------------------------------------------
-    // CW receive
-    // -----------------------------------------------------------------------
-
-    /// Read the CW pitch (`radio.CwPitchFreq`).
-    ///
-    /// MCP offset `0x1024`.
+    /// CW pitch (Menu 170, `radio.CwPitchFreq`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn cw_pitch(&self) -> Result<CwPitch, SettingsValueError> {
         let raw = self.setting_byte("radio.CwPitchFreq", CW_PITCH_OFFSET)?;
         let hz = 400 + u16::from(raw) * 100;
@@ -794,17 +704,12 @@ impl<'a> SettingsAccess<'a> {
         })
     }
 
-    // -----------------------------------------------------------------------
-    // Audio
-    // -----------------------------------------------------------------------
-
-    /// Read the auto-mute return time (`radio.AutoMuteRetTime`).
-    ///
-    /// MCP offset `0x1041`.
+    /// Time until broadcast FM is heard again after a received signal (Menu 701,
+    /// `radio.AutoMuteRetTime`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn auto_mute_return_time(&self) -> Result<AutoMuteReturnDelay, SettingsValueError> {
         self.setting_value(
             "radio.AutoMuteRetTime",
@@ -813,13 +718,11 @@ impl<'a> SettingsAccess<'a> {
         )
     }
 
-    /// Read the EMR volume level (`dv.EmrVolumeLevelTxRx`).
-    ///
-    /// MCP offset `0x1A03`.
+    /// Volume of emergency calls over D-STAR (Menu 615, `dv.EmrVolumeLevelTxRx`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn emr_volume_level(&self) -> Result<EmrVolume, SettingsValueError> {
         let raw = self.setting_byte("dv.EmrVolumeLevelTxRx", EMR_VOLUME_LEVEL_OFFSET)?;
         EmrVolume::new(raw).map_err(|_| SettingsValueError::InvalidValue {
@@ -830,17 +733,11 @@ impl<'a> SettingsAccess<'a> {
         })
     }
 
-    // -----------------------------------------------------------------------
-    // Display
-    // -----------------------------------------------------------------------
-
-    /// Read backlight control (`radio.BacklightControl`).
-    ///
-    /// MCP offset `0x1060`.
+    /// When the backlight is on (Menu 900, `radio.BacklightControl`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn backlight_control(&self) -> Result<BacklightControl, SettingsValueError> {
         self.setting_value(
             "radio.BacklightControl",
@@ -849,13 +746,11 @@ impl<'a> SettingsAccess<'a> {
         )
     }
 
-    /// Read the backlight timer (`radio.BacklightTimer`).
-    ///
-    /// MCP offset `0x1061`.
+    /// Time until the backlight goes off (Menu 901, `radio.BacklightTimer`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn backlight_timer(&self) -> Result<BacklightTimer, SettingsValueError> {
         self.setting_value(
             "radio.BacklightTimer",
@@ -864,29 +759,20 @@ impl<'a> SettingsAccess<'a> {
         )
     }
 
-    // -----------------------------------------------------------------------
-    // Beep / voice guidance
-    // -----------------------------------------------------------------------
-
-    /// Read key beep (`radio.Beep`).
-    ///
-    /// MCP offset `0x1071`. Hardware verified.
+    /// Whether keys beep (Menu 914, `radio.Beep`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or is not 0 or 1.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn key_beep(&self) -> Result<bool, SettingsValueError> {
         self.setting_bool("radio.Beep", KEY_BEEP_OFFSET)
     }
 
-    /// Read beep volume (`radio.BeepVolume`).
-    ///
-    /// MCP offset `0x1072`. **0 is a legal value meaning "VOL Link"**
-    /// (beep follows the main volume); 1-7 are fixed levels.
+    /// Volume of the beep (Menu 915, `radio.BeepVolume`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn beep_volume(&self) -> Result<LinkedVolumeLevel, SettingsValueError> {
         self.setting_value(
             "radio.BeepVolume",
@@ -895,25 +781,20 @@ impl<'a> SettingsAccess<'a> {
         )
     }
 
-    /// Read the voice announce mode (`radio.VoiceAnnounce`).
-    ///
-    /// MCP offset `0x1073`.
+    /// When the voice guidance speaks (Menu 916, `radio.VoiceAnnounce`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn announce(&self) -> Result<VoiceAnnounceMode, SettingsValueError> {
         self.setting_value("radio.VoiceAnnounce", ANNOUNCE_OFFSET, "must be 0-3")
     }
 
-    /// Read the voice announce volume (`radio.VoiceAnnounceVolume`).
-    ///
-    /// MCP offset `0x1074`. **0 is a legal value meaning "VOL Link"**;
-    /// 1-7 are fixed levels.
+    /// Volume of the voice guidance (Menu 917, `radio.VoiceAnnounceVolume`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn voice_volume(&self) -> Result<LinkedVolumeLevel, SettingsValueError> {
         self.setting_value(
             "radio.VoiceAnnounceVolume",
@@ -922,13 +803,11 @@ impl<'a> SettingsAccess<'a> {
         )
     }
 
-    /// Read the voice guidance speed (`radio.VoiceGuidanceSpeed`).
-    ///
-    /// MCP offset `0x1097`.
+    /// Speed of the voice guidance (Menu 918, `radio.VoiceGuidanceSpeed`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn voice_speed(&self) -> Result<VoiceGuideSpeed, SettingsValueError> {
         self.setting_value(
             "radio.VoiceGuidanceSpeed",
@@ -937,105 +816,72 @@ impl<'a> SettingsAccess<'a> {
         )
     }
 
-    // -----------------------------------------------------------------------
-    // Battery / power
-    // -----------------------------------------------------------------------
-
-    /// Read the battery saver interval (`radio.BatterySaver`).
-    ///
-    /// MCP offset `0x1076`. This is a 10-value selector, not an on/off
-    /// switch.
+    /// Battery saver (Menu 920, `radio.BatterySaver`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn battery_saver(&self) -> Result<BatterySaverInterval, SettingsValueError> {
         self.setting_value("radio.BatterySaver", BATTERY_SAVER_OFFSET, "must be 0-9")
     }
 
-    /// Read auto power off (`radio.AutoPowerOff`).
-    ///
-    /// MCP offset `0x1077`.
+    /// Time without use after which the radio switches itself off (Menu 921,
+    /// `radio.AutoPowerOff`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn auto_power_off(&self) -> Result<AutoPowerOff, SettingsValueError> {
         self.setting_value("radio.AutoPowerOff", AUTO_POWER_OFF_OFFSET, "must be 0-3")
     }
 
-    // -----------------------------------------------------------------------
-    // Bluetooth
-    // -----------------------------------------------------------------------
-
-    /// Read Bluetooth on/off (`radio.BluetoothOnOff`).
-    ///
-    /// MCP offset `0x1078`. Hardware verified.
+    /// Whether Bluetooth is on (Menu 930, `radio.BluetoothOnOff`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or is not 0 or 1.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn bluetooth(&self) -> Result<bool, SettingsValueError> {
         self.setting_bool("radio.BluetoothOnOff", BLUETOOTH_OFFSET)
     }
 
-    /// Read Bluetooth auto-connect (`radio.BluetoothAutoConnect`).
-    ///
-    /// MCP offset `0x1079`.
+    /// Whether Bluetooth connects again after power-on (Menu 936,
+    /// `radio.BluetoothAutoConnect`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or is not 0 or 1.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn bt_auto_connect(&self) -> Result<bool, SettingsValueError> {
         self.setting_bool("radio.BluetoothAutoConnect", BT_AUTO_CONNECT_OFFSET)
     }
 
-    // -----------------------------------------------------------------------
-    // PF keys
-    // -----------------------------------------------------------------------
-
-    /// Read the exact stored PF1 key assignment (`radio.Pf1PfKey`).
-    ///
-    /// MCP offset `0x107A`. The official writable domain is 0-30 with
-    /// gaps, but hardware probes may leave a known off-menu function code
-    /// such as 31 (Screen Capture). Reads preserve such values exactly;
-    /// [`SettingsWriter::set_pf_key1`] accepts only official assignments.
+    /// Function of the key `[PF1]` (Menu 940, `radio.Pf1PfKey`), also one that the
+    /// menu does not offer, such as 31, which saves a picture of the display.
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the image lacks the byte.
     pub fn pf_key1(&self) -> Result<StoredFrontPanelPfAssignment, SettingsValueError> {
         self.setting_byte("radio.Pf1PfKey", PF_KEY1_OFFSET)
             .map(StoredFrontPanelPfAssignment::from)
     }
 
-    /// Read the exact stored PF2 key assignment (`radio.Pf2PfKey`).
-    ///
-    /// MCP offset `0x107B`. Reads preserve values outside the official
-    /// writable domain so diagnostics cannot silently misreport them.
+    /// Function of the key `[PF2]` (Menu 941, `radio.Pf2PfKey`), also one that the
+    /// menu does not offer.
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the image lacks the byte.
     pub fn pf_key2(&self) -> Result<StoredFrontPanelPfAssignment, SettingsValueError> {
         self.setting_byte("radio.Pf2PfKey", PF_KEY2_OFFSET)
             .map(StoredFrontPanelPfAssignment::from)
     }
 
-    // -----------------------------------------------------------------------
-    // Locks
-    // -----------------------------------------------------------------------
-
-    /// Read the key-lock configuration bit
-    /// (`radio.KeyLockTypeKeyLock`).
-    ///
-    /// MCP offset `0x1084`, bit `0x01`. This is the "Key Lock"
-    /// checkbox of the lock-type menu, not the runtime lock state (the
-    /// latter is CAT `LC`/`DL`).
+    /// Whether the lock covers the keys (Menu 960, `radio.KeyLockTypeKeyLock`). It
+    /// does not say whether the lock is on.
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the shared byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn key_lock(&self) -> Result<bool, SettingsValueError> {
         self.setting_bit(
             "radio.KeyLockTypeKeyLock",
@@ -1044,14 +890,12 @@ impl<'a> SettingsAccess<'a> {
         )
     }
 
-    /// Read the frequency-lock configuration bit
-    /// (`radio.KeyLockTypeFrequencyLock`; false if unreadable).
-    ///
-    /// MCP offset `0x1084`, bit `0x02`.
+    /// Whether the lock covers the frequency (Menu 960,
+    /// `radio.KeyLockTypeFrequencyLock`). It does not say whether the lock is on.
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the shared byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn frequency_lock(&self) -> Result<bool, SettingsValueError> {
         self.setting_bit(
             "radio.KeyLockTypeFrequencyLock",
@@ -1060,26 +904,26 @@ impl<'a> SettingsAccess<'a> {
         )
     }
 
-    /// Read volume lock (`radio.VolumeLockOnOff`).
-    ///
-    /// MCP offset `0x1087`.
+    /// Whether the lock covers the volume (Menu 963, `radio.VolumeLockOnOff`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or is not 0 or 1.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn volume_lock(&self) -> Result<bool, SettingsValueError> {
         self.setting_bool("radio.VolumeLockOnOff", VOLUME_LOCK_OFFSET)
     }
 
-    /// Read the stored APRS beacon trigger shared with CAT `PT`.
+    /// What starts an APRS beacon (Menu 510, `aprs.BeaconTxMethod`). The command
+    /// `PT` reads and sets it too.
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] for an absent byte or a value outside `0..=3`.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn beacon_mode(&self) -> Result<BeaconMode, SettingsValueError> {
         self.setting_value("aprs.BeaconTxMethod", BEACON_MODE_OFFSET, "must be 0-3")
     }
 
+    /// Reads a field that holds a number up to 255.
     fn menu_byte(&self, field: &str) -> Result<u8, StoredMenuError> {
         if let DecodedFieldValue::Unsigned(value) = stored_menu_value(self.image, field)?
             && let Ok(byte) = u8::try_from(value)
@@ -1091,6 +935,7 @@ impl<'a> SettingsAccess<'a> {
         })
     }
 
+    /// Reads a field that holds one of the choices `T`.
     fn menu_choice<T: TryFrom<u8, Error = ValidationError>>(
         &self,
         field: &str,
@@ -1101,6 +946,7 @@ impl<'a> SettingsAccess<'a> {
         })
     }
 
+    /// Reads a field that is on or off.
     fn menu_flag(&self, field: &str) -> Result<bool, StoredMenuError> {
         match stored_menu_value(self.image, field)? {
             DecodedFieldValue::Bool(flag) => Ok(flag),
@@ -1110,20 +956,20 @@ impl<'a> SettingsAccess<'a> {
         }
     }
 
-    /// Read the initial APRS beacon interval (Menu 511) independently of the trigger.
+    /// Time between two APRS beacons (Menu 511, `aprs.BeaconTxInterval`).
     ///
     /// # Errors
     ///
-    /// Returns [`StoredMenuError`] for a missing byte or an index outside `0..=9`.
+    /// [`StoredMenuError`] if a byte is missing or is no value of the setting.
     pub fn beacon_interval(&self) -> Result<BeaconInterval, StoredMenuError> {
         self.menu_choice("aprs.BeaconTxInterval")
     }
 
-    /// Read the APRS beacon trigger, initial interval, decay and proportional pathing.
+    /// When the radio sends APRS beacons (Menus 510 to 513).
     ///
     /// # Errors
     ///
-    /// Returns [`StoredMenuError`] for a missing or unknown choice or a flag other than 0 or 1.
+    /// [`StoredMenuError`] if a byte is missing or is no value of the setting.
     pub fn beacon_control(&self) -> Result<BeaconControl, StoredMenuError> {
         Ok(BeaconControl {
             method: self.menu_choice("aprs.BeaconTxMethod")?,
@@ -1133,14 +979,12 @@ impl<'a> SettingsAccess<'a> {
         })
     }
 
-    /// Read the seven stored `SmartBeaconing` parameters and their Menu 970 speed unit.
-    ///
-    /// The slow rate is in minutes. The fast rate and turn time are in seconds.
-    /// Each field is validated independently before any host-side unit conversion.
+    /// The settings of `SmartBeaconing` (Menus 530 to 535) with the unit of their
+    /// speeds (Menu 970).
     ///
     /// # Errors
     ///
-    /// Returns [`StoredMenuError`] if the unit or a parameter is missing or out of range.
+    /// [`StoredMenuError`] if a byte is missing or is no value of the setting.
     pub fn smart_beaconing(&self) -> Result<StoredSmartBeaconingSettings, StoredMenuError> {
         Ok(StoredSmartBeaconingSettings {
             speed_distance_unit: self.menu_choice("radio.SpeedDistance")?,
@@ -1154,12 +998,12 @@ impl<'a> SettingsAccess<'a> {
         })
     }
 
-    /// Read the selected Menu 504 packet path, skipping all inactive path fields.
+    /// The packet path that is chosen in Menu 504. The other paths are not read.
     ///
     /// # Errors
     ///
-    /// Returns [`StoredMenuError`] for an unavailable or unknown selection, a
-    /// malformed flag or hop count, or invalid text or padding in the selected path.
+    /// [`StoredMenuError`] if the image lacks a field of this path or holds no
+    /// value of the menu there.
     pub fn packet_path(&self) -> Result<PacketPath, StoredMenuError> {
         let field = "aprs.PacketPathType";
         match self.menu_byte(field)? {
@@ -1191,33 +1035,31 @@ impl<'a> SettingsAccess<'a> {
         }
     }
 
-    /// Read the zero-based selection among the five APRS status texts.
+    /// The status text that is chosen in Menu 503 (`aprs.StatusTextSelect`).
     ///
     /// # Errors
     ///
-    /// Returns [`StoredMenuError`] for a missing selector or an index outside `0..=4`.
+    /// [`StoredMenuError`] if a byte is missing or is no value of the setting.
     pub fn status_text_slot(&self) -> Result<StatusTextSlot, StoredMenuError> {
         self.menu_choice("aprs.StatusTextSelect")
     }
 
-    /// Read one APRS status text independently of the current selection.
-    ///
-    /// Spaces are preserved up to the 42-byte field width.
+    /// One of the five status texts (Menu 503), whether it is chosen or not.
     ///
     /// # Errors
     ///
-    /// Returns [`StoredMenuError`] for a truncated field, non-printable or
-    /// non-ASCII text, or nonzero bytes after NUL padding begins.
+    /// [`StoredMenuError`] if the image lacks the text, for a character that is not
+    /// printable ASCII, and for bytes after the first zero byte.
     pub fn status_text(&self, slot: StatusTextSlot) -> Result<StoredStatusText, StoredMenuError> {
         let field = format!("aprs.StatusTextList[{}].StatusText", slot.as_raw());
         stored_menu_text(self.image, &field, StoredStatusText::new)
     }
 
-    /// Read the APRS waypoint output format, name length and output filter.
+    /// Format, name length and choice of waypoints (Menus 540 to 542).
     ///
     /// # Errors
     ///
-    /// Returns [`StoredMenuError`] for missing or unrecognized menu choices.
+    /// [`StoredMenuError`] if a byte is missing or is no value of the setting.
     pub fn waypoint_settings(&self) -> Result<WaypointSettings, StoredMenuError> {
         Ok(WaypointSettings::new(
             self.menu_choice("aprs.WaypointFormat")?,
@@ -1226,29 +1068,31 @@ impl<'a> SettingsAccess<'a> {
         ))
     }
 
-    /// Read the stored APRS data carrier detect setting (Menu 507).
+    /// What makes the radio wait before it sends a packet (Menu 507,
+    /// `aprs.TncDcdSense`).
     ///
     /// # Errors
     ///
-    /// Returns [`StoredMenuError`] for a missing byte or an index outside `0..=2`.
+    /// [`StoredMenuError`] if a byte is missing or is no value of the setting.
     pub fn dcd_sense(&self) -> Result<DcdSense, StoredMenuError> {
         self.menu_choice("aprs.TncDcdSense")
     }
 
-    /// Read the stored APRS transmit delay (Menu 508) from its menu index.
+    /// Time before the first data of a packet (Menu 508, `aprs.TncTxDelay`).
     ///
     /// # Errors
     ///
-    /// Returns [`StoredMenuError`] for a missing byte or an index outside `0..=7`.
+    /// [`StoredMenuError`] if a byte is missing or is no value of the setting.
     pub fn tx_delay(&self) -> Result<TxDelay, StoredMenuError> {
         self.menu_choice("aprs.TncTxDelay")
     }
 
-    /// Read the stored APRS packet rate shared with CAT `AS`.
+    /// Speed of packet data (Menu 505, `aprs.TncDataSpeed`). The command `AS` reads
+    /// and sets it too.
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] for an absent byte or a value outside `0..=1`.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn packet_data_rate(&self) -> Result<PacketDataRate, SettingsValueError> {
         self.setting_value(
             "aprs.TncDataSpeed",
@@ -1257,54 +1101,41 @@ impl<'a> SettingsAccess<'a> {
         )
     }
 
-    /// Read the APRS-lock frequency bit (`aprs.Frequency`).
-    ///
-    /// MCP offset `0x120A`, bit `0x01`. Part of the APRS key-lock
-    /// checkbox set.
+    /// Whether the APRS lock covers the frequency (Menu 509, `aprs.Frequency`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the shared byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn aprs_lock_frequency(&self) -> Result<bool, SettingsValueError> {
         self.setting_bit("aprs.Frequency", APRS_LOCK_OFFSET, APRS_LOCK_FREQUENCY_MASK)
     }
 
-    /// Read the APRS-lock PTT bit (`aprs.Ptt`; false if unreadable).
-    ///
-    /// MCP offset `0x120A`, bit `0x02`.
+    /// Whether the APRS lock covers `[PTT]` (Menu 509, `aprs.Ptt`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the shared byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn aprs_lock_ptt(&self) -> Result<bool, SettingsValueError> {
         self.setting_bit("aprs.Ptt", APRS_LOCK_OFFSET, APRS_LOCK_PTT_MASK)
     }
 
-    /// Read the APRS-lock APRS-key bit (`aprs.AprsKey`; false if
-    /// unreadable).
-    ///
-    /// MCP offset `0x120A`, bit `0x04`.
+    /// Whether the APRS lock covers the APRS key (Menu 509, `aprs.AprsKey`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the shared byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn aprs_lock_key(&self) -> Result<bool, SettingsValueError> {
         self.setting_bit("aprs.AprsKey", APRS_LOCK_OFFSET, APRS_LOCK_KEY_MASK)
     }
 
-    // -----------------------------------------------------------------------
-    // Units / language
-    // -----------------------------------------------------------------------
-
-    /// Read display unit settings (`radio.SpeedDistance`,
-    /// `radio.AltitudeRain`, `radio.Temperature`, `radio.LatitudeLongitude`,
-    /// and `radio.GridSquareFormat`).
-    ///
-    /// MCP offsets `0x1088` through `0x108C`.
+    /// Units and formats of the display (Menus 970 to 974): `radio.SpeedDistance`,
+    /// `radio.AltitudeRain`, `radio.Temperature`, `radio.LatitudeLongitude` and
+    /// `radio.GridSquareFormat`.
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if any byte is missing or invalid.
+    /// [`SettingsValueError`] if the image lacks one of the bytes or one is no
+    /// value of its setting.
     pub fn display_units(&self) -> Result<DisplayUnits, SettingsValueError> {
         Ok(DisplayUnits {
             speed_distance: self.setting_value(
@@ -1335,28 +1166,20 @@ impl<'a> SettingsAccess<'a> {
         })
     }
 
-    /// Read language (`radio.Language`).
-    ///
-    /// MCP offset `0x1092`.
+    /// Language of the menus (Menu 990, `radio.Language`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn language(&self) -> Result<Language, SettingsValueError> {
         self.setting_value("radio.Language", LANGUAGE_OFFSET, "must be 0-1")
     }
 
-    // -----------------------------------------------------------------------
-    // Interfaces
-    // -----------------------------------------------------------------------
-
-    /// Read the GPS PC-output interface (`radio.PcOutputInterfaceGps`).
-    ///
-    /// MCP offset `0x108E`.
+    /// Where the GPS data go (Menu 981, `radio.PcOutputInterfaceGps`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn gps_pc_output_interface(&self) -> Result<PcOutputInterface, SettingsValueError> {
         self.setting_value(
             "radio.PcOutputInterfaceGps",
@@ -1365,14 +1188,11 @@ impl<'a> SettingsAccess<'a> {
         )
     }
 
-    /// Read the APRS PC-output interface
-    /// (`radio.PcOutputInterfaceAprs`).
-    ///
-    /// MCP offset `0x108F`.
+    /// Where the APRS data go (Menu 982, `radio.PcOutputInterfaceAprs`).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn aprs_pc_output_interface(&self) -> Result<PcOutputInterface, SettingsValueError> {
         self.setting_value(
             "radio.PcOutputInterfaceAprs",
@@ -1381,39 +1201,29 @@ impl<'a> SettingsAccess<'a> {
         )
     }
 
-    // -----------------------------------------------------------------------
-    // Band state (hardware-verified, outside registry scope)
-    // -----------------------------------------------------------------------
-
-    /// Read Band A power level.
-    ///
-    /// MCP offset `0x0359`. Hardware verified.
+    /// Transmit power of Band A, at `0x0359`.
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or invalid.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn power_level_a(&self) -> Result<PowerLevel, SettingsValueError> {
         self.setting_value("Band A power level", POWER_LEVEL_A_OFFSET, "must be 0-3")
     }
 
-    /// Read Band A attenuator setting (0=off, 1=on).
-    ///
-    /// MCP offset `0x035C`. Hardware verified.
+    /// Whether the attenuator of Band A is on, at `0x035C`.
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or is not 0 or 1.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn attenuator_a(&self) -> Result<bool, SettingsValueError> {
         self.setting_bool("Band A attenuator", ATTENUATOR_A_OFFSET)
     }
 
-    /// Read dual-band display setting (0=single, 1=dual).
-    ///
-    /// MCP offset `0x0396`. Hardware verified.
+    /// Whether the display shows one or two bands, at `0x0396`.
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the byte is missing or is not 0 or 1.
+    /// [`SettingsValueError`] if the byte is missing or is no value of the setting.
     pub fn band_mode(&self) -> Result<BandMode, SettingsValueError> {
         self.setting_bool("Dual-band display", DUAL_BAND_OFFSET)
             .map(|dual| {
@@ -1426,30 +1236,22 @@ impl<'a> SettingsAccess<'a> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// SettingsWriter (mutable access)
-// ---------------------------------------------------------------------------
-
-/// Mutable access to the system settings region of the memory image.
+/// Changes menu settings in a [`MemoryImage`](super::MemoryImage).
 ///
-/// Every write method targets a registry-verified offset (or one of
-/// the three hardware-verified band-state cells) and accepts a value whose
-/// type already proves the registry domain. An incomplete image produces an
-/// explicit error instead of silently dropping the write.
-/// Setters for shared bit bytes (`0x1084`, `0x120A`) perform masked
-/// read-modify-write and never touch bits owned by other fields.
+/// A setting that shares its byte with others leaves their bits as they are.
+/// The radio takes the change when the image, or the page of it, is written to
+/// the radio.
 #[derive(Debug)]
 pub struct SettingsWriter<'a> {
     image: &'a mut [u8],
 }
 
 impl<'a> SettingsWriter<'a> {
-    /// Create a new mutable settings accessor.
     pub(crate) const fn new(image: &'a mut [u8]) -> Self {
         Self { image }
     }
 
-    /// Write `value` to the byte at `offset`.
+    /// Writes the byte at `offset`.
     fn put(
         &mut self,
         setting: &'static str,
@@ -1464,8 +1266,7 @@ impl<'a> SettingsWriter<'a> {
         Ok(())
     }
 
-    /// Set or clear `mask` within the shared bit byte at `offset`,
-    /// preserving all other bits (masked read-modify-write).
+    /// Sets or clears the bits of `mask` in the byte at `offset`.
     fn put_bit(
         &mut self,
         setting: &'static str,
@@ -1485,14 +1286,11 @@ impl<'a> SettingsWriter<'a> {
         Ok(())
     }
 
-    /// Set the power-on message (`radio.PowerOnMessage`).
-    ///
-    /// MCP offset `0x10C0`. The validated printable ASCII text is followed by
-    /// NUL padding through the end of the 16-byte field.
+    /// Sets the text that the radio shows when it is switched on (Menu 903).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the complete target field is missing.
+    /// [`SettingsValueError::MissingByte`] if the image lacks a byte of the text.
     pub fn set_power_on_message(
         &mut self,
         value: &PowerOnMessage,
@@ -1508,51 +1306,38 @@ impl<'a> SettingsWriter<'a> {
         Ok(())
     }
 
-    // -----------------------------------------------------------------------
-    // TX/RX
-    // -----------------------------------------------------------------------
-
-    /// Set the beat-shift type (`radio.BeatShift`).
-    ///
-    /// MCP offset `0x1000`.
+    /// Sets the RX beat shift (Menu 101).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_beat_shift(&mut self, value: BeatShift) -> Result<(), SettingsValueError> {
         self.put("radio.BeatShift", BEAT_SHIFT_OFFSET, u8::from(value))
     }
 
-    /// Set TX inhibit on/off (`radio.TxInhibit`).
-    ///
-    /// MCP offset `0x1001`.
+    /// Sets whether the radio refuses to transmit (Menu 110).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_tx_inhibit(&mut self, enabled: bool) -> Result<(), SettingsValueError> {
         self.put("radio.TxInhibit", TX_INHIBIT_OFFSET, u8::from(enabled))
     }
 
-    /// Set the TX timeout timer (`radio.TimeOutTimer`).
-    ///
-    /// MCP offset `0x1003`. The value indexes the 0.5-10.0 minute
-    /// table (see [`SettingsAccess::timeout_timer`]).
+    /// Sets the longest transmission (Menu 111).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_timeout_timer(&mut self, value: TransmitTimeout) -> Result<(), SettingsValueError> {
         self.put("radio.TimeOutTimer", TIMEOUT_TIMER_OFFSET, u8::from(value))
     }
 
-    /// Set microphone sensitivity (`radio.MicSensitivity`).
-    ///
-    /// MCP offset `0x1006`.
+    /// Sets the sensitivity of the microphone (Menu 112).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_mic_sensitivity(
         &mut self,
         value: crate::types::settings::MicSensitivity,
@@ -1564,61 +1349,47 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    /// Set the SSB high-cut filter (`radio.SsbHighCut`).
-    ///
-    /// MCP offset `0x1008`.
+    /// Sets the upper limit of the SSB filter (Menu 120).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_ssb_high_cut(&mut self, value: SsbHighCut) -> Result<(), SettingsValueError> {
         self.put("radio.SsbHighCut", SSB_HIGH_CUT_OFFSET, u8::from(value))
     }
 
-    /// Set the CW filter width (`radio.CwWidth`).
-    ///
-    /// MCP offset `0x1009`.
+    /// Sets the width of the CW filter (Menu 121).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_cw_width(&mut self, value: CwFilterWidth) -> Result<(), SettingsValueError> {
         self.put("radio.CwWidth", CW_WIDTH_OFFSET, u8::from(value))
     }
 
-    /// Set the AM high-cut filter (`radio.AmHighCut`).
-    ///
-    /// MCP offset `0x100A`.
+    /// Sets the upper limit of the AM filter (Menu 122).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_am_high_cut(&mut self, value: AmHighCut) -> Result<(), SettingsValueError> {
         self.put("radio.AmHighCut", AM_HIGH_CUT_OFFSET, u8::from(value))
     }
 
-    // -----------------------------------------------------------------------
-    // Scan
-    // -----------------------------------------------------------------------
-
-    /// Set the analog scan-resume method (`radio.ScanResumeAnalog`).
-    ///
-    /// MCP offset `0x100C`.
+    /// Sets when a scan goes on after an analog signal (Menu 130).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_scan_resume(&mut self, value: ScanResumeMethod) -> Result<(), SettingsValueError> {
         self.put("radio.ScanResumeAnalog", SCAN_RESUME_OFFSET, value.as_raw())
     }
 
-    /// Set the digital scan-resume method (`radio.ScanResumeDigital`).
-    ///
-    /// MCP offset `0x100D`.
+    /// Sets when a scan goes on after a digital signal (Menu 131).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_digital_scan_resume(
         &mut self,
         value: ScanResumeMethod,
@@ -1630,13 +1401,11 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    /// Set the time-operated scan restart time (`radio.TimeRestart`).
-    ///
-    /// MCP offset `0x100E`. 0 is not a legal value for this field.
+    /// Sets the wait of the method `Time` (Menu 132).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_scan_restart_time(
         &mut self,
         value: ScanRestartDelay,
@@ -1648,14 +1417,11 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    /// Set the carrier-operated scan restart time
-    /// (`radio.CarrierRestart`).
-    ///
-    /// MCP offset `0x100F`. 0 is not a legal value for this field.
+    /// Sets the wait of the method `Carrier` (Menu 133).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_scan_restart_carrier(
         &mut self,
         value: ScanRestartDelay,
@@ -1667,17 +1433,11 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    // -----------------------------------------------------------------------
-    // Repeater
-    // -----------------------------------------------------------------------
-
-    /// Set repeater auto offset on/off (`radio.AutoOffset`).
-    ///
-    /// MCP offset `0x1018`.
+    /// Sets whether the radio sets the repeater offset by the frequency (Menu 141).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_repeater_auto_offset(&mut self, enabled: bool) -> Result<(), SettingsValueError> {
         self.put(
             "radio.AutoOffset",
@@ -1686,13 +1446,11 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    /// Set the CALL key function (`radio.CallKey`).
-    ///
-    /// MCP offset `0x1019`.
+    /// Sets the function of the key `[CALL]` (Menu 142).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_repeater_call_key(
         &mut self,
         value: RepeaterCallKey,
@@ -1700,51 +1458,39 @@ impl<'a> SettingsWriter<'a> {
         self.put("radio.CallKey", REPEATER_CALL_KEY_OFFSET, u8::from(value))
     }
 
-    // -----------------------------------------------------------------------
-    // VOX
-    // -----------------------------------------------------------------------
-
-    /// Set VOX enabled on/off (`radio.Vox`).
-    ///
-    /// MCP offset `0x101B`. Hardware verified.
+    /// Switches VOX on or off (Menu 150). While it is on, a voice or noise makes
+    /// the radio transmit.
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_vox_enabled(&mut self, enabled: bool) -> Result<(), SettingsValueError> {
         self.put("radio.Vox", VOX_ENABLED_OFFSET, u8::from(enabled))
     }
 
-    /// Set VOX gain level (`radio.VoxGain`, 0-9).
-    ///
-    /// MCP offset `0x101C`. Hardware verified.
+    /// Sets the sensitivity of VOX (Menu 151).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_vox_gain(&mut self, gain: VoxGain) -> Result<(), SettingsValueError> {
         self.put("radio.VoxGain", VOX_GAIN_OFFSET, gain.as_raw())
     }
 
-    /// Set the VOX delay selection (`radio.VoxDelay`, raw index 0-6).
+    /// Sets the delay of VOX (Menu 152).
     ///
-    /// MCP offset `0x101D`. The value indexes the 250-3000 ms table
-    /// (see [`SettingsAccess::vox_delay`]); it is NOT a 100 ms unit
-    /// count.
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_vox_delay(&mut self, delay: VoxDelay) -> Result<(), SettingsValueError> {
         self.put("radio.VoxDelay", VOX_DELAY_OFFSET, delay.as_raw())
     }
 
-    /// Set VOX TX-on-busy on/off (`radio.VoxTxOnBusy`).
-    ///
-    /// MCP offset `0x101E`.
+    /// Sets whether VOX transmits while the frequency is busy (Menu 153).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_vox_tx_on_busy(&mut self, enabled: bool) -> Result<(), SettingsValueError> {
         self.put(
             "radio.VoxTxOnBusy",
@@ -1753,28 +1499,20 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    // -----------------------------------------------------------------------
-    // DTMF
-    // -----------------------------------------------------------------------
-
-    /// Set DTMF tone duration (`radio.DtmfSpeed`).
-    ///
-    /// MCP offset `0x101F`.
+    /// Sets the length of a DTMF tone (Menu 160).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_dtmf_speed(&mut self, value: DtmfToneDuration) -> Result<(), SettingsValueError> {
         self.put("radio.DtmfSpeed", DTMF_SPEED_OFFSET, u8::from(value))
     }
 
-    /// Set DTMF pause time (`radio.DtmfPauseTime`).
-    ///
-    /// MCP offset `0x1020`.
+    /// Sets the pause in a DTMF number (Menu 161).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_dtmf_pause_time(&mut self, value: DtmfPause) -> Result<(), SettingsValueError> {
         let raw = match value {
             DtmfPause::Ms100 => 0,
@@ -1788,45 +1526,33 @@ impl<'a> SettingsWriter<'a> {
         self.put("radio.DtmfPauseTime", DTMF_PAUSE_TIME_OFFSET, raw)
     }
 
-    /// Set DTMF TX hold on/off (`radio.DtmfTxHold`).
-    ///
-    /// MCP offset `0x1021`.
+    /// Sets whether the radio keeps transmitting for 2 seconds after a DTMF key
+    /// (Menu 162).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_dtmf_tx_hold(&mut self, enabled: bool) -> Result<(), SettingsValueError> {
         self.put("radio.DtmfTxHold", DTMF_TX_HOLD_OFFSET, u8::from(enabled))
     }
 
-    // -----------------------------------------------------------------------
-    // CW receive
-    // -----------------------------------------------------------------------
-
-    /// Set the CW pitch (`radio.CwPitchFreq`).
-    ///
-    /// MCP offset `0x1024`.
+    /// Sets the CW pitch (Menu 170).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_cw_pitch(&mut self, value: CwPitch) -> Result<(), SettingsValueError> {
         let raw = u8::try_from((value.as_hz() - CwPitch::MIN_HZ) / CwPitch::STEP_HZ)
             .unwrap_or_else(|_| unreachable!("validated CW pitch index fits in one byte"));
         self.put("radio.CwPitchFreq", CW_PITCH_OFFSET, raw)
     }
 
-    // -----------------------------------------------------------------------
-    // Audio
-    // -----------------------------------------------------------------------
-
-    /// Set the auto-mute return time (`radio.AutoMuteRetTime`).
-    ///
-    /// MCP offset `0x1041`. 0 is not a legal value for this field.
+    /// Sets the time until broadcast FM is heard again after a received signal
+    /// (Menu 701).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_auto_mute_return_time(
         &mut self,
         value: AutoMuteReturnDelay,
@@ -1838,13 +1564,11 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    /// Set the EMR volume level (`dv.EmrVolumeLevelTxRx`).
-    ///
-    /// MCP offset `0x1A03`. 0 is not a legal value for this field.
+    /// Sets the volume of emergency calls over D-STAR (Menu 615).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_emr_volume_level(&mut self, value: EmrVolume) -> Result<(), SettingsValueError> {
         self.put(
             "dv.EmrVolumeLevelTxRx",
@@ -1853,17 +1577,11 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    // -----------------------------------------------------------------------
-    // Display
-    // -----------------------------------------------------------------------
-
-    /// Set backlight control (`radio.BacklightControl`).
-    ///
-    /// MCP offset `0x1060`.
+    /// Sets when the backlight is on (Menu 900).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_backlight_control(
         &mut self,
         value: BacklightControl,
@@ -1875,14 +1593,11 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    /// Set the backlight timer (`radio.BacklightTimer`).
-    ///
-    /// MCP offset `0x1061`. Values below 3 are not legal for this
-    /// field.
+    /// Sets the time until the backlight goes off (Menu 901).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_backlight_timer(&mut self, value: BacklightTimer) -> Result<(), SettingsValueError> {
         self.put(
             "radio.BacklightTimer",
@@ -1891,50 +1606,38 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    // -----------------------------------------------------------------------
-    // Beep / voice guidance
-    // -----------------------------------------------------------------------
-
-    /// Set key beep on/off (`radio.Beep`).
-    ///
-    /// MCP offset `0x1071`. Hardware verified.
+    /// Sets whether keys beep (Menu 914).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_key_beep(&mut self, enabled: bool) -> Result<(), SettingsValueError> {
         self.put("radio.Beep", KEY_BEEP_OFFSET, u8::from(enabled))
     }
 
-    /// Set beep volume (`radio.BeepVolume`).
-    ///
-    /// MCP offset `0x1072`.
+    /// Sets the volume of the beep (Menu 915).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_beep_volume(&mut self, volume: LinkedVolumeLevel) -> Result<(), SettingsValueError> {
         self.put("radio.BeepVolume", BEEP_VOLUME_OFFSET, u8::from(volume))
     }
 
-    /// Set the voice announce mode (`radio.VoiceAnnounce`).
-    ///
-    /// MCP offset `0x1073`.
+    /// Sets when the voice guidance speaks (Menu 916).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_announce(&mut self, value: VoiceAnnounceMode) -> Result<(), SettingsValueError> {
         self.put("radio.VoiceAnnounce", ANNOUNCE_OFFSET, u8::from(value))
     }
 
-    /// Set the voice announce volume (`radio.VoiceAnnounceVolume`).
-    ///
-    /// MCP offset `0x1074`.
+    /// Sets the volume of the voice guidance (Menu 917).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_voice_volume(&mut self, value: LinkedVolumeLevel) -> Result<(), SettingsValueError> {
         self.put(
             "radio.VoiceAnnounceVolume",
@@ -1943,13 +1646,11 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    /// Set the voice guidance speed (`radio.VoiceGuidanceSpeed`).
-    ///
-    /// MCP offset `0x1097`.
+    /// Sets the speed of the voice guidance (Menu 918).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_voice_speed(&mut self, value: VoiceGuideSpeed) -> Result<(), SettingsValueError> {
         self.put(
             "radio.VoiceGuidanceSpeed",
@@ -1958,17 +1659,11 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    // -----------------------------------------------------------------------
-    // Battery / power
-    // -----------------------------------------------------------------------
-
-    /// Set the battery saver interval (`radio.BatterySaver`).
-    ///
-    /// MCP offset `0x1076`.
+    /// Sets the battery saver (Menu 920).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_battery_saver(
         &mut self,
         value: BatterySaverInterval,
@@ -1976,40 +1671,30 @@ impl<'a> SettingsWriter<'a> {
         self.put("radio.BatterySaver", BATTERY_SAVER_OFFSET, u8::from(value))
     }
 
-    /// Set auto power off (`radio.AutoPowerOff`).
-    ///
-    /// MCP offset `0x1077`.
+    /// Sets the time without use after which the radio switches itself off (Menu
+    /// 921).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_auto_power_off(&mut self, value: AutoPowerOff) -> Result<(), SettingsValueError> {
         self.put("radio.AutoPowerOff", AUTO_POWER_OFF_OFFSET, u8::from(value))
     }
 
-    // -----------------------------------------------------------------------
-    // Bluetooth
-    // -----------------------------------------------------------------------
-
-    /// Set Bluetooth on/off (`radio.BluetoothOnOff`).
-    ///
-    /// MCP offset `0x1078`. Hardware verified.
+    /// Switches Bluetooth on or off (Menu 930).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_bluetooth(&mut self, enabled: bool) -> Result<(), SettingsValueError> {
         self.put("radio.BluetoothOnOff", BLUETOOTH_OFFSET, u8::from(enabled))
     }
 
-    /// Set Bluetooth auto-connect on/off
-    /// (`radio.BluetoothAutoConnect`).
-    ///
-    /// MCP offset `0x1079`.
+    /// Sets whether Bluetooth connects again after power-on (Menu 936).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_bt_auto_connect(&mut self, enabled: bool) -> Result<(), SettingsValueError> {
         self.put(
             "radio.BluetoothAutoConnect",
@@ -2018,46 +1703,29 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    // -----------------------------------------------------------------------
-    // PF keys
-    // -----------------------------------------------------------------------
-
-    /// Set the PF1 key assignment (`radio.Pf1PfKey`).
-    ///
-    /// MCP offset `0x107A`.
+    /// Sets the function of the key `[PF1]` (Menu 940).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_pf_key1(&mut self, value: FrontPanelPfFunction) -> Result<(), SettingsValueError> {
         self.put("radio.Pf1PfKey", PF_KEY1_OFFSET, u8::from(value))
     }
 
-    /// Set the PF2 key assignment (`radio.Pf2PfKey`).
-    ///
-    /// MCP offset `0x107B`.
+    /// Sets the function of the key `[PF2]` (Menu 941).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_pf_key2(&mut self, value: FrontPanelPfFunction) -> Result<(), SettingsValueError> {
         self.put("radio.Pf2PfKey", PF_KEY2_OFFSET, u8::from(value))
     }
 
-    // -----------------------------------------------------------------------
-    // Locks
-    // -----------------------------------------------------------------------
-
-    /// Set the key-lock configuration bit
-    /// (`radio.KeyLockTypeKeyLock`).
-    ///
-    /// MCP offset `0x1084`, bit `0x01`. Masked read-modify-write: the
-    /// frequency-lock bit and the six unowned bits of the byte are
-    /// preserved.
+    /// Sets whether the lock covers the keys (Menu 960).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the shared byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_key_lock(&mut self, enabled: bool) -> Result<(), SettingsValueError> {
         self.put_bit(
             "radio.KeyLockTypeKeyLock",
@@ -2067,14 +1735,11 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    /// Set the frequency-lock configuration bit
-    /// (`radio.KeyLockTypeFrequencyLock`).
-    ///
-    /// MCP offset `0x1084`, bit `0x02`. Masked read-modify-write.
+    /// Sets whether the lock covers the frequency (Menu 960).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the shared byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_frequency_lock(&mut self, enabled: bool) -> Result<(), SettingsValueError> {
         self.put_bit(
             "radio.KeyLockTypeFrequencyLock",
@@ -2084,13 +1749,11 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    /// Set volume lock on/off (`radio.VolumeLockOnOff`).
-    ///
-    /// MCP offset `0x1087`.
+    /// Sets whether the lock covers the volume (Menu 963).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_volume_lock(&mut self, enabled: bool) -> Result<(), SettingsValueError> {
         self.put(
             "radio.VolumeLockOnOff",
@@ -2099,14 +1762,11 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    /// Set the APRS-lock frequency bit (`aprs.Frequency`).
-    ///
-    /// MCP offset `0x120A`, bit `0x01`. Masked read-modify-write: the
-    /// other APRS-lock bits and the five unowned bits are preserved.
+    /// Sets whether the APRS lock covers the frequency (Menu 509).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the shared byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_aprs_lock_frequency(&mut self, enabled: bool) -> Result<(), SettingsValueError> {
         self.put_bit(
             "aprs.Frequency",
@@ -2116,24 +1776,20 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    /// Set the APRS-lock PTT bit (`aprs.Ptt`).
-    ///
-    /// MCP offset `0x120A`, bit `0x02`. Masked read-modify-write.
+    /// Sets whether the APRS lock covers `[PTT]` (Menu 509).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the shared byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_aprs_lock_ptt(&mut self, enabled: bool) -> Result<(), SettingsValueError> {
         self.put_bit("aprs.Ptt", APRS_LOCK_OFFSET, APRS_LOCK_PTT_MASK, enabled)
     }
 
-    /// Set the APRS-lock APRS-key bit (`aprs.AprsKey`).
-    ///
-    /// MCP offset `0x120A`, bit `0x04`. Masked read-modify-write.
+    /// Sets whether the APRS lock covers the APRS key (Menu 509).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the shared byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_aprs_lock_key(&mut self, enabled: bool) -> Result<(), SettingsValueError> {
         self.put_bit(
             "aprs.AprsKey",
@@ -2143,17 +1799,11 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    // -----------------------------------------------------------------------
-    // Units / language
-    // -----------------------------------------------------------------------
-
-    /// Set speed/distance display unit (`radio.SpeedDistance`).
-    ///
-    /// MCP offset `0x1088`.
+    /// Sets the unit of speed and distance (Menu 970).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_speed_distance_unit(
         &mut self,
         value: SpeedDistanceUnit,
@@ -2165,13 +1815,11 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    /// Set altitude/rain display unit (`radio.AltitudeRain`).
-    ///
-    /// MCP offset `0x1089`.
+    /// Sets the unit of altitude and rain (Menu 971).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_altitude_rain_unit(
         &mut self,
         value: AltitudeRainUnit,
@@ -2183,13 +1831,11 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    /// Set temperature display unit (`radio.Temperature`).
-    ///
-    /// MCP offset `0x108A`.
+    /// Sets the unit of temperature (Menu 972).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_temperature_unit(
         &mut self,
         value: TemperatureUnit,
@@ -2201,13 +1847,11 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    /// Set latitude/longitude display notation (`radio.LatitudeLongitude`).
-    ///
-    /// MCP offset `0x108B`.
+    /// Sets the format of coordinates (Menu 973).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_coordinate_format(
         &mut self,
         value: CoordinateFormat,
@@ -2219,13 +1863,11 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    /// Set grid-square display format (`radio.GridSquareFormat`).
-    ///
-    /// MCP offset `0x108C`.
+    /// Sets the format of a grid square (Menu 974).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_grid_square_format(
         &mut self,
         value: GridSquareFormat,
@@ -2237,28 +1879,20 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    /// Set language (`radio.Language`).
-    ///
-    /// MCP offset `0x1092`.
+    /// Sets the language of the menus (Menu 990).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_language(&mut self, value: Language) -> Result<(), SettingsValueError> {
         self.put("radio.Language", LANGUAGE_OFFSET, u8::from(value))
     }
 
-    // -----------------------------------------------------------------------
-    // Interfaces
-    // -----------------------------------------------------------------------
-
-    /// Set the GPS PC-output interface (`radio.PcOutputInterfaceGps`).
-    ///
-    /// MCP offset `0x108E`.
+    /// Sets where the GPS data go (Menu 981).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_gps_pc_output_interface(
         &mut self,
         value: PcOutputInterface,
@@ -2270,13 +1904,11 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    /// Set the APRS PC-output interface (`radio.PcOutputInterfaceAprs`).
-    ///
-    /// MCP offset `0x108F`.
+    /// Sets where the APRS data go (Menu 982).
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_aprs_pc_output_interface(
         &mut self,
         value: PcOutputInterface,
@@ -2288,39 +1920,29 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 
-    // -----------------------------------------------------------------------
-    // Band state (hardware-verified, outside registry scope)
-    // -----------------------------------------------------------------------
-
-    /// Set Band A power level.
-    ///
-    /// MCP offset `0x0359`. Hardware verified.
+    /// Sets the transmit power of Band A.
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_power_level_a(&mut self, level: PowerLevel) -> Result<(), SettingsValueError> {
         self.put("Band A power level", POWER_LEVEL_A_OFFSET, u8::from(level))
     }
 
-    /// Set Band A attenuator on/off.
-    ///
-    /// MCP offset `0x035C`. Hardware verified.
+    /// Switches the attenuator of Band A on or off.
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_attenuator_a(&mut self, enabled: bool) -> Result<(), SettingsValueError> {
         self.put("Band A attenuator", ATTENUATOR_A_OFFSET, u8::from(enabled))
     }
 
-    /// Set single-band or dual-band display.
-    ///
-    /// MCP offset `0x0396`. Hardware verified.
+    /// Sets whether the display shows one or two bands.
     ///
     /// # Errors
     ///
-    /// Returns [`SettingsValueError`] if the target byte is missing.
+    /// [`SettingsValueError::MissingByte`] if the byte is missing.
     pub fn set_band_mode(&mut self, mode: BandMode) -> Result<(), SettingsValueError> {
         self.put(
             "Dual-band display",
@@ -2329,10 +1951,6 @@ impl<'a> SettingsWriter<'a> {
         )
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -2587,8 +2205,9 @@ mod tests {
         Ok(())
     }
 
-    /// Write a single byte into a mutable slice, returning an error if the offset is out of range.
-    /// Used by tests instead of direct `slice[idx] = val` (banned by workspace `indexing_slicing`).
+    /// Write a single byte into a mutable slice, returning an error if the offset
+    /// is out of range. Used by tests instead of direct `slice[idx] = val` (banned
+    /// by workspace `indexing_slicing`).
     fn set_byte(
         image: &mut [u8],
         offset: usize,
@@ -2602,8 +2221,9 @@ mod tests {
         Ok(())
     }
 
-    /// Copy `data` into `image` starting at `offset`, returning an error if the range is out of bounds.
-    /// Used by tests instead of direct `slice[a..b].copy_from_slice(...)` (banned by `indexing_slicing`).
+    /// Copy `data` into `image` starting at `offset`, returning an error if the
+    /// range is out of bounds. Used by tests instead of direct
+    /// `slice[a..b].copy_from_slice(...)` (banned by `indexing_slicing`).
     fn write_slice(
         image: &mut [u8],
         offset: usize,
@@ -2620,8 +2240,8 @@ mod tests {
         Ok(())
     }
 
-    /// Read a single byte from `image` at `offset`, returning an error if out of range.
-    /// Used by tests asserting raw bytes after writes.
+    /// Read a single byte from `image` at `offset`, returning an error if out of
+    /// range. Used by tests asserting raw bytes after writes.
     fn get_byte(image: &[u8], offset: usize) -> Result<u8, Box<dyn std::error::Error>> {
         image.get(offset).copied().ok_or_else(|| {
             format!(
@@ -2786,10 +2406,6 @@ mod tests {
         Ok(())
     }
 
-    // -----------------------------------------------------------------------
-    // Read accessor tests
-    // -----------------------------------------------------------------------
-
     #[test]
     fn settings_key_beep() -> TestResult {
         let mut image = make_settings_image()?;
@@ -2920,8 +2536,7 @@ mod tests {
 
     #[test]
     fn settings_beep_volume_zero_is_vol_link() -> TestResult {
-        // 0 is a legal stored value (VOL Link), not an error or a
-        // clamped minimum.
+        // 0 is the setting `VOL Link`.
         let image = make_settings_image()?;
         let mi = crate::memory::MemoryImage::from_raw(image)?;
         assert_eq!(mi.settings().beep_volume()?, LinkedVolumeLevel::VOLUME_LINK);
@@ -2959,7 +2574,6 @@ mod tests {
         let mut image = make_settings_image()?;
         set_byte(&mut image, AUTO_POWER_OFF_OFFSET, 2)?;
         let mi = crate::memory::MemoryImage::from_raw(image)?;
-        // Raw 2 is 30 minutes on the D75 (0=Off, 1=15, 2=30, 3=60).
         assert_eq!(mi.settings().auto_power_off()?, AutoPowerOff::Min30);
         Ok(())
     }
@@ -3031,8 +2645,7 @@ mod tests {
     #[test]
     fn settings_key_lock_bits() -> TestResult {
         let mut image = make_settings_image()?;
-        // Both configuration bits set, plus unowned upper bits that
-        // must not leak into either reader.
+        // Key lock on, frequency lock off, and all unknown bits set.
         set_byte(&mut image, KEY_LOCK_OFFSET, 0xFC | 0x01)?;
         let mi = crate::memory::MemoryImage::from_raw(image)?;
         assert!(mi.settings().key_lock()?);
@@ -3077,10 +2690,6 @@ mod tests {
         assert_eq!(mi.settings().language()?, Language::Japanese);
         Ok(())
     }
-
-    // -----------------------------------------------------------------------
-    // Write accessor tests (SettingsWriter)
-    // -----------------------------------------------------------------------
 
     #[test]
     fn write_key_beep() -> TestResult {
@@ -3245,7 +2854,7 @@ mod tests {
     #[test]
     fn key_lock_setters_preserve_unowned_bits() -> TestResult {
         let mut image = make_settings_image()?;
-        // Seed the shared byte with all six unowned bits set.
+        // The six unknown bits are set.
         set_byte(&mut image, KEY_LOCK_OFFSET, 0xFC)?;
         let mut mi = crate::memory::MemoryImage::from_raw(image)?;
 
@@ -3263,7 +2872,7 @@ mod tests {
     #[test]
     fn aprs_lock_setters_preserve_unowned_bits() -> TestResult {
         let mut image = make_settings_image()?;
-        // Seed the shared byte with all five unowned bits set.
+        // The five unknown bits are set.
         set_byte(&mut image, APRS_LOCK_OFFSET, 0xF8)?;
         let mut mi = crate::memory::MemoryImage::from_raw(image)?;
 
@@ -3286,7 +2895,6 @@ mod tests {
         let image = make_settings_image()?;
         let mut mi = crate::memory::MemoryImage::from_raw(image)?;
 
-        // Set everything to non-default values.
         mi.settings_mut().set_key_beep(true)?;
         mi.settings_mut().set_vox_enabled(true)?;
         mi.settings_mut().set_vox_gain(VoxGain::new(9)?)?;
@@ -3295,7 +2903,6 @@ mod tests {
         mi.settings_mut().set_power_level_a(PowerLevel::ExtraLow)?;
         mi.settings_mut().set_bluetooth(true)?;
 
-        // Verify reads match.
         let s = mi.settings();
         assert!(s.key_beep()?);
         assert!(s.vox_enabled()?);
@@ -3305,7 +2912,6 @@ mod tests {
         assert_eq!(s.power_level_a()?, PowerLevel::ExtraLow);
         assert!(s.bluetooth()?);
 
-        // Verify raw bytes at the verified offsets.
         let raw = mi.as_raw();
         assert_eq!(get_byte(raw, KEY_BEEP_OFFSET)?, 1);
         assert_eq!(get_byte(raw, VOX_ENABLED_OFFSET)?, 1);
@@ -3316,10 +2922,6 @@ mod tests {
         assert_eq!(get_byte(raw, BLUETOOTH_OFFSET)?, 1);
         Ok(())
     }
-
-    // -----------------------------------------------------------------------
-    // Setter offset audit
-    // -----------------------------------------------------------------------
 
     /// A setter invocation for the offset-audit table.
     type ApplySetter = fn(&mut SettingsWriter<'_>) -> Result<(), SettingsValueError>;
@@ -3588,10 +3190,6 @@ mod tests {
         }
         Ok(())
     }
-
-    // -----------------------------------------------------------------------
-    // Cross-layer registry consistency
-    // -----------------------------------------------------------------------
 
     /// Registry codec shape expected for one settings-layer binding.
     /// Byte domains are the exact domains the typed accessors enforce, so a
@@ -3925,10 +3523,9 @@ mod tests {
         Ok(())
     }
 
-    /// The three hardware-verified band-state cells sit below 0x1000
-    /// where the MCP-D75 registry has no coverage. If a registry
-    /// regeneration ever claims those offsets, a human must re-audit
-    /// the accessors before trusting either layer.
+    /// Power, attenuator and band mode stand below 0x1000, where the generated
+    /// list of menu settings has nothing. If it ever names one of their
+    /// addresses, compare its values with those of the methods here.
     #[test]
     fn band_state_cells_stay_outside_the_registry() {
         for offset in [POWER_LEVEL_A_OFFSET, ATTENUATOR_A_OFFSET, DUAL_BAND_OFFSET] {

@@ -1,18 +1,4 @@
-//! USB CDC ACM and Bluetooth SPP serial endpoints for the TH-D75.
-//!
-//! [`SerialTransport::open`] selects 115200 baud without flow control for a
-//! USB endpoint. [`SerialTransport::open_with_baud`] accepts a caller-selected
-//! nonzero USB rate. Classified Bluetooth SPP endpoints always use 9600 baud
-//! with RTS/CTS; opaque port names use [`SerialTransport::open_bluetooth`].
-//! Path classification and USB metadata select candidates; verify the radio's
-//! identity through [`crate::Radio::identify`] before control.
-//!
-//! Byte I/O and descriptor ownership belong to `kenwood-transport`. This
-//! wrapper retains the selected path, line preset and USB identity. On Linux
-//! a direct `/dev/ttyACM*` endpoint without a USB serial number follows its
-//! canonical USB interface in sysfs across tty renumbering. A different
-//! radio can occupy the same socket. Read [`crate::Radio::get_serial_information`]
-//! before a reconnect to check the radio's serial and model code on return.
+//! The serial port of the radio, over USB or Bluetooth.
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -23,42 +9,61 @@ use kenwood_transport::serial::{
 };
 use kenwood_transport::{Transport, TransportError};
 
-/// Baud rate for Bluetooth SPP connections.
+/// The baud rate of a Bluetooth port.
 const BT_BAUD: NonZeroU32 = NonZeroU32::new(9600).unwrap();
 
-/// Serial port transport for USB CDC ACM and Bluetooth SPP connections.
+/// A serial port of the radio.
 ///
-/// On Linux a newly authorized TH-D75 USB CDC interface can lose the
-/// first identity query on firmware `1.03.AZM`. If the first write on
-/// a newly opened USB endpoint with a unique reopen identity is `ID\r`,
-/// the transport waits 200 ms, closes for 500 ms and reopens the same
-/// USB interface before sending the query once. Include these delays in
-/// the write timeout. This preparation applies only before the first I/O. An
-/// explicit reopen uses the caller's existing recovery procedure.
-/// A shared serial number keeps the selected descriptor open for the
-/// first query and prevents later identity-based reopens.
+/// | | USB | Bluetooth |
+/// | --- | --- | --- |
+/// | Name on Linux | `/dev/ttyACM0` | `/dev/rfcomm0` |
+/// | Name on macOS | `/dev/cu.usbmodem101` | use `BluetoothTransport` instead |
+/// | Name on Windows | `COM5` | `COM5` |
+/// | Baud rate | 115,200, or your choice | 9600 |
+/// | Flow control | none | RTS/CTS |
 ///
-/// Port naming by platform:
-/// - Linux: `/dev/ttyACM*` (USB), `/dev/rfcomm*` (BT)
-/// - macOS: `/dev/cu.usbmodem*` (USB). Use native `BluetoothTransport` for SPP.
-/// - Windows: `COM*` for both
+/// An open port does not say which device it is. Ask it with
+/// [`Radio::identify`](crate::Radio::identify).
+///
+/// # Opening the port again
+///
+/// [`reopen`](Transport::reopen) keeps the baud rate. The name of a USB port
+/// can change when the radio restarts, so this looks for the port of the same
+/// radio:
+///
+/// 1. by the serial number in its USB data, if no other radio had the same one
+///    when the port was first opened;
+/// 2. without a serial number, by the path that you gave, if that is a link
+///    such as `/dev/serial/by-id/…`;
+/// 3. otherwise by the USB socket on Linux, and by the name on other systems.
+///
+/// If no port fits, or several do, it fails with [`TransportError::Open`]. So
+/// does a USB port that never had the USB IDs of a TH-D75. In the last two
+/// cases of the list, another radio in the same socket is not noticed here.
+/// [`Radio::reconnect`](crate::Radio::reconnect) notices it, if it knows the
+/// serial number of the radio.
+///
+/// # The first command on Linux
+///
+/// A radio with the firmware `1.03.AZM` can lose the first command on a USB
+/// port that has just appeared. If the first write is `ID`, this transport
+/// therefore waits 200 ms, closes the port, waits 500 ms and opens it again
+/// before it sends. A time limit for the write has to allow for this. It
+/// happens once, and only if `reopen` can find the port again.
 #[derive(Debug)]
 pub struct SerialTransport {
-    /// Model-neutral descriptor owner; closing releases it before reopening.
+    /// The open port.
     endpoint: SerialEndpoint,
-    /// Bluetooth SPP classification, inferred from the initial path or
-    /// selected explicitly. BT ports must not be shut down explicitly.
+    /// Whether it is a Bluetooth port, by its name or because the caller said so.
     is_bluetooth: bool,
-    /// The caller-selected path, retained as the anchor for identity-aware
-    /// USB selection or the fixed Bluetooth endpoint.
+    /// The path that the caller gave.
     path: String,
-    /// Last successfully applied host baud. A USB reopen preserves it;
-    /// Bluetooth reopens reapply the fixed Bluetooth profile.
+    /// The baud rate for the next [`Transport::reopen`].
     baud: NonZeroU32,
-    /// Stable USB identity captured from enumeration. Reopen uses this
-    /// instead of selecting the first radio with the same VID/PID.
+    /// How to find the port of this radio again. `None` for Bluetooth, and for a
+    /// port that is not on USB or has other USB IDs.
     usb_identity: Option<UsbReopenIdentity>,
-    /// Linux USB startup applies only before a fresh connection carries data.
+    /// Whether nothing was written or read yet, on Linux only.
     first_usb_write: bool,
 }
 
@@ -85,9 +90,9 @@ struct UsbCandidate {
     node: Option<UsbNode>,
 }
 
-/// The tty index can change on USB reset or be reused by another radio.
-/// If sysfs cannot identify an ACM interface, keep the candidate available
-/// only for selection by serial number or an explicit stable path.
+/// How to find a port without a serial number again. On Linux the number in
+/// `ttyACM0` can change, or go to another radio, so this is the USB interface
+/// in sysfs, or `None` if sysfs has none for the port.
 fn usb_node(path: &str, tty_class: Option<&Path>) -> Option<UsbNode> {
     let device = Path::new(path);
     if let Some(root) = tty_class
@@ -178,8 +183,8 @@ fn capture_usb_identity(
 }
 
 impl UsbReopenIdentity {
-    /// A serial shared by different devices at the initial open cannot
-    /// select the original radio, even if only one device remains later.
+    /// Whether the radio can be found. If two of them had this serial number at the
+    /// first open, it cannot, even if only one is left.
     const fn can_reopen(&self) -> bool {
         match self {
             Self::SerialNumber { unique_at_open, .. } => *unique_at_open,
@@ -187,8 +192,8 @@ impl UsbReopenIdentity {
         }
     }
 
-    /// Discovery and opening are separate operations. Verify the identity
-    /// captured by the new handle before replacing the original anchor.
+    /// Whether the port that was opened is the one that was found. It can have
+    /// changed between the two steps.
     fn matches_opened(&self, path: &str, fresh: Option<&Self>) -> bool {
         match self {
             Self::StablePath(alias) => same_serial_endpoint(path, alias),
@@ -197,11 +202,8 @@ impl UsbReopenIdentity {
     }
 }
 
-/// Compare an enumerated device node with the path the caller opened.
-///
-/// Linux commonly supplies stable `/dev/serial/by-id/...` symlinks while the
-/// serial enumerator reports `/dev/ttyACM*`. Capturing identity through that
-/// alias is required for an identity-preserving reopen after USB re-enumerates.
+/// Whether two paths are the same port. The caller can give a link such as
+/// `/dev/serial/by-id/…`, and the search returns `/dev/ttyACM0`.
 fn same_serial_endpoint(enumerated_path: &str, selected_path: &str) -> bool {
     enumerated_path == selected_path
         || std::fs::canonicalize(enumerated_path)
@@ -283,8 +285,8 @@ fn select_usb_reopen_path(
     Err("the selected USB radio could not be identified after re-enumeration".to_string())
 }
 
-/// Preserve the original classification when opening a replacement handle.
-/// An opaque `COM` path cannot reconstruct explicit Bluetooth selection.
+/// Opens the port again as USB or Bluetooth, as before. A name such as `COM5`
+/// does not say which it is.
 fn open_replacement<T>(
     path: &str,
     baud: NonZeroU32,
@@ -295,16 +297,20 @@ fn open_replacement<T>(
 }
 
 impl SerialTransport {
-    /// Default baud rate for USB CDC ACM.
+    /// The baud rate for USB, unless you choose another one.
     pub const DEFAULT_BAUD: NonZeroU32 = NonZeroU32::new(115_200).unwrap();
 
-    /// USB Vendor ID (VID) for JVCKENWOOD Corporation.
+    /// The USB vendor ID of JVCKENWOOD.
     pub const USB_VID: u16 = 0x2166;
 
-    /// USB Product ID (PID) for the TH-D75 transceiver.
+    /// The USB product ID of the TH-D75.
     pub const USB_PID: u16 = 0x9023;
 
-    /// Returns `true` if the port path looks like a Bluetooth SPP device.
+    /// Returns whether a port is a Bluetooth port, by its name.
+    ///
+    /// These are names with `rfcomm` or `bluetooth`, and `/dev/cu.TH-D75…` and
+    /// `/dev/tty.TH-D75…` on macOS, but not its `Bluetooth-Incoming-Port`. Upper
+    /// and lower case make no difference.
     #[must_use]
     pub fn is_bluetooth_port(path: &str) -> bool {
         let lower = path.to_lowercase();
@@ -338,50 +344,36 @@ impl SerialTransport {
         }
     }
 
-    /// Open a serial port by path.
+    /// Opens a port.
     ///
-    /// Names matching [`Self::is_bluetooth_port`] use 9600 baud and RTS/CTS
-    /// flow control. Other paths use [`Self::DEFAULT_BAUD`] without flow
-    /// control. Use [`Self::open_bluetooth`] for Bluetooth COM ports.
+    /// It is taken for Bluetooth if its [name](Self::is_bluetooth_port) says so,
+    /// and for USB otherwise. The table at [`SerialTransport`] has the settings of
+    /// each.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::Open`] if the port cannot be opened, or if
-    /// no tokio runtime is active on the calling thread (the opened stream
-    /// must register with a tokio reactor).
+    /// Returns [`TransportError::Open`] if the port cannot be opened, or outside a
+    /// Tokio runtime with I/O.
     pub fn open(path: &str) -> Result<Self, TransportError> {
         Self::open_with_baud(path, Self::DEFAULT_BAUD)
     }
 
-    /// Open a serial port with an explicit USB baud rate.
-    ///
-    /// Names matching [`Self::is_bluetooth_port`] use 9600 baud with RTS/CTS.
-    /// All other paths use `baud`. Use [`Self::open_bluetooth`] for Bluetooth
-    /// ports with opaque names such as `COM7`.
+    /// Opens a port like [`open`](Self::open), with another baud rate for USB.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::Open`] if the port cannot be opened or no
-    /// Tokio runtime is active. Opening requires an I/O-enabled Tokio reactor.
-    ///
-    /// ```compile_fail
-    /// use kenwood_thd75::SerialTransport;
-    /// let invalid = SerialTransport::open_with_baud("/dev/unused", 0);
-    /// ```
+    /// Returns the errors of [`open`](Self::open).
     pub fn open_with_baud(path: &str, baud: NonZeroU32) -> Result<Self, TransportError> {
         Self::open_classified(path, baud, Self::is_bluetooth_port(path))
     }
 
-    /// Open a serial endpoint explicitly known to be Bluetooth SPP.
+    /// Opens a Bluetooth port whatever its name is.
     ///
-    /// This is required on platforms such as Windows where USB and Bluetooth
-    /// endpoints both use opaque `COM` names. It applies the fixed Bluetooth
-    /// rate and RTS/CTS without guessing from the path.
+    /// Windows needs this, because all of its ports are called `COM` with a number.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::Open`] if the endpoint cannot be opened or
-    /// no Tokio runtime is active.
+    /// Returns the errors of [`open`](Self::open).
     pub fn open_bluetooth(path: &str) -> Result<Self, TransportError> {
         Self::open_classified(path, Self::DEFAULT_BAUD, true)
     }
@@ -418,14 +410,17 @@ impl SerialTransport {
         })
     }
 
-    /// Discover candidate TH-D75 USB endpoints.
+    /// Returns the ports of every TH-D75 on USB, without opening them.
     ///
-    /// Filters available serial ports by VID:PID `2166:9023`. The firmware
-    /// loader can enumerate with this ID. Verify CAT before control.
+    /// They have the USB IDs [`USB_VID`](Self::USB_VID) and
+    /// [`USB_PID`](Self::USB_PID). A radio that waits for a firmware update can
+    /// have the same ones. macOS lists each port twice;
+    /// [`SerialEndpoint::unique`](super::SerialEndpoint::unique) takes care of
+    /// that.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::Open`] if port enumeration fails.
+    /// Returns [`TransportError::Open`] if the system cannot list its ports.
     pub fn discover_usb() -> Result<Vec<tokio_serial::SerialPortInfo>, TransportError> {
         tracing::debug!(
             vid = %format_args!("0x{:04X}", Self::USB_VID),
@@ -452,13 +447,14 @@ impl SerialTransport {
         Ok(matching)
     }
 
-    /// Discover candidate Bluetooth serial endpoints, including other models.
+    /// Returns the Bluetooth ports, without opening them.
     ///
-    /// Looks for serial ports matching known BT naming patterns.
+    /// They can belong to other devices. The system says which ports are Bluetooth,
+    /// or their [name](Self::is_bluetooth_port) does.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::Open`] if port enumeration fails.
+    /// Returns [`TransportError::Open`] if the system cannot list its ports.
     pub fn discover_bluetooth() -> Result<Vec<tokio_serial::SerialPortInfo>, TransportError> {
         tracing::debug!("scanning for TH-D75 Bluetooth SPP devices");
         let ports = tokio_serial::available_ports().map_err(|e| TransportError::Open {
@@ -482,8 +478,10 @@ impl SerialTransport {
     }
 }
 
-/// Prepare the first descriptor without sending CAT bytes. Consuming
-/// the flag before the wait keeps cancellation from repeating the cycle.
+/// Opens the port a second time before the first `ID`; see [`SerialTransport`].
+///
+/// The caller clears its flag before this, so a dropped future does not repeat
+/// it.
 async fn prepare_identity<T: Transport>(
     transport: &mut T,
     first_usb_write: bool,
@@ -534,12 +532,10 @@ impl Transport for SerialTransport {
         tracing::info!(path = %self.path, baud = self.baud, "reopening serial transport");
         let original_identity = self.usb_identity.clone();
         let reopen_anchor = self.path.clone();
-        // Best-effort close: a re-enumerated or unplugged port may
-        // already be gone, and BT SPP ports skip shutdown by design.
+        // The port can be gone already, so an error does not matter.
         drop(self.close().await);
         let path = if self.is_bluetooth {
-            // RFCOMM/SPP device nodes are stable across drops and are
-            // not USB devices, so discovery by VID/PID cannot find them.
+            // A Bluetooth port keeps its name.
             self.path.clone()
         } else if let Some(identity) = &self.usb_identity {
             let discovered = Self::discover_usb()?;
@@ -559,9 +555,6 @@ impl Transport for SerialTransport {
                 ),
             });
         };
-        // Bluetooth SPP paths are stable device nodes. USB paths were
-        // selected above against the identity captured at the initial open;
-        // an unqualified non-Bluetooth endpoint is deliberately not reopened.
         let mut fresh =
             open_replacement(&path, self.baud, self.is_bluetooth, Self::open_classified)?;
         if let Some(identity) = original_identity {
@@ -576,9 +569,8 @@ impl Transport for SerialTransport {
             }
             fresh.usb_identity = Some(identity);
         }
-        // Keep the caller-selected stable alias (for example
-        // /dev/serial/by-id/...) as the anchor for every later reopen even
-        // though this attempt opened the enumerator's current tty node.
+        // The next search starts from the path of the caller again. It can be a link
+        // that stays, while `path` is the present name of the port.
         fresh.path = reopen_anchor;
         fresh.first_usb_write = false;
         *self = fresh;
@@ -589,6 +581,8 @@ impl Transport for SerialTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::test_folder::TestFolder;
     use kenwood_transport::MockTransport;
     use tokio::time::Instant;
 
@@ -705,8 +699,8 @@ mod tests {
 
     #[test]
     fn open_outside_tokio_runtime_is_a_typed_error() -> Result<(), Box<dyn std::error::Error>> {
-        // tokio-serial's SerialStream::open panics (not Err) when no tokio
-        // reactor is active; the transport must refuse before reaching it.
+        // `SerialStream::open` of `tokio-serial` panics outside a Tokio runtime, so
+        // this must fail before it.
         let result = SerialTransport::open("/dev/cu.usbmodem-thd75-test");
         let Err(TransportError::Open { source, .. }) = result else {
             return Err(format!("expected a typed Open error, got {result:?}").into());
@@ -866,11 +860,8 @@ mod tests {
     fn linux_acm_key_resolves_the_sysfs_device_symlink() -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::symlink;
 
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("kenwood-thd75-tty-{}-{unique}", std::process::id()));
+        let folder = TestFolder::new()?;
+        let root = folder.path();
         let interface = root.join("usb1/1-1/1-1:1.0");
         std::fs::create_dir_all(&interface)?;
         let expected = UsbNode::Interface(interface.canonicalize()?);
@@ -880,11 +871,10 @@ mod tests {
         std::fs::create_dir(&second)?;
         symlink(&interface, first.join("device"))?;
         symlink("../usb1/1-1/1-1:1.0", second.join("device"))?;
-        let initial = usb_node("/dev/ttyACM0", Some(&root));
-        let replacement = usb_node("/dev/ttyACM1", Some(&root));
+        let initial = usb_node("/dev/ttyACM0", Some(root));
+        let replacement = usb_node("/dev/ttyACM1", Some(root));
         std::fs::remove_file(second.join("device"))?;
-        let missing = usb_node("/dev/ttyACM1", Some(&root));
-        std::fs::remove_dir_all(&root)?;
+        let missing = usb_node("/dev/ttyACM1", Some(root));
         assert_eq!(initial, Some(expected));
         assert_eq!(replacement, initial);
         assert_eq!(missing, None);
@@ -924,14 +914,8 @@ mod tests {
     fn no_serial_by_id_alias_remains_the_reopen_anchor() -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::symlink;
 
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "kenwood-thd75-serial-alias-{}-{unique}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&directory)?;
+        let folder = TestFolder::new()?;
+        let directory = folder.path();
         let first_node = directory.join("ttyACM0");
         let second_node = directory.join("ttyACM1");
         let wrong_node = directory.join("ttyACM-other");
@@ -962,12 +946,6 @@ mod tests {
         let dangling_alias = select_usb_reopen_path(&reenumerated, &identity, &stable_alias);
         symlink(&wrong_node, &stable_alias)?;
         let wrong_alias = select_usb_reopen_path(&reenumerated, &identity, &stable_alias);
-
-        std::fs::remove_file(&stable_alias)?;
-        std::fs::remove_file(&first_node)?;
-        std::fs::remove_file(&second_node)?;
-        std::fs::remove_file(&wrong_node)?;
-        std::fs::remove_dir(&directory)?;
 
         assert_eq!(first_reopen, Ok(second_node.clone()));
         assert_eq!(second_reopen, Ok(second_node));

@@ -1,94 +1,49 @@
-//! Operating mode, power level, shift direction, and step size types.
+//! Mode, transmit power, repeater shift and tuning step.
 
 use std::fmt;
 
 use crate::error::ValidationError;
 
-/// Operating mode as returned by the `MD` (mode) CAT command.
+/// The mode of a band, as the command `MD` names it.
 ///
-/// The `MD` response has ten defined wire values (0-9). This complete read
-/// domain does not imply that every value can be selected with an `MD` write
-/// in every band or current radio state.
+/// Band A has FM, NFM, DV and DR, Band B has all of them. The radio does not
+/// take every mode in every frequency range and state, so read the mode back
+/// after setting it.
 ///
-/// Channel records use the same values through WFM, represented by the
-/// narrower [`ChannelMode`] type because channel storage does not accept
-/// CW-R.
+/// `[MODE]` on the radio goes from FM or NFM to DV or DR and, on Band B, on to
+/// AM, LSB, USB and CW. Menu 103 chooses between FM and NFM, the digital
+/// function menu between DV and DR.
 ///
-/// # Receiver and front-panel availability
-///
-/// Not all modes are available on both bands:
-///
-/// - **Band A** supports **FM**, **NFM**, **DV**, and **DR**. Band A is the amateur
-///   TX/RX band (144/220/430 MHz). Its receiver chain (VCO/PLL IC800,
-///   IF IC IC900) is a double super heterodyne with 1st IF at 57.15 MHz
-///   and 2nd IF at 450 kHz. It has no third IF stage, so AM/SSB/CW
-///   demodulation is not possible in hardware (service manual §2.1.3).
-/// - **Band B** supports all modes: FM, DV, AM, LSB, USB, CW, NFM, DR,
-///   WFM, and CW-R. Band B's receiver chain (VCO/PLL IC700, IF IC
-///   IC1002) adds a third mixer (IC1001) producing a 3rd IF at 10.8 kHz,
-///   which feeds into the CODEC (IC2011) for AM/SSB/CW demodulation.
-///   This triple super heterodyne architecture is what enables the
-///   wideband mode support (service manual §2.1.3.2).
-///
-/// CAT write availability is narrower and state-dependent. Callers must use
-/// immediate readback rather than infer a state change from the write reply.
-///
-/// # Mode cycling on the radio (per User Manual Chapter 5)
-///
-/// Pressing `[MODE]` cycles through available modes:
-/// - Band A: FM/NFM -> DR (DV) -> (back to FM/NFM)
-/// - Band B: FM/NFM -> DR (DV) -> AM -> LSB -> USB -> CW -> (back to FM/NFM)
-///
-/// Switching between DV and DR requires the Digital Function Menu, not
-/// `[MODE]`. Switching between FM and NFM requires Menu No. 103
-/// (FM Narrow), not `[MODE]`.
-///
-/// # WFM (Wide FM)
-///
-/// WFM is `MD` mode 8. It is the FM broadcast radio mode used on Band B for
-/// the 76-108 MHz range.
-/// The radio's display shows "WFM" in this mode.
-///
-/// # CW-R (CW Reverse)
-///
-/// CW-R is `MD` mode 9. It uses LSB detection for CW reception instead of the
-/// default USB detection used by standard CW mode.
-///
+/// A memory channel has a [`ChannelMode`]: the same without CW-R.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OperatingMode {
-    /// FM modulation (index 0). Available on both Band A and Band B.
+    /// FM. Stored number 0.
     Fm = 0,
-    /// D-STAR digital voice (index 1). Available on both Band A and Band B.
+    /// D-STAR digital voice. Stored number 1.
     Dv = 1,
-    /// AM modulation (index 2). Band B only: Band A lacks the 3rd IF
-    /// stage (10.8 kHz via IC1001) required for AM envelope detection.
+    /// AM, Band B only. Stored number 2.
     Am = 2,
-    /// Lower sideband (index 3). Band B only: requires the 3rd IF at
-    /// 10.8 kHz (via 3rd mixer IC1001 and 460.8 kHz local oscillation).
+    /// Lower sideband, Band B only. Stored number 3.
     Lsb = 3,
-    /// Upper sideband (index 4). Band B only: requires the 3rd IF at
-    /// 10.8 kHz (via 3rd mixer IC1001 and 460.8 kHz local oscillation).
+    /// Upper sideband, Band B only. Stored number 4.
     Usb = 4,
-    /// CW / Morse code (index 5). Band B only: requires the 3rd IF at
-    /// 10.8 kHz (via 3rd mixer IC1001 and 460.8 kHz local oscillation).
+    /// CW, received as upper sideband, Band B only. Stored number 5.
     Cw = 5,
-    /// Narrow FM modulation (index 6). Available on both Band A and Band B.
+    /// Narrow FM. Stored number 6.
     Nfm = 6,
-    /// D-STAR repeater mode (index 7). Available on both Band A and Band B.
+    /// D-STAR repeater mode. Stored number 7.
     Dr = 7,
-    /// Wide FM (index 8). Band B only: FM broadcast reception mode for the
-    /// 76-108 MHz range.
+    /// Broadcast FM, 76-108 MHz, Band B only. Stored number 8.
     Wfm = 8,
-    /// CW Reverse (index 9). Band B only: uses LSB detection for CW reception
-    /// instead of the default USB.
+    /// CW, received as lower sideband (CW-R), Band B only. Stored number 9.
     CwReverse = 9,
 }
 
 impl OperatingMode {
-    /// Number of valid mode values (0-9).
+    /// Number of modes.
     pub const COUNT: u8 = 10;
 
-    /// Every operating mode, in `MD` wire-value order.
+    /// All modes, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] = [
         Self::Fm,
         Self::Dv,
@@ -102,11 +57,8 @@ impl OperatingMode {
         Self::CwReverse,
     ];
 
-    /// Canonical operator-facing mode name; also the [`fmt::Display`] form
-    /// and the name accepted by this type's [`FromStr`](std::str::FromStr)
-    /// implementation.
-    ///
-    /// # Examples
+    /// The name of the mode, as `Display` writes it and `FromStr` reads it in upper
+    /// or lower case.
     ///
     /// ```
     /// use kenwood_thd75::types::OperatingMode;
@@ -141,8 +93,7 @@ impl fmt::Display for OperatingMode {
 impl std::str::FromStr for OperatingMode {
     type Err = ValidationError;
 
-    /// Parse the canonical mode name (the [`fmt::Display`] form), ASCII
-    /// case-insensitively.
+    /// Reads a name such as `USB`, in upper or lower case.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         Self::ALL
             .into_iter()
@@ -186,46 +137,38 @@ impl From<OperatingMode> for u8 {
     }
 }
 
-/// Transmit power level.
+/// Transmit power. The command `PC` reads and sets it for each band.
 ///
-/// Maps to the power field in the `PC`, `FO`, and `ME` commands.
-/// The four wire values are Hi (0), Mid (1), Lo (2), and EL (3).
-///
-/// Per User Manual Chapter 5 and Chapter 28: power output with external
-/// DC 13.8 V or battery 7.4 V:
-///
-/// | Level | Output | Current (DC IN) | Current (Batt) |
-/// |-------|--------|-----------------|----------------|
+/// | Level | Output | Current from a 13.8 V supply | Current from the 7.4 V battery |
+/// |-------|--------|------------------------------|--------------------------------|
 /// | High | 5 W | 1.4 A | 2.0 A |
 /// | Medium | 2 W | 0.9 A | 1.3 A |
 /// | Low | 0.5 W | 0.6 A | 0.8 A |
 /// | EL | 0.05 W | 0.4 A | 0.5 A |
 ///
-/// Power settings can be programmed independently for Band A and Band B.
-/// The optional KBP-9 alkaline battery case supports Low power only.
-/// Power level cannot be changed while transmitting.
+/// The battery case KBP-9 allows `Low` only. The level cannot change while the
+/// radio transmits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PowerLevel {
-    /// High power, 5 W (index 0).
+    /// 5 W. Stored number 0.
     High = 0,
-    /// Medium power, 2 W (index 1).
+    /// 2 W. Stored number 1.
     Medium = 1,
-    /// Low power, 0.5 W (index 2).
+    /// 0.5 W. Stored number 2.
     Low = 2,
-    /// Extra-low power, 50 mW (index 3).
+    /// 0.05 W, shown as `EL`. Stored number 3.
     ExtraLow = 3,
 }
 
 impl PowerLevel {
-    /// Number of valid power level values (0-3).
+    /// Number of levels.
     pub const COUNT: u8 = 4;
 
-    /// Every power level, in `PC` wire-value order (highest power first).
+    /// All levels, the highest first.
     pub const ALL: [Self; Self::COUNT as usize] =
         [Self::High, Self::Medium, Self::Low, Self::ExtraLow];
 
-    /// Nominal transmit power in milliwatts (User Manual Chapter 28 values
-    /// at external DC 13.8 V or battery 7.4 V).
+    /// The output in mW.
     #[must_use]
     pub const fn as_milliwatts(self) -> u32 {
         match self {
@@ -272,28 +215,29 @@ impl From<PowerLevel> for u8 {
     }
 }
 
-/// Repeater shift stored by FO/ME and MCP/SD-card channel records.
+/// Where a repeater channel transmits: at, above or below its receive
+/// frequency.
 ///
-/// Split operation is a separate flag. Value 3 is the TH-D75's dedicated
-/// minus 7.6 MHz shift used in the applicable regional band plan.
+/// An odd split is a separate flag of the channel. `[F]`, `[REV]` on the radio
+/// goes through the directions.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShiftDirection {
-    /// Transmit and receive on the same frequency (`0`).
+    /// On the receive frequency. Stored number 0.
     Simplex = 0,
-    /// Transmit above the receive frequency by the configured offset (`1`).
+    /// Above it, by the repeater offset. Stored number 1.
     Plus = 1,
-    /// Transmit below the receive frequency by the configured offset (`2`).
+    /// Below it, by the repeater offset. Stored number 2.
     Minus = 2,
-    /// Transmit 7.6 MHz below the receive frequency (`3`).
+    /// 7.6 MHz below it, at 430 MHz on the TH-D75E only. Stored number 3.
     Minus7Point6MHz = 3,
 }
 
 impl ShiftDirection {
-    /// Number of channel-shift values.
+    /// Number of directions.
     pub const COUNT: u8 = 4;
 
-    /// Every shift direction, in wire-value order.
+    /// All directions, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] = [
         Self::Simplex,
         Self::Plus,
@@ -337,75 +281,51 @@ impl fmt::Display for ShiftDirection {
     }
 }
 
-/// Frequency step size for tuning.
+/// The tuning step. Each frequency range has its own.
 ///
-/// Maps to the step field in the `FO` and `ME` commands.
-/// The variant name encodes the step in Hz (e.g. `Hz5000` = 5.0 kHz).
+/// The step changes in VFO mode only, and not while broadcast FM is on. 8.33
+/// kHz exists in the 118 MHz range only, 9 kHz in LF/MF only.
 ///
-/// Per User Manual Chapter 12: each band can have a separate step size.
-/// Step size can only be changed in VFO mode and not while in FM
-/// broadcast mode. Band-specific restrictions:
+/// | New radio | 144 MHz | 220 MHz | 430 MHz |
+/// |-----------|---------|---------|---------|
+/// | TH-D75A | 5 kHz | 20 kHz | 25 kHz |
+/// | TH-D75E | 12.5 kHz | | 25 kHz |
 ///
-/// - 8.33 kHz is selectable only in the 118 MHz (airband) range.
-/// - 9.0 kHz is selectable only in the LF/MF (AM broadcast) range.
-///
-/// Default step sizes per band (TH-D75A): 144 MHz = 5 kHz, 220 MHz =
-/// 20 kHz, 430 MHz = 25 kHz. TH-D75E defaults: 144 MHz = 12.5 kHz,
-/// 430 MHz = 25 kHz.
-///
-/// Changing step size may correct the displayed frequency. For example,
-/// if 144.995 MHz is shown with 5 kHz steps, switching to 12.5 kHz
-/// steps changes it to 144.9875 MHz.
-///
-/// The CAT wire index-to-step-size mapping is:
-///
-/// | Index (hex) | Step size |
-/// |-------------|-----------|
-/// | 0x0 | 5.0 kHz |
-/// | 0x1 | 6.25 kHz |
-/// | 0x2 | 8.33 kHz |
-/// | 0x3 | 9.0 kHz |
-/// | 0x4 | 10.0 kHz |
-/// | 0x5 | 12.5 kHz |
-/// | 0x6 | 15.0 kHz |
-/// | 0x7 | 20.0 kHz |
-/// | 0x8 | 25.0 kHz |
-/// | 0x9 | 30.0 kHz |
-/// | 0xA | 50.0 kHz |
-/// | 0xB | 100.0 kHz |
+/// Another step can change the frequency, because the frequency must be a
+/// multiple of it: 144.995 MHz at 5 kHz becomes 144.9875 MHz at 12.5 kHz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StepSize {
-    /// 5.000 kHz step (index 0).
+    /// 5 kHz. Stored number 0.
     Hz5000 = 0,
-    /// 6.250 kHz step (index 1).
+    /// 6.25 kHz. Stored number 1.
     Hz6250 = 1,
-    /// 8.330 kHz step (index 2).
+    /// 8.33 kHz. Stored number 2.
     Hz8330 = 2,
-    /// 9.000 kHz step (index 3).
+    /// 9 kHz. Stored number 3.
     Hz9000 = 3,
-    /// 10.000 kHz step (index 4).
+    /// 10 kHz. Stored number 4.
     Hz10000 = 4,
-    /// 12.500 kHz step (index 5).
+    /// 12.5 kHz. Stored number 5.
     Hz12500 = 5,
-    /// 15.000 kHz step (index 6).
+    /// 15 kHz. Stored number 6.
     Hz15000 = 6,
-    /// 20.000 kHz step (index 7).
+    /// 20 kHz. Stored number 7.
     Hz20000 = 7,
-    /// 25.000 kHz step (index 8).
+    /// 25 kHz. Stored number 8.
     Hz25000 = 8,
-    /// 30.000 kHz step (index 9).
+    /// 30 kHz. Stored number 9.
     Hz30000 = 9,
-    /// 50.000 kHz step (index 10).
+    /// 50 kHz. Stored number 10 (`A` in commands).
     Hz50000 = 10,
-    /// 100.000 kHz step (index 11).
+    /// 100 kHz. Stored number 11 (`B` in commands).
     Hz100000 = 11,
 }
 
 impl StepSize {
-    /// Number of valid step size values (0-11).
+    /// Number of steps.
     pub const COUNT: u8 = 12;
 
-    /// Every step size, in wire-value order (ascending step).
+    /// All steps, the smallest first.
     pub const ALL: [Self; Self::COUNT as usize] = [
         Self::Hz5000,
         Self::Hz6250,
@@ -421,7 +341,7 @@ impl StepSize {
         Self::Hz100000,
     ];
 
-    /// Returns the step size in Hz.
+    /// The step in Hz, 8,330 for 8.33 kHz.
     #[must_use]
     pub const fn as_hz(self) -> u32 {
         match self {
@@ -440,7 +360,7 @@ impl StepSize {
         }
     }
 
-    /// Returns the step size as a kHz display string (e.g. `"5.0"`, `"6.25"`).
+    /// The step in kHz as text, such as `12.5`.
     #[must_use]
     pub const fn as_khz_str(self) -> &'static str {
         match self {
@@ -498,39 +418,36 @@ impl From<StepSize> for u8 {
     }
 }
 
-/// Operating mode accepted by FO/ME and stored in channel memory.
-///
-/// The encoding is identical to [`OperatingMode`] for values 0 through 8. CW-R is an
-/// `MD` operating mode but is not a valid stored-channel mode, so this type
-/// makes that distinction explicit at API boundaries.
+/// The mode of a memory channel: an [`OperatingMode`] without CW-R, with the
+/// same numbers.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChannelMode {
-    /// FM modulation (`0`).
+    /// FM. Stored number 0.
     Fm = 0,
-    /// D-STAR digital voice (`1`).
+    /// D-STAR digital voice. Stored number 1.
     Dv = 1,
-    /// AM modulation (`2`).
+    /// AM. Stored number 2.
     Am = 2,
-    /// Lower sideband (`3`).
+    /// Lower sideband. Stored number 3.
     Lsb = 3,
-    /// Upper sideband (`4`).
+    /// Upper sideband. Stored number 4.
     Usb = 4,
-    /// CW / Morse code (`5`).
+    /// CW. Stored number 5.
     Cw = 5,
-    /// Narrow FM modulation (`6`).
+    /// Narrow FM. Stored number 6.
     Nfm = 6,
-    /// D-STAR repeater mode (`7`).
+    /// D-STAR repeater mode. Stored number 7.
     Dr = 7,
-    /// Wide FM broadcast mode (`8`).
+    /// Broadcast FM. Stored number 8.
     Wfm = 8,
 }
 
 impl ChannelMode {
-    /// Number of valid channel-mode values (0-8).
+    /// Number of modes.
     pub const COUNT: u8 = 9;
 
-    /// Every stored-channel mode, in wire-value order.
+    /// All modes, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] = [
         Self::Fm,
         Self::Dv,
@@ -544,19 +461,27 @@ impl ChannelMode {
     ];
 }
 
+/// Writes the name of the same [`OperatingMode`].
 impl fmt::Display for ChannelMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Fm => f.write_str("FM"),
-            Self::Dv => f.write_str("DV"),
-            Self::Am => f.write_str("AM"),
-            Self::Lsb => f.write_str("LSB"),
-            Self::Usb => f.write_str("USB"),
-            Self::Cw => f.write_str("CW"),
-            Self::Nfm => f.write_str("NFM"),
-            Self::Dr => f.write_str("DR"),
-            Self::Wfm => f.write_str("WFM"),
-        }
+        OperatingMode::from(*self).fmt(f)
+    }
+}
+
+impl std::str::FromStr for ChannelMode {
+    type Err = ValidationError;
+
+    /// Reads a name such as `USB`, in upper or lower case.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|&mode| text.eq_ignore_ascii_case(OperatingMode::from(mode).name()))
+            .ok_or_else(|| ValidationError::InvalidTextValue {
+                name: "channel mode",
+                value: text.to_owned(),
+                detail: "must be one of FM, DV, AM, LSB, USB, CW, NFM, DR, WFM",
+                reason: "unrecognized mode name".to_owned(),
+            })
     }
 }
 
@@ -620,8 +545,6 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    // --- OperatingMode ---
-
     #[test]
     fn operating_mode_valid_range() -> TestResult {
         for i in 0u8..OperatingMode::COUNT {
@@ -679,8 +602,6 @@ mod tests {
         assert_eq!(OperatingMode::CwReverse.to_string(), "CW-R");
     }
 
-    // --- PowerLevel ---
-
     #[test]
     fn power_level_valid_range() -> TestResult {
         for i in 0u8..PowerLevel::COUNT {
@@ -731,8 +652,6 @@ mod tests {
         assert_eq!(PowerLevel::Low.to_string(), "Low");
         assert_eq!(PowerLevel::ExtraLow.to_string(), "EL");
     }
-
-    // --- ShiftDirection ---
 
     #[test]
     fn shift_direction_valid_range() -> TestResult {
@@ -788,8 +707,6 @@ mod tests {
         );
         Ok(())
     }
-
-    // --- StepSize ---
 
     #[test]
     fn step_size_valid_range() -> TestResult {
@@ -872,8 +789,6 @@ mod tests {
         assert_eq!(StepSize::Hz25000.to_string(), "25.0 kHz");
         assert_eq!(StepSize::Hz8330.to_string(), "8.33 kHz");
     }
-
-    // --- ChannelMode ---
 
     #[test]
     fn channel_mode_valid_range() -> TestResult {
@@ -978,6 +893,27 @@ mod tests {
             ),
             "unknown mode name must be rejected: {unknown:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn channel_mode_parses_its_names_in_either_case_and_refuses_cw_r() -> TestResult {
+        for mode in ChannelMode::ALL {
+            let name = mode.to_string();
+            assert_eq!(name.parse::<ChannelMode>()?, mode, "{name}");
+            assert_eq!(
+                name.to_ascii_lowercase().parse::<ChannelMode>()?,
+                mode,
+                "{name} in lower case"
+            );
+        }
+        for name in ["CW-R", "FMX", ""] {
+            let parsed = name.parse::<ChannelMode>();
+            assert!(
+                matches!(&parsed, Err(ValidationError::InvalidTextValue { value, .. }) if value == name),
+                "{name:?} gave {parsed:?}"
+            );
+        }
         Ok(())
     }
 

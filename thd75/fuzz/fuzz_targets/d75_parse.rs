@@ -1,12 +1,11 @@
 #![no_main]
 //! Checks exact file and channel-name round trips for all three `.d75` header variants.
 
+use kenwood_thd75::RadioConfig;
+use kenwood_thd75::file::{ConfigFileModel, HEADER_SIZE, MODEL_IDENTIFIER_SIZE};
 use kenwood_thd75::protocol::programming::{
     CHANNEL_FLAGS_START, CHANNEL_NAMES_START, FLAG_EMPTY, FLAG_RECORD_SIZE, NAME_ENTRY_SIZE,
     PAGE_SIZE, TOTAL_SIZE,
-};
-use kenwood_thd75::sdcard::config::{
-    ConfigFileModel, HEADER_SIZE, MODEL_IDENTIFIER_SIZE, RadioConfig,
 };
 use kenwood_thd75::types::RegularChannel;
 use libfuzzer_sys::fuzz_target;
@@ -60,6 +59,7 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(config.header().model(), model, "the model must survive");
         assert!(
             config
+                .memory_image()
                 .channels()
                 .name(channel)
                 .is_ok_and(|decoded| decoded.to_wire_bytes() == name),

@@ -1,4 +1,4 @@
-//! Same-radio preflight, complete-page comparison and guarded restart rollback.
+//! Writing a profile to a radio, and taking it back.
 
 use kenwood_transport::Transport;
 
@@ -8,12 +8,13 @@ use crate::recovery::{RecoveryError, RecoveryOutcome};
 use crate::types::SerialInformation;
 use crate::{Radio, WritableMcpPage};
 
+/// Checks model and firmware and reads the serial number, which must be that of
+/// `expected`.
 pub(super) async fn verify<T: Transport>(
     radio: &mut Radio<T>,
     expected: Option<&SerialInformation>,
 ) -> Result<SerialInformation, ProfileError> {
-    radio.verify_mcp_schema_target().await?;
-    let identity = radio.get_serial_information().await?;
+    let identity = radio.verify_mcp_radio().await?;
     if expected.is_some_and(|required| required != &identity) {
         return Err(ProfileError::DifferentRadio);
     }
@@ -21,23 +22,37 @@ pub(super) async fn verify<T: Transport>(
 }
 
 impl ProfilePlan {
-    /// Apply this live preview while holding the saved slot and a new
-    /// journal under exclusive locks. An empty live preview needs no I/O.
+    /// Writes the changed settings to the radio and returns the written page. If
+    /// nothing changes, it sends nothing.
     ///
-    /// The model and firmware must support the menu schema. The serial
-    /// number, model code and complete page must still match the preview.
-    /// Syncs the original page and selected preferences, then confirms
-    /// the full comparison on disk before writing. Requires exact readback
-    /// and a successful MCP exit. On success returns the written pages.
-    /// Use [`ProfileStore::pending`] to inspect and resolve the change.
+    /// The plan must come from
+    /// [`OperatingProfile::preview`](super::OperatingProfile::preview), and `store`
+    /// must hold the same profile. The radio must have the same serial number,
+    /// model code and page as in the preview, so change nothing on it in between.
+    /// After the write the page is read again and compared.
+    ///
+    /// A file in `store` keeps the old page, so that [`ProfileStore::pending`]
+    /// finds the change even after the program has ended. It is synced before the
+    /// radio enters programming mode, and marked and synced again right before the
+    /// write.
     ///
     /// # Errors
     ///
-    /// Rejects offline previews, absent or changed slots, existing journals
-    /// and different radios before programming. A failed compare prevents
-    /// the write. Errors after dispatch or cancellation may leave a change
-    /// in effect. Follow [`Radio::recover_from_interrupted_mcp`] if required
-    /// before inspecting the radio. No retry or rollback is automatic.
+    /// Before anything is sent: [`ProfileError::LiveRequired`] for a plan from an
+    /// image, [`ProfileError::Missing`] or [`ProfileError::SlotChanged`] if `store`
+    /// does not hold the profile and [`ProfileError::Pending`] if an earlier change
+    /// waits.
+    ///
+    /// Before anything is written: [`ProfileError::Radio`],
+    /// [`ProfileError::DifferentRadio`], [`ProfileError::Storage`], and
+    /// [`ProfileError::Exchange`] if the page has changed since the preview. The
+    /// file is removed again.
+    ///
+    /// [`ProfileError::Exchange`] can also come after the write, and the file stays
+    /// then. Nothing is repeated or taken back by itself.
+    ///
+    /// If the future is dropped, call [`Radio::recover_from_interrupted_mcp`]
+    /// first, then [`ProfileStore::pending`].
     pub async fn apply_journaled<T: Transport>(
         &self,
         radio: &mut Radio<T>,
@@ -83,22 +98,25 @@ impl ProfilePlan {
 }
 
 impl ProfileStore {
-    /// Restore the original preferences from the exact reviewed journal.
-    /// The saved profile file may have changed since application.
+    /// Restores the page as it was before the change, and removes the file of the
+    /// change.
     ///
-    /// Confirms the original identity, reads the live page and accepts only
-    /// the complete original or the exact expected replacement. A changed
-    /// page is compared again in the write session, then verified by
-    /// readback. Removes the journal after success, including an already
-    /// restored page.
+    /// The radio must have the same serial number and model code, and its page must
+    /// be as before or as after the change. As before, it stays as it is and the
+    /// result is [`RecoveryOutcome::Unchanged`]. The saved profile may be another
+    /// one by now.
     ///
     /// # Errors
     ///
-    /// Returns [`ProfileError::JournalChanged`] for a changed file and
-    /// [`ProfileError::Unconfirmed`] for an incomplete initial comparison.
-    /// A different radio or unexpected page stops restoration before writing.
-    /// Radio errors or cancellation retain the journal. Resolve interrupted
-    /// MCP as in [`ProfilePlan::apply_journaled`] before another attempt.
+    /// [`ProfileError::JournalChanged`] if the change is no longer `reviewed`,
+    /// [`ProfileError::Unconfirmed`] if it is not
+    /// [`ready`](ProfileRollback::ready), [`ProfileError::DifferentRadio`] for
+    /// another radio and [`ProfileError::StalePage`] if the page is neither as
+    /// before nor as after. Nothing is written then.
+    ///
+    /// [`ProfileError::Radio`] or [`ProfileError::Exchange`] if the radio cannot be
+    /// read or written. The file stays, so that you can call this again. If the
+    /// future is dropped, call [`Radio::recover_from_interrupted_mcp`] first.
     pub async fn rollback<T: Transport>(
         &self,
         radio: &mut Radio<T>,

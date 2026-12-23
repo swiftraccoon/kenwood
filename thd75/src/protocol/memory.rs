@@ -1,8 +1,8 @@
-//! Memory commands: ME and MR.
+//! Answers to the channel commands `ME` and `MR`.
 //!
-//! Provides serialization of ME reads and MR actions, plus parsing of ME/MR
-//! responses. ME writes are unavailable until write and readback are verified
-//! on hardware.
+//! The library does not write channels with `ME`: what the radio stores then
+//! has not been checked. [`memory::channel_plan`](crate::memory::channel_plan)
+//! writes them.
 
 use crate::error::ProtocolError;
 use crate::types::{Band, CatMemoryChannelRecord, CurrentMemorySelector, MemoryChannelAddress};
@@ -11,9 +11,7 @@ use super::Response;
 use super::core::{CHANNEL_FIELD_COUNT, parse_channel_fields};
 use super::fields::{boolean, decimal_u8, split_exact};
 
-/// Parse a memory command response from mnemonic and payload.
-///
-/// Returns `None` if the mnemonic is not a memory command.
+/// Reads an answer to one of these commands, `None` for any other.
 pub(crate) fn parse_memory(
     mnemonic: &str,
     payload: &str,
@@ -25,32 +23,24 @@ pub(crate) fn parse_memory(
     }
 }
 
-/// Number of comma-separated fields in an ME response (channel + 22 data).
+/// Number of values in the answer to `ME`: the channel and its settings.
 const ME_FIELD_COUNT: usize = 23;
 
-/// Parse an ME (memory channel) response.
+/// `ME`: a channel with 22 settings.
 ///
-/// ME responses contain 23 comma-separated fields: 1 channel number followed by
-/// 22 data fields. ME inserts its split flag before the shift field and appends
-/// the scan-lockout flag after the shared channel data:
-///
-/// ```text
-/// ME layout (22 data fields after channel):
-///   [ 1..=12] frequency through reverse
-///   [13]      split
-///   [14]      shift
-///   [15..=21] tone code through digital-squelch code
-///   [22]      scan lockout
-/// ```
-///
-/// These are remapped into the 20-field FO order and delegated to
-/// [`parse_channel_fields`].
+/// | Value | Setting |
+/// |---|---|
+/// | 0 | the channel |
+/// | 1 to 12 | receive frequency to reverse, as in `FO` |
+/// | 13 | whether the channel has its own transmit frequency (odd split) |
+/// | 14 | direction of the offset |
+/// | 15 to 21 | tone to the code of the digital squelch, as in `FO` |
+/// | 22 | scan lockout |
 fn parse_me(payload: &str) -> Result<Response, ProtocolError> {
     let fields = split_exact::<ME_FIELD_COUNT>(payload, "ME")?;
     let selector = parse_memory_address(fields[0], "ME")?;
 
-    // Remap ME's shared fields to FO order. ME field 13 is the split flag;
-    // field 14 is the actual shift field used as FO field 12.
+    // All settings but 13 and 22 also stand in `FO`, in this order.
     let fo_fields: [&str; CHANNEL_FIELD_COUNT] = [
         fields[1], fields[2], fields[3], fields[4], fields[5], fields[6], fields[7], fields[8],
         fields[9], fields[10], fields[11], fields[12], fields[14], fields[15], fields[16],
@@ -71,17 +61,10 @@ fn parse_me(payload: &str) -> Result<Response, ProtocolError> {
     })
 }
 
-/// Parse an MR response.
-///
-/// Two formats are supported:
-/// - Write acknowledgment: `band,selector` (comma-separated, e.g., `0,021`)
-/// - Read response: `selector` alone (e.g., `021`, `L00`, or `Pri`)
-///
-/// Hardware-verified: `MR 0\r` returns `MR 021` (read, no band in the frame).
-/// `MR 0,021\r` returns `MR 0,021` (write acknowledgment, with comma).
+/// `MR`: `021`, `L00` or `Pri` for the recalled channel, `0,021` (with the
+/// band) after a recall.
 fn parse_mr(payload: &str) -> Result<Response, ProtocolError> {
     if payload.contains(',') {
-        // Write acknowledgment format: "band,channel"
         let [band_str, ch_str] = split_exact::<2>(payload, "MR")?;
         let band_val = decimal_u8(band_str, "MR", "band")?;
 
@@ -100,6 +83,7 @@ fn parse_mr(payload: &str) -> Result<Response, ProtocolError> {
     }
 }
 
+/// The address of a channel, such as `021` or `L00`.
 fn parse_memory_address(
     payload: &str,
     command: &str,
@@ -111,6 +95,7 @@ fn parse_memory_address(
     })
 }
 
+/// The recalled channel, which can also be `Pri`.
 fn parse_current_selector(payload: &str) -> Result<CurrentMemorySelector, ProtocolError> {
     CurrentMemorySelector::try_from(payload).map_err(|error| ProtocolError::FieldParse {
         command: "MR".to_owned(),

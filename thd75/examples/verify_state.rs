@@ -1,62 +1,44 @@
-//! Verify radio settings against live memory, and discover where they live.
+//! Reads the working memory (DDR) or the lower flash memory (low NOR) of a
+//! radio with a modified firmware, and finds the addresses that change with a
+//! setting.
 //!
-//! # Firmware requirement
-//!
-//! Every mode here needs firmware modified by the `thd75-fw` project. On a
-//! stock radio the probe fails immediately and deliberately, because the
-//! mnemonic this uses carries an unrelated function there.
-//!
-//! # Modes
-//!
-//! ```text
-//! probe    <target> <port>                     attest the patched target
-//! qualify  <target> <port>                     attest the patched target
-//! dump     <target> <port> <offset> <len>      read and hexdump a region
-//! discover ddr      <port> <offset> <len>      snapshot, wait, snapshot, report changes
-//! scan     ddr      <port> <offset> <len>      same, coalesced into runs
-//! hunt     ddr      <port> <offset> <len>      coarse sampling pass
-//! ```
-//!
-//! `hunt` exists because dense scanning does not scale: 16 MiB is 65,536
-//! requests per snapshot, and a diff needs two. It samples 16 bytes every
-//! 4 KiB instead, a factor of sixteen fewer requests, which still cannot miss
-//! anything framebuffer-sized because such a structure dirties tens of
-//! consecutive kilobytes. Use it to narrow, then `scan` the candidate densely.
-//!
-//! `discover` is the workhorse: start it, change one setting on the radio or
-//! from another tool, press Enter, and it names the addresses that moved. That
-//! is how a runtime offset map can be narrowed using direct state correlation.
-//!
-//! `scan` is the same idea aimed at a large window, and it coalesces changed
-//! bytes into contiguous runs. A display redraw shows up as one large run,
-//! which is how the framebuffer is meant to be located: read a wide window,
-//! change what is on screen, and look for a run of the right size.
-//!
-//! `qualify` is what to run first on a freshly modified radio, before trusting
-//! any read. It is the encoded form of the post-flash checklist, and it exists
-//! in code rather than in prose because one of its steps passes on failure: a
-//! read past the accepted window must be refused, and a human working from a
-//! checklist can easily record that backwards.
+//! It needs a modified V1.03 firmware in which the `GM` command reads memory
+//! and which reports its version as `1.03`. The program checks this first and
+//! stops with an error on any other radio. It needs the radio on USB and writes
+//! nothing.
 //!
 //! ```text
-//! cargo run -p kenwood-thd75 --example verify_state -- qualify low-nor /dev/cu.usbmodemXXXX
-//! cargo run -p kenwood-thd75 --example verify_state -- qualify ddr /dev/cu.usbmodemXXXX
-//! cargo run -p kenwood-thd75 --example verify_state -- dump low-nor /dev/cu.usbmodemXXXX 0 40
+//! cargo run -p kenwood-thd75 --example verify_state -- probe    ddr|low-nor PORT
+//! cargo run -p kenwood-thd75 --example verify_state -- dump     ddr|low-nor PORT OFFSET LENGTH
+//! cargo run -p kenwood-thd75 --example verify_state -- discover ddr PORT OFFSET LENGTH
+//! cargo run -p kenwood-thd75 --example verify_state -- scan     ddr PORT OFFSET LENGTH
+//! cargo run -p kenwood-thd75 --example verify_state -- hunt     ddr PORT OFFSET LENGTH
 //! ```
+//!
+//! OFFSET is hexadecimal without `0x`, LENGTH is decimal.
+//!
+//! | Mode | What it does |
+//! | --- | --- |
+//! | `probe`, `qualify` | the check alone |
+//! | `dump` | prints the bytes |
+//! | `discover` | reads, waits while you change one setting, reads again and prints each changed byte |
+//! | `scan` | the same, but joins changed bytes that follow each other; for a large area such as the screen memory |
+//! | `hunt` | the same with only 16 bytes every 4 KiB, to find a large area in a wide range before you `scan` it |
 
-// Dependencies visible to every kenwood-thd75 example target but unused here.
-// Acknowledged so `unused_crate_dependencies` stays silent without weakening
-// the lint.
-use aprs as _;
-use aprs_is as _;
+// `unused_crate_dependencies` wants a use of every dependency.
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -116,7 +98,7 @@ fn usage() -> String {
     .to_owned()
 }
 
-/// Prints a classic offset/hex/ASCII dump.
+/// Prints offset, hexadecimal and ASCII, 16 bytes per line.
 fn hexdump(base: u32, data: &[u8]) {
     for (row, chunk) in data.chunks(DUMP_WIDTH).enumerate() {
         let addr = base as usize + row * DUMP_WIDTH;
@@ -139,10 +121,7 @@ fn hexdump(base: u32, data: &[u8]) {
     }
 }
 
-/// Blocks until the operator presses Enter.
-///
-/// Returns an [`std::io::Error`] rather than a boxed error so the caller can
-/// map it straight into the radio error type without stringly-typed rewrapping.
+/// Waits until you press Enter.
 fn wait_for_operator(prompt: &str) -> std::io::Result<()> {
     print!("{prompt}");
     std::io::stdout().flush()?;
@@ -157,17 +136,13 @@ fn wait_for_operator(prompt: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Number of sample points a coarse pass will take.
+/// Number of samples that `hunt` takes.
 const fn total_points(len: u32, stride: u32) -> u32 {
     len.div_ceil(stride)
 }
 
-/// Groups changed *sample points* into runs of consecutive points.
-///
-/// Distinct from [`coalesce`], which merges byte-adjacent changes. In a coarse
-/// pass the changed bytes sit `stride` apart, so byte adjacency never holds and
-/// merging has to happen at sample-point granularity instead. Returns each run
-/// as a start offset and a count of points.
+/// Joins changed samples that follow each other. Returns the start and the
+/// number of samples of each run.
 fn coalesce_samples(changes: &[ByteChange], stride: u32) -> Vec<(u32, u32)> {
     let mut points: Vec<u32> = changes
         .iter()
@@ -186,8 +161,8 @@ fn coalesce_samples(changes: &[ByteChange], stride: u32) -> Vec<(u32, u32)> {
     runs
 }
 
-/// Groups changed bytes into contiguous runs so a large redraw reads as one
-/// finding rather than thousands.
+/// Joins changed bytes that follow each other. Returns the start and the length
+/// of each run.
 fn coalesce(changes: &[ByteChange]) -> Vec<(u32, u32)> {
     let mut runs: Vec<(u32, u32)> = Vec::new();
     for change in changes {
@@ -255,7 +230,7 @@ fn parse_invocation(args: &[String]) -> Result<Invocation, Failure> {
 
 fn validate_usb_port(port: &str) -> Result<(), Failure> {
     if !Path::new(port).is_absolute() || SerialTransport::is_bluetooth_port(port) {
-        return Err("the GM verifier requires an absolute USB CDC path, not Bluetooth".into());
+        return Err("PORT must be the absolute path of a USB port, not Bluetooth".into());
     }
     let matches = SerialTransport::discover_usb()?
         .into_iter()
@@ -280,11 +255,11 @@ async fn run() -> Result<(), Failure> {
     let mut radio = Radio::new(transport);
 
     println!(
-        "Attesting {} memory-read target ...",
+        "Checking that the firmware can read {} ...",
         invocation.target.as_str()
     );
     let mut reader = radio.qualify_mem_read_for(invocation.target).await?;
-    println!("  PASS: exact V1.03 identity, patch, data, and bounds checks.\n");
+    println!("  PASS\n");
 
     match invocation.operation {
         Operation::Qualify => Ok(()),
@@ -302,7 +277,7 @@ async fn run() -> Result<(), Failure> {
     }
 }
 
-/// Reads a region and hexdumps it.
+/// Reads a region and prints it.
 async fn mode_dump(
     reader: &mut MemoryReader<'_, SerialTransport>,
     offset: MemoryReadOffset,
@@ -315,8 +290,8 @@ async fn mode_dump(
     Ok(())
 }
 
-/// Snapshots a window, waits for the operator to change something, snapshots
-/// again, and reports what moved.
+/// Reads a region before and after you change a setting, and prints the
+/// difference.
 async fn mode_discover(
     reader: &mut MemoryReader<'_, SerialTransport>,
     offset: MemoryReadOffset,
@@ -332,10 +307,8 @@ async fn mode_discover(
 
     if changes.is_empty() {
         println!(
-            "\nNo bytes changed. That is a result, not a failure: either the \
-             setting lives outside this window, or the change never reached the \
-             running radio. Widen the window, or verify the change took effect \
-             on the display."
+            "\nNo bytes changed. Read a larger region, or check on the screen \
+             that the setting has changed."
         );
         return Ok(());
     }
@@ -347,8 +320,8 @@ async fn mode_discover(
             println!("  {start:06X}  {length} bytes");
         }
         println!(
-            "\nA run of roughly 129,600 bytes is the screen-capture image size for \
-             a 240 by 180 24-bit frame, which is what a framebuffer would look like."
+            "\nA picture of the screen with 240 by 180 pixels has 129,600 bytes \
+             with 24 bits per pixel."
         );
     } else {
         println!("\n{} changed bytes:", changes.len());
@@ -361,20 +334,13 @@ async fn mode_discover(
         let mut map = RuntimeOffsetMap::default();
         let offsets: Vec<MemoryReadOffset> = changes.iter().map(|c| c.offset).collect();
         map.record(OffsetMapping::new("discovered", offsets)?);
-        println!(
-            "\nRecord this in a runtime offset map as:\n{}",
-            map.to_text()
-        );
+        println!("\nLine for a `RuntimeOffsetMap`:\n{}", map.to_text());
     }
     Ok(())
 }
 
-/// Coarse-to-fine search for a large structure such as a framebuffer.
-///
-/// Dense scanning does not scale to the whole window: 16 MiB is 65,536 requests
-/// per snapshot and a diff needs two. Sampling 16 bytes every 4 KiB is 4,096,
-/// and anything framebuffer-sized dirties tens of consecutive kilobytes, so it
-/// cannot hide between sample points. Something small can, which is the trade.
+/// Like [`mode_discover`], but reads only 16 bytes every 4 KiB. It can miss a
+/// change in a smaller area.
 async fn mode_hunt(
     reader: &mut MemoryReader<'_, SerialTransport>,
     offset: MemoryReadOffset,
@@ -385,22 +351,21 @@ async fn mode_hunt(
     let sample = ReadLen::new(16)?;
     let points = total_points(len, STRIDE);
     println!(
-        "Coarse pass: {points} samples of 16 bytes every {STRIDE} bytes across \
+        "Reading {points} samples of 16 bytes, one every {STRIDE} bytes, across \
          {len} bytes from {offset}."
     );
 
     let before = reader.sample_range(offset, len, STRIDE, sample).await?;
     wait_for_operator(
-        "Now change the DISPLAY substantially (switch menus, change band), then press Enter: ",
+        "Change most of the screen (open a menu, change the band), then press Enter: ",
     )?;
     let after = reader.sample_range(offset, len, STRIDE, sample).await?;
 
     let changes = before.diff(&after)?;
     if changes.is_empty() {
         println!(
-            "\nNothing changed at any sample point. Either the display did not \
-             change, or whatever changed is smaller than the sampling can see. \
-             Re-run over a narrower range, or scan it densely."
+            "\nNo sample changed. Check that the screen has changed, or use \
+             scan, which reads every byte."
         );
         return Ok(());
     }
@@ -415,18 +380,16 @@ async fn mode_hunt(
         println!("  {start:06X}  spans about {} bytes", count * STRIDE);
     }
     println!(
-        "\nA run spanning roughly 129,600 bytes is the size of a 240 by 180 24-bit \
-         frame. Scan the most promising run densely to confirm:\n  \
-         verify_state scan ddr <port> <run-start-hex> <run-length-dec>"
+        "\nA picture of the screen with 240 by 180 pixels has 129,600 bytes with \
+         24 bits per pixel. Read a run completely with:\n  \
+         verify_state scan ddr PORT START LENGTH"
     );
     Ok(())
 }
 
 #[tokio::main]
 async fn main() {
-    // Print the Display form rather than returning Err from main, which would
-    // print the Debug form. The most common failure here is a refusal from
-    // unmodified firmware, and that message is written to be read.
+    // An error that `main` returns would be printed in its `Debug` form.
     if let Err(e) = run().await {
         eprintln!("error: {e}");
         std::process::exit(1);

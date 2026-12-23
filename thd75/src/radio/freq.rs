@@ -1,40 +1,16 @@
-//! Core radio methods: frequency, mode, power, squelch, S-meter, TX/RX, firmware, power status, ID,
-//! band control, tuning mode, FM radio, fine step, Fine Tune, and filter width.
+//! Frequency, mode, power, squelch and channel of the two bands.
 //!
-//! # Band capabilities (per Operating Tips §5.9, §5.10)
+//! Most of these commands name a band. [`Radio::transmit`],
+//! [`Radio::frequency_up`] and [`Radio::frequency_down`] act on the active
+//! band, which [`Radio::set_band`] selects.
 //!
-//! - **Band A**: 144 / 220 (A only) / 430 MHz amateur operation
-//! - **Band B**: 0.1-524 MHz wideband receive, all modes (FM, NFM, AM, LSB, USB, CW, DV, DR)
-//! - **TH-D75A TX ranges**: 144-148 MHz, 222-225 MHz, 430-450 MHz
-//! - **TH-D75E TX ranges**: 144-146 MHz, 430-440 MHz
+//! To tune, use [`Radio::tune_channel`], [`Radio::step_tune`] or
+//! [`Radio::direct_tune`]. In memory, call or D-STAR repeater mode the radio
+//! can refuse a write to a band; [`Radio::set_tuning_mode`] selects the VFO.
 //!
-//! # IF signal output (per Operating Tips §5.10)
-//!
-//! Menu No. 102 enables IF (Intermediate Frequency) signal output via the USB
-//! port: 12 kHz center frequency, 15 kHz bandwidth. This is intended for
-//! SSB/CW/AM demodulation by a PC application. Single Band mode is required
-//! for IF/Detect output. A band scope can be driven via a third-party PC
-//! application using the BS command.
-//!
-//! # Frequency commands
-//!
-//! `FQ` carries a band and a ten-digit frequency in hertz. The short write
-//! in [`Radio::direct_tune`] verifies the result with both `FQ` and `FO`.
-//! The library uses `FO` only to read the complete CAT channel record.
-//!
-//! # VFO mode requirement
-//!
-//! Band-indexed write commands generally require the target band to be in VFO mode. If the band
-//! is in memory, call or D-STAR repeater mode, the radio may reject the write. Use
-//! [`set_tuning_mode`](Radio::set_tuning_mode) explicitly. Both
-//! [`Radio::direct_tune`] and [`Radio::step_tune`] check the live tuning mode.
-//!
-//! # Tone and offset configuration
-//!
-//! CTCSS tone, DCS code, tone mode, and repeater offset are not configured through dedicated
-//! commands. They are fields within the full FO record returned by
-//! [`get_frequency_full`](Radio::get_frequency_full). Writing that record is intentionally
-//! unavailable because a partial read-modify-write can alter unrelated radio state.
+//! Tones, the DCS code and the repeater shift have no command of their own.
+//! [`Radio::get_frequency_full`] reads them, and
+//! [`crate::memory::channel_plan`] writes them to memory channels.
 
 use crate::error::{Error, ProtocolError};
 use crate::protocol::programming;
@@ -49,7 +25,7 @@ use kenwood_transport::Transport;
 use super::Radio;
 
 impl<T: Transport> Radio<T> {
-    /// Read the current frequency data for the given band (FQ read).
+    /// Returns the frequency of a band (`FQ`).
     ///
     /// # Examples
     ///
@@ -72,7 +48,7 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_frequency(&mut self, band: Band) -> Result<Frequency, Error> {
         tracing::debug!(?band, "reading frequency data");
         let response = self.execute(Command::GetFrequency { band }).await?;
@@ -85,11 +61,15 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Read the full frequency and settings for the given band (FO read).
+    /// Returns the frequency of a band with its step, mode, tones, shift and D-STAR
+    /// fields (`FO`).
+    ///
+    /// [`CatChannelRecord::ur_call`] is the destination of a D-STAR call, such as
+    /// `CQCQCQ` for everybody. No method of [`Radio`] sets it.
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_frequency_full(&mut self, band: Band) -> Result<CatChannelRecord, Error> {
         tracing::debug!(?band, "reading full frequency data");
         let response = self.execute(Command::GetFrequencyFull { band }).await?;
@@ -102,7 +82,7 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Get the operating mode for the given band (MD read).
+    /// Returns the mode of a band (`MD`).
     ///
     /// # Examples
     ///
@@ -125,7 +105,7 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_operating_mode(&mut self, band: Band) -> Result<OperatingMode, Error> {
         tracing::debug!(?band, "reading operating mode");
         let response = self.execute(Command::GetOperatingMode { band }).await?;
@@ -138,28 +118,27 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Set the operating mode for the given band (MD write).
+    /// Sets the mode of a band (`MD`).
     ///
-    /// # Selection restrictions
+    /// The radio refuses a mode that the band does not have in its present state.
+    /// DR, for example, is selected in the digital menu of the radio. After a
+    /// refusal this method reads the mode, and succeeds if the band has it already.
     ///
-    /// The mode must be selectable on the target band in its current state.
-    /// DR is entered through the radio's digital-mode controls; its readable
-    /// `MD` value does not make it a generally usable CAT selection value.
+    /// This also changes settings that the radio keeps, even if the band has the
+    /// mode already. On a TH-D75A with firmware `1.03.AZM` over USB, Band B stored
+    /// the number of the mode at these places of the memory:
     ///
-    /// See the [`OperatingMode`] type for valid values. Note that the MD command uses a
-    /// different encoding than FO/ME commands; [`OperatingMode`] handles this mapping.
-    ///
-    /// On K01 `1.03.AZM` over USB, selecting the current mode again can
-    /// change the saved Band B mode even when the VFO reads identically.
-    /// Selecting DV at 145.240, 223.020 and 446.000 MHz set the respective
-    /// image offsets `0x731`, `0x739` and `0x749` to 1. Selecting FM at
-    /// those frequencies restored 0. Selecting upper sideband at 446.000
-    /// MHz set `0x749` to 4. Avoid redundant selections when
-    /// preserving a memory image.
+    /// | Frequency | Byte | Seen |
+    /// | --- | --- | --- |
+    /// | 145.240 MHz | `0x731` | FM 0, DV 1 |
+    /// | 223.020 MHz | `0x739` | FM 0, DV 1 |
+    /// | 446.000 MHz | `0x749` | FM 0, DV 1, USB 4 |
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command). Returns
+    /// [`Error::OperatingModeWriteUnconfirmed`] if the radio refuses the mode and
+    /// does not return its present one either.
     pub async fn set_operating_mode(
         &mut self,
         band: Band,
@@ -193,11 +172,11 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Get the power level for the given band (PC read).
+    /// Returns the transmit power of a band (`PC`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_power_level(&mut self, band: Band) -> Result<PowerLevel, Error> {
         tracing::debug!(?band, "reading power level");
         let response = self.execute(Command::GetPowerLevel { band }).await?;
@@ -210,11 +189,11 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Set the power level for the given band (PC write).
+    /// Sets the transmit power of a band (`PC`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn set_power_level(&mut self, band: Band, level: PowerLevel) -> Result<(), Error> {
         tracing::debug!(?band, ?level, "setting power level");
         let response = self.execute(Command::SetPowerLevel { band, level }).await?;
@@ -227,7 +206,7 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Get the squelch level for the given band (SQ read).
+    /// Returns the squelch level of a band (`SQ`).
     ///
     /// # Examples
     ///
@@ -250,7 +229,7 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_squelch(&mut self, band: Band) -> Result<SquelchLevel, Error> {
         tracing::debug!(?band, "reading squelch level");
         let response = self.execute(Command::GetSquelch { band }).await?;
@@ -263,17 +242,7 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Set the squelch level for the given band (SQ write).
-    ///
-    /// # Valid range
-    ///
-    /// `level` must be 0 through 6 on the TH-D75. Values outside this range cause the radio
-    /// to return `?` and the write is rejected. Level 0 means squelch is fully open (all signals
-    /// pass); level 6 is the tightest squelch setting.
-    ///
-    /// # Wire format
-    ///
-    /// `SQ band,level\r` where band is 0 (A) or 1 (B) and level is a single digit 0-6.
+    /// Sets the squelch level of a band (`SQ`), from 0 (open) to 6.
     ///
     /// # Examples
     ///
@@ -295,7 +264,7 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn set_squelch(&mut self, band: Band, level: SquelchLevel) -> Result<(), Error> {
         tracing::debug!(?band, ?level, "setting squelch level");
         let response = self.execute(Command::SetSquelch { band, level }).await?;
@@ -308,38 +277,15 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Get the S-meter reading for the given band (SM read).
+    /// Returns the signal strength of a band at this moment (`SM`).
     ///
-    /// Returns an instantaneous signal strength measurement as a raw value 0-5. This is a
-    /// read-only, point-in-time snapshot; the value changes continuously as signal conditions
-    /// vary.
-    ///
-    /// # Value mapping
-    ///
-    /// The raw values map to approximate S-meter readings:
-    ///
-    /// | Raw | S-meter |
-    /// |-----|---------|
-    /// |  0  | S0 (no signal) |
-    /// |  1  | S1 |
-    /// |  2  | S3 |
-    /// |  3  | S5 |
-    /// |  4  | S7 |
-    /// |  5  | S9 (full scale) |
-    ///
-    /// # Polling warning
-    ///
-    /// Do not poll SM continuously: the firmware returns spurious spikes on Band B. Instead,
-    /// use AI mode ([`set_auto_info`](Self::set_auto_info)) with the BY (busy) signal as a
-    /// gate: read SM once when squelch opens, and treat it as zero when squelch is closed.
-    ///
-    /// # Wire format
-    ///
-    /// `SM band\r` returns `SM band,level\r`.
+    /// Do not call this again and again: on Band B the radio then reports signals
+    /// that are not there. [`monitor`](Self::monitor) reads the meter once when the
+    /// squelch opens.
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_smeter(&mut self, band: Band) -> Result<SMeterReading, Error> {
         tracing::debug!(?band, "reading S-meter");
         let response = self.execute(Command::GetSmeter { band }).await?;
@@ -352,20 +298,15 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Get the busy state for the given band (BY read).
+    /// Returns whether the squelch of a band is open (`BY`).
     ///
-    /// "Busy" means the squelch is open: a signal strong enough to exceed the current squelch
-    /// threshold is present on the channel. Returns `true` when the squelch is open (signal
-    /// present), `false` when closed (no signal or signal below threshold).
-    ///
-    /// # Wire format
-    ///
-    /// `BY band\r` returns `BY band,state\r` where state is 0 (not busy / squelch closed) or
-    /// 1 (busy / squelch open).
+    /// Do not call this again and again: on Band B the radio then reports signals
+    /// that are not there. [`monitor`](Self::monitor) waits for the radio to report
+    /// a change.
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_busy(&mut self, band: Band) -> Result<bool, Error> {
         tracing::debug!(?band, "reading busy state");
         let response = self.execute(Command::GetBusy { band }).await?;
@@ -378,28 +319,16 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Switch the current operating context to transmit mode (bare TX action).
+    /// Makes the radio transmit on its active band (`TX`).
     ///
-    /// # RF emission warning
-    ///
-    /// **This keys the transmitter and causes RF emission on the currently tuned frequency.**
-    /// The radio will transmit continuously until [`receive`](Self::receive) is called. Ensure
-    /// you are authorized to transmit on the current frequency before calling this method.
-    /// Unauthorized transmission is a violation of radio regulations (e.g., FCC Part 97 in the
-    /// US).
-    ///
-    /// Always call [`receive`](Self::receive) when done to return to receive mode. If your
-    /// program panics or is interrupted while transmitting, the radio will continue to transmit
-    /// until manually stopped or the timeout (if any) expires.
-    ///
-    /// # Wire format
-    ///
-    /// `TX\r`. The command has no band parameter; select the active band
-    /// separately before transmitting. The radio echoes `TX\r` on success.
+    /// **The radio transmits until [`receive`](Self::receive) is called**, or until
+    /// its time-out timer (Menu 111) stops it. It does not stop when your program
+    /// ends or the connection is lost. You need a license for the frequency.
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command). After
+    /// any of them but a refusal the radio may transmit nevertheless.
     pub async fn transmit(&mut self) -> Result<(), Error> {
         tracing::info!("keying transmitter on the current operating context");
         let response = self.execute(Command::Transmit).await?;
@@ -412,19 +341,12 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Switch the current operating context to receive mode (bare RX action).
-    ///
-    /// Stops transmitting and returns the radio to receive mode. This is the counterpart to
-    /// [`transmit`](Self::transmit) and **must** be called after transmitting to stop RF
-    /// emission.
-    ///
-    /// # Wire format
-    ///
-    /// `RX\r`. The radio echoes `RX\r` on success.
+    /// Ends a transmission that [`transmit`](Self::transmit) started (`RX`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command). The
+    /// radio may then still transmit.
     pub async fn receive(&mut self) -> Result<(), Error> {
         tracing::info!("returning the current operating context to receive");
         let response = self.execute(Command::Receive).await?;
@@ -437,7 +359,7 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Get the exact firmware identity (FV read).
+    /// Returns the firmware version (`FV`).
     ///
     /// # Examples
     ///
@@ -458,7 +380,7 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_firmware_version(&mut self) -> Result<FirmwareIdentity, Error> {
         tracing::debug!("reading firmware version");
         let response = self.execute(Command::GetFirmwareVersion).await?;
@@ -471,11 +393,11 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Get the power on/off status (PS read).
+    /// Returns whether the radio is switched on (`PS`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_power_status(&mut self) -> Result<bool, Error> {
         tracing::debug!("reading power status");
         let response = self.execute(Command::GetPowerStatus).await?;
@@ -488,7 +410,7 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Get the current active band (BC read).
+    /// Returns the active band (`BC`).
     ///
     /// # Examples
     ///
@@ -510,7 +432,7 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_band(&mut self) -> Result<Band, Error> {
         tracing::debug!("reading active band");
         let response = self.execute(Command::GetBand).await?;
@@ -523,10 +445,7 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Set the active band (BC write).
-    ///
-    /// # Warning
-    /// This is an ACTION command that switches the radio's active band.
+    /// Makes a band the active one (`BC`), as the key `[A/B]` does.
     ///
     /// # Examples
     ///
@@ -548,7 +467,7 @@ impl<T: Transport> Radio<T> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn set_band(&mut self, band: Band) -> Result<(), Error> {
         tracing::info!(?band, "setting active band");
         let response = self.execute(Command::SetBand { band }).await?;
@@ -561,13 +480,12 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Get the tuning mode for a band (VM read).
-    ///
-    /// Returns VFO (0), memory (1), call (2) or D-STAR repeater (3).
+    /// Returns whether a band shows its VFO, a memory channel, the call channel or
+    /// a D-STAR repeater (`VM`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_tuning_mode(&mut self, band: Band) -> Result<TuningMode, Error> {
         tracing::debug!(?band, "reading tuning mode");
         let response = self.execute(Command::GetTuningMode { band }).await?;
@@ -580,13 +498,12 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Set the tuning mode for a band (VM write).
-    ///
-    /// `VM` selects VFO (0), memory (1), call (2) or D-STAR repeater (3).
+    /// Switches a band to its VFO, a memory channel, the call channel or a D-STAR
+    /// repeater (`VM`). This changes what the band receives.
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn set_tuning_mode(&mut self, band: Band, mode: TuningMode) -> Result<(), Error> {
         tracing::info!(?band, ?mode, "setting tuning mode");
         let response = self.execute(Command::SetTuningMode { band, mode }).await?;
@@ -599,18 +516,13 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Get the current memory selector for a band (MR read).
-    ///
-    /// Hardware-verified: the request is band-indexed, while the response is
-    /// the selector alone (`MR 021`, `MR L00`, `MR Pri`, and so on). This is a
-    /// read that queries which selector is active, not an action that changes
-    /// the channel. A band with no active memory selector (for example, while
-    /// operating in VFO mode) returns `N`, surfaced as
-    /// [`Error::NotAvailableInCurrentMode`].
+    /// Returns the memory channel that a band shows (`MR`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command). If the
+    /// band does not show a memory channel, this is
+    /// [`Error::NotAvailableInCurrentMode`].
     pub async fn get_current_channel(
         &mut self,
         band: Band,
@@ -626,14 +538,14 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Recall a memory channel on the given band (MR action).
+    /// Switches a band to a regular memory channel, 0 to 999 (`MR`).
     ///
-    /// This is an ACTION command that switches the radio's active channel.
-    /// The previous channel selection is not preserved.
+    /// The band must be in memory mode. [`tune_channel`](Self::tune_channel) sees
+    /// to that and refuses an empty channel.
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn recall_channel(
         &mut self,
         band: Band,
@@ -642,16 +554,15 @@ impl<T: Transport> Radio<T> {
         self.recall_memory(band, channel.into()).await
     }
 
-    /// Recall an exact memory selector on the given band (MR action).
+    /// Switches a band to a memory channel of any kind (`MR`), such as an edge of a
+    /// program scan.
     ///
-    /// Supports ordinary channels, program-scan edges, and regional memory
-    /// addresses without collapsing them to a fabricated numeric channel.
-    /// `Pri` is not accepted by the firmware's MR input parser and therefore
-    /// cannot be represented by [`MemoryChannelAddress`].
+    /// The band must be in memory mode. The radio has no command that selects the
+    /// priority channel.
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn recall_memory(
         &mut self,
         band: Band,
@@ -673,16 +584,15 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Step the current operating context up by one increment and read back
-    /// the resulting frequency.
+    /// Moves the active band one step up (`UP`) and returns its new frequency.
     ///
-    /// This is an ACTION command that changes the radio's active frequency.
-    /// There is no undo; the previous frequency is not preserved.
+    /// In VFO mode this is one tuning step. In the other modes it goes to another
+    /// channel or repeater.
     ///
     /// # Errors
     ///
-    /// Returns an error if resolving the current band, stepping, or reading
-    /// back the resulting frequency fails.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command). The
+    /// band may have moved nevertheless.
     pub async fn frequency_up(&mut self) -> Result<Frequency, Error> {
         let band = self.get_band().await?;
         tracing::info!(?band, "stepping current operating context up");
@@ -699,13 +609,14 @@ impl<T: Transport> Radio<T> {
         self.get_frequency(band).await
     }
 
-    /// Step the current operating context up without reading back the result.
+    /// Moves the active band one step up (`UP`) without reading the new frequency.
     ///
-    /// This is the fire-and-forget counterpart to [`frequency_up`](Self::frequency_up).
+    /// Steps that follow each other within 5 ms can be lost: the radio carries out
+    /// only one of them.
     ///
     /// # Errors
     ///
-    /// Returns an error if the action fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn frequency_up_blind(&mut self) -> Result<(), Error> {
         tracing::info!("stepping current operating context up without read-back");
         let response = self.execute(Command::FrequencyUp).await?;
@@ -718,15 +629,15 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Step the current operating context down by one increment and read back
-    /// the resulting frequency.
+    /// Moves the active band one step down (`DW`) and returns its new frequency.
     ///
-    /// This is an action command that changes the radio's active frequency.
+    /// In VFO mode this is one tuning step. In the other modes it goes to another
+    /// channel or repeater.
     ///
     /// # Errors
     ///
-    /// Returns an error if resolving the current band, stepping, or reading
-    /// back the resulting frequency fails.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command). The
+    /// band may have moved nevertheless.
     pub async fn frequency_down(&mut self) -> Result<Frequency, Error> {
         let band = self.get_band().await?;
         tracing::info!(?band, "stepping current operating context down");
@@ -743,14 +654,15 @@ impl<T: Transport> Radio<T> {
         self.get_frequency(band).await
     }
 
-    /// Step the current operating context down without reading back the result.
+    /// Moves the active band one step down (`DW`) without reading the new
+    /// frequency.
     ///
-    /// This is the fire-and-forget counterpart to
-    /// [`frequency_down`](Self::frequency_down).
+    /// Steps that follow each other within 5 ms can be lost: the radio carries out
+    /// only one of them.
     ///
     /// # Errors
     ///
-    /// Returns an error if the action fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn frequency_down_blind(&mut self) -> Result<(), Error> {
         tracing::info!("stepping current operating context down without read-back");
         let response = self.execute(Command::FrequencyDown).await?;
@@ -763,11 +675,11 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Get the FM broadcast radio on/off state (FR read).
+    /// Returns whether the FM broadcast radio is on (`FR`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_fm_radio(&mut self) -> Result<bool, Error> {
         tracing::debug!("reading FM radio state");
         let response = self.execute(Command::GetFmRadio).await?;
@@ -780,22 +692,16 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Set FM Radio mode through Menu 700's MCP cell.
+    /// Switches the FM broadcast radio on or off (Menu 700).
     ///
-    /// This changes `radio.FmRadioMode` at exact MCP offset `0x1040`. It does
-    /// not emit an `FR` write: the radio answers `N` to that CAT form. The MCP
-    /// page write is verified by read-back.
-    ///
-    /// # Connection lifetime
-    ///
-    /// This enters and exits MCP programming mode. The exit path waits for
-    /// USB re-enumeration and restores a qualified CAT session before this
-    /// method returns.
+    /// Writes the setting in [programming
+    /// mode](super::programming#programming-mode), because the radio refuses it as
+    /// a CAT command: the radio restarts its USB connection, and CAT works again
+    /// when this returns.
     ///
     /// # Errors
     ///
-    /// Returns an error if entering programming mode, reading or writing the
-    /// setting page, verifying the write, exiting, or reconnecting fails.
+    /// Returns the [errors of a session](super::programming#errors-of-a-session).
     pub async fn set_fm_radio_via_mcp(&mut self, enabled: bool) -> Result<(), Error> {
         use super::mcp_offsets;
 
@@ -814,15 +720,11 @@ impl<T: Transport> Radio<T> {
         .await
     }
 
-    /// Get the fine step setting (FS bare read).
-    ///
-    /// Firmware-verified: FS = Fine Step. Bare `FS\r` returns a single value (0-3).
-    /// No band parameter: the radio returns the fine step for the current
-    /// operating context.
+    /// Returns the step of fine tuning (`FS`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_fine_step(&mut self) -> Result<FineStep, Error> {
         tracing::debug!("reading fine step");
         let response = self.execute(Command::GetFineStep).await?;
@@ -835,13 +737,11 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Get the Fine Tune state (FT read).
-    ///
-    /// Fine Tune is available only for AM operation on Band B.
+    /// Returns whether fine tuning is on (`FT`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_fine_tune(&mut self) -> Result<bool, Error> {
         tracing::debug!("reading Fine Tune state");
         let response = self.execute(Command::GetFineTune).await?;
@@ -854,13 +754,13 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Set the Fine Tune state (FT write).
+    /// Switches fine tuning on or off (`FT`), with the steps of [`FineStep`].
     ///
-    /// Fine Tune is available only for AM operation on Band B.
+    /// It works on Band B only, in LSB, USB, CW and AM.
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn set_fine_tune(&mut self, enabled: bool) -> Result<(), Error> {
         tracing::debug!(enabled, "setting Fine Tune state");
         let response = self.execute(Command::SetFineTune { enabled }).await?;
@@ -873,13 +773,11 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Get the filter width for a receiver mode (SH read).
-    ///
-    /// `mode_index`: 0 = SSB, 1 = CW, 2 = AM.
+    /// Returns the width of the receive filter for SSB, CW or AM (`SH`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_filter_width(&mut self, mode: FilterMode) -> Result<FilterWidthIndex, Error> {
         tracing::debug!(?mode, "reading filter width");
         let response = self.execute(Command::GetFilterWidth { mode }).await?;
@@ -892,15 +790,12 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Set a mode-qualified filter width (SH write).
-    ///
-    /// [`FilterWidthIndex::mode`] selects SSB, CW, or AM. Its index is already
-    /// validated against that mode's table (per Operating Tips
-    /// §5.10.1–§5.10.3), so a cross-domain pair cannot reach the wire.
+    /// Sets the width of the receive filter for the mode in `width`: SSB, CW or AM
+    /// (`SH`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn set_filter_width(&mut self, width: FilterWidthIndex) -> Result<(), Error> {
         tracing::info!(mode = ?width.mode(), ?width, "setting filter width");
         let response = self.execute(Command::SetFilterWidth { width }).await?;

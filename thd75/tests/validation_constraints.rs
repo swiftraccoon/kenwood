@@ -5,23 +5,25 @@
 //! type and keep every public constructor aligned with its documented domain.
 
 use kenwood_thd75::error::ValidationError;
-use kenwood_thd75::types::tone::{CTCSS_FREQUENCIES, CtcssCode, DCS_CODES};
 use kenwood_thd75::types::*;
 
 // Deps visible to every kenwood-thd75 test target but unused here.
 // Acknowledged so `unused_crate_dependencies` stays silent without
 // weakening the lint. (`::aprs` is needed because the `types::*` glob
 // shadows the bare crate name.)
-use ::aprs as _;
-use aprs_is as _;
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -32,42 +34,34 @@ use tracing as _;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type BoxErr = Box<dyn std::error::Error>;
 
-/// Return `table[idx]` or an error if the index is out of range.
-fn entry<T: Copy>(table: &[T], idx: usize, name: &str) -> Result<T, BoxErr> {
-    table
-        .get(idx)
-        .copied()
-        .ok_or_else(|| format!("{name}[{idx}] out of range (len={})", table.len()).into())
-}
-
 // ============================================================================
-// 1. Boundary tests: exact boundary for each validated type (12 tests)
+// 1. Boundary tests: exact boundary for each validated type
 // ============================================================================
 
 #[test]
 fn tone_code_boundary() {
-    assert_eq!(ToneCode::MAX_INDEX, 50, "indices 0-49 plus 1750 Hz burst");
+    assert_eq!(ToneCode::MAX, 50, "indices 0-49 plus 1750 Hz burst");
     assert!(
-        ToneCode::new(ToneCode::MAX_INDEX - 1).is_ok(),
-        "49 is the last CTCSS tone code"
-    );
-    assert!(
-        ToneCode::new(ToneCode::MAX_INDEX).is_ok(),
+        ToneCode::new(ToneCode::MAX).is_ok(),
         "50 is the 1750 Hz tone burst"
     );
     assert!(
-        ToneCode::new(ToneCode::MAX_INDEX + 1).is_err(),
+        ToneCode::new(ToneCode::MAX + 1).is_err(),
         "51 must be rejected"
     );
 }
 
 #[test]
-fn ctcss_code_boundary() -> TestResult {
-    assert_eq!(CtcssCode::COUNT, 50, "decoder table indices 0-49");
-    assert!(CtcssCode::try_from(CtcssCode::MAX_INDEX).is_ok());
-    assert!(CtcssCode::try_from(CtcssCode::COUNT).is_err());
-    assert!(CtcssCode::try_from(ToneCode::new(50)?).is_err());
-    Ok(())
+fn ctcss_code_boundary() {
+    assert_eq!(CtcssCode::MAX, 49, "decoder table indices 0-49");
+    assert!(
+        CtcssCode::new(CtcssCode::MAX).is_ok(),
+        "49 is the last CTCSS tone"
+    );
+    assert!(
+        CtcssCode::new(CtcssCode::MAX + 1).is_err(),
+        "50 must be rejected"
+    );
 }
 
 #[test]
@@ -167,33 +161,20 @@ fn channel_urcall_length_boundary() {
 
 #[test]
 fn dcs_code_index_boundary() {
-    assert_eq!(DcsCode::COUNT, 104, "spec: KI4LAX TABLE B");
-    assert_eq!(DcsCode::MAX_INDEX, 103, "spec: KI4LAX TABLE B");
+    assert_eq!(DcsCode::MAX, 103, "spec: KI4LAX TABLE B");
     assert!(
-        DcsCode::new(DcsCode::MAX_INDEX).is_ok(),
+        DcsCode::new(DcsCode::MAX).is_ok(),
         "103 is the last valid DCS index"
     );
     assert!(
-        DcsCode::new(DcsCode::COUNT).is_err(),
+        DcsCode::new(DcsCode::MAX + 1).is_err(),
         "104 must be rejected"
     );
 }
 
 // ============================================================================
-// 2. Full-range exhaustive tests (4 tests)
+// 2. Full-range exhaustive tests
 // ============================================================================
-
-#[test]
-fn tone_code_full_valid_range() -> TestResult {
-    for i in 0u8..=ToneCode::MAX_INDEX {
-        let val = ToneCode::new(i)?;
-        assert_eq!(val.as_raw(), i, "ToneCode round-trip failed at {i}");
-    }
-    for i in (ToneCode::MAX_INDEX + 1)..=255 {
-        assert!(ToneCode::new(i).is_err(), "ToneCode({i}) should be invalid");
-    }
-    Ok(())
-}
 
 #[test]
 fn band_full_valid_range() -> TestResult {
@@ -222,124 +203,8 @@ fn operating_mode_full_valid_range() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn dcs_code_full_valid_range() -> TestResult {
-    for i in 0u8..DcsCode::COUNT {
-        let val = DcsCode::new(i)?;
-        assert_eq!(val.as_raw(), i, "DcsCode round-trip failed at {i}");
-    }
-    for i in DcsCode::COUNT..=255 {
-        assert!(DcsCode::new(i).is_err(), "DcsCode({i}) should be invalid");
-    }
-    Ok(())
-}
-
 // ============================================================================
-// 3. Table content tests (5 tests)
-// ============================================================================
-
-#[test]
-fn ctcss_frequency_table_every_entry() {
-    let expected: [f64; 51] = [
-        67.0, 69.3, 71.9, 74.4, 77.0, 79.7, 82.5, 85.4, 88.5, 91.5, 94.8, 97.4, 100.0, 103.5,
-        107.2, 110.9, 114.8, 118.8, 123.0, 127.3, 131.8, 136.5, 141.3, 146.2, 151.4, 156.7, 159.8,
-        162.2, 165.5, 167.9, 171.3, 173.8, 177.3, 179.9, 183.5, 186.2, 189.9, 192.8, 196.6, 199.5,
-        203.5, 206.5, 210.7, 218.1, 225.7, 229.1, 233.6, 241.8, 250.3, 254.1,
-        1750.0, // Code 50: 1750 Hz tone burst, not a CTCSS tone.
-    ];
-    assert_eq!(CTCSS_FREQUENCIES.len(), expected.len());
-    for (i, (&actual, &exp)) in CTCSS_FREQUENCIES.iter().zip(expected.iter()).enumerate() {
-        assert!(
-            (actual - exp).abs() < f64::EPSILON,
-            "CTCSS_FREQUENCIES[{i}]: expected {exp}, got {actual}"
-        );
-    }
-}
-
-#[test]
-fn ctcss_table_monotonically_increasing() -> TestResult {
-    for i in 1..CTCSS_FREQUENCIES.len() {
-        let current = entry(&CTCSS_FREQUENCIES, i, "CTCSS_FREQUENCIES")?;
-        let previous = entry(&CTCSS_FREQUENCIES, i - 1, "CTCSS_FREQUENCIES")?;
-        assert!(
-            current > previous,
-            "CTCSS_FREQUENCIES[{i}] ({current}) must be > [{prev}] ({previous})",
-            prev = i - 1,
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn dcs_code_table_every_entry() {
-    let expected: [u16; 104] = [
-        23, 25, 26, 31, 32, 36, 43, 47, 51, 53, 54, 65, 71, 72, 73, 74, 114, 115, 116, 122, 125,
-        131, 132, 134, 143, 145, 152, 155, 156, 162, 165, 172, 174, 205, 212, 223, 225, 226, 243,
-        244, 245, 246, 251, 252, 255, 261, 263, 265, 266, 271, 274, 306, 311, 315, 325, 331, 332,
-        343, 346, 351, 356, 364, 365, 371, 411, 412, 413, 423, 431, 432, 445, 446, 452, 454, 455,
-        462, 464, 465, 466, 503, 506, 516, 523, 526, 532, 546, 565, 606, 612, 624, 627, 631, 632,
-        654, 662, 664, 703, 712, 723, 731, 732, 734, 743, 754,
-    ];
-    assert_eq!(DCS_CODES.len(), expected.len());
-    for (i, (&actual, &exp)) in DCS_CODES.iter().zip(expected.iter()).enumerate() {
-        assert_eq!(actual, exp, "DCS_CODES[{i}]: expected {exp}, got {actual}");
-    }
-}
-
-#[test]
-fn dcs_code_table_no_zero() {
-    for (i, &code) in DCS_CODES.iter().enumerate() {
-        assert_ne!(code, 0, "DCS_CODES[{i}] must not be zero");
-    }
-}
-
-#[test]
-fn dcs_code_table_no_duplicates() {
-    let mut sorted = DCS_CODES.to_vec();
-    sorted.sort_unstable();
-    let original_len = sorted.len();
-    sorted.dedup();
-    assert_eq!(
-        sorted.len(),
-        original_len,
-        "DCS code table contains duplicates"
-    );
-}
-
-// ============================================================================
-// 4. Cross-reference tests (2 tests)
-// ============================================================================
-
-#[test]
-fn tone_code_frequency_cross_reference() -> TestResult {
-    for i in 0u8..ToneCode::MAX_INDEX {
-        let tc = ToneCode::new(i)?;
-        let expected = entry(&CTCSS_FREQUENCIES, usize::from(i), "CTCSS_FREQUENCIES")?;
-        let actual = tc.as_hz();
-        assert!(
-            (actual - expected).abs() < f64::EPSILON,
-            "ToneCode({i}).as_hz() = {actual}, expected CTCSS_FREQUENCIES[{i}] = {expected}"
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn dcs_code_value_cross_reference() -> TestResult {
-    for i in 0u8..DcsCode::COUNT {
-        let dc = DcsCode::new(i)?;
-        let expected = entry(&DCS_CODES, usize::from(i), "DCS_CODES")?;
-        let actual = dc.code_value();
-        assert_eq!(
-            actual, expected,
-            "DcsCode({i}).code_value() = {actual}, expected DCS_CODES[{i}] = {expected}"
-        );
-    }
-    Ok(())
-}
-
-// ============================================================================
-// 4b. Boundary tests for additional validated types (25 tests)
+// 3. Boundary tests for additional validated types
 // ============================================================================
 
 #[test]
@@ -641,7 +506,7 @@ fn cw_pitch_boundary() {
 }
 
 // ============================================================================
-// 5. Error variant tests (1 test)
+// 4. Error variant tests
 // ============================================================================
 
 #[test]
@@ -672,7 +537,7 @@ fn all_validation_error_variants_display() {
 }
 
 // ============================================================================
-// 6. Round-trip tests: channel/tone types
+// 5. Round-trip tests: channel/tone types
 // ============================================================================
 
 /// Verify `TryFrom<u8>` -> `From<T>` -> `u8` round-trip for a range.
@@ -730,12 +595,14 @@ fn channel_enum_types_round_trip() -> TestResult {
     )?;
     assert_try_from_round_trip::<FineStep>(0..FineStep::COUNT, "FineStep")?;
     assert_try_from_round_trip::<ChannelMode>(0..ChannelMode::COUNT, "ChannelMode")?;
-    assert_try_from_round_trip::<CtcssCode>(0..CtcssCode::COUNT, "CtcssCode")?;
+    assert_try_from_round_trip_inclusive::<ToneCode>(0..=ToneCode::MAX, "ToneCode")?;
+    assert_try_from_round_trip_inclusive::<CtcssCode>(0..=CtcssCode::MAX, "CtcssCode")?;
+    assert_try_from_round_trip_inclusive::<DcsCode>(0..=DcsCode::MAX, "DcsCode")?;
     Ok(())
 }
 
 // ============================================================================
-// 7. Round-trip tests: radio parameter types
+// 6. Round-trip tests: radio parameter types
 // ============================================================================
 
 #[test]

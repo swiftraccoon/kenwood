@@ -1,4 +1,4 @@
-//! CAT state retained while a binary radio protocol owns the transport.
+//! What a `Radio` keeps while a KISS or MMDVM session has its connection.
 
 use std::time::Duration;
 
@@ -9,13 +9,11 @@ use kenwood_transport::Transport;
 
 use super::{BinaryProtocolProof, CatState, LinkState, McpPhase, McpWireBoundary, Radio};
 
-/// Host-side CAT state that survives a temporary binary-protocol session.
+/// A [`Radio`] without its connection.
 ///
-/// KISS and MMDVM both take exclusive ownership of the transport. This value
-/// retains only state that remains meaningful across that boundary. Rebuilding
-/// deliberately resets command timing and interrupted-protocol state and marks
-/// the CAT stream desynchronized so the required CAT-restoration probe drains
-/// binary residue before ordinary commands resume.
+/// The state of open exchanges is not kept. The rebuilt radio takes CAT
+/// commands only after a check, which also reads the last bytes of the other
+/// protocol.
 pub(super) struct CatRestoreState {
     health: super::diagnostics::LinkHealth,
     codec: Codec,
@@ -33,14 +31,11 @@ pub(super) struct CatRestoreState {
 }
 
 impl<T: Transport> Radio<T> {
-    /// Separate an operational CAT radio or a binary-proved link into its
-    /// transport and retained state.
+    /// Takes a radio apart for a KISS or MMDVM session.
     ///
-    /// Binary modes cannot safely start while a strict memory-read exchange is
-    /// poisoned, an ordinary CAT exchange is unresolved, or an MCP transition
-    /// remains unresolved. A complete binary diagnostic proof is accepted even
-    /// though ordinary CAT stays blocked. Returning the intact radio on failure
-    /// lets the caller recover without losing the selected transport.
+    /// Fails if an earlier exchange was not completed, or if the radio is known to
+    /// run another protocol than `expected_protocol`. The error holds the whole
+    /// radio.
     pub(super) fn into_binary_mode_parts(
         self,
         expected_protocol: BinaryProtocolProof,
@@ -70,6 +65,7 @@ impl<T: Transport> Radio<T> {
             notifications,
             timeout,
             firmware_version,
+            model: _,
             serial_information,
             tuning_mode_a,
             tuning_mode_b,
@@ -110,6 +106,11 @@ impl<T: Transport> Radio<T> {
 }
 
 impl CatRestoreState {
+    /// Takes what came in after the answer to the last command.
+    pub(super) fn take_received(&mut self) -> Vec<u8> {
+        self.codec.take_rest()
+    }
+
     fn rebuild<T: Transport>(
         self,
         transport: T,
@@ -118,9 +119,7 @@ impl CatRestoreState {
         link_state: LinkState,
     ) -> Radio<T> {
         let mut codec = self.codec;
-        // Framing owned by the previous protocol session must never leak into
-        // the rebuilt controller, regardless of whether it will next speak
-        // CAT or be consumed by another binary session.
+        // Bytes of the last protocol must not get into the next.
         codec.clear();
         let _previous = self.link_state_tx.send_replace(link_state);
 
@@ -132,6 +131,7 @@ impl CatRestoreState {
             notifications: self.notifications,
             timeout: self.timeout,
             firmware_version: self.firmware_version,
+            model: None,
             serial_information: self.serial_information,
             tuning_mode_a: self.tuning_mode_a,
             tuning_mode_b: self.tuning_mode_b,
@@ -151,20 +151,17 @@ impl CatRestoreState {
         }
     }
 
-    /// Rebuild desynchronized CAT ownership after the binary protocol exits.
+    /// Puts the radio together again after the other protocol has ended.
     ///
-    /// The returned radio is not qualified for ordinary CAT use until
-    /// [`Radio::restore_cat_after_mode_exit`] succeeds.
+    /// It takes CAT commands after [`Radio::restore_cat_after_mode_exit`].
     pub(super) fn rebuild_desynchronized<T: Transport>(self, transport: T) -> Radio<T> {
         self.rebuild(transport, CatState::RecoveryRequired, true, LinkState::Down)
     }
 
-    /// Rebuild ownership of the same, clean binary link after an MMDVM
-    /// consumer shuts down without changing the radio's persistent mode.
+    /// Puts a radio together again that still runs the MMDVM protocol.
     ///
-    /// This is intentionally valid only for a clean in-place transport
-    /// reclaim. A reconnect requires a fresh binary diagnosis and must not
-    /// retain the old proof.
+    /// The connection must not have been closed meanwhile: after that only a new
+    /// probe can tell what the radio runs.
     #[cfg(any(feature = "dstar", test))]
     pub(super) fn rebuild_binary_proven<T: Transport>(self, transport: T) -> Radio<T> {
         self.rebuild(

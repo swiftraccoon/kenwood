@@ -1,32 +1,24 @@
-//! Canonical representation of the TH-D75's live LCD framebuffer.
+//! The picture on the screen of the radio.
 //!
-//! Stock V1.03 renders into a fixed 240 by 180, top-down, little-endian
-//! RGB565 framebuffer.  This module keeps that native byte representation so
-//! host-side validation can hash and compare exactly what the radio displayed,
-//! then offers deterministic RGB and stock-compatible BMP conversions for
-//! recognition and retained captures.
+//! [`AutomationSession::capture_screen`](crate::radio::automation::AutomationSession::capture_screen)
+//! reads it from a radio with the firmware `1.03.AZM`. [`ui`] finds the
+//! selected row of a menu in it, and [`vision`] reads its text on macOS.
 
+use kenwood_card::picture::ScreenCapture;
 use thiserror::Error;
 
 pub mod ui;
 #[cfg(any(target_os = "macos", doc))]
 pub mod vision;
 
-/// LCD width in pixels.
+/// The width of the screen in pixels.
 pub const SCREEN_WIDTH: usize = 240;
-/// LCD height in pixels.
+/// The height of the screen in pixels.
 pub const SCREEN_HEIGHT: usize = 180;
-/// Native framebuffer bytes per row.
+/// The number of bytes in a row of pixels.
 pub const SCREEN_STRIDE: usize = SCREEN_WIDTH * 2;
-/// Complete native framebuffer length.
+/// The number of bytes in a [`ScreenFrame`].
 pub const SCREEN_BYTES: usize = SCREEN_STRIDE * SCREEN_HEIGHT;
-
-const STOCK_BMP_HEADER: [u8; 54] = [
-    0x42, 0x4D, 0x76, 0xFA, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00, 0x28, 0x00,
-    0x00, 0x00, 0xF0, 0x00, 0x00, 0x00, 0xB4, 0x00, 0x00, 0x00, 0x01, 0x00, 0x18, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x40, 0xFA, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
 
 const fn zero_extend_rgb565(pixel: u16) -> [u8; 3] {
     let [low, high] = pixel.to_le_bytes();
@@ -36,45 +28,57 @@ const fn zero_extend_rgb565(pixel: u16) -> [u8; 3] {
     [red, green, blue]
 }
 
-/// A malformed native LCD frame or out-of-range pixel coordinate.
+/// Why some bytes are no picture, or there is no such pixel.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ScreenError {
-    /// Native data did not contain exactly one complete framebuffer.
+    /// There are not [`SCREEN_BYTES`] bytes.
     #[error("RGB565 framebuffer is {actual} bytes, expected exactly {expected}")]
     InvalidLength {
-        /// Observed byte count.
+        /// The number of bytes.
         actual: usize,
-        /// Required byte count.
+        /// The right number.
         expected: usize,
     },
-    /// A pixel coordinate lies outside the fixed LCD geometry.
+    /// The pixel is outside the screen.
     #[error("screen coordinate ({x},{y}) is outside {width}x{height} LCD geometry")]
     CoordinateOutOfRange {
-        /// Horizontal coordinate.
+        /// Its column.
         x: usize,
-        /// Vertical coordinate.
+        /// Its row.
         y: usize,
-        /// Fixed screen width.
+        /// The width of the screen.
         width: usize,
-        /// Fixed screen height.
+        /// The height of the screen.
         height: usize,
     },
 }
 
-/// One exact, top-down RGB565LE TH-D75 LCD frame.
+/// A picture of the screen in the format of the radio.
+///
+/// The pixels are RGB565, two bytes each with the low byte first, row by row
+/// from the top left.
+///
+/// ```
+/// use kenwood_thd75::screen::{SCREEN_BYTES, ScreenFrame};
+///
+/// let white = ScreenFrame::from_rgb565_le(vec![0xFF; SCREEN_BYTES])?;
+/// assert_eq!(white.pixel(239, 179)?, 0xFFFF);
+/// assert_eq!(white.to_rgb888().first_chunk(), Some(&[248, 252, 248]));
+/// # Ok::<(), kenwood_thd75::screen::ScreenError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenFrame {
     rgb565_le: Box<[u8; SCREEN_BYTES]>,
 }
 
 impl ScreenFrame {
-    /// Validate and construct a frame from native LCD bytes.
+    /// Takes the bytes of a picture.
     ///
     /// # Errors
     ///
-    /// Returns [`ScreenError::InvalidLength`] unless `bytes` contains exactly
-    /// [`SCREEN_BYTES`] bytes.
+    /// Returns [`ScreenError::InvalidLength`] unless there are [`SCREEN_BYTES`]
+    /// bytes.
     pub fn from_rgb565_le(bytes: Vec<u8>) -> Result<Self, ScreenError> {
         let actual = bytes.len();
         let rgb565_le =
@@ -88,19 +92,20 @@ impl ScreenFrame {
         Ok(Self { rgb565_le })
     }
 
-    /// Native top-down RGB565 little-endian bytes, exactly as published by the
-    /// radio.
+    /// Returns the bytes of the picture.
     #[must_use]
     pub fn rgb565_le(&self) -> &[u8] {
         self.rgb565_le.as_slice()
     }
 
-    /// Return one native RGB565 pixel.
+    /// Returns the color of a pixel as RGB565.
+    ///
+    /// The column `x` and the row `y` count from 0 at the top left.
     ///
     /// # Errors
     ///
-    /// Returns [`ScreenError::CoordinateOutOfRange`] when `x` or `y` lies
-    /// outside the fixed LCD geometry.
+    /// Returns [`ScreenError::CoordinateOutOfRange`] if the pixel is outside the
+    /// screen.
     pub fn pixel(&self, x: usize, y: usize) -> Result<u16, ScreenError> {
         if x >= SCREEN_WIDTH || y >= SCREEN_HEIGHT {
             return Err(ScreenError::CoordinateOutOfRange {
@@ -124,10 +129,10 @@ impl ScreenFrame {
         Ok(u16::from_le_bytes(*pair))
     }
 
-    /// Convert to top-down, tightly packed RGB888.
+    /// Returns the picture with three bytes per pixel: red, green and blue.
     ///
-    /// Expansion matches the stock V1.03 screenshot routine: unused low bits
-    /// are zero rather than replicated.
+    /// The low bits that RGB565 does not have are 0, as in a screen capture that
+    /// the radio saves.
     #[must_use]
     pub fn to_rgb888(&self) -> Vec<u8> {
         let mut rgb = Vec::with_capacity(SCREEN_WIDTH * SCREEN_HEIGHT * 3);
@@ -138,11 +143,11 @@ impl ScreenFrame {
         rgb
     }
 
-    /// Render display-ready RGBA8888 bytes: [`Self::to_rgb888`] with an
-    /// opaque alpha byte after every pixel, row-major top-down.
+    /// Returns the picture with four bytes per pixel: red, green, blue and an alpha
+    /// of 255.
     ///
-    /// This is the layout GPU texture uploads and most native image views
-    /// consume directly, so FFI consumers need not append alpha per pixel.
+    /// Many image views take this format. The colors are those of
+    /// [`to_rgb888`](Self::to_rgb888).
     #[must_use]
     pub fn to_rgba8888(&self) -> Vec<u8> {
         let mut rgba = Vec::with_capacity(SCREEN_WIDTH * SCREEN_HEIGHT * 4);
@@ -154,24 +159,19 @@ impl ScreenFrame {
         rgba
     }
 
-    /// Render the same 24-bit, bottom-up BMP representation stock firmware
-    /// writes for its Screen Capture function.
+    /// Returns the picture as a screen capture, as the radio saves it on its card.
+    ///
+    /// [`ScreenCapture::to_bmp`] makes the file. The colors are those of
+    /// [`to_rgb888`](Self::to_rgb888).
     #[must_use]
-    pub fn to_stock_bmp(&self) -> Vec<u8> {
-        let mut bmp = Vec::with_capacity(STOCK_BMP_HEADER.len() + SCREEN_WIDTH * SCREEN_HEIGHT * 3);
-        bmp.extend_from_slice(&STOCK_BMP_HEADER);
-        for row in self.rgb565_le.as_chunks::<SCREEN_STRIDE>().0.iter().rev() {
-            let (pixels, _remainder) = row.as_chunks::<2>();
-            for pair in pixels {
-                let [red, green, blue] = zero_extend_rgb565(u16::from_le_bytes(*pair));
-                bmp.extend_from_slice(&[blue, green, red]);
-            }
-        }
-        bmp
+    pub fn to_capture(&self) -> ScreenCapture {
+        ScreenCapture::new(kenwood_card::Radio::ThD75, self.to_rgb888())
+            .unwrap_or_else(|error| unreachable!("a frame has every pixel of the screen: {error}"))
     }
 
-    /// Compute the standard reflected IEEE CRC-32 used by the automation
-    /// firmware metadata.
+    /// Returns the CRC-32 (IEEE) of the bytes.
+    ///
+    /// The firmware `1.03.AZM` sends the same number with a picture.
     #[must_use]
     pub fn crc32(&self) -> u32 {
         let mut crc = u32::MAX;
@@ -189,8 +189,8 @@ impl ScreenFrame {
 #[cfg(test)]
 mod tests {
     use super::{
-        SCREEN_BYTES, SCREEN_HEIGHT, SCREEN_STRIDE, SCREEN_WIDTH, STOCK_BMP_HEADER, ScreenError,
-        ScreenFrame, zero_extend_rgb565,
+        SCREEN_BYTES, SCREEN_HEIGHT, SCREEN_STRIDE, SCREEN_WIDTH, ScreenError, ScreenFrame,
+        zero_extend_rgb565,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -238,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn rgb_and_bmp_match_stock_zero_extended_conversion() -> TestResult {
+    fn rgb_and_capture_match_stock_zero_extended_conversion() -> TestResult {
         let mut bytes = vec![0; SCREEN_BYTES];
         bytes
             .get_mut(..2)
@@ -255,8 +255,9 @@ mod tests {
             frame.to_rgb888().get(..3),
             Some([0xF8, 0xFC, 0xF8].as_slice())
         );
-        let bmp = frame.to_stock_bmp();
-        assert_eq!(bmp.get(..54), Some(STOCK_BMP_HEADER.as_slice()));
+        let capture = frame.to_capture();
+        assert_eq!(capture.rgb(), frame.to_rgb888());
+        let bmp = capture.to_bmp();
         assert_eq!(bmp.len(), 129_654);
         assert_eq!(bmp.get(54..57), Some([0, 0, 0xF8].as_slice()));
         Ok(())
@@ -278,7 +279,7 @@ mod tests {
     #[test]
     fn rgba8888_is_rgb888_with_opaque_alpha() -> TestResult {
         let mut bytes = vec![0_u8; SCREEN_BYTES];
-        // A recognizable first pixel: RGB565 pure red, little-endian.
+        // The first pixel is red.
         bytes
             .get_mut(..2)
             .ok_or("test frame cannot hold one pixel")?

@@ -68,7 +68,7 @@
     "unsupported_public_record_type_count": 2,
     "enum_type_count": 96,
     "enum_option_count": 643,
-    "labeled_enum_option_count": 616,
+    "labeled_enum_option_count": 628,
     "resource_enum_option_count": 349,
     "combo_enum_type_count": 87,
     "combo_option_mapping_count": 655,
@@ -3889,11 +3889,13 @@
           "options": [
             {
               "value": 0,
-              "member": "a"
+              "member": "a",
+              "label": "USB"
             },
             {
               "value": 1,
-              "member": "b"
+              "member": "b",
+              "label": "Bluetooth"
             }
           ]
         },
@@ -3904,11 +3906,13 @@
           "options": [
             {
               "value": 0,
-              "member": "a"
+              "member": "a",
+              "label": "USB"
             },
             {
               "value": 1,
-              "member": "b"
+              "member": "b",
+              "label": "Bluetooth"
             }
           ]
         },
@@ -3919,11 +3923,13 @@
           "options": [
             {
               "value": 0,
-              "member": "a"
+              "member": "a",
+              "label": "USB"
             },
             {
               "value": 1,
-              "member": "b"
+              "member": "b",
+              "label": "Bluetooth"
             }
           ]
         },
@@ -3934,11 +3940,13 @@
           "options": [
             {
               "value": 0,
-              "member": "a"
+              "member": "a",
+              "label": "English"
             },
             {
               "value": 1,
-              "member": "b"
+              "member": "b",
+              "label": "Japanese"
             }
           ]
         },
@@ -5059,11 +5067,13 @@
           "options": [
             {
               "value": 0,
-              "member": "a"
+              "member": "a",
+              "label": "USB"
             },
             {
               "value": 1,
-              "member": "b"
+              "member": "b",
+              "label": "Bluetooth"
             }
           ]
         },
@@ -5074,11 +5084,13 @@
           "options": [
             {
               "value": 0,
-              "member": "a"
+              "member": "a",
+              "label": "USB"
             },
             {
               "value": 1,
-              "member": "b"
+              "member": "b",
+              "label": "Bluetooth"
             }
           ]
         },

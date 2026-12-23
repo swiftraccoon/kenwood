@@ -23,16 +23,19 @@ use kenwood_thd75::protocol::programming;
 // Deps visible to every kenwood-thd75 test target but unused here.
 // Acknowledged so `unused_crate_dependencies` stays silent without
 // weakening the lint.
-use aprs as _;
-use aprs_is as _;
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -68,8 +71,8 @@ const fn region_for_offset(offset: usize) -> &'static str {
         0x15200..0x25000 => "APRS messages/settings",
         0x25000..0x29B00 => "D-STAR callsign list",
         0x29B00..0x2A000 => "D-STAR list gap",
-        0x2A000..0x4D100 => "D-STAR repeater/tail",
-        0x4D100.. => "Bluetooth + tail config",
+        0x2A000..0x4D000 => "D-STAR repeater/tail",
+        0x4D000.. => "Bluetooth + tail config",
     }
 }
 

@@ -36,7 +36,7 @@ async fn probe_mr_formats() {
 
     println!("\n=== MR COMMAND FORMAT PROBING ===\n");
 
-    // Try various MR formats for channel 018 (ForestCityPD)
+    // Try various MR formats for channel 018 (SampleCityPD)
     let formats = [
         "MR 0,018", // band 0, channel 018
         "MR 0,18",  // band 0, channel 18 (no leading zero)

@@ -1,4 +1,4 @@
-//! Editable, typed view of a programmed regular channel.
+//! A channel with all its settings, to fill in or to change.
 
 use super::{ChannelEntry, ChannelPlanError, MemoryError, RegularChannel};
 use crate::error::ValidationError;
@@ -9,34 +9,60 @@ use crate::types::{
     StoredChannelFlag, ToneCode, ToneMode,
 };
 
-/// The decoded fields of a regular slot. Start with [`Self::new`] for an
-/// empty slot or [`Self::from_entry`] for an edit. Pass [`Self::into_entry`]
-/// to [`super::ChannelPlan::create`] or [`super::ChannelPlan::edit`].
+/// A channel to fill in or to change.
+///
+/// [`new`](Self::new) begins a new one, [`from_entry`](Self::from_entry) takes
+/// one that exists. When it is ready, [`into_entry`](Self::into_entry) makes
+/// the entry for [`ChannelPlan::create`](super::ChannelPlan::create) or
+/// [`ChannelPlan::edit`](super::ChannelPlan::edit).
+///
+/// ```rust
+/// use kenwood_thd75::memory::channel_plan::ChannelDraft;
+/// use kenwood_thd75::types::{
+///     ChannelDisplayName, Frequency, MemoryChannelBand, RegularChannel, ShiftDirection, ToneMode,
+/// };
+///
+/// let mut repeater = ChannelDraft::new(
+///     RegularChannel::new(42)?,
+///     ChannelDisplayName::new("LOCAL")?,
+///     Frequency::new(145_230_000),
+///     MemoryChannelBand::Vhf,
+/// )?;
+/// repeater.record.shift = ShiftDirection::Minus;
+/// repeater.record.transmit_offset_or_frequency = Frequency::new(600_000);
+/// repeater.record.tone_mode = ToneMode::Tone; // 100 Hz
+/// let entry = repeater.into_entry()?;
+/// assert!(entry.is_programmed());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelDraft {
-    /// Destination slot, 0 through 999.
+    /// Number of the channel.
     pub number: RegularChannel,
-    /// Display name, at most 16 printable ASCII bytes.
+    /// Name of the channel, which may be empty.
     pub name: ChannelDisplayName,
-    /// Tuning, signaling and D-STAR fields.
+    /// Frequencies, mode, tones and D-STAR callsigns.
     pub record: StoredChannel,
-    /// Band marker in the channel flag.
+    /// Frequency range of the receive frequency.
     pub band: MemoryChannelBand,
-    /// Memory group used during group scans.
+    /// Group of the channel.
     pub group: MemoryGroup,
-    /// Whether scans skip this slot.
+    /// Whether scans skip the channel.
     pub scan_lockout: bool,
     original_flag: Option<StoredChannelFlag>,
 }
 
 impl ChannelDraft {
-    /// Start a simplex FM channel with 5 kHz steps, signaling off and
-    /// scanning enabled. The initial group is the hundreds digit of
-    /// `number`. The initial inactive tone and CTCSS codes select 100 Hz.
+    /// A new channel for FM, without repeater offset, tone and scan lockout.
+    ///
+    /// Its steps are 5 kHz. Its group is the hundreds digit of the number, so
+    /// channel 342 goes into group 3. The tone and the CTCSS tone are 100 Hz, once
+    /// [`tone_mode`](StoredChannel::tone_mode) switches one on. The D-STAR
+    /// destination is `CQCQCQ`.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError`] for a zero or erased receive frequency.
+    /// [`ValidationError`] if the receive frequency is 0 or [`u32::MAX`].
     pub fn new(
         number: RegularChannel,
         name: ChannelDisplayName,
@@ -56,7 +82,7 @@ impl ChannelDraft {
             split: false,
             shift: ShiftDirection::Simplex,
             tone_code: ToneCode::TONE_100HZ,
-            ctcss_code: CtcssCode::try_from(ToneCode::TONE_100HZ)?,
+            ctcss_code: CtcssCode::TONE_100HZ,
             dcs_code: DcsCode::new(0)?,
             cross_tone: CrossToneType::DcsOff.into(),
             byte_0e_bits_3_to_2: ChannelByte0eBits3To2::new(0)?,
@@ -80,11 +106,11 @@ impl ChannelDraft {
         })
     }
 
-    /// Decode all settings from a programmed slot, retaining opaque bits.
+    /// Takes a channel in use, with its unknown bits.
     ///
     /// # Errors
     ///
-    /// Returns [`ChannelPlanError::Empty`] for an unused slot.
+    /// [`ChannelPlanError::Empty`] if the entry is empty.
     pub fn from_entry(entry: &ChannelEntry) -> Result<Self, ChannelPlanError> {
         let number = entry.number();
         let flag = entry.flag();
@@ -100,11 +126,11 @@ impl ChannelDraft {
         })
     }
 
-    /// Validate the edited record and rebuild the three stored fields.
+    /// The entry for a plan or an image.
     ///
     /// # Errors
     ///
-    /// Returns [`ChannelPlanError::Memory`] for an invalid receive marker.
+    /// [`ChannelPlanError::Memory`] if the receive frequency is 0 or [`u32::MAX`].
     pub fn into_entry(self) -> Result<ChannelEntry, ChannelPlanError> {
         let entry = ChannelEntry::new_programmed(
             self.number,

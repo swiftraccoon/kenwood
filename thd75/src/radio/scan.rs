@@ -1,9 +1,4 @@
-//! Scan-related radio methods plus MW/SW antenna selection.
-//!
-//! # Single Band Display (per Operating Tips §5.10.4)
-//!
-//! Menu No. 904 controls the Single Band Display information line:
-//! Off, GPS (Altitude), GPS (Ground Speed), Date, or Demodulation Mode.
+//! Tuning step, scan resume, and the antenna for MW and SW.
 
 use crate::error::{Error, ProtocolError};
 use crate::protocol::programming;
@@ -14,24 +9,15 @@ use kenwood_transport::Transport;
 use super::Radio;
 
 impl<T: Transport> Radio<T> {
-    /// Set the analog scan-resume method through Menu 130's MCP cell.
+    /// Sets when a scan of analog channels goes on after a signal (Menu 130).
     ///
-    /// This changes `radio.ScanResumeAnalog` at exact MCP offset `0x100C`.
-    /// This method deliberately writes the exact Menu 130 cell instead of the
-    /// `SR` CAT operation so the independent analog and digital settings remain
-    /// explicit in the API. Firmware analysis identifies `SR 0/1/2` as the
-    /// Time/Carrier/Seek scan-resume operation, not a reset.
-    ///
-    /// # Connection lifetime
-    ///
-    /// This enters and exits MCP programming mode. The exit path waits for
-    /// USB re-enumeration and restores a qualified CAT session before this
-    /// method returns.
+    /// Writes the setting in [programming
+    /// mode](super::programming#programming-mode): the radio restarts its USB
+    /// connection, and CAT works again when this returns.
     ///
     /// # Errors
     ///
-    /// Returns an error if entering programming mode, reading or writing the
-    /// setting page, verifying the write, exiting, or reconnecting fails.
+    /// Returns the [errors of a session](super::programming#errors-of-a-session).
     pub async fn set_analog_scan_resume_via_mcp(
         &mut self,
         method: ScanResumeMethod,
@@ -53,24 +39,15 @@ impl<T: Transport> Radio<T> {
         .await
     }
 
-    /// Set the digital scan-resume method through Menu 131's MCP cell.
+    /// Sets when a scan of DV and DR channels goes on after a signal (Menu 131).
     ///
-    /// This changes `radio.ScanResumeDigital` at exact MCP offset `0x100D`.
-    /// It is intentionally separate from
-    /// [`set_analog_scan_resume_via_mcp`](Self::set_analog_scan_resume_via_mcp)
-    /// because the radio stores independent values for analog and DV/DR
-    /// scanning.
-    ///
-    /// # Connection lifetime
-    ///
-    /// This enters and exits MCP programming mode. The exit path waits for
-    /// USB re-enumeration and restores a qualified CAT session before this
-    /// method returns.
+    /// Writes the setting in [programming
+    /// mode](super::programming#programming-mode): the radio restarts its USB
+    /// connection, and CAT works again when this returns.
     ///
     /// # Errors
     ///
-    /// Returns an error if entering programming mode, reading or writing the
-    /// setting page, verifying the write, exiting, or reconnecting fails.
+    /// Returns the [errors of a session](super::programming#errors-of-a-session).
     pub async fn set_digital_scan_resume_via_mcp(
         &mut self,
         method: ScanResumeMethod,
@@ -92,13 +69,11 @@ impl<T: Transport> Radio<T> {
         .await
     }
 
-    /// Get the step size for a band (SF read).
-    ///
-    /// Firmware-verified: SF = Step Size. `SF band\r` returns `SF band,step`.
+    /// Returns the tuning step of a band (`SF`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_step_size(&mut self, band: Band) -> Result<StepSize, Error> {
         tracing::debug!(?band, "reading step size");
         let response = self.execute(Command::GetStepSize { band }).await?;
@@ -114,17 +89,15 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Set the step size for a band (SF write).
+    /// Sets the tuning step of a band (`SF`). The transmit step stays as it is.
     ///
-    /// On K01 `1.03.AZM` over USB, changing Band B's receive step at
-    /// 145.240 MHz to 5, 10 or 20 kHz stored 0, 4 or 7 respectively at
-    /// image offset `0x730`. At 180.750 MHz, 25 and 50 kHz stored 8
-    /// and 10 at `0x734`. The transmit step stayed at 5 and 50 kHz
-    /// respectively. Restore the original step to preserve those bytes.
+    /// This also changes a setting that the radio keeps. On a TH-D75A with firmware
+    /// `1.03.AZM` over USB, Band B stored the number of the [`StepSize`] in byte
+    /// `0x730` of the memory at 145.240 MHz, and in byte `0x734` at 180.750 MHz.
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn set_step_size(&mut self, band: Band, step: StepSize) -> Result<(), Error> {
         tracing::info!(?band, ?step, "setting step size");
         let response = self.execute(Command::SetStepSize { band, step }).await?;
@@ -137,11 +110,11 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Get the MW/SW receive antenna selection (BS read).
+    /// Returns the antenna for MW and SW (`BS`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_antenna_input(&mut self) -> Result<AntennaInput, Error> {
         tracing::debug!("reading MW/SW antenna selection");
         let response = self.execute(Command::GetAntennaInput).await?;
@@ -154,11 +127,11 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Select the MW/SW receive antenna (BS write).
+    /// Selects the antenna for MW and SW (`BS`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn set_antenna_input(&mut self, input: AntennaInput) -> Result<(), Error> {
         tracing::info!(?input, "setting MW/SW antenna selection");
         let response = self.execute(Command::SetAntennaInput { input }).await?;

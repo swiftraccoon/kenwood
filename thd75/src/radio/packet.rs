@@ -1,8 +1,7 @@
-//! Packet/TNC control methods.
+//! The mode of the TNC, the built-in packet radio modem.
 //!
-//! The `TN` command reports both the packet operating mode and its data band.
-//! Binary KISS and MMDVM transitions use exclusive session types; ordinary
-//! CAT writes expose only the off and firmware-managed APRS modes.
+//! With `TN` the radio can also start the KISS and the MMDVM protocol. Then it
+//! no longer answers CAT commands, so these modes have their own session types.
 
 use crate::error::{Error, ProtocolError};
 use crate::protocol::{Command, Response};
@@ -12,13 +11,11 @@ use kenwood_transport::Transport;
 use super::Radio;
 
 impl<T: Transport> Radio<T> {
-    /// Get the TNC mode (TN bare read).
-    ///
-    /// Bare `TN\r` returns `TN mode,data_band` as named fields.
+    /// Returns the mode of the TNC and its data band (`TN`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_tnc_mode(&mut self) -> Result<TncState, Error> {
         tracing::debug!("reading TNC mode");
         let response = self.execute(Command::GetTncMode).await?;
@@ -31,15 +28,15 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Set the CAT-selectable TNC mode (TN write).
+    /// Switches the TNC off or to the APRS mode of the radio, and selects its data
+    /// band (`TN`).
     ///
-    /// The wire form is `TN mode,data_band\r`. KISS and MMDVM are absent from
-    /// [`TncControlMode`]; their transitions use consuming session APIs.
+    /// In APRS mode the radio can transmit by itself, see
+    /// [`set_beacon_mode`](Self::set_beacon_mode).
     ///
     /// # Errors
     ///
-    /// Returns an error if the CAT command fails or its exact echo is
-    /// unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn set_tnc_mode(
         &mut self,
         control_mode: TncControlMode,

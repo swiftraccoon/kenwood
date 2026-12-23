@@ -1,30 +1,28 @@
-//! Dump all programmed channels with names.
+//! Prints the programmed memory channels from 0 to 999.
 //!
-//! Reads memory channels 0-999 via CAT protocol and prints any that have
-//! a non-zero frequency. Optionally enters MCP programming mode to read
-//! the user-assigned display names (requires USB, not Bluetooth).
+//! ```text
+//! cargo run -p kenwood-thd75 --example channel_dump -- [--names] [PORT]
+//! ```
 //!
-//! Run: `cargo run --example channel_dump`
-//!
-//! Pass `--names` to also read channel display names via MCP:
-//! `cargo run --example channel_dump -- --names /dev/cu.usbmodem1234`
-//!
-//! **Note:** Reading names enters programming mode. The USB connection
-//! resets afterward, so this should be the last operation.
+//! `--names` also prints the names of the channels. No CAT command reads them,
+//! so the radio enters programming mode: it shows `PROG MCP` and then restarts
+//! its USB connection. Without PORT the program uses the one TH-D75 that is
+//! connected over USB.
 
-// Deps visible to every kenwood-thd75 example target but unused here.
-// Acknowledged so `unused_crate_dependencies` stays silent without
-// weakening the lint.
-use aprs as _;
-use aprs_is as _;
+// `unused_crate_dependencies` wants a use of every dependency.
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -32,18 +30,20 @@ use tokio_serial as _;
 use tracing as _;
 
 use kenwood_thd75::Radio;
-use kenwood_thd75::transport::SerialTransport;
-use kenwood_thd75::types::RegularChannel;
+use kenwood_thd75::transport::{SerialEndpoint, SerialTransport};
+use kenwood_thd75::types::{PcOutputInterface, RegularChannel};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
     let read_names = args.iter().any(|a| a == "--names");
-    let port = args
-        .iter()
-        .find(|a| a.starts_with("/dev/"))
-        .cloned()
-        .unwrap_or_else(|| "/dev/cu.usbmodem1234".to_owned());
+    let port = match args.iter().find(|a| !a.starts_with('-')) {
+        Some(port) => port.clone(),
+        None => SerialEndpoint::unique(SerialTransport::discover_usb()?, PcOutputInterface::Usb)?
+            .ok_or("No TH-D75 USB port found. Connect the radio or specify a port.")?
+            .path()
+            .to_owned(),
+    };
 
     println!("Connecting to {port}...");
     let transport = SerialTransport::open(&port)?;
@@ -52,7 +52,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let info = radio.identify().await?;
     println!("Connected to: {}\n", info.model);
 
-    // Read channels via CAT (ME command).
     println!("Reading channels via CAT...\n");
     let mut populated = Vec::new();
 
@@ -80,7 +79,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("\n{} channels programmed.", populated.len());
 
-    // Optionally read display names via MCP programming mode.
     if read_names {
         println!("\nEntering programming mode to read channel names...");
         println!("(USB will reset and the library will restore CAT before returning)\n");

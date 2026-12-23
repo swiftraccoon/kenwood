@@ -1,12 +1,9 @@
-//! Session-level link resilience.
+//! Connects again after the connection to the radio was lost.
 //!
-//! Home of the reconnect backoff policy shared by the D-STAR gateway
-//! and [`RadioLinkRecovery`], the explicit wrapper that recovers a dropped
-//! link by driving
-//! [`Radio::reconnect`](crate::radio::Radio::reconnect) with backoff
-//! while broadcasting typed [`LinkEvent`]s. [`ReconnectPolicy`] validates the
-//! delay range, and [`ReconnectAttemptLimit`] makes a zero-attempt recovery run
-//! impossible to construct.
+//! [`RadioLinkRecovery`] owns a [`Radio`](crate::Radio). When a command has
+//! failed, it calls [`Radio::reconnect`](crate::Radio::reconnect) until that
+//! succeeds, with longer and longer pauses, and reports each attempt as a
+//! [`LinkEvent`].
 
 pub use policy::{ReconnectPolicy, ReconnectPolicyError};
 pub use recovery::{

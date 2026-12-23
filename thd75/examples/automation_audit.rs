@@ -1,108 +1,70 @@
-//! Exhaustive, screen-authenticated TH-D75 V1.03 menu audit.
-//!
-//! The runner derives the 217-leaf menu manifest from the reviewed V1.03 user
-//! manual, makes exact V1.03.AZM qualification its first CAT/MCP operation, and then
-//! uses only allowlisted context-aware key sequences. Before any numeric keypad
-//! route is dispatched, V1.03.AZM captures one fresh CRC-authenticated screen,
-//! requires byte equality with the qualified top-level Menu frame, and binds
-//! the complete three-digit route to that capture's generation, CRC, command
-//! count, seqlock, and a short maximum lease age. One firmware transaction
-//! samples the full framebuffer once before any route input, refuses a
-//! mismatch with an empty prefix, then synchronously emits all three zero-hold
-//! digits with no host turn. The stock radio legitimately redraws its numeric
-//! entry state after digit one, so that intended transition is not compared
-//! with the original Menu frame. A concurrent framebuffer writer can still
-//! change an already-compared word before dispatch; that residual TOCTOU is
-//! explicit. On V1.03, the proven
-//! complete-number direct-access behavior opens a numeric menu leaf without
-//! an additional confirmation key; ordinary value pages are therefore observed by
-//! entering all three digits, capturing, and sending `[MODE]` as the next and
-//! only key. Fourteen separately reviewed row-only pages are likewise
-//! entered with the stock `[A/B]`/`OK` action when direct access lands on a
-//! numbered row, validated by a read-only page-specific oracle, and left with
-//! one `[MODE]`; 16 destructive/external actions and 25 multi-record/editor pages
-//! are located but never entered.
-//! Menu 710 is the one stock-V1.03 singleton-submenu exception: `Memory` is the
-//! sole reviewed child of the exact `FM Broadcasting` / `71-` page. Activating
-//! that selected submenu can enter the FM-radio multi-record list, so its exact
-//! title, prefix, 24-pixel selected row, Back/OK controls, and one-leaf manifest
-//! relationship are the terminal locator and no activation key is sent.
-//!
-//! Every key or route receipt, raw-frame CRC, BMP, OCR observation, exact selected-row
-//! pixel band, semantic assertion, and restoration is appended to JSONL. To
-//! keep all host latency out of numeric entry, evidence for the route lease is
-//! persisted only after the guarded transaction returns; there is no host turn
-//! at all between its three firmware-dispatched digits.
-//! Before normalization or any menu audit, the runner also authenticates a
-//! missing-snapshot `GM G` status-02 refusal. Before the first audited menu it
-//! captures the top-level Menu, returns to the reviewed masked dual-band home
-//! profile, and proves a second status-02 refusal did not reopen Menu. It then
-//! dispatches harmless route 991 in one zero-hold command, proves the exact
-//! Version / V1.03.AZM page, and restores the same masked home profile.
-//! Full-frame equality remains evidence, not a verdict, because the stock home
-//! screen contains a clock and volatile status icons. Only that live canary
-//! qualifies zero-hold routing for the exhaustive audit.
-//! A read-only MCP snapshot of the exact 350 pages spanned by the 400 generated
-//! V1.03 menu-field descriptors is byte-compared before and after the audit.
-//! The before snapshot also supplies expected values for the safe-inspection
-//! pages where a persistent field exists. Every capture owned by the four
-//! explicitly recognized high-risk menu audits (516, 651, 935, and 946)
-//! represents body and selected OCR text only by SHA-256 in JSONL. That
-//! fail-safe decision follows the known audit context, so missing or duplicate
-//! title OCR cannot disable it. Other pages and records can still contain
-//! incidental callsigns, messages, or device data.
-//! The other 1,605 MCP pages and all non-MCP transient/volatile state are
-//! explicitly outside that snapshot. Menu 134 has one separately bounded
-//! exception: stock firmware refuses its page when the Pri special memory is
-//! empty. The runner fsyncs complete owner-private copies of MCP pages 0x0031
-//! and 0x00F7, validates stock WX1 as an exact 162.550 MHz FM/simplex donor
-//! with its retained special-channel flag byte `0x00`, copies only its 40-byte
-//! record and that one flag byte into Pri (data page first, validity byte last),
-//! audits only Menu 134, then restores the flag page first and data page last.
-//! Both complete pages must read back byte-identical before
-//! V1.03.AZM is requalified and the exact home oracle is proved. An already valid Pri
-//! is only compared and never written. Long-run restoration uses a reviewed
-//! V1.03 dual-band oracle: exact equality outside three volatile full-width
-//! row bands and the live RF S-meter rectangle, plus exact ordered
-//! frequency/mode OCR text anchors. Vision bounds
-//! are retained as evidence but never used for a verdict because repeated live
-//! recognition moved them while the stable framebuffer bytes were identical. The runner
-//! requalifies V1.03.AZM and applies that oracle after both MCP sessions.
-//! Treat the complete JSONL, BMP, and binary-snapshot bundle as private and
-//! keep it in an owner-private directory.
-//!
-//! Menu numbering, layout, and setting semantics remain stock-V1.03
-//! compatible. Only the authenticated key transport and framebuffer capture
-//! require the custom V1.03.AZM overlay; its `GM` and `GW` collisions are recorded
-//! as custom-only exceptions in the session evidence.
-//! A full-manifest verdict means all 217 rows were located, 162 value or
-//! information pages plus 14 reviewed read-only inspection pages were entered
-//! and validated, and 41 destructive or multi-record/editor leaves were only
-//! located. It never represents those 41 current values as audited.
+//! Opens the menus of a radio with the firmware `1.03.AZM` one after the other
+//! by pressing its keys, photographs each screen, and checks that it shows what
+//! this menu should show. macOS only.
 //!
 //! ```text
 //! cargo run -p kenwood-thd75 --release --example automation_audit -- \
-//!   --port /dev/cu.usbmodem1234 --output-dir /private/path/new-audit-directory
-//! cargo run -p kenwood-thd75 --release --example automation_audit -- \
-//!   --device TH-D75 --output-dir /private/path/new-audit-directory
-//! cargo run -p kenwood-thd75 --release --example automation_audit -- \
-//!   --port /dev/cu.usbmodem1234 --output-dir /private/path/smoke --menu 991
+//!   [--port PORT | --device NAME] --output-dir DIR \
+//!   [--menu NUMBER | --start NUMBER --limit COUNT]
 //! ```
+//!
+//! Without `--port` it uses Bluetooth and the paired radio `TH-D75`. DIR is an
+//! absolute path to a directory that does not exist yet. `--menu 991` makes a
+//! short first test.
+//!
+//! # What it does to the radio
+//!
+//! | Menus | Handling |
+//! | --- | --- |
+//! | 162 with one value or with information | opened and checked |
+//! | 14 with a text or a list, such as 500 and 911 | opened and checked |
+//! | 16 that act, such as 830 (format) and 999 (reset) | found in the list, not opened |
+//! | 25 with an editor, such as 163 and 594 | found in the list, not opened |
+//!
+//! The program changes no setting, but the values behind the last 41 menus
+//! remain unchecked.
+//!
+//! Menu 134 opens only if the memory "Pri" holds a channel. If it is empty, the
+//! program copies the weather channel WX1 into it for the time of this test. It
+//! first saves both pages of the memory in DIR as
+//! `menu-134-pri-pages-before.bin`, and then writes them back. Priority Scan
+//! must be off.
+//!
+//! # What it compares
+//!
+//! - Before and after the run it reads the 350 pages of the memory that hold
+//!   the 400 menu settings of this library. They must be the same. It does not
+//!   look at the other 1,605 pages.
+//! - The home screen must be the same at the end, apart from the clock, the
+//!   status icons and the S-meter.
+//!
+//! # What it writes
+//!
+//! DIR gets a picture of every screen, the pages of the memory, and a JSON
+//! Lines file with every key, picture and recognized text. `FULL_PASS` means
+//! that all 217 menus passed, `SCOPED_PASS` that the chosen ones did.
+//!
+//! DIR is private: it holds callsigns, positions, messages and device names.
+//! For Menus 516, 651, 934, 935 and 946 the JSON Lines file has only the
+//! SHA-256 of the text, but the pictures show it.
 
-// Keep every workspace example dependency represented under the workspace's
-// strict unused-dependency lint.
-use aprs as _;
-use aprs_is as _;
+// `unused_crate_dependencies` wants a use of every dependency.
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+#[cfg(not(target_os = "macos"))]
+use durable_file as _;
+use kenwood_card as _;
 #[cfg(not(target_os = "macos"))]
 use kenwood_schema as _;
 #[cfg(not(target_os = "macos"))]
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use thiserror as _;
 use tokio_serial as _;
@@ -112,14 +74,13 @@ use tracing as _;
 mod macos {
     use std::collections::BTreeSet;
     use std::error::Error as StdError;
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::{self, File};
     use std::io::{self, BufWriter, Write};
-    #[cfg(unix)]
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use kenwood_schema::DecodedFieldValue;
+    use durable_file::Access;
+    use kenwood_schema::{CTCSS_DECIHERTZ, DecodedFieldValue};
     use kenwood_thd75::Radio;
     use kenwood_thd75::memory::{
         MCP_D75_MENU_FIELDS, MCP_D75_SCHEMA_FIRMWARE, MCP_D75_SCHEMA_MODEL, MCP_D75_SCHEMA_VERSION,
@@ -249,16 +210,8 @@ mod macos {
         0xc671_78f2,
     ];
 
-    const CTCSS_FREQUENCIES: [&str; 50] = [
-        "67.0", "69.3", "71.9", "74.4", "77.0", "79.7", "82.5", "85.4", "88.5", "91.5", "94.8",
-        "97.4", "100.0", "103.5", "107.2", "110.9", "114.8", "118.8", "123.0", "127.3", "131.8",
-        "136.5", "141.3", "146.2", "151.4", "156.7", "159.8", "162.2", "165.5", "167.9", "171.3",
-        "173.8", "177.3", "179.9", "183.5", "186.2", "189.9", "192.8", "196.6", "199.5", "203.5",
-        "206.5", "210.7", "218.1", "225.7", "229.1", "233.6", "241.8", "250.3", "254.1",
-    ];
-    // Exact stock V1.03 Menu 501 display strings. The manual's abridged table
-    // omits Fire Truck, RACES, and ARRL; all 68 are present in the stock
-    // firmware's fixed-width icon-name table.
+    // Names in Menu 501 as the screen shows them. The table in the user manual
+    // leaves out Fire Truck, RACES and ARRL.
     const APRS_ICON_NAMES: [&str; 68] = [
         "Person",
         "Bicycle",
@@ -347,10 +300,9 @@ mod macos {
         "EMERGENCY!",
     ];
 
-    // V: ordinary value page. G: guarded/high-impact value page. I:
-    // information page. R: row-only editor/list/action page. This partition
-    // was reviewed against the V1.03 manual; its tests require exact coverage
-    // of all 217 menu leaves with no overlap.
+    // Together, `VALUE_NUMBERS`, `GUARDED_NUMBERS` (a value with a large effect),
+    // `INFORMATION_NUMBERS` and `ROW_ONLY_NUMBERS` (editors, lists and actions)
+    // name each of the 217 menus once.
     const VALUE_NUMBERS: &str = "101 103 104 105 111 112 120 121 122 130 131 132 133 135 140 141 142 151 152 160 161 170 171 181 202 302 311 402 404 406 412 413 414 501 505 506 507 508 530 531 532 533 534 535 540 541 542 550 551 563 570 571 573 574 575 593 611 615 616 617 618 620 621 640 641 642 643 644 645 701 900 901 902 904 905 906 907 910 912 913 914 915 916 917 918 919 91A 920 940 941 942 943 944 945 970 971 972 973 974";
     const GUARDED_NUMBERS: &str = "102 110 134 136 143 150 153 162 180 301 400 403 405 410 502 509 510 511 512 513 514 515 520 521 522 523 561 580 581 582 584 586 587 590 591 592 612 613 614 619 630 631 632 650 700 921 923 930 936 960 961 962 963 980 981 982 983 984 985 990";
     const INFORMATION_NUMBERS: &str = "840 922 991";
@@ -360,10 +312,7 @@ mod macos {
         "411 800 801 802 803 810 811 812 813 820 830 931 932 933 934 999";
     const MULTI_RECORD_EDITOR_NUMBERS: &str = "163 164 200 201 203 204 210 220 230 300 310 312 560 564 583 594 595 600 610 652 653 654 710 903 946";
     const SPECIALIZED_PAYLOAD_NUMBERS: &str = "181 406 509 530 551 591 631 840 912 913 922";
-    // These stock V1.03 scalar editors render one centered current value and
-    // no blue selection band. Their read-only evidence is the exact page
-    // title, one typed value locus in the body, the Back control, and the
-    // subsequent MODE transition to the exact numbered row.
+    // These pages show one value in the middle and no selection bar.
     const CENTERED_SCALAR_NUMBERS: &str =
         "120 121 122 132 133 140 170 413 414 523 531 532 533 534 535 550 581 593 615 621 901 91A";
     const FILTER_TYPE_ROWS: [&str; 7] = [
@@ -473,9 +422,8 @@ mod macos {
         "My Position 5",
         "GPS",
     ];
-    // Exact stock V1.03 active-row rendering. The manual inserts a space
-    // before the status-text number and describes packet-path values without
-    // their on-screen `Type:` prefix; the read-only pages do neither.
+    // Rows as the screen shows them. The user manual has a space before the
+    // number and leaves out `Type:`.
     const STATUS_TEXT_ROWS: [&str; 5] = [
         "Status Text1",
         "Status Text2",
@@ -727,12 +675,8 @@ mod macos {
     impl Journal {
         fn create(output_dir: &Path, evidence_scope: EvidenceScope) -> AuditResult<Self> {
             let path = output_dir.join("audit.jsonl");
-            let mut options = OpenOptions::new();
-            let configured = options.write(true).create_new(true);
-            #[cfg(unix)]
-            let configured = configured.mode(0o600);
             Ok(Self {
-                writer: BufWriter::new(configured.open(path)?),
+                writer: BufWriter::new(durable_file::create_empty(path, Access::Private)?),
                 record_index: 0,
                 capture_index: 0,
                 evidence_scope,
@@ -1353,15 +1297,7 @@ mod macos {
         let pages = [(MENU_134_FLAG_PAGE, *flag), (MENU_134_DATA_PAGE, *data)];
         let raw = serialize_configuration_snapshot(&pages);
         let artifact = "menu-134-pri-pages-before.bin";
-        let artifact_path = output_dir.join(artifact);
-        let mut options = OpenOptions::new();
-        let configured = options.write(true).create_new(true);
-        #[cfg(unix)]
-        let configured = configured.mode(0o600);
-        let mut artifact_file = configured.open(&artifact_path)?;
-        artifact_file.write_all(&raw)?;
-        artifact_file.sync_all()?;
-        File::open(output_dir)?.sync_all()?;
+        durable_file::create_new(output_dir.join(artifact), &raw, Access::Private)?;
 
         journal.append(json!({
             "type": "menu-134-pri-prerequisite-snapshot",
@@ -2725,9 +2661,7 @@ mod macos {
             },
         };
 
-        // These cleanup checks are deliberately attempted even when a menu
-        // entry fails. A primary navigation/validation error must never hide
-        // whether the declared MCP configuration scope changed.
+        // Runs also after a failed menu, so that a change of the memory is reported.
         let after_result = async {
             prepare_transport_for_mcp(
                 radio,
@@ -2755,8 +2689,7 @@ mod macos {
             }
         };
 
-        // The MCP session invalidates automation qualification. Requalify one
-        // final time and independently prove rendered-state restoration.
+        // Programming mode ended the automation session.
         let final_home_result = async {
             let qualification_started = Instant::now();
             let mut session = radio.qualify_automation().await?;
@@ -2961,9 +2894,8 @@ mod macos {
             "expected_probe_behavior_if-incorrectly-dispatched": "reopen-top-level-Menu",
         }))?;
 
-        // Refresh the firmware lease after all canary OCR/evidence work. OCR,
-        // artifact output, and journal I/O all occurred against `menu_gate`;
-        // none occurs between this raw capture and the guarded transaction.
+        // The radio accepts the numeric route only for a short time after this
+        // picture, so text recognition and file output come before it.
         let frozen_menu = session.capture_screen().await?;
         if frozen_menu.frame() != &menu_gate.frame
             || frozen_menu.metadata().crc32() != menu_gate.crc32
@@ -3165,8 +3097,8 @@ mod macos {
                 "event_mask": "00",
             },
         }))?;
-        // Refresh only after all OCR and journal work so no filesystem I/O
-        // consumes the short guarded-route lease.
+        // The radio accepts the numeric route only for a short time after this
+        // picture, so text recognition and file output come before it.
         let frozen_menu = session.capture_screen().await?;
         if frozen_menu.frame() != &menu_gate.frame
             || frozen_menu.metadata().crc32() != menu_gate.crc32
@@ -3521,16 +3453,10 @@ mod macos {
         Ok(())
     }
 
-    /// Dispatch one complete decimal menu number under one fresh V1.03.AZM
-    /// firmware-enforced raw-frame route lease.
+    /// Opens a menu by its number.
     ///
-    /// One V1.03.AZM snapshot authenticates the start context, and one consumed
-    /// `GM RDDD,SS` transaction conditionally dispatches all three zero-hold
-    /// taps in one synchronous handler invocation after exactly one guard and
-    /// before any host turn. The exclusive host issues commands sequentially;
-    /// no capture, metadata read,
-    /// OCR, BMP write, journal write, or host transport turn occurs between
-    /// digits.
+    /// One command carries all three digits. The radio types them only if its
+    /// screen still equals the picture that was taken before.
     async fn dispatch_complete_menu_number(
         session: &mut AutomationSession<'_, EitherTransport>,
         output_dir: &Path,
@@ -3734,14 +3660,9 @@ mod macos {
         if !title_match || payload.is_some() {
             return Ok((payload, payload_source, false));
         }
-        // Some stock V1.03 editors render their current value as a centered
-        // scalar with no selection band; others render a selected list as
-        // thin outlines that are not a complete row band. The same current
-        // value is also rendered in the subordinate lane of the exact 40-pixel
-        // numbered row. Fuse the two authenticated screens only after the
-        // first proves the exact page title and the second proves the exact
-        // locator and label. The lower lane must still contain one complete
-        // reviewed typed value identity with no conflicting physical locus.
+        // Some editors show the value in the middle without a selection bar, others
+        // show a frame that is no complete bar. Such a page is checked together with
+        // its numbered row: the page has the title, the row has label and value.
         let row = prove_numbered_row_after_value(
             session,
             output_dir,
@@ -3956,11 +3877,8 @@ mod macos {
             "result": "pass",
         }))?;
 
-        // Validate the retained screen only after MODE has returned to the
-        // exact numbered row. A title/OCR/MCP-oracle failure is diagnostic,
-        // not a reason to strand the radio on an information page. Several
-        // reviewed pages contain a blinking input cursor or live clock, so
-        // one stable double-copy V1.03.AZM framebuffer remains the evidence unit.
+        // Checked after MODE has led back to the numbered row, so that a wrong title
+        // does not leave the radio on the information page.
         if !screen_matches_label(&screen, expected_title) {
             return Err(io::Error::other(format!(
                 "menu {} safe inspection did not show the exact reviewed title {expected_title:?}",
@@ -4655,10 +4573,8 @@ mod macos {
         let mut key = FrontPanelKey::Mode;
         let mut purpose = "restore-menu-back";
         for step in 1..=6 {
-            // Value pages have already backed out to an exact numbered row;
-            // row-only cases are also on an exact numbered row except Menu
-            // 710, which stops at its exact singleton-submenu locator. Every
-            // restore step is therefore a reviewed menu-back operation.
+            // The page itself is left by now, so every key here goes one menu level
+            // up.
             let _back_receipt = tap(session, journal, key, purpose).await?;
             tokio::time::sleep(SETTLE_DELAY).await;
             let screen = capture_screen(
@@ -5247,8 +5163,8 @@ mod macos {
         }
     }
 
-    /// Capture and validate the one raw V1.03.AZM snapshot consumed by a complete
-    /// numeric route, without performing OCR, file output, or journal I/O.
+    /// Takes the picture for a numeric route, without text recognition or file
+    /// output.
     async fn capture_numeric_route_snapshot(
         session: &mut AutomationSession<'_, EitherTransport>,
         qualified_menu: &CapturedScreen,
@@ -5268,8 +5184,8 @@ mod macos {
         Ok((snapshot, capture_started_unix_ms, capture_round_trip))
     }
 
-    /// Persist numeric proof material only after the guarded transaction
-    /// returns, keeping OCR and filesystem latency out of the prefix path.
+    /// Writes the records of a numeric route after the command has returned, so
+    /// that they do not delay it.
     #[expect(
         clippy::too_many_lines,
         reason = "one guarded route produces a deliberately verbose, ordered hardware evidence bundle covering its gate, aggregate receipt, and six possible input events"
@@ -5295,7 +5211,7 @@ mod macos {
         let file_name = journal.next_capture_name(&suffix);
         fs::write(
             output_dir.join(&file_name),
-            evidence.snapshot.frame().to_stock_bmp(),
+            evidence.snapshot.frame().to_capture().to_bmp(),
         )?;
         journal.append(json!({
             "type": "screen-capture",
@@ -5454,7 +5370,7 @@ mod macos {
             journal_screen_text(menu_number, &selected, &observations)?;
         let file_name = journal.next_capture_name(suffix);
         let path = output_dir.join(&file_name);
-        fs::write(&path, snapshot.frame().to_stock_bmp())?;
+        fs::write(&path, snapshot.frame().to_capture().to_bmp())?;
         let crc32 = snapshot.metadata().crc32();
         journal.append(json!({
             "type": "screen-capture",
@@ -5523,13 +5439,8 @@ mod macos {
         selected: &[String],
         observations: &[TextObservation],
     ) -> AuditResult<(Value, Vec<Value>, bool)> {
-        // The caller already knows which reviewed menu entry owns this
-        // capture. Redaction must therefore follow that authenticated audit
-        // context, not an OCR title heuristic: duplicate, missing, or damaged
-        // title recognition must never make a private capture fall back to
-        // plaintext JSONL. This may conservatively redact harmless gate/row
-        // captures made while auditing the same entry; the internal OCR and
-        // framebuffer evidence remain unchanged for validation.
+        // The number of the menu decides, not the recognized title. A misread title
+        // must not put private text into the record.
         let redact_private_value = menu_number.is_some_and(|number| {
             direct_access_route(number).map_or(true, requires_menu_redaction)
         });
@@ -5705,10 +5616,7 @@ mod macos {
         if !path.is_absolute() {
             return Err(invalid_input("--output-dir must be absolute"));
         }
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        let builder = builder.mode(0o700);
-        builder.create(path)?;
+        durable_file::create_directory(path, Access::Private)?;
         Ok(())
     }
 
@@ -5986,14 +5894,7 @@ mod macos {
         let raw = serialize_configuration_snapshot(&pages);
         let sha256 = sha256_bytes(&raw)?;
         let artifact = format!("mcp-{phase}-pages.bin");
-        let artifact_path = output_dir.join(&artifact);
-        let mut options = OpenOptions::new();
-        let configured = options.write(true).create_new(true);
-        #[cfg(unix)]
-        let configured = configured.mode(0o600);
-        let mut artifact_file = configured.open(&artifact_path)?;
-        artifact_file.write_all(&raw)?;
-        artifact_file.sync_all()?;
+        durable_file::create_new(output_dir.join(&artifact), &raw, Access::Private)?;
         let snapshot = ConfigurationSnapshot {
             pages,
             sha256,
@@ -6482,8 +6383,7 @@ mod macos {
 
     fn safe_inspection_title(entry: &MenuEntry) -> &str {
         match entry.number.as_str() {
-            // The numbered row is labeled "Object", while its reviewed
-            // read-only stock V1.03 page has the expanded title below.
+            // The row says "Object", the page has a longer title.
             "516" => "APRS Object",
             "935" => "Bluetooth Device Information",
             "950" => "Date & Time",
@@ -7122,9 +7022,7 @@ mod macos {
 
     fn bluetooth_device_class_format(text: &str) -> Option<&'static str> {
         if canonical_text(text) == "phone" {
-            // Exact stock V1.03 Menu 935 rendering on retained TH-D75A
-            // hardware. The page exposes the major class label, not the
-            // underlying 24-bit Bluetooth Class-of-Device integer.
+            // The page shows a name for the class, not its 24-bit number.
             return Some("stock-v1.03-major-class-label-phone");
         }
         let trimmed = text
@@ -7452,10 +7350,7 @@ mod macos {
                                     &right.bounds(),
                                 ))
                     })
-                    // Stock V1.03 uses a 40-pixel highlighted row for entries that
-                    // render their current value on a subordinate second line.
-                    // That payload is evidence about the selected row, not a
-                    // second competing label.
+                    // A row of 40 pixels has the value on a second line below the label.
                     || (center_px >= lower_value_locus_px && center_px >= label_center_px + 4.0)
             })
     }
@@ -7514,8 +7409,7 @@ mod macos {
                 continue;
             }
             if matched.replace((left, right)).is_some() {
-                // More than one textual decomposition is ambiguous even if
-                // every candidate happens to occupy the same highlighted row.
+                // Two ways to split the text are ambiguous, also in the same row.
                 return None;
             }
         }
@@ -7542,11 +7436,8 @@ mod macos {
         observed == accepted
             || (complete_expected == "usb audio out. lvl."
                 && matches!((observed, accepted), ("lvl.", "lvi.") | ("lvi.", "lvl.")))
-            // In the retained stock-V1.03 Menu 701 row Vision merged the
-            // subordinate value `3` into the left title fragment. This exact
-            // form is accepted only as a co-located alternative after the
-            // independent `Auto Mute RET.` + `Time` pair reconstructs the
-            // complete reviewed label.
+            // In Menu 701 the text recognition joins the value 3 with the left part
+            // of the label.
             || (complete_expected == "auto mute ret. time"
                 && accepted == "auto mute ret."
                 && observed == "auto mute ret-3")
@@ -7566,25 +7457,18 @@ mod macos {
             return true;
         }
         if menu_number == Some("999") && expected == "reset" && observed == "řeset" {
-            // Exact overlapping stock V1.03 Vision output retained from the
-            // destructive Reset row. Keep the diacritic correction scoped to
-            // Menu 999; the selected-row oracle still requires every accepted
-            // recognition to occupy one physical locus.
+            // A second reading of the row of Menu 999.
             return true;
         }
         if menu_number == Some("631") && expected == "$gpvtg" && observed == "sgpytg" {
-            // Exact overlapping Vision output retained from the selected
-            // stock V1.03 Menu 631 `$GPVTG` row. The independent exact label,
-            // selected-row geometry, and framebuffer checkbox pixels remain
-            // required; `unique_physical_text_locus` rejects a second locus.
+            // A second reading of the row `$GPVTG` in Menu 631.
             return true;
         }
         if retained_ui_label_alias(&observed, expected) {
             return true;
         }
         if expected == "rx" && observed == "ry" {
-            // Exact live V1.03 Vision output for the two-pixel-wide final X in
-            // Menu 181. Row geometry and checkbox pixels remain independent.
+            // In Menu 181 the last X is two pixels wide.
             return true;
         }
         if matches!(
@@ -7601,10 +7485,7 @@ mod macos {
                 | ("digipeat(mycall)", "digipeat (mycali)")
                 | ("uicheck", "ulcheck" | "u check")
         ) {
-            // Exact retained V1.03 Vision forms. Keep these label-specific;
-            // `unique_physical_text_locus` still requires every accepted
-            // alternative to occupy one locus, while unrelated overlapping
-            // text continues to fail closed.
+            // Other readings of these labels. All must be in the same place.
             return true;
         }
         let mut characters = observed.chars();
@@ -7679,11 +7560,9 @@ mod macos {
         expected: &str,
         exact: &TextObservation,
     ) -> bool {
-        // The retained stock V1.03 Menu 513 frame contains Vision's complete
-        // `Prop. Pathing` observation plus its two source fragments. The
-        // unusually tall left-fragment bounds overlap only 63% of the complete
-        // locus, so the normal 70% duplicate-locus gate rejects it. Admit only
-        // this exact title, exact ordered fragments, and no other title text.
+        // For Menu 513 the text recognition returns the label and also its two parts.
+        // The left part overlaps the label by only 63 %, less than the 70 % that
+        // mark a repeated reading.
         if expected != "prop. pathing" {
             return false;
         }
@@ -7759,10 +7638,7 @@ mod macos {
     fn canonical_title_fragment(text: &str, expected: &str) -> String {
         let canonical = canonical_text(text);
         if expected == "apo: auto power off" && canonical == "apo=" {
-            // Exact retained stock V1.03 Menu 921 title fragment. Vision reads
-            // the tiny colon after `APO` as `=` while independently reading
-            // the remaining `Auto Power Off` fragment exactly. Keep this
-            // correction scoped to that one complete expected title.
+            // In Menu 921 the text recognition reads the colon after `APO` as `=`.
             "apo:".to_owned()
         } else {
             canonical
@@ -7945,10 +7821,8 @@ mod macos {
             &stable_anchors,
         )
             && ordered_home_anchor_texts_match(&baseline_frequency_anchors, &frequency_anchors)
-            // Exact masked pixels remain the authoritative stable-mode proof.
-            // Vision must independently recognize a reviewed analog mode, but
-            // an intermittent duplicate/icon OCR observation is not permitted
-            // to override byte-identical stable framebuffer pixels.
+            // The pixels decide. The text recognition only has to find a known
+            // analog mode; a second reading of it does no harm.
             && home_anchors_have_known_analog_mode(&stable_anchors);
         let baseline_bytes = baseline.frame.rgb565_le();
         let candidate_bytes = screen.frame.rgb565_le();
@@ -8456,9 +8330,7 @@ mod macos {
     fn entry_value_identity(entry: &MenuEntry, observed: &str) -> Option<String> {
         if matches!(entry.number.as_str(), "618" | "640") && canonical_value_text(observed) == "aii"
         {
-            // Exact stock V1.03 Vision output for the selected `All` value on
-            // these two pages. Keep the confusable page-scoped: `AII` remains
-            // invalid for every other documented value domain.
+            // On these two pages the text recognition reads `All` as `AII`.
             return value_domain(entry)?.identity("All");
         }
         if entry.number == "960"
@@ -8467,9 +8339,7 @@ mod macos {
                 "mkey lock" | "akey lock"
             )
         {
-            // Exact overlapping stock V1.03 Vision forms for the selected
-            // `Key Lock` value. Keep the merged checkbox-glyph correction
-            // scoped to Menu 960's typed value domain.
+            // On this page the text recognition joins the check box with the text.
             return value_domain(entry)?.identity("Key Lock");
         }
         if entry.number == "973"
@@ -8478,10 +8348,8 @@ mod macos {
                 "dd \"mm. mmi" | "dd °mm. mm'"
             )
         {
-            // Exact Vision alternatives retained from stock V1.03 Menu 973.
-            // Either can identify `dd°mm.mm'`; when both are present, the
-            // payload validator still requires one physical locus. Keep the
-            // quote/degree and final-i correction page-scoped.
+            // On this page the text recognition confuses the quote, the degree sign
+            // and the last letter.
             return value_domain(entry)?.identity("dd°mm.mm'");
         }
         value_domain(entry)?.identity(observed)
@@ -8526,8 +8394,7 @@ mod macos {
                     )
                     .collect(),
             ),
-            // Stock V1.03 renders the selected duration as separate `8` and
-            // `min` OCR loci inside one authenticated selection band.
+            // The text recognition returns the number and `min` separately.
             "404" => ValueDomain::DiscreteWithSuffix {
                 choices: canonical_choices(&["Off", "1", "2", "4", "8", "Auto"]),
                 suffixes: &["min"],
@@ -8548,9 +8415,9 @@ mod macos {
             "535" => integer_domain(5, 180, None, None, &["sec"]),
             "581" => integer_domain(1, 250, None, None, &["sec"]),
             "593" => ValueDomain::DiscreteWithSuffix {
-                choices: CTCSS_FREQUENCIES
+                choices: CTCSS_DECIHERTZ
                     .iter()
-                    .map(|value| (*value).to_owned())
+                    .map(|tone| format!("{}.{}", tone / 10, tone % 10))
                     .collect(),
                 suffixes: &["hz"],
             },
@@ -9092,9 +8959,8 @@ mod macos {
             "912" => eq_payload(screen, &["0.4", "0.8", "1.6", "3.2"], -9..=3),
             "913" => eq_payload(screen, &["0.4", "0.8", "1.6", "3.2", "6.4"], -9..=9),
             "922" => battery_level_payload(screen),
-            // Menus 551/631 are handled asynchronously above because their
-            // seventh rows require one safe viewport scroll. Unknown pages
-            // fail closed here.
+            // Menus 551 and 631 need a scroll to their seventh row and are
+            // handled above.
             _ => None,
         }
     }
@@ -9563,9 +9429,8 @@ mod macos {
                 pending_space = false;
             }
             match character {
-                // Vision occasionally returns visually identical Cyrillic
-                // glyphs for this English-only stock UI. Canonicalize only the
-                // confusables observed in retained hardware frames.
+                // The text recognition sometimes returns Cyrillic letters that look
+                // like Latin ones.
                 'А' | 'а' => canonical.push('a'),
                 'В' | 'в' => canonical.push('b'),
                 'К' | 'к' => canonical.push('k'),
@@ -9577,8 +9442,7 @@ mod macos {
                 'Т' | 'т' => canonical.push('t'),
                 'Е' | 'е' => canonical.push('e'),
                 'Х' | 'х' => canonical.push('x'),
-                // Vision's Latin recognizer emitted a dotless i for the exact
-                // stock English title "Gain" in the retained Menu 151 frame.
+                // It returned a dotless i in the title "Gain" of Menu 151.
                 'І' | 'і' | 'ı' => canonical.push('i'),
                 'Л' | 'л' => canonical.push('l'),
                 _ => canonical.extend(character.to_lowercase()),
@@ -9671,7 +9535,7 @@ mod macos {
     #[cfg(test)]
     mod tests {
         use super::{
-            APRS_ICON_NAMES, AuditClass, CTCSS_FREQUENCIES, ConfigurationSnapshot, CoverageScope,
+            APRS_ICON_NAMES, AuditClass, ConfigurationSnapshot, CoverageScope,
             DESTRUCTIVE_ACTION_NUMBERS, EXPECTED_CONFIGURATION_SNAPSHOT_FIELD_COUNT,
             EXPECTED_CONFIGURATION_SNAPSHOT_PAGE_COUNT, EXPECTED_MCP_TOTAL_PAGE_COUNT,
             EXPECTED_MENU_COUNT, EXPECTED_SAFE_INSPECTION_COUNT, Endpoint,
@@ -9717,7 +9581,7 @@ mod macos {
         use kenwood_thd75::screen::vision::{NormalizedBounds, TextObservation};
         use kenwood_thd75::screen::{SCREEN_BYTES, SCREEN_WIDTH, ScreenFrame};
         use kenwood_thd75::types::{
-            ChannelMode, Frequency, RadioModel, ShiftDirection, StoredChannel,
+            ChannelMode, CtcssCode, Frequency, RadioModel, ShiftDirection, StoredChannel,
         };
         use kenwood_transport::MockTransport;
 
@@ -10066,10 +9930,11 @@ mod macos {
         }
 
         fn check_numeric_domain_group_two(entries: &[super::MenuEntry]) -> TestResult {
-            for frequency in CTCSS_FREQUENCIES {
-                assert_domain_value(entries, "593", &format!("{frequency} Hz"), true)?;
+            for index in 0..=CtcssCode::MAX {
+                let tone = CtcssCode::new(index)?;
+                assert_domain_value(entries, "593", &tone.to_string(), true)?;
             }
-            for value in ["66.9 Hz", "67.1 Hz", "254.2 Hz"] {
+            for value in ["66.9 Hz", "67.1 Hz", "100 Hz", "254.2 Hz", "1750 Hz"] {
                 assert_domain_value(entries, "593", value, false)?;
             }
             for (value, valid) in [
@@ -10428,8 +10293,7 @@ mod macos {
         ) -> Result<super::CapturedScreen, Box<dyn std::error::Error + Send + Sync>> {
             let mut observations = vec![
                 TextObservation::new("Menu", 1.0, NormalizedBounds::new(0.0, 0.02, 0.16, 0.10)?)?,
-                // Vision may return an overlapping alternate recognition for
-                // the same rendered title. It is not a second screen label.
+                // A second reading of the same title.
                 TextObservation::new(
                     "tenu",
                     1.0,
@@ -10443,8 +10307,7 @@ mod macos {
                     NormalizedBounds::new(0.31, 0.79, 0.35, 0.10)?,
                 )?,
                 TextObservation::new("OK", 1.0, NormalizedBounds::new(0.78, 0.91, 0.09, 0.078)?)?,
-                // Vision may likewise return two overlapping readings of the
-                // same physical soft-key control.
+                // A second reading of the same key label.
                 TextObservation::new(
                     "Ok",
                     1.0,
@@ -10799,17 +10662,17 @@ mod macos {
             assert_eq!(parse_frequency_khz("470.00000 MHz"), Some(470_000));
             assert_eq!(parse_frequency_khz("36.000"), None);
             assert!(looks_like_bluetooth_address("00:1A:2B:3C:4D:5E"));
-            assert!(!looks_like_bluetooth_address("42:F3:BO:AE:1C:95"));
+            assert!(!looks_like_bluetooth_address("02:A1:BO:C3:D4:E5"));
             assert_eq!(
-                normalized_menu_935_bluetooth_address("42:f3:BO:ae:1c:95").as_deref(),
-                Some("42:F3:B0:AE:1C:95")
+                normalized_menu_935_bluetooth_address("02:a1:BO:c3:d4:e5").as_deref(),
+                Some("02:A1:B0:C3:D4:E5")
             );
             assert_eq!(
-                normalized_menu_935_bluetooth_address("42:F3:BO:AE:1C:9O"),
+                normalized_menu_935_bluetooth_address("02:A1:BO:C3:D4:5O"),
                 None
             );
             assert_eq!(
-                normalized_menu_935_bluetooth_address("42:F3:Bo:AE:1C:95"),
+                normalized_menu_935_bluetooth_address("02:A1:Bo:C3:D4:E5"),
                 None
             );
             assert!(!looks_like_bluetooth_address("00:1A:2B:3C:4D"));
@@ -10918,12 +10781,12 @@ mod macos {
         -> TestResult {
             let frame = ScreenFrame::from_rgb565_le(vec![0_u8; SCREEN_BYTES])?;
             let exact = TextObservation::new(
-                "42:F3:B0:AE:1C:95",
+                "02:A1:B0:C3:D4:E5",
                 1.0,
                 NormalizedBounds::new(0.108_333_34, 0.522_222_2, 0.858_333_35, 0.122_222_22)?,
             )?;
             let one_o = TextObservation::new(
-                "42:F3:BO:AE:1C:95",
+                "02:A1:BO:C3:D4:E5",
                 1.0,
                 NormalizedBounds::new(0.116_666_67, 0.527_777_8, 0.858_333_35, 0.105_555_56)?,
             )?;
@@ -10945,7 +10808,7 @@ mod macos {
             };
             assert_eq!(
                 menu_935_bluetooth_address_identity(&screen)?,
-                "42:F3:B0:AE:1C:95"
+                "02:A1:B0:C3:D4:E5"
             );
             assert_eq!(
                 menu_935_bluetooth_class_identity(&screen)?,
@@ -10955,10 +10818,10 @@ mod macos {
             drop(screen.observations.remove(0));
             assert_eq!(
                 menu_935_bluetooth_address_identity(&screen)?,
-                "42:F3:B0:AE:1C:95"
+                "02:A1:B0:C3:D4:E5"
             );
             screen.observations.push(TextObservation::new(
-                "42:F3:B0:AE:1C:96",
+                "02:A1:B0:C3:D4:E6",
                 1.0,
                 NormalizedBounds::new(0.0, 0.635, 0.80, 0.08)?,
             )?);

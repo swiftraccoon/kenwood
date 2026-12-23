@@ -1,10 +1,15 @@
-//! Connection diagnostics for observed CAT and MMDVM framing.
+//! Which radio is connected, how well it answers, and why it does not.
 //!
-//! [`Radio::probe_silent_link`] sends a bounded MMDVM version query after a
-//! failed CAT command. A complete reply establishes MMDVM framing on that
-//! connection. Both persistent DV Gateway operation and transient `TN 3,x`
-//! operation use that framing; the active session determines the exit path.
-//! An unanswered probe records an unresponsive connection with an unknown cause.
+//! | Question | Method |
+//! | --- | --- |
+//! | Which radio is this, and what does it run? | [`Radio::inspect_cat`] |
+//! | How many commands failed, and how long did they take? | [`Radio::link_health`] |
+//! | Does it take commands now? | [`Radio::probe_cat`] |
+//! | Why does it not answer? | [`Radio::probe_silent_link`] |
+//!
+//! The program in the radio that loads new firmware has the same USB ID as the
+//! running radio, `2166:9023`. A port alone does not show that the radio can
+//! answer.
 
 use std::time::Duration;
 
@@ -13,15 +18,18 @@ use kenwood_transport::Transport;
 
 use super::FirmwareProfile;
 use super::automation::{AutomationAbi, AutomationSession};
-use super::{BinaryProtocolProof, CatState, LinkState, McpPhase, McpWireBoundary, Radio};
+use super::{
+    BinaryProtocolProof, CAT_IDENTITY_FAST_PATH_LIMIT, CatState, LinkState, McpPhase,
+    McpWireBoundary, Radio,
+};
 use crate::types::{
     BatteryLevel, FirmwareIdentity, RadioModel, SerialInformation, TncDataBand, TncMode, TncState,
 };
 
-/// Budget for USB re-enumeration, transport reopen and strict CAT identity.
+/// Time limit for the wait, the reconnect and its check together.
 const BATTERY_RECOVERY_LIMIT: Duration = Duration::from_secs(20);
 
-/// Allow a disconnected USB endpoint to reappear before selecting its identity.
+/// How long a USB port may take to come back.
 const BATTERY_USB_SETTLE: Duration = Duration::from_secs(5);
 
 fn battery_link_lost(error: &kenwood_transport::TransportError, usb: bool) -> bool {
@@ -33,8 +41,7 @@ fn battery_link_lost(error: &kenwood_transport::TransportError, usb: bool) -> bo
         TransportError::Read(source) | TransportError::Write(source) => source,
         _ => return false,
     };
-    // Linux tty drivers may report EIO, ENXIO or ENODEV on a removed
-    // USB endpoint. These errno values apply only to Linux USB serial.
+    // EIO, ENXIO and ENODEV: Linux reports a removed USB port with one of them.
     (cfg!(target_os = "linux") && usb && matches!(source.raw_os_error(), Some(5 | 6 | 19)))
         || matches!(
             source.kind(),
@@ -46,30 +53,29 @@ fn battery_link_lost(error: &kenwood_transport::TransportError, usb: bool) -> bo
         )
 }
 
-/// Cumulative counters for one [`Radio`], retained across reconnects and
-/// exclusive sessions. Counters saturate at [`u64::MAX`].
+/// Counts the CAT commands of a [`Radio`] and the time that they took.
 ///
-/// Timing covers ordinary typed CAT exchanges from write dispatch through
-/// the final result, excluding preflight, inter-command spacing, stale-input
-/// draining and cancelled exchanges. Binary protocols and recovery probes
-/// have separate framing and do not contribute to CAT timings.
+/// The numbers go on over reconnects and sessions, and stop at [`u64::MAX`].
+/// The time of a command runs from its write to its reply or error. The pause
+/// before it does not count, and neither do commands that were dropped nor
+/// other protocols.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LinkHealth {
-    /// Completed exchanges, including negative replies and I/O errors.
+    /// Commands that ended with a reply or an error.
     pub exchanges: u64,
-    /// Completed exchanges returning an error, including timeouts.
+    /// Commands that ended with an error, also with a refusal.
     pub errors: u64,
-    /// CAT write or reply deadline expirations.
+    /// Commands whose write or reply took too long.
     pub timeouts: u64,
-    /// Duration of the last completed exchange.
+    /// How long the last command took.
     pub last_latency: Option<Duration>,
-    /// Longest completed exchange.
+    /// How long the slowest command took.
     pub max_latency: Option<Duration>,
-    /// CAT reconnects started, including MCP exit recovery and cancellations.
+    /// How often the connection was opened again, successfully or not.
     pub reconnects: u64,
-    /// Reconnects that proved identity and restored cached streaming state.
+    /// How often that succeeded and all settings were written again.
     pub restored: u64,
-    /// Notifications missed by [`Radio::monitor`] receivers due to queue overflow.
+    /// Reports of the radio that [`Radio::monitor`] lost, because too many waited.
     pub missed_notifications: u64,
 }
 
@@ -91,10 +97,7 @@ impl LinkHealth {
     }
 }
 
-/// Command policy and automation checks observed on one connection.
-///
-/// An identity read can select the CAT profile. Only a qualified automation
-/// session can report its checked runtime ABI. Neither hashes the installed image.
+/// What the firmware of a radio can do, as far as it was checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FirmwareCapabilities {
     profile: FirmwareProfile,
@@ -102,7 +105,7 @@ pub struct FirmwareCapabilities {
 }
 
 impl FirmwareCapabilities {
-    /// Select the CAT profile from an exact firmware token, without runtime checks.
+    /// Returns what the version alone tells.
     #[must_use]
     pub fn from_identity(version: &FirmwareIdentity) -> Self {
         Self {
@@ -111,14 +114,14 @@ impl FirmwareCapabilities {
         }
     }
 
-    /// Policy for bare GPS and gateway reads.
+    /// Returns what the commands `GM` and `GW` do.
     #[must_use]
     pub const fn profile(self) -> FirmwareProfile {
         self.profile
     }
 
-    /// ABI checked by qualification, including screen capture and guarded routes.
-    /// A historical report never authorizes commands on another session.
+    /// Returns the version of the automation commands, or `None` if no
+    /// [`AutomationSession`] has checked them.
     #[must_use]
     pub const fn verified_automation(self) -> Option<AutomationAbi> {
         self.automation
@@ -126,8 +129,9 @@ impl FirmwareCapabilities {
 }
 
 impl<T: Transport> AutomationSession<'_, T> {
-    /// Report the profile and ABI established at session qualification.
-    /// Check [`Self::is_valid`] separately before further input.
+    /// Returns what was found when this session was opened.
+    ///
+    /// [`is_valid`](Self::is_valid) tells whether the session still works.
     #[must_use]
     pub const fn capabilities(&self) -> FirmwareCapabilities {
         FirmwareCapabilities {
@@ -137,41 +141,41 @@ impl<T: Transport> AutomationSession<'_, T> {
     }
 }
 
-/// Successful read-only CAT inspection of one connection.
+/// What [`Radio::inspect_cat`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatInspection {
-    /// Exact model returned by `ID`.
+    /// The model (`ID`).
     pub model: RadioModel,
-    /// Firmware token returned by `FV`.
+    /// The firmware version (`FV`).
     pub firmware: FirmwareIdentity,
-    /// Serial number and model code retained for recovery.
+    /// The serial number and the model code (`AE`).
     pub identity: SerialInformation,
-    /// Bluetooth power setting, independent of pairing and service state.
+    /// Whether Bluetooth is on (`BT`).
     pub bluetooth_enabled: bool,
-    /// Whether the transport identifies Bluetooth as its control link.
-    /// False includes custom transports with an unknown interface.
+    /// Whether this connection itself uses Bluetooth, as
+    /// [`Transport::uses_bluetooth`] tells.
     pub bluetooth_control: bool,
-    /// Current packet mode and data band.
+    /// The mode of the TNC and its data band (`TN`).
     pub tnc: TncState,
 }
 
 impl CatInspection {
-    /// CAT command policy at inspection time. An automation profile still
-    /// requires [`Radio::qualify_automation`] to check the runtime ABI.
+    /// Returns what the firmware version tells. Whether the automation commands
+    /// work is checked by [`Radio::qualify_automation`].
     #[must_use]
     pub fn firmware_capabilities(&self) -> FirmwareCapabilities {
         FirmwareCapabilities::from_identity(&self.firmware)
     }
 
-    /// Whether the model and firmware match the generated MCP menu schema.
-    /// Live operations repeat the check before entering programming mode.
+    /// Returns whether this library knows the menu settings of this firmware. The
+    /// methods that read or write them check it again.
     #[must_use]
     pub fn supports_menu_schema(&self) -> bool {
         crate::memory::is_supported_mcp_d75_schema_target(self.model, &self.firmware)
     }
 
-    /// The data band when firmware-managed APRS was selected. Other TNC
-    /// modes retain a band selection but return `None` here.
+    /// Returns the data band if the TNC is in the APRS mode of the radio, and
+    /// `None` in any other mode.
     #[must_use]
     pub const fn active_aprs_band(&self) -> Option<TncDataBand> {
         match self.tnc.mode {
@@ -181,52 +185,49 @@ impl CatInspection {
     }
 }
 
-/// Read that stopped a CAT inspection. No recovery or later read was sent.
+/// The query of [`Radio::inspect_cat`] that failed. No other was sent after it.
 #[derive(Debug, thiserror::Error)]
 pub enum InspectionError {
-    /// Model identification failed.
+    /// `ID`, the model.
     #[error("ID model check failed: {0}")]
     Model(#[source] crate::Error),
-    /// Firmware identification failed.
+    /// `FV`, the firmware version.
     #[error("FV firmware check failed: {0}")]
     Firmware(#[source] crate::Error),
-    /// Serial number or model code failed validation.
+    /// `AE`, the serial number.
     #[error("AE identity check failed: {0}")]
     Identity(#[source] crate::Error),
-    /// Bluetooth state could not be read.
+    /// `BT`, the Bluetooth setting.
     #[error("BT state unavailable: {0}")]
     Bluetooth(#[source] crate::Error),
-    /// TNC state could not be read.
+    /// `TN`, the mode of the TNC.
     #[error("TN state unavailable: {0}")]
     Tnc(#[source] crate::Error),
 }
 
-/// Overall write-and-reply budget for one read-only MMDVM version probe.
+/// Time limit for the MMDVM query and its reply together.
 const MMDVM_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Why a TH-D75 link is not carrying CAT control traffic.
-///
-/// Produced by [`Radio::probe_silent_link`], which is meant to be called
-/// only after a CAT command has already failed.
+/// How the name begins that the modem of a TH-D75 gives. Firmware 1.03 sends
+/// `TH-D75 RTM1.00`.
+const MODEM_NAME_START: &str = "TH-D75 ";
+
+/// Why a radio does not answer CAT commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkDiagnosis {
-    /// A strict memory-read, recovery identity, or MCP exchange remains unresolved. No
-    /// diagnostic probe was sent because only the operation-specific recovery
-    /// can establish a clean stream.
+    /// An earlier memory read, identity check or programming session was not
+    /// completed. Nothing was sent. Use [`Radio::recover_cat`].
     ReconnectRequired,
-    /// A complete MMDVM version frame arrived on this connection.
+    /// The radio runs the MMDVM protocol on this connection, for example because
+    /// Menu 650 is at `Reflector TERM Mode`.
     MmdvmMode,
-    /// The radio answered neither CAT nor an MMDVM probe. The transport
-    /// opened, but the probe failed or no recognized reply arrived within its
-    /// deadline. The debug log retains the probe error.
+    /// No TH-D75 answered the MMDVM query either. The cause is unknown. This is
+    /// also the result if another modem answered.
     Unresponsive,
 }
 
 impl LinkDiagnosis {
-    /// Operator-facing guidance for restoring CAT control.
-    ///
-    /// Returns plain, newline-separated prose suitable for printing
-    /// straight to a terminal.
+    /// Returns what a person can check or do, as lines for a terminal.
     #[must_use]
     pub const fn guidance(self) -> &'static str {
         match self {
@@ -250,6 +251,7 @@ The radio did not respond to CAT control or to an MMDVM probe.\n\
 Check that:\n\
   - The USB-C cable is seated, or the Bluetooth radio is paired.\n\
   - The radio is powered on and awake.\n\
+  - The port is that of a TH-D75. The answer of another modem does not count.\n\
   - No other application (BlueDV, a hotspot client) holds the port.\n\
   - KISS TNC routing (Menu No. 983) is not pointed at this port."
             }
@@ -258,34 +260,34 @@ Check that:\n\
 }
 
 impl<T: Transport> Radio<T> {
-    /// Read the cumulative CAT counters without I/O or resetting them.
+    /// Returns the counters of this `Radio`, without I/O.
     #[must_use]
     pub const fn link_health(&self) -> LinkHealth {
         self.health
     }
 
-    /// Read the battery with one identity-checked recovery on a lost CAT link.
+    /// Returns the charge of the battery, after a reconnect if the connection was
+    /// lost.
     ///
-    /// The first `BL` uses [`Self::get_battery_level`]. Recovery requires a
-    /// previously observed [`Self::get_serial_information`] identity, a clean
-    /// CAT boundary and a transport identifying USB serial or Bluetooth.
-    /// Only a disconnection with no buffered frame permits recovery. A
-    /// timeout, rejected query, partial frame, unresolved programming session
-    /// or cached AI/GPS setting that would need replay prevents it.
+    /// The radio is asked a second time only if
     ///
-    /// USB waits five seconds for re-enumeration. Bluetooth proceeds directly.
-    /// The wait and one [`Self::reconnect`] call share a 20-second deadline,
-    /// including any silent Linux USB identity checks. After exact model and
-    /// serial verification, issue one fresh `BL`. Both battery reads retain
-    /// their normal command deadlines. No setting is written.
+    /// - the connection is USB or Bluetooth, worked before, and was cut off (a
+    ///   timeout is not enough);
+    /// - [`get_serial_information`](Self::get_serial_information) was called
+    ///   before, so that the same radio can be recognized;
+    /// - no part of a line had arrived;
+    /// - there are no reports or GPS settings that
+    ///   [`reconnect`](Self::reconnect) would have to write.
+    ///
+    /// The wait of 5 seconds for a USB port and the reconnect may take 20 seconds
+    /// together.
     ///
     /// # Errors
     ///
-    /// Returns the original battery error when recovery is ineligible.
-    /// Otherwise returns the reconnect or final read error, including
-    /// [`crate::Error::RadioIdentityMismatch`] for a replacement radio or
-    /// [`crate::Error::Timeout`] if the reconnect deadline expires.
-    /// Cancellation during recovery leaves CAT blocked.
+    /// Returns the error of the first query if it is not repeated. Otherwise
+    /// returns the errors of [`reconnect`](Self::reconnect),
+    /// [`Error::Timeout`](crate::Error::Timeout) after the 20 seconds, or the error
+    /// of the second query.
     pub async fn get_battery_level_reconnecting(&mut self) -> Result<BatteryLevel, crate::Error> {
         if self.mcp_phase != McpPhase::Inactive
             || self.mcp_wire_boundary != McpWireBoundary::Quiescent
@@ -325,16 +327,16 @@ impl<T: Transport> Radio<T> {
         self.get_battery_level().await
     }
 
-    /// Read `ID`, `FV`, `AE`, `BT` and `TN` in order. Retains firmware and
-    /// serial identity. Sends no recovery, binary probe or mode change.
+    /// Reads the model, the firmware version, the serial number, the Bluetooth
+    /// setting and the TNC mode.
     ///
-    /// Each read uses the configured CAT write and reply deadlines separately.
-    /// Cancelling an outstanding exchange leaves CAT blocked until recovery.
+    /// This changes nothing and is a good first call after you connect: the serial
+    /// number that it reads makes a later [`reconnect`](Self::reconnect) safe.
     ///
     /// # Errors
     ///
-    /// Returns [`InspectionError`] at the first failed check. Silence alone
-    /// cannot distinguish a busy connection from another protocol.
+    /// Returns an [`InspectionError`] for the first query that fails. If the radio
+    /// does not answer at all, ask [`probe_silent_link`](Self::probe_silent_link).
     pub async fn inspect_cat(&mut self) -> Result<CatInspection, InspectionError> {
         Ok(CatInspection {
             model: self.identify().await.map_err(InspectionError::Model)?.model,
@@ -355,55 +357,79 @@ impl<T: Transport> Radio<T> {
         })
     }
 
-    /// Probe an already-open link to find out why CAT control is silent.
+    /// Asks the radio for its model once, and sends nothing else.
     ///
-    /// Call this only after a CAT command (e.g. [`identify`](Radio::identify))
-    /// has already failed. It sends an MMDVM `GET_VERSION` frame and
-    /// classifies the reply.
+    /// Use this to wait for a radio that restarts, or if the radio has to stay in
+    /// its mode.
+    /// [`prepare_cat_or_retain_for_diagnosis`](Self::prepare_cat_or_retain_for_diagnosis)
+    /// asks the same, and ends KISS mode if there is no answer.
     ///
-    /// This never returns an error. A poisoned GM stream or unresolved MCP
-    /// exchange yields [`LinkDiagnosis::ReconnectRequired`] without sending a
-    /// probe. A probe that cannot be written, or that draws no reply, yields
-    /// [`LinkDiagnosis::Unresponsive`].
+    /// The line has to be silent for 500 ms before the question and after the
+    /// answer. If bytes arrive before the question, it is not sent. All of this may
+    /// take 2 seconds. If
+    /// [`get_serial_information`](Self::get_serial_information) was called before,
+    /// the serial number (`AE`) is read too and has to be the same.
     ///
-    /// The raw probe deliberately arms CAT recovery before its first write.
-    /// A positive MMDVM response proves a new binary-protocol boundary and
-    /// makes the radio safe to consume into an MMDVM session. Every other
-    /// result leaves ordinary CAT blocked until reconnect or explicit CAT
-    /// restoration. This also permits diagnosis after the failed CAT command
-    /// has marked its request/response boundary recovery-required.
+    /// After an error CAT commands stay blocked, and a late answer can still
+    /// arrive.
+    ///
+    /// # Errors
+    ///
+    /// | Error | Reason |
+    /// | --- | --- |
+    /// | [`Error::Timeout`](crate::Error::Timeout) | The radio did not answer in time. |
+    /// | [`Error::Protocol`](crate::Error::Protocol) | Something else arrived, or more than the answer. |
+    /// | [`Error::Transport`](crate::Error::Transport) | The connection failed or ended. |
+    /// | [`Error::RadioIdentityMismatch`](crate::Error::RadioIdentityMismatch) | Another radio answered. |
+    /// | [`Error::McpInterrupted`](crate::Error::McpInterrupted), [`Error::MemoryReadStreamPoisoned`](crate::Error::MemoryReadStreamPoisoned) | A programming session or a memory read was not completed. Nothing was sent; use [`recover_cat`](Self::recover_cat). |
+    pub async fn probe_cat(&mut self) -> Result<(), crate::Error> {
+        self.require_completed_sessions()?;
+        self.block_commands();
+        tokio::time::timeout(
+            CAT_IDENTITY_FAST_PATH_LIMIT,
+            self.prove_isolated_cat_identity(),
+        )
+        .await
+        .map_err(|_elapsed| crate::Error::Timeout(CAT_IDENTITY_FAST_PATH_LIMIT))??;
+        self.prove_retained_serial_information().await?;
+        self.finish_cat_recovery();
+        Ok(())
+    }
+
+    /// Asks a radio that does not answer CAT commands whether it runs the MMDVM
+    /// protocol.
+    ///
+    /// Call this only after a CAT command failed. It sends the MMDVM query for the
+    /// version and waits up to 2 seconds. Only the modem of a TH-D75 counts, which
+    /// gives its name as `TH-D75 RTM1.00`. CAT commands are blocked afterwards.
+    /// After [`LinkDiagnosis::MmdvmMode`] use `into_mmdvm_session`, after any other
+    /// result [`recover_cat`](Self::recover_cat).
     pub async fn probe_silent_link(&mut self) -> LinkDiagnosis {
-        if self.require_unpoisoned_gm_stream().is_err()
-            || self.mcp_phase != McpPhase::Inactive
-            || self.mcp_saved_timeout.is_some()
-            || self.mcp_pending_exit_error.is_some()
-        {
+        if self.require_completed_sessions().is_err() {
             tracing::warn!("refusing link probe across an unresolved protocol boundary");
             return LinkDiagnosis::ReconnectRequired;
         }
-
-        // This is raw, non-CAT traffic. Set the state before the first await so
-        // cancellation, a partial reply, or a silent CAT parser cannot leave a
-        // controller that appears safe for another CAT command.
-        self.cat_state = CatState::RecoveryRequired;
-        self.desynced = true;
-        self.live_gps.clear();
-        self.codec.clear();
-        let _previous = self.link_state_tx.send_replace(LinkState::Down);
+        self.block_commands();
 
         tracing::info!("probing silent link for MMDVM mode");
         let diagnosis = match probe_version(&mut self.transport, MMDVM_PROBE_TIMEOUT).await {
-            Ok(_version) => LinkDiagnosis::MmdvmMode,
+            Ok(version) if version.description().starts_with(MODEM_NAME_START) => {
+                LinkDiagnosis::MmdvmMode
+            }
+            Ok(version) => {
+                tracing::warn!(
+                    description = version.description(),
+                    "the modem of another device answered"
+                );
+                LinkDiagnosis::Unresponsive
+            }
             Err(error) => {
                 tracing::debug!(%error, "MMDVM version probe did not establish a binary boundary");
                 LinkDiagnosis::Unresponsive
             }
         };
         if diagnosis == LinkDiagnosis::MmdvmMode {
-            // A complete MMDVM frame proves that CAT is no longer the active
-            // parser, so no timed-out CAT response can arrive later. Mark the
-            // binary boundary synchronously before handing ownership to a
-            // typed MMDVM session; ordinary CAT must remain blocked.
+            // The radio does not read CAT now, so no late CAT reply can follow.
             self.codec.clear();
             self.last_cmd_time = None;
             self.desynced = false;
@@ -413,39 +439,24 @@ impl<T: Transport> Radio<T> {
         diagnosis
     }
 
-    /// Reopen the same transport identity without sending or proving CAT.
+    /// Opens the connection again without asking who answers.
     ///
-    /// This is for a known external protocol transition, such as the reboot
-    /// from ordinary firmware into persistent Reflector Terminal Mode. The
-    /// radio can reset its USB or Bluetooth interface after an earlier handle
-    /// was opened, while CAT is deliberately unavailable on the replacement
-    /// link. The reopened controller remains blocked for ordinary CAT and may
-    /// only be passed to [`probe_silent_link`](Self::probe_silent_link) until a binary
-    /// protocol is proved.
+    /// Use this after the radio has restarted into Reflector Terminal mode, where
+    /// it does not answer `ID`. CAT commands stay blocked; call
+    /// [`probe_silent_link`](Self::probe_silent_link) next.
     ///
     /// # Errors
     ///
-    /// Returns the unresolved GM or MCP error without touching the transport,
-    /// or the transport-close error without reopening. A failed reopen returns
-    /// its transport error. CAT stays blocked after either transport failure.
+    /// Returns [`Error::Transport`](crate::Error::Transport) if the connection
+    /// cannot be closed or opened. Returns
+    /// [`Error::McpInterrupted`](crate::Error::McpInterrupted) or
+    /// [`Error::MemoryReadStreamPoisoned`](crate::Error::MemoryReadStreamPoisoned),
+    /// without I/O, if an earlier exchange was not completed.
     pub async fn reopen_for_link_diagnosis(&mut self) -> Result<(), crate::Error> {
-        self.require_unpoisoned_gm_stream()?;
-        if self.mcp_phase != McpPhase::Inactive
-            || self.mcp_saved_timeout.is_some()
-            || self.mcp_pending_exit_error.is_some()
-        {
-            return Err(crate::Error::McpInterrupted);
-        }
-
-        self.cat_state = CatState::RecoveryRequired;
-        self.desynced = true;
-        self.live_gps.clear();
-        self.codec.clear();
+        self.require_completed_sessions()?;
+        self.block_commands();
         self.last_cmd_time = None;
-        self.firmware_version = None;
-        self.tuning_mode_a = None;
-        self.tuning_mode_b = None;
-        let _previous = self.link_state_tx.send_replace(LinkState::Down);
+        self.forget_connection();
 
         self.close_transport().await?;
         self.transport
@@ -454,6 +465,31 @@ impl<T: Transport> Radio<T> {
             .map_err(crate::Error::Transport)?;
         self.codec.clear();
         Ok(())
+    }
+
+    /// Refuses to go on while a memory read or a programming session is not
+    /// completed.
+    fn require_completed_sessions(&self) -> Result<(), crate::Error> {
+        self.require_unpoisoned_gm_stream()?;
+        if self.mcp_phase != McpPhase::Inactive
+            || self.mcp_saved_timeout.is_some()
+            || self.mcp_pending_exit_error.is_some()
+        {
+            return Err(crate::Error::McpInterrupted);
+        }
+        Ok(())
+    }
+
+    /// Blocks CAT commands until the radio has answered.
+    ///
+    /// Call this before the first `await` of a check, so that they stay blocked if
+    /// it fails or is cancelled.
+    fn block_commands(&mut self) {
+        self.cat_state = CatState::RecoveryRequired;
+        self.desynced = true;
+        self.live_gps.clear();
+        self.codec.clear();
+        let _previous = self.link_state_tx.send_replace(LinkState::Down);
     }
 }
 
@@ -464,6 +500,9 @@ mod tests {
     use mmdvm_core::MMDVM_FRAME_START;
 
     const MMDVM_GET_VERSION_PROBE: [u8; 3] = [0xE0, 0x03, 0x00];
+
+    /// The answer of a TH-D75 to [`MMDVM_GET_VERSION_PROBE`].
+    const VERSION_REPLY: &[u8] = b"\xE0\x12\x00\x01TH-D75 RTM1.00";
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -683,6 +722,165 @@ mod tests {
         }
     }
 
+    mod gentle_question {
+        use super::*;
+        use crate::Error;
+
+        const ID: &[u8] = b"ID\r";
+        const TH_D75: &[u8] = b"ID TH-D75\r";
+
+        /// Asks a radio with this script, and returns it with the result.
+        async fn ask(mut script: MockTransport) -> (Radio<MockTransport>, Result<(), Error>) {
+            script.pend_when_empty();
+            let mut radio = Radio::new(script);
+            let result = radio.probe_cat().await;
+            (radio, result)
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_answer_lets_commands_through_and_nothing_else_is_sent() -> TestResult {
+            let mut script = MockTransport::new();
+            script.expect(ID, TH_D75);
+            let (mut radio, result) = ask(script).await;
+            result?;
+            assert_eq!(radio.transport.writes(), [ID], "only the question");
+            assert_eq!(*radio.link_state().borrow(), LinkState::Up);
+
+            radio.transport.expect(b"TN\r", b"TN 1,1\r");
+            let tnc = radio.get_tnc_mode().await?;
+            assert_eq!(tnc.mode, TncMode::Aprs, "a command after the check");
+            radio.transport.assert_complete();
+            Ok(())
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn bytes_from_before_are_no_answer_and_the_question_is_not_sent() {
+            for before in [TH_D75, VERSION_REPLY, b"\r"] {
+                let mut script = MockTransport::new();
+                script.queue_read(before);
+                let (radio, result) = ask(script).await;
+                assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+                assert!(radio.transport.writes().is_empty(), "something was sent");
+                assert!(radio.cat_recovery_required(), "commands are not blocked");
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn only_the_whole_answer_alone_counts() {
+            for reads in [
+                vec![b"ID TM-D750\r".as_slice()],
+                vec![b"?\r"],
+                vec![b"N\r"],
+                vec![b"\r"],
+                vec![b"?\rID TH-D75\r"],
+                vec![b"?\r", TH_D75],
+                vec![b"xID TH-D75\r"],
+                vec![b"ID TH-D75\r?"],
+                vec![TH_D75, b"?\r"],
+                vec![VERSION_REPLY],
+            ] {
+                let mut script = MockTransport::new();
+                script.expect_reads(ID, reads.iter().map(|part| part.to_vec()));
+                let (radio, result) = ask(script).await;
+                assert!(
+                    matches!(result, Err(Error::Protocol(_))),
+                    "{reads:?} gives {result:?}"
+                );
+                assert_eq!(radio.transport.writes(), [ID], "only the question");
+                assert!(radio.cat_recovery_required(), "commands are not blocked");
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_answer_may_take_nine_tenths_of_a_second() -> TestResult {
+            // The delay begins with the silence of 500 ms before the question.
+            let mut script = MockTransport::new();
+            script.expect_reads(ID, []);
+            script.queue_read_delayed(TH_D75, Duration::from_millis(1400));
+            let (radio, result) = ask(script).await;
+            result?;
+            radio.transport.assert_complete();
+            Ok(())
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_silent_radio_is_asked_once_and_not_waited_for_longer() {
+            let mut script = MockTransport::new();
+            script.expect(ID, b"");
+            let start = tokio::time::Instant::now();
+            let (radio, result) = ask(script).await;
+            assert!(matches!(result, Err(Error::Timeout(_))), "{result:?}");
+            assert_eq!(start.elapsed(), Duration::from_secs(2));
+            assert_eq!(radio.transport.writes(), [ID], "only the question");
+            assert!(radio.cat_recovery_required(), "commands are not blocked");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_connection_that_ends_is_an_error_of_the_connection() {
+            let mut script = MockTransport::new();
+            script.expect_eof(ID);
+            let (_radio, result) = ask(script).await;
+            assert!(matches!(result, Err(Error::Transport(_))), "{result:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_known_serial_number_has_to_be_the_same() -> TestResult {
+            for (serial, same) in [("SYN00001", true), ("SYN00002", false)] {
+                let mut script = MockTransport::new();
+                script.expect(b"AE\r", b"AE SYN00001,K01\r");
+                script.expect(ID, TH_D75);
+                script.expect(b"AE\r", format!("AE {serial},K01\r").into_bytes());
+                script.pend_when_empty();
+                let mut radio = Radio::new(script);
+                let _identity = radio.get_serial_information().await?;
+
+                let result = radio.probe_cat().await;
+                if same {
+                    result?;
+                } else {
+                    assert!(
+                        matches!(result, Err(Error::RadioIdentityMismatch { .. })),
+                        "{result:?}"
+                    );
+                }
+                assert_eq!(radio.cat_recovery_required(), !same, "{serial}");
+                radio.transport.assert_complete();
+            }
+            Ok(())
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn commands_stay_blocked_after_a_cancellation() {
+            let mut script = MockTransport::new();
+            script.pend_when_empty();
+            let mut radio = Radio::new(script);
+            let cancelled =
+                tokio::time::timeout(Duration::from_millis(100), radio.probe_cat()).await;
+            assert!(cancelled.is_err(), "the check ended early: {cancelled:?}");
+            assert!(radio.cat_recovery_required(), "commands are not blocked");
+            assert!(radio.transport.writes().is_empty(), "something was sent");
+        }
+
+        #[tokio::test]
+        async fn an_unfinished_session_is_refused_without_input_and_output() {
+            let mut radio = Radio::new(MockTransport::new());
+            radio.gm_poisoned = true;
+            let poisoned = radio.probe_cat().await;
+            assert!(
+                matches!(poisoned, Err(Error::MemoryReadStreamPoisoned)),
+                "{poisoned:?}"
+            );
+            radio.gm_poisoned = false;
+            radio.mcp_saved_timeout = Some(Duration::from_secs(7));
+            let interrupted = radio.probe_cat().await;
+            assert!(
+                matches!(interrupted, Err(Error::McpInterrupted)),
+                "{interrupted:?}"
+            );
+            assert!(radio.transport.writes().is_empty(), "something was sent");
+        }
+    }
+
     #[tokio::test]
     async fn inspection_requires_answers_and_never_recovers() -> TestResult {
         let mut mock = MockTransport::new();
@@ -829,8 +1027,7 @@ mod tests {
     #[tokio::test]
     async fn probe_silent_link_detects_mmdvm_mode() -> TestResult {
         let mut mock = MockTransport::new();
-        // The MMDVM GET_VERSION probe draws an 0xE0-framed version reply.
-        mock.expect(&MMDVM_GET_VERSION_PROBE, b"\xE0\x0E\x00\x01MMDVM 2018");
+        mock.expect(&MMDVM_GET_VERSION_PROBE, VERSION_REPLY);
         let mut radio = Radio::new(mock);
         assert_eq!(radio.probe_silent_link().await, LinkDiagnosis::MmdvmMode);
         assert!(
@@ -853,6 +1050,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_modem_of_another_device_does_not_count() {
+        for (case, reply) in [
+            ("a TM-D750", b"\xE0\x13\x00\x01TM-D750 RTM1.00".as_slice()),
+            ("a hotspot", b"\xE0\x0E\x00\x01MMDVM 2018"),
+            ("a longer model name", b"\xE0\x13\x00\x01TH-D75X RTM1.00"),
+            (
+                "the name not at the start",
+                b"\xE0\x13\x00\x01 TH-D75 RTM1.00",
+            ),
+        ] {
+            let mut mock = MockTransport::new();
+            mock.expect(&MMDVM_GET_VERSION_PROBE, reply);
+            let mut radio = Radio::new(mock);
+
+            assert_eq!(
+                radio.probe_silent_link().await,
+                LinkDiagnosis::Unresponsive,
+                "{case}"
+            );
+            assert_eq!(radio.cat_state, CatState::RecoveryRequired, "{case}");
+            radio.transport.assert_complete();
+        }
+    }
+
+    #[tokio::test]
     async fn probe_silent_link_rejects_echoed_get_version_request() -> TestResult {
         let mut mock = MockTransport::new();
         mock.expect(&MMDVM_GET_VERSION_PROBE, &MMDVM_GET_VERSION_PROBE);
@@ -868,7 +1090,7 @@ mod tests {
 
     #[tokio::test]
     async fn probe_silent_link_leaves_a_coalesced_following_frame_unread() -> TestResult {
-        let mut response = b"\xE0\x0E\x00\x01MMDVM 2018".to_vec();
+        let mut response = VERSION_REPLY.to_vec();
         response.extend_from_slice(b"\xE0\x03\x01");
         let mut mock = MockTransport::new();
         mock.expect(&MMDVM_GET_VERSION_PROBE, &response);
@@ -885,7 +1107,7 @@ mod tests {
     #[tokio::test]
     async fn probe_silent_link_reports_unresponsive_on_non_mmdvm_reply() -> TestResult {
         let mut mock = MockTransport::new();
-        // A reply that is not 0xE0-framed is not an MMDVM modem.
+        // A frame of the modem would begin with `0xE0`.
         mock.expect(&MMDVM_GET_VERSION_PROBE, b"?\r");
         let mut radio = Radio::new(mock);
         assert_eq!(radio.probe_silent_link().await, LinkDiagnosis::Unresponsive);
@@ -902,7 +1124,6 @@ mod tests {
     #[tokio::test]
     async fn probe_silent_link_reports_unresponsive_on_empty_reply() -> TestResult {
         let mut mock = MockTransport::new();
-        // No bytes back at all, so nothing recognisable answered.
         mock.expect(&MMDVM_GET_VERSION_PROBE, b"");
         let mut radio = Radio::new(mock);
         assert_eq!(radio.probe_silent_link().await, LinkDiagnosis::Unresponsive);
@@ -936,7 +1157,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn probe_silent_link_rejects_truncated_mmdvm_frame() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect_partial_then_hang(&MMDVM_GET_VERSION_PROBE, b"\xE0\x0E\x00\x01MMDVM");
+        mock.expect_partial_then_hang(&MMDVM_GET_VERSION_PROBE, b"\xE0\x12\x00\x01TH-D75 RTM");
         let mut radio = Radio::new(mock);
 
         assert_eq!(radio.probe_silent_link().await, LinkDiagnosis::Unresponsive);
@@ -955,8 +1176,8 @@ mod tests {
             &MMDVM_GET_VERSION_PROBE,
             [
                 b"\xE0".to_vec(),
-                b"\x0E\x00\x01MMD".to_vec(),
-                b"VM 2018".to_vec(),
+                b"\x12\x00\x01TH-D".to_vec(),
+                b"75 RTM1.00".to_vec(),
             ],
         );
         let mut radio = Radio::new(mock);
@@ -989,7 +1210,7 @@ mod tests {
     #[tokio::test]
     async fn probe_silent_link_refuses_to_probe_a_poisoned_gm_stream() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(&MMDVM_GET_VERSION_PROBE, b"\xE0\x0E\x00\x01MMDVM 2018");
+        mock.expect(&MMDVM_GET_VERSION_PROBE, VERSION_REPLY);
         let mut radio = Radio::new(mock);
         radio.gm_poisoned = true;
 
@@ -998,8 +1219,7 @@ mod tests {
             LinkDiagnosis::ReconnectRequired
         );
 
-        // The expected probe must still be queued, proving the poisoned call
-        // performed no transport I/O.
+        // The mock still waits for the question, so the refused call has not sent it.
         radio.gm_poisoned = false;
         assert_eq!(radio.probe_silent_link().await, LinkDiagnosis::MmdvmMode);
         radio.transport.assert_complete();
@@ -1009,7 +1229,7 @@ mod tests {
     #[tokio::test]
     async fn probe_silent_link_refuses_unresolved_mcp_markers() -> TestResult {
         let mut mock = MockTransport::new();
-        mock.expect(&MMDVM_GET_VERSION_PROBE, b"\xE0\x0E\x00\x01MMDVM 2018");
+        mock.expect(&MMDVM_GET_VERSION_PROBE, VERSION_REPLY);
         let mut radio = Radio::new(mock);
 
         radio.mcp_saved_timeout = Some(Duration::from_secs(7));
@@ -1038,7 +1258,7 @@ mod tests {
         let mut mock = MockTransport::new();
         mock.expect(&MMDVM_GET_VERSION_PROBE, b"");
         mock.expect_reopen(Ok(()));
-        mock.expect(&MMDVM_GET_VERSION_PROBE, b"\xE0\x0E\x00\x01MMDVM 2018");
+        mock.expect(&MMDVM_GET_VERSION_PROBE, VERSION_REPLY);
         let mut radio = Radio::new(mock);
 
         assert_eq!(radio.probe_silent_link().await, LinkDiagnosis::Unresponsive);

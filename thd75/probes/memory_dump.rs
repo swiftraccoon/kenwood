@@ -100,8 +100,8 @@ async fn dump_full_memory() {
     print_region_summary("APRS        ", raw, 0x15100, 0x25000);
     print_region_summary("D-STAR calls", raw, 0x25000, 0x29B00);
     print_region_summary("D-STAR gap  ", raw, 0x29B00, 0x2A000);
-    print_region_summary("D-STAR rpt  ", raw, 0x2A000, 0x4D100);
-    print_region_summary("BT + Tail   ", raw, 0x4D100, raw.len());
+    print_region_summary("D-STAR rpt  ", raw, 0x2A000, 0x4D000);
+    print_region_summary("BT + Tail   ", raw, 0x4D000, raw.len());
 
     // USB connection drops after programming mode -- disconnect is best-effort.
     let _ = radio.disconnect().await;

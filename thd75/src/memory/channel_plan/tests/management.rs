@@ -1,4 +1,4 @@
-//! Batch, duplicate and label guards, including verified undo.
+//! Several channels at once, duplicates and names of groups.
 
 use super::*;
 use crate::memory::backup::{BackupDelta, ChannelOrder};

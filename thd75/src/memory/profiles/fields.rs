@@ -1,4 +1,4 @@
-//! Stable profile keys and the exact menu fields each key may change.
+//! The names of profiles, and the settings that they can hold.
 
 use std::fmt;
 use std::str::FromStr;
@@ -8,26 +8,26 @@ use kenwood_schema::{DecodedFieldValue, ValueDomain};
 use super::{PAGE_SIZE, ProfileError, preference_page};
 use crate::memory::{MenuField, menu_field};
 
-/// One of four independent names for a stored set of preferences.
-/// Names carry no preset radio behavior.
+/// The name of a saved profile. As a text it is `home`, `mobile`, `travel` or
+/// `emergency`, which may also be in upper case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum ProfileSlot {
-    /// Home preferences.
+    /// `home`.
     Home = 1,
-    /// Mobile preferences.
+    /// `mobile`.
     Mobile = 2,
-    /// Travel preferences.
+    /// `travel`.
     Travel = 3,
-    /// Emergency preferences. Selecting this slot sends no alert.
+    /// `emergency`. It is a name like the others and sends no alert.
     Emergency = 4,
 }
 
 impl ProfileSlot {
-    /// Every supported slot in file identifier order.
+    /// All names.
     pub const ALL: [Self; 4] = [Self::Home, Self::Mobile, Self::Travel, Self::Emergency];
 
-    /// Stable lowercase name used for the profile file.
+    /// The name, such as `home`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -56,49 +56,47 @@ impl FromStr for ProfileSlot {
     }
 }
 
-/// A single display, local sound or measurement preference.
-/// Parsing accepts the lowercase keys from [`Self::as_str`] without
-/// regard to ASCII case. Other menu fields cannot enter a profile.
+/// A setting that a profile can hold. As a text it is a word such as
+/// `beep-volume`, which may also be in upper case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum ProfileField {
-    /// Backlight control.
+    /// `backlight`: when the backlight is on (Menu 900).
     Backlight = 1,
-    /// Backlight duration in seconds.
+    /// `backlight-timer`: seconds until it goes off (Menu 901).
     BacklightTimer = 2,
-    /// LCD brightness.
+    /// `brightness`: brightness of the display (Menu 902).
     Brightness = 3,
-    /// Screen background color.
+    /// `background`: color of the background (Menu 906).
     Background = 4,
-    /// Meter display style.
+    /// `meter`: look of the meter (Menu 905).
     Meter = 5,
-    /// Information backlight.
+    /// `info-light`: what lights up at a notice (Menu 907).
     InfoLight = 6,
-    /// Local key beep.
+    /// `beep`: whether keys beep (Menu 914).
     Beep = 7,
-    /// Local beep volume.
+    /// `beep-volume`: its volume (Menu 915).
     BeepVolume = 8,
-    /// Voice announcements.
+    /// `voice`: when the radio speaks (Menu 916).
     Voice = 9,
-    /// Voice announcement volume.
+    /// `voice-volume`: volume of the voice (Menu 917).
     VoiceVolume = 10,
-    /// Voice guidance speed.
+    /// `voice-speed`: speed of the voice (Menu 918).
     VoiceSpeed = 11,
-    /// Speed and distance units.
+    /// `speed-distance`: units of speed and distance (Menu 970).
     SpeedDistance = 12,
-    /// Altitude and rain units.
+    /// `altitude-rain`: units of altitude and rain (Menu 971).
     AltitudeRain = 13,
-    /// Temperature units.
+    /// `temperature`: unit of temperature (Menu 972).
     Temperature = 14,
-    /// Latitude and longitude format.
+    /// `coordinates`: how latitude and longitude are shown (Menu 973).
     Coordinates = 15,
-    /// Grid square format.
+    /// `grid`: which grid square is shown (Menu 974).
     Grid = 16,
 }
 
 impl ProfileField {
-    /// All supported preferences in canonical file order. Pass a subset
-    /// to capture only the corresponding settings.
+    /// All settings.
     pub const ALL: [Self; 16] = [
         Self::Backlight,
         Self::BacklightTimer,
@@ -118,18 +116,20 @@ impl ProfileField {
         Self::Grid,
     ];
 
-    /// Stable key accepted by the profile parser.
+    /// The word, such as `beep-volume`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         self.definition().0
     }
 
-    /// Human-readable field name for a preview.
+    /// A name to show, such as `Beep volume`.
     #[must_use]
     pub const fn label(self) -> &'static str {
         self.definition().1
     }
 
+    /// The word, the name to show, the name in the list of menu settings and the
+    /// place on the page.
     const fn definition(self) -> (&'static str, &'static str, &'static str, usize) {
         match self {
             Self::Backlight => ("backlight", "Backlight", "radio.BacklightControl", 0x60),
@@ -227,8 +227,8 @@ impl FromStr for ProfileField {
     }
 }
 
-/// A value in its field's writable menu domain. Display uses the catalog
-/// label when available and otherwise shows the stored value.
+/// A value of a setting. As a text it is the value in the menu, such as `High`,
+/// or the stored number if the menu has no word for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ProfileValue {
     field: ProfileField,
@@ -250,13 +250,13 @@ impl ProfileValue {
             .decode_bytes(&[self.raw], ValueDomain::Writable)?)
     }
 
-    /// The field that validates this value.
+    /// The setting.
     #[must_use]
     pub const fn field(self) -> ProfileField {
         self.field
     }
 
-    /// Original stored menu code.
+    /// The stored number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.raw

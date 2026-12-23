@@ -1,187 +1,172 @@
-//! APRS (Automatic Packet Reporting System) settings types.
+//! Settings of the APRS menus, 402 and 500 to 595.
 //!
-//! APRS is a tactical real-time digital communications protocol used by ham
-//! radio operators for position reporting, messaging, and telemetry. The
-//! TH-D75 supports APRS on VHF with features including position beaconing,
-//! two-way messaging, `SmartBeaconing`, digipeater path settings,
-//! packet filtering, and QSY information exchange.
+//! | Menu | Setting | Type |
+//! |------|---------|------|
+//! | 402 | how much of the position is left out | [`PositionAmbiguity`] |
+//! | 500 | callsign | [`AprsCallsign`] |
+//! | 501 | icon | [`AprsIcon`] |
+//! | 502 | position comment | [`PositionComment`] |
+//! | 503 | five status texts | [`StoredStatusText`], [`StatusTextSlot`] |
+//! | 504 | packet path | [`PacketPath`] |
+//! | 505 | speed | [`PacketDataRate`] |
+//! | 506-509 | data band, busy channel, start delay, lock | [`TncDataBand`], [`DcdSense`], [`TxDelay`], [`AprsLock`] |
+//! | 510-513 | when a beacon is sent | [`BeaconControl`] |
+//! | 520-523 | voice frequency in a beacon | [`QsySettings`] |
+//! | 530-535 | `SmartBeaconing` | [`StoredSmartBeaconingSettings`] |
+//! | 540-542 | waypoints for a computer or GPS device | [`WaypointSettings`] |
+//! | 550, 551 | which packets are shown | [`PacketFilter`] |
+//! | 560 | twenty phrases for messages | [`UserPhrase`] |
+//! | 561-564 | automatic answer to a message | [`AutoReplySettings`] |
+//! | 570-574 | beeps, and how a packet is shown | [`NotificationSettings`], [`DisplayArea`], [`InterruptTime`] |
+//! | 580-588 | digipeater | [`StoredDigipeaterSettings`] |
+//! | 591 | network | [`AprsNetwork`] |
+//! | 592, 593 | voice alert | [`VoiceAlertSettings`] |
+//! | 594, 595 | groups of messages and bulletins | [`MessageGroupCodes`], [`BulletinGroupCodes`] |
 //!
-//! # QSY function (per Operating Tips §2.3.3-§2.3.5)
+//! [`MemoryImage::menu_setting`](crate::MemoryImage::menu_setting) reads them
+//! from a backup, by names such as `aprs.MyCallsign`, and
+//! [`schema`](crate::memory::schema) changes them. The commands
+//! [`CS`](AprsCallsign), [`AS`](PacketDataRate), [`PT`](BeaconMode) and
+//! [`TN`](TncDataBand) reach some of them directly.
 //!
-//! APRS beacons can embed a voice frequency (QSY information) so that
-//! other stations can tune directly to a voice channel. In FM mode, the
-//! beacon includes the current Band A or B voice frequency. In D-STAR DR
-//! mode, the beacon also includes the repeater callsign; in DV mode, only
-//! the frequency is included. Per Operating Tips §2.3.4.
-//!
-//! QSY display distance can be restricted via Menu No. 523 (per Operating
-//! Tips §2.3.5), limiting which QSY beacons are shown based on the
-//! transmitting station's distance from the receiver.
-//!
-//! # Fixed-position beacon during GPS track logging (per Operating Tips §2.3.6)
-//!
-//! When GPS track logging is active, APRS beacons can be transmitted from
-//! a fixed position (set via Menu No. 401) instead of the live GPS position.
-//! This is useful when operating from a known location while still logging
-//! a GPS track.
-//!
-//! # Digipeated beacon registration (per Operating Tips §2.3.7)
-//!
-//! Beacons received via digipeaters are registered in the station list.
-//! The station list shows the digipeater path used.
-//!
-//! # `VoiceAlert` (per Operating Tips §5.3)
-//!
-//! `VoiceAlert` is a CTCSS-based mechanism: APRS beacons are transmitted
-//! with a CTCSS tone so that stations monitoring the APRS frequency with
-//! matching tone squelch hear an audible alert, enabling quick voice
-//! contact. Menu No. 910 controls the balance between `VoiceAlert` audio
-//! and normal APRS audio.
-//!
-//! These types describe the documented menu domains and the corresponding
-//! fields identified in the generated MCP schema. A live MCP writer exists
-//! only for the fields that have a verified write and readback on hardware.
+//! The station list of the radio also has the stations that it heard through a
+//! digipeater, with the path.
 
 use std::{collections::HashSet, fmt};
 
 use ax25_codec::{Ax25Address, Ax25Error, Callsign, Ssid};
+use checked_newtype::{checked_integer_traits, checked_string_traits};
 
 use crate::error::ValidationError;
 use crate::types::{
+    aprs_icon::AprsIcon,
     radio_params::{BeaconMode, PacketDataRate},
     settings::SpeedDistanceUnit,
-    tone::ToneCode,
+    tone::CtcssCode,
 };
 
-// ---------------------------------------------------------------------------
-// Top-level APRS settings
-// ---------------------------------------------------------------------------
-
-/// APRS settings identified for the TH-D75.
-///
-/// Covers all settings from the radio's APRS menu tree, including station
-/// identity, beaconing, messaging, filtering, digipeating, and notification
-/// options.
+/// The APRS settings as one value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AprsSettings {
-    /// APRS station callsign with optional SSID, or `None` when the station
-    /// identity has not been configured.
+    /// Own callsign (Menu 500), `None` if the radio has none.
     pub my_callsign: Option<AprsCallsign>,
-    /// APRS map icon (symbol table + symbol code pair).
+    /// Own icon on the map (Menu 501).
     pub icon: AprsIcon,
-    /// Position comment (selected from 15 predefined phrases).
+    /// Comment that goes with the position (Menu 502).
     pub position_comment: PositionComment,
-    /// Status text slots (5 configurable messages, up to 42 bytes each).
+    /// The five status texts (Menu 503).
     pub status_texts: [StoredStatusText; 5],
-    /// Active status text slot.
+    /// The status text that the radio sends (Menu 503).
     pub active_status_text: StatusTextSlot,
-    /// Digipeater packet path settings.
+    /// Path through digipeaters (Menu 504).
     pub packet_path: PacketPath,
-    /// APRS packet-data rate (1200 or 9600 bps).
+    /// Speed (Menu 505).
     pub data_rate: PacketDataRate,
-    /// Band used for APRS data transmission.
+    /// Band for packets (Menu 506).
     pub data_band: TncDataBand,
-    /// DCD (Data Carrier Detect) sense mode.
+    /// When the radio waits for a free channel (Menu 507).
     pub dcd_sense: DcdSense,
-    /// TX delay before packet transmission (Menu No. 508).
+    /// Time before the first data (Menu 508).
     pub tx_delay: TxDelay,
-    /// Beacon transmission control settings.
+    /// When the radio sends its position (Menus 510 to 513).
     pub beacon_control: BeaconControl,
-    /// Stored `SmartBeaconing` settings (speed-adaptive beaconing).
+    /// Settings of `SmartBeaconing` (Menus 530 to 535).
     pub smart_beaconing: StoredSmartBeaconingSettings,
-    /// Independent APRS frequency, PTT, and APRS-key locks.
+    /// What the APRS lock locks (Menu 509).
     pub aprs_lock: AprsLock,
-    /// Position ambiguity level (0 = full precision, 1-4 = progressively
-    /// less precise, each level removes one decimal digit).
+    /// How much of the position is left out (Menu 402).
     pub position_ambiguity: PositionAmbiguity,
-    /// Waypoint output settings.
+    /// Waypoints for a computer or GPS device (Menus 540 to 542).
     pub waypoint: WaypointSettings,
-    /// Packet filter settings.
+    /// Which packets the radio shows (Menus 550 and 551).
     pub packet_filter: PacketFilter,
-    /// Message-composition clipboard phrases (Menu No. 560).
+    /// Phrases for messages (Menu 560).
     pub user_phrases: [UserPhrase; 20],
-    /// Auto-reply message settings.
+    /// Automatic answer to a message (Menus 561 to 564).
     pub auto_reply: AutoReplySettings,
-    /// Notification sound settings.
+    /// Beeps (Menus 570 to 572).
     pub notification: NotificationSettings,
-    /// Digipeater settings.
+    /// Digipeater (Menus 580 to 588).
     pub digipeater: StoredDigipeaterSettings,
-    /// QSY (frequency change) information settings.
+    /// Voice frequency in a beacon (Menus 520 to 523).
     pub qsy: QsySettings,
-    /// Enable APRS object functions (transmit/edit objects).
+    /// Whether the radio sends and edits objects (Menu 516).
     pub object_functions: bool,
-    /// Voice alert (transmit CTCSS tone with APRS packets to alert
-    /// nearby stations monitoring with tone squelch).
+    /// Voice alert (Menus 592 and 593).
     pub voice_alert: VoiceAlertSettings,
-    /// Message group code filters (up to six 9-byte codes).
+    /// Groups whose messages the radio shows (Menu 594).
     pub message_group_codes: MessageGroupCodes,
-    /// Bulletin group code filters (up to six 5-byte codes).
+    /// Groups whose bulletins the radio shows (Menu 595).
     pub bulletin_group_codes: BulletinGroupCodes,
-    /// NAVITRA (navigation/tracking) settings.
+    /// Settings for NAVITRA.
     pub navitra: NavitraSettings,
-    /// APRS network identifier.
+    /// Network (Menu 591).
     pub network: AprsNetwork,
-    /// Display area setting for incoming APRS packets.
+    /// Where the radio shows a packet (Menu 573).
     pub display_area: DisplayArea,
-    /// Interrupt time for incoming APRS data display (seconds).
+    /// How long it shows a packet (Menu 574).
     pub interrupt_time: InterruptTime,
-    /// APRS voice announcement on receive.
+    /// Whether the voice guidance speaks at an APRS packet (Menu 575, default off).
     pub aprs_voice: bool,
 }
 
-// ---------------------------------------------------------------------------
-// Station identity
-// ---------------------------------------------------------------------------
-
-/// Canonical APRS station identity used by the TH-D75 `CS` command.
+/// Callsign of an APRS station: 1 to 6 capital letters and digits, and an SSID
+/// from `-1` to `-15` or none.
 ///
-/// The base callsign contains one to six uppercase ASCII letters or digits.
-/// A nonzero SSID is written as a decimal `-1` through `-15` suffix. SSID
-/// zero has no suffix, so inputs such as `N0CALL-0` and `N0CALL-07` are
-/// rejected rather than silently normalized.
+/// It is the own callsign in Menu 500 and in the command `CS`. `N0CALL-0` and
+/// `N0CALL-07` are refused: no SSID means 0, and there is no leading zero.
+///
+/// ```
+/// use kenwood_thd75::types::AprsCallsign;
+///
+/// let station = AprsCallsign::new("N0CALL-9")?;
+/// assert_eq!(station.base_callsign().as_str(), "N0CALL");
+/// assert_eq!(station.to_string(), "N0CALL-9");
+/// assert!(AprsCallsign::new("N0CALL-0").is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AprsCallsign(Ax25Address);
 
 impl AprsCallsign {
-    /// Maximum encoded length of a canonical APRS callsign with SSID.
+    /// Most characters, with the SSID.
     pub const MAX_LEN: usize = 9;
 
-    /// Parse a canonical APRS station identity.
+    /// Reads a callsign.
     ///
     /// # Errors
     ///
-    /// Returns an [`Ax25Error`] if `value` is not canonical AX.25 address
-    /// text. An empty value is not a callsign; CAT readers represent an empty
-    /// radio slot as `None`.
+    /// An [`Ax25Error`] for an empty text, a small letter, any other character,
+    /// more than six characters before the SSID and an SSID in another form.
     pub fn new(value: &str) -> Result<Self, Ax25Error> {
-        Ax25Address::from_canonical_str(value).map(Self)
+        value.parse().map(Self)
     }
 
-    /// Create a radio callsign from an already validated AX.25 address.
+    /// The callsign of an AX.25 address.
     #[must_use]
     pub const fn from_address(address: Ax25Address) -> Self {
         Self(address)
     }
 
-    /// Return the validated AX.25 address.
+    /// The AX.25 address.
     #[must_use]
     pub const fn address(&self) -> &Ax25Address {
         &self.0
     }
 
-    /// Consume this value and return the validated AX.25 address.
+    /// Turns the callsign into the AX.25 address.
     #[must_use]
     pub fn into_address(self) -> Ax25Address {
         self.0
     }
 
-    /// Return the base callsign without an SSID suffix.
+    /// The callsign without the SSID.
     #[must_use]
     pub const fn base_callsign(&self) -> &Callsign {
         &self.0.callsign
     }
 
-    /// Return the station's validated SSID.
+    /// The SSID, 0 if there is none.
     #[must_use]
     pub const fn ssid(&self) -> Ssid {
         self.0.ssid
@@ -208,150 +193,21 @@ impl From<Ax25Address> for AprsCallsign {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Icon / symbol
-// ---------------------------------------------------------------------------
-
-/// APRS map icon (symbol table + symbol code).
-///
-/// APRS uses a two-character encoding: the first character selects the
-/// symbol table (`/` for primary, `\` for alternate), and the second
-/// character selects the specific icon within that table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AprsIcon {
-    /// House (primary table `/`).
-    House,
-    /// Car / automobile (primary table `/`).
-    Car,
-    /// Portable / HT (primary table `/`).
-    Portable,
-    /// Jogger / runner (primary table `/`).
-    Jogger,
-    /// Bicycle (primary table `/`).
-    Bicycle,
-    /// Motorcycle (primary table `/`).
-    Motorcycle,
-    /// Yacht / sailboat (primary table `/`).
-    Yacht,
-    /// Ambulance (primary table `/`).
-    Ambulance,
-    /// Fire truck (primary table `/`).
-    FireTruck,
-    /// Helicopter (primary table `/`).
-    Helicopter,
-    /// Aircraft / small plane (primary table `/`).
-    Aircraft,
-    /// Weather station (primary table `/`).
-    WeatherStation,
-    /// Digipeater (primary table `/`).
-    Digipeater,
-    /// `IGate` (alternate table `\`).
-    IGate,
-    /// Truck (primary table `/`).
-    Truck,
-    /// Custom icon specified by validated table and symbol values.
-    Custom {
-        /// Symbol table identifier accepted by the TH-D75 MCP field.
-        table: AprsSymbolTable,
-        /// Printable ASCII symbol code.
-        code: AprsSymbolCode,
-    },
-}
-
-impl AprsIcon {
-    /// Creates a custom APRS icon from the radio's two encoded characters.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError::InvalidCharacter`] when the table is not
-    /// `/`, `0` through `9`, or `A` through `Z`, or when the symbol code is
-    /// not printable ASCII.
-    pub fn custom(table: char, code: char) -> Result<Self, ValidationError> {
-        Ok(Self::Custom {
-            table: AprsSymbolTable::new(table)?,
-            code: AprsSymbolCode::new(code)?,
-        })
-    }
-}
-
-/// APRS symbol-table byte accepted by the TH-D75 MCP field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct AprsSymbolTable(char);
-
-impl AprsSymbolTable {
-    /// Validates a symbol-table character.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError::InvalidCharacter`] unless `value` is `/`,
-    /// `0` through `9`, or `A` through `Z`.
-    pub const fn new(value: char) -> Result<Self, ValidationError> {
-        if matches!(value, '/' | '0'..='9' | 'A'..='Z') {
-            Ok(Self(value))
-        } else {
-            Err(ValidationError::InvalidCharacter {
-                name: "APRS symbol table",
-                value,
-                detail: "must be '/', 0-9, or A-Z",
-            })
-        }
-    }
-
-    /// Returns the encoded table character.
-    #[must_use]
-    pub const fn as_char(self) -> char {
-        self.0
-    }
-}
-
-/// Printable ASCII APRS symbol code accepted by the TH-D75 MCP field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct AprsSymbolCode(char);
-
-impl AprsSymbolCode {
-    /// Validates an APRS symbol code (`!` through `~`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError::InvalidCharacter`] unless `value` is
-    /// printable ASCII from `!` through `~`.
-    pub const fn new(value: char) -> Result<Self, ValidationError> {
-        if value.is_ascii_graphic() {
-            Ok(Self(value))
-        } else {
-            Err(ValidationError::InvalidCharacter {
-                name: "APRS symbol code",
-                value,
-                detail: "must be printable ASCII from '!' through '~'",
-            })
-        }
-    }
-
-    /// Returns the encoded symbol character.
-    #[must_use]
-    pub const fn as_char(self) -> char {
-        self.0
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Data band / DCD
-// ---------------------------------------------------------------------------
-
-/// Data band selected by the `TN` TNC-mode command.
+/// Band for packets (Menu 506, default Band A). The command `TN` reads and sets
+/// it together with the mode of the TNC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TncDataBand {
-    /// Band A only.
+    /// Band A. Number 0.
     A,
-    /// Band B only.
+    /// Band B. Number 1.
     B,
 }
 
 impl TncDataBand {
-    /// Number of valid wire values in the closed A/B domain.
+    /// Number of bands.
     pub const COUNT: u8 = 2;
 
-    /// Returns the documented Menu No. 506 factory choice.
+    /// The band of a new radio, Band A.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self::A
@@ -392,22 +248,20 @@ impl From<TncDataBand> for u8 {
     }
 }
 
-/// DCD (Data Carrier Detect) sense mode.
-///
-/// Controls how the radio detects channel activity before transmitting
-/// APRS packets.
+/// What makes the radio wait before it sends a packet (Menu 507, default
+/// `Busy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DcdSense {
-    /// Inhibit transmission while the data band is busy.
+    /// Any signal on the data band. Stored number 0.
     Busy,
-    /// Inhibit transmission only when packet data is detected.
+    /// Packet data on the data band. Stored number 1.
     DetectData,
-    /// Ignore data-carrier detection when deciding whether to transmit.
+    /// Nothing: it sends at once, `Off (Ignore)` in the menu. Stored number 2.
     Off,
 }
 
 impl DcdSense {
-    /// Returns the documented Menu No. 507 factory choice.
+    /// The value of a new radio, `Busy`.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self::Busy
@@ -441,47 +295,40 @@ impl From<DcdSense> for u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// TX delay
-// ---------------------------------------------------------------------------
-
-/// APRS TX delay before packet transmission.
-///
-/// MCP offset `0x120F` stores one of the eight choices exposed by Menu
-/// No. 508. It is an enum index, not a duration in 10 ms units.
+/// Time between the start of a transmission and its first data (Menu 508,
+/// default 200 ms).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TxDelay {
-    /// 100 ms (raw `0`).
+    /// 100 ms. Stored number 0.
     Ms100,
-    /// 150 ms (raw `1`).
+    /// 150 ms. Stored number 1.
     Ms150,
-    /// 200 ms (raw `2`, firmware V1.03 default).
+    /// 200 ms. Stored number 2.
     Ms200,
-    /// 300 ms (raw `3`).
+    /// 300 ms. Stored number 3.
     Ms300,
-    /// 400 ms (raw `4`).
+    /// 400 ms. Stored number 4.
     Ms400,
-    /// 500 ms (raw `5`).
+    /// 500 ms. Stored number 5.
     Ms500,
-    /// 750 ms (raw `6`).
+    /// 750 ms. Stored number 6.
     Ms750,
-    /// 1000 ms (raw `7`).
+    /// 1000 ms. Stored number 7.
     Ms1000,
 }
 
 impl TxDelay {
-    /// Returns the documented firmware V1.03 factory choice.
+    /// The time of a new radio, 200 ms.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self::Ms200
     }
 
-    /// Creates a TX-delay choice from its displayed duration.
+    /// The choice for a time in ms.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::IntegerOutOfRange`] unless `milliseconds`
-    /// is one of 100, 150, 200, 300, 400, 500, 750, or 1000.
+    /// [`ValidationError::IntegerOutOfRange`] unless the menu has this time.
     pub const fn new(milliseconds: u16) -> Result<Self, ValidationError> {
         match milliseconds {
             100 => Ok(Self::Ms100),
@@ -500,7 +347,7 @@ impl TxDelay {
         }
     }
 
-    /// Returns the displayed delay in milliseconds.
+    /// The time in ms.
     #[must_use]
     pub const fn as_milliseconds(self) -> u16 {
         match self {
@@ -515,7 +362,7 @@ impl TxDelay {
         }
     }
 
-    /// Returns the MCP enum index (`0..=7`).
+    /// The stored number, 0 to 7.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         match self {
@@ -559,29 +406,23 @@ impl From<TxDelay> for u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Beacon control
-// ---------------------------------------------------------------------------
-
-/// Beacon transmission control settings.
-///
-/// Controls how and when APRS position beacons are transmitted.
+/// When the radio sends its position: Menus 510 to 513.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BeaconControl {
-    /// Beacon transmission method.
+    /// What starts a beacon (Menu 510).
     pub method: BeaconMode,
-    /// Initial beacon interval (Menu No. 511).
+    /// Time between two beacons in the mode `Auto` (Menu 511).
     pub initial_interval: BeaconInterval,
-    /// Enable beacon decay algorithm (doubles interval after each
-    /// transmission until reaching 30 minutes).
+    /// Whether the time doubles after each beacon, up to 30 minutes (Menu 512,
+    /// default on).
     pub decay: bool,
-    /// Enable proportional pathing (vary digipeater path based on
-    /// elapsed time since last beacon).
+    /// Whether the packet path changes with the time since the last beacon (Menu
+    /// 513, default on).
     pub proportional_pathing: bool,
 }
 
 impl BeaconControl {
-    /// Returns the documented firmware V1.03 factory settings.
+    /// The settings of a new radio: `Auto`, 1 minute, and both others on.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self {
@@ -593,39 +434,39 @@ impl BeaconControl {
     }
 }
 
-/// Initial beacon interval stored at MCP offset `0x136B` (Menu No. 511).
+/// Time between two beacons in the mode `Auto` (Menu 511, default 1 minute).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BeaconInterval {
-    /// 0.2 minutes / 12 seconds (raw `0`).
+    /// 12 seconds, `0.2` in the menu. Stored number 0.
     Sec12,
-    /// 0.5 minutes / 30 seconds (raw `1`).
+    /// 30 seconds, `0.5` in the menu. Stored number 1.
     Sec30,
-    /// 1 minute (raw `2`, firmware V1.03 default).
+    /// 1 minute. Stored number 2.
     Min1,
-    /// 2 minutes (raw `3`).
+    /// 2 minutes. Stored number 3.
     Min2,
-    /// 3 minutes (raw `4`).
+    /// 3 minutes. Stored number 4.
     Min3,
-    /// 5 minutes (raw `5`).
+    /// 5 minutes. Stored number 5.
     Min5,
-    /// 10 minutes (raw `6`).
+    /// 10 minutes. Stored number 6.
     Min10,
-    /// 20 minutes (raw `7`).
+    /// 20 minutes. Stored number 7.
     Min20,
-    /// 30 minutes (raw `8`).
+    /// 30 minutes. Stored number 8.
     Min30,
-    /// 60 minutes (raw `9`).
+    /// 60 minutes. Stored number 9.
     Min60,
 }
 
 impl BeaconInterval {
-    /// Returns the documented firmware V1.03 factory choice.
+    /// The time of a new radio, 1 minute.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self::Min1
     }
 
-    /// Returns the interval in seconds.
+    /// The time in seconds.
     #[must_use]
     pub const fn as_seconds(self) -> u16 {
         match self {
@@ -642,7 +483,7 @@ impl BeaconInterval {
         }
     }
 
-    /// Returns the MCP enum index (`0..=9`).
+    /// The stored number, 0 to 9.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         match self {
@@ -690,80 +531,70 @@ impl From<BeaconInterval> for u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// APRS lock
-// ---------------------------------------------------------------------------
-
-/// Independent APRS lock controls (Menu No. 509).
-///
-/// MCP byte `0x120A` stores Frequency in bit `0x01`, PTT in bit `0x02`,
-/// and APRS Key in bit `0x04`. Firmware V1.03 presents all three as
-/// independent checkboxes.
+/// What the APRS lock locks (Menu 509, default nothing). The three choices are
+/// independent; the memory has a bit for each (`0x120A`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct AprsLock {
-    /// Prevent frequency changes while APRS lock is active.
     frequency: bool,
-    /// Lock PTT operation.
     ptt: bool,
-    /// Lock the APRS key.
     aprs_key: bool,
 }
 
 impl AprsLock {
-    /// No APRS controls locked.
+    /// Nothing is locked.
     pub const NONE: Self = Self {
         frequency: false,
         ptt: false,
         aprs_key: false,
     };
 
-    /// All three APRS controls locked.
+    /// All three are locked.
     pub const ALL: Self = Self {
         frequency: true,
         ptt: true,
         aprs_key: true,
     };
 
-    /// Creates an APRS lock value with every control unlocked.
+    /// Nothing is locked.
     #[must_use]
     pub const fn new() -> Self {
         Self::NONE
     }
 
-    /// Select whether frequency changes are locked.
+    /// Locks or unlocks the frequency (bit 0).
     #[must_use]
     pub const fn with_frequency(mut self, locked: bool) -> Self {
         self.frequency = locked;
         self
     }
 
-    /// Select whether PTT operation is locked.
+    /// Locks or unlocks `[PTT]` (bit 1).
     #[must_use]
     pub const fn with_ptt(mut self, locked: bool) -> Self {
         self.ptt = locked;
         self
     }
 
-    /// Select whether the APRS key is locked.
+    /// Locks or unlocks the APRS key (bit 2).
     #[must_use]
     pub const fn with_aprs_key(mut self, locked: bool) -> Self {
         self.aprs_key = locked;
         self
     }
 
-    /// Return whether frequency changes are locked.
+    /// Whether the frequency is locked.
     #[must_use]
     pub const fn frequency(self) -> bool {
         self.frequency
     }
 
-    /// Return whether PTT operation is locked.
+    /// Whether `[PTT]` is locked.
     #[must_use]
     pub const fn ptt(self) -> bool {
         self.ptt
     }
 
-    /// Return whether the APRS key is locked.
+    /// Whether the APRS key is locked.
     #[must_use]
     pub const fn aprs_key(self) -> bool {
         self.aprs_key
@@ -798,47 +629,41 @@ impl From<AprsLock> for u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// SmartBeaconing
-// ---------------------------------------------------------------------------
-
-/// Stored `SmartBeaconing` settings.
+/// Settings of `SmartBeaconing` (Menus 530 to 535): the radio sends its
+/// position more often at high speed and after a turn.
 ///
-/// `SmartBeaconing` adapts the beacon interval based on speed and course
-/// changes. At high speed, beacons are sent more frequently; at low speed,
-/// less frequently. Course changes trigger immediate beacons.
+/// | Speed | Time between two beacons |
+/// |-------|--------------------------|
+/// | below `low_speed` | `slow_rate` |
+/// | between them | in between, the shorter the faster |
+/// | `high_speed` and above | `fast_rate` |
 ///
-/// Settings correspond to the 7 parameters under the
-/// APRS > `SmartBeaconing` menu on the TH-D75.
+/// A turn sends one too, if it has more degrees than `turn_angle` + 10 ×
+/// `turn_slope` / speed and the last beacon is at least `turn_time` old.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StoredSmartBeaconingSettings {
-    /// Menu No. 970 unit in which `low_speed`, `high_speed`, and
-    /// `turn_slope` are interpreted.
+    /// Unit of the speeds and of the slope (Menu 970).
     pub speed_distance_unit: SpeedDistanceUnit,
-    /// Low speed threshold in the configured speed unit (raw range 2-30).
-    /// Below this speed, beacons are sent at `slow_rate`.
+    /// Low speed (Menu 530).
     pub low_speed: StoredLowSpeed,
-    /// High speed threshold in the configured speed unit (range 2-90). At or
-    /// above this speed, beacons are sent at `fast_rate`.
+    /// High speed (Menu 530).
     pub high_speed: StoredHighSpeed,
-    /// Stored slow beacon rate in whole minutes (range 1-100).
+    /// Time between two beacons at low speed (Menu 531).
     pub slow_rate: StoredSlowRateMinutes,
-    /// Fast beacon rate in seconds (range 10-180 seconds).
+    /// Time between two beacons at high speed (Menu 532).
     pub fast_rate: StoredFastRateSeconds,
-    /// Minimum course change in degrees to trigger a beacon (range 5-90).
+    /// Smallest turn (Menu 533).
     pub turn_angle: StoredTurnAngleDegrees,
-    /// Turn slope factor (range 1-255). Higher values require more speed
-    /// before a turn triggers a beacon.
+    /// How much larger a turn must be at a lower speed (Menu 534). For speeds in
+    /// km/h, multiply it as you do with a speed: by 1.609344 if the unit is mph,
+    /// and by 1.852 if it is knots.
     pub turn_slope: StoredTurnSlope,
-    /// Minimum time between turn-triggered beacons in seconds (range 5-180).
+    /// Shortest time between two beacons because of a turn (Menu 535).
     pub turn_time: StoredTurnTimeSeconds,
 }
 
 impl StoredSmartBeaconingSettings {
-    /// Return the radio's factory `SmartBeaconing` settings for a speed unit.
-    ///
-    /// Requiring the Menu 970 unit keeps the interpretation of each stored
-    /// threshold explicit.
+    /// The settings of a new radio. The numbers are the same for all units.
     #[must_use]
     pub const fn factory_default(speed_distance_unit: SpeedDistanceUnit) -> Self {
         Self {
@@ -854,31 +679,30 @@ impl StoredSmartBeaconingSettings {
     }
 }
 
-/// Stored low-speed threshold in the Menu No. 970 unit (Menu No. 530, raw
-/// `2..=30`).
+/// Low speed of `SmartBeaconing`: 2 to 30 (Menu 530, default 5), in the unit of
+/// Menu 970.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StoredLowSpeed(u8);
 
 impl StoredLowSpeed {
-    /// Minimum encoded low-speed threshold in the configured unit.
+    /// Lowest value.
     pub const MIN: u8 = 2;
-    /// Maximum encoded low-speed threshold in the configured unit.
+    /// Highest value.
     pub const MAX: u8 = 30;
-    /// Firmware V1.03 factory value in the configured unit.
+    /// Value of a new radio.
     pub const FACTORY_DEFAULT_CONFIGURED_UNITS: u8 = 5;
 
-    /// Returns the documented firmware V1.03 factory value.
+    /// The speed of a new radio, 5.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self(Self::FACTORY_DEFAULT_CONFIGURED_UNITS)
     }
 
-    /// Creates a low-speed threshold in the radio's accepted range.
+    /// Checks a speed.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] unless
-    /// `configured_units` is in `2..=30`.
+    /// [`ValidationError::SettingOutOfRange`] unless it is 2 to 30.
     pub const fn new(configured_units: u8) -> Result<Self, ValidationError> {
         if configured_units >= Self::MIN && configured_units <= Self::MAX {
             Ok(Self(configured_units))
@@ -891,52 +715,39 @@ impl StoredLowSpeed {
         }
     }
 
-    /// Returns the threshold in the Menu No. 970 unit, identical to its stored
-    /// byte value.
+    /// The speed in the unit of Menu 970.
     #[must_use]
     pub const fn as_configured_units(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for StoredLowSpeed {
-    type Error = ValidationError;
+checked_integer_traits!(StoredLowSpeed, u8, as_configured_units, ValidationError);
 
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<StoredLowSpeed> for u8 {
-    fn from(value: StoredLowSpeed) -> Self {
-        value.as_configured_units()
-    }
-}
-
-/// Stored slow beacon rate in whole minutes (Menu No. 531, raw `1..=100`).
+/// Time between two beacons at low speed: 1 to 100 minutes (Menu 531, default
+/// 30).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StoredSlowRateMinutes(u8);
 
 impl StoredSlowRateMinutes {
-    /// Minimum encoded slow rate in minutes.
+    /// Shortest time in minutes.
     pub const MIN: u8 = 1;
-    /// Maximum encoded slow rate in minutes.
+    /// Longest time in minutes.
     pub const MAX: u8 = 100;
-    /// Firmware V1.03 factory value in minutes.
+    /// Time of a new radio in minutes.
     pub const FACTORY_DEFAULT_MINUTES: u8 = 30;
 
-    /// Returns the documented firmware V1.03 factory value.
+    /// The time of a new radio, 30 minutes.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self(Self::FACTORY_DEFAULT_MINUTES)
     }
 
-    /// Creates a slow rate in the radio's accepted range.
+    /// Checks a time in minutes.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] unless `minutes` is in
-    /// `1..=100`.
+    /// [`ValidationError::SettingOutOfRange`] unless it is 1 to 100.
     pub const fn new(minutes: u8) -> Result<Self, ValidationError> {
         if minutes >= Self::MIN && minutes <= Self::MAX {
             Ok(Self(minutes))
@@ -949,52 +760,39 @@ impl StoredSlowRateMinutes {
         }
     }
 
-    /// Returns the rate in minutes, identical to its stored byte value.
+    /// The time in minutes.
     #[must_use]
     pub const fn as_minutes(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for StoredSlowRateMinutes {
-    type Error = ValidationError;
+checked_integer_traits!(StoredSlowRateMinutes, u8, as_minutes, ValidationError);
 
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<StoredSlowRateMinutes> for u8 {
-    fn from(value: StoredSlowRateMinutes) -> Self {
-        value.as_minutes()
-    }
-}
-
-/// Stored high-speed threshold in the Menu No. 970 unit (Menu No. 530, raw
-/// `2..=90`).
+/// High speed of `SmartBeaconing`: 2 to 90 (Menu 530, default 70), in the unit
+/// of Menu 970.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StoredHighSpeed(u8);
 
 impl StoredHighSpeed {
-    /// Minimum encoded high-speed threshold in the configured unit.
+    /// Lowest value.
     pub const MIN: u8 = 2;
-    /// Maximum encoded high-speed threshold in the configured unit.
+    /// Highest value.
     pub const MAX: u8 = 90;
-    /// Firmware V1.03 factory value in the configured unit.
+    /// Value of a new radio.
     pub const FACTORY_DEFAULT_CONFIGURED_UNITS: u8 = 70;
 
-    /// Returns the documented firmware V1.03 factory value.
+    /// The speed of a new radio, 70.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self(Self::FACTORY_DEFAULT_CONFIGURED_UNITS)
     }
 
-    /// Creates a high-speed threshold in the radio's accepted range.
+    /// Checks a speed.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] unless
-    /// `configured_units` is in `2..=90`.
+    /// [`ValidationError::SettingOutOfRange`] unless it is 2 to 90.
     pub const fn new(configured_units: u8) -> Result<Self, ValidationError> {
         if configured_units >= Self::MIN && configured_units <= Self::MAX {
             Ok(Self(configured_units))
@@ -1007,52 +805,39 @@ impl StoredHighSpeed {
         }
     }
 
-    /// Returns the threshold in the Menu No. 970 unit, identical to its stored
-    /// byte value.
+    /// The speed in the unit of Menu 970.
     #[must_use]
     pub const fn as_configured_units(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for StoredHighSpeed {
-    type Error = ValidationError;
+checked_integer_traits!(StoredHighSpeed, u8, as_configured_units, ValidationError);
 
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<StoredHighSpeed> for u8 {
-    fn from(value: StoredHighSpeed) -> Self {
-        value.as_configured_units()
-    }
-}
-
-/// Stored fast beacon rate in seconds (Menu No. 532, raw `10..=180`).
+/// Time between two beacons at high speed: 10 to 180 seconds (Menu 532, default
+/// 120).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StoredFastRateSeconds(u8);
 
 impl StoredFastRateSeconds {
-    /// Minimum encoded fast rate in seconds.
+    /// Shortest time in seconds.
     pub const MIN: u8 = 10;
-    /// Maximum encoded fast rate in seconds.
+    /// Longest time in seconds.
     pub const MAX: u8 = 180;
-    /// Firmware V1.03 factory value in seconds.
+    /// Time of a new radio in seconds.
     pub const FACTORY_DEFAULT_SECONDS: u8 = 120;
 
-    /// Returns the documented firmware V1.03 factory value.
+    /// The time of a new radio, 120 seconds.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self(Self::FACTORY_DEFAULT_SECONDS)
     }
 
-    /// Creates a fast rate in the radio's accepted range.
+    /// Checks a time in seconds.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] unless `seconds` is in
-    /// `10..=180`.
+    /// [`ValidationError::SettingOutOfRange`] unless it is 10 to 180.
     pub const fn new(seconds: u8) -> Result<Self, ValidationError> {
         if seconds >= Self::MIN && seconds <= Self::MAX {
             Ok(Self(seconds))
@@ -1065,51 +850,38 @@ impl StoredFastRateSeconds {
         }
     }
 
-    /// Returns the rate in seconds, identical to its stored byte value.
+    /// The time in seconds.
     #[must_use]
     pub const fn as_seconds(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for StoredFastRateSeconds {
-    type Error = ValidationError;
+checked_integer_traits!(StoredFastRateSeconds, u8, as_seconds, ValidationError);
 
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<StoredFastRateSeconds> for u8 {
-    fn from(value: StoredFastRateSeconds) -> Self {
-        value.as_seconds()
-    }
-}
-
-/// Stored minimum turn angle in degrees (Menu No. 533, raw `5..=90`).
+/// Smallest turn that sends a beacon: 5 to 90 degrees (Menu 533, default 28).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StoredTurnAngleDegrees(u8);
 
 impl StoredTurnAngleDegrees {
-    /// Minimum encoded turn angle in degrees.
+    /// Smallest angle in degrees.
     pub const MIN: u8 = 5;
-    /// Maximum encoded turn angle in degrees.
+    /// Largest angle in degrees.
     pub const MAX: u8 = 90;
-    /// Firmware V1.03 factory value in degrees.
+    /// Angle of a new radio in degrees.
     pub const FACTORY_DEFAULT_DEGREES: u8 = 28;
 
-    /// Returns the documented firmware V1.03 factory value.
+    /// The angle of a new radio, 28 degrees.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self(Self::FACTORY_DEFAULT_DEGREES)
     }
 
-    /// Creates a turn angle in the radio's accepted range.
+    /// Checks an angle in degrees.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] unless `degrees` is in
-    /// `5..=90`.
+    /// [`ValidationError::SettingOutOfRange`] unless it is 5 to 90.
     pub const fn new(degrees: u8) -> Result<Self, ValidationError> {
         if degrees >= Self::MIN && degrees <= Self::MAX {
             Ok(Self(degrees))
@@ -1122,50 +894,39 @@ impl StoredTurnAngleDegrees {
         }
     }
 
-    /// Returns the angle in degrees, identical to its stored byte value.
+    /// The angle in degrees.
     #[must_use]
     pub const fn as_degrees(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for StoredTurnAngleDegrees {
-    type Error = ValidationError;
+checked_integer_traits!(StoredTurnAngleDegrees, u8, as_degrees, ValidationError);
 
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<StoredTurnAngleDegrees> for u8 {
-    fn from(value: StoredTurnAngleDegrees) -> Self {
-        value.as_degrees()
-    }
-}
-
-/// Stored turn-slope factor (Menu No. 534, raw `1..=255`).
+/// How much larger a turn must be at a lower speed: 1 to 255 (Menu 534, default
+/// 26), in 10 degrees per unit of speed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StoredTurnSlope(u8);
 
 impl StoredTurnSlope {
-    /// Minimum encoded turn-slope factor.
+    /// Lowest value.
     pub const MIN: u8 = 1;
-    /// Maximum encoded turn-slope factor.
+    /// Highest value.
     pub const MAX: u8 = u8::MAX;
-    /// Firmware V1.03 factory turn-slope factor.
+    /// Value of a new radio.
     pub const FACTORY_DEFAULT_RAW: u8 = 26;
 
-    /// Returns the documented firmware V1.03 factory value.
+    /// The value of a new radio, 26.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self(Self::FACTORY_DEFAULT_RAW)
     }
 
-    /// Creates a nonzero turn-slope factor.
+    /// Checks a value.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] when `value` is zero.
+    /// [`ValidationError::SettingOutOfRange`] for 0.
     pub const fn new(value: u8) -> Result<Self, ValidationError> {
         if value >= Self::MIN {
             Ok(Self(value))
@@ -1178,51 +939,39 @@ impl StoredTurnSlope {
         }
     }
 
-    /// Returns the factor, identical to its stored byte value.
+    /// The value.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for StoredTurnSlope {
-    type Error = ValidationError;
+checked_integer_traits!(StoredTurnSlope, u8, as_raw, ValidationError);
 
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<StoredTurnSlope> for u8 {
-    fn from(value: StoredTurnSlope) -> Self {
-        value.as_raw()
-    }
-}
-
-/// Stored minimum turn-beacon interval in seconds (Menu No. 535, raw `5..=180`).
+/// Shortest time between two beacons because of a turn: 5 to 180 seconds (Menu
+/// 535, default 60).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StoredTurnTimeSeconds(u8);
 
 impl StoredTurnTimeSeconds {
-    /// Minimum encoded turn time in seconds.
+    /// Shortest time in seconds.
     pub const MIN: u8 = 5;
-    /// Maximum encoded turn time in seconds.
+    /// Longest time in seconds.
     pub const MAX: u8 = 180;
-    /// Firmware V1.03 factory value in seconds.
+    /// Time of a new radio in seconds.
     pub const FACTORY_DEFAULT_SECONDS: u8 = 60;
 
-    /// Returns the documented firmware V1.03 factory value.
+    /// The time of a new radio, 60 seconds.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self(Self::FACTORY_DEFAULT_SECONDS)
     }
 
-    /// Creates a turn time in the radio's accepted range.
+    /// Checks a time in seconds.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] unless `seconds` is in
-    /// `5..=180`.
+    /// [`ValidationError::SettingOutOfRange`] unless it is 5 to 180.
     pub const fn new(seconds: u8) -> Result<Self, ValidationError> {
         if seconds >= Self::MIN && seconds <= Self::MAX {
             Ok(Self(seconds))
@@ -1235,48 +984,29 @@ impl StoredTurnTimeSeconds {
         }
     }
 
-    /// Returns the interval in seconds, identical to its stored byte value.
+    /// The time in seconds.
     #[must_use]
     pub const fn as_seconds(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for StoredTurnTimeSeconds {
-    type Error = ValidationError;
+checked_integer_traits!(StoredTurnTimeSeconds, u8, as_seconds, ValidationError);
 
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<StoredTurnTimeSeconds> for u8 {
-    fn from(value: StoredTurnTimeSeconds) -> Self {
-        value.as_seconds()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Position ambiguity
-// ---------------------------------------------------------------------------
-
-/// Position ambiguity level for APRS position reports.
-///
-/// Each level removes one digit of precision from the transmitted
-/// latitude/longitude, progressively obscuring the station's exact
-/// location.
+/// How many digits of the position the radio leaves out in a beacon, so that
+/// others know only roughly where the station is (Menu 402, default `Full`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PositionAmbiguity {
-    /// Full precision (no ambiguity). Approximately 60 feet.
+    /// None, about 60 feet. Stored number 0.
     Full = 0,
-    /// 1 digit removed. Approximately 1/10 mile.
+    /// 1 digit, about 0.1 mile. Stored number 1.
     Level1 = 1,
-    /// 2 digits removed. Approximately 1 mile.
+    /// 2 digits, about 1 mile. Stored number 2.
     Level2 = 2,
-    /// 3 digits removed. Approximately 10 miles.
+    /// 3 digits, about 10 miles. Stored number 3.
     Level3 = 3,
-    /// 4 digits removed. Approximately 60 miles.
+    /// 4 digits, about 60 miles. Stored number 4.
     Level4 = 4,
 }
 
@@ -1305,59 +1035,47 @@ impl From<PositionAmbiguity> for u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Packet path
-// ---------------------------------------------------------------------------
-
-/// Digipeater packet path for APRS transmissions.
+/// Which digipeaters repeat the packets of the radio (Menu 504).
 ///
-/// The packet path determines which digipeaters relay the station's
-/// packets. Common paths include WIDE1-1,WIDE2-1 for typical VHF
-/// APRS operation.
-///
-/// # New-N Paradigm (per Operating Tips §2.6.1)
-///
-/// The TH-D75 defaults to the New-N Paradigm with WIDE1-1 On and
-/// Total Hops = 2 (i.e. WIDE1-1,WIDE2-1). When the user configures
-/// a total hop count greater than 2, the radio displays a warning
-/// because excessive hops congest the APRS network.
+/// A new radio has `WIDE1-1,WIDE2-1`. The radio warns when the number of hops
+/// is above 2, because such packets fill the channel.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PacketPath {
-    /// New-N path settings.
+    /// The usual path: `WIDE1-1` and `WIDE2-n`. Stored number 0.
     NewN(NewNPacketPath),
-    /// European relay-style path settings.
+    /// A path with `RELAY`, as in Europe. Stored number 1.
     Relay(RelayPacketPath),
-    /// Region-abbreviation path settings.
+    /// A path with the name of a region. Stored number 2.
     Region(RegionPacketPath),
-    /// First directly entered path, backed by the 79-byte MCP field.
+    /// First free path, up to 79 characters. Stored number 3.
     Others1(Others1PacketPath),
-    /// Second directly entered path, backed by a 29-byte MCP field.
+    /// Second free path, up to 29 characters. Stored number 4.
     Others2(Others2PacketPath),
-    /// Third directly entered path, backed by a 29-byte MCP field.
+    /// Third free path, up to 29 characters. Stored number 5.
     Others3(Others3PacketPath),
 }
 
 impl PacketPath {
-    /// Returns the documented factory packet path: WIDE1-1,WIDE2-1.
+    /// The path of a new radio, `WIDE1-1,WIDE2-1`.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self::NewN(NewNPacketPath::factory_default())
     }
 }
 
-/// Total-hop choice accepted by each structured packet-path mode.
+/// How many digipeaters may repeat a packet one after the other, 0 to 7.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PacketPathHops(u8);
 
 impl PacketPathHops {
-    /// Largest total-hop value accepted by Menu No. 504.
+    /// Highest number.
     pub const MAX: u8 = 7;
 
-    /// Creates a total-hop value in the documented `0..=7` domain.
+    /// Checks a number.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] when `hops` exceeds 7.
+    /// [`ValidationError::SettingOutOfRange`] above 7.
     pub const fn new(hops: u8) -> Result<Self, ValidationError> {
         if hops <= Self::MAX {
             Ok(Self(hops))
@@ -1370,28 +1088,16 @@ impl PacketPathHops {
         }
     }
 
-    /// Returns the configured total-hop value.
+    /// The number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for PacketPathHops {
-    type Error = ValidationError;
+checked_integer_traits!(PacketPathHops, u8, as_raw, ValidationError);
 
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<PacketPathHops> for u8 {
-    fn from(value: PacketPathHops) -> Self {
-        value.as_raw()
-    }
-}
-
-/// Menu No. 504 New-N packet-path settings.
+/// The path `New-N`: `WIDE1-1` on or off, and a number of hops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NewNPacketPath {
     wide1_1: bool,
@@ -1399,13 +1105,14 @@ pub struct NewNPacketPath {
 }
 
 impl NewNPacketPath {
-    /// Returns the documented factory New-N path: WIDE1-1 with two hops.
+    /// `WIDE1-1` on and two hops, as the operating tips of Kenwood say. The menu
+    /// list of the user manual gives one hop as the default.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self::new(true, PacketPathHops(2))
     }
 
-    /// Creates a New-N path setting.
+    /// A path from its two parts.
     #[must_use]
     pub const fn new(wide1_1: bool, total_hops: PacketPathHops) -> Self {
         Self {
@@ -1414,20 +1121,20 @@ impl NewNPacketPath {
         }
     }
 
-    /// Returns whether the WIDE1-1 fill-in hop is enabled.
+    /// Whether the path begins with `WIDE1-1`.
     #[must_use]
     pub const fn wide1_1(self) -> bool {
         self.wide1_1
     }
 
-    /// Returns the configured total-hop value.
+    /// The number of hops, with `WIDE1-1`.
     #[must_use]
     pub const fn total_hops(self) -> PacketPathHops {
         self.total_hops
     }
 }
 
-/// Menu No. 504 relay-style packet-path settings.
+/// The path `Relay`: `RELAY` on or off, and a number of hops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RelayPacketPath {
     relay: bool,
@@ -1435,41 +1142,40 @@ pub struct RelayPacketPath {
 }
 
 impl RelayPacketPath {
-    /// Creates a relay-style path setting.
+    /// A path from its two parts.
     #[must_use]
     pub const fn new(relay: bool, total_hops: PacketPathHops) -> Self {
         Self { relay, total_hops }
     }
 
-    /// Returns whether the RELAY hop is enabled.
+    /// Whether the path begins with `RELAY`.
     #[must_use]
     pub const fn relay(self) -> bool {
         self.relay
     }
 
-    /// Returns the configured total-hop value.
+    /// The number of hops.
     #[must_use]
     pub const fn total_hops(self) -> PacketPathHops {
         self.total_hops
     }
 }
 
-/// Region abbreviation stored by Menu No. 504 (up to five printable ASCII
-/// bytes).
+/// Name of a region in a packet path: up to 5 printable ASCII characters.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct PacketPathAbbreviation(String);
 
 impl PacketPathAbbreviation {
-    /// Maximum encoded length of a region abbreviation.
+    /// Most characters of a name.
     pub const MAX_LEN: usize = 5;
 
-    /// Creates a region abbreviation accepted by the menu field.
+    /// Checks a name.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::TextLengthOutOfRange`] if `value` exceeds
-    /// five bytes, or [`ValidationError::InvalidTextByte`] at the first byte
-    /// outside printable ASCII.
+    /// [`ValidationError::TextLengthOutOfRange`] above 5 bytes,
+    /// [`ValidationError::InvalidTextByte`] at the first character that is not
+    /// printable ASCII.
     pub fn new(value: &str) -> Result<Self, ValidationError> {
         validate_printable_ascii_within(
             value,
@@ -1480,14 +1186,14 @@ impl PacketPathAbbreviation {
         Ok(Self(value.to_owned()))
     }
 
-    /// Returns the encoded abbreviation.
+    /// The text of the name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// Menu No. 504 region packet-path settings.
+/// The path `Region`: the name of a region and a number of hops.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RegionPacketPath {
     abbreviation: PacketPathAbbreviation,
@@ -1495,7 +1201,7 @@ pub struct RegionPacketPath {
 }
 
 impl RegionPacketPath {
-    /// Creates a region path setting.
+    /// A path from its two parts.
     #[must_use]
     pub const fn new(abbreviation: PacketPathAbbreviation, total_hops: PacketPathHops) -> Self {
         Self {
@@ -1504,13 +1210,13 @@ impl RegionPacketPath {
         }
     }
 
-    /// Returns the region abbreviation.
+    /// The name of the region.
     #[must_use]
     pub const fn abbreviation(&self) -> &PacketPathAbbreviation {
         &self.abbreviation
     }
 
-    /// Returns the configured total-hop value.
+    /// The number of hops.
     #[must_use]
     pub const fn total_hops(&self) -> PacketPathHops {
         self.total_hops
@@ -1524,52 +1230,58 @@ macro_rules! packet_path_text_type {
         pub struct $name(String);
 
         impl $name {
-            /// Maximum encoded field length in bytes.
+            /// Most characters of a path.
             pub const MAX_LEN: usize = $maximum;
 
-            /// Creates a directly entered path that fits its MCP field.
+            /// Checks a path.
             ///
             /// # Errors
             ///
-            /// Returns [`ValidationError::TextLengthOutOfRange`] if `value`
-            /// exceeds this field's encoded width, or
-            /// [`ValidationError::InvalidTextByte`] at the first byte outside
-            /// printable ASCII.
+            /// [`ValidationError::TextLengthOutOfRange`] above
+            /// [`MAX_LEN`](Self::MAX_LEN) bytes,
+            /// [`ValidationError::InvalidTextByte`] at the first character
+            /// that is not printable ASCII.
             pub fn new(value: &str) -> Result<Self, ValidationError> {
+                Self::validate(value)?;
+                Ok(Self(value.to_owned()))
+            }
+
+            fn validate(value: &str) -> Result<(), ValidationError> {
                 validate_printable_ascii_within(
                     value,
                     Self::MAX_LEN,
                     $error_name,
                     concat!("must be at most ", stringify!($maximum), " encoded bytes"),
-                )?;
-                Ok(Self(value.to_owned()))
+                )
             }
 
-            /// Returns the directly entered path.
+            /// The text of the path.
             #[must_use]
             pub fn as_str(&self) -> &str {
                 &self.0
             }
         }
+
+        checked_string_traits!($name, ValidationError);
     };
 }
 
 packet_path_text_type!(
     Others1PacketPath,
     79,
-    "Menu No. 504 Others1 path stored in the 79-byte MCP field.",
+    "First free packet path (Menu 504, `Others1`): up to 79 printable ASCII characters, such as `WIDE1-1,WIDE2-1`.",
     "APRS Others1 packet path"
 );
 packet_path_text_type!(
     Others2PacketPath,
     29,
-    "Menu No. 504 Others2 path stored in a 29-byte MCP field.",
+    "Second free packet path (Menu 504, `Others2`): up to 29 printable ASCII characters.",
     "APRS Others2 packet path"
 );
 packet_path_text_type!(
     Others3PacketPath,
     29,
-    "Menu No. 504 Others3 path stored in a 29-byte MCP field.",
+    "Third free packet path (Menu 504, `Others3`): up to 29 printable ASCII characters.",
     "APRS Others3 packet path"
 );
 
@@ -1601,71 +1313,57 @@ fn validate_printable_ascii_within(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Position comment
-// ---------------------------------------------------------------------------
-
-/// Predefined APRS position comment phrases.
-///
-/// The TH-D75 provides 15 selectable position comment phrases that are
-/// transmitted as part of the APRS position report. These match the
-/// standard APRS position comment codes.
+/// Comment that a beacon carries (Menu 502, default `InService`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PositionComment {
-    /// "Off Duty" -- station is not actively monitoring.
+    /// `Off Duty`. Stored number 0.
     OffDuty,
-    /// "En Route" -- station is in transit.
+    /// `Enroute`. Stored number 1.
     EnRoute,
-    /// "In Service" -- station is actively operating.
+    /// `In Service`. Stored number 2.
     InService,
-    /// "Returning" -- station is returning to base.
+    /// `Returning`. Stored number 3.
     Returning,
-    /// "Committed" -- station is committed to a task.
+    /// `Committed`. Stored number 4.
     Committed,
-    /// "Special" -- special event or activity.
+    /// `Special`. Stored number 5.
     Special,
-    /// "Priority" -- priority traffic.
+    /// `PRIORITY`. Stored number 6.
     Priority,
-    /// "Custom 0" -- user-defined comment slot 0.
+    /// `CUSTOM 0`. Stored number 7.
     Custom0,
-    /// "Custom 1" -- user-defined comment slot 1.
+    /// `CUSTOM 1`. Stored number 8.
     Custom1,
-    /// "Custom 2" -- user-defined comment slot 2.
+    /// `CUSTOM 2`. Stored number 9.
     Custom2,
-    /// "Custom 3" -- user-defined comment slot 3.
+    /// `CUSTOM 3`. Stored number 10.
     Custom3,
-    /// "Custom 4" -- user-defined comment slot 4.
+    /// `CUSTOM 4`. Stored number 11.
     Custom4,
-    /// "Custom 5" -- user-defined comment slot 5.
+    /// `CUSTOM 5`. Stored number 12.
     Custom5,
-    /// "Custom 6" -- user-defined comment slot 6.
+    /// `CUSTOM 6`. Stored number 13.
     Custom6,
-    /// "Emergency" -- distress / emergency.
+    /// `EMERGENCY!`, for a real emergency only. Stored number 14.
     Emergency,
 }
 
-// ---------------------------------------------------------------------------
-// Status text
-// ---------------------------------------------------------------------------
-
-/// TH-D75 APRS status-text menu value (up to 42 printable ASCII bytes).
-///
-/// The TH-D75 provides 5 status text slots. The active slot is
-/// transmitted as part of the APRS status report.
+/// One of the five status texts (Menu 503): up to 42 printable ASCII
+/// characters. The radio sends the chosen one with its beacons.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct StoredStatusText(String);
 
 impl StoredStatusText {
-    /// Maximum length of a status text message.
+    /// Most characters of a text.
     pub const MAX_LEN: usize = 42;
 
-    /// Creates a new status text.
+    /// Checks a text.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::TextLengthOutOfRange`] if the text exceeds
-    /// 42 encoded bytes, or [`ValidationError::InvalidTextByte`] at the first
-    /// control or non-ASCII byte that the radio menu cannot enter.
+    /// [`ValidationError::TextLengthOutOfRange`] above 42 bytes,
+    /// [`ValidationError::InvalidTextByte`] at the first character that is not
+    /// printable ASCII.
     pub fn new(text: &str) -> Result<Self, ValidationError> {
         validate_printable_ascii_within(
             text,
@@ -1676,33 +1374,33 @@ impl StoredStatusText {
         Ok(Self(text.to_owned()))
     }
 
-    /// Returns the status text as a string slice.
+    /// The text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// One of the TH-D75's five APRS status-text slots.
+/// Number of a status text (Menu 503), counted from 0: 0 is text 1 of the menu,
+/// 4 is text 5.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StatusTextSlot(u8);
 
 impl StatusTextSlot {
-    /// Number of status-text slots stored by the radio.
+    /// Number of texts.
     pub const COUNT: u8 = 5;
 
-    /// Returns the documented Menu No. 503 factory slot.
+    /// The text of a new radio, text 1.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self(0)
     }
 
-    /// Creates a zero-based slot index in `0..5`.
+    /// Checks a number.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] unless `index` is in
-    /// `0..=4`.
+    /// [`ValidationError::SettingOutOfRange`] above 4.
     pub const fn new(index: u8) -> Result<Self, ValidationError> {
         if index < Self::COUNT {
             Ok(Self(index))
@@ -1715,35 +1413,19 @@ impl StatusTextSlot {
         }
     }
 
-    /// Returns the zero-based slot index.
+    /// The number, 0 to 4.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for StatusTextSlot {
-    type Error = ValidationError;
+checked_integer_traits!(StatusTextSlot, u8, as_raw, ValidationError);
 
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<StatusTextSlot> for u8 {
-    fn from(value: StatusTextSlot) -> Self {
-        value.as_raw()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Waypoint settings
-// ---------------------------------------------------------------------------
-
-/// Waypoint output settings.
+/// How the radio passes the positions of other stations to a computer or GPS
+/// device (Menus 540, 541 and 542).
 ///
-/// Controls how APRS waypoint data is formatted and output to external
-/// GPS devices or PC software.
+/// It does so while Menu 590 (PC output) is on `Waypoints`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WaypointSettings {
     format: WaypointFormat,
@@ -1752,7 +1434,7 @@ pub struct WaypointSettings {
 }
 
 impl WaypointSettings {
-    /// Creates waypoint output settings.
+    /// Settings from their three parts.
     #[must_use]
     pub const fn new(
         format: WaypointFormat,
@@ -1766,33 +1448,33 @@ impl WaypointSettings {
         }
     }
 
-    /// Returns the output sentence format.
+    /// Format of a waypoint (Menu 540).
     #[must_use]
     pub const fn format(self) -> WaypointFormat {
         self.format
     }
 
-    /// Returns the waypoint-name length.
+    /// Length of its name (Menu 541).
     #[must_use]
     pub const fn name_length(self) -> WaypointNameLength {
         self.name_length
     }
 
-    /// Returns which received waypoints are output.
+    /// Which stations become waypoints (Menu 542).
     #[must_use]
     pub const fn output(self) -> WaypointOutput {
         self.output
     }
 }
 
-/// Waypoint output format.
+/// Format of a waypoint (Menu 540, default `Nmea`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WaypointFormat {
-    /// NMEA `$GPWPL` sentence format.
+    /// NMEA sentence `$GPWPL`. Stored number 0.
     Nmea,
-    /// Magellan GPS format.
+    /// Format of Magellan. Stored number 1.
     Magellan,
-    /// Kenwood proprietary format.
+    /// Format of Kenwood. Stored number 2.
     Kenwood,
 }
 
@@ -1823,22 +1505,22 @@ impl From<WaypointFormat> for u8 {
     }
 }
 
-/// Number of characters emitted in a waypoint name.
+/// Characters in the name of a waypoint (Menu 541, default 6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum WaypointNameLength {
-    /// Six-character waypoint names.
+    /// 6 characters. Stored number 6.
     Characters6 = 6,
-    /// Seven-character waypoint names.
+    /// 7 characters. Stored number 7.
     Characters7 = 7,
-    /// Eight-character waypoint names.
+    /// 8 characters. Stored number 8.
     Characters8 = 8,
-    /// Nine-character waypoint names.
+    /// 9 characters. Stored number 9.
     Characters9 = 9,
 }
 
 impl WaypointNameLength {
-    /// Returns the selected character count.
+    /// The number of characters.
     #[must_use]
     pub const fn as_characters(self) -> u8 {
         self as u8
@@ -1869,14 +1551,14 @@ impl From<WaypointNameLength> for u8 {
     }
 }
 
-/// Which received station waypoints are output by the radio.
+/// Which stations become waypoints (Menu 542, default `All`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WaypointOutput {
-    /// Output every received waypoint.
+    /// All that are received. Stored number 0.
     All,
-    /// Output stations within the configured position limit.
+    /// Those within the distance in Menu 550. Stored number 1.
     Local,
-    /// Output waypoints accepted by the packet filter.
+    /// Those that the packet filter lets through. Stored number 2.
     Filtered,
 }
 
@@ -1907,18 +1589,12 @@ impl From<WaypointOutput> for u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Packet filter
-// ---------------------------------------------------------------------------
-
-/// APRS packet filter settings.
-///
-/// Controls which received APRS packets are displayed and processed.
+/// Which received packets the radio shows (Menus 550 and 551).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PacketFilter {
-    /// Position-distance limit (Menu No. 550).
+    /// Largest distance of the station (Menu 550).
     pub position_limit: PacketFilterPositionLimit,
-    /// Independently enabled received-packet categories (Menu No. 551).
+    /// Kinds of stations (Menu 551).
     pub filter_types: PacketFilterFlags,
 }
 
@@ -1931,18 +1607,14 @@ impl Default for PacketFilter {
     }
 }
 
-/// APRS packet position limit (Menu No. 550, MCP offset `0x1365`).
-///
-/// Raw zero disables the limit. Raw `1..=250` represents `10..=2500`
-/// in the distance unit selected elsewhere by the radio. The unit is not
-/// encoded in this byte, so this type deliberately preserves the magnitude
-/// as "configured distance units" rather than assuming miles or kilometres.
+/// Largest distance of a station whose packets the radio shows (Menu 550,
+/// default `Off`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PacketFilterPositionLimit {
-    /// Do not reject packets based on their distance.
+    /// Any distance. Stored number 0.
     #[default]
     Off,
-    /// Maximum accepted distance in the radio's configured distance unit.
+    /// Up to this distance. Stored numbers 1 to 250.
     Distance(PacketFilterDistance),
 }
 
@@ -1971,27 +1643,25 @@ impl From<PacketFilterPositionLimit> for u8 {
     }
 }
 
-/// A Menu No. 550 distance, from 10 through 2500 in steps of 10.
-///
-/// The numeric value uses whichever distance unit is configured globally on
-/// the radio; that unit is not part of the packet-filter MCP field.
+/// Distance for the packet filter: 10 to 2500 in steps of 10, in the unit of
+/// Menu 970. The stored number is a tenth of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PacketFilterDistance(u8);
 
 impl PacketFilterDistance {
-    /// Minimum position-limit distance in configured units.
+    /// Shortest distance.
     pub const MIN: u16 = 10;
-    /// Maximum position-limit distance in configured units.
+    /// Longest distance.
     pub const MAX: u16 = 2500;
-    /// Position-limit distance step in configured units.
+    /// Step.
     pub const STEP: u16 = 10;
 
-    /// Creates a distance in the stepped Menu No. 550 domain.
+    /// Checks a distance.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::IntegerOutOfRange`] unless
-    /// `configured_units` is in `10..=2500` and divisible by 10.
+    /// [`ValidationError::IntegerOutOfRange`] unless it is 10 to 2500 and a
+    /// multiple of 10.
     pub fn new(configured_units: u16) -> Result<Self, ValidationError> {
         if (Self::MIN..=Self::MAX).contains(&configured_units)
             && configured_units.is_multiple_of(Self::STEP)
@@ -2012,47 +1682,45 @@ impl PacketFilterDistance {
         }
     }
 
-    /// Returns the magnitude in the radio's configured distance unit.
+    /// The distance in the unit of Menu 970.
     #[must_use]
     pub fn as_configured_units(self) -> u16 {
         u16::from(self.0) * Self::STEP
     }
 
-    /// Returns the MCP byte (`1..=250`).
+    /// The stored number, 1 to 250.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-/// Independent received-packet category filters (Menu No. 551).
-///
-/// MCP byte `0x1366` stores these as seven independent bits. This is not
-/// a mutually exclusive packet-type selection.
+/// Kinds of stations whose packets the radio shows (Menu 551). The choices are
+/// independent; the memory has a bit for each (`0x1366`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "the V1.03 UI and MCP byte expose seven independent checkbox bits"
 )]
 pub struct PacketFilterFlags {
-    /// Accept weather packets (`0x01`).
+    /// Weather stations. Bit 0.
     pub weather: bool,
-    /// Accept digipeater packets (`0x02`).
+    /// Digipeaters. Bit 1.
     pub digipeater: bool,
-    /// Accept mobile-station packets (`0x04`).
+    /// Mobile stations. Bit 2.
     pub mobile: bool,
-    /// Accept object and item packets (`0x08`).
+    /// Objects and items. Bit 3.
     pub object_item: bool,
-    /// Accept NAVITRA packets (`0x10`).
+    /// NAVITRA stations. Bit 4.
     pub navitra: bool,
-    /// Accept one-way packets (`0x20`).
+    /// Stations that only send, `1-WAY` in the menu. Bit 5.
     pub one_way: bool,
-    /// Accept all other packet categories (`0x40`).
+    /// All others. Bit 6.
     pub others: bool,
 }
 
 impl PacketFilterFlags {
-    /// Reject every packet category represented by Menu No. 551.
+    /// No kind.
     pub const NONE: Self = Self {
         weather: false,
         digipeater: false,
@@ -2063,7 +1731,7 @@ impl PacketFilterFlags {
         others: false,
     };
 
-    /// Accept every packet category represented by Menu No. 551.
+    /// All kinds.
     pub const ALL: Self = Self {
         weather: true,
         digipeater: true,
@@ -2117,25 +1785,20 @@ impl From<PacketFilterFlags> for u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// User phrases
-// ---------------------------------------------------------------------------
-
-/// User-defined APRS message-composition phrase (one 32-byte Menu No. 560
-/// clipboard slot).
+/// One of the twenty phrases to insert into a message (Menu 560), up to 32
+/// bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct UserPhrase(String);
 
 impl UserPhrase {
-    /// Maximum encoded length of a user phrase.
+    /// Most bytes of a phrase.
     pub const MAX_LEN: usize = 32;
 
-    /// Creates a new message-composition phrase.
+    /// Checks the length of a phrase.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::TextLengthOutOfRange`] if the UTF-8
-    /// representation exceeds 32 bytes.
+    /// [`ValidationError::TextLengthOutOfRange`] above 32 bytes.
     pub fn new(phrase: &str) -> Result<Self, ValidationError> {
         if phrase.len() <= Self::MAX_LEN {
             Ok(Self(phrase.to_owned()))
@@ -2148,21 +1811,15 @@ impl UserPhrase {
         }
     }
 
-    /// Returns the user phrase as a string slice.
+    /// The phrase.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-// ---------------------------------------------------------------------------
-// Auto-reply
-// ---------------------------------------------------------------------------
-
-/// APRS auto-reply message settings.
-///
-/// When enabled, the radio automatically replies to incoming APRS
-/// messages with a configured response.
+/// Automatic answer to an APRS message (Menus 561 to 564). While it is on, the
+/// radio transmits by itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoReplySettings {
     enabled: bool,
@@ -2172,7 +1829,7 @@ pub struct AutoReplySettings {
 }
 
 impl AutoReplySettings {
-    /// Creates auto-reply settings.
+    /// Settings from their four parts.
     #[must_use]
     pub const fn new(
         enabled: bool,
@@ -2188,25 +1845,25 @@ impl AutoReplySettings {
         }
     }
 
-    /// Returns whether automatic replies are enabled.
+    /// Whether the radio answers (Menu 561, default off).
     #[must_use]
     pub const fn enabled(&self) -> bool {
         self.enabled
     }
 
-    /// Returns the callsign filter that may trigger a reply.
+    /// Whom it answers (Menu 562).
     #[must_use]
     pub const fn reply_to(&self) -> &AutoReplyTarget {
         &self.reply_to
     }
 
-    /// Returns the configured wait time.
+    /// How long it waits before (Menu 563).
     #[must_use]
     pub const fn delay_time(&self) -> AutoReplyDelay {
         self.delay_time
     }
 
-    /// Returns the automatic reply text.
+    /// What it answers (Menu 564).
     #[must_use]
     pub const fn message(&self) -> &ReplyMessage {
         &self.message
@@ -2224,26 +1881,26 @@ impl Default for AutoReplySettings {
     }
 }
 
-/// Callsign filter stored by Menu No. 562.
+/// Whom the radio answers by itself (Menu 562).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum AutoReplyTarget {
-    /// Reply to every station (`*` in the radio field).
+    /// Every station, `*`.
     #[default]
     Any,
-    /// Reply only to one canonical APRS station address.
+    /// One station, such as `N0CALL-9`.
     Exact(AprsCallsign),
-    /// Reply to callsigns beginning with this prefix.
+    /// All stations whose callsign begins so, such as `N0*`.
     Prefix(AutoReplyCallsignPrefix),
 }
 
 impl AutoReplyTarget {
-    /// Parses the TH-D75's canonical exact or trailing-wildcard syntax.
+    /// Reads `*`, a callsign, or the start of a callsign and `*`.
     ///
     /// # Errors
     ///
-    /// Returns a [`ValidationError`] unless `value` is `*`, one canonical
-    /// APRS station address, or a valid uppercase callsign prefix followed by
-    /// `*`.
+    /// [`ValidationError::InvalidTextValue`] for a callsign that
+    /// [`AprsCallsign::new`] refuses, otherwise the error of
+    /// [`AutoReplyCallsignPrefix::new`].
     pub fn new(value: &str) -> Result<Self, ValidationError> {
         if value == "*" {
             return Ok(Self::Any);
@@ -2272,21 +1929,20 @@ impl fmt::Display for AutoReplyTarget {
     }
 }
 
-/// Prefix used by a Menu No. 562 trailing-wildcard callsign filter.
+/// Start of a callsign: 1 to 8 capital letters, digits and hyphens.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AutoReplyCallsignPrefix(String);
 
 impl AutoReplyCallsignPrefix {
-    /// Maximum prefix length before the trailing wildcard.
+    /// Most characters, without the `*`.
     pub const MAX_LEN: usize = 8;
 
-    /// Creates a nonempty uppercase callsign prefix.
+    /// Checks a start.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::TextLengthOutOfRange`] unless `value` is
-    /// one to eight bytes, or [`ValidationError::InvalidTextByte`] at the
-    /// first byte outside uppercase ASCII letters, digits, and hyphen.
+    /// [`ValidationError::TextLengthOutOfRange`] unless it has 1 to 8 bytes,
+    /// [`ValidationError::InvalidTextByte`] at the first other character.
     pub fn new(value: &str) -> Result<Self, ValidationError> {
         if value.is_empty() || value.len() > Self::MAX_LEN {
             return Err(ValidationError::TextLengthOutOfRange {
@@ -2310,31 +1966,31 @@ impl AutoReplyCallsignPrefix {
         Ok(Self(value.to_owned()))
     }
 
-    /// Returns the prefix without its trailing wildcard.
+    /// The text without the `*`.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// Auto-reply delay time.
+/// Wait before the automatic answer (Menu 563, default 10 seconds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AutoReplyDelay {
-    /// No delay.
+    /// None. Stored number 0.
     #[default]
     None,
-    /// 10 second delay.
+    /// 10 seconds. Stored number 1.
     Sec10,
-    /// 20 second delay.
+    /// 20 seconds. Stored number 2.
     Sec20,
-    /// 30 second delay.
+    /// 30 seconds. Stored number 3.
     Sec30,
-    /// 60 second delay.
+    /// 60 seconds. Stored number 4.
     Sec60,
 }
 
 impl AutoReplyDelay {
-    /// Returns the wait time in seconds.
+    /// The wait in seconds.
     #[must_use]
     pub const fn as_seconds(self) -> u8 {
         match self {
@@ -2346,7 +2002,7 @@ impl AutoReplyDelay {
         }
     }
 
-    /// Returns the MCP enum index.
+    /// The stored number, 0 to 4.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         match self {
@@ -2384,23 +2040,22 @@ impl From<AutoReplyDelay> for u8 {
     }
 }
 
-/// APRS reply message text entered through Menu No. 564.
+/// Text of the automatic answer (Menu 564): up to 50 printable ASCII
+/// characters. The memory has room for 67, the menu takes 50.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct ReplyMessage(String);
 
 impl ReplyMessage {
-    /// Maximum length of a reply message.
+    /// Most characters of a text.
     pub const MAX_LEN: usize = 50;
 
-    /// Creates a new reply message.
+    /// Checks a text.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::TextLengthOutOfRange`] if the text exceeds
-    /// the documented 50-byte menu limit, or
-    /// [`ValidationError::InvalidTextByte`] at the first control or non-ASCII
-    /// byte. The underlying 67-byte MCP field is storage capacity, not the
-    /// radio's user-input limit.
+    /// [`ValidationError::TextLengthOutOfRange`] above 50 bytes,
+    /// [`ValidationError::InvalidTextByte`] at the first character that is not
+    /// printable ASCII.
     pub fn new(text: &str) -> Result<Self, ValidationError> {
         validate_printable_ascii_within(
             text,
@@ -2411,18 +2066,14 @@ impl ReplyMessage {
         Ok(Self(text.to_owned()))
     }
 
-    /// Returns the reply message as a string slice.
+    /// The text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-// ---------------------------------------------------------------------------
-// Notification
-// ---------------------------------------------------------------------------
-
-/// APRS notification sound and display settings.
+/// When APRS beeps (Menus 570, 571 and 572).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NotificationSettings {
     rx_beep: RxBeep,
@@ -2431,7 +2082,7 @@ pub struct NotificationSettings {
 }
 
 impl NotificationSettings {
-    /// Creates APRS notification settings.
+    /// Settings from their three parts.
     #[must_use]
     pub const fn new(rx_beep: RxBeep, tx_beep: bool, special_call: Option<AprsCallsign>) -> Self {
         Self {
@@ -2441,19 +2092,20 @@ impl NotificationSettings {
         }
     }
 
-    /// Returns which received packets produce a beep.
+    /// Which received packets beep (Menu 570).
     #[must_use]
     pub const fn rx_beep(&self) -> RxBeep {
         self.rx_beep
     }
 
-    /// Returns whether nonmanual beacon transmission produces a beep.
+    /// Whether a beacon that the radio sends by itself beeps (Menu 571, default
+    /// on).
     #[must_use]
     pub const fn tx_beep(&self) -> bool {
         self.tx_beep
     }
 
-    /// Returns the station whose messages produce the special-call sound.
+    /// Station whose messages have a sound of their own (Menu 572).
     #[must_use]
     pub const fn special_call(&self) -> Option<&AprsCallsign> {
         self.special_call.as_ref()
@@ -2470,18 +2122,19 @@ impl Default for NotificationSettings {
     }
 }
 
-/// Received-packet classes that produce the APRS notification beep.
+/// Which received packets beep (Menu 570, default `All`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RxBeep {
-    /// Beep for every packet, including duplicates and invalid data.
+    /// All, also repeated and invalid ones. Stored number 0.
     All,
-    /// Beep for directed messages and newly received packet data.
+    /// New data, and messages to this station. Stored number 1.
     AllNew,
-    /// Beep for directed messages and a digipeated copy of this station's data.
+    /// The own data that a digipeater repeats, and messages to this station. Stored
+    /// number 2.
     Mine,
-    /// Beep only for a message addressed to this station.
+    /// Messages to this station. Stored number 3.
     MessageOnly,
-    /// Do not emit an APRS receive beep.
+    /// None. Stored number 4.
     #[default]
     Off,
 }
@@ -2517,14 +2170,15 @@ impl From<RxBeep> for u8 {
     }
 }
 
-/// Display area setting for incoming APRS data.
+/// Where the radio shows a received packet (Menu 573, default `EntireAlways`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DisplayArea {
-    /// Use the full display for new, duplicate, and own-station data.
+    /// On the whole display. Stored number 2.
     EntireAlways,
-    /// Use the full display only for newly received data.
+    /// New data on the whole display, repeated and own data on one line. Stored
+    /// number 1.
     EntireDisplay,
-    /// Show received data on one line at the top of the display.
+    /// On one line at the top. Stored number 0.
     OneLine,
 }
 
@@ -2555,28 +2209,27 @@ impl From<DisplayArea> for u8 {
     }
 }
 
-/// Interrupt time for APRS data display (how long the display shows
-/// incoming APRS data before returning to normal).
+/// How long the radio shows a received packet (Menu 574, default 10 seconds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InterruptTime {
-    /// 3 second interrupt.
+    /// 3 seconds. Stored number 0.
     Sec3,
-    /// 5 second interrupt.
+    /// 5 seconds. Stored number 1.
     Sec5,
-    /// 10 second interrupt.
+    /// 10 seconds. Stored number 2.
     Sec10,
-    /// 20 second interrupt.
+    /// 20 seconds. Stored number 3.
     Sec20,
-    /// 30 second interrupt.
+    /// 30 seconds. Stored number 4.
     Sec30,
-    /// 60 second interrupt.
+    /// 60 seconds. Stored number 5.
     Sec60,
-    /// Hold the indication until the operator cancels it.
+    /// Until a key is pressed. Stored number 6.
     Infinite,
 }
 
 impl InterruptTime {
-    /// Returns the finite duration, or `None` for [`Self::Infinite`].
+    /// The time in seconds, `None` for `Infinite`.
     #[must_use]
     pub const fn as_seconds(self) -> Option<u8> {
         match self {
@@ -2626,71 +2279,64 @@ impl From<InterruptTime> for u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Digipeater
-// ---------------------------------------------------------------------------
-
-/// Radio-resident APRS digipeater settings from Menus No. 580 through 588.
-///
-/// Each field corresponds to one menu entry. The three UI digipeating modes
-/// are independent, as is callsign digipeating.
+/// The radio as a digipeater (Menus 580 to 588). While a function is on, the
+/// radio transmits by itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredDigipeaterSettings {
-    /// Independently enabled digipeater functions from Menus No. 580, 582,
-    /// 584, and 587.
+    /// What it repeats (Menus 580, 582, 584 and 587, default nothing).
     pub enabled_functions: HashSet<DigipeaterFunction>,
-    /// Duplicate-suppression interval from Menu No. 581.
+    /// How long it does not repeat the same packet again (Menu 581).
     pub ui_check: UiCheckSeconds,
-    /// Four Menu No. 583 `UIdigi` alias slots.
+    /// Names for `UIdigipeat` (Menu 583).
     pub ui_digi_aliases: [UiDigiAlias; 4],
-    /// Menu No. 585 `UIflood` alias.
+    /// Name for `UIflood` (Menu 585).
     pub ui_flood_alias: FloodAlias,
-    /// Menu No. 586 callsign-substitution behavior.
+    /// Whether `UIflood` puts in the own callsign (Menu 586).
     pub ui_flood_substitution: UiFloodSubstitution,
-    /// Menu No. 588 `UItrace` alias.
+    /// Name for `UItrace` (Menu 588).
     pub ui_trace_alias: TraceAlias,
 }
 
-/// One independently enabled APRS digipeater function.
+/// A packet that the radio repeats as a digipeater.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DigipeaterFunction {
-    /// Menu No. 580 `Digipeat(MyCall)`.
+    /// One whose path names the own callsign: `Digipeat(MyCall)`, Menu 580.
     MyCallsign,
-    /// Menu No. 582 `UIdigipeat`.
+    /// One whose path has a name from Menu 583: `UIdigipeat`, Menu 582.
     UiDigipeat,
-    /// Menu No. 584 `UIflood`.
+    /// One whose path has the name from Menu 585 and a number of hops: `UIflood`,
+    /// Menu 584.
     UiFlood,
-    /// Menu No. 587 `UItrace`.
+    /// One whose path has the name from Menu 588 and a number of hops: `UItrace`,
+    /// Menu 587.
     UiTrace,
 }
 
-/// Menu No. 581 duplicate-suppression interval in seconds.
+/// How long the digipeater does not repeat the same packet again: 0 to 250
+/// seconds (Menu 581, default 28).
 ///
-/// The User Manual summary table says 1 through 250 seconds, while its
-/// detailed Menu No. 581 instructions and the memory schema admit 0 through
-/// 250. Zero is preserved as an exact value; its runtime meaning has not been
-/// qualified.
+/// The menu list of the user manual begins at 1, its description of the menu
+/// and the memory allow 0. What the radio does at 0 is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UiCheckSeconds(u8);
 
 impl UiCheckSeconds {
-    /// Largest value accepted by Menu No. 581.
+    /// Longest time in seconds.
     pub const MAX: u8 = 250;
-    /// Documented factory interval in seconds.
+    /// Time of a new radio in seconds.
     pub const FACTORY_DEFAULT_SECONDS: u8 = 28;
 
-    /// Returns the documented Menu No. 581 factory value.
+    /// The time of a new radio, 28 seconds.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self(Self::FACTORY_DEFAULT_SECONDS)
     }
 
-    /// Creates a duplicate-suppression interval.
+    /// Checks a time in seconds.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] when `seconds` exceeds
-    /// 250.
+    /// [`ValidationError::SettingOutOfRange`] above 250.
     pub const fn new(seconds: u8) -> Result<Self, ValidationError> {
         if seconds <= Self::MAX {
             Ok(Self(seconds))
@@ -2703,52 +2349,37 @@ impl UiCheckSeconds {
         }
     }
 
-    /// Returns the interval in seconds.
+    /// The time in seconds.
     #[must_use]
     pub const fn as_seconds(self) -> u8 {
         self.0
     }
 
-    /// Returns the MCP byte.
+    /// The stored number, the time in seconds.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for UiCheckSeconds {
-    type Error = ValidationError;
+checked_integer_traits!(UiCheckSeconds, u8, as_raw, ValidationError);
 
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<UiCheckSeconds> for u8 {
-    fn from(value: UiCheckSeconds) -> Self {
-        value.as_raw()
-    }
-}
-
-/// One Menu No. 583 `UIdigi` alias slot.
-///
-/// The radio stores four comma-separated aliases in a 39-byte field, so each
-/// slot accepts zero to nine printable ASCII bytes and excludes the comma
-/// delimiter. The manual does not publish a narrower character domain.
+/// One of the four names for `UIdigipeat` (Menu 583): up to 9 printable ASCII
+/// characters without a comma.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct UiDigiAlias(String);
 
 impl UiDigiAlias {
-    /// Maximum encoded alias length.
+    /// Most characters of a name.
     pub const MAX_LEN: usize = 9;
 
-    /// Creates a `UIdigi` alias that fits one Menu No. 583 slot.
+    /// Checks a name.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::TextLengthOutOfRange`] if the alias exceeds
-    /// nine bytes, or [`ValidationError::InvalidTextByte`] for non-printable
-    /// ASCII or the comma storage delimiter.
+    /// [`ValidationError::TextLengthOutOfRange`] above 9 bytes,
+    /// [`ValidationError::InvalidTextByte`] for a comma and at the first character
+    /// that is not printable ASCII.
     pub fn new(alias: &str) -> Result<Self, ValidationError> {
         validate_printable_ascii_within(
             alias,
@@ -2767,28 +2398,27 @@ impl UiDigiAlias {
         Ok(Self(alias.to_owned()))
     }
 
-    /// Returns the alias as a string slice.
+    /// The text of the name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// `UIflood` alias (up to five uppercase ASCII letters or digits).
+/// Name for `UIflood` (Menu 585): up to 5 capital letters and digits.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct FloodAlias(String);
 
 impl FloodAlias {
-    /// Maximum length of a flood alias.
+    /// Most characters of a name.
     pub const MAX_LEN: usize = 5;
 
-    /// Creates a new flood alias.
+    /// Checks a name.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::TextLengthOutOfRange`] if the alias exceeds
-    /// five encoded bytes, or [`ValidationError::InvalidTextByte`] at the
-    /// first byte outside `A` through `Z` or `0` through `9`.
+    /// [`ValidationError::TextLengthOutOfRange`] above 5 bytes,
+    /// [`ValidationError::InvalidTextByte`] at the first other character.
     pub fn new(alias: &str) -> Result<Self, ValidationError> {
         validate_printable_ascii_within(
             alias,
@@ -2811,34 +2441,35 @@ impl FloodAlias {
         Ok(Self(alias.to_owned()))
     }
 
-    /// Returns the flood alias as a string slice.
+    /// The text of the name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// `UItrace` alias (up to five printable ASCII bytes, e.g. `WIDE2`).
+/// Name for `UItrace` (Menu 588), such as `WIDE2`: up to 5 printable ASCII
+/// characters.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TraceAlias(String);
 
 impl TraceAlias {
-    /// Maximum length of a trace alias.
+    /// Most characters of a name.
     pub const MAX_LEN: usize = 5;
 
-    /// Returns the fallback alias documented for Menu No. 588.
+    /// The name of a new radio, `TEMP`.
     #[must_use]
     pub fn factory_default() -> Self {
         Self("TEMP".to_owned())
     }
 
-    /// Creates a new trace alias.
+    /// Checks a name.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::TextLengthOutOfRange`] if the alias exceeds
-    /// five encoded bytes, or [`ValidationError::InvalidTextByte`] at the
-    /// first control or non-ASCII byte the radio menu cannot represent.
+    /// [`ValidationError::TextLengthOutOfRange`] above 5 bytes,
+    /// [`ValidationError::InvalidTextByte`] at the first character that is not
+    /// printable ASCII.
     pub fn new(alias: &str) -> Result<Self, ValidationError> {
         validate_printable_ascii_within(
             alias,
@@ -2849,32 +2480,33 @@ impl TraceAlias {
         Ok(Self(alias.to_owned()))
     }
 
-    /// Returns the trace alias as a string slice.
+    /// The text of the name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// Menu No. 586 `UIflood` callsign-substitution behavior.
+/// Whether `UIflood` puts the own callsign into the path of a packet (Menu 586,
+/// default `First`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UiFloodSubstitution {
-    /// Always insert this station's callsign, replacing an existing one.
+    /// Always, also in place of another one, `ID` in the menu. Stored number 0.
     Id,
-    /// Never insert or replace a callsign.
+    /// Never, `NOID` in the menu. Stored number 1.
     NoId,
-    /// Insert this station's callsign only when no callsign is present.
+    /// Only if there is none, `First` in the menu. Stored number 2.
     First,
 }
 
 impl UiFloodSubstitution {
-    /// Returns the documented Menu No. 586 factory choice.
+    /// The value of a new radio, `First`.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self::First
     }
 
-    /// Returns the MCP representation.
+    /// The stored number, 0 to 2.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         match self {
@@ -2908,23 +2540,14 @@ impl From<UiFloodSubstitution> for u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// QSY information
-// ---------------------------------------------------------------------------
-
-/// QSY (frequency change) information settings.
+/// QSY information: the voice frequency that a beacon carries, so that others
+/// can call the station there (Menus 520 to 523).
 ///
-/// QSY information allows APRS stations to advertise an alternate
-/// voice frequency so other operators can contact them directly.
-///
-/// Per Operating Tips §2.3.3: the voice frequency from Band A or B is
-/// embedded in the APRS beacon. In D-STAR DR mode, the beacon also
-/// includes the repeater callsign (§2.3.4); in DV mode, only the
-/// frequency is included.
-///
-/// Menu No. 523 controls the QSY distance restriction (§2.3.5):
-/// only QSY beacons from stations within the configured distance
-/// are displayed.
+/// | Mode of the voice band | A beacon carries |
+/// |------------------------|------------------|
+/// | FM | the frequency of Band A or Band B |
+/// | DV | the frequency |
+/// | DR | the frequency and the callsign of the repeater |
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct QsySettings {
     info_in_status: bool,
@@ -2934,7 +2557,7 @@ pub struct QsySettings {
 }
 
 impl QsySettings {
-    /// Creates QSY information settings with all optional information disabled.
+    /// All off, no limit: the settings of a new radio.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -2945,87 +2568,89 @@ impl QsySettings {
         }
     }
 
-    /// Select whether status beacons include QSY information.
+    /// Switches the information in the status text on or off (Menu 520).
     #[must_use]
     pub const fn with_info_in_status(mut self, enabled: bool) -> Self {
         self.info_in_status = enabled;
         self
     }
 
-    /// Select whether QSY data includes tone and narrow-FM information.
+    /// Switches tone and narrow FM in the information on or off (Menu 521).
     #[must_use]
     pub const fn with_tone_narrow(mut self, enabled: bool) -> Self {
         self.tone_narrow = enabled;
         self
     }
 
-    /// Select whether QSY data includes repeater shift and offset.
+    /// Switches the repeater offset in the information on or off (Menu 522).
     #[must_use]
     pub const fn with_shift_offset(mut self, enabled: bool) -> Self {
         self.shift_offset = enabled;
         self
     }
 
-    /// Select the QSY display-distance limit.
+    /// Sets the largest distance (Menu 523).
     #[must_use]
     pub const fn with_limit_distance(mut self, limit: QsyLimitDistance) -> Self {
         self.limit_distance = limit;
         self
     }
 
-    /// Returns whether status beacons include QSY information.
+    /// Whether the status text carries the information (Menu 520).
     #[must_use]
     pub const fn info_in_status(self) -> bool {
         self.info_in_status
     }
 
-    /// Returns whether QSY data includes tone and narrow-FM information.
+    /// Whether the information has tone and narrow FM (Menu 521).
     #[must_use]
     pub const fn tone_narrow(self) -> bool {
         self.tone_narrow
     }
 
-    /// Returns whether QSY data includes repeater shift and offset.
+    /// Whether the information has the repeater offset (Menu 522).
     #[must_use]
     pub const fn shift_offset(self) -> bool {
         self.shift_offset
     }
 
-    /// Returns the configured QSY display-distance limit.
+    /// Largest distance of a station whose information the radio shows (Menu 523).
     #[must_use]
     pub const fn limit_distance(self) -> QsyLimitDistance {
         self.limit_distance
     }
 }
 
-/// Menu No. 523 QSY display-distance limit.
+/// Largest distance of a station whose QSY information the radio shows (Menu
+/// 523, default `Off`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum QsyLimitDistance {
-    /// Do not limit received QSY information by distance.
+    /// Any distance. Stored number 0.
     #[default]
     Off,
-    /// Maximum distance in the unit selected by Menu No. 970.
+    /// Up to this distance. Stored numbers 1 to 250.
     Distance(QsyDistance),
 }
 
-/// A Menu No. 523 QSY limit from 10 through 2500 in steps of 10.
+/// Distance for the QSY information: 10 to 2500 in steps of 10, in the unit of
+/// Menu 970. The stored number is a tenth of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct QsyDistance(u8);
 
 impl QsyDistance {
-    /// Minimum QSY limit in configured distance units.
+    /// Shortest distance.
     pub const MIN: u16 = 10;
-    /// Maximum QSY limit in configured distance units.
+    /// Longest distance.
     pub const MAX: u16 = 2500;
-    /// QSY distance step in configured units.
+    /// Step.
     pub const STEP: u16 = 10;
 
-    /// Creates a QSY distance in the radio's stepped menu domain.
+    /// Checks a distance.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::IntegerOutOfRange`] unless
-    /// `configured_units` is in `10..=2500` and divisible by 10.
+    /// [`ValidationError::IntegerOutOfRange`] unless it is 10 to 2500 and a
+    /// multiple of 10.
     pub fn new(configured_units: u16) -> Result<Self, ValidationError> {
         if (Self::MIN..=Self::MAX).contains(&configured_units)
             && configured_units.is_multiple_of(Self::STEP)
@@ -3046,13 +2671,13 @@ impl QsyDistance {
         }
     }
 
-    /// Returns the limit in the distance unit selected by Menu No. 970.
+    /// The distance in the unit of Menu 970.
     #[must_use]
     pub fn as_configured_units(self) -> u16 {
         u16::from(self.0) * Self::STEP
     }
 
-    /// Returns the MCP byte (`1..=250`).
+    /// The stored number, 1 to 250.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
@@ -3084,65 +2709,56 @@ impl From<QsyLimitDistance> for u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Voice alert
-// ---------------------------------------------------------------------------
-
-/// Voice alert settings.
+/// Voice alert (Menus 592 and 593): a CTCSS tone goes with the packets, and a
+/// radio with the same tone lets its user hear them. So the user notices a
+/// station near by and can call it.
 ///
-/// Voice alert transmits a CTCSS tone with APRS packets. Stations
-/// monitoring the APRS frequency with matching tone squelch will hear
-/// the alert, enabling a quick voice QSO.
-///
-/// Per Operating Tips §5.3: `VoiceAlert` is CTCSS-based. The radio
-/// transmits a CTCSS tone on the APRS frequency; stations with
-/// matching tone squelch hear an audible alert. Menu No. 910
-/// controls the volume balance between `VoiceAlert` audio and normal
-/// receive audio.
+/// How loud it is against the other band depends on Menu 910.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VoiceAlertSettings {
     mode: VoiceAlertMode,
-    tone_code: ToneCode,
+    tone_code: CtcssCode,
 }
 
 impl VoiceAlertSettings {
-    /// Returns the documented Menu Nos. 592 and 593 factory choices.
+    /// The settings of a new radio: off, 100.0 Hz.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self {
             mode: VoiceAlertMode::Off,
-            tone_code: ToneCode::TONE_100HZ,
+            tone_code: CtcssCode::TONE_100HZ,
         }
     }
 
-    /// Creates voice-alert settings.
+    /// Settings from their two parts.
     #[must_use]
-    pub const fn new(mode: VoiceAlertMode, tone_code: ToneCode) -> Self {
+    pub const fn new(mode: VoiceAlertMode, tone_code: CtcssCode) -> Self {
         Self { mode, tone_code }
     }
 
-    /// Returns the voice-alert operating mode.
+    /// Whether the radio sends and hears the tone (Menu 592).
     #[must_use]
     pub const fn mode(self) -> VoiceAlertMode {
         self.mode
     }
 
-    /// Returns the voice-alert CTCSS tone.
+    /// The tone (Menu 593, default 100.0 Hz).
     #[must_use]
-    pub const fn tone_code(self) -> ToneCode {
+    pub const fn tone_code(self) -> CtcssCode {
         self.tone_code
     }
 }
 
-/// Menu No. 592 voice-alert operating mode.
+/// Whether the voice alert works (Menu 592, default `Off`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum VoiceAlertMode {
-    /// Voice alert is disabled.
+    /// It is off. Stored number 0.
     #[default]
     Off,
-    /// Add the selected tone to transmitted packets and monitor the tone.
+    /// The radio sends the tone with its packets and listens for it. Stored
+    /// number 1.
     On,
-    /// Monitor the selected tone without adding it to transmitted packets.
+    /// The radio only listens for the tone. Stored number 2.
     RxOnly,
 }
 
@@ -3173,26 +2789,21 @@ impl From<VoiceAlertMode> for u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Group codes
-// ---------------------------------------------------------------------------
-
-/// One Menu No. 594 message group code.
+/// Name of a group of stations to which a message goes (Menu 594): 1 to 9
+/// capital letters, digits, `-` and `*`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MessageGroupCode(String);
 
 impl MessageGroupCode {
-    /// Maximum encoded length of one message group code.
+    /// Most characters of a name.
     pub const MAX_LEN: usize = 9;
 
-    /// Creates a nonempty message group code from the documented character
-    /// set: uppercase letters, digits, hyphen, and wildcard.
+    /// Checks a name.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::TextLengthOutOfRange`] unless `code` is one
-    /// to nine bytes, or [`ValidationError::InvalidTextByte`] at the first
-    /// byte outside the documented character set.
+    /// [`ValidationError::TextLengthOutOfRange`] unless it has 1 to 9 bytes,
+    /// [`ValidationError::InvalidTextByte`] at the first other character.
     pub fn new(value: &str) -> Result<Self, ValidationError> {
         Self::validate(value)?;
         Ok(Self(value.to_owned()))
@@ -3219,22 +2830,23 @@ impl MessageGroupCode {
         Ok(())
     }
 
-    /// Returns this group code.
+    /// The text of the name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// Up to six message group codes stored by Menu No. 594.
+/// Groups whose messages the radio shows (Menu 594), up to six. `Display` and
+/// `FromStr` have them with commas between, as the memory has.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MessageGroupCodes(Vec<MessageGroupCode>);
 
 impl MessageGroupCodes {
-    /// Maximum number of simultaneous message group codes.
+    /// Most groups.
     pub const MAX_CODES: usize = 6;
 
-    /// Returns the documented factory message groups: ALL, QST, CQ, and KWD.
+    /// The groups of a new radio: `ALL`, `QST`, `CQ` and `KWD`.
     #[must_use]
     pub fn factory_default() -> Self {
         Self(
@@ -3245,12 +2857,11 @@ impl MessageGroupCodes {
         )
     }
 
-    /// Creates a group-code list with no more than six entries.
+    /// Checks the number of groups.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::CollectionLengthOutOfRange`] when `codes`
-    /// contains more than six entries.
+    /// [`ValidationError::CollectionLengthOutOfRange`] above 6.
     pub fn new(codes: Vec<MessageGroupCode>) -> Result<Self, ValidationError> {
         if codes.len() <= Self::MAX_CODES {
             Ok(Self(codes))
@@ -3263,12 +2874,12 @@ impl MessageGroupCodes {
         }
     }
 
-    /// Parses the comma-separated MCP representation.
+    /// Reads groups with commas between; an empty text is no group.
     ///
     /// # Errors
     ///
-    /// Returns a [`ValidationError`] when any code is invalid or the list
-    /// contains more than six entries.
+    /// [`ValidationError::CollectionLengthOutOfRange`] above 6 groups, otherwise
+    /// the error of [`MessageGroupCode::new`].
     pub fn from_csv(value: &str) -> Result<Self, ValidationError> {
         if value.is_empty() {
             return Ok(Self(Vec::new()));
@@ -3288,24 +2899,24 @@ impl MessageGroupCodes {
         Self::new(codes)
     }
 
-    /// Returns the configured codes in radio order.
+    /// The groups in their order.
     #[must_use]
     pub fn as_slice(&self) -> &[MessageGroupCode] {
         &self.0
     }
 
-    /// Borrow the configured codes in radio order.
+    /// The groups in their order.
     pub fn iter(&self) -> std::slice::Iter<'_, MessageGroupCode> {
         self.0.iter()
     }
 
-    /// Return the number of configured codes.
+    /// Number of groups.
     #[must_use]
     pub const fn len(&self) -> usize {
         self.0.len()
     }
 
-    /// Return whether no message group codes are configured.
+    /// Whether there is no group.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -3324,22 +2935,21 @@ impl fmt::Display for MessageGroupCodes {
     }
 }
 
-/// One Menu No. 595 bulletin group code.
+/// Name of a group of bulletins (Menu 595): 1 to 5 capital letters, digits and
+/// `-`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BulletinGroupCode(String);
 
 impl BulletinGroupCode {
-    /// Maximum encoded length of one bulletin group code.
+    /// Most characters of a name.
     pub const MAX_LEN: usize = 5;
 
-    /// Creates a nonempty bulletin group code from uppercase letters,
-    /// digits, and hyphen.
+    /// Checks a name.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::TextLengthOutOfRange`] unless `code` is one
-    /// to five bytes, or [`ValidationError::InvalidTextByte`] at the first
-    /// byte outside the documented character set.
+    /// [`ValidationError::TextLengthOutOfRange`] unless it has 1 to 5 bytes,
+    /// [`ValidationError::InvalidTextByte`] at the first other character.
     pub fn new(value: &str) -> Result<Self, ValidationError> {
         Self::validate(value)?;
         Ok(Self(value.to_owned()))
@@ -3368,27 +2978,27 @@ impl BulletinGroupCode {
         Ok(())
     }
 
-    /// Returns this group code.
+    /// The text of the name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// Up to six bulletin group codes stored by Menu No. 595.
+/// Groups whose bulletins the radio shows (Menu 595), up to six. `Display` and
+/// `FromStr` have them with commas between, as the memory has.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
 pub struct BulletinGroupCodes(Vec<BulletinGroupCode>);
 
 impl BulletinGroupCodes {
-    /// Maximum number of simultaneous bulletin group codes.
+    /// Most groups.
     pub const MAX_CODES: usize = 6;
 
-    /// Creates a group-code list with no more than six entries.
+    /// Checks the number of groups.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::CollectionLengthOutOfRange`] when `codes`
-    /// contains more than six entries.
+    /// [`ValidationError::CollectionLengthOutOfRange`] above 6.
     pub fn new(codes: Vec<BulletinGroupCode>) -> Result<Self, ValidationError> {
         if codes.len() <= Self::MAX_CODES {
             Ok(Self(codes))
@@ -3401,12 +3011,12 @@ impl BulletinGroupCodes {
         }
     }
 
-    /// Parses the comma-separated MCP representation.
+    /// Reads groups with commas between; an empty text is no group.
     ///
     /// # Errors
     ///
-    /// Returns a [`ValidationError`] when any code is invalid or the list
-    /// contains more than six entries.
+    /// [`ValidationError::CollectionLengthOutOfRange`] above 6 groups, otherwise
+    /// the error of [`BulletinGroupCode::new`].
     pub fn from_csv(value: &str) -> Result<Self, ValidationError> {
         if value.is_empty() {
             return Ok(Self(Vec::new()));
@@ -3426,24 +3036,24 @@ impl BulletinGroupCodes {
         Self::new(codes)
     }
 
-    /// Returns the configured codes in radio order.
+    /// The groups in their order.
     #[must_use]
     pub fn as_slice(&self) -> &[BulletinGroupCode] {
         &self.0
     }
 
-    /// Borrow the configured bulletin codes in radio order.
+    /// The groups in their order.
     pub fn iter(&self) -> std::slice::Iter<'_, BulletinGroupCode> {
         self.0.iter()
     }
 
-    /// Return the number of configured codes.
+    /// Number of groups.
     #[must_use]
     pub const fn len(&self) -> usize {
         self.0.len()
     }
 
-    /// Return whether no bulletin group codes are configured.
+    /// Whether there is no group.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -3462,47 +3072,8 @@ impl fmt::Display for BulletinGroupCodes {
     }
 }
 
-macro_rules! group_code_traits {
-    ($type:ty) => {
-        impl AsRef<str> for $type {
-            fn as_ref(&self) -> &str {
-                self.as_str()
-            }
-        }
-        impl std::str::FromStr for $type {
-            type Err = ValidationError;
-            fn from_str(value: &str) -> Result<Self, Self::Err> {
-                Self::new(value)
-            }
-        }
-        impl TryFrom<&str> for $type {
-            type Error = ValidationError;
-            fn try_from(value: &str) -> Result<Self, Self::Error> {
-                Self::new(value)
-            }
-        }
-        impl TryFrom<String> for $type {
-            type Error = ValidationError;
-            fn try_from(value: String) -> Result<Self, Self::Error> {
-                Self::validate(&value)?;
-                Ok(Self(value))
-            }
-        }
-        impl From<$type> for String {
-            fn from(value: $type) -> Self {
-                value.0
-            }
-        }
-        impl fmt::Display for $type {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Display::fmt(&self.0, formatter)
-            }
-        }
-    };
-}
-
-group_code_traits!(MessageGroupCode);
-group_code_traits!(BulletinGroupCode);
+checked_string_traits!(MessageGroupCode, ValidationError);
+checked_string_traits!(BulletinGroupCode, ValidationError);
 
 macro_rules! group_collection_traits {
     ($collection:ty, $code:ty) => {
@@ -3548,14 +3119,9 @@ macro_rules! group_collection_traits {
 group_collection_traits!(MessageGroupCodes, MessageGroupCode);
 group_collection_traits!(BulletinGroupCodes, BulletinGroupCode);
 
-// ---------------------------------------------------------------------------
-// NAVITRA
-// ---------------------------------------------------------------------------
-
-/// NAVITRA (navigation/tracking) settings.
-///
-/// NAVITRA is a Japanese APRS-like system for position tracking.
-/// The TH-D75 supports NAVITRA alongside standard APRS.
+/// Settings for NAVITRA, a Japanese system for positions that is much like
+/// APRS. The menu list of the user manual has only a packet filter for it (Menu
+/// 551).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NavitraSettings {
     group_mode: NavitraGroupMode,
@@ -3565,7 +3131,7 @@ pub struct NavitraSettings {
 }
 
 impl NavitraSettings {
-    /// Creates NAVITRA settings with all five message slots.
+    /// Settings from their four parts.
     #[must_use]
     pub const fn new(
         mode: NavitraGroupMode,
@@ -3581,56 +3147,56 @@ impl NavitraSettings {
         }
     }
 
-    /// Returns the NAVITRA group-filter mode.
+    /// Whether only one group is shown.
     #[must_use]
     pub const fn group_mode(&self) -> NavitraGroupMode {
         self.group_mode
     }
 
-    /// Returns the NAVITRA group code.
+    /// The code of the group.
     #[must_use]
     pub const fn group_code(&self) -> &NavitraGroupCode {
         &self.group_code
     }
 
-    /// Returns all five stored NAVITRA messages.
+    /// The five messages.
     #[must_use]
     pub const fn messages(&self) -> &[NavitraMessage; 5] {
         &self.messages
     }
 
-    /// Returns the selected NAVITRA message slot.
+    /// The message that the radio sends.
     #[must_use]
     pub const fn active_message(&self) -> NavitraMessageSlot {
         self.active_message
     }
 }
 
-/// NAVITRA group filtering mode.
+/// Whether the radio shows only the stations of one NAVITRA group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum NavitraGroupMode {
-    /// NAVITRA group filtering disabled.
+    /// It shows all stations.
     #[default]
     Off,
-    /// Show only stations in the configured NAVITRA group.
+    /// It shows the group with the stored code.
     On,
 }
 
-/// Three-byte NAVITRA group code identified in the MCP schema.
+/// Code of a NAVITRA group: up to 3 printable ASCII characters.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct NavitraGroupCode(String);
 
 impl NavitraGroupCode {
-    /// Maximum encoded group-code length.
+    /// Most characters of a code.
     pub const MAX_LEN: usize = 3;
 
-    /// Creates a NAVITRA group code that fits the MCP field.
+    /// Checks a code.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::TextLengthOutOfRange`] if `code` exceeds
-    /// three bytes, or [`ValidationError::InvalidTextByte`] at the first byte
-    /// outside printable ASCII.
+    /// [`ValidationError::TextLengthOutOfRange`] above 3 bytes,
+    /// [`ValidationError::InvalidTextByte`] at the first character that is not
+    /// printable ASCII.
     pub fn new(code: &str) -> Result<Self, ValidationError> {
         validate_printable_ascii_within(
             code,
@@ -3641,27 +3207,26 @@ impl NavitraGroupCode {
         Ok(Self(code.to_owned()))
     }
 
-    /// Returns the NAVITRA group code.
+    /// The text of the code.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// One of the five NAVITRA message slots identified in the MCP schema.
+/// Number of a NAVITRA message, 0 to 4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NavitraMessageSlot(u8);
 
 impl NavitraMessageSlot {
-    /// Number of NAVITRA message slots.
+    /// Number of messages.
     pub const COUNT: u8 = 5;
 
-    /// Creates a zero-based slot index in `0..5`.
+    /// Checks a number.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] unless `index` is in
-    /// `0..=4`.
+    /// [`ValidationError::SettingOutOfRange`] above 4.
     pub const fn new(index: u8) -> Result<Self, ValidationError> {
         if index < Self::COUNT {
             Ok(Self(index))
@@ -3674,42 +3239,30 @@ impl NavitraMessageSlot {
         }
     }
 
-    /// Returns the zero-based slot index.
+    /// The number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for NavitraMessageSlot {
-    type Error = ValidationError;
+checked_integer_traits!(NavitraMessageSlot, u8, as_raw, ValidationError);
 
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<NavitraMessageSlot> for u8 {
-    fn from(value: NavitraMessageSlot) -> Self {
-        value.as_raw()
-    }
-}
-
-/// NAVITRA message text stored in one 20-byte MCP field.
+/// One of the five NAVITRA messages: up to 20 printable ASCII characters.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct NavitraMessage(String);
 
 impl NavitraMessage {
-    /// Maximum length of a NAVITRA message.
+    /// Most characters of a message.
     pub const MAX_LEN: usize = 20;
 
-    /// Creates a new NAVITRA message.
+    /// Checks a message.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::TextLengthOutOfRange`] if the text exceeds
-    /// 20 bytes, or [`ValidationError::InvalidTextByte`] at the first byte
-    /// that cannot be represented by the radio's menu-facing ASCII model.
+    /// [`ValidationError::TextLengthOutOfRange`] above 20 bytes,
+    /// [`ValidationError::InvalidTextByte`] at the first character that is not
+    /// printable ASCII.
     pub fn new(text: &str) -> Result<Self, ValidationError> {
         validate_printable_ascii_within(
             text,
@@ -3720,42 +3273,35 @@ impl NavitraMessage {
         Ok(Self(text.to_owned()))
     }
 
-    /// Returns the NAVITRA message as a string slice.
+    /// The text of the message.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-// ---------------------------------------------------------------------------
-// Network
-// ---------------------------------------------------------------------------
-
-/// Menu No. 591 network choice and its Altnet address.
-///
-/// The normal setting transmits the fixed `APK005` destination. Altnet
-/// uses the separately stored six-byte address to restrict received
-/// packets for special applications. This setting is unrelated to the
-/// radio's separate NAVITRA settings.
+/// Network of the packets (Menu 591): APRS, or another one with its own
+/// address.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AprsNetwork {
-    /// Active network type.
+    /// Which of the two.
     pub network_type: AprsNetworkType,
-    /// Address used when `network_type` is [`AprsNetworkType::Altnet`].
+    /// The address for [`AprsNetworkType::Altnet`].
     pub altnet_address: AltnetAddress,
 }
 
-/// APRS network type stored at MCP offset `0x1460`.
+/// Which network the radio works in (Menu 591, default `AprsApk005`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AprsNetworkType {
-    /// Normal APRS operation using the fixed `APK005` destination.
+    /// APRS. The radio sends to the address `APK005`. Stored number 0.
     AprsApk005,
-    /// Alternate-network operation using a user-supplied address.
+    /// Another network, for special uses: the radio sends to its address and
+    /// receives only packets with it. Stored number 1.
     Altnet,
 }
 
 impl AprsNetworkType {
-    /// Returns the documented Menu No. 591 factory choice.
+    /// The network of a new radio, APRS.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self::AprsApk005
@@ -3787,22 +3333,21 @@ impl From<AprsNetworkType> for u8 {
     }
 }
 
-/// Printable ASCII Altnet address stored in the six-byte MCP field at `0x1461`.
+/// Address of another network (Menu 591): up to 6 printable ASCII characters.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct AltnetAddress(String);
 
 impl AltnetAddress {
-    /// Maximum encoded address length in bytes.
+    /// Most characters of an address.
     pub const MAX_LEN: usize = 6;
 
-    /// Creates an Altnet address that fits the radio's six-byte field and can
-    /// be represented by its single-byte text editor.
+    /// Checks an address.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::TextLengthOutOfRange`] if `address` exceeds
-    /// six bytes, or [`ValidationError::InvalidTextByte`] at the first byte
-    /// outside printable ASCII.
+    /// [`ValidationError::TextLengthOutOfRange`] above 6 bytes,
+    /// [`ValidationError::InvalidTextByte`] at the first character that is not
+    /// printable ASCII.
     pub fn new(address: &str) -> Result<Self, ValidationError> {
         validate_printable_ascii_within(
             address,
@@ -3813,39 +3358,27 @@ impl AltnetAddress {
         Ok(Self(address.to_owned()))
     }
 
-    /// Returns the address as a string slice.
+    /// The text of the address.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-// ---------------------------------------------------------------------------
-// APRS message (received/transmitted)
-// ---------------------------------------------------------------------------
-
-/// An APRS message (for RX history or TX queue).
-///
-/// APRS messaging supports point-to-point text messages between stations,
-/// with acknowledgment. The TH-D75 stores a history of received and
-/// transmitted messages.
+/// An APRS message from one station to another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredAprsMessage {
-    /// Source callsign (who sent the message).
+    /// Callsign of the sender.
     pub from: AprsCallsign,
-    /// Destination callsign (who the message is addressed to).
+    /// Callsign of the receiver.
     pub to: AprsCallsign,
-    /// Message text (up to 67 characters per the APRS spec).
+    /// The text. APRS allows 67 characters.
     pub text: String,
-    /// Message number for acknowledgment (1-99999, or 0 if no ack).
+    /// Number for the acknowledgment, 0 if none is wanted.
     pub message_number: u32,
-    /// Whether this message has been acknowledged.
+    /// Whether the receiver acknowledged it.
     pub acknowledged: bool,
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -4328,7 +3861,7 @@ mod tests {
         assert_eq!(StatusTextSlot::factory_default().as_raw(), 0);
         let voice_alert = VoiceAlertSettings::factory_default();
         assert_eq!(voice_alert.mode(), VoiceAlertMode::Off);
-        assert_eq!(voice_alert.tone_code(), ToneCode::TONE_100HZ);
+        assert_eq!(voice_alert.tone_code(), CtcssCode::TONE_100HZ);
 
         for raw in 0..=1 {
             let band = TncDataBand::try_from(raw)?;
@@ -4422,19 +3955,6 @@ mod tests {
             AutoReplySettings::default().delay_time(),
             AutoReplyDelay::None
         );
-        Ok(())
-    }
-
-    #[test]
-    fn custom_icon_requires_radio_encodable_symbol_bytes() -> TestResult {
-        let AprsIcon::Custom { table, code } = AprsIcon::custom('A', '!')? else {
-            return Err("custom icon constructor returned predefined icon".into());
-        };
-        assert_eq!(table.as_char(), 'A');
-        assert_eq!(code.as_char(), '!');
-        assert!(AprsIcon::custom('a', '!').is_err());
-        assert!(AprsIcon::custom('/', ' ').is_err());
-        assert!(AprsIcon::custom('/', 'é').is_err());
         Ok(())
     }
 

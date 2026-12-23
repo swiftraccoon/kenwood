@@ -1,47 +1,39 @@
-//! System configuration types.
+//! The clock of the radio, and what a reset and the USB connection do.
 //!
-//! Covers radio-wide settings including user preferences, frequency range
-//! limits, I/O port control, and SD card operations.
+//! The settings of the system menus stand in [`settings`](super::settings).
 //!
-//! System setting types are defined in the [`settings`](super::settings) module:
-//! [`SystemSettings`](super::settings::SystemSettings),
-//! [`AudioSettings`](super::settings::AudioSettings), and
-//! [`DisplaySettings`](super::settings::DisplaySettings).
+//! # Reset
 //!
-//! # Transceiver reset (per User Manual Chapter 12)
+//! Menu 999, or `[F]` while the radio is switched on:
 //!
-//! Menu No. 999 or `[F]` + Power ON provides three reset types:
+//! | Reset | Clears |
+//! |-------|--------|
+//! | VFO | the VFO and its settings |
+//! | Partial | all but the memory channels and the DTMF memories |
+//! | Full | everything but date and time |
 //!
-//! - **VFO Reset**: initializes VFO and accompanying settings only.
-//! - **Partial Reset**: initializes all settings except memory channels
-//!   and DTMF memory channels.
-//! - **Full Reset**: initializes all customized settings. Date and time
-//!   are not reset. To enable voice guidance after full reset, press
-//!   `[PF2]` + Power ON.
+//! After a full reset, `[PF2]` while the radio is switched on turns the voice
+//! guidance on.
 //!
-//! # Firmware version (per User Manual Chapter 12)
+//! # USB
 //!
-//! Menu No. 991 displays the current firmware version. Firmware updates
-//! are applied by connecting to a PC via USB.
+//! Menu 980 chooses what the radio is for a computer: a serial port with an
+//! audio device (`COM+AF/IF Output`, default) or a drive with the microSD card
+//! (`Mass Storage`). It is a USB 2.0 device of the classes CDC, ADC 1.0 and
+//! MSC, and does not work at a hub.
 //!
-//! # USB function (per User Manual Chapter 17)
-//!
-//! Menu No. 980: `COM+AF/IF Output` (virtual COM port + audio output)
-//! or `Mass Storage` (microSD card access from PC). The radio is a
-//! USB 2.0 device supporting CDC, ADC 1.0, and MSC device classes.
-//! USB hub connections are not supported.
-//!
+//! Menu 991 shows the firmware version. An update comes over USB.
 use std::{fmt, str::FromStr};
 
 use crate::error::ValidationError;
 
-/// Exact RT payload used when the radio clock is unavailable.
+/// What the command `RT` answers while the clock is not set.
 pub const RADIO_CLOCK_UNAVAILABLE_WIRE: &str = "------------";
 
-/// Calendar-validated TH-D75 real-time clock value.
+/// Date and time of the radio, 2000 to 2099, without a time zone.
 ///
-/// The RT CAT response encodes a date and time as twelve decimal digits in
-/// `YYMMDDHHmmss` order. The two-digit year is interpreted as 2000-2099.
+/// The command `RT` has it as twelve digits, `YYMMDDHHmmss`; `TryFrom` and
+/// `FromStr` read them. `Display` writes `2026-03-05 14:07:09`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RadioDateTime {
     year: u16,
@@ -53,12 +45,12 @@ pub struct RadioDateTime {
 }
 
 impl RadioDateTime {
-    /// Construct a calendar-valid radio date and time.
+    /// Checks a date and time.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::InvalidRadioDateTime`] unless `year` is in
-    /// 2000-2099 and every calendar/time component is valid.
+    /// [`ValidationError::InvalidRadioDateTime`] for a year outside 2000 to 2099
+    /// and for a date or time that does not exist.
     pub fn new(
         year: u16,
         month: u8,
@@ -101,43 +93,43 @@ impl RadioDateTime {
         })
     }
 
-    /// Four-digit year (2000-2099).
+    /// The year, 2000 to 2099.
     #[must_use]
     pub const fn year(self) -> u16 {
         self.year
     }
 
-    /// Calendar month (1-12).
+    /// The month, 1 to 12.
     #[must_use]
     pub const fn month(self) -> u8 {
         self.month
     }
 
-    /// Day of the month (1-31, constrained by month and leap year).
+    /// The day of the month, 1 to 31.
     #[must_use]
     pub const fn day(self) -> u8 {
         self.day
     }
 
-    /// Hour (0-23).
+    /// The hour, 0 to 23.
     #[must_use]
     pub const fn hour(self) -> u8 {
         self.hour
     }
 
-    /// Minute (0-59).
+    /// The minute, 0 to 59.
     #[must_use]
     pub const fn minute(self) -> u8 {
         self.minute
     }
 
-    /// Second (0-59).
+    /// The second, 0 to 59.
     #[must_use]
     pub const fn second(self) -> u8 {
         self.second
     }
 
-    /// Encode the value exactly as an RT `YYMMDDHHmmss` payload.
+    /// The twelve digits of the command `RT`.
     #[must_use]
     pub fn to_wire_string(self) -> String {
         let wire_year = self.year - 2000;
@@ -227,17 +219,17 @@ impl fmt::Display for RadioDateTime {
     }
 }
 
-/// Typed RT response, including the radio's explicit unavailable state.
+/// Answer to the command `RT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RadioClock {
-    /// Calendar-valid RT value.
+    /// Date and time.
     DateTime(RadioDateTime),
-    /// The radio returned the exact `------------` unavailable sentinel.
+    /// The clock is not set: the radio answered [`RADIO_CLOCK_UNAVAILABLE_WIRE`].
     Unavailable,
 }
 
 impl RadioClock {
-    /// Return the date/time when the radio supplied one.
+    /// Date and time, `None` while the clock is not set.
     #[must_use]
     pub const fn date_time(self) -> Option<RadioDateTime> {
         match self {
@@ -246,7 +238,7 @@ impl RadioClock {
         }
     }
 
-    /// Encode the value exactly as an RT response payload.
+    /// The twelve characters of the command `RT`.
     #[must_use]
     pub fn to_wire_string(self) -> String {
         match self {

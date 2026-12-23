@@ -1,29 +1,27 @@
-//! Recall a regular memory channel.
+//! Recalls a memory channel on one band and prints its frequency.
 //!
-//! Memory recall automatically handles VFO/Memory mode switching. Arbitrary
-//! frequency writes are intentionally absent because no complete FO writer
-//! has been qualified.
-//!
-//! Usage:
 //! ```text
-//! cargo run --example tune -- --band b --channel 21
+//! cargo run -p kenwood-thd75 --example tune -- --band a|b --channel N [PORT]
 //! ```
 //!
-//! Pass a custom serial port as the last positional argument.
+//! If the band is not in memory mode, the program changes it to memory mode.
+//! Without PORT it uses the one TH-D75 that is connected over USB. PORT starts
+//! with `/dev/` or `COM`.
 
-// Deps visible to every kenwood-thd75 example target but unused here.
-// Acknowledged so `unused_crate_dependencies` stays silent without
-// weakening the lint.
-use aprs as _;
-use aprs_is as _;
+// `unused_crate_dependencies` wants a use of every dependency.
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -31,14 +29,13 @@ use tokio_serial as _;
 use tracing as _;
 
 use kenwood_thd75::Radio;
-use kenwood_thd75::transport::SerialTransport;
-use kenwood_thd75::types::{Band, RegularChannel};
+use kenwood_thd75::transport::{SerialEndpoint, SerialTransport};
+use kenwood_thd75::types::{Band, PcOutputInterface, RegularChannel};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
 
-    // Parse --band (required).
     let band_str = args
         .iter()
         .position(|a| a == "--band")
@@ -60,18 +57,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .position(|a| a == "--channel")
         .and_then(|i| args.get(i + 1))
-        .map(|s| s.parse::<u16>())
-        .transpose()?
-        .map(RegularChannel::new)
-        .transpose()?
-        .ok_or("missing --channel <num>")?;
+        .ok_or("missing --channel <num>")?
+        .parse()?;
 
-    // Serial port is the last positional arg that starts with '/dev/' or 'COM'.
-    let port = args
+    let port = match args
         .iter()
         .find(|a| a.starts_with("/dev/") || a.starts_with("COM"))
-        .cloned()
-        .unwrap_or_else(|| "/dev/cu.usbmodem1234".to_owned());
+    {
+        Some(port) => port.clone(),
+        None => SerialEndpoint::unique(SerialTransport::discover_usb()?, PcOutputInterface::Usb)?
+            .ok_or("No TH-D75 USB port found. Connect the radio or specify a port.")?
+            .path()
+            .to_owned(),
+    };
 
     println!("Connecting to {port}...");
     let transport = SerialTransport::open(&port)?;
@@ -84,7 +82,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     radio.tune_channel(band, channel).await?;
     println!("Done.");
 
-    // Read back to confirm.
     let readback = radio.get_frequency(band).await?;
     println!("Band {band} now on: {} Hz", readback.as_hz());
 

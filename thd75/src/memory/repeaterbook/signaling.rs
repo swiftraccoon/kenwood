@@ -1,19 +1,20 @@
-//! Conversion between active channel signaling and the two CSV tone columns.
+//! Tones between the list and a channel.
 
 use super::{BookError, RepeaterRow, StoredChannel};
 use crate::types::{CrossToneType, CtcssCode, DcsCode, ToneCode, ToneMode};
 use std::fmt;
 
-/// One direction of repeater access signaling.
+/// A tone column of the list, or the tone that a channel sends or waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessTone {
-    /// Empty field, with no assertion about signaling.
+    /// The column is empty: the list does not say whether there is a tone.
     Unknown,
-    /// Explicit carrier squelch, with no active tone.
+    /// `CSQ`: no tone.
     Csq,
-    /// A CTCSS frequency or the 1750 Hz transmit tone burst.
+    /// A CTCSS tone such as `100.0`, or the tone burst `1750`, which only the radio
+    /// sends.
     Analog(ToneCode),
-    /// A digital coded squelch code.
+    /// A DCS code such as `D023`.
     Dcs(DcsCode),
 }
 
@@ -22,16 +23,19 @@ impl fmt::Display for AccessTone {
         match self {
             Self::Unknown => formatter.write_str("unknown"),
             Self::Csq => formatter.write_str("CSQ"),
-            Self::Analog(code) => write!(formatter, "{:.1}", code.as_hz()),
+            Self::Analog(code) => {
+                let decihertz = code.as_decihertz();
+                write!(formatter, "{}.{}", decihertz / 10, decihertz % 10)
+            }
             Self::Dcs(code) => code.fmt(formatter),
         }
     }
 }
 
 impl AccessTone {
-    /// Parse a blank, `CSQ`, a decimal tone frequency in Hz or a
-    /// three-digit DCS value such as `D023`. Returns `None` for invalid
-    /// syntax or values outside the radio's tone tables.
+    /// Reads an empty text, `CSQ`, a tone in hertz such as `100.0` or a DCS code
+    /// such as `D023`. `None` means that it is none of these or not in the tables
+    /// of the radio.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
@@ -45,34 +49,13 @@ impl AccessTone {
             if digits.len() != 3 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
                 return None;
             }
-            let value = digits.parse::<u16>().ok()?;
-            return (0..DcsCode::COUNT)
-                .filter_map(|index| DcsCode::new(index).ok())
-                .find(|code| code.code_value() == value)
-                .map(Self::Dcs);
+            return DcsCode::from_code(digits.parse().ok()?).map(Self::Dcs);
         }
-        let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
-        if whole.is_empty()
-            || fraction.is_empty()
-            || fraction.trim_end_matches('0').len() > 1
-            || !whole
-                .bytes()
-                .chain(fraction.bytes())
-                .all(|byte| byte.is_ascii_digit())
-        {
-            return None;
-        }
-        // Both operands are decimal literals with at most one significant
-        // fractional digit. Reject any extra precision before conversion.
-        let hz = text.parse::<f64>().ok()?;
-        (0..=ToneCode::MAX_INDEX)
-            .filter_map(|index| ToneCode::new(index).ok())
-            .find(|code| code.as_hz().to_bits() == hz.to_bits())
-            .map(Self::Analog)
+        ToneCode::from_decihertz(decihertz(text)?).map(Self::Analog)
     }
 
-    /// Active uplink and downlink signaling, in that order. Inactive
-    /// indices in the record do not contribute to either value.
+    /// The tones that a channel sends and waits for, in this order. Tones that are
+    /// stored but not switched on do not count.
     #[must_use]
     pub fn effective(record: &StoredChannel) -> (Self, Self) {
         let tone = Self::Analog(record.tone_code);
@@ -92,10 +75,12 @@ impl AccessTone {
         }
     }
 
+    /// Whether the list says something else than `current`.
     pub(super) fn differs(self, current: Self) -> bool {
         self != Self::Unknown && self != current
     }
 
+    /// The tone, or `fallback` if the list does not say one.
     fn specified_or(self, fallback: Self) -> Self {
         if self == Self::Unknown {
             fallback
@@ -105,6 +90,28 @@ impl AccessTone {
     }
 }
 
+/// Reads a decimal number of hertz as tenths of a hertz. The digits after the
+/// first decimal place must be zeros.
+fn decihertz(text: &str) -> Option<u16> {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
+    let is_number = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    if !is_number(whole) || !is_number(fraction) {
+        return None;
+    }
+    let tenths = match fraction.trim_end_matches('0') {
+        "" => 0,
+        digit if digit.len() == 1 => digit.parse().ok()?,
+        _ => return None,
+    };
+    whole
+        .parse::<u16>()
+        .ok()?
+        .checked_mul(10)?
+        .checked_add(tenths)
+}
+
+/// How a channel stores two tones, or `None` if it cannot: a tone only on
+/// receive, two different DCS codes, or 1750 Hz on receive.
 pub(super) fn encoding(
     uplink: AccessTone,
     downlink: AccessTone,
@@ -128,6 +135,8 @@ pub(super) fn encoding(
 }
 
 impl RepeaterRow {
+    /// Sets the tones of a channel. Those that the list does not say stay as they
+    /// are.
     pub(super) fn set_tones(&self, record: &mut StoredChannel) -> Result<(), BookError> {
         use AccessTone::{Analog, Dcs};
         let (tx, rx) = AccessTone::effective(record);

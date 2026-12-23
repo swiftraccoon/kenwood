@@ -1,8 +1,4 @@
-//! A-prefixed CAT commands: APRS operations AS (packet data rate), BE (transmit
-//! beacon), PT (beacon mode), MS (position source), and CS (APRS My Callsign),
-//! plus the unrelated AE radio-identity query.
-//!
-//! Serialization is handled inline by the main dispatcher.
+//! Answers to the APRS commands `AS`, `BE`, `CS`, `MS` and `PT`, and to `AE`.
 
 use crate::error::ProtocolError;
 use crate::types::radio_params::{BeaconMode, MyPositionSelection, PacketDataRate};
@@ -11,10 +7,7 @@ use crate::types::{AprsCallsign, ModelCode, SerialInformation, SerialNumber};
 use super::Response;
 use super::fields::{decimal_u8, empty_payload, split_exact};
 
-/// Parse AE (serial info): `serial,model_code`.
-///
-/// Despite the AE mnemonic, this returns the radio serial number and model code.
-/// Example: `C3C10368,K01`.
+/// `AE`: serial number and model code, such as `SYN00001,K01`.
 fn parse_ae(payload: &str) -> Result<Response, ProtocolError> {
     let [serial, model_code] = split_exact::<2>(payload, "AE")?;
     let serial_number = SerialNumber::new(serial).map_err(|error| ProtocolError::FieldParse {
@@ -33,9 +26,7 @@ fn parse_ae(payload: &str) -> Result<Response, ProtocolError> {
     )))
 }
 
-/// Parse an APRS command response from mnemonic and payload.
-///
-/// Returns `None` if the mnemonic is not an APRS command.
+/// Reads an answer to one of these commands, `None` for any other.
 pub(crate) fn parse_aprs(mnemonic: &str, payload: &str) -> Option<Result<Response, ProtocolError>> {
     match mnemonic {
         "AS" => Some(decimal_u8(payload, "AS", "data rate").and_then(|raw| {

@@ -1,15 +1,4 @@
-//! Identified scan commands: SF plus BS antenna selection.
-//!
-//! Provides parsing of responses for scan-related CAT protocol commands.
-//!
-//! Firmware-verified:
-//! - SF = Step Size, band-indexed (`SF band\r` returns `SF band,step`).
-//! - BS controls the MW/SW antenna (`BS\r` reads, `BS 0|1\r` writes).
-//!
-//! Firmware analysis identifies `SR 0/1/2` as the scan-resume operation
-//! (Time/Carrier/Seek), not a reset. This module currently implements only the
-//! independently qualified `SF` and `BS` CAT surfaces; the public analog and
-//! digital scan-resume setters target their separate MCP menu cells.
+//! Answers to `SF` and `BS`.
 
 use crate::error::ProtocolError;
 use crate::types::mode::StepSize;
@@ -18,10 +7,7 @@ use crate::types::{AntennaInput, Band};
 use super::Response;
 use super::fields::{boolean, fixed_decimal_u8, split_exact, upper_hex_nibble};
 
-/// Parse a scan command response from mnemonic and payload.
-///
-/// Returns `None` if the mnemonic is not a scan command.
-///
+/// Reads an answer to one of these commands, `None` for any other.
 pub(crate) fn parse_scan(mnemonic: &str, payload: &str) -> Option<Result<Response, ProtocolError>> {
     match mnemonic {
         "SF" => Some(parse_sf(payload)),
@@ -30,9 +16,7 @@ pub(crate) fn parse_scan(mnemonic: &str, payload: &str) -> Option<Result<Respons
     }
 }
 
-/// Parse SF (step size): `band,step`.
-///
-/// Firmware-verified: SF = Step Size. `SF band\r` returns `SF band,step`.
+/// `SF`: band and tuning step, `0` to `B`.
 fn parse_sf(payload: &str) -> Result<Response, ProtocolError> {
     let [band_str, step_str] = split_exact::<2>(payload, "SF")?;
     let band_val = fixed_decimal_u8::<1>(band_str, "SF", "band")?;
@@ -41,7 +25,6 @@ fn parse_sf(payload: &str) -> Result<Response, ProtocolError> {
         field: "band".to_owned(),
         detail: e.to_string(),
     })?;
-    // Step value is one hexadecimal index; A and B select 50 and 100 kHz.
     let step_val = upper_hex_nibble(step_str, "SF", "step")?;
     let step = StepSize::try_from(step_val).map_err(|e| ProtocolError::FieldParse {
         command: "SF".to_owned(),
@@ -51,7 +34,7 @@ fn parse_sf(payload: &str) -> Result<Response, ProtocolError> {
     Ok(Response::StepSize { band, step })
 }
 
-/// Parse BS (MW/SW antenna): 0 = ANT Connector, 1 = internal bar antenna.
+/// `BS`: 0 for the antenna connector, 1 for the bar antenna inside.
 fn parse_bs(payload: &str) -> Result<Response, ProtocolError> {
     boolean(payload, "BS", "internal bar selection").map(|internal_bar| Response::AntennaInput {
         input: if internal_bar {

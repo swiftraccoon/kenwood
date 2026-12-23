@@ -1,296 +1,281 @@
-//! Tone, DCS (Digital-Coded Squelch), and related signaling types for the
-//! TH-D75 transceiver.
+//! Tones and codes that open a repeater or a squelch.
 //!
-//! Contains CTCSS (Continuous Tone-Coded Squelch System) frequency and DCS
-//! code lookup tables, along with validated newtype wrappers and signaling
-//! mode enums.
+//! [`ToneMode`] says what a channel uses; [`ToneCode`], [`CtcssCode`] and
+//! [`DcsCode`] choose the tone or code by its index in the tables of
+//! [`kenwood_schema`].
 //!
-//! Per User Manual Chapter 10:
-//!
-//! - CTCSS, Tone, and DCS cannot be active simultaneously on a channel.
-//! - Pressing `[TONE]` cycles: Tone -> CTCSS (CT) -> DCS -> Cross Tone -> Off.
-//!   When APRS Voice Alert is configured, Voice Alert ON is added to the cycle.
-//! - CTCSS/DCS settings can be applied independently per VFO, Memory Channel,
-//!   and Call mode. Changes in Memory/Call mode are temporary unless stored.
-//! - Both CTCSS and DCS support frequency/code scanning (`[F]` + hold `[TONE]`)
-//!   to identify an incoming signal's tone or code.
-//!
-//! See User Manual Chapters 7 and 10 for full CTCSS/DCS/Cross Tone details.
+//! - Each VFO, memory channel and call channel has its own tone. A change in
+//!   memory or call mode is lost unless it is stored.
+//! - `[TONE]` goes through the modes. With the APRS voice alert, it also
+//!   switches the voice alert on.
+//! - `[F]`, then `[TONE]` pressed and held, finds the tone or code of a
+//!   received signal.
+//! - A tone does not make a conversation private: it only keeps other signals
+//!   from being heard.
+
+use std::fmt;
+
+use checked_newtype::checked_integer_traits;
+use kenwood_schema::{ctcss_decihertz, dcs_code};
 
 use crate::error::ValidationError;
 
-integer_radix_formats!(ToneCode, as_raw);
-integer_radix_formats!(CtcssCode, as_raw);
-integer_radix_formats!(DcsCode, as_raw);
-
-/// CTCSS (Continuous Tone-Coded Squelch System) frequency table.
+/// A tone that a channel transmits, selected by its index.
 ///
-/// 51 entries: 50 sub-audible CTCSS tone frequencies (indices 0-49) plus
-/// the 1750 Hz tone burst at index 50. Indexed by [`ToneCode`].
+/// Indexes 0 to 49 are the CTCSS tones of
+/// [`CTCSS_DECIHERTZ`](kenwood_schema::CTCSS_DECIHERTZ). Index 50 is the
+/// 1750 Hz tone burst that opens repeaters in Europe. The burst is not a CTCSS
+/// tone: the radio can send it but not wait for it, so [`CtcssCode`] refuses
+/// it.
 ///
-/// The D75 supports indices 0-49, including interleaved entries in the
-/// 159-200 Hz range and high-frequency tones through 254.1 Hz.
+/// ```
+/// use kenwood_thd75::types::ToneCode;
 ///
-/// Index 50 (1750.0 Hz) is the European repeater access tone burst,
-/// not a CTCSS tone. It is a short audio-frequency burst used to open
-/// European repeaters.
-pub const CTCSS_FREQUENCIES: [f64; 51] = [
-    67.0, 69.3, 71.9, 74.4, 77.0, 79.7, 82.5, 85.4, 88.5, 91.5, // 0-9
-    94.8, 97.4, 100.0, 103.5, 107.2, 110.9, 114.8, 118.8, 123.0, 127.3, // 10-19
-    131.8, 136.5, 141.3, 146.2, 151.4, 156.7, 159.8, 162.2, 165.5, 167.9, // 20-29
-    171.3, 173.8, 177.3, 179.9, 183.5, 186.2, 189.9, 192.8, 196.6, 199.5, // 30-39
-    203.5, 206.5, 210.7, 218.1, 225.7, 229.1, 233.6, 241.8, 250.3, 254.1,  // 40-49
-    1750.0, // 50: 1750 Hz tone burst (European repeater access, NOT a CTCSS tone)
-];
-
-/// DCS (Digital-Coded Squelch) code table.
-///
-/// 104 digital squelch codes used for selective calling. Indexed by
-/// [`DcsCode`].
-pub const DCS_CODES: [u16; 104] = [
-    23, 25, 26, 31, 32, 36, 43, 47, 51, 53, 54, 65, 71, 72, 73, 74, 114, 115, 116, 122, 125, 131,
-    132, 134, 143, 145, 152, 155, 156, 162, 165, 172, 174, 205, 212, 223, 225, 226, 243, 244, 245,
-    246, 251, 252, 255, 261, 263, 265, 266, 271, 274, 306, 311, 315, 325, 331, 332, 343, 346, 351,
-    356, 364, 365, 371, 411, 412, 413, 423, 431, 432, 445, 446, 452, 454, 455, 462, 464, 465, 466,
-    503, 506, 516, 523, 526, 532, 546, 565, 606, 612, 624, 627, 631, 632, 654, 662, 664, 703, 712,
-    723, 731, 732, 734, 743, 754,
-];
-
-/// Validated tone code (index into [`CTCSS_FREQUENCIES`]).
-///
-/// Wraps a `u8` index in the range 0..=50. Indices 0-49 are standard
-/// CTCSS sub-audible tones. Index 50 is the 1750 Hz tone burst used for
-/// European repeater access; it is NOT a CTCSS tone but a short
-/// audio-frequency burst.
-///
-/// Use [`ToneCode::as_hz`] to look up the corresponding frequency.
+/// let tone = ToneCode::from_decihertz(885).ok_or("not a tone of the radio")?;
+/// assert_eq!(tone.as_raw(), 8);
+/// assert_eq!(tone.to_string(), "88.5 Hz");
+/// # Ok::<(), &str>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ToneCode(u8);
+pub struct ToneCode {
+    index: u8,
+    decihertz: u16,
+}
+
+checked_integer_traits!(ToneCode, u8, as_raw, ValidationError);
 
 impl ToneCode {
-    /// Maximum valid tone code index (inclusive).
-    pub const MAX_INDEX: u8 = 50;
+    /// Highest index, which selects the 1750 Hz tone burst.
+    pub const MAX: u8 = 50;
 
-    /// 100.0 Hz CTCSS tone (index 12 in the TH-D75 codebook), the documented
-    /// Menu No. 593 factory choice for APRS voice alert.
-    pub const TONE_100HZ: Self = Self(12);
+    /// The 100.0 Hz tone.
+    pub const TONE_100HZ: Self = Self {
+        index: 12,
+        decihertz: 1_000,
+    };
 
-    /// Creates a new `ToneCode` from a raw index.
+    /// The 1750 Hz tone burst.
+    pub const TONE_1750HZ: Self = Self {
+        index: Self::MAX,
+        decihertz: 17_500,
+    };
+
+    /// Checks an index.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] if `index > 50`.
+    /// Returns [`ValidationError::SettingOutOfRange`] above [`Self::MAX`].
     pub const fn new(index: u8) -> Result<Self, ValidationError> {
-        if index <= 50 {
-            Ok(Self(index))
-        } else {
-            Err(ValidationError::SettingOutOfRange {
+        match (ctcss_decihertz(index), index) {
+            (Some(decihertz), _) => Ok(Self { index, decihertz }),
+            (None, Self::MAX) => Ok(Self::TONE_1750HZ),
+            (None, _) => Err(ValidationError::SettingOutOfRange {
                 name: "tone code",
                 value: index,
                 detail: "must be 0-50 (0-49 CTCSS tones, 50 = 1750 Hz tone burst)",
-            })
+            }),
         }
     }
 
-    /// Returns the raw index into the CTCSS frequency table.
+    /// The tone with this frequency in tenths of a hertz; `None` when the
+    /// radio does not have it.
+    #[must_use]
+    pub fn from_decihertz(decihertz: u16) -> Option<Self> {
+        (0..=Self::MAX)
+            .filter_map(|index| Self::new(index).ok())
+            .find(|tone| tone.decihertz == decihertz)
+    }
+
+    /// The index.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
-        self.0
+        self.index
     }
 
-    /// Returns the CTCSS frequency in Hz for this tone code.
+    /// The frequency in tenths of a hertz.
     #[must_use]
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "`ToneCode::new` validates `self.0 <= MAX_INDEX == 50` and \
-                  CTCSS_FREQUENCIES has 51 entries, so this const-fn index is always \
-                  in-bounds. Kept as indexed access because `slice::get` is not \
-                  const-callable, so a `const fn` has no non-indexing accessor."
-    )]
-    pub const fn as_hz(self) -> f64 {
-        CTCSS_FREQUENCIES[self.0 as usize]
+    pub const fn as_decihertz(self) -> u16 {
+        self.decihertz
     }
 }
 
-impl std::fmt::Display for ToneCode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} ({} Hz)", self.0, self.as_hz())
+impl fmt::Display for ToneCode {
+    /// Writes the frequency, for example `88.5 Hz`; the tone burst is
+    /// `1750 Hz`.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if *self == Self::TONE_1750HZ {
+            return formatter.write_str("1750 Hz");
+        }
+        write!(
+            formatter,
+            "{}.{} Hz",
+            self.decihertz / 10,
+            self.decihertz % 10
+        )
     }
 }
 
-/// Validated CTCSS decoder-frequency index (0-49).
+/// One of the 50 CTCSS tones, selected by its index in
+/// [`CTCSS_DECIHERTZ`](kenwood_schema::CTCSS_DECIHERTZ).
 ///
-/// Channel records have separate transmit-tone and receive-CTCSS fields. The
-/// transmit field also accepts the 1750 Hz burst at index 50, while a CTCSS
-/// decoder does not. This narrower type prevents that invalid state from
-/// reaching CAT or stored-channel APIs.
+/// The receiver can wait for these tones. A [`ToneCode`] has the same indexes
+/// and also the 1750 Hz burst.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CtcssCode(u8);
+pub struct CtcssCode(ToneCode);
+
+checked_integer_traits!(CtcssCode, u8, as_raw, ValidationError);
 
 impl CtcssCode {
-    /// Number of valid CTCSS decoder indices (`0` through `49`).
-    pub const COUNT: u8 = 50;
+    /// Highest index.
+    pub const MAX: u8 = 49;
 
-    /// Largest valid CTCSS decoder index.
-    pub const MAX_INDEX: u8 = 49;
+    /// The 100.0 Hz tone, the factory choice of Menu 593.
+    pub const TONE_100HZ: Self = Self(ToneCode::TONE_100HZ);
 
-    /// Construct a CTCSS decoder-frequency index.
+    /// Checks an index.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] for index 50 or above.
+    /// Returns [`ValidationError::SettingOutOfRange`] above [`Self::MAX`].
     pub const fn new(index: u8) -> Result<Self, ValidationError> {
-        if index <= Self::MAX_INDEX {
-            Ok(Self(index))
-        } else {
-            Err(ValidationError::SettingOutOfRange {
+        match ctcss_decihertz(index) {
+            Some(decihertz) => Ok(Self(ToneCode { index, decihertz })),
+            None => Err(ValidationError::SettingOutOfRange {
                 name: "CTCSS code index",
                 value: index,
                 detail: "must be 0-49",
-            })
+            }),
         }
     }
 
-    /// Return the zero-based CTCSS table index.
+    /// The index.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
-        self.0
+        self.0.as_raw()
     }
 
-    /// Return the selected CTCSS frequency in hertz.
+    /// The frequency in tenths of a hertz.
     #[must_use]
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "`CtcssCode::new` proves the index is 0-49 and the table has 51 entries; indexed \
-                  access keeps this method const because `slice::get` is not const-callable"
-    )]
-    pub const fn as_hz(self) -> f64 {
-        CTCSS_FREQUENCIES[self.0 as usize]
-    }
-}
-
-impl TryFrom<u8> for CtcssCode {
-    type Error = ValidationError;
-
-    fn try_from(index: u8) -> Result<Self, Self::Error> {
-        Self::new(index)
-    }
-}
-
-impl From<CtcssCode> for u8 {
-    fn from(code: CtcssCode) -> Self {
-        code.as_raw()
+    pub const fn as_decihertz(self) -> u16 {
+        self.0.as_decihertz()
     }
 }
 
 impl From<CtcssCode> for ToneCode {
     fn from(code: CtcssCode) -> Self {
-        Self(code.0)
+        code.0
     }
 }
 
 impl TryFrom<ToneCode> for CtcssCode {
     type Error = ValidationError;
 
+    /// Refuses [`ToneCode::TONE_1750HZ`] with the error of [`CtcssCode::new`].
     fn try_from(code: ToneCode) -> Result<Self, Self::Error> {
         Self::new(code.as_raw())
     }
 }
 
-impl std::fmt::Display for CtcssCode {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{} ({} Hz)", self.0, self.as_hz())
+impl fmt::Display for CtcssCode {
+    /// Writes the frequency, for example `88.5 Hz`.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
     }
 }
 
-/// Validated DCS code (index into [`DCS_CODES`]).
+/// A DCS code, selected by its index in
+/// [`DCS_CODES`](kenwood_schema::DCS_CODES).
 ///
-/// Wraps a `u8` index in the range 0..=103. Use [`DcsCode::code_value`]
-/// to look up the corresponding DCS code number.
+/// ```
+/// use kenwood_thd75::types::DcsCode;
+///
+/// let code = DcsCode::from_code(23).ok_or("not a DCS code")?;
+/// assert_eq!(code.as_raw(), 0);
+/// assert_eq!(code.to_string(), "D023");
+/// # Ok::<(), &str>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DcsCode(u8);
+pub struct DcsCode {
+    index: u8,
+    code: u16,
+}
+
+checked_integer_traits!(DcsCode, u8, as_raw, ValidationError);
 
 impl DcsCode {
-    /// Number of valid DCS code indices (0-103).
-    pub const COUNT: u8 = 104;
+    /// Highest index.
+    pub const MAX: u8 = 103;
 
-    /// Maximum valid DCS code index (inclusive).
-    pub const MAX_INDEX: u8 = 103;
-
-    /// Creates a new `DcsCode` from a raw index.
+    /// Checks an index.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] if `index >= 104`.
+    /// Returns [`ValidationError::SettingOutOfRange`] above [`Self::MAX`].
     pub const fn new(index: u8) -> Result<Self, ValidationError> {
-        if index < 104 {
-            Ok(Self(index))
-        } else {
-            Err(ValidationError::SettingOutOfRange {
+        match dcs_code(index) {
+            Some(code) => Ok(Self { index, code }),
+            None => Err(ValidationError::SettingOutOfRange {
                 name: "DCS code index",
                 value: index,
-                detail: "not in the 104-entry DCS code table (must be 0-103)",
-            })
+                detail: "must be 0-103",
+            }),
         }
     }
 
-    /// Returns the raw index into the DCS code table.
+    /// The code that is printed with these digits, for example `23` for
+    /// `D023`; `None` when there is no such code.
+    #[must_use]
+    pub fn from_code(code: u16) -> Option<Self> {
+        (0..=Self::MAX)
+            .filter_map(|index| Self::new(index).ok())
+            .find(|entry| entry.code == code)
+    }
+
+    /// The index.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
-        self.0
+        self.index
     }
 
-    /// Returns the DCS code value for this index.
+    /// The digits of the code as a number, for example `23` for `D023`.
     #[must_use]
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "`DcsCode::new` validates `self.0 < COUNT == 104` and DCS_CODES has 104 \
-                  entries, so this const-fn index is always in-bounds. Kept as indexed \
-                  access because `slice::get` is not const-callable, so a `const fn` \
-                  has no non-indexing accessor."
-    )]
-    pub const fn code_value(self) -> u16 {
-        DCS_CODES[self.0 as usize]
+    pub const fn code(self) -> u16 {
+        self.code
     }
 }
 
-impl std::fmt::Display for DcsCode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "D{:03}", self.code_value())
+impl fmt::Display for DcsCode {
+    /// Writes the code with the letter D and three digits, for example `D023`.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "D{:03}", self.code)
     }
 }
 
-/// Mutually exclusive tone signaling mode for a channel.
+/// Which tones a channel sends and waits for. Only one mode works at a time.
 ///
-/// FO/ME represents this as four booleans. Flash stores the same state as a
-/// one-hot nibble in byte `0x0A`: Tone=`8`, CTCSS=`4`, DCS=`2`, Cross=`1`.
-/// Values with more than one bit set are invalid because the radio exposes
-/// these modes as one selection cycle.
-///
-/// Per User Manual Chapter 10: CTCSS does not make conversations
-/// private -- it only relieves you from hearing unwanted conversations.
-/// When CTCSS or DCS is active during scan, scan stops on any signal
-/// but immediately resumes if the signal lacks the matching tone/code.
+/// The memory has one bit for each mode (byte `0x0A` of a channel), the
+/// commands `FO` and `ME` have one field for each.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToneMode {
-    /// No tone signaling (`0`).
+    /// None. Stored number 0.
     Off = 0,
-    /// Transmit a tone without receive-side decoding (`8`).
+    /// It sends a tone and hears all signals. Stored number 8.
     Tone = 8,
-    /// Transmit and decode CTCSS (`4`).
+    /// It sends a CTCSS tone and waits for the same one. Stored number 4.
     Ctcss = 4,
-    /// Transmit and decode DCS (`2`).
+    /// It sends a DCS code and waits for the same one. Stored number 2.
     Dcs = 2,
-    /// Use separate transmit and receive signaling types (`1`).
+    /// It sends and waits for different ones, see
+    /// [`CrossToneType`](crate::types::CrossToneType). Stored number 1.
     CrossTone = 1,
 }
 
 impl ToneMode {
-    /// Number of semantic tone modes.
+    /// Number of modes.
     pub const COUNT: u8 = 5;
 
-    /// Every tone mode in the radio's front-panel cycle order.
+    /// All modes, in the order in which `[TONE]` goes through them.
     pub const ALL: [Self; Self::COUNT as usize] = [
         Self::Off,
         Self::Tone,
@@ -300,8 +285,8 @@ impl ToneMode {
     ];
 }
 
-impl std::fmt::Display for ToneMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for ToneMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Off => f.write_str("Off"),
             Self::Tone => f.write_str("Tone"),
@@ -339,98 +324,113 @@ impl From<ToneMode> for u8 {
 
 #[cfg(test)]
 mod tests {
+    use kenwood_schema::{CTCSS_DECIHERTZ, DCS_CODES};
+
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
-    type BoxErr = Box<dyn std::error::Error>;
 
-    fn table_entry(table: &[f64], idx: usize) -> Result<f64, BoxErr> {
-        table.get(idx).copied().ok_or_else(|| {
-            format!(
-                "CTCSS_FREQUENCIES[{idx}] out of range (len={})",
-                table.len()
-            )
-            .into()
-        })
+    #[test]
+    fn every_ctcss_index_selects_its_table_entry() -> TestResult {
+        for (index, decihertz) in (0..=CtcssCode::MAX).zip(CTCSS_DECIHERTZ) {
+            let ctcss = CtcssCode::new(index)?;
+            let tone = ToneCode::new(index)?;
+            assert_eq!(ctcss.as_raw(), index, "CTCSS index {index}");
+            assert_eq!(ctcss.as_decihertz(), decihertz, "CTCSS index {index}");
+            assert_eq!(tone.as_raw(), index, "tone index {index}");
+            assert_eq!(tone.as_decihertz(), decihertz, "tone index {index}");
+            assert_eq!(ToneCode::from(ctcss), tone, "index {index}");
+            assert_eq!(CtcssCode::try_from(tone)?, ctcss, "index {index}");
+        }
+        assert_eq!(
+            CTCSS_DECIHERTZ.len(),
+            usize::from(CtcssCode::MAX) + 1,
+            "one index for each tone"
+        );
+        Ok(())
     }
 
     #[test]
-    fn tone_code_valid_range() -> TestResult {
-        for i in 0u8..=ToneCode::MAX_INDEX {
-            let val = ToneCode::new(i)?;
-            assert_eq!(val.as_raw(), i, "ToneCode round-trip failed at {i}");
+    fn only_the_transmitted_tone_has_the_burst() -> TestResult {
+        let burst = ToneCode::new(ToneCode::MAX)?;
+        assert_eq!(burst, ToneCode::TONE_1750HZ, "the highest index");
+        assert_eq!(burst.as_decihertz(), 17_500, "frequency");
+        for refused in [CtcssCode::new(ToneCode::MAX), CtcssCode::try_from(burst)] {
+            assert!(
+                matches!(
+                    refused,
+                    Err(ValidationError::SettingOutOfRange {
+                        name: "CTCSS code index",
+                        value: ToneCode::MAX,
+                        ..
+                    })
+                ),
+                "the receiver has no tone burst: {refused:?}"
+            );
         }
         Ok(())
     }
 
     #[test]
-    fn tone_code_invalid() {
-        assert!(ToneCode::new(ToneCode::MAX_INDEX + 1).is_err());
-        assert!(ToneCode::new(255).is_err());
-    }
-
-    #[test]
-    fn tone_code_frequency_lookup() -> TestResult {
-        let tc = ToneCode::new(0)?;
-        assert!((tc.as_hz() - 67.0).abs() < f64::EPSILON);
-        let tc = ToneCode::new(42)?;
-        assert!((tc.as_hz() - 210.7).abs() < f64::EPSILON);
-        let tc = ToneCode::new(49)?;
-        assert!((tc.as_hz() - 254.1).abs() < f64::EPSILON);
-        // Code 50: 1750 Hz tone burst (European repeater access).
-        let tc = ToneCode::new(50)?;
-        assert!((tc.as_hz() - 1750.0).abs() < f64::EPSILON);
-        Ok(())
-    }
-
-    #[test]
-    fn ctcss_table_completeness() -> TestResult {
-        assert_eq!(CTCSS_FREQUENCIES.len(), 51);
-        assert!((table_entry(&CTCSS_FREQUENCIES, 0)? - 67.0).abs() < f64::EPSILON);
-        assert!((table_entry(&CTCSS_FREQUENCIES, 42)? - 210.7).abs() < f64::EPSILON);
-        assert!((table_entry(&CTCSS_FREQUENCIES, 43)? - 218.1).abs() < f64::EPSILON);
-        assert!((table_entry(&CTCSS_FREQUENCIES, 49)? - 254.1).abs() < f64::EPSILON);
-        assert!((table_entry(&CTCSS_FREQUENCIES, 50)? - 1750.0).abs() < f64::EPSILON);
-        Ok(())
-    }
-
-    #[test]
-    fn ctcss_code_valid_range_and_conversions() -> TestResult {
-        for raw in 0u8..CtcssCode::COUNT {
-            let code = CtcssCode::try_from(raw)?;
-            assert_eq!(u8::from(code), raw);
-            assert_eq!(ToneCode::from(code).as_raw(), raw);
+    fn tones_print_their_frequency() -> TestResult {
+        for (index, text) in [(0, "67.0 Hz"), (12, "100.0 Hz"), (49, "254.1 Hz")] {
+            assert_eq!(ToneCode::new(index)?.to_string(), text, "tone {index}");
+            assert_eq!(CtcssCode::new(index)?.to_string(), text, "CTCSS {index}");
         }
-        assert!(CtcssCode::try_from(CtcssCode::COUNT).is_err());
-        assert!(CtcssCode::try_from(ToneCode::new(50)?).is_err());
+        assert_eq!(ToneCode::TONE_1750HZ.to_string(), "1750 Hz", "the burst");
         Ok(())
     }
 
     #[test]
-    fn dcs_code_valid() {
-        assert!(DcsCode::new(0).is_ok());
-        assert!(DcsCode::new(DcsCode::MAX_INDEX).is_ok());
-    }
-
-    #[test]
-    fn dcs_code_invalid() {
-        assert!(DcsCode::new(DcsCode::COUNT).is_err());
-        assert!(DcsCode::new(255).is_err());
-    }
-
-    #[test]
-    fn dcs_code_table_completeness() -> TestResult {
-        assert_eq!(DCS_CODES.len(), 104);
-        assert_eq!(*DCS_CODES.first().ok_or("DCS_CODES[0] missing")?, 23);
-        assert_eq!(*DCS_CODES.get(103).ok_or("DCS_CODES[103] missing")?, 754);
+    fn tones_are_found_by_their_frequency() -> TestResult {
+        for index in 0..=ToneCode::MAX {
+            let tone = ToneCode::new(index)?;
+            assert_eq!(
+                ToneCode::from_decihertz(tone.as_decihertz()),
+                Some(tone),
+                "tone {index}"
+            );
+        }
+        for absent in [0, 669, 671, 2_542, 17_499, u16::MAX] {
+            assert_eq!(ToneCode::from_decihertz(absent), None, "{absent}");
+        }
+        assert_eq!(
+            ToneCode::from_decihertz(1_000),
+            Some(ToneCode::TONE_100HZ),
+            "the named tone is the table entry"
+        );
         Ok(())
     }
 
     #[test]
-    fn dcs_code_value_lookup() -> TestResult {
-        let dc = DcsCode::new(0)?;
-        assert_eq!(dc.code_value(), 23);
+    fn every_dcs_index_selects_its_table_entry() -> TestResult {
+        for (index, digits) in (0..=DcsCode::MAX).zip(DCS_CODES) {
+            let code = DcsCode::new(index)?;
+            assert_eq!(code.as_raw(), index, "index {index}");
+            assert_eq!(code.code(), digits, "index {index}");
+            assert_eq!(code.to_string(), format!("D{digits:03}"), "index {index}");
+            assert_eq!(DcsCode::from_code(digits), Some(code), "D{digits:03}");
+        }
+        assert_eq!(
+            DCS_CODES.len(),
+            usize::from(DcsCode::MAX) + 1,
+            "one index for each code"
+        );
+        for absent in [0, 24, 755, 999] {
+            assert_eq!(DcsCode::from_code(absent), None, "{absent}");
+        }
         Ok(())
+    }
+
+    #[test]
+    fn indexes_past_the_tables_are_refused() {
+        for index in ToneCode::MAX + 1..=u8::MAX {
+            assert!(ToneCode::new(index).is_err(), "tone {index}");
+            assert!(CtcssCode::new(index).is_err(), "CTCSS {index}");
+        }
+        for index in DcsCode::MAX + 1..=u8::MAX {
+            assert!(DcsCode::new(index).is_err(), "DCS {index}");
+        }
     }
 
     #[test]

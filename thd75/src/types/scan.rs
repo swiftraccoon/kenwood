@@ -1,64 +1,50 @@
-//! Scan and band scope types.
+//! Scan settings.
 //!
-//! The TH-D75 supports multiple scan modes including VFO band scan,
-//! memory scan, program scan, MHz scan, group link scan, priority scan,
-//! call scan, and band scope (spectrum display).
+//! | Menu | Setting |
+//! |------|---------|
+//! | 130 | how a scan resumes after a signal, see [`ScanResumeMethod`]; default time |
+//! | 131 | the same for DV and DR; default seek |
+//! | 132 | wait of the time method: 1 to 10 seconds, default 5 |
+//! | 133 | wait of the carrier method: 1 to 10 seconds, default 2 |
+//! | 134 | priority scan; default off |
 //!
-//! Scan resume behavior (how the radio continues scanning after stopping on
-//! a signal) is configured by Menu 130/131 and represented in the MCP image.
-//! Firmware analysis identifies the stock `SR 0/1/2` CAT values as
-//! Time/Carrier/Seek, not a reset. The public setters use the exact independent
-//! Menu 130/131 MCP cells so their analog and digital scope stays explicit.
+//! [`Radio::set_analog_scan_resume_via_mcp`](crate::Radio::set_analog_scan_resume_via_mcp)
+//! writes Menu 130 and
+//! [`Radio::set_digital_scan_resume_via_mcp`](crate::Radio::set_digital_scan_resume_via_mcp)
+//! Menu 131. The library does not use the command `SR`, see
+//! [`protocol`](crate::protocol).
 //!
-//! Per User Manual Chapter 9:
-//!
-//! - Adjust squelch before scanning; too-low squelch causes immediate stops.
-//! - While using CTCSS or DCS, scan stops on any signal but immediately
-//!   resumes if the signal lacks the matching tone/code.
-//! - Pressing and holding `[PTT]` temporarily stops scan on a non-TX band.
-//! - The 1 MHz decimal point blinks on the display during active scanning.
-//! - Resume methods have separate settings for analog (Menu No. 130) and
-//!   digital DV/DR modes (Menu No. 131). Default: Time for analog, Seek
-//!   for digital.
-//! - Time-operate restart time: Menu No. 132, 1-10 seconds, default 5.
-//! - Carrier-operate restart time: Menu No. 133, 1-10 seconds, default 2.
-//!
-//! See TH-D75 User Manual, Chapter 9: Scan.
+//! - Set the squelch first: if it is too low, a scan stops at noise.
+//! - With CTCSS or DCS on, a scan stops at every signal and resumes at once if
+//!   the tone does not match.
+//! - `[PTT]`, pressed and held on a band that does not transmit, pauses a scan.
+//! - The decimal point after the MHz blinks during a scan.
 
 use super::Frequency;
 
-/// Scan resume method: controls how the radio resumes scanning after
-/// stopping on an active signal.
-///
-/// Configured via Menu No. 130 (analog) or Menu No. 131 (digital DV/DR).
-/// Default: Time for analog, Seek for digital.
+/// How a scan goes on after it stopped at a signal: Menu 130 for analog modes
+/// (default time), Menu 131 for DV and DR (default seek).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScanResumeMethod {
-    /// Time-operated: resume scanning after a configurable delay even
-    /// if the signal is still present. Default hold time is 5 seconds
-    /// (Menu No. 132, range 1-10 seconds).
+    /// It resumes after the time in Menu 132, even if the signal is still there.
+    /// Stored number 0.
     TimeOperated,
-    /// Carrier-operated: resume scanning when the received signal
-    /// drops below the squelch threshold and stays closed for the
-    /// configured restart time. Default restart time is 2 seconds
-    /// (Menu No. 133, range 1-10 seconds).
+    /// It resumes when the signal has been gone for the time in Menu 133. Stored
+    /// number 1.
     CarrierOperated,
-    /// Seek: stop on the first active signal and remain there.
-    /// The user must manually resume scanning.
+    /// It stays at the first signal until the user resumes it. Stored number 2.
     Seek,
 }
 
 impl ScanResumeMethod {
-    /// Number of valid scan resume method values (0-2).
+    /// Number of methods.
     pub const COUNT: u8 = 3;
 
-    /// Every resume method, in ascending MCP raw-value order.
+    /// All methods, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] =
         [Self::TimeOperated, Self::CarrierOperated, Self::Seek];
 
-    /// Convert from the MCP setting's numeric value.
-    ///
-    /// Returns `None` for unrecognized values.
+    /// The method for a stored number, `None` above 2.
     #[must_use]
     pub const fn from_raw(value: u8) -> Option<Self> {
         match value {
@@ -69,7 +55,7 @@ impl ScanResumeMethod {
         }
     }
 
-    /// Convert to the MCP setting's numeric value.
+    /// The stored number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         match self {
@@ -92,68 +78,58 @@ impl TryFrom<u8> for ScanResumeMethod {
     }
 }
 
-/// Scan type: the different scanning modes available on the TH-D75.
-///
-/// The active scan type depends on the current radio mode (VFO vs Memory)
-/// and the key sequence used to start the scan.
+/// The scans of the radio and the keys that start them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScanType {
-    /// VFO band scan: scans the frequency range stored in Menu No. 100
-    /// (Programmable VFO) using the current step size. Started by
-    /// pressing and holding `[VFO]` in VFO mode.
+    /// The range in Menu 100, in the present step. `[VFO]`, pressed and held in VFO
+    /// mode.
     BandScan,
-    /// Memory channel scan: scans through all stored memory channels that
-    /// are not locked out. Started by pressing and holding `[MR]`.
-    /// At least 2 non-locked-out memory channels must contain data.
-    /// Program scan memory and the priority channel are excluded.
-    /// If the recall method (Menu No. 202) is set to `Current Band`,
-    /// only channels in the same frequency band are scanned.
+    /// All memory channels without scan lockout, at least two. `[MR]`, pressed and
+    /// held.
+    ///
+    /// The limits of the program scans and the priority channel are left out. With
+    /// `Current Band` in Menu 202, only channels of the present frequency range are
+    /// scanned.
     MemoryScan,
-    /// Program scan: scans between two user-defined frequency limits.
-    /// There are 50 program scan memories (L0/U0 through L49/U49).
-    /// Started by pressing and holding `[VFO]` when the VFO frequency
-    /// is within a registered program scan range.
+    /// The range between two limits, one of the 50 pairs L0/U0 to L49/U49. `[VFO]`,
+    /// pressed and held while the VFO frequency lies in such a range.
     ProgramScan,
-    /// MHz scan: scans within a 1 MHz range around the current frequency.
-    /// For example, if tuned to 145.400 MHz, scans 145.000-145.995 MHz.
-    /// Started by pressing and holding `[MHz]`.
+    /// The 1 MHz around the present frequency: 145.000-145.995 MHz at 145.400 MHz.
+    /// `[MHz]`, pressed and held.
     MhzScan,
-    /// Group link scan: scans memory channels within linked memory groups.
-    /// Groups are linked via Menu No. 203. Up to 30 groups can be linked.
-    /// Started by pressing and holding `[MHz]` in memory mode.
-    /// If no groups are linked, memory scan is executed instead.
+    /// The channels of the groups that Menu 203 links, up to 30. `[MHz]`, pressed
+    /// and held in memory mode.
+    ///
+    /// Without a linked group, the radio does a memory scan.
     GroupLinkScan,
-    /// Priority scan: checks the frequency registered in the priority
-    /// channel `[Pri]` every 3 seconds. When that channel is busy, the
-    /// radio switches to it. Menu No. 134 enables/disables this.
-    /// The priority channel must be on Band B. Not available in
-    /// single-band-A mode or when FM radio mode is active.
+    /// The priority channel, every 3 seconds; the radio changes to it when it is
+    /// busy. Menu 134 switches the scan on.
+    ///
+    /// The channel must be on Band B. The scan does not work while the display
+    /// shows only Band A or FM radio mode is on.
     PriorityScan,
-    /// Call scan: alternates between the current VFO frequency (or memory
-    /// channel) and the call channel. Started by pressing and holding
-    /// `[CALL]`. The selected memory channel is scanned even if locked out.
+    /// The present VFO frequency or memory channel and the call channel in turn,
+    /// also if the channel has scan lockout. `[CALL]`, pressed and held.
     CallScan,
 }
 
-/// Visual scan range for the band scope display.
-///
-/// The band scope shows signal activity around the current center frequency.
+/// What a band scope shows: a range around a frequency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VisualScanRange {
-    /// Center frequency of the visual scan.
+    /// The frequency in the middle.
     pub center: Frequency,
-    /// Display range around the center.
+    /// The width.
     pub range: VisualRange,
 }
 
-/// Band scope display width.
+/// Width of a band scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VisualRange {
-    /// +/- 1 MHz around center.
+    /// 1 MHz to each side.
     Narrow,
-    /// +/- 2.5 MHz around center.
+    /// 2.5 MHz to each side.
     Medium,
-    /// +/- 5 MHz around center.
+    /// 5 MHz to each side.
     Wide,
 }
 
@@ -196,7 +172,6 @@ mod tests {
 
     #[test]
     fn scan_type_debug() {
-        // Ensure all variants are representable and Debug works
         let types = [
             ScanType::BandScan,
             ScanType::MemoryScan,

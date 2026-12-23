@@ -1,183 +1,180 @@
-//! Typed access to the D-STAR settings region of the memory image.
+//! The D-STAR lists in a copy of the memory: repeaters, callsigns, and the own
+//! callsigns of the DV Gateway mode.
 //!
-//! The D-STAR settings occupy three regions:
+//! [`MemoryImage::dstar`](super::MemoryImage::dstar) reads them; nothing here
+//! changes them. To change the repeater or the callsign list of a radio, export
+//! it to the microSD card (Menus 802 and 803), change the file with the crate
+//! [`kenwood_card`] and import it (Menus 812 and 813).
 //!
-//! - **System settings** at byte offset `0x03F0` (~16 bytes): active
-//!   D-STAR channel information.
-//! - **MY callsign list** (`dv.MyCallsignDvGatewayList`) at byte
-//!   offset `0x1CA8`: six 12-byte records, each an 8-byte space-padded
-//!   callsign plus a 4-byte NUL-padded memo, with the active-entry
-//!   selector (`dv.MyCallsignSelectDvGateway`) at `0x1CA1`.
-//! - **Direct-callsign list** at page `0x0250` (byte offset `0x25000`):
-//!   300 opaque 64-byte records through `0x29AFF`.
-//! - **Repeater list** at page `0x02A0` (byte offset `0x2A000`): 1,500
-//!   80-byte records, packed three per 256-byte page. The final 16 bytes of
-//!   every page are padding.
+//! # Layout
 //!
-//! # Offset confidence
+//! | Address | Content |
+//! |---|---|
+//! | `0x003F0` | the D-STAR channel in use, 16 bytes of unknown meaning |
+//! | `0x01CA1` | which own callsign the DV Gateway mode uses, 0 to 5 |
+//! | `0x01CA8` | six own callsigns for the DV Gateway mode (Menu 651), 12 bytes each |
+//! | `0x25000` | callsign list (Menu 220): 300 records of 64 bytes, whose layout is unknown |
+//! | `0x2A000` | repeater list (Menu 210): 1,500 records of 80 bytes; a page of 256 bytes holds three and 16 unused bytes |
+//! | `0x49400` | end of the repeater list |
 //!
-//! The MY callsign list offsets come from the MCP-D75 field registry
-//! ([`MCP_D75_MENU_FIELDS`](super::MCP_D75_MENU_FIELDS)) and are
-//! confirmed by a retained physical-radio image. The verified callsign path
-//! uses `dv.MyCallsignDvGatewayList`; unrelated APRS status-text storage is
-//! not interpreted as D-STAR data.
+//! An own callsign has 8 characters, filled up with spaces, and a memo of 4,
+//! filled up with zero bytes. An unused record begins with 8 zero bytes or 8
+//! spaces. Where the own callsigns of Menu 610 stand, which DV and DR mode use,
+//! is unknown.
 //!
-//! The repeater-list page geometry and the name, area, callsign, and
-//! frequency fields are confirmed against the retained physical-radio image.
-//! The remaining 24 bytes in each repeater record are exposed only as opaque
-//! metadata because their semantics have not been verified.
+//! A repeater:
+//!
+//! | Byte | Content |
+//! |---|---|
+//! | `0x00` | name, 16 bytes |
+//! | `0x10` | area, 16 bytes |
+//! | `0x20` | callsign of the repeater (RPT1), 8 bytes |
+//! | `0x28` | callsign of its gateway (RPT2), 8 bytes, or empty |
+//! | `0x30` | frequency in Hz, 4 bytes, little-endian |
+//! | `0x34` | offset in Hz, 4 bytes, little-endian |
+//! | `0x38` | 24 bytes of unknown meaning |
+//!
+//! An unused record is all `0xFF`, or has zero bytes up to `0x2F` and `0xFF` in
+//! the frequency and the offset.
 
 use crate::error::ValidationError;
 use crate::protocol::programming;
 use crate::types::{DstarCallsign, Frequency};
 
-/// Byte offset of the D-STAR channel info within the system settings region.
+/// Address of the D-STAR channel in use.
 const DSTAR_CHANNEL_INFO_OFFSET: usize = 0x03F0;
 
-/// Size of the D-STAR channel info field.
+/// Bytes of the D-STAR channel in use.
 const DSTAR_CHANNEL_INFO_SIZE: usize = 16;
 
-/// Byte offset of the D-STAR direct-callsign table.
+/// Address of the callsign list.
 const DSTAR_CALLSIGN_OFFSET: usize =
     programming::DSTAR_CALLSIGN_START as usize * programming::PAGE_SIZE;
 
-/// Byte offset of the D-STAR repeater table.
+/// Address of the repeater list.
 const DSTAR_RPT_OFFSET: usize = programming::DSTAR_RPT_START as usize * programming::PAGE_SIZE;
 
-/// End of the D-STAR region (the start of Bluetooth data).
+/// Where [`DstarAccess::repeater_callsign_region`] ends.
 const DSTAR_END_OFFSET: usize = programming::BT_START as usize * programming::PAGE_SIZE;
 
-/// Size of a single D-STAR repeater-list record.
+/// Bytes of a repeater.
 const REPEATER_RECORD_SIZE: usize = 80;
 
-/// Size of one opaque direct-callsign-list record.
+/// Bytes of an entry of the callsign list.
 const CALLSIGN_LIST_RECORD_SIZE: usize = 64;
 
-/// Number of repeater records packed into one MCP page.
+/// Repeaters in a page.
 const REPEATER_RECORDS_PER_PAGE: usize = 3;
 
-/// Number of trailing padding bytes after three repeater records.
+/// Unused bytes at the end of a page of the repeater list.
 #[cfg(test)]
 const REPEATER_PAGE_PADDING: usize =
     programming::PAGE_SIZE - REPEATER_RECORD_SIZE * REPEATER_RECORDS_PER_PAGE;
 
-/// Byte offset of the active MY-callsign selector
-/// (`dv.MyCallsignSelectDvGateway`, 1 byte, 0-5).
+/// Address of `dv.MyCallsignSelectDvGateway`, 0 to 5.
 const DV_MY_CALLSIGN_SELECT_OFFSET: usize = 0x1CA1;
 
-/// Byte offset of the MY callsign list (`dv.MyCallsignDvGatewayList`).
-///
-/// Six records of [`DV_MY_CALLSIGN_STRIDE`] bytes each: an 8-byte
-/// space-padded callsign (`MyCallsignDvGateway`) followed by a 4-byte
-/// NUL-padded memo (`MemoDvGateway`).
+/// Address of `dv.MyCallsignDvGatewayList`.
 const DV_MY_CALLSIGN_LIST_OFFSET: usize = 0x1CA8;
 
-/// Stride between MY-callsign records (callsign + memo).
+/// Bytes of an own callsign with its memo.
 const DV_MY_CALLSIGN_STRIDE: usize = 12;
 
-/// Length of the callsign portion of a MY-callsign record.
+/// Bytes of the callsign.
 const DV_MY_CALLSIGN_LEN: usize = 8;
 
-/// Length of the memo portion of a MY-callsign record.
+/// Bytes of the memo.
 const DV_MY_CALLSIGN_MEMO_LEN: usize = 4;
 
-// ---------------------------------------------------------------------------
-// Repeater record field offsets confirmed by the physical-radio fixture.
-// ---------------------------------------------------------------------------
+// Where the fields of a repeater begin in its 80 bytes.
 
-/// Offset within a repeater record for the name field (16 bytes).
+/// Name, 16 bytes.
 const RPT_NAME_OFFSET: usize = 0x00;
 
-/// Offset within a repeater record for the area/sub-name field (16 bytes).
+/// Area, 16 bytes.
 const RPT_AREA_OFFSET: usize = 0x10;
 
-/// Offset within a repeater record for the RPT1 callsign (8 bytes).
+/// Callsign of the repeater, 8 bytes.
 const RPT_RPT1_OFFSET: usize = 0x20;
 
-/// Offset within a repeater record for the RPT2/gateway callsign (8 bytes).
+/// Callsign of the gateway, 8 bytes.
 const RPT_RPT2_OFFSET: usize = 0x28;
 
-/// Offset within a repeater record for the frequency (4 bytes, uint32 LE, Hz).
+/// Frequency in Hz, 4 bytes, little-endian.
 const RPT_FREQ_OFFSET: usize = 0x30;
 
-/// Offset within a repeater record for the TX offset (4 bytes, uint32 LE, Hz).
+/// Repeater offset in Hz, 4 bytes, little-endian.
 const RPT_TX_OFFSET_OFFSET: usize = 0x34;
 
-/// Offset of the unverified metadata tail within a repeater record.
+/// The bytes of unknown meaning.
 const RPT_METADATA_OFFSET: usize = 0x38;
 
-/// Size of the unverified metadata tail within a repeater record.
+/// Number of the bytes of unknown meaning.
 const RPT_METADATA_SIZE: usize = REPEATER_RECORD_SIZE - RPT_METADATA_OFFSET;
 
-// ---------------------------------------------------------------------------
-// Public boundary types
-// ---------------------------------------------------------------------------
-
-/// An invalid or unavailable value in the D-STAR region of an MCP image.
-///
-/// D-STAR memory access is deliberately strict. Missing bytes, invalid
-/// selectors, malformed padding, and invalid callsigns are reported instead
-/// of being converted into empty or default values.
+/// Why a D-STAR item of the memory cannot be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DstarReadError {
-    /// The image did not contain a complete required byte range.
+    /// The image ends before the item, which a [`MemoryImage`](super::MemoryImage)
+    /// does not.
     MissingRange {
-        /// Name of the field or region being read.
+        /// Name of the item.
         field: &'static str,
-        /// Absolute MCP byte offset.
+        /// Its address.
         offset: usize,
-        /// Required byte count.
+        /// Number of its bytes.
         len: usize,
     },
-    /// The stored active MY-callsign selector was outside `0..=5`.
+    /// The number of the own callsign in use is above 5.
     InvalidMyCallsignSelector {
-        /// Absolute MCP byte offset.
+        /// Its address.
         offset: usize,
-        /// Invalid stored byte.
+        /// The number.
         value: u8,
     },
-    /// A fixed-width D-STAR callsign field was invalid.
+    /// The bytes are no callsign.
     InvalidCallsign {
-        /// Name of the callsign field.
+        /// Name of the item.
         field: &'static str,
-        /// Absolute MCP byte offset of the field.
+        /// Its address.
         offset: usize,
-        /// Exact stored bytes.
+        /// Its bytes.
         bytes: [u8; DstarCallsign::WIRE_LEN],
     },
-    /// A required repeater callsign was empty.
+    /// A repeater in use has no callsign.
     EmptyRequiredCallsign {
-        /// Name of the callsign field.
+        /// Name of the item.
         field: &'static str,
-        /// Absolute MCP byte offset of the field.
+        /// Its address.
         offset: usize,
     },
-    /// A NUL-padded memo contained non-NUL data after its terminator.
+    /// A memo goes on after its first zero byte.
     InvalidMemoPadding {
-        /// Absolute MCP byte offset of the unexpected byte.
+        /// Address of the byte.
         offset: usize,
-        /// Unexpected stored byte.
+        /// The byte.
         value: u8,
     },
-    /// A MY-callsign memo contained invalid UTF-8.
+    /// A memo is not UTF-8.
     InvalidMemoUtf8 {
-        /// Absolute MCP byte offset of the memo field.
+        /// Address of the memo.
         offset: usize,
-        /// Number of valid bytes before the decoding failure.
+        /// Number of bytes before the first wrong one.
         valid_up_to: usize,
-        /// Exact stored field bytes.
+        /// The bytes of the memo.
         bytes: [u8; DV_MY_CALLSIGN_MEMO_LEN],
     },
-    /// An occupied repeater record contained a frequency sentinel.
+    /// A repeater in use has the frequency 0 or `0xFFFFFFFF`, or the offset
+    /// `0xFFFFFFFF`.
     InvalidRepeaterFrequency {
-        /// Name of the frequency field.
+        /// Which of the two.
         field: &'static str,
-        /// Repeater-list slot.
+        /// Place of the repeater in the list.
         index: DstarRepeaterIndex,
-        /// Absolute MCP byte offset of the field.
+        /// Address of the number.
         offset: usize,
-        /// Invalid decoded frequency in Hz.
+        /// The number.
         value: u32,
     },
 }
@@ -233,20 +230,20 @@ impl std::fmt::Display for DstarReadError {
 
 impl std::error::Error for DstarReadError {}
 
-/// A validated index into the six-entry D-STAR MY-callsign list.
+/// Which of the six own callsigns for the DV Gateway mode. The number is 0 to
+/// 5; Menu 651 shows them as 1 to 6.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DstarMyCallsignSlot(u8);
 
 impl DstarMyCallsignSlot {
-    /// Number of MY-callsign slots stored by the radio.
+    /// Number of own callsigns.
     pub const COUNT: u8 = 6;
 
-    /// Creates a slot from its zero-based index.
+    /// Checks a number.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] unless `index` is in
-    /// `0..=5`.
+    /// [`ValidationError::SettingOutOfRange`] above 5.
     pub const fn new(index: u8) -> Result<Self, ValidationError> {
         if index < Self::COUNT {
             Ok(Self(index))
@@ -259,27 +256,26 @@ impl DstarMyCallsignSlot {
         }
     }
 
-    /// Returns the zero-based slot index.
+    /// The number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-/// A validated index into the 300-entry D-STAR direct-callsign list.
+/// An entry of the callsign list (Menu 220), 0 to 299.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DstarCallsignListIndex(u16);
 
 impl DstarCallsignListIndex {
-    /// Number of direct-callsign slots stored by the radio.
+    /// Number of entries.
     pub const COUNT: u16 = 300;
 
-    /// Creates a callsign-list index from its zero-based number.
+    /// Checks a number.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::IntegerOutOfRange`] unless `index` is in
-    /// `0..=299`.
+    /// [`ValidationError::IntegerOutOfRange`] above 299.
     pub fn new(index: u16) -> Result<Self, ValidationError> {
         if index < Self::COUNT {
             Ok(Self(index))
@@ -292,27 +288,26 @@ impl DstarCallsignListIndex {
         }
     }
 
-    /// Returns the zero-based slot number.
+    /// The number.
     #[must_use]
     pub const fn as_raw(self) -> u16 {
         self.0
     }
 }
 
-/// A validated index into the 1,500-entry D-STAR repeater list.
+/// An entry of the repeater list (Menu 210), 0 to 1,499.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DstarRepeaterIndex(u16);
 
 impl DstarRepeaterIndex {
-    /// Number of repeater-list slots stored by the radio.
+    /// Number of entries.
     pub const COUNT: u16 = 1500;
 
-    /// Creates a repeater index from its zero-based number.
+    /// Checks a number.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::IntegerOutOfRange`] unless `index` is in
-    /// `0..=1499`.
+    /// [`ValidationError::IntegerOutOfRange`] above 1,499.
     pub fn new(index: u16) -> Result<Self, ValidationError> {
         if index < Self::COUNT {
             Ok(Self(index))
@@ -325,99 +320,94 @@ impl DstarRepeaterIndex {
         }
     }
 
-    /// Returns the zero-based slot number.
+    /// The number.
     #[must_use]
     pub const fn as_raw(self) -> u16 {
         self.0
     }
 }
 
-/// Opaque active-channel data whose internal fields remain unverified.
+/// The 16 bytes of the D-STAR channel in use, whose meaning is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DstarChannelInfo<'a>(&'a [u8; DSTAR_CHANNEL_INFO_SIZE]);
 
 impl DstarChannelInfo<'_> {
-    /// Width of the opaque active-channel field.
+    /// Number of bytes.
     pub const SIZE: usize = DSTAR_CHANNEL_INFO_SIZE;
 
-    /// Returns the exact bytes stored by the radio.
+    /// The bytes.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 16] {
         self.0
     }
 }
 
-/// Opaque bytes spanning the complete D-STAR repeater/callsign region.
+/// The bytes of the callsign list, the repeater list and what lies between and
+/// behind them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DstarRepeaterCallsignRegion<'a>(&'a [u8]);
 
 impl DstarRepeaterCallsignRegion<'_> {
-    /// Returns the exact bytes stored by the radio.
+    /// The bytes.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8] {
         self.0
     }
 }
 
-/// Exact raw bytes for one D-STAR direct-callsign-list slot.
-///
-/// The record is deliberately opaque here. This accessor establishes the
-/// table's proven address, count, and stride without assigning semantics to
-/// its internal bytes.
+/// The 64 bytes of an entry of the callsign list, whose layout is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DstarCallsignListRecordBytes<'a>(&'a [u8; CALLSIGN_LIST_RECORD_SIZE]);
 
 impl DstarCallsignListRecordBytes<'_> {
-    /// Width of one direct-callsign-list slot.
+    /// Number of bytes.
     pub const SIZE: usize = CALLSIGN_LIST_RECORD_SIZE;
 
-    /// Returns the exact bytes stored by the radio.
+    /// The bytes.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 64] {
         self.0
     }
 }
 
-/// Exact raw bytes for one page-packed D-STAR repeater slot.
+/// The 80 bytes of an entry of the repeater list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DstarRepeaterRecordBytes<'a>(&'a [u8; REPEATER_RECORD_SIZE]);
 
 impl DstarRepeaterRecordBytes<'_> {
-    /// Width of one page-packed repeater slot.
+    /// Number of bytes.
     pub const SIZE: usize = REPEATER_RECORD_SIZE;
 
-    /// Returns the exact bytes stored by the radio.
+    /// The bytes.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 80] {
         self.0
     }
 }
 
-/// An opaque 16-byte repeater name or area field.
+/// Name or area of a repeater, 16 bytes.
 ///
-/// The retained directory uses a legacy character encoding that is not
-/// uniformly UTF-8. The bytes remain lossless; callers may request strict
-/// UTF-8 decoding when they know a particular record uses UTF-8.
+/// Not every entry of a radio is UTF-8, so this keeps the bytes.
+/// [`decode_utf8`](Self::decode_utf8) gives the text of those that are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DstarRepeaterLabel([u8; 16]);
 
 impl DstarRepeaterLabel {
-    /// Width of a repeater name or area field.
+    /// Number of bytes.
     pub const SIZE: usize = 16;
 
-    /// Returns the exact fixed-width field bytes.
+    /// The bytes.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; Self::SIZE] {
         &self.0
     }
 
-    /// Decodes this label as strictly NUL-padded UTF-8.
+    /// The text before the first zero byte, with its spaces.
     ///
     /// # Errors
     ///
-    /// Returns [`DstarRepeaterLabelError`] for invalid UTF-8 or non-NUL data
-    /// after the first terminator. No replacement characters or whitespace
-    /// trimming are applied.
+    /// [`DstarRepeaterLabelError`] if it is not UTF-8 or if another byte follows
+    /// the first zero byte.
     pub fn decode_utf8(&self) -> Result<&str, DstarRepeaterLabelError> {
         let content_len = self.0.iter().position(|&byte| byte == 0).unwrap_or(16);
         let (content, padding) = self.0.split_at(content_len);
@@ -435,22 +425,22 @@ impl DstarRepeaterLabel {
     }
 }
 
-/// A strict text-decoding failure for an opaque repeater label.
+/// Why the name or area of a repeater cannot be read as UTF-8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DstarRepeaterLabelError {
-    /// A byte after the first NUL terminator was not NUL padding.
+    /// Another byte follows the first zero byte.
     InvalidPadding {
-        /// Byte offset within the 16-byte label.
+        /// Its place in the 16 bytes.
         offset: usize,
-        /// Unexpected byte.
+        /// The byte.
         value: u8,
     },
-    /// The text before the NUL terminator was not valid UTF-8.
+    /// The text is not UTF-8.
     InvalidUtf8 {
-        /// Number of valid bytes before the decoding failure.
+        /// Number of bytes before the first wrong one.
         valid_up_to: usize,
-        /// Exact stored label bytes.
+        /// The 16 bytes.
         bytes: [u8; 16],
     },
 }
@@ -472,19 +462,19 @@ impl std::fmt::Display for DstarRepeaterLabelError {
 
 impl std::error::Error for DstarRepeaterLabelError {}
 
-/// A strictly decoded D-STAR MY-callsign memo.
+/// The memo of an own callsign, 1 to 4 bytes of UTF-8.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DstarMyCallsignMemo(String);
 
 impl DstarMyCallsignMemo {
-    /// Returns the memo exactly as decoded before its NUL padding.
+    /// The text, with its spaces.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// One decoded entry in the six-slot D-STAR MY-callsign list.
+/// An own callsign for the DV Gateway mode, with its memo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DstarMyCallsignRecord {
     callsign: Option<DstarCallsign>,
@@ -492,35 +482,35 @@ pub struct DstarMyCallsignRecord {
 }
 
 impl DstarMyCallsignRecord {
-    /// Returns the programmed callsign, or `None` for an empty slot.
+    /// The callsign, or `None` if there is none.
     #[must_use]
     pub const fn callsign(&self) -> Option<&DstarCallsign> {
         self.callsign.as_ref()
     }
 
-    /// Returns the programmed memo, or `None` for a NUL-filled memo field.
+    /// The memo, or `None` if it is empty.
     #[must_use]
     pub const fn memo(&self) -> Option<&DstarMyCallsignMemo> {
         self.memo.as_ref()
     }
 }
 
-/// Opaque repeater metadata whose bit-level semantics remain unverified.
+/// The 24 bytes at the end of a repeater, whose meaning is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DstarRepeaterMetadata([u8; RPT_METADATA_SIZE]);
 
 impl DstarRepeaterMetadata {
-    /// Width of the unverified metadata tail.
+    /// Number of bytes.
     pub const SIZE: usize = RPT_METADATA_SIZE;
 
-    /// Returns the exact metadata bytes stored by the radio.
+    /// The bytes.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; Self::SIZE] {
         &self.0
     }
 }
 
-/// Verified fields decoded from one occupied D-STAR repeater slot.
+/// A repeater of the repeater list (Menu 210).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DstarRepeaterRecord {
     index: DstarRepeaterIndex,
@@ -534,110 +524,100 @@ pub struct DstarRepeaterRecord {
 }
 
 impl DstarRepeaterRecord {
-    /// Returns the repeater-list slot from which this record was decoded.
+    /// Its place in the list.
     #[must_use]
     pub const fn index(&self) -> DstarRepeaterIndex {
         self.index
     }
 
-    /// Returns the opaque 16-byte repeater name.
+    /// Its name.
     #[must_use]
     pub const fn name(&self) -> DstarRepeaterLabel {
         self.name
     }
 
-    /// Returns the opaque 16-byte area or sub-name.
+    /// The area it stands in.
     #[must_use]
     pub const fn area(&self) -> DstarRepeaterLabel {
         self.area
     }
 
-    /// Returns the required RPT1 access-repeater callsign.
+    /// Its callsign with the module, for RPT1.
     #[must_use]
     pub const fn callsign_rpt1(&self) -> &DstarCallsign {
         &self.callsign_rpt1
     }
 
-    /// Returns the optional RPT2 gateway callsign.
+    /// The callsign of its gateway, for RPT2, or `None` if it has none.
     #[must_use]
     pub const fn gateway_rpt2(&self) -> Option<&DstarCallsign> {
         self.gateway_rpt2.as_ref()
     }
 
-    /// Returns the stored operating frequency.
+    /// The frequency on which the radio receives it.
     #[must_use]
     pub const fn frequency(&self) -> Frequency {
         self.frequency
     }
 
-    /// Returns the stored TX offset magnitude.
+    /// How far the transmit frequency is from it, without the direction.
     #[must_use]
     pub const fn tx_offset(&self) -> Frequency {
         self.tx_offset
     }
 
-    /// Returns the remaining bytes without assigning unverified semantics.
+    /// The bytes of unknown meaning.
     #[must_use]
     pub const fn metadata(&self) -> DstarRepeaterMetadata {
         self.metadata
     }
 }
 
-// ---------------------------------------------------------------------------
-// DstarAccess (read-only)
-// ---------------------------------------------------------------------------
-
-/// Read-only access to the D-STAR settings region.
+/// Reads the D-STAR lists in a [`MemoryImage`](super::MemoryImage).
 ///
-/// Provides typed opaque byte views and verified field accessors for D-STAR
-/// settings stored in the system settings area (channel info at `0x03F0`),
-/// the MY callsign list at `0x1CA8`, the direct-callsign list at `0x25000`,
-/// and the repeater list at `0x2A000`.
+/// This prints the repeater list of a backup:
 ///
-/// # Known sub-regions
+/// ```rust,no_run
+/// use kenwood_thd75::{MemoryImage, memory::dstar::DstarRepeaterIndex};
 ///
-/// | MCP Offset | Content |
-/// |-----------|---------|
-/// | `0x003F0` | D-STAR channel info (16 bytes) |
-/// | `0x01CA1` | Active MY-callsign selector (1 byte, 0-5) |
-/// | `0x01CA8` | MY callsign list (6 × 12-byte records: callsign + memo) |
-/// | `0x25000` | Direct-callsign list (300 × 64-byte opaque records) |
-/// | `0x29B00` | End of the 300-slot direct-callsign allocation |
-/// | `0x2A000` | Repeater list (80-byte records, 3 per page) |
-/// | `0x49400` | End of the 1,500-slot repeater-list allocation |
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let backup = MemoryImage::open("radio.d75")?;
+/// let lists = backup.dstar();
+/// for number in 0..DstarRepeaterIndex::COUNT {
+///     if let Some(repeater) = lists.repeater_record(DstarRepeaterIndex::new(number)?)? {
+///         println!("{} {}", repeater.callsign_rpt1().as_str(), repeater.frequency());
+///     }
+/// }
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct DstarAccess<'a> {
     image: &'a [u8],
 }
 
 impl<'a> DstarAccess<'a> {
-    /// Create a new D-STAR accessor borrowing the raw image.
+    /// Reads from the bytes of an image.
     pub(crate) const fn new(image: &'a [u8]) -> Self {
         Self { image }
     }
 
-    /// Gets the opaque D-STAR channel info (16 bytes at offset `0x03F0`).
-    ///
-    /// The internal fields have not been verified, so this method preserves
-    /// the exact bytes without assigning meaning to them.
+    /// The bytes of the D-STAR channel in use.
     ///
     /// # Errors
     ///
-    /// Returns [`DstarReadError::MissingRange`] if the image is truncated.
+    /// [`DstarReadError::MissingRange`] if the image is too short.
     pub fn channel_info(&self) -> Result<DstarChannelInfo<'_>, DstarReadError> {
         self.fixed_array("D-STAR channel info", DSTAR_CHANNEL_INFO_OFFSET)
             .map(DstarChannelInfo)
     }
 
-    /// Gets the opaque repeater/callsign-list region.
-    ///
-    /// This region spans from page `0x0250` to page `0x04D0` (before the
-    /// Bluetooth data). It contains both the direct-callsign and repeater
-    /// lists, including the currently unassigned gap between them.
+    /// The bytes from the callsign list, at `0x25000`, up to the paired Bluetooth
+    /// devices, at `0x4D000`.
     ///
     /// # Errors
     ///
-    /// Returns [`DstarReadError::MissingRange`] if the image is truncated.
+    /// [`DstarReadError::MissingRange`] if the image is too short.
     pub fn repeater_callsign_region(
         &self,
     ) -> Result<DstarRepeaterCallsignRegion<'_>, DstarReadError> {
@@ -651,20 +631,18 @@ impl<'a> DstarAccess<'a> {
             })
     }
 
-    /// Get the total size of the D-STAR repeater/callsign region in bytes.
+    /// Number of bytes that
+    /// [`repeater_callsign_region`](Self::repeater_callsign_region) returns.
     #[must_use]
     pub const fn region_size(&self) -> usize {
         DSTAR_END_OFFSET - DSTAR_CALLSIGN_OFFSET
     }
 
-    /// Reads the exact 64 bytes in one direct-callsign-list slot.
-    ///
-    /// This view does not decode the record. It preserves every byte while
-    /// exposing only the proven table address, count, and stride.
+    /// The bytes of an entry of the callsign list.
     ///
     /// # Errors
     ///
-    /// Returns [`DstarReadError::MissingRange`] if the image is truncated.
+    /// [`DstarReadError::MissingRange`] if the image is too short.
     pub fn callsign_list_record_bytes(
         &self,
         index: DstarCallsignListIndex,
@@ -674,14 +652,12 @@ impl<'a> DstarAccess<'a> {
             .map(DstarCallsignListRecordBytes)
     }
 
-    /// Reads the exact 80 bytes in a page-packed repeater slot.
-    ///
-    /// This diagnostic view does not decode the slot. Use
-    /// [`repeater_record`](Self::repeater_record) for verified fields.
+    /// The bytes of an entry of the repeater list, also of an unused one.
+    /// [`repeater_record`](Self::repeater_record) reads them.
     ///
     /// # Errors
     ///
-    /// Returns [`DstarReadError::MissingRange`] if the image is truncated.
+    /// [`DstarReadError::MissingRange`] if the image is too short.
     pub fn repeater_record_bytes(
         &self,
         index: DstarRepeaterIndex,
@@ -691,18 +667,13 @@ impl<'a> DstarAccess<'a> {
             .map(DstarRepeaterRecordBytes)
     }
 
-    // -----------------------------------------------------------------------
-    // Typed D-STAR accessors
-    // -----------------------------------------------------------------------
-
-    /// Reads the active MY-callsign slot
-    /// (`dv.MyCallsignSelectDvGateway`, 0-5).
+    /// Which own callsign the DV Gateway mode uses (Menu 651,
+    /// `dv.MyCallsignSelectDvGateway`).
     ///
     /// # Errors
     ///
-    /// Returns [`DstarReadError::MissingRange`] if the selector byte is
-    /// missing, or [`DstarReadError::InvalidMyCallsignSelector`] if the stored
-    /// value is outside `0..=5`.
+    /// [`DstarReadError::InvalidMyCallsignSelector`] above 5,
+    /// [`DstarReadError::MissingRange`] if the image is too short.
     pub fn my_callsign_select(&self) -> Result<DstarMyCallsignSlot, DstarReadError> {
         let value = self
             .image
@@ -719,16 +690,12 @@ impl<'a> DstarAccess<'a> {
         })
     }
 
-    /// Reads one entry in `dv.MyCallsignDvGatewayList`.
-    ///
-    /// The callsign is space-padded when programmed and either NUL-filled or
-    /// space-filled when empty. The memo is NUL-padded UTF-8. Empty fields are
-    /// represented by `None`; malformed fields return an error.
+    /// One of the own callsigns for the DV Gateway mode (Menu 651,
+    /// `dv.MyCallsignDvGatewayList`).
     ///
     /// # Errors
     ///
-    /// Returns [`DstarReadError`] for missing bytes, invalid callsign bytes,
-    /// malformed memo padding, or invalid memo UTF-8.
+    /// [`DstarReadError`] if the callsign or the memo is malformed.
     pub fn my_callsign_record(
         &self,
         slot: DstarMyCallsignSlot,
@@ -755,37 +722,23 @@ impl<'a> DstarAccess<'a> {
         Ok(DstarMyCallsignRecord { callsign, memo })
     }
 
-    /// Reads the active D-STAR MY callsign.
-    ///
-    /// Resolves the selector at `0x1CA1` and reads that record from
-    /// the MY callsign list at `0x1CA8` (`dv.MyCallsignDvGatewayList`,
-    /// registry-verified and confirmed against a hardware dump).
+    /// The own callsign that the DV Gateway mode uses (Menu 651), or `None` if the
+    /// chosen one is empty. DV and DR mode use that of Menu 610 instead.
     ///
     /// # Errors
     ///
-    /// Returns [`DstarReadError`] if the selector or selected record is
-    /// malformed. An unprogrammed selected record returns `Ok(None)`.
+    /// [`DstarReadError`] if the number, the callsign or its memo is malformed.
     pub fn my_callsign(&self) -> Result<Option<DstarCallsign>, DstarReadError> {
         let selected = self.my_callsign_select()?;
         Ok(self.my_callsign_record(selected)?.callsign)
     }
 
-    /// Reads the verified fields of one D-STAR repeater-list slot.
-    ///
-    /// Returns `Ok(None)` for an erased record or the radio's initialized-empty
-    /// pattern: all-NUL identity fields plus erased frequency fields. Other
-    /// invalid storage is reported as an error.
-    ///
-    /// # Offset
-    ///
-    /// Repeater records start at `0x2A000`. Three 80-byte records occupy each
-    /// 256-byte MCP page; the remaining 16 bytes are page padding.
+    /// An entry of the repeater list, or `None` if it is unused.
     ///
     /// # Errors
     ///
-    /// Returns [`DstarReadError`] for missing bytes, invalid callsigns, a
-    /// missing required RPT1 callsign, or a frequency sentinel in an occupied
-    /// record.
+    /// [`DstarReadError`] if a callsign is malformed, or if an entry in use lacks
+    /// its callsign, its frequency or its offset.
     pub fn repeater_record(
         &self,
         index: DstarRepeaterIndex,
@@ -870,12 +823,12 @@ impl<'a> DstarAccess<'a> {
         }))
     }
 
-    /// Counts strictly decoded occupied repeater entries.
+    /// Number of entries of the repeater list that are in use.
     ///
     /// # Errors
     ///
-    /// Returns the first [`DstarReadError`] encountered. A malformed occupied
-    /// record is never counted as though it were absent.
+    /// [`DstarReadError`] as [`repeater_record`](Self::repeater_record), for the
+    /// first malformed entry.
     pub fn repeater_count(&self) -> Result<u16, DstarReadError> {
         let mut count: u16 = 0;
         for raw_index in 0..DstarRepeaterIndex::COUNT {
@@ -963,10 +916,6 @@ fn decode_memo(
     Ok(Some(DstarMyCallsignMemo(content.to_owned())))
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1048,7 +997,7 @@ mod tests {
     #[test]
     fn dstar_channel_info_accessible() -> TestResult {
         let mut image = make_dstar_image();
-        // Write a known pattern at the D-STAR channel info offset.
+
         write_slice(
             &mut image,
             DSTAR_CHANNEL_INFO_OFFSET,
@@ -1244,7 +1193,7 @@ mod tests {
         let image = make_dstar_image();
         let mi = crate::memory::MemoryImage::from_raw(image)?;
         let dstar = mi.dstar();
-        // D-STAR region should be substantial (>100 KB).
+
         assert!(dstar.region_size() > 100_000);
         Ok(())
     }
@@ -1252,7 +1201,7 @@ mod tests {
     #[test]
     fn dstar_my_callsign() -> TestResult {
         let mut image = make_dstar_image();
-        // Record 0 of dv.MyCallsignDvGatewayList (selector stays 0).
+        // The number at 0x1CA1 is 0, which chooses the first record.
         write_slice(&mut image, DV_MY_CALLSIGN_LIST_OFFSET, b"N0CALL  ")?;
 
         let mi = crate::memory::MemoryImage::from_raw(image)?;
@@ -1268,8 +1217,7 @@ mod tests {
     #[test]
     fn dstar_my_callsign_follows_the_selector() -> TestResult {
         let mut image = make_dstar_image();
-        // Record 0 and record 2 hold different callsigns; the selector
-        // points at record 2.
+        // The number at 0x1CA1 chooses the third record.
         write_slice(&mut image, DV_MY_CALLSIGN_LIST_OFFSET, b"N0CALL  ")?;
         write_slice(
             &mut image,

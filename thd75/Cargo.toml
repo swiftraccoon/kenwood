@@ -14,30 +14,26 @@ rust-version = "1.99"
 description = "Async Rust library for controlling the Kenwood TH-D75 transceiver"
 
 [dependencies]
+checked-newtype = { path = "../checked-newtype" }
+durable-file = { path = "../durable-file" }
+kenwood-card = { path = "../kenwood-card" }
 kenwood-schema = { path = "../kenwood-schema" }
 kenwood-transport = { path = "../kenwood-transport", features = ["native-bluetooth"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "macros", "sync", "io-util", "net", "time"] }
 tokio-serial = "5.5.0"
 tracing = "0.1.44"
-# The sans-io `aprs` and `ax25-codec` crates are mandatory: the core CAT
-# type layer builds on their validated types (GPS latitude/longitude,
-# AX.25 callsigns in APRS settings). Only the client stacks are optional.
-aprs = { path = "../aprs" }
-aprs-is = { path = "../aprs-is", optional = true }
+# The CAT and memory types use the callsigns of `ax25-codec` and the positions
+# of `nmea-codec`, and KISS mode uses `kiss-link`.
 ax25-codec = { path = "../ax25-codec" }
 dstar-gateway-core = { path = "../dstar-gateway-core" }
-encoding_rs = "0.8.42"
-kiss-tnc = { path = "../kiss-tnc", optional = true }
+kiss-link = { path = "../kiss-link" }
+kiss-tnc = { path = "../kiss-tnc" }
 mmdvm = { path = "../mmdvm", default-features = false, features = ["probe"] }
+nmea-codec = { path = "../nmea-codec" }
 
 [features]
-default = ["aprs", "dstar"]
-# APRS client stack: the `thd75::aprs` client owning Radio + KISS session,
-# the KISS TNC session itself, the KISS/APRS-IS error variants, and the
-# aprs-is / kiss-tnc re-exports. CAT-level APRS settings, GPS types, and
-# TNC mode commands stay in the core.
-aprs = ["dep:aprs-is", "dep:kiss-tnc"]
+default = ["dstar"]
 # D-STAR reflector-gateway stack: `thd75::dstar_gateway` and the tokio MMDVM
 # modem session. The Menu 650 terminal-mode lifecycle, MMDVM link diagnosis,
 # and CAT D-STAR settings stay in the core; diagnosis enables only the
@@ -52,20 +48,8 @@ mmdvm-core = { path = "../mmdvm-core" }
 proptest = "1.12.0"
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "signal", "test-util"] }
-# Unconditional for test/example targets so their dep acknowledgements and
-# direct protocol-layer use compile under --no-default-features; the lib's
-# optional dependencies remain feature-gated for downstream consumers.
-aprs-is = { path = "../aprs-is" }
-kiss-tnc = { path = "../kiss-tnc" }
-
-# Integration tests that exercise the feature-gated `thd75::aprs` module.
-[[test]]
-name = "kiss_roundtrip"
-required-features = ["aprs"]
-
-[[test]]
-name = "kiss_real_captures"
-required-features = ["aprs"]
+# Only for `kiss_monitor` and the README.
+aprs-station = { path = "../aprs-station" }
 
 # These live-radio tools also contain offline unit tests. Register only those
 # examples as test targets so the harness executes their tests, never `main`.

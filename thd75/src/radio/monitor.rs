@@ -1,12 +1,4 @@
-//! Idle CAT reception on a borrowed radio.
-//!
-//! [`Radio::monitor`] subscribes without sending any commands. Drive
-//! [`CatMonitor::next_event`] in a loop, optionally servicing pending
-//! S-meter reads between events. Drop the monitor to resume ordinary CAT
-//! commands or transfer the radio into another session. Ordinary CAT
-//! commands route already buffered frames to subscribers before writing.
-//! A partial frame has one command timeout to complete. A timeout leaves
-//! CAT blocked for recovery without sending the new command.
+//! Follows what the radio reports by itself, without asking again and again.
 //!
 //! ```no_run
 //! use kenwood_thd75::{Error, MonitorEvent, Radio};
@@ -14,16 +6,28 @@
 //!
 //! async fn listen(radio: &mut Radio<impl Transport>) -> Result<(), Error> {
 //!     let mut monitor = radio.monitor();
+//!     monitor.enable_auto_info().await?;
 //!     loop {
 //!         match monitor.next_event().await? {
 //!             MonitorEvent::Notification { response, .. } => println!("{response:?}"),
-//!             MonitorEvent::Lagged { missed } => eprintln!("Missed {missed} notifications"),
+//!             MonitorEvent::Lagged { missed } => eprintln!("missed {missed} reports"),
 //!             _ => {}
 //!         }
 //!         monitor.sample_pending().await?;
 //!     }
 //! }
 //! ```
+//!
+//! Before this, call [`Radio::get_serial_information`] once, and note what
+//! [`Radio::get_auto_info`] returns. If it was `false`, call
+//! [`Radio::disable_auto_info_after_monitor`] at the end.
+//!
+//! A monitor borrows the radio. To send other commands in between, use
+//! [`CatMonitor::pause`] and [`Radio::resume_monitor`].
+//!
+//! GPS sentences that arrive update [`CatMonitor::live_gps_fix`]. They are not
+//! events and do not end [`CatMonitor::next_event`], so show a position with a
+//! timer.
 
 use std::collections::HashSet;
 
@@ -35,38 +39,40 @@ use crate::protocol::{self, Response};
 use crate::types::Band;
 use crate::{BandState, Error, StateChange, StateMonitor};
 
-/// One delivered CAT update or a gap in the monitor's subscription.
+/// What [`CatMonitor::next_event`] returns.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum MonitorEvent {
-    /// A typed notification, including meter samples requested by this monitor.
+    /// The radio reported a value, or [`CatMonitor::sample_pending`] read the
+    /// S-meter.
     Notification {
-        /// CAT response in receive order.
+        /// The value.
         response: Response,
-        /// Effect on the per-band snapshot, if any.
+        /// What this changed in [`CatMonitor::band`], if anything.
         change: Option<StateChange>,
     },
-    /// The broadcast queue overflowed. Both band snapshots have been reset.
+    /// Reports were lost, because more than 64 waited. Nothing is known about the
+    /// bands any more.
     Lagged {
-        /// Number of missed notifications before the oldest retained one.
+        /// How many were lost.
         missed: u64,
     },
 }
 
-/// The only CAT reader while it borrows the radio.
+/// Receives the reports of a radio, which it borrows.
 ///
-/// Creation and drop perform no I/O. Auto-information is a radio setting.
-/// Save it before enabling it and restore it explicitly after the borrow ends.
+/// [`Radio::monitor`] creates it. Creating and dropping it sends nothing:
+/// whether the radio reports is a setting of the radio.
 #[derive(Debug)]
 pub struct CatMonitor<'a, T: Transport> {
     radio: &'a mut Radio<T>,
     subscription: MonitorSubscription,
 }
 
-/// A paused [`CatMonitor`] with its queue, last observations and pending meter reads.
+/// A paused [`CatMonitor`], with the reports not yet read.
 ///
-/// Commands on the radio continue to queue notifications. No reads run in
-/// the background. Resume with [`Radio::resume_monitor`] or drop to unsubscribe.
+/// Reports that arrive during other commands are added to them. Continue with
+/// [`Radio::resume_monitor`].
 #[derive(Debug)]
 pub struct MonitorSubscription {
     notifications: Receiver<Response>,
@@ -76,19 +82,16 @@ pub struct MonitorSubscription {
 }
 
 impl MonitorSubscription {
-    /// Count notifications published since the last delivery, including
-    /// any overwritten entries the next lag event will report as missed.
+    /// Returns how many reports wait, with those that will count as missed.
     ///
-    /// Record this after a command to distinguish notifications received
-    /// before its reply from later updates. Each notification consumes one
-    /// entry and a lag event skips its reported number of entries.
+    /// After a command, this many of the next events are older than its reply. A
+    /// [`MonitorEvent::Lagged`] counts for the number that it names.
     #[must_use]
     pub fn queued_notifications(&self) -> usize {
         self.notifications.len()
     }
 
-    /// Latest observation at the time of the pause. Queued updates take
-    /// effect when the resumed monitor delivers them.
+    /// Returns what was known about a band at the pause.
     #[must_use]
     pub const fn band(&self, band: Band) -> &BandState {
         self.state.band(band)
@@ -96,11 +99,10 @@ impl MonitorSubscription {
 }
 
 impl<T: Transport> Radio<T> {
-    /// Subscribe to CAT notifications and borrow the connection for idle reads.
+    /// Borrows the radio to receive what it reports by itself.
     ///
-    /// The snapshots start empty. Poll [`CatMonitor::next_event`] to process
-    /// complete frames, including any buffered after a previous command.
-    /// No background task runs when the monitor is idle.
+    /// This sends nothing. Nothing is known about the bands before the first
+    /// reports.
     pub fn monitor(&mut self) -> CatMonitor<'_, T> {
         CatMonitor {
             subscription: MonitorSubscription {
@@ -113,12 +115,10 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Resume delivery after commands issued during a [pause](CatMonitor::pause).
+    /// Continues a monitor after a [pause](CatMonitor::pause).
     ///
-    /// A different notification channel or a reconnect attempt starts a
-    /// fresh monitor, discarding stale events and pending meter reads.
-    /// Drop a subscription when leaving CAT or changing streaming settings.
-    /// If commands overran the queue, the next event reports the gap.
+    /// After a reconnect, or if the monitor belongs to another radio, this starts a
+    /// new one. Drop a paused monitor before a KISS or MMDVM session.
     pub fn resume_monitor(&mut self, subscription: MonitorSubscription) -> CatMonitor<'_, T> {
         if subscription.reconnects != self.health.reconnects
             || !subscription.notifications.same_channel(&self.subscribe())
@@ -131,21 +131,22 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Restore a previously disabled auto-information setting after monitoring.
+    /// Switches the reports of the radio off (`AI 0`).
     ///
-    /// Call this only if auto-information was off before the monitor started.
-    /// Finish any partial idle frame within one command timeout. If this
-    /// fails or a failed CAT exchange already requires recovery, reopen once
-    /// and verify the model and retained serial identity. The first setting
-    /// sent after that proof is `AI 0`. Cached streaming settings are not
-    /// replayed. A failed disable command is never retried.
+    /// Call this at the end of a monitor if [`get_auto_info`](Self::get_auto_info)
+    /// was `false` before it. If a report arrived only in part, or a command has
+    /// failed, this first opens the connection again and checks the model and the
+    /// serial number.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::RecoveryIdentityRequired`] if recovery is needed
-    /// without a prior [`Radio::get_serial_information`] read. Propagates
-    /// transport, identity, protocol state and [`Radio::set_auto_info`]
-    /// errors. An error can leave auto-information enabled.
+    /// - [`Error::RecoveryIdentityRequired`]: the connection must be opened again,
+    ///   but [`get_serial_information`](Self::get_serial_information) was never
+    ///   called.
+    /// - [`Error::RadioIdentityMismatch`]: another radio answered.
+    /// - The [errors of a CAT command](Self#errors-of-a-cat-command).
+    ///
+    /// After an error the radio may still report.
     pub async fn disable_auto_info_after_monitor(&mut self) -> Result<(), Error> {
         if self.mcp_phase != McpPhase::Inactive {
             return Err(Error::McpInterrupted);
@@ -171,7 +172,8 @@ impl<T: Transport> Radio<T> {
         Ok(())
     }
 
-    /// A frame that began before dispatch cannot answer the new command.
+    /// Reads the rest of a line that has begun, so that it cannot be taken for the
+    /// reply to the next command.
     pub(super) async fn finish_idle_frames(&mut self) -> Result<(), Error> {
         if self.codec.is_empty() {
             return Ok(());
@@ -213,7 +215,7 @@ impl<T: Transport> Radio<T> {
             self.fail_idle_read();
             return Err(error);
         }
-        // A transport may repeatedly return immediately, even for noise.
+        // Lets other tasks run even if every read returns at once.
         tokio::task::yield_now().await;
         Ok(())
     }
@@ -225,54 +227,52 @@ impl<T: Transport> Radio<T> {
 }
 
 impl<T: Transport> CatMonitor<'_, T> {
-    /// Read the latest unexpired GPS fix without starting another CAT read.
-    /// Poll [`Self::next_event`] to consume NMEA between notifications.
+    /// Returns the position of the radio, see [`Radio::live_gps_fix`].
+    ///
+    /// [`next_event`](Self::next_event) reads the sentences for it.
     #[must_use]
     pub fn live_gps_fix(&self) -> Option<super::live_gps::LiveGpsFix> {
         self.radio.live_gps_fix()
     }
 
-    /// Release the radio for commands while retaining the subscription.
-    /// This performs no I/O and leaves the auto-information setting unchanged.
+    /// Releases the radio for other commands. The radio goes on reporting.
     #[must_use]
     pub fn pause(self) -> MonitorSubscription {
         self.subscription
     }
 
-    /// Latest observed state for this band. A gap resets all fields to unknown.
+    /// Returns what the reports so far say about a band.
     #[must_use]
     pub const fn band(&self, band: Band) -> &BandState {
         self.subscription.band(band)
     }
 
-    /// Enable auto-information while retaining notifications that arrive
-    /// before the acknowledgement. [`Radio::set_auto_info`] uses separate
-    /// command timeouts for writing and reading. A bare acknowledgement
-    /// requires a second exchange to check the setting. Cancellation after
-    /// dispatch and before a correlated reply requires recovery.
+    /// Switches the reports of the radio on, see [`Radio::set_auto_info`].
+    ///
+    /// Reports that arrive before the reply are kept.
     ///
     /// # Errors
     ///
-    /// Returns any error from [`Radio::set_auto_info`]. A failed or cancelled
-    /// command may have changed the setting on the radio.
+    /// Returns the errors of [`Radio::set_auto_info`]. The reports may be on
+    /// nevertheless.
     pub async fn enable_auto_info(&mut self) -> Result<(), Error> {
         self.radio.set_auto_info(true).await
     }
 
-    /// Wait for the next typed CAT notification without sending a command.
+    /// Waits for the next report of the radio, without sending anything.
     ///
-    /// This read has no deadline. A pending call can be cancelled in
-    /// `tokio::select!`. Partial frames remain in the radio's codec. Each
-    /// parsed frame is also published to [`Radio::subscribe`] listeners.
-    /// Unparseable complete frames are discarded. After a gap, the next call
-    /// resumes at the oldest retained notification.
+    /// There is no time limit. If this future is dropped, no report is lost, so it
+    /// can stand in `tokio::select!`. Lines that cannot be read are left out.
+    /// Receivers of [`Radio::subscribe`] get the same reports.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::McpInterrupted`], [`Error::MemoryReadStreamPoisoned`]
-    /// or [`Error::CatRecoveryRequired`] before reading an unavailable CAT
-    /// stream. [`Error::Transport`] reports a read failure or EOF, and
-    /// [`Error::Protocol`] reports an oversized frame. Both require recovery.
+    /// - [`Error::Transport`]: the connection failed or was closed.
+    /// - [`Error::Protocol`]: a line was too long.
+    /// - [`Error::CatRecoveryRequired`], [`Error::MemoryReadStreamPoisoned`] or
+    ///   [`Error::McpInterrupted`]: an earlier exchange was not completed.
+    ///
+    /// [`Radio::recover_cat`] repairs all of them.
     pub async fn next_event(&mut self) -> Result<MonitorEvent, Error> {
         if self.radio.mcp_phase != McpPhase::Inactive {
             return Err(Error::McpInterrupted);
@@ -308,19 +308,16 @@ impl<T: Transport> CatMonitor<'_, T> {
         }
     }
 
-    /// Service at most one outstanding squelch opening in band order.
+    /// Reads the S-meter once if the squelch of a band has opened.
     ///
-    /// Call after each event. Buffered updates take priority so a queued
-    /// close, a pushed meter reading or a notification gap cancels the
-    /// request. Each opening permits one `SM` command. The result is
-    /// published after any interleaved notifications and reaches the
-    /// snapshot through [`Self::next_event`].
+    /// Call this after each event. It does nothing if the squelch is closed again,
+    /// if the radio reported the meter itself, or while other reports wait. The
+    /// value arrives with [`next_event`](Self::next_event). Reading it more often
+    /// makes the radio report signals on Band B that are not there.
     ///
     /// # Errors
     ///
-    /// Returns the error from [`Radio::get_smeter`] on a failed exchange.
-    /// Writing and reading each have one command timeout. Cancellation
-    /// after the write begins blocks CAT until recovery.
+    /// Returns the [errors of a CAT command](Radio#errors-of-a-cat-command).
     pub async fn sample_pending(&mut self) -> Result<(), Error> {
         if self.subscription.pending.is_empty()
             || !self.subscription.notifications.is_empty()

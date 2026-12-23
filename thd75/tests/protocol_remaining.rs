@@ -8,16 +8,19 @@ use kenwood_thd75::types::*;
 // Acknowledged so `unused_crate_dependencies` stays silent without
 // weakening the lint. (`::aprs` is spelled that way because the
 // `types::*` glob shadows the bare crate name.)
-use ::aprs as _;
-use aprs_is as _;
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -145,20 +148,20 @@ fn serialize_ae_read() {
 
 #[test]
 fn parse_ae_response_serial_info() -> TestResult {
-    let r = protocol::parse(b"AE C3C10368,K01")?;
+    let r = protocol::parse(b"AE SYN00001,K01")?;
     let Response::SerialInformation(information) = r else {
         return Err(format!("expected SerialInformation, got {r:?}").into());
     };
-    assert_eq!(information.serial_number().as_str(), "C3C10368");
+    assert_eq!(information.serial_number().as_str(), "SYN00001");
     assert_eq!(information.model_code().as_str(), "K01");
     Ok(())
 }
 
 #[test]
 fn parse_ae_rejects_malformed_shape() {
-    assert!(protocol::parse(b"AE C3C10368").is_err());
+    assert!(protocol::parse(b"AE SYN00001").is_err());
     assert!(protocol::parse(b"AE SHORT,K01").is_err());
-    assert!(protocol::parse(b"AE C3C10368,K001").is_err());
+    assert!(protocol::parse(b"AE SYN00001,K001").is_err());
 }
 
 #[test]
@@ -529,9 +532,9 @@ fn numeric_responses_reject_noncanonical_lexical_forms() {
 
 #[test]
 fn serial_info_rejects_extra_fields_and_nonprintable_bytes() {
-    assert!(protocol::parse(b"AE C3C10368,K01,1").is_err());
+    assert!(protocol::parse(b"AE SYN00001,K01,1").is_err());
     assert!(protocol::parse(b"AE C3C10\x013,K01").is_err());
-    assert!(protocol::parse(b"AE C3C10368,K\x011").is_err());
+    assert!(protocol::parse(b"AE SYN00001,K\x011").is_err());
 }
 
 #[test]

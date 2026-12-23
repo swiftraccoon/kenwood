@@ -1,16 +1,11 @@
-//! SD card commands: SD.
-//!
-//! Provides parsing of responses for the SD card CAT protocol command.
-//! Serialization is handled inline by the main dispatcher.
+//! Answers to `SD`.
 
 use crate::error::ProtocolError;
 
 use super::Response;
 use super::fields::boolean;
 
-/// Parse an SD card command response from mnemonic and payload.
-///
-/// Returns `None` if the mnemonic is not an SD command.
+/// Reads an answer to this command, `None` for any other.
 pub(crate) fn parse_sd(mnemonic: &str, payload: &str) -> Option<Result<Response, ProtocolError>> {
     if mnemonic != "SD" {
         return None;

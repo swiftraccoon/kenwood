@@ -1,43 +1,29 @@
-//! CW (Continuous Wave / Morse Code) settings types.
+//! CW settings.
 //!
-//! The TH-D75 supports CW mode on SSB-capable bands with configurable
-//! break-in timing, sidetone pitch frequency, and CW-on-FM operation.
-//! Break-in allows the receiver to activate between transmitted elements;
-//! full break-in (QSK) provides instantaneous receive between every
-//! dit and dah.
-//!
-//! # CW reverse (per Operating Tips §5.10.2)
-//!
-//! Menu No. 171 controls CW sideband selection:
-//! - Normal: USB (Upper Side Band)
-//! - Reverse: LSB (Lower Side Band)
-//!
-//! These types model CW settings from the TH-D75's menu system.
+//! | Menu | Setting |
+//! |------|---------|
+//! | 121 | width of the receive filter, see [`CwFilterWidth`](crate::types::CwFilterWidth) |
+//! | 170 | pitch, see [`CwPitch`] |
+//! | 171 | `Reverse` receives CW as lower sideband, `Normal` (default) as upper sideband |
 
 use crate::error::ValidationError;
 
-// ---------------------------------------------------------------------------
-// CW settings
-// ---------------------------------------------------------------------------
-
-/// CW (Morse code) operating settings.
-///
-/// Controls break-in timing, sidetone pitch, and the CW-on-FM feature
-/// that allows sending CW tones over an FM carrier.
+/// CW settings as one value. Of its fields, only the pitch has a menu in the
+/// TH-D75.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CwSettings {
-    /// Enable break-in (receive between transmitted CW elements).
+    /// Whether the radio receives between the elements that it sends.
     pub break_in: bool,
-    /// Break-in delay time (time to hold TX after last element).
+    /// How long the radio goes on transmitting after the last element.
     pub delay_time: CwDelay,
-    /// CW sidetone pitch frequency.
+    /// Pitch of the CW tone.
     pub pitch_frequency: CwPitch,
-    /// Enable CW tone generation on FM mode.
+    /// Whether CW is sent as a tone in FM.
     pub cw_on_fm: bool,
 }
 
 impl CwSettings {
-    /// Returns the documented TH-D75 factory CW settings.
+    /// No break-in, a delay of 300 ms, a pitch of 800 Hz and no CW in FM.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self {
@@ -49,74 +35,55 @@ impl CwSettings {
     }
 }
 
-// ---------------------------------------------------------------------------
-// CW delay time
-// ---------------------------------------------------------------------------
-
-/// CW break-in delay time.
-///
-/// Controls how long the transmitter stays keyed after the last CW
-/// element before switching back to receive. `Full` provides QSK
-/// (full break-in) with instantaneous TX/RX switching.
+/// How long the radio goes on transmitting after the last CW element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CwDelay {
-    /// Full break-in (QSK) -- instantaneous TX/RX switching.
+    /// No delay: it receives between all elements (full break-in, QSK).
     Full,
-    /// 50 ms delay.
+    /// 50 ms.
     Ms50,
-    /// 100 ms delay.
+    /// 100 ms.
     Ms100,
-    /// 150 ms delay.
+    /// 150 ms.
     Ms150,
-    /// 200 ms delay.
+    /// 200 ms.
     Ms200,
-    /// 250 ms delay.
+    /// 250 ms.
     Ms250,
-    /// 300 ms delay.
+    /// 300 ms.
     Ms300,
 }
 
-// ---------------------------------------------------------------------------
-// CW pitch frequency
-// ---------------------------------------------------------------------------
-
-/// CW sidetone pitch frequency (400-1000 Hz in 100 Hz steps).
+/// Pitch of the CW tone: 400 to 1000 Hz in steps of 100 Hz (Menu 170, default
+/// 800 Hz).
 ///
-/// The sidetone is the locally generated audio tone heard while
-/// transmitting CW. The pitch can be adjusted to the operator's
-/// preference: 400 / 500 / 600 / 700 / 800 / 900 / 1000 Hz.
-/// Default: 800 Hz.
-///
-/// Per User Manual Chapter 12: this also sets the center frequency
-/// of the CW bandwidth filter (Menu No. 121). The CW filter is
-/// centered on the pitch frequency.
-///
-/// Source: Operating Tips §5.10.2, Menu No. 170.
+/// The operator hears this tone while sending. It is also the center of the
+/// receive filter that Menu 121 sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CwPitch(u16);
 
 impl CwPitch {
-    /// Minimum pitch frequency in Hz.
+    /// Lowest pitch in Hz.
     pub const MIN_HZ: u16 = 400;
 
-    /// Maximum pitch frequency in Hz.
+    /// Highest pitch in Hz.
     pub const MAX_HZ: u16 = 1000;
 
-    /// Step size in Hz (100 Hz per Operating Tips §5.10.2).
+    /// Step in Hz.
     pub const STEP_HZ: u16 = 100;
 
-    /// Returns the documented 800 Hz TH-D75 factory pitch.
+    /// 800 Hz.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self(800)
     }
 
-    /// Creates a new CW pitch frequency.
+    /// Checks a pitch in Hz.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::CwPitchOutOfRange`] if the frequency is
-    /// outside 400-1000 Hz inclusive or is not a multiple of 100 Hz.
+    /// [`ValidationError::CwPitchOutOfRange`] unless `hz` is 400, 500, 600, 700,
+    /// 800, 900 or 1000.
     pub const fn new(hz: u16) -> Result<Self, ValidationError> {
         if hz >= Self::MIN_HZ && hz <= Self::MAX_HZ && hz.is_multiple_of(Self::STEP_HZ) {
             Ok(Self(hz))
@@ -125,16 +92,12 @@ impl CwPitch {
         }
     }
 
-    /// Returns the pitch frequency in Hz.
+    /// The pitch in Hz.
     #[must_use]
     pub const fn as_hz(self) -> u16 {
         self.0
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

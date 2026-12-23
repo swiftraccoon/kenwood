@@ -1,120 +1,64 @@
-//! FM repeater settings types.
+//! Repeater settings: offset, automatic offset and the 1750 Hz tone.
 //!
-//! The TH-D75 supports FM repeater operation with configurable offset
-//! frequency, automatic offset based on the operating band, a 1750 Hz
-//! tone burst for repeater access (common in Europe and Japan), and
-//! reverse function for listening on the repeater input frequency.
+//! | Menu | Setting |
+//! |------|---------|
+//! | 140 | repeater offset, 0 to 29.95 MHz in steps of 50 kHz; in a new radio 600 kHz at 144 MHz and 5 MHz at 430 MHz |
+//! | 141 | automatic offset; default on |
+//! | 142 | what `[CALL]` does, see [`RepeaterCallKey`](crate::types::RepeaterCallKey) |
+//! | 143 | TX hold for the 1750 Hz tone, see [`ToneBurstHold`] |
 //!
-//! # Offset frequency (per User Manual Chapter 7)
+//! `[F]`, `[REV]` changes the direction of the offset, see
+//! [`ShiftDirection`](crate::types::ShiftDirection). The radio does not
+//! transmit if the transmit frequency would be out of range.
 //!
-//! Menu No. 140 sets the offset frequency. Range: 0.00-29.95 MHz in
-//! 50 kHz steps. Defaults: 600 kHz on 144 MHz, 5 MHz on 430/440 MHz.
+//! `[REV]` exchanges the receive and the transmit frequency, to hear the other
+//! station directly; the display then shows `R`. It has no effect if one of the
+//! two would be out of range. The automatic offset does not work meanwhile.
 //!
-//! # Automatic Repeater Offset (per User Manual Chapter 7)
+//! # Automatic offset
 //!
-//! Menu No. 141 enables automatic offset. When active, the radio
-//! selects offset direction and activates the Tone function based on
-//! the operating frequency and band plan.
+//! The radio chooses the offset by the frequency and switches the tone on. The
+//! TH-D75A follows this table:
 //!
-//! ## TH-D75A auto-offset directions
+//! | MHz | Offset |
+//! |-----|--------|
+//! | 145.100-145.499 | -600 kHz |
+//! | 146.000-146.399 | +600 kHz |
+//! | 146.600-146.999 | -600 kHz |
+//! | 147.000-147.399 | +600 kHz |
+//! | 147.600-147.999 | -600 kHz |
+//! | 223.920-224.999 | -1.6 MHz |
+//! | 442.000-444.999 | +5 MHz |
+//! | 447.000-449.999 | -5 MHz |
+//! | all others | none |
 //!
-//! | Frequency Range | Offset |
-//! |----------------|--------|
-//! | 145.100-145.499 MHz | -600 kHz |
-//! | 146.000-146.399 MHz | +600 kHz |
-//! | 146.600-146.999 MHz | -600 kHz |
-//! | 147.000-147.399 MHz | +600 kHz |
-//! | 147.600-147.999 MHz | -600 kHz |
-//! | 223.920-224.999 MHz | -1.6 MHz |
-//! | 442.000-444.999 MHz | +5 MHz |
-//! | 447.000-449.999 MHz | -5 MHz |
-//! | All other frequencies | Simplex |
-//!
-//! ## TH-D75E auto-offset directions
-//!
-//! | Frequency Range | Offset |
-//! |----------------|--------|
-//! | 145.600-145.799 MHz | -600 kHz |
-//! | All other frequencies | Simplex |
-//!
-//! # Offset direction (per User Manual Chapter 7)
-//!
-//! `[F]`, `[REV]` cycles: Simplex -> + -> - -> Simplex.
-//! TH-D75E on 430 MHz adds: = (-7.6 MHz).
-//! If the offset TX frequency falls outside the band, TX is inhibited.
-//!
-//! # Reverse function (per User Manual Chapter 7)
-//!
-//! `[REV]` exchanges TX and RX frequencies so you can check signal
-//! strength from the other station directly. The R icon appears when
-//! active. Reverse is inhibited if the resulting TX or RX frequency
-//! would be out of range. Auto Repeater Offset does not function when
-//! Reverse is on.
-//!
-//! These types model repeater settings from Chapter 7 of the TH-D75
-//! user manual, including the 1750 Hz tone function.
+//! The TH-D75E has an offset of -600 kHz at 145.600-145.799 MHz and none
+//! elsewhere.
 
 use super::Frequency;
 
-// ---------------------------------------------------------------------------
-// Repeater settings
-// ---------------------------------------------------------------------------
-
-/// FM repeater operating settings.
-///
-/// Controls the offset frequency, automatic offset selection, and
-/// 1750 Hz tone burst behavior for accessing FM repeaters.
+/// Repeater settings as one value: Menus 140, 141 and 143.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RepeaterSettings {
-    /// Repeater offset frequency.
-    ///
-    /// The offset is the difference between the repeater's transmit and
-    /// receive frequencies. Common values are 600 kHz (2 m band) and
-    /// 5 MHz (70 cm band).
+    /// Distance between the receive and the transmit frequency (Menu 140).
     pub offset_frequency: Frequency,
-    /// Enable automatic offset selection based on the operating frequency.
-    ///
-    /// When enabled, the radio automatically selects the correct offset
-    /// direction (positive or negative) and frequency based on the
-    /// band plan.
+    /// Whether the radio chooses the offset by the frequency (Menu 141).
     pub auto_offset: bool,
-    /// 1750 Hz tone burst hold mode.
-    ///
-    /// The 1750 Hz tone burst is used to access repeaters that require
-    /// a burst tone instead of or in addition to CTCSS/DCS.
+    /// What happens after the 1750 Hz tone (Menu 143).
     pub tone_burst_1750hz: ToneBurstHold,
 }
 
-// ---------------------------------------------------------------------------
-// 1750 Hz tone burst
-// ---------------------------------------------------------------------------
-
-/// 1750 Hz tone burst hold mode (Menu No. 143).
+/// Whether the radio goes on transmitting after the key for the 1750 Hz tone
+/// (Menu 143, default off).
 ///
-/// Controls how the 1750 Hz tone burst is generated when pressing
-/// the designated key:
-/// - `Off`: Tone burst is disabled.
-/// - `Hold`: Tone is transmitted for as long as the key is held.
-///
-/// Per User Manual Chapter 7: when Hold is enabled and the `[CALL]`
-/// key (or whichever key is mapped to 1750 Hz via Menu No. 142) is
-/// released, the transmitter stays keyed for 2 additional seconds
-/// without continuously sending the 1750 Hz tone.
-///
-/// On the TH-D75E, `[CALL]` defaults to 1750 Hz tone burst. On the
-/// TH-D75A, `[CALL]` defaults to the Call channel function. Menu No.
-/// 142 allows switching between these assignments.
+/// Repeaters in Europe open at this tone. Menu 142 puts it on `[CALL]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToneBurstHold {
-    /// 1750 Hz tone burst disabled.
+    /// The transmission ends when the key is released.
     Off,
-    /// Tone burst transmitted while key is held.
+    /// The transmission goes on for 2 seconds, without the tone.
     Hold,
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

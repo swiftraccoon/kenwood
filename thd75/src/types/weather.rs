@@ -1,79 +1,47 @@
-//! Weather alert types (TH-D75A only -- not available on TH-D75E).
+//! Weather alert and weather channels, in the TH-D75A only.
 //!
-//! The TH-D75A (Americas model) includes a weather alert receiver that
-//! monitors NOAA Weather Radio frequencies for a 1050 Hz alert tone.
-//! When the tone is received, the weather alert tone sounds.
+//! With the weather alert (Menu 105) the radio listens for the 1050 Hz tone
+//! that goes before a warning and then sounds an alarm. The alert cannot be on
+//! together with priority scan or FM radio mode. Its icon blinks while a signal
+//! is received.
 //!
-//! Per User Manual Chapter 24:
+//! With a time in Menu 136, the radio looks for the strongest weather channel
+//! at that interval. The scan ends there, or when no channel is received.
 //!
-//! # Weather channels
-//!
-//! The radio has 10 weather memory channels (A1-A10):
-//!
-//! | Channel | Frequency | Name | Location |
-//! |---------|-----------|------|----------|
-//! | A1 | 162.550 MHz | WX 1 | NOAA / Canada |
-//! | A2 | 162.400 MHz | WX 2 | NOAA / Canada |
-//! | A3 | 162.475 MHz | WX 3 | NOAA / Canada |
-//! | A4 | 162.425 MHz | WX 4 | NOAA |
-//! | A5 | 162.450 MHz | WX 5 | NOAA |
-//! | A6 | 162.500 MHz | WX 6 | NOAA |
-//! | A7 | 162.525 MHz | WX 7 | NOAA |
-//! | A8 | 161.650 MHz | WX 8 | Canada |
-//! | A9 | 161.775 MHz | WX 9 | Canada |
-//! | A10 | 163.275 MHz | WX 10 | -- |
-//!
-//! # Weather alert (Menu No. 105)
-//!
-//! When activated, the weather alert icon appears on the display and
-//! blinks when a signal is being received. Cannot be enabled when
-//! priority scan or FM radio mode is active.
-//!
-//! # Weather channel scan (Menu No. 136)
-//!
-//! Auto scanning options: Off / 15 / 30 / 60 minutes. When a time is
-//! set, scanning starts automatically after the interval. Scanning
-//! stops when the channel with the highest signal level is found or
-//! when no signal is received on any channel.
-//!
-//! These types model weather alert settings from the TH-D75 menu and MCP
-//! storage domains.
+//! | Channel | Name | MHz | Stations |
+//! |---------|------|-----|----------|
+//! | A1 | WX 1 | 162.550 | United States (NOAA), Canada |
+//! | A2 | WX 2 | 162.400 | United States (NOAA), Canada |
+//! | A3 | WX 3 | 162.475 | United States (NOAA), Canada |
+//! | A4 | WX 4 | 162.425 | United States (NOAA) |
+//! | A5 | WX 5 | 162.450 | United States (NOAA) |
+//! | A6 | WX 6 | 162.500 | United States (NOAA) |
+//! | A7 | WX 7 | 162.525 | United States (NOAA) |
+//! | A8 | WX 8 | 161.650 | Canada |
+//! | A9 | WX 9 | 161.775 | Canada |
+//! | A10 | WX 10 | 163.275 | |
 
-// ---------------------------------------------------------------------------
-// Weather settings
-// ---------------------------------------------------------------------------
-
-/// Weather alert receiver settings (TH-D75A only).
-///
-/// Controls the weather alert monitoring and automatic weather channel
-/// scanning features. These features are only available on the Americas
-/// model (TH-D75A); they are not present on the European model (TH-D75E).
+/// Weather settings as one value: Menus 105 and 136.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct WeatherSettings {
-    /// Enable weather alert monitoring.
-    ///
-    /// When enabled, the radio periodically checks NOAA Weather Radio
-    /// frequencies for 1050 Hz weather alert tones and sounds an alarm
-    /// when detected.
+    /// Whether the weather alert is on (Menu 105, default off).
     pub alert: bool,
-    /// Automatic weather-channel scan interval.
+    /// How often the radio looks for the strongest channel (Menu 136).
     pub auto_scan: WeatherAutoScan,
 }
 
-/// Automatic weather-channel scanning interval stored by Menu No. 136.
-///
-/// The MCP menu field uses the non-contiguous raw values `0`, `1`, `2`, and
-/// `4` for Off, 15, 30, and 60 minutes respectively.
+/// How often the radio looks for the strongest weather channel (Menu 136,
+/// default `Off`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum WeatherAutoScan {
-    /// Automatic scanning disabled (raw `0`).
+    /// Never. Stored number 0.
     #[default]
     Off,
-    /// Scan every 15 minutes (raw `1`).
+    /// Every 15 minutes. Stored number 1.
     Minutes15,
-    /// Scan every 30 minutes (raw `2`).
+    /// Every 30 minutes. Stored number 2.
     Minutes30,
-    /// Scan every 60 minutes (raw `4`).
+    /// Every 60 minutes. Stored number 4; there is no 3.
     Minutes60,
 }
 
@@ -105,10 +73,6 @@ impl From<WeatherAutoScan> for u8 {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

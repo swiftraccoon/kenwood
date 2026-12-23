@@ -1,20 +1,13 @@
-//! TNC, D-STAR callsign, and real-time clock commands: TN, DC, RT.
-//!
-//! Hardware-verified command behavior:
-//! - TN: TNC mode (bare read, returns `mode,data-band`)
-//! - DC: D-STAR callsign slots 1-6 (slot-indexed, returns `slot,callsign,suffix`)
-//! - RT: Real-time clock (bare read, returns `YYMMDDHHmmss`)
+//! Answers to `TN`, `DC` and `RT`.
 
 use crate::error::ProtocolError;
 use crate::types::radio_params::TncMode;
-use crate::types::{DstarCallsign, DstarSlot, DstarSuffix, RadioClock, TncDataBand};
+use crate::types::{DstarCallsign, DstarMemo, DstarSlot, RadioClock, TncDataBand};
 
 use super::Response;
 use super::fields::{decimal_u8, split_exact};
 
-/// Parse a TN/DC/RT command response from mnemonic and payload.
-///
-/// Returns `None` if the mnemonic is not one of TN, DC, RT.
+/// Reads an answer to one of these commands, `None` for any other.
 pub(crate) fn parse_tone(mnemonic: &str, payload: &str) -> Option<Result<Response, ProtocolError>> {
     match mnemonic {
         "TN" => Some(parse_tn(payload)),
@@ -24,9 +17,7 @@ pub(crate) fn parse_tone(mnemonic: &str, payload: &str) -> Option<Result<Respons
     }
 }
 
-/// Parse TN (TNC mode): `"mode,data_band"` format.
-///
-/// Hardware-verified: bare `TN\r` returns `TN mode,data-band` (e.g., `TN 0,0`).
+/// `TN`: mode and band of the TNC, such as `0,0`.
 fn parse_tn(payload: &str) -> Result<Response, ProtocolError> {
     let [mode_str, data_band_str] = split_exact::<2>(payload, "TN")?;
     let mode_raw = decimal_u8(mode_str, "TN", "mode")?;
@@ -45,12 +36,10 @@ fn parse_tn(payload: &str) -> Result<Response, ProtocolError> {
     Ok(Response::TncMode { mode, data_band })
 }
 
-/// Parse DC (D-STAR callsign): `"slot,callsign,suffix"` format.
-///
-/// Hardware-verified: `DC slot\r` returns `DC slot,callsign,suffix`.
-/// Example: `DC 1,KQ4NIT  ,D75A`.
+/// `DC`: slot, callsign and memo with spaces at their end, such as
+/// `1,N0CALL  ,D75A`, or `3,,` for an empty slot.
 fn parse_dc(payload: &str) -> Result<Response, ProtocolError> {
-    let [slot_str, callsign_str, suffix_str] = split_exact::<3>(payload, "DC")?;
+    let [slot_str, callsign_str, memo_str] = split_exact::<3>(payload, "DC")?;
     let raw_slot = decimal_u8(slot_str, "DC", "slot")?;
     let slot = DstarSlot::new(raw_slot).map_err(|e| ProtocolError::FieldParse {
         command: "DC".into(),
@@ -62,22 +51,20 @@ fn parse_dc(payload: &str) -> Result<Response, ProtocolError> {
         field: "callsign".to_owned(),
         detail: error.to_string(),
     })?;
-    let suffix = DstarSuffix::new(suffix_str).map_err(|error| ProtocolError::FieldParse {
+    let memo = DstarMemo::new(memo_str).map_err(|error| ProtocolError::FieldParse {
         command: "DC".to_owned(),
-        field: "suffix".to_owned(),
+        field: "memo".to_owned(),
         detail: error.to_string(),
     })?;
     Ok(Response::DstarCallsign {
         slot,
         callsign,
-        suffix,
+        memo,
     })
 }
 
-/// Parse RT (real-time clock): strict datetime or unavailable sentinel.
-///
-/// Hardware-verified: bare `RT\r` returns `RT YYMMDDHHmmss`.
-/// Example: `RT 240104095700`.
+/// `RT`: `YYMMDDHHmmss`, such as `240104095700`, or twelve hyphens if the clock
+/// is not set.
 fn parse_rt(payload: &str) -> Result<Response, ProtocolError> {
     let clock = RadioClock::try_from(payload).map_err(|error| ProtocolError::FieldParse {
         command: "RT".to_owned(),

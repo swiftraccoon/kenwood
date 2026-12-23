@@ -1,8 +1,11 @@
-//! Direct VFO tuning, verified stepping and memory recall.
+//! Tunes a band.
 //!
-//! [`Radio::direct_tune`] leaves the active band selected and checks the
-//! complete VFO record. [`Radio::step_tune`] selects the target band and
-//! verifies each step. Memory recall switches tuning mode as needed.
+//! | Method | Goes to |
+//! | --- | --- |
+//! | [`Radio::tune_channel`] | a memory channel |
+//! | [`Radio::step_tune`] | a frequency up to 1,000 tuning steps away |
+//! | [`Radio::direct_tune`] | a frequency in the same range, on one tested model and firmware |
+//! | [`Radio::direct_tune_223`] | a frequency from 223.000 to 223.060 MHz, for Band B in DV |
 
 use crate::error::{Error, ProtocolError};
 use crate::types::{
@@ -15,17 +18,14 @@ use super::Radio;
 mod direct;
 pub use direct::{DirectTuneError, DirectTuneReceipt};
 
-/// Upper bound on successful UP/DW frequency steps in one verified walk.
+/// The most steps that one call of [`Radio::step_tune`] makes.
 pub const MAX_RETUNE_STEPS: u32 = 1_000;
 
-/// Consecutive verified-as-unmoved steps after which a walk fails closed.
-///
-/// A stalled walk means the radio is acknowledging step commands without
-/// acting on them (or something else owns the VFO); retrying forever would
-/// hide that.
+/// How many steps in a row may leave the frequency unchanged. Then
+/// [`Radio::step_tune`] stops with an error.
 pub const MAX_RETUNE_STALLS: u8 = 5;
 
-/// Check that `target` is a whole, bounded number of steps from `current`.
+/// Checks that `target` is a whole number of steps away, and not too many.
 pub(crate) const fn preflight_walk(
     current: Frequency,
     target: Frequency,
@@ -51,23 +51,16 @@ pub(crate) const fn preflight_walk(
 }
 
 impl<T: Transport> Radio<T> {
-    /// Step the band's VFO to `target` with individually verified UP/DW
-    /// steps.
+    /// Tunes the VFO of a band step by step (`UP`, `DW`), and returns the frequency
+    /// that it reached.
     ///
-    /// Checks the tuning mode, frequency and required step count before
-    /// selecting an inactive band. UP/DW act on the active band, so the
-    /// method checks the selected VFO again before stepping. A band already
-    /// at the target is still selected.
+    /// The band becomes the active one. It must be in VFO mode, and `target` must
+    /// be a whole number of its tuning steps away, at most [`MAX_RETUNE_STEPS`].
+    /// The frequency is read after each step, and a step that changed nothing is
+    /// repeated.
     ///
-    /// Reads the frequency after every step and retries an acknowledged
-    /// step that left the frequency unchanged. The walk stops after
-    /// [`MAX_RETUNE_STALLS`] consecutive steps with no movement.
-    /// For Band B DV at 223 MHz use [`Self::direct_tune_223`] to preserve
-    /// the saved mode. Elsewhere this operation verifies frequency only.
-    /// Errors and cancellation leave any band change and completed steps
-    /// in effect.
-    ///
-    /// Returns the verified frequency.
+    /// After an error, or if the future is dropped, the band stays where it is by
+    /// then.
     ///
     /// # Examples
     ///
@@ -76,27 +69,27 @@ impl<T: Transport> Radio<T> {
     /// # use kenwood_thd75::transport::SerialTransport;
     /// # use kenwood_thd75::types::{Band, Frequency};
     /// # async fn example() -> Result<(), kenwood_thd75::error::Error> {
-    /// let transport = SerialTransport::open("/dev/cu.usbmodem1234")?;
+    /// let transport = SerialTransport::open("/dev/cu.usbmodem101")?;
     /// let mut radio = Radio::new(transport);
     ///
-    /// // Band B must be in VFO tuning mode; the walk verifies every step.
-    /// let landed = radio
-    ///     .step_tune(Band::B, Frequency::from_mhz_str("145.240")?)
-    ///     .await?;
-    /// println!("landed on {landed}");
+    /// let frequency = Frequency::from_mhz_str("145.240")?;
+    /// println!("Band B: {}", radio.step_tune(Band::B, frequency).await?);
     /// # Ok(())
     /// # }
     /// ```
     ///
     /// # Errors
     ///
-    /// Returns [`Error::VfoTuningRequired`] when the band is not in VFO
-    /// tuning mode, [`Error::RetuneOffStep`] when `target` is not a whole
-    /// number of tuning steps away, [`Error::RetuneSpanTooLarge`] beyond
-    /// [`MAX_RETUNE_STEPS`] steps, and [`Error::RetuneNotVerified`] when the
-    /// walk stalls or moves without verified progress toward the target.
-    /// Returns [`Error::RetuneNeedsModeCheck`] before stepping Band B in
-    /// DV across any part of the 223.000 through 223.060 MHz interval.
+    /// - [`Error::VfoTuningRequired`]: the band shows a memory channel, the call
+    ///   channel or a repeater.
+    /// - [`Error::RetuneOffStep`]: `target` is not a whole number of steps away.
+    /// - [`Error::RetuneSpanTooLarge`]: `target` is too far away.
+    /// - [`Error::RetuneNotVerified`]: [`MAX_RETUNE_STALLS`] steps in a row changed
+    ///   nothing, or a step did not lead closer.
+    /// - [`Error::RetuneNeedsModeCheck`]: Band B is in DV, and the way touches
+    ///   223.000 to 223.060 MHz, where the radio can load a saved FM mode. Use
+    ///   [`direct_tune_223`](Self::direct_tune_223).
+    /// - The [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn step_tune(&mut self, band: Band, target: Frequency) -> Result<Frequency, Error> {
         if self.get_band().await? != band {
             let current = self.vfo_frequency(band).await?;
@@ -132,7 +125,7 @@ impl<T: Transport> Radio<T> {
         Ok(())
     }
 
-    /// Read the frequency only after verifying that the band is in VFO mode.
+    /// Returns the frequency of a band that is in VFO mode.
     async fn vfo_frequency(&mut self, band: Band) -> Result<Frequency, Error> {
         let tuning_mode = self.get_tuning_mode(band).await?;
         if tuning_mode != TuningMode::Vfo {
@@ -144,8 +137,7 @@ impl<T: Transport> Radio<T> {
         self.get_frequency(band).await
     }
 
-    /// The shared verified walk: one step, one readback, stall and progress
-    /// validation.
+    /// Goes to `target` step by step, and reads the frequency after each step.
     pub(crate) async fn verified_step_walk(
         &mut self,
         band: Band,
@@ -194,18 +186,16 @@ impl<T: Transport> Radio<T> {
         Ok(current)
     }
 
-    /// Tune a band to a memory channel by number.
+    /// Switches a band to a memory channel.
     ///
-    /// Reads the channel record (ME) and checks the live tuning mode (VM)
-    /// before recalling the channel (MR). If needed, the method switches
-    /// the band to memory mode. That change remains in effect if recall
-    /// fails or the caller cancels the operation.
+    /// This reads the channel (`ME`), switches the band to memory mode if needed
+    /// (`VM`), and selects the channel (`MR`). If the last command fails, the band
+    /// stays in memory mode.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::EmptyMemoryChannel`] if the record reports a receive
-    /// frequency of zero. Propagates errors from the channel read, mode
-    /// check, mode change and recall.
+    /// Returns [`Error::EmptyMemoryChannel`] if the frequency of the channel is 0
+    /// Hz, and the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn tune_channel(&mut self, band: Band, channel: RegularChannel) -> Result<(), Error> {
         tracing::info!(?band, %channel, "tuning to memory channel");
 
@@ -221,32 +211,25 @@ impl<T: Transport> Radio<T> {
         self.recall_channel(band, channel).await
     }
 
-    /// Find a memory channel number by its display name.
+    /// Returns the number of the first memory channel with this name.
     ///
-    /// Searches all channel names for a match and returns the channel
-    /// number. Does **not** tune the radio to that channel. MCP exit resets
-    /// USB, so this method waits for re-enumeration and proves CAT identity
-    /// before returning. The returned value can be passed directly to
-    /// [`Radio::tune_channel`](Radio::tune_channel).
+    /// This does not tune; pass the number to [`tune_channel`](Self::tune_channel).
+    /// It reads all names in [programming
+    /// mode](super::programming#programming-mode): the radio restarts its USB
+    /// connection, and CAT works again when this returns.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Protocol`] with [`ProtocolError::UnexpectedResponse`]
-    /// if no channel with the given name is found. Returns transport/protocol
-    /// errors on communication failure.
-    ///
-    /// This method temporarily enters MCP programming mode and restores a
-    /// qualified CAT session before it returns.
+    /// Returns [`Error::Protocol`] if no channel has this name, and the
+    /// [errors of a session](super::programming#errors-of-a-session).
     pub async fn find_channel_by_name_via_mcp(
         &mut self,
         name: &ChannelDisplayName,
     ) -> Result<RegularChannel, Error> {
         tracing::info!(name = %name, "searching for regular channel by name");
 
-        // Read all channel names via programming mode.
         let names = self.read_channel_names().await?;
 
-        // Find a matching channel (skip empty names).
         let found = names
             .iter()
             .enumerate()
@@ -270,8 +253,6 @@ impl<T: Transport> Radio<T> {
 
         tracing::info!(channel = channel.as_raw(), name = %name, "found channel by name");
 
-        // Searching and tuning remain separate operations so callers decide
-        // which receiver band should recall the matching regular channel.
         Ok(channel)
     }
 }

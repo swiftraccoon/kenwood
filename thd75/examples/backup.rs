@@ -1,12 +1,5 @@
-//! Compare, preview and export local TH-D75 backups as JSON Lines.
-//!
-//! Accepts raw MCP images and complete `.d75` configurations. The output
-//! can include callsigns, positions and other private settings. No command
-//! opens a radio or updates either input file.
-//!
-//! `diff` emits and flushes all changed pages before decoding settings,
-//! groups and channels. If decoding fails, stdout retains those JSON Lines
-//! and the command returns the decoding error with a nonzero exit status.
+//! Compares two backups of the radio, shows what a restore would change, and
+//! lists channels. It needs no radio and writes no file.
 //!
 //! ```text
 //! cargo run -p kenwood-thd75 --example backup -- diff before.bin after.d75
@@ -14,32 +7,45 @@
 //! cargo run -p kenwood-thd75 --example backup -- channels backup.bin --mode FM --sort frequency
 //! cargo run -p kenwood-thd75 --example backup -- channels backup.bin --duplicates
 //! ```
+//!
+//! A backup is a memory image (`.bin`) or a `.d75` file.
+//!
+//! - `diff` prints the changed pages of the memory, then the changed menu
+//!   settings, group names and channels. If a file holds a value that the
+//!   library cannot read, only the pages appear and the exit status is nonzero.
+//! - `preview` prints which of the named menu settings a restore of the backup
+//!   would change.
+//! - `channels` prints the programmed channels that match all options:
+//!   `--name TEXT`, `--group N`, `--mode MODE`, `--hz HZ` and `--duplicates`
+//!   (receive frequency and mode are those of another channel). `--sort` takes
+//!   `number`, `name`, `frequency` or `group`.
+//!
+//! Each line of the output is a JSON object. The output holds callsigns,
+//! positions and other private data.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::io::{self, Read, Write};
-use std::path::Path;
+use std::io::{self, Write};
 
 use kenwood_schema::DecodedFieldValue;
 use kenwood_thd75::MemoryImage;
-use kenwood_thd75::memory::backup::{ChannelOrder, ChannelQuery, MenuChange, MenuRestore};
+use kenwood_thd75::memory::backup::{ChannelQuery, MenuChange, MenuRestore};
 use kenwood_thd75::memory::{ChannelEntry, MenuField, menu_field};
-use kenwood_thd75::protocol::programming::TOTAL_SIZE;
-use kenwood_thd75::sdcard::config::HEADER_SIZE;
-use kenwood_thd75::types::{
-    ChannelDisplayName, ChannelMode, Frequency, MemoryChannelBand, MemoryGroup,
-};
+use kenwood_thd75::types::{ChannelDisplayName, Frequency, MemoryChannelBand, MemoryGroup};
 use serde_json::{Value, json};
 
-use aprs as _;
-use aprs_is as _;
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use thiserror as _;
 use tokio as _;
@@ -51,14 +57,6 @@ type Failure = Box<dyn std::error::Error>;
 const USAGE: &str = "Use diff BEFORE AFTER, preview CURRENT BACKUP FIELD..., or channels IMAGE \
 [--name TEXT] [--group N] [--mode MODE] [--hz HZ] [--duplicates] \
 [--sort number|name|frequency|group]";
-
-fn load(path: &Path) -> Result<MemoryImage, Failure> {
-    let mut bytes = Vec::new();
-    let _size = std::fs::File::open(path)?
-        .take(u64::try_from(HEADER_SIZE + TOTAL_SIZE + 1)?)
-        .read_to_end(&mut bytes)?;
-    Ok(MemoryImage::from_backup_bytes(path, bytes)?)
-}
 
 fn parse_query(options: &[OsString]) -> Result<ChannelQuery, Failure> {
     let mut query = ChannelQuery::default();
@@ -76,25 +74,10 @@ fn parse_query(options: &[OsString]) -> Result<ChannelQuery, Failure> {
         let value = args.next().and_then(|s| s.to_str()).ok_or(USAGE)?;
         match name {
             "--name" => query.name_contains = Some(ChannelDisplayName::new(value)?),
-            "--mode" => {
-                query.mode = Some(
-                    ChannelMode::ALL
-                        .into_iter()
-                        .find(|m| m.to_string().eq_ignore_ascii_case(value))
-                        .ok_or("unknown stored channel mode")?,
-                );
-            }
-            "--group" => query.group = Some(MemoryGroup::new(value.parse()?)?),
+            "--mode" => query.mode = Some(value.parse()?),
+            "--group" => query.group = Some(value.parse()?),
             "--hz" => query.frequency = Some(Frequency::new(value.parse()?)),
-            "--sort" => {
-                query.order = match value {
-                    "number" => ChannelOrder::Number,
-                    "name" => ChannelOrder::Name,
-                    "frequency" => ChannelOrder::Frequency,
-                    "group" => ChannelOrder::Group,
-                    _ => return Err(USAGE.into()),
-                };
-            }
+            "--sort" => query.order = value.parse()?,
             _ => return Err(USAGE.into()),
         }
     }
@@ -224,19 +207,23 @@ fn main() -> Result<(), Failure> {
     let mut output = io::BufWriter::new(io::stdout().lock());
     match args.as_slice() {
         [cmd, before, after] if cmd == "diff" => {
-            diff(&mut output, &load(before.as_ref())?, &load(after.as_ref())?)?;
+            diff(
+                &mut output,
+                &MemoryImage::open(before)?,
+                &MemoryImage::open(after)?,
+            )?;
         }
         [cmd, current, backup, names @ ..] if cmd == "preview" && !names.is_empty() => {
             preview(
                 &mut output,
-                &load(current.as_ref())?,
-                &load(backup.as_ref())?,
+                &MemoryImage::open(current)?,
+                &MemoryImage::open(backup)?,
                 names,
             )?;
         }
         [cmd, input, options @ ..] if cmd == "channels" => {
             let query = parse_query(options)?;
-            for entry in load(input.as_ref())?.channels().search(&query)? {
+            for entry in MemoryImage::open(input)?.channels().search(&query)? {
                 writeln!(output, "{}", channel(&entry))?;
             }
         }
@@ -248,6 +235,9 @@ fn main() -> Result<(), Failure> {
 
 #[cfg(test)]
 mod tests {
+    use kenwood_thd75::protocol::programming::TOTAL_SIZE;
+    use kenwood_thd75::types::ChannelMode;
+
     use super::*;
 
     #[test]

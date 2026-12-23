@@ -1,34 +1,27 @@
-//! Frame-level codec for `\r`-terminated CAT protocol messages.
+//! Cuts the received bytes into answers.
 //!
-//! The TH-D75 CAT protocol uses carriage return (`\r`, 0x0D) as the
-//! frame delimiter for both commands and responses. Each message is a
-//! sequence of ASCII bytes terminated by a single `\r`. There is no
-//! length prefix or checksum; framing relies entirely on the delimiter.
+//! An answer ends with a carriage return; it has no length and no checksum. A
+//! port returns the bytes in any pieces, so a [`Codec`] keeps them until an
+//! answer is complete:
 //!
-//! This codec sits between the raw serial byte stream and the protocol
-//! parser. The data flow is:
+//! ```rust
+//! use kenwood_thd75::protocol::Codec;
 //!
-//! ```text
-//! Serial port  -->  Codec::feed()  -->  Codec::next_frame()  -->  parse()
-//!              raw bytes          buffered             complete frame    typed Response
+//! let mut codec = Codec::new();
+//! codec.feed(b"SQ 0,")?;
+//! assert_eq!(codec.next_frame(), None);
+//!
+//! codec.feed(b"3\rBY 0,1\r")?;
+//! assert_eq!(codec.next_frame(), Some(b"SQ 0,3".to_vec()));
+//! assert_eq!(codec.next_frame(), Some(b"BY 0,1".to_vec()));
+//! # Ok::<(), kenwood_thd75::error::ProtocolError>(())
 //! ```
 //!
-//! On the transmit side, [`super::serialize`] produces the wire bytes
-//! (including the trailing `\r`) that are written directly to the serial
-//! port; the codec is not involved in outbound framing.
-//!
-//! The codec maintains an internal buffer that accumulates bytes from
-//! successive [`Codec::feed`] calls. When [`Codec::next_frame`] finds a
-//! `\r`, it extracts everything before it as a complete frame (without
-//! the delimiter) and drains those bytes from the buffer. The buffer is
-//! bounded at 64 KiB to prevent unbounded growth if the serial link delivers
-//! noise without any `\r` terminators. Exceeding that bound returns an error
-//! and poisons the codec; no suffix is retained and reinterpreted as a fresh
-//! frame. The underlying byte stream must be reopened or brought to a proven
-//! frame boundary before [`Codec::clear`] resets that poison.
+//! [`parse`](super::parse) reads such an answer.
 
 use crate::error::ProtocolError;
 
+/// The numbers in the error of the first [`Codec::feed`] that was too long.
 #[derive(Debug, Clone, Copy)]
 struct FrameOverflow {
     buffered: usize,
@@ -45,10 +38,8 @@ impl FrameOverflow {
     }
 }
 
-/// Frame-level codec for `\r`-terminated CAT protocol messages.
-///
-/// Buffers incoming bytes and emits complete frames. Handles partial
-/// reads gracefully; the radio may send responses in multiple chunks.
+/// Collects received bytes and returns complete answers. The [module](self) has
+/// an example.
 #[derive(Debug)]
 pub struct Codec {
     buffer: Vec<u8>,
@@ -56,7 +47,7 @@ pub struct Codec {
 }
 
 impl Codec {
-    /// Creates a new codec with an empty buffer.
+    /// A codec without bytes.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -65,26 +56,19 @@ impl Codec {
         }
     }
 
-    /// Maximum unconsumed input retained by the framing codec (64 KiB).
-    ///
-    /// A normal TH-D75 CAT frame is tiny compared with this defensive bound.
-    /// Reaching it indicates a missing delimiter, transport corruption, or a
-    /// caller that is not draining complete frames.
+    /// Most bytes that can wait, 64 KiB. An answer is far shorter: more bytes than
+    /// this are damaged, or the program does not take the answers.
     pub const MAX_BUFFERED_BYTES: usize = 64 * 1024;
 
-    /// Appends raw bytes to the internal buffer.
+    /// Adds received bytes.
     ///
-    /// If the feed would exceed [`Self::MAX_BUFFERED_BYTES`], all buffered
-    /// bytes are discarded and the codec is poisoned. The error must be
-    /// handled by reopening the underlying stream or otherwise proving a new
-    /// frame boundary, then calling [`Self::clear`] before more input can be
-    /// accepted. This fail-closed state prevents an arbitrary suffix of an
-    /// oversized frame from being parsed as a valid response.
+    /// Above [`MAX_BUFFERED_BYTES`](Self::MAX_BUFFERED_BYTES) all waiting bytes are
+    /// dropped, and every later call fails until [`clear`](Self::clear). Open the
+    /// connection again before that: the next bytes could be the rest of an answer.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtocolError::FrameTooLong`] on the feed that crosses the
-    /// bound and on every later feed until the codec is cleared.
+    /// [`ProtocolError::FrameTooLong`] if too many bytes wait.
     pub fn feed(&mut self, data: &[u8]) -> Result<(), ProtocolError> {
         if let Some(overflow) = self.overflow {
             return Err(overflow.into_error());
@@ -114,13 +98,8 @@ impl Codec {
         Ok(())
     }
 
-    /// Discards all buffered bytes.
-    ///
-    /// Used to resynchronize after a command timeout: a partial frame left in
-    /// the buffer belongs to a response that will never be completed and must
-    /// not prefix the next command's response. If an oversized feed poisoned
-    /// the codec, the caller must first reopen the underlying stream or prove
-    /// that it is positioned at a new frame boundary.
+    /// Drops all bytes, such as an incomplete answer after a time-out, and lets
+    /// [`feed`](Self::feed) work again after its error.
     pub fn clear(&mut self) {
         if !self.buffer.is_empty() || self.overflow.is_some() {
             tracing::debug!(
@@ -133,24 +112,29 @@ impl Codec {
         }
     }
 
-    /// Reports whether no partial or complete frame is buffered.
-    ///
-    /// Strict exchanges use this to refuse an attestation when bytes from an
-    /// earlier command could be mistaken for the response being proved.
+    /// Drops everything up to the last `delimiter` and that byte, because it belongs
+    /// to another protocol.
+    pub(crate) fn drop_through_last(&mut self, delimiter: u8) {
+        if let Some(end) = self.buffer.iter().rposition(|&byte| byte == delimiter) {
+            drop(self.buffer.drain(..=end));
+        }
+    }
+
+    /// Takes all bytes that wait, because they belong to another protocol.
+    pub(crate) fn take_rest(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buffer)
+    }
+
+    /// Whether no bytes wait. After an error of [`feed`](Self::feed) it is `false`.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.buffer.is_empty() && self.overflow.is_none()
     }
 
-    /// Extracts the next complete frame from the buffer, if available.
+    /// The next complete answer without its carriage return, or `None`.
     ///
-    /// Searches for a `\r` delimiter, extracts everything before it as a
-    /// frame (without the trailing `\r`), and removes the consumed bytes
-    /// from the buffer. Returns `None` if no complete frame is available.
-    ///
-    /// Leading `\n` bytes are skipped before framing: NMEA sentences on
-    /// the shared serial stream end `\r\n`, so after splitting on `\r`
-    /// the stray `\n` would otherwise corrupt the next frame's mnemonic.
+    /// Line feeds before it are dropped, because the NMEA sentences on the same
+    /// connection end with `\r\n`.
     pub fn next_frame(&mut self) -> Option<Vec<u8>> {
         let skip = self.buffer.iter().take_while(|&&b| b == b'\n').count();
         if skip > 0 {
@@ -232,10 +216,8 @@ mod tests {
 
     #[test]
     fn skips_newline_residue_between_frames() {
-        // NMEA sentences end "\r\n" while CAT frames end "\r". After
-        // splitting an NMEA sentence on '\r', the stray '\n' must not
-        // become the first byte of the next CAT frame (it would corrupt
-        // the mnemonic to "\nF" and fail an otherwise-valid response).
+        // An NMEA sentence ends with `\r\n`, so its `\n` stands before the
+        // next answer.
         let mut codec = Codec::new();
         feed_ok(&mut codec, b"$GPGGA,123519,4807.038,N*47\r\nFV 1.03.000\r");
         assert_eq!(
@@ -258,14 +240,13 @@ mod tests {
         feed_ok(&mut codec, b"FQ 0,01455");
         codec.clear();
         feed_ok(&mut codec, b"MD 0,0\r");
-        // The stale partial frame must not prefix the new one.
         assert_eq!(codec.next_frame(), Some(b"MD 0,0".to_vec()));
     }
 
     #[test]
     fn oversized_input_poison_requires_explicit_resynchronization() {
         let mut codec = Codec::new();
-        // Fill the exact bound without a delimiter, then cross it.
+        // Fill it to the limit without a carriage return, then go beyond.
         let chunk = [b'A'; 4096];
         for _ in 0..16 {
             feed_ok(&mut codec, &chunk);

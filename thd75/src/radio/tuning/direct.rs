@@ -1,4 +1,4 @@
-//! Selected VFO tuning with the short FQ form and full FO verification.
+//! Tunes the active band in one jump.
 
 use super::Radio;
 use crate::error::Error;
@@ -15,10 +15,10 @@ use kenwood_transport::Transport;
 mod journal;
 mod saved_mode;
 
-/// Original VFO settings and verified destination of a [`Radio::direct_tune`].
+/// What [`Radio::direct_tune`] has changed.
 ///
-/// The receipt binds restoration to the serial number and model code read by
-/// `AE`. Dropping it leaves the tuned frequency in place.
+/// [`Radio::restore_direct_tune`] goes back with it, on the same radio only.
+/// Dropping it changes nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectTuneReceipt {
     original: DirectVfo,
@@ -36,19 +36,19 @@ struct DirectVfo {
 }
 
 impl DirectTuneReceipt {
-    /// The band whose VFO was checked and tuned.
+    /// Returns the band.
     #[must_use]
     pub const fn band(&self) -> Band {
         self.original.band
     }
 
-    /// The complete `FO` record before the frequency change.
+    /// Returns the settings of the band before the change (`FO`).
     #[must_use]
     pub const fn original(&self) -> &CatChannelRecord {
         &self.original.channel
     }
 
-    /// Frequency confirmed by both `FQ` and `FO` after tuning.
+    /// Returns the new frequency.
     #[must_use]
     pub const fn target(&self) -> Frequency {
         self.target
@@ -61,74 +61,78 @@ impl DirectTuneReceipt {
     }
 }
 
-/// A direct tune or its restoration failed a precondition, exchange or readback.
+/// Why a direct tune, or the way back, failed.
 ///
-/// Top-level [`Self::UnsupportedTarget`] and [`Self::StaleReceipt`] precede
-/// any setting change. [`Self::ModeMemoryRecovery`] wraps failures after
-/// dispatching a saved-mode selection, including a subsequent state mismatch.
+/// [`UnsupportedTarget`](Self::UnsupportedTarget) and
+/// [`StaleReceipt`](Self::StaleReceipt) mean that nothing was changed. After
+/// any other error the frequency can be a new one.
 #[derive(Debug, thiserror::Error)]
 pub enum DirectTuneError {
-    /// The target falls outside the active tuning interval or step grid.
+    /// The new frequency is not in the range of the present one, or not on its step
+    /// grid.
     #[error("keep both frequencies on the selected VFO step grid within one supported interval")]
     UnsupportedTarget,
-    /// The transport identifies neither interface or reports conflicting interfaces.
+    /// The transport does not tell whether it uses USB or Bluetooth.
     #[error("direct tuning requires an identified USB serial or Bluetooth connection")]
     UnsupportedTransport,
-    /// The live firmware or model code lies outside the tested configuration.
+    /// The radio has another firmware or model code.
     #[error("direct tuning requires a K01 radio running 1.03.AZM")]
     UnsupportedRadio,
-    /// The requested operation needs USB programming access to the mode table.
+    /// The saved mode can be checked only over USB.
     #[error("use a USB serial connection for Band B DV tuning at 223 MHz")]
     ProgrammingConnectionRequired,
-    /// The battery did not report two thirds, full or charging.
+    /// The battery is below two thirds, and the radio does not charge over USB.
     #[error("charge the radio before the Band B mode check")]
     InsufficientPower,
-    /// Page 7 is outside the tested saved step and mode combinations.
+    /// The saved step of Band B at 223 MHz is not 20 kHz, or its saved mode is
+    /// neither FM nor DV.
     #[error("check the saved Band B step and mode before tuning at 223 MHz")]
     UnsupportedModeMemory,
-    /// A saved-mode change may remain after a failed tune or page restoration.
+    /// An operation failed after the saved mode was changed.
     #[error(
         "check the VFO and compare page 7 with the original backup before further tuning: {source}"
     )]
     ModeMemoryRecovery {
-        /// First failed operation since the mode selection.
+        /// The first operation that failed.
         #[source]
         source: Box<Self>,
     },
-    /// The TNC, beacon mode, auto information or USB output is incompatible.
+    /// The TNC, the beacon mode, the reports or the USB audio output have other
+    /// settings than [`Radio::direct_tune`] needs.
     #[error("direct tuning requires TNC off, manual beaconing, AI off and USB audio")]
     IncompatibleSettings,
-    /// The other band is selected.
+    /// The other band is the active one.
     #[error("select the requested band before direct tuning")]
     InactiveBand,
-    /// Tuning mode, operating mode, tuning step or VFO settings differ.
+    /// The band is not in VFO mode, or its mode, steps, shift, tone or fine tuning
+    /// do not fit.
     #[error("check the selected VFO mode, shift, reverse and step settings")]
     IncompatibleVfo,
-    /// The frequency read by `FQ` differs from the receive frequency read by `FO`.
+    /// The two commands returned different frequencies.
     #[error("FQ reported {short} and FO reported {full}")]
     InconsistentFrequency {
-        /// Frequency reported by `FQ`.
+        /// What `FQ` returned.
         short: Frequency,
-        /// Frequency reported by `FO`.
+        /// What `FO` returned.
         full: Frequency,
     },
-    /// The radio identity, band settings or tuned record differs from the receipt.
+    /// This is another radio, or its settings have changed since the direct tune.
     #[error("radio identity or band settings changed since direct tuning, restore skipped")]
     StaleReceipt,
-    /// The post-write VFO record or band settings differ from the expected state.
+    /// After the change, the settings of the band are not as expected.
     #[error(
         "verification failed for {requested}, read back {actual}. Check FO and both tuning modes"
     )]
     VerificationFailed {
-        /// Intended receive frequency.
+        /// The frequency that was requested.
         requested: Frequency,
-        /// Observed receive frequency. It may match even if other fields changed.
+        /// The frequency that was read. It can be right while another setting is not.
         actual: Frequency,
     },
-    /// An identity, state, frequency or readback exchange failed.
+    /// A command failed.
     #[error(transparent)]
     Cat {
-        /// Underlying radio error, including transport, rejection and protocol errors.
+        /// Its error.
         #[from]
         source: Error,
     },
@@ -174,42 +178,42 @@ impl Interval {
 }
 
 impl<T: Transport> Radio<T> {
-    /// Tune the selected VFO and check the complete channel record.
+    /// Changes the frequency of the active band in one jump.
     ///
-    /// Requires a K01 radio running `1.03.AZM` over USB serial or Bluetooth.
-    /// Select the band first in single or dual mode. Both frequencies must
-    /// be on the active receive step grid and in the same interval below.
-    /// The lower bound is inclusive and the upper bound exclusive.
+    /// This works only on a TH-D75A with the model code `K01` and the firmware
+    /// `1.03.AZM`. The present and the new frequency must be in the same range of
+    /// this table and on the grid of the receive step:
     ///
-    /// | Band | Interval (MHz) | Mode | Shift | Reverse | RX step (kHz) | TX step (kHz) |
-    /// |------|----------------|------|-------|---------|---------------|---------------|
-    /// | A | 146.600..147 | DV | simplex | on | 5 | 5 |
-    /// | A | 222..223.920 | FM or DV | simplex | off | 20 | 20 |
-    /// | A | 445..447 | FM or DV | simplex | off | 12.5 or 25 | 25 |
-    /// | B | 145.100..145.500 | FM or DV | minus | off | 5 or 10 | 5 |
-    /// | B | 145.100..145.500 | FM | minus | off | 20 | 5 |
-    /// | B | 174..216 | FM | simplex | off | 25 or 50 | 50 |
-    /// | B | 445..447 | FM or DV | simplex | off | 5 | 5 |
+    /// | Band | Range (MHz) | Mode | Shift | Reverse | Receive step (kHz) | Transmit step (kHz) |
+    /// | --- | --- | --- | --- | --- | --- | --- |
+    /// | A | 146.600 to 147 | DV | simplex | on | 5 | 5 |
+    /// | A | 222 to 223.920 | FM or DV | simplex | off | 20 | 20 |
+    /// | A | 445 to 447 | FM or DV | simplex | off | 12.5 or 25 | 25 |
+    /// | B | 145.100 to 145.500 | FM or DV | minus | off | 5 or 10 | 5 |
+    /// | B | 145.100 to 145.500 | FM | minus | off | 20 | 5 |
+    /// | B | 174 to 216 | FM | simplex | off | 25 or 50 | 50 |
+    /// | B | 445 to 447 | FM or DV | simplex | off | 5 | 5 |
     ///
-    /// Use VFO mode, manual beaconing and USB audio. Tone, fine tuning, TNC
-    /// and auto information must be off. For Band B DV at 223 MHz use
-    /// [`Self::direct_tune_223`], which also checks the saved mode.
+    /// The upper end does not belong to a range. For Band B in DV at 223 MHz use
+    /// [`direct_tune_223`](Self::direct_tune_223).
     ///
-    /// Reads the radio identity and settings, then checks that `FQ` and
-    /// `FO` agree. A matching target needs no write. Otherwise sends one
-    /// `FQ` write, requires the exact band and frequency reply and repeats
-    /// the checks. Every decoded `FO` field except receive frequency must
-    /// match. The band display, TNC data band and the other band's tuning
-    /// mode must also match. Keep other controls idle throughout these exchanges.
+    /// The radio must have these settings:
     ///
-    /// [`Self::step_tune`] checks frequency progress only.
+    /// - the band is the active one and in VFO mode;
+    /// - tone and fine tuning are off;
+    /// - the TNC is off, and the beacon mode is `Manual`;
+    /// - the radio does not report changes (`AI`), and its USB audio output is
+    ///   `AF`.
+    ///
+    /// This checks the radio and all these settings, sends one `FQ` command, and
+    /// checks again that nothing but the frequency has changed. Do not use the
+    /// radio meanwhile. If the band has the new frequency already, nothing is sent.
     ///
     /// # Errors
     ///
-    /// Returns [`DirectTuneError`] if a check or CAT exchange fails.
-    /// Errors and cancellation can leave a frequency change in effect.
-    /// Check [`Self::cat_recovery_required`] and read the VFO before
-    /// further tuning. There is no automatic retry or rollback.
+    /// Returns a [`DirectTuneError`]. The frequency can have changed nevertheless,
+    /// also if the future is dropped. Nothing is repeated or set back, so read the
+    /// frequency before you go on.
     ///
     /// # Examples
     ///
@@ -217,7 +221,7 @@ impl<T: Transport> Radio<T> {
     /// # use kenwood_thd75::{Radio, transport::SerialTransport, types::{Band, Frequency}};
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
     /// let mut radio = Radio::new(SerialTransport::open("/dev/ttyACM0")?);
-    /// // Start in single-band mode on Band B, in FM VFO at 145.240 MHz.
+    /// // Band B is active and at 145.240 MHz in FM.
     /// let target = Frequency::from_mhz_str("145.245")?;
     /// let receipt = radio.direct_tune(Band::B, target).await?;
     /// assert_eq!(receipt.target(), target);
@@ -259,20 +263,16 @@ impl<T: Transport> Radio<T> {
         Ok(DirectTuneReceipt { original, target })
     }
 
-    /// Restore the original VFO frequency from [`Self::direct_tune`] or
-    /// [`Self::direct_tune_223`]. A receipt from the latter repeats the
-    /// same USB page checks and conditional mode restoration.
+    /// Goes back to the frequency before [`direct_tune`](Self::direct_tune) or
+    /// [`direct_tune_223`](Self::direct_tune_223), and returns it.
     ///
-    /// Checks the same settings as tuning, then requires the serial number,
-    /// model code, selected band, band display, TNC data band, other band's
-    /// tuning mode and complete tuned `FO` record in the receipt. Verifies
-    /// the restored record against the original and returns its frequency.
+    /// The radio, its bands and the settings must still be as the receipt says.
+    /// After `direct_tune_223` this checks the saved mode in the same way.
     ///
     /// # Errors
     ///
-    /// Returns [`DirectTuneError::StaleReceipt`] before writing if the
-    /// checked radio or record differs. Other checks, errors and cancellation
-    /// have the same contract as [`Self::direct_tune`].
+    /// Returns [`DirectTuneError::StaleReceipt`], without a change, if something
+    /// differs, and otherwise the errors of the method that made the receipt.
     pub async fn restore_direct_tune(
         &mut self,
         receipt: &DirectTuneReceipt,
@@ -378,7 +378,7 @@ impl<T: Transport> Radio<T> {
         }
         let change = VfoFrequencyChange::new(current.band, &current.channel, requested)
             .ok_or(DirectTuneError::UnsupportedTarget)?;
-        // Response correlation already requires the exact band and frequency.
+        // `execute` accepts only a reply with this band and this frequency.
         let _echo = self.execute(Command::SetFrequency { change }).await?;
         let actual = self.read_direct_vfo(expected.band).await?;
         if actual != *expected {

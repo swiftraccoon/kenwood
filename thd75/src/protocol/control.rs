@@ -1,9 +1,5 @@
-//! Control commands: AI, BY, DL, DW, RX, TX, LC, IO, BL, VD, VG, VX.
-//!
-//! These commands control radio-wide functions including auto-info
-//! notifications, transmit/receive switching, lock control, battery level,
-//! frequency stepping, battery status, and VOX (Voice-Operated Exchange)
-//! settings for hands-free operation.
+//! Answers to the commands for the radio as a whole: `AI`, `BL`, `BY`, `DL`,
+//! `DW`, `IO`, `LC`, `RX`, `TX`, `UP`, `VD`, `VG` and `VX`.
 
 use crate::error::ProtocolError;
 use crate::types::BacklightControl;
@@ -13,9 +9,7 @@ use crate::types::{Band, BandMode};
 use super::Response;
 use super::fields::{boolean, decimal_u8, empty_payload, split_exact};
 
-/// Parse a control command response from mnemonic and payload.
-///
-/// Returns `None` if the mnemonic is not a control command.
+/// Reads an answer to one of these commands, `None` for any other.
 pub(crate) fn parse_control(
     mnemonic: &str,
     payload: &str,
@@ -81,7 +75,7 @@ pub(crate) fn parse_control(
     }
 }
 
-/// Split a `"band,value"` payload into (band, `value_str`).
+/// The band and the value in `band,value`.
 fn split_band_value<'a>(payload: &'a str, cmd: &str) -> Result<(Band, &'a str), ProtocolError> {
     let [band_str, value] = split_exact::<2>(payload, cmd)?;
     let band_val = decimal_u8(band_str, cmd, "band")?;
@@ -93,15 +87,10 @@ fn split_band_value<'a>(payload: &'a str, cmd: &str) -> Result<(Band, &'a str), 
     Ok((band, value))
 }
 
-/// Parse BL (battery level): bare `"level"` response.
+/// `BL`: the charge, 0 to 5.
 ///
-/// 0=Empty (Red), 1=1/3 (Yellow), 2=2/3 (Green), 3=Full (Green),
-/// 4=Charging (USB power connected), 5=semantically unidentified runtime
-/// state 5.
-///
-/// The radio sends `BL 3` for a polled read, but AI-mode unsolicited
-/// notifications may push `BL 0,3` (band-prefixed). The optional prefix is
-/// parsed as a real [`Band`], rather than discarded as arbitrary text.
+/// A report that the radio sends by itself can have a band before it, `BL 0,3`.
+/// The band is checked and then dropped.
 fn parse_bl(payload: &str) -> Result<Response, ProtocolError> {
     let level_str = if payload.contains(',') {
         let (_band, level) = split_band_value(payload, "BL")?;
@@ -118,7 +107,7 @@ fn parse_bl(payload: &str) -> Result<Response, ProtocolError> {
     Ok(Response::BatteryLevel { level })
 }
 
-/// Parse BY (busy): "band,busy".
+/// `BY`: band, then 0 or 1.
 fn parse_by(payload: &str) -> Result<Response, ProtocolError> {
     let (band, val_str) = split_band_value(payload, "BY")?;
     let busy = boolean(val_str, "BY", "busy")?;

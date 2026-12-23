@@ -1,86 +1,110 @@
-//! Binary programming protocol for MCP (Memory Control Program) access.
+//! Programming mode: the other language of the radio, in which programs such as
+//! MCP-D75 read and write its memory.
 //!
-//! The TH-D75 supports a binary programming protocol entered via
-//! `0M PROGRAM`. This provides access to data not available through
-//! standard CAT commands, including channel display names.
+//! A program uses [`radio::programming`](crate::radio::programming), which
+//! enters this mode, transfers pages and leaves it again. This module has the
+//! bytes of that language and the numbers of the pages;
+//! [`memory`](crate::memory) says what stands in them.
 //!
-//! # Protocol
+//! ```rust
+//! use kenwood_thd75::protocol::programming::{
+//!     McpPage, build_read_command, parse_page_read_response,
+//! };
 //!
-//! - Entry: `0M PROGRAM\r` -> `0M\r`
-//! - Read: `R` + 2-byte page + `0x00 0x00` -> `W` + 4-byte address + 256-byte data (261 bytes)
-//! - ACK: `0x06`
-//! - Exit: `E` -> `0x06`, followed by the radio's USB reset
+//! let page = McpPage::new(0x0100)?;
+//! assert_eq!(build_read_command(page), [b'R', 0x01, 0x00, 0x00, 0x00]);
 //!
-//! # Safety
+//! let mut answer = vec![b'W', 0x01, 0x00, 0x00, 0x00];
+//! answer.extend([b' '; 256]);
+//! let (answered, bytes) = parse_page_read_response(&answer)?;
+//! assert_eq!(answered, page);
+//! assert_eq!(bytes.len(), 256);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 //!
-//! Entering programming mode makes the radio stop responding to normal
-//! CAT commands. Exit only at a complete exchange boundary. If the
-//! driver reports an unproved boundary, power cycle before reconnecting.
+//! # Transfers
+//!
+//! | Step | Computer | Radio |
+//! |---|---|---|
+//! | enter | `0M PROGRAM\r` | `0M\r` |
+//! | read a page | `R` and the address | `W`, the address and 256 bytes |
+//! | | [`ACK`] | [`ACK`] |
+//! | write a page | `W`, the address and 256 bytes | [`ACK`] |
+//! | leave | `E` | [`ACK`], then its USB connection starts anew |
+//!
+//! The address has four bytes: the number of the page, high byte first, and two
+//! zero bytes.
+//!
+//! - The radio shows `PROG MCP` and answers no CAT command until the mode ends.
+//! - `0M\r` may come in pieces. After any other answer the library closes the
+//!   connection.
+//! - The library waits 50 ms after `0M\r`. This is its own rule.
+//! - If an answer does not come in time, [`Error::McpTimeout`] names the
+//!   transfer and the number of bytes that came.
+//! - `E` is a command between two transfers only; within one it counts as data.
+//!   If the library cannot tell which of the two applies, it closes the
+//!   connection with [`Error::McpWireBoundaryUnproved`]: switch the radio off
+//!   and on.
+
+use checked_newtype::checked_integer_traits;
 
 use crate::error::{Error, ProtocolError, ValidationError};
 use crate::types::{ChannelDisplayName, StoredChannelFlag};
 
-/// The 11-byte ASCII command to enter MCP programming mode at 9600 baud.
+/// Enters programming mode, at 9600 baud.
 ///
-/// Send one line at a clean CAT boundary. On firmware `1.03.AZM` over
-/// USB CDC and Bluetooth RFCOMM, a leading carriage return sends an
-/// empty command and elicits a separate `?\r` reply.
+/// Send it without a carriage return before it: the radio takes that as an
+/// empty command and answers `?\r` as well (firmware `1.03.AZM`, USB and
+/// Bluetooth).
 pub const ENTER_PROGRAMMING: &[u8] = b"0M PROGRAM\r";
 
-/// Expected response when entering programming mode (ASCII).
+/// The answer to [`ENTER_PROGRAMMING`].
 pub const ENTER_RESPONSE: &[u8] = b"0M\r";
 
-/// ACK byte exchanged after page transfers and returned for an accepted exit.
+/// Confirms a transfer. The radio sends it, and the computer after it has read
+/// a page.
 pub const ACK: u8 = 0x06;
 
-/// Exit byte to leave programming mode.
+/// Leaves programming mode.
 pub const EXIT: u8 = b'E';
 
-// ---------------------------------------------------------------------------
-// Memory geometry
-// ---------------------------------------------------------------------------
-
-/// Size of data payload in each page (256 bytes).
+/// Bytes of a page.
 pub const PAGE_SIZE: usize = 256;
 
-/// Total number of pages in the radio memory (0x0000-0x07A2).
+/// Number of pages, `0x0000` to `0x07A2`.
 pub const TOTAL_PAGES: u16 = 1955;
 
-/// Total radio memory in bytes (1955 * 256).
+/// Bytes of the whole memory.
 pub const TOTAL_SIZE: usize = 500_480;
 
-/// Number of factory calibration pages at the end that must never be written.
+/// Number of pages with the factory calibration, at the end of the memory. The
+/// library never writes them.
 pub const FACTORY_CAL_PAGES: u16 = 2;
 
-/// Last page that may be safely written (inclusive).
-pub const MAX_WRITABLE_PAGE: u16 = TOTAL_PAGES - FACTORY_CAL_PAGES - 1; // 0x07A0 = 1952
+/// The last page that can be written, `0x07A0`.
+pub const MAX_WRITABLE_PAGE: u16 = TOTAL_PAGES - FACTORY_CAL_PAGES - 1;
 
-/// A physical page in the TH-D75 MCP memory image.
-///
-/// This type cannot represent an address at or beyond [`TOTAL_PAGES`].
-/// Requiring it at protocol serialization boundaries prevents an invalid raw
-/// page number from reaching the wire.
+/// Number of a page, 0 to 1954.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct McpPage(u16);
 
 impl McpPage {
-    /// Every physical page in ascending order, including read-only pages.
+    /// All pages, with those that cannot be written.
     pub(crate) fn all() -> impl ExactSizeIterator<Item = Self> {
         (0..TOTAL_PAGES).map(Self)
     }
 
-    /// First physical MCP page.
+    /// The first page.
     pub const MIN: u16 = 0;
 
-    /// Last physical MCP page.
+    /// The last page.
     pub const MAX: u16 = TOTAL_PAGES - 1;
 
-    /// Validate a raw MCP page address.
+    /// Checks a page number.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::McpPageOutOfRange`] when `page` lies beyond the
-    /// physical memory image.
+    /// [`Error::McpPageOutOfRange`] above 1954.
     pub const fn new(page: u16) -> Result<Self, Error> {
         if page >= TOTAL_PAGES {
             return Err(Error::McpPageOutOfRange {
@@ -91,56 +115,33 @@ impl McpPage {
         Ok(Self(page))
     }
 
-    /// Return the validated raw MCP page address.
+    /// The number.
     #[must_use]
     pub const fn as_raw(self) -> u16 {
         self.0
     }
 }
 
-impl TryFrom<u16> for McpPage {
-    type Error = Error;
+checked_integer_traits!(McpPage, u16, as_raw, Error);
 
-    fn try_from(page: u16) -> Result<Self, Self::Error> {
-        Self::new(page)
-    }
-}
-
-impl From<McpPage> for u16 {
-    fn from(page: McpPage) -> Self {
-        page.as_raw()
-    }
-}
-
-impl std::fmt::UpperHex for McpPage {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::UpperHex::fmt(&self.as_raw(), formatter)
-    }
-}
-
-/// A physical MCP page that is safe for ordinary configuration writes.
-///
-/// This type cannot represent either an address beyond the TH-D75 memory
-/// image or either of the two factory-calibration pages. Public write-frame
-/// construction requires this type so protected addresses cannot be
-/// serialized accidentally.
+/// Number of a page that can be written, 0 to 1952. The two pages after it hold
+/// the factory calibration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WritableMcpPage(McpPage);
 
 impl WritableMcpPage {
-    /// First writable MCP page.
+    /// The first page.
     pub const MIN: u16 = 0;
 
-    /// Last writable MCP page, immediately before factory calibration.
+    /// The last page that can be written.
     pub const MAX: u16 = MAX_WRITABLE_PAGE;
 
-    /// Validate a raw MCP page address for writing.
+    /// Checks a page number.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::McpPageOutOfRange`] when `page` lies beyond the
-    /// physical memory image. Returns [`Error::McpWriteProtected`] for
-    /// either factory-calibration page.
+    /// [`Error::McpWriteProtected`] for 1953 and 1954, [`Error::McpPageOutOfRange`]
+    /// above.
     pub const fn new(page: u16) -> Result<Self, Error> {
         if page >= TOTAL_PAGES {
             return Err(Error::McpPageOutOfRange {
@@ -151,12 +152,11 @@ impl WritableMcpPage {
         Self::from_page(McpPage(page))
     }
 
-    /// Validate a physical MCP page for ordinary configuration writes.
+    /// Checks a page.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::McpWriteProtected`] for either
-    /// factory-calibration page.
+    /// [`Error::McpWriteProtected`] for 1953 and 1954.
     pub const fn from_page(page: McpPage) -> Result<Self, Error> {
         if is_factory_calibration_page(page) {
             return Err(Error::McpWriteProtected { page });
@@ -164,26 +164,20 @@ impl WritableMcpPage {
         Ok(Self(page))
     }
 
-    /// Return the underlying physical MCP page.
+    /// The page.
     #[must_use]
     pub const fn page(self) -> McpPage {
         self.0
     }
 
-    /// Return the validated raw MCP page address.
+    /// The number.
     #[must_use]
     pub const fn as_raw(self) -> u16 {
         self.page().as_raw()
     }
 }
 
-impl TryFrom<u16> for WritableMcpPage {
-    type Error = Error;
-
-    fn try_from(page: u16) -> Result<Self, Self::Error> {
-        Self::new(page)
-    }
-}
+checked_integer_traits!(WritableMcpPage, u16, as_raw, Error);
 
 impl TryFrom<McpPage> for WritableMcpPage {
     type Error = Error;
@@ -199,159 +193,113 @@ impl From<WritableMcpPage> for McpPage {
     }
 }
 
-impl From<WritableMcpPage> for u16 {
-    fn from(page: WritableMcpPage) -> Self {
-        page.as_raw()
-    }
-}
-
-impl std::fmt::UpperHex for WritableMcpPage {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::UpperHex::fmt(&self.as_raw(), formatter)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Memory region page addresses
-// ---------------------------------------------------------------------------
-
-/// First page of system settings (radio state, global config).
+/// First page of the settings.
 pub const SETTINGS_START: u16 = 0x0000;
-/// Last page of system settings (inclusive).
+/// Last page of the settings.
 pub const SETTINGS_END: u16 = 0x001F;
 
-/// First page of channel flags (1200 entries x 4 bytes = 4800 bytes).
+/// First page of the channel flags, 1,200 of 4 bytes.
 pub const CHANNEL_FLAGS_START: u16 = 0x0020;
-/// Last page of channel flags (inclusive).
+/// Last page of the channel flags.
 pub const CHANNEL_FLAGS_END: u16 = 0x0032;
 
-/// First page of channel memory data (192 memgroups x 256 bytes).
+/// First page of the channels, 1,152 of 40 bytes.
 pub const CHANNEL_DATA_START: u16 = 0x0040;
-/// Last page of channel memory data (inclusive).
+/// Last page of the channels.
 pub const CHANNEL_DATA_END: u16 = 0x00FF;
 
-/// First page of channel names (1200 entries x 16 bytes).
+/// First page of the names, 1,200 of 16 bytes.
 pub const CHANNEL_NAMES_START: u16 = 0x0100;
-/// Last page of channel names (inclusive).
+/// Last page of the names.
 pub const CHANNEL_NAMES_END: u16 = 0x014A;
 
-/// First page of group names (within the names array, indices 1152-1181).
+/// First page of the group names, which are the names 1,152 to 1,181.
 pub const GROUP_NAMES_START: u16 = 0x0148;
-/// Last page of group names (inclusive).
+/// Last page of the group names.
 pub const GROUP_NAMES_END: u16 = 0x014A;
 
-/// APRS message status header page.
+/// Page with the state of the APRS messages.
 pub const APRS_STATUS_PAGE: u16 = 0x0151;
-/// First page of APRS messages and settings.
+/// First page of the APRS messages.
 pub const APRS_START: u16 = 0x0152;
 
-/// First page of the 300-record D-STAR direct-callsign table.
+/// First page of the D-STAR callsigns, 300 of 64 bytes.
 pub const DSTAR_CALLSIGN_START: u16 = 0x0250;
-/// Last page occupied by the 300-record D-STAR direct-callsign table.
+/// Last page of the D-STAR callsigns.
 pub const DSTAR_CALLSIGN_END: u16 = 0x029A;
-/// First page of the 1,500-record D-STAR repeater table.
+/// First page of the D-STAR repeaters, 1,500 of 80 bytes.
 pub const DSTAR_RPT_START: u16 = 0x02A0;
 
-/// First page of Bluetooth device data and remaining config.
-pub const BT_START: u16 = 0x04D1;
+/// First page of the paired Bluetooth devices.
+pub const BT_START: u16 = 0x04D0;
 
-// ---------------------------------------------------------------------------
-// Channel name constants
-// ---------------------------------------------------------------------------
-
-/// Starting page address for channel name data.
+/// First page of the names.
 pub const NAME_START_PAGE: u16 = CHANNEL_NAMES_START;
 
-/// Number of pages containing channel name data (63 pages, channels 0-1007).
+/// Number of pages with the names of the channels 0 to 999. The last page also
+/// holds the names 1,000 to 1,007.
 pub const NAME_PAGE_COUNT: u16 = 63;
 
-/// Number of pages containing all channel name data including extended entries
-/// (75 pages, channels 0-1199: scan edges, WX, call channels).
+/// Number of pages with all 1,200 names: also those of the scan limits, the
+/// weather and call channels, and the groups.
 pub const NAME_ALL_PAGE_COUNT: u16 = CHANNEL_NAMES_END - CHANNEL_NAMES_START + 1;
 
-/// Bytes per channel name entry.
+/// Bytes of a name.
 pub const NAME_ENTRY_SIZE: usize = 16;
 
-/// Channel name entries per 256-byte page (256 / 16 = 16).
+/// Number of names on a page.
 pub const NAMES_PER_PAGE: usize = 16;
 
-/// Maximum number of usable channel names (channels 0-999).
+/// Number of channels with a number, 0 to 999.
 pub const MAX_CHANNELS: usize = 1000;
 
-/// Total channel flag and name slots, including extended channels.
-///
-/// Only [`CHANNEL_DATA_RECORD_COUNT`] of these slots have a 40-byte channel-data
-/// record. The remaining slots belong to the extended flag/name domain.
+/// Number of flags and number of names. There are fewer channels, see
+/// [`CHANNEL_DATA_RECORD_COUNT`].
 pub const TOTAL_CHANNEL_ENTRIES: usize = 1200;
 
-// ---------------------------------------------------------------------------
-// Channel data constants
-// ---------------------------------------------------------------------------
-
-/// Size of one channel memory record in bytes.
+/// Bytes of a channel.
 pub const CHANNEL_RECORD_SIZE: usize = 40;
 
-/// Channels per memgroup (6 channels + 16 bytes padding = 256 bytes).
+/// Number of channels on a page.
 pub const CHANNELS_PER_MEMGROUP: usize = 6;
 
-/// Padding bytes at the end of each memgroup.
+/// Unused bytes at the end of a page with channels.
 pub const MEMGROUP_PADDING: usize = 16;
 
-/// Number of memgroups physically present in the channel-data region.
+/// Number of pages with channels.
 pub const MEMGROUP_COUNT: usize = 192;
 
-/// Number of 40-byte channel-data records stored by the radio.
-///
-/// This is deliberately distinct from [`TOTAL_CHANNEL_ENTRIES`], because the
-/// flag and name tables contain 48 additional extended slots without matching
-/// records in the channel-data region.
+/// Number of channels in the memory: 48 fewer than flags and names.
 pub const CHANNEL_DATA_RECORD_COUNT: usize = MEMGROUP_COUNT * CHANNELS_PER_MEMGROUP;
 
-// ---------------------------------------------------------------------------
-// Channel flag constants
-// ---------------------------------------------------------------------------
-
-/// Size of one channel flag record in bytes.
+/// Bytes of a flag.
 pub const FLAG_RECORD_SIZE: usize = 4;
 
-/// Byte-zero value indicating an empty/unused channel slot.
+/// First byte of the flag of an empty channel.
 pub const FLAG_EMPTY: u8 = 0xFF;
-/// Low three-bit band code identifying a VHF channel.
+/// VHF: the lower three bits of the first byte of a flag.
 pub const FLAG_VHF: u8 = 0x00;
-/// Low three-bit band code identifying a 220 MHz channel.
+/// 220 MHz: the lower three bits of the first byte of a flag.
 pub const FLAG_220: u8 = 0x01;
-/// Low three-bit band code identifying a UHF channel.
+/// UHF: the lower three bits of the first byte of a flag.
 pub const FLAG_UHF: u8 = 0x02;
-/// Low three-bit band code identifying a 50 MHz channel.
+/// 50 MHz: the lower three bits of the first byte of a flag.
 pub const FLAG_50_MHZ: u8 = 0x05;
 
-// ---------------------------------------------------------------------------
-// Wire protocol sizes
-// ---------------------------------------------------------------------------
-
-/// Total size of a W response (1 opcode + 4 address + 256 data).
+/// Bytes of a page with [`W_HEADER_SIZE`] bytes before it.
 pub const W_RESPONSE_SIZE: usize = 261;
 
-/// Size of the W response header (W + 2-byte block address + 2-byte data size).
+/// Bytes before the data of a page: `W` and the address.
 pub const W_HEADER_SIZE: usize = 5;
 
-/// Build a binary read command for a given page address.
-///
-/// Format: `R` + 2-byte big-endian page + `0x00 0x00` (5 bytes total).
+/// The command that reads a page: `R` and the address, 5 bytes.
 #[must_use]
 pub const fn build_read_command(page: McpPage) -> [u8; 5] {
     let addr = page.as_raw().to_be_bytes();
     [b'R', addr[0], addr[1], 0x00, 0x00]
 }
 
-/// Build a binary write command for a given page address with 256-byte data.
-///
-/// Format: `W` + 2-byte big-endian page + `0x00 0x00` + 256-byte data = 261 bytes.
-///
-/// A [`WritableMcpPage`] proves that the command cannot target an address
-/// outside the physical image or either factory-calibration page.
-///
-/// The radio responds with a single ACK byte (`0x06`) on success.
+/// The command that writes a page: `W`, the address and the data, 261 bytes.
 #[must_use]
 pub fn build_write_command(page: WritableMcpPage, data: &[u8; PAGE_SIZE]) -> Vec<u8> {
     let addr = page.as_raw().to_be_bytes();
@@ -361,32 +309,22 @@ pub fn build_write_command(page: WritableMcpPage, data: &[u8; PAGE_SIZE]) -> Vec
     cmd
 }
 
-/// Returns `true` if the given physical page is within the factory calibration
-/// region that must never be overwritten.
+/// Whether a page belongs to the factory calibration.
 #[must_use]
 pub const fn is_factory_calibration_page(page: McpPage) -> bool {
     page.as_raw() > MAX_WRITABLE_PAGE
 }
 
-/// Parse a page-read response from the radio.
-///
-/// Format: `W` + 4-byte address + 256-byte data = 261 bytes total.
-/// Bytes 1-2 are the page address (big-endian), bytes 3-4 are the
-/// offset (always zero).
-///
-/// Returns the validated physical page and an exact-size reference to its
-/// data on success.
+/// Reads the answer to [`build_read_command`]: the page and its data.
 ///
 /// # Errors
 ///
-/// - [`ProtocolError::WriteResponseSize`] if the buffer is not exactly
-///   [`W_RESPONSE_SIZE`] bytes.
-/// - [`ProtocolError::WriteResponseBadMarker`] if the first byte is not
-///   `'W'`.
-/// - [`ProtocolError::WriteResponseNonzeroOffset`] if address bytes 3-4
-///   contain an offset other than zero.
+/// - [`ProtocolError::WriteResponseSize`] if there are not 261 bytes
+/// - [`ProtocolError::WriteResponseBadMarker`] if they do not begin with `W`
+/// - [`ProtocolError::WriteResponseNonzeroOffset`] if the address does not end
+///   with two zero bytes
+/// - [`ProtocolError::FieldParse`] if the radio has no page of this number
 pub fn parse_page_read_response(buf: &[u8]) -> Result<(McpPage, &[u8; PAGE_SIZE]), ProtocolError> {
-    // W response layout: `W` marker + 4-byte address + PAGE_SIZE bytes.
     let actual = buf.len();
     if actual != W_RESPONSE_SIZE {
         return Err(ProtocolError::WriteResponseSize {
@@ -423,33 +361,25 @@ pub fn parse_page_read_response(buf: &[u8]) -> Result<(McpPage, &[u8; PAGE_SIZE]
     Ok((page, data))
 }
 
-/// Decode one exact channel display-name entry from the MCP name table.
-///
-/// Full-width 16-byte names do not carry a terminator. Shorter names are
-/// NUL-padded. Invalid bytes and nonzero data after the first NUL are errors.
+/// Reads a name from its 16 bytes in the memory. Zero bytes follow a shorter
+/// name.
 ///
 /// # Errors
 ///
-/// Returns [`ValidationError`] when the entry violates the channel display
-/// name encoding.
+/// [`ValidationError`] for a byte that is not printable ASCII, and for other
+/// bytes after the first zero byte.
 pub fn decode_channel_display_name(
     entry: [u8; NAME_ENTRY_SIZE],
 ) -> Result<ChannelDisplayName, ValidationError> {
     ChannelDisplayName::try_from_wire(entry)
 }
 
-/// Parse and validate an exact four-byte channel flag record.
-///
-/// The returned value retains all four bytes. Only the fields established by
-/// physical radio images are interpreted: `0xFF` in byte zero means empty,
-/// the low three bits of byte zero encode the band, bit zero of byte one is
-/// scan lockout, and byte two is the memory group. Higher and trailing bits
-/// are intentionally opaque and survive round trips unchanged.
+/// Reads a channel flag from its 4 bytes. Bits of unknown meaning are kept.
 ///
 /// # Errors
 ///
-/// Returns [`ValidationError`] when the record width, programmed band code,
-/// or programmed memory group is invalid.
+/// [`ValidationError`] if there are not 4 bytes, or if the frequency range or
+/// the group does not exist.
 pub fn parse_channel_flag(bytes: &[u8]) -> Result<StoredChannelFlag, ValidationError> {
     StoredChannelFlag::try_from(bytes)
 }
@@ -714,8 +644,8 @@ mod tests {
 
     #[test]
     fn decode_channel_display_name_short_value() -> TestResult {
-        let entry = *b"ForestCityPD\x00\x00\x00\x00";
-        assert_eq!(decode_channel_display_name(entry)?.as_str(), "ForestCityPD");
+        let entry = *b"SampleCityPD\x00\x00\x00\x00";
+        assert_eq!(decode_channel_display_name(entry)?.as_str(), "SampleCityPD");
         Ok(())
     }
 
@@ -749,17 +679,13 @@ mod tests {
 
     #[test]
     fn name_page_calculation() {
-        /// Compute the page address for a given channel number.
+        /// The page with the name of a channel.
         fn page_for(channel: u16) -> u16 {
             NAME_START_PAGE + channel / 16
         }
-        // Channel 0 is on page 256, slot 0
         assert_eq!(page_for(0), 256);
-        // Channel 15 is still on page 256, slot 15
         assert_eq!(page_for(15), 256);
-        // Channel 16 is on page 257, slot 0
         assert_eq!(page_for(16), 257);
-        // Channel 999 is on page 256 + 62 = 318
         assert_eq!(page_for(999), 318);
     }
 
@@ -781,8 +707,6 @@ mod tests {
     #[test]
     fn memory_geometry_consistent() {
         assert_eq!(TOTAL_SIZE, TOTAL_PAGES as usize * PAGE_SIZE);
-        // These are compile-time truths but we assert them to catch
-        // regressions if someone edits the constants.
         #[expect(
             clippy::assertions_on_constants,
             reason = "Deliberately asserting on `const` values. If someone edits these constants \
@@ -801,8 +725,6 @@ mod tests {
 
     #[test]
     fn region_boundaries_non_overlapping() {
-        // These are all compile-time truths verified at test time to
-        // catch regressions if the constants are ever changed.
         #[expect(
             clippy::assertions_on_constants,
             reason = "Regression guard: if any region offset constant is edited to overlap with \
@@ -811,19 +733,12 @@ mod tests {
                       failure if someone silently breaks the memory map."
         )]
         {
-            // Settings end before flags start
             assert!(SETTINGS_END < CHANNEL_FLAGS_START);
-            // Flags end before data starts
             assert!(CHANNEL_FLAGS_END < CHANNEL_DATA_START);
-            // Data ends before names start
             assert!(CHANNEL_DATA_END < CHANNEL_NAMES_START);
-            // Names end before APRS starts
             assert!(CHANNEL_NAMES_END < APRS_START);
-            // APRS region before the D-STAR callsign table
             assert!(APRS_START < DSTAR_CALLSIGN_START);
-            // The callsign allocation ends before the repeater table
             assert!(DSTAR_CALLSIGN_END < DSTAR_RPT_START);
-            // D-STAR before Bluetooth
             assert!(DSTAR_RPT_START < BT_START);
         }
     }

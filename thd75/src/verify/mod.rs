@@ -1,17 +1,32 @@
-//! Before-and-after verification of live radio state.
+//! Compares the memory of the running radio before and after a change.
 //!
-//! A [`StateSnapshot`] holds byte windows read from the radio at one point in
-//! time. Diffing two snapshots across a setting change proves what actually
-//! changed on the running radio, which a flash-level read-back cannot do: an
-//! MCP page write proves bytes reached configuration flash, not that the
-//! running radio applied them.
+//! A [`StateSnapshot`] holds some parts of the memory;
+//! [`MemoryReader::capture_snapshot`](crate::radio::memory_read::MemoryReader::capture_snapshot)
+//! reads one. Take a snapshot, change a setting on the radio, and take another:
+//! [`StateSnapshot::diff`] then returns the bytes that differ. A
+//! [`RuntimeOffsetMap`] keeps the places that you have found, also as a text.
 //!
-//! [`RuntimeOffsetMap`] accumulates the field-to-offset mappings that
-//! differential snapshots reveal, so that knowledge survives across sessions.
+//! Programming mode reads the saved settings instead. They can differ from
+//! those that the running radio uses.
 //!
-//! This module is wire-format agnostic and transport agnostic. It consumes
-//! windows a caller already obtained, so it has no async and no I/O and is
-//! fully testable without a radio.
+//! ```
+//! use kenwood_thd75::types::MemoryReadOffset;
+//! use kenwood_thd75::verify::{OffsetMapping, RuntimeOffsetMap, StateSnapshot};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let start = MemoryReadOffset::new(0x1000)?;
+//! let before = StateSnapshot::from_windows(vec![(start, vec![1, 2])])?;
+//! let after = StateSnapshot::from_windows(vec![(start, vec![1, 3])])?;
+//! let changes = before.diff(&after)?;
+//! assert_eq!(changes.len(), 1);
+//!
+//! let mut found = RuntimeOffsetMap::default();
+//! let offsets = changes.iter().map(|change| change.offset).collect();
+//! found.record(OffsetMapping::new("backlight", offsets)?);
+//! assert_eq!(found.to_text(), "backlight\t001001\n");
+//! # Ok(())
+//! # }
+//! ```
 
 use std::collections::BTreeMap;
 use std::collections::btree_map;
@@ -20,66 +35,67 @@ use std::iter::FusedIterator;
 use crate::error::ValidationError;
 use crate::types::MemoryReadOffset;
 
-/// A single byte that differed between two snapshots.
+/// A byte that is different in two snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ByteChange {
-    /// Offset of the byte that changed.
+    /// Where it is.
     pub offset: MemoryReadOffset,
-    /// Value in the earlier snapshot.
+    /// Its value in the first snapshot.
     pub before: u8,
-    /// Value in the later snapshot.
+    /// Its value in the second one.
     pub after: u8,
 }
 
-/// Errors produced while comparing snapshots or parsing persisted data.
+/// Why snapshots cannot be made or compared, or the text of a map cannot be
+/// read.
 #[derive(Debug, thiserror::Error)]
 pub enum VerifyError {
-    /// A captured window extends beyond the six-digit offset domain.
+    /// A part goes beyond [`MemoryReadOffset::MAX`].
     #[error("snapshot window at {offset} with {length} bytes exceeds the readable offset domain")]
     WindowOutOfRange {
-        /// First byte's offset.
+        /// Where it begins.
         offset: MemoryReadOffset,
-        /// Number of captured bytes.
+        /// Its length in bytes.
         length: usize,
     },
-    /// A mapping cannot retain its meaning in the persisted text grammar.
+    /// An entry has no valid name or no offset.
     #[error(transparent)]
     InvalidMapping(#[from] OffsetMappingError),
-    /// The two snapshots do not cover the same windows, so a byte-for-byte
-    /// comparison would be meaningless.
+    /// The snapshots do not have the same parts in the same order.
     #[error("snapshot window layouts differ: {detail}")]
     WindowLayoutMismatch {
-        /// What specifically differed.
+        /// The first difference.
         detail: String,
     },
 
-    /// A persisted offset map line could not be parsed.
+    /// A line of the text has no tab, or an offset that is no hexadecimal number.
     #[error("malformed offset map on line {line}: {detail}")]
     MalformedOffsetMap {
-        /// One-based line number.
+        /// Its number, from 1.
         line: usize,
-        /// What specifically was wrong.
+        /// What is wrong with it.
         detail: String,
     },
 
-    /// An offset was outside the addressable window.
+    /// An offset is higher than [`MemoryReadOffset::MAX`].
     #[error("invalid offset: {0}")]
     InvalidOffset(#[from] ValidationError),
 }
 
-/// Byte windows captured from the radio at one point in time.
+/// Some parts of the memory at one moment.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StateSnapshot {
     windows: Vec<(MemoryReadOffset, Vec<u8>)>,
 }
 
 impl StateSnapshot {
-    /// Builds a snapshot from windows a caller already read.
+    /// Makes a snapshot of parts that were read already: the offset and the bytes
+    /// of each.
     ///
     /// # Errors
     ///
-    /// Returns [`VerifyError::WindowOutOfRange`] when any complete window
-    /// extends beyond [`MemoryReadOffset::MAX`], including unchanged bytes.
+    /// Returns [`VerifyError::WindowOutOfRange`] if a part goes beyond
+    /// [`MemoryReadOffset::MAX`].
     pub fn from_windows(windows: Vec<(MemoryReadOffset, Vec<u8>)>) -> Result<Self, VerifyError> {
         for (offset, bytes) in &windows {
             if bytes.len()
@@ -99,24 +115,18 @@ impl StateSnapshot {
         Ok(Self { windows })
     }
 
-    /// Returns the captured windows.
+    /// Returns the parts, each with its offset.
     #[must_use]
     pub fn windows(&self) -> &[(MemoryReadOffset, Vec<u8>)] {
         &self.windows
     }
 
-    /// Reports every byte that differs between this snapshot and `other`.
-    ///
-    /// Both snapshots must cover the same offsets with the same lengths in the
-    /// same order. Comparing mismatched layouts is treated as an error rather
-    /// than silently comparing whatever happens to line up, because a partial
-    /// comparison would produce a confident-looking but meaningless answer.
+    /// Returns the bytes that are different in `other`, the later snapshot.
     ///
     /// # Errors
     ///
-    /// Returns [`VerifyError::WindowLayoutMismatch`] if the layouts differ, and
-    /// [`VerifyError::InvalidOffset`] if a window extends past the addressable
-    /// window.
+    /// Returns [`VerifyError::WindowLayoutMismatch`] unless both have the same
+    /// parts in the same order.
     pub fn diff(&self, other: &Self) -> Result<Vec<ByteChange>, VerifyError> {
         if self.windows.len() != other.windows.len() {
             return Err(VerifyError::WindowLayoutMismatch {
@@ -165,29 +175,26 @@ impl StateSnapshot {
     }
 }
 
-/// Why a field-to-offset mapping cannot be persisted losslessly.
+/// Why there is no such [`OffsetMapping`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum OffsetMappingError {
-    /// The field name is empty.
+    /// The name is empty.
     #[error("offset-map field name must not be empty")]
     EmptyField,
-    /// A field byte is a text-format delimiter or control byte.
+    /// The name has a control character, such as a tab.
     #[error("offset-map field contains control byte {byte:#04X} at index {index}")]
     FieldControlByte {
-        /// Rejected byte.
+        /// The character.
         byte: u8,
-        /// Zero-based byte index.
+        /// Its place, from 0.
         index: usize,
     },
-    /// The field has no observed offsets.
+    /// There is no offset.
     #[error("offset-map entry must contain at least one observed offset")]
     EmptyOffsets,
 }
 
-/// One nonempty field name and its nonempty ordered observed offsets.
-///
-/// Names contain no ASCII controls, so every value round-trips through
-/// [`RuntimeOffsetMap::to_text`] and [`RuntimeOffsetMap::from_text`].
+/// The name of a setting, and the offsets of its bytes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OffsetMapping {
     field: String,
@@ -195,12 +202,11 @@ pub struct OffsetMapping {
 }
 
 impl OffsetMapping {
-    /// Retain an owned name and offset vector after validating text geometry.
+    /// Takes a name without control characters, and at least one offset.
     ///
     /// # Errors
     ///
-    /// Returns [`OffsetMappingError`] for an empty name, an ASCII control byte
-    /// in the name or an empty offset vector.
+    /// Returns an [`OffsetMappingError`] for another name, or without an offset.
     pub fn new(
         field: impl Into<String>,
         offsets: Vec<MemoryReadOffset>,
@@ -222,19 +228,19 @@ impl OffsetMapping {
         Ok(Self { field, offsets })
     }
 
-    /// The persisted field name.
+    /// Returns the name.
     #[must_use]
     pub fn field(&self) -> &str {
         &self.field
     }
 
-    /// The observed offsets in their recorded order.
+    /// Returns the offsets, in the order in which they were given.
     #[must_use]
     pub fn offsets(&self) -> &[MemoryReadOffset] {
         &self.offsets
     }
 
-    /// Recover the owned name and offsets without cloning their allocations.
+    /// Returns the name and the offsets.
     #[must_use]
     pub fn into_parts(self) -> (String, Vec<MemoryReadOffset>) {
         (self.field, self.offsets)
@@ -254,46 +260,41 @@ impl From<OffsetMapping> for (String, Vec<MemoryReadOffset>) {
     }
 }
 
-/// Field-to-offset mappings discovered by differential snapshots.
+/// The offsets of several settings, by their names.
 ///
-/// Persists as one line per field: the field name, a tab, then the offsets as
-/// six-digit uppercase hexadecimal separated by commas. A line-oriented text
-/// format rather than JSON because `serde_json` is a development dependency
-/// only and this crate keeps its runtime dependencies minimal.
+/// Its text has one line for each name: the name, a tab, and the offsets with
+/// six hexadecimal digits each, separated by commas.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuntimeOffsetMap {
     entries: BTreeMap<String, Vec<MemoryReadOffset>>,
 }
 
 impl RuntimeOffsetMap {
-    /// Records the offsets a field was observed to occupy, replacing any
-    /// previous record for that field.
+    /// Adds an entry, or replaces the one with the same name.
     pub fn record(&mut self, entry: OffsetMapping) {
-        // Replacing an existing record is intentional and the displaced value
-        // is not needed. Bound explicitly because `unused_results` is denied.
         let (field, offsets) = entry.into_parts();
         let _previous = self.entries.insert(field, offsets);
     }
 
-    /// Returns the offsets recorded for a field, if any.
+    /// Returns the offsets for a name.
     #[must_use]
     pub fn get(&self, field: &str) -> Option<&[MemoryReadOffset]> {
         self.entries.get(field).map(Vec::as_slice)
     }
 
-    /// Returns the number of recorded fields.
+    /// Returns the number of names.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Returns `true` if no fields have been recorded.
+    /// Returns whether there is no name.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// Iterate over fields in lexical order and their borrowed offset slices.
+    /// Returns each name with its offsets, in the order of the names.
     #[must_use]
     pub fn iter(&self) -> OffsetMapIter<'_> {
         OffsetMapIter {
@@ -301,7 +302,7 @@ impl RuntimeOffsetMap {
         }
     }
 
-    /// Serializes the map to its line-oriented text form.
+    /// Returns the map as a text.
     #[must_use]
     pub fn to_text(&self) -> String {
         let mut out = String::new();
@@ -319,13 +320,13 @@ impl RuntimeOffsetMap {
         out
     }
 
-    /// Parses the line-oriented text form. Blank lines are ignored.
+    /// Reads the text that [`to_text`](Self::to_text) returns. Empty lines are
+    /// skipped.
     ///
     /// # Errors
     ///
-    /// Returns [`VerifyError::MalformedOffsetMap`] for a line with no tab or an
-    /// unparseable offset, and [`VerifyError::InvalidOffset`] if an offset is
-    /// outside the addressable window.
+    /// Returns [`VerifyError::MalformedOffsetMap`], [`VerifyError::InvalidOffset`]
+    /// or [`VerifyError::InvalidMapping`] for the first line that is no entry.
     pub fn from_text(text: &str) -> Result<Self, VerifyError> {
         let mut map = Self::default();
         for (index, line) in text.lines().enumerate() {
@@ -371,7 +372,7 @@ impl FromIterator<OffsetMapping> for RuntimeOffsetMap {
     }
 }
 
-/// Borrowed field/offset entries in lexical field-name order.
+/// The iterator of [`RuntimeOffsetMap::iter`].
 #[derive(Debug, Clone)]
 pub struct OffsetMapIter<'a> {
     inner: btree_map::Iter<'a, String, Vec<MemoryReadOffset>>,
@@ -406,7 +407,8 @@ impl<'a> IntoIterator for &'a RuntimeOffsetMap {
     }
 }
 
-/// Owned checked entries in lexical field-name order.
+/// The iterator over the entries of a [`RuntimeOffsetMap`], in the order of
+/// their names.
 #[derive(Debug)]
 pub struct OffsetMapIntoIter {
     inner: btree_map::IntoIter<String, Vec<MemoryReadOffset>>,

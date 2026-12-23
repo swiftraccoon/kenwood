@@ -1,28 +1,31 @@
-//! Execute one exact guarded key tap and retain before/after screen captures.
+//! Presses one key of a radio with the firmware `1.03.AZM` over Bluetooth and
+//! takes a picture of the screen before and after. macOS only.
 //!
-//! This is the minimal recovery and experimentation companion to
-//! `automation_probe`: it does not infer a prior UI state and does not attempt
-//! to undo the key. The optional text argument requires one exact, confident
-//! OCR result on the resulting screen.
-//!
-//! Usage:
 //! ```text
 //! cargo run -p kenwood-thd75 --release --example automation_tap -- \
 //!   KEY_HEX [EXPECTED_TEXT] [OUTPUT_DIR] [DEVICE_NAME]
 //! ```
+//!
+//! `KEY_HEX` is the number of a `FrontPanelKey`. The program fails if the
+//! screen does not change, or if `EXPECTED_TEXT` is not on the second picture
+//! exactly once. It does not undo the key. The pictures go to `OUTPUT_DIR` as
+//! `before.bmp` and `after.bmp`, or to a new directory in
+//! `automation-evidence`. The device is `TH-D75` if no other name is given.
 
-// Keep every workspace example dependency represented under the workspace's
-// strict unused-dependency lint.
-use aprs as _;
-use aprs_is as _;
+// `unused_crate_dependencies` wants a use of every dependency.
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -112,8 +115,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     radio.disconnect().await?;
 
     fs::create_dir_all(&output_dir)?;
-    fs::write(output_dir.join("before.bmp"), before.frame().to_stock_bmp())?;
-    fs::write(output_dir.join("after.bmp"), after.frame().to_stock_bmp())?;
+    fs::write(
+        output_dir.join("before.bmp"),
+        before.frame().to_capture().to_bmp(),
+    )?;
+    fs::write(
+        output_dir.join("after.bmp"),
+        after.frame().to_capture().to_bmp(),
+    )?;
     let changed_pixels = differing_pixels(before.frame(), after.frame());
     if changed_pixels == 0 {
         return Err(io::Error::other(format!(

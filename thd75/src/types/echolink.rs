@@ -1,63 +1,45 @@
-//! `EchoLink` memory types (Menu No. 164).
+//! The ten `EchoLink` memories (Menu 164).
 //!
-//! `EchoLink` is a `VoIP` system that links amateur radio stations over the
-//! internet. The TH-D75 supports 10 `EchoLink` memory slots for storing
-//! frequently used node numbers and their associated station names for
-//! quick access via DTMF dialing.
+//! `EchoLink` connects radio stations through the internet; DTMF tones to a
+//! repeater control it. The memories are separate from the DTMF memories and
+//! hold no frequency, tone or power.
 //!
-//! Per User Manual Chapter 11:
+//! | Memory holds | The radio can send |
+//! |--------------|--------------------|
+//! | a code | the code |
+//! | only a name | the callsign as digits, with `C` before it and `#` after it ("Connect by Call") |
 //!
-//! - `EchoLink` memory channels are separate from normal DTMF memory.
-//! - They do NOT store operating frequencies, tones, or power information.
-//! - Each slot stores a callsign/name (up to 8 encoded bytes) and a node
-//!   number or DTMF code (up to 8 digits).
-//! - The radio supports `EchoLink` "Connect by Call" (prefix `C`) and
-//!   "Query by Call" (prefix `07`) functions with automatic callsign-to-DTMF
-//!   conversion.
-//! - When only a name is stored (no code), the "Connect Call" function
-//!   automatically converts the callsign to DTMF with `C` prefix and `#` suffix.
-//!
-//! These types model `EchoLink` settings from the TH-D75's menu system.
+//! "Query by Call" sends the callsign as digits with `07` before it.
 
 use crate::error::ValidationError;
 
-// ---------------------------------------------------------------------------
-// EchoLink memory slot
-// ---------------------------------------------------------------------------
-
-/// An `EchoLink` memory slot.
-///
-/// The TH-D75 provides 10 `EchoLink` memory slots (0-9), each storing
-/// a station name and node number. Node numbers are dialed via DTMF
-/// to connect to the remote `EchoLink` station through a repeater's
-/// `EchoLink` interface.
+/// One of the ten `EchoLink` memories.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EchoLinkMemory {
-    /// Slot index (0-9).
+    /// Number of the memory.
     pub slot: EchoLinkSlot,
-    /// Station name or callsign (up to 8 UTF-8 encoded bytes).
+    /// Name or callsign of the station.
     pub name: EchoLinkName,
-    /// Stored node number or DTMF control code (up to 8 digits).
+    /// Node number of the station or another DTMF code.
     pub code: EchoLinkCode,
 }
 
-/// `EchoLink` memory slot index (0-9).
+/// Number of an `EchoLink` memory, 0 to 9.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EchoLinkSlot(u8);
 
 impl EchoLinkSlot {
-    /// Maximum slot index.
+    /// Last memory.
     pub const MAX: u8 = 9;
 
-    /// Total number of `EchoLink` memory slots.
+    /// Number of memories.
     pub const COUNT: usize = 10;
 
-    /// Creates a new `EchoLink` memory slot index.
+    /// Checks a number.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::EchoLinkSlotOutOfRange`] if the index
-    /// exceeds 9.
+    /// [`ValidationError::EchoLinkSlotOutOfRange`] above 9.
     pub const fn new(index: u8) -> Result<Self, ValidationError> {
         if index <= Self::MAX {
             Ok(Self(index))
@@ -66,27 +48,26 @@ impl EchoLinkSlot {
         }
     }
 
-    /// Returns the slot index.
+    /// The number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-/// `EchoLink` station name (up to 8 UTF-8 encoded bytes).
+/// Name or callsign in an `EchoLink` memory, up to 8 bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct EchoLinkName(String);
 
 impl EchoLinkName {
-    /// Maximum length of an `EchoLink` station name.
+    /// Most bytes of a name.
     pub const MAX_LEN: usize = 8;
 
-    /// Creates a new `EchoLink` station name.
+    /// Checks the length of a name.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::EchoLinkNameTooLong`] if `text` exceeds
-    /// eight UTF-8 encoded bytes.
+    /// [`ValidationError::EchoLinkNameTooLong`] above 8 bytes.
     pub fn new(text: &str) -> Result<Self, ValidationError> {
         if text.len() <= Self::MAX_LEN {
             Ok(Self(text.to_owned()))
@@ -95,32 +76,27 @@ impl EchoLinkName {
         }
     }
 
-    /// Returns the name as a string slice.
+    /// The text of the name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// `EchoLink` node number or DTMF control code (up to 8 digits).
-///
-/// `EchoLink` node numbers are numeric identifiers assigned to each
-/// registered station. They are transmitted via DTMF tones through
-/// a repeater to initiate an `EchoLink` connection.
+/// Code in an `EchoLink` memory: up to 8 of `0`-`9`, `A`-`D`, `*` and `#`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct EchoLinkCode(String);
 
 impl EchoLinkCode {
-    /// Maximum length of a stored `EchoLink` DTMF code.
+    /// Most digits.
     pub const MAX_LEN: usize = 8;
 
-    /// Creates a new `EchoLink` DTMF code.
+    /// Checks a row of digits. Letters must be capitals.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::EchoLinkCodeTooLong`] if the string exceeds
-    /// eight encoded bytes, or [`ValidationError::InvalidEchoLinkCodeDigit`]
-    /// at the first character outside `0`-`9`, `A`-`D`, `*`, and `#`.
+    /// [`ValidationError::EchoLinkCodeTooLong`] above 8 digits,
+    /// [`ValidationError::InvalidEchoLinkCodeDigit`] at the first other character.
     pub fn new(code: &str) -> Result<Self, ValidationError> {
         if code.len() > Self::MAX_LEN {
             return Err(ValidationError::EchoLinkCodeTooLong { len: code.len() });
@@ -134,22 +110,18 @@ impl EchoLinkCode {
         Ok(Self(code.to_owned()))
     }
 
-    /// Returns the code as a string slice.
+    /// The digits.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    /// Returns `true` if the code is empty.
+    /// Whether the memory has no code.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

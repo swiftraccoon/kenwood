@@ -1,4 +1,8 @@
-//! Memory channel read/write methods.
+//! Memory channels, one CAT command each.
+//!
+//! A record holds frequencies, tones, shift, split and lockout, but no name. To
+//! write channels, or to read their names, use programming mode:
+//! [`Radio::read_all_channels`] and [`crate::memory`].
 
 use crate::error::{Error, ProtocolError};
 use crate::protocol::{Command, Response};
@@ -8,13 +12,12 @@ use kenwood_transport::Transport;
 use super::Radio;
 
 impl<T: Transport> Radio<T> {
-    /// Read a memory channel by number (ME read).
-    ///
-    /// Returns the complete ME record, including split and scan-lockout state.
+    /// Returns the record of a regular channel, 0 to 999 (`ME`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command). For an
+    /// empty channel this is [`Error::NotAvailableInCurrentMode`].
     pub async fn get_regular_channel_record(
         &mut self,
         channel: RegularChannel,
@@ -22,14 +25,13 @@ impl<T: Transport> Radio<T> {
         self.get_channel_record(channel.into()).await
     }
 
-    /// Read a complete ME record by its exact selector.
-    ///
-    /// Unlike [`get_regular_channel_record`](Self::get_regular_channel_record), this accepts every ME
-    /// selector form rather than only regular channels 000-999.
+    /// Returns the record of a channel of any kind (`ME`), such as an edge of a
+    /// program scan.
     ///
     /// # Errors
     ///
-    /// Returns a transport/protocol error if the command fails.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command). For an
+    /// empty channel this is [`Error::NotAvailableInCurrentMode`].
     pub async fn get_channel_record(
         &mut self,
         selector: MemoryChannelAddress,
@@ -48,16 +50,16 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Read multiple memory channels sequentially.
+    /// Returns the records of several regular channels, in the order given.
     ///
-    /// Reads channels in the given range and returns their complete ME records,
-    /// including split and scan-lockout state. Only occupied channels are
-    /// returned; channels that report N/not available are skipped.
+    /// Reads one after the other and leaves out the empty ones: those that the
+    /// radio refuses with `N`, and those with a receive frequency of 0 Hz.
     ///
     /// # Errors
     ///
-    /// Returns an error if a transport or protocol error occurs (other than
-    /// the radio returning N for an empty channel).
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command) other
+    /// than [`Error::NotAvailableInCurrentMode`]. The records read before it are
+    /// lost.
     pub async fn read_regular_channel_records<I>(
         &mut self,
         channels: I,
@@ -71,13 +73,12 @@ impl<T: Transport> Radio<T> {
         for channel in channels {
             match self.get_regular_channel_record(channel).await {
                 Ok(data) => {
-                    // Skip channels with a zero frequency (empty).
                     if data.channel.receive_frequency.as_hz() != 0 {
                         results.push((channel, data));
                     }
                 }
                 Err(Error::NotAvailableInCurrentMode { .. }) => {
-                    // Channel is empty/not programmed, so skip it.
+                    // Empty.
                 }
                 Err(e) => return Err(e),
             }
@@ -94,21 +95,18 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    /// ME response for channel 5 with a valid frequency.
+    /// The reply for channel 5.
     const ME_RESP_005: &[u8] =
         b"ME 005,0440000000,0005000000,0,0,0,0,0,1,0,0,0,0,1,2,14,14,023,0,REPEATER,1,05,1\r";
 
     #[tokio::test]
     async fn read_regular_channel_records_returns_populated() -> TestResult {
         let mut mock = MockTransport::new();
-        // Channel 0: not available.
         mock.expect(b"ME 000\r", b"N\r");
-        // Channel 1: populated.
         mock.expect(
             b"ME 001\r",
             b"ME 001,0146520000,0000600000,5,0,0,0,0,0,0,0,0,0,1,0,08,08,000,0,,0,00,1\r",
         );
-        // Channel 2: not available.
         mock.expect(b"ME 002\r", b"N\r");
 
         let mut radio = Radio::new(mock);

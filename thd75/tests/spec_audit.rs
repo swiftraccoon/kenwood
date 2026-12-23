@@ -27,16 +27,19 @@ use kenwood_thd75::types::*;
 // Acknowledged so `unused_crate_dependencies` stays silent without
 // weakening the lint. (`::aprs` is needed because the `types::*` glob
 // shadows the bare crate name.)
-use ::aprs as _;
-use aprs_is as _;
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use thiserror as _;
 use tokio as _;
@@ -372,19 +375,16 @@ fn tone_table_matches_spec() -> TestResult {
     for (index_str, _freq) in table_a {
         let index: u8 = index_str.parse()?;
         assert!(
-            ToneCode::new(index).is_ok(),
+            CtcssCode::new(index).is_ok(),
             "Tone code {index} from spec is invalid in our code"
         );
     }
 
-    // Index 50 is the established 1750 Hz tone-burst selection, which is not
-    // present in the external fixture.
+    // Index 50, the 1750 Hz tone burst, is not in the external fixture.
     assert!(
-        ToneCode::new(50).is_ok(),
-        "Tone code 50 (1750 Hz burst) must remain accepted"
+        CtcssCode::new(ToneCode::MAX).is_err(),
+        "the tone burst is not in the table"
     );
-    // Index 51 should be invalid
-    assert!(ToneCode::new(51).is_err(), "Tone code 51 should be invalid");
     Ok(())
 }
 

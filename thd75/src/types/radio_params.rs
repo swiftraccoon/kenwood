@@ -1,40 +1,51 @@
-//! Validated parameter types for radio CAT command methods.
+//! Values that the CAT commands of [`Radio`](crate::Radio) take and answer.
 //!
-//! These newtypes and enums enforce valid ranges at construction time
-//! for the parameters of the radio methods.
+//! | Command | Type | Menu |
+//! |---------|------|------|
+//! | `SQ` | [`SquelchLevel`] | |
+//! | `AG` | [`AfGainLevel`] | |
+//! | `SM` | [`SMeterReading`] | |
+//! | `VM` | [`TuningMode`] | |
+//! | `SH` | [`FilterWidthIndex`] | 120, 121, 122 |
+//! | `BL` | [`BatteryLevel`] | 922 |
+//! | `VG`, `VD` | [`VoxGain`], [`VoxDelay`] | 151, 152 |
+//! | `AS` | [`PacketDataRate`] | 505 |
+//! | `PT` | [`BeaconMode`] | 510 |
+//! | `MS` | [`MyPositionSelection`] | 401 |
+//! | `DS` | [`DstarSlot`] | |
+//! | `BS` | [`AntennaInput`] | 104 |
+//! | `DL` | [`BandMode`] | |
+//! | `IO` | [`UsbAudioOutput`] | 102 |
+//! | `GW` | [`DvGatewayMode`] | 650 |
+//! | `TN` | [`TncState`] | |
+//! | `GM` | [`GpsRadioMode`] | 403 |
 
 use std::fmt;
 
+use checked_newtype::{checked_integer_traits, forward_formats};
+
 use crate::error::ValidationError;
 
-// ---------------------------------------------------------------------------
-// SquelchLevel (0-6)
-// ---------------------------------------------------------------------------
-
-/// Squelch threshold level (0-6).
+/// Squelch of a band, 0 to 6: 0 is always open, 6 opens for the strongest
+/// signals only.
 ///
-/// 0 = open (no squelch), 6 = maximum squelch. Used by the `SQ` CAT command.
-/// Squelch can be set independently for Band A and Band B.
-///
-/// Per User Manual Chapter 5: the squelch mutes the speaker when no signals
-/// are present. The higher the level, the stronger the signal must be to
-/// open squelch. Adjust with `[F]`, `[MONI]` on the radio.
+/// On the radio: `[F]`, `[MONI]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SquelchLevel(u8);
 
 impl SquelchLevel {
-    /// Open squelch (level 0).
+    /// Level 0, always open.
     pub const OPEN: Self = Self(0);
-    /// Maximum valid squelch level (inclusive).
+    /// Highest level.
     pub const MAX: u8 = 6;
-    /// Number of valid squelch levels (0-6).
+    /// Number of levels.
     pub const COUNT: u8 = 7;
 
-    /// Creates a new `SquelchLevel` from a raw value.
+    /// Checks a level.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] if `value > 6`.
+    /// [`ValidationError::SettingOutOfRange`] above 6.
     pub const fn new(value: u8) -> Result<Self, ValidationError> {
         if value > Self::MAX {
             Err(ValidationError::SettingOutOfRange {
@@ -47,26 +58,14 @@ impl SquelchLevel {
         }
     }
 
-    /// Returns the raw `u8` value.
+    /// The level.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for SquelchLevel {
-    type Error = ValidationError;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<SquelchLevel> for u8 {
-    fn from(level: SquelchLevel) -> Self {
-        level.0
-    }
-}
+checked_integer_traits!(SquelchLevel, u8, as_raw, ValidationError);
 
 impl fmt::Display for SquelchLevel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -74,30 +73,21 @@ impl fmt::Display for SquelchLevel {
     }
 }
 
-// ---------------------------------------------------------------------------
-// AfGainLevel (0-200)
-// ---------------------------------------------------------------------------
-
-/// Audio frequency gain level (0-200).
-///
-/// Controls the volume output level. Used by the `AG` CAT command.
-/// The wire format is a bare 3-digit zero-padded decimal (`AG 015\r`).
-/// Firmware handler validation and hardware reads establish one shared
-/// read/write domain of 0 through 200.
+/// Volume, 0 (silent) to 200.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AfGainLevel(u8);
 
 impl AfGainLevel {
-    /// Muted audio (level 0).
+    /// Volume 0, silent.
     pub const ZERO: Self = Self(0);
-    /// Maximum valid AF gain level (inclusive).
+    /// Highest volume.
     pub const MAX: u8 = 200;
 
-    /// Creates a new `AfGainLevel` from a raw value.
+    /// Checks a volume.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] if `value > 200`.
+    /// [`ValidationError::SettingOutOfRange`] above 200.
     pub const fn new(value: u8) -> Result<Self, ValidationError> {
         if value > Self::MAX {
             Err(ValidationError::SettingOutOfRange {
@@ -110,55 +100,32 @@ impl AfGainLevel {
         }
     }
 
-    /// Returns the raw `u8` value.
+    /// The volume.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for AfGainLevel {
-    type Error = ValidationError;
+checked_integer_traits!(AfGainLevel, u8, as_raw, ValidationError);
+forward_formats!(AfGainLevel, as_raw: Display);
 
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<AfGainLevel> for u8 {
-    fn from(level: AfGainLevel) -> Self {
-        level.0
-    }
-}
-
-impl fmt::Display for AfGainLevel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// SMeterReading (0-5)
-// ---------------------------------------------------------------------------
-
-/// S-meter reading (0-5).
-///
-/// The radio returns 0-5 via the `SM` command, mapping to signal strengths
-/// S0, S1, S3, S5, S7, S9 respectively.
+/// Strength of a received signal, 0 to 5. The numbers stand for S0, S1, S3, S5,
+/// S7 and S9.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SMeterReading(u8);
 
 impl SMeterReading {
-    /// Zero reading (S0, no signal).
+    /// S0, no signal.
     pub const ZERO: Self = Self(0);
-    /// Number of valid S-meter reading values (0-5).
+    /// Number of values.
     pub const COUNT: u8 = 6;
 
-    /// Creates a new `SMeterReading` from a raw value.
+    /// Checks a number from the radio.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] if `value > 5`.
+    /// [`ValidationError::SettingOutOfRange`] above 5.
     pub const fn new(value: u8) -> Result<Self, ValidationError> {
         if value > 5 {
             Err(ValidationError::SettingOutOfRange {
@@ -171,13 +138,13 @@ impl SMeterReading {
         }
     }
 
-    /// Returns the raw `u8` value.
+    /// The number from the radio, 0 to 5.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 
-    /// Returns the approximate S-unit string.
+    /// The strength as text, `S0` to `S9`.
     #[must_use]
     pub const fn s_unit(&self) -> &'static str {
         match self.0 {
@@ -191,8 +158,7 @@ impl SMeterReading {
         }
     }
 
-    /// The numeric S-unit for this reading, matching [`Self::s_unit`]'s
-    /// nonlinear display table (raw 0-5 map to S0, S1, S3, S5, S7, S9).
+    /// The strength as a number: 0, 1, 3, 5, 7 or 9.
     #[must_use]
     pub const fn s_unit_value(&self) -> u8 {
         match self.0 {
@@ -201,25 +167,13 @@ impl SMeterReading {
             2 => 3,
             3 => 5,
             4 => 7,
-            // `new` bounds raw values to 0-5, so this arm is raw value 5.
+            // `new` allows nothing above 5.
             _ => 9,
         }
     }
 }
 
-impl TryFrom<u8> for SMeterReading {
-    type Error = ValidationError;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<SMeterReading> for u8 {
-    fn from(reading: SMeterReading) -> Self {
-        reading.0
-    }
-}
+checked_integer_traits!(SMeterReading, u8, as_raw, ValidationError);
 
 impl fmt::Display for SMeterReading {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -227,46 +181,26 @@ impl fmt::Display for SMeterReading {
     }
 }
 
-// ---------------------------------------------------------------------------
-// TuningMode
-// ---------------------------------------------------------------------------
-
-/// VFO/Memory/Call/Weather tuning mode.
-///
-/// Controls which channel selection mode the band is in.
-/// Used by the `VM` CAT command.
-///
-/// Per User Manual Chapter 5:
-///
-/// - **VFO mode** (`[VFO]`): manually tune to any frequency using the
-///   encoder dial, up/down keys, or direct frequency entry via keypad.
-///   The default step size varies by band and model (e.g., TH-D75A:
-///   5 kHz on 144 MHz, 20 kHz on 220 MHz, 25 kHz on 430 MHz).
-/// - **Memory mode** (`[MR]`): recall one of 1000 stored memory channels
-///   (0-999) plus 100 program scan memories and 1 priority channel.
-/// - **Call mode** (`[CALL]`): quick-access channel for emergency/group
-///   use. Default call channels: TH-D75A 146.520 FM (VHF), 446.000 FM
-///   (UHF); TH-D75E 145.500 FM (VHF), 433.500 FM (UHF).
-/// - **DR mode**: the D-STAR repeater list. On firmware 1.03.AZM a band
-///   reporting `VM 0,3` also reported `MD 0,7` (DR) and the listed repeater's
-///   frequency. The weather channels have no `VM` value of their own here.
+/// How a band chooses its frequency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TuningMode {
-    /// VFO mode: frequency entered directly (index 0).
+    /// VFO mode, `[VFO]`: any frequency of the range. Number 0.
     Vfo = 0,
-    /// Memory channel mode: recalls stored channels (index 1).
+    /// Memory mode, `[MR]`: a stored channel, that is a regular channel (0 to 999),
+    /// a limit of a program scan or the priority channel. Number 1.
     Memory = 1,
-    /// Call channel mode: quick-access channel (index 2).
+    /// Call channel, `[CALL]`. A new TH-D75A has 146.520 and 446.000 MHz, a TH-D75E
+    /// 145.500 and 433.500 MHz, all in FM. Number 2.
     Call = 2,
-    /// DR mode: the D-STAR repeater list (index 3).
+    /// DR mode: a repeater or hotspot of the D-STAR lists. Number 3.
     DStarRepeater = 3,
 }
 
 impl TuningMode {
-    /// Number of valid VFO/memory mode values (0-3).
+    /// Number of modes.
     pub const COUNT: u8 = 4;
 
-    /// Every tuning mode, in `VM` wire-value order.
+    /// All modes, in the order of their numbers.
     pub const ALL: [Self; Self::COUNT as usize] =
         [Self::Vfo, Self::Memory, Self::Call, Self::DStarRepeater];
 }
@@ -306,26 +240,19 @@ impl From<TuningMode> for u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// FilterMode
-// ---------------------------------------------------------------------------
-
-/// Receiver filter mode selection.
-///
-/// Selects which demodulator's filter width to read or set.
-/// Used by the `SH` CAT command.
+/// Modes that have a receive filter of their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FilterMode {
-    /// SSB (LSB/USB) filter (index 0).
+    /// LSB and USB (Menu 120). Number 0.
     Ssb = 0,
-    /// CW filter (index 1).
+    /// CW (Menu 121). Number 1.
     Cw = 1,
-    /// AM filter (index 2).
+    /// AM (Menu 122). Number 2.
     Am = 2,
 }
 
 impl FilterMode {
-    /// Number of valid filter mode values (0-2).
+    /// Number of modes.
     pub const COUNT: u8 = 3;
 }
 
@@ -362,47 +289,31 @@ impl From<FilterMode> for u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// BatteryLevel (0-5)
-// ---------------------------------------------------------------------------
-
-/// Battery runtime state (0-5).
+/// Charge of the battery (Menu 922).
 ///
-/// Reported by the `BL` CAT command. Read-only on the TH-D75.
-/// Menu No. 922 displays the battery level on the radio.
-///
-/// - 0 = Empty (Red)
-/// - 1 = 1/3 (Yellow)
-/// - 2 = 2/3 (Green)
-/// - 3 = Full (Green)
-/// - 4 = Charging (USB power connected)
-/// - 5 = Firmware runtime state 5 (meaning not yet qualified)
-///
-/// Per User Manual Chapter 28: the supplied KNB-75LA is 1820 mAh,
-/// 7.4 V Li-ion. Battery life at TX:RX:standby = 6:6:48 ratio with
-/// GPS off and battery saver on: H=6 hrs, M=8 hrs, L=12 hrs, EL=15 hrs.
-/// GPS on reduces battery life by approximately 10%.
-/// The optional KBP-9 case uses 6x AAA alkaline batteries (Low power
-/// only, approximately 3.5 hours).
+/// A full battery KNB-75LA (7.4 V, 1820 mAh) lasts about 6 hours at `High`, 8
+/// at `Medium`, 12 at `Low` and 15 at `ExtraLow`. This is for transmission,
+/// reception and standby in the ratio 6:6:48, GPS off and battery saver on; GPS
+/// takes about 10 % of the time. The case KBP-9 with six AAA cells lasts about
+/// 3.5 hours at `Low`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BatteryLevel {
-    /// Empty: red battery indicator (index 0).
+    /// Empty, red. Number 0.
     Empty = 0,
-    /// One-third: yellow battery indicator (index 1).
+    /// One third, yellow. Number 1.
     OneThird = 1,
-    /// Two-thirds: green battery indicator (index 2).
+    /// Two thirds, green. Number 2.
     TwoThirds = 2,
-    /// Full: green battery indicator (index 3).
+    /// Full, green. Number 3.
     Full = 3,
-    /// Charging: USB power connected (index 4).
+    /// Charging over USB. Number 4.
     Charging = 4,
-    /// Runtime state 5. The firmware can emit this value, but its user-facing
-    /// meaning has not yet been established.
+    /// Number 5. Its meaning is unknown.
     Unidentified5 = 5,
 }
 
 impl BatteryLevel {
-    /// Number of valid battery runtime values (0-5).
+    /// Number of values.
     pub const COUNT: u8 = 6;
 }
 
@@ -445,34 +356,24 @@ impl From<BatteryLevel> for u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// VoxGain (0-9)
-// ---------------------------------------------------------------------------
-
-/// VOX gain level (0-9).
+/// Sensitivity of VOX, 0 to 9 (Menu 151, default 4): 9 transmits even at a
+/// quiet voice, 0 practically never.
 ///
-/// Controls the microphone sensitivity threshold for VOX activation.
-/// Used by the `VG` CAT command. VOX must be enabled (`VX 1`) first.
-/// Menu No. 151. Default: 4.
-///
-/// Per User Manual Chapter 12: gain 9 transmits even on a quiet voice;
-/// gain 0 effectively disables VOX triggering. A headset must be used
-/// because the internal speaker and microphone are too close together
-/// for VOX to function reliably.
+/// VOX needs a headset: the speaker of the radio is too near to its microphone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VoxGain(u8);
 
 impl VoxGain {
-    /// Minimum VOX gain (level 0).
+    /// Sensitivity 0.
     pub const ZERO: Self = Self(0);
-    /// Maximum valid VOX gain value (inclusive).
+    /// Highest sensitivity.
     pub const MAX: u8 = 9;
 
-    /// Creates a new `VoxGain` from a raw value.
+    /// Checks a sensitivity.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] if `value > 9`.
+    /// [`ValidationError::SettingOutOfRange`] above 9.
     pub const fn new(value: u8) -> Result<Self, ValidationError> {
         if value > 9 {
             Err(ValidationError::SettingOutOfRange {
@@ -485,75 +386,49 @@ impl VoxGain {
         }
     }
 
-    /// Returns the raw `u8` value.
+    /// The sensitivity.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for VoxGain {
-    type Error = ValidationError;
+checked_integer_traits!(VoxGain, u8, as_raw, ValidationError);
+forward_formats!(VoxGain, as_raw: Display);
 
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<VoxGain> for u8 {
-    fn from(gain: VoxGain) -> Self {
-        gain.0
-    }
-}
-
-impl fmt::Display for VoxGain {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// VoxDelay (raw index 0-6)
-// ---------------------------------------------------------------------------
-
-/// VOX delay selection encoded as a raw index from 0 through 6.
+/// How long VOX goes on transmitting after the voice stops (Menu 152, default
+/// 500 ms).
 ///
-/// Controls how long the transmitter stays keyed after voice stops.
-/// Used by the `VD` CAT command. VOX must be enabled (`VX 1`) first.
-/// Menu No. 152. Default: 500 ms.
-///
-/// Per User Manual Chapter 12: available values are 250, 500, 750,
-/// 1000, 1500, 2000, and 3000 ms. If you press `[PTT]` while VOX is
-/// active, the delay time is not applied. If DCS is active, the radio
-/// transmits a Turn-Off Code after the delay expires.
+/// It does not apply while `[PTT]` is pressed. With DCS on, the radio then also
+/// sends the turn-off code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VoxDelay(u8);
 
 impl VoxDelay {
-    /// 250 ms (raw index 0).
+    /// 250 ms. Number 0.
     pub const MS_250: Self = Self(0);
-    /// 500 ms (raw index 1).
+    /// 500 ms. Number 1.
     pub const MS_500: Self = Self(1);
-    /// 750 ms (raw index 2).
+    /// 750 ms. Number 2.
     pub const MS_750: Self = Self(2);
-    /// 1000 ms (raw index 3).
+    /// 1000 ms. Number 3.
     pub const MS_1000: Self = Self(3);
-    /// 1500 ms (raw index 4).
+    /// 1500 ms. Number 4.
     pub const MS_1500: Self = Self(4);
-    /// 2000 ms (raw index 5).
+    /// 2000 ms. Number 5.
     pub const MS_2000: Self = Self(5);
-    /// 3000 ms (raw index 6).
+    /// 3000 ms. Number 6.
     pub const MS_3000: Self = Self(6);
-    /// Maximum valid raw VOX delay index (inclusive).
+    /// Highest number.
     pub const MAX: u8 = 6;
 
     const MILLISECONDS: [u16; 7] = [250, 500, 750, 1000, 1500, 2000, 3000];
 
-    /// Creates a new `VoxDelay` from a raw value.
+    /// The time for a number.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] if `value > 6`.
+    /// [`ValidationError::SettingOutOfRange`] above 6.
     pub const fn new(value: u8) -> Result<Self, ValidationError> {
         if value > Self::MAX {
             Err(ValidationError::SettingOutOfRange {
@@ -566,13 +441,13 @@ impl VoxDelay {
         }
     }
 
-    /// Returns the raw `u8` value.
+    /// The number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 
-    /// Returns the delay in milliseconds.
+    /// The time in ms.
     #[must_use]
     pub const fn as_milliseconds(self) -> u16 {
         let [
@@ -597,19 +472,7 @@ impl VoxDelay {
     }
 }
 
-impl TryFrom<u8> for VoxDelay {
-    type Error = ValidationError;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<VoxDelay> for u8 {
-    fn from(delay: VoxDelay) -> Self {
-        delay.0
-    }
-}
+checked_integer_traits!(VoxDelay, u8, as_raw, ValidationError);
 
 impl fmt::Display for VoxDelay {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -617,25 +480,17 @@ impl fmt::Display for VoxDelay {
     }
 }
 
-// ---------------------------------------------------------------------------
-// PacketDataRate
-// ---------------------------------------------------------------------------
-
-/// Packet-data rate used by the radio's APRS settings and KISS hardware
-/// command.
-///
-/// The CAT and stored APRS encodings both use `0` for 1200 bps and `1` for
-/// 9600 bps.
+/// Speed of packet data, for APRS and KISS (Menu 505, default 1200 bps).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PacketDataRate {
-    /// 1200 bps (index 0).
+    /// 1200 bps. Number 0.
     Bps1200 = 0,
-    /// 9600 bps (index 1).
+    /// 9600 bps. Number 1.
     Bps9600 = 1,
 }
 
 impl PacketDataRate {
-    /// Number of valid packet-data-rate values (0-1).
+    /// Number of speeds.
     pub const COUNT: u8 = 2;
 }
 
@@ -670,29 +525,24 @@ impl From<PacketDataRate> for u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// BeaconMode
-// ---------------------------------------------------------------------------
-
-/// APRS beacon transmission mode.
+/// When the radio sends its APRS position (Menu 510, default `Auto`).
 ///
-/// Controls how the radio sends APRS position beacons.
-/// Used by the `PT` CAT command and the stored `aprs.BeaconTxMethod` setting;
-/// those two representations intentionally share the same `0..=3` encoding.
+/// In all modes but `Manual` the radio sends it without a key press for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BeaconMode {
-    /// Manual beacon: transmit only when explicitly requested (wire value 0).
+    /// At a key press only. Number 0.
     Manual = 0,
-    /// PTT beacon: transmit position on each PTT keyup (wire value 1).
+    /// After each transmission with `[PTT]`. Number 1.
     Ptt = 1,
-    /// Auto beacon: transmit at the configured interval (wire value 2).
+    /// At the interval in Menu 511. Number 2.
     Auto = 2,
-    /// `SmartBeaconing`: adaptive interval based on speed/heading (wire value 3).
+    /// At an interval that depends on speed and direction (Menus 530 to 535).
+    /// Number 3.
     SmartBeaconing = 3,
 }
 
 impl BeaconMode {
-    /// Number of valid beacon mode values (0-3).
+    /// Number of modes.
     pub const COUNT: u8 = 4;
 }
 
@@ -731,27 +581,23 @@ impl From<BeaconMode> for u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// MyPositionSelection (0-5)
-// ---------------------------------------------------------------------------
-
-/// Selected APRS position source in CAT `MS` order.
+/// The position that the radio sends (Menu 401, default GPS): 0 for GPS, 1 to 5
+/// for a stored position.
 ///
-/// CAT uses 0 for GPS and 1 through 5 for saved positions. MCP stores the
-/// saved positions at indices 0 through 4 and GPS at index 5. Use
-/// [`Self::from_mcp_byte`] and [`Self::as_mcp_byte`] at the image boundary.
+/// The memory of the radio counts otherwise: 0 to 4 for a stored position and 5
+/// for GPS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MyPositionSelection(u8);
 
 impl MyPositionSelection {
-    /// Number of valid selection values (0-5).
+    /// Number of values.
     pub const COUNT: u8 = 6;
 
-    /// Creates a selection from a CAT `MS` value.
+    /// Checks a number of the command `MS`.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] if `value > 5`.
+    /// [`ValidationError::SettingOutOfRange`] above 5.
     pub const fn new(value: u8) -> Result<Self, ValidationError> {
         if value > 5 {
             Err(ValidationError::SettingOutOfRange {
@@ -764,11 +610,11 @@ impl MyPositionSelection {
         }
     }
 
-    /// Decode the `gps.MyPositionSelect` byte at MCP offset `0x11C0`.
+    /// Reads the stored number (`gps.MyPositionSelect` at `0x11C0`).
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] for a byte greater than 5.
+    /// [`ValidationError::SettingOutOfRange`] above 5.
     pub const fn from_mcp_byte(value: u8) -> Result<Self, ValidationError> {
         match value {
             0..=4 => Ok(Self(value + 1)),
@@ -781,7 +627,7 @@ impl MyPositionSelection {
         }
     }
 
-    /// Encode the position source for MCP storage.
+    /// The stored number.
     #[must_use]
     pub const fn as_mcp_byte(self) -> u8 {
         match self.0 {
@@ -790,61 +636,34 @@ impl MyPositionSelection {
         }
     }
 
-    /// Returns the CAT `MS` value.
+    /// The number of the command `MS`.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for MyPositionSelection {
-    type Error = ValidationError;
+checked_integer_traits!(MyPositionSelection, u8, as_raw, ValidationError);
+forward_formats!(MyPositionSelection, as_raw: Display);
 
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<MyPositionSelection> for u8 {
-    fn from(selection: MyPositionSelection) -> Self {
-        selection.0
-    }
-}
-
-impl fmt::Display for MyPositionSelection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// DstarSlot (1-6)
-// ---------------------------------------------------------------------------
-
-/// D-STAR memory slot index (1-6).
+/// Number of one of the six own callsigns for D-STAR, 1 to 6 (Menu 610): `DS`
+/// chooses the one that the radio transmits, `DC` reads and writes one.
 ///
-/// Identifies one of the 6 D-STAR callsign memory slots.
-/// Used by the `SD` and `CS` CAT commands.
+/// It prints as `MY1` to `MY6`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DstarSlot(u8);
 
 impl DstarSlot {
-    /// Minimum valid D-STAR slot index.
+    /// First callsign.
     pub const MIN: u8 = 1;
-    /// Maximum valid D-STAR slot index.
+    /// Last callsign.
     pub const MAX: u8 = 6;
-    /// Slot 1.
-    pub const SLOT_1: Self = Self(1);
-    /// Slot 2.
-    pub const SLOT_2: Self = Self(2);
-    /// Slot 3.
-    pub const SLOT_3: Self = Self(3);
 
-    /// Creates a new `DstarSlot` from a raw value.
+    /// Checks a number.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] if `value` is not 1-6.
+    /// [`ValidationError::SettingOutOfRange`] unless `value` is 1 to 6.
     pub const fn new(value: u8) -> Result<Self, ValidationError> {
         if value == 0 || value > 6 {
             Err(ValidationError::SettingOutOfRange {
@@ -857,48 +676,32 @@ impl DstarSlot {
         }
     }
 
-    /// Returns the raw `u8` value.
+    /// The number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for DstarSlot {
-    type Error = ValidationError;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<DstarSlot> for u8 {
-    fn from(slot: DstarSlot) -> Self {
-        slot.0
-    }
-}
+checked_integer_traits!(DstarSlot, u8, as_raw, ValidationError);
 
 impl fmt::Display for DstarSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Slot {}", self.0)
+        write!(f, "MY{}", self.0)
     }
 }
 
-// ---------------------------------------------------------------------------
-// AntennaInput (BS command)
-// ---------------------------------------------------------------------------
-
-/// MW/SW receive antenna selected by the `BS` CAT command.
+/// Antenna for medium and short wave (Menu 104, default the bar antenna).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AntennaInput {
-    /// External antenna connector (`BS 0`).
+    /// The antenna connector. Number 0.
     Connector,
-    /// Internal bar antenna (`BS 1`).
+    /// The bar antenna inside the radio. Number 1.
     InternalBar,
 }
 
 impl AntennaInput {
-    /// Return the exact `BS` wire value.
+    /// The number of the command `BS`.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         match self {
@@ -923,24 +726,18 @@ impl fmt::Display for AntennaInput {
     }
 }
 
-// ---------------------------------------------------------------------------
-// BandMode (DL command)
-// ---------------------------------------------------------------------------
-
-/// Front-panel band presentation selected by the `DL` CAT command.
-///
-/// The wire values name the resulting selection directly: `DL 0` is dual-band
-/// display and `DL 1` is single-band display.
+/// Whether the display shows both bands. `[F]`, `[A/B]` on the radio changes
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BandMode {
-    /// Both bands are displayed (`DL 0`).
+    /// Both bands. Number 0.
     Dual,
-    /// Only the active band is displayed (`DL 1`).
+    /// The operation band only. Number 1.
     Single,
 }
 
 impl BandMode {
-    /// Return the exact `DL` wire value.
+    /// The number of the command `DL`.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         match self {
@@ -981,38 +778,25 @@ impl fmt::Display for BandMode {
     }
 }
 
-// ---------------------------------------------------------------------------
-// UsbAudioOutput (IO command)
-// ---------------------------------------------------------------------------
-
-/// AF/IF/Detect output mode (Menu No. 102).
+/// Signal that the radio sends to a computer over USB (Menu 102, default
+/// `Audio`).
 ///
-/// Controls what signal is output via the USB connector to a PC.
-/// Used by the `IO` CAT command. Band B single-band mode must be
-/// active to select IF or Detect.
-///
-/// Per User Manual Chapter 12:
-///
-/// - When IF or Detect is selected, Band A is hidden and its audio
-///   output stops. Beeps and voice guidance are also suppressed.
-/// - Special PC software is required to process IF or Detect signals.
-/// - KISS mode prevents selecting IF or Detect.
-/// - DV mode prevents selecting Detect.
-/// - For IF 12 kHz output, the demodulation mode can be AM/LSB/USB/CW.
-///
-/// Source: User Manual Chapter 12 "AF/IF/DETECT OUTPUT MODE".
+/// IF and Detect are signals of Band B for the software on the computer. They
+/// need the display of Band B alone ([`BandMode::Single`]); Band A, the beeps
+/// and the voice guidance are then silent. KISS mode excludes both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UsbAudioOutput {
-    /// Received audio output (index 0).
+    /// The received audio. Number 0.
     Audio = 0,
-    /// Intermediate-frequency signal from Band B (index 1).
+    /// The intermediate frequency around 12 kHz, 15 kHz wide, in AM, LSB, USB and
+    /// CW. Number 1.
     IntermediateFrequency = 1,
-    /// Detect output: decoded signal of Band B to PC (index 2).
+    /// The signal of the detector. Not in DV. Number 2.
     Detect = 2,
 }
 
 impl UsbAudioOutput {
-    /// Number of valid detect output mode values (0-2).
+    /// Number of signals.
     pub const COUNT: u8 = 3;
 }
 
@@ -1049,27 +833,19 @@ impl From<UsbAudioOutput> for u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// DvGatewayMode
-// ---------------------------------------------------------------------------
-
-/// DV Gateway operating mode (Menu 650).
-///
-/// Controls whether the radio acts as a DV Gateway for D-STAR reflector
-/// access via USB or Bluetooth using third-party MMDVM applications.
-/// Used by the `GW` CAT command.
-///
-/// Menu 650 is described in User Manual section 16-13.
+/// Whether the radio is a terminal for D-STAR reflectors (Menu 650, default
+/// `Off`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DvGatewayMode {
-    /// DV Gateway off (index 0).
+    /// It is not. Number 0.
     Off = 0,
-    /// Reflector Terminal Mode enabled (index 1).
+    /// Reflector Terminal Mode: a program on a computer or phone connects the
+    /// radio, over USB or Bluetooth, with a reflector. Number 1.
     ReflectorTerminal = 1,
 }
 
 impl DvGatewayMode {
-    /// Number of firmware-defined DV gateway mode values (0-1).
+    /// Number of modes.
     pub const COUNT: u8 = 2;
 }
 
@@ -1104,41 +880,24 @@ impl From<DvGatewayMode> for u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// TncMode
-// ---------------------------------------------------------------------------
-
-/// TNC operating mode.
-///
-/// Controls the built-in TNC's protocol mode. Used by the `TN` CAT command.
-/// The second field of TN is the TNC data band (0=A, 1=B).
-///
-/// The official TH-D75 grammar establishes values 0 through 2 for ordinary
-/// CAT, APRS, and KISS. The codec also represents a transient MMDVM
-/// request. Acceptance of that request on `1.03.AZM` is unverified.
+/// What the TNC of the radio does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TncMode {
-    /// TNC off: no packet mode active, plain CAT operation (index 0).
-    ///
-    /// After `TN 0,0`, the radio shows no packet-mode indicator: neither
-    /// `APRS 12` nor `KISS 12`.
+    /// Nothing. Number 0.
     Off = 0,
-    /// APRS mode: packet operation run by the radio firmware (index 1).
-    /// The display shows "APRS 12" (or "APRS 96" at 9600 bps).
+    /// The radio itself receives and sends APRS. The display shows `APRS 12`, or
+    /// `APRS 96` at 9600 bps. Number 1.
     Aprs = 1,
-    /// KISS mode: PC-based packet via KISS protocol (index 2).
-    /// Enter with `TN 2,0` (Band A) or `TN 2,1` (Band B). Packet speed is
-    /// selected separately with `AS` or KISS Set Hardware.
-    /// See Operating Tips §2.7, User Manual Chapter 15.
-    /// The built-in TNC has 4 KB TX and RX buffers and supports only
-    /// KISS mode (no Command mode or Converse mode).
+    /// A program sends and receives packets with the KISS protocol, see
+    /// [`radio::kiss`](crate::radio::kiss). The display shows `KISS 12`. Number 2.
     Kiss = 2,
-    /// Transient MMDVM request or echo (index 3).
+    /// MMDVM protocol. Number 3. Whether firmware `1.03.AZM` accepts it is
+    /// unverified.
     Mmdvm = 3,
 }
 
 impl TncMode {
-    /// Number of valid TNC mode values (0-3).
+    /// Number of modes.
     pub const COUNT: u8 = 4;
 }
 
@@ -1177,17 +936,15 @@ impl From<TncMode> for u8 {
     }
 }
 
-/// TNC modes that leave the transport under ordinary CAT control.
+/// The TNC modes in which the radio still answers commands.
 ///
-/// KISS and MMDVM are deliberately absent because entering either binary
-/// protocol transfers transport ownership to a typed session. Use
-/// [`Radio::enter_kiss`](crate::radio::Radio::enter_kiss) or
-/// [`Radio::enter_mmdvm`](crate::radio::Radio::enter_mmdvm) for those modes.
+/// [`Radio::enter_kiss`](crate::Radio::enter_kiss) and
+/// [`Radio::enter_mmdvm`](crate::Radio::enter_mmdvm) enter the other two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TncControlMode {
-    /// Disable the radio's packet engine.
+    /// The TNC does nothing.
     Off,
-    /// Let the radio firmware operate APRS itself.
+    /// The radio itself receives and sends APRS.
     Aprs,
 }
 
@@ -1200,39 +957,27 @@ impl From<TncControlMode> for TncMode {
     }
 }
 
-/// Current TNC mode and data band returned by the `TN` command.
+/// Mode and band of the TNC: the answer to the command `TN`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TncState {
-    /// Current TNC operating mode.
+    /// What the TNC does.
     pub mode: TncMode,
-    /// Current TNC data band.
+    /// The band that it uses.
     pub data_band: crate::types::TncDataBand,
 }
 
-// ---------------------------------------------------------------------------
-// FilterWidthIndex (SH command)
-// ---------------------------------------------------------------------------
-
-/// Mode-qualified IF receive filter width index for the SH command.
+/// Width of a receive filter. The filters work on Band B.
 ///
-/// The receiver mode is retained with the numeric index because the valid
-/// domain and physical bandwidth both depend on it. An AM width therefore
-/// cannot be confused with an SSB/CW width after construction.
+/// | Number | SSB (Menu 120) | CW (Menu 121) | AM (Menu 122) |
+/// |--------|----------------|---------------|---------------|
+/// | 0 | 2.2 kHz | 0.3 kHz | 3.0 kHz |
+/// | 1 | 2.4 kHz, default | 0.5 kHz | 4.5 kHz |
+/// | 2 | 2.6 kHz | 1.0 kHz, default | 6.0 kHz, default |
+/// | 3 | 2.8 kHz | 1.5 kHz | 7.5 kHz |
+/// | 4 | 3.0 kHz | 2.0 kHz | |
 ///
-/// The valid range depends on the filter mode:
-/// - **SSB** (mode 0): 0-4 -> 2.2 / 2.4 / 2.6 / 2.8 / 3.0 kHz high-cut
-///   (Menu No. 120, default 2.4 kHz). Low cut is fixed at 200 Hz.
-/// - **CW** (mode 1): 0-4 -> 0.3 / 0.5 / 1.0 / 1.5 / 2.0 kHz bandwidth
-///   (Menu No. 121, default 1.0 kHz). The filter is centered on the
-///   pitch frequency (Menu No. 170).
-/// - **AM** (mode 2): 0-3 -> 3.0 / 4.5 / 6.0 / 7.5 kHz high-cut
-///   (Menu No. 122, default 6.0 kHz). Low cut is fixed at 200 Hz.
-///
-/// Per User Manual Chapter 12: these filters reduce interference and
-/// noise in SSB, CW, and AM modes to improve reception. Band B only.
-///
-/// Source: Kenwood TH-D75A/E Operating Tips §5.10 (May 2024).
-/// Hardware-verified: `SH mode,width\r` returns echo on success.
+/// For SSB and AM this is the upper limit; the lower limit is 200 Hz. The CW
+/// filter lies around the pitch in Menu 170.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FilterWidthIndex {
     mode: FilterMode,
@@ -1240,17 +985,16 @@ pub struct FilterWidthIndex {
 }
 
 impl FilterWidthIndex {
-    /// Maximum valid index for SSB and CW modes.
+    /// Highest number for SSB and CW.
     const MAX_SSB_CW: u8 = 4;
-    /// Maximum valid index for AM mode.
+    /// Highest number for AM.
     const MAX_AM: u8 = 3;
 
-    /// Creates a new `FilterWidthIndex`, validating against the given mode.
+    /// Checks a number for a mode.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] if `value` exceeds the
-    /// mode-specific maximum (4 for SSB/CW, 3 for AM).
+    /// [`ValidationError::SettingOutOfRange`] above 4, for AM above 3.
     pub const fn new(mode: FilterMode, index: u8) -> Result<Self, ValidationError> {
         let max = match mode {
             FilterMode::Ssb | FilterMode::Cw => Self::MAX_SSB_CW,
@@ -1270,51 +1014,37 @@ impl FilterWidthIndex {
         }
     }
 
-    /// Receiver mode whose width table this index belongs to.
+    /// The mode of the filter.
     #[must_use]
     pub const fn mode(self) -> FilterMode {
         self.mode
     }
 
-    /// Position in the selected mode's filter-width table.
+    /// The number in the table.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.index
     }
 }
 
-impl fmt::Display for FilterWidthIndex {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.index)
-    }
-}
+forward_formats!(FilterWidthIndex, as_raw: Display, Binary, Octal, LowerHex, UpperHex);
 
-// ---------------------------------------------------------------------------
-// GpsRadioMode (GM command)
-// ---------------------------------------------------------------------------
-
-/// GPS/Radio operating mode (GM command).
+/// Whether the radio is a transceiver or only a GPS receiver (Menu 403, default
+/// `Normal`).
 ///
-/// Controls whether the radio operates in normal transceiver mode or
-/// switches to GPS-receiver-only mode.
-///
-/// Hardware accepts only values 0 and 1.
-///
-/// # Warning
-///
-/// Setting this to `GpsReceiver` (1) via `GM 1\r` **reboots the radio**
-/// into GPS-only mode. The radio becomes unresponsive to CAT commands
-/// until manually power-cycled back to normal mode.
+/// The library only reads it. The command `GM 1` restarts the radio as a GPS
+/// receiver: it then answers no command until the user switches it off and on
+/// again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GpsRadioMode {
-    /// Normal transceiver mode (index 0).
+    /// A transceiver. Number 0.
     Normal = 0,
-    /// GPS receiver mode (index 1). **Reboots the radio.**
+    /// A GPS receiver. Number 1.
     GpsReceiver = 1,
 }
 
 impl GpsRadioMode {
-    /// Number of valid GPS radio mode values (0-1).
+    /// Number of modes.
     pub const COUNT: u8 = 2;
 }
 
@@ -1349,36 +1079,29 @@ impl fmt::Display for GpsRadioMode {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Memory-read parameters (MemoryReadTarget, MemoryReadOffset, ReadLen)
-// ---------------------------------------------------------------------------
-
-/// One past the highest offset expressible by the GM memory-read wire grammar.
-///
-/// The radio rejects a request unless `offset + length - 1` is strictly less
-/// than this value. It is the addressable window implied by the six
-/// hexadecimal offset digits of the request grammar.
+/// Size of the memory that a read can reach: the command has six hexadecimal
+/// digits for the offset. The last byte of a read must lie below it.
 pub const MEMORY_READ_WIRE_BOUND: u32 = 0x0100_0000;
 
-/// Qualified patched-firmware backend for the repurposed GM memory-read command.
+/// Memory that a patched firmware 1.03 reads with the command `GM`.
 ///
-/// The two V1.03 patches use the same wire grammar but add the transmitted
-/// offset to different CPU-visible bases. Selecting a target is therefore part
-/// of capability attestation, not an interpretation callers may change after a
-/// read.
+/// There are two patches with the same command. The installed patch determines
+/// which memory answers; the command does not name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemoryReadTarget {
-    /// `normal-gm-ddr-read`: offsets address DDR at `0xC0000000`.
+    /// Patch `normal-gm-ddr-read`: the DDR memory, from address `0xC0000000`.
     DdrV103,
-    /// `normal-gm-nor-read`: offsets address NOR at `0x60000000`.
+    /// Patch `normal-gm-nor-read`: the flash memory (NOR), from address
+    /// `0x60000000`.
     ///
-    /// Only the low 2 MiB were verified on hardware; reads beyond that window
-    /// are refused even though the patched handler's grammar accepts them.
+    /// The first 2 MiB were checked on a radio. The library refuses reads beyond
+    /// them.
     LowNorV103,
 }
 
 impl MemoryReadTarget {
-    /// One past the last offset this exact target is qualified to read.
+    /// First offset that the library does not read: `0x1000000` for DDR, `0x200000`
+    /// for NOR.
     #[must_use]
     pub const fn bound(self) -> u32 {
         match self {
@@ -1387,7 +1110,7 @@ impl MemoryReadTarget {
         }
     }
 
-    /// Short stable name for logs and errors.
+    /// Name for logs and errors.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -1397,28 +1120,22 @@ impl MemoryReadTarget {
     }
 }
 
-/// An offset into the radio's readable memory window.
+/// Offset of a memory read, 0 to `0xFFFFFF`, counted from the start of the
+/// [`MemoryReadTarget`].
 ///
-/// This is an offset, not an absolute address. The base is fixed in the radio
-/// and is never transmitted. [`MemoryReadTarget`] qualification determines
-/// which base the installed firmware uses.
-///
-/// Valid range is `0x000000..=0xFFFFFF`, the span expressible in the six
-/// hexadecimal digits of the request grammar.
-///
-/// Executable reads use the qualified [`crate::radio::memory_read::MemoryReader`], which
-/// validates complete spans against the installed implementation's bound.
+/// [`MemoryReader`](crate::radio::memory_read::MemoryReader) checks whether the
+/// whole read lies in that memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MemoryReadOffset(u32);
 
 impl MemoryReadOffset {
-    /// The lowest valid offset.
+    /// Offset 0.
     pub const ZERO: Self = Self(0);
-    /// The highest valid offset.
+    /// Highest offset.
     pub const MAX: u32 = 0x00FF_FFFF;
 
-    /// Constructs a compile-time offset whose bound has been verified by the
-    /// defining module.
+    /// An offset known at compile time. The caller ensures that it is at most
+    /// `0xFFFFFF`.
     pub(crate) const fn new_const(value: u32) -> Self {
         debug_assert!(
             value <= 0x00FF_FFFF,
@@ -1427,12 +1144,11 @@ impl MemoryReadOffset {
         Self(value)
     }
 
-    /// Creates a new `MemoryReadOffset` from a raw value.
+    /// Checks an offset.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::MemoryParamOutOfRange`] if
-    /// `value > 0xFFFFFF`.
+    /// [`ValidationError::MemoryParamOutOfRange`] above `0xFFFFFF`.
     pub const fn new(value: u32) -> Result<Self, ValidationError> {
         if value > Self::MAX {
             Err(ValidationError::MemoryParamOutOfRange {
@@ -1445,12 +1161,14 @@ impl MemoryReadOffset {
         }
     }
 
-    /// Returns the raw offset.
+    /// The offset.
     #[must_use]
     pub const fn as_raw(self) -> u32 {
         self.0
     }
 }
+
+checked_integer_traits!(MemoryReadOffset, u32, as_raw, ValidationError);
 
 impl fmt::Display for MemoryReadOffset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1458,27 +1176,19 @@ impl fmt::Display for MemoryReadOffset {
     }
 }
 
-/// The number of bytes to read in one memory-read request.
-///
-/// Valid range is `1..=256`. The radio encodes 256 as the wire value `0x00`,
-/// which is why [`ReadLen::as_wire`] is separate from [`ReadLen::as_bytes`].
-///
-/// The wire byte is what gets stored, so the logical count is produced by
-/// widening rather than narrowing. That keeps the single unavoidable narrowing
-/// in [`ReadLen::new`], where masking makes it provably lossless.
+/// Number of bytes of a memory read, 1 to 256. The command sends 256 as `00`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ReadLen(u8);
 
 impl ReadLen {
-    /// The largest read a single request can return.
+    /// Most bytes of a read.
     pub const MAX: u16 = 256;
 
-    /// Creates a new `ReadLen` from a raw byte count.
+    /// Checks a number of bytes.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::MemoryParamOutOfRange`] if `value` is 0 or
-    /// greater than 256.
+    /// [`ValidationError::MemoryParamOutOfRange`] for 0 and above 256.
     pub const fn new(value: u16) -> Result<Self, ValidationError> {
         if value == 0 || value > 256 {
             return Err(ValidationError::MemoryParamOutOfRange {
@@ -1487,25 +1197,17 @@ impl ReadLen {
                 detail: "must be 1-256",
             });
         }
-        // `value` is 1..=256 here. Masking to 8 bits maps 1..=255 to
-        // themselves and maps 256 to 0, which is exactly the radio's wire
-        // encoding, so this narrowing is total and lossless by construction.
-        // Clippy proves this too: an `expect(cast_possible_truncation)` here
-        // is reported as an unfulfilled expectation, so no suppression is used.
+        // The mask turns 256 into 0, which is what the command sends.
         Ok(Self((value & 0xFF) as u8))
     }
 
-    /// Returns the byte count, with the wire value `0x00` widened back to 256.
-    ///
-    /// Not a `const fn`: `u16::from` is not const, and using `as` here would
-    /// trip `clippy::cast_lossless` for no benefit, since no caller needs this
-    /// in a const context.
+    /// The number of bytes, 1 to 256.
     #[must_use]
     pub fn as_bytes(self) -> u16 {
         if self.0 == 0 { 256 } else { u16::from(self.0) }
     }
 
-    /// Returns the wire encoding, in which 256 is `0x00`.
+    /// The number as the command sends it: 0 for 256.
     #[must_use]
     pub const fn as_wire(self) -> u8 {
         self.0
@@ -1518,46 +1220,7 @@ impl fmt::Display for ReadLen {
     }
 }
 
-impl TryFrom<u32> for MemoryReadOffset {
-    type Error = ValidationError;
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<MemoryReadOffset> for u32 {
-    fn from(value: MemoryReadOffset) -> Self {
-        value.as_raw()
-    }
-}
-
-impl TryFrom<u16> for ReadLen {
-    type Error = ValidationError;
-    fn try_from(bytes: u16) -> Result<Self, Self::Error> {
-        Self::new(bytes)
-    }
-}
-
-impl From<ReadLen> for u16 {
-    fn from(value: ReadLen) -> Self {
-        value.as_bytes()
-    }
-}
-
-integer_radix_formats!(SquelchLevel, as_raw);
-integer_radix_formats!(AfGainLevel, as_raw);
-integer_radix_formats!(SMeterReading, as_raw);
-integer_radix_formats!(VoxGain, as_raw);
-integer_radix_formats!(VoxDelay, as_raw);
-integer_radix_formats!(MyPositionSelection, as_raw);
-integer_radix_formats!(DstarSlot, as_raw);
-integer_radix_formats!(FilterWidthIndex, as_raw);
-integer_radix_formats!(MemoryReadOffset, as_raw);
-integer_radix_formats!(ReadLen, as_bytes);
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+checked_integer_traits!(ReadLen, u16, as_bytes, ValidationError);
 
 #[cfg(test)]
 mod memread_param_tests {
@@ -1617,7 +1280,7 @@ mod memread_param_tests {
     fn read_len_wire_encoding() -> TestResult {
         assert_eq!(ReadLen::new(1)?.as_wire(), 1);
         assert_eq!(ReadLen::new(255)?.as_wire(), 255);
-        // 256 is encoded on the wire as 0x00.
+        // 256 is sent as 0.
         assert_eq!(ReadLen::new(256)?.as_wire(), 0);
         assert_eq!(ReadLen::new(256)?.as_bytes(), 256);
         assert_eq!(ReadLen::MAX, 256);

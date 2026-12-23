@@ -1,48 +1,27 @@
-//! MMDVM session management for the TH-D75.
+//! Uses the radio as a D-STAR modem that speaks the protocol of MMDVM.
 //!
-//! When the radio enters MMDVM mode, the serial port switches
-//! from ASCII CAT commands to binary MMDVM framing. CAT commands cannot be
-//! used until MMDVM mode is exited. The [`MmdvmSession`] type enforces this
-//! at the type level: creating one consumes the [`Radio`], and exiting
-//! returns it.
+//! For D-STAR use [`DstarGateway`](crate::dstar_gateway::DstarGateway), which
+//! works with headers and voice frames. A [`MmdvmSession`] is the layer below
+//! it: the connection carries MMDVM frames and no CAT commands, until the
+//! session ends.
 //!
-//! # Design notes
-//!
-//! The session holds an [`::mmdvm::AsyncModem`] that owns the transport via a
-//! [`StreamAdapter`]. All MMDVM framing, periodic status polling,
-//! TX-queue slot gating, and RX frame dispatch happen inside the
-//! `AsyncModem`'s spawned task; the session itself is just a thin
-//! lifecycle wrapper that also caches the [`Radio`]'s CAT-mode state for
-//! restoration on exit.
-//!
-//! Higher-level D-STAR operation (slow-data decode, last-heard list,
-//! URCALL parsing, echo recording, etc.) lives in
-//! [`crate::dstar_gateway::DstarGateway`], which owns an [`MmdvmSession`] and
-//! delegates raw frame I/O to it.
-//!
-//! # Example
+//! | The radio got into this mode by | Start of the session | End of the session |
+//! | --- | --- | --- |
+//! | Menu 650 (`Reflector TERM Mode`) | [`Radio::into_mmdvm_session`] | [`shutdown`](MmdvmSession::shutdown); the radio stays in the mode |
+//! | the CAT command `TN 3` | [`Radio::enter_mmdvm`] | [`exit`](MmdvmSession::exit); the radio returns to CAT |
 //!
 //! ```rust,no_run
-//! # use kenwood_thd75::radio::Radio;
-//! # use kenwood_thd75::transport::SerialTransport;
-//! # use kenwood_thd75::LinkDiagnosis;
-//! # async fn example() -> Result<(), kenwood_thd75::error::Error> {
-//! let transport = SerialTransport::open("/dev/cu.usbmodem1234")?;
-//! let mut radio = Radio::new(transport);
+//! use kenwood_thd75::{Error, LinkDiagnosis, Radio, SerialTransport};
 //!
-//! // This port is already in Terminal mode and silent on CAT.
-//! if radio.probe_silent_link().await != LinkDiagnosis::MmdvmMode {
-//!     return Err(kenwood_thd75::Error::BinaryModeNotProven);
+//! /// For a radio that is already in Reflector Terminal mode.
+//! async fn look(mut radio: Radio<SerialTransport>) -> Result<(), Error> {
+//!     if radio.probe_silent_link().await != LinkDiagnosis::MmdvmMode {
+//!         return Err(Error::BinaryModeNotProven);
+//!     }
+//!     let session = radio.into_mmdvm_session().map_err(|failure| failure.1)?;
+//!     println!("{:?}", session.modem());
+//!     session.shutdown().await?.into_radio().disconnect().await
 //! }
-//! let session = radio.into_mmdvm_session().map_err(|failure| failure.1)?;
-//!
-//! // Inspect session.modem() while the runtime remains paired with this radio.
-//!
-//! // Stop the modem while keeping the radio in Terminal mode.
-//! let radio = session.shutdown().await?.into_radio();
-//! radio.disconnect().await?;
-//! # Ok(())
-//! # }
 //! ```
 
 use std::marker::PhantomData;
@@ -57,11 +36,10 @@ use kenwood_transport::{StreamAdapter, Transport, TransportError};
 
 use super::{BinaryProtocolProof, DesyncedRadio, Radio, cat_restore_state::CatRestoreState};
 
-/// Wait time after the matching `TN 0,x` exit command before rebuilding the
-/// `Radio`, allowing the transient TNC mode switch to settle.
+/// Time that the radio gets to return to CAT after `TN 0`.
 const EXIT_SWITCH_DELAY: Duration = Duration::from_millis(100);
 
-/// A reclaimed radio and the modem task's completed shutdown observations.
+/// The radio after a session, and what was left in the modem.
 #[derive(Debug)]
 #[must_use = "inspect queued-frame loss before reclaiming the radio"]
 pub struct MmdvmShutdown<R> {
@@ -70,53 +48,48 @@ pub struct MmdvmShutdown<R> {
 }
 
 impl<R> MmdvmShutdown<R> {
-    /// Authoritative queued-frame loss and retained unread modem events.
+    /// Returns how many frames were not sent, and the events that nobody has read.
     #[must_use]
     pub const fn summary(&self) -> &ShutdownSummary {
         &self.summary
     }
 
-    /// Reclaim the radio, discarding this report's shutdown observations.
+    /// Returns the radio only.
     #[must_use]
     pub fn into_radio(self) -> R {
         self.radio
     }
 
-    /// Transfer the radio and owned shutdown observations without copying.
+    /// Returns both.
     #[must_use]
     pub fn into_parts(self) -> (R, ShutdownSummary) {
         (self.radio, self.summary)
     }
 }
 
-/// Gateway entered from ordinary CAT with the transient `TN 3,x` command.
+/// Marks a radio that the CAT command `TN 3` has made a modem.
+///
+/// [`Radio::enter_mmdvm`] sends it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransientMmdvm;
 
-/// Gateway attached to persistent DV Gateway / Reflector Terminal Mode.
+/// Marks a radio that Menu 650 has made a modem.
+///
+/// The radio stays in this mode after a session, until Menu 650 is `Off`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PersistentMmdvm;
 
-/// An MMDVM session that owns the radio transport via an
-/// [`::mmdvm::AsyncModem`].
+/// A radio that speaks MMDVM.
 ///
-/// While this session is active, the transport speaks the MMDVM binary
-/// framing protocol and all I/O is funneled through the spawned
-/// modem-loop task. Its lifecycle marker distinguishes a transient `TN`
-/// session, whose [`MmdvmSession::exit`] returns to CAT, from persistent
-/// Reflector Terminal Mode, whose
-/// [`MmdvmSession::<T, PersistentMmdvm>::shutdown`] preserves binary mode.
-///
-/// The session is consumed on entry (via [`Radio::enter_mmdvm`]) and
-/// returned on exit.
+/// A task of the [`AsyncModem`] reads and writes the connection. `Lifecycle`
+/// says how the radio got into this mode, and so how the session ends:
+/// [`TransientMmdvm`] or [`PersistentMmdvm`].
 pub struct MmdvmSession<T: Transport + Unpin + 'static, Lifecycle = TransientMmdvm> {
-    /// Async MMDVM modem driving the transport.
     modem: AsyncModem<StreamAdapter<T>>,
-    /// Radio state cached for restoration on exit.
+    /// What the [`Radio`] knew before, for the way back.
     cat_restore: CatRestoreState,
-    /// TNC data band retained for a transient `TN 0,x` exit.
+    /// The band of `TN 3`, for the command that ends it.
     data_band: Option<TncDataBand>,
-    /// Compile-time record of how this MMDVM session was entered.
     lifecycle: PhantomData<fn() -> Lifecycle>,
 }
 
@@ -127,20 +100,26 @@ impl<T: Transport + Unpin + 'static, Lifecycle> std::fmt::Debug for MmdvmSession
 }
 
 impl<T: Transport + Unpin + 'static> Radio<T> {
-    /// Wrap this [`Radio`] as an [`MmdvmSession`] without sending any commands.
+    /// Makes a session of a radio that is in Reflector Terminal mode.
     ///
-    /// Use this when the radio is already in MMDVM mode (e.g. after
-    /// enabling DV Gateway / Reflector Terminal Mode via MCP write to
-    /// offset `0x1CA0`). The transport must already have a successful MMDVM
-    /// link diagnosis or a correlated owned MMDVM transition recorded on it.
+    /// The library must have seen a reply of the modem on this connection. This is
+    /// so after
+    /// [`enter_reflector_terminal_mode`](Self::enter_reflector_terminal_mode), and
+    /// after [`probe_silent_link`](Self::probe_silent_link) has returned
+    /// [`LinkDiagnosis::MmdvmMode`](crate::LinkDiagnosis::MmdvmMode).
     ///
     /// # Errors
     ///
-    /// Returns the original radio and error in a boxed pair:
-    /// [`Error::BinaryModeNotProven`] if the link is still ordinary CAT,
-    /// [`Error::MemoryReadStreamPoisoned`] if an incomplete GM exchange requires
-    /// a reconnect, or [`Error::McpInterrupted`] if an MCP session is not fully
-    /// recovered.
+    /// Returns the radio with
+    ///
+    /// - [`Error::BinaryModeNotProven`] if there was no such reply.
+    /// - [`Error::McpInterrupted`] or [`Error::MemoryReadStreamPoisoned`] if a
+    ///   programming session or a memory read was not completed. Use
+    ///   [`recover_cat`](Self::recover_cat).
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime.
     pub fn into_mmdvm_session(
         self,
     ) -> Result<MmdvmSession<T, PersistentMmdvm>, Box<(Self, Error)>> {
@@ -169,19 +148,18 @@ impl<T: Transport + Unpin + 'static> Radio<T> {
         }
     }
 
-    /// Enter MMDVM mode, consuming this [`Radio`] and returning an [`MmdvmSession`].
+    /// Switches the TNC to MMDVM mode on a band (`TN 3`).
     ///
-    /// Sends the experimental `TN 3,x` CAT command for the specified TNC
-    /// data band and requires an exact echo. Acceptance on `1.03.AZM` is
-    /// unverified. For an active Terminal connection use
-    /// [`Radio::into_mmdvm_session`] instead. A successful transient
-    /// session uses [`MmdvmSession::exit`] to return to CAT mode.
+    /// No radio is known to accept this command. For Reflector Terminal mode use
+    /// [`into_mmdvm_session`](Self::into_mmdvm_session).
     ///
     /// # Errors
     ///
-    /// On failure, returns the [`Radio`] and error in a boxed pair. If the transition
-    /// write may have reached the radio, that handle rejects ordinary CAT until
-    /// [`Radio::restore_cat_after_mode_exit`] proves the framing boundary.
+    /// Returns the radio with one of the [errors of a CAT
+    /// command](Self#errors-of-a-cat-command). If the radio refused the command,
+    /// CAT goes on as before. After any other error call
+    /// [`recover_cat`](Self::recover_cat). It does not end MMDVM mode, if the radio
+    /// is in it by then.
     pub async fn enter_mmdvm(
         mut self,
         data_band: TncDataBand,
@@ -210,8 +188,6 @@ impl<T: Transport + Unpin + 'static> Radio<T> {
                 mode: TncMode::Mmdvm,
                 data_band: response_data_band,
             } if response_data_band == data_band => {
-                // The exact TN echo is the CAT-side proof that the transport
-                // may now be consumed by the typed binary session.
                 self.cat_state = super::CatState::BinaryProven(BinaryProtocolProof::Mmdvm {
                     data_band: Some(data_band),
                 });
@@ -240,21 +216,17 @@ impl<T: Transport + Unpin + 'static> Radio<T> {
 }
 
 impl<T: Transport + Unpin + 'static, Lifecycle> MmdvmSession<T, Lifecycle> {
-    /// Inspect the underlying [`::mmdvm::AsyncModem`].
+    /// Returns the modem, to look at it.
     ///
-    /// The shared borrow keeps the runtime paired with the saved CAT state.
-    /// D-STAR operations belong to [`crate::dstar_gateway::DstarGateway`].
+    /// Only [`DstarGateway`](crate::dstar_gateway::DstarGateway) sends and receives
+    /// with it.
     #[must_use]
     pub const fn modem(&self) -> &AsyncModem<StreamAdapter<T>> {
         &self.modem
     }
 
-    /// Consume the session and return its [`::mmdvm::AsyncModem`].
-    ///
-    /// Used by [`crate::dstar_gateway::DstarGateway`] to keep long-lived ownership
-    /// of the modem while tracking D-STAR-specific state separately.
-    /// Returns the associated Radio restore state alongside the modem
-    /// so the caller can rebuild the [`Radio`] after shutdown.
+    /// Splits the session into the modem and what the way back to a [`Radio`]
+    /// needs.
     pub(crate) fn into_parts(self) -> (AsyncModem<StreamAdapter<T>>, MmdvmRadioRestore<T>) {
         (
             self.modem,
@@ -268,23 +240,18 @@ impl<T: Transport + Unpin + 'static, Lifecycle> MmdvmSession<T, Lifecycle> {
 }
 
 impl<T: Transport + Unpin + 'static> MmdvmSession<T> {
-    /// Exit MMDVM mode and return the [`Radio`].
+    /// Ends MMDVM mode and returns the radio.
     ///
-    /// Shuts down the [`::mmdvm::AsyncModem`], recovering the transport,
-    /// sends `TN 0,x` on the raw transport, retaining the entry data band, to
-    /// turn the radio's transient TNC
-    /// mode off, then rebuilds the radio from saved state. Binary
-    /// residue may remain, so the radio comes back wrapped in
-    /// [`DesyncedRadio`]: call [`DesyncedRadio::restore`] before ordinary
-    /// CAT commands. Unlike the KISS exit, a failure here cannot return
-    /// the session: the modem shutdown has already consumed it.
+    /// This ends the task of the modem and switches the TNC off (`TN 0`). Then call
+    /// [`DesyncedRadio::restore`], because bytes of the modem can still arrive.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::MmdvmShutdown`] with the shutdown summary and typed
-    /// modem-loop failure, or [`Error::MmdvmRecovery`] with the completed
-    /// summary and transport, timeout, or pump-recovery failure. The matching
-    /// `TN 0,x` write is bounded by the saved CAT timeout.
+    /// The connection is lost after an error; open a new one.
+    ///
+    /// - [`Error::MmdvmShutdown`] if the task of the modem has failed.
+    /// - [`Error::MmdvmRecovery`] if the connection failed, or if `TN 0` could not
+    ///   be written within 10 seconds.
     pub async fn exit(self) -> Result<MmdvmShutdown<DesyncedRadio<T>>, Error> {
         tracing::info!("exiting MMDVM mode");
 
@@ -294,29 +261,24 @@ impl<T: Transport + Unpin + 'static> MmdvmSession<T> {
 }
 
 impl<T: Transport + Unpin + 'static> MmdvmSession<T, PersistentMmdvm> {
-    /// Stop this host session while preserving persistent MMDVM mode.
+    /// Ends the session and returns the radio, which stays in Reflector Terminal
+    /// mode.
     ///
-    /// The modem and transport pumps are shut down cleanly, but no transient
-    /// `TN 0,x` exit is sent. The returned radio remains proved to speak MMDVM
-    /// and can start another persistent session on the same link.
+    /// You can start another session with it.
     ///
     /// # Errors
     ///
-    /// Returns an error if the modem loop or transport pump cannot be
-    /// reclaimed without invalidating the persistent binary-link proof.
+    /// The connection is lost after an error; open a new one.
+    ///
+    /// - [`Error::MmdvmShutdown`] if the task of the modem has failed.
+    /// - [`Error::MmdvmRecovery`] if the connection failed.
     pub async fn shutdown(self) -> Result<MmdvmShutdown<Radio<T>>, Error> {
         let (modem, restore) = self.into_parts();
         restore.shutdown_and_rebuild_binary(modem).await
     }
 }
 
-/// Radio restore state carried alongside the [`::mmdvm::AsyncModem`] during
-/// MMDVM operation. Keeps the `Radio`'s CAT-mode codec, notifications,
-/// timeouts, and VFO/memory cache alive so they can be restored on exit.
-///
-/// This type is crate-internal; it only escapes [`MmdvmSession::into_parts`]
-/// so [`crate::dstar_gateway::DstarGateway`] can reconstruct the `Radio` after
-/// `AsyncModem::shutdown`.
+/// What the way back from a modem to a [`Radio`] needs.
 pub(crate) struct MmdvmRadioRestore<T: Transport + Unpin + 'static> {
     cat_restore: CatRestoreState,
     data_band: Option<TncDataBand>,
@@ -330,15 +292,10 @@ impl<T: Transport + Unpin + 'static> std::fmt::Debug for MmdvmRadioRestore<T> {
 }
 
 impl<T: Transport + Unpin + 'static> MmdvmRadioRestore<T> {
-    /// Shut down the MMDVM consumer and rebuild ownership of the same binary
-    /// link without sending a mode-exit command.
+    /// Ends the modem and returns the radio, which stays in MMDVM mode.
     ///
-    /// Used when persistent Reflector Terminal Mode remains active but a
-    /// higher-level gateway initialization fails. Binary proof is retained
-    /// only when both the modem loop and transport pump shut down cleanly. A
-    /// pump failure may return a transport internally, but reopening it would
-    /// establish a new link whose protocol has not been proved, so that handle
-    /// is deliberately dropped instead of being mislabeled binary-safe.
+    /// After a failure the connection is dropped. It could be opened again, but
+    /// then nothing would show that the radio on it still speaks MMDVM.
     pub(crate) async fn shutdown_and_rebuild_binary(
         self,
         modem: AsyncModem<StreamAdapter<T>>,
@@ -365,11 +322,7 @@ impl<T: Transport + Unpin + 'static> MmdvmRadioRestore<T> {
         Ok(self.cat_restore.rebuild_binary_proven(inner))
     }
 
-    /// Shut down the modem, send `TN 0,x` for the entry band, and rebuild the
-    /// [`Radio`].
-    ///
-    /// The returned radio remains deliberately desynchronized until
-    /// [`Radio::restore_cat_after_mode_exit`] succeeds.
+    /// Ends the modem, sends `TN 0`, and returns the radio.
     pub(crate) async fn exit_and_rebuild(
         self,
         modem: AsyncModem<StreamAdapter<T>>,
@@ -411,14 +364,11 @@ impl<T: Transport + Unpin + 'static> MmdvmRadioRestore<T> {
             return Err(Error::BinaryModeNotProven);
         };
 
-        // Send TN 0,x on the raw transport to turn the transient TNC mode
-        // off. The adapter is dropped; we speak ASCII CAT on T directly now.
         let exit = format!("TN 0,{}\r", u8::from(data_band));
         tokio::time::timeout(Duration::from_secs(10), inner.write(exit.as_bytes()))
             .await
             .map_err(|_| Error::Timeout(Duration::from_secs(10)))??;
 
-        // Small delay to let the TNC switch back to CAT mode.
         tokio::time::sleep(EXIT_SWITCH_DELAY).await;
 
         Ok(DesyncedRadio::new(
@@ -435,7 +385,7 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-    /// Helper: create a Radio with a mock that expects the TN 3,x command.
+    /// Makes a radio that accepts `TN 3` for this band.
     fn mock_radio_for_mmdvm(data_band: TncDataBand) -> Radio<MockTransport> {
         let tn_cmd = format!("TN 3,{}\r", u8::from(data_band));
         let tn_resp = format!("TN 3,{}\r", u8::from(data_band));
@@ -447,8 +397,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn enter_mmdvm_sends_tn_command() -> TestResult {
-        // Match clients such as thd75-tui, which own the radio in a spawned
-        // task on a multi-thread runtime.
+        // A program such as `thd75-tui` holds the radio in a task of its own.
         tokio::spawn(async {
             let radio = mock_radio_for_mmdvm(TncDataBand::A);
             let session = radio
@@ -498,11 +447,16 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(feature = "aprs")]
     async fn kiss_proof_cannot_be_consumed_as_mmdvm() -> TestResult {
+        let kiss = crate::radio::CatState::BinaryProven(BinaryProtocolProof::Kiss {
+            data_band: TncDataBand::A,
+            tnc_before: crate::types::TncState {
+                mode: TncMode::Off,
+                data_band: TncDataBand::A,
+            },
+        });
         let mut radio = Radio::new(MockTransport::new());
-        radio.cat_state =
-            crate::radio::CatState::BinaryProven(BinaryProtocolProof::Kiss(TncDataBand::A));
+        radio.cat_state = kiss;
 
         let Err(failure) = radio.into_mmdvm_session() else {
             return Err("KISS proof unexpectedly authorized an MMDVM session".into());
@@ -510,10 +464,7 @@ mod tests {
         let (radio, error) = *failure;
 
         assert!(matches!(error, Error::BinaryModeNotProven));
-        assert_eq!(
-            radio.cat_state,
-            crate::radio::CatState::BinaryProven(BinaryProtocolProof::Kiss(TncDataBand::A))
-        );
+        assert_eq!(radio.cat_state, kiss);
         radio.transport.assert_complete();
         Ok(())
     }

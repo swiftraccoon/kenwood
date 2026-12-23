@@ -1,61 +1,58 @@
-//! Hardware-verification probe: assign front-panel PF1 to "Screen Capture".
+//! Gives the PF1 key on the front of the radio the function "Screen Capture".
 //!
-//! Writes the Screen Capture function byte to the front-panel PF1
-//! assignment slot in MCP memory, then leaves the radio for a manual
-//! key-press test.
-//!
-//! Offsets and value were established by differential MCP dump:
-//!   - PF-key assignment block: MCP 0x107A..=0x107E (front PF1/2, mic PF1/2/3)
-//!   - "Screen Capture" function byte: 0x1F
-//!
-//! This is an *off-menu* assignment: the radio's Menu 940 never offers
-//! Screen Capture for a front-panel key. The probe exists to test whether
-//! the firmware dispatch honours it regardless.
-//!
-//! Usage:
 //! ```text
-//! cargo run -p kenwood-thd75 --example pf_screen_capture -- /dev/cu.usbmodemXXXX
+//! cargo run -p kenwood-thd75 --example pf_screen_capture -- [PORT]
 //! ```
 //!
-//! Programming mode resets the USB connection on exit. After it runs:
-//!   1. Press the front-panel [PF1] key.
-//!   2. Look in /KENWOOD/TH-D75/CAPTURE/ on the microSD card for a new .bmp.
-//!   3. Restore PF1 via Menu 940.
+//! Menu 940 does not offer this function for a key on the front, so the program
+//! writes it into the memory. The radio shows `PROG MCP` and then restarts its
+//! USB connection. Without PORT the program uses the one TH-D75 that is
+//! connected over USB.
+//!
+//! To test the key, press it and look for a new `.bmp` file in
+//! `/KENWOOD/TH-D75/CAPTURE/` on the microSD card. Menu 940 sets the key back.
 
-// Deps visible to every kenwood-thd75 example target but unused here.
-// Acknowledged so `unused_crate_dependencies` stays silent without
-// weakening the lint.
-use aprs as _;
-use aprs_is as _;
+// `unused_crate_dependencies` wants a use of every dependency.
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
 use tokio_serial as _;
 use tracing as _;
 
-use kenwood_thd75::transport::SerialTransport;
+use kenwood_thd75::transport::{SerialEndpoint, SerialTransport};
+use kenwood_thd75::types::PcOutputInterface;
 use kenwood_thd75::{Radio, WritableMcpPage};
 
-/// MCP page holding the PF-key assignment block (0x107A is in page 0x10).
+/// Page of the PF keys: PF1 and PF2 on the front, then PF1 to PF3 of the
+/// microphone, one byte each from `0x107A` on.
 const PF_KEY_PAGE: u16 = 0x10;
-/// Front-panel PF1 assignment, as an offset within page 0x10 (0x107A & 0xFF).
+/// Place of the front PF1 key in the page.
 const FRONT_PF1: usize = 0x7A;
-/// Screen Capture function byte (hardware-verified).
+/// Number of the function "Screen Capture".
 const SCREEN_CAPTURE: u8 = 0x1F;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let port = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "/dev/cu.usbmodem1234".to_owned());
+    let port = match std::env::args().nth(1) {
+        Some(port) => port,
+        None => SerialEndpoint::unique(SerialTransport::discover_usb()?, PcOutputInterface::Usb)?
+            .ok_or("No TH-D75 USB port found. Connect the radio or specify a port.")?
+            .path()
+            .to_owned(),
+    };
 
     println!("Connecting to {port} ...");
     let transport = SerialTransport::open(&port)?;
@@ -72,7 +69,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .await?;
 
-    println!("front PF1: 0x{previous:02X} -> 0x{SCREEN_CAPTURE:02X}  (expected 0x1D -> 0x1F)");
+    println!("front PF1: 0x{previous:02X} -> 0x{SCREEN_CAPTURE:02X}");
     println!();
     println!("Now, on the radio:");
     println!("  1. Press the front-panel [PF1] key.");

@@ -1,4 +1,4 @@
-//! Fix channel 2 name and recall RutherfordtonPD.
+//! Fix channel 2 name and recall SampleVillagePD.
 //!
 //! This archival probe source is not registered as a Cargo target. Before a
 //! hardware run, review it against the CAT mnemonic contracts in `thd75/AGENTS.md`, promote the
@@ -37,14 +37,14 @@ async fn fix_channel_2_name_and_recall_rutherfordton() {
     session.exit().await.unwrap();
     println!("  Restored channel 002 name to RCOEMSTAC2");
 
-    // Step 2: Find RutherfordtonPD channel number
+    // Step 2: Find SampleVillagePD channel number
     let names = radio.read_channel_names().await.unwrap();
 
     let mut target_ch: Option<u16> = None;
     for (i, name) in names.iter().enumerate() {
         if name.as_str().contains("Rutherfdtn")
-            || name.as_str().contains("RutherfordtonPD")
-            || name.as_str().contains("Rutherford")
+            || name.as_str().contains("SampleVillagePD")
+            || name.as_str().contains("SampleVillage")
         {
             println!("  Found: CH {:03} = {name}", i);
             if target_ch.is_none() {
@@ -53,9 +53,9 @@ async fn fix_channel_2_name_and_recall_rutherfordton() {
         }
     }
 
-    let ch = target_ch.expect("RutherfordtonPD not found in channel names");
+    let ch = target_ch.expect("SampleVillagePD not found in channel names");
     println!(
-        "\n=== Step 2: Recalling channel {:03} (RutherfordtonPD) on Band A ===",
+        "\n=== Step 2: Recalling channel {:03} (SampleVillagePD) on Band A ===",
         ch
     );
 

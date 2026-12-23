@@ -1,15 +1,17 @@
-//! macOS Vision text recognition for native TH-D75 screen frames.
+//! Reads the text on the screen, on macOS only.
 //!
-//! Recognition always consumes [`ScreenFrame::to_rgb888`], so the native
-//! bridge receives one deterministic, top-down, tightly packed RGB888 image.
-//! Observation bounds use a top-left origin, matching the radio screen rather
-//! than Vision's native lower-left coordinate system.
+//! `ScreenFrame::recognize_text` does this with the Vision framework of macOS.
+//! It returns every text with its place on the screen, and
+//! [`require_unique_text`] finds an expected one among them.
 
 use thiserror::Error;
 
 use super::ScreenFrame;
 
-/// A rectangle in normalized screen coordinates with a top-left origin.
+/// A rectangle on the screen.
+///
+/// Its numbers are parts of the width or the height of the screen: 0 is the
+/// left or the top edge, and 1 is the right or the bottom edge.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NormalizedBounds {
     x: f32,
@@ -19,7 +21,7 @@ pub struct NormalizedBounds {
 }
 
 impl NormalizedBounds {
-    /// The complete radio screen.
+    /// The whole screen.
     pub const FULL_SCREEN: Self = Self {
         x: 0.0,
         y: 0.0,
@@ -27,13 +29,12 @@ impl NormalizedBounds {
         height: 1.0,
     };
 
-    /// Construct a non-empty rectangle contained by the normalized screen.
+    /// Makes a rectangle from its left edge, top edge, width and height.
     ///
     /// # Errors
     ///
-    /// Returns [`BoundsError`] when a component is non-finite, an origin lies
-    /// outside `0.0..=1.0`, an extent is not positive, or an edge extends
-    /// beyond the screen.
+    /// Returns a [`BoundsError`] if a number is not finite, the rectangle has no
+    /// area, or a part of it is outside the screen.
     pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Result<Self, BoundsError> {
         if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
             return Err(BoundsError::NonFinite);
@@ -55,25 +56,25 @@ impl NormalizedBounds {
         })
     }
 
-    /// Horizontal position of the left edge.
+    /// Returns the left edge.
     #[must_use]
     pub const fn x(self) -> f32 {
         self.x
     }
 
-    /// Vertical position of the top edge.
+    /// Returns the top edge.
     #[must_use]
     pub const fn y(self) -> f32 {
         self.y
     }
 
-    /// Rectangle width.
+    /// Returns the width.
     #[must_use]
     pub const fn width(self) -> f32 {
         self.width
     }
 
-    /// Rectangle height.
+    /// Returns the height.
     #[must_use]
     pub const fn height(self) -> f32 {
         self.height
@@ -106,14 +107,18 @@ impl NormalizedBounds {
     }
 }
 
-/// Whether the intersection covers at least 70% of the smaller text box.
+/// Returns whether two rectangles have at least 70 % of the area of the smaller
+/// one in common.
 #[must_use]
 pub fn bounds_substantially_overlap(left: &NormalizedBounds, right: &NormalizedBounds) -> bool {
     left.coverage_by(*right).max(right.coverage_by(*left)) >= 0.70
 }
 
-/// Return the first OCR reading only if all others overlap its physical locus.
-/// Empty input and competing locations yield `None`.
+/// Returns the first text if all others are at the same place.
+///
+/// This is for several readings of one text on the screen. They are at the same
+/// place if [`bounds_substantially_overlap`] says so. Without a text the result
+/// is `None`.
 #[must_use]
 pub fn unique_physical_text_locus<'a>(
     observations: &[&'a TextObservation],
@@ -125,25 +130,25 @@ pub fn unique_physical_text_locus<'a>(
         .then_some(first)
 }
 
-/// Why normalized screen bounds could not be constructed.
+/// Why there is no such rectangle on the screen.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BoundsError {
-    /// At least one component was NaN or infinite.
+    /// A number is NaN or infinite.
     #[error("normalized bounds contain a non-finite component")]
     NonFinite,
-    /// The rectangle origin was outside the normalized screen.
+    /// The left or the top edge is outside the screen.
     #[error("normalized bounds origin is outside the screen")]
     OriginOutsideScreen,
-    /// Width or height was zero or negative.
+    /// The width or the height is not above 0.
     #[error("normalized bounds must have positive width and height")]
     Empty,
-    /// The rectangle's right or bottom edge exceeded the normalized screen.
+    /// The right or the bottom edge is outside the screen.
     #[error("normalized bounds extend outside the screen")]
     ExtendsOutsideScreen,
 }
 
-/// One owned text result returned by macOS Vision.
+/// A text on the screen.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextObservation {
     text: String,
@@ -152,12 +157,12 @@ pub struct TextObservation {
 }
 
 impl TextObservation {
-    /// Construct and validate an owned text observation.
+    /// Makes a text with its confidence and its place.
     ///
     /// # Errors
     ///
-    /// Returns [`ObservationError`] for blank text or a confidence value
-    /// outside `0.0..=1.0`.
+    /// Returns an [`ObservationError`] if the text is blank or the confidence is
+    /// not within 0 to 1.
     pub fn new(
         text: impl Into<String>,
         confidence: f32,
@@ -177,129 +182,130 @@ impl TextObservation {
         })
     }
 
-    /// Recognized text exactly as returned by Vision.
+    /// Returns the text as macOS has read it.
     #[must_use]
     pub fn text(&self) -> &str {
         &self.text
     }
 
-    /// Vision's confidence score in `0.0..=1.0`.
+    /// Returns how sure macOS is of the text, from 0 to 1.
     #[must_use]
     pub const fn confidence(&self) -> f32 {
         self.confidence
     }
 
-    /// Normalized bounds with a top-left screen origin.
+    /// Returns the place of the text.
     #[must_use]
     pub const fn bounds(&self) -> NormalizedBounds {
         self.bounds
     }
 }
 
-/// Why a text observation could not be constructed.
+/// Why there is no such [`TextObservation`].
 #[derive(Debug, Error, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum ObservationError {
-    /// The observation contained no visible text.
+    /// The text is empty or has only spaces.
     #[error("recognized text is blank")]
     BlankText,
-    /// Confidence was non-finite or outside `0.0..=1.0`.
+    /// The confidence is not within 0 to 1.
     #[error("recognition confidence {confidence} is outside 0.0..=1.0")]
     InvalidConfidence {
-        /// Invalid confidence value.
+        /// The confidence.
         confidence: f32,
     },
 }
 
-/// A macOS Vision recognition failure.
+/// Why macOS could not read the screen.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum VisionOcrError {
-    /// The RGB888 conversion did not have the fixed screen length.
+    /// The picture does not have the size of the screen.
     #[error("RGB888 screen is {actual} bytes, expected exactly {expected}")]
     InvalidRgbLength {
-        /// Observed byte count.
+        /// Its number of bytes.
         actual: usize,
-        /// Required byte count.
+        /// The right number.
         expected: usize,
     },
-    /// Native Vision or CoreGraphics rejected the request.
+    /// macOS refused the picture or failed to read it.
     #[error("native Vision OCR failed with status {status}: {message}")]
     NativeFailure {
-        /// Stable bridge status code.
+        /// Which step failed.
         status: i32,
-        /// Native diagnostic text.
+        /// What macOS says.
         message: String,
     },
-    /// The native bridge produced a text string that was not UTF-8.
+    /// A text is not valid UTF-8.
     #[error("Vision returned text that is not valid UTF-8")]
     InvalidUtf8,
-    /// A native observation violated the safe Rust API's invariants.
+    /// A text is blank, or its confidence or its place is impossible.
     #[error("Vision returned an invalid observation: {reason}")]
     InvalidObservation {
-        /// Rejected observation detail.
+        /// What is wrong with it.
         reason: String,
     },
-    /// Native Vision returned an unreasonable number of observations.
+    /// There are too many texts.
     #[error("Vision returned more than the {limit} observation safety limit")]
     TooManyObservations {
-        /// Maximum accepted observation count.
+        /// The limit.
         limit: usize,
     },
-    /// Native Vision returned an unreasonably large text candidate.
+    /// A text is too long.
     #[error("Vision returned a text candidate longer than the {limit}-byte safety limit")]
     TextTooLong {
-        /// Maximum accepted candidate byte count.
+        /// The limit in bytes.
         limit: usize,
     },
-    /// Rust code unexpectedly panicked while processing a native callback.
+    /// The code of this library that takes a text from macOS panicked.
     #[error("a panic was contained while processing a Vision observation")]
     CallbackPanicked,
 }
 
-/// Why strict expected-text validation did not produce one authoritative match.
+/// Why [`require_unique_text`] returns no text.
 #[derive(Debug, Error, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum TextMatchError {
-    /// The expected text was blank.
+    /// The expected text is empty or has only spaces.
     #[error("expected text must not be blank")]
     BlankExpectedText,
-    /// A confidence or ROI-coverage threshold was invalid.
+    /// A limit is not within 0 to 1.
     #[error("{name} threshold {value} is outside 0.0..=1.0")]
     InvalidThreshold {
-        /// Name of the invalid threshold.
+        /// Which limit.
         name: &'static str,
-        /// Invalid value.
+        /// Its value.
         value: f32,
     },
-    /// No observation met every strict condition.
+    /// No text fits.
     #[error("expected text {expected:?} was not found at the required confidence and ROI")]
     Missing {
-        /// Exact expected text.
+        /// The expected text.
         expected: String,
     },
-    /// More than one observation met every strict condition.
+    /// More than one text fits.
     #[error("expected text {expected:?} matched {matches} observations; exactly one is required")]
     Ambiguous {
-        /// Exact expected text.
+        /// The expected text.
         expected: String,
-        /// Number of qualifying observations.
+        /// How many texts fit.
         matches: usize,
     },
 }
 
-/// Require exactly one exact text match at the requested confidence and ROI.
+/// Returns the only text that is `expected`.
 ///
-/// Matching is case-sensitive and does not normalize whitespace. An
-/// observation qualifies when at least `min_roi_coverage` of its own area
-/// overlaps `roi`; use [`NormalizedBounds::FULL_SCREEN`] with a coverage of
-/// `1.0` to search the entire display.
+/// The text must be equal, also in upper and lower case and in its spaces. Its
+/// [confidence](TextObservation::confidence) must be at least `min_confidence`,
+/// and at least the part `min_roi_coverage` of its area must be in `roi`. For
+/// the whole screen use [`NormalizedBounds::FULL_SCREEN`] and 1.0.
 ///
 /// # Errors
 ///
-/// Returns [`TextMatchError::Missing`] when no observation qualifies and
-/// [`TextMatchError::Ambiguous`] when more than one qualifies. Blank expected
-/// text and non-finite or out-of-range thresholds are rejected explicitly.
+/// Returns [`TextMatchError::Missing`] or [`TextMatchError::Ambiguous`] if no
+/// text or more than one fits, [`TextMatchError::BlankExpectedText`], and
+/// [`TextMatchError::InvalidThreshold`] if one of the two limits is not within
+/// 0 to 1.
 pub fn require_unique_text<'observation>(
     observations: &'observation [TextObservation],
     expected: &str,
@@ -353,17 +359,30 @@ const fn validate_threshold(name: &'static str, value: f32) -> Result<(), TextMa
 
 #[cfg(target_os = "macos")]
 impl ScreenFrame {
-    /// Recognize all text in this exact screen frame with macOS Vision.
+    /// Reads all text on this screen with the Vision framework of macOS.
     ///
-    /// Results are owned and sorted deterministically from top to bottom, then
-    /// left to right. The native bridge uses accurate recognition without
-    /// language correction so screen text is not silently rewritten.
+    /// The texts are sorted from top to bottom, and from left to right. The picture
+    /// is read in its own size and four times as large; a text that both find is
+    /// returned once. Words are not corrected with a dictionary. This blocks the
+    /// thread.
     ///
     /// # Errors
     ///
-    /// Returns [`VisionOcrError`] when conversion invariants fail, native
-    /// Vision rejects the image, or a callback violates the safe observation
-    /// invariants.
+    /// Returns a [`VisionOcrError`] if macOS fails or returns an impossible text.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use kenwood_thd75::screen::ScreenFrame;
+    /// use kenwood_thd75::screen::vision::{NormalizedBounds, require_unique_text};
+    ///
+    /// fn show_title(frame: &ScreenFrame) -> Result<(), Box<dyn std::error::Error>> {
+    ///     let texts = frame.recognize_text()?;
+    ///     let title = require_unique_text(&texts, "APRS", 0.9, NormalizedBounds::FULL_SCREEN, 1.0)?;
+    ///     println!("the title is at {:?}", title.bounds());
+    ///     Ok(())
+    /// }
+    /// ```
     pub fn recognize_text(&self) -> Result<Vec<TextObservation>, VisionOcrError> {
         macos::recognize_screen(self)
     }

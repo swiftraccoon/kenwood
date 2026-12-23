@@ -1,22 +1,60 @@
-//! Compare complete USB images around a timed CAT and reconnect check.
-//! Run with an explicit USB serial path, seconds per leg, and optionally
-//! a paired Linux Bluetooth address. Each image read resets USB on exit.
+//! Uses the connection to a radio for a long time and checks that nothing in
+//! the radio has changed.
+//!
+//! ```text
+//! cargo run -p kenwood-thd75 --example link_regression -- /dev/cu.usbmodem101 60
+//! cargo run -p kenwood-thd75 --example link_regression -- \
+//!   [--baseline FILE] [--rounds N] [--tune MHZ | --dv-mcp MHZ] PORT SECONDS [ADDRESS]
+//! ```
+//!
+//! | Argument | Meaning |
+//! | --- | --- |
+//! | PORT | USB port. On Linux use the link below `/dev/serial/by-id/`: the number of a `ttyACM` port can change when the radio restarts USB |
+//! | SECONDS | time per connection and round |
+//! | ADDRESS | Bluetooth address of the paired radio, to test this connection too; Linux only |
+//! | `--baseline` | a backup (`.bin` or `.d75`) that the memory must equal at the start |
+//! | `--rounds` | 1 to 255; without it 1 |
+//! | `--tune` | first tunes the selected VFO to this frequency and back |
+//! | `--dv-mcp` | the same for Band B in DV mode, for example 223.040; it can write page 7 of the memory |
+//!
+//! Set the radio to manual beacon, TNC off and automatic reports off, leave
+//! both bands idle, and charge the battery to two thirds or more.
+//!
+//! The program reads the complete memory over USB. In each round it reconnects
+//! over USB, and over Bluetooth if ADDRESS is given, and reads the battery
+//! level once a second. Then it reads the memory again. All 500,480 bytes must
+//! be the same, and also identity, firmware, TNC, selected band, both VFOs and
+//! the GPS settings. A difference prints the changed pages, the first changed
+//! offset and the number of changed bytes. Each read of the memory restarts the
+//! USB connection.
+//!
+//! The `CHECK` lines count the CAT commands, errors, timeouts, reconnects and
+//! missed reports, and show the reply time of the battery command in
+//! microseconds with its reconnects. On Linux they also show the memory and the
+//! open files of this program.
+//!
+//! Only `--tune` and `--dv-mcp` change the radio. They need what
+//! `Radio::direct_tune` needs. Save a backup first. After a failure the
+//! frequency can remain changed; the journal of the tuning then holds the old
+//! one.
 
 use std::fmt;
-use std::io::Read;
 use std::num::{NonZeroU8, NonZeroU16, NonZeroU32};
 use std::time::Duration;
 
-use aprs as _;
-use aprs_is as _;
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_transport::Transport;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -102,15 +140,6 @@ async fn snapshot(radio: &mut Driver, baseline: &State) -> Result<MemoryImage, F
     Ok(MemoryImage::from_raw(raw)?)
 }
 
-fn read_reference(path: &std::path::Path) -> Result<MemoryImage, Failure> {
-    let limit = TOTAL_SIZE + kenwood_thd75::sdcard::config::HEADER_SIZE + 1;
-    let mut bytes = Vec::new();
-    let _size = std::fs::File::open(path)?
-        .take(u64::try_from(limit)?)
-        .read_to_end(&mut bytes)?;
-    Ok(MemoryImage::from_backup_bytes(path, bytes)?)
-}
-
 fn compare(before: &MemoryImage, after: &MemoryImage) -> Result<(), Failure> {
     let changes = before.page_changes(after).collect::<Vec<_>>();
     if let Some(change) = changes.first() {
@@ -128,8 +157,8 @@ fn compare(before: &MemoryImage, after: &MemoryImage) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Fixed storage for any number of samples. Bucket ceilings advance by
-/// one microsecond, then at most one percent of the preceding ceiling.
+/// Reply times, counted in buckets. The limits of the buckets grow by 1 µs at
+/// first and then by at most 1 %.
 struct Latency {
     buckets: Vec<(u64, u64)>,
     samples: u64,
@@ -210,7 +239,7 @@ fn resources() -> Option<Resources> {
 #[cfg(any(target_os = "linux", test))]
 fn read_resources(process: &std::path::Path) -> Option<Resources> {
     let rss_kib = resident_kib(&std::fs::read_to_string(process.join("status")).ok()?)?;
-    // The directory iterator contributes its own descriptor while open.
+    // Listing the directory opens a file itself.
     let fds = std::fs::read_dir(process.join("fd"))
         .ok()?
         .try_fold(0_u64, |count, entry| entry.ok().map(|_| count + 1))?
@@ -461,7 +490,7 @@ fn options() -> Result<Options, Failure> {
     let mut args = std::env::args().skip(1).peekable();
     let reference = if args.next_if(|arg| arg == "--baseline").is_some() {
         let path = args.next().ok_or("Supply a backup after --baseline.")?;
-        Some(read_reference(std::path::Path::new(&path))?)
+        Some(MemoryImage::open(&path)?)
     } else {
         None
     };

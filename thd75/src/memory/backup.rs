@@ -1,38 +1,43 @@
-//! Compare settings and regular channels in two TH-D75 memory images.
+//! Differences between two images of the memory, a search for channels, and
+//! menu settings from a backup.
 //!
-//! Use [`MemoryImage::from_raw`] for an MCP backup or
-//! [`RadioConfig::memory_image`](crate::sdcard::config::RadioConfig::memory_image)
-//! for a parsed SD card configuration. [`MemoryImage::menu_changes`] compares
-//! stored values, including off-menu choices. [`MenuRestore`] checks the
-//! writable domain before applying selected changes. Only [`MenuRestore::apply`]
-//! performs radio I/O.
+//! | Method | Finds |
+//! |---|---|
+//! | [`MemoryImage::menu_changes`] | menu settings with another value |
+//! | [`MemoryImage::channel_changes`] | channels that were added, removed or changed |
+//! | [`MemoryImage::group_name_changes`] | groups with another name |
+//! | [`MemoryImage::page_changes`] | every page that differs, also outside of menus and channels |
+//! | [`MemoryImage::backup_delta`] | how many there are of all these |
+//! | [`ChannelAccess::search`] | channels by name, group, mode or frequency |
+//! | [`ChannelAccess::duplicate_groups`] | channels with the same frequency and mode |
 //!
-//! ```
-//! use kenwood_thd75::{MemoryImage, memory::backup::{ChannelOrder, ChannelQuery}};
-//! use kenwood_thd75::types::{ChannelDisplayName, ChannelMode};
+//! This prints what changed between two backups:
 //!
-//! # fn compare(before: &MemoryImage, after: &MemoryImage) -> Result<(), Box<dyn std::error::Error>> {
-//! for change in before.menu_changes(after)? {
-//!     println!("{} changed", change.field().descriptor.name);
+//! ```rust,no_run
+//! use kenwood_thd75::MemoryImage;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let old = MemoryImage::open("old.d75")?;
+//! let new = MemoryImage::open("new.d75")?;
+//! for change in old.menu_changes(&new)? {
+//!     println!("{}: {:?}", change.field().descriptor.name, change.after());
 //! }
-//! for change in before.channel_changes(after)? {
-//!     println!("Channel {} changed", change.after().number());
-//! }
-//! let query = ChannelQuery {
-//!     name_contains: Some(ChannelDisplayName::new("park")?),
-//!     mode: Some(ChannelMode::Fm),
-//!     order: ChannelOrder::Frequency,
-//!     ..ChannelQuery::default()
-//! };
-//! for channel in after.channels().search(&query)? {
-//!     println!("{} {}", channel.number(), channel.name());
+//! for change in old.channel_changes(&new)? {
+//!     println!("channel {}: {}", change.after().number(), change.after().name());
 //! }
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! [`MenuRestore`] writes menu settings of a backup to a radio. For channels
+//! and names of groups, use [`ChannelPlan::restore`] and
+//! [`ChannelPlan::restore_groups`].
+//!
+//! [`ChannelPlan::restore`]: super::channel_plan::ChannelPlan::restore
+//! [`ChannelPlan::restore_groups`]: super::channel_plan::ChannelPlan::restore_groups
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::str::FromStr;
 
 use kenwood_schema::DecodedFieldValue;
 use kenwood_transport::Transport;
@@ -41,13 +46,13 @@ use super::{
     ChannelAccess, ChannelEntry, MCP_D75_MENU_FIELDS, MemoryError, MemoryImage, MenuField,
     PatchPlanner, PatchSet, SchemaError, menu_field,
 };
+use crate::error::ValidationError;
 use crate::protocol::programming::PAGE_SIZE;
 use crate::radio::menu::MenuFieldSnapshot;
-use crate::sdcard::config::RadioConfig;
 use crate::types::{ChannelDisplayName, ChannelMode, Frequency, MemoryGroup};
 use crate::{Error, McpPage, Radio, WritableMcpPage};
 
-/// A catalog field whose decoded value differs between two images.
+/// A menu setting with two different values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuChange {
     field: &'static MenuField,
@@ -56,26 +61,26 @@ pub struct MenuChange {
 }
 
 impl MenuChange {
-    /// Catalog entry, including units and option labels.
+    /// The setting, with its name and the names of its values.
     #[must_use]
     pub const fn field(&self) -> &'static MenuField {
         self.field
     }
 
-    /// Stored value in the original image or expected radio snapshot.
+    /// The value in the first image, or in the radio before a [`MenuRestore`].
     #[must_use]
     pub const fn before(&self) -> &DecodedFieldValue {
         &self.before
     }
 
-    /// Stored value in the second image or desired backup.
+    /// The value in the second image, or in the backup of a [`MenuRestore`].
     #[must_use]
     pub const fn after(&self) -> &DecodedFieldValue {
         &self.after
     }
 }
 
-/// A regular slot that was added, removed or changed.
+/// A channel before and after a change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelChange {
     before: ChannelEntry,
@@ -83,36 +88,36 @@ pub struct ChannelChange {
 }
 
 impl ChannelChange {
-    /// Pair the validated versions of one selected slot.
+    /// Both entries must have the same number.
     pub(super) const fn new(before: ChannelEntry, after: ChannelEntry) -> Self {
         Self { before, after }
     }
 
-    /// Original entry. An empty slot identifies an addition.
+    /// The channel before the change. It is empty if the change adds the channel.
     #[must_use]
     pub const fn before(&self) -> &ChannelEntry {
         &self.before
     }
 
-    /// Replacement at the same channel number. An empty slot identifies a removal.
+    /// The channel after the change. It is empty if the change removes the channel.
     #[must_use]
     pub const fn after(&self) -> &ChannelEntry {
         &self.after
     }
 }
 
-/// A changed memory-group display name.
+/// A group before and after its name changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupNameChange {
-    /// Memory group whose label changed.
+    /// The group.
     pub group: MemoryGroup,
-    /// Original label, including any spaces.
+    /// Its old name.
     pub before: ChannelDisplayName,
-    /// Replacement label, empty for a cleared name.
+    /// Its new name, which is empty if the name was removed.
     pub after: ChannelDisplayName,
 }
 
-/// A physical page with at least one differing byte in two memory images.
+/// A page of 256 bytes that differs between two images.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageChange {
     page: McpPage,
@@ -121,55 +126,48 @@ pub struct PageChange {
 }
 
 impl PageChange {
-    /// Physical MCP page, including factory pages when they differ.
+    /// The page. It may be one of the factory calibration.
     #[must_use]
     pub const fn page(self) -> McpPage {
         self.page
     }
 
-    /// Zero-based byte offset in the complete memory image, excluding any file header.
+    /// Address of the first byte that differs. In a `.d75` file it stands 256 bytes
+    /// further on.
     #[must_use]
     pub const fn first_offset(self) -> usize {
         self.first_offset
     }
 
-    /// Number of differing bytes within this page, from 1 through 256.
+    /// How many of its bytes differ, 1 to 256.
     #[must_use]
     pub const fn changed_bytes(self) -> usize {
         self.count
     }
 }
 
-/// Summary of one consecutive pair of memory images, excluding file headers.
+/// How much differs between two images.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct BackupDelta {
-    /// Formerly empty regular slots that became programmed.
+    /// Channels that only the second image has.
     pub added: usize,
-    /// Formerly programmed regular slots that became empty.
+    /// Channels that only the first image has.
     pub removed: usize,
-    /// Slots programmed in both images whose stored records differ.
+    /// Channels that both have, with a difference.
     pub edited: usize,
-    /// Number of changed memory-group names.
+    /// Groups with another name.
     pub group_names: usize,
-    /// All changed 256-byte pages, including settings, padding and unused records.
+    /// Pages that differ, for whatever reason.
     pub pages: usize,
 }
 
 impl MemoryImage {
-    /// Compare every byte and yield changed pages in ascending address order.
+    /// Compares all bytes and returns the pages that differ, in ascending order.
     ///
-    /// This includes saved VFO records, unused slots, padding and read-only
-    /// pages. A page difference identifies where to inspect the images. It
-    /// does not authorize copying a page to the radio.
-    ///
-    /// ```
-    /// # use kenwood_thd75::MemoryImage;
-    /// # fn inspect(original: &MemoryImage, current: &MemoryImage) {
-    /// for change in original.page_changes(current) {
-    ///     println!("Page {} first differs at {:#x}", change.page().as_raw(), change.first_offset());
-    /// }
-    /// # }
-    /// ```
+    /// These can also be the VFO, unused records and the factory calibration. To
+    /// write a change to a radio, use [`MenuRestore`] or a
+    /// [`ChannelPlan`](super::channel_plan::ChannelPlan), not whole pages of
+    /// another image.
     pub fn page_changes<'a>(&'a self, later: &'a Self) -> impl Iterator<Item = PageChange> + 'a {
         let (before, _) = self.as_raw().as_chunks::<PAGE_SIZE>();
         let (after, _) = later.as_raw().as_chunks::<PAGE_SIZE>();
@@ -189,13 +187,12 @@ impl MemoryImage {
             })
     }
 
-    /// Summarize changes from this snapshot to `later`. A move counts as
-    /// a removal and an addition when its destination was vacant. Changes
-    /// outside the decoded channel records still contribute to the page count.
+    /// Counts the differences to a later image. A channel that moved to an empty
+    /// number counts as removed and as added.
     ///
     /// # Errors
     ///
-    /// Returns [`MemoryError`] for malformed channel or group records.
+    /// [`MemoryError`] if a channel or the name of a group is malformed.
     pub fn backup_delta(&self, later: &Self) -> Result<BackupDelta, MemoryError> {
         let mut delta = BackupDelta {
             group_names: self.group_name_changes(later)?.len(),
@@ -214,40 +211,12 @@ impl MemoryImage {
         Ok(delta)
     }
 
-    /// Decode a raw MCP image or a complete SD card configuration.
-    ///
-    /// The path supplies only the extension. A case-insensitive `.d75`
-    /// extension always requires a valid header, even if a truncated file
-    /// has the exact size of a raw image. Other names accept a raw image of
-    /// [`TOTAL_SIZE`](crate::protocol::programming::TOTAL_SIZE) bytes or a
-    /// complete configuration with its header. No file is opened.
+    /// The menu settings with another value in `other`, in the order of
+    /// [`MCP_D75_MENU_FIELDS`]. Numbers that the menu does not offer count too.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::SdCardError`] for a wrong size, unrecognized
-    /// configuration model or invalid memory image.
-    pub fn from_backup_bytes(path: &Path, bytes: Vec<u8>) -> Result<Self, crate::SdCardError> {
-        if bytes.len() == crate::protocol::programming::TOTAL_SIZE
-            && !path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("d75"))
-        {
-            return Self::from_raw(bytes)
-                .map_err(|source| crate::SdCardError::InvalidMemoryImage { source });
-        }
-        RadioConfig::from_bytes(&bytes).map(RadioConfig::into_memory_image)
-    }
-
-    /// Compare generated menu settings in catalog order.
-    ///
-    /// Byte-identical fields need no decoding. A neighboring bit change in
-    /// the same byte is omitted when the decoded value is unchanged.
-    /// Stored numeric values outside writable choices remain visible.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SchemaError`] for malformed storage in either side of a
-    /// changed field span. No partial result is returned.
+    /// [`SchemaError`] if a setting that differs is malformed in one of the images.
     pub fn menu_changes(&self, other: &Self) -> Result<Vec<MenuChange>, SchemaError> {
         let mut changes = Vec::new();
         for field in MCP_D75_MENU_FIELDS {
@@ -271,15 +240,12 @@ impl MemoryImage {
         Ok(changes)
     }
 
-    /// Compare populated regular channels in channel-number order.
-    ///
-    /// Each change retains both complete typed records, including the name,
-    /// group, scan lockout and preserved unknown bits. Slots empty on both
-    /// sides are ignored, even if their unused bytes differ.
+    /// The channels that differ in `other`, by number: in a setting, the name, the
+    /// group, the scan lockout or an unknown bit. Two empty channels never differ.
     ///
     /// # Errors
     ///
-    /// Returns [`MemoryError::ParseError`] if either slot fails decoding.
+    /// [`MemoryError::ParseError`] if a channel is malformed in one of the images.
     pub fn channel_changes(&self, other: &Self) -> Result<Vec<ChannelChange>, MemoryError> {
         let original = self.channels();
         let replacement = other.channels();
@@ -294,11 +260,11 @@ impl MemoryImage {
         Ok(changes)
     }
 
-    /// Compare all memory-group names in group-number order.
+    /// The groups with another name in `other`, by number.
     ///
     /// # Errors
     ///
-    /// Returns [`MemoryError::ParseError`] for an invalid group name.
+    /// [`MemoryError::ParseError`] if a name is malformed in one of the images.
     pub fn group_name_changes(&self, other: &Self) -> Result<Vec<GroupNameChange>, MemoryError> {
         let original = self.channels();
         let replacement = other.channels();
@@ -318,48 +284,88 @@ impl MemoryImage {
     }
 }
 
-/// Primary sort key for populated channels. Ties use channel-number order.
+/// An order of channels. Channels that are equal in it stay in the order of
+/// their numbers.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelOrder {
-    /// Ascending channel number.
+    /// By number.
     #[default]
     Number,
-    /// Ascending receive frequency in hertz.
+    /// By receive frequency.
     Frequency,
-    /// Display name in ASCII byte order.
+    /// By name, as ASCII orders it: digits, capital letters, small letters.
     Name,
-    /// Ascending memory-group number.
+    /// By group.
     Group,
 }
 
-/// Intersection of filters for [`ChannelAccess::search`].
+impl FromStr for ChannelOrder {
+    type Err = ValidationError;
+
+    /// Reads `number`, `frequency`, `name` or `group`, in upper or lower case.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        [
+            ("number", Self::Number),
+            ("frequency", Self::Frequency),
+            ("name", Self::Name),
+            ("group", Self::Group),
+        ]
+        .into_iter()
+        .find_map(|(word, order)| text.eq_ignore_ascii_case(word).then_some(order))
+        .ok_or_else(|| ValidationError::InvalidTextValue {
+            name: "channel order",
+            value: text.to_owned(),
+            detail: "must be number, frequency, name or group",
+            reason: "unrecognized word".to_owned(),
+        })
+    }
+}
+
+/// Which channels [`ChannelAccess::search`] returns, and in which order. A
+/// channel must meet every condition that is set; the default returns all
+/// channels in use.
 ///
-/// The default selects every populated regular channel in number order.
+/// ```rust,no_run
+/// use kenwood_thd75::memory::backup::{ChannelOrder, ChannelQuery};
+/// use kenwood_thd75::{MemoryImage, types::ChannelMode};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let query = ChannelQuery {
+///     mode: Some(ChannelMode::Fm),
+///     order: ChannelOrder::Frequency,
+///     ..ChannelQuery::default()
+/// };
+/// for channel in MemoryImage::open("radio.d75")?.channels().search(&query)? {
+///     println!("{} {}", channel.number(), channel.name());
+/// }
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ChannelQuery {
-    /// Case-insensitive ASCII substring, preserving leading and trailing spaces.
+    /// Text that stands somewhere in the name, in upper or lower case. Spaces
+    /// count.
     pub name_contains: Option<ChannelDisplayName>,
-    /// Exact memory group.
+    /// Group of the channel.
     pub group: Option<MemoryGroup>,
-    /// Exact stored mode.
+    /// Mode of the channel.
     pub mode: Option<ChannelMode>,
-    /// Exact receive frequency.
+    /// Receive frequency of the channel.
     pub frequency: Option<Frequency>,
-    /// Keep every match sharing receive frequency and mode with another
-    /// matched channel. Tones, offsets, names and groups may differ.
+    /// Only channels whose receive frequency and mode another channel of the result
+    /// has too. Their tones, offsets, names and groups may differ.
     pub duplicates_only: bool,
-    /// Output order, independent of duplicate detection.
+    /// Order of the result.
     pub order: ChannelOrder,
 }
 
 impl ChannelAccess<'_> {
-    /// Select populated regular channels, then identify repeated frequency
-    /// and mode pairs within the selection and sort the results.
+    /// The channels in use that a query describes.
     ///
     /// # Errors
     ///
-    /// Returns [`MemoryError::ParseError`] for malformed channel data,
-    /// including entries that a filter would otherwise exclude.
+    /// [`MemoryError::ParseError`] if any channel is malformed, even one that the
+    /// query leaves out.
     pub fn search(&self, query: &ChannelQuery) -> Result<Vec<ChannelEntry>, MemoryError> {
         let mut entries = self.all()?;
         let pattern = query
@@ -395,13 +401,18 @@ impl ChannelAccess<'_> {
         Ok(entries)
     }
 
-    /// Return sets of two or more programmed channels that share receive
-    /// frequency and mode. Groups are ordered by first slot, with members
-    /// in slot order. Differences in tones, offsets and names remain visible.
+    /// The channels that share receive frequency and mode with another one, one
+    /// list for each such pair.
+    ///
+    /// Their tones, offsets and names may differ, so look at them before you remove
+    /// some with
+    /// [`ChannelPlan::resolve_duplicates`](super::channel_plan::ChannelPlan::resolve_duplicates).
+    /// A list is in the order of the numbers, and so are the lists by their first
+    /// channel.
     ///
     /// # Errors
     ///
-    /// Returns [`MemoryError`] for malformed records.
+    /// [`MemoryError`] if a channel is malformed.
     pub fn duplicate_groups(&self) -> Result<Vec<Vec<ChannelEntry>>, MemoryError> {
         let mut groups = HashMap::new();
         for entry in self.all()? {
@@ -419,7 +430,7 @@ impl ChannelAccess<'_> {
 }
 
 impl ChannelOrder {
-    /// Apply a stable primary sort to entries already in slot order.
+    /// Sorts entries that are in the order of their numbers.
     pub(super) fn sort(self, entries: &mut [ChannelEntry]) {
         match self {
             Self::Number => {}
@@ -432,45 +443,45 @@ impl ChannelOrder {
     }
 }
 
-/// A selected backup field or value cannot be restored.
+/// Why menu settings of a backup cannot be restored.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MenuRestoreError {
-    /// The supplied entry is missing from the generated catalog or differs from it.
+    /// A setting is not from [`MCP_D75_MENU_FIELDS`].
     #[error("unknown or altered menu field {field}")]
     UnrecognizedField {
-        /// Supplied field name.
+        /// Its name.
         field: &'static str,
     },
-    /// Snapshot coverage, decoding or patch validation failed.
+    /// The snapshot lacks a setting, a value is malformed, or the menu does not
+    /// offer the value of the backup.
     #[error(transparent)]
     Schema(#[from] SchemaError),
 }
 
-/// A selective restore bound to the snapshot used for its preview.
+/// Menu settings of a backup that are to go back into a radio.
 ///
-/// The backup supplies values only. Page bytes outside selected fields
-/// come from the expected snapshot. The snapshot and backup carry no radio
-/// serial number. Retain the original [`Radio`] from inspection through
-/// application to keep its recovery identity.
+/// [`plan`](Self::plan) compares the chosen settings with those of the radio,
+/// [`changes`](Self::changes) shows the differences and [`apply`](Self::apply)
+/// writes them. All other settings of the radio stay as they are.
 ///
-/// ```no_run
+/// A backup does not say from which radio it is, so make sure that it is the
+/// right one. The radio that is written must be the one of the snapshot: the
+/// library compares the serial number.
+///
+/// ```rust,no_run
 /// use kenwood_thd75::{MemoryImage, Radio, memory::{backup::MenuRestore, menu_field}};
 /// use kenwood_transport::Transport;
 ///
-/// # async fn restore<T: Transport>(radio: &mut Radio<T>, backup: &MemoryImage)
-/// #     -> Result<(), Box<dyn std::error::Error>> {
-/// let field = menu_field("radio.Beep").ok_or("unknown menu field")?;
-/// let _identity = radio.inspect_cat().await?;
-/// let snapshot = radio.read_menu_snapshot(&[field]).await?;
-/// let plan = MenuRestore::plan(&snapshot, backup, &[field])?;
-/// for change in plan.changes() {
-///     println!("{} {:?} -> {:?}", change.field().descriptor.name, change.before(), change.after());
+/// # async fn restore<T: Transport>(radio: &mut Radio<T>) -> Result<(), Box<dyn std::error::Error>> {
+/// let backup = MemoryImage::open("radio.d75")?;
+/// let beep = menu_field("radio.Beep").ok_or("no such setting")?;
+/// let snapshot = radio.read_menu_snapshot(&[beep]).await?;
+/// let restore = MenuRestore::plan(&snapshot, &backup, &[beep])?;
+/// for change in restore.changes() {
+///     println!("{:?} -> {:?}", change.before(), change.after());
 /// }
-/// # let apply = false;
-/// if apply {
-///     let _verified = plan.apply(radio).await?;
-/// }
+/// let written = restore.apply(radio).await?;
 /// # Ok(())
 /// # }
 /// ```
@@ -482,16 +493,18 @@ pub struct MenuRestore<'a> {
 }
 
 impl<'a> MenuRestore<'a> {
-    /// Preview selected settings without I/O. Repeated selections are
-    /// coalesced in first-occurrence order. Unchanged fields, including
-    /// matching off-menu stored values, produce no patch.
+    /// Compares the settings `fields` in the backup with those in a snapshot.
+    ///
+    /// [`Radio::read_menu_snapshot`] takes the snapshot from a radio. To see the
+    /// changes without one, take it from another image with
+    /// [`MemoryImage::menu_snapshot`]. A setting that is named twice counts once.
+    /// Equal values are no change, even if the menu does not offer them.
     ///
     /// # Errors
     ///
-    /// Returns [`MenuRestoreError::UnrecognizedField`] for noncatalog entries.
-    /// [`MenuRestoreError::Schema`] retains a missing page, malformed stored
-    /// value, unwritable replacement or conflicting patch. Failure discards
-    /// the entire plan.
+    /// [`MenuRestoreError::UnrecognizedField`] if a setting is not from the list.
+    /// [`MenuRestoreError::Schema`] if the snapshot lacks one, if a value is
+    /// malformed and if the menu does not offer the value of the backup.
     pub fn plan(
         snapshot: &'a MenuFieldSnapshot,
         backup: &MemoryImage,
@@ -526,30 +539,38 @@ impl<'a> MenuRestore<'a> {
         })
     }
 
-    /// Changed settings in first-selection order.
+    /// The settings that will change, in the order of `fields`.
     #[must_use]
     pub fn changes(&self) -> &[MenuChange] {
         &self.changes
     }
 
-    /// Masked assignments for offline preview with [`MemoryImage::apply_menu_patches`].
+    /// The changes, for [`MemoryImage::apply_menu_patches`].
     #[must_use]
     pub const fn patches(&self) -> &PatchSet {
         &self.patches
     }
 
-    /// Check model and firmware, compare all patched pages byte-for-byte,
-    /// then write and verify changed pages in ascending order. The returned
-    /// list covers verified writes. An empty plan performs no I/O.
+    /// Writes the changes to the radio and returns the written pages, in ascending
+    /// order. Without changes it sends nothing.
+    ///
+    /// Before the first write, every page that changes must still be as in the
+    /// snapshot. After a write the page is read again and compared.
     ///
     /// # Errors
     ///
-    /// [`Error::BluetoothControlActive`] rejects disabling the current
-    /// Bluetooth control link. [`Error::McpUnsupportedSchemaTarget`] rejects
-    /// an incompatible target before programming. [`Error::McpPageExchange`] retains compare, write
-    /// and cleanup failures. A stale page prevents every write. Later failures
-    /// can leave earlier pages changed. Cancellation during MCP requires
-    /// [`Radio::recover_from_interrupted_mcp`] on the retained radio.
+    /// [`Error::BluetoothControlActive`] if the change would switch off the
+    /// Bluetooth that carries this connection,
+    /// [`Error::McpUnsupportedSchemaTarget`] for a radio or firmware without this
+    /// layout and [`Error::RadioIdentityMismatch`] for another TH-D75 than that of
+    /// the snapshot; nothing is written then.
+    ///
+    /// [`Error::McpPageExchange`] if a page differs from the snapshot, in which
+    /// case nothing is written, or if a write fails, which can leave earlier pages
+    /// changed.
+    ///
+    /// If the future is dropped, call [`Radio::recover_from_interrupted_mcp`]
+    /// before anything else.
     pub async fn apply<T: Transport>(
         self,
         radio: &mut Radio<T>,

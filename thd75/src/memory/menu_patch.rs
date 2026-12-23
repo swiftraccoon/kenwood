@@ -1,88 +1,58 @@
-//! Safe value planning for generated MCP-D75 menu metadata.
+//! Reading and changing a setting from the list of menu settings.
 
 use super::{MenuField, PatchPlanner, SchemaError};
-use kenwood_schema::{ChoiceError, DecodedFieldValue, FieldValue, ValueKind, validate_choices};
+use kenwood_schema::{DecodedFieldValue, FieldValue, validate_choices};
 
 impl MenuField {
+    /// Checks a value against the choices of the menu.
     pub(super) fn validate_patch_value(&self, value: FieldValue<'_>) -> Result<(), SchemaError> {
         validate_choices(
             value,
             self.options.iter().map(|option| option.raw),
             self.allowed_values,
         )
-        .map_err(|error| match error {
-            ChoiceError::TypeMismatch { actual } => SchemaError::TypeMismatch {
-                field: self.descriptor.name,
-                expected: ValueKind::Unsigned,
-                actual,
-            },
-            ChoiceError::DisallowedValue { value } => SchemaError::DisallowedValue {
-                field: self.descriptor.name,
-                value,
-            },
+        .map_err(|source| SchemaError::Choice {
+            field: self.descriptor.name,
+            source,
         })
     }
 
-    /// Decode and validate this field from a complete MCP memory image.
-    ///
-    /// This enforces both the storage codec and any finite enum or UI-choice
-    /// domain declared by the generated MCP-D75 catalog. A corrupt raw value
-    /// is therefore reported instead of being presented as a valid setting.
+    /// Reads the setting from the bytes of a [`MemoryImage`](super::MemoryImage).
     ///
     /// # Errors
     ///
-    /// Returns an error when the field is outside the image, its descriptor is
-    /// stale, or its stored value is outside the catalog's accepted
-    /// domain.
+    /// As for [`FieldDescriptor::read`](super::FieldDescriptor::read).
     pub fn read(&self, image: &[u8]) -> Result<DecodedFieldValue, SchemaError> {
         self.descriptor.read(image)
     }
 
-    /// Decode this field's stored value without treating an off-menu raw
-    /// value as corrupt.
-    ///
-    /// The storage representation remains fully validated, but the official
-    /// writable enum, choice, and numeric domains are not applied. This lets
-    /// callers preserve and compare factory or firmware-added values that the
-    /// public menu cannot select. [`Self::plan_value`] remains strict.
+    /// Reads the setting, also a number that the menu does not offer.
     ///
     /// # Errors
     ///
-    /// Returns an error when the field is outside the image, its descriptor
-    /// is stale, or the stored bytes cannot be represented by its codec.
+    /// As for
+    /// [`FieldDescriptor::read_stored`](super::FieldDescriptor::read_stored).
     pub fn read_stored(&self, image: &[u8]) -> Result<DecodedFieldValue, SchemaError> {
         self.descriptor.read_stored(image)
     }
 
-    /// Validate an expected snapshot value against the storage
-    /// representation without accepting it as a writable value.
+    /// Checks that the setting can store a value, even if the menu does not offer
+    /// it.
     ///
     /// # Errors
     ///
-    /// Returns an error when the value kind or representation cannot fit the
-    /// field's storage codec. Writable domain membership is intentionally not
-    /// checked; use [`Self::plan_value`] for desired values.
+    /// As for
+    /// [`FieldDescriptor::validate_stored_value`](super::FieldDescriptor::validate_stored_value).
     pub fn validate_stored_value(&self, value: FieldValue<'_>) -> Result<(), SchemaError> {
         self.descriptor.validate_stored_value(value)
     }
 
-    /// Validate and add a value to a masked patch plan.
-    ///
-    /// In addition to storage-value validation, this rejects gap values for
-    /// enum domains. Some official MCP-D75 enums are non-contiguous, so their
-    /// numeric minimum and maximum alone are not sufficient validation. A
-    /// field with a finite enum or UI-choice domain accepts only
-    /// [`FieldValue::Unsigned`]; every other value kind is rejected before
-    /// storage encoding, so the domain gate cannot be bypassed by a
-    /// mismatched value variant.
+    /// Adds a new value of the setting to a plan. A setting with choices takes the
+    /// stored number of one, [`FieldValue::Unsigned`].
     ///
     /// # Errors
     ///
-    /// Returns [`SchemaError::DisallowedValue`] for a raw value absent from an
-    /// official enum or finite UI-choice domain, and
-    /// [`SchemaError::TypeMismatch`] for a non-unsigned value supplied to a
-    /// finite-domain field. Other failures report codec type, range, length,
-    /// encoding, or overlapping-patch errors.
+    /// As for [`PatchPlanner::set`].
     pub fn plan_value(
         &self,
         planner: &mut PatchPlanner,
@@ -96,7 +66,7 @@ impl MenuField {
 
 #[cfg(test)]
 mod tests {
-    use kenwood_schema::{CodecSpec, FieldCodec};
+    use kenwood_schema::{ChoiceError, CodecSpec, FieldCodec, ValueKind};
 
     use super::*;
     use crate::memory::menu_field;
@@ -105,16 +75,27 @@ mod tests {
         menu_field("radio.AutoWeatherScan").ok_or("generated test field missing")
     }
 
+    const fn not_offered(field: &'static str, value: u64) -> SchemaError {
+        SchemaError::Choice {
+            field,
+            source: ChoiceError::DisallowedValue { value },
+        }
+    }
+
     #[test]
     fn gapped_enum_rejects_value_between_min_and_max() -> Result<(), &'static str> {
         let field = gapped_field()?;
         let mut planner = PatchPlanner::new();
+        let error = not_offered("radio.AutoWeatherScan", 3);
+        assert_eq!(
+            error.to_string(),
+            "field radio.AutoWeatherScan: raw value 3 is not an allowed choice",
+            "the message names the field and the value"
+        );
         assert_eq!(
             field.plan_value(&mut planner, FieldValue::Unsigned(3)),
-            Err(SchemaError::DisallowedValue {
-                field: "radio.AutoWeatherScan",
-                value: 3,
-            })
+            Err(error),
+            "a value in a gap of the enum is not writable"
         );
         Ok(())
     }
@@ -128,19 +109,16 @@ mod tests {
             .ok_or("generated field offset missing")?;
         *stored = 3;
 
+        let error = not_offered("radio.AutoWeatherScan", 3);
         assert_eq!(
             field.read(&image),
-            Err(SchemaError::DisallowedValue {
-                field: "radio.AutoWeatherScan",
-                value: 3,
-            })
+            Err(error.clone()),
+            "a stored value in a gap of the enum is reported"
         );
         assert_eq!(
             field.descriptor.read(&image),
-            Err(SchemaError::DisallowedValue {
-                field: "radio.AutoWeatherScan",
-                value: 3,
-            })
+            Err(error),
+            "reading through the descriptor applies the same domain"
         );
         assert_eq!(
             field.read_stored(&image),
@@ -184,10 +162,7 @@ mod tests {
         let mut planner = PatchPlanner::new();
         assert_eq!(
             field.plan_value(&mut planner, FieldValue::Unsigned(31)),
-            Err(SchemaError::DisallowedValue {
-                field: "radio.Pf1PfKey",
-                value: 31,
-            }),
+            Err(not_offered("radio.Pf1PfKey", 31)),
             "the off-menu assignment must never become writable"
         );
         assert!(
@@ -211,14 +186,11 @@ mod tests {
     fn low_level_planner_cannot_bypass_gapped_enum_domain() -> Result<(), &'static str> {
         let field = gapped_field()?;
         let mut planner = PatchPlanner::new();
-        assert!(
-            matches!(
-                planner.set(&field.descriptor, FieldValue::Unsigned(3)),
-                Err(SchemaError::DisallowedValue {
-                    field: "radio.AutoWeatherScan",
-                    value: 3,
-                })
-            ),
+        assert_eq!(
+            planner
+                .set(&field.descriptor, FieldValue::Unsigned(3))
+                .err(),
+            Some(not_offered("radio.AutoWeatherScan", 3)),
             "the descriptor-level API must enforce generated enum membership"
         );
         assert!(
@@ -249,8 +221,10 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(SchemaError::TypeMismatch {
-                    expected: ValueKind::Unsigned,
+                Err(SchemaError::Choice {
+                    source: ChoiceError::TypeMismatch {
+                        actual: ValueKind::Boolean
+                    },
                     ..
                 })
             ),
@@ -265,10 +239,8 @@ mod tests {
         let mut invalid = PatchPlanner::new();
         assert_eq!(
             field.plan_value(&mut invalid, FieldValue::Unsigned(30)),
-            Err(SchemaError::DisallowedValue {
-                field: "radio.GroupLink0",
-                value: 30,
-            })
+            Err(not_offered("radio.GroupLink0", 30)),
+            "30 lies between the groups 0 to 29 and 255 for not linked"
         );
 
         let mut valid = PatchPlanner::new();
@@ -276,14 +248,11 @@ mod tests {
         assert_eq!(valid.finish()?.pages().count(), 1);
 
         let mut low_level = PatchPlanner::new();
-        assert!(
-            matches!(
-                low_level.set(&field.descriptor, FieldValue::Unsigned(30)),
-                Err(SchemaError::DisallowedValue {
-                    field: "radio.GroupLink0",
-                    value: 30,
-                })
-            ),
+        assert_eq!(
+            low_level
+                .set(&field.descriptor, FieldValue::Unsigned(30))
+                .err(),
+            Some(not_offered("radio.GroupLink0", 30)),
             "the descriptor-level API must enforce generated finite choices"
         );
         Ok(())

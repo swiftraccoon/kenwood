@@ -1,36 +1,89 @@
-//! Fail-closed host protocol for the TH-D75 V1.03.AZM automation target.
+//! Takes pictures of the screen and presses keys, on a radio with the firmware
+//! `1.03.AZM`.
 //!
-//! The firmware extends the already-guarded `GM` command with an exact ABI
-//! query, bounded front-panel events, and stable LCD snapshots.  None of those
-//! operations are exposed until [`Radio::qualify_automation`] proves the exact
-//! V1.03.AZM identity, every patched hook, the complete linked runtime, the ABI
-//! reply, and the reader's upper-bound refusal. Firmware-side framebuffer
-//! guards protect individual keys and one-command three-digit routes. The route
-//! guard is atomic with respect to the intentional redraws caused by its three
-//! synchronous digit taps.
+//! This modified firmware has extra commands for both.
+//! [`Radio::qualify_automation`] checks that the radio has them and returns an
+//! [`AutomationSession`], which borrows the radio until you drop it.
 //!
-//! A qualified [`AutomationSession`] exclusively borrows its [`Radio`].  Every
-//! operation poisons both the session and the underlying strict `GM` stream
-//! before its first await; only a completely parsed and independently
-//! validated result clears that poison.
-//! Cancelling or failing an operation therefore requires a transport reconnect
-//! before any further CAT traffic.
-
-#![doc = include_str!("../../AUTOMATION.md")]
+//! Save a picture of the screen:
+//!
+//! ```rust,no_run
+//! use kenwood_thd75::{Radio, SerialTransport};
+//!
+//! async fn save_screen(
+//!     radio: &mut Radio<SerialTransport>,
+//! ) -> Result<(), Box<dyn std::error::Error>> {
+//!     let mut session = radio.qualify_automation().await?;
+//!     let capture = session.capture_screen().await?;
+//!     std::fs::write("screen.bmp", capture.frame().to_capture().to_bmp())?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! # Press keys
+//!
+//! [`AutomationSession::tap_key`] presses a key whatever the screen shows.
+//! [`AutomationSession::guarded_tap_key`] takes a capture as well, and the
+//! radio presses the key only if its screen still has the same pixels. This way
+//! a key cannot land on another screen than the one you looked at:
+//!
+//! ```rust,no_run
+//! use kenwood_thd75::SerialTransport;
+//! use kenwood_thd75::radio::automation::{
+//!     AutomationSession, FrontPanelKey, GuardedKeyOutcomeKind,
+//! };
+//!
+//! async fn move_down(
+//!     session: &mut AutomationSession<'_, SerialTransport>,
+//! ) -> Result<(), Box<dyn std::error::Error>> {
+//!     let menu = session.capture_screen().await?;
+//!     // Check here that `menu` is the screen that you expect.
+//!     let outcome = session.guarded_tap_key(&menu, FrontPanelKey::Down).await?;
+//!     if outcome.kind() != GuardedKeyOutcomeKind::Dispatched {
+//!         return Err("the screen has changed".into());
+//!     }
+//!     Ok(())
+//! }
+//! ```
+//!
+//! A capture serves for one guarded call, within [`GUARDED_SNAPSHOT_MAX_AGE`].
+//! The reply to a key says that the radio took it, not what it did. Capture the
+//! screen again to see that. On macOS, `ScreenFrame::recognize_text` reads the
+//! text of a capture.
+//!
+//! # Open a menu by its number
+//!
+//! [`AutomationSession::guarded_decimal_route`] enters three digits with one
+//! command. The radio compares its screen before the first digit only, because
+//! that digit changes the screen. The digits follow each other without a pause.
+//! Before you rely on this, try it once on your radio with the harmless number
+//! 991, which opens the page `Version`.
+//!
+//! # Walk through known screens
+//!
+//! [`AutomationSession::guarded_round_trip`] compares the screen with a picture
+//! of yours before each key. See [`workflow`].
+//!
+//! # When something fails
+//!
+//! A timeout, an unexpected reply or a dropped future ends the session:
+//! [`AutomationSession::is_valid`] is then false, and the radio takes no other
+//! command before [`Radio::reconnect`]. A key may still be down, so look at the
+//! radio before you send more.
 
 use std::time::Duration;
 
 use crate::error::{Error, ValidationError};
 use crate::screen::{SCREEN_BYTES, ScreenFrame};
-use crate::types::{Frequency, MemoryReadOffset, ReadLen, UsbAudioOutput};
+use crate::types::{
+    Frequency, MemoryReadOffset, ReadLen, SerialNumber, TncDataBand, TncState, UsbAudioOutput,
+};
 use kenwood_transport::Transport;
 
 use super::{
     McpPhase, Radio,
     if_tap::{IfTapConfig, IfTapEnterError, IfTapRestoreReport, IfTapSavedState},
 };
-#[cfg(feature = "aprs")]
-use crate::types::{SerialNumber, TncDataBand, TncState};
 
 #[path = "automation_runtime.rs"]
 mod automation_runtime;
@@ -68,26 +121,15 @@ const MAX_HOST_CAPTURE_ATTEMPTS: u8 = 3;
 const TAP_HOLD: Duration = Duration::from_millis(40);
 const CAPTURE_RETRY_DELAY: Duration = Duration::from_millis(40);
 const NAVIGATION_SETTLE: Duration = Duration::from_millis(140);
-/// Maximum post-validation interval a host may hold a guarded snapshot lease.
-///
-/// The clock starts only after raw/RLE transfer, metadata continuity, and CRC
-/// validation complete. It bounds subsequent semantic screen validation and
-/// other host work; transfer time is deliberately excluded because the live
-/// firmware comparison, not this host clock, is the actual context guard.
+/// How long a capture serves for guarded keys: 5 seconds after
+/// [`AutomationSession::capture_screen`] returned it.
 pub const GUARDED_SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(5);
-/// Maximum interval allowed for one guarded route dispatch exchange.
+/// Time limit for the key commands of one guarded call: 1.5 seconds.
 ///
-/// 1.5 seconds bounds the single `GM R` exchange or three legacy Bluetooth
-/// `GM G`/`GM K` taps without assuming any undocumented numeric-entry timeout.
-/// Every `GM G` exchange is bounded by one absolute deadline; `GM R` applies
-/// the same bound once around its sole request/reply. Cancelling transport I/O
-/// cannot prove when or whether
-/// already-submitted bytes reached the radio, so an overdue exchange poisons
-/// the session rather than claiming a physical-delivery bound. On the legacy
-/// path, once a press is acknowledged as dispatched, its `GM K` release is
-/// attempted even if cleanup crosses the deadline; no subsequent press is sent.
+/// A press without a reply within this time ends the session. A key whose press
+/// got a reply is always released, even after the limit.
 pub const GUARDED_ROUTE_MAX_DURATION: Duration = Duration::from_millis(1_500);
-/// Maximum number of keys authorized by one guarded input transaction.
+/// Most keys in one call of [`AutomationSession::guarded_tap_keys`].
 pub const GUARDED_INPUT_MAX_TAPS: usize = 3;
 
 const COMMAND_SNAPSHOT: u32 = 1;
@@ -114,23 +156,18 @@ const READ_HOOK_ATTESTATION: &[u8] = &[
 const AUTOMATION_RUNTIME_OFFSET: u32 = 0x19_D280;
 const AUTOMATION_RUNTIME: &[u8] = automation_runtime::BYTES;
 
-/// Exact automation ABI proved during V1.03.AZM qualification.
+/// Version of the added screen and key commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AutomationAbi {
-    /// ABI revision returned by the firmware.
     version: u8,
-    /// Feature bitmap returned by the firmware.
     features: u8,
-    /// Largest accepted raw front-panel key identifier.
     max_key: u8,
-    /// Largest accepted event phase.
     max_phase: u8,
 }
 
 impl AutomationAbi {
-    /// Exact ABI description supported by the guarded automation API.
-    ///
-    /// A live [`AutomationSession`] is obtained through firmware qualification.
+    /// The version that this library works with: revision 3, features `0x7F`, keys
+    /// `0x00` to `0x18`, phases 0 to 2.
     pub const SUPPORTED: Self = Self {
         version: 3,
         features: 0x7F,
@@ -138,22 +175,22 @@ impl AutomationAbi {
         max_phase: AUTOMATION_MAX_PHASE,
     };
 
-    /// Return the firmware ABI revision.
+    /// Revision of the commands.
     #[must_use]
     pub const fn version(self) -> u8 {
         self.version
     }
-    /// Return the firmware feature bitmap.
+    /// One bit per function that the firmware has.
     #[must_use]
     pub const fn features(self) -> u8 {
         self.features
     }
-    /// Return the largest accepted raw front-panel key identifier.
+    /// Highest key number.
     #[must_use]
     pub const fn max_key(self) -> u8 {
         self.max_key
     }
-    /// Return the largest accepted event phase.
+    /// Highest phase number.
     #[must_use]
     pub const fn max_phase(self) -> u8 {
         self.max_phase
@@ -162,10 +199,7 @@ impl AutomationAbi {
 
 const EXPECTED_ABI: AutomationAbi = AutomationAbi::SUPPORTED;
 
-/// One of the 25 ordinary input-dispatch identifiers accepted by automation.
-///
-/// Live key-to-screen qualification established the named functions and the
-/// four directional orientations from exact selected-menu-label transitions.
+/// A key of the radio or of a microphone, with its number in the key command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum FrontPanelKey {
@@ -222,7 +256,7 @@ pub enum FrontPanelKey {
 }
 
 impl FrontPanelKey {
-    /// Return the exact raw dispatcher identifier.
+    /// Number of the key in the key command.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self as u8
@@ -274,23 +308,29 @@ impl From<FrontPanelKey> for u8 {
     }
 }
 
-/// Exactly three decimal digits accepted by the guarded route command.
+/// Three digits for [`AutomationSession::guarded_decimal_route`], such as the
+/// number of a menu.
 ///
-/// Keeping this as a constructed type prevents a malformed or non-decimal
-/// direct-menu route from reaching the radio. Digits are numeric (`0..=9`),
-/// not ASCII; leading zeroes are preserved.
+/// The digits are numbers from 0 to 9, not ASCII characters:
+///
+/// ```rust
+/// use kenwood_thd75::radio::automation::GuardedDecimalRoute;
+///
+/// let version_page = GuardedDecimalRoute::new([9, 9, 1])?;
+/// assert_eq!(version_page.to_string(), "991");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GuardedDecimalRoute {
     digits: [u8; 3],
 }
 
 impl GuardedDecimalRoute {
-    /// Construct one exact three-digit route.
+    /// Checks three digits.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] when any element is not
-    /// a decimal digit.
+    /// Returns [`ValidationError::SettingOutOfRange`] if one is above 9.
     pub fn new(digits: [u8; 3]) -> Result<Self, ValidationError> {
         if let Some(&value) = digits.iter().find(|&&digit| digit > 9) {
             return Err(ValidationError::SettingOutOfRange {
@@ -302,7 +342,7 @@ impl GuardedDecimalRoute {
         Ok(Self { digits })
     }
 
-    /// Return the three numeric digits in dispatch order.
+    /// The digits, first to last.
     #[must_use]
     pub const fn digits(self) -> [u8; 3] {
         self.digits
@@ -350,20 +390,20 @@ impl std::fmt::Display for GuardedDecimalRoute {
     }
 }
 
-/// Verified input-dispatch phase used by the automation key command.
+/// What happens to a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum KeyPhase {
-    /// Initial key-down event.
+    /// The key goes down.
     Press = 0,
-    /// Key-up event.
+    /// The key comes up.
     Release = 1,
-    /// Held-key repeat event.
+    /// The key repeats while it is held.
     Repeat = 2,
 }
 
 impl KeyPhase {
-    /// Return the exact raw phase value.
+    /// Number of the phase in the key command.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self as u8
@@ -393,256 +433,214 @@ impl From<KeyPhase> for u8 {
     }
 }
 
-/// One validated, stable automation metadata record.
+/// What the radio reports about its last capture and its last key command.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AutomationMetadata {
-    /// Even seqlock value observed before and after the associated data read.
     seqlock: u32,
-    /// Firmware feature bitmap.
     features: u32,
-    /// Published frame generation.
     generation: u32,
-    /// Result of the most recent snapshot command.
     capture_result: u32,
-    /// Standard reflected IEEE CRC-32 of the raw RGB565LE frame.
     crc32: u32,
-    /// Number of double-copy attempts used by the most recent capture.
     capture_attempts: u32,
-    /// Number of key and snapshot commands handled since metadata init.
     command_count: u32,
-    /// Most recent command identifier (`1` snapshot, `2` key, `3` guarded key,
-    /// `4` guarded decimal route).
     last_command: u32,
-    /// Host sequence echoed by the most recent input or snapshot command.
     last_host_sequence: u32,
-    /// Raw key identifier recorded by the most recent input command.
     last_key: u32,
-    /// Raw phase recorded by the most recent input command.
     last_phase: u32,
-    /// Result recorded by the most recent input command.
     last_key_result: u32,
-    /// Encoded RLE byte count, or zero when the raw aperture is authoritative.
     rle_encoded_length: u32,
-    /// Three route ASCII digits packed little-endian, or zero for other commands.
     route_ascii: u32,
-    /// Number of framebuffer guard comparisons attempted by command 4.
     route_guard_count: u32,
-    /// Number of complete press/release pairs dispatched by command 4.
     route_completed_taps: u32,
-    /// Command 4 event mask: bits `2*i`/`2*i+1` are press/release for digit `i`.
     route_event_mask: u32,
 }
 
 impl AutomationMetadata {
-    /// Return the matching even seqlock value surrounding the data read.
+    /// Counter that each command raises by 2. An odd value means that the radio is
+    /// writing the report; the library reads it again until it is even.
     #[must_use]
     pub const fn seqlock(&self) -> u32 {
         self.seqlock
     }
-    /// Return the firmware feature bitmap.
+    /// One bit per function that the firmware has.
     #[must_use]
     pub const fn features(&self) -> u32 {
         self.features
     }
-    /// Return the published frame generation.
+    /// Number of the last capture.
     #[must_use]
     pub const fn generation(&self) -> u32 {
         self.generation
     }
-    /// Return the latest snapshot command's result code.
+    /// Result of the last capture: 0 is a stable picture, 1 is none.
     #[must_use]
     pub const fn capture_result(&self) -> u32 {
         self.capture_result
     }
-    /// Return the raw RGB565LE frame's reflected IEEE CRC-32.
+    /// CRC-32 (IEEE) of the pixels of the last capture.
     #[must_use]
     pub const fn crc32(&self) -> u32 {
         self.crc32
     }
-    /// Return the latest capture's double-copy attempt count.
+    /// How often the radio copied its screen for the last capture, at most 3.
     #[must_use]
     pub const fn capture_attempts(&self) -> u32 {
         self.capture_attempts
     }
-    /// Return the cumulative key and snapshot command count.
+    /// Number of captures and key commands so far.
     #[must_use]
     pub const fn command_count(&self) -> u32 {
         self.command_count
     }
-    /// Return the last command identifier: 1 snapshot, 2 key, 3 guarded key, 4 route.
+    /// The last command: 1 capture, 2 key, 3 guarded key, 4 guarded digits.
     #[must_use]
     pub const fn last_command(&self) -> u32 {
         self.last_command
     }
-    /// Return the last input or snapshot command's echoed host sequence.
+    /// Sequence number that the last command had.
     #[must_use]
     pub const fn last_host_sequence(&self) -> u32 {
         self.last_host_sequence
     }
-    /// Return the last input command's raw key identifier.
+    /// Number of the last key; see [`FrontPanelKey::as_raw`].
     #[must_use]
     pub const fn last_key(&self) -> u32 {
         self.last_key
     }
-    /// Return the last input command's raw phase.
+    /// Phase of the last key; see [`KeyPhase::as_raw`].
     #[must_use]
     pub const fn last_phase(&self) -> u32 {
         self.last_phase
     }
-    /// Return the last input command's result code.
+    /// Result of the last key command: 0 is done, 2 is refused because the screen
+    /// had changed.
     #[must_use]
     pub const fn last_key_result(&self) -> u32 {
         self.last_key_result
     }
-    /// Return the encoded RLE byte count, or zero for the raw aperture.
+    /// Bytes of the compressed picture, or 0 if there is only the full one.
     #[must_use]
     pub const fn rle_encoded_length(&self) -> u32 {
         self.rle_encoded_length
     }
-    /// Return three little-endian packed route ASCII digits, or zero otherwise.
+    /// The last three digits as ASCII, the first one in the lowest byte. 0 after
+    /// another command.
     #[must_use]
     pub const fn route_ascii(&self) -> u32 {
         self.route_ascii
     }
-    /// Return command 4's framebuffer comparison count.
+    /// How often the radio compared its screen for the last three digits.
     #[must_use]
     pub const fn route_guard_count(&self) -> u32 {
         self.route_guard_count
     }
-    /// Return command 4's completed press/release pair count.
+    /// How many of the last three digits the radio entered.
     #[must_use]
     pub const fn route_completed_taps(&self) -> u32 {
         self.route_completed_taps
     }
-    /// Return command 4's exact press/release bitmask.
+    /// Key events of the last three digits: for digit `i`, bit `2 * i` is the press
+    /// and bit `2 * i + 1` the release.
     #[must_use]
     pub const fn route_event_mask(&self) -> u32 {
         self.route_event_mask
     }
 }
 
-/// A stable LCD frame and the exact firmware metadata that authenticated it.
-///
-/// Frame and metadata remain paired until [`Self::into_parts`] consumes the
-/// observation. Callers inspect them through borrowed accessors:
-///
-/// ```compile_fail
-/// use kenwood_thd75::radio::automation::AutomationSnapshot;
-/// fn replace_metadata(target: &mut AutomationSnapshot, other: &AutomationSnapshot) {
-///     target.metadata = other.metadata().clone();
-/// }
-/// ```
+/// A picture of the screen, with what the radio reported about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutomationSnapshot {
-    /// Canonical top-down 240x180 RGB565LE LCD frame.
     frame: ScreenFrame,
-    /// Stable metadata whose generation and CRC authenticate `frame`.
     metadata: AutomationMetadata,
 }
 
 impl AutomationSnapshot {
-    /// Borrow the checked 240-by-180 RGB565LE frame.
+    /// The picture, 240 by 180 pixels.
     #[must_use]
     pub const fn frame(&self) -> &ScreenFrame {
         &self.frame
     }
-    /// Return the stable metadata paired with this frame.
+    /// What the radio reported about the picture.
     #[must_use]
     pub const fn metadata(&self) -> &AutomationMetadata {
         &self.metadata
     }
-    /// Consume the observation and transfer its frame and matching metadata.
+    /// Splits the capture into the picture and the report.
     #[must_use]
     pub fn into_parts(self) -> (ScreenFrame, AutomationMetadata) {
         (self.frame, self.metadata)
     }
 }
 
-/// Result of one firmware-guarded key press.
+/// Whether a guarded key was pressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum GuardedKeyResult {
-    /// The frozen framebuffer still matched and the press/release pair ran.
+    /// The screen was unchanged. The key went down and up.
     Dispatched,
-    /// No valid snapshot existed or the live framebuffer differed; firmware
-    /// refused the press.
+    /// The screen had changed, or the radio had no capture. The key was not
+    /// pressed.
     ContextChanged,
 }
 
-/// Receipt for one key in a guarded-input transaction.
+/// What became of one key of a guarded call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GuardedKeyReceipt {
-    /// Key submitted to the firmware guard.
     key: FrontPanelKey,
-    /// Eight-bit host sequence used by the guarded press.
     press_sequence: u8,
-    /// Host sequence used by the unconditional release, when a press ran.
     release_sequence: Option<u8>,
-    /// Firmware decision for the guarded press.
     result: GuardedKeyResult,
-    /// Exact cumulative command count implied by the ordered acknowledged
-    /// exchanges.
     command_count: u32,
-    /// Exact cumulative even seqlock implied by the ordered acknowledged
-    /// exchanges.
     seqlock: u32,
 }
 
 impl GuardedKeyReceipt {
-    /// Return the submitted front-panel key.
+    /// The key.
     #[must_use]
     pub const fn key(self) -> FrontPanelKey {
         self.key
     }
-    /// Return the guarded press's host sequence.
+    /// Sequence number of the press.
     #[must_use]
     pub const fn press_sequence(self) -> u8 {
         self.press_sequence
     }
-    /// Return the unconditional release's host sequence when a press ran.
+    /// Sequence number of the release, or `None` if the key was not pressed.
     #[must_use]
     pub const fn release_sequence(self) -> Option<u8> {
         self.release_sequence
     }
-    /// Return the firmware's guarded-press decision.
+    /// Whether the key was pressed.
     #[must_use]
     pub const fn result(self) -> GuardedKeyResult {
         self.result
     }
-    /// Return the cumulative command count after the acknowledged exchanges.
+    /// [`AutomationMetadata::command_count`] after this key.
     #[must_use]
     pub const fn command_count(self) -> u32 {
         self.command_count
     }
-    /// Return the cumulative even seqlock after the acknowledged exchanges.
+    /// [`AutomationMetadata::seqlock`] after this key.
     #[must_use]
     pub const fn seqlock(self) -> u32 {
         self.seqlock
     }
 }
 
-/// Final disposition of a checked guarded-input transaction.
+/// How a guarded call ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GuardedKeyOutcomeKind {
-    /// Every guarded press matched and was paired with a release.
+    /// All keys were pressed and released.
     Dispatched,
-    /// Firmware refused one press because no valid snapshot existed or its
-    /// full-frame comparison observed a changed LCD.
+    /// The screen had changed before one of the keys. This key and the ones after
+    /// it were not pressed.
     ContextChanged,
-    /// The host deadline expired before another press or during a completed tap.
+    /// [`GUARDED_ROUTE_MAX_DURATION`] was over when a key came up. The keys after
+    /// it were not pressed; the receipts list those that were.
     DeadlineExpired,
 }
 
-/// Checked disposition, matching final metadata, and ordered key receipts.
-///
-/// The observed disposition is immutable:
-///
-/// ```compile_fail
-/// use kenwood_thd75::radio::automation::{GuardedKeyOutcome, GuardedKeyOutcomeKind};
-/// fn relabel(outcome: &mut GuardedKeyOutcome) {
-///     outcome.kind = GuardedKeyOutcomeKind::Dispatched;
-/// }
-/// ```
+/// Result of a guarded call: how it ended, and what became of each key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GuardedKeyOutcome {
     kind: GuardedKeyOutcomeKind,
@@ -663,25 +661,25 @@ impl GuardedKeyOutcome {
         }
     }
 
-    /// Return the checked transaction's final disposition.
+    /// How the call ended.
     #[must_use]
     pub const fn kind(&self) -> GuardedKeyOutcomeKind {
         self.kind
     }
 
-    /// Return the final authenticated firmware metadata.
+    /// Report of the radio after the last key.
     #[must_use]
     pub const fn metadata(&self) -> &AutomationMetadata {
         &self.metadata
     }
 
-    /// Return the ordered per-key receipts.
+    /// One receipt per key, in the order of the call.
     #[must_use]
     pub fn receipts(&self) -> &[GuardedKeyReceipt] {
         &self.receipts
     }
 
-    /// Consume the checked result and transfer its disposition and observations.
+    /// Splits the result into its parts.
     #[must_use]
     pub fn into_parts(
         self,
@@ -694,57 +692,51 @@ impl GuardedKeyOutcome {
     }
 }
 
-/// Authenticated receipt for one guarded `GM RDDD,SS` transaction.
+/// What became of three digits.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GuardedDecimalRouteReceipt {
-    /// Exact three-digit route requested by the host and echoed by metadata.
     route: GuardedDecimalRoute,
-    /// Eight-bit host sequence echoed by the wire reply and metadata.
     sequence: u8,
-    /// Number of framebuffer comparisons attempted, including a failed one.
     guard_count: u8,
-    /// Number of complete zero-hold press/release pairs dispatched.
     completed_taps: u8,
-    /// Exact six-bit press/release event mask for the completed prefix.
     event_mask: u8,
-    /// Final stable metadata authenticating this receipt.
     metadata: AutomationMetadata,
 }
 
 impl GuardedDecimalRouteReceipt {
-    /// Return the requested route echoed by the final metadata.
+    /// The digits of the call.
     #[must_use]
     pub const fn route(&self) -> GuardedDecimalRoute {
         self.route
     }
-    /// Return the host sequence echoed by reply and metadata.
+    /// Sequence number of the command.
     #[must_use]
     pub const fn sequence(&self) -> u8 {
         self.sequence
     }
-    /// Return the number of attempted framebuffer comparisons.
+    /// How often the radio compared its screen.
     #[must_use]
     pub const fn guard_count(&self) -> u8 {
         self.guard_count
     }
-    /// Return the number of completed press/release pairs.
+    /// How many digits it entered: 3 or 0.
     #[must_use]
     pub const fn completed_taps(&self) -> u8 {
         self.completed_taps
     }
-    /// Return the six-bit event mask for the completed prefix.
+    /// Key events; see [`AutomationMetadata::route_event_mask`].
     #[must_use]
     pub const fn event_mask(&self) -> u8 {
         self.event_mask
     }
-    /// Borrow the stable metadata matching this receipt.
+    /// Report of the radio after the command.
     #[must_use]
     pub const fn metadata(&self) -> &AutomationMetadata {
         &self.metadata
     }
 }
 
-/// Checked guarded-route decision paired with its matching receipt.
+/// Result of [`AutomationSession::guarded_decimal_route`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GuardedDecimalRouteOutcome {
     result: GuardedKeyResult,
@@ -756,76 +748,74 @@ impl GuardedDecimalRouteOutcome {
         Self { result, receipt }
     }
 
-    /// Return whether all three taps ran or the initial comparison refused them.
+    /// Whether the digits were entered.
     #[must_use]
     pub const fn result(&self) -> GuardedKeyResult {
         self.result
     }
 
-    /// Return the exact command-4 receipt for either semantic outcome.
+    /// What became of the digits.
     #[must_use]
     pub const fn receipt(&self) -> &GuardedDecimalRouteReceipt {
         &self.receipt
     }
 
-    /// Return the final authenticated firmware metadata.
+    /// Report of the radio after the command.
     #[must_use]
     pub const fn metadata(&self) -> &AutomationMetadata {
         &self.receipt().metadata
     }
 
-    /// Report whether a completed numeric prefix requires UI recovery.
-    ///
-    /// ABI 3 only accepts all-or-nothing receipts, so a valid context refusal
-    /// never requires recovery.
+    /// Whether the radio stopped after one or two digits. It enters all three or
+    /// none, so this is false.
     #[must_use]
     pub const fn requires_recovery(&self) -> bool {
         matches!(self.result, GuardedKeyResult::ContextChanged) && self.receipt.completed_taps > 0
     }
 
-    /// Consume the checked result and transfer its decision and receipt.
+    /// Splits the result into its parts.
     #[must_use]
     pub const fn into_parts(self) -> (GuardedKeyResult, GuardedDecimalRouteReceipt) {
         (self.result, self.receipt)
     }
 }
 
-/// Host-side refusal or protocol failure for guarded input.
+/// Why a guarded call failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum GuardedKeyError {
-    /// The qualified firmware does not expose the guarded-input ABI.
+    /// The firmware has no guarded keys.
     #[error("firmware-guarded input requires the exact qualified automation ABI")]
     RequiresGuardedInput,
-    /// No unused screen-capture lease exists in this session.
+    /// There is no capture, or the last one was used.
     #[error("guarded input requires a fresh authenticated screen capture")]
     SnapshotUnavailable,
-    /// The unavailable-snapshot canary must precede the first successful capture.
+    /// [`AutomationSession::verify_missing_snapshot_refusal`] came after a capture.
     #[error(
         "missing-snapshot canary requires a qualified automation session before its first capture"
     )]
     MissingSnapshotCanaryUnavailable,
-    /// The supplied snapshot is not the session's immediately preceding capture.
+    /// The capture is not the last one of this session.
     #[error("guarded input snapshot does not match the current session receipt")]
     SnapshotReceiptMismatch,
-    /// The host held the validated lease too long before guarded input.
+    /// The capture is older than [`GUARDED_SNAPSHOT_MAX_AGE`].
     #[error("guarded input snapshot lease was held longer than {max_age:?} after validation")]
     SnapshotExpired {
-        /// Maximum accepted age.
+        /// The limit.
         max_age: Duration,
     },
-    /// A complete guarded transaction must contain at least one key.
+    /// The list of keys is empty.
     #[error("guarded input requires at least one key")]
     EmptySequence,
-    /// A transaction exceeded the bounded three-key direct-menu route.
+    /// The list has more than [`GUARDED_INPUT_MAX_TAPS`] keys.
     #[error("guarded input requested {actual} keys; maximum is {maximum}")]
     TooManyKeys {
-        /// Submitted key count.
+        /// Keys in the list.
         actual: usize,
-        /// Maximum accepted key count.
+        /// The limit.
         maximum: usize,
     },
-    /// An I/O or strict-protocol failure poisoned the automation session.
+    /// The command failed, and the session has ended.
     #[error(transparent)]
     Automation(#[from] Error),
 }
@@ -841,7 +831,7 @@ enum CaptureAttempt {
     Unstable(AutomationMetadata),
 }
 
-/// Exclusive capability for the exact qualified automation firmware.
+/// Access to the screen and the keys, from [`Radio::qualify_automation`].
 pub struct AutomationSession<'a, T: Transport> {
     radio: &'a mut Radio<T>,
     abi: AutomationAbi,
@@ -886,31 +876,27 @@ impl<T: Transport> AutomationSession<'_, T> {
             && abi.max_phase == EXPECTED_ABI.max_phase
     }
 
-    /// Return the exact ABI proved during qualification.
+    /// Version of the added commands.
     #[must_use]
     pub const fn abi(&self) -> AutomationAbi {
         self.abi
     }
 
-    /// Report whether no prior operation failed, was cancelled, or left a
-    /// refused nonempty numeric prefix requiring recovery.
+    /// Whether the session still takes commands.
+    ///
+    /// False after a timeout, an unexpected reply, a dropped future or
+    /// [`transition_to_kiss`](Self::transition_to_kiss).
     #[must_use]
     pub const fn is_valid(&self) -> bool {
         self.valid
     }
 
-    /// Read the exact CAT serial identity and complete live TN state while
-    /// retaining this already-attested automation session.
-    ///
-    /// This is the post-reboot proof used before one approved APRS retry. It
-    /// performs no setting write and no mode transition. An unresolved CAT
-    /// boundary invalidates the session but does not invent strict-GM poison.
+    /// Reads the serial number (`AE`) and the mode of the TNC (`TN`), and keeps the
+    /// session.
     ///
     /// # Errors
     ///
-    /// Returns the exact CAT identity or TN read failure. The caller must
-    /// validate both mode and band before authorizing a transition.
-    #[cfg(feature = "aprs")]
+    /// Returns the [errors of a CAT command](Radio#errors-of-a-cat-command).
     pub async fn aprs_recovery_state(&mut self) -> Result<(SerialNumber, TncState), Error> {
         self.require_valid()?;
         let result = async {
@@ -927,64 +913,50 @@ impl<T: Transport> AutomationSession<'_, T> {
         result
     }
 
-    /// Perform the single `TN 2,x` transition while retaining this attested
-    /// session on a correlated semantic refusal.
+    /// Switches the TNC to KISS mode on `data_band`, as
+    /// [`Radio::enter_kiss`](crate::radio::Radio::enter_kiss) does.
     ///
-    /// Success means the transport has already changed to KISS and invalidates
-    /// this CAT automation capability. Drop the session and consume the same
-    /// radio through [`Radio::into_kiss_session`](crate::radio::Radio::into_kiss_session);
-    /// the protocol-specific proof is stored on that radio and the ownership
-    /// conversion sends no second `TN` command. A correlated `N` or `?` leaves
-    /// both CAT and this attested session ready, so the caller can report the
-    /// refusal without packet recovery or firmware requalification.
+    /// After success the session is over. Drop it and call
+    /// [`Radio::into_kiss_session`](crate::radio::Radio::into_kiss_session), which
+    /// sends nothing. If the radio refuses, or if its packets would go to the other
+    /// interface, the session stays usable.
     ///
     /// # Errors
     ///
-    /// Returns the exact CAT transition error. An unresolved boundary poisons
-    /// this session, while an aligned semantic refusal keeps it valid.
-    #[cfg(feature = "aprs")]
+    /// Returns the errors of `enter_kiss`.
     pub async fn transition_to_kiss(&mut self, data_band: TncDataBand) -> Result<(), Error> {
         self.require_valid()?;
         self.guarded_input_lease = None;
-        let result = self.radio.transition_to_kiss(data_band).await;
+        let result = self.radio.start_kiss(data_band).await;
         match &result {
             Ok(()) => {
-                // CAT no longer exists on this transport. Do not set the GM
-                // poison: the already-proved binary boundary must remain
-                // consumable by `into_kiss_session`.
+                // The link carries KISS now. `gm_poisoned` stays off, because it would stop
+                // `into_kiss_session`.
                 self.valid = false;
             }
             Err(error) if error.requires_recovery() || self.radio.cat_recovery_required() => {
-                // `Radio::execute` already recorded the exact CAT recovery
-                // obligation. This is not a failed strict-GM exchange, so do
-                // not invent GM poison that would make packet-mode recovery
-                // unreachable.
+                // `Radio::execute` has marked the link for recovery. `gm_poisoned` stays off,
+                // because it would rule out the recovery from packet mode.
                 self.valid = false;
                 self.guarded_input_lease = None;
             }
             Err(_) => {
-                // `execute` proved an aligned `N`/`?` terminal and restored
-                // CAT readiness. The firmware attestation remains current.
+                // The radio answered `N` or `?`, so CAT and the session still work.
             }
         }
         result
     }
 
-    /// Configure the typed USB IF tap without discarding this already-attested
-    /// automation session.
+    /// Switches the USB audio output as [`Radio::enter_if_tap`] does, and keeps the
+    /// session. The last capture can no longer be used.
     ///
-    /// Every affected radio value is snapshotted and independently verified by
-    /// the IF-tap implementation. Any authenticated screen lease is revoked
-    /// before ordinary CAT changes the visible radio state. A semantic refusal
-    /// with exact rollback keeps the session usable and does not repeat the
-    /// multi-kilobyte firmware attestation. Any timeout, malformed boundary,
-    /// or link failure which requires CAT recovery poisons the session.
+    /// Pass the returned state to [`Self::retune_if_tap`] and to
+    /// [`Self::restore_if_tap`].
     ///
     /// # Errors
     ///
-    /// Returns [`IfTapEnterError`] with the exact setup failure and verified
-    /// rollback report. Recovery-required failures invalidate this automation
-    /// session before returning.
+    /// Returns the errors of [`Radio::enter_if_tap`]. The session ends if the link
+    /// needs recovery.
     pub async fn enter_if_tap(
         &mut self,
         config: IfTapConfig,
@@ -1009,13 +981,13 @@ impl<T: Transport> AutomationSession<'_, T> {
         }
     }
 
-    /// Retune a live IF tap through the verified bounded step walk while
-    /// retaining the existing automation attestation.
+    /// Tunes Band B while the IF output is on, as [`Radio::retune_if_tap`] does,
+    /// and keeps the session.
     ///
     /// # Errors
     ///
-    /// Returns the typed CAT, tuning-bound, or readback failure. A failure
-    /// which leaves CAT recovery required invalidates this automation session.
+    /// Returns the errors of [`Radio::retune_if_tap`]. The session ends if the link
+    /// needs recovery.
     pub async fn retune_if_tap(
         &mut self,
         saved: &IfTapSavedState,
@@ -1032,9 +1004,8 @@ impl<T: Transport> AutomationSession<'_, T> {
         result
     }
 
-    /// Restore a saved IF-tap state with per-field readback verification while
-    /// retaining the existing automation attestation when the CAT link stays
-    /// synchronized.
+    /// Sets back what [`Self::enter_if_tap`] changed, and keeps the session unless
+    /// the link needs recovery. See [`Radio::restore_if_tap`].
     pub async fn restore_if_tap(&mut self, saved: IfTapSavedState) -> IfTapRestoreReport {
         self.guarded_input_lease = None;
         let report = self.radio.restore_if_tap(saved).await;
@@ -1055,17 +1026,15 @@ impl<T: Transport> AutomationSession<'_, T> {
         self.radio.desynced = true;
     }
 
-    /// Dispatch one verified key phase.
+    /// Sends one phase of a key press.
     ///
-    /// A standalone [`KeyPhase::Press`] must eventually be paired with a
-    /// [`KeyPhase::Release`] for the same key.  Prefer [`Self::tap_key`] for
-    /// ordinary button activation because it keeps press, hold, and release
-    /// inside one fail-closed poisoned operation.
+    /// After [`KeyPhase::Press`], send [`KeyPhase::Release`] for the same key.
+    /// [`Self::tap_key`] does both.
     ///
     /// # Errors
     ///
-    /// Returns an error and permanently poisons this session if the command,
-    /// exact echoed ACK, or post-command metadata cannot be fully validated.
+    /// Any error ends the session: a timeout, a transport failure, or a reply or
+    /// report that does not fit the command.
     pub async fn key_event(
         &mut self,
         key: FrontPanelKey,
@@ -1093,23 +1062,14 @@ impl<T: Transport> AutomationSession<'_, T> {
         result
     }
 
-    /// Press a key, hold it for 40 ms after the exact press ACK, and release it
-    /// as one operation.
+    /// Presses a key for 40 ms, whatever the screen shows.
     ///
-    /// No metadata transfer occurs during the hold.  The exact release ACK and
-    /// one stable post-release record must prove an aggregate command-count
-    /// advance of two and seqlock advance of four, so metadata-read latency
-    /// cannot lengthen the requested hold and the wrapped eight-bit phase
-    /// sequences remain correlated to one unique firmware transaction pair.
-    ///
-    /// Cancellation at any point leaves the strict stream poisoned.  It can
-    /// also leave the physical key logically pressed; reconnect and explicitly
-    /// recover the UI instead of assuming cancellation sent the release.
+    /// A dropped future can leave the key down.
     ///
     /// # Errors
     ///
-    /// Returns an error and permanently poisons this session unless both exact
-    /// phase ACKs and their aggregate post-release metadata are fully validated.
+    /// Any error ends the session: a timeout, a transport failure, or a reply or
+    /// report that does not fit the command.
     pub async fn tap_key(&mut self, key: FrontPanelKey) -> Result<AutomationMetadata, Error> {
         self.require_valid()?;
         let press_sequence = self.next_key_sequence;
@@ -1151,29 +1111,16 @@ impl<T: Transport> AutomationSession<'_, T> {
         result
     }
 
-    /// Prove that guarded input is refused when firmware has no valid snapshot.
+    /// Checks that the radio refuses a guarded key while it has no capture.
     ///
-    /// This qualification canary is deliberately separate from
-    /// [`Self::guarded_tap_key`]: ordinary callers must never bypass its fresh
-    /// host-side snapshot lease. The canary first proves stable metadata with
-    /// `capture_result == 1`, then submits exactly one guarded press. Status
-    /// `02`, command 3/result 2 metadata, exact count/seqlock continuity, and
-    /// the absence of a release receipt jointly authenticate the refusal. The
-    /// exact runtime proved when this session was created establishes that
-    /// status `02` returned without calling the stock input dispatcher.
-    ///
-    /// Call this immediately after [`Radio::qualify_automation`], before the
-    /// first screen capture. The ABI query revokes any snapshot
-    /// retained from an earlier session, so this proof remains repeatable
-    /// without a radio reboot. If the guard unexpectedly dispatches, the
-    /// method still releases the key before returning a poisoned-session
-    /// protocol error.
+    /// Call this right after [`Radio::qualify_automation`], before the first
+    /// capture. It sends one guarded press of `key`. If the radio presses the key
+    /// after all, the key is released and the session ends.
     ///
     /// # Errors
     ///
-    /// Requires an exact qualified session with no host snapshot lease and
-    /// stable firmware metadata proving that no valid snapshot exists. Any I/O
-    /// or protocol failure permanently poisons the session.
+    /// Returns [`GuardedKeyError::MissingSnapshotCanaryUnavailable`] after the
+    /// first capture. Any other error ends the session.
     pub async fn verify_missing_snapshot_refusal(
         &mut self,
         key: FrontPanelKey,
@@ -1206,8 +1153,7 @@ impl<T: Transport> AutomationSession<'_, T> {
 
             let status = self.send_guarded_press(key, press_sequence).await?;
             if status == GUARDED_STATUS_OK {
-                // A successful guarded press is logically down. Always release
-                // it before reporting that the fail-closed canary failed.
+                // The key is down now, so release it before the error.
                 tokio::time::sleep(TAP_HOLD).await;
                 let release_sequence = press_sequence.wrapping_add(1);
                 self.send_key_command(key, KeyPhase::Release, release_sequence)
@@ -1262,26 +1208,20 @@ impl<T: Transport> AutomationSession<'_, T> {
         result.map_err(GuardedKeyError::from)
     }
 
-    /// Prove that guarded input is refused after a deliberate UI change.
+    /// Checks that the radio refuses a guarded key after its screen has changed.
     ///
-    /// The supplied snapshot must be the session's fresh, immediately
-    /// preceding capture. This canary sends one unconditional press/release
-    /// pair with `context_change_key`, then sends one `GM G` press for
-    /// `guarded_probe_key` after a fixed 140 ms redraw interval and without
-    /// taking another snapshot. An authenticated status `02` and command
-    /// 3/result 2 receipt prove that the frozen and live framebuffers differed
-    /// and that the guarded probe was not dispatched.
-    /// The caller must capture the resulting screen and independently prove the
-    /// intended context change and restoration.
+    /// Presses `context_change_key`, waits 140 ms for the new screen, and sends a
+    /// guarded press of `guarded_probe_key` with `snapshot`, the last capture. If
+    /// the radio presses the second key after all, the key is released and the
+    /// session ends.
     ///
-    /// If the guarded probe unexpectedly dispatches, its release is still sent
-    /// before a poisoned-session protocol error is returned.
+    /// Choose a `context_change_key` that changes the screen, and go back yourself
+    /// afterwards.
     ///
     /// # Errors
     ///
-    /// Host-side snapshot failures perform no I/O. Any I/O, malformed receipt,
-    /// unexpected dispatch, or metadata discontinuity permanently poisons the
-    /// session.
+    /// An unusable `snapshot` returns an error before any key. Any other error ends
+    /// the session.
     pub async fn verify_changed_context_refusal(
         &mut self,
         snapshot: &AutomationSnapshot,
@@ -1319,8 +1259,7 @@ impl<T: Transport> AutomationSession<'_, T> {
             .await
             .map_err(|_elapsed| Error::Timeout(GUARDED_ROUTE_MAX_DURATION))??;
             if status == GUARDED_STATUS_OK {
-                // A successful guarded press is logically down. Always release
-                // it before reporting that the changed-context canary failed.
+                // The key is down now, so release it before the error.
                 tokio::time::sleep(TAP_HOLD).await;
                 let guarded_release_sequence = guarded_press_sequence.wrapping_add(1);
                 self.send_key_command(
@@ -1380,37 +1319,19 @@ impl<T: Transport> AutomationSession<'_, T> {
         result.map_err(GuardedKeyError::from)
     }
 
-    /// Prove that a complete decimal route is refused after a deliberate UI change.
+    /// Checks that the radio refuses guarded digits after its screen has changed.
     ///
-    /// The supplied snapshot must be the session's fresh, immediately preceding
-    /// capture. This canary sends one unconditional press/release pair with
-    /// `context_change_key`, waits for the fixed redraw interval, and then sends
-    /// one `GM RDDD,SS` transaction against the now-stale snapshot. It succeeds
-    /// only for an authenticated command-4 status `02` receipt with one failed
-    /// guard, zero completed taps, and no dispatched events. A zero-prefix
-    /// refusal leaves no hidden numeric input in the radio and keeps the session
-    /// usable.
+    /// Presses `context_change_key`, waits 140 ms for the new screen, and sends
+    /// `route` with `snapshot`, the last capture. If the radio enters the digits
+    /// after all, the session ends.
     ///
-    /// A status `00` or an authenticated nonempty prefix is treated as a canary
-    /// failure. The typed receipt is validated first, but the session and strict
-    /// GM stream remain poisoned because the radio's resulting UI/parser state
-    /// is no longer known.
+    /// Choose a `context_change_key` that changes the screen, and go back yourself
+    /// afterwards.
     ///
     /// # Errors
     ///
-    /// Host-side snapshot failures perform no I/O. Any I/O, malformed receipt,
-    /// unexpected dispatch, nonempty prefix, or metadata discontinuity
-    /// permanently poisons the session.
-    ///
-    /// ABI 3 accepts only the all-or-nothing route receipt: one failed guard,
-    /// no completed tap, and a zero event mask. A partial-prefix receipt is a
-    /// protocol failure.
-    ///
-    /// # Errors
-    ///
-    /// Requires an exact session and its fresh immediately preceding
-    /// snapshot. Any I/O, partial receipt, or protocol failure permanently
-    /// poisons the session.
+    /// An unusable `snapshot` returns an error before any key. Any other error ends
+    /// the session.
     pub async fn verify_decimal_route_changed_context_refusal(
         &mut self,
         snapshot: &AutomationSnapshot,
@@ -1483,16 +1404,13 @@ impl<T: Transport> AutomationSession<'_, T> {
         result.map_err(GuardedKeyError::from)
     }
 
-    /// Dispatch one firmware-guarded press/release pair.
+    /// Presses a key for 40 ms if the screen still looks like `snapshot`.
     ///
-    /// This is the one-key convenience form of [`Self::guarded_tap_keys`]. The
-    /// supplied snapshot must be the session's fresh, immediately preceding
-    /// authenticated capture and is consumed by this call.
+    /// Same as [`Self::guarded_tap_keys`] with one key.
     ///
     /// # Errors
     ///
-    /// Host-side capability failures perform no I/O. Any I/O or malformed
-    /// receipt permanently poisons the session.
+    /// See [`Self::guarded_tap_keys`].
     pub async fn guarded_tap_key(
         &mut self,
         snapshot: &AutomationSnapshot,
@@ -1501,35 +1419,20 @@ impl<T: Transport> AutomationSession<'_, T> {
         self.guarded_tap_keys(snapshot, &[key]).await
     }
 
-    /// Dispatch one complete three-digit route in one firmware call.
+    /// Enters three digits if the screen still looks like `snapshot`, the last
+    /// capture.
     ///
-    /// `GM RDDD,SS` consumes the session's immediately preceding fresh screen
-    /// snapshot. The firmware compares all 21,600 live 32-bit framebuffer
-    /// words (43,200 RGB565 pixels / 86,400 bytes) once before any input, then
-    /// synchronously emits all three zero-hold
-    /// press/release pairs in the same transaction so the stock numeric-entry
-    /// redraw after digit one cannot invalidate the original Menu guard. The
-    /// single wire reply and one double-read stable metadata record authenticate
-    /// either all six events or a zero-input refusal. Command count
-    /// advances by one and seqlock by two for the whole route.
-    ///
-    /// Zero-hold input is a separate physical behavior from the established
-    /// 40 ms host-driven tap path. A deployment must not treat it as qualified
-    /// until a live harmless-route canary has proved the expected screen and
-    /// exact restoration on that hardware/firmware combination. The firmware
-    /// removes host OCR, filesystem, and transport gaps between digits, but a
-    /// concurrent framebuffer writer can still change a word after it was
-    /// compared and before synchronous dispatch; that residual TOCTOU remains.
-    /// An authenticated context refusal before the first digit leaves the
-    /// session usable. ABI 3 admits no partial-refusal receipt. No timeout is
-    /// assumed, and the command is not retried.
+    /// The radio compares all pixels before the first digit. Then it enters the
+    /// three digits without a pause, or none of them:
+    /// [`GuardedKeyResult::ContextChanged`] leaves the session usable, and the next
+    /// guarded call needs a new capture. The screen can still change between the
+    /// comparison and the first digit.
     ///
     /// # Errors
     ///
-    /// Host-side capability failures perform no I/O. Once the single route
-    /// exchange begins, timeout, cancellation, malformed echo/status, or any
-    /// metadata discontinuity permanently poisons the session because physical
-    /// dispatch may already have occurred. The command is never retried.
+    /// An unusable `snapshot` returns an error before any key. Any other error ends
+    /// the session, and the digits may have been entered. The command is never sent
+    /// twice.
     pub async fn guarded_decimal_route(
         &mut self,
         snapshot: &AutomationSnapshot,
@@ -1588,39 +1491,21 @@ impl<T: Transport> AutomationSession<'_, T> {
         result.map_err(GuardedKeyError::from)
     }
 
-    /// Dispatch one complete guarded-input transaction of up to three keys.
+    /// Presses one to three keys for 40 ms each, each one only if the screen still
+    /// looks like `snapshot`, the last capture.
     ///
-    /// The transaction consumes exactly one fresh [`AutomationSnapshot`]. Each
-    /// press uses `GM G`, which compares the live framebuffer byte-for-byte
-    /// with that frozen snapshot before synchronous dispatch. A
-    /// matching press is always followed by an unconditional `GM K` release.
-    /// No metadata transfer, capture, OCR, or filesystem work occurs between
-    /// keys. One final stable metadata record authenticates the aggregate
-    /// command-count and seqlock advance.
+    /// The radio compares all pixels before each key. A key that changes the screen
+    /// therefore stops the keys after it. The outcome says how the call ended; the
+    /// session stays usable, and the next guarded call needs a new capture. The
+    /// screen can still change between the comparison and the key.
     ///
-    /// The snapshot may be cloned, but session receipt continuity makes every
-    /// clone unusable after this call starts. One absolute 1.5-second deadline
-    /// bounds every guarded-press exchange, including an only or final key. If
-    /// an unacknowledged `GM G` reaches it, cancellation makes the dispatch
-    /// state unknowable and poisons the session. Once `GM G` acknowledges a
-    /// dispatched press, its `GM K` release is always attempted; if that tap
-    /// completes after the deadline, no next press is sent and
-    /// [`GuardedKeyOutcomeKind::DeadlineExpired`] reports the completed
-    /// prefix. A firmware context mismatch sends no release because firmware
-    /// sent no press; command 3/result 2 metadata proves that refusal. Both
-    /// authenticated semantic outcomes leave the session usable but require a
-    /// new capture before any further guarded input. A concurrent framebuffer writer can still race
-    /// the comparison itself and change an already-compared word before input
-    /// dispatch.
-    ///
-    /// Cancellation or a protocol/I/O failure poisons the session. Cancellation
-    /// after a successful press can prevent its release; reconnect and recover
-    /// the UI rather than assuming the key is no longer logically held.
+    /// A dropped future ends the session and can leave a key down.
     ///
     /// # Errors
     ///
-    /// Host-side validation errors are returned before any I/O. Once I/O begins,
-    /// any error permanently poisons this session and its strict GM stream.
+    /// An unusable `snapshot`, an empty list or more than
+    /// [`GUARDED_INPUT_MAX_TAPS`] keys return an error before any key. Any other
+    /// error ends the session.
     pub async fn guarded_tap_keys(
         &mut self,
         snapshot: &AutomationSnapshot,
@@ -1841,20 +1726,18 @@ impl<T: Transport> AutomationSession<'_, T> {
         Self::parse_guarded_status(request.as_bytes(), &reply)
     }
 
-    /// Capture and independently validate one stable LCD frame.
+    /// Takes a picture of the screen.
     ///
-    /// The firmware command must succeed, metadata must describe the exact
-    /// aperture, advance command count and seqlock exactly once, and advance by
-    /// one generation. Metadata reads bracketing the pixel transfer must be
-    /// byte-identical, and the host-computed raw-frame CRC must match the
-    /// published CRC.
+    /// The radio copies its screen and sends the copy, and the library checks the
+    /// CRC-32. While the screen keeps changing, it tries up to three times, 40 ms
+    /// apart. The new capture replaces the last one for guarded keys.
+    ///
+    /// A picture can show callsigns, positions and messages.
     ///
     /// # Errors
     ///
-    /// Three fully validated firmware `unstable` results return
-    /// [`Error::AutomationScreenUnstable`] without poisoning, so a caller
-    /// may try again. Malformed replies and all metadata, aperture, frame, or
-    /// CRC failures permanently poison the session.
+    /// Returns [`Error::AutomationScreenUnstable`] if the screen did not stay the
+    /// same; the session stays usable, so try again. Any other error ends it.
     pub async fn capture_screen(&mut self) -> Result<AutomationSnapshot, Error> {
         self.require_valid()?;
         let mut sequence = self.next_snapshot_sequence & 0x00FF_FFFF;
@@ -2622,25 +2505,20 @@ impl<T: Transport> AutomationSession<'_, T> {
 }
 
 impl<T: Transport> Radio<T> {
-    /// Prove and exclusively borrow the exact guarded-automation firmware.
+    /// Checks that the radio runs the firmware `1.03.AZM`, and opens a session for
+    /// its screen and its keys.
     ///
-    /// Qualification independently attests the stock identity, every patched
-    /// hook, the complete 1,300-byte linked runtime, the exact ABI 3/feature
-    /// `0x7F` response, the upper-bound refusal, and stable metadata. The
-    /// ABI query invalidates any inherited firmware snapshot lease before it
-    /// replies. ABI 3 route receipts are all-or-nothing: one guard precedes
-    /// either all three complete taps or a zero-prefix refusal.
+    /// Reads the model, the version and the added parts of the firmware, and
+    /// compares them with the known ones. This changes nothing on the radio, but a
+    /// capture of an earlier session no longer serves for guarded keys.
     ///
     /// # Errors
     ///
-    /// Returns an error without a session if the CAT stream is not pristine or
-    /// any identity, patch, runtime, ABI, aperture, or bound proof fails. Once
-    /// I/O begins, cancellation or failure poisons the strict GM stream until
-    /// [`Radio::reconnect`].
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command), and
+    /// [`Error::Protocol`] if a part of the firmware differs. If the check has
+    /// started and failed, CAT commands stay blocked until [`Radio::recover_cat`]
+    /// succeeds.
     pub async fn qualify_automation(&mut self) -> Result<AutomationSession<'_, T>, Error> {
-        // Qualification is a strict CAT conversation, not a recovery path.
-        // Require an already trusted frame boundary before any attestation
-        // traffic is sent.
         self.require_cat_ready()?;
 
         if self.mcp_phase != McpPhase::Inactive {
@@ -3115,41 +2993,53 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[cfg(feature = "aprs")]
-    async fn aligned_kiss_refusal_retains_attestation_for_one_later_transition() -> TestResult {
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_of_kiss_mode_keeps_the_session_and_success_ends_it() -> TestResult {
         let mut mock = MockTransport::new();
+        // Band A is in DR mode.
+        mock.expect(b"TN\r", b"TN 0,0\r");
         mock.expect(b"TN 2,0\r", b"N\r");
+        mock.expect(b"BC\r", b"BC 0\r");
+        mock.expect(b"MD 0\r", b"MD 0,7\r");
+        // The other interface gets the packets.
+        mock.expect(b"TN\r", b"TN 0,0\r");
+        mock.expect(b"TN 2,0\r", b"TN 2,0\r");
+        mock.expect(b"\xC0\xFF\xC0", b"");
+        mock.expect(b"TN\r", b"?\r");
+        mock.expect(b"TN\r", b"TN 2,0\r");
+        mock.expect(b"TN 0,0\r", b"TN 0,0\r");
+        // This one gets them.
+        mock.expect(b"TN\r", b"TN 0,0\r");
+        mock.expect(b"TN 2,0\r", b"TN 2,0\r");
+        mock.expect(b"\xC0\xFF\xC0", b"");
+        mock.expect(b"TN\r", b"TN 0,0\r");
         mock.expect(b"TN 2,0\r", b"TN 2,0\r");
         let mut radio = Radio::new(mock);
 
-        {
-            let mut session = direct_automation_session_without_snapshot(&mut radio);
-            let refused = session
-                .transition_to_kiss(crate::types::TncDataBand::A)
-                .await;
-            assert!(matches!(
-                refused,
-                Err(Error::NotAvailableInCurrentMode { mnemonic }) if mnemonic == "TN"
-            ));
-            assert!(
-                session.is_valid(),
-                "an aligned TN=N must retain the already-proved automation session"
-            );
-
-            session
-                .transition_to_kiss(crate::types::TncDataBand::A)
-                .await?;
-            assert!(!session.is_valid(), "accepted TN ends CAT automation");
-        }
-
-        let kiss = radio.into_kiss_session().map_err(|failure| failure.1)?;
-        assert_eq!(
-            kiss.transport.writes(),
-            &[b"TN 2,0\r".to_vec(), b"TN 2,0\r".to_vec()],
-            "one refused request and one accepted request must send TN exactly once each"
+        let mut session = direct_automation_session_without_snapshot(&mut radio);
+        let refused = session
+            .transition_to_kiss(crate::types::TncDataBand::A)
+            .await;
+        assert!(
+            matches!(refused, Err(Error::KissNeedsFm { .. })),
+            "{refused:?}"
         );
-        kiss.transport.assert_complete();
+        assert!(session.is_valid(), "after a refusal");
+        let elsewhere = session
+            .transition_to_kiss(crate::types::TncDataBand::A)
+            .await;
+        assert!(
+            matches!(elsewhere, Err(Error::KissOnOtherPort)),
+            "{elsewhere:?}"
+        );
+        assert!(session.is_valid(), "while the other interface has packets");
+        session
+            .transition_to_kiss(crate::types::TncDataBand::A)
+            .await?;
+        assert!(!session.is_valid(), "KISS mode ends the session");
+
+        let transport = radio.into_kiss_session()?.into_transport();
+        transport.assert_complete();
         Ok(())
     }
 

@@ -1,9 +1,11 @@
-//! Strict parsing of the eleven-column decimal-MHz export.
+//! Reading the CSV file.
 
 use super::{
     AccessTone, BookError, ChannelDisplayName, CsvLine, Frequency, RepeaterBook, RepeaterRow,
 };
+use crate::types::ToneCode;
 
+/// The names of the columns.
 const HEADER: [&str; 11] = [
     "Output Freq",
     "Input Freq",
@@ -19,16 +21,30 @@ const HEADER: [&str; 11] = [
 ];
 
 impl RepeaterBook {
-    /// Parse a UTF-8 CSV export, accepting a BOM, LF or CRLF records, quoted
-    /// fields, doubled quotes and embedded newlines. Frequency fields are
-    /// positive decimal MHz with at most six fractional digits. The offset
-    /// sign must agree with the input, or `s` must mark an absolute split.
+    /// Reads the text of an export. The [module](super) lists its columns.
+    ///
+    /// ```rust
+    /// use kenwood_thd75::memory::repeaterbook::{AccessTone, RepeaterBook};
+    ///
+    /// let book = RepeaterBook::parse(concat!(
+    ///     "Output Freq,Input Freq,Offset,Uplink Tone,Downlink Tone,Call,",
+    ///     "Location,County,State,Modes,Digital Access\n",
+    ///     "145.100000,144.50000,-,100.0,,W1AW,Example,,,FM ,\n",
+    /// ))?;
+    /// let repeater = book.rows().first().ok_or("no repeater")?;
+    /// assert_eq!(repeater.input().as_hz(), 144_500_000);
+    /// assert_eq!(repeater.downlink(), AccessTone::Unknown);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// The text may begin with a byte order mark. Lines end with LF or CRLF, and
+    /// empty ones are skipped. A column may stand in quotes and then hold commas,
+    /// line breaks and doubled quotes.
     ///
     /// # Errors
     ///
-    /// Returns [`BookError::Header`] for an absent or incompatible header,
-    /// or [`BookError::Field`] on the first malformed record. No rows are
-    /// returned after a parse failure.
+    /// [`BookError::Header`] for another header, [`BookError::Field`] for the first
+    /// wrong row.
     pub fn parse(csv: &str) -> Result<Self, BookError> {
         let mut lines = csv
             .strip_prefix('\u{feff}')
@@ -82,8 +98,7 @@ impl RepeaterRow {
         };
         let uplink = AccessTone::parse(&uplink).ok_or_else(|| invalid("Uplink Tone"))?;
         let downlink = AccessTone::parse(&downlink).ok_or_else(|| invalid("Downlink Tone"))?;
-        if matches!(downlink, AccessTone::Analog(code) if code.as_raw() == crate::types::ToneCode::MAX_INDEX)
-        {
+        if downlink == AccessTone::Analog(ToneCode::TONE_1750HZ) {
             return Err(invalid("Downlink Tone"));
         }
         if !call.bytes().any(|byte| byte.is_ascii_alphanumeric())
@@ -114,6 +129,7 @@ impl RepeaterRow {
     }
 }
 
+/// Reads MHz with up to six decimals.
 fn frequency(text: &str) -> Option<Frequency> {
     let (whole, fraction) = match text.split_once('.') {
         Some((_, "")) => return None,
@@ -139,6 +155,7 @@ fn frequency(text: &str) -> Option<Frequency> {
     }
 }
 
+/// The columns of a row, which goes on in the next lines if a quote is open.
 fn fields<'a>(
     first: &'a str,
     lines: &mut impl Iterator<Item = (usize, &'a str)>,

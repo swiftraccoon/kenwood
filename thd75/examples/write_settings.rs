@@ -1,32 +1,30 @@
-//! Write radio settings via CAT and MCP.
+//! Changes the squelch with a CAT command and a channel name in the memory.
 //!
-//! Demonstrates a direct CAT setting write and an MCP channel-name
-//! memory write. The CAT portion restores the original squelch value;
-//! the MCP portion intentionally overwrites channel 0's display name.
+//! **This gives memory channel 0 the name `EXAMPLE` for good.** Note its
+//! present name first. The squelch of Band A moves by one step and is set back.
 //!
-//! Usage:
 //! ```text
-//! cargo run --example write_settings
-//! cargo run --example write_settings -- /dev/cu.usbmodem1234
+//! cargo run -p kenwood-thd75 --example write_settings -- [PORT]
 //! ```
 //!
-//! **Warning:** The MCP portion permanently changes channel 0's display
-//! name to `EXAMPLE`; restore it manually after running this example.
-//! It enters programming mode, shows "PROG MCP", and resets USB when done.
+//! To write the name, the radio enters programming mode: it shows `PROG MCP`
+//! and then restarts its USB connection. Without PORT the program uses the one
+//! TH-D75 that is connected over USB.
 
-// Deps visible to every kenwood-thd75 example target but unused here.
-// Acknowledged so `unused_crate_dependencies` stays silent without
-// weakening the lint.
-use aprs as _;
-use aprs_is as _;
+// `unused_crate_dependencies` wants a use of every dependency.
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -34,18 +32,19 @@ use tokio_serial as _;
 use tracing as _;
 
 use kenwood_thd75::Radio;
-use kenwood_thd75::transport::SerialTransport;
-use kenwood_thd75::types::{Band, ChannelDisplayName, RegularChannel};
+use kenwood_thd75::transport::{SerialEndpoint, SerialTransport};
+use kenwood_thd75::types::{Band, ChannelDisplayName, PcOutputInterface, RegularChannel};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let port = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "/dev/cu.usbmodem1234".to_owned());
+    let port = match std::env::args().nth(1) {
+        Some(port) => port,
+        None => SerialEndpoint::unique(SerialTransport::discover_usb()?, PcOutputInterface::Usb)?
+            .ok_or("No TH-D75 USB port found. Connect the radio or specify a port.")?
+            .path()
+            .to_owned(),
+    };
 
-    // ------------------------------------------------------------------
-    // Part 1: CAT writes (fast, no MCP needed)
-    // ------------------------------------------------------------------
     println!("=== Part 1: CAT writes ===\n");
     println!("Connecting to {port}...");
     let transport = SerialTransport::open(&port)?;
@@ -54,7 +53,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let info = radio.identify().await?;
     println!("Connected to: {}\n", info.model);
 
-    // Read current squelch, change it, then restore.
     let band = Band::A;
     let original_squelch = radio.get_squelch(band).await?;
     println!("Band A squelch: {}", original_squelch.as_raw());
@@ -75,23 +73,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     radio.set_squelch(band, original_squelch).await?;
     println!("Restored.\n");
 
-    // Read and display VOX state.
     let vox = radio.get_vox().await?;
     println!("VOX: {}", if vox { "ON" } else { "OFF" });
 
     radio.disconnect().await?;
     println!("Disconnected from CAT session.\n");
 
-    // ------------------------------------------------------------------
-    // Part 2: MCP writes (enters programming mode, USB resets after)
-    // ------------------------------------------------------------------
     println!("=== Part 2: MCP writes ===\n");
     println!("Reconnecting to {port} for MCP operations...");
     let transport = SerialTransport::open(&port)?;
     let mut radio = Radio::new(transport);
 
-    // Write a channel name via MCP (read-modify-write of one page).
-    // This enters and exits programming mode.
     println!("WARNING: overwriting channel 0 name with 'EXAMPLE' via MCP.");
     println!("(Radio will show 'PROG MCP' briefly)\n");
     let name = ChannelDisplayName::new("EXAMPLE")?;

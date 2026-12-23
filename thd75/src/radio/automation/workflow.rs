@@ -1,9 +1,33 @@
-//! Navigation through a sequence of known screens on a qualified automation session.
+//! Walks through known screens and back, with a picture of each screen to
+//! compare.
 //!
-//! Each step names the complete screen expected **before** its key. Choose
-//! keys whose effects on those particular screens have been verified. A
-//! successful return checks the visible pixels only. The session cannot
-//! restore settings changed by a key or detect state absent from the display.
+//! This example opens the menu and closes it again. `home` and `menu` are
+//! captures that you took and checked before:
+//!
+//! ```rust,no_run
+//! use kenwood_thd75::SerialTransport;
+//! use kenwood_thd75::radio::automation::AutomationSession;
+//! use kenwood_thd75::radio::automation::workflow::{
+//!     NavigationError, NavigationKey, NavigationStep,
+//! };
+//! use kenwood_thd75::screen::ScreenFrame;
+//!
+//! async fn open_and_close_menu(
+//!     session: &mut AutomationSession<'_, SerialTransport>,
+//!     home: &ScreenFrame,
+//!     menu: &ScreenFrame,
+//! ) -> Result<(), NavigationError> {
+//!     let open = NavigationStep { before: home, key: NavigationKey::Menu };
+//!     let close = NavigationStep { before: menu, key: NavigationKey::Menu };
+//!     let _home_again = session.guarded_round_trip(open, &[close]).await?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! Every pixel must match, also the clock and the S-meter. Use only keys that
+//! move through a menu: a round trip compares screens, and it does not set back
+//! a value that a key changed. Leave out screens that ask for a pairing or a
+//! passkey.
 
 use std::fmt;
 
@@ -15,16 +39,16 @@ use super::{
 };
 use crate::screen::ScreenFrame;
 
-/// Menu and row navigation keys available for an exact-screen round trip.
+/// A key for a [`NavigationStep`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NavigationKey {
-    /// The MENU key.
+    /// `[MENU]`, which opens and closes the menu.
     Menu,
-    /// The MODE key, including a verified Back soft key.
+    /// `[MODE]`, which goes back where the screen says so.
     Mode,
-    /// Direction pad up.
+    /// Up on the direction pad.
     Up,
-    /// Direction pad down.
+    /// Down on the direction pad.
     Down,
 }
 
@@ -39,12 +63,12 @@ impl From<NavigationKey> for FrontPanelKey {
     }
 }
 
-/// One expected 240×180 RGB565 screen and the key to tap while it is visible.
+/// A screen and the key to press on it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct NavigationStep<'a> {
-    /// All pixels must match before dispatch, including transient indicators.
+    /// The screen must look like this, in every pixel, before the key is pressed.
     pub before: &'a ScreenFrame,
-    /// The key whose effect the next capture checks.
+    /// The key to press.
     pub key: NavigationKey,
 }
 
@@ -57,68 +81,66 @@ impl fmt::Debug for NavigationStep<'_> {
     }
 }
 
-/// Why a round trip stopped. No subsequent key or recovery input was sent.
+/// Why a round trip stopped.
 ///
-/// Counts include only previously authenticated, on-time taps. The current
-/// tap may also have run on a deadline or exchange failure.
+/// No further key was sent, so look at the radio before you go on. The counts
+/// hold the keys that were pressed for certain; after
+/// [`Self::Stopped`] and [`Self::Input`], one more key may have been pressed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum NavigationError {
-    /// A capture failed before a key or during the final return check.
+    /// The screen could not be captured.
     #[error("screen capture failed after {completed} taps: {source}")]
     Capture {
-        /// Number of completed taps.
+        /// Keys pressed so far.
         completed: usize,
-        /// Underlying capture failure.
+        /// Why the capture failed.
         #[source]
         source: crate::Error,
     },
-    /// The observed screen differed from the required pixels.
+    /// The screen looked different from the picture.
     #[error("unexpected screen after {completed} taps. Check the display before further input")]
     ScreenMismatch {
-        /// Zero at entry and the full step count on a failed return check.
+        /// Keys pressed so far: 0 at the first screen, all of them if only the last
+        /// screen differed.
         completed: usize,
     },
-    /// The key guard refused dispatch or the dispatch deadline elapsed.
+    /// The screen changed just before the key, or the time limit of
+    /// [`AutomationSession::guarded_tap_key`] ran out.
     #[error("guarded navigation stopped after {completed} prior taps ({kind:?})", kind = .outcome.kind())]
     Stopped {
-        /// Number of taps before the affected key.
+        /// Keys pressed before this one.
         completed: usize,
-        /// The checked refusal or deadline result, including any release receipt.
+        /// What became of this key.
         outcome: Box<GuardedKeyOutcome>,
     },
-    /// The current tap failed validation or could not be authenticated.
+    /// The key command failed, and the session has ended.
     #[error("guarded input failed after {completed} prior taps: {source}")]
     Input {
-        /// Number of taps before the affected key.
+        /// Keys pressed before this one.
         completed: usize,
-        /// Failure of the individual guarded transaction.
+        /// Why the command failed.
         #[source]
         source: GuardedKeyError,
     },
 }
 
 impl<T: Transport> AutomationSession<'_, T> {
-    /// Follow the first and subsequent navigation steps and verify return to the first screen.
+    /// Goes through the steps, checks that the first screen is back, and returns
+    /// the last capture.
     ///
-    /// A fresh [capture](Self::capture_screen) must match every byte of each
-    /// step's reference before [one guarded tap](Self::guarded_tap_key).
-    /// Each tap has its own 1.5 s dispatch deadline. After each release and
-    /// receipt check, wait 140 ms before the next capture. The final capture
-    /// must match `first.before` exactly and is returned with its fresh lease.
-    /// There is no overall deadline or automatic rollback.
+    /// Before each key it captures the screen and compares it with the picture of
+    /// the step. After each key it waits 140 ms. The first difference or error
+    /// stops the walk; it does not go back. There is no time limit for the whole
+    /// walk.
     ///
-    /// Cancellation sends no additional commands. A cancelled capture or
-    /// tap poisons the session and can leave a key pressed. Cancellation
-    /// during a settling delay leaves the session usable with an unverified
-    /// screen. Inspect the display before attempting further input.
+    /// A dropped future sends nothing more. If a command was under way, the session
+    /// has ended and a key can still be down.
     ///
     /// # Errors
     ///
-    /// Returns [`NavigationError::ScreenMismatch`] at the first unexpected
-    /// screen, [`NavigationError::Capture`] or [`NavigationError::Input`] on
-    /// an underlying error, and [`NavigationError::Stopped`] on an authenticated
-    /// context change or deadline expiry.
+    /// See [`NavigationError`]. After [`NavigationError::ScreenMismatch`] and
+    /// [`NavigationError::Stopped`] the session stays usable.
     pub async fn guarded_round_trip(
         &mut self,
         first: NavigationStep<'_>,

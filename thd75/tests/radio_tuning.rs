@@ -9,15 +9,18 @@ use kenwood_transport::MockTransport;
 // Deps visible to every kenwood-thd75 test target but unused here.
 // Acknowledged so `unused_crate_dependencies` stays silent without
 // weakening the lint.
-use aprs as _;
-use aprs_is as _;
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -132,42 +135,27 @@ async fn tune_channel_band_b() -> TestResult {
 }
 
 // ---------------------------------------------------------------------------
-// connect_with_tnc_exit: TNC exit preamble
+// connect_with_tnc_exit
 // ---------------------------------------------------------------------------
 
-fn expect_tnc_recovery_fallback(mock: &mut MockTransport) {
-    mock.expect(b"ID\r", b"N\r");
-    mock.expect(b"\r", b"");
-    mock.expect(b"\r", b"");
-    mock.expect(&[0x03], b"");
+#[tokio::test(start_paused = true)]
+async fn connect_with_tnc_exit_ends_kiss_mode() -> TestResult {
+    // A radio that a stopped program has left in KISS mode ignores every CAT
+    // command. Only the KISS command "Return" (C0 FF C0) ends that mode.
+    let mut mock = MockTransport::new();
+    mock.expect(b"ID\r", b"");
     mock.expect(&[0xC0, 0xFF, 0xC0], b"");
-    mock.expect(b"\rTC 1\r", b"");
-    mock.expect(b"TN 0,0\r", b"");
+    mock.expect(b"TN\r", b"TN 0,0\r");
     mock.expect(b"ID\r", b"ID TH-D75\r");
+    mock.expect(b"FV\r", b"FV 1.03\r");
     mock.pend_when_empty();
-}
 
-#[tokio::test]
-async fn connect_with_tnc_exit_sends_tnc_exit_preamble() -> TestResult {
-    let mut mock = MockTransport::new();
-    expect_tnc_recovery_fallback(&mut mock);
-
-    let _radio = Radio::connect_with_tnc_exit(mock).await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn connect_with_tnc_exit_preamble_includes_kiss_exit_frame() -> TestResult {
-    // A radio left in KISS mode (crashed APRS session) ignores every
-    // ASCII CAT byte; the only exit the KISS protocol defines is the
-    // FEND-framed Return command (C0 FF C0), the same bytes
-    // AprsClient::stop() sends. The preamble must include it ahead of
-    // the ASCII TNC exits, or a stuck-KISS radio stays unreachable
-    // even though the transport connects. Observed on hardware.
-    let mut mock = MockTransport::new();
-    expect_tnc_recovery_fallback(&mut mock);
-
-    let _radio = Radio::connect_with_tnc_exit(mock).await?;
+    let mut radio = Radio::connect_with_tnc_exit(mock).await?;
+    assert_eq!(
+        radio.get_firmware_version().await?.as_str(),
+        "1.03",
+        "every step of the script was used before this command"
+    );
     Ok(())
 }
 
@@ -212,6 +200,8 @@ fn mock_modify_page_sequence(
     original: &[u8; 256],
     expected: &[u8; 256],
 ) -> Result<(), BoxErr> {
+    mock.expect(b"ID\r", b"ID TH-D75\r");
+    mock.expect(b"FV\r", b"FV 1.03\r");
     mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
     let read_cmd = programming::build_read_command(programming::McpPage::new(page)?);
     mock.expect(&read_cmd, &build_w_response(page, original)?);

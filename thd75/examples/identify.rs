@@ -1,37 +1,39 @@
-//! Identify the connected radio.
+//! Prints what the radio reports about itself: model, firmware, serial number,
+//! region, power, TNC, GPS, beacon, position, antenna input, backlight, gateway
+//! and Bluetooth. It changes nothing.
 //!
-//! Connects over USB serial and prints the radio model ID, firmware version,
-//! region code, and current power status.
+//! ```text
+//! cargo run -p kenwood-thd75 --example identify -- [--recover-cat] [PORT]
+//! ```
 //!
-//! Run: `cargo run --example identify`
+//! Without PORT it uses the one TH-D75 that is connected over USB. If the radio
+//! does not answer, the program says what the link looks like and what to do.
 //!
-//! Pass a custom serial port as the first argument:
-//! `cargo run --example identify -- /dev/cu.usbmodem1234`
-//!
-//! If a previous KISS/TNC session left the port unable to answer CAT, opt in
-//! to the library's documented recovery preamble:
-//! `cargo run --example identify -- /dev/cu.usbmodem1234 --recover-cat`
+//! `--recover-cat` first ends a KISS session that another program left open.
+//! This can switch the TNC off.
 
-// Deps visible to every kenwood-thd75 example target but unused here.
-// Acknowledged so `unused_crate_dependencies` stays silent without
-// weakening the lint.
-use aprs as _;
-use aprs_is as _;
+// `unused_crate_dependencies` wants a use of every dependency.
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
 use tokio_serial as _;
 use tracing as _;
 
-use kenwood_thd75::transport::SerialTransport;
+use kenwood_thd75::transport::{SerialEndpoint, SerialTransport};
+use kenwood_thd75::types::PcOutputInterface;
 use kenwood_thd75::{FirmwareProfile, Radio};
 
 #[tokio::main]
@@ -51,12 +53,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    let port = port.unwrap_or_else(|| "/dev/cu.usbmodem1234".to_owned());
+    let port = match port {
+        Some(port) => port,
+        None => SerialEndpoint::unique(SerialTransport::discover_usb()?, PcOutputInterface::Usb)?
+            .ok_or("No TH-D75 USB port found. Connect the radio or specify a port.")?
+            .path()
+            .to_owned(),
+    };
 
     println!("Connecting to {port}...");
     let transport = SerialTransport::open(&port)?;
     let mut radio = if recover_cat {
-        println!("Sending the opt-in KISS/TNC-to-CAT recovery preamble...");
+        println!("Ending a KISS session if one is open...");
         Radio::connect_with_tnc_exit(transport).await?
     } else {
         Radio::new(transport)

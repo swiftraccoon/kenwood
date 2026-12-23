@@ -13,15 +13,18 @@ use kenwood_transport::{MockTransport, Transport, TransportError};
 // Deps visible to every kenwood-thd75 test target but unused here.
 // Acknowledged so `unused_crate_dependencies` stays silent without
 // weakening the lint.
-use aprs as _;
-use aprs_is as _;
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -175,9 +178,8 @@ async fn failed_reopen_leaves_link_down() -> TestResult {
     Ok(())
 }
 
-/// `MockTransport::reopen` consumes its script through the `Transport`
-/// trait when driven by `Radio::reconnect`; this pins the re-export
-/// path tests rely on.
+/// `Radio::reconnect` reopens through the `Transport` trait, where
+/// `MockTransport` takes the outcome from its script.
 #[tokio::test]
 async fn mock_reopen_reachable_through_trait() -> TestResult {
     let mut mock = MockTransport::new();

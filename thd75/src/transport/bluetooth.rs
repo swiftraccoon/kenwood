@@ -1,10 +1,9 @@
-//! TH-D75 Bluetooth selection, fixed-channel opening, and retry policy.
+//! Bluetooth to a paired radio, on macOS.
 //!
-//! The shared transport owns every native object, helper, pipe, and teardown.
-//! This wrapper supplies the default device name `TH-D75`, RFCOMM channel 2,
-//! one retry on a selected open, and reopening pinned to the address resolved
-//! by the first successful selection. Reopening restores the endpoint only; the
-//! radio has answered no CAT command until the caller identifies it.
+//! [`BluetoothTransport`] uses the [type with the same
+//! name](kenwood_transport::bluetooth::BluetoothTransport) in
+//! `kenwood-transport` and adds what is special about this radio: its name, its
+//! channel and a second attempt.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -17,7 +16,31 @@ use kenwood_transport::bluetooth::{
 use kenwood_transport::error::{BluetoothCloseFailure, BluetoothOpenStage};
 use kenwood_transport::{Transport, TransportError};
 
-/// TH-D75 endpoint policy around the shared native RFCOMM transport.
+/// A Bluetooth connection to a paired radio, on macOS.
+///
+/// ```no_run
+/// use kenwood_thd75::transport::BluetoothTransport;
+///
+/// let transport = BluetoothTransport::open(None)?; // the paired device `TH-D75`
+/// println!("connected to {}", transport.address().as_str());
+/// # Ok::<(), kenwood_transport::TransportError>(())
+/// ```
+///
+/// All functions that connect use RFCOMM channel 2. They block their thread,
+/// for up to about 22 seconds for each attempt, so call them from
+/// [`spawn_blocking`](tokio::task::spawn_blocking) in async code. If the radio
+/// is not found, or macOS cannot open the channel, the `open` functions wait 1
+/// second and try once more. After other errors, and in the `probe` functions,
+/// there is no second attempt.
+///
+/// [`reopen`](Transport::reopen) connects to the address of the first
+/// connection, and so never to another device with the same name.
+///
+/// macOS can block a program forever in its calls for Bluetooth, so these run
+/// in a helper process. The [type in
+/// `kenwood-transport`](kenwood_transport::bluetooth::BluetoothTransport) says
+/// what this means for reading, writing and closing, and for an app in the App
+/// Sandbox.
 #[derive(Debug)]
 pub struct BluetoothTransport {
     inner: NativeBluetoothTransport,
@@ -26,39 +49,37 @@ pub struct BluetoothTransport {
 }
 
 impl BluetoothTransport {
-    /// Exact paired address resolved by the successful selected open.
-    ///
-    /// Retain this value when reopening through a new connection; a display
-    /// name or rediscovered serial path does not identify the same device.
+    /// Returns the Bluetooth address of the radio.
     #[must_use]
     pub const fn address(&self) -> &BluetoothAddress {
         &self.address
     }
 
-    /// Open the default TH-D75 name or an explicit name/address selector.
+    /// Connects to a paired radio.
     ///
-    /// Retries once, after a one-second wait and with a fresh helper process,
-    /// when the first attempt returns [`TransportError::NotFound`], or returns
-    /// [`TransportError::BluetoothOpen`] or a
-    /// [`TransportError::BluetoothOpenWithCleanup`] whose cleanup is
-    /// [`BluetoothCloseFailure::ChannelUnconfirmed`], and whose stage is
-    /// neither [`BluetoothOpenStage::ServiceResolution`] nor
-    /// [`BluetoothOpenStage::StartupDeadline`]. Any other close failure, helper
-    /// launch failure or cancellation returns immediately. Each attempt is
-    /// bounded by the shared transport's opening deadline.
+    /// `device_name` is its name or its address, such as `00:11:22:33:44:55`.
+    /// Without it this connects to the device `TH-D75`.
     ///
     /// # Errors
     ///
-    /// Returns selector, helper, native-open, or cancellation failures.
+    /// Returns the errors of the [same
+    /// function](kenwood_transport::bluetooth::BluetoothTransport::open) in
+    /// `kenwood-transport`. If several paired devices have the name, use the
+    /// address.
     pub fn open(device_name: Option<&str>) -> Result<Self, TransportError> {
         Self::open_with_helper_executable(device_name, executable()?)
     }
 
-    /// Open through an explicit absolute signed helper executable.
+    /// Connects like [`open`](Self::open), with another executable as the helper.
+    ///
+    /// An app in the App Sandbox needs this. The [same
+    /// function](kenwood_transport::bluetooth::BluetoothTransport::open_with_helper_executable)
+    /// in `kenwood-transport` says which executable can serve.
     ///
     /// # Errors
     ///
-    /// Returns the errors described by [`Self::open`], including invalid paths.
+    /// Returns the errors of [`open`](Self::open), also if the path is not
+    /// absolute.
     pub fn open_with_helper_executable(
         device_name: Option<&str>,
         helper_executable: impl AsRef<Path>,
@@ -70,11 +91,15 @@ impl BluetoothTransport {
         )
     }
 
-    /// Open the selected TH-D75 with sticky synchronous cancellation.
+    /// Connects like
+    /// [`open_with_helper_executable`](Self::open_with_helper_executable), until
+    /// `cancellation` is set.
     ///
     /// # Errors
     ///
-    /// Returns ordinary open failures or an explicit cancellation error.
+    /// Returns the errors of
+    /// [`open_with_helper_executable`](Self::open_with_helper_executable), and
+    /// [`TransportError::BluetoothOpenInterrupted`] if it was cancelled.
     pub fn open_with_helper_executable_cancellable(
         device_name: Option<&str>,
         helper_executable: impl AsRef<Path>,
@@ -88,11 +113,14 @@ impl BluetoothTransport {
         Self::open_selected(&selector, helper_executable.as_ref(), cancellation, true)
     }
 
-    /// Open an exact previously enumerated device with the selected-open retry.
+    /// Connects to a device from the [list of paired
+    /// devices](kenwood_transport::bluetooth::BluetoothTransport::paired_devices),
+    /// with another executable as the helper.
     ///
     /// # Errors
     ///
-    /// Returns bounded native/helper errors without substituting another address.
+    /// Returns the errors of
+    /// [`open_with_helper_executable`](Self::open_with_helper_executable).
     pub fn open_paired_device_with_helper_executable(
         device: &PairedBluetoothDevice,
         helper_executable: impl AsRef<Path>,
@@ -104,11 +132,16 @@ impl BluetoothTransport {
         )
     }
 
-    /// Open one exact enumerated device with cancellation and at most one retry.
+    /// Connects like [`open_paired_device_with_helper_executable`], until
+    /// `cancellation` is set.
+    ///
+    /// [`open_paired_device_with_helper_executable`]: Self::open_paired_device_with_helper_executable
     ///
     /// # Errors
     ///
-    /// Returns native/helper errors or a sticky cancellation error.
+    /// Returns the errors of [`open_with_helper_executable_cancellable`].
+    ///
+    /// [`open_with_helper_executable_cancellable`]: Self::open_with_helper_executable_cancellable
     pub fn open_paired_device_with_helper_executable_cancellable(
         device: &PairedBluetoothDevice,
         helper_executable: impl AsRef<Path>,
@@ -122,11 +155,17 @@ impl BluetoothTransport {
         )
     }
 
-    /// Probe one exact enumerated device with one native-open attempt only.
+    /// Connects like [`open_paired_device_with_helper_executable`], with one
+    /// attempt only.
+    ///
+    /// This is for a search through several devices.
+    ///
+    /// [`open_paired_device_with_helper_executable`]: Self::open_paired_device_with_helper_executable
     ///
     /// # Errors
     ///
-    /// Returns native-open or helper errors; this method never retries.
+    /// Returns the errors of
+    /// [`open_with_helper_executable`](Self::open_with_helper_executable).
     pub fn probe_paired_device_with_helper_executable(
         device: &PairedBluetoothDevice,
         helper_executable: impl AsRef<Path>,
@@ -138,11 +177,16 @@ impl BluetoothTransport {
         )
     }
 
-    /// Probe one exact enumerated device with cancellation and no retry.
+    /// Connects like [`probe_paired_device_with_helper_executable`], until
+    /// `cancellation` is set.
+    ///
+    /// [`probe_paired_device_with_helper_executable`]: Self::probe_paired_device_with_helper_executable
     ///
     /// # Errors
     ///
-    /// Returns bounded open failures or a sticky cancellation error.
+    /// Returns the errors of [`open_with_helper_executable_cancellable`].
+    ///
+    /// [`open_with_helper_executable_cancellable`]: Self::open_with_helper_executable_cancellable
     pub fn probe_paired_device_with_helper_executable_cancellable(
         device: &PairedBluetoothDevice,
         helper_executable: impl AsRef<Path>,
@@ -225,16 +269,14 @@ fn reopen_after_cleanup<T>(
     closed: Result<(), TransportError>,
     open: impl FnOnce(&BluetoothDeviceSelector, &Path) -> Result<T, TransportError>,
 ) -> Result<T, TransportError> {
-    // Reopen always selects the exact address resolved by the first successful
-    // open, so a display name reassigned to another device is never followed.
+    // The address and not the name, because another device can have the same name.
     let selector = BluetoothDeviceSelector::Address(address.clone());
     if let Err(error) = closed {
         if !matches!(error, TransportError::BluetoothClose { .. }) {
             return Err(error);
         }
-        // The previous helper was killed, so the RFCOMM channel may not have
-        // closed cleanly. Reopening is still safe: the shared helper lease
-        // refuses a new launch until the old helper has been reaped.
+        // The old helper was killed, so the old channel can still be open. This is no
+        // problem: no new helper starts before the old one has ended.
         tracing::warn!(error = %error, selector = selector.as_str(),
             "reopening TH-D75 endpoint after unconfirmed native cleanup");
     }
@@ -278,11 +320,10 @@ fn open_with_retry<T>(
     }
 }
 
-// Retry-eligible failures: device not found, and every opening stage except
-// `StartupDeadline` and `ServiceResolution`, provided any reported channel
-// cleanup is `ChannelUnconfirmed` (the helper has already been reaped, so a
-// fresh launch is safe). `ServiceResolution` is reported only by fresh-SDP
-// selectors, never by this fixed-channel path.
+// Whether a second attempt can help. It cannot if the time was over before the
+// first step (`StartupDeadline`), or if the old channel can still be open for a
+// reason other than `ChannelUnconfirmed`. With a fixed channel,
+// `ServiceResolution` does not occur.
 const fn fixed_channel_retry_eligible(error: &TransportError) -> bool {
     let stage = match error {
         TransportError::NotFound => return true,
@@ -309,14 +350,15 @@ const fn fixed_channel_retry_eligible(error: &TransportError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_folder::TestFolder;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[tokio::test]
     async fn framed_native_cleanup_retries_selected_open_but_not_probe() -> TestResult {
         use kenwood_transport::error::BluetoothCloseFailure;
-        // This is the only fixture in this test module that reserves the real
-        // process-global helper lease. Its two cases run serially through reap.
+        // Only this test takes the lock for the one helper of the process, so its two
+        // cases must run one after the other.
         for selected_retry in [true, false] {
             let fixture = FailureHelperFixture::new()?;
             let selector = BluetoothDeviceSelector::Address("00-11-22-33-44-55".parse()?);
@@ -348,31 +390,23 @@ mod tests {
         Ok(())
     }
 
-    /// Executable protocol fixture; no native or Bluetooth APIs are linked.
+    /// A program that stands in for the helper. It uses no Bluetooth.
     struct FailureHelperFixture {
-        directory: PathBuf,
         helper: PathBuf,
         launches: PathBuf,
-        first: PathBuf,
+        /// Holds both files, and the mark that the helper has run.
+        _folder: TestFolder,
     }
 
     impl FailureHelperFixture {
         fn new() -> Result<Self, Box<dyn std::error::Error>> {
             use std::io::Write as _;
-            use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos();
-            let directory = std::env::temp_dir().join(format!(
-                "kenwood-d75-open-failure-{}-{nonce}",
-                std::process::id()
-            ));
-            std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let folder = TestFolder::new()?;
             let fixture = Self {
-                helper: directory.join("helper"),
-                launches: directory.join("helper.launches"),
-                first: directory.join("helper.first"),
-                directory,
+                helper: folder.path().join("helper"),
+                launches: folder.path().join("helper.launches"),
+                _folder: folder,
             };
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
@@ -398,15 +432,6 @@ exit 0
 "#,
             )?;
             Ok(fixture)
-        }
-    }
-
-    impl Drop for FailureHelperFixture {
-        fn drop(&mut self) {
-            let _helper = std::fs::remove_file(&self.helper);
-            let _launches = std::fs::remove_file(&self.launches);
-            let _first = std::fs::remove_file(&self.first);
-            let _directory = std::fs::remove_dir(&self.directory);
         }
     }
 

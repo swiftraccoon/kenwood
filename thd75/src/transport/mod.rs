@@ -1,22 +1,16 @@
-//! TH-D75 endpoint selection, serial presets, and native Bluetooth access.
+//! The connections to the radio, over USB and Bluetooth.
 //!
-//! Model-neutral I/O contracts, mocks, and byte-stream adapters live in
-//! [`kenwood_transport`]. This module owns the TH-D75's physical-interface
-//! choices and reopening policy, not generic transport mechanics.
+//! - [`SerialTransport`]: a serial port, over USB on every system and over
+//!   Bluetooth on Windows and Linux.
+//! - `BluetoothTransport`: Bluetooth on macOS. Do not use the serial port that
+//!   macOS makes for a paired radio, because it loses data.
+//! - `EitherTransport::connect_rfcomm`: Bluetooth on Linux, by the address of
+//!   the radio.
+//! - [`EitherTransport`]: any of these in one type.
 //!
-//! [Kenwood's TH-D75A/E Operating Tips, §§5.12-5.13][operating-tips],
-//! describes serial access through USB CDC and Bluetooth SPP over RFCOMM.
-//!
-//! Implementations:
-//! - [`SerialTransport`]: USB serial connections, plus serial RFCOMM on
-//!   Linux and Windows
-//! - `BluetoothTransport`: Native macOS `IOBluetooth` RFCOMM (macOS only)
-//! - [`kenwood_transport::MockTransport`]: Programmed exchanges for testing
-//!
-//! On macOS, use `BluetoothTransport` for Bluetooth connections. Apple's
-//! Bluetooth serial driver drops data for this radio; `BluetoothTransport`
-//! bypasses that device node and talks directly to RFCOMM in an isolated
-//! helper process.
+//! [`SerialEndpoint`] is a port that is not open yet. The Operating Tips of
+//! Kenwood describe the connections in [sections 5.12 and
+//! 5.13][operating-tips].
 //!
 //! [operating-tips]: https://www.kenwood.com/i/products/info/amateur/pdf/TH-D75AE_IDM.pdf
 

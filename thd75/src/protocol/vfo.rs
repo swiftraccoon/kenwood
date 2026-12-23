@@ -1,8 +1,5 @@
-//! VFO (Variable Frequency Oscillator) commands: AG, SQ, SM, MD, FS, FT, SH, UP, RA.
-//!
-//! These commands control per-band settings including AF (Audio Frequency)
-//! gain, squelch level, S-meter reading, operating mode, fine step,
-//! filter width, and attenuator.
+//! Answers to the receiver commands `AG`, `FS`, `FT`, `MD`, `RA`, `SH`, `SM`
+//! and `SQ`.
 
 use crate::error::ProtocolError;
 use crate::types::Band;
@@ -15,9 +12,7 @@ use crate::types::radio_params::{
 use super::Response;
 use super::fields::{boolean, decimal_u8, fixed_decimal_u8, split_exact};
 
-/// Parse a VFO command response from mnemonic and payload.
-///
-/// Returns `None` if the mnemonic is not a VFO command.
+/// Reads an answer to one of these commands, `None` for any other.
 pub(crate) fn parse_vfo(mnemonic: &str, payload: &str) -> Option<Result<Response, ProtocolError>> {
     match mnemonic {
         "AG" => Some(parse_ag(payload)),
@@ -32,7 +27,7 @@ pub(crate) fn parse_vfo(mnemonic: &str, payload: &str) -> Option<Result<Response
     }
 }
 
-/// Split a `"band,value"` payload into (band, `value_str`).
+/// The band and the value in `band,value`.
 fn split_band_value<'a>(payload: &'a str, cmd: &str) -> Result<(Band, &'a str), ProtocolError> {
     let [band_str, value] = split_exact::<2>(payload, cmd)?;
     let band_val = decimal_u8(band_str, cmd, "band")?;
@@ -44,14 +39,7 @@ fn split_band_value<'a>(payload: &'a str, cmd: &str) -> Result<(Band, &'a str), 
     Ok((band, value))
 }
 
-// ---------------------------------------------------------------------------
-// Individual parsers
-// ---------------------------------------------------------------------------
-
-/// Parse AG (AF gain): bare `"level"` format (no band).
-///
-/// Hardware observation: bare `AG\r` returns a global gain level (e.g., `091`).
-/// Band-indexed `AG 0\r` returns `?`.
+/// `AG`: the volume with three digits, such as `091`, without a band.
 fn parse_ag(payload: &str) -> Result<Response, ProtocolError> {
     let raw = fixed_decimal_u8::<3>(payload, "AG", "level")?;
     let level = AfGainLevel::try_from(raw).map_err(|error| ProtocolError::FieldParse {
@@ -62,10 +50,7 @@ fn parse_ag(payload: &str) -> Result<Response, ProtocolError> {
     Ok(Response::AfGain { level })
 }
 
-/// Parse SQ (squelch): `band,level`.
-///
-/// Hardware returns both the canonical unpadded form (`3`) and the older
-/// two-digit form (`03`). Longer spellings are not part of the wire grammar.
+/// `SQ`: band and squelch, with one or two digits: `3` or `03`.
 fn parse_sq(payload: &str) -> Result<Response, ProtocolError> {
     let (band, val_str) = split_band_value(payload, "SQ")?;
     if !(1..=2).contains(&val_str.len()) {
@@ -84,7 +69,7 @@ fn parse_sq(payload: &str) -> Result<Response, ProtocolError> {
     Ok(Response::Squelch { band, level })
 }
 
-/// Parse SM (S-meter): "band,level" (hardware may return 1-4 digits).
+/// `SM`: band and strength, with up to four digits.
 fn parse_sm(payload: &str) -> Result<Response, ProtocolError> {
     let (band, val_str) = split_band_value(payload, "SM")?;
     let raw = decimal_u8(val_str, "SM", "level")?;
@@ -96,7 +81,7 @@ fn parse_sm(payload: &str) -> Result<Response, ProtocolError> {
     Ok(Response::Smeter { band, level })
 }
 
-/// Parse MD (mode): "band,mode".
+/// `MD`: band and mode.
 fn parse_md(payload: &str) -> Result<Response, ProtocolError> {
     let (band, val_str) = split_band_value(payload, "MD")?;
     let mode_val = decimal_u8(val_str, "MD", "mode")?;
@@ -108,10 +93,7 @@ fn parse_md(payload: &str) -> Result<Response, ProtocolError> {
     Ok(Response::OperatingMode { band, mode })
 }
 
-/// Parse FS (fine step): bare `"value"` format (no band).
-///
-/// Firmware-verified: bare `FS\r` returns `FS value` (single value, no comma).
-/// Value is a fine step index 0-3.
+/// `FS`: the step of fine tuning, 0 to 3, without a band.
 fn parse_fs(payload: &str) -> Result<Response, ProtocolError> {
     let step_val = fixed_decimal_u8::<1>(payload, "FS", "step")?;
     let step = FineStep::try_from(step_val).map_err(|e| ProtocolError::FieldParse {
@@ -122,17 +104,13 @@ fn parse_fs(payload: &str) -> Result<Response, ProtocolError> {
     Ok(Response::FineStep { step })
 }
 
-/// Parse FT (Fine Tune state): bare data (no band).
-///
-/// Response to `FT\r` is exactly one Boolean digit with no band prefix.
+/// `FT`: 0 or 1, without a band.
 fn parse_ft(payload: &str) -> Result<Response, ProtocolError> {
     let enabled = boolean(payload, "FT", "value")?;
     Ok(Response::FineTune { enabled })
 }
 
-/// Parse SH (filter width): `mode_index,width`.
-///
-/// The response to `SH N\r` includes the mode index and filter width.
+/// `SH`: filter and width.
 fn parse_sh(payload: &str) -> Result<Response, ProtocolError> {
     let [mode_str, width_str] = split_exact::<2>(payload, "SH")?;
     let mode_raw = decimal_u8(mode_str, "SH", "mode")?;
@@ -150,7 +128,7 @@ fn parse_sh(payload: &str) -> Result<Response, ProtocolError> {
     Ok(Response::FilterWidth { width })
 }
 
-/// Parse RA (attenuator): "band,enabled".
+/// `RA`: band, then 0 or 1.
 fn parse_ra(payload: &str) -> Result<Response, ProtocolError> {
     let (band, val_str) = split_band_value(payload, "RA")?;
     let enabled = boolean(val_str, "RA", "enabled")?;

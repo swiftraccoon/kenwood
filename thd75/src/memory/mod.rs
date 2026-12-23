@@ -1,24 +1,41 @@
-//! Typed access to the TH-D75 memory image.
+//! The memory of the radio: channels, lists and menu settings.
 //!
-//! Parses raw memory bytes (from MCP programming or `.d75` files) into
-//! structured Rust types for every radio subsystem. The memory image is
-//! 500,480 bytes (1,955 pages of 256 bytes) and is identical whether
-//! read via the MCP binary protocol or extracted from a `.d75` SD card
-//! config file (after stripping the 256-byte file header).
+//! A [`MemoryImage`] is a copy of that memory.
+//! [`Radio::read_configuration`](crate::Radio::read_configuration) reads it
+//! from the radio, [`MemoryImage::open`] from a backup. A change in the image
+//! reaches the radio only when it is written there: the whole image with
+//! [`Radio::write_configuration`](crate::Radio::write_configuration), a part of
+//! it as the table says.
 //!
-//! # Design
+//! | What | In the image | On the radio |
+//! |---|---|---|
+//! | Channels, names of groups | [`channels`](MemoryImage::channels), [`channels_mut`](MemoryImage::channels_mut) | [`channel_plan`] |
+//! | Channels from a `RepeaterBook` export | [`repeaterbook`] | [`channel_plan`] |
+//! | Common menu settings | [`settings`](MemoryImage::settings), [`settings_mut`](MemoryImage::settings_mut), [`gps`](MemoryImage::gps) | |
+//! | Every menu setting, by its name | [`menu_setting`](MemoryImage::menu_setting), [`PatchPlanner`] | [`Radio::apply_menu_patches_via_mcp`](crate::Radio::apply_menu_patches_via_mcp) |
+//! | Sets of display and sound settings | [`profiles`] | [`profiles`] |
+//! | D-STAR callsigns and repeaters | [`dstar`](MemoryImage::dstar) | |
+//! | APRS messages, as bytes | [`aprs`](MemoryImage::aprs) | |
+//! | Differences between two images | [`backup`] | [`backup::MenuRestore`] |
 //!
-//! [`MemoryImage`] owns the raw byte buffer and hands out lightweight
-//! accessor structs ([`ChannelAccess`], [`SettingsAccess`], etc.) that
-//! borrow into it. No data is copied on access; parsing happens
-//! on-demand when you call methods on the accessors.
+//! # Layout
 //!
-//! Mutation works the same way: call a mutable accessor, modify a
-//! field, and the change is written directly into the backing buffer.
-//! When you are done, call [`MemoryImage::into_raw`] to get the bytes
-//! back for writing to the radio. A complete `.d75` file is represented by
-//! [`crate::sdcard::config::RadioConfig`], which retains its otherwise opaque
-//! 256-byte header alongside this image.
+//! The memory has 500,480 bytes, 1,955 pages of 256 bytes. In a `.d75` file a
+//! header of 256 bytes stands before them, so an address there is 256 higher.
+//!
+//! | Address | Content |
+//! |---|---|
+//! | `0x00000` | Settings; the menus begin at `0x1000` |
+//! | `0x02000` | Flags of the channels, 1,200 of 4 bytes |
+//! | `0x04000` | Channels, 1,152 of 40 bytes, six to a page |
+//! | `0x10000` | Names, 1,200 of 16 bytes; 1,152 to 1,181 are the groups |
+//! | `0x15100` | APRS messages |
+//! | `0x25000` | D-STAR callsigns, 300 of 64 bytes |
+//! | `0x2A000` | D-STAR repeaters, 1,500 of 80 bytes, three to a page |
+//! | `0x4D000` | Paired Bluetooth devices |
+//! | `0x50000` | Picture at power-on, 86,400 bytes |
+//! | `0x65180` | Picture of the GPS log, 86,400 bytes; its end lies in the factory calibration |
+//! | `0x7A100` | Factory calibration, the last two pages, which this crate never writes |
 
 use std::fmt;
 
@@ -32,9 +49,9 @@ pub use channels::{ChannelAccess, ChannelEntry, ChannelWriter};
 pub use dstar::DstarAccess;
 pub use gps::{GpsAccess, GpsValueError};
 pub use menu_fields::{
-    MCP_D75_MENU_FIELDS, MCP_D75_SCHEMA_VERSION, MCP_D75_SOURCE_SHA256, MenuField, MenuOption,
-    StorageTransform, menu_field,
+    MCP_D75_MENU_FIELDS, MCP_D75_SCHEMA_VERSION, MCP_D75_SOURCE_SHA256, MenuField, menu_field,
 };
+pub use menu_numbers::MenuNumber;
 pub use schema::{FieldDescriptor, PagePatch, PatchPlanner, PatchSet, SchemaError};
 pub use settings::{SettingsAccess, SettingsValueError, SettingsWriter};
 
@@ -45,66 +62,62 @@ pub mod channels;
 pub mod dstar;
 pub mod gps;
 pub mod menu_fields;
+mod menu_numbers;
 mod menu_patch;
 pub mod profiles;
 pub mod repeaterbook;
 pub mod schema;
 pub mod settings;
 
-// ---------------------------------------------------------------------------
-// Error type
-// ---------------------------------------------------------------------------
-
-/// Errors that can occur when working with a memory image.
+/// Why a memory image cannot be read or changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MemoryError {
-    /// The raw data is not the expected size.
+    /// The bytes are not as many as the memory has, or a range ends outside of it.
     InvalidSize {
-        /// The actual size in bytes.
+        /// Number of bytes, or the address where the range ends.
         actual: usize,
-        /// The expected size in bytes.
+        /// Number of bytes that the memory has.
         expected: usize,
     },
-    /// A channel number is out of range.
+    /// There is no channel of this number.
     ChannelOutOfRange {
-        /// The requested channel number.
+        /// The number.
         channel: u16,
-        /// The maximum valid channel number (inclusive).
+        /// The highest number.
         max: u16,
     },
-    /// A channel entry cannot be represented without violating its typed
-    /// memory-image invariants.
+    /// A channel holds a value that the memory cannot store.
     InvalidChannelEntry {
-        /// Channel containing the invalid value.
+        /// The channel.
         channel: RegularChannel,
-        /// Human-readable validation failure.
+        /// What is wrong.
         detail: String,
     },
-    /// A requested region's end offset cannot be represented by [`usize`].
+    /// The end of a range is above [`usize::MAX`].
     RegionEndOverflow {
-        /// Byte offset where the region would begin.
+        /// Address of the first byte.
         offset: usize,
-        /// Requested region length in bytes.
+        /// Number of bytes.
         length: usize,
     },
-    /// A region could not be parsed.
+    /// The bytes of an item are no value that the radio stores there.
     ParseError {
-        /// The region name (e.g. "channel 42 data").
+        /// Name of the item, such as `channel 42 data`.
         region: String,
-        /// Human-readable detail.
+        /// What is wrong.
         detail: String,
     },
-    /// A typed settings read or write rejected a missing or invalid byte.
+    /// A byte of a menu setting is missing or no value of it.
     SettingsValue {
-        /// The underlying typed settings error.
+        /// Which byte.
         source: SettingsValueError,
     },
-    /// A single-setting mutation changed more than one backing byte.
+    /// [`MemoryImage::modify_setting`] changed more than one byte.
     MultipleSettingBytesChanged {
-        /// First changed MCP byte offset.
+        /// Address of the first changed byte.
         first: u16,
-        /// Second changed MCP byte offset.
+        /// Address of the second one.
         second: u16,
     },
 }
@@ -155,23 +168,23 @@ impl From<SettingsValueError> for MemoryError {
     }
 }
 
-/// Radio model whose live MCP layout is represented by the generated schema.
+/// Model whose menu settings [`MCP_D75_MENU_FIELDS`] lists.
 pub const MCP_D75_SCHEMA_MODEL: &str = "TH-D75";
 
-/// Firmware version whose live MCP layout is represented by the schema.
+/// Firmware whose menu settings [`MCP_D75_MENU_FIELDS`] lists.
 pub const MCP_D75_SCHEMA_FIRMWARE: &str = "1.03";
 
-/// Exact CAT `FV` identities whose MCP layout matches the generated schema.
+/// Answers to the command `FV` of the firmware that stores its settings as
+/// [`MCP_D75_MENU_FIELDS`] says.
 ///
-/// The vendor identities and V1.03.AZM automation identity share the same MCP
-/// layout. No prefix or numeric-version matching is permitted for live access.
+/// `1.03` and `1.03.000` are firmware of Kenwood, `1.03.AZM` is a patched one.
+/// [`channel_plan`], [`profiles`] and the methods of [`Radio`](crate::Radio)
+/// that read or write menu settings by name refuse every other answer, also
+/// `1.03.001`.
 pub const MCP_D75_SCHEMA_FIRMWARE_IDENTITIES: &[&str] = &["1.03", "1.03.000", "1.03.AZM"];
 
-/// Canonicalize an exact supported CAT firmware identity.
-///
-/// Returns [`MCP_D75_SCHEMA_FIRMWARE`] for any exact identity in
-/// [`MCP_D75_SCHEMA_FIRMWARE_IDENTITIES`]. All other strings are rejected,
-/// including later build suffixes such as `1.03.001`.
+/// [`MCP_D75_SCHEMA_FIRMWARE`] for each of
+/// [`MCP_D75_SCHEMA_FIRMWARE_IDENTITIES`], `None` for any other firmware.
 #[must_use]
 pub fn canonicalize_mcp_d75_schema_firmware(firmware: &FirmwareIdentity) -> Option<&'static str> {
     MCP_D75_SCHEMA_FIRMWARE_IDENTITIES
@@ -179,61 +192,57 @@ pub fn canonicalize_mcp_d75_schema_firmware(firmware: &FirmwareIdentity) -> Opti
         .then_some(MCP_D75_SCHEMA_FIRMWARE)
 }
 
-/// Whether a live CAT identity exactly matches the MCP-D75 schema target.
+/// Whether a radio is a TH-D75 with one of the
+/// [`MCP_D75_SCHEMA_FIRMWARE_IDENTITIES`].
 #[must_use]
 pub fn is_supported_mcp_d75_schema_target(model: RadioModel, firmware: &FirmwareIdentity) -> bool {
     model == RadioModel::ThD75 && canonicalize_mcp_d75_schema_firmware(firmware).is_some()
 }
 
-// ---------------------------------------------------------------------------
-// MemoryImage
-// ---------------------------------------------------------------------------
-
-/// A parsed TH-D75 memory image providing typed access to all settings.
+/// A copy of the memory of the radio, 500,480 bytes.
 ///
-/// The image is exactly [`programming::TOTAL_SIZE`] bytes (500,480). Create one
-/// from a raw MCP dump. Parse a complete `.d75` file with
-/// [`crate::sdcard::config::RadioConfig::from_bytes`] so its opaque header remains paired
-/// with the image in a [`crate::sdcard::config::RadioConfig`].
+/// [`Radio::read_configuration`](crate::Radio::read_configuration) reads it
+/// from the radio, [`open`](Self::open) from a backup.
+/// [`Radio::write_configuration`](crate::Radio::write_configuration) writes it
+/// to the radio, except for the factory calibration. To write a `.d75` file,
+/// use a [`RadioConfig`](crate::RadioConfig), which keeps the header of the
+/// file.
 ///
-/// # Examples
+/// This lists the channels of a backup and switches the key beep off in the
+/// copy:
 ///
 /// ```rust,no_run
-/// use kenwood_thd75::{RegularChannel, memory::MemoryImage};
+/// use kenwood_thd75::MemoryImage;
 ///
-/// # fn example(raw: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
-/// let image = MemoryImage::from_raw(raw)?;
-///
-/// // Read channel 0.
-/// let channels = image.channels();
-/// let channel = RegularChannel::new(0)?;
-/// let entry = channels.get(channel)?;
-/// if let Some(programmed) = entry.programmed() {
-///     println!(
-///         "Ch 0: {} ({} Hz)",
-///         entry.name(),
-///         programmed.receive_frequency.as_hz()
-///     );
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut image = MemoryImage::open("radio.d75")?;
+/// for channel in image.channels().all()? {
+///     println!("{} {}", channel.number(), channel.name());
 /// }
-///
-/// // Get the raw bytes back for writing.
-/// let bytes = image.into_raw();
+/// image.settings_mut().set_key_beep(false)?;
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Clone)]
+///
+/// `Debug` shows the length and none of the bytes.
+#[derive(Clone)]
 pub struct MemoryImage {
     raw: Vec<u8>,
 }
 
+impl fmt::Debug for MemoryImage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "MemoryImage({} bytes)", self.raw.len())
+    }
+}
+
 impl MemoryImage {
-    /// Create from a raw memory dump (from `read_memory_image` or `.d75`
-    /// file body).
+    /// Takes the bytes that
+    /// [`Radio::read_memory_image`](crate::Radio::read_memory_image) returns.
     ///
     /// # Errors
     ///
-    /// Returns [`MemoryError::InvalidSize`] if the data is not exactly
-    /// 500,480 bytes.
+    /// [`MemoryError::InvalidSize`] if they are not 500,480.
     pub fn from_raw(data: Vec<u8>) -> Result<Self, MemoryError> {
         if data.len() != programming::TOTAL_SIZE {
             return Err(MemoryError::InvalidSize {
@@ -244,91 +253,85 @@ impl MemoryImage {
         Ok(Self { raw: data })
     }
 
-    /// Get the raw bytes (for `write_memory_image`).
+    /// The bytes, for
+    /// [`Radio::write_memory_image`](crate::Radio::write_memory_image).
     #[must_use]
     pub fn into_raw(self) -> Vec<u8> {
         self.raw
     }
 
-    /// Borrow the raw bytes.
+    /// The bytes.
     #[must_use]
     pub fn as_raw(&self) -> &[u8] {
         &self.raw
     }
 
-    /// Mutably borrow the raw bytes.
+    /// The bytes, to change them.
     #[must_use]
     pub fn as_raw_mut(&mut self) -> &mut [u8] {
         &mut self.raw
     }
 
-    /// Apply a schema-generated menu patch set to this complete image.
+    /// Changes the menu settings that a [`PatchPlanner`] has collected. Settings
+    /// that share a byte with them stay as they are.
     ///
-    /// This is the offline counterpart to
-    /// [`Radio::apply_menu_patches_via_mcp`](crate::radio::Radio::apply_menu_patches_via_mcp).
-    /// Masked bit fields preserve unrelated bits already present in the
-    /// image. Patch sets built by [`PatchPlanner`] are validated at plan
-    /// time, so they can never address bytes outside the radio's memory
-    /// image or inside the write-protected factory-calibration region, and
-    /// application is all-or-nothing.
+    /// [`Radio::apply_menu_patches_via_mcp`](crate::Radio::apply_menu_patches_via_mcp)
+    /// does the same on a connected radio.
     ///
     /// # Errors
     ///
-    /// Returns [`SchemaError::OutOfBounds`] if a patch references bytes
-    /// outside this image; the image is unmodified in that case.
+    /// [`SchemaError::OutOfBounds`] if a patch ends outside of the image, which
+    /// then stays as it was.
     pub fn apply_menu_patches(&mut self, patches: &PatchSet) -> Result<(), SchemaError> {
         patches.apply_to_image(&mut self.raw)
     }
 
-    /// Access channel data (read-only).
+    /// Reads the channels and the names of the groups.
     #[must_use]
     pub fn channels(&self) -> ChannelAccess<'_> {
         ChannelAccess::new(&self.raw)
     }
 
-    /// Access channel data (mutable, for writing channels).
+    /// Changes the channels and the names of the groups.
     #[must_use]
     pub fn channels_mut(&mut self) -> ChannelWriter<'_> {
         ChannelWriter::new(&mut self.raw)
     }
 
-    /// Access system settings (read-only raw bytes for unmapped regions).
+    /// Reads the common menu settings.
     #[must_use]
     pub fn settings(&self) -> SettingsAccess<'_> {
         SettingsAccess::new(&self.raw)
     }
 
-    /// Access system settings (mutable, for writing verified settings).
+    /// Changes the common menu settings.
     #[must_use]
     pub fn settings_mut(&mut self) -> SettingsWriter<'_> {
         SettingsWriter::new(&mut self.raw)
     }
 
-    /// Apply a settings mutation and return the changed byte's MCP offset
-    /// and new value.
+    /// Changes one menu setting and says which byte of the memory that was:
+    /// `Some((address, value))`, or `None` if the setting had this value already.
     ///
-    /// The closure receives a [`SettingsWriter`] and must modify at most one
-    /// stored byte. The mutation is transactional: a rejected value or a
-    /// multi-byte change restores the original settings region.
+    /// A program that shows a copy of the memory can so write the one byte to the
+    /// radio. The closure may change one byte at most. After an error the image is
+    /// as it was.
     ///
     /// # Errors
     ///
-    /// Returns [`MemoryError::SettingsValue`] if the typed setter rejects the
-    /// operation, [`MemoryError::MultipleSettingBytesChanged`] if the closure
-    /// changes more than one byte, or [`MemoryError::InvalidSize`] if the
-    /// complete settings region is unavailable.
+    /// [`MemoryError::SettingsValue`] if the closure fails,
+    /// [`MemoryError::MultipleSettingBytesChanged`] if it changes two bytes or
+    /// more, and [`MemoryError::InvalidSize`] if the image ends within the
+    /// settings.
     pub fn modify_setting<F>(&mut self, f: F) -> Result<Option<(u16, u8)>, MemoryError>
     where
         F: FnOnce(&mut SettingsWriter<'_>) -> Result<(), SettingsValueError>,
     {
-        // Settings-bearing bytes span 0x0000..0x2000 in the raw image:
-        // band state (power level 0x0359, attenuator 0x035C, dual band
-        // 0x0396), the radio menu block (0x1000..0x10E0, including the
-        // power-on message string at 0x10C0), the APRS lock bits at
-        // 0x120A, and the DV EMR volume at 0x1A03. The diff window
-        // must cover ALL of them: a setter outside the window mutates
-        // the image but reports "nothing changed", and the caller
-        // silently skips the radio write-back.
+        // Every byte that `SettingsWriter` can change: the state of the bands
+        // (power 0x0359, attenuator 0x035C, one or two bands 0x0396), the
+        // radio menus (0x1000..0x10E0), the APRS lock (0x120A) and the volume
+        // of emergency calls (0x1A03). A change outside of this range would be
+        // reported as none.
         const SETTINGS_START: usize = 0x0000;
         const SETTINGS_END: usize = 0x2000;
 
@@ -387,60 +390,50 @@ impl MemoryImage {
         Ok(first.map(typed_change))
     }
 
-    /// Access the opaque APRS archive region (raw bytes).
+    /// The bytes of the APRS messages. The settings of APRS are menu settings.
     #[must_use]
     pub fn aprs(&self) -> AprsAccess<'_> {
         AprsAccess::new(&self.raw)
     }
 
-    /// Decode a named radio menu setting from the generated MCP-D75 catalog.
-    ///
-    /// This is the field-level path for settings that live outside their
-    /// subsystem's opaque bulk region. For example, APRS My Callsign is
-    /// available as `image.menu_setting("aprs.MyCallsign")` even though its
-    /// byte offset precedes the region exposed by [`Self::aprs`].
-    ///
-    /// Returns `Ok(None)` when the catalog has no field with `name`.
+    /// Reads a menu setting by its name in [`MCP_D75_MENU_FIELDS`], such as
+    /// `aprs.MyCallsign`. Returns `None` if there is no such name.
     ///
     /// # Errors
     ///
-    /// Returns [`SchemaError`] when the stored bytes do not satisfy the
-    /// catalog field's codec or declared value domain.
+    /// [`SchemaError`] if the stored bytes are no value that the menu offers.
     pub fn menu_setting(&self, name: &str) -> Result<Option<DecodedFieldValue>, SchemaError> {
         menu_field(name)
             .map(|field| field.read(&self.raw))
             .transpose()
     }
 
-    /// Access the D-STAR settings region (raw bytes).
+    /// Reads the D-STAR callsigns and repeaters.
     #[must_use]
     pub fn dstar(&self) -> DstarAccess<'_> {
         DstarAccess::new(&self.raw)
     }
 
-    /// Access the official MCP-D75 GPS menu fields and mapped waypoint data.
+    /// Reads the GPS settings and the stored positions.
     #[must_use]
     pub fn gps(&self) -> GpsAccess<'_> {
         GpsAccess::new(&self.raw)
     }
 
-    /// Read a byte range from the image.
-    ///
-    /// Returns `None` if the range is out of bounds or computing its end
-    /// offset would overflow [`usize`].
+    /// The `len` bytes at the address `offset`, or `None` if they end outside of
+    /// the image.
     #[must_use]
     pub fn read_region(&self, offset: usize, len: usize) -> Option<&[u8]> {
         let end = offset.checked_add(len)?;
         self.raw.get(offset..end)
     }
 
-    /// Write bytes into the image at the given offset.
+    /// Writes bytes at the address `offset`.
     ///
     /// # Errors
     ///
-    /// Returns [`MemoryError::RegionEndOverflow`] if computing the write's end
-    /// offset would overflow [`usize`], or [`MemoryError::InvalidSize`] if the
-    /// write extends past the end of the image.
+    /// [`MemoryError::InvalidSize`] or [`MemoryError::RegionEndOverflow`] if they
+    /// end outside of the image, which then stays as it was.
     pub fn write_region(&mut self, offset: usize, data: &[u8]) -> Result<(), MemoryError> {
         let end = offset
             .checked_add(data.len())
@@ -510,14 +503,10 @@ mod tests {
         Ok(())
     }
 
-    // -----------------------------------------------------------------------
-    // modify_setting tests
-    // -----------------------------------------------------------------------
-
     #[test]
     fn modify_setting_returns_changed_byte() -> TestResult {
         let mut image = MemoryImage::from_raw(vec![0u8; programming::TOTAL_SIZE])?;
-        // key_beep lives at offset 0x1071; set it from 0 to 1
+        // The key beep stands at 0x1071.
         let result = image.modify_setting(|w| w.set_key_beep(true))?;
         assert_eq!(result, Some((0x1071, 1)));
         Ok(())
@@ -538,10 +527,7 @@ mod tests {
 
     #[test]
     fn modify_setting_sees_settings_below_0x1000() -> TestResult {
-        // dual_band lives at 0x0396, outside the old diff window
-        // [0x1000, 0x1100), where the mutation happened but was
-        // reported as "nothing changed", silently skipping the radio
-        // write-back.
+        // The band mode stands at 0x0396, below the menus.
         let mut image = MemoryImage::from_raw(vec![0u8; programming::TOTAL_SIZE])?;
         let result = image.modify_setting(|w| w.set_band_mode(crate::types::BandMode::Dual))?;
         assert_eq!(result, Some((0x0396, 1)));
@@ -551,7 +537,7 @@ mod tests {
     #[test]
     fn modify_setting_no_change_returns_none() -> TestResult {
         let mut image = MemoryImage::from_raw(vec![0u8; programming::TOTAL_SIZE])?;
-        // beep is already 0 (false); setting it to false again changes nothing
+        // The beep is off already.
         let result = image.modify_setting(|w| w.set_key_beep(false))?;
         assert_eq!(result, None);
         Ok(())
@@ -581,10 +567,6 @@ mod tests {
         assert_eq!(image.as_raw().get(0x1071..=0x1072), Some([0, 0].as_slice()));
         Ok(())
     }
-
-    // -----------------------------------------------------------------------
-    // write_region error path
-    // -----------------------------------------------------------------------
 
     #[test]
     fn write_region_out_of_bounds() -> TestResult {
@@ -623,10 +605,6 @@ mod tests {
         );
         Ok(())
     }
-
-    // -----------------------------------------------------------------------
-    // MemoryError variant coverage
-    // -----------------------------------------------------------------------
 
     #[test]
     fn error_channel_out_of_range_display() {

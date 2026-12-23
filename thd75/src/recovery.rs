@@ -1,39 +1,50 @@
-//! Restart recovery for channel programming and direct tuning.
+//! Files with which a change can be undone after an interruption.
 //!
-//! Each journal holds one radio's identity and one pending operation. Use a
-//! private, trusted directory. The checksum detects corruption. It cannot
-//! authenticate a file supplied by someone else.
+//! A program can end, or lose the radio, in the middle of a change. These
+//! methods write the serial number of the radio, the old settings and the new
+//! ones into a [`RecoveryJournal`] before they change the radio:
 //!
-//! A successful change retains its journal until explicit restoration or
-//! acceptance. No startup code replays commands. After interruption, first
-//! follow any CAT or MCP link recovery instructions. Inspect the journal and
-//! keep all other controls idle during restoration.
+//! - [`ChannelPlan::apply_journaled`](crate::memory::channel_plan::ChannelPlan::apply_journaled)
+//!   for channels and the names of memory groups;
+//! - [`Radio::direct_tune_journaled`] and [`Radio::direct_tune_223_journaled`]
+//!   for the frequency of a band.
+//!
+//! The file stays, also after a change that succeeded, until
+//! [`RecoveryJournal::recover`] restores the old settings or
+//! [`RecoveryJournal::discard`] keeps the present ones. Until then, no other
+//! change can use this file. Nothing is restored by itself.
+//!
+//! After an interruption, make a new connection or call [`Radio::recover_cat`],
+//! then look at the [summary](RecoveryJournal::summary) and choose one of the
+//! two. Do not use the radio meanwhile.
+//!
+//! The file has a checksum that finds damage, but no protection against a
+//! person who can write it. Keep it in a directory of your own.
 //!
 //! # Examples
 //!
 //! ```rust,no_run
-//! # use kenwood_thd75::{Radio, types::{Band, Frequency}};
-//! # use kenwood_transport::Transport;
+//! use kenwood_thd75::Radio;
 //! use kenwood_thd75::recovery::{RecoveryJournal, RecoveryKind};
+//! use kenwood_thd75::transport::SerialTransport;
 //!
-//! # async fn example<T: Transport>(radio: &mut Radio<T>) -> Result<(), Box<dyn std::error::Error>> {
-//! let journal = RecoveryJournal::for_user(RecoveryKind::DirectTune)?;
-//! if let Some(summary) = journal.summary()? {
-//!     println!("Review the pending change on {}", summary.identity.serial_number());
-//! } else {
-//!     let target = Frequency::from_mhz_str("145.245")?;
-//!     let _receipt = radio.direct_tune_journaled(Band::B, target, &journal).await?;
-//!     // This explicit restore also works in a later process.
-//!     let _outcome = journal.recover(radio).await?;
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let mut radio = Radio::new(SerialTransport::open("/dev/ttyACM0")?);
+//! let journal = RecoveryJournal::for_user(RecoveryKind::Channels)?;
+//! if let Some(pending) = journal.summary()? {
+//!     println!("a change of {} is pending", pending.identity.serial_number());
+//!     let outcome = journal.recover_if(&mut radio, &pending).await?;
+//!     println!("{outcome:?}");
 //! }
 //! # Ok(())
 //! # }
 //! ```
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use durable_file::{Access, LockedFile, Writer};
 use kenwood_transport::Transport;
 
 use crate::memory::channel_plan::ChannelProgramError;
@@ -49,39 +60,47 @@ pub(crate) use codec::{COMPARED, ComparisonMarker, checksum};
 
 #[cfg(test)]
 pub(crate) fn test_journal() -> Result<RecoveryJournal, std::time::SystemTimeError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+    // Two tests can start within one tick of the clock.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
     let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     Ok(RecoveryJournal::new(std::env::temp_dir().join(format!(
-        "thd75-{}-{time}.journal",
+        "thd75-{}-{time}-{number}.journal",
         std::process::id()
     ))))
 }
 
-/// Operation stored in a recovery file.
+/// What a journal can undo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RecoveryKind {
-    /// Regular channels or group names, including all compared pages.
+    /// A change of regular channels or of the names of memory groups.
     Channels,
-    /// Selected VFO, including page 7 for Band B DV at 223 MHz.
+    /// A direct tune. With the one at 223 MHz, the saved mode of Band B too.
     DirectTune,
 }
 
-/// Information for reviewing a pending change before connecting.
-/// Equality includes all original and replacement bytes. Keep this value
-/// for [`RecoveryJournal::recover_if`] or [`RecoveryJournal::discard_if`].
+/// What a pending change is about.
+///
+/// Two summaries are equal if every byte of the file is the same. Show one to
+/// the user and pass it to [`RecoveryJournal::recover_if`] or
+/// [`RecoveryJournal::discard_if`]: they act only on the change that was shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoverySummary {
-    /// Serial and model reported by `AE` during preflight.
+    /// The radio (`AE`).
     pub identity: SerialInformation,
-    /// Operation requiring review.
+    /// What was changed.
     pub kind: RecoveryKind,
-    /// Distinct guarded MCP pages, including comparison-only pages.
+    /// The memory pages that the change writes or only compares, in ascending
+    /// order.
     pub pages: Vec<WritableMcpPage>,
-    /// Selected band, original frequency and target for a direct tune.
+    /// For a direct tune: the band, the old frequency and the new one.
     pub tune: Option<(Band, Frequency, Frequency)>,
-    /// Whether preflight completed and writes could have begun.
-    /// An absent or partially written channel comparison marker permits
-    /// only inspection and explicit discard.
+    /// Whether the radio can have been changed.
+    ///
+    /// If not, the program stopped before the first write, and only
+    /// [`RecoveryJournal::discard`] is possible. A direct tune always says `true`.
     pub ready: bool,
     reviewed: Reviewed,
 }
@@ -90,7 +109,7 @@ pub struct RecoverySummary {
 struct Reviewed(Vec<u8>);
 
 struct Loaded {
-    _lock: File,
+    _lock: LockedFile,
     record: Record,
     ready: bool,
     reviewed: Reviewed,
@@ -102,46 +121,55 @@ impl std::fmt::Debug for Reviewed {
     }
 }
 
-/// Result of explicit restoration after verifying the live state.
+/// How the old settings came back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RecoveryOutcome {
-    /// One or more changes were reversed and verified.
+    /// They were written, and read back.
     Restored,
-    /// The original settings already matched. No settings were written.
+    /// The radio had them already. Nothing was written.
     Unchanged,
 }
 
-/// Journal storage, validation or radio operation failure.
+/// Why a journal cannot be used, or a change with it failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RecoveryError {
-    /// The path already contains a journal.
+    /// The file exists already, so an earlier change is pending.
     #[error("pending recovery journal, inspect it before making another change")]
     Pending,
-    /// There is no file to restore or discard.
+    /// There is no such file.
     #[error("no pending recovery journal")]
     Missing,
-    /// The journal was truncated, corrupted or uses an unsupported format.
+    /// The file is damaged, or it is no journal that this version can read.
     #[error("invalid recovery journal, compare live settings with the original backup")]
     Invalid,
-    /// The operation differs from the selected journal type.
+    /// The kind is not the one that was given to [`RecoveryJournal::for_user`].
     #[error("recovery journal contains a different operation")]
     WrongKind,
-    /// The process stopped before confirming all channel page comparisons.
+    /// The program stopped before the first write, so there is nothing to restore;
+    /// see [`RecoverySummary::ready`].
     #[error("channel comparison incomplete, inspect the backup before accepting current settings")]
     Unconfirmed,
-    /// The live settings do not match any complete recorded state.
+    /// The memory of the radio matches no step of the change, or the file is not
+    /// the one that the summary describes.
     #[error("radio settings differ from the journal, compare with the original backup")]
     Stale,
-    /// Opening, locking, syncing or removing a journal failed.
+    /// The file cannot be created, read, saved or removed, another program is using
+    /// it, or the user has no directory for it.
     #[error("recovery journal I/O failed: {0}")]
     Io(#[from] io::Error),
-    /// Identity, compare, write, readback or cleanup error during channel programming.
+    /// The change of channels, or the way back, failed.
     #[error(transparent)]
     Channels(#[from] ChannelProgramError),
-    /// A direct tune or its preflight or restoration failed.
+    /// The direct tune, or the way back, failed.
     #[error(transparent)]
     DirectTune(#[from] DirectTuneError),
+}
+
+impl From<durable_file::Error> for RecoveryError {
+    fn from(error: durable_file::Error) -> Self {
+        Self::Io(error.into())
+    }
 }
 
 pub(crate) struct Record {
@@ -171,12 +199,16 @@ impl Action {
     }
 }
 
-/// Path to a single pending change. Cloning copies the path only.
+/// The file for one pending change.
 ///
-/// Disk operations are synchronous and bounded to one journal. Writing
-/// uses exclusive creation, a file lock, a file sync and, on Unix, a
-/// containing-directory sync. A failed creation may leave a partial file
-/// for inspection. A failed removal can follow a successful restoration.
+/// Cloning copies only the path. A change and a recovery lock the file, so that
+/// no other program uses it at the same time. The methods block the thread
+/// while they read and write the disk.
+///
+/// A new file gets its name only when it is complete and on the disk, and it
+/// never replaces another one. On Unix, the directory is synced after the file
+/// was created or removed. If only this last step fails, the result is
+/// [`RecoveryError::Io`] although the file is there, or gone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoveryJournal {
     path: PathBuf,
@@ -184,8 +216,11 @@ pub struct RecoveryJournal {
 }
 
 impl RecoveryJournal {
-    /// Select a file in a private directory. The first change creates missing
-    /// directories. Use separate paths for channels and tuning.
+    /// Uses the file at `path`. This does not access the disk.
+    ///
+    /// The first change creates missing directories. On Unix only the user can open
+    /// them (mode 0700) and the file (mode 0600). Use one path for channels and
+    /// another one for tuning.
     #[must_use]
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
@@ -194,13 +229,15 @@ impl RecoveryJournal {
         }
     }
 
-    /// Select the shared REPL and TUI journal for this kind of change.
-    /// Uses `thd75` below absolute `XDG_STATE_HOME` or `~/.local/state` on
-    /// Unix and below `LOCALAPPDATA` on Windows.
+    /// Uses the file that `thd75-repl` and `thd75-tui` use for this kind of change.
+    ///
+    /// Its name is `channels.journal` or `tune.journal`. Its directory is `thd75`
+    /// in `$XDG_STATE_HOME`, or in `~/.local/state` if the variable is unset or not
+    /// an absolute path. On Windows it is `thd75` in `%LOCALAPPDATA%`.
     ///
     /// # Errors
     ///
-    /// Returns [`RecoveryError::Io`] if the state directory is unavailable.
+    /// Returns [`RecoveryError::Io`] if the user has no such directory.
     pub fn for_user(kind: RecoveryKind) -> Result<Self, RecoveryError> {
         let name = match kind {
             RecoveryKind::Channels => "channels.journal",
@@ -227,29 +264,31 @@ impl RecoveryJournal {
         Ok(root.join("thd75"))
     }
 
-    /// The selected file, whether or not it exists.
+    /// Returns the path of the file, whether or not it exists.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Check the complete journal without accessing a radio. A missing file
-    /// returns `None`.
+    /// Returns the kind of the pending change, or `None` if the file does not
+    /// exist.
     ///
     /// # Errors
     ///
-    /// Returns storage, format and kind errors as in [`Self::summary`].
+    /// Returns the errors of [`summary`](Self::summary).
     pub fn inspect(&self) -> Result<Option<RecoveryKind>, RecoveryError> {
         Ok(self.summary()?.map(|summary| summary.kind))
     }
 
-    /// Read pending identity and changes without radio I/O.
+    /// Returns what the pending change is about, or `None` if the file does not
+    /// exist.
+    ///
+    /// This reads and checks the whole file. It needs no radio.
     ///
     /// # Errors
     ///
-    /// Returns [`RecoveryError::Io`] on lock or read failure,
-    /// [`RecoveryError::Invalid`] on a malformed record and
-    /// [`RecoveryError::WrongKind`] for a mismatched user journal.
+    /// Returns [`RecoveryError::Io`], [`RecoveryError::Invalid`] or
+    /// [`RecoveryError::WrongKind`].
     pub fn summary(&self) -> Result<Option<RecoverySummary>, RecoveryError> {
         let Loaded {
             _lock,
@@ -287,21 +326,26 @@ impl RecoveryJournal {
         }))
     }
 
-    /// Verify the original radio and restore a complete recorded state.
+    /// Restores the settings before the change and removes the file.
     ///
-    /// Channel recovery first reads every affected page. Only an exact
-    /// prefix of the planned writes permits reversal. A second comparison
-    /// precedes writes. Tuning verifies the complete VFO, selected band
-    /// and saved mode page where applicable. Removes the journal only
-    /// after success. Errors or cancellation during radio I/O retain it.
-    /// Resolve any CAT or MCP interruption before another attempt.
+    /// It must be the same radio. For channels this reads all pages of the change.
+    /// They must be as before the change, after it, or after one of its writes;
+    /// otherwise nothing is written. For a direct tune, the band must have the old
+    /// or the new frequency and otherwise the settings that the file holds. What
+    /// was written is read back.
+    ///
+    /// After an error, or if the future is dropped, the file stays. Get the
+    /// connection back, for example with [`Radio::recover_cat`], and call this
+    /// again.
     ///
     /// # Errors
     ///
-    /// Returns [`RecoveryError::Missing`] for an absent file, storage or format
-    /// errors as in [`Self::summary`], [`RecoveryError::Stale`] for unrecognized
-    /// state, [`RecoveryError::Unconfirmed`] for an interrupted channel
-    /// comparison and the underlying channel or tuning error on a failed exchange.
+    /// Returns [`RecoveryError::Missing`], [`RecoveryError::Unconfirmed`],
+    /// [`RecoveryError::Stale`], the errors of [`summary`](Self::summary), and
+    /// [`RecoveryError::Channels`] or [`RecoveryError::DirectTune`] if the radio is
+    /// another one, the settings of the band differ or a step fails. With
+    /// [`RecoveryError::Io`], the radio can be restored already and only the file
+    /// be left.
     pub async fn recover<T: Transport>(
         &self,
         radio: &mut Radio<T>,
@@ -309,13 +353,13 @@ impl RecoveryJournal {
         self.restore(radio, None).await
     }
 
-    /// Restore only the exact journal previously returned by [`Self::summary`].
-    /// The comparison and the radio operation hold the same file lock.
+    /// Does the same as [`recover`](Self::recover), but only if the file still is
+    /// the one that `reviewed` describes.
     ///
     /// # Errors
     ///
-    /// Returns [`RecoveryError::Stale`] before radio I/O if any recorded
-    /// byte changed. Other errors and cancellation follow [`Self::recover`].
+    /// Returns [`RecoveryError::Stale`], before anything is sent, if the file has
+    /// changed, and otherwise the errors of [`recover`](Self::recover).
     pub async fn recover_if<T: Transport>(
         &self,
         radio: &mut Radio<T>,
@@ -346,45 +390,33 @@ impl RecoveryJournal {
         Ok(outcome)
     }
 
-    /// Accept the current settings and permanently remove this valid
-    /// journal without contacting the radio.
+    /// Keeps the present settings of the radio and removes the file.
+    ///
+    /// This needs no radio. The change cannot be undone with this file afterwards.
     ///
     /// # Errors
     ///
-    /// Returns the file and validation errors of [`Self::recover`].
+    /// Returns [`RecoveryError::Missing`] and the errors of
+    /// [`summary`](Self::summary). A file that cannot be read is not removed.
     pub fn discard(&self) -> Result<(), RecoveryError> {
         let _loaded = self.load(None)?;
         self.remove()
     }
 
-    /// Accept and remove only the journal previously returned by [`Self::summary`].
+    /// Does the same as [`discard`](Self::discard), but only if the file still is
+    /// the one that `reviewed` describes.
     ///
     /// # Errors
     ///
-    /// Returns [`RecoveryError::Stale`] for a changed record. Other errors
-    /// follow [`Self::discard`].
+    /// Returns [`RecoveryError::Stale`] if the file has changed, and otherwise the
+    /// errors of [`discard`](Self::discard).
     pub fn discard_if(&self, reviewed: &RecoverySummary) -> Result<(), RecoveryError> {
         let _loaded = self.load(Some(reviewed))?;
         self.remove()
     }
 
     pub(crate) fn remove(&self) -> Result<(), RecoveryError> {
-        fs::remove_file(&self.path)?;
-        #[cfg(unix)]
-        self.sync_parent()?;
-        Ok(())
-    }
-
-    fn parent(&self) -> &Path {
-        self.path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn sync_parent(&self) -> io::Result<()> {
-        File::open(self.parent())?.sync_all()
+        Ok(durable_file::remove_file(&self.path)?)
     }
 
     pub(crate) fn check_kind(&self, kind: RecoveryKind) -> Result<(), RecoveryError> {
@@ -402,48 +434,37 @@ impl RecoveryJournal {
         Ok(())
     }
 
-    pub(crate) fn create(&self, record: &Record) -> Result<File, RecoveryError> {
+    pub(crate) fn create(&self, record: &Record) -> Result<LockedFile, RecoveryError> {
         self.check_kind(record.action.kind())?;
         self.create_bytes(&codec::encode(record))
     }
 
-    pub(crate) fn create_bytes(&self, bytes: &[u8]) -> Result<File, RecoveryError> {
-        let mut directories = fs::DirBuilder::new();
-        let mut options = OpenOptions::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-            let _mode = directories.mode(0o700);
-            let _private = options.mode(0o600);
+    /// Creates the file with these bytes and returns it locked, with the position
+    /// at its end.
+    pub(crate) fn create_bytes(&self, bytes: &[u8]) -> Result<LockedFile, RecoveryError> {
+        let pending = |error: durable_file::Error| match error.kind() {
+            io::ErrorKind::AlreadyExists => RecoveryError::Pending,
+            _ => error.into(),
+        };
+        if let Some(parent) = self.path.parent() {
+            durable_file::create_directories(parent, Access::Private)?;
         }
-        directories.recursive(true).create(self.parent())?;
-        let mut file = options
-            .create_new(true)
-            .write(true)
-            .open(&self.path)
-            .map_err(|error| {
-                if error.kind() == io::ErrorKind::AlreadyExists {
-                    RecoveryError::Pending
-                } else {
-                    RecoveryError::Io(error)
-                }
-            })?;
-        file.try_lock().map_err(io::Error::from)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        #[cfg(unix)]
-        self.sync_parent()?;
+        let mut journal = Writer::create_new(&self.path, Access::Private).map_err(pending)?;
+        let file = LockedFile::new(journal.file().try_clone()?)?;
+        journal.write_all(bytes)?;
+        journal.finish().map_err(pending)?;
         Ok(file)
     }
 
-    /// Append the marker at the current end of the locked file only after
-    /// every live comparison passed. No page write may precede this sync.
-    pub(crate) fn confirm_comparison(mut file: &File) -> io::Result<()> {
+    /// Writes at the end of the file that every page of the radio was compared, and
+    /// syncs it. This comes before the first write to the radio.
+    pub(crate) fn confirm_comparison(journal: &LockedFile) -> io::Result<()> {
+        let mut file = &**journal;
         file.write_all(COMPARED)?;
         file.sync_all()
     }
 
-    pub(crate) fn read_bytes(&self, limit: u64) -> Result<(File, Vec<u8>), RecoveryError> {
+    pub(crate) fn read_bytes(&self, limit: u64) -> Result<(LockedFile, Vec<u8>), RecoveryError> {
         match self.path.symlink_metadata() {
             Ok(metadata) if metadata.is_file() => {}
             Ok(_) => return Err(RecoveryError::Invalid),
@@ -452,13 +473,13 @@ impl RecoveryJournal {
             }
             Err(error) => return Err(error.into()),
         }
-        let mut file = match OpenOptions::new().read(true).write(true).open(&self.path) {
+        let file = match OpenOptions::new().read(true).write(true).open(&self.path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(RecoveryError::Missing);
             }
             result => result?,
         };
-        file.try_lock().map_err(io::Error::from)?;
+        let mut file = LockedFile::new(file)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -469,7 +490,7 @@ impl RecoveryJournal {
             }
         }
         let mut bytes = Vec::new();
-        let count = (&mut file)
+        let count = (&mut *file)
             .take(limit.saturating_add(1))
             .read_to_end(&mut bytes)?;
         if u64::try_from(count).map_err(|_| RecoveryError::Invalid)? > limit {
@@ -496,6 +517,8 @@ impl RecoveryJournal {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::types::{ModelCode, SerialNumber};
 
@@ -573,6 +596,60 @@ mod tests {
         assert!(matches!(result, Err(RecoveryError::Stale)), "{result:?}");
         radio.transport.assert_complete();
         journal.discard_if(&replacement)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_journal_is_locked_private_and_alone_in_its_directory()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = test_journal()?.path;
+        let directory = root.join("state");
+        let journal = RecoveryJournal::new(directory.join("tune.journal"));
+        let file = journal.create_bytes(b"complete")?;
+
+        assert_eq!(fs::read(journal.path())?, b"complete", "content");
+        let other = fs::File::open(journal.path())?;
+        assert!(other.try_lock().is_err(), "the new journal is not locked");
+        drop(file);
+        other.try_lock()?;
+        for (path, mode) in [(&directory, 0o700), (&journal.path, 0o600)] {
+            let found = fs::metadata(path)?.permissions().mode() & 0o777;
+            assert_eq!(found, mode, "mode of {}", path.display());
+        }
+        let names = fs::read_dir(&directory)?.count();
+        assert_eq!(names, 1, "another file stayed next to the journal");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_that_a_loss_of_power_can_undo_is_an_error_and_stays()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = test_journal()?.path;
+        fs::create_dir(&directory)?;
+        // Without the read permission, files can be created in the directory,
+        // but the directory cannot be opened for its sync.
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o300))?;
+        let unrestricted = fs::File::open(&directory).is_ok();
+        let journal = RecoveryJournal::new(directory.join("tune.journal"));
+        let created = journal.create_bytes(b"complete");
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+        if !unrestricted {
+            assert!(matches!(created, Err(RecoveryError::Io(_))), "{created:?}");
+        }
+        drop(created);
+
+        assert_eq!(fs::read(journal.path())?, b"complete", "content");
+        let again = journal.create_bytes(b"another");
+        assert!(matches!(again, Err(RecoveryError::Pending)), "{again:?}");
+        journal.remove()?;
+        let left = fs::read_dir(&directory)?.count();
+        assert_eq!(left, 0, "a file stayed in the directory");
+        fs::remove_dir(directory)?;
         Ok(())
     }
 

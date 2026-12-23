@@ -1,26 +1,33 @@
-//! Exact CAT identities reported by a TH-D75.
+//! What a radio says about itself.
+//!
+//! | Command | Answer | Type |
+//! |---------|--------|------|
+//! | `ID` | the model, `TH-D75` | [`RadioModel`] |
+//! | `FV` | the firmware version, such as `1.03` | [`FirmwareIdentity`] |
+//! | `AE` | serial number and model code, such as `SYN00001,K01` | [`SerialInformation`] |
+//! | `TY` | region and hardware variant, such as `K,2` | [`RadioType`] |
 
 use std::fmt;
 use std::str::FromStr;
 
+use checked_newtype::{checked_integer_traits, checked_string_traits};
+
 use crate::error::ValidationError;
 
-/// Radio model accepted by this TH-D75-specific library.
-///
-/// The `ID` response is not free-form product text. A connection is a TH-D75
-/// connection only when the radio returns the exact `TH-D75` identity.
+/// The model that answers the command `ID`. The library works with the TH-D75
+/// only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RadioModel {
-    /// Kenwood TH-D75A or TH-D75E. CAT does not distinguish the regional
-    /// suffix in its `ID` response.
+    /// TH-D75A or TH-D75E; the answer is the same for both. [`RadioRegion`] tells
+    /// them apart.
     ThD75,
 }
 
 impl RadioModel {
-    /// Exact CAT `ID` payload for a TH-D75.
+    /// The answer of a TH-D75.
     pub const TH_D75_ID: &str = "TH-D75";
 
-    /// Return the exact CAT model identity.
+    /// The answer of the model, `TH-D75`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -70,57 +77,32 @@ impl AsRef<str> for RadioModel {
     }
 }
 
-/// Exact, bounded token returned by the CAT `FV` command.
+/// Firmware version of the radio (Menu 991), as the command `FV` answers it: 1
+/// to 8 visible ASCII characters.
 ///
-/// Known values include `1.03`, `1.03.000`, and `1.03.AZM`. Unknown tokens
-/// remain representable so policy can reject them explicitly instead of
-/// confusing an unfamiliar but well-formed firmware with malformed wire
-/// data. The CAT field is one to eight visible ASCII bytes with no trimming
-/// or normalization.
+/// `1.03` and `1.03.000` are versions of Kenwood. `1.03.AZM` is a patched 1.03
+/// for remote operation, in which the commands `GM` and `GW` have another
+/// meaning.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FirmwareIdentity(String);
 
 impl FirmwareIdentity {
-    /// Maximum number of bytes in the CAT firmware identity field.
+    /// Most characters of a version.
     pub const MAX_LEN: usize = 8;
 
-    /// Validate and copy an exact CAT firmware identity.
+    /// Checks a version.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::FirmwareIdentityLength`] for an empty or
-    /// overlong token. Returns [`ValidationError::InvalidFirmwareIdentityByte`]
-    /// when a byte is not visible seven-bit ASCII.
+    /// [`ValidationError::FirmwareIdentityLength`] unless `value` has 1 to 8 bytes,
+    /// [`ValidationError::InvalidFirmwareIdentityByte`] for a space, a control
+    /// character or a character outside ASCII.
     pub fn new(value: &str) -> Result<Self, ValidationError> {
-        Self::try_from(value.to_owned())
+        Self::validate(value)?;
+        Ok(Self(value.to_owned()))
     }
 
-    /// Return the exact CAT payload without normalization.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Return the encoded byte length.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Return whether the identity is empty.
-    ///
-    /// A constructed firmware identity is never empty; this method makes the
-    /// invariant explicit for generic string-like code.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        false
-    }
-}
-
-impl TryFrom<String> for FirmwareIdentity {
-    type Error = ValidationError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
+    fn validate(value: &str) -> Result<(), ValidationError> {
         if !(1..=Self::MAX_LEN).contains(&value.len()) {
             return Err(ValidationError::FirmwareIdentityLength {
                 len: value.len(),
@@ -137,179 +119,98 @@ impl TryFrom<String> for FirmwareIdentity {
                 value: byte,
             });
         }
-        Ok(Self(value))
+        Ok(())
+    }
+
+    /// The version.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Number of characters.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Always `false`: an empty version is refused.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        false
     }
 }
 
-impl TryFrom<&str> for FirmwareIdentity {
-    type Error = ValidationError;
+checked_string_traits!(FirmwareIdentity, ValidationError);
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl FromStr for FirmwareIdentity {
-    type Err = ValidationError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::new(value)
-    }
-}
-
-impl fmt::Display for FirmwareIdentity {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl AsRef<str> for FirmwareIdentity {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-/// Exact eight-byte serial number returned by the CAT `AE` command.
-///
-/// The independent TH-D75 CAT specification defines this as an eight-character
-/// field. The radio has been observed returning values such as `C3C10368` and
-/// `C5310165`. This type deliberately does not infer an undocumented serial
-/// number grammar from those examples: every fixed-width printable-ASCII value
-/// that can occupy one comma-separated CAT field remains representable.
+/// Serial number of the radio: 8 printable ASCII characters without a comma.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SerialNumber(String);
 
 impl SerialNumber {
-    /// Exact encoded width of an `AE` serial-number field.
+    /// Characters of a serial number.
     pub const WIRE_LEN: usize = 8;
 
-    /// Validate and copy a radio serial number.
+    /// Checks a serial number.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::IdentityFieldLength`] unless `value` is
-    /// exactly eight bytes. Returns
-    /// [`ValidationError::InvalidIdentityFieldByte`] for a control byte,
-    /// non-ASCII byte, or comma.
+    /// [`ValidationError::IdentityFieldLength`] unless `value` has 8 bytes,
+    /// [`ValidationError::InvalidIdentityFieldByte`] for a comma, a control
+    /// character or a character outside ASCII.
     pub fn new(value: &str) -> Result<Self, ValidationError> {
-        validate_identity_field(value, "serial number", Self::WIRE_LEN)?;
+        Self::validate(value)?;
         Ok(Self(value.to_owned()))
     }
 
-    /// Return the exact serial number without normalization.
+    fn validate(value: &str) -> Result<(), ValidationError> {
+        validate_identity_field(value, "serial number", Self::WIRE_LEN)
+    }
+
+    /// The serial number.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-impl TryFrom<&str> for SerialNumber {
-    type Error = ValidationError;
+checked_string_traits!(SerialNumber, ValidationError);
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl TryFrom<String> for SerialNumber {
-    type Error = ValidationError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        validate_identity_field(&value, "serial number", Self::WIRE_LEN)?;
-        Ok(Self(value))
-    }
-}
-
-impl FromStr for SerialNumber {
-    type Err = ValidationError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::new(value)
-    }
-}
-
-impl fmt::Display for SerialNumber {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl AsRef<str> for SerialNumber {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-/// Exact three-byte model code returned alongside [`SerialNumber`] by `AE`.
-///
-/// Hardware observations include `K01`, but nothing shows that every model
-/// code follows that example's letter-plus-digits shape. The value therefore
-/// remains an opaque, fixed-width printable-ASCII CAT field.
+/// Code that stands behind the serial number: 3 printable ASCII characters
+/// without a comma, such as `K01`. Its meaning is unknown.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ModelCode(String);
 
 impl ModelCode {
-    /// Exact encoded width of an `AE` model-code field.
+    /// Characters of a code.
     pub const WIRE_LEN: usize = 3;
 
-    /// Validate and copy a radio model code.
+    /// Checks a code.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::IdentityFieldLength`] unless `value` is
-    /// exactly three bytes. Returns
-    /// [`ValidationError::InvalidIdentityFieldByte`] for a control byte,
-    /// non-ASCII byte, or comma.
+    /// [`ValidationError::IdentityFieldLength`] unless `value` has 3 bytes,
+    /// [`ValidationError::InvalidIdentityFieldByte`] for a comma, a control
+    /// character or a character outside ASCII.
     pub fn new(value: &str) -> Result<Self, ValidationError> {
-        validate_identity_field(value, "model code", Self::WIRE_LEN)?;
+        Self::validate(value)?;
         Ok(Self(value.to_owned()))
     }
 
-    /// Return the exact model code without normalization.
+    fn validate(value: &str) -> Result<(), ValidationError> {
+        validate_identity_field(value, "model code", Self::WIRE_LEN)
+    }
+
+    /// The code.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-impl TryFrom<&str> for ModelCode {
-    type Error = ValidationError;
+checked_string_traits!(ModelCode, ValidationError);
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl TryFrom<String> for ModelCode {
-    type Error = ValidationError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        validate_identity_field(&value, "model code", Self::WIRE_LEN)?;
-        Ok(Self(value))
-    }
-}
-
-impl FromStr for ModelCode {
-    type Err = ValidationError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::new(value)
-    }
-}
-
-impl fmt::Display for ModelCode {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl AsRef<str> for ModelCode {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-/// Complete typed response to the CAT `AE` radio-serial-information query.
+/// Serial number and model code: the answer to the command `AE`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SerialInformation {
     serial_number: SerialNumber,
@@ -317,7 +218,7 @@ pub struct SerialInformation {
 }
 
 impl SerialInformation {
-    /// Combine the two independently validated `AE` fields.
+    /// Puts the two parts together.
     #[must_use]
     pub const fn new(serial_number: SerialNumber, model_code: ModelCode) -> Self {
         Self {
@@ -326,44 +227,40 @@ impl SerialInformation {
         }
     }
 
-    /// Return the radio's exact serial number.
+    /// The serial number.
     #[must_use]
     pub const fn serial_number(&self) -> &SerialNumber {
         &self.serial_number
     }
 
-    /// Return the opaque three-byte model code.
+    /// The model code.
     #[must_use]
     pub const fn model_code(&self) -> &ModelCode {
         &self.model_code
     }
 
-    /// Split this value into its two validated identity fields.
+    /// The two parts.
     #[must_use]
     pub fn into_parts(self) -> (SerialNumber, ModelCode) {
         (self.serial_number, self.model_code)
     }
 }
 
-/// Market/region code returned by the CAT `TY` command.
-///
-/// The wire value is `E`, `J`, or `K` for the established Europe, Japan, and
-/// United States model regions. `Other` preserves the radio's explicit `0`
-/// fallback without claiming a more specific market.
+/// Market that the radio was made for, from the command `TY`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RadioRegion {
-    /// Firmware fallback code `0` for a market other than E, J, or K.
+    /// Another market. The radio answers `0`.
     Other,
-    /// European market code `E`.
+    /// Europe (TH-D75E). The radio answers `E`.
     Europe,
-    /// Japanese market code `J`.
+    /// Japan. The radio answers `J`.
     Japan,
-    /// United States market code `K`.
+    /// United States (TH-D75A). The radio answers `K`.
     UnitedStates,
 }
 
 impl RadioRegion {
-    /// Return the exact one-byte CAT region code.
+    /// The character that the radio answers.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -411,24 +308,20 @@ impl AsRef<str> for RadioRegion {
     }
 }
 
-/// Opaque hardware-variant nibble returned by the CAT `TY` command.
-///
-/// Firmware proves only that this is one uppercase hexadecimal digit. Values
-/// `0` through `F` therefore remain representable; observed value `2` is not
-/// promoted to a semantic enum whose other variants would be guesses.
+/// Hardware variant from the command `TY`: 0 to 15, one hexadecimal digit. What
+/// the numbers mean is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HardwareVariant(u8);
 
 impl HardwareVariant {
-    /// Largest value representable by the one-digit hexadecimal field.
+    /// Highest number.
     pub const MAX: u8 = 0x0F;
 
-    /// Construct a hardware variant from its numeric value.
+    /// Checks a number.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::HardwareVariantOutOfRange`] when `value`
-    /// does not fit one hexadecimal digit.
+    /// [`ValidationError::HardwareVariantOutOfRange`] above 15.
     pub const fn new(value: u8) -> Result<Self, ValidationError> {
         if value <= Self::MAX {
             Ok(Self(value))
@@ -437,26 +330,14 @@ impl HardwareVariant {
         }
     }
 
-    /// Return the numeric value represented by the CAT hexadecimal digit.
+    /// The number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for HardwareVariant {
-    type Error = ValidationError;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<HardwareVariant> for u8 {
-    fn from(value: HardwareVariant) -> Self {
-        value.as_raw()
-    }
-}
+checked_integer_traits!(HardwareVariant, u8, as_raw, ValidationError);
 
 impl fmt::Display for HardwareVariant {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -464,7 +345,7 @@ impl fmt::Display for HardwareVariant {
     }
 }
 
-/// Complete typed response to the CAT `TY` radio-type query.
+/// Region and hardware variant: the answer to the command `TY`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RadioType {
     region: RadioRegion,
@@ -472,7 +353,7 @@ pub struct RadioType {
 }
 
 impl RadioType {
-    /// Combine the two independently validated `TY` fields.
+    /// Puts the two parts together.
     #[must_use]
     pub const fn new(region: RadioRegion, hardware_variant: HardwareVariant) -> Self {
         Self {
@@ -481,19 +362,19 @@ impl RadioType {
         }
     }
 
-    /// Return the radio's market/region code.
+    /// The region.
     #[must_use]
     pub const fn region(self) -> RadioRegion {
         self.region
     }
 
-    /// Return the opaque hardware-variant nibble.
+    /// The hardware variant.
     #[must_use]
     pub const fn hardware_variant(self) -> HardwareVariant {
         self.hardware_variant
     }
 
-    /// Split this value into its validated region and variant fields.
+    /// The two parts.
     #[must_use]
     pub const fn into_parts(self) -> (RadioRegion, HardwareVariant) {
         (self.region, self.hardware_variant)
@@ -572,8 +453,8 @@ mod tests {
     #[test]
     fn serial_information_preserves_every_proven_field_value() -> TestResult {
         let information =
-            SerialInformation::new(SerialNumber::new("C3C10368")?, ModelCode::new("K01")?);
-        assert_eq!(information.serial_number().as_str(), "C3C10368");
+            SerialInformation::new(SerialNumber::new("SYN00001")?, ModelCode::new("K01")?);
+        assert_eq!(information.serial_number().as_str(), "SYN00001");
         assert_eq!(information.model_code().as_str(), "K01");
 
         let opaque = SerialInformation::new(SerialNumber::new("A B!~123")?, ModelCode::new(" ?~")?);

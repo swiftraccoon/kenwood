@@ -1,86 +1,61 @@
-//! Radio-wide system, audio, and display settings for the TH-D75.
+//! Values of the settings menus: display, audio, transmitter and receiver,
+//! keys, units and interfaces.
 //!
-//! These types cover the radio's global configuration accessible through
-//! the Configuration, Audio, and Display menu groups. Aggregate structs use
-//! the exact scalar domains in the MCP-D75 menu registry; they deliberately
-//! omit action rows, read-only information, blobs, and list editors.
+//! Each type names its menu. [`SettingsAccess`](crate::memory::SettingsAccess)
+//! reads the settings of a backup,
+//! [`SettingsWriter`](crate::memory::SettingsWriter) changes them, and
+//! [`schema`](crate::memory::schema) finds them by name.
+
+use checked_newtype::{checked_integer_traits, checked_string_traits};
 
 use crate::error::ValidationError;
 use crate::types::gps::{CoordinateFormat, GridSquareFormat};
 
-// ---------------------------------------------------------------------------
-// Display settings
-// ---------------------------------------------------------------------------
-
-/// Display and illumination settings.
-///
-/// Exact editable values in Configuration > Display (Menus No. 900-907).
-///
-/// # Menu numbers (per Operating Tips §5.2, User Manual Chapter 12)
-///
-/// - Menu No. 900: Backlight control, one of `Auto` (keys/encoder turn
-///   on, timer turns off; also lights on APRS interrupt or scan pause),
-///   `Auto (DC-IN)` (same as Auto on battery, always-on on DC),
-///   `Manual` (only `[Power]` toggles), `On` (always on).
-/// - Menu No. 901: Backlight timer, 3 to 60 seconds, default 10.
-/// - Menu No. 902: LCD brightness (High / Medium / Low).
-/// - Menu No. 903: Power-on message, up to 16 characters, default
-///   "HELLO !!". Displayed for approximately 2 seconds at power-on.
-///   MCP-D75 software can also set a custom bitmap graphic.
-/// - Menu No. 904: Single Band Display (Off / GPS(Altitude) /
-///   GPS(GS) / Date / Demodulation Mode).
-/// - Menu No. 905: Meter Type (Type 1 / Type 2 / Type 3, the S/RF
-///   meter design variants).
-/// - Menu No. 906: Background Color (Black / White).
-/// - Menu No. 907: Info Backlight (Off / LCD / LCD+Key). Controls
-///   whether the backlight turns on for APRS or D-STAR interrupt
-///   display and scan pause/stop events.
+/// The display settings as one value: Menus 900 to 907.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplaySettings {
-    /// LCD backlight control mode.
+    /// When the display is lit (Menu 900).
     pub backlight_control: BacklightControl,
-    /// Backlight auto-off timer.
+    /// How long the light stays on (Menu 901).
     pub backlight_timer: BacklightTimer,
-    /// LCD brightness.
+    /// Brightness (Menu 902).
     pub lcd_brightness: LcdBrightness,
-    /// Background color theme.
+    /// Background color (Menu 906).
     pub background_color: BackgroundColor,
-    /// Power-on message displayed at startup (up to 16 characters).
+    /// Text at switching on (Menu 903).
     pub power_on_message: PowerOnMessage,
-    /// Information shown in single-band mode.
+    /// What stands beside a single band (Menu 904).
     pub single_band_display: SingleBandDisplay,
-    /// S-meter and power meter display type.
+    /// Look of the meter (Menu 905).
     pub meter_type: MeterType,
-    /// Backlight behavior for APRS/D-STAR notifications and scan pauses.
+    /// What lights up at a notice (Menu 907).
     pub information_backlight: InformationBacklight,
 }
 
-/// LCD backlight control mode (Menu No. 900).
+/// When the display and the keys are lit (Menu 900, default `Auto`). The
+/// command `LC` reads and sets it, too.
 ///
-/// Per User Manual Chapter 12: temporary lighting can also be triggered
-/// by pressing `[Power]`, which illuminates the display and keys for the
-/// timer duration (Menu No. 901). Pressing `[Power]` while lit turns
-/// the light off immediately.
+/// `[Power]` switches the light on for the time in Menu 901, or off while it is
+/// on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum BacklightControl {
-    /// Backlight is toggled manually with the assigned backlight key.
+    /// Only `[Power]` switches the light on and off. Stored number 0.
     Manual = 0,
-    /// Backlight always on while power is on.
+    /// Always. Stored number 1.
     On = 1,
-    /// Backlight auto (turns on with key press or encoder rotation,
-    /// off after the timer in Menu No. 901 expires). Also lights on
-    /// APRS interrupt reception and scan pause/stop.
+    /// After a key press or a turn of the dial, for the time in Menu 901; also at
+    /// an APRS notice and when a scan pauses. Stored number 2.
     Auto = 2,
-    /// Automatic on battery and continuously on while DC input is present.
+    /// As `Auto` on battery, always with external power. Stored number 3.
     AutoDcIn = 3,
 }
 
 impl BacklightControl {
-    /// Number of CAT/MCP values accepted by Menu No. 900 (`0..=3`).
+    /// Number of choices.
     pub const COUNT: u8 = 4;
 
-    /// Every backlight control mode, in ascending raw-value (menu) order.
+    /// All choices, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] =
         [Self::Manual, Self::On, Self::Auto, Self::AutoDcIn];
 }
@@ -96,23 +71,23 @@ impl std::fmt::Display for BacklightControl {
     }
 }
 
-/// LCD brightness (Menu No. 902, `radio.LcdBrightness`).
+/// Brightness of the display (Menu 902, default `High`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum LcdBrightness {
-    /// Low brightness.
+    /// Low. Stored number 0.
     Low = 0,
-    /// Medium brightness.
+    /// Medium. Stored number 1.
     Medium = 1,
-    /// High brightness.
+    /// High. Stored number 2.
     High = 2,
 }
 
 impl LcdBrightness {
-    /// Number of LCD brightness choices (raw `0..=2`).
+    /// Number of levels.
     pub const COUNT: u8 = 3;
 
-    /// Every LCD brightness choice, in ascending raw-value (menu) order.
+    /// All levels, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] = [Self::Low, Self::Medium, Self::High];
 }
 
@@ -126,32 +101,34 @@ impl std::fmt::Display for LcdBrightness {
     }
 }
 
-/// Text displayed for approximately two seconds when the TH-D75 powers on.
+/// Text that the display shows for about 2 seconds at switching on (Menu 903):
+/// up to 16 printable ASCII characters. A new radio has `HELLO !!`.
 ///
-/// Menu No. 903 and the corresponding MCP field share one exact domain: zero
-/// to sixteen printable ASCII bytes (`0x20`-`0x7E`). Spaces are data,
-/// including leading and trailing spaces, and are never trimmed. The memory
-/// image stores shorter messages with trailing NUL padding, which is not part
-/// of the semantic text.
+/// Spaces at the start and the end stay. The program MCP-D75 can store a
+/// picture instead.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct PowerOnMessage(String);
 
 impl PowerOnMessage {
-    /// Maximum encoded message length.
+    /// Most characters of the text.
     pub const MAX_LEN: usize = 16;
 
-    /// Width of the NUL-padded MCP memory-image field.
+    /// Bytes of the text in the memory; NUL fills a shorter text.
     pub const WIRE_LEN: usize = 16;
 
-    /// Construct a power-on message from user-visible text.
+    /// Checks a text.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::PowerOnMessageTooLong`] when `text` exceeds
-    /// sixteen encoded bytes. Returns
-    /// [`ValidationError::InvalidPowerOnMessageByte`] at the first byte
-    /// outside printable ASCII (`0x20`-`0x7E`).
+    /// [`ValidationError::PowerOnMessageTooLong`] above 16 bytes,
+    /// [`ValidationError::InvalidPowerOnMessageByte`] at the first character that
+    /// is not printable ASCII.
     pub fn new(text: &str) -> Result<Self, ValidationError> {
+        Self::validate(text)?;
+        Ok(Self(text.to_owned()))
+    }
+
+    fn validate(text: &str) -> Result<(), ValidationError> {
         if text.len() > Self::MAX_LEN {
             return Err(ValidationError::PowerOnMessageTooLong { len: text.len() });
         }
@@ -164,20 +141,16 @@ impl PowerOnMessage {
             return Err(ValidationError::InvalidPowerOnMessageByte { offset, value });
         }
 
-        Ok(Self(text.to_owned()))
+        Ok(())
     }
 
-    /// Decode the exact 16-byte MCP memory-image field.
-    ///
-    /// A full-width message needs no terminator. A shorter message must be
-    /// followed exclusively by NUL padding.
+    /// Reads the 16 bytes in the memory.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::PowerOnMessageDataAfterNul`] for nonzero
-    /// data after the first NUL. Returns
-    /// [`ValidationError::InvalidPowerOnMessageByte`] for a semantic byte
-    /// outside printable ASCII.
+    /// [`ValidationError::PowerOnMessageDataAfterNul`] for anything but NUL after
+    /// the first NUL, [`ValidationError::InvalidPowerOnMessageByte`] for a byte
+    /// that is not printable ASCII.
     pub fn try_from_wire(bytes: [u8; Self::WIRE_LEN]) -> Result<Self, ValidationError> {
         let text_len = bytes
             .iter()
@@ -214,7 +187,7 @@ impl PowerOnMessage {
         Ok(Self(text))
     }
 
-    /// Encode the exact 16-byte, NUL-padded MCP memory-image field.
+    /// The 16 bytes in the memory.
     #[must_use]
     pub fn to_wire_bytes(&self) -> [u8; Self::WIRE_LEN] {
         let mut bytes = [0; Self::WIRE_LEN];
@@ -225,70 +198,53 @@ impl PowerOnMessage {
         bytes
     }
 
-    /// Return the message text without trimming spaces.
+    /// The text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    /// Return `true` when the message contains no bytes.
+    /// Whether there is no text.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    /// Return the encoded message length in bytes.
+    /// Number of characters.
     #[must_use]
     pub const fn len(&self) -> usize {
         self.0.len()
     }
 }
 
-impl TryFrom<&str> for PowerOnMessage {
-    type Error = ValidationError;
-
-    fn try_from(text: &str) -> Result<Self, Self::Error> {
-        Self::new(text)
-    }
-}
-
-impl std::fmt::Display for PowerOnMessage {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl AsRef<str> for PowerOnMessage {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
+checked_string_traits!(PowerOnMessage, ValidationError);
 
 const fn is_printable_ascii(value: u8) -> bool {
     value == b' ' || value.is_ascii_graphic()
 }
 
-/// Information shown in single-band mode (Menu No. 904).
+/// What the display shows beside the frequency when it shows one band (Menu
+/// 904, default `Date`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum SingleBandDisplay {
-    /// Do not show supplemental information.
+    /// Nothing. Stored number 0.
     Off = 0,
-    /// Show GPS altitude.
+    /// The altitude from GPS. Stored number 1.
     GpsAltitude = 1,
-    /// Show GPS ground speed.
+    /// The speed from GPS. Stored number 2.
     GpsGroundSpeed = 2,
-    /// Show the date.
+    /// The date. Stored number 3.
     Date = 3,
-    /// Show the demodulation mode.
+    /// The mode. Stored number 4.
     DemodulationMode = 4,
 }
 
 impl SingleBandDisplay {
-    /// Number of single-band display choices (raw `0..=4`).
+    /// Number of choices.
     pub const COUNT: u8 = 5;
 
-    /// Every single-band display choice, in ascending raw-value (menu) order.
+    /// All choices, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] = [
         Self::Off,
         Self::GpsAltitude,
@@ -310,23 +266,24 @@ impl std::fmt::Display for SingleBandDisplay {
     }
 }
 
-/// S-meter and power-meter design (Menu No. 905).
+/// Look of the meter for signal strength and transmit power (Menu 905, default
+/// `Type1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum MeterType {
-    /// Meter design Type 1.
+    /// Type 1. Stored number 0.
     Type1 = 0,
-    /// Meter design Type 2.
+    /// Type 2. Stored number 1.
     Type2 = 1,
-    /// Meter design Type 3.
+    /// Type 3. Stored number 2.
     Type3 = 2,
 }
 
 impl MeterType {
-    /// Number of meter designs (raw `0..=2`).
+    /// Number of types.
     pub const COUNT: u8 = 3;
 
-    /// Every meter design, in ascending raw-value (menu) order.
+    /// All types, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] = [Self::Type1, Self::Type2, Self::Type3];
 }
 
@@ -340,21 +297,21 @@ impl std::fmt::Display for MeterType {
     }
 }
 
-/// LCD background color (Menu No. 906).
+/// Background color of the display (Menu 906, default `Black`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum BackgroundColor {
-    /// Black background.
+    /// Black. Stored number 0.
     Black = 0,
-    /// White background.
+    /// White. Stored number 1.
     White = 1,
 }
 
 impl BackgroundColor {
-    /// Number of background color choices (raw `0..=1`).
+    /// Number of colors.
     pub const COUNT: u8 = 2;
 
-    /// Every background color choice, in ascending raw-value (menu) order.
+    /// All colors, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] = [Self::Black, Self::White];
 }
 
@@ -367,23 +324,24 @@ impl std::fmt::Display for BackgroundColor {
     }
 }
 
-/// Notification backlight behavior (Menu No. 907).
+/// What lights up at an APRS or D-STAR notice and when a scan pauses or stops
+/// (Menu 907, default `LcdAndKeys`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum InformationBacklight {
-    /// Do not illuminate for notifications.
+    /// Nothing. Stored number 0.
     Off = 0,
-    /// Illuminate only the LCD.
+    /// The display. Stored number 1.
     Lcd = 1,
-    /// Illuminate the LCD and keys.
+    /// The display and the keys. Stored number 2.
     LcdAndKeys = 2,
 }
 
 impl InformationBacklight {
-    /// Number of notification backlight choices (raw `0..=2`).
+    /// Number of choices.
     pub const COUNT: u8 = 3;
 
-    /// Every notification backlight choice, in ascending raw-value (menu) order.
+    /// All choices, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] = [Self::Off, Self::Lcd, Self::LcdAndKeys];
 }
 
@@ -397,119 +355,93 @@ impl std::fmt::Display for InformationBacklight {
     }
 }
 
-/// Independent LED indicator controls (Menu No. 181).
-///
-/// MCP byte `0x1028` stores the RX LED in bit `0x01` and the FM Radio
-/// LED in bit `0x02`. They are separate checkboxes on firmware V1.03;
-/// neither bit implies the other.
+/// When the LED is lit (Menu 181). The two choices are independent; the memory
+/// has a bit for each (`0x1028`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LedControl {
-    /// Light the receive LED while a signal is being received.
+    /// While a signal is received. Default on, bit 0.
     pub receive: bool,
-    /// Light the LED while the FM broadcast radio is playing.
+    /// While broadcast FM plays. Default off, bit 1.
     pub fm_radio: bool,
 }
 
 impl LedControl {
-    /// Both LED indicators disabled.
+    /// Never.
     pub const ALL_OFF: Self = Self {
         receive: false,
         fm_radio: false,
     };
 
-    /// Both LED indicators enabled.
+    /// In both cases.
     pub const ALL_ON: Self = Self {
         receive: true,
         fm_radio: true,
     };
 
-    /// Creates independent RX and FM Radio LED controls.
+    /// Puts the two choices together.
     #[must_use]
     pub const fn new(receive: bool, fm_radio: bool) -> Self {
         Self { receive, fm_radio }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Audio settings
-// ---------------------------------------------------------------------------
-
-/// Exact editable values in Configuration > Audio (Menus No. 910-91A).
-///
-/// # Audio equalizer (per User Manual Chapter 12)
-///
-/// The TH-D75 has independent TX and RX parametric equalizers:
-///
-/// - **TX EQ** (Menu No. 911/912): 4-band (0.4/0.8/1.6/3.2 kHz),
-///   range -9 to +3 dB per band. Separate enable for FM/NFM and DV modes.
-/// - **RX EQ** (Menu No. 911/913): 5-band (0.4/0.8/1.6/3.2/6.4 kHz),
-///   range -9 to +9 dB per band. The 6.4 kHz band has no effect in
-///   DV/DR mode since digital audio bandwidth is limited to 4 kHz.
-///
-/// # Volume balance (per User Manual Chapter 5)
-///
-/// Menu No. 910 controls audio balance between Band A and Band B.
-/// The `Operation Band Only` setting outputs sound only from the
-/// operation band when both bands are simultaneously busy.
+/// The audio settings as one value: Menus 910 to 91A.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioSettings {
-    /// Balance between Band A and Band B.
+    /// Volume of the two bands against each other (Menu 910).
     pub balance: AudioBalance,
-    /// TX equalizer enables and four independently adjustable bands.
+    /// Equalizer of the microphone (Menus 911 and 912).
     pub tx_equalizer: TxEqualizer,
-    /// RX equalizer enable and five independently adjustable bands.
+    /// Equalizer of the speaker (Menus 911 and 913).
     pub rx_equalizer: RxEqualizer,
-    /// Key beep on/off.
+    /// Whether keys beep (Menu 914, default on).
     pub beep: bool,
-    /// Key-beep volume or main-volume link.
+    /// Volume of the beep (Menu 915).
     pub beep_volume: LinkedVolumeLevel,
-    /// Voice announcement behavior.
+    /// When the voice guidance speaks (Menu 916).
     pub voice_announce: VoiceAnnounceMode,
-    /// Voice-guidance volume or main-volume link.
+    /// Volume of the voice guidance (Menu 917).
     pub voice_announce_volume: LinkedVolumeLevel,
-    /// Voice guidance speed.
+    /// Speed of the voice guidance (Menu 918).
     pub voice_guidance_speed: VoiceGuideSpeed,
-    /// Callsign pronunciation method.
+    /// How the voice guidance reads a callsign (Menu 919).
     pub callsign_readout: CallsignReadout,
-    /// USB audio output level.
+    /// Level of the audio over USB (Menu 91A).
     pub usb_audio_output_level: UsbAudioOutputLevel,
 }
 
-/// Audio balance between Band A and Band B (Menu No. 910).
-///
-/// These are ten discrete menu choices, not a percentage slider. In choices
-/// 0-4 Band A remains at 100 while Band B rises; in choices 5-8 Band B
-/// remains at 100 while Band A falls.
+/// Volume of Band A and Band B against each other, in percent (Menu 910,
+/// default `A100B100`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum AudioBalance {
-    /// A:100 / B:0.
+    /// A 100, B 0. Stored number 0.
     A100B0 = 0,
-    /// A:100 / B:25.
+    /// A 100, B 25. Stored number 1.
     A100B25 = 1,
-    /// A:100 / B:50.
+    /// A 100, B 50. Stored number 2.
     A100B50 = 2,
-    /// A:100 / B:75.
+    /// A 100, B 75. Stored number 3.
     A100B75 = 3,
-    /// A:100 / B:100.
+    /// A 100, B 100. Stored number 4.
     A100B100 = 4,
-    /// A:75 / B:100.
+    /// A 75, B 100. Stored number 5.
     A75B100 = 5,
-    /// A:50 / B:100.
+    /// A 50, B 100. Stored number 6.
     A50B100 = 6,
-    /// A:25 / B:100.
+    /// A 25, B 100. Stored number 7.
     A25B100 = 7,
-    /// A:0 / B:100.
+    /// A 0, B 100. Stored number 8.
     A0B100 = 8,
-    /// Output only the current operation band.
+    /// Only the operation band when both bands receive. Stored number 9.
     OperationBandOnly = 9,
 }
 
 impl AudioBalance {
-    /// Number of audio balance choices (raw `0..=9`).
+    /// Number of choices.
     pub const COUNT: u8 = 10;
 
-    /// Every audio balance choice, in ascending raw-value (menu) order.
+    /// All choices, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] = [
         Self::A100B0,
         Self::A100B25,
@@ -541,23 +473,23 @@ impl std::fmt::Display for AudioBalance {
     }
 }
 
-/// Callsign pronunciation method (Menu No. 919).
+/// How the voice guidance reads a callsign (Menu 919, default `Standard`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum CallsignReadout {
-    /// Read letters normally.
+    /// Letter by letter. Stored number 0.
     Standard = 0,
-    /// Read the complete callsign phonetically.
+    /// With the words of the phonetic alphabet. Stored number 1.
     FullPhonetics = 1,
-    /// Read only the suffix phonetically.
+    /// With such words for the suffix only. Stored number 2.
     SuffixPhonetics = 2,
 }
 
 impl CallsignReadout {
-    /// Number of callsign readout choices (raw `0..=2`).
+    /// Number of choices.
     pub const COUNT: u8 = 3;
 
-    /// Every callsign readout choice, in ascending raw-value (menu) order.
+    /// All choices, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] =
         [Self::Standard, Self::FullPhonetics, Self::SuffixPhonetics];
 }
@@ -572,34 +504,32 @@ impl std::fmt::Display for CallsignReadout {
     }
 }
 
-/// USB audio capture level (Menu No. 91A).
-///
-/// The stored value is zero-based even though the radio labels the choices
-/// Level 1 through Level 7.
+/// Level of the audio that the radio sends to a computer over USB (Menu 91A,
+/// default `Level7`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum UsbAudioOutputLevel {
-    /// Level 1.
+    /// Level 1, the lowest. Stored number 0.
     Level1 = 0,
-    /// Level 2.
+    /// Level 2. Stored number 1.
     Level2 = 1,
-    /// Level 3.
+    /// Level 3. Stored number 2.
     Level3 = 2,
-    /// Level 4.
+    /// Level 4. Stored number 3.
     Level4 = 3,
-    /// Level 5.
+    /// Level 5. Stored number 4.
     Level5 = 4,
-    /// Level 6.
+    /// Level 6. Stored number 5.
     Level6 = 5,
-    /// Level 7.
+    /// Level 7, the highest. Stored number 6.
     Level7 = 6,
 }
 
 impl UsbAudioOutputLevel {
-    /// Number of USB audio output levels (raw `0..=6`).
+    /// Number of levels.
     pub const COUNT: u8 = 7;
 
-    /// Every USB audio output level, in ascending raw-value (menu) order.
+    /// All levels, the lowest first.
     pub const ALL: [Self; Self::COUNT as usize] = [
         Self::Level1,
         Self::Level2,
@@ -625,27 +555,24 @@ impl std::fmt::Display for UsbAudioOutputLevel {
     }
 }
 
-/// One TH-D75 TX equalizer band level, from -9 through +3 dB.
-///
-/// MCP stores these levels as `0..=12`, with raw zero representing
-/// -9 dB and raw nine representing 0 dB.
+/// Level of one frequency in the equalizer of the microphone: -9 to +3 dB (Menu
+/// 912, default 0). The stored numbers are 0 to 12.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TxEqLevel(i8);
 
 impl TxEqLevel {
-    /// Minimum TX equalizer level in dB.
+    /// Lowest level in dB.
     pub const MIN_DB: i8 = -9;
-    /// Maximum TX equalizer level in dB.
+    /// Highest level in dB.
     pub const MAX_DB: i8 = 3;
-    /// Flat (0 dB) TX equalizer level.
+    /// 0 dB, no change.
     pub const FLAT: Self = Self(0);
 
-    /// Creates a TX equalizer level.
+    /// Checks a level in dB.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::IntegerOutOfRange`] unless `db` is in
-    /// `-9..=3`.
+    /// [`ValidationError::IntegerOutOfRange`] unless `db` is -9 to 3.
     pub const fn new(db: i8) -> Result<Self, ValidationError> {
         if db >= Self::MIN_DB && db <= Self::MAX_DB {
             Ok(Self(db))
@@ -658,7 +585,7 @@ impl TxEqLevel {
         }
     }
 
-    /// Decodes the MCP representation (`0..=12`).
+    /// The level for a stored number, `None` above 12.
     #[must_use]
     pub const fn from_raw(raw: u8) -> Option<Self> {
         if raw <= 12 {
@@ -668,13 +595,13 @@ impl TxEqLevel {
         }
     }
 
-    /// Returns this level in dB.
+    /// The level in dB.
     #[must_use]
     pub const fn as_db(self) -> i8 {
         self.0
     }
 
-    /// Returns the MCP representation (`0..=12`).
+    /// The stored number: the level plus 9.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         (self.0 + 9).cast_unsigned()
@@ -705,27 +632,24 @@ impl From<TxEqLevel> for u8 {
     }
 }
 
-/// One TH-D75 RX equalizer band level, from -9 through +9 dB.
-///
-/// MCP stores these levels as `0..=18`, with raw zero representing
-/// -9 dB and raw nine representing 0 dB.
+/// Level of one frequency in the equalizer of the speaker: -9 to +9 dB (Menu
+/// 913, default 0). The stored numbers are 0 to 18.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RxEqLevel(i8);
 
 impl RxEqLevel {
-    /// Minimum RX equalizer level in dB.
+    /// Lowest level in dB.
     pub const MIN_DB: i8 = -9;
-    /// Maximum RX equalizer level in dB.
+    /// Highest level in dB.
     pub const MAX_DB: i8 = 9;
-    /// Flat (0 dB) RX equalizer level.
+    /// 0 dB, no change.
     pub const FLAT: Self = Self(0);
 
-    /// Creates an RX equalizer level.
+    /// Checks a level in dB.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::IntegerOutOfRange`] unless `db` is in
-    /// `-9..=9`.
+    /// [`ValidationError::IntegerOutOfRange`] unless `db` is -9 to 9.
     pub const fn new(db: i8) -> Result<Self, ValidationError> {
         if db >= Self::MIN_DB && db <= Self::MAX_DB {
             Ok(Self(db))
@@ -738,7 +662,7 @@ impl RxEqLevel {
         }
     }
 
-    /// Decodes the MCP representation (`0..=18`).
+    /// The level for a stored number, `None` above 18.
     #[must_use]
     pub const fn from_raw(raw: u8) -> Option<Self> {
         if raw <= 18 {
@@ -748,13 +672,13 @@ impl RxEqLevel {
         }
     }
 
-    /// Returns this level in dB.
+    /// The level in dB.
     #[must_use]
     pub const fn as_db(self) -> i8 {
         self.0
     }
 
-    /// Returns the MCP representation (`0..=18`).
+    /// The stored number: the level plus 9.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         (self.0 + 9).cast_unsigned()
@@ -785,23 +709,21 @@ impl From<RxEqLevel> for u8 {
     }
 }
 
-/// TX equalizer state (Menus No. 911 and 912).
-///
-/// FM/NFM and DV have independent enable bits but share the same four
-/// band levels. Each field maps directly to one MCP-D75 setting.
+/// Equalizer of the microphone. FM and DV switch it on separately (Menu 911)
+/// and share its levels (Menu 912).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TxEqualizer {
-    /// Enable TX EQ for FM and NFM modulation.
+    /// Whether it works in FM and NFM.
     pub fm_nfm_enabled: bool,
-    /// Enable TX EQ for DV modulation.
+    /// Whether it works in DV.
     pub dv_enabled: bool,
-    /// 0.4 kHz band level.
+    /// Level at 0.4 kHz.
     pub level_400_hz: TxEqLevel,
-    /// 0.8 kHz band level.
+    /// Level at 0.8 kHz.
     pub level_800_hz: TxEqLevel,
-    /// 1.6 kHz band level.
+    /// Level at 1.6 kHz.
     pub level_1_6_khz: TxEqLevel,
-    /// 3.2 kHz band level.
+    /// Level at 3.2 kHz.
     pub level_3_2_khz: TxEqLevel,
 }
 
@@ -818,22 +740,21 @@ impl Default for TxEqualizer {
     }
 }
 
-/// RX equalizer state (Menus No. 911 and 913).
-///
-/// RX EQ has one enable bit and five independently adjustable bands.
+/// Equalizer of the speaker (Menus 911 and 913).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RxEqualizer {
-    /// Enable the RX equalizer.
+    /// Whether it works.
     pub enabled: bool,
-    /// 0.4 kHz band level.
+    /// Level at 0.4 kHz.
     pub level_400_hz: RxEqLevel,
-    /// 0.8 kHz band level.
+    /// Level at 0.8 kHz.
     pub level_800_hz: RxEqLevel,
-    /// 1.6 kHz band level.
+    /// Level at 1.6 kHz.
     pub level_1_6_khz: RxEqLevel,
-    /// 3.2 kHz band level.
+    /// Level at 3.2 kHz.
     pub level_3_2_khz: RxEqLevel,
-    /// 6.4 kHz band level.
+    /// Level at 6.4 kHz. It changes nothing in DV and DR, whose audio ends at 4
+    /// kHz.
     pub level_6_4_khz: RxEqLevel,
 }
 
@@ -850,26 +771,24 @@ impl Default for RxEqualizer {
     }
 }
 
-/// Microphone sensitivity level (Menu No. 112).
-///
-/// Per User Manual Chapter 12: applies to both the internal microphone
-/// and an external microphone. Default: Medium.
+/// Sensitivity of the microphone, inside the radio or outside (Menu 112,
+/// default `Medium`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum MicSensitivity {
-    /// High sensitivity.
+    /// High. Stored number 0.
     High = 0,
-    /// Medium sensitivity (default).
+    /// Medium. Stored number 1.
     Medium = 1,
-    /// Low sensitivity.
+    /// Low. Stored number 2.
     Low = 2,
 }
 
 impl MicSensitivity {
-    /// Number of microphone sensitivity choices (raw `0..=2`).
+    /// Number of choices.
     pub const COUNT: u8 = 3;
 
-    /// Every microphone sensitivity choice, in ascending raw-value (menu) order.
+    /// All choices, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] = [Self::High, Self::Medium, Self::Low];
 }
 
@@ -883,25 +802,25 @@ impl std::fmt::Display for MicSensitivity {
     }
 }
 
-/// Voice guidance speed.
+/// Speed of the voice guidance (Menu 918, default `Speed1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum VoiceGuideSpeed {
-    /// Voice guidance speed 1.
+    /// Speed 1. Stored number 0.
     Speed1 = 0,
-    /// Voice guidance speed 2.
+    /// Speed 2. Stored number 1.
     Speed2 = 1,
-    /// Voice guidance speed 3.
+    /// Speed 3. Stored number 2.
     Speed3 = 2,
-    /// Voice guidance speed 4.
+    /// Speed 4. Stored number 3.
     Speed4 = 3,
 }
 
 impl VoiceGuideSpeed {
-    /// Number of voice guidance speeds (raw `0..=3`).
+    /// Number of speeds.
     pub const COUNT: u8 = 4;
 
-    /// Every voice guidance speed, in ascending raw-value (menu) order.
+    /// All speeds, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] =
         [Self::Speed1, Self::Speed2, Self::Speed3, Self::Speed4];
 }
@@ -917,38 +836,34 @@ impl std::fmt::Display for VoiceGuideSpeed {
     }
 }
 
-/// Receiver beat-shift type (`radio.BeatShift`, raw 0-7).
-///
-/// The D75 offers eight beat-shift types (Type 1 through Type 8) that
-/// move internally generated spurious beats out of the receive
-/// passband. This is a type selector, not an on/off switch: the
-/// MCP-D75 serializer stores one byte with domain 0-7.
+/// Moves a tone that the radio itself causes out of the received signal (Menu
+/// 101, default `Type1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum BeatShift {
-    /// Beat shift type 1.
+    /// Type 1. Stored number 0.
     Type1 = 0,
-    /// Beat shift type 2.
+    /// Type 2. Stored number 1.
     Type2 = 1,
-    /// Beat shift type 3.
+    /// Type 3. Stored number 2.
     Type3 = 2,
-    /// Beat shift type 4.
+    /// Type 4. Stored number 3.
     Type4 = 3,
-    /// Beat shift type 5.
+    /// Type 5. Stored number 4.
     Type5 = 4,
-    /// Beat shift type 6.
+    /// Type 6. Stored number 5.
     Type6 = 5,
-    /// Beat shift type 7.
+    /// Type 7. Stored number 6.
     Type7 = 6,
-    /// Beat shift type 8.
+    /// Type 8. Stored number 7.
     Type8 = 7,
 }
 
 impl BeatShift {
-    /// Number of beat-shift types (raw `0..=7`).
+    /// Number of types.
     pub const COUNT: u8 = 8;
 
-    /// Every beat-shift type, in ascending raw-value (menu) order.
+    /// All types, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] = [
         Self::Type1,
         Self::Type2,
@@ -976,42 +891,40 @@ impl std::fmt::Display for BeatShift {
     }
 }
 
-/// Transmit time-out timer selection (`radio.TimeOutTimer`).
-///
-/// Each variant is one exact menu selection. The stored byte is an index,
-/// not a duration in a fixed unit.
+/// Longest transmission; then the radio stops it (Menu 111, default 10
+/// minutes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum TransmitTimeout {
-    /// 30 seconds.
+    /// 30 seconds. Stored number 0.
     Seconds30 = 0,
-    /// 60 seconds.
+    /// 1 minute. Stored number 1.
     Seconds60 = 1,
-    /// 90 seconds.
+    /// 1.5 minutes. Stored number 2.
     Seconds90 = 2,
-    /// 120 seconds.
+    /// 2 minutes. Stored number 3.
     Seconds120 = 3,
-    /// 150 seconds.
+    /// 2.5 minutes. Stored number 4.
     Seconds150 = 4,
-    /// 180 seconds.
+    /// 3 minutes. Stored number 5.
     Seconds180 = 5,
-    /// 210 seconds.
+    /// 3.5 minutes. Stored number 6.
     Seconds210 = 6,
-    /// 240 seconds.
+    /// 4 minutes. Stored number 7.
     Seconds240 = 7,
-    /// 270 seconds.
+    /// 4.5 minutes. Stored number 8.
     Seconds270 = 8,
-    /// 300 seconds.
+    /// 5 minutes. Stored number 9.
     Seconds300 = 9,
-    /// 600 seconds.
+    /// 10 minutes. Stored number 10.
     Seconds600 = 10,
 }
 
 impl TransmitTimeout {
-    /// Number of transmit time-out selections (raw `0..=10`).
+    /// Number of times.
     pub const COUNT: u8 = 11;
 
-    /// Every transmit time-out selection, in ascending raw-value (menu) order.
+    /// All times, the shortest first.
     pub const ALL: [Self; Self::COUNT as usize] = [
         Self::Seconds30,
         Self::Seconds60,
@@ -1026,7 +939,7 @@ impl TransmitTimeout {
         Self::Seconds600,
     ];
 
-    /// Returns the selected transmit limit in seconds.
+    /// The time in seconds.
     #[must_use]
     pub const fn as_seconds(self) -> u16 {
         match self {
@@ -1046,7 +959,7 @@ impl TransmitTimeout {
 }
 
 impl std::fmt::Display for TransmitTimeout {
-    /// Renders the menu label, which the radio states in minutes.
+    /// Writes the time in minutes, as the menu does.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::Seconds30 => "0.5 min",
@@ -1064,27 +977,28 @@ impl std::fmt::Display for TransmitTimeout {
     }
 }
 
-/// SSB receive high-cut filter selection (`radio.SsbHighCut`).
+/// Upper limit of the receive filter for LSB and USB (Menu 120, default 2.4
+/// kHz). The lower limit is 200 Hz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum SsbHighCut {
-    /// 2.2 kHz.
+    /// 2.2 kHz. Stored number 0.
     Khz2_2 = 0,
-    /// 2.4 kHz.
+    /// 2.4 kHz. Stored number 1.
     Khz2_4 = 1,
-    /// 2.6 kHz.
+    /// 2.6 kHz. Stored number 2.
     Khz2_6 = 2,
-    /// 2.8 kHz.
+    /// 2.8 kHz. Stored number 3.
     Khz2_8 = 3,
-    /// 3.0 kHz.
+    /// 3.0 kHz. Stored number 4.
     Khz3_0 = 4,
 }
 
 impl SsbHighCut {
-    /// Number of SSB high-cut selections (raw `0..=4`).
+    /// Number of limits.
     pub const COUNT: u8 = 5;
 
-    /// Every SSB high-cut selection, in ascending raw-value (menu) order.
+    /// All limits, the lowest first.
     pub const ALL: [Self; Self::COUNT as usize] = [
         Self::Khz2_2,
         Self::Khz2_4,
@@ -1106,27 +1020,28 @@ impl std::fmt::Display for SsbHighCut {
     }
 }
 
-/// CW receive filter width selection (`radio.CwWidth`).
+/// Width of the receive filter for CW (Menu 121, default 1.0 kHz), around the
+/// pitch in Menu 170.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum CwFilterWidth {
-    /// 0.3 kHz.
+    /// 0.3 kHz. Stored number 0.
     Khz0_3 = 0,
-    /// 0.5 kHz.
+    /// 0.5 kHz. Stored number 1.
     Khz0_5 = 1,
-    /// 1.0 kHz.
+    /// 1.0 kHz. Stored number 2.
     Khz1_0 = 2,
-    /// 1.5 kHz.
+    /// 1.5 kHz. Stored number 3.
     Khz1_5 = 3,
-    /// 2.0 kHz.
+    /// 2.0 kHz. Stored number 4.
     Khz2_0 = 4,
 }
 
 impl CwFilterWidth {
-    /// Number of CW filter width selections (raw `0..=4`).
+    /// Number of widths.
     pub const COUNT: u8 = 5;
 
-    /// Every CW filter width selection, in ascending raw-value (menu) order.
+    /// All widths, the narrowest first.
     pub const ALL: [Self; Self::COUNT as usize] = [
         Self::Khz0_3,
         Self::Khz0_5,
@@ -1148,25 +1063,26 @@ impl std::fmt::Display for CwFilterWidth {
     }
 }
 
-/// AM receive high-cut filter selection (`radio.AmHighCut`).
+/// Upper limit of the receive filter for AM (Menu 122, default 6.0 kHz). The
+/// lower limit is 200 Hz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum AmHighCut {
-    /// 3.0 kHz.
+    /// 3.0 kHz. Stored number 0.
     Khz3_0 = 0,
-    /// 4.5 kHz.
+    /// 4.5 kHz. Stored number 1.
     Khz4_5 = 1,
-    /// 6.0 kHz.
+    /// 6.0 kHz. Stored number 2.
     Khz6_0 = 2,
-    /// 7.5 kHz.
+    /// 7.5 kHz. Stored number 3.
     Khz7_5 = 3,
 }
 
 impl AmHighCut {
-    /// Number of AM high-cut selections (raw `0..=3`).
+    /// Number of limits.
     pub const COUNT: u8 = 4;
 
-    /// Every AM high-cut selection, in ascending raw-value (menu) order.
+    /// All limits, the lowest first.
     pub const ALL: [Self; Self::COUNT as usize] =
         [Self::Khz3_0, Self::Khz4_5, Self::Khz6_0, Self::Khz7_5];
 }
@@ -1182,17 +1098,18 @@ impl std::fmt::Display for AmHighCut {
     }
 }
 
-/// Scan restart delay from 1 through 10 seconds.
+/// Wait before a scan goes on: 1 to 10 seconds. Menu 132 has one for the time
+/// method (default 5), Menu 133 one for the carrier method (default 2), see
+/// [`ScanResumeMethod`](crate::types::ScanResumeMethod).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScanRestartDelay(u8);
 
 impl ScanRestartDelay {
-    /// Creates a scan restart delay.
+    /// Checks a wait in seconds.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] unless `seconds` is in
-    /// `1..=10`.
+    /// [`ValidationError::SettingOutOfRange`] unless `seconds` is 1 to 10.
     pub const fn new(seconds: u8) -> Result<Self, ValidationError> {
         if seconds >= 1 && seconds <= 10 {
             Ok(Self(seconds))
@@ -1205,28 +1122,29 @@ impl ScanRestartDelay {
         }
     }
 
-    /// Returns the delay in seconds.
+    /// The wait in seconds.
     #[must_use]
     pub const fn as_seconds(self) -> u8 {
         self.0
     }
 }
 
-/// Function assigned to the repeater CALL key (`radio.CallKey`).
+/// What `[CALL]` does (Menu 142). The default is `CallChannel` in the TH-D75A
+/// and `Tone1750Hz` in the TH-D75E.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum RepeaterCallKey {
-    /// Recall the CALL channel.
+    /// It goes to the call channel. Stored number 0.
     CallChannel = 0,
-    /// Transmit a 1,750 Hz tone.
+    /// It transmits the 1750 Hz tone that opens repeaters. Stored number 1.
     Tone1750Hz = 1,
 }
 
 impl RepeaterCallKey {
-    /// Number of repeater CALL key functions (raw `0..=1`).
+    /// Number of choices.
     pub const COUNT: u8 = 2;
 
-    /// Every repeater CALL key function, in ascending raw-value (menu) order.
+    /// All choices, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] = [Self::CallChannel, Self::Tone1750Hz];
 }
 
@@ -1239,26 +1157,27 @@ impl std::fmt::Display for RepeaterCallKey {
     }
 }
 
-/// DTMF tone duration selection (`radio.DtmfSpeed`).
+/// Length of a DTMF tone that a memory sends (Menu 160, default 100 ms). Some
+/// repeaters do not understand the short ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum DtmfToneDuration {
-    /// 50 ms per digit.
+    /// 50 ms. Stored number 0.
     Ms50 = 0,
-    /// 100 ms per digit.
+    /// 100 ms. Stored number 1.
     Ms100 = 1,
-    /// 150 ms per digit.
+    /// 150 ms. Stored number 2.
     Ms150 = 2,
 }
 
 impl DtmfToneDuration {
-    /// Number of DTMF tone duration selections (raw `0..=2`).
+    /// Number of lengths.
     pub const COUNT: u8 = 3;
 
-    /// Every DTMF tone duration selection, in ascending raw-value (menu) order.
+    /// All lengths, the shortest first.
     pub const ALL: [Self; Self::COUNT as usize] = [Self::Ms50, Self::Ms100, Self::Ms150];
 
-    /// Returns the duration of each DTMF tone in milliseconds.
+    /// The length in ms.
     #[must_use]
     pub const fn as_milliseconds(self) -> u16 {
         match self {
@@ -1279,17 +1198,17 @@ impl std::fmt::Display for DtmfToneDuration {
     }
 }
 
-/// Automatic mute return delay from 1 through 10 seconds.
+/// How long broadcast FM stays silent after a signal on Band A or B ends: 1 to
+/// 10 seconds (Menu 701, default 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AutoMuteReturnDelay(u8);
 
 impl AutoMuteReturnDelay {
-    /// Creates a return delay.
+    /// Checks a time in seconds.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] unless `seconds` is in
-    /// `1..=10`.
+    /// [`ValidationError::SettingOutOfRange`] unless `seconds` is 1 to 10.
     pub const fn new(seconds: u8) -> Result<Self, ValidationError> {
         if seconds >= 1 && seconds <= 10 {
             Ok(Self(seconds))
@@ -1302,24 +1221,24 @@ impl AutoMuteReturnDelay {
         }
     }
 
-    /// Returns the delay in seconds.
+    /// The time in seconds.
     #[must_use]
     pub const fn as_seconds(self) -> u8 {
         self.0
     }
 }
 
-/// Backlight timer from 3 through 60 seconds (`radio.BacklightTimer`).
+/// How long the light of the display stays on: 3 to 60 seconds (Menu 901,
+/// default 10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BacklightTimer(u8);
 
 impl BacklightTimer {
-    /// Creates a backlight timer.
+    /// Checks a time in seconds.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] unless `seconds` is in
-    /// `3..=60`.
+    /// [`ValidationError::SettingOutOfRange`] unless `seconds` is 3 to 60.
     pub const fn new(seconds: u8) -> Result<Self, ValidationError> {
         if seconds >= 3 && seconds <= 60 {
             Ok(Self(seconds))
@@ -1332,27 +1251,45 @@ impl BacklightTimer {
         }
     }
 
-    /// Returns the timer duration in seconds.
+    /// The time in seconds.
     #[must_use]
     pub const fn as_seconds(self) -> u8 {
         self.0
     }
 }
 
-/// A volume selection that may follow the main volume or use Level 1-7.
+/// Volume of the beep (Menu 915) or of the voice guidance (Menu 917): 1 to 7,
+/// or 0 to follow the volume of the radio (`Volume Link`, default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LinkedVolumeLevel(u8);
 
 impl LinkedVolumeLevel {
-    /// Follow the radio's main volume control.
+    /// Follows the volume of the radio.
     pub const VOLUME_LINK: Self = Self(0);
 
-    /// Creates a fixed Level 1-7 selection.
+    /// Checks a stored number: 0 follows the volume of the radio, 1 to 7 is a
+    /// level.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] unless `level` is in
-    /// `1..=7`.
+    /// [`ValidationError::SettingOutOfRange`] above 7.
+    pub const fn new(level: u8) -> Result<Self, ValidationError> {
+        if level <= 7 {
+            Ok(Self(level))
+        } else {
+            Err(ValidationError::SettingOutOfRange {
+                name: "linked volume level",
+                value: level,
+                detail: "must be 0-7, where 0 means VOL Link",
+            })
+        }
+    }
+
+    /// Checks a level.
+    ///
+    /// # Errors
+    ///
+    /// [`ValidationError::SettingOutOfRange`] unless `level` is 1 to 7.
     pub const fn fixed(level: u8) -> Result<Self, ValidationError> {
         if level >= 1 && level <= 7 {
             Ok(Self(level))
@@ -1365,38 +1302,38 @@ impl LinkedVolumeLevel {
         }
     }
 
-    /// Returns the fixed level, or `None` when linked to main volume.
+    /// The level, `None` if it follows the volume of the radio.
     #[must_use]
     pub const fn fixed_level(self) -> Option<u8> {
         if self.0 == 0 { None } else { Some(self.0) }
     }
 
-    /// Returns the MCP representation, where zero means main-volume link.
+    /// The stored number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-/// Voice announcement mode (`radio.VoiceAnnounce`).
+/// When the voice guidance speaks (Menu 916, default `Off`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum VoiceAnnounceMode {
-    /// Voice announcements disabled.
+    /// Never. Stored number 0.
     Off = 0,
-    /// Announce only when requested manually.
+    /// At the press of a key. Stored number 1.
     Manual = 1,
-    /// Automatic announcement mode 1.
+    /// By itself, `Auto1` in the menu. Stored number 2.
     Auto1 = 2,
-    /// Automatic announcement mode 2.
+    /// By itself, `Auto2` in the menu. Stored number 3.
     Auto2 = 3,
 }
 
 impl VoiceAnnounceMode {
-    /// Number of voice announcement modes (raw `0..=3`).
+    /// Number of modes.
     pub const COUNT: u8 = 4;
 
-    /// Every voice announcement mode, in ascending raw-value (menu) order.
+    /// All modes, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] =
         [Self::Off, Self::Manual, Self::Auto1, Self::Auto2];
 }
@@ -1412,37 +1349,41 @@ impl std::fmt::Display for VoiceAnnounceMode {
     }
 }
 
-/// Battery saver interval (`radio.BatterySaver`).
+/// How long the battery saver switches the receiver off, again and again (Menu
+/// 920, default 1 second).
+///
+/// In DV and DR it is always 200 ms. The battery saver does not work in APRS
+/// and KISS mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum BatterySaverInterval {
-    /// Battery saver disabled.
+    /// Never. Stored number 0.
     Off = 0,
-    /// 0.2 seconds.
+    /// 0.2 seconds. Stored number 1.
     Seconds0_2 = 1,
-    /// 0.4 seconds.
+    /// 0.4 seconds. Stored number 2.
     Seconds0_4 = 2,
-    /// 0.6 seconds.
+    /// 0.6 seconds. Stored number 3.
     Seconds0_6 = 3,
-    /// 0.8 seconds.
+    /// 0.8 seconds. Stored number 4.
     Seconds0_8 = 4,
-    /// 1.0 seconds.
+    /// 1 second. Stored number 5.
     Seconds1 = 5,
-    /// 2.0 seconds.
+    /// 2 seconds. Stored number 6.
     Seconds2 = 6,
-    /// 3.0 seconds.
+    /// 3 seconds. Stored number 7.
     Seconds3 = 7,
-    /// 4.0 seconds.
+    /// 4 seconds. Stored number 8.
     Seconds4 = 8,
-    /// 5.0 seconds.
+    /// 5 seconds. Stored number 9.
     Seconds5 = 9,
 }
 
 impl BatterySaverInterval {
-    /// Number of battery saver selections (raw `0..=9`).
+    /// Number of times.
     pub const COUNT: u8 = 10;
 
-    /// Every battery saver selection, in ascending raw-value (menu) order.
+    /// All times, the shortest first.
     pub const ALL: [Self; Self::COUNT as usize] = [
         Self::Off,
         Self::Seconds0_2,
@@ -1474,24 +1415,23 @@ impl std::fmt::Display for BatterySaverInterval {
     }
 }
 
-/// Host interface selected by radio features that route PC data.
-///
-/// This closed menu domain is shared by GPS/APRS output, KISS and digital
-/// gateway routing, including Menu 985 for D-STAR DV Gateway traffic.
+/// Interface for the data to and from a computer. Each kind of data has a menu
+/// of its own: GPS 981, APRS 982, KISS 983, DV and DR 984, DV Gateway 985; the
+/// default of all is `Usb`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum PcOutputInterface {
-    /// USB CDC interface.
+    /// USB. Stored number 0.
     Usb = 0,
-    /// Bluetooth serial interface.
+    /// Bluetooth. Stored number 1.
     Bluetooth = 1,
 }
 
 impl PcOutputInterface {
-    /// Number of PC output interface choices (raw `0..=1`).
+    /// Number of interfaces.
     pub const COUNT: u8 = 2;
 
-    /// Every PC output interface choice, in ascending raw-value (menu) order.
+    /// All interfaces, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] = [Self::Usb, Self::Bluetooth];
 }
 
@@ -1504,76 +1444,75 @@ impl std::fmt::Display for PcOutputInterface {
     }
 }
 
-/// One official front-panel PF key function.
+/// Function of the key `[PF1]` (Menu 940, default `Balance`) or `[PF2]` (Menu
+/// 941, default `Gps`) of the radio. The text after the comma is that of the
+/// menu.
 ///
-/// The discriminants match the gapped `radio.Pf1PfKey` and
-/// `radio.Pf2PfKey` menu domain exactly.
+/// The numbers 5, 23, 25 and 26 are not in use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum FrontPanelPfFunction {
-    /// Recording.
+    /// Recording. Stored number 0.
     Recording = 0,
-    /// Voice message 1.
+    /// Voice message 1. Stored number 1.
     VoiceMessage1 = 1,
-    /// Voice message 2.
+    /// Voice message 2. Stored number 2.
     VoiceMessage2 = 2,
-    /// Voice message 3.
+    /// Voice message 3. Stored number 3.
     VoiceMessage3 = 3,
-    /// Voice message 4.
+    /// Voice message 4. Stored number 4.
     VoiceMessage4 = 4,
-    /// Voice guidance.
+    /// Voice guidance. Stored number 6.
     VoiceGuidance = 6,
-    /// Battery level announcement.
+    /// Battery level. Stored number 7.
     BatteryLevel = 7,
-    /// VOX.
+    /// VOX. Stored number 8.
     Vox = 8,
-    /// Group name.
+    /// Name of the memory group. Stored number 9.
     GroupName = 9,
-    /// Audio balance.
+    /// Balance of the two bands. Stored number 10.
     Balance = 10,
-    /// GPS.
+    /// GPS receiver. Stored number 11.
     Gps = 11,
-    /// Track log.
+    /// Track log. Stored number 12.
     TrackLog = 12,
-    /// Squelch.
+    /// Squelch, `SQL`. Stored number 13.
     Squelch = 13,
-    /// Repeater shift.
+    /// Direction of the repeater offset, `SHIFT`. Stored number 14.
     Shift = 14,
-    /// Tuning step.
+    /// Tuning step, `STEP`. Stored number 15.
     Step = 15,
-    /// Transmit power.
+    /// Transmit power, `LOW`. Stored number 16.
     Power = 16,
-    /// Key lock.
+    /// Key lock. Stored number 17.
     KeyLock = 17,
-    /// Memory lockout.
+    /// Scan lockout of a channel. Stored number 18.
     Lockout = 18,
-    /// Memory-to-VFO transfer.
+    /// Copies a memory channel to the VFO, `M>V`. Stored number 19.
     MemoryToVfo = 19,
-    /// Tone selection.
+    /// Choice of the tone, `T.SEL`. Stored number 20.
     ToneSelect = 20,
-    /// New memory entry.
+    /// New memory channel, `NEW`. Stored number 21.
     NewMemory = 21,
-    /// Voice alert.
+    /// APRS voice alert. Stored number 22.
     VoiceAlert = 22,
-    /// LCD brightness.
+    /// Brightness of the display. Stored number 24.
     LcdBrightness = 24,
-    /// DTMF memory channel 0.
+    /// DTMF memory 0. Stored number 27.
     DtmfChannel0 = 27,
-    /// `EchoLink` memory channel 0.
+    /// `EchoLink` memory 0. Stored number 28.
     EcholinkChannel0 = 28,
-    /// 1,750 Hz tone.
+    /// Transmits the 1750 Hz tone. Stored number 29.
     Tone1750Hz = 29,
-    /// Memory registration.
+    /// Stores a memory channel, `M.IN`. Stored number 30.
     MemoryInput = 30,
 }
 
 impl FrontPanelPfFunction {
-    /// Number of official front-panel PF selections in the gapped raw
-    /// domain (`0..=30`).
+    /// Number of functions.
     pub const COUNT: u8 = 27;
 
-    /// Every official front-panel PF function, in ascending raw-value
-    /// (menu) order.
+    /// All functions, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] = [
         Self::Recording,
         Self::VoiceMessage1,
@@ -1639,123 +1578,122 @@ impl std::fmt::Display for FrontPanelPfFunction {
     }
 }
 
-/// One official microphone PF key function (Menus No. 942-944).
+/// Function of a key of the microphone: `[PF1]` (Menu 942, default
+/// `BandSelect`), `[PF2]` (Menu 943, default `Vfo`) or `[PF3]` (Menu 944,
+/// default `MemoryRecall`). The text after the comma is that of the menu.
 ///
-/// The discriminants match the gapped MCP-D75 menu domain exactly. Unlike
-/// the front-panel PF keys, microphone PF keys include navigation and APRS
-/// operations and do not offer memory registration.
+/// The first 26 functions have the same numbers as in [`FrontPanelPfFunction`].
+/// The numbers 5, 23, 25, 26, 30 and 43 are not in use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum MicrophonePfFunction {
-    /// Recording.
+    /// Recording. Stored number 0.
     Recording = 0,
-    /// Voice message 1.
+    /// Voice message 1. Stored number 1.
     VoiceMessage1 = 1,
-    /// Voice message 2.
+    /// Voice message 2. Stored number 2.
     VoiceMessage2 = 2,
-    /// Voice message 3.
+    /// Voice message 3. Stored number 3.
     VoiceMessage3 = 3,
-    /// Voice message 4.
+    /// Voice message 4. Stored number 4.
     VoiceMessage4 = 4,
-    /// Voice guidance.
+    /// Voice guidance. Stored number 6.
     VoiceGuidance = 6,
-    /// Battery level announcement.
+    /// Battery level. Stored number 7.
     BatteryLevel = 7,
-    /// VOX.
+    /// VOX. Stored number 8.
     Vox = 8,
-    /// Group name.
+    /// Name of the memory group. Stored number 9.
     GroupName = 9,
-    /// Audio balance.
+    /// Balance of the two bands. Stored number 10.
     Balance = 10,
-    /// GPS.
+    /// GPS receiver. Stored number 11.
     Gps = 11,
-    /// Track log.
+    /// Track log. Stored number 12.
     TrackLog = 12,
-    /// Squelch.
+    /// Squelch, `SQL`. Stored number 13.
     Squelch = 13,
-    /// Repeater shift.
+    /// Direction of the repeater offset, `SHIFT`. Stored number 14.
     Shift = 14,
-    /// Tuning step.
+    /// Tuning step, `STEP`. Stored number 15.
     Step = 15,
-    /// Transmit power.
+    /// Transmit power, `LOW`. Stored number 16.
     Power = 16,
-    /// Key lock.
+    /// Key lock. Stored number 17.
     KeyLock = 17,
-    /// Memory lockout.
+    /// Scan lockout of a channel. Stored number 18.
     Lockout = 18,
-    /// Memory-to-VFO transfer.
+    /// Copies a memory channel to the VFO, `M>V`. Stored number 19.
     MemoryToVfo = 19,
-    /// Tone selection.
+    /// Choice of the tone, `T.SEL`. Stored number 20.
     ToneSelect = 20,
-    /// New memory entry.
+    /// New memory channel, `NEW`. Stored number 21.
     NewMemory = 21,
-    /// Voice alert.
+    /// APRS voice alert. Stored number 22.
     VoiceAlert = 22,
-    /// LCD brightness.
+    /// Brightness of the display. Stored number 24.
     LcdBrightness = 24,
-    /// DTMF memory channel 0.
+    /// DTMF memory 0. Stored number 27.
     DtmfChannel0 = 27,
-    /// `EchoLink` memory channel 0.
+    /// `EchoLink` memory 0. Stored number 28.
     EcholinkChannel0 = 28,
-    /// 1,750 Hz tone.
+    /// Transmits the 1750 Hz tone. Stored number 29.
     Tone1750Hz = 29,
-    /// Screen capture.
+    /// Saves a picture of the display. Stored number 31.
     ScreenCapture = 31,
-    /// Change demodulation mode.
+    /// Mode of the band, `MODE`. Stored number 32.
     Mode = 32,
-    /// Open the menu.
+    /// Menu, `MENU`. Stored number 33.
     Menu = 33,
-    /// Select Band A/B.
+    /// Band A or B, `A/B`. Stored number 34.
     BandSelect = 34,
-    /// Enter VFO mode.
+    /// VFO mode, `VFO`. Stored number 35.
     Vfo = 35,
-    /// Enter memory-recall mode.
+    /// Memory mode, `MR`. Stored number 36.
     MemoryRecall = 36,
-    /// Recall the CALL channel.
+    /// Call channel, `CALL`. Stored number 37.
     Call = 37,
-    /// Open APRS messages.
+    /// APRS messages, `MSG`. Stored number 38.
     Message = 38,
-    /// Open the APRS station list.
+    /// List of the APRS stations, `LIST`. Stored number 39.
     List = 39,
-    /// Transmit an APRS beacon.
+    /// Sends an APRS beacon, `BCON`. Stored number 40.
     Beacon = 40,
-    /// Reverse repeater shift.
+    /// Exchanges the receive and the transmit frequency, `REV`. Stored number 41.
     Reverse = 41,
-    /// Select tone signaling.
+    /// Tone, `TONE`. Stored number 42.
     Tone = 42,
-    /// Select MHz tuning.
+    /// Tuning in steps of 1 MHz, `MHz`. Stored number 44.
     Megahertz = 44,
-    /// Set or inspect a position mark.
+    /// Position memory, `MARK`. Stored number 45.
     Mark = 45,
-    /// Toggle dual-band display.
+    /// One or both bands on the display, `DUAL`. Stored number 46.
     Dual = 46,
-    /// Open APRS operations.
+    /// APRS, `APRS`. Stored number 47.
     Aprs = 47,
-    /// Open APRS objects.
+    /// APRS object, `OBJ`. Stored number 48.
     Object = 48,
-    /// Toggle attenuation.
+    /// Attenuator, `ATT`. Stored number 49.
     Attenuator = 49,
-    /// Toggle fine tuning.
+    /// Fine tuning, `FINE`. Stored number 50.
     Fine = 50,
-    /// Open position information.
+    /// Position, `POS`. Stored number 51.
     Position = 51,
-    /// Select the operating band.
+    /// Band, `BAND`. Stored number 52.
     Band = 52,
-    /// Open squelch/monitor.
+    /// Opens the squelch, `MONI`. Stored number 53.
     Monitor = 53,
-    /// Navigate up.
+    /// Up, `UP`. Stored number 54.
     Up = 54,
-    /// Navigate down.
+    /// Down, `DOWN`. Stored number 55.
     Down = 55,
 }
 
 impl MicrophonePfFunction {
-    /// Number of official microphone PF selections in the gapped raw
-    /// domain (`0..=55`).
+    /// Number of functions.
     pub const COUNT: u8 = 50;
 
-    /// Every official microphone PF function, in ascending raw-value
-    /// (menu) order.
+    /// All functions, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] = [
         Self::Recording,
         Self::VoiceMessage1,
@@ -1867,25 +1805,26 @@ impl std::fmt::Display for MicrophonePfFunction {
     }
 }
 
-/// Automatic cursor-shift delay for text entry (Menu No. 945).
+/// When the cursor goes to the next character by itself while a text is entered
+/// (Menu 945, default `Off`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum CursorShift {
-    /// Do not shift the cursor automatically.
+    /// Never. Stored number 0.
     Off = 0,
-    /// Shift after 1.0 second.
+    /// After 1 second. Stored number 1.
     Seconds1 = 1,
-    /// Shift after 1.5 seconds.
+    /// After 1.5 seconds. Stored number 2.
     Seconds1_5 = 2,
-    /// Shift after 2.0 seconds.
+    /// After 2 seconds. Stored number 3.
     Seconds2 = 3,
 }
 
 impl CursorShift {
-    /// Number of cursor-shift selections (raw `0..=3`).
+    /// Number of choices.
     pub const COUNT: u8 = 4;
 
-    /// Every cursor-shift selection, in ascending raw-value (menu) order.
+    /// All choices, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] =
         [Self::Off, Self::Seconds1, Self::Seconds1_5, Self::Seconds2];
 }
@@ -1901,38 +1840,53 @@ impl std::fmt::Display for CursorShift {
     }
 }
 
-/// Exact stored time-zone selector used by Menu No. 951.
-///
-/// The MCP-D75 registry proves which selector bytes are accepted, but it does
-/// not provide a trustworthy mapping from every byte to a UTC offset. This
-/// type therefore preserves and validates the selector without fabricating
-/// offset semantics.
+/// Time zone of the clock (Menu 951), as its stored number: 0 to 52, 56 to 112
+/// or 201 to 203. Which zone each number means is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StoredTimeZone(u8);
 
 impl StoredTimeZone {
-    /// Return the exact MCP selector byte.
+    /// Checks a number.
+    ///
+    /// # Errors
+    ///
+    /// [`ValidationError::SettingOutOfRange`] for 53 to 55, 113 to 200 and
+    /// above 203.
+    pub const fn new(selector: u8) -> Result<Self, ValidationError> {
+        if matches!(selector, 0..=52 | 56..=112 | 201..=203) {
+            Ok(Self(selector))
+        } else {
+            Err(ValidationError::SettingOutOfRange {
+                name: "stored time-zone selector",
+                value: selector,
+                detail: "must be 0-52, 56-112, or 201-203",
+            })
+        }
+    }
+
+    /// The number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-/// USB device function (Menu No. 980).
+/// What the radio is for a computer (Menu 980, default `ComAndAudioOutput`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum UsbFunction {
-    /// USB serial control plus AF/IF audio output.
+    /// A serial port and an audio device. Stored number 0.
     ComAndAudioOutput = 0,
-    /// USB mass-storage access to the memory card.
+    /// A drive with the microSD card. This library cannot reach the radio then.
+    /// Stored number 1.
     MassStorage = 1,
 }
 
 impl UsbFunction {
-    /// Number of USB device functions (raw `0..=1`).
+    /// Number of functions.
     pub const COUNT: u8 = 2;
 
-    /// Every USB device function, in ascending raw-value (menu) order.
+    /// All functions, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] = [Self::ComAndAudioOutput, Self::MassStorage];
 }
 
@@ -1945,11 +1899,8 @@ impl std::fmt::Display for UsbFunction {
     }
 }
 
-/// A stored PF assignment byte that is not an official menu selection.
-///
-/// This diagnostic type has no public constructor. It exists so reads can
-/// preserve an observed off-menu byte without claiming that byte is writable
-/// or has an official function assignment.
+/// Stored number of a key function that the menu does not have. It can be read
+/// but not written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OffMenuPfCode(u8);
 
@@ -1958,24 +1909,24 @@ impl OffMenuPfCode {
         Self(raw)
     }
 
-    /// Returns the exact stored byte.
+    /// The number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-/// Exact PF assignment read from an MCP image.
+/// Function of `[PF1]` or `[PF2]` as the memory has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StoredFrontPanelPfAssignment {
-    /// An official writable menu selection.
+    /// A function of the menu.
     Official(FrontPanelPfFunction),
-    /// An exact off-menu byte retained for diagnostics.
+    /// Any other number.
     OffMenu(OffMenuPfCode),
 }
 
 impl StoredFrontPanelPfAssignment {
-    /// Returns the exact byte stored in the image.
+    /// The stored number.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         match self {
@@ -1985,42 +1936,10 @@ impl StoredFrontPanelPfAssignment {
     }
 }
 
-// ---------------------------------------------------------------------------
-// System settings
-// ---------------------------------------------------------------------------
-
-/// Exact scalar values in the remaining Configuration menu groups.
+/// The settings of Menus 920 to 990 as one value.
 ///
-/// [`DisplaySettings`] and [`AudioSettings`] cover their corresponding menu
-/// groups. This aggregate covers Battery, Bluetooth, Auxiliary, Date & Time,
-/// Lock, Units, Interface, and Language. It intentionally omits action rows,
-/// read-only information, blobs, list editors, and text fields such as the
-/// Bluetooth device name and secret access code.
-///
-/// # USB charging (per Operating Tips §5.1)
-///
-/// The TH-D75 charges via USB but does not support USB Power Delivery
-/// (PD). It always draws 5V from USB; an internal DC-DC converter
-/// boosts this to 7.4V for the battery. Two charging current modes:
-/// - 1.5A: approximately 5.5 hours to full charge
-/// - 0.5A: approximately 13 hours to full charge
-///
-/// **Power must be off during charging.** Menu No. 923 can disable
-/// charging at power-on to prevent unintended charge sessions.
-///
-/// # Battery saver (per Operating Tips §5.1)
-///
-/// Menu No. 920 controls the battery saver, which cycles the receiver
-/// on and off to reduce power consumption. In DV/DR mode, the off
-/// duration is fixed at 200 ms regardless of the configured value.
-/// Battery saver is automatically disabled when APRS or KISS mode
-/// is active.
-///
-/// # Auto Power Off (per Operating Tips §5.1)
-///
-/// Menu No. 921 controls Auto Power Off. Default is 30 minutes.
-/// The radio powers off automatically after the configured period
-/// of inactivity.
+/// The names of the Bluetooth device (Menu 935) and the secret code (Menu 946)
+/// are not among them.
 #[expect(
     clippy::struct_excessive_bools,
     reason = "Each bool is a distinct MCP menu field; combining unrelated settings into flags \
@@ -2028,86 +1947,85 @@ impl StoredFrontPanelPfAssignment {
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemSettings {
-    /// Battery-saver receive-off interval (Menu No. 920).
+    /// How long the battery saver switches the receiver off (Menu 920).
     pub battery_saver: BatterySaverInterval,
-    /// Auto power off timer.
+    /// When the radio switches itself off (Menu 921).
     pub auto_power_off: AutoPowerOff,
-    /// Permit charging while the radio is powered on (Menu No. 923).
+    /// Whether the battery is charged while the radio is on (Menu 923, default on).
+    ///
+    /// The radio takes 5 V from USB and does not use USB Power Delivery. A full
+    /// charge takes about 5.5 hours at 1.5 A and 13 hours at 0.5 A, with the radio
+    /// off.
     pub charging_while_powered_on: bool,
-    /// Bluetooth radio enabled (Menu No. 930).
+    /// Whether Bluetooth is on (Menu 930, default off).
     pub bluetooth_enabled: bool,
-    /// Reconnect automatically to the most recent Bluetooth device
-    /// (Menu No. 936).
+    /// Whether the radio connects with the last Bluetooth device by itself (Menu
+    /// 936, default on).
     pub bluetooth_auto_connect: bool,
-    /// Front-panel PF1 assignment (Menu No. 940).
+    /// Function of `[PF1]` on the radio (Menu 940).
     pub front_panel_pf1: FrontPanelPfFunction,
-    /// Front-panel PF2 assignment (Menu No. 941).
+    /// Function of `[PF2]` on the radio (Menu 941).
     pub front_panel_pf2: FrontPanelPfFunction,
-    /// Microphone PF1 assignment (Menu No. 942).
+    /// Function of `[PF1]` on the microphone (Menu 942).
     pub microphone_pf1: MicrophonePfFunction,
-    /// Microphone PF2 assignment (Menu No. 943).
+    /// Function of `[PF2]` on the microphone (Menu 943).
     pub microphone_pf2: MicrophonePfFunction,
-    /// Microphone PF3 assignment (Menu No. 944).
+    /// Function of `[PF3]` on the microphone (Menu 944).
     pub microphone_pf3: MicrophonePfFunction,
-    /// Automatic cursor-shift delay for text entry (Menu No. 945).
+    /// When the cursor goes on by itself (Menu 945).
     pub cursor_shift: CursorShift,
-    /// Exact stored time-zone selector from the clock editor.
+    /// Time zone (Menu 951).
     pub time_zone: StoredTimeZone,
-    /// Independent key/frequency lock choices (Menu No. 960).
+    /// What the key lock locks (Menu 960).
     pub key_lock: KeyLockSelection,
-    /// Lock DTMF keys (Menu No. 961).
+    /// Whether the DTMF keys are locked while the radio transmits (Menu 961,
+    /// default off).
     pub dtmf_keys_locked: bool,
-    /// Lock microphone keys (Menu No. 962).
+    /// Whether the keys of the microphone are locked (Menu 962, default off).
     pub microphone_keys_locked: bool,
-    /// Lock the volume control (Menu No. 963).
+    /// Whether the volume knob is locked (Menu 963, default off).
     pub volume_locked: bool,
-    /// Display unit system.
+    /// Units (Menus 970 to 974).
     pub display_units: DisplayUnits,
-    /// USB device function (Menu No. 980).
+    /// What the radio is for a computer (Menu 980).
     pub usb_function: UsbFunction,
-    /// GPS PC-output interface (Menu No. 981).
+    /// Interface for GPS data (Menu 981).
     pub gps_output_interface: PcOutputInterface,
-    /// APRS PC-output interface (Menu No. 982).
+    /// Interface for APRS data (Menu 982).
     pub aprs_output_interface: PcOutputInterface,
-    /// KISS-mode interface (Menu No. 983).
+    /// Interface for KISS (Menu 983).
     pub kiss_interface: PcOutputInterface,
-    /// DV/DR-mode interface (Menu No. 984).
+    /// Interface for DV and DR (Menu 984).
     pub digital_mode_interface: PcOutputInterface,
-    /// DV Gateway-mode interface (Menu No. 985).
+    /// Interface for the DV Gateway (Menu 985).
     pub dv_gateway_interface: PcOutputInterface,
-    /// Language selection.
+    /// Language of the menus (Menu 990).
     pub language: Language,
 }
 
-/// Auto power off timer duration (Menu No. 921).
+/// When the radio switches itself off if nobody uses it (Menu 921, default 30
+/// minutes).
 ///
-/// Per User Manual Chapter 12: after the time limit with no operations,
-/// APO turns the power off. One minute before power-off, "APO" blinks
-/// on the display and a warning tone sounds (even if beep is disabled).
-/// APO does not operate during scanning.
-///
-/// The User Manual menu table lists options: Off / 15 / 30 / 60 minutes
-/// (default: 30), and the MCP-D75 serializer (`radio.AutoPowerOff`,
-/// raw 0-3) agrees exactly. Earlier revisions of this enum invented
-/// 90/120-minute variants that do not exist on the D75.
+/// One minute before, `APO` blinks and a tone sounds, even if the beep is off.
+/// The radio does not switch itself off during a scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum AutoPowerOff {
-    /// Auto power off disabled.
+    /// Never. Stored number 0.
     Off = 0,
-    /// Power off after 15 minutes of inactivity.
+    /// After 15 minutes. Stored number 1.
     Min15 = 1,
-    /// Power off after 30 minutes of inactivity.
+    /// After 30 minutes. Stored number 2.
     Min30 = 2,
-    /// Power off after 60 minutes of inactivity.
+    /// After 60 minutes. Stored number 3.
     Min60 = 3,
 }
 
 impl AutoPowerOff {
-    /// Number of auto power off selections (raw `0..=3`).
+    /// Number of choices.
     pub const COUNT: u8 = 4;
 
-    /// Every auto power off selection, in ascending raw-value (menu) order.
+    /// All choices, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] =
         [Self::Off, Self::Min15, Self::Min30, Self::Min60];
 }
@@ -2123,58 +2041,54 @@ impl std::fmt::Display for AutoPowerOff {
     }
 }
 
-/// Independent lock-type checkboxes (Menu No. 960).
-///
-/// MCP stores these as two independent bits. All four combinations are valid,
-/// including neither checkbox selected.
+/// What the key lock locks (Menu 960, default the keys). Both, one or none can
+/// be chosen; the memory has a bit for each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KeyLockSelection {
-    /// Select the Key Lock checkbox.
+    /// The keys, `Key Lock`. Bit 0.
     pub keys: bool,
-    /// Select the Frequency Lock checkbox.
+    /// The frequency, `Frequency Lock`. Bit 1.
     pub frequency: bool,
 }
 
 impl KeyLockSelection {
-    /// Number of valid combinations of the two lock bits (`0..=3`).
+    /// Number of combinations.
     pub const COUNT: u8 = 4;
 }
 
-/// Display unit preferences.
-///
-/// Controls measurement units displayed on the radio screen.
+/// Units on the display: Menus 970 to 974.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DisplayUnits {
-    /// Speed and distance units.
+    /// Speed and distance (Menu 970).
     pub speed_distance: SpeedDistanceUnit,
-    /// Altitude and rainfall units.
+    /// Altitude and rain (Menu 971).
     pub altitude_rain: AltitudeRainUnit,
-    /// Temperature units.
+    /// Temperature (Menu 972).
     pub temperature: TemperatureUnit,
-    /// Latitude/longitude display notation.
+    /// Latitude and longitude (Menu 973).
     pub coordinates: CoordinateFormat,
-    /// Grid-square display system.
+    /// Grid square (Menu 974).
     pub grid_square: GridSquareFormat,
 }
 
-/// Speed and distance measurement units.
+/// Unit of speed and distance (Menu 970). The default is miles in the TH-D75A
+/// and kilometers in the TH-D75E.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum SpeedDistanceUnit {
-    /// Miles per hour / miles.
+    /// Miles per hour, miles. Stored number 0.
     MilesPerHour = 0,
-    /// Kilometers per hour / kilometers.
+    /// Kilometers per hour, kilometers. Stored number 1.
     KilometersPerHour = 1,
-    /// Knots / nautical miles.
+    /// Knots, nautical miles. Stored number 2.
     Knots = 2,
 }
 
 impl SpeedDistanceUnit {
-    /// Number of speed and distance unit choices (raw `0..=2`).
+    /// Number of units.
     pub const COUNT: u8 = 3;
 
-    /// Every speed and distance unit choice, in ascending raw-value (menu)
-    /// order.
+    /// All units, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] =
         [Self::MilesPerHour, Self::KilometersPerHour, Self::Knots];
 }
@@ -2189,22 +2103,22 @@ impl std::fmt::Display for SpeedDistanceUnit {
     }
 }
 
-/// Altitude and rainfall measurement units.
+/// Unit of altitude and rain (Menu 971). The default is feet in the TH-D75A and
+/// meters in the TH-D75E.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum AltitudeRainUnit {
-    /// Feet / inches.
+    /// Feet, inches. Stored number 0.
     FeetInch = 0,
-    /// Meters / millimeters.
+    /// Meters, millimeters. Stored number 1.
     MetersMm = 1,
 }
 
 impl AltitudeRainUnit {
-    /// Number of altitude and rainfall unit choices (raw `0..=1`).
+    /// Number of units.
     pub const COUNT: u8 = 2;
 
-    /// Every altitude and rainfall unit choice, in ascending raw-value (menu)
-    /// order.
+    /// All units, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] = [Self::FeetInch, Self::MetersMm];
 }
 
@@ -2217,26 +2131,27 @@ impl std::fmt::Display for AltitudeRainUnit {
     }
 }
 
-/// Temperature measurement units.
+/// Unit of temperature (Menu 972). The default is Fahrenheit in the TH-D75A and
+/// Celsius in the TH-D75E.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum TemperatureUnit {
-    /// Fahrenheit.
+    /// Fahrenheit. Stored number 0.
     Fahrenheit = 0,
-    /// Celsius.
+    /// Celsius. Stored number 1.
     Celsius = 1,
 }
 
 impl TemperatureUnit {
-    /// Number of temperature unit choices (raw `0..=1`).
+    /// Number of units.
     pub const COUNT: u8 = 2;
 
-    /// Every temperature unit choice, in ascending raw-value (menu) order.
+    /// All units, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] = [Self::Fahrenheit, Self::Celsius];
 }
 
 impl std::fmt::Display for TemperatureUnit {
-    /// Renders the exact menu label, which spells out "degree".
+    /// Writes `degree F` or `degree C`, as the menu does.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::Fahrenheit => "degree F",
@@ -2245,21 +2160,21 @@ impl std::fmt::Display for TemperatureUnit {
     }
 }
 
-/// Language selection (Menu No. 990).
+/// Language of the menus (Menu 990, default `English`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Language {
-    /// English.
+    /// English. Stored number 0.
     English = 0,
-    /// Japanese.
+    /// Japanese. Stored number 1.
     Japanese = 1,
 }
 
 impl Language {
-    /// Number of language choices (raw `0..=1`).
+    /// Number of languages.
     pub const COUNT: u8 = 2;
 
-    /// Every language choice, in ascending raw-value (menu) order.
+    /// All languages, in the order of their stored numbers.
     pub const ALL: [Self; Self::COUNT as usize] = [Self::English, Self::Japanese];
 }
 
@@ -2271,10 +2186,6 @@ impl std::fmt::Display for Language {
         })
     }
 }
-
-// ---------------------------------------------------------------------------
-// TryFrom<u8> implementations for MCP binary parsing
-// ---------------------------------------------------------------------------
 
 macro_rules! impl_raw_setting_enum {
     ($type:ty, $name:literal, $detail:literal, {$($raw:literal => $variant:path),+ $(,)?}) => {
@@ -2531,69 +2442,13 @@ impl_raw_setting_enum!(FrontPanelPfFunction, "front-panel PF function", "must be
     30 => FrontPanelPfFunction::MemoryInput,
 });
 
-impl TryFrom<u8> for ScanRestartDelay {
-    type Error = ValidationError;
+checked_integer_traits!(ScanRestartDelay, u8, as_seconds, ValidationError);
 
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
+checked_integer_traits!(AutoMuteReturnDelay, u8, as_seconds, ValidationError);
 
-impl From<ScanRestartDelay> for u8 {
-    fn from(value: ScanRestartDelay) -> Self {
-        value.as_seconds()
-    }
-}
+checked_integer_traits!(BacklightTimer, u8, as_seconds, ValidationError);
 
-impl TryFrom<u8> for AutoMuteReturnDelay {
-    type Error = ValidationError;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<AutoMuteReturnDelay> for u8 {
-    fn from(value: AutoMuteReturnDelay) -> Self {
-        value.as_seconds()
-    }
-}
-
-impl TryFrom<u8> for BacklightTimer {
-    type Error = ValidationError;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<BacklightTimer> for u8 {
-    fn from(value: BacklightTimer) -> Self {
-        value.as_seconds()
-    }
-}
-
-impl TryFrom<u8> for LinkedVolumeLevel {
-    type Error = ValidationError;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        if value <= 7 {
-            Ok(Self(value))
-        } else {
-            Err(ValidationError::SettingOutOfRange {
-                name: "linked volume level",
-                value,
-                detail: "must be 0-7, where 0 means VOL Link",
-            })
-        }
-    }
-}
-
-impl From<LinkedVolumeLevel> for u8 {
-    fn from(value: LinkedVolumeLevel) -> Self {
-        value.as_raw()
-    }
-}
+checked_integer_traits!(LinkedVolumeLevel, u8, as_raw, ValidationError);
 
 impl From<u8> for StoredFrontPanelPfAssignment {
     fn from(raw: u8) -> Self {
@@ -2777,27 +2632,7 @@ impl From<KeyLockSelection> for u8 {
     }
 }
 
-impl TryFrom<u8> for StoredTimeZone {
-    type Error = ValidationError;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        if matches!(value, 0..=52 | 56..=112 | 201..=203) {
-            Ok(Self(value))
-        } else {
-            Err(ValidationError::SettingOutOfRange {
-                name: "stored time-zone selector",
-                value,
-                detail: "must be 0-52, 56-112, or 201-203",
-            })
-        }
-    }
-}
-
-impl From<StoredTimeZone> for u8 {
-    fn from(value: StoredTimeZone) -> Self {
-        value.as_raw()
-    }
-}
+checked_integer_traits!(StoredTimeZone, u8, as_raw, ValidationError);
 
 impl TryFrom<u8> for Language {
     type Error = ValidationError;
@@ -2887,10 +2722,6 @@ impl From<TemperatureUnit> for u8 {
         value as Self
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -3228,10 +3059,6 @@ mod tests {
         assert_eq!(units.coordinates, CoordinateFormat::Dmm);
         assert_eq!(units.grid_square, GridSquareFormat::Maidenhead);
     }
-
-    // -----------------------------------------------------------------------
-    // ALL/COUNT/Display affordances for closed settings domains
-    // -----------------------------------------------------------------------
 
     fn assert_closed_settings_domain<T>(
         all: &[T],

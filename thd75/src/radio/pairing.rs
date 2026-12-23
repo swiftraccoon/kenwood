@@ -1,10 +1,14 @@
-//! Experimental Menu 934 navigation for qualified ABI 3 sessions on macOS.
+//! Opens the pairing page of the radio (Menu 934) and watches it, on macOS.
 //!
-//! Use a USB connection with Bluetooth enabled and the English top-level Menu
-//! displayed. First qualify zero-hold routes on this firmware and display with
-//! the Menu 991 round trip described by [`AutomationSession::guarded_decimal_route`].
-//! The screen rules below are unverified on hardware. No passkey is returned,
-//! logged or confirmed. Check both displays and confirm pairing manually.
+//! This needs a USB connection, Menu 930 (Bluetooth) at `On`, and the top level
+//! of the English menu on the screen. Try
+//! [`AutomationSession::guarded_decimal_route`] with the number 991 first.
+//!
+//! Compare and confirm the passkey yourself, on the radio and on the computer.
+//! This module never reads or confirms it.
+//!
+//! The rules that recognize the pairing screens were never checked on a radio.
+//! Check a new pairing with a connection over Bluetooth.
 
 use std::time::Duration;
 
@@ -18,64 +22,67 @@ use crate::screen::{
 };
 use kenwood_transport::Transport;
 
-/// A displayed Menu 934 interval of one through sixty seconds.
+/// Time that the pairing page shows, 1 to 60 seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PairingCountdown(Duration);
 
 impl PairingCountdown {
-    /// Time remaining at the moment of capture.
+    /// Time left when the screen was captured.
     #[must_use]
     pub const fn remaining(self) -> Duration {
         self.0
     }
 }
 
-/// A screen observation, independent of operating-system bond state.
+/// What the screen of the radio shows. The computer may not have paired yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairingDisplay {
-    /// The pairing page shows a countdown in the range 1 through 60 seconds.
+    /// The pairing page counts down.
     Waiting(PairingCountdown),
-    /// The display reports completion. Verify the new connection with CAT.
+    /// The radio says that the pairing is complete.
     Completed,
-    /// The display returned to the Menu 934 row after the countdown interval.
+    /// The countdown is over, and the radio shows the row of Menu 934.
     Expired,
-    /// The original top-level Menu pixels match exactly.
+    /// The radio shows the menu that it showed at the start.
     Restored,
-    /// Inspect the radio in person. This includes passkey and unknown screens.
+    /// Another screen, such as the one with the passkey. Look at the radio.
     CheckRadio,
 }
 
-/// Failure to establish the starting screen, dispatch the route or read a frame.
+/// Why the pairing page did not open or could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum PairingError {
-    /// The control link uses the Bluetooth service being configured.
+    /// This link runs over Bluetooth. Use USB.
     #[error("Use USB control to request Menu 934")]
     BluetoothControlActive,
-    /// The two starting frames differ or fail the top-level Menu checks.
+    /// The radio does not show the top level of the English menu, or its screen
+    /// changes.
     #[error("Show the English top-level Menu and keep the screen steady")]
     MenuRequired,
-    /// Firmware refused the route before any digit was pressed.
+    /// The screen changed before the first digit. Nothing was entered.
     #[error("The Menu changed before input. Check the radio")]
     ContextChanged,
-    /// The initial countdown could not be verified after dispatch.
+    /// The radio got the number 934 but shows no countdown. Look at the radio.
     #[error("Menu 934 was sent. Check the radio before any further input")]
     CountdownUnverified,
-    /// The authenticated screen could not be acquired.
+    /// The screen could not be captured.
     #[error(transparent)]
     Capture(#[from] crate::Error),
-    /// Native text recognition failed.
+    /// The text of the screen could not be read.
     #[error(transparent)]
     Recognition(#[from] VisionOcrError),
-    /// The route exchange failed. Do not resend after ambiguous dispatch.
+    /// The key command failed. The digits may have been entered, so look at the
+    /// radio and do not repeat it.
     #[error(transparent)]
     Route(#[from] GuardedKeyError),
 }
 
-/// Screen monitor borrowing the session that entered Menu 934.
+/// Watches the pairing page after
+/// [`AutomationSession::enter_bluetooth_pairing_mode`].
 ///
-/// After entry, observation sends only screen reads. Dropping the monitor
-/// releases the borrow without sending keys. Return to the original Menu
-/// manually and observe [`PairingDisplay::Restored`] to verify restoration.
+/// It presses no key. When you drop it, the radio stays where it is. Go back to
+/// the top level of the menu by hand; [`Self::observe`] then returns
+/// [`PairingDisplay::Restored`].
 pub struct PairingWindow<'a, 'radio, T: Transport> {
     session: &'a mut AutomationSession<'radio, T>,
     menu: ScreenFrame,
@@ -92,18 +99,18 @@ impl<T: Transport> std::fmt::Debug for PairingWindow<'_, '_, T> {
 }
 
 impl<T: Transport> PairingWindow<'_, '_, T> {
-    /// Countdown observed immediately after dispatch.
+    /// The countdown at the start.
     #[must_use]
     pub const fn initial_countdown(&self) -> PairingCountdown {
         self.initial
     }
 
-    /// Capture one new screen without taking any action on a passkey.
+    /// Captures the screen and says what it shows.
     ///
     /// # Errors
     ///
-    /// Returns [`PairingError::Capture`] or [`PairingError::Recognition`].
-    /// Cancellation during capture requires reconnecting and requalifying.
+    /// Returns [`PairingError::Capture`] or [`PairingError::Recognition`]. A
+    /// dropped future ends the session if a capture was under way.
     pub async fn observe(&mut self) -> Result<PairingDisplay, PairingError> {
         let snapshot = self.session.capture_screen().await?;
         if snapshot.frame() == &self.menu {
@@ -117,20 +124,21 @@ impl<T: Transport> PairingWindow<'_, '_, T> {
 }
 
 impl<'radio, T: Transport> AutomationSession<'radio, T> {
-    /// Confirm two identical top-level Menu frames, dispatch 934 once and
-    /// verify the displayed countdown. Follow the [module prerequisites](self).
+    /// Enters 934 in the menu of the radio and waits for the countdown.
     ///
-    /// The route consumes the second capture within its five-second lease.
-    /// Waits 140 ms before checking the result. Cancellation during I/O
-    /// poisons the session. After dispatch the radio can remain discoverable
-    /// even if this method fails or is cancelled. Never retry automatically.
+    /// It captures the screen twice, and both captures must show the same top level
+    /// of the menu. Then it enters the number once, waits 140 ms and reads the
+    /// page. See the [module](self) for what must be set before.
+    ///
+    /// Do not call this again after an error without a look at the radio: it may
+    /// already be open for pairing.
     ///
     /// # Errors
     ///
-    /// [`PairingError::BluetoothControlActive`] refuses a known Bluetooth
-    /// connection before capture. [`PairingError::MenuRequired`] precedes any
-    /// key. A context refusal sends no digits. Other failures may occur after
-    /// the complete route ran.
+    /// Returns [`PairingError::BluetoothControlActive`] or
+    /// [`PairingError::MenuRequired`] before any key, and
+    /// [`PairingError::ContextChanged`] if the radio refused the digits. After any
+    /// other error, the digits may have been entered.
     pub async fn enter_bluetooth_pairing_mode(
         &mut self,
     ) -> Result<PairingWindow<'_, 'radio, T>, PairingError> {

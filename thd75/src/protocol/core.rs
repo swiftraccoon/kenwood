@@ -1,7 +1,5 @@
-//! Core commands: FQ, FO, FV, PS, ID, PC, BC, VM, FR (FM radio).
-//!
-//! Provides serialization of write commands and parsing of responses for
-//! the 9 core CAT protocol commands.
+//! Answers to the commands for frequency, power and band: `BC`, `FO`, `FQ`,
+//! `FR`, `FV`, `ID`, `PC`, `PS` and `VM`.
 
 use crate::error::ProtocolError;
 use crate::types::channel::{
@@ -19,15 +17,13 @@ use super::fields::{
     boolean, decimal_u8, fixed_decimal_u8, split_exact, upper_hex_nibble, zero_padded_decimal_u8,
 };
 
-/// Number of comma-separated fields in an FO response (including band).
+/// Number of values in the answer to `FO`: the band and the settings.
 const FO_FIELD_COUNT: usize = 21;
 
-/// Number of channel-data fields (everything after the band/channel prefix).
+/// Number of settings in the answers to `FO` and `ME`.
 pub(crate) const CHANNEL_FIELD_COUNT: usize = 20;
 
-/// Parse a core command response from mnemonic and payload.
-///
-/// Returns `None` if the mnemonic is not a core command.
+/// Reads an answer to one of these commands, `None` for any other.
 pub(crate) fn parse_core(mnemonic: &str, payload: &str) -> Option<Result<Response, ProtocolError>> {
     match mnemonic {
         "ID" => Some(parse_radio_id(payload)),
@@ -43,6 +39,7 @@ pub(crate) fn parse_core(mnemonic: &str, payload: &str) -> Option<Result<Respons
     }
 }
 
+/// `ID`: the name of the model.
 fn parse_radio_id(payload: &str) -> Result<Response, ProtocolError> {
     RadioModel::try_from(payload)
         .map(|model| Response::RadioId { model })
@@ -53,6 +50,7 @@ fn parse_radio_id(payload: &str) -> Result<Response, ProtocolError> {
         })
 }
 
+/// `FV`: the version.
 fn parse_firmware_version(payload: &str) -> Result<Response, ProtocolError> {
     FirmwareIdentity::new(payload)
         .map(|version| Response::FirmwareVersion { version })
@@ -63,7 +61,7 @@ fn parse_firmware_version(payload: &str) -> Result<Response, ProtocolError> {
         })
 }
 
-/// Parse a PC (power level) response: "band,level".
+/// `PC`: band and level.
 fn parse_pc(payload: &str) -> Result<Response, ProtocolError> {
     let [band_str, level_str] = split_exact::<2>(payload, "PC")?;
     let band_val = decimal_u8(band_str, "PC", "band")?;
@@ -81,9 +79,7 @@ fn parse_pc(payload: &str) -> Result<Response, ProtocolError> {
     Ok(Response::PowerLevel { band, level })
 }
 
-/// Parse a VM tuning-mode response: "band,mode".
-///
-/// `VM` reports VFO (0), memory (1), call (2) or D-STAR repeater (3).
+/// `VM`: band and mode, 0 VFO, 1 memory, 2 call, 3 D-STAR repeater.
 fn parse_vm(payload: &str) -> Result<Response, ProtocolError> {
     let [band_str, mode_str] = split_exact::<2>(payload, "VM")?;
     let band_val = decimal_u8(band_str, "VM", "band")?;
@@ -101,7 +97,7 @@ fn parse_vm(payload: &str) -> Result<Response, ProtocolError> {
     Ok(Response::TuningMode { band, mode })
 }
 
-/// Parse a BC (band) response: single band number.
+/// `BC`: the band.
 fn parse_bc(payload: &str) -> Result<Response, ProtocolError> {
     let band_val = decimal_u8(payload, "BC", "band")?;
     let band = Band::try_from(band_val).map_err(|e| ProtocolError::FieldParse {
@@ -112,10 +108,31 @@ fn parse_bc(payload: &str) -> Result<Response, ProtocolError> {
     Ok(Response::Band { band })
 }
 
-/// Parse the 20 shared FO/ME channel-data fields.
+/// Reads the 20 settings that the answers to `FO` and `ME` have in common.
+/// `cmd` stands in the errors.
 ///
-/// `fields` must contain exactly 20 elements (the data fields after the
-/// band or channel prefix). `cmd` is used for error attribution.
+/// | Value | Setting | Form |
+/// |---|---|---|
+/// | 0 | receive frequency in Hz | 10 digits |
+/// | 1 | repeater offset or transmit frequency in Hz | 10 digits |
+/// | 2 | tuning step for receiving | `0` to `B` |
+/// | 3 | tuning step for transmitting; `0` in a regular channel | `0` to `B` |
+/// | 4 | mode, a [`ChannelMode`] | 1 digit |
+/// | 5 | fine tuning | 0 or 1 |
+/// | 6 | step of fine tuning | 1 digit |
+/// | 7 to 10 | tone, CTCSS, DCS, cross tone: at most one is 1 | 0 or 1 |
+/// | 11 | reverse | 0 or 1 |
+/// | 12 | direction of the offset: 0 none, 1 plus, 2 minus, 3 minus 7.6 MHz | 1 digit |
+/// | 13 | tone | 2 digits |
+/// | 14 | CTCSS tone, with 2 unknown bits above it | 2 or 3 digits |
+/// | 15 | DCS code, with an unknown bit above it | 3 digits |
+/// | 16 | cross-tone type, with 2 unknown bits above it | `0` to `F` |
+/// | 17 | URCALL | text, can be empty |
+/// | 18 | type of digital squelch: 0 off, 1 code, 2 callsign | 1 digit |
+/// | 19 | code of the digital squelch, with an unknown bit above it | 2 or 3 digits |
+///
+/// A channel in the memory holds the same values, see
+/// [`types::channel`](crate::types::channel).
 #[expect(
     clippy::too_many_lines,
     clippy::similar_names,
@@ -159,44 +176,8 @@ pub(crate) fn parse_channel_fields(
         }
     })?;
 
-    // ── Wire field layout (hardware-verified via MCP↔ME correlation) ──
-    //
-    // FO wire: 21 fields total (1 band + 20 channel). CHANNEL_FIELD_COUNT = 20.
-    // ME wire: 23 fields total (1 channel# + 20 channel + 2 ME-specific).
-    // The 20 channel fields (shared between FO and ME) are:
-    //
-    //  [0]  RX frequency (10 digits)         → byte[0..4]
-    //  [1]  TX offset / split TX freq        → byte[4..8]
-    //  [2]  RX step size                     → byte[8] high nibble
-    //  [3]  TX step size                     → byte[8] low nibble (always 0 on regular channels)
-    //  [4]  Mode                             → byte[9] bits 6:4
-    //  [5]  Fine tuning (0/1)                → byte[9] bit 2
-    //  [6]  Fine step size                   → byte[9] bits 1:0
-    //  [7]  Tone encode enable (0/1)         → byte[10] bit 7
-    //  [8]  CTCSS enable (0/1)               → byte[10] bit 6
-    //  [9]  DCS enable (0/1)                 → byte[10] bit 5
-    // [10]  Cross-tone enable (0/1)          → byte[10] bit 4
-    // [11]  Reverse (0/1)                    → byte[10] bit 3
-    // [12]  Shift direction                  → byte[10] bits 1:0
-    //       (0=simplex, 1=+, 2=-, 3=-7.6 MHz; ME carries split separately)
-    // [13]  Tone frequency code (2 digits)   → byte[11]
-    // [14]  CTCSS code byte (min. 2 digits)  → byte[12]
-    // [15]  DCS code byte (min. 3 digits)    → byte[13]
-    // [16]  Cross-tone field (hex 0-F)        → byte[14] high nibble
-    // [17]  URCALL callsign                  → byte[15..39]
-    // [18]  Digital squelch (0-2)
-    // [19]  Digital squelch byte (min. 2 digits)
-    //
-    // Verified across 20 real channels with zero mismatches between MCP binary
-    // and ME CAT response. See probes/fo_field_map.rs.
-
-    // field 0: RX frequency (10 digits)
     let rx_frequency = Frequency::from_wire_field(f_rx_freq, cmd, "rx_frequency")?;
-
-    // field 1: TX offset or split TX frequency (10 digits)
     let tx_offset = Frequency::from_wire_field(f_tx_offset, cmd, "tx_offset")?;
-
-    // field 2: RX step-size index, encoded as one hexadecimal digit.
     let step_val = upper_hex_nibble(f_step, cmd, "step_size")?;
     let step_size = StepSize::try_from(step_val).map_err(|e| ProtocolError::FieldParse {
         command: cmd.to_owned(),
@@ -204,7 +185,6 @@ pub(crate) fn parse_channel_fields(
         detail: e.to_string(),
     })?;
 
-    // fields 3-6: byte[8] low nibble and byte[9] components.
     let tx_step_raw = upper_hex_nibble(f_tx_step, cmd, "tx_step")?;
     let tx_step_size = StepSize::try_from(tx_step_raw).map_err(|e| ProtocolError::FieldParse {
         command: cmd.to_owned(),
@@ -224,8 +204,7 @@ pub(crate) fn parse_channel_fields(
         field: "fine_step".to_owned(),
         detail: e.to_string(),
     })?;
-    // fields 7-10 are a one-hot tone-mode selector. The radio exposes the
-    // values in flash-nibble order: Tone=8, CTCSS=4, DCS=2, Cross=1.
+    // The memory has the four as one number.
     let tone_enable = boolean(f_tone_en, cmd, "tone_enable")?;
     let ctcss_enable = boolean(f_ctcss_en, cmd, "ctcss_enable")?;
     let dcs_enable = boolean(f_dcs_en, cmd, "dcs_enable")?;
@@ -241,7 +220,6 @@ pub(crate) fn parse_channel_fields(
             detail: error.to_string(),
         })?;
 
-    // fields 11-12: repeater reverse and shift direction.
     let reverse = boolean(f_reverse, cmd, "reverse")?;
     let shift_val = fixed_decimal_u8::<1>(f_shift, cmd, "shift")?;
     let shift = ShiftDirection::try_from(shift_val).map_err(|e| ProtocolError::FieldParse {
@@ -250,7 +228,6 @@ pub(crate) fn parse_channel_fields(
         detail: e.to_string(),
     })?;
 
-    // field 13: tone frequency code (2 digits)
     let tone_val = fixed_decimal_u8::<2>(f_tone_code, cmd, "tone_code")?;
     let tone_code = ToneCode::new(tone_val).map_err(|e| ProtocolError::FieldParse {
         command: cmd.to_owned(),
@@ -258,7 +235,6 @@ pub(crate) fn parse_channel_fields(
         detail: e.to_string(),
     })?;
 
-    // field 14: complete CTCSS code byte, padded to at least 2 digits.
     let ctcss_wire = zero_padded_decimal_u8::<2>(f_ctcss_code, cmd, "ctcss_code")?;
     let ctcss_code = CtcssCode::new(ctcss_wire & 0x3F).map_err(|e| ProtocolError::FieldParse {
         command: cmd.to_owned(),
@@ -266,7 +242,6 @@ pub(crate) fn parse_channel_fields(
         detail: e.to_string(),
     })?;
 
-    // field 15: complete DCS code byte, padded to at least 3 digits.
     let dcs_wire = zero_padded_decimal_u8::<3>(f_dcs_code, cmd, "dcs_code")?;
     let dcs_code = DcsCode::new(dcs_wire & 0x7F).map_err(|e| ProtocolError::FieldParse {
         command: cmd.to_owned(),
@@ -274,8 +249,6 @@ pub(crate) fn parse_channel_fields(
         detail: e.to_string(),
     })?;
 
-    // field 16: exact cross-tone nibble. Its low two bits select the
-    // documented combination; the high two bits remain preserved and unnamed.
     let cross_tone_raw = upper_hex_nibble(f_cross_tone_type, cmd, "cross_tone_type")?;
     let cross_tone =
         CrossToneField::new(cross_tone_raw).map_err(|e| ProtocolError::FieldParse {
@@ -284,14 +257,12 @@ pub(crate) fn parse_channel_fields(
             detail: e.to_string(),
         })?;
 
-    // field 17: URCALL callsign (may be empty)
     let ur_call = DstarCallsign::new(f_urcall).map_err(|e| ProtocolError::FieldParse {
         command: cmd.to_owned(),
         field: "urcall".to_owned(),
         detail: e.to_string(),
     })?;
 
-    // field 18: digital squelch (0=Off, 1=Code Squelch, 2=Callsign Squelch)
     let ds_val = fixed_decimal_u8::<1>(f_digital_squelch, cmd, "digital_squelch")?;
     let digital_squelch =
         DigitalSquelchType::try_from(ds_val).map_err(|e| ProtocolError::FieldParse {
@@ -300,7 +271,6 @@ pub(crate) fn parse_channel_fields(
             detail: e.to_string(),
         })?;
 
-    // field 19: complete digital-squelch code byte, padded to at least 2 digits.
     let digital_squelch_wire = zero_padded_decimal_u8::<2>(f_digital_code, cmd, "digital_code")?;
     let digital_squelch_code =
         DigitalSquelchCode::new(digital_squelch_wire & 0x7F).map_err(|e| {
@@ -343,9 +313,7 @@ pub(crate) fn parse_channel_fields(
     })
 }
 
-/// Parse an FQ response.
-///
-/// The response contains exactly `band,frequency`.
+/// `FQ`: band and frequency.
 fn parse_fq(payload: &str) -> Result<Response, ProtocolError> {
     let [band_str, freq_str] = split_exact::<2>(payload, "FQ")?;
     let band_val = decimal_u8(band_str, "FQ", "band")?;
@@ -358,13 +326,12 @@ fn parse_fq(payload: &str) -> Result<Response, ProtocolError> {
     Ok(Response::Frequency { band, frequency })
 }
 
-/// Parse the 21 comma-separated fields of an FO response.
+/// `FO`: band and the 20 settings of [`parse_channel_fields`].
 fn parse_fo(payload: &str) -> Result<Response, ProtocolError> {
     let cmd = "FO";
     let fields = split_exact::<FO_FIELD_COUNT>(payload, cmd)?;
     let band_str = fields[0];
 
-    // field 0: band
     let band_val = decimal_u8(band_str, cmd, "band")?;
     let band = Band::try_from(band_val).map_err(|e| ProtocolError::FieldParse {
         command: cmd.to_owned(),
@@ -372,8 +339,6 @@ fn parse_fo(payload: &str) -> Result<Response, ProtocolError> {
         detail: e.to_string(),
     })?;
 
-    // Remaining 20 fields are channel data; the exact splitter already
-    // established the complete FO shape without allocating.
     let channel = parse_channel_fields(&fields[1..], cmd)?;
 
     Ok(Response::FrequencyFull { band, channel })

@@ -1,16 +1,4 @@
-//! TH-D75 lifecycle ownership around the shared D-STAR modem runtime.
-//!
-//! [`DstarGateway`] retains CAT state and model entry/exit policy. Framing,
-//! initialization, event processing, voice and slow data live in
-//! [`mmdvm::dstar`]. Voice operations delegate to that runtime while keeping
-//! its transport paired with the saved radio state. Call `stop` to reclaim
-//! the connection in persistent binary mode.
-//!
-//! Persistent startup requires a protocol 1 version reply with the exact
-//! description `TH-D75 RTM1.00` before writing the fixed seven-byte
-//! `SET_CONFIG` payload. Its ACK must arrive before `SET_MODE(Dstar)`.
-//! To receive without automatic echo playback, pass a configuration built
-//! with [`DstarModemConfig::without_automatic_echo`].
+//! A D-STAR modem on the connection to a radio.
 
 use std::marker::PhantomData;
 use std::time::Duration;
@@ -28,23 +16,33 @@ use crate::radio::mmdvm_session::{
 use crate::radio::{DesyncedRadio, Radio};
 use crate::types::TncDataBand;
 
-/// The startup error paired with the original radio when it can be reclaimed.
+/// The error of a failed start, and the radio if its connection can still be
+/// used.
 pub type StartupFailure<T> = Box<(Option<Radio<T>>, Error)>;
 
-/// A shared D-STAR modem plus the TH-D75 state needed to stop it safely.
+/// A radio that is used as a D-STAR modem.
 ///
-/// [`DstarGateway::start_gateway_mode`] requires a connection that already
-/// carries binary-mode proof. Transient CAT startup is unsupported.
+/// [`start_gateway_mode`](DstarGateway::start_gateway_mode) makes one. It takes
+/// the radio, and [`stop`](DstarGateway::stop) returns it. If you drop the
+/// gateway instead, the connection is closed.
 ///
-/// ```
-/// use kenwood_thd75::DstarGateway;
-/// use kenwood_transport::MockTransport;
-/// use mmdvm::core::ProtocolVersion;
-///
-/// let profile = DstarGateway::<MockTransport>::wire_configuration();
-/// assert_eq!(profile.protocol(), ProtocolVersion::V1);
-/// ```
+/// **The radio can transmit what it gets**: the headers and the voice that you
+/// send, and the echo of a station that calls `E`, if you switch it on with
+/// [`DstarModemConfig::with_echo`].
 pub struct DstarGateway<T: Transport + Unpin + 'static, Lifecycle = TransientMmdvm> {
+    /// Never lent out mutably: a caller could then swap the modems of two radios.
+    ///
+    /// ```compile_fail
+    /// use kenwood_thd75::DstarGateway;
+    /// use kenwood_transport::Transport;
+    ///
+    /// fn swap<T: Transport + Unpin + 'static, L>(
+    ///     left: &mut DstarGateway<T, L>,
+    ///     right: &mut DstarGateway<T, L>,
+    /// ) {
+    ///     std::mem::swap(left.modem(), right.modem());
+    /// }
+    /// ```
     modem: DstarModem<StreamAdapter<T>>,
     restore: MmdvmRadioRestore<T>,
     lifecycle: PhantomData<fn() -> Lifecycle>,
@@ -59,15 +57,14 @@ impl<T: Transport + Unpin + 'static, Lifecycle> std::fmt::Debug for DstarGateway
 }
 
 impl<T: Transport + Unpin + 'static> DstarGateway<T> {
-    /// Request transient D-STAR operation over CAT.
+    /// Always fails, and returns the radio unchanged.
     ///
-    /// The fixed modem profile applies only to an already-established
-    /// Terminal connection. Use [`DstarGateway::start_gateway_mode`] there.
+    /// No CAT command is known that makes the radio a D-STAR modem. Use
+    /// [`start_gateway_mode`](DstarGateway::start_gateway_mode).
     ///
     /// # Errors
     ///
-    /// Returns [`Error::TransientMmdvmUnsupported`] and the unchanged radio
-    /// without sending a TNC command or starting a modem.
+    /// Returns [`Error::TransientMmdvmUnsupported`]. Nothing was sent.
     pub fn start(
         radio: Radio<T>,
         _data_band: TncDataBand,
@@ -79,30 +76,38 @@ impl<T: Transport + Unpin + 'static> DstarGateway<T> {
         ))))
     }
 
-    /// Stop transient MMDVM and return the radio with CAT recovery required.
+    /// Ends the gateway and returns the radio, as [`MmdvmSession::exit`] does.
     ///
-    /// Call [`DesyncedRadio::restore`] before ordinary CAT commands.
+    /// There is no such gateway, because [`start`](Self::start) always fails.
     ///
     /// # Errors
     ///
-    /// Fails on modem shutdown, transport recovery, or the matching TNC exit.
+    /// Returns the errors of [`MmdvmSession::exit`].
     pub async fn stop(self) -> Result<MmdvmShutdown<DesyncedRadio<T>>, Error> {
         self.restore.exit_and_rebuild(self.modem.into_modem()).await
     }
 }
 
 impl<T: Transport + Unpin + 'static> DstarGateway<T, PersistentMmdvm> {
-    /// Initialize D-STAR on this already-proved persistent MMDVM link.
+    /// Starts D-STAR on a radio in Reflector Terminal mode.
     ///
-    /// No CAT entry, TNC band selection, or CAT mode-switch command is sent.
+    /// The library must have seen a reply of the modem on this connection; see
+    /// [`Radio::into_mmdvm_session`]. The modem must then report the protocol
+    /// version 1 and the name `TH-D75 RTM1.00`. After that it gets its
+    /// [configuration](Self::wire_configuration) and is switched to D-STAR. No CAT
+    /// command is sent.
     ///
     /// # Errors
     ///
-    /// Returns a boxed pair of the optional radio and error. Binary conversion
-    /// refusal retains the original radio. Failed
-    /// initialization returns a still-proved binary radio only after clean
-    /// modem and transport-pump recovery. Failed recovery returns no radio
-    /// and retains both failures; a new connection needs new protocol proof.
+    /// Returns the error, and the radio if its connection can still be used:
+    ///
+    /// - the errors of [`Radio::into_mmdvm_session`], with the radio unchanged;
+    /// - [`Error::DstarStartup`] if the modem did not answer as expected. If the
+    ///   radio is missing, the connection is lost, and you have to open a new one.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime.
     pub async fn start_gateway_mode(
         radio: Radio<T>,
         config: DstarModemConfig,
@@ -139,15 +144,16 @@ impl<T: Transport + Unpin + 'static> DstarGateway<T, PersistentMmdvm> {
         }
     }
 
-    /// Stop host processing while preserving persistent binary-mode proof.
+    /// Ends the gateway and returns the radio, which stays in Reflector Terminal
+    /// mode.
     ///
-    /// No transient exit, reopen, or CAT command is sent. The returned radio
-    /// may start another persistent session on this same connection.
+    /// You can start another gateway with it. This connection carries no CAT
+    /// commands until Menu 650 is `Off`.
     ///
     /// # Errors
     ///
-    /// Fails if either pump cannot be reclaimed cleanly. On failure no `Radio`
-    /// is returned and the connection must be reopened and re-proved.
+    /// After an error the connection is lost, and you have to open a new one; see
+    /// [`MmdvmSession::shutdown`].
     pub async fn stop(self) -> Result<MmdvmShutdown<Radio<T>>, Error> {
         self.restore
             .shutdown_and_rebuild_binary(self.modem.into_modem())
@@ -156,120 +162,95 @@ impl<T: Transport + Unpin + 'static> DstarGateway<T, PersistentMmdvm> {
 }
 
 impl<T: Transport + Unpin + 'static, Lifecycle> DstarGateway<T, Lifecycle> {
-    /// The fixed [TH-D75 Terminal layout](DstarConfiguration::th_d75_terminal).
-    ///
-    /// Startup verifies the binary version reply on the current connection
-    /// before sending any configuration bytes.
+    /// Returns the configuration that the modem gets at the start. It is always the
+    /// same one, [`DstarConfiguration::th_d75_terminal`].
     #[must_use]
     pub const fn wire_configuration() -> DstarConfiguration {
         DstarConfiguration::th_d75_terminal()
     }
 
-    /// Inspect shared modem configuration and receive state.
-    ///
-    /// The runtime stays paired with the CAT state this gateway restores, so
-    /// the borrow is shared and the runtime cannot be swapped out:
-    ///
-    /// ```compile_fail
-    /// use kenwood_thd75::DstarGateway;
-    /// use kenwood_transport::Transport;
-    ///
-    /// fn swap<T: Transport + Unpin + 'static, L>(
-    ///     left: &mut DstarGateway<T, L>,
-    ///     right: &mut DstarGateway<T, L>,
-    /// ) {
-    ///     std::mem::swap(left.modem(), right.modem());
-    /// }
-    /// ```
-    ///
-    /// There is no `modem_mut` accessor either:
-    ///
-    /// ```compile_fail
-    /// use kenwood_thd75::DstarGateway;
-    /// use kenwood_transport::Transport;
-    ///
-    /// fn swap<T: Transport + Unpin + 'static, L>(
-    ///     left: &mut DstarGateway<T, L>,
-    ///     right: &mut DstarGateway<T, L>,
-    /// ) {
-    ///     std::mem::swap(left.modem_mut(), right.modem_mut());
-    /// }
-    /// ```
+    /// Returns the modem, to look at it, for example at the stations that it has
+    /// [heard](DstarModem::last_heard).
     #[must_use]
     pub const fn modem(&self) -> &DstarModem<StreamAdapter<T>> {
         &self.modem
     }
 
-    /// Receive one shared D-STAR event while retaining the radio and its
-    /// restore state.
+    /// Waits for the next event of the radio, such as a header, a voice frame or a
+    /// text.
     ///
-    /// `Ok(None)` is a quiet poll interval, not a closed modem. Event decoding,
-    /// automatic echo, and pending-event ordering belong to [`DstarModem`].
+    /// The result is `None` if nothing came for a while, at first for 500 ms; see
+    /// [`set_event_timeout`](Self::set_event_timeout). Call this again and again.
+    /// An echo goes on meanwhile.
     ///
     /// # Errors
     ///
-    /// Returns the shared runtime's terminal modem or echo-submission error.
+    /// Returns a [`DstarError`] if the modem has ended. A frame that cannot be read
+    /// is an event, not an error.
     ///
     /// # Cancellation
     ///
-    /// Waiting for input is cancellation-safe. Automatic echo playback is
-    /// not cancellation-atomic; see [`DstarModem::next_event`].
+    /// Dropping the future loses no event and no part of an echo.
     pub async fn next_event(&mut self) -> Result<Option<DstarEvent>, DstarError> {
         self.modem.next_event().await
     }
 
-    /// Submit a D-STAR header through the shared modem's FIFO-gated TX queue.
+    /// Sends the header that begins a transmission. **The radio can transmit it.**
+    ///
+    /// The header waits in a queue until the radio has room for it.
     ///
     /// # Errors
     ///
-    /// Returns the shared modem's closed-session or full-queue error.
+    /// Returns [`DstarError::Shell`] if the modem has ended or the queue is full.
     ///
     /// # Cancellation
     ///
-    /// A queued header may still transmit after cancellation; see
-    /// [`DstarModem::send_header`].
+    /// The header can be sent although the future was dropped.
     pub async fn send_header(&mut self, header: &DstarHeader) -> Result<(), DstarError> {
         self.modem.send_header(header).await
     }
 
-    /// Submit a voice frame without adding model-side pacing or re-encoding.
+    /// Sends a voice frame of a transmission. **The radio can transmit it.**
+    ///
+    /// You need no pause between frames: the queue sends them when the radio has
+    /// room.
     ///
     /// # Errors
     ///
-    /// Returns the shared modem's closed-session or full-queue error.
+    /// Returns [`DstarError::Shell`] if the modem has ended or the queue is full.
     ///
     /// # Cancellation
     ///
-    /// A queued frame may still transmit after cancellation; see
-    /// [`DstarModem::send_voice`].
+    /// The frame can be sent although the future was dropped.
     pub async fn send_voice(&mut self, frame: &VoiceFrame) -> Result<(), DstarError> {
         self.modem.send_voice(frame).await
     }
 
-    /// Submit end-of-transmission through the shared modem's TX queue.
+    /// Sends the end of a transmission.
     ///
     /// # Errors
     ///
-    /// Returns the shared modem's closed-session or full-queue error.
+    /// Returns [`DstarError::Shell`] if the modem has ended or the queue is full.
     ///
     /// # Cancellation
     ///
-    /// A queued marker may still transmit after cancellation; see
-    /// [`DstarModem::send_eot`].
+    /// The end can be sent although the future was dropped.
     pub async fn send_eot(&mut self) -> Result<(), DstarError> {
         self.modem.send_eot().await
     }
 
-    /// Submit a shared-runtime status header using the validated station identity.
+    /// Sends a header that names the connected reflector, or none. **The radio can
+    /// transmit it.**
+    ///
+    /// What the radio shows for it is up to the radio.
     ///
     /// # Errors
     ///
-    /// Returns the shared modem's closed-session or full-queue error.
+    /// Returns [`DstarError::Shell`] if the modem has ended or the queue is full.
     ///
     /// # Cancellation
     ///
-    /// A queued header may still transmit after cancellation; see
-    /// [`DstarModem::send_status_header`].
+    /// The header can be sent although the future was dropped.
     pub async fn send_status_header(
         &mut self,
         reflector: Option<DstarStatusReflector>,
@@ -277,28 +258,26 @@ impl<T: Transport + Unpin + 'static, Lifecycle> DstarGateway<T, Lifecycle> {
         self.modem.send_status_header(reflector).await
     }
 
-    /// Configure the shared runtime's receive-event poll interval.
-    ///
-    /// Inspect the current interval with [`DstarModem::event_timeout`] through
-    /// [`Self::modem`]. This changes no radio setting and performs no I/O.
+    /// Sets how long [`next_event`](Self::next_event) waits. Zero returns only what
+    /// is there already. This sends nothing.
     pub const fn set_event_timeout(&mut self, timeout: Duration) {
         self.modem.set_event_timeout(timeout);
     }
 
-    /// Request status while retaining intervening shared-runtime voice events.
+    /// Asks the modem for its status.
     ///
-    /// One two-second absolute deadline covers request submission, waiting for
-    /// status, and dispatch of unrelated events; see
-    /// [`DstarModem::poll_status`].
+    /// This is rarely needed, because the modem is asked every 250 ms anyway.
+    /// Events that come meanwhile are kept for [`next_event`](Self::next_event). An
+    /// echo goes on.
     ///
     /// # Errors
     ///
-    /// Returns the shared runtime's timeout, modem, or echo-submission error.
+    /// Returns [`DstarError::Timeout`] after 2 seconds, and otherwise the errors of
+    /// [`next_event`](Self::next_event).
     ///
     /// # Cancellation
     ///
-    /// The request may already be queued and automatic echo may have submitted
-    /// TX work. Cancellation does not roll either operation back.
+    /// The question can be sent although the future was dropped.
     pub async fn poll_status(&mut self) -> Result<ModemStatus, DstarError> {
         self.modem.poll_status().await
     }
@@ -319,7 +298,7 @@ impl<T: Transport + Unpin + 'static, Lifecycle> DstarGateway<T, Lifecycle> {
     }
 }
 
-/// Retain the independent initialization and cleanup causes.
+/// Combines the error of the start with that of the cleanup.
 fn startup_cleanup_error(initialization: Error, cleanup: Error) -> Error {
     Error::DstarStartup {
         initialization: Box::new(initialization),
@@ -379,8 +358,8 @@ mod tests {
         let mut mock = MockTransport::new();
         mock.expect(b"\xe0\x03\x00", b"\xe0\x12\x00\x01TH-D75 RTM1.00");
         expect_terminal_start(&mut mock);
-        // An inbound echo command arrives while status is pending. There
-        // must be no outbound header, voice or EOT, even during shutdown.
+        // A station calls the echo while a status is awaited. The echo is off, so
+        // nothing may be sent back, not at the end either.
         let echo = DstarHeader {
             flags: HeaderFlags::NONE,
             rpt2: Callsign::from_wire_bytes(*b"DIRECT  "),
@@ -401,16 +380,13 @@ mod tests {
             radio.probe_silent_link().await,
             crate::LinkDiagnosis::MmdvmMode
         );
-        let mut gateway = DstarGateway::start_gateway_mode(
-            radio,
-            DstarModemConfig::new("N0CALL")?.without_automatic_echo(),
-        )
-        .await
-        .map_err(|failure| failure.1)?;
+        let mut gateway = DstarGateway::start_gateway_mode(radio, DstarModemConfig::new("N0CALL")?)
+            .await
+            .map_err(|failure| failure.1)?;
         let status = gateway.poll_status().await?;
         assert_eq!(status.mode, mmdvm::core::ModemMode::Dstar);
         assert_eq!(status.dstar_space, 127);
-        assert!(!status.tx(), "radio must report idle transmit state");
+        assert!(!status.flags.tx(), "radio must report idle transmit state");
         assert_eq!(
             gateway.modem().last_heard().len(),
             1,
@@ -471,7 +447,7 @@ mod tests {
         let Err(failure) = DstarGateway::start(
             Radio::new(MockTransport::new()),
             TncDataBand::B,
-            DstarModemConfig::new("N0CALL")?.without_automatic_echo(),
+            DstarModemConfig::new("N0CALL")?,
         )
         .await
         else {

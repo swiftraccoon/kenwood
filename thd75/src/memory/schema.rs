@@ -1,39 +1,79 @@
-//! Schema-driven MCP menu fields and safe masked patch planning.
+//! Every menu setting of the radio, by its name.
 //!
-//! The official MCP-D75 application serializes menu properties into a raw
-//! 500,480-byte image.  [`FieldDescriptor`] models those serializer writes,
-//! while [`PatchPlanner`] converts requested values into byte masks that can
-//! be applied to freshly-read radio pages.  Bit fields therefore preserve
-//! unrelated bits even when the caller does not hold a current full image.
+//! [`MCP_D75_MENU_FIELDS`](super::MCP_D75_MENU_FIELDS) lists 400 settings of
+//! firmware 1.03, among them the entries of lists such as the stored positions.
+//! A name begins with `radio.`, `gps.`, `aprs.` or `dv.`, such as `radio.Beep`;
+//! [`menu_field`](super::menu_field) finds the setting and
+//! [`MenuField`](super::MenuField) says which values it takes.
 //!
-//! Scalar codecs and atomic bit ownership belong to `kenwood-schema`.
-//! This facade selects canonical booleans and exact text padding, validates
-//! catalog identity and menu domains, and maps claims onto writable TH-D75
-//! pages. It performs no protocol I/O or connection recovery.
+//! This switches the key beep on and sets its volume to 3 in a copy of the
+//! memory:
+//!
+//! ```rust
+//! use kenwood_schema::{DecodedFieldValue, FieldValue};
+//! use kenwood_thd75::memory::{MemoryImage, PatchPlanner, menu_field};
+//! # use kenwood_thd75::protocol::programming::TOTAL_SIZE;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let mut image = MemoryImage::from_raw(vec![0; TOTAL_SIZE])?;
+//! let beep = menu_field("radio.Beep").ok_or("no such setting")?;
+//! let volume = menu_field("radio.BeepVolume").ok_or("no such setting")?;
+//!
+//! let mut planner = PatchPlanner::new();
+//! beep.plan_value(&mut planner, FieldValue::Bool(true))?;
+//! volume.plan_value(&mut planner, FieldValue::Unsigned(3))?;
+//! let patches = planner.finish()?;
+//!
+//! image.apply_menu_patches(&patches)?;
+//! assert_eq!(image.menu_setting("radio.Beep")?, Some(DecodedFieldValue::Bool(true)));
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! [`Radio::apply_menu_patches_via_mcp`](crate::Radio::apply_menu_patches_via_mcp)
+//! makes the same change in a connected radio, and
+//! [`Radio::read_menu_snapshot`](crate::Radio::read_menu_snapshot) reads
+//! settings from it. [`MenuRestore`](super::backup::MenuRestore) takes the
+//! values from a backup.
+//!
+//! # Values
+//!
+//! - The radio can store numbers that its menu does not offer, such as 31 for
+//!   `[PF1]`. The methods with `stored` in their name read them, the others
+//!   return an error, and a [`PatchPlanner`] never writes them.
+//! - A switch is stored as 0 or 1; any other number is an error.
+//! - A short text is filled up, with zero bytes in most settings and with
+//!   spaces in some. Other bytes after the first zero byte are an error.
+//!
+//! # Left out
+//!
+//! Six settings of firmware 1.03 are not in the list. The picture of the GPS
+//! log, `radio.GpsLogBitmap`, reaches into the factory calibration, which this
+//! crate never writes. For the five `MyPositionChannel` the values are unknown.
 
 use std::collections::BTreeMap;
-use std::fmt;
 
 use kenwood_schema::{
-    BooleanDecoding, ByteClaims, CodecError, DecodeOptions, DecodedFieldValue, FieldCodec,
-    FieldValue, MaskedByte, PatchError, TextPolicy, ValueDomain, ValueKind,
+    BooleanDecoding, ByteClaims, ChoiceError, CodecError, DecodeOptions, DecodedFieldValue,
+    FieldCodec, FieldValue, MaskedByte, PatchError, TextPolicy, ValueDomain,
 };
 
 use crate::protocol::programming::{self, McpPage, WritableMcpPage};
 
-/// One persistent MCP-D75 menu field.
+/// Where a setting stands in the memory, and how.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FieldDescriptor {
-    /// Stable field name, normally prefixed with its menu group.
+    /// Name, such as `radio.Beep`.
     pub name: &'static str,
-    /// Absolute byte offset in the raw MCP image.
+    /// Address of the first byte.
     pub offset: usize,
-    /// Storage encoding and validation domain.
+    /// Format: number, switch, text or bytes, and the values that the menu offers.
     pub codec: FieldCodec,
 }
 
 impl FieldDescriptor {
-    /// Construct a field descriptor.
+    /// Describes a setting that [`MCP_D75_MENU_FIELDS`](super::MCP_D75_MENU_FIELDS)
+    /// does not have.
     #[must_use]
     pub const fn new(name: &'static str, offset: usize, codec: FieldCodec) -> Self {
         Self {
@@ -43,13 +83,12 @@ impl FieldDescriptor {
         }
     }
 
-    /// Physical MCP page containing the field's first byte.
+    /// The page of the first byte.
     ///
     /// # Errors
     ///
-    /// Returns [`SchemaError::OffsetTooLarge`] when the offset cannot be
-    /// represented by the TH-D75's 16-bit page address, or
-    /// [`SchemaError::OutOfBounds`] when it is outside the physical image.
+    /// [`SchemaError::OutOfBounds`] or [`SchemaError::OffsetTooLarge`] if the
+    /// address is not in the memory of the radio.
     pub fn page(self) -> Result<McpPage, SchemaError> {
         let page = self.offset / programming::PAGE_SIZE;
         let page = u16::try_from(page).map_err(|_| SchemaError::OffsetTooLarge {
@@ -64,17 +103,12 @@ impl FieldDescriptor {
         })
     }
 
-    /// Every physical MCP page the field's encoded bytes touch, ascending.
-    ///
-    /// Multi-byte fields can span pages (the widest generated field spans
-    /// hundreds), so sparse reads must fetch this whole list rather than
-    /// [`Self::page`] alone.
+    /// All pages that the setting touches, in ascending order.
     ///
     /// # Errors
     ///
-    /// Returns [`SchemaError::OffsetTooLarge`] when the span overflows the
-    /// host's address space, or
-    /// [`SchemaError::OutOfBounds`] when the span leaves the physical image.
+    /// [`SchemaError::OutOfBounds`] or [`SchemaError::OffsetTooLarge`] if it ends
+    /// outside of the memory of the radio.
     pub fn pages(self) -> Result<Vec<McpPage>, SchemaError> {
         let len = self.codec.encoded_len();
         let last_offset = self
@@ -111,55 +145,45 @@ impl FieldDescriptor {
         Ok(pages)
     }
 
-    /// Decode this field from a complete raw MCP image.
+    /// Reads the setting from the bytes of a [`MemoryImage`](super::MemoryImage).
     ///
     /// # Errors
     ///
-    /// Returns an error for an out-of-bounds field, stale descriptor, invalid
-    /// encoded value, or a value outside the field's declared domain.
-    /// [`CodecError::FixedStringDataAfterNul`] identifies an ambiguous
-    /// NUL-padded field instead of discarding bytes after its terminator. If
-    /// this descriptor names a generated menu field, its finite enum or
-    /// UI-choice domain is enforced as well.
+    /// [`SchemaError::Codec`] or [`SchemaError::Choice`] if the stored value is
+    /// none that the menu offers, [`SchemaError::OutOfBounds`] if the bytes end
+    /// before it, and [`SchemaError::CatalogDescriptorMismatch`] if the list has
+    /// another setting of this name.
     pub fn read(self, image: &[u8]) -> Result<DecodedFieldValue, SchemaError> {
         self.decode(image, ValueDomain::Writable)
     }
 
-    /// Decode this field's exact stored value from a complete raw MCP image.
-    ///
-    /// Unlike [`Self::read`], this accepts every value representable by the
-    /// storage codec even when the value is outside the radio's official
-    /// writable menu domain. This is intended for lossless snapshots of
-    /// factory, firmware-added, and otherwise off-menu values. It does not
-    /// relax [`PatchPlanner`] or any other write path.
+    /// Reads the setting as [`read`](Self::read) does, also a number that the menu
+    /// does not offer.
     ///
     /// # Errors
     ///
-    /// Returns an error for an out-of-bounds field, stale descriptor, or an
-    /// invalid stored representation such as a non-boolean byte in a boolean
-    /// field or malformed fixed-width text.
+    /// As for [`read`](Self::read), but [`SchemaError::Codec`] only for a switch
+    /// that is neither 0 nor 1 and for a malformed text.
     pub fn read_stored(self, image: &[u8]) -> Result<DecodedFieldValue, SchemaError> {
         self.decode(image, ValueDomain::Stored)
     }
 
-    /// Validate that a typed value is representable by this field's storage
-    /// codec without requiring it to be in the writable menu domain.
-    ///
-    /// This is suitable for optimistic-concurrency expected values copied
-    /// from [`Self::read_stored`]. Callers must still use [`PatchPlanner`] to
-    /// validate any value that will be written.
+    /// Checks that the setting can store a value, even if the menu does not offer
+    /// it.
     ///
     /// # Errors
     ///
-    /// Returns an error for a mismatched value kind, a value wider than the
-    /// storage representation, malformed text or byte lengths, or a stale
-    /// generated descriptor.
+    /// [`SchemaError::Codec`] for a value of another kind, a number that is too
+    /// large and a text or bytes of a wrong length.
+    /// [`SchemaError::CatalogDescriptorMismatch`] as for [`read`](Self::read).
     pub fn validate_stored_value(self, value: FieldValue<'_>) -> Result<(), SchemaError> {
         let _catalog_field = self.validate_catalog_descriptor()?;
         let _encoded = encode_field(&self, value, ValueDomain::Stored)?;
         Ok(())
     }
 
+    /// The entry of this name in the list, which must have the same address and
+    /// format.
     fn validate_catalog_descriptor(self) -> Result<Option<&'static super::MenuField>, SchemaError> {
         let menu_field = super::menu_field(self.name);
         if let Some(field) = menu_field
@@ -179,7 +203,7 @@ impl FieldDescriptor {
         self.decode_bytes(bytes, domain)
     }
 
-    /// Decode exactly the field's storage bytes under its original catalog identity.
+    /// Reads the setting from its own bytes.
     pub(crate) fn decode_bytes(
         self,
         bytes: &[u8],
@@ -215,164 +239,84 @@ impl FieldDescriptor {
     }
 }
 
-/// Failure while validating, encoding, merging, or applying schema patches.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Why a menu setting cannot be read or changed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SchemaError {
-    /// Scalar storage validation failed, retaining the shared typed cause.
+    /// The value does not fit the format of the setting.
+    #[error("field {field}: {source}")]
     Codec {
-        /// Field whose storage representation was rejected.
+        /// Name of the setting.
         field: &'static str,
-        /// Model-neutral codec failure with field-relative byte positions.
+        /// What does not fit. Its byte positions count from the start of the
+        /// setting.
         source: CodecError,
     },
-    /// Bit ownership validation failed before the plan was changed.
-    Patch(PatchError),
-    /// A finite menu domain requires a different value kind.
-    TypeMismatch {
-        /// Field name.
+    /// Two changes give the same bits different values.
+    #[error(transparent)]
+    Patch(#[from] PatchError),
+    /// The menu does not offer the value.
+    #[error("field {field}: {source}")]
+    Choice {
+        /// Name of the setting.
         field: &'static str,
-        /// Codec's expected value kind.
-        expected: ValueKind,
-        /// Supplied value kind.
-        actual: ValueKind,
+        /// The number, or that the value is no number.
+        source: ChoiceError,
     },
-    /// An unsigned raw value is not a member of the field's finite domain.
-    DisallowedValue {
-        /// Field name.
-        field: &'static str,
-        /// Supplied raw value.
-        value: u64,
-    },
-    /// A descriptor reuses a generated catalog name with different metadata.
-    CatalogDescriptorMismatch {
-        /// Field name shared with the generated catalog entry.
-        field: &'static str,
-        /// Offset supplied by the caller.
-        offset: usize,
-        /// Offset declared by the generated catalog.
-        expected_offset: usize,
-    },
-    /// A field extends beyond the target image.
-    OutOfBounds {
-        /// Field name.
-        field: &'static str,
-        /// Absolute starting offset.
-        offset: usize,
-        /// Required byte count.
-        len: usize,
-        /// Available image byte count.
-        image_len: usize,
-    },
-    /// A sparse snapshot does not contain a page required by the field.
-    SnapshotPageMissing {
-        /// Field whose bytes were requested.
-        field: &'static str,
-        /// Required page absent from the snapshot.
-        page: McpPage,
-    },
-    /// An offset cannot be represented by a 16-bit MCP page number.
-    OffsetTooLarge {
-        /// Field name.
-        field: &'static str,
-        /// Absolute byte offset.
-        offset: usize,
-    },
-    /// A patch targets the factory-calibration region, which must never be
-    /// overwritten.
-    WriteProtected {
-        /// Field name.
-        field: &'static str,
-        /// Protected MCP page.
-        page: McpPage,
-    },
-}
-
-impl fmt::Display for SchemaError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Codec { field, source } => write!(f, "field {field}: {source}"),
-            Self::Patch(source) => source.fmt(f),
-            Self::TypeMismatch {
-                field,
-                expected,
-                actual,
-            } => write!(f, "field {field} expects {expected}, received {actual}"),
-            Self::DisallowedValue { field, value } => {
-                write!(f, "field {field} does not allow raw value {value}")
-            }
-            Self::CatalogDescriptorMismatch {
-                field,
-                offset,
-                expected_offset,
-            } => fmt_catalog_descriptor_mismatch(f, field, *offset, *expected_offset),
-            Self::OutOfBounds {
-                field,
-                offset,
-                len,
-                image_len,
-            } => fmt_out_of_bounds(f, field, *offset, *len, *image_len),
-            Self::SnapshotPageMissing { field, page } => write!(
-                f,
-                "field {field} requires MCP page 0x{page:04X}, which was not fetched"
-            ),
-            Self::OffsetTooLarge { field, offset } => fmt_offset_too_large(f, field, *offset),
-            Self::WriteProtected { field, page } => write!(
-                f,
-                "field {field} touches write-protected factory calibration page 0x{page:04X}"
-            ),
-        }
-    }
-}
-
-fn fmt_offset_too_large(
-    formatter: &mut fmt::Formatter<'_>,
-    field: &str,
-    offset: usize,
-) -> fmt::Result {
-    write!(
-        formatter,
-        "field {field} offset 0x{offset:X} exceeds MCP addressing"
-    )
-}
-
-fn fmt_catalog_descriptor_mismatch(
-    formatter: &mut fmt::Formatter<'_>,
-    field: &str,
-    offset: usize,
-    expected_offset: usize,
-) -> fmt::Result {
-    write!(
-        formatter,
+    /// The list has a setting of this name with another address or format.
+    #[error(
         "field {field} descriptor does not match the generated catalog \
          (offset 0x{offset:X}, expected 0x{expected_offset:X})"
-    )
+    )]
+    CatalogDescriptorMismatch {
+        /// Name of the setting.
+        field: &'static str,
+        /// The address that was given.
+        offset: usize,
+        /// The address in the list.
+        expected_offset: usize,
+    },
+    /// The setting ends outside of the image or of the memory of the radio.
+    #[error("field {field} range 0x{offset:X}..+{len} exceeds image length {image_len}")]
+    OutOfBounds {
+        /// Name of the setting.
+        field: &'static str,
+        /// Address of its first byte.
+        offset: usize,
+        /// Number of its bytes.
+        len: usize,
+        /// Number of bytes that there are.
+        image_len: usize,
+    },
+    /// The [`MenuFieldSnapshot`](crate::radio::menu::MenuFieldSnapshot) lacks a
+    /// page of the setting.
+    #[error("field {field} requires MCP page 0x{page:04X}, which was not fetched")]
+    SnapshotPageMissing {
+        /// Name of the setting.
+        field: &'static str,
+        /// The page.
+        page: McpPage,
+    },
+    /// The address is above all pages.
+    #[error("field {field} offset 0x{offset:X} exceeds MCP addressing")]
+    OffsetTooLarge {
+        /// Name of the setting.
+        field: &'static str,
+        /// The address.
+        offset: usize,
+    },
+    /// The setting stands in the factory calibration, which this crate never
+    /// writes.
+    #[error("field {field} touches write-protected factory calibration page 0x{page:04X}")]
+    WriteProtected {
+        /// Name of the setting.
+        field: &'static str,
+        /// The page.
+        page: McpPage,
+    },
 }
 
-fn fmt_out_of_bounds(
-    formatter: &mut fmt::Formatter<'_>,
-    field: &str,
-    offset: usize,
-    len: usize,
-    image_len: usize,
-) -> fmt::Result {
-    write!(
-        formatter,
-        "field {field} range 0x{offset:X}..+{len} exceeds image length {image_len}"
-    )
-}
-
-impl std::error::Error for SchemaError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Codec { source, .. } => Some(source),
-            Self::Patch(source) => Some(source),
-            _ => None,
-        }
-    }
-}
-
-/// Masked changes for one 256-byte MCP page.
+/// The changes in one page of 256 bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PagePatch {
     page: WritableMcpPage,
@@ -380,21 +324,19 @@ pub struct PagePatch {
 }
 
 impl PagePatch {
-    /// Validated writable MCP page address.
+    /// The page.
     #[must_use]
     pub const fn page(&self) -> WritableMcpPage {
         self.page
     }
 
-    /// Sorted byte patches within this page.
+    /// The changed bytes, in ascending order.
     #[must_use]
     pub fn bytes(&self) -> &[MaskedByte] {
         &self.bytes
     }
 
-    /// Apply this patch to a freshly-read page.
-    ///
-    /// Every byte update is masked so unrelated bits remain unchanged.
+    /// Makes the changes in the bytes of the page. The other bits stay as they are.
     pub fn apply_to_page(&self, page: &mut [u8; programming::PAGE_SIZE]) {
         for patch in &self.bytes {
             if let Some(byte) = page.get_mut(patch.offset()) {
@@ -404,52 +346,48 @@ impl PagePatch {
     }
 }
 
-/// A validated, page-coalesced group of MCP field changes.
+/// Changes of menu settings, ordered by page. A [`PatchPlanner`] makes them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PatchSet {
     pages: Vec<PagePatch>,
 }
 
 impl PatchSet {
-    /// Whether this set contains no byte changes.
+    /// Whether there is no change.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.pages.is_empty()
     }
 
-    /// Number of pages touched by this set.
+    /// Number of pages with changes.
     #[must_use]
     pub const fn len(&self) -> usize {
         self.pages.len()
     }
 
-    /// Sorted page patches.
+    /// The changes, in ascending order of the pages.
     #[must_use]
     pub fn page_patches(&self) -> &[PagePatch] {
         &self.pages
     }
 
-    /// Iterate over the sorted writable MCP page addresses.
+    /// The pages with changes, in ascending order.
     pub fn pages(&self) -> impl Iterator<Item = WritableMcpPage> + '_ {
         self.pages.iter().map(PagePatch::page)
     }
 
-    /// Find the patch for one MCP page.
+    /// The changes in one page.
     #[must_use]
     pub fn page(&self, page: WritableMcpPage) -> Option<&PagePatch> {
         self.pages.iter().find(|patch| patch.page == page)
     }
 
-    /// Apply every patch to a complete raw MCP image.
-    ///
-    /// The whole set is validated against the image bounds before any byte
-    /// is modified, so a failed application never leaves the image partially
-    /// patched.
+    /// Makes the changes in the bytes of a [`MemoryImage`](super::MemoryImage).
     ///
     /// # Errors
     ///
-    /// Returns [`SchemaError::OutOfBounds`] if the image does not contain a
-    /// touched byte; the image is unmodified in that case.
+    /// [`SchemaError::OutOfBounds`] if a change is behind the end of the bytes,
+    /// which then stay as they were.
     pub fn apply_to_image(&self, image: &mut [u8]) -> Result<(), SchemaError> {
         for page_patch in &self.pages {
             let page_start = usize::from(page_patch.page.as_raw()) * programming::PAGE_SIZE;
@@ -478,14 +416,15 @@ impl PatchSet {
     }
 }
 
-/// Builds a [`PatchSet`] without requiring a cached memory image.
+/// Collects changes of menu settings for a [`PatchSet`]. The [module](self) has
+/// an example.
 #[derive(Debug, Default)]
 pub struct PatchPlanner {
     bytes: ByteClaims,
 }
 
 impl PatchPlanner {
-    /// Create an empty planner.
+    /// A plan without changes.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -493,34 +432,19 @@ impl PatchPlanner {
         }
     }
 
-    /// Add a requested menu field value.
+    /// Adds the new value of a setting.
     ///
-    /// Non-overlapping bits at the same byte are coalesced.  Overlapping bits
-    /// may be repeated only when both assignments request the same value;
-    /// assigning a different value to already-claimed bits is a
-    /// [`PatchError::Conflict`]. A later assignment therefore never
-    /// silently replaces an earlier one. Every assignment is checked in full
-    /// before merging; an error leaves all previously planned bytes and bit
-    /// claims unchanged, and the planner remains usable.
-    ///
-    /// The descriptor carries a construction-validated storage codec. Finite
-    /// enum and UI-choice domains live in generated [`MenuField`] metadata.
-    /// If this descriptor names a generated menu field, those domains are also
-    /// enforced so callers cannot bypass [`MenuField::plan_value`] by passing
-    /// its descriptor directly. A descriptor that reuses a generated field
-    /// name but does not exactly match its catalog entry is rejected.
+    /// The same setting may come twice only with the same value. After an error the
+    /// plan is as it was and can be used on.
+    /// [`MenuField::plan_value`](super::MenuField::plan_value) does the same for a
+    /// setting from the list.
     ///
     /// # Errors
     ///
-    /// Returns [`SchemaError::DisallowedValue`] for a generated field value
-    /// outside its finite enum or UI-choice domain, and
-    /// [`SchemaError::CatalogDescriptorMismatch`] when generated catalog
-    /// metadata has been altered. Other errors cover type mismatches,
-    /// out-of-range values, oversized or padding-ambiguous text, invalid byte
-    /// input, invalid spans, and conflicting overlapping patches.
-    ///
-    /// [`MenuField`]: super::MenuField
-    /// [`MenuField::plan_value`]: super::MenuField::plan_value
+    /// [`SchemaError::Codec`] or [`SchemaError::Choice`] if the menu does not offer
+    /// the value, [`SchemaError::Patch`] if the plan gives one of its bits another
+    /// value already, and [`SchemaError::CatalogDescriptorMismatch`] if the list
+    /// has another setting of this name.
     pub fn set(
         &mut self,
         field: &FieldDescriptor,
@@ -530,24 +454,17 @@ impl PatchPlanner {
             menu_field.validate_patch_value(value)?;
         }
         let encoded = encode_field(field, value, ValueDomain::Writable)?;
-        self.bytes
-            .merge_atomic(field.name, &encoded)
-            .map_err(SchemaError::Patch)?;
+        self.bytes.merge_atomic(field.name, &encoded)?;
         Ok(self)
     }
 
-    /// Finish and return patches grouped by ascending MCP page.
-    ///
-    /// The complete plan is validated against the radio's address space
-    /// before any patch is produced, so a [`PatchSet`] can never address
-    /// bytes outside the real memory image or inside the factory-calibration
-    /// region.
+    /// The collected changes.
     ///
     /// # Errors
     ///
-    /// Returns [`SchemaError::OutOfBounds`] for a patch beyond the radio's
-    /// memory image, and [`SchemaError::WriteProtected`] for a patch inside
-    /// the factory-calibration region.
+    /// [`SchemaError::OutOfBounds`] or [`SchemaError::WriteProtected`] if a setting
+    /// that is not from the list stands outside of the memory or in the factory
+    /// calibration.
     pub fn finish(self) -> Result<PatchSet, SchemaError> {
         let mut pages: BTreeMap<WritableMcpPage, Vec<MaskedByte>> = BTreeMap::new();
         for (owner, claim) in self.bytes.into_claims() {
@@ -643,55 +560,6 @@ fn read_range<'a>(
     })
 }
 
-impl super::menu_fields::StorageTransform {
-    /// Convert a stored raw integer into its display-unit value, rounded to
-    /// one decimal place (the official application's display precision).
-    ///
-    /// Returns `None` when the raw value exceeds the exactly-representable
-    /// integer range of `f64`. Construction requires positive ratio operands.
-    #[must_use]
-    pub fn decode_display(&self, raw: u64) -> Option<f64> {
-        const EXACT_INTEGER_BOUND: u64 = 1 << 53;
-        if raw > EXACT_INTEGER_BOUND {
-            return None;
-        }
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "raw is bounded to 2^53 above, so its conversion is exact"
-        )]
-        let value = (raw as f64) * f64::from(self.denominator()) / f64::from(self.numerator());
-        Some((value * 10.0).round() / 10.0)
-    }
-
-    /// Convert a display-unit value into the stored raw integer:
-    /// `round(display * numerator / denominator)`.
-    ///
-    /// Returns `None` for a non-finite input, a negative
-    /// result, or a result beyond the exactly-representable integer range of
-    /// `f64`. Field-domain validation stays with the patch planner:
-    /// [`PatchPlanner::set`] enforces generated domains on the encoded value.
-    #[must_use]
-    pub fn encode_display(&self, display: f64) -> Option<u64> {
-        /// Largest f64 value that is still an exactly-representable integer.
-        const EXACT_INTEGER_BOUND: f64 = 9_007_199_254_740_992.0;
-        if !display.is_finite() {
-            return None;
-        }
-        let encoded =
-            (display * f64::from(self.numerator()) / f64::from(self.denominator())).round();
-        if !(0.0..=EXACT_INTEGER_BOUND).contains(&encoded) {
-            return None;
-        }
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "encoded is a rounded integer proven within 0..=2^53 by the containment \
-                      check above"
-        )]
-        Some(encoded as u64)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use kenwood_schema::FieldCodec as SharedFieldCodec;
@@ -704,15 +572,12 @@ mod tests {
     const ENABLE: FieldDescriptor = FieldDescriptor::new(
         "test.enable",
         0x1010,
-        match FieldCodec::new(CodecSpec::BitField {
+        FieldCodec::constant(CodecSpec::BitField {
             mask: 0b0000_0100,
             shift: 2,
             min: 0,
             max: 1,
-        }) {
-            Ok(codec) => codec,
-            Err(_) => unreachable!(),
-        },
+        }),
     );
 
     #[test]
@@ -1393,8 +1258,7 @@ mod tests {
             .set(&high, FieldValue::Unsigned(0x5A))?;
         let patches = planner.finish()?;
 
-        // The image ends between the two patched bytes, so the set as a
-        // whole is out of bounds and nothing may change.
+        // The image ends between the two changed bytes.
         let mut image = vec![0_u8; 0x1100];
         let result = patches.apply_to_image(&mut image);
         assert!(
@@ -1484,34 +1348,6 @@ mod tests {
             matches!(outside_result, Err(SchemaError::OutOfBounds { .. })),
             "a span outside the image must be refused: {outside_result:?}"
         );
-        Ok(())
-    }
-
-    #[test]
-    fn storage_transform_round_trips_the_documented_scaling() -> TestResult {
-        use crate::memory::menu_fields::StorageTransform;
-
-        // A real generated ratio: stored per-minute rate for a
-        // seconds-denominated display value.
-        let per_minute = StorageTransform::new("seconds", 10_000, 60).ok_or("valid unit ratio")?;
-        assert_eq!(per_minute.encode_display(3.0), Some(500));
-        let decoded = per_minute
-            .decode_display(500)
-            .ok_or("decode of an in-range raw value must succeed")?;
-        assert!(
-            (decoded - 3.0).abs() < f64::EPSILON,
-            "raw 500 must decode to 3.0 seconds, got {decoded}"
-        );
-
-        assert!(StorageTransform::new("x", 0, 60).is_none());
-        assert!(StorageTransform::new("x", 10, 0).is_none());
-        assert!(StorageTransform::new("", 10, 1).is_none());
-        let maximum =
-            StorageTransform::new("x", u32::MAX, u32::MAX).ok_or("valid maximum ratio")?;
-        assert_eq!(maximum.decode_display(1), Some(1.0));
-        assert_eq!(maximum.encode_display(1.0), Some(1));
-        assert_eq!(per_minute.encode_display(f64::NAN), None);
-        assert_eq!(per_minute.encode_display(-1.0), None);
         Ok(())
     }
 }

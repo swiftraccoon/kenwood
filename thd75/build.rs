@@ -1,4 +1,4 @@
-//! Build script: compiles the native Vision wrapper for macOS targets.
+//! Compiles the bridge to the Vision framework, for macOS only.
 
 use std::env;
 
@@ -10,8 +10,8 @@ fn main() {
 
     println!("cargo:rerun-if-changed=src/screen/vision_mac.m");
 
-    // The deterministic archive flag from the `cc` crate causes cosmetic
-    // warnings with Xcode's `ar`; the archives themselves remain valid.
+    // The `ar` of Xcode warns about a flag that `cc` passes to it. The archive is
+    // valid nevertheless.
     cc::Build::new()
         .file("src/screen/vision_mac.m")
         .flag("-fobjc-arc")

@@ -1,27 +1,55 @@
-//! Import `RepeaterBook` CSV exports and preview changes to FM memories.
+//! Checking FM channels against a list from the website `RepeaterBook`, and
+//! adding its repeaters as channels.
 //!
-//! [`RepeaterBook::compare`] matches a whole callsign and output frequency.
-//! [`RepeaterBook::correct`] updates only selected input frequencies or
-//! signaling fields. [`RepeaterBook::import`] maps specific CSV lines to
-//! empty slots. Both operations return an offline [`ChannelPlan`]. Inspect
-//! [`ChannelPlan::changes`] before applying it to an image or a radio.
+//! [`RepeaterBook::parse`] reads the CSV export.
+//! [`compare`](RepeaterBook::compare) shows which channels differ from the
+//! list, [`correct`](RepeaterBook::correct) plans the corrections and
+//! [`import`](RepeaterBook::import) plans new channels. A row belongs to a
+//! channel if its callsign is the name of the channel and its output is the
+//! receive frequency.
 //!
+//! This corrects the transmit frequency of channel 42 in a backup:
+//!
+//! ```rust,no_run
+//! use kenwood_thd75::memory::repeaterbook::{Correction, RepeaterBook};
+//! use kenwood_thd75::{MemoryImage, RegularChannel};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let book = RepeaterBook::parse(&std::fs::read_to_string("repeaters.csv")?)?;
+//! let mut image = MemoryImage::open("radio.d75")?;
+//! let plan = book.correct(&image, &[(RegularChannel::new(42)?, Correction::Input)])?;
+//! for change in plan.changes() {
+//!     println!("{:?} -> {:?}", change.before(), change.after());
+//! }
+//! plan.apply_to_image(&mut image)?;
+//! # Ok(())
+//! # }
 //! ```
-//! use kenwood_thd75::memory::repeaterbook::{AccessTone, RepeaterBook};
 //!
-//! let book = RepeaterBook::parse(concat!(
-//!     "Output Freq,Input Freq,Offset,Uplink Tone,Downlink Tone,Call,",
-//!     "Location,County,State,Modes,Digital Access\n",
-//!     "145.100000,144.50000,-,100.0,,W1AW,Example,,,FM ,\n",
-//! ))?;
-//! let row = book.rows().first().ok_or("empty export")?;
-//! assert_eq!(row.input().as_hz(), 144_500_000);
-//! assert_eq!(row.downlink(), AccessTone::Unknown);
-//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! [`ChannelPlan::apply`] writes the same plan to a radio.
+//!
+//! # The file
+//!
+//! The file is UTF-8 text with this header:
+//!
+//! ```text
+//! Output Freq,Input Freq,Offset,Uplink Tone,Downlink Tone,Call,Location,County,State,Modes,Digital Access
 //! ```
+//!
+//! | Column | Content |
+//! |---|---|
+//! | `Output Freq` | frequency on which the repeater sends, in MHz with up to six decimals |
+//! | `Input Freq` | frequency on which it receives |
+//! | `Offset` | `+` or `-`, as the input is above or below the output; empty or `0` if they are the same; `s` for an odd split |
+//! | `Uplink Tone` | tone that the repeater needs, an [`AccessTone`] |
+//! | `Downlink Tone` | tone that it sends, an [`AccessTone`] |
+//! | `Call` | callsign: letters, digits, `/` and `-`, up to 16 characters |
+//! | `Modes` | modes with spaces between them; only rows with `FM` can be compared and added |
+//! | others | any text |
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::str::FromStr;
 
 use super::backup::ChannelChange;
 use super::channel_plan::{ChannelDraft, ChannelPlan, ChannelPlanError};
@@ -39,16 +67,17 @@ pub use signaling::AccessTone;
 #[cfg(test)]
 mod tests;
 
-/// A physical data line in a CSV file whose header occupies line one.
+/// Number of a line in the file. The header is line 1, so the first repeater
+/// stands in line 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CsvLine(usize);
 
 impl CsvLine {
-    /// Validate a one-based data line number.
+    /// Checks a number.
     ///
     /// # Errors
     ///
-    /// Returns [`BookError::InvalidLine`] for 0 or 1.
+    /// [`BookError::InvalidLine`] for 0 and 1.
     pub const fn new(line: usize) -> Result<Self, BookError> {
         if line < 2 {
             return Err(BookError::InvalidLine { line });
@@ -56,7 +85,7 @@ impl CsvLine {
         Ok(Self(line))
     }
 
-    /// First physical line of the selected CSV record.
+    /// The number.
     #[must_use]
     pub const fn get(self) -> usize {
         self.0
@@ -69,98 +98,119 @@ impl fmt::Display for CsvLine {
     }
 }
 
-/// A CSV, selection or channel validation error. Failed plans leave the image intact.
+/// Why a list cannot be read, or a change of channels not planned.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum BookError {
-    /// The export is missing its eleven-column header.
+    /// The first line is not the header of an export.
     #[error("expected the RepeaterBook header from Output Freq through Digital Access")]
     Header,
-    /// A data record contains invalid syntax or an invalid field.
+    /// A row has another number of columns, wrong quotes or a wrong value.
     #[error("CSV line {line} has invalid {field}")]
     Field {
-        /// First physical line of the record.
+        /// The line in which the row begins.
         line: CsvLine,
-        /// Column or structural rule that failed validation.
+        /// The column, or `column count or quoting`.
         field: &'static str,
     },
-    /// A selection points before the first data record.
+    /// A line number is 0 or 1.
     #[error("CSV line {line} is before the first data row")]
     InvalidLine {
-        /// Rejected input.
+        /// The number.
         line: usize,
     },
-    /// A selected data line is absent from this export.
+    /// No repeater begins in this line.
     #[error("CSV line {line} is missing from this export")]
     Missing {
-        /// Selected line.
+        /// The line.
         line: CsvLine,
     },
-    /// A batch contains two operations for one slot.
+    /// A channel is named twice.
     #[error("channel {channel} was selected more than once")]
     Duplicate {
-        /// Repeated destination.
+        /// The channel.
         channel: RegularChannel,
     },
-    /// Existing memory has no single matching FM record.
+    /// Not exactly one row belongs to the channel.
     #[error("channel {channel} needs one matching FM row, found {status:?}")]
     Match {
-        /// Channel selected for correction.
+        /// The channel.
         channel: RegularChannel,
-        /// Outcome of the FM callsign and frequency comparison.
+        /// How many rows belong to it.
         status: MatchStatus,
     },
-    /// This operation cannot encode the requested settings.
+    /// A channel cannot hold what the row says.
     #[error("CSV line {line} cannot be used, {reason}")]
     Unsupported {
-        /// Selected row.
+        /// The line in which the row begins.
         line: CsvLine,
-        /// Setting or pair of settings that prevents the operation.
+        /// What the channel cannot hold.
         reason: &'static str,
     },
-    /// A slot cannot be decoded from the supplied image.
+    /// A channel in the image is malformed.
     #[error(transparent)]
     Memory(#[from] MemoryError),
-    /// An individual slot cannot be created or edited.
+    /// The change of the channels cannot be planned.
     #[error(transparent)]
     Plan(#[from] ChannelPlanError),
-    /// A typed channel field failed validation.
+    /// A value of the row is not valid in a channel.
     #[error(transparent)]
     Validation(#[from] ValidationError),
 }
 
-/// How the programmed channel relates to this export.
+/// How many rows belong to a channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchStatus {
-    /// Exactly one FM-capable row has this callsign and output frequency.
+    /// One.
     Unique,
-    /// No FM row matches both fields.
+    /// None.
     Unmatched,
-    /// Multiple FM rows match both fields, even if the data is identical.
+    /// Several, even if they are the same.
     Ambiguous,
-    /// The stored mode is outside the FM comparison.
+    /// Not compared, because the channel has another mode than FM.
     NotFm,
 }
 
-/// Which differences to apply to a uniquely matched channel.
+/// What to take over from the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Correction {
-    /// Repeater input frequency, including the shift or split selection.
+    /// The transmit frequency.
     Input,
-    /// Effective uplink and downlink tones specified by the export.
+    /// The tones.
     Tone,
-    /// Both the repeater input and the specified tones.
+    /// Both.
     Both,
 }
 
-/// An eleven-column export with the source order and line numbers intact.
+impl FromStr for Correction {
+    type Err = ValidationError;
+
+    /// Reads `input`, `tone` or `both`, in upper or lower case.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        [
+            ("input", Self::Input),
+            ("tone", Self::Tone),
+            ("both", Self::Both),
+        ]
+        .into_iter()
+        .find_map(|(word, correction)| text.eq_ignore_ascii_case(word).then_some(correction))
+        .ok_or_else(|| ValidationError::InvalidTextValue {
+            name: "correction",
+            value: text.to_owned(),
+            detail: "must be input, tone or both",
+            reason: "unrecognized word".to_owned(),
+        })
+    }
+}
+
+/// An export of `RepeaterBook`. The [module](self) shows how to use it and what
+/// the file looks like.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepeaterBook {
     rows: Vec<RepeaterRow>,
 }
 
-/// One validated row. Frequencies are stored in hertz, even though the
-/// CSV represents them in decimal MHz.
+/// A repeater from the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepeaterRow {
     line: CsvLine,
@@ -178,73 +228,73 @@ pub struct RepeaterRow {
 }
 
 impl RepeaterRow {
-    /// Physical line used for explicit import selections.
+    /// The line in which it begins.
     #[must_use]
     pub const fn line(&self) -> CsvLine {
         self.line
     }
 
-    /// Repeater callsign after trimming surrounding whitespace.
+    /// Its callsign.
     #[must_use]
     pub fn call(&self) -> &str {
         self.call.as_str()
     }
 
-    /// Repeater output, the radio's receive frequency.
+    /// The frequency on which it sends and the radio receives.
     #[must_use]
     pub const fn output(&self) -> Frequency {
         self.output
     }
 
-    /// Repeater input, the radio's transmit frequency.
+    /// The frequency on which it receives and the radio sends.
     #[must_use]
     pub const fn input(&self) -> Frequency {
         self.input
     }
 
-    /// Signaling expected by the repeater.
+    /// The tone that it needs from the radio.
     #[must_use]
     pub const fn uplink(&self) -> AccessTone {
         self.uplink
     }
 
-    /// Signaling sent by the repeater.
+    /// The tone that it sends.
     #[must_use]
     pub const fn downlink(&self) -> AccessTone {
         self.downlink
     }
 
-    /// Location text with CSV quoting decoded.
+    /// Its place.
     #[must_use]
     pub fn location(&self) -> &str {
         &self.location
     }
 
-    /// County text, possibly empty.
+    /// Its county, which may be empty.
     #[must_use]
     pub fn county(&self) -> &str {
         &self.county
     }
 
-    /// State text, possibly empty.
+    /// Its state, which may be empty.
     #[must_use]
     pub fn state(&self) -> &str {
         &self.state
     }
 
-    /// Mode tokens in their original order.
+    /// Its modes, with spaces between them.
     #[must_use]
     pub fn modes(&self) -> &str {
         &self.modes
     }
 
-    /// Digital access metadata, retained for display.
+    /// What the list says on digital access, which may be empty.
     #[must_use]
     pub fn digital_access(&self) -> &str {
         &self.digital_access
     }
 
-    /// Whether the mode list includes the exact token `FM`.
+    /// Whether `FM` is one of its modes.
     #[must_use]
     pub fn supports_fm(&self) -> bool {
         self.modes
@@ -252,7 +302,7 @@ impl RepeaterRow {
             .any(|mode| mode.eq_ignore_ascii_case("FM"))
     }
 
-    /// Whether a fresh FM slot can represent this row, ignoring occupancy.
+    /// Whether [`RepeaterBook::import`] can make a channel of it.
     #[must_use]
     pub fn importable(&self) -> bool {
         self.import_band().is_ok() && signaling::encoding(self.uplink, self.downlink).is_some()
@@ -265,6 +315,8 @@ impl RepeaterRow {
         }
     }
 
+    /// The frequency range of the new channel. Input and output must stand in the
+    /// same one.
     fn import_band(&self) -> Result<MemoryChannelBand, BookError> {
         if !self.supports_fm() {
             return Err(self.unsupported("the mode list lacks FM"));
@@ -274,6 +326,7 @@ impl RepeaterRow {
             .ok_or_else(|| self.unsupported("select an input and output in one supported FM band"))
     }
 
+    /// Sets the offset, or the transmit frequency of an odd split.
     fn set_input(&self, record: &mut StoredChannel) {
         use std::cmp::Ordering;
         record.split = self.split;
@@ -292,6 +345,7 @@ impl RepeaterRow {
         }
     }
 
+    /// The new channel.
     fn entry(&self, number: RegularChannel) -> Result<ChannelEntry, BookError> {
         let mut draft =
             ChannelDraft::new(number, self.call.clone(), self.output, self.import_band()?)?;
@@ -301,6 +355,7 @@ impl RepeaterRow {
     }
 }
 
+/// The frequency range for the flag of a channel.
 const fn band(frequency: Frequency) -> Option<MemoryChannelBand> {
     match frequency.as_hz() {
         50_000_000..=54_000_000 => Some(MemoryChannelBand::Band50MHz),
@@ -311,8 +366,7 @@ const fn band(frequency: Frequency) -> Option<MemoryChannelBand> {
     }
 }
 
-/// Effective programmed input and signaling, with differences only for
-/// uniquely matched FM rows. Blank CSV tones leave that direction unchecked.
+/// A channel, compared with the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Comparison {
     channel: RegularChannel,
@@ -326,56 +380,59 @@ pub struct Comparison {
 }
 
 impl Comparison {
-    /// Programmed memory slot.
+    /// The channel.
     #[must_use]
     pub const fn channel(&self) -> RegularChannel {
         self.channel
     }
 
-    /// Uniqueness of the callsign, frequency and mode match.
+    /// How many rows belong to it.
     #[must_use]
     pub const fn status(&self) -> MatchStatus {
         self.status
     }
 
-    /// Matching CSV record, present only for a unique match.
+    /// The row that belongs to it, or `None` if it is not exactly one.
     #[must_use]
     pub const fn line(&self) -> Option<CsvLine> {
         self.line
     }
 
-    /// Effective transmit frequency. An overflowing shift or invalid
-    /// split marker produces `None`.
+    /// The frequency on which the channel sends, with reverse and offset, or `None`
+    /// if they give none.
     #[must_use]
     pub const fn input(&self) -> Option<Frequency> {
         self.input
     }
 
-    /// Active transmit signaling, including cross-tone selection.
+    /// The tone that the channel sends.
     #[must_use]
     pub const fn uplink(&self) -> AccessTone {
         self.uplink
     }
 
-    /// Active receive signaling, including cross-tone selection.
+    /// The tone that the channel waits for.
     #[must_use]
     pub const fn downlink(&self) -> AccessTone {
         self.downlink
     }
 
-    /// Whether a unique match has a different or missing programmed input.
+    /// Whether the channel sends on another frequency than the list says. `false`
+    /// if no single row belongs to it.
     #[must_use]
     pub const fn input_differs(&self) -> bool {
         self.input_differs
     }
 
-    /// Whether any specified tone differs from the active channel signaling.
+    /// Whether a tone of the list differs from that of the channel. An empty column
+    /// never differs. `false` if no single row belongs to it.
     #[must_use]
     pub const fn tone_differs(&self) -> bool {
         self.tone_differs
     }
 }
 
+/// The frequencies on which a channel receives and sends.
 fn frequencies(record: &StoredChannel) -> (Option<Frequency>, Option<Frequency>) {
     let output = record.receive_frequency;
     let value = record.transmit_offset_or_frequency;
@@ -398,13 +455,13 @@ fn frequencies(record: &StoredChannel) -> (Option<Frequency>, Option<Frequency>)
 }
 
 impl RepeaterBook {
-    /// Parsed records in source order, including digital-only rows.
+    /// All repeaters in the order of the file, also those without FM.
     #[must_use]
     pub fn rows(&self) -> &[RepeaterRow] {
         &self.rows
     }
 
-    /// Find a data record by its first physical line.
+    /// The repeater that begins in this line.
     #[must_use]
     pub fn row(&self, line: CsvLine) -> Option<&RepeaterRow> {
         let index = self
@@ -414,13 +471,14 @@ impl RepeaterBook {
         self.rows.get(index)
     }
 
-    /// Compare every programmed slot in channel order. Only FM channels
-    /// match FM-capable rows, using the entire trimmed, case-insensitive
-    /// callsign and the exact effective output in Hz.
+    /// Compares all channels in use with the list, by number. A row belongs to a
+    /// channel in FM if it has `FM`, if its callsign is the whole name of the
+    /// channel, in upper or lower case, and if its output is the frequency on which
+    /// the channel receives.
     ///
     /// # Errors
     ///
-    /// Returns [`BookError::Memory`] if any channel fails to decode.
+    /// [`BookError::Memory`] if a channel is malformed.
     pub fn compare(&self, image: &MemoryImage) -> Result<Vec<Comparison>, BookError> {
         image
             .channels()
@@ -433,6 +491,7 @@ impl RepeaterBook {
             .collect()
     }
 
+    /// Compares a channel.
     fn inspect(&self, draft: &ChannelDraft) -> Comparison {
         let record = &draft.record;
         let (output, input) = frequencies(record);
@@ -464,15 +523,21 @@ impl RepeaterBook {
         }
     }
 
-    /// Plan changes for the selected programmed slots. Unspecified tones
-    /// retain the active value in that direction. A matching field keeps its
-    /// original encoding, including a split that equals a listed offset.
+    /// Plans corrections of channels. A tone whose column is empty stays as it is,
+    /// and so does everything that agrees with the list.
     ///
     /// # Errors
     ///
-    /// Fails on repeated, empty, malformed, ambiguous or unmatched slots,
-    /// a reversed channel needing adjustment, an input outside the supported
-    /// bands or a signaling pair the radio cannot encode.
+    /// [`BookError::Duplicate`] if a channel is named twice and
+    /// [`BookError::Match`] if not exactly one row belongs to it.
+    ///
+    /// [`BookError::Unsupported`] if the channel has reverse on, if the frequencies
+    /// of the row are not in one of the ranges of [`import`](Self::import) and if a
+    /// channel cannot hold both tones: a tone only on receive, or two different DCS
+    /// codes.
+    ///
+    /// [`BookError::Plan`] if a channel is empty, [`BookError::Memory`] if it is
+    /// malformed.
     pub fn correct(
         &self,
         image: &MemoryImage,
@@ -513,17 +578,23 @@ impl RepeaterBook {
         Ok(ChannelPlan::plan(image, changes)?)
     }
 
-    /// Plan a batch of explicit CSV line and vacant channel pairs. Each
-    /// new FM memory uses the callsign as its name and the defaults of
-    /// [`ChannelDraft::new`]. Unspecified signaling starts off. Automatic
-    /// band selection requires both frequencies in one of 50–54, 144–148,
-    /// 220–225 or 420–450 MHz. These intervals select memory flags only.
+    /// Plans new channels, each from a line of the file to an empty number.
+    ///
+    /// The channel has the callsign as its name, the frequencies and tones of the
+    /// row, and all else as in [`ChannelDraft::new`]. An empty tone column means no
+    /// tone. Input and output must both stand in one of these ranges: 50 to 54, 144
+    /// to 148, 220 to 225 or 420 to 450 MHz. The ranges only choose the band of the
+    /// channel; they do not say where the radio may transmit.
     ///
     /// # Errors
     ///
-    /// Returns an error for a missing or unsupported row, a malformed slot
-    /// or an occupied or repeated destination. The batch produces one plan
-    /// only when every selection succeeds.
+    /// [`BookError::Missing`] if no repeater begins in a line,
+    /// [`BookError::Duplicate`] if a number is named twice and
+    /// [`BookError::Unsupported`] if the row lacks `FM`, stands in none of the
+    /// ranges or has tones that a channel cannot hold together.
+    ///
+    /// [`BookError::Plan`] if a number is in use, [`BookError::Memory`] if a
+    /// channel is malformed.
     pub fn import(
         &self,
         image: &MemoryImage,

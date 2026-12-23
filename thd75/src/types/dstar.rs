@@ -1,86 +1,68 @@
-//! D-STAR (Digital Smart Technologies for Amateur Radio) settings types.
+//! D-STAR: callsigns, messages, digital squelch and GPS data.
 //!
-//! D-STAR is a digital voice and data protocol for amateur radio developed
-//! by JARL (Japan Amateur Radio League). The TH-D75 supports DV (Digital
-//! Voice) mode with features including reflector linking, callsign routing,
-//! gateway access, and DR (D-STAR Repeater) mode for simplified operation.
+//! | Menu | Setting | Type |
+//! |------|---------|------|
+//! | 610 | up to six own callsigns, each with a memo | [`DstarCallsignEntry`] |
+//! | 611 | five messages, or off | [`DstarMessage`] |
+//! | 615 | volume of emergency calls | [`EmrVolume`] |
+//! | 620, 621 | digital squelch | [`DigitalSquelch`] |
+//! | 630-632 | GPS data in a transmission | [`DstarGpsDataTxSettings`] |
+//! | 650 | Reflector Terminal Mode | [`DvGatewayMode`](crate::types::DvGatewayMode) |
 //!
-//! # Callsign registration (per Operating Tips §4.1.1)
+//! Before you use D-STAR:
 //!
-//! Before using D-STAR gateway/reflector functions, the operator's callsign
-//! must be registered at <https://regist.dstargateway.org>.
+//! - Enter your callsign in Menu 610, or store it with
+//!   [`Radio::set_dstar_callsign`](crate::Radio::set_dstar_callsign). Without
+//!   it, the radio does not transmit in DV and DR.
+//! - To use gateways and reflectors, register the callsign at
+//!   <https://regist.dstargateway.org>.
 //!
-//! # My Callsign (per Operating Tips §4.1.2)
+//! In DV mode, the user enters the callsigns of the repeaters and of the
+//! destination. In DR mode, the user chooses a repeater from the list (up to
+//! 1500 repeaters and 30 hotspots) and a destination: a repeater, a callsign or
+//! a reflector, from a list, from the calls before or with the keys. The radio
+//! then fills in RPT1, RPT2 and UR. Both bands can receive D-STAR at the same
+//! time.
 //!
-//! A valid MY callsign is required for any DV or DR mode transmission.
-//! Menu No. 610 allows registration of up to 6 callsigns; the active
-//! one is selected for transmission.
-//!
-//! # DR mode (per Operating Tips §4.2)
-//!
-//! DR (Digital Repeater) mode simplifies D-STAR operation by combining
-//! repeater and destination selection into a single interface. The operator
-//! selects an access repeater from the repeater list and a destination
-//! (another repeater, callsign, or reflector), and the radio automatically
-//! configures RPT1, RPT2, and UR callsign fields.
-//!
-//! # Reflector Terminal Mode (per Operating Tips §4.4)
-//!
-//! The TH-D75 supports Reflector Terminal Mode, which connects to D-STAR
-//! reflectors without a physical hotspot. On Android, use `BlueDV` Connect
-//! via Bluetooth; on Windows, use `BlueDV` via Bluetooth or USB.
-//!
-//! # Simultaneous reception
-//!
-//! The TH-D75 can receive D-STAR DV signals on both Band A and Band B
-//! simultaneously.
-//!
-//! # Repeater and Hotspot lists (per Operating Tips §4.3)
-//!
-//! The radio stores up to 1500 repeater list entries and 30 hotspot list
-//! entries. These are managed via the MCP-D75 software or SD card import.
-//!
-//! These types model D-STAR values whose domains and storage representations
-//! are established by the user manual, CAT records, or MCP schema. The module
-//! deliberately has no catch-all settings aggregate: several menu selections
-//! have independent multi-valued domains that must not be collapsed to bools.
+//! In Reflector Terminal Mode, the radio reaches a reflector without a hotspot,
+//! through a program such as `BlueDV` (Windows, over USB or Bluetooth) or
+//! `BlueDV` Connect (Android, over Bluetooth).
 
-pub use dstar_gateway_core::SlowDataTextMessageError as DstarMessageError;
-use dstar_gateway_core::{Callsign, SlowDataTextMessage, Suffix};
-pub use dstar_gateway_core::{Module, ReflectorCallsign};
-use encoding_rs::SHIFT_JIS;
-use thiserror::Error;
+use checked_newtype::checked_integer_traits;
+use dstar_gateway_core::{Callsign, SlowDataTextMessage, Suffix, TextFieldError};
 
 use crate::error::ValidationError;
 
-// ---------------------------------------------------------------------------
-// Callsign types
-// ---------------------------------------------------------------------------
-
-/// Validated D-STAR callsign (up to 8 printable ASCII bytes).
+/// A callsign of D-STAR: up to 8 printable ASCII characters without a comma. An
+/// empty one is allowed.
 ///
-/// This type stores the semantic value without transport padding. CAT `DC`
-/// fields are space-padded, while MCP stored-channel records are NUL-padded;
-/// the corresponding conversion methods preserve that distinction. Commas
-/// and control bytes are excluded because `DC` is comma-separated and
-/// carriage-return-delimited.
+/// A module letter stands at the eighth place: `W1AW   B`.
+///
+/// ```
+/// use kenwood_thd75::types::DstarCallsign;
+///
+/// let callsign = DstarCallsign::new("W1AW")?;
+/// assert_eq!(callsign.as_str(), "W1AW");
+/// assert_eq!(callsign.to_wire_bytes(), *b"W1AW    ");
+/// # Ok::<(), kenwood_thd75::error::ValidationError>(())
+/// ```
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct DstarCallsign(Callsign);
 
 impl DstarCallsign {
-    /// Maximum length of a D-STAR callsign.
+    /// Most characters of a callsign.
     pub const MAX_LEN: usize = 8;
 
-    /// Wire-format width (always 8 characters, space-padded).
+    /// Characters of a callsign in a command, a D-STAR header and the memory.
     pub const WIRE_LEN: usize = 8;
 
-    /// Creates a new D-STAR callsign.
+    /// Checks a callsign.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::CallsignTooLong`] if the encoded value
-    /// exceeds eight bytes, or [`ValidationError::InvalidDstarCallsignByte`]
-    /// if it contains non-printable ASCII or a comma.
+    /// [`ValidationError::CallsignTooLong`] above 8 bytes,
+    /// [`ValidationError::InvalidDstarCallsignByte`] for a comma, a control
+    /// character or a character outside ASCII.
     pub fn new(callsign: &str) -> Result<Self, ValidationError> {
         validate_dstar_identity(callsign, "callsign", Self::MAX_LEN)?;
 
@@ -88,7 +70,7 @@ impl DstarCallsign {
             return Ok(Self(Callsign::from_wire_bytes([b' '; Self::WIRE_LEN])));
         }
 
-        match Callsign::try_from_str(callsign) {
+        match callsign.parse() {
             Ok(callsign) => Ok(Self(callsign)),
             Err(error) => {
                 unreachable!("TH-D75 callsign policy accepted a core-invalid callsign: {error}")
@@ -96,13 +78,13 @@ impl DstarCallsign {
         }
     }
 
-    /// Creates the broadcast CQ callsign ("CQCQCQ").
+    /// `CQCQCQ`, the destination of a call to everyone.
     #[must_use]
     pub const fn cqcqcq() -> Self {
         Self(Callsign::from_wire_bytes(*b"CQCQCQ  "))
     }
 
-    /// Returns the callsign as a trimmed string slice.
+    /// The callsign without the spaces at its end.
     #[must_use]
     pub fn as_str(&self) -> &str {
         match self.0.text() {
@@ -113,25 +95,25 @@ impl DstarCallsign {
         }
     }
 
-    /// Returns the callsign as an 8-byte space-padded ASCII array
-    /// for wire encoding.
+    /// The callsign with spaces up to 8 characters, as commands and D-STAR headers
+    /// have it.
     #[must_use]
     pub const fn to_wire_bytes(&self) -> [u8; 8] {
         *self.0.as_bytes()
     }
 
-    /// Decodes a D-STAR callsign from an 8-byte space-padded array.
+    /// Reads a callsign that spaces fill up to 8 characters.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::InvalidDstarCallsignByte`] when the wire
-    /// field contains a byte outside printable ASCII or a comma.
+    /// [`ValidationError::InvalidDstarCallsignByte`] for a comma, a control
+    /// character or a character outside ASCII.
     pub fn try_from_wire_bytes(bytes: [u8; Self::WIRE_LEN]) -> Result<Self, ValidationError> {
         validate_dstar_identity_bytes(&bytes, "callsign")?;
         Ok(Self(Callsign::from_wire_bytes(bytes)))
     }
 
-    /// Returns the callsign as an 8-byte NUL-padded MCP channel field.
+    /// The callsign with NUL up to 8 characters, as the memory channels have it.
     #[must_use]
     pub fn to_flash_bytes(&self) -> [u8; Self::WIRE_LEN] {
         let mut bytes = [0; Self::WIRE_LEN];
@@ -142,13 +124,14 @@ impl DstarCallsign {
         bytes
     }
 
-    /// Decodes an 8-byte NUL-padded callsign from an MCP channel record.
+    /// Reads a callsign that NUL fills up to 8 characters.
     ///
     /// # Errors
     ///
-    /// Returns a validation error for non-ASCII content, CAT delimiters, or
-    /// non-NUL data after the first terminator, or trailing spaces that would
-    /// change under canonical NUL-padded serialization.
+    /// [`ValidationError::InvalidDstarCallsignByte`] for a comma, a control
+    /// character or a character outside ASCII,
+    /// [`ValidationError::InvalidDstarCallsignPadding`] for a space at the end and
+    /// for anything after the first NUL.
     pub fn try_from_flash_bytes(bytes: [u8; Self::WIRE_LEN]) -> Result<Self, ValidationError> {
         let content_length = bytes
             .iter()
@@ -162,7 +145,6 @@ impl DstarCallsign {
             padding.iter().enumerate().find(|(_, byte)| **byte != 0)
         {
             return Err(ValidationError::InvalidDstarCallsignPadding {
-                field: "callsign",
                 offset: content_length + relative_offset,
                 value,
             });
@@ -178,11 +160,7 @@ impl DstarCallsign {
             .enumerate()
             .find(|(_, (actual, canonical))| **actual != *canonical)
         {
-            return Err(ValidationError::InvalidDstarCallsignPadding {
-                field: "callsign",
-                offset,
-                value,
-            });
+            return Err(ValidationError::InvalidDstarCallsignPadding { offset, value });
         }
         Ok(callsign)
     }
@@ -193,13 +171,13 @@ impl DstarCallsign {
         Self::new(&callsign)
     }
 
-    /// Returns `true` if this is the broadcast CQ callsign.
+    /// Whether this is `CQCQCQ`.
     #[must_use]
     pub fn is_cqcqcq(&self) -> bool {
         self.0.as_bytes() == b"CQCQCQ  "
     }
 
-    /// Returns `true` if the callsign is empty.
+    /// Whether the callsign is empty.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         let [first, second, third, fourth, fifth, sixth, seventh, eighth] = *self.0.as_bytes();
@@ -211,14 +189,6 @@ impl DstarCallsign {
             && sixth == b' '
             && seventh == b' '
             && eighth == b' '
-    }
-}
-
-impl TryFrom<ReflectorCallsign> for DstarCallsign {
-    type Error = ValidationError;
-
-    fn try_from(reflector: ReflectorCallsign) -> Result<Self, Self::Error> {
-        Self::try_from_wire_bytes(*reflector.callsign().as_bytes())
     }
 }
 
@@ -249,118 +219,130 @@ impl From<&DstarCallsign> for Callsign {
     }
 }
 
-/// Validated D-STAR MY callsign suffix (up to 4 printable ASCII bytes).
+/// Memo of an own callsign, such as `D75A`: up to 4 printable ASCII characters
+/// without a comma. An empty one is allowed.
 ///
-/// The suffix is appended to the MY callsign in the D-STAR frame header
-/// as additional identification (e.g. "/P" for portable, "/M" for mobile).
+/// D-STAR transmits it after the callsign, as [`Suffix`].
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub struct DstarSuffix(Suffix);
+pub struct DstarMemo(Suffix);
 
-impl DstarSuffix {
-    /// Maximum length of a D-STAR callsign suffix.
+impl DstarMemo {
+    /// Most characters of a memo.
     pub const MAX_LEN: usize = 4;
 
-    /// Wire-format width (always 4 characters, space-padded).
+    /// Characters of a memo in a command and a D-STAR header.
     pub const WIRE_LEN: usize = 4;
 
-    /// Creates a new D-STAR callsign suffix.
+    /// Checks a memo.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::CallsignTooLong`] if the encoded value
-    /// exceeds four bytes, or [`ValidationError::InvalidDstarCallsignByte`]
-    /// if it contains non-printable ASCII or a comma.
-    pub fn new(suffix: &str) -> Result<Self, ValidationError> {
-        validate_dstar_identity(suffix, "suffix", Self::MAX_LEN)?;
-        match Suffix::try_from_str(suffix) {
-            Ok(suffix) => Ok(Self(suffix)),
+    /// [`ValidationError::CallsignTooLong`] above 4 bytes,
+    /// [`ValidationError::InvalidDstarCallsignByte`] for a comma, a control
+    /// character or a character outside ASCII.
+    pub fn new(memo: &str) -> Result<Self, ValidationError> {
+        validate_dstar_identity(memo, "memo", Self::MAX_LEN)?;
+        match memo.parse() {
+            Ok(memo) => Ok(Self(memo)),
             Err(error) => {
-                unreachable!("TH-D75 suffix policy accepted a core-invalid suffix: {error}")
+                unreachable!("TH-D75 memo policy accepted a core-invalid suffix: {error}")
             }
         }
     }
 
-    /// Creates the exact reflector-link suffix for `module`.
-    ///
-    /// D-STAR gateways interpret the module letter followed by uppercase `L`
-    /// as a link request. The remaining two bytes are space padding.
-    #[must_use]
-    pub const fn reflector_link(module: Module) -> Self {
-        Self(Suffix::from_wire_bytes([
-            module.as_byte(),
-            b'L',
-            b' ',
-            b' ',
-        ]))
-    }
-
-    /// Returns the suffix as a string slice.
+    /// The memo without the spaces at its end.
     #[must_use]
     pub fn as_str(&self) -> &str {
         match self.0.text() {
-            Ok(suffix) => suffix,
-            Err(error) => unreachable!("validated TH-D75 suffix became invalid: {error}"),
+            Ok(memo) => memo,
+            Err(error) => unreachable!("validated TH-D75 memo became invalid: {error}"),
         }
     }
 
-    /// Returns the suffix as a 4-byte space-padded ASCII array.
+    /// The memo with spaces up to 4 characters.
     #[must_use]
     pub const fn to_wire_bytes(&self) -> [u8; Self::WIRE_LEN] {
         *self.0.as_bytes()
     }
 
-    /// Decodes a four-byte space-padded D-STAR suffix.
+    /// Reads a memo that spaces fill up to 4 characters.
     ///
     /// # Errors
     ///
-    /// Returns a validation error rather than replacing invalid bytes.
+    /// [`ValidationError::InvalidDstarCallsignByte`] for a comma, a control
+    /// character or a character outside ASCII.
     pub fn try_from_wire_bytes(bytes: [u8; Self::WIRE_LEN]) -> Result<Self, ValidationError> {
-        validate_dstar_identity_bytes(&bytes, "suffix")?;
+        validate_dstar_identity_bytes(&bytes, "memo")?;
         Ok(Self(Suffix::from_wire_bytes(bytes)))
     }
 }
 
-impl Default for DstarSuffix {
+impl Default for DstarMemo {
     fn default() -> Self {
         Self(Suffix::EMPTY)
     }
 }
 
-impl std::fmt::Debug for DstarSuffix {
+impl std::fmt::Debug for DstarMemo {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_tuple("DstarSuffix")
+            .debug_tuple("DstarMemo")
             .field(&self.as_str())
             .finish()
     }
 }
 
-impl From<DstarSuffix> for Suffix {
-    fn from(suffix: DstarSuffix) -> Self {
-        suffix.0
+impl From<DstarMemo> for Suffix {
+    fn from(memo: DstarMemo) -> Self {
+        memo.0
     }
 }
 
-impl From<&DstarSuffix> for Suffix {
-    fn from(suffix: &DstarSuffix) -> Self {
-        suffix.0
+impl From<&DstarMemo> for Suffix {
+    fn from(memo: &DstarMemo) -> Self {
+        memo.0
     }
 }
 
-/// One D-STAR callsign slot value with its separately encoded suffix.
+/// One of the six own callsigns with its memo, as the command `DC` reads it.
+///
+/// It prints as `N0CALL (D75A)`, without a memo as `N0CALL`, and as `unset` if
+/// there is no callsign.
+///
+/// ```
+/// use kenwood_thd75::types::{DstarCallsign, DstarCallsignEntry, DstarMemo};
+///
+/// let entry = DstarCallsignEntry::new(DstarCallsign::new("N0CALL")?, DstarMemo::new("D75A")?);
+/// assert_eq!(entry.to_string(), "N0CALL (D75A)");
+/// assert_eq!(DstarCallsignEntry::default().to_string(), "unset");
+/// # Ok::<(), kenwood_thd75::error::ValidationError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct DstarCallsignEntry {
-    /// Eight-character D-STAR callsign field with transport padding removed.
+    /// The callsign, empty if there is none.
     pub callsign: DstarCallsign,
-    /// Four-character suffix field with transport padding removed.
-    pub suffix: DstarSuffix,
+    /// Its memo.
+    pub memo: DstarMemo,
 }
 
 impl DstarCallsignEntry {
-    /// Combines an already-validated callsign and suffix.
+    /// Puts the two parts together.
     #[must_use]
-    pub const fn new(callsign: DstarCallsign, suffix: DstarSuffix) -> Self {
-        Self { callsign, suffix }
+    pub const fn new(callsign: DstarCallsign, memo: DstarMemo) -> Self {
+        Self { callsign, memo }
+    }
+}
+
+impl std::fmt::Display for DstarCallsignEntry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.callsign.is_empty() {
+            return formatter.write_str("unset");
+        }
+        formatter.write_str(self.callsign.as_str())?;
+        match self.memo.as_str() {
+            "" => Ok(()),
+            memo => write!(formatter, " ({memo})"),
+        }
     }
 }
 
@@ -395,26 +377,22 @@ fn validate_dstar_identity_bytes(value: &[u8], field: &'static str) -> Result<()
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// GPS Data TX
-// ---------------------------------------------------------------------------
-
-/// A sentence selectable for D-STAR GPS Data TX (Menu 631).
+/// A sentence that the radio can send with a D-STAR transmission (Menu 631).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DstarGpsDataTxSentence {
-    /// Global Positioning System Fix Data.
+    /// `$GPGGA`: position, altitude and quality of the fix. Bit 0.
     Gga,
-    /// Geographic Position (latitude and longitude).
+    /// `$GPGLL`: position. Bit 1.
     Gll,
-    /// DOP and active satellites.
+    /// `$GPGSA`: accuracy and the satellites in use. Bit 2.
     Gsa,
-    /// Satellites in view.
+    /// `$GPGSV`: satellites in view. Bit 3.
     Gsv,
-    /// Recommended Minimum Specific GNSS Data.
+    /// `$GPRMC`: position, time, speed and direction. Bit 4.
     Rmc,
-    /// Course over ground and ground speed.
+    /// `$GPVTG`: direction and speed. Bit 5.
     Vtg,
-    /// D-STAR APRS-format sentence.
+    /// The position in the format of APRS (D-PRS). Bit 6.
     Aprs,
 }
 
@@ -431,7 +409,7 @@ impl DstarGpsDataTxSentence {
         }
     }
 
-    /// Returns the sentence label used by the radio menu.
+    /// The name in the menu without `$GP`, such as `GGA`.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -446,10 +424,8 @@ impl DstarGpsDataTxSentence {
     }
 }
 
-/// Valid D-STAR GPS Data TX sentence selection (Menu 631).
-///
-/// The radio permits at most four NMEA sentences. APRS is exclusive and
-/// therefore cannot be combined with any NMEA sentence.
+/// The sentences that the radio sends with a D-STAR transmission (Menu 631): up
+/// to four NMEA sentences, or the APRS sentence alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DstarGpsDataTxSentences(u8);
 
@@ -457,36 +433,36 @@ impl DstarGpsDataTxSentences {
     const VALID_BITS: u8 = 0x7F;
     const APRS_BIT: u8 = 1 << 6;
 
-    /// Returns the documented factory selection: GGA and RMC.
+    /// The sentences of a new radio: GGA and RMC.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self(DstarGpsDataTxSentence::Gga.bit() | DstarGpsDataTxSentence::Rmc.bit())
     }
 
-    /// Returns the seven-bit MCP representation.
+    /// The stored number, with one bit for each sentence.
     #[must_use]
     pub const fn bits(self) -> u8 {
         self.0
     }
 
-    /// Returns whether `sentence` is selected.
+    /// Whether the radio sends `sentence`.
     #[must_use]
     pub const fn contains(self, sentence: DstarGpsDataTxSentence) -> bool {
         self.0 & sentence.bit() != 0
     }
 
-    /// Adds a sentence while preserving the radio's selection constraints.
+    /// Adds a sentence.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] if the result selects
-    /// more than four NMEA sentences or combines APRS with an NMEA sentence.
+    /// [`ValidationError::SettingOutOfRange`] for a fifth NMEA sentence and for the
+    /// APRS sentence beside another one.
     pub fn with(self, sentence: DstarGpsDataTxSentence) -> Result<Self, ValidationError> {
         Self::try_from(self.0 | sentence.bit())
     }
 
-    /// Removes a sentence. An empty stored selection is preserved because the
-    /// retained manual does not state that Menu 631 forbids it.
+    /// Removes a sentence. The result can be empty; whether the radio allows that
+    /// is unverified.
     #[must_use]
     pub const fn without(self, sentence: DstarGpsDataTxSentence) -> Self {
         Self(self.0 & !sentence.bit())
@@ -518,36 +494,37 @@ impl From<DstarGpsDataTxSentences> for u8 {
     }
 }
 
-/// Discrete D-STAR GPS Auto TX interval (Menu 632).
+/// How often the radio sends its GPS data by itself in DV and DR (Menu 632,
+/// default `Off`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DstarGpsAutoTxInterval {
-    /// Automatic transmission disabled.
+    /// Never. Stored number 0.
     Off = 0,
-    /// 0.2 minutes (12 seconds).
+    /// Every 12 seconds, 0.2 min in the menu. Stored number 1.
     Seconds12 = 1,
-    /// 0.5 minutes (30 seconds).
+    /// Every 30 seconds, 0.5 min in the menu. Stored number 2.
     Seconds30 = 2,
-    /// One minute.
+    /// Every minute. Stored number 3.
     OneMinute = 3,
-    /// Two minutes.
+    /// Every 2 minutes. Stored number 4.
     TwoMinutes = 4,
-    /// Three minutes.
+    /// Every 3 minutes. Stored number 5.
     ThreeMinutes = 5,
-    /// Five minutes.
+    /// Every 5 minutes. Stored number 6.
     FiveMinutes = 6,
-    /// Ten minutes.
+    /// Every 10 minutes. Stored number 7.
     TenMinutes = 7,
-    /// Twenty minutes.
+    /// Every 20 minutes. Stored number 8.
     TwentyMinutes = 8,
-    /// Thirty minutes.
+    /// Every 30 minutes. Stored number 9.
     ThirtyMinutes = 9,
-    /// Sixty minutes.
+    /// Every 60 minutes. Stored number 10.
     SixtyMinutes = 10,
 }
 
 impl DstarGpsAutoTxInterval {
-    /// Returns the interval in seconds, or `None` when Auto TX is off.
+    /// The interval in seconds, `None` for `Off`.
     #[must_use]
     pub const fn as_seconds(self) -> Option<u16> {
         match self {
@@ -597,7 +574,7 @@ impl From<DstarGpsAutoTxInterval> for u8 {
     }
 }
 
-/// D-STAR GPS Data TX settings (Menu 630-632).
+/// GPS data in D-STAR transmissions (Menus 630, 631 and 632).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DstarGpsDataTxSettings {
     enabled: bool,
@@ -606,7 +583,7 @@ pub struct DstarGpsDataTxSettings {
 }
 
 impl DstarGpsDataTxSettings {
-    /// Creates settings from three independently stored fields.
+    /// Settings from their three parts.
     #[must_use]
     pub const fn new(
         enabled: bool,
@@ -620,25 +597,25 @@ impl DstarGpsDataTxSettings {
         }
     }
 
-    /// Returns whether GPS information is included in DV frames.
+    /// Whether a transmission contains GPS data (Menu 630).
     #[must_use]
     pub const fn enabled(self) -> bool {
         self.enabled
     }
 
-    /// Returns the selected GPS Data TX sentences.
+    /// Which sentences it contains (Menu 631).
     #[must_use]
     pub const fn sentences(self) -> DstarGpsDataTxSentences {
         self.sentences
     }
 
-    /// Returns the configured automatic-transmission interval.
+    /// How often the radio sends them by itself (Menu 632).
     #[must_use]
     pub const fn auto_tx(self) -> DstarGpsAutoTxInterval {
         self.auto_tx
     }
 
-    /// Returns the documented TH-D75 factory GPS Data TX settings.
+    /// The settings of a new radio: off, GGA and RMC, no transmission by itself.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self::new(
@@ -649,47 +626,19 @@ impl DstarGpsDataTxSettings {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Mode selection
-// ---------------------------------------------------------------------------
-
-/// DV/DR mode selection.
-///
-/// DV mode provides manual repeater configuration; DR mode simplifies
-/// operation with automatic repeater selection from the repeater list.
-///
-/// Per Operating Tips §4.2: DR (Digital Repeater) mode combines repeater
-/// selection and destination selection. The radio configures RPT1, RPT2,
-/// and UR callsign fields automatically based on the user's choices from
-/// the repeater list and destination list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DvDrMode {
-    /// DV (Digital Voice) mode -- manual repeater configuration.
-    Dv,
-    /// DR (D-STAR Repeater) mode -- automatic repeater selection.
-    Dr,
-}
-
-// ---------------------------------------------------------------------------
-// Digital squelch
-// ---------------------------------------------------------------------------
-
-/// Validated D-STAR digital squelch code (0-99).
-///
-/// The TH-D75 uses a numeric code in the range 0-99 for digital code
-/// squelch on D-STAR. Only frames with a matching code open the audio.
+/// Code of the digital squelch, 0 to 99, shown as `00` to `99` (Menu 621).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct DigitalSquelchCode(u8);
 
 impl DigitalSquelchCode {
-    /// Number of valid digital-squelch codes (`00` through `99`).
+    /// Number of codes.
     pub const COUNT: u8 = 100;
 
-    /// Creates a new digital squelch code.
+    /// Checks a code.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] if `code > 99`.
+    /// [`ValidationError::SettingOutOfRange`] above 99.
     pub const fn new(code: u8) -> Result<Self, ValidationError> {
         if code <= 99 {
             Ok(Self(code))
@@ -702,26 +651,14 @@ impl DigitalSquelchCode {
         }
     }
 
-    /// Returns the raw code value (0-99).
+    /// The code.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for DigitalSquelchCode {
-    type Error = ValidationError;
-
-    fn try_from(code: u8) -> Result<Self, Self::Error> {
-        Self::new(code)
-    }
-}
-
-impl From<DigitalSquelchCode> for u8 {
-    fn from(code: DigitalSquelchCode) -> Self {
-        code.as_raw()
-    }
-}
+checked_integer_traits!(DigitalSquelchCode, u8, as_raw, ValidationError);
 
 impl std::fmt::Display for DigitalSquelchCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -729,18 +666,14 @@ impl std::fmt::Display for DigitalSquelchCode {
     }
 }
 
-/// Digital squelch settings.
-///
-/// Digital squelch opens the audio only when the received D-STAR frame
-/// header matches specific criteria: a digital code (0-99) or a specific
-/// callsign.
+/// Digital squelch: which D-STAR transmissions the radio lets the user hear.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DigitalSquelch {
-    /// Digital squelch mode.
+    /// What a transmission must match (Menu 620).
     pub squelch_type: DigitalSquelchType,
-    /// Digital code for code squelch mode (0-99).
+    /// The code for [`DigitalSquelchType::CodeSquelch`] (Menu 621).
     pub code: DigitalSquelchCode,
-    /// Callsign for callsign squelch mode.
+    /// The callsign for [`DigitalSquelchType::CallsignSquelch`].
     pub callsign: DstarCallsign,
 }
 
@@ -754,21 +687,21 @@ impl Default for DigitalSquelch {
     }
 }
 
-/// Digital squelch type.
+/// What a D-STAR transmission must match to be heard (Menu 620, default `Off`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DigitalSquelchType {
-    /// Digital squelch disabled -- receive all DV signals.
+    /// Nothing: all are heard. Stored number 0.
     #[default]
     Off = 0,
-    /// Code squelch -- open audio only when the digital code matches.
+    /// The code in Menu 621. Stored number 1.
     CodeSquelch = 1,
-    /// Callsign squelch -- open audio only when the source callsign matches.
+    /// The callsign of the sender. Stored number 2.
     CallsignSquelch = 2,
 }
 
 impl DigitalSquelchType {
-    /// Number of valid digital-squelch type values.
+    /// Number of types.
     pub const COUNT: u8 = 3;
 }
 
@@ -795,34 +728,27 @@ impl From<DigitalSquelchType> for u8 {
     }
 }
 
-/// D-STAR slow-data transmit message containing up to 20 printable ASCII bytes.
-///
-/// Storage and validation delegate to
-/// [`dstar_gateway_core::SlowDataTextMessage`], the same value consumed by the
-/// D-STAR slow-data transmitter. Shorter messages are padded on the wire with
-/// ASCII spaces; input is never truncated or replaced with a default.
+/// Text that goes with a D-STAR transmission (Menu 611): up to 20 printable
+/// ASCII characters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DstarMessage(SlowDataTextMessage);
 
 impl DstarMessage {
-    /// Maximum encoded length of a D-STAR message.
-    pub const MAX_LEN: usize = dstar_gateway_core::MAX_MESSAGE_LEN;
+    /// Most characters of a message.
+    pub const MAX_LEN: usize = SlowDataTextMessage::LEN;
 
-    /// Creates a D-STAR transmit message from printable ASCII text.
+    /// Checks a message.
     ///
     /// # Errors
     ///
-    /// Returns [`DstarMessageError::TooLong`] if the encoded input exceeds 20
-    /// bytes, or [`DstarMessageError::InvalidText`] at the first byte outside
+    /// [`TextFieldError::TooLong`] above 20 bytes, not counting spaces at the
+    /// end, [`TextFieldError::NonPrintable`] at the first byte that is not
     /// printable ASCII.
-    pub fn new(text: &str) -> Result<Self, DstarMessageError> {
-        SlowDataTextMessage::try_from_text(text).map(Self)
+    pub fn new(text: &str) -> Result<Self, TextFieldError> {
+        text.parse().map(Self)
     }
 
-    /// Returns the validated message without trailing wire padding.
-    ///
-    /// Leading and interior spaces remain intact. Construction proves that the
-    /// wrapped bytes are printable ASCII, so this accessor cannot fail.
+    /// The message without the spaces at its end.
     #[must_use]
     pub fn as_str(&self) -> &str {
         self.0.text().unwrap_or_else(|error| {
@@ -830,7 +756,7 @@ impl DstarMessage {
         })
     }
 
-    /// Returns the exact 20-byte, space-padded transmitter representation.
+    /// The message with spaces up to 20 characters, as the radio sends it.
     #[must_use]
     pub const fn as_wire_bytes(&self) -> &[u8; Self::MAX_LEN] {
         self.0.as_bytes()
@@ -844,7 +770,7 @@ impl Default for DstarMessage {
 }
 
 impl TryFrom<&str> for DstarMessage {
-    type Error = DstarMessageError;
+    type Error = TextFieldError;
 
     fn try_from(text: &str) -> Result<Self, Self::Error> {
         Self::new(text)
@@ -857,39 +783,30 @@ impl From<DstarMessage> for SlowDataTextMessage {
     }
 }
 
-// ---------------------------------------------------------------------------
-// EMR
-// ---------------------------------------------------------------------------
-
-/// EMR (Emergency) volume level (Menu No. 615, Level 1-Level 50).
-///
-/// When EMR mode is activated by the remote station, the radio increases
-/// volume to the configured EMR level. Stock TH-D75 V1.03 accepts levels
-/// 1 through 50. The TH-D75A user manual marks Level 25 as the factory
-/// choice.
+/// Volume for a D-STAR call in emergency mode (EMR) of the other station: 1 to
+/// 50 (Menu 615, default 25). The radio turns its volume up to this level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EmrVolume(u8);
 
 impl EmrVolume {
-    /// Minimum EMR volume level.
+    /// Lowest volume.
     pub const MIN: u8 = 1;
-    /// Maximum EMR volume level.
+    /// Highest volume.
     pub const MAX: u8 = 50;
-    /// Factory EMR volume level documented by Kenwood.
+    /// Volume of a new radio.
     pub const FACTORY_DEFAULT_LEVEL: u8 = 25;
 
-    /// Returns the documented factory EMR volume level.
+    /// The volume of a new radio, 25.
     #[must_use]
     pub const fn factory_default() -> Self {
         Self(Self::FACTORY_DEFAULT_LEVEL)
     }
 
-    /// Creates a new EMR volume level.
+    /// Checks a volume.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::SettingOutOfRange`] unless `level` is in
-    /// the inclusive range 1-50.
+    /// [`ValidationError::SettingOutOfRange`] unless `level` is 1 to 50.
     pub const fn new(level: u8) -> Result<Self, ValidationError> {
         if level >= Self::MIN && level <= Self::MAX {
             Ok(Self(level))
@@ -902,339 +819,12 @@ impl EmrVolume {
         }
     }
 
-    /// Returns the EMR volume level.
+    /// The volume.
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self.0
     }
 }
-
-// ---------------------------------------------------------------------------
-// Callsign list entry
-// ---------------------------------------------------------------------------
-
-/// A lossless-storage failure for a callsign-list name or memo.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[non_exhaustive]
-pub enum CallsignListTextError {
-    /// The text contains NUL, which terminates the fixed-width flash field.
-    #[error("NUL at byte {offset} cannot be represented in a callsign-list text field")]
-    Nul {
-        /// UTF-8 byte offset of the NUL character.
-        offset: usize,
-    },
-    /// A line terminator cannot be represented in one physical TSV row.
-    #[error(
-        "line terminator {character:?} at byte {offset} cannot appear in a callsign-list field"
-    )]
-    LineTerminator {
-        /// UTF-8 byte offset of the line terminator.
-        offset: usize,
-        /// Exact line terminator.
-        character: char,
-    },
-    /// The text has no lossless Shift-JIS representation for radio storage.
-    #[error("text cannot be represented losslessly in Shift-JIS")]
-    UnrepresentableShiftJis,
-    /// The encoded text exceeds its fixed-width flash field.
-    #[error("Shift-JIS text needs {encoded_len} bytes, but the field stores at most {maximum}")]
-    TooLong {
-        /// Number of encoded Shift-JIS bytes required.
-        encoded_len: usize,
-        /// Maximum encoded byte count stored by the radio.
-        maximum: usize,
-    },
-}
-
-/// Validated name in one D-STAR destination-list entry.
-///
-/// The underlying radio record reserves 16 Shift-JIS bytes for this field.
-/// Text is retained exactly; no trimming or replacement characters are used.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CallsignListName(String);
-
-impl CallsignListName {
-    /// Maximum encoded width of the radio's name field.
-    pub const MAX_ENCODED_LEN: usize = 16;
-
-    /// Validate and store a callsign-list name.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CallsignListTextError`] if the value cannot be represented
-    /// losslessly in the radio's fixed-width Shift-JIS field.
-    pub fn new(value: &str) -> Result<Self, CallsignListTextError> {
-        validate_callsign_list_text(value, Self::MAX_ENCODED_LEN)?;
-        Ok(Self(value.to_owned()))
-    }
-
-    /// Return the name exactly as supplied.
-    #[must_use]
-    pub const fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-}
-
-impl AsRef<str> for CallsignListName {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl std::str::FromStr for CallsignListName {
-    type Err = CallsignListTextError;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::new(value)
-    }
-}
-
-impl TryFrom<&str> for CallsignListName {
-    type Error = CallsignListTextError;
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl TryFrom<String> for CallsignListName {
-    type Error = CallsignListTextError;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        validate_callsign_list_text(&value, Self::MAX_ENCODED_LEN)?;
-        Ok(Self(value))
-    }
-}
-
-impl From<CallsignListName> for String {
-    fn from(value: CallsignListName) -> Self {
-        value.0
-    }
-}
-
-/// Validated memo in one D-STAR destination-list entry.
-///
-/// The underlying radio record reserves 32 Shift-JIS bytes for this field.
-/// Text is retained exactly; no trimming or replacement characters are used.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CallsignListMemo(String);
-
-impl CallsignListMemo {
-    /// Maximum encoded width of the radio's memo field.
-    pub const MAX_ENCODED_LEN: usize = 32;
-
-    /// Validate and store a callsign-list memo.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CallsignListTextError`] if the value cannot be represented
-    /// losslessly in the radio's fixed-width Shift-JIS field.
-    pub fn new(value: &str) -> Result<Self, CallsignListTextError> {
-        validate_callsign_list_text(value, Self::MAX_ENCODED_LEN)?;
-        Ok(Self(value.to_owned()))
-    }
-
-    /// Return the memo exactly as supplied.
-    #[must_use]
-    pub const fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-}
-
-impl AsRef<str> for CallsignListMemo {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl std::str::FromStr for CallsignListMemo {
-    type Err = CallsignListTextError;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::new(value)
-    }
-}
-
-impl TryFrom<&str> for CallsignListMemo {
-    type Error = CallsignListTextError;
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl TryFrom<String> for CallsignListMemo {
-    type Error = CallsignListTextError;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        validate_callsign_list_text(&value, Self::MAX_ENCODED_LEN)?;
-        Ok(Self(value))
-    }
-}
-
-impl From<CallsignListMemo> for String {
-    fn from(value: CallsignListMemo) -> Self {
-        value.0
-    }
-}
-
-/// Error returned when constructing a D-STAR destination-list entry.
-#[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum CallsignEntryError {
-    /// The name cannot be represented losslessly by the radio.
-    #[error("invalid callsign-list name: {0}")]
-    InvalidName(#[source] CallsignListTextError),
-    /// The value is not a valid D-STAR callsign.
-    #[error("invalid destination callsign: {0}")]
-    InvalidCallsign(#[source] ValidationError),
-    /// An empty destination cannot occupy a list slot.
-    #[error("a direct-call list entry requires a callsign")]
-    EmptyCallsign,
-    /// The memo cannot be represented losslessly by the radio.
-    #[error("invalid callsign-list memo: {0}")]
-    InvalidMemo(#[source] CallsignListTextError),
-}
-
-/// One validated row in the radio's 300-entry D-STAR callsign list.
-///
-/// Kenwood's TSV and MCP model contain all three fields in this order:
-/// name, destination callsign, and memo. Empty names and memos are valid; the
-/// destination callsign must be nonempty.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CallsignEntry {
-    name: CallsignListName,
-    callsign: DstarCallsign,
-    memo: CallsignListMemo,
-}
-
-impl CallsignEntry {
-    /// Construct one D-STAR destination-list entry.
-    ///
-    /// Arguments follow the on-disk column order: `Name`, `Callsign`, `Memo`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CallsignEntryError`] if any field cannot be represented
-    /// losslessly or if `callsign` is empty or invalid.
-    pub fn new(name: &str, callsign: &str, memo: &str) -> Result<Self, CallsignEntryError> {
-        let name = CallsignListName::new(name).map_err(CallsignEntryError::InvalidName)?;
-        let callsign = DstarCallsign::new(callsign).map_err(CallsignEntryError::InvalidCallsign)?;
-        if callsign.as_str().is_empty() {
-            return Err(CallsignEntryError::EmptyCallsign);
-        }
-        let memo = CallsignListMemo::new(memo).map_err(CallsignEntryError::InvalidMemo)?;
-        Ok(Self {
-            name,
-            callsign,
-            memo,
-        })
-    }
-
-    /// Return the validated display name.
-    #[must_use]
-    pub const fn name(&self) -> &CallsignListName {
-        &self.name
-    }
-
-    /// Return the validated destination callsign.
-    #[must_use]
-    pub const fn callsign(&self) -> &DstarCallsign {
-        &self.callsign
-    }
-
-    /// Return the validated memo.
-    #[must_use]
-    pub const fn memo(&self) -> &CallsignListMemo {
-        &self.memo
-    }
-}
-
-fn validate_callsign_list_text(value: &str, maximum: usize) -> Result<(), CallsignListTextError> {
-    if let Some((offset, character)) = value
-        .char_indices()
-        .find(|(_, character)| matches!(character, '\0' | '\r' | '\n'))
-    {
-        return match character {
-            '\0' => Err(CallsignListTextError::Nul { offset }),
-            '\r' | '\n' => Err(CallsignListTextError::LineTerminator { offset, character }),
-            _ => unreachable!("the search admits only NUL and line terminators"),
-        };
-    }
-
-    let (encoded, _, had_errors) = SHIFT_JIS.encode(value);
-    if had_errors {
-        return Err(CallsignListTextError::UnrepresentableShiftJis);
-    }
-    let (decoded, decoding_errors) = SHIFT_JIS.decode_without_bom_handling(&encoded);
-    if decoding_errors || decoded != value {
-        return Err(CallsignListTextError::UnrepresentableShiftJis);
-    }
-    if encoded.len() > maximum {
-        return Err(CallsignListTextError::TooLong {
-            encoded_len: encoded.len(),
-            maximum,
-        });
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Reflector operations
-// ---------------------------------------------------------------------------
-
-/// D-STAR reflector operation command.
-///
-/// Reflector operations are performed by setting specific URCALL values.
-/// The TH-D75 provides dedicated menu items for these operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ReflectorCommand {
-    /// Link to a reflector module.
-    Link,
-    /// Unlink from the current reflector.
-    Unlink,
-    /// Echo test (transmit and receive back your own audio).
-    Echo,
-    /// Request reflector status information.
-    Info,
-    /// Use the currently linked reflector.
-    Use,
-}
-
-// ---------------------------------------------------------------------------
-// Destination / route select
-// ---------------------------------------------------------------------------
-
-/// D-STAR destination selection method.
-///
-/// In DR mode, the radio can select destinations from multiple sources.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DestinationSelect {
-    /// Select from the repeater list.
-    RepeaterList,
-    /// Select from the callsign list.
-    CallsignList,
-    /// Select from TX/RX history.
-    History,
-    /// Direct callsign input.
-    DirectInput,
-}
-
-/// D-STAR route selection for gateway linking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RouteSelect {
-    /// Automatic route selection via the gateway.
-    Auto,
-    /// Use a specific repeater as the gateway destination.
-    Specified,
-}
-
-/// Whether a logged QSO was transmitted or received.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum QsoDirection {
-    /// Transmitted by this radio (`TX` in the SD-card QSO log).
-    Tx,
-    /// Received by this radio (`RX` in the SD-card QSO log).
-    Rx,
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -1298,19 +888,24 @@ mod tests {
     }
 
     #[test]
-    fn reflector_callsign_converts_without_changing_wire_bytes() -> TestResult {
-        let reflector = ReflectorCallsign::try_from_str("REF030")?;
-        let callsign = DstarCallsign::try_from(reflector)?;
-
-        assert_eq!(callsign.to_wire_bytes(), *b"REF030  ");
-        Ok(())
-    }
-
-    #[test]
-    fn reflector_callsign_with_cat_delimiter_cannot_become_dstar_callsign() -> TestResult {
-        let reflector = ReflectorCallsign::try_from_str("REF,30")?;
-
-        assert!(DstarCallsign::try_from(reflector).is_err());
+    fn an_entry_prints_its_memo_only_if_it_has_one() -> TestResult {
+        let callsign = DstarCallsign::new("N0CALL")?;
+        for (entry, text) in [
+            (
+                DstarCallsignEntry::new(callsign.clone(), DstarMemo::new("D75A")?),
+                "N0CALL (D75A)",
+            ),
+            (
+                DstarCallsignEntry::new(callsign, DstarMemo::default()),
+                "N0CALL",
+            ),
+            (
+                DstarCallsignEntry::new(DstarCallsign::default(), DstarMemo::new("D75A")?),
+                "unset",
+            ),
+        ] {
+            assert_eq!(entry.to_string(), text, "text of {entry:?}");
+        }
         Ok(())
     }
 
@@ -1322,19 +917,11 @@ mod tests {
     }
 
     #[test]
-    fn dstar_suffix_valid() -> TestResult {
-        let s = DstarSuffix::new("/P")?;
+    fn dstar_memo_valid() -> TestResult {
+        let s = DstarMemo::new("/P")?;
         assert_eq!(s.as_str(), "/P");
         assert_eq!(s.to_wire_bytes(), *b"/P  ");
         Ok(())
-    }
-
-    #[test]
-    fn reflector_link_suffix_is_module_then_exact_uppercase_l() {
-        assert_eq!(
-            DstarSuffix::reflector_link(Module::C).to_wire_bytes(),
-            *b"CL  "
-        );
     }
 
     #[test]
@@ -1354,12 +941,12 @@ mod tests {
         assert_eq!(core_empty_callsign.as_bytes(), b"        ");
         assert_eq!(core_empty_callsign.text(), Ok(""));
 
-        let suffix = DstarSuffix::new("/P")?;
-        let borrowed_suffix: Suffix = (&suffix).into();
-        let owned_suffix: Suffix = suffix.into();
-        assert_eq!(borrowed_suffix.as_bytes(), b"/P  ");
-        assert_eq!(owned_suffix.as_bytes(), b"/P  ");
-        assert_eq!(Suffix::from(DstarSuffix::default()), Suffix::EMPTY);
+        let memo = DstarMemo::new("/P")?;
+        let borrowed_memo: Suffix = (&memo).into();
+        let owned_memo: Suffix = memo.into();
+        assert_eq!(borrowed_memo.as_bytes(), b"/P  ");
+        assert_eq!(owned_memo.as_bytes(), b"/P  ");
+        assert_eq!(Suffix::from(DstarMemo::default()), Suffix::EMPTY);
         Ok(())
     }
 
@@ -1385,20 +972,19 @@ mod tests {
         );
         assert!(
             matches!(
-                DstarSuffix::new("P\n"),
+                DstarMemo::new("P\n"),
                 Err(ValidationError::InvalidDstarCallsignByte {
-                    field: "suffix",
+                    field: "memo",
                     offset: 1,
                     value: b'\n',
                 })
             ),
-            "suffix control byte must retain its byte offset"
+            "memo control byte must retain its byte offset"
         );
         assert!(
             matches!(
                 DstarCallsign::try_from_flash_bytes(*b"A\0B\0\0\0\0\0"),
                 Err(ValidationError::InvalidDstarCallsignPadding {
-                    field: "callsign",
                     offset: 2,
                     value: b'B',
                 })
@@ -1408,8 +994,8 @@ mod tests {
     }
 
     #[test]
-    fn dstar_suffix_too_long() {
-        assert!(DstarSuffix::new("12345").is_err());
+    fn dstar_memo_too_long() {
+        assert!(DstarMemo::new("12345").is_err());
     }
 
     #[test]
@@ -1422,8 +1008,8 @@ mod tests {
         }
         for value in ["C,L", "C\r", "C\n", "CØ"] {
             assert!(
-                DstarSuffix::new(value).is_err(),
-                "invalid D-STAR suffix accepted: {value:?}"
+                DstarMemo::new(value).is_err(),
+                "invalid D-STAR memo accepted: {value:?}"
             );
         }
     }
@@ -1432,7 +1018,7 @@ mod tests {
     fn dstar_identity_rejects_invalid_wire_bytes() {
         assert!(DstarCallsign::try_from_wire_bytes(*b"N0\rCALL ").is_err());
         assert!(DstarCallsign::try_from_wire_bytes([0xFF; 8]).is_err());
-        assert!(DstarSuffix::try_from_wire_bytes(*b"C,L ").is_err());
+        assert!(DstarMemo::try_from_wire_bytes(*b"C,L ").is_err());
         assert!(DstarCallsign::try_from_flash_bytes(*b"N0\0CALL ").is_err());
         assert!(DstarCallsign::try_from_flash_bytes([0xFF; 8]).is_err());
     }
@@ -1451,34 +1037,6 @@ mod tests {
                 bytes
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn callsign_list_text_requires_a_lossless_shift_jis_roundtrip() -> TestResult {
-        for text in ["\u{00A5}", "\u{203E}"] {
-            assert!(matches!(
-                CallsignListName::new(text),
-                Err(CallsignListTextError::UnrepresentableShiftJis)
-            ));
-            assert!(matches!(
-                CallsignListMemo::new(text),
-                Err(CallsignListTextError::UnrepresentableShiftJis)
-            ));
-        }
-        for text in ["\\", "~", "\u{6771}\u{4EAC}"] {
-            let name = CallsignListName::new(text)?;
-            assert_eq!(name.as_str(), text);
-        }
-        let text = "Owned name".to_owned();
-        let allocation = text.as_ptr();
-        let name = CallsignListName::try_from(text)?;
-        let text = String::from(name);
-        assert_eq!(
-            text.as_ptr(),
-            allocation,
-            "owned conversion must retain its string allocation"
-        );
         Ok(())
     }
 
@@ -1593,9 +1151,9 @@ mod tests {
         let text = "a".repeat(DstarMessage::MAX_LEN + 1);
         assert_eq!(
             DstarMessage::new(&text),
-            Err(DstarMessageError::TooLong {
-                length: 21,
-                maximum: DstarMessage::MAX_LEN,
+            Err(TextFieldError::TooLong {
+                got: 21,
+                max: DstarMessage::MAX_LEN,
             })
         );
     }
@@ -1604,12 +1162,10 @@ mod tests {
     fn dstar_message_rejects_control_bytes_at_exact_offset() {
         assert_eq!(
             DstarMessage::new("A\nB"),
-            Err(DstarMessageError::InvalidText(
-                dstar_gateway_core::WireTextError {
-                    index: 1,
-                    byte: b'\n',
-                }
-            ))
+            Err(TextFieldError::NonPrintable {
+                offset: 1,
+                byte: b'\n',
+            })
         );
     }
 
@@ -1617,12 +1173,10 @@ mod tests {
     fn dstar_message_rejects_non_ascii_at_first_utf8_byte() {
         assert_eq!(
             DstarMessage::new("Aé"),
-            Err(DstarMessageError::InvalidText(
-                dstar_gateway_core::WireTextError {
-                    index: 1,
-                    byte: 0xC3,
-                }
-            ))
+            Err(TextFieldError::NonPrintable {
+                offset: 1,
+                byte: 0xC3,
+            })
         );
     }
 

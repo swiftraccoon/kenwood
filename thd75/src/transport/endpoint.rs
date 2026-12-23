@@ -1,4 +1,4 @@
-//! Serial endpoint selection before any device is opened.
+//! A serial port that is not open yet.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
@@ -8,24 +8,34 @@ use kenwood_transport::TransportError;
 use super::SerialTransport;
 use crate::types::PcOutputInterface;
 
-/// Discovery failed before opening a device.
+/// Why [`SerialEndpoint::unique`] returns no port.
 #[derive(Debug, thiserror::Error)]
 pub enum SerialSelectionError {
-    /// Paths remaining after alias resolution, in deterministic order.
+    /// There are several ports. Let the user choose one of them.
     #[error("multiple serial endpoints, select a port explicitly from {paths:?}")]
     Ambiguous {
-        /// Distinct candidates.
+        /// Their names.
         paths: Vec<String>,
     },
-    /// The enumerator returned a malformed path.
+    /// The name of a port is empty or has a NUL byte.
     #[error(transparent)]
     Invalid(#[from] TransportError),
 }
 
-/// A serial path with the interface preset retained from discovery or selection.
+/// The name of a serial port, and whether it leads over USB or Bluetooth.
 ///
-/// The preset controls line parameters and reopening. Verify the model with
-/// [`crate::Radio::identify`] after opening.
+/// ```no_run
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use kenwood_thd75::transport::{SerialEndpoint, SerialTransport};
+/// use kenwood_thd75::types::PcOutputInterface;
+///
+/// let ports = SerialTransport::discover_usb()?;
+/// let port = SerialEndpoint::unique(ports, PcOutputInterface::Usb)?.ok_or("no radio")?;
+/// let transport = port.open(SerialTransport::DEFAULT_BAUD)?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SerialEndpoint {
     path: String,
@@ -33,11 +43,11 @@ pub struct SerialEndpoint {
 }
 
 impl SerialEndpoint {
-    /// Select a named port, including opaque names such as `COM7`.
+    /// Takes the name of a port, such as `COM5`. This does not open it.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::Open`] for an empty or NUL-containing path.
+    /// Returns [`TransportError::Open`] if the name is empty or has a NUL byte.
     pub fn new(path: String, interface: PcOutputInterface) -> Result<Self, TransportError> {
         if path.is_empty() || path.contains('\0') {
             return Err(TransportError::Open {
@@ -48,13 +58,18 @@ impl SerialEndpoint {
         Ok(Self { path, interface })
     }
 
-    /// Select a single port from one discovery result, preferring macOS
-    /// callout nodes over their matching tty aliases. Empty input yields `None`.
+    /// Takes the only port of a search, or returns `None` if there is none.
+    ///
+    /// The search is [`SerialTransport::discover_usb`] or
+    /// [`SerialTransport::discover_bluetooth`]. macOS has two names for each port,
+    /// `/dev/cu.…` and `/dev/tty.…`. This counts them as one port and takes the
+    /// first.
     ///
     /// # Errors
     ///
-    /// Returns [`SerialSelectionError::Ambiguous`] for multiple endpoints
-    /// and [`SerialSelectionError::Invalid`] for an unusable path.
+    /// Returns [`SerialSelectionError::Ambiguous`] for several ports, and
+    /// [`SerialSelectionError::Invalid`] for a name that [`new`](Self::new)
+    /// refuses.
     pub fn unique(
         ports: Vec<tokio_serial::SerialPortInfo>,
         interface: PcOutputInterface,
@@ -82,24 +97,25 @@ impl SerialEndpoint {
             .map(|path| Self { path, interface }))
     }
 
-    /// Serial device name retained for an explicit retry.
+    /// Returns the name of the port.
     #[must_use]
     pub fn path(&self) -> &str {
         &self.path
     }
 
-    /// Selected line preset, independent of the spelling of the path.
+    /// Returns whether the port leads over USB or Bluetooth.
     #[must_use]
     pub const fn interface(&self) -> PcOutputInterface {
         self.interface
     }
 
-    /// Open with the specified USB rate or fixed Bluetooth 9600 baud and RTS/CTS.
+    /// Opens the port. The baud rate counts for USB only; Bluetooth always has 9600
+    /// baud and RTS/CTS.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::Open`] if the serial device cannot be opened
-    /// or the calling thread has no Tokio runtime with I/O enabled.
+    /// Returns [`TransportError::Open`] if the port cannot be opened, or outside a
+    /// Tokio runtime with I/O.
     pub fn open(&self, usb_baud: NonZeroU32) -> Result<SerialTransport, TransportError> {
         SerialTransport::open_classified(
             &self.path,

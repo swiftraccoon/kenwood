@@ -79,8 +79,8 @@ const fn region_name(offset: usize) -> &'static str {
         0x15100..0x25000 => "APRS",
         0x25000..0x29B00 => "D-STAR callsign list",
         0x29B00..0x2A000 => "D-STAR list gap",
-        0x2A000..0x4D100 => "D-STAR repeater/tail",
-        0x4D100..0x7A300 => "BT/Tail",
+        0x2A000..0x4D000 => "D-STAR repeater/tail",
+        0x4D000..0x7A300 => "BT/Tail",
         _ => "Unknown",
     }
 }

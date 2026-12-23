@@ -1,22 +1,7 @@
-//! APRS (Automatic Packet Reporting System) subsystem methods.
+//! APRS settings of the radio itself, and its beacon.
 //!
-//! APRS is a digital communications protocol for real-time tactical information exchange. The
-//! TH-D75 has a built-in TNC (Terminal Node Controller) that handles AX.25 packet encoding and
-//! decoding, supporting both 1200 bps (VHF, standard APRS on 144.390 MHz in North America) and
-//! 9600 bps (UHF) operation.
-//!
-//! The TNC handles position beaconing, message exchange, and weather reporting. Beacon
-//! transmission is controlled by the beacon mode setting (PT command), which determines whether
-//! beacons are sent manually, at fixed intervals, or based on `SmartBeaconing` rules.
-//!
-//! # Related commands
-//!
-//! - **AS**: Packet-data rate (1200/9600 bps)
-//! - **PT**: Beacon TX control mode
-//! - **MS**: My Position selection
-//! - **CS**: APRS My Callsign
-//! - **BE**: Sends an APRS beacon (transmits on air, so it requires a valid
-//!   amateur licence and appropriate authorisation; use deliberately)
+//! These are the settings for the APRS mode that runs on the radio. To send and
+//! receive APRS with the computer, use [`kiss`](super::kiss).
 
 use crate::error::{Error, ProtocolError};
 use crate::protocol::{Command, Response};
@@ -26,19 +11,15 @@ use kenwood_transport::Transport;
 use super::Radio;
 
 impl<T: Transport> Radio<T> {
-    /// Trigger one APRS beacon transmission (BE action).
+    /// Sends one APRS beacon (`BE`).
     ///
-    /// # On-air operation
-    ///
-    /// A successful call asks the radio to transmit immediately. Callers are
-    /// responsible for a valid amateur-radio licence, an appropriate
-    /// frequency, a configured APRS identity and path, and all applicable
-    /// operating rules. The radio returns `N` when its TNC is not ready.
+    /// **The radio transmits at once.** It sends its own callsign and position, on
+    /// the frequency of its data band. You need a license for that.
     ///
     /// # Errors
     ///
-    /// Returns an error if the radio rejects the action, transport fails, or
-    /// the response is not the exact bare `BE` acknowledgement.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command). If the
+    /// TNC is not ready, this is [`Error::NotAvailableInCurrentMode`].
     pub async fn transmit_aprs_beacon(&mut self) -> Result<(), Error> {
         tracing::info!("requesting an immediate APRS beacon transmission");
         let response = self.execute(Command::TransmitAprsBeacon).await?;
@@ -51,15 +32,15 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Read the APRS My Callsign value (CS read).
+    /// Returns the callsign that the radio sends in APRS packets (`CS`), or `None`
+    /// if it has none.
     ///
-    /// This is the live CAT view of MCP `aprs.MyCallsign`; it is not a
-    /// D-STAR slot selector.
+    /// The callsign for D-STAR is another setting, see
+    /// [`get_dstar_callsign`](Self::get_dstar_callsign).
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the callsign response is invalid.
-    /// An unconfigured radio slot is returned as `None`.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_aprs_callsign(&mut self) -> Result<Option<AprsCallsign>, Error> {
         tracing::debug!("reading APRS My Callsign");
         let response = self.execute(Command::GetAprsCallsign).await?;
@@ -72,14 +53,13 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Write the APRS My Callsign value (CS write).
+    /// Sets the callsign that the radio sends in APRS packets (`CS`).
+    ///
+    /// Whether the radio keeps it when it is switched off is unverified.
     ///
     /// # Errors
     ///
-    /// Returns an error if the radio rejects the value or returns an
-    /// unexpected response. Persistence across a power cycle has not yet been
-    /// dynamically qualified, so callers should verify with
-    /// [`get_aprs_callsign`](Self::get_aprs_callsign).
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn set_aprs_callsign(&mut self, callsign: AprsCallsign) -> Result<(), Error> {
         tracing::info!(callsign = %callsign, "setting APRS My Callsign");
         let response = self.execute(Command::SetAprsCallsign { callsign }).await?;
@@ -92,13 +72,11 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Get the packet-data rate (AS read).
-    ///
-    /// Returns 0 = 1200 bps, 1 = 9600 bps.
+    /// Returns the speed of packet radio (`AS`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_packet_data_rate(&mut self) -> Result<PacketDataRate, Error> {
         tracing::debug!("reading packet data rate");
         let response = self.execute(Command::GetPacketDataRate).await?;
@@ -111,18 +89,11 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Get the beacon TX control mode (PT read).
-    ///
-    /// Returns the current beacon transmission mode:
-    ///
-    /// - `0` = Manual (beacon sent only when explicitly triggered)
-    /// - `1` = PTT (beacon sent after each PTT release)
-    /// - `2` = Auto (beacon sent at fixed intervals set by the beacon interval timer)
-    /// - `3` = `SmartBeaconing` (adaptive beaconing based on speed and direction changes)
+    /// Returns when the radio sends beacons (`PT`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_beacon_mode(&mut self) -> Result<BeaconMode, Error> {
         tracing::debug!("reading beacon mode");
         let response = self.execute(Command::GetBeaconMode).await?;
@@ -135,11 +106,12 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Get the selected APRS/GPS My Position entry (MS read).
+    /// Returns which position the radio sends (`MS`): that of the GPS receiver or a
+    /// saved one.
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn get_my_position_selection(&mut self) -> Result<MyPositionSelection, Error> {
         tracing::debug!("reading My Position selection");
         let response = self.execute(Command::GetMyPositionSelection).await?;
@@ -152,13 +124,11 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Set the packet-data rate (AS write).
-    ///
-    /// Values: 0 = 1200 bps, 1 = 9600 bps.
+    /// Sets the speed of packet radio (`AS`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn set_packet_data_rate(&mut self, data_rate: PacketDataRate) -> Result<(), Error> {
         tracing::info!(?data_rate, "setting packet data rate");
         let response = self
@@ -173,13 +143,14 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Set the beacon TX control mode (PT write).
+    /// Sets when the radio sends beacons (`PT`).
     ///
-    /// See [`get_beacon_mode`](Self::get_beacon_mode) for valid mode values and their meanings.
+    /// With any mode but [`BeaconMode::Manual`], **the radio can transmit by
+    /// itself** while its APRS mode is on.
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn set_beacon_mode(&mut self, mode: BeaconMode) -> Result<(), Error> {
         tracing::info!(?mode, "setting beacon mode");
         let response = self.execute(Command::SetBeaconMode { mode }).await?;
@@ -192,11 +163,12 @@ impl<T: Transport> Radio<T> {
         }
     }
 
-    /// Set the selected APRS/GPS My Position entry (MS write).
+    /// Selects the position that the radio sends (`MS`): that of the GPS receiver
+    /// or a saved one.
     ///
     /// # Errors
     ///
-    /// Returns an error if the command fails or the response is unexpected.
+    /// Returns the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn set_my_position_selection(
         &mut self,
         selection: MyPositionSelection,

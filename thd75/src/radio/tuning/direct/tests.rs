@@ -1,4 +1,4 @@
-//! Exact CAT exchanges for direct tuning and explicit restoration.
+//! Checks the commands of a direct tune and of the way back.
 
 use super::*;
 use crate::types::PcOutputInterface;

@@ -14,7 +14,7 @@ fn connect() -> Radio<SerialTransport> {
 #[ignore]
 async fn set_channel_2_name() {
     let mut radio = connect();
-    println!("\n=== Setting channel 002 name to RutherfordtonPD ===");
+    println!("\n=== Setting channel 002 name to SampleVillagePD ===");
 
     let page = programming::McpPage::new(programming::CHANNEL_NAMES_START)
         .expect("channel-name page is inside the MCP image");
@@ -32,7 +32,7 @@ async fn set_channel_2_name() {
     );
 
     // Modify channel 2's name
-    let name_bytes = b"RutherfordtonPD\0";
+    let name_bytes = b"SampleVillagePD\0";
     page_data[32..48].copy_from_slice(name_bytes);
 
     session.write_page(writable_page, &page_data).await.unwrap();
@@ -42,6 +42,6 @@ async fn set_channel_2_name() {
     let names = radio.read_channel_names().await.unwrap();
     let ch2_name = names.get(2).map(|s| s.as_str()).unwrap_or("");
     println!("  After: ch002 = {ch2_name:?}");
-    assert_eq!(ch2_name, "RutherfordtonPD");
+    assert_eq!(ch2_name, "SampleVillagePD");
     println!("  PASS");
 }

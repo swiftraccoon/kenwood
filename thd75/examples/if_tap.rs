@@ -1,41 +1,40 @@
-//! Capture the TH-D75's AF, IF, and detector outputs, then restore the settings
-//! changed for the capture. The typed IF-tap session owns the whole lifecycle:
-//! it guards Band B VFO mode, snapshots every touched setting, proves
-//! engagement by readback, retunes to the requested frequency with the
-//! verified UP/DW walk, and restores in the hardware-required order on exit.
+//! Records the IF, the detector and the received audio of Band B, three seconds
+//! each.
 //!
-//! The radio's USB interface carries a capture-only audio function whose
-//! device name is "ADC stream IN" (mono 48 kHz), not "TH-D75". With
-//! `IO 1` the radio streams the Band B receiver's 12 kHz-centered IF
-//! (about 15 kHz passband, per Kenwood's TH-D75 Operating Tips section
-//! 5.10.5) on that device instead of received audio; `IO 2` streams the
-//! detection signal. Both require Single Band mode on Band B and a
-//! non-DV mode.
-//!
-//! When `ffmpeg` is installed, each output mode is recorded for three
-//! seconds into the current directory (`if_af_ref.wav`, `if_tap.wav`,
-//! `if_detect_tap.wav`); without it the engage/readback/restore cycle
-//! still runs and manual capture instructions are printed.
-//!
-//! Usage:
 //! ```text
-//! cargo run -p kenwood-thd75 --example if_tap -- /dev/cu.usbmodem101
+//! cargo run -p kenwood-thd75 --example if_tap -- PORT [MHZ]
 //! cargo run -p kenwood-thd75 --example if_tap -- /dev/cu.usbmodem101 435.640
 //! ```
+//!
+//! Put Band B into VFO mode first. The program shows Band B alone, selects USB,
+//! opens the squelch and steps to MHZ (435.640 if left out, at most 1,000 steps
+//! away). At the end it sets everything back.
+//!
+//! With `ffmpeg` on macOS it writes to the current directory:
+//!
+//! | File | Output of the radio |
+//! | --- | --- |
+//! | `if_tap.wav` | IF, 12 kHz in the middle |
+//! | `if_detect_tap.wav` | detector |
+//! | `if_af_ref.wav` | received audio |
+//!
+//! The computer sees the output as an audio input "ADC stream IN", mono, 48
+//! kHz. Without `ffmpeg` the program switches the outputs and records nothing.
 
-// Deps visible to every kenwood-thd75 example target but unused here.
-// Acknowledged so `unused_crate_dependencies` stays silent without
-// weakening the lint.
-use aprs as _;
-use aprs_is as _;
+// `unused_crate_dependencies` wants a use of every dependency.
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -48,9 +47,7 @@ use kenwood_thd75::transport::SerialTransport;
 use kenwood_thd75::types::{Frequency, OperatingMode, UsbAudioOutput};
 use kenwood_thd75::{IfTapConfig, IfTapSession, Radio};
 
-/// Default capture frequency: a 70 cm slot on the 5 kHz raster, proving
-/// IF output works on VHF/UHF (the per-sub-band default mode table is
-/// only a default).
+/// Frequency without an argument; it is on the 5 kHz raster.
 const DEFAULT_FREQUENCY: Frequency = Frequency::new(435_640_000);
 
 fn ffmpeg_available() -> bool {
@@ -60,8 +57,7 @@ fn ffmpeg_available() -> bool {
         .is_ok()
 }
 
-/// Locate the radio's audio interface in ffmpeg's avfoundation device
-/// list. The interface's USB string descriptor is "ADC stream IN".
+/// Finds the number of the radio's audio device in the list of ffmpeg.
 fn find_adc_index() -> Option<String> {
     let out = std::process::Command::new("ffmpeg")
         .args(["-f", "avfoundation", "-list_devices", "true", "-i", ""])
@@ -86,8 +82,7 @@ fn find_adc_index() -> Option<String> {
     None
 }
 
-/// Record three seconds from the radio's audio interface. Blocking is
-/// fine here: nothing else needs to run while a capture is in flight.
+/// Records three seconds and blocks the thread meanwhile.
 fn capture(idx: &str, name: &str) -> Result<(), Box<dyn Error>> {
     let status = std::process::Command::new("ffmpeg")
         .args([
@@ -127,8 +122,7 @@ async fn run_captures(
     freq: Frequency,
     idx: Option<&str>,
 ) -> Result<(), Box<dyn Error>> {
-    // Land Band B on the requested frequency under the engaged tap: the
-    // verified UP/DW walk refuses off-step or distant targets.
+    // Fails if `freq` is not on the raster of the step or is too far away.
     let landed = session.step_to_frequency(freq).await?;
     println!(
         "tuned: single-band B, {} Hz, USB, squelch open, IF engaged",
@@ -150,7 +144,6 @@ async fn run_captures(
         println!("warning: Detect readback gave {now}; skipping detect step");
     }
 
-    // AF reference last: drop to the audio path (exit re-forces it anyway).
     let now = session.set_output(UsbAudioOutput::Audio).await?;
     if matches!(now, UsbAudioOutput::Audio) {
         settle().await;
@@ -192,9 +185,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let info = radio.identify().await?;
     println!("connected: {}", info.model);
 
-    // The session guards Band B VFO mode, saves every touched setting,
-    // applies single-band B / USB / squelch-open, and proves IF engaged.
-    // A mid-configure failure rolls the radio back before returning.
+    // If Band B is not in VFO mode, this fails before it changes anything. After
+    // a later failure it sets the radio back.
     let mut session = match radio
         .enter_if_tap(IfTapConfig::new(OperatingMode::Usb)?)
         .await
@@ -215,8 +207,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         println!("TEST ERROR (restoring anyway): {e}");
     }
 
-    // Ordered restore with per-step reporting, including the original Band B
-    // frequency through the saved tuning raster.
     println!("restoring saved state...");
     let report = session.exit().await;
     if report.is_complete() {

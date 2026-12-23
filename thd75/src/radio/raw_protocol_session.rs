@@ -1,15 +1,8 @@
-//! Exclusive raw-protocol ownership of a TH-D75 transport.
+//! Uses the connection to a radio for bytes of your own.
 //!
-//! [`Radio`] owns the CAT codec and its response-correlation state. Raw bytes
-//! must never be exchanged through that same live value: doing so could make a
-//! later CAT command consume an unrelated response. [`RawProtocolSession`]
-//! prevents that state aliasing by consuming the `Radio` and retaining only its
-//! transport.
-//!
-//! Returning to CAT is deliberately not a cast. [`RawProtocolSession::restore_cat`]
-//! closes and reopens the selected transport, creates entirely fresh host-side
-//! state, and requires the exact `ID TH-D75\r` response before returning a new
-//! `Radio`.
+//! [`Radio::into_raw_protocol_session`] gives up CAT and returns a
+//! [`RawProtocolSession`], which is a [`Transport`].
+//! [`RawProtocolSession::restore_cat`] leads back to a new [`Radio`].
 
 use std::io;
 
@@ -18,12 +11,10 @@ use kenwood_transport::{Transport, TransportError};
 
 use super::{McpPhase, Radio, ReopenPolicy};
 
-/// A transport whose bytes are intentionally outside the typed CAT protocol.
+/// The connection to a radio, for a protocol that this library does not have.
 ///
-/// Constructing this session consumes [`Radio`], so raw traffic cannot share
-/// its codec, timeout recovery, MCP phase, or response-correlation state. The
-/// session itself implements [`Transport`] for integration with protocol
-/// probes that deliberately operate on bytes.
+/// It exists instead of the [`Radio`], so that no CAT command can take a reply
+/// of the other protocol.
 pub struct RawProtocolSession<T: Transport> {
     transport: T,
 }
@@ -37,17 +28,15 @@ impl<T: Transport> std::fmt::Debug for RawProtocolSession<T> {
 }
 
 impl<T: Transport> Radio<T> {
-    /// Consume this CAT controller and transfer its transport to a raw session.
+    /// Gives up CAT and returns the connection. This sends nothing.
     ///
-    /// No bytes are written. Entry requires a pristine CAT boundary: no
-    /// interrupted MCP or strict-GM operation, no timed-out CAT command, and no
-    /// buffered codec bytes. All CAT caches and subscriptions are discarded;
-    /// [`RawProtocolSession::restore_cat`] creates fresh host-side state.
+    /// Receivers from [`subscribe`](Self::subscribe) end. The new [`Radio`] after
+    /// [`RawProtocolSession::restore_cat`] knows nothing of this one.
     ///
     /// # Errors
     ///
-    /// Returns the original `Radio` and error in a boxed pair when its current
-    /// CAT state is not a safe raw-protocol boundary.
+    /// Returns the radio with the reason if an earlier exchange was not completed
+    /// or a part of a line has arrived.
     pub fn into_raw_protocol_session(self) -> Result<RawProtocolSession<T>, Box<(Self, Error)>> {
         if let Err(error) = self.require_cat_ready() {
             return Err(Box::new((self, error)));
@@ -76,28 +65,25 @@ impl<T: Transport> Radio<T> {
 }
 
 impl<T: Transport> RawProtocolSession<T> {
-    /// Close the transport and consume this raw session.
+    /// Closes the connection.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Transport`] when the transport cannot close.
+    /// Returns [`Error::Transport`] if the connection does not close.
     pub async fn disconnect(mut self) -> Result<(), Error> {
         self.transport.close().await.map_err(Error::Transport)
     }
 
-    /// Reopen the transport, prove exact TH-D75 CAT identity, and return a
-    /// fresh [`Radio`].
+    /// Closes the connection, opens it again, and returns a new [`Radio`].
     ///
-    /// Recovery always attempts a physical close before `reopen`; it never
-    /// reuses the old CAT codec, firmware cache, mode cache, subscriptions, or
-    /// streaming-state cache. A failed close is diagnostic because the link
-    /// may already be gone; `reopen` is still attempted. The exact
-    /// `ID TH-D75\r` response is required before CAT capability is returned.
+    /// The radio must answer CAT commands again by then: this checks the model
+    /// (`ID`), but sends nothing that ends another mode. If the connection does not
+    /// close, this goes on, because it may be lost already.
     ///
     /// # Errors
     ///
-    /// Returns this session and a transport or protocol error in a boxed pair,
-    /// retaining `T` so the caller can retry recovery or disconnect it.
+    /// Returns this session with the error, so that you can try again or
+    /// [`disconnect`](Self::disconnect).
     pub async fn restore_cat(mut self) -> Result<Radio<T>, Box<(Self, Error)>> {
         if let Err(error) = self.transport.close().await {
             tracing::debug!(%error, "close before raw-protocol recovery failed");

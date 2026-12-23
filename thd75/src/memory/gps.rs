@@ -1,23 +1,32 @@
-//! Typed access to the GPS settings region of the memory image.
+//! The GPS settings (Menus 400 to 414) and the five own positions in a copy of
+//! the memory.
 //!
-//! Kenwood's official MCP-D75 serializer places `GpsMenuData` at
-//! `0x1100`-`0x11C0`. This span includes GPS receiver settings, track-log
-//! settings, NMEA output selection, five My Position records, and the
-//! active My Position selector.
+//! [`MemoryImage::gps`](super::MemoryImage::gps) reads them. To change one, use
+//! its name with a [`PatchPlanner`](super::PatchPlanner), such as
+//! `gps.TrackLog`.
 //!
-//! # Offset provenance
+//! # Layout
 //!
-//! The menu offsets come from the generated
-//! [`MCP_D75_MENU_FIELDS`](super::MCP_D75_MENU_FIELDS) registry, produced
-//! from the reviewed official MCP-D75 serializers. The scalar and track-log
-//! anchor values are also pinned against the retained physical-radio MCP
-//! image in `tests/fixtures/memory_dump.bin`.
+//! | Address | Setting | Name |
+//! |---|---|---|
+//! | `0x1100` | receiver on or off (Menu 400) | `gps.BuiltInGps` |
+//! | `0x1101` | position ambiguity (Menu 402) | `gps.PositionAmbiguity` |
+//! | `0x1102` | operating mode (Menu 403) | `gps.OperatingMode` |
+//! | `0x1103` | battery saver (Menu 404) | `gps.BatterySaver` |
+//! | `0x1104` | output to a computer (Menu 405) | `gps.PcOutput` |
+//! | `0x1105` | sentences of the output, one bit each (Menu 406) | `gps.Sentence_Gpgga` and others |
+//! | `0x1106` | track log on or off (Menu 410) | `gps.TrackLog` |
+//! | `0x1108` | when the track log writes (Menu 412) | `gps.RecodeMethod` |
+//! | `0x1110` | interval in seconds, 2 bytes (Menu 413) | `gps.Interval` |
+//! | `0x1112` | distance in hundredths, 2 bytes (Menu 414) | `gps.Distance` |
+//! | `0x1120` | five own positions of 32 bytes | `gps.MyPositionList[0]` to `[4]` |
+//! | `0x11C0` | position in use (Menu 401): 0 to 4 stored, 5 GPS | `gps.MyPositionSelect` |
 //!
-//! The My Position records at `0x1120..0x11C0` expose names and altitudes.
-//! Their coordinates remain opaque because the retained image does not
-//! settle hemisphere polarity. The selector at `0x11C0` is translated into
-//! CAT `MS` order. GPS waypoint storage is unverified. The retained image identifies
-//! `0x4D000` as paired-device data.
+//! Numbers of more than one byte are little-endian. The coordinates of an own
+//! position can be read by name only, such as
+//! `gps.MyPositionList[0].LatitudeDegree`. Which value of `NorthSouth` and
+//! `EastWest` stands for which hemisphere is unverified. Where the 100 position
+//! memories of the radio stand is unknown.
 
 use super::settings::{StoredMenuError, stored_menu_text, stored_menu_value};
 use crate::types::aprs::PositionAmbiguity;
@@ -29,99 +38,93 @@ use crate::types::gps::{
 use crate::types::{GpsRadioMode, MyPositionSelection};
 use kenwood_schema::DecodedFieldValue;
 
-/// First byte written by the official `GpsMenuData` serializer.
+/// Address of the first setting.
 const GPS_MENU_OFFSET: usize = 0x1100;
 
-/// Exclusive end of the official `GpsMenuData` field span.
+/// Address after the last setting.
 const GPS_MENU_END: usize = 0x11C1;
 
-/// Size of the official `GpsMenuData` field span.
+/// Number of bytes of the settings.
 const GPS_MENU_SIZE: usize = GPS_MENU_END - GPS_MENU_OFFSET;
 
-// MCP-D75 serializer field offsets. Tests bind each constant to the generated
-// registry and independently pin the literal addresses against a radio dump.
-
-/// `gps.BuiltInGps` (1 byte, 0 = off, 1 = on).
+/// `gps.BuiltInGps`: 0 off, 1 on.
 const GPS_ENABLED_OFFSET: usize = 0x1100;
 
-/// `gps.PositionAmbiguity` (1 byte, 0-4).
+/// `gps.PositionAmbiguity`: 0 to 4.
 const GPS_POSITION_AMBIGUITY_OFFSET: usize = 0x1101;
 
-/// `gps.OperatingMode` (1 byte, 0 = Normal, 1 = GPS Receiver).
+/// `gps.OperatingMode`: 0 transceiver, 1 GPS receiver.
 const GPS_OPERATING_MODE_OFFSET: usize = 0x1102;
 
-/// `gps.BatterySaver` (1 byte, 0-5).
+/// `gps.BatterySaver`: 0 to 5.
 const GPS_BATTERY_SAVER_OFFSET: usize = 0x1103;
 
-/// `gps.PcOutput` (1 byte, 0 = off, 1 = on).
+/// `gps.PcOutput`: 0 off, 1 on.
 const GPS_PC_OUTPUT_OFFSET: usize = 0x1104;
 
-/// `gps.Sentence_*` shared bit field (bits 0-5).
+/// `gps.Sentence_*`: bits 0 to 5.
 const GPS_NMEA_FLAGS_OFFSET: usize = 0x1105;
 
-/// `gps.TrackLog` (1 byte, 0 = off, 1 = on).
+/// `gps.TrackLog`: 0 off, 1 on.
 const GPS_TRACK_LOG_OFFSET: usize = 0x1106;
 
-/// `gps.RecodeMethod` (1 byte, 0 = Time, 1 = Distance, 2 = Beacon).
+/// `gps.RecodeMethod`: 0 time, 1 distance, 2 beacon.
 const GPS_TRACK_RECORD_METHOD_OFFSET: usize = 0x1108;
 
-/// `gps.Interval` (little-endian u16 seconds, 2-1800).
+/// `gps.Interval`: 2 to 1800.
 const GPS_TRACK_INTERVAL_OFFSET: usize = 0x1110;
 
-/// `gps.Distance` (little-endian u16 hundredths, 1-999).
+/// `gps.Distance`: 1 to 999.
 const GPS_TRACK_DISTANCE_OFFSET: usize = 0x1112;
 
-/// `gps.MyPositionSelect` (one byte, saved positions 0-4 or GPS 5).
+/// `gps.MyPositionSelect`: 0 to 4 stored positions, 5 GPS.
 const MY_POSITION_SELECT_OFFSET: usize = 0x11C0;
 
-/// An invalid or unavailable value in the GPS region of an MCP image.
-///
-/// Memory access is deliberately strict: damaged, truncated, or incompatible
-/// images are reported instead of being silently converted into plausible
-/// settings.
+/// Why a GPS setting of the memory cannot be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GpsValueError {
-    /// The image did not contain a complete required byte range.
+    /// The image ends before the setting, which a
+    /// [`MemoryImage`](super::MemoryImage) does not.
     MissingRange {
-        /// Registry setting name.
+        /// Name of the setting.
         setting: &'static str,
-        /// Absolute starting byte offset in the MCP image.
+        /// Its address.
         offset: usize,
-        /// Required byte count.
+        /// Number of its bytes.
         len: usize,
     },
-    /// A stored byte was outside the setting's declared domain.
+    /// A number of one byte is no value of the setting.
     InvalidByte {
-        /// Registry setting name.
+        /// Name of the setting.
         setting: &'static str,
-        /// Absolute byte offset in the MCP image.
+        /// Its address.
         offset: usize,
-        /// Invalid stored byte.
+        /// The number.
         value: u8,
-        /// Human-readable accepted domain.
+        /// Which numbers are its values.
         detail: &'static str,
     },
-    /// A stored little-endian unsigned value was outside its domain.
+    /// A number of two bytes is no value of the setting.
     InvalidU16 {
-        /// Registry setting name.
+        /// Name of the setting.
         setting: &'static str,
-        /// Absolute starting byte offset in the MCP image.
+        /// Its address.
         offset: usize,
-        /// Invalid decoded value.
+        /// The number.
         value: u16,
-        /// Human-readable accepted domain.
+        /// Which numbers are its values.
         detail: &'static str,
     },
-    /// A stored little-endian signed value was outside its domain.
+    /// A number of four bytes is no value of the setting.
     InvalidI32 {
-        /// Registry setting name.
+        /// Name of the setting.
         setting: &'static str,
-        /// Absolute starting byte offset in the MCP image.
+        /// Its address.
         offset: usize,
-        /// Invalid decoded value.
+        /// The number.
         value: i32,
-        /// Human-readable accepted domain.
+        /// Which numbers are its values.
         detail: &'static str,
     },
 }
@@ -170,70 +173,82 @@ impl std::fmt::Display for GpsValueError {
 
 impl std::error::Error for GpsValueError {}
 
-/// Read-only access to verified GPS settings fields.
+/// Reads the GPS settings and own positions in a
+/// [`MemoryImage`](super::MemoryImage).
+///
+/// ```rust
+/// use kenwood_thd75::{MemoryImage, types::gps::MyPositionSlot};
+///
+/// # fn inspect(image: &MemoryImage) -> Result<(), Box<dyn std::error::Error>> {
+/// let gps = image.gps();
+/// println!("receiver on: {}", gps.gps_enabled()?);
+/// for number in 0..MyPositionSlot::COUNT {
+///     let slot = MyPositionSlot::new(number)?;
+///     let name = gps.my_position_name(slot)?;
+///     println!("{}: {} m", name.as_str(), gps.my_position_altitude(slot)?.as_meters());
+/// }
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct GpsAccess<'a> {
     image: &'a [u8],
 }
 
 impl<'a> GpsAccess<'a> {
-    /// Create a new GPS accessor borrowing the raw image.
+    /// Reads from the bytes of an image.
     pub(crate) const fn new(image: &'a [u8]) -> Self {
         Self { image }
     }
 
-    /// Get the opaque official `GpsMenuData` serializer span.
-    ///
-    /// Returns bytes `0x1100..0x11C1`, including gaps and reserved records,
-    /// unchanged. Callers must not infer semantics beyond the typed accessors.
+    /// The bytes `0x1100` to `0x11C0`, or `None` if the image is too short, which a
+    /// [`MemoryImage`](super::MemoryImage) is not.
     #[must_use]
     pub fn menu_region(&self) -> Option<&[u8]> {
         self.image.get(GPS_MENU_OFFSET..GPS_MENU_END)
     }
 
-    /// Get the size of the official `GpsMenuData` field span in bytes.
+    /// Number of bytes that [`menu_region`](Self::menu_region) returns.
     #[must_use]
     pub const fn menu_region_size(&self) -> usize {
         GPS_MENU_SIZE
     }
 
-    /// Read the built-in GPS enabled setting.
+    /// Whether the receiver is on (Menu 400).
     ///
     /// # Errors
     ///
-    /// Returns [`GpsValueError`] if `gps.BuiltInGps` is missing or is not
-    /// exactly `0` or `1`.
+    /// [`GpsValueError`] for another number than 0 and 1.
     pub fn gps_enabled(&self) -> Result<bool, GpsValueError> {
         self.strict_bool("gps.BuiltInGps", GPS_ENABLED_OFFSET)
     }
 
-    /// Read the GPS PC-output setting.
+    /// Whether the GPS data go to a computer (Menu 405).
     ///
     /// # Errors
     ///
-    /// Returns [`GpsValueError`] if `gps.PcOutput` is missing or is not
-    /// exactly `0` or `1`.
+    /// [`GpsValueError`] for another number than 0 and 1.
     pub fn pc_output(&self) -> Result<bool, GpsValueError> {
         self.strict_bool("gps.PcOutput", GPS_PC_OUTPUT_OFFSET)
     }
 
-    /// Read the two fields represented by the live `GP` CAT command.
+    /// [`gps_enabled`](Self::gps_enabled) and [`pc_output`](Self::pc_output)
+    /// together, as the command `GP` returns them.
     ///
     /// # Errors
     ///
-    /// Returns [`GpsValueError`] if either stored boolean is missing or
-    /// malformed.
+    /// [`GpsValueError`] for another number than 0 and 1.
     pub fn settings(&self) -> Result<GpsSettings, GpsValueError> {
         Ok(GpsSettings::new()
             .with_enabled(self.gps_enabled()?)
             .with_pc_output(self.pc_output()?))
     }
 
-    /// Read GPS/Radio operating mode (`gps.OperatingMode`).
+    /// Whether the radio is a transceiver or only a GPS receiver (Menu 403).
     ///
     /// # Errors
     ///
-    /// Returns [`GpsValueError`] for a missing byte or a value outside `0..=1`.
+    /// [`GpsValueError`] above 1.
     pub fn operating_mode(&self) -> Result<GpsRadioMode, GpsValueError> {
         let value = self.byte("gps.OperatingMode", GPS_OPERATING_MODE_OFFSET)?;
         GpsRadioMode::try_from(value).map_err(|_| GpsValueError::InvalidByte {
@@ -244,11 +259,11 @@ impl<'a> GpsAccess<'a> {
         })
     }
 
-    /// Read the GPS battery-saver interval (`gps.BatterySaver`).
+    /// Battery saver of the receiver (Menu 404).
     ///
     /// # Errors
     ///
-    /// Returns [`GpsValueError`] for a missing byte or a value outside `0..=5`.
+    /// [`GpsValueError`] above 5.
     pub fn battery_saver(&self) -> Result<GpsBatterySaver, GpsValueError> {
         let value = self.byte("gps.BatterySaver", GPS_BATTERY_SAVER_OFFSET)?;
         GpsBatterySaver::try_from(value).map_err(|_| GpsValueError::InvalidByte {
@@ -259,11 +274,11 @@ impl<'a> GpsAccess<'a> {
         })
     }
 
-    /// Read GPS position ambiguity (`gps.PositionAmbiguity`).
+    /// How many digits of the sent position are left out (Menu 402).
     ///
     /// # Errors
     ///
-    /// Returns [`GpsValueError`] for a missing byte or a value outside `0..=4`.
+    /// [`GpsValueError`] above 4.
     pub fn position_ambiguity(&self) -> Result<PositionAmbiguity, GpsValueError> {
         let value = self.byte("gps.PositionAmbiguity", GPS_POSITION_AMBIGUITY_OFFSET)?;
         PositionAmbiguity::try_from(value).map_err(|_| GpsValueError::InvalidByte {
@@ -274,12 +289,11 @@ impl<'a> GpsAccess<'a> {
         })
     }
 
-    /// Read the stored position source and translate it into CAT `MS` order.
+    /// Which position the radio sends, GPS or a stored one (Menu 401).
     ///
     /// # Errors
     ///
-    /// Returns [`GpsValueError::MissingRange`] for a missing byte or
-    /// [`GpsValueError::InvalidByte`] for a selection outside `0..=5`.
+    /// [`GpsValueError`] above 5.
     pub fn my_position_selection(&self) -> Result<MyPositionSelection, GpsValueError> {
         let value = self.byte("gps.MyPositionSelect", MY_POSITION_SELECT_OFFSET)?;
         MyPositionSelection::from_mcp_byte(value).map_err(|_| GpsValueError::InvalidByte {
@@ -290,27 +304,23 @@ impl<'a> GpsAccess<'a> {
         })
     }
 
-    /// Read one stored My Position name by record index, preserving spaces.
-    ///
-    /// The eight-byte field accepts printable ASCII and trailing NUL padding.
+    /// Name of an own position, with its spaces.
     ///
     /// # Errors
     ///
-    /// Returns [`StoredMenuError`] for an incomplete field, invalid text or malformed padding.
+    /// [`StoredMenuError`] for a character that is not printable ASCII and for
+    /// bytes after the first zero byte.
     pub fn my_position_name(&self, slot: MyPositionSlot) -> Result<PositionName, StoredMenuError> {
         let field = format!("gps.MyPositionList[{}].Name", slot.index());
         stored_menu_text(self.image, &field, PositionName::new)
     }
 
-    /// Read a My Position altitude in whole metres by record index.
-    ///
-    /// The four-byte signed little-endian field is independent of the
-    /// coordinate flags, name, selector and display units.
+    /// Altitude of an own position in whole meters, whatever unit the display
+    /// shows.
     ///
     /// # Errors
     ///
-    /// Returns [`StoredMenuError`] for an incomplete field or an altitude outside
-    /// `-500..=15000` metres.
+    /// [`StoredMenuError`] outside of -500 to 15,000.
     pub fn my_position_altitude(
         &self,
         slot: MyPositionSlot,
@@ -325,12 +335,11 @@ impl<'a> GpsAccess<'a> {
         Err(StoredMenuError::RegistryMismatch { field })
     }
 
-    /// Read the nonempty NMEA sentence selection (`gps.Sentence_*`).
+    /// The sentences that the radio sends to a computer (Menu 406).
     ///
     /// # Errors
     ///
-    /// Returns [`GpsValueError`] if the byte is missing, no sentence is
-    /// selected, or a reserved bit is set.
+    /// [`GpsValueError`] if there is none, or if a bit above 5 is set.
     pub fn nmea_sentences(&self) -> Result<NmeaSentences, GpsValueError> {
         let value = self.byte("gps.Sentence_*", GPS_NMEA_FLAGS_OFFSET)?;
         NmeaSentences::try_from(value).map_err(|_| GpsValueError::InvalidByte {
@@ -341,12 +350,11 @@ impl<'a> GpsAccess<'a> {
         })
     }
 
-    /// Read the complete track-log settings.
+    /// The settings of the track log (Menus 410 and 412 to 414).
     ///
     /// # Errors
     ///
-    /// Returns [`GpsValueError`] if any field is missing or outside its
-    /// declared storage domain.
+    /// [`GpsValueError`] if one of them is no value of its menu.
     pub fn track_log(&self) -> Result<TrackLogSettings, GpsValueError> {
         let enabled = self.strict_bool("gps.TrackLog", GPS_TRACK_LOG_OFFSET)?;
 

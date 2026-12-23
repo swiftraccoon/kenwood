@@ -1,10 +1,5 @@
-// Exact independently rebuilt `.automation_runtime` section for the
-// TH-D75 V1.03.AZM automation target.
-// Flat offset: 0x19D280
-// Length: 1300
-// SHA-256: 3be7e8a35e43e6eb773f9f11a709063a353783688bbc4bf0962f872d72523f71
-// Complete V1.03.AZM raw SHA-256:
-// e4ee2338b0483acfc4fea2d7cb7805aacf1fdfe2102b2f2252d19e750dfc1c29
+// The code that the firmware `1.03.AZM` adds to Kenwood's 1.03: 1,300 bytes at
+// the offset 0x19D280. `Radio::qualify_automation` compares the radio with it.
 pub(super) const BYTES: &[u8] = &[
     0xf8, 0xb5, 0x84, 0xb0, 0x04, 0x00, 0x0d, 0x00, 0x0d, 0x2d, 0x14, 0xd0, 0x0b, 0x2d, 0x11, 0xd1,
     0xa0, 0x78, 0x20, 0x28, 0x0e, 0xd1, 0xa0, 0x7a, 0x0d, 0x28, 0x0b, 0xd1, 0xe0, 0x78, 0x41, 0x28,

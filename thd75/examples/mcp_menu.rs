@@ -1,44 +1,34 @@
-//! Inspect or batch-write MCP-D75 menu fields without transferring a full
-//! snapshot.
-//!
-//! The generated registry comes from the official MCP-D75 serializers. By
-//! default this command only validates and displays a patch plan. Pass
-//! `--write` to enter MCP mode once, read only the touched pages, apply every
-//! assignment, write changed pages, and verify them by read-back.
-//! `--read` uses a separate, structurally read-only MCP path: it reads only
-//! the pages spanning the selected fields, exits MCP, restores CAT, and only
-//! then renders the snapshot.
-//!
-//! Read-only MCP still displays `PROG MCP` and closes/reopens its transport on
-//! exit (USB resets and re-enumerates). Catchable termination signals run MCP
-//! recovery; an uncatchable process kill or host power loss can still require a
-//! physical radio power cycle. Snapshot output may contain callsigns, saved
-//! coordinates, messages, and Bluetooth device names; treat it as private
-//! configuration.
+//! Lists, reads and writes the menu settings of the radio.
 //!
 //! ```text
 //! cargo run -p kenwood-thd75 --example mcp_menu -- --list beep
-//! cargo run -p kenwood-thd75 --example mcp_menu -- --read interface
+//! cargo run -p kenwood-thd75 --example mcp_menu -- --read 506
 //! cargo run -p kenwood-thd75 --example mcp_menu -- --read --json --bluetooth TH-D75
-//! cargo run -p kenwood-thd75 --example mcp_menu -- radio.Beep=on radio.BluetoothOnOff=off
-//! cargo run -p kenwood-thd75 --example mcp_menu -- --write --port /dev/cu.usbmodem1234 \
-//!     radio.Beep=on radio.BluetoothOnOff=off
+//! cargo run -p kenwood-thd75 --example mcp_menu -- radio.Beep=on
+//! cargo run -p kenwood-thd75 --example mcp_menu -- --write radio.Beep=on
 //! ```
 //!
-//! `--json` is valid only with `--read`. It keeps stdout machine-readable and
-//! reports connection/status messages on stderr. Every selected field record
-//! includes its schema ID, absolute offset, exact raw bytes, and decoded value;
-//! byte-array values are emitted in full as hexadecimal.
+//! `--help` explains the options and the values.
+//!
+//! The JSON document has one record per setting with its name, the number of
+//! its menu, its offset in the memory image, its bytes in hexadecimal and the
+//! value that they mean.
+//!
+//! Ctrl+C and other signals first end programming mode. If the program is
+//! killed or the computer loses power meanwhile, switch the radio off and on.
 
-// Deps visible to every `kenwood-thd75` example target but unused here.
-use aprs as _;
-use aprs_is as _;
+// `unused_crate_dependencies` wants a use of every dependency.
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json::{Value, json};
 use thiserror as _;
@@ -50,35 +40,37 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::io;
 
-use kenwood_schema::{CodecError, CodecSpec, DecodedFieldValue, FieldCodec, FieldValue, ValueKind};
+use kenwood_schema::{
+    ChoiceError, CodecError, CodecSpec, DecodedFieldValue, FieldCodec, FieldValue, ValueKind,
+};
 use kenwood_thd75::memory::{
     MCP_D75_MENU_FIELDS, MCP_D75_SCHEMA_FIRMWARE, MCP_D75_SCHEMA_FIRMWARE_IDENTITIES,
-    MCP_D75_SCHEMA_MODEL, MCP_D75_SCHEMA_VERSION, MCP_D75_SOURCE_SHA256, MenuField, PatchPlanner,
-    PatchSet, SchemaError, is_supported_mcp_d75_schema_target, menu_field,
+    MCP_D75_SCHEMA_MODEL, MCP_D75_SCHEMA_VERSION, MCP_D75_SOURCE_SHA256, MenuField, MenuNumber,
+    PatchPlanner, PatchSet, SchemaError, is_supported_mcp_d75_schema_target, menu_field,
 };
 use kenwood_thd75::protocol::programming;
 #[cfg(target_os = "macos")]
 use kenwood_thd75::transport::BluetoothTransport;
-use kenwood_thd75::transport::{EitherTransport, SerialTransport};
-use kenwood_thd75::types::{FirmwareIdentity, RadioModel};
+use kenwood_thd75::transport::{EitherTransport, SerialEndpoint, SerialTransport};
+use kenwood_thd75::types::{FirmwareIdentity, PcOutputInterface, RadioModel};
 use kenwood_thd75::{McpPage, Radio};
 use kenwood_transport::Transport;
 
 type BoxError = Box<dyn std::error::Error>;
 type Result<T = ()> = std::result::Result<T, BoxError>;
 
-const DEFAULT_USB_PORT: &str = "/dev/cu.usbmodem1234";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Endpoint {
-    Usb(String),
+    /// The named serial port, or the one TH-D75 that is connected over USB.
+    Usb(Option<String>),
     Bluetooth(String),
 }
 
 impl Endpoint {
     fn description(&self) -> String {
         match self {
-            Self::Usb(port) => port.clone(),
+            Self::Usb(Some(port)) => port.clone(),
+            Self::Usb(None) => "the TH-D75 on USB".to_owned(),
             Self::Bluetooth(device_name) => format!("Bluetooth device {device_name:?}"),
         }
     }
@@ -118,11 +110,37 @@ fn validate_schema_target(model: RadioModel, firmware: &FirmwareIdentity) -> Res
     Ok(())
 }
 
-fn print_usage() {
-    eprintln!(
-        "Usage:\n  mcp_menu --list [filter]\n  mcp_menu --read [filter] [--json] [--port DEVICE | --bluetooth NAME]\n  mcp_menu [--write] [--port DEVICE | --bluetooth NAME] menu.Field=value [...]\n\nIf neither endpoint is supplied, --port {DEFAULT_USB_PORT} is used. --json is read-only and reserves stdout for one deterministic JSON document.\nValues accept official English option labels, raw decimal/0x numbers, on/off booleans, text, or hex:.../@FILE for byte arrays.\nNumbers resolve as 0x hex first, then as the decimal raw value whenever the field accepts that raw, then as an option label."
-    );
-}
+const USAGE: &str = "\
+Lists, reads and writes the menu settings of the TH-D75.
+
+  mcp_menu --list [FILTER]
+  mcp_menu --read [FILTER] [--json] [--port PORT | --bluetooth NAME]
+  mcp_menu [--write] [--port PORT | --bluetooth NAME] SETTING=VALUE...
+
+  --list            Print the settings with their choices. Needs no radio.
+  --read            Read the settings from the radio. The output can hold
+                    callsigns, positions, messages and Bluetooth names.
+  --json            Print one JSON document on stdout, and messages on stderr.
+  --write           Write the values to the radio. Without --write the program
+                    only checks them and needs no radio.
+  --port PORT       Serial port of the radio. Default: the one TH-D75 on USB.
+  --bluetooth NAME  Name of the paired radio. macOS only.
+
+FILTER is the number of a menu, such as 506, or a part of a name, such as beep.
+Without it, all settings are meant.
+
+To read or write, the radio enters programming mode: it shows PROG MCP and then
+restarts its connection. A write reads the pages of the memory that hold the
+settings, writes those that change, and compares them afterwards.
+
+VALUE depends on the setting:
+  a choice   its name from --list, or its number
+  a number   as the radio stores it, decimal or 0x...
+  a switch   on or off
+  a text     as it is
+  bytes      hex:00FF... or @FILE
+A decimal number is the stored number if the setting has it, else the name of a
+choice.";
 
 fn parse_arguments(args: Vec<String>) -> Result<Arguments> {
     let mut write = false;
@@ -150,10 +168,6 @@ fn parse_arguments(args: Vec<String>) -> Result<Arguments> {
                         .ok_or_else(|| invalid_input("--bluetooth requires a device name"))?,
                 );
             }
-            "--help" | "-h" => {
-                print_usage();
-                return Err(invalid_input("help requested"));
-            }
             _ if argument.starts_with('-') => {
                 return Err(invalid_input(format!("unknown option `{argument}`")));
             }
@@ -162,9 +176,9 @@ fn parse_arguments(args: Vec<String>) -> Result<Arguments> {
     }
 
     let endpoint = match (port, bluetooth) {
-        (Some(port), None) => Endpoint::Usb(port),
+        (None, None) => Endpoint::Usb(None),
+        (Some(port), None) => Endpoint::Usb(Some(port)),
         (None, Some(device_name)) => Endpoint::Bluetooth(device_name),
-        (None, None) => Endpoint::Usb(DEFAULT_USB_PORT.to_owned()),
         (Some(_), Some(_)) => {
             return Err(invalid_input(
                 "--port and --bluetooth are mutually exclusive",
@@ -204,6 +218,13 @@ fn parse_arguments(args: Vec<String>) -> Result<Arguments> {
     })
 }
 
+/// The menu of a setting, which begins each line of the output.
+fn menu_column(field: &MenuField) -> String {
+    field
+        .menu_number()
+        .map_or_else(|| "no menu ".to_owned(), |menu| format!("Menu {menu}"))
+}
+
 fn print_field(field: &MenuField) {
     let domain = match field.descriptor.codec.spec() {
         CodecSpec::Bool | CodecSpec::BitBool { .. } => "boolean".to_owned(),
@@ -216,8 +237,11 @@ fn print_field(field: &MenuField) {
         CodecSpec::Bytes { len } => format!("exactly {len} bytes"),
     };
     print!(
-        "{} @ 0x{:05X} ({})",
-        field.descriptor.name, field.descriptor.offset, domain
+        "{}  {} @ 0x{:05X} ({})",
+        menu_column(field),
+        field.descriptor.name,
+        field.descriptor.offset,
+        domain
     );
     if !field.options.is_empty() {
         print!(" [");
@@ -256,41 +280,31 @@ fn print_field(field: &MenuField) {
     println!();
 }
 
-fn list_fields(filter: Option<&str>) {
-    let normalized = filter.unwrap_or_default().to_ascii_lowercase();
-    for field in MCP_D75_MENU_FIELDS {
-        if normalized.is_empty()
-            || field
-                .descriptor
-                .name
-                .to_ascii_lowercase()
-                .contains(&normalized)
-        {
-            print_field(field);
-        }
-    }
-}
-
+/// Returns the settings of the menu with this number, or else those that have
+/// `filter` in their name. They stand in the order of the menus, and those in
+/// no menu at the end.
 fn select_fields(filter: Option<&str>) -> Result<Vec<&'static MenuField>> {
-    let normalized = filter.unwrap_or_default().to_ascii_lowercase();
-    let mut selected = MCP_D75_MENU_FIELDS
-        .iter()
-        .filter(|field| {
-            normalized.is_empty()
-                || field
-                    .descriptor
-                    .name
-                    .to_ascii_lowercase()
-                    .contains(&normalized)
-        })
-        .collect::<Vec<_>>();
-    selected.sort_unstable_by_key(|field| field.descriptor.name);
+    let filter = filter.unwrap_or_default();
+    let mut selected: Vec<_> = filter.parse::<MenuNumber>().map_or_else(
+        |_no_number| {
+            let part = filter.to_ascii_lowercase();
+            MCP_D75_MENU_FIELDS
+                .iter()
+                .filter(|field| field.descriptor.name.to_ascii_lowercase().contains(&part))
+                .collect()
+        },
+        |menu| menu.fields().collect(),
+    );
     if selected.is_empty() {
         return Err(invalid_input(format!(
-            "no MCP-D75 menu fields match filter `{}`",
-            filter.unwrap_or_default()
+            "no setting matches `{filter}`; use the number of a menu, such as 506, or a part of \
+             a name"
         )));
     }
+    selected.sort_by_cached_key(|field| {
+        let menu = field.menu_number();
+        (menu.is_none(), menu)
+    });
     Ok(selected)
 }
 
@@ -381,8 +395,8 @@ fn known_rendered_value(field: &MenuField, raw: u64) -> Option<String> {
             Some(format!("{} (raw={raw})", raw * 10))
         }
         ("radio.Pf1PfKey", 31) => Some(
-            "\"Screen Capture\" (raw=31) [matches the official Mic-PF enum; observed by hardware \
-             probe as an off-menu PF1 assignment; generic write rejected]"
+            "\"Screen Capture\" (raw=31) [Menu 940 does not offer it for this key; this program \
+             cannot write it]"
                 .to_owned(),
         ),
         _ => None,
@@ -411,12 +425,8 @@ fn render_unsigned(field: &MenuField, raw: u64, min: u64, max: u64) -> String {
     raw.to_string()
 }
 
-/// Recover the exact scalar from a strict read error that reports its value.
-///
-/// Snapshot inspection must distinguish invalid stored data from an
-/// undecodable field. The schema reader correctly rejects values that cannot
-/// be written, while these error variants retain enough information for this
-/// read-only tool to display the observed scalar with an explicit warning.
+/// Takes the stored number out of an error that reports it. The program can
+/// then show a value that it would not write.
 const fn observed_scalar_after_validation_error(
     codec: FieldCodec,
     error: &SchemaError,
@@ -435,7 +445,10 @@ const fn observed_scalar_after_validation_error(
                 source: CodecError::UnsignedOutOfRange { value, .. },
                 ..
             }
-            | SchemaError::DisallowedValue { value, .. },
+            | SchemaError::Choice {
+                source: ChoiceError::DisallowedValue { value },
+                ..
+            },
         ) => Some(DecodedFieldValue::Unsigned(*value)),
         (
             CodecSpec::Signed { .. },
@@ -516,12 +529,9 @@ fn render_field(field: &MenuField, image: &[u8]) -> String {
 
 fn render_snapshot(fields: &[&MenuField], pages: usize, image: &[u8]) {
     println!("MCP-D75 schema v{MCP_D75_SCHEMA_VERSION} source sha256={MCP_D75_SOURCE_SHA256}");
-    println!(
-        "Snapshot: {} field(s) from {pages} read-only MCP page(s).",
-        fields.len()
-    );
+    println!("{} setting(s) from {pages} page(s).", fields.len());
     for field in fields {
-        println!("{}", render_field(field, image));
+        println!("{}  {}", menu_column(field), render_field(field, image));
     }
 }
 
@@ -629,6 +639,7 @@ fn json_field(field: &MenuField, image: &[u8]) -> Value {
     json!({
         "decoded": decoded_json(field, image),
         "id": field.descriptor.name,
+        "menu_number": field.menu_number().map(MenuNumber::as_str),
         "offset": field.descriptor.offset,
         "offset_hex": format!("0x{:05X}", field.descriptor.offset),
         "raw_hex": raw_hex,
@@ -819,7 +830,7 @@ async fn recover_interrupted_mcp<T: Transport>(
     }
 }
 
-/// Whether `raw` is a value this field's finite domain (if any) accepts.
+/// Whether `raw` is one of the choices of the field, or the field has none.
 fn raw_is_accepted(field: &MenuField, raw: u64) -> bool {
     if !field.options.is_empty() {
         return field.option(raw).is_some();
@@ -830,15 +841,10 @@ fn raw_is_accepted(field: &MenuField, raw: u64) -> bool {
     true
 }
 
-/// Resolve an unsigned value with a fixed precedence: `0x` hex first, then a
-/// decimal raw value whenever the field accepts that raw, then an official
-/// English label or decompiled member name.
+/// Reads a decimal or `0x` number or the name of a choice.
 ///
-/// Numeric input therefore always means the raw value when that raw is
-/// valid; a numeric label of a different option can never capture it. A
-/// number the field rejects as a raw still falls through to label matching,
-/// so labels such as `500` (milliseconds) keep working where `500` is not a
-/// valid raw.
+/// A decimal number is the stored value if the field has it. If not, it is
+/// looked up among the names, so `500` finds the choice "500".
 fn parse_unsigned(field: &MenuField, text: &str) -> Result<u64> {
     if text.eq_ignore_ascii_case("off")
         && matches!(
@@ -983,7 +989,15 @@ fn print_patch_summary(patches: &PatchSet) {
 
 fn open_transport(endpoint: &Endpoint) -> Result<EitherTransport> {
     match endpoint {
-        Endpoint::Usb(port) => Ok(EitherTransport::Serial(SerialTransport::open(port)?)),
+        Endpoint::Usb(Some(port)) => Ok(EitherTransport::Serial(SerialTransport::open(port)?)),
+        Endpoint::Usb(None) => {
+            let radio =
+                SerialEndpoint::unique(SerialTransport::discover_usb()?, PcOutputInterface::Usb)?
+                    .ok_or("No TH-D75 USB port found. Connect the radio or pass --port DEVICE.")?;
+            Ok(EitherTransport::Serial(
+                radio.open(SerialTransport::DEFAULT_BAUD)?,
+            ))
+        }
         Endpoint::Bluetooth(device_name) => open_bluetooth_transport(device_name),
     }
 }
@@ -1009,11 +1023,20 @@ async fn main() -> Result {
         .first()
         .is_some_and(|argument| argument == "--list")
     {
-        list_fields(raw_args.get(1).map(String::as_str));
+        for field in select_fields(raw_args.get(1).map(String::as_str))? {
+            print_field(field);
+        }
+        return Ok(());
+    }
+    if raw_args
+        .iter()
+        .any(|argument| argument == "--help" || argument == "-h")
+    {
+        println!("{USAGE}");
         return Ok(());
     }
 
-    let arguments = parse_arguments(raw_args).inspect_err(|_| print_usage())?;
+    let arguments = parse_arguments(raw_args).inspect_err(|_| eprintln!("{USAGE}\n"))?;
     let Arguments {
         endpoint,
         operation,
@@ -1023,10 +1046,9 @@ async fn main() -> Result {
             let fields = select_fields(filter.as_deref())?;
             let pages = required_pages(&fields)?;
 
-            let privacy = "Privacy: snapshot output can contain callsigns, coordinates, messages, \
-                           and Bluetooth names; send it only to a trusted destination.";
+            let privacy = "The output can hold callsigns, positions, messages and Bluetooth names.";
             let connecting = format!(
-                "Connecting to {} for a read-only {}-page MCP snapshot...",
+                "Connecting to {} to read {} page(s) of its memory...",
                 endpoint.description(),
                 pages.len()
             );
@@ -1074,7 +1096,7 @@ async fn main() -> Result {
             print_patch_summary(&patches);
 
             if !write {
-                println!("Dry run only; pass --write to apply this plan to the radio.");
+                println!("Nothing written. Add --write to write this to the radio.");
                 return Ok(());
             }
 
@@ -1089,7 +1111,7 @@ async fn main() -> Result {
             }
 
             let changed = apply_patches_with_interrupt_recovery(&mut radio, &patches).await?;
-            println!("Verified {} changed page(s).", changed.len());
+            println!("Wrote and compared {} page(s).", changed.len());
             radio.disconnect().await?;
             Ok(())
         }
@@ -1099,14 +1121,14 @@ async fn main() -> Result {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_USB_PORT, Endpoint, MCP_D75_SCHEMA_FIRMWARE_IDENTITIES, Operation, Result,
-        add_assignment, apply_patches_with_interrupt, json_snapshot, parse_arguments,
+        Endpoint, MCP_D75_SCHEMA_FIRMWARE_IDENTITIES, Operation, Result, add_assignment,
+        apply_patches_with_interrupt, json_field, json_snapshot, menu_column, parse_arguments,
         read_sparse_with_interrupt, render_field, required_pages, select_fields,
         validate_schema_target,
     };
-    use kenwood_schema::{CodecSpec, FieldCodec, StringEncoding};
+    use kenwood_schema::{CodecSpec, FieldCodec, MenuOption, StringEncoding};
     use kenwood_thd75::Radio;
-    use kenwood_thd75::memory::{FieldDescriptor, MenuField, MenuOption, PatchPlanner, menu_field};
+    use kenwood_thd75::memory::{FieldDescriptor, MenuField, PatchPlanner, menu_field};
     use kenwood_thd75::protocol::programming;
     use kenwood_thd75::types::{FirmwareIdentity, RadioModel};
     use kenwood_transport::MockTransport;
@@ -1207,7 +1229,10 @@ mod tests {
             "--port".to_owned(),
             "/dev/test".to_owned(),
         ])?;
-        assert_eq!(arguments.endpoint, Endpoint::Usb("/dev/test".to_owned()));
+        assert_eq!(
+            arguments.endpoint,
+            Endpoint::Usb(Some("/dev/test".to_owned()))
+        );
         assert!(
             matches!(
                 arguments.operation,
@@ -1230,8 +1255,8 @@ mod tests {
         let defaults = parse_arguments(vec!["--read".to_owned()])?;
         assert_eq!(
             defaults.endpoint,
-            Endpoint::Usb(DEFAULT_USB_PORT.to_owned()),
-            "the historical implicit USB endpoint changed"
+            Endpoint::Usb(None),
+            "without an endpoint the connected radio is meant"
         );
 
         let bluetooth = parse_arguments(vec![
@@ -1271,9 +1296,43 @@ mod tests {
     }
 
     #[test]
-    fn no_match_fails_before_a_page_plan_exists() {
-        let result = select_fields(Some("definitely-not-a-real-field"));
-        assert!(result.is_err(), "impossible filter unexpectedly matched");
+    fn a_filter_is_the_number_of_a_menu_or_a_part_of_a_name() -> Result {
+        for (filter, names) in [
+            ("506", ["aprs.TncDataBand"].as_slice()),
+            ("91a", &["radio.UsbAudioOutLevel"]),
+            ("530", &["aprs.LowSpeedSpeed", "aprs.HiSpeedSpeed"]),
+            ("tncdataband", &["aprs.TncDataBand"]),
+            // By number: 914, 915.
+            ("radio.beep", &["radio.Beep", "radio.BeepVolume"]),
+            // In Menu 613, and in no menu.
+            ("dv.AutoReply", &["dv.AutoReplyTimingTxRx", "dv.AutoReply"]),
+        ] {
+            let selected: Vec<_> = select_fields(Some(filter))?
+                .iter()
+                .map(|field| field.descriptor.name)
+                .collect();
+            assert_eq!(selected, names, "{filter}");
+        }
+        for filter in ["definitely-not-a-real-field", "200", "999"] {
+            let error = require_error(select_fields(Some(filter)), "a filter without a match")?;
+            assert!(error.to_string().contains(filter), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_output_names_the_menu_of_a_setting() -> Result {
+        for (name, column, number) in [
+            ("aprs.TncDataBand", "Menu 506", Some("506")),
+            ("radio.UsbAudioOutLevel", "Menu 91A", Some("91A")),
+            ("dv.AutoReply", "no menu ", None),
+        ] {
+            let field = menu_field(name).ok_or(name)?;
+            assert_eq!(menu_column(field), column, "{name}");
+            let record = json_field(field, &image_with_byte(field, 0)?);
+            assert_json(&record, &["menu_number"], &serde_json::json!(number))?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -1349,9 +1408,7 @@ mod tests {
         let rendered = render_field(pf1, &image_with_byte(pf1, 31)?);
         assert!(
             rendered.contains("\"Screen Capture\" (raw=31)")
-                && rendered.contains("official Mic-PF enum")
-                && rendered.contains("observed by hardware probe")
-                && rendered.contains("generic write rejected"),
+                && rendered.contains("cannot write it"),
             "known off-menu PF1 value was not explained: {rendered}"
         );
         Ok(())
@@ -1583,6 +1640,7 @@ mod tests {
         let mut mock = MockTransport::new();
         mock.expect(b"ID\r", b"ID TH-D75\r");
         mock.expect(b"FV\r", b"FV 1.03.000\r");
+        mock.expect(b"AE\r", b"AE SYN00001,K01\r");
         mock.expect(programming::ENTER_PROGRAMMING, b"0M\r");
 
         let page = 0x0010;

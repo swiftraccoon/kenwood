@@ -1,77 +1,70 @@
-//! Reconnect backoff policy.
+//! How long to wait before each attempt to connect.
 
 use std::time::Duration;
 
-/// Default initial reconnect delay.
+/// The first pause of the default policy.
 const DEFAULT_RECONNECT_INITIAL: Duration = Duration::from_secs(1);
 
-/// Default reconnect delay ceiling.
+/// The longest pause of the default policy.
 const DEFAULT_RECONNECT_MAX: Duration = Duration::from_secs(30);
 
-/// Why a reconnect backoff policy could not be constructed.
+/// Why there is no such [`ReconnectPolicy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ReconnectPolicyError {
-    /// The ceiling cannot form an absolute timer deadline on this platform.
+    /// The longest pause is too long for the clock of this computer.
     #[error("maximum reconnect delay {maximum_delay:?} cannot form an absolute deadline")]
     UnrepresentableDelay {
-        /// Requested reconnect-delay ceiling.
+        /// The longest pause.
         maximum_delay: Duration,
     },
-    /// The first delay is longer than the configured ceiling.
+    /// The first pause is longer than the longest one.
     #[error(
         "initial reconnect delay {initial_delay:?} exceeds maximum reconnect delay {maximum_delay:?}"
     )]
     InitialDelayExceedsMaximum {
-        /// Requested delay before the first reconnect attempt.
+        /// The first pause.
         initial_delay: Duration,
-        /// Requested reconnect-delay ceiling.
+        /// The longest pause.
         maximum_delay: Duration,
     },
 }
 
-/// Exponential backoff policy for link reconnection.
+/// How long to wait before each attempt to connect.
 ///
-/// Provides a state machine that tracks reconnection attempts and
-/// computes the next delay using exponential backoff with a configurable
-/// ceiling.
-///
-/// # Usage
+/// Each pause is twice as long as the one before, up to a limit. The default
+/// policy begins with 1 second and goes up to 30 seconds.
 ///
 /// ```
+/// use std::time::Duration;
+///
 /// use kenwood_thd75::session::ReconnectPolicy;
 ///
 /// let mut policy = ReconnectPolicy::default();
-/// // After first failure:
-/// let delay = policy.next_delay();
-/// // ... wait `delay`, then retry ...
-/// // On success:
+/// assert_eq!(policy.next_delay(), Duration::from_secs(1));
+/// assert_eq!(policy.next_delay(), Duration::from_secs(2));
 /// policy.reset();
+/// assert_eq!(policy.next_delay(), Duration::from_secs(1));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconnectPolicy {
-    /// Initial delay before the first retry.
+    /// The first pause.
     initial_delay: Duration,
-    /// Maximum delay between retries.
+    /// The longest pause.
     maximum_delay: Duration,
-    /// Delay that the next call to [`Self::next_delay`] returns.
+    /// The pause that [`Self::next_delay`] returns next.
     current_delay: Duration,
-    /// Number of reconnect delays issued since the last reset.
+    /// How many pauses were returned since the last reset.
     attempts: u32,
 }
 
 impl ReconnectPolicy {
-    /// Creates a policy with custom initial and maximum delays.
-    ///
-    /// Zero-length delays are valid. The initial delay must not exceed the
-    /// maximum because a policy must never return a delay above its ceiling.
+    /// Makes a policy from the first pause and the longest one. Both can be zero.
     ///
     /// # Errors
     ///
-    /// Returns [`ReconnectPolicyError::InitialDelayExceedsMaximum`] when
-    /// `initial_delay` is longer than `maximum_delay`, or
-    /// [`ReconnectPolicyError::UnrepresentableDelay`] when the maximum cannot
-    /// form an absolute timer deadline on this platform.
+    /// Returns [`ReconnectPolicyError::InitialDelayExceedsMaximum`] or
+    /// [`ReconnectPolicyError::UnrepresentableDelay`].
     pub fn new(
         initial_delay: Duration,
         maximum_delay: Duration,
@@ -97,24 +90,19 @@ impl ReconnectPolicy {
         })
     }
 
-    /// Returns the delay before the first reconnect attempt.
+    /// Returns the first pause.
     #[must_use]
     pub const fn initial_delay(&self) -> Duration {
         self.initial_delay
     }
 
-    /// Returns the maximum delay between reconnect attempts.
+    /// Returns the longest pause.
     #[must_use]
     pub const fn maximum_delay(&self) -> Duration {
         self.maximum_delay
     }
 
-    /// Returns the next delay and advances the backoff state.
-    ///
-    /// The delay doubles with each call, up to [`Self::maximum_delay`]. If
-    /// doubling would overflow [`Duration`], the next delay becomes the
-    /// configured maximum instead. The returned delay is always within the
-    /// validated inclusive range from the initial delay through the maximum.
+    /// Returns the pause before the next attempt, and counts the attempt.
     #[must_use]
     pub fn next_delay(&mut self) -> Duration {
         let delay = self.current_delay;
@@ -127,19 +115,14 @@ impl ReconnectPolicy {
         delay
     }
 
-    /// Reset the backoff state after a successful connection.
+    /// Begins again with the first pause. Call this after a successful attempt.
     pub const fn reset(&mut self) {
         self.current_delay = self.initial_delay;
         self.attempts = 0;
     }
 
-    /// Returns the number of reconnect attempts scheduled since the last
-    /// reset.
-    ///
-    /// [`Self::next_delay`] schedules one attempt by returning its delay and
-    /// increments this count. The count saturates at [`u32::MAX`] rather than
-    /// wrapping if the state machine is advanced that many times without a
-    /// reset.
+    /// Returns how many attempts were counted since the last
+    /// [`reset`](Self::reset).
     #[must_use]
     pub const fn attempts(&self) -> u32 {
         self.attempts

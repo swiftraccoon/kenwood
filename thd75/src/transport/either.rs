@@ -1,4 +1,4 @@
-//! Enum transport that dispatches to either Serial, Bluetooth, or Mock.
+//! One type for every kind of connection.
 
 use std::num::NonZeroU32;
 
@@ -8,39 +8,37 @@ use kenwood_transport::{MockTransport, Transport, TransportError};
 #[cfg(target_os = "macos")]
 use crate::transport::bluetooth::BluetoothTransport;
 
-/// A transport that can be USB serial, Bluetooth RFCOMM, or a
-/// programmed mock transport used by integration tests.
+/// Any connection to the radio, for a program that lets its user choose.
 #[derive(Debug)]
 pub enum EitherTransport {
-    /// USB CDC ACM or Bluetooth serial port.
+    /// A serial port, over USB or Bluetooth.
     Serial(SerialTransport),
-    /// Linux Bluetooth Classic socket.
+    /// Bluetooth on Linux, without a serial port.
     #[cfg(target_os = "linux")]
     Rfcomm(kenwood_transport::bluetooth::RfcommTransport),
-    /// Native macOS `IOBluetooth` RFCOMM.
+    /// Bluetooth on macOS, without a serial port.
     #[cfg(target_os = "macos")]
     Bluetooth(BluetoothTransport),
-    /// Programmed mock transport (integration tests, CLI `--mock-radio`).
+    /// A scripted radio, for tests.
     Mock(MockTransport),
 }
 
 impl EitherTransport {
-    /// Connect to the TH-D75 serial service on RFCOMM channel 2.
+    /// Connects to a paired radio over Bluetooth, on RFCOMM channel 2.
     ///
-    /// Initial connection has a 20-second deadline and allows one retry
-    /// after one second on a busy socket. On reopen, the previous channel
-    /// can remain busy after a radio reset. Retry that socket error at
-    /// one-second intervals within a 30-second deadline. Both paths keep
-    /// the address and channel fixed. Cancellation releases the pending
-    /// socket. Verify CAT identity before control.
+    /// If the channel is busy, this tries once more after 1 second. It gives up
+    /// after 20 seconds. [`reopen`](Transport::reopen) tries again every second for
+    /// 30 seconds, because the channel can stay busy for some time after the radio
+    /// has restarted. Dropping the future closes the socket.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::RfcommConnect`] on a socket error or timeout.
+    /// Returns [`TransportError::RfcommConnect`] if the connection fails or the
+    /// time is over.
     ///
     /// # Panics
     ///
-    /// Requires a Tokio runtime with time and I/O enabled.
+    /// Panics outside a Tokio runtime with I/O and timers.
     #[cfg(target_os = "linux")]
     pub async fn connect_rfcomm(
         mut address: kenwood_transport::bluetooth::BluetoothAddress,
@@ -164,7 +162,7 @@ async fn open_rfcomm<S, T>(
         RfcommOpen::Initial => Duration::from_secs(20),
         RfcommOpen::Reopen => Duration::from_secs(30),
     };
-    // The deadline wins even when the retry delay ends on the same tick.
+    // If both are ready at the same moment, the time limit counts.
     tokio::select! {
         biased;
         () = sleep(deadline) => Err(TransportError::RfcommConnect(ErrorKind::TimedOut.into())),

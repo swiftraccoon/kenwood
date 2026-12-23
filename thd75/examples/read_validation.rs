@@ -1,24 +1,27 @@
-//! Validate lossless typed CAT reads against a connected TH-D75.
+//! Prints what the radio sends for a few CAT commands beside the values that
+//! the library reads from it. It changes nothing.
 //!
-//! This example is deliberately read-only. It issues only `FV`, `AE`, `TY`,
-//! `FQ`, `FO`, `MR`, `ME`, and `RT` queries and prints every transport chunk
-//! so the typed results can be compared with the exact wire responses.
+//! ```text
+//! cargo run -p kenwood-thd75 --example read_validation -- [PORT]
+//! ```
 //!
-//! Run:
-//! `cargo run -p kenwood-thd75 --example read_validation -- /dev/cu.usbmodem1234`
+//! The commands are `FV`, `AE`, `TY`, `FQ`, `FO`, `MR`, `ME` and `RT`, each in
+//! the form that reads. Without PORT the program uses the one TH-D75 that is
+//! connected over USB.
 
-// Dependencies visible to every kenwood-thd75 example target but unused here.
-// Acknowledged so `unused_crate_dependencies` stays silent without weakening
-// the lint configuration.
-use aprs as _;
-use aprs_is as _;
+// `unused_crate_dependencies` wants a use of every dependency.
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -28,8 +31,8 @@ use tracing as _;
 use std::future::Future;
 use std::num::NonZeroU32;
 
-use kenwood_thd75::transport::SerialTransport;
-use kenwood_thd75::types::{Band, MemoryChannelAddress};
+use kenwood_thd75::transport::{SerialEndpoint, SerialTransport};
+use kenwood_thd75::types::{Band, MemoryChannelAddress, PcOutputInterface};
 use kenwood_thd75::{Error, Radio};
 use kenwood_transport::{Transport, TransportError};
 
@@ -83,9 +86,13 @@ impl<T: Transport> Transport for WireTrace<T> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let port = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "/dev/cu.usbmodem1234".to_owned());
+    let port = match std::env::args().nth(1) {
+        Some(port) => port,
+        None => SerialEndpoint::unique(SerialTransport::discover_usb()?, PcOutputInterface::Usb)?
+            .ok_or("No TH-D75 USB port found. Connect the radio or specify a port.")?
+            .path()
+            .to_owned(),
+    };
     println!("Opening {port} at 115200 baud");
     let transport = SerialTransport::open(&port)?;
     let mut radio = Radio::new(WireTrace::new(transport));

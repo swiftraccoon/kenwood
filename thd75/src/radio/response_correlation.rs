@@ -1,26 +1,24 @@
-//! Exact correlation between one CAT command and a parsed response.
+//! Decides whether a reply answers the command that waits for it.
 //!
-//! CAT has no request identifiers. Auto-info notifications and late replies
-//! can therefore share a mnemonic with the command currently in flight. A
-//! mnemonic match is only the first check: identifying fields on reads and
-//! every echoed field on writes must also agree before a response can complete
-//! the command.
+//! CAT replies have no number. A report of the radio, or a late reply, can have
+//! the same name as the command. For a read, the band or channel must therefore
+//! agree too, and for a write every value that the radio repeats.
 
 use crate::protocol::{Command, Response};
 
-/// How completely a response proves that it answers a command.
+/// How a reply fits a command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ResponseCorrelation {
-    /// The response has the expected shape and every correlating field agrees.
+    /// Its values agree with the command.
     Exact,
-    /// The firmware acknowledged the write without echoing the resulting state.
+    /// The radio accepted a write without repeating the value.
     Acknowledged,
-    /// The response has the command's mnemonic but not its requested identity.
+    /// It has the name of the command, but other values.
     Mismatch,
 }
 
 impl ResponseCorrelation {
-    /// Whether this response is allowed to complete the command.
+    /// Returns whether the command is answered.
     pub(super) const fn completes_command(self) -> bool {
         matches!(self, Self::Exact | Self::Acknowledged)
     }
@@ -34,11 +32,10 @@ const fn exact_if(matches: bool) -> ResponseCorrelation {
     }
 }
 
-/// Correlate one parsed response with the command that is currently in flight.
+/// Compares a reply with the command that waits for it.
 ///
-/// The outer match is deliberately exhaustive over [`Command`]. Adding a new
-/// CAT operation therefore requires an explicit correlation rule instead of
-/// silently falling back to mnemonic-only matching.
+/// The `match` names every [`Command`], so that a new one does not compile
+/// without a rule.
 #[expect(
     clippy::too_many_lines,
     reason = "This is the exhaustive CAT command/response contract. Keeping one visibly complete \
@@ -291,16 +288,16 @@ pub(super) fn correlate(command: &Command, response: &Response) -> ResponseCorre
         Command::SetDstarCallsign {
             slot,
             callsign,
-            suffix,
+            memo,
         } => exact_if(matches!(
             response,
             Response::DstarCallsign {
                 slot: response_slot,
                 callsign: response_callsign,
-                suffix: response_suffix,
+                memo: response_memo,
             } if response_slot == slot
                 && response_callsign == callsign
-                && response_suffix == suffix
+                && response_memo == memo
         )),
         Command::GetRealTimeClock => exact_if(matches!(response, Response::RealTimeClock { .. })),
 
@@ -413,7 +410,11 @@ pub(super) fn correlate(command: &Command, response: &Response) -> ResponseCorre
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Band, GpsSettings, NmeaSentences, SquelchLevel, TuningMode};
+    use crate::error::ValidationError;
+    use crate::types::{
+        Band, DstarCallsign, DstarMemo, DstarSlot, GpsSettings, NmeaSentences, SquelchLevel,
+        TuningMode,
+    };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -445,6 +446,31 @@ mod tests {
             correlate(&command, &wrong_band),
             ResponseCorrelation::Mismatch
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_stored_callsign_is_confirmed_with_its_slot_and_memo() -> TestResult {
+        let command = |slot, callsign, memo| -> Result<Command, ValidationError> {
+            Ok(Command::SetDstarCallsign {
+                slot: DstarSlot::new(slot)?,
+                callsign: DstarCallsign::new(callsign)?,
+                memo: DstarMemo::new(memo)?,
+            })
+        };
+        let confirmed = Response::DstarCallsign {
+            slot: DstarSlot::new(2)?,
+            callsign: DstarCallsign::new("N0CALL")?,
+            memo: DstarMemo::new("D75A")?,
+        };
+        for (sent, expected) in [
+            (command(2, "N0CALL", "D75A")?, ResponseCorrelation::Exact),
+            (command(1, "N0CALL", "D75A")?, ResponseCorrelation::Mismatch),
+            (command(2, "W1AW", "D75A")?, ResponseCorrelation::Mismatch),
+            (command(2, "N0CALL", "")?, ResponseCorrelation::Mismatch),
+        ] {
+            assert_eq!(correlate(&sent, &confirmed), expected, "{sent:?}");
+        }
         Ok(())
     }
 

@@ -1,9 +1,32 @@
-//! Schema-driven MCP menu writes.
+//! Reads and writes menu settings by their name.
 //!
-//! This module bridges [`PatchSet`] to the radio's
-//! sparse page read/modify/write primitive. Callers can plan many field
-//! changes first, then apply every touched page during one MCP programming
-//! session without downloading or uploading a complete memory image.
+//! | Task | Method |
+//! | --- | --- |
+//! | Read settings | [`Radio::read_menu_snapshot`] |
+//! | Change them if nothing else has changed them since | [`Radio::compare_exchange_menu_patches`] |
+//! | Set them, whatever they are now | [`Radio::apply_menu_patches_via_mcp`] |
+//!
+//! [`menu_field`](crate::memory::menu_field) finds a setting by its name, and
+//! [`PatchPlanner`](crate::memory::PatchPlanner) checks and collects the new
+//! values. Each method runs one session of [programming
+//! mode](super::programming#programming-mode), however many settings it gets.
+//!
+//! ```rust,no_run
+//! use kenwood_schema::FieldValue;
+//! use kenwood_thd75::memory::{PatchPlanner, menu_field};
+//! use kenwood_thd75::{Radio, SerialTransport};
+//!
+//! async fn beep_off(radio: &mut Radio<SerialTransport>) -> Result<(), Box<dyn std::error::Error>> {
+//!     let beep = menu_field("radio.Beep").ok_or("unknown setting")?;
+//!     let now = radio.read_menu_snapshot(&[beep]).await?;
+//!     println!("{:?}", now.value(beep)?);
+//!
+//!     let mut plan = PatchPlanner::new();
+//!     beep.plan_value(&mut plan, FieldValue::Bool(false))?;
+//!     radio.compare_exchange_menu_patches(&plan.finish()?, &now).await?;
+//!     Ok(())
+//! }
+//! ```
 
 use crate::error::Error;
 use crate::memory::menu_fields::MenuField;
@@ -13,35 +36,39 @@ use crate::memory::{
     is_supported_mcp_d75_schema_target,
 };
 use crate::protocol::programming::{self, McpPage, WritableMcpPage};
+use crate::types::SerialInformation;
 use kenwood_schema::{DecodedFieldValue, ValueDomain};
 use kenwood_transport::Transport;
 
 use super::programming::McpPageExchange;
 use super::{Radio, mcp_offsets};
 
-/// Sparse MCP snapshot covering a chosen set of menu fields.
+/// The memory pages that hold some menu settings.
 ///
-/// [`Radio::read_menu_snapshot`] and [`crate::MemoryImage::menu_snapshot`]
-/// copy complete pages. Field values decode on demand, and the raw pages
-/// serve as the expected bytes for [`Radio::compare_exchange_menu_patches`].
+/// [`Radio::read_menu_snapshot`] reads them from the radio, and
+/// [`MemoryImage::menu_snapshot`](crate::MemoryImage::menu_snapshot) takes them
+/// from a backup.
+///
+/// A snapshot that was read from a radio keeps its serial number, and
+/// [`Radio::compare_exchange_menu_patches`] refuses any other TH-D75.
 #[derive(Debug)]
 pub struct MenuFieldSnapshot {
-    /// Complete source pages in ascending address order.
+    /// The radio that the pages were read from, if they are from one.
+    radio: Option<SerialInformation>,
+    /// In ascending order, each page once.
     pages: Vec<(McpPage, [u8; programming::PAGE_SIZE])>,
 }
 
 impl MenuFieldSnapshot {
-    /// Build a snapshot from already-fetched pages.
+    /// Makes a snapshot of pages that you have already.
     ///
-    /// For callers that cache pages across operations (an FFI layer keeping
-    /// its own snapshot protocol, or an offline re-decode after locally
-    /// applying a patch) and need the same on-demand typed decoding that
-    /// [`Radio::read_menu_snapshot`] returns.
+    /// The pages do not say from which radio they are. If you write such a
+    /// snapshot, compare the [serial number](Radio::get_serial_information)
+    /// yourself first.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::McpSnapshotDuplicatePage`] for any repeated address,
-    /// even when the two copies have identical bytes.
+    /// Returns [`Error::McpSnapshotDuplicatePage`] if a page occurs twice.
     pub fn from_pages(
         mut pages: Vec<(McpPage, [u8; programming::PAGE_SIZE])>,
     ) -> Result<Self, Error> {
@@ -51,33 +78,27 @@ impl MenuFieldSnapshot {
                 return Err(Error::McpSnapshotDuplicatePage { page: *page });
             }
         }
-        Ok(Self { pages })
+        Ok(Self { radio: None, pages })
     }
 
-    /// Decode one menu field from the snapshot.
-    ///
-    /// Every page occupied by the field must be present in the snapshot.
+    /// Returns the value of a setting.
     ///
     /// # Errors
     ///
-    /// Returns [`SchemaError::SnapshotPageMissing`] when any required page was
-    /// not fetched, or the schema decode error for malformed or out-of-domain
-    /// stored bytes.
+    /// Returns [`SchemaError::SnapshotPageMissing`] if the snapshot does not hold
+    /// the setting, and other errors for stored bytes that are no value of the
+    /// menu. Use [`stored_value`](Self::stored_value) to read those.
     pub fn value(&self, field: &MenuField) -> Result<DecodedFieldValue, SchemaError> {
         self.decode(field, ValueDomain::Writable)
     }
 
-    /// Decode one menu field exactly as stored in the snapshot.
-    ///
-    /// Unlike [`Self::value`], this preserves raw values that the radio stores
-    /// outside the official writable menu domain. Storage-shape validation is
-    /// still enforced, and the write planner remains strict.
+    /// Returns the value of a setting, also a number that the menu does not offer.
     ///
     /// # Errors
     ///
-    /// Returns [`SchemaError::SnapshotPageMissing`] when any required page was
-    /// not fetched, or the schema decode error for malformed stored bytes or
-    /// an invalid field descriptor.
+    /// Returns [`SchemaError::SnapshotPageMissing`] if the snapshot does not hold
+    /// the setting, and other errors for stored bytes that are not of the type of
+    /// the setting.
     pub fn stored_value(&self, field: &MenuField) -> Result<DecodedFieldValue, SchemaError> {
         self.decode(field, ValueDomain::Stored)
     }
@@ -109,13 +130,13 @@ impl MenuFieldSnapshot {
         descriptor.decode_bytes(&bytes, domain)
     }
 
-    /// Complete source pages in ascending address order.
+    /// Returns the pages in ascending order.
     #[must_use]
     pub fn pages(&self) -> &[(McpPage, [u8; programming::PAGE_SIZE])] {
         &self.pages
     }
 
-    /// The fetched bytes for one page, when it was part of the read set.
+    /// Returns one page, or `None` if the snapshot does not hold it.
     #[must_use]
     pub fn page(&self, page: McpPage) -> Option<&[u8; programming::PAGE_SIZE]> {
         let index = self
@@ -137,16 +158,15 @@ fn menu_pages(fields: &[&MenuField]) -> Result<Vec<McpPage>, SchemaError> {
 }
 
 impl crate::MemoryImage {
-    /// Copy every complete page spanned by the selected menu fields.
+    /// Copies the pages that hold some menu settings.
     ///
-    /// Repeated and overlapping fields share one copy of each page. An empty
-    /// selection produces an empty snapshot. The snapshot retains its bytes
-    /// across later edits to this image. Use it to preview a
-    /// [`MenuRestore`](crate::memory::backup::MenuRestore) offline.
+    /// Later changes of the image do not change the copy. Use it to see what a
+    /// [`MenuRestore`](crate::memory::backup::MenuRestore) would change, without a
+    /// radio.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Schema`] if a field extends outside the image.
+    /// Returns [`Error::Schema`] if a setting lies outside the image.
     pub fn menu_snapshot(&self, fields: &[&MenuField]) -> Result<MenuFieldSnapshot, Error> {
         let (data, _) = self.as_raw().as_chunks::<{ programming::PAGE_SIZE }>();
         let mut pages = Vec::new();
@@ -156,7 +176,7 @@ impl crate::MemoryImage {
                 .unwrap_or_else(|| unreachable!("validated page in a complete memory image"));
             pages.push((page, *bytes));
         }
-        Ok(MenuFieldSnapshot { pages })
+        Ok(MenuFieldSnapshot { radio: None, pages })
     }
 }
 
@@ -176,33 +196,23 @@ impl<T: Transport> Radio<T> {
         Ok(())
     }
 
-    /// Apply schema-generated menu patches in one MCP programming session.
+    /// Writes menu settings and returns the pages that were written.
     ///
-    /// Every touched page is freshly read before any write. Patches own only
-    /// their declared bits, so unrelated settings sharing a byte are
-    /// preserved. Only pages whose resulting contents differ are written,
-    /// and each write uses the normal MCP read-back verification.
-    ///
-    /// An empty patch set is a no-op and does not enter programming mode. The
-    /// returned page numbers are the pages that were actually written.
-    ///
-    /// Patch sets built by [`PatchPlanner`](crate::memory::PatchPlanner) are
-    /// validated at plan time and can never address the factory-calibration
-    /// region; the radio layer still independently re-checks every requested
-    /// page before any I/O.
+    /// Reads the pages, changes only the bits of these settings and writes each
+    /// page that is then different. An empty set sends nothing to the radio.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::BluetoothControlActive`] before I/O if the patch
-    /// would disable the current Bluetooth connection.
-    /// Returns [`Error::McpUnsupportedSchemaTarget`] before entering MCP if
-    /// the connected radio does not report the exact model and one of the
-    /// CAT firmware identities qualified for the generated offsets.
-    /// Returns [`Error::McpWriteProtected`] before I/O if the page set
-    /// touches the factory-calibration region. Other errors report MCP entry,
-    /// page read, verified write, exit, or reconnect failures. If a write or
-    /// its verification fails partway through the batch, pages written
-    /// earlier in the same session remain changed on the radio.
+    /// Returns the [errors of a session](super::programming#errors-of-a-session).
+    /// Pages that were written before an error keep their new settings. These
+    /// errors come before programming mode:
+    ///
+    /// - [`Error::BluetoothControlActive`] if a setting would switch Bluetooth off
+    ///   while it is the connection.
+    /// - [`Error::McpUnsupportedSchemaTarget`] from
+    ///   [`Self::verify_mcp_schema_target`].
+    /// - [`Error::RadioIdentityMismatch`] if this [`Radio`] has read another
+    ///   serial number before.
     pub async fn apply_menu_patches_via_mcp(
         &mut self,
         patches: &PatchSet,
@@ -213,8 +223,7 @@ impl<T: Transport> Radio<T> {
         }
 
         self.check_menu_bluetooth(patches)?;
-        self.verify_mcp_schema_target().await?;
-
+        let _radio = self.verify_mcp_radio().await?;
         self.modify_memory_pages(&pages, |page, data| {
             if let Some(page_patch) = patches.page(page) {
                 page_patch.apply_to_page(data);
@@ -223,22 +232,20 @@ impl<T: Transport> Radio<T> {
         .await
     }
 
-    /// Read a sparse, typed snapshot of the given menu fields.
+    /// Reads menu settings.
     ///
-    /// Computes the exact page span of every field (multi-byte fields can
-    /// span pages), proves the MCP schema target, fetches only those pages
-    /// in one programming session, and returns a [`MenuFieldSnapshot`] that
-    /// decodes values on demand and doubles as the expected bytes for
-    /// [`Radio::compare_exchange_menu_patches`].
-    ///
-    /// An empty field list returns an empty snapshot without any I/O.
+    /// An empty list sends nothing to the radio.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::McpUnsupportedSchemaTarget`] before MCP entry for an
-    /// unqualified radio, [`Error::Schema`] for a field whose span leaves
-    /// the image, and MCP entry, page-read, exit, or reconnect errors from
-    /// the sparse read.
+    /// Returns the [errors of a session](super::programming#errors-of-a-session).
+    /// These errors come before programming mode:
+    ///
+    /// - [`Error::Schema`] if a setting lies outside the memory of the radio.
+    /// - [`Error::McpUnsupportedSchemaTarget`] from
+    ///   [`Self::verify_mcp_schema_target`].
+    /// - [`Error::RadioIdentityMismatch`] if this [`Radio`] has read another
+    ///   serial number before.
     pub async fn read_menu_snapshot(
         &mut self,
         fields: &[&MenuField],
@@ -248,32 +255,34 @@ impl<T: Transport> Radio<T> {
         }
 
         let span = menu_pages(fields)?;
-        self.verify_mcp_schema_target().await?;
+        let radio = self.verify_mcp_radio().await?;
         let pages = self.read_sparse_memory_pages(&span).await?;
-        MenuFieldSnapshot::from_pages(pages)
+        Ok(MenuFieldSnapshot {
+            radio: Some(radio),
+            ..MenuFieldSnapshot::from_pages(pages)?
+        })
     }
 
-    /// Apply menu patches only if the radio's pages still match a snapshot.
+    /// Writes menu settings if the radio still has the pages of `snapshot`, and
+    /// returns the pages that were written.
     ///
-    /// The stale-safe sibling of [`Radio::apply_menu_patches_via_mcp`]: each
-    /// patched page's expected bytes come from `snapshot`, the patch is
-    /// applied on top to form the replacement, and the whole batch goes
-    /// through the compare-exchange primitive, which re-reads every page
-    /// live and writes nothing on any mismatch.
-    ///
-    /// An empty patch set is a no-op and does not enter programming mode.
-    /// Returns the pages that were written.
+    /// Reads the pages again first. If one of them is different, even in another
+    /// setting, nothing is written. An empty set sends nothing to the radio.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::BluetoothControlActive`] before I/O if the patch
-    /// would disable the current Bluetooth connection.
-    /// Returns [`Error::McpUnsupportedSchemaTarget`] before MCP entry for an
-    /// unqualified radio, [`Error::McpSnapshotPageMissing`] when a patched
-    /// page was never read into the snapshot, and
-    /// [`Error::McpPageExchange`] wrapping the compare-exchange outcome
-    /// (including which pages may already have changed on a partial
-    /// failure).
+    /// - [`Error::McpPageExchange`] with
+    ///   [`McpPageExchangeError`](super::programming::McpPageExchangeError): a page
+    ///   was different, or the session failed. It names the pages that may have
+    ///   changed.
+    /// - [`Error::McpSnapshotPageMissing`] if `snapshot` lacks a page that is to be
+    ///   written. Nothing was written.
+    /// - [`Error::RadioIdentityMismatch`] if `snapshot` was read from another
+    ///   radio, or this [`Radio`] has read another serial number before. Nothing
+    ///   was written.
+    /// - [`Error::BluetoothControlActive`] and
+    ///   [`Error::McpUnsupportedSchemaTarget`] as in
+    ///   [`Self::apply_menu_patches_via_mcp`].
     pub async fn compare_exchange_menu_patches(
         &mut self,
         patches: &PatchSet,
@@ -285,7 +294,15 @@ impl<T: Transport> Radio<T> {
         }
 
         self.check_menu_bluetooth(patches)?;
-        self.verify_mcp_schema_target().await?;
+        let radio = self.verify_mcp_radio().await?;
+        if let Some(expected) = &snapshot.radio
+            && *expected != radio
+        {
+            return Err(Error::RadioIdentityMismatch {
+                expected: Box::new(expected.clone()),
+                actual: Box::new(radio),
+            });
+        }
 
         let mut exchanges = Vec::with_capacity(pages.len());
         for page in pages {
@@ -302,17 +319,17 @@ impl<T: Transport> Radio<T> {
         Ok(written)
     }
 
-    /// Prove the connected radio is the exact MCP-D75 schema target.
+    /// Checks that the names and places of the menu settings fit the connected
+    /// radio (`ID`, `FV`).
     ///
-    /// Runs the `ID` and `FV` identity exchanges and checks them against the
-    /// generated schema's qualified model and firmware list. Registry-driven
-    /// MCP operations run this internally; standalone callers can use it to
-    /// fail fast before composing their own MCP work.
+    /// They fit a TH-D75 with firmware 1.03, which reports its version as `1.03`,
+    /// `1.03.000` or `1.03.AZM`. The methods for menu settings check this
+    /// themselves.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::McpUnsupportedSchemaTarget`] for any other model or
-    /// firmware, and propagates identity-exchange failures.
+    /// Returns [`Error::McpUnsupportedSchemaTarget`] for another model or firmware,
+    /// and the [errors of a CAT command](Self#errors-of-a-cat-command).
     pub async fn verify_mcp_schema_target(&mut self) -> Result<(), Error> {
         let identity = self.identify().await?;
         let firmware = self.get_firmware_version().await?;
@@ -326,6 +343,29 @@ impl<T: Transport> Radio<T> {
                 actual_model: identity.model,
                 actual_firmware: firmware,
             })
+        }
+    }
+
+    /// Checks model and firmware and reads the serial number.
+    ///
+    /// This handle keeps the first serial number that it reads. It compares each
+    /// later one with it, also after every new connection, and refuses another
+    /// radio with [`Error::RadioIdentityMismatch`].
+    pub(crate) async fn verify_mcp_radio(&mut self) -> Result<SerialInformation, Error> {
+        self.verify_mcp_schema_target().await?;
+        self.get_serial_information().await
+    }
+
+    /// Like [`Self::verify_mcp_schema_target`], but sends nothing if a supported
+    /// model and firmware were read on this connection already.
+    pub(super) async fn require_mcp_schema_target(&mut self) -> Result<(), Error> {
+        match (self.model, &self.firmware_version) {
+            (Some(model), Some(firmware))
+                if is_supported_mcp_d75_schema_target(model, firmware) =>
+            {
+                Ok(())
+            }
+            _ => self.verify_mcp_schema_target().await,
         }
     }
 }
@@ -439,12 +479,88 @@ mod tests {
         Ok(())
     }
 
-    /// Build one MCP `W` response frame for a full page.
+    /// Makes the `W` frame with which the radio returns a page.
     fn build_w_response(page: u16, data: &[u8; programming::PAGE_SIZE]) -> Vec<u8> {
         let [page_hi, page_lo] = page.to_be_bytes();
         let mut response = vec![b'W', page_hi, page_lo, 0, 0];
         response.extend_from_slice(data);
         response
+    }
+
+    const AE: &[u8] = b"AE SYN00001,K01\r";
+    const OTHER_AE: &[u8] = b"AE SYN00002,K01\r";
+
+    /// Model, firmware and serial number `AE`.
+    fn identify(mock: &mut MockTransport, serial: &[u8]) {
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"FV\r", b"FV 1.03\r");
+        mock.expect(b"AE\r", serial);
+    }
+
+    /// One read of page 0x10 from the radio `AE`. The radio `after` answers on
+    /// the new connection.
+    fn read_page_of_radio(
+        mock: &mut MockTransport,
+        stored: &[u8; programming::PAGE_SIZE],
+        after: &[u8],
+    ) -> TestResult {
+        identify(mock, AE);
+        mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
+        let read = programming::build_read_command(programming::McpPage::new(0x10)?);
+        mock.expect(&read, build_w_response(0x10, stored));
+        mock.expect(&[programming::ACK], &[programming::ACK]);
+        mock.expect(&[programming::EXIT], &[programming::ACK]);
+        mock.expect_reopen(Ok(()));
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"AE\r", after);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn another_radio_after_programming_mode_is_refused() -> TestResult {
+        let beep = menu_field("radio.Beep").ok_or("registry entry missing: radio.Beep")?;
+        let mut mock = MockTransport::new();
+        read_page_of_radio(&mut mock, &[0; programming::PAGE_SIZE], OTHER_AE)?;
+        let mut radio = Radio::new(mock);
+
+        let result = radio.read_menu_snapshot(&[beep]).await;
+        assert!(result.is_err(), "another radio was accepted: {result:?}");
+        assert!(
+            radio.cat_recovery_required(),
+            "the handle must refuse the other radio"
+        );
+        radio.transport.assert_complete();
+        radio.transport.assert_reopen_script_complete();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn patches_go_only_into_the_radio_of_their_snapshot() -> TestResult {
+        let beep = menu_field("radio.Beep").ok_or("registry entry missing: radio.Beep")?;
+        let mut mock = MockTransport::new();
+        read_page_of_radio(&mut mock, &[0; programming::PAGE_SIZE], AE)?;
+        let snapshot = Radio::new(mock).read_menu_snapshot(&[beep]).await?;
+        let mut planner = PatchPlanner::new();
+        beep.plan_value(&mut planner, FieldValue::Bool(true))?;
+        let patches = planner.finish()?;
+
+        let mut mock = MockTransport::new();
+        identify(&mut mock, OTHER_AE);
+        let mut other = Radio::new(mock);
+        let result = other
+            .compare_exchange_menu_patches(&patches, &snapshot)
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(Error::RadioIdentityMismatch { ref expected, ref actual })
+                    if expected.serial_number().as_str() == "SYN00001"
+                        && actual.serial_number().as_str() == "SYN00002"
+            ),
+            "{result:?}"
+        );
+        other.transport.assert_complete();
+        Ok(())
     }
 
     #[tokio::test]
@@ -458,15 +574,7 @@ mod tests {
         stored[0x72] = 3;
 
         let mut mock = MockTransport::new();
-        mock.expect(b"ID\r", b"ID TH-D75\r");
-        mock.expect(b"FV\r", b"FV 1.03\r");
-        mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
-        let read = programming::build_read_command(programming::McpPage::new(0x10)?);
-        mock.expect(&read, build_w_response(0x10, &stored));
-        mock.expect(&[programming::ACK], &[programming::ACK]);
-        mock.expect(&[programming::EXIT], &[programming::ACK]);
-        mock.expect_reopen(Ok(()));
-        mock.expect(b"ID\r", b"ID TH-D75\r");
+        read_page_of_radio(&mut mock, &stored, AE)?;
         let mut radio = Radio::new(mock);
 
         let snapshot = radio.read_menu_snapshot(&[beep, volume]).await?;
@@ -546,8 +654,7 @@ mod tests {
         let empty_snapshot = MenuFieldSnapshot::from_pages(Vec::new())?;
 
         let mut mock = MockTransport::new();
-        mock.expect(b"ID\r", b"ID TH-D75\r");
-        mock.expect(b"FV\r", b"FV 1.03\r");
+        identify(&mut mock, AE);
         let mut radio = Radio::new(mock);
 
         let result = radio
@@ -579,8 +686,7 @@ mod tests {
             MenuFieldSnapshot::from_pages(vec![(programming::McpPage::new(0x10)?, stored)])?;
 
         let mut mock = MockTransport::new();
-        mock.expect(b"ID\r", b"ID TH-D75\r");
-        mock.expect(b"FV\r", b"FV 1.03\r");
+        identify(&mut mock, AE);
         mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
         let read = programming::build_read_command(programming::McpPage::new(0x10)?);
         mock.expect(&read, build_w_response(0x10, &stored));
@@ -595,6 +701,7 @@ mod tests {
         mock.expect(&[programming::EXIT], &[programming::ACK]);
         mock.expect_reopen(Ok(()));
         mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"AE\r", AE);
         let mut radio = Radio::new(mock);
 
         let written = radio
@@ -618,9 +725,8 @@ mod tests {
 
     #[tokio::test]
     async fn verify_mcp_schema_target_refuses_unqualified_firmware() -> TestResult {
-        // Note: all three qualified identities (1.03, 1.03.000, 1.03.AZM)
-        // share the stock memory layout and pass; a future vendor release
-        // must be refused until its offsets are re-qualified.
+        // `1.03`, `1.03.000` and `1.03.AZM` have the same memory layout. That of any
+        // other version is unknown.
         let mut mock = MockTransport::new();
         mock.expect(b"ID\r", b"ID TH-D75\r");
         mock.expect(b"FV\r", b"FV 1.04\r");

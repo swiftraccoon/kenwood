@@ -1,34 +1,40 @@
-//! Fail-closed control-and-screen probe for a TH-D75 over macOS Bluetooth.
+//! Takes pictures of the screen of a radio with the firmware `1.03.AZM` over
+//! Bluetooth, reads the text on them, and can press keys. macOS only.
 //!
-//! The default run proves the exact firmware/runtime ABI and captures one
-//! CRC-authenticated LCD frame. `--exercise-menu` additionally performs a
-//! complete `[MENU]` press/release, captures the resulting screen, presses
-//! `[MENU]` again to restore the prior UI, and captures that result. Optional
-//! exact OCR assertions turn the screen transition into a semantic test.
-//! `--menu-navigation-key HH` inserts one bounded key tap while the menu is
-//! open and captures that screen as well.
-//!
-//! Usage:
 //! ```text
 //! cargo run -p kenwood-thd75 --release --example automation_probe -- \
-//!   [--device TH-D75] [--output-dir PATH] [--exercise-menu] \
+//!   [--device NAME] [--output-dir DIR] [--exercise-menu] \
+//!   [--menu-navigation-key HEX] [--restore-menu-taps N] \
 //!   [--expect-baseline-text TEXT] [--expect-menu-text TEXT] \
-//!   [--menu-navigation-key HH] [--expect-navigation-text TEXT] \
-//!   [--restore-menu-taps N]
+//!   [--expect-navigation-text TEXT]
 //! ```
+//!
+//! - Without options it takes one picture of the paired radio `TH-D75`.
+//! - `--exercise-menu` presses MENU, takes a picture, presses MENU again to
+//!   leave the menu, and takes a third picture.
+//! - `--menu-navigation-key` presses one more key while the menu is open and
+//!   takes a picture. HEX is the number of a `FrontPanelKey`.
+//! - `--restore-menu-taps` presses MENU this many times to leave, from 1 to 8.
+//! - An `--expect` option makes the program fail unless this text is on the
+//!   picture exactly once.
+//!
+//! The pictures go to DIR as `.bmp` files, or to a new directory in
+//! `automation-evidence`.
 
-// Keep every workspace example dependency represented under the workspace's
-// strict unused-dependency lint.
-use aprs as _;
-use aprs_is as _;
+// `unused_crate_dependencies` wants a use of every dependency.
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -169,9 +175,8 @@ mod macos {
                         (None, None, None)
                     };
 
-                // Restore the front panel before doing OCR or filesystem
-                // work, so host-side validation failures do not strand it
-                // in the menu.
+                // Leave the menu before the text recognition and the file output, so that a
+                // failure there does not leave the radio in the menu.
                 let mut restore_key = None;
                 for tap_index in 0..config.restore_menu_taps {
                     restore_key = Some(session.tap_key(FrontPanelKey::Menu).await?);
@@ -486,7 +491,7 @@ mod macos {
         elapsed: std::time::Duration,
     ) -> ProbeResult<()> {
         let path = output_dir.join(format!("{label}.bmp"));
-        fs::write(&path, snapshot.frame().to_stock_bmp())?;
+        fs::write(&path, snapshot.frame().to_capture().to_bmp())?;
         println!(
             "{label}=generation:{},crc32:{:08X},rle_bytes:{},capture_attempts:{},capture_ms:{:.3},path:{}",
             snapshot.metadata().generation(),

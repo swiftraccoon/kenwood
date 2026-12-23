@@ -1,23 +1,20 @@
-//! Typed access to channel data within a memory image.
+//! The 1,000 channels in a copy of the memory, and the names of the 30 groups.
 //!
-//! Channels are stored across three separate memory regions:
+//! [`MemoryImage::channels`](super::MemoryImage::channels) reads them,
+//! [`MemoryImage::channels_mut`](super::MemoryImage::channels_mut) changes them
+//! in the copy. [`channel_plan`](super::channel_plan) changes them in a
+//! connected radio.
 //!
-//! - **Flags** at byte offset `0x2000`: 4 bytes per entry, 1,200 entries.
-//! - **Data** at byte offset `0x4000`: 40 bytes per channel in 192 memgroups
-//!   of 6 channels each (256 bytes per memgroup including 16 bytes padding).
-//! - **Names** at byte offset `0x10000`: 16 bytes per name, 1,200 entries.
+//! # Layout
 //!
-//! # Address verification
+//! | Address | Records |
+//! |---|---|
+//! | `0x02000` | 1,200 flags of 4 bytes, see [`StoredChannelFlag`] |
+//! | `0x04000` | 1,152 channels of 40 bytes, see [`StoredChannel`]; a page of 256 bytes holds six and 16 unused bytes |
+//! | `0x10000` | 1,200 names of 16 bytes |
 //!
-//! These MCP byte offsets are confirmed by the memory dump fixture and are
-//! consistent with the memory map documentation. Note that some tools use
-//! file-based addressing (offset by +0x100 for the `.d75` file header),
-//! so addresses `0x2100`, `0x0100`, `0x10100` correspond to MCP byte
-//! addresses `0x2000`, `0x0000`, `0x10000` respectively. These offsets are
-//! MCP byte addresses (no file header offset).
-//!
-//! The [`ChannelAccess`] struct borrows the raw image and provides methods
-//! to read individual channels or iterate over all populated channels.
+//! The records 0 to 999 are the channels of that number. The names 1,152 to
+//! 1,181 are the groups 0 to 29.
 
 use crate::error::ValidationError;
 use crate::protocol::programming::{
@@ -31,29 +28,20 @@ use crate::types::{
 
 use super::MemoryError;
 
-// ---------------------------------------------------------------------------
-// Byte offsets within the MCP memory image
-// ---------------------------------------------------------------------------
-
-/// Byte offset of channel flags (1,200 entries x 4 bytes).
+/// Address of the flags.
 const FLAGS_OFFSET: usize = 0x2000;
 
-/// Byte offset of channel memory data (192 memgroups x 256 bytes).
+/// Address of the channels.
 const DATA_OFFSET: usize = 0x4000;
 
-/// Byte offset of channel names (1,200 entries x 16 bytes).
+/// Address of the names.
 const NAMES_OFFSET: usize = 0x10000;
 
-// ---------------------------------------------------------------------------
-// ChannelEntry
-// ---------------------------------------------------------------------------
-
-/// One regular memory-channel slot and all three records that define it.
+/// A channel of the memory: its number, name, settings and flag.
 ///
-/// The fields are private so callers cannot pair a programmed flag with an
-/// invalid receive frequency or place an unrepresentable raw bit value in a
-/// channel that will later be written. Use [`ChannelEntry::new_programmed`] for a
-/// new channel and [`ChannelEntry::empty`] to clear a slot.
+/// [`ChannelAccess`] reads one.
+/// [`ChannelDraft`](super::channel_plan::ChannelDraft) is the easy way to make
+/// or change one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelEntry {
     number: RegularChannel,
@@ -63,7 +51,7 @@ pub struct ChannelEntry {
 }
 
 impl ChannelEntry {
-    /// Construct an empty regular-channel slot.
+    /// An empty channel.
     #[must_use]
     pub fn empty(number: RegularChannel) -> Self {
         Self {
@@ -74,12 +62,13 @@ impl ChannelEntry {
         }
     }
 
-    /// Construct a programmed regular-channel slot.
+    /// A channel in use. `band` is the frequency range of the receive frequency;
+    /// scans skip a channel with `scan_lockout`.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError`] when the receive frequency is the
-    /// zero/erased marker rather than a programmed frequency.
+    /// [`ValidationError`] if the receive frequency is 0 or [`u32::MAX`], which
+    /// stand for an empty channel.
     pub fn new_programmed(
         number: RegularChannel,
         name: ChannelDisplayName,
@@ -114,48 +103,44 @@ impl ChannelEntry {
         Ok(entry)
     }
 
-    /// Return this slot's regular channel number.
+    /// Its number.
     #[must_use]
     pub const fn number(&self) -> RegularChannel {
         self.number
     }
 
-    /// Relocate a programmed slot without re-encoding its flag or payload.
+    /// The same channel under another number.
     pub(super) const fn at(mut self, number: RegularChannel) -> Self {
         self.number = number;
         self
     }
 
-    /// The two fields shared by every member of a duplicate set.
+    /// What two duplicates have in common.
     pub(super) fn duplicate_key(&self) -> Option<(Frequency, ChannelMode)> {
         self.programmed()
             .map(|record| (record.receive_frequency, record.mode))
     }
 
-    /// Return the validated 16-byte display name.
+    /// Its name, which may be empty.
     #[must_use]
     pub const fn name(&self) -> &ChannelDisplayName {
         &self.name
     }
 
-    /// Replace the display name, preserving every flag and tuning field.
-    ///
-    /// Use [`ChannelPlan::edit`](super::channel_plan::ChannelPlan::edit) to
-    /// compare the current slot and apply the change to the radio.
+    /// The same channel under another name.
     #[must_use]
     pub fn with_name(mut self, name: ChannelDisplayName) -> Self {
         self.name = name;
         self
     }
 
-    /// Retain unidentified flag bits while replacing the decoded fields.
+    /// The channel with the unknown bits of the flag `original`.
     pub(super) const fn with_flag_bits(mut self, original: StoredChannelFlag) -> Self {
         self.flag = self.flag.preserving_opaque_bits(original);
         self
     }
 
-    /// Build an edit from the replacement's known fields and the current
-    /// programmed slot's opaque bits.
+    /// The channel with the unknown bits of `original`.
     pub(super) fn preserving_opaque_bits(&self, original: &Self) -> Result<Self, MemoryError> {
         let (Some(mut channel), Some(before)) = (self.programmed().cloned(), original.programmed())
         else {
@@ -179,31 +164,31 @@ impl ChannelEntry {
         })
     }
 
-    /// Return the decoded record when this slot is programmed.
+    /// Its settings, or `None` if it is empty.
     #[must_use]
     pub const fn programmed(&self) -> Option<&StoredChannel> {
         self.data.programmed()
     }
 
-    /// Return the exact typed-or-preserved channel data.
+    /// Its settings, or the 40 bytes of an empty channel.
     #[must_use]
     pub const fn data(&self) -> &StoredChannelData {
         &self.data
     }
 
-    /// Return the exact decoded flag record, including opaque bits.
+    /// Its flag: frequency range, group and scan lockout.
     #[must_use]
     pub const fn flag(&self) -> StoredChannelFlag {
         self.flag
     }
 
-    /// Return whether this slot is programmed.
+    /// Whether it is in use.
     #[must_use]
     pub const fn is_programmed(&self) -> bool {
         self.flag.is_programmed()
     }
 
-    /// Consume the entry and return its independently encoded records.
+    /// Its number, name, settings and flag.
     #[must_use]
     pub fn into_parts(
         self,
@@ -216,12 +201,12 @@ impl ChannelEntry {
         (self.number, self.name, self.data, self.flag)
     }
 
-    /// Validate that this entry can be written without normalization.
+    /// Checks the receive frequency as [`new_programmed`](Self::new_programmed)
+    /// does.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError`] when a programmed slot has a zero receive
-    /// frequency or the erased `u32::MAX` marker.
+    /// [`ValidationError`] if it is 0 or [`u32::MAX`] in a channel in use.
     pub fn validate(&self) -> Result<(), ValidationError> {
         if let Some(channel) = self.programmed() {
             channel.validate_programmed()?;
@@ -230,31 +215,41 @@ impl ChannelEntry {
     }
 }
 
-// ---------------------------------------------------------------------------
-// ChannelAccess (read-only)
-// ---------------------------------------------------------------------------
-
-/// Read-only access to channel data within a memory image.
+/// Reads the channels and the names of the groups in a
+/// [`MemoryImage`](super::MemoryImage).
 ///
-/// This struct borrows the raw image bytes and provides methods to
-/// read individual channels by number, iterate over populated channels,
-/// and check channel status without copying data.
+/// This looks up channel 42 in a backup and renames it there:
+///
+/// ```rust,no_run
+/// use kenwood_thd75::{ChannelDisplayName, MemoryImage, RegularChannel};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut backup = MemoryImage::open("radio.d75")?;
+/// let channel = backup.channels().get(RegularChannel::new(42)?)?;
+/// if let Some(settings) = channel.programmed() {
+///     println!("{} {}", channel.name(), settings.receive_frequency);
+///     let renamed = channel.with_name(ChannelDisplayName::new("LOCAL")?);
+///     backup.channels_mut().set(&renamed)?;
+/// }
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct ChannelAccess<'a> {
     image: &'a [u8],
 }
 
 impl<'a> ChannelAccess<'a> {
-    /// Create a new channel accessor borrowing the raw image.
+    /// Reads from the bytes of an image.
     pub(crate) const fn new(image: &'a [u8]) -> Self {
         Self { image }
     }
 
-    /// Get the number of populated (non-empty) regular channels (0-999).
+    /// Number of channels in use, 0 to 1,000.
+    ///
     /// # Errors
     ///
-    /// Returns [`MemoryError::ParseError`] if a regular channel's flag record
-    /// is malformed.
+    /// [`MemoryError::ParseError`] if a flag is malformed.
     pub fn count(&self) -> Result<usize, MemoryError> {
         let mut count = 0;
         for channel in RegularChannel::all() {
@@ -263,21 +258,20 @@ impl<'a> ChannelAccess<'a> {
         Ok(count)
     }
 
-    /// Check if a channel slot is in use.
+    /// Whether a channel is in use.
+    ///
     /// # Errors
     ///
-    /// Returns [`MemoryError::ParseError`] if the channel's flag record is
-    /// missing or malformed.
+    /// [`MemoryError::ParseError`] if its flag is malformed.
     pub fn is_used(&self, number: RegularChannel) -> Result<bool, MemoryError> {
         Ok(!self.flag(number)?.is_empty())
     }
 
-    /// Get a specific channel by number.
+    /// A channel, which may be empty.
     ///
     /// # Errors
     ///
-    /// Returns [`MemoryError::ParseError`] if any populated channel field is
-    /// missing or malformed.
+    /// [`MemoryError::ParseError`] if one of its records is malformed.
     pub fn get(&self, number: RegularChannel) -> Result<ChannelEntry, MemoryError> {
         let flag = self.flag(number)?;
         let data = self.stored_data_with_flag(number, flag)?;
@@ -291,15 +285,11 @@ impl<'a> ChannelAccess<'a> {
         })
     }
 
-    /// Get all populated regular channels (0-999).
-    ///
-    /// Skips empty channel slots. The returned entries are in channel
-    /// number order.
+    /// The channels in use, by number.
     ///
     /// # Errors
     ///
-    /// Returns [`MemoryError::ParseError`] when any populated channel record,
-    /// name, or flag is missing or malformed.
+    /// [`MemoryError::ParseError`] if a record of any channel is malformed.
     pub fn all(&self) -> Result<Vec<ChannelEntry>, MemoryError> {
         let mut entries = Vec::new();
         for channel in RegularChannel::all() {
@@ -311,12 +301,11 @@ impl<'a> ChannelAccess<'a> {
         Ok(entries)
     }
 
-    /// Get all channel entries (0-999), including empty slots.
+    /// All 1,000 channels, also the empty ones, by number.
     ///
     /// # Errors
     ///
-    /// Returns [`MemoryError::ParseError`] when any channel record, name, or
-    /// flag is missing or malformed.
+    /// [`MemoryError::ParseError`] if a record of any channel is malformed.
     pub fn all_slots(&self) -> Result<Vec<ChannelEntry>, MemoryError> {
         let mut entries = Vec::with_capacity(RegularChannel::COUNT);
         for channel in RegularChannel::all() {
@@ -325,12 +314,11 @@ impl<'a> ChannelAccess<'a> {
         Ok(entries)
     }
 
-    /// Get the display name for a channel.
+    /// The name of a channel, which may be empty.
     ///
     /// # Errors
     ///
-    /// Returns [`MemoryError::ParseError`] if the fixed-width field is not a
-    /// valid channel display name.
+    /// [`MemoryError::ParseError`] if it is malformed.
     pub fn name(&self, number: RegularChannel) -> Result<ChannelDisplayName, MemoryError> {
         let number_usize = usize::from(number);
         let offset = NAMES_OFFSET + number_usize * NAME_ENTRY_SIZE;
@@ -352,13 +340,12 @@ impl<'a> ChannelAccess<'a> {
         })
     }
 
-    /// Get the channel flag (used/band, lockout, group) for a channel.
+    /// The flag of a channel: frequency range, group and scan lockout.
     ///
     /// # Errors
     ///
-    /// Returns [`MemoryError::ParseError`] if the record is missing, has an
-    /// unverified programmed-channel band code, or assigns a populated
-    /// channel outside groups 0-29.
+    /// [`MemoryError::ParseError`] if a channel in use has an unknown frequency
+    /// range or a group above 29.
     pub fn flag(&self, number: RegularChannel) -> Result<StoredChannelFlag, MemoryError> {
         let number_usize = usize::from(number);
         let offset = FLAGS_OFFSET + number_usize * FLAG_RECORD_SIZE;
@@ -375,15 +362,11 @@ impl<'a> ChannelAccess<'a> {
         })
     }
 
-    /// Get the exact 40-byte stored data for a channel.
-    ///
-    /// Programmed records are decoded as [`StoredChannel`]; empty records are
-    /// returned as preserved raw bytes.
+    /// The settings of a channel, or the 40 bytes of an empty one.
     ///
     /// # Errors
     ///
-    /// Returns [`MemoryError::ParseError`] if the record is missing or
-    /// malformed.
+    /// [`MemoryError::ParseError`] if the flag or the settings are malformed.
     pub fn stored_data(&self, number: RegularChannel) -> Result<StoredChannelData, MemoryError> {
         let flag = self.flag(number)?;
         self.stored_data_with_flag(number, flag)
@@ -396,8 +379,6 @@ impl<'a> ChannelAccess<'a> {
     ) -> Result<StoredChannelData, MemoryError> {
         let number_usize = usize::from(number);
 
-        // Channel data layout: memgroup = ch / 6, slot = ch % 6
-        // byte_offset = 0x4000 + memgroup * 256 + slot * 40
         let memgroup = number_usize / CHANNELS_PER_MEMGROUP;
         let slot = number_usize % CHANNELS_PER_MEMGROUP;
 
@@ -420,14 +401,12 @@ impl<'a> ChannelAccess<'a> {
         })
     }
 
-    /// Get all validated regular-channel names (0-999).
-    ///
-    /// Empty names are represented as empty strings.
+    /// The names of all 1,000 channels, by number. An empty channel has an empty
+    /// name.
     ///
     /// # Errors
     ///
-    /// Returns [`MemoryError::ParseError`] when any fixed-width name field is
-    /// missing or invalid.
+    /// [`MemoryError::ParseError`] if one of them is malformed.
     pub fn names(&self) -> Result<Vec<ChannelDisplayName>, MemoryError> {
         let mut names = Vec::with_capacity(RegularChannel::COUNT);
         for channel in RegularChannel::all() {
@@ -436,14 +415,11 @@ impl<'a> ChannelAccess<'a> {
         Ok(names)
     }
 
-    /// Get a group name by group index (0-29).
-    ///
-    /// Group names are stored at name indices 1152-1181.
+    /// The name of a group, which may be empty.
     ///
     /// # Errors
     ///
-    /// Returns [`MemoryError::ParseError`] when the fixed-width group-name
-    /// field is missing or invalid.
+    /// [`MemoryError::ParseError`] if it is malformed.
     pub fn group_name(&self, group: MemoryGroup) -> Result<ChannelDisplayName, MemoryError> {
         let name_index = 1152 + usize::from(group);
         let offset = NAMES_OFFSET + name_index * NAME_ENTRY_SIZE;
@@ -465,12 +441,11 @@ impl<'a> ChannelAccess<'a> {
         })
     }
 
-    /// Get all 30 group names.
+    /// The names of all 30 groups, by number.
     ///
     /// # Errors
     ///
-    /// Returns [`MemoryError::ParseError`] when any fixed-width group-name
-    /// field is missing or invalid.
+    /// [`MemoryError::ParseError`] if one of them is malformed.
     pub fn group_names(&self) -> Result<Vec<ChannelDisplayName>, MemoryError> {
         let mut names = Vec::with_capacity(MemoryGroup::COUNT);
         for group in MemoryGroup::all() {
@@ -480,35 +455,27 @@ impl<'a> ChannelAccess<'a> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// ChannelWriter (mutable access)
-// ---------------------------------------------------------------------------
-
-/// Mutable access to channel data within a memory image.
-///
-/// Created via [`MemoryImage::channels_mut`](super::MemoryImage).
+/// Changes the channels and the names of the groups in a
+/// [`MemoryImage`](super::MemoryImage).
 #[derive(Debug)]
 pub struct ChannelWriter<'a> {
     image: &'a mut [u8],
 }
 
 impl<'a> ChannelWriter<'a> {
-    /// Create a new mutable channel accessor.
+    /// Changes the bytes of an image.
     pub(crate) const fn new(image: &'a mut [u8]) -> Self {
         Self { image }
     }
 
-    /// Write a channel entry into the memory image.
-    ///
-    /// Updates the flag, memory data, and name regions for the given
-    /// channel number.
+    /// Writes a channel under its number: flag, settings and name.
     ///
     /// # Errors
     ///
-    /// Returns [`MemoryError::ChannelOutOfRange`] if the channel number
-    /// has no corresponding 40-byte channel data record or if the backing
-    /// image does not contain every destination. The image is unchanged on
-    /// error.
+    /// [`MemoryError::InvalidChannelEntry`] if the entry is invalid and
+    /// [`MemoryError::ChannelOutOfRange`] if the image is too short; neither can
+    /// occur with a [`MemoryImage`](super::MemoryImage) and a [`ChannelEntry`] from
+    /// this module. The image stays as it was.
     pub fn set(&mut self, entry: &ChannelEntry) -> Result<(), MemoryError> {
         entry
             .validate()
@@ -541,8 +508,7 @@ impl<'a> ChannelWriter<'a> {
         let name_offset = NAMES_OFFSET + number * NAME_ENTRY_SIZE;
         let name_end = name_offset + NAME_ENTRY_SIZE;
 
-        // Obtain all three disjoint destinations before changing any of them.
-        // This makes a short/corrupt backing image an all-or-nothing failure.
+        // Look up all three records first, so that an error changes nothing.
         let Some((flags_region, data_and_names)) = self.image.split_at_mut_checked(DATA_OFFSET)
         else {
             return Err(out_of_range());
@@ -569,8 +535,6 @@ impl<'a> ChannelWriter<'a> {
         let next_data = entry.data().to_bytes();
         let next_name = entry.name().to_wire_bytes();
 
-        // All fallible validation and destination acquisition completed above;
-        // these three fixed-size copies are the transaction's commit point.
         flag_bytes.copy_from_slice(&next_flag);
         data_bytes.copy_from_slice(&next_data);
         name_bytes.copy_from_slice(&next_name);
@@ -578,14 +542,12 @@ impl<'a> ChannelWriter<'a> {
         Ok(())
     }
 
-    /// Write a validated group name.
-    ///
-    /// Group indices are 0-29.
+    /// Names a group. An empty name removes the name.
     ///
     /// # Errors
     ///
-    /// Returns [`MemoryError::ChannelOutOfRange`] if the backing image does
-    /// not contain the group's fixed-width name field.
+    /// [`MemoryError::ChannelOutOfRange`] if the image is too short, which a
+    /// [`MemoryImage`](super::MemoryImage) is not.
     pub fn set_group_name(
         &mut self,
         group: MemoryGroup,
@@ -606,10 +568,6 @@ impl<'a> ChannelWriter<'a> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,7 +585,7 @@ mod tests {
         })
     }
 
-    /// Set a single byte at `offset` in a mutable slice, returning an error if out of range.
+    /// Sets the byte at `offset`.
     fn set_byte(image: &mut [u8], offset: usize, value: u8) -> Result<(), BoxErr> {
         let img_len = image.len();
         *image
@@ -637,7 +595,7 @@ mod tests {
         Ok(())
     }
 
-    /// Copy `data` into `image` starting at `offset`.
+    /// Copies `data` to `offset`.
     fn write_slice(image: &mut [u8], offset: usize, data: &[u8]) -> Result<(), BoxErr> {
         let end = offset + data.len();
         let img_len = image.len();
@@ -650,7 +608,7 @@ mod tests {
         Ok(())
     }
 
-    /// Fill `len` bytes starting at `offset` with `value`.
+    /// Fills `len` bytes from `offset` with `value`.
     fn fill_range(image: &mut [u8], offset: usize, len: usize, value: u8) -> Result<(), BoxErr> {
         let end = offset + len;
         let img_len = image.len();
@@ -663,11 +621,11 @@ mod tests {
         Ok(())
     }
 
-    /// Create a test image with known channel data.
+    /// An image with the channels 0 (VHF) and 5 (UHF).
     fn make_test_image() -> Result<Vec<u8>, BoxErr> {
         let mut image = vec![0xFF_u8; TOTAL_SIZE];
 
-        // Zero out the names region (real radio uses null bytes for empty names).
+        // The radio stores an empty name as zero bytes.
         fill_range(
             &mut image,
             NAMES_OFFSET,
@@ -675,49 +633,44 @@ mod tests {
             0x00,
         )?;
 
-        // Set up channel 0 as a used VHF channel.
-        // Flag at 0x2000: [0x00 (VHF), 0x00 (no lockout), 0x00 (group 0), 0xFF]
-        set_byte(&mut image, 0x2000, 0x00)?; // used = VHF
+        // Flag of channel 0.
+        set_byte(&mut image, 0x2000, 0x00)?; // VHF
         set_byte(&mut image, 0x2001, 0x00)?; // no lockout
         set_byte(&mut image, 0x2002, 0x00)?; // group 0
         set_byte(&mut image, 0x2003, 0xFF)?;
 
-        // Channel 0 data at memgroup 0, slot 0 = offset 0x4000.
-        // Write a valid 40-byte channel record with 146.520 MHz.
+        // Settings of channel 0.
         let freq: u32 = 146_520_000;
         write_slice(&mut image, 0x4000, &freq.to_le_bytes())?;
-        // TX offset = 0
+        // No repeater offset
         write_slice(&mut image, 0x4004, &[0, 0, 0, 0])?;
-        // Step size 0 (5 kHz) | shift 0 (simplex)
+        // Receive and transmit step 5 kHz
         set_byte(&mut image, 0x4008, 0x00)?;
-        // Mode/flags byte 0x09: all zero (FM, no reverse, no tone, CTCSS off)
+        // FM, no fine tuning
         set_byte(&mut image, 0x4009, 0x00)?;
-        // Byte 0x0A: DCS off, etc.
+        // No tone, no reverse, no split, simplex
         set_byte(&mut image, 0x400A, 0x00)?;
-        // Tone/CTCSS/DCS indices
+        // Tone, CTCSS tone, DCS code
         set_byte(&mut image, 0x400B, 0x00)?;
         set_byte(&mut image, 0x400C, 0x00)?;
         set_byte(&mut image, 0x400D, 0x00)?;
-        // Data speed / lockout
+        // Cross tone and digital squelch
         set_byte(&mut image, 0x400E, 0x00)?;
-        // D-STAR callsigns: 24 bytes of zeros (three empty NUL-padded fields).
+        // URCALL, RPT1, RPT2
         fill_range(&mut image, 0x400F, 24, 0x00)?;
-        // data_mode
+        // Code of the digital squelch
         set_byte(&mut image, 0x4027, 0x00)?;
 
-        // Channel 0 name at 0x10000: "2M CALL"
+        // Name of channel 0.
         write_slice(&mut image, 0x10000, b"2M CALL\0\0\0\0\0\0\0\0\0")?;
 
-        // Set up channel 1 as empty (default 0xFF in flags is already there).
-
-        // Set up channel 5 as used UHF (to test crossing memgroup boundary
-        // -- ch 5 is still in memgroup 0, slot 5).
-        set_byte(&mut image, 0x2000 + 5 * 4, 0x02)?; // used = UHF
-        set_byte(&mut image, 0x2000 + 5 * 4 + 1, 0x01)?; // lockout = yes
+        // Flag of channel 5, the last one of the first page.
+        set_byte(&mut image, 0x2000 + 5 * 4, 0x02)?; // UHF
+        set_byte(&mut image, 0x2000 + 5 * 4 + 1, 0x01)?; // lockout
         set_byte(&mut image, 0x2000 + 5 * 4 + 2, 0x03)?; // group 3
         set_byte(&mut image, 0x2000 + 5 * 4 + 3, 0xFF)?;
 
-        // Channel 5 data at memgroup 0, slot 5 = offset 0x4000 + 5 * 40 = 0x40C8.
+        // Settings of channel 5.
         let ch5_freq: u32 = 446_000_000;
         write_slice(&mut image, 0x40C8, &ch5_freq.to_le_bytes())?;
         write_slice(&mut image, 0x40CC, &[0, 0, 0, 0])?;
@@ -731,7 +684,7 @@ mod tests {
         fill_range(&mut image, 0x40D7, 24, 0x00)?;
         set_byte(&mut image, 0x40EF, 0x00)?;
 
-        // Channel 5 name.
+        // Name of channel 5.
         write_slice(&mut image, 0x10000 + 5 * 16, b"UHF CHAN\0\0\0\0\0\0\0\0")?;
 
         Ok(image)
@@ -862,7 +815,7 @@ mod tests {
     #[test]
     fn channel_group_names() -> TestResult {
         let mut image = make_test_image()?;
-        // Write a group name at index 1152 (group 0).
+        // Group 0 is name 1,152.
         write_slice(&mut image, 0x10000 + 1152 * 16, b"Ham Radio\0\0\0\0\0\0\0")?;
 
         let mi = super::super::MemoryImage::from_raw(image)?;
@@ -961,9 +914,7 @@ mod tests {
 
     #[test]
     fn channel_writer_short_image_error_is_transactional() -> TestResult {
-        // Flags and channel data for channel 10 exist, but its name destination
-        // does not. The writer must discover that before changing the earlier
-        // regions.
+        // The image ends before the names.
         let mut image = vec![0x7C; NAMES_OFFSET];
         let before = image.clone();
         let entry = ChannelEntry::new_programmed(

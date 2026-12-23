@@ -1,78 +1,83 @@
-//! Sans-io radio-state monitor over AI push notifications.
+//! What the reports of the radio say about its two bands. This does no I/O.
 //!
-//! [`StateMonitor::apply`] updates a per-band snapshot from typed responses.
-//! With auto-information enabled, a pushed `BY` transition to busy calls for
-//! one `SM` read. Report the reading through [`StateMonitor::apply_smeter`].
-//! A closed squelch holds the meter at zero. Supply `SQ` from a typed
-//! squelch read when needed. Unsolicited `SQ` is unverified.
-//! Use [`Radio::monitor`](super::Radio::monitor) to drive idle CAT reads.
+//! [`Radio::monitor`](super::Radio::monitor) uses it. If you read the reports
+//! with [`Radio::subscribe`](super::Radio::subscribe) instead, pass each one to
+//! [`StateMonitor::apply`]. After [`StateChange::BecameBusy`], read the S-meter
+//! once and pass it to [`StateMonitor::apply_smeter`].
 
 use crate::protocol::Response;
 use crate::types::{Band, Frequency, OperatingMode, SMeterReading, SquelchLevel};
 
-/// Coherent snapshot of AI-observable state for one band.
-///
-/// Every field starts `None` and becomes `Some` once the first push
-/// (or serviced read) for it arrives; `None` therefore means "not yet
-/// observed", never "known empty".
+/// What is known about a band. A value is `None` until it was reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BandState {
-    /// Receive frequency, from pushed `FQ`.
+    /// Frequency (`FQ`).
     pub frequency: Option<Frequency>,
-    /// Operating mode, from pushed `MD`.
+    /// Mode (`MD`).
     pub mode: Option<OperatingMode>,
-    /// Squelch level from an `SQ` response.
+    /// Squelch level (`SQ`). No report of it was seen; read it with
+    /// [`Radio::get_squelch`](super::Radio::get_squelch).
     pub squelch: Option<SquelchLevel>,
-    /// Channel-busy state, from pushed `BY`.
+    /// Whether the squelch is open (`BY`).
     pub busy: Option<bool>,
-    /// S-meter reading from `SM`, zero while closed and unknown on opening
-    /// until a new reading arrives.
+    /// S-meter (`SM`). It is zero while the squelch is closed, and unknown from its
+    /// opening to the next value.
     pub s_meter: Option<SMeterReading>,
 }
 
-/// What one applied [`Response`] changed in the snapshot.
+/// What a report changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StateChange {
-    /// The band's receive frequency updated.
+    /// The frequency.
     Frequency {
-        /// Band whose state changed.
+        /// The band.
         band: Band,
     },
-    /// The band's operating mode updated.
+    /// The mode.
     Mode {
-        /// Band whose state changed.
+        /// The band.
         band: Band,
     },
-    /// The band's squelch level updated.
+    /// The squelch level.
     Squelch {
-        /// Band whose state changed.
+        /// The band.
         band: Band,
     },
-    /// The band's squelch opened. This is the BY-gate: the caller
-    /// should perform one `SM` read and report it via
-    /// [`StateMonitor::apply_smeter`]. `SM` must never be polled
-    /// outside this window (the firmware returns spurious spikes).
+    /// The squelch opened.
+    ///
+    /// Read the S-meter once now, and not again before the next opening: if it is
+    /// read again and again, the radio reports signals that are not there.
     BecameBusy {
-        /// Band whose squelch opened.
+        /// The band.
         band: Band,
     },
-    /// The band's squelch closed. The monitor has already zeroed the
-    /// S-meter; no radio I/O is warranted.
+    /// The squelch closed. The S-meter counts as zero.
     BecameIdle {
-        /// Band whose squelch closed.
+        /// The band.
         band: Band,
     },
-    /// The band's S-meter reading updated from a pushed `SM`.
+    /// The S-meter.
     SMeter {
-        /// Band whose state changed.
+        /// The band.
         band: Band,
     },
 }
 
-/// Sans-io fold of AI push notifications into per-band snapshots.
+/// What is known about both bands.
 ///
-/// See the [module documentation](self) for the usage pattern.
+/// # Examples
+///
+/// ```
+/// use kenwood_thd75::protocol::Response;
+/// use kenwood_thd75::types::{Band, OperatingMode};
+/// use kenwood_thd75::{StateChange, StateMonitor};
+///
+/// let mut monitor = StateMonitor::new();
+/// let report = Response::OperatingMode { band: Band::A, mode: OperatingMode::Fm };
+/// assert_eq!(monitor.apply(&report), Some(StateChange::Mode { band: Band::A }));
+/// assert_eq!(monitor.band(Band::A).mode, Some(OperatingMode::Fm));
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StateMonitor {
     band_a: BandState,
@@ -80,7 +85,7 @@ pub struct StateMonitor {
 }
 
 impl StateMonitor {
-    /// Create a monitor with every field unobserved.
+    /// Creates a monitor that knows nothing yet.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -101,7 +106,7 @@ impl StateMonitor {
         }
     }
 
-    /// The current snapshot for `band`.
+    /// Returns what is known about a band.
     #[must_use]
     pub const fn band(&self, band: Band) -> &BandState {
         match band {
@@ -117,11 +122,11 @@ impl StateMonitor {
         }
     }
 
-    /// Fold one broadcast response into the snapshot.
+    /// Takes in a report and returns what it changed.
     ///
-    /// Repeated busy states and meter readings while closed return `None`,
-    /// as do responses without monitored state. After a notification gap,
-    /// replace this monitor with [`Self::new`] before applying further data.
+    /// Returns `None` if it says nothing about a band, repeats that the squelch is
+    /// open or closed, or reports the S-meter while the squelch is closed. After
+    /// reports were lost, start again with a [`new`](Self::new) monitor.
     pub const fn apply(&mut self, response: &Response) -> Option<StateChange> {
         match *response {
             Response::Frequency { band, frequency } => {
@@ -154,7 +159,6 @@ impl StateMonitor {
                     state.s_meter = None;
                     Some(StateChange::BecameBusy { band })
                 } else {
-                    // Closed squelch means a zero meter with no poll.
                     state.s_meter = Some(SMeterReading::ZERO);
                     Some(StateChange::BecameIdle { band })
                 }
@@ -163,9 +167,9 @@ impl StateMonitor {
         }
     }
 
-    /// Record the `SM` reading taken to service a
-    /// [`StateChange::BecameBusy`]. A late result is ignored if the
-    /// band has since closed or its busy state is unknown.
+    /// Takes in the S-meter value that was read after [`StateChange::BecameBusy`].
+    ///
+    /// It is ignored if the squelch is no longer open.
     pub const fn apply_smeter(&mut self, band: Band, reading: SMeterReading) {
         if matches!(self.band(band).busy, Some(true)) {
             self.band_mut(band).s_meter = Some(reading);
@@ -212,7 +216,7 @@ mod tests {
         assert_eq!(change, Some(StateChange::BecameBusy { band: Band::A }));
         assert_eq!(monitor.band(Band::A).busy, Some(true));
 
-        // The caller services the change with one gated SM read.
+        // The S-meter is read once after the squelch opened.
         monitor.apply_smeter(Band::A, SMeterReading::new(4)?);
         assert_eq!(monitor.band(Band::A).s_meter, Some(SMeterReading::new(4)?));
 
@@ -303,7 +307,7 @@ mod tests {
         assert_eq!(change, Some(StateChange::Squelch { band: Band::B }));
         assert_eq!(monitor.band(Band::B).squelch, Some(SquelchLevel::new(3)?));
 
-        // Band A stays untouched by band-B pushes.
+        // The reports of Band B do not change Band A.
         assert_eq!(monitor.band(Band::A).frequency, None);
         Ok(())
     }

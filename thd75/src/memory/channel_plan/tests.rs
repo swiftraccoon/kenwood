@@ -1,4 +1,4 @@
-//! Offline page preservation, complete MCP exchanges and failed readback.
+//! Planning channels, writing them to a scripted radio and taking them back.
 
 use super::*;
 use crate::Radio;
@@ -9,6 +9,7 @@ use crate::radio::programming::{
 use crate::types::{ChannelDisplayName, Frequency, MemoryChannelBand, MemoryGroup, StoredChannel};
 use kenwood_transport::MockTransport;
 
+mod fields;
 mod management;
 
 type BoxError = Box<dyn std::error::Error>;
@@ -643,7 +644,7 @@ async fn journal_requires_every_compare_and_a_successful_sync_before_writing() -
         matches!(blocked, Err(RecoveryError::Unconfirmed)),
         "{blocked:?}"
     );
-    let read_only = std::fs::File::open(journal.path())?;
+    let read_only = durable_file::LockedFile::new(std::fs::File::open(journal.path())?)?;
     radio.verify_mcp_schema_target().await?;
     let _identity = radio.get_serial_information().await?;
     let failure = radio

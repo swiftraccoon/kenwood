@@ -10,21 +10,24 @@
 
 use kenwood_thd75::error::ProtocolError;
 use kenwood_thd75::protocol::{self, Command, Response};
-use kenwood_thd75::types::{DstarCallsign, DstarSlot, DstarSuffix, TncDataBand, TncMode};
+use kenwood_thd75::types::{DstarCallsign, DstarMemo, DstarSlot, TncDataBand, TncMode};
 
 // Deps visible to every kenwood-thd75 test target but unused here.
 // Acknowledged so `unused_crate_dependencies` stays silent without
 // weakening the lint.
-use aprs as _;
-use aprs_is as _;
+use aprs_station as _;
 use ax25_codec as _;
+use checked_newtype as _;
 use dstar_gateway_core as _;
-use encoding_rs as _;
+use durable_file as _;
+use kenwood_card as _;
 use kenwood_schema as _;
 use kenwood_transport as _;
+use kiss_link as _;
 use kiss_tnc as _;
 use mmdvm as _;
 use mmdvm_core as _;
+use nmea_codec as _;
 use proptest as _;
 use serde_json as _;
 use thiserror as _;
@@ -120,20 +123,20 @@ fn serialize_dc_read_slot_6() -> TestResult {
 
 #[test]
 fn parse_dc_response() -> TestResult {
-    let r = protocol::parse(b"DC 1,KQ4NIT  ,D75A")?;
+    let r = protocol::parse(b"DC 1,N0CALL  ,D75A")?;
     let Response::DstarCallsign {
         slot,
         callsign,
-        suffix,
+        memo,
     } = r
     else {
         return Err(format!("expected DstarCallsign, got {r:?}").into());
     };
     assert_eq!(slot, DstarSlot::new(1)?);
-    assert_eq!(callsign, DstarCallsign::new("KQ4NIT")?);
-    assert_eq!(suffix, DstarSuffix::new("D75A")?);
-    assert_eq!(callsign.to_wire_bytes(), *b"KQ4NIT  ");
-    assert_eq!(suffix.to_wire_bytes(), *b"D75A");
+    assert_eq!(callsign, DstarCallsign::new("N0CALL")?);
+    assert_eq!(memo, DstarMemo::new("D75A")?);
+    assert_eq!(callsign.to_wire_bytes(), *b"N0CALL  ");
+    assert_eq!(memo.to_wire_bytes(), *b"D75A");
     Ok(())
 }
 
@@ -143,14 +146,14 @@ fn parse_dc_accepts_hardware_observed_empty_fields() -> TestResult {
     let Response::DstarCallsign {
         slot,
         callsign,
-        suffix,
+        memo,
     } = response
     else {
         return Err(format!("expected DstarCallsign, got {response:?}").into());
     };
     assert_eq!(slot, DstarSlot::new(3)?);
     assert!(callsign.is_empty());
-    assert_eq!(suffix, DstarSuffix::default());
+    assert_eq!(memo, DstarMemo::default());
     Ok(())
 }
 
@@ -159,16 +162,16 @@ fn serialize_dc_write_uses_exact_fixed_width_fields() -> TestResult {
     assert_eq!(
         protocol::serialize(&Command::SetDstarCallsign {
             slot: DstarSlot::new(1)?,
-            callsign: DstarCallsign::new("KQ4NIT")?,
-            suffix: DstarSuffix::new("D75A")?,
+            callsign: DstarCallsign::new("N0CALL")?,
+            memo: DstarMemo::new("D75A")?,
         }),
-        b"DC 1,KQ4NIT  ,D75A\r"
+        b"DC 1,N0CALL  ,D75A\r"
     );
     assert_eq!(
         protocol::serialize(&Command::SetDstarCallsign {
             slot: DstarSlot::new(2)?,
             callsign: DstarCallsign::default(),
-            suffix: DstarSuffix::default(),
+            memo: DstarMemo::default(),
         }),
         b"DC 2,        ,    \r"
     );
@@ -177,14 +180,14 @@ fn serialize_dc_write_uses_exact_fixed_width_fields() -> TestResult {
 
 #[test]
 fn parse_dc_rejects_wrong_field_count() {
-    assert!(protocol::parse(b"DC 1,KQ4NIT").is_err());
-    assert!(protocol::parse(b"DC 1,KQ4NIT,D75A,EXTRA").is_err());
+    assert!(protocol::parse(b"DC 1,N0CALL").is_err());
+    assert!(protocol::parse(b"DC 1,N0CALL,D75A,EXTRA").is_err());
 }
 
 #[test]
 fn parse_dc_rejects_invalid_identity_fields() {
     assert!(protocol::parse(b"DC 1,123456789,D75A").is_err());
-    assert!(protocol::parse(b"DC 1,KQ4NIT,12345").is_err());
+    assert!(protocol::parse(b"DC 1,N0CALL,12345").is_err());
     assert!(protocol::parse("DC 1,NØCALL,D75A".as_bytes()).is_err());
     assert!(protocol::parse(b"DC 1,N0\rCALL,D75A").is_err());
 }
