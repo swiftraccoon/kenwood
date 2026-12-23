@@ -1,60 +1,57 @@
-//! Bounded retrieval of the unauthenticated HTTP XLX directory.
+//! The client of the XLX registry.
 
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use dstar_gateway_core::hosts::{HostEntry, HostFileError, parse_xlx_directory};
-use dstar_gateway_core::types::ProtocolKind;
 
 const DIRECTORY_URL: &str = "http://xlxapi.rlx.lu/api.php?do=GetReflectorHostname";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_LIMIT: NonZeroUsize = NonZeroUsize::new(2 * 1024 * 1024).unwrap();
 
-/// HTTP, resource, text or host-row failure during directory retrieval.
+/// Why the list was not fetched.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum InsecurePlaintextXlxDirectoryFetchError {
-    /// Request construction, socket transfer or HTTP status failed.
-    #[error("insecure plaintext HTTP request failed: {0}")]
+    /// The request or the transfer failed.
+    #[error("HTTP request failed: {0}")]
     Http(#[from] reqwest::Error),
-    /// The server returned a non-success HTTP status, including a redirect.
-    #[error("directory server returned HTTP {0}")]
+    /// The registry answered with an error or a redirect.
+    #[error("the registry answered with the HTTP status {0}")]
     Status(reqwest::StatusCode),
-    /// The total request/body deadline expired.
-    #[error("directory retrieval exceeded {0:?}")]
+    /// The list was not complete within this time.
+    #[error("the list did not arrive within {0:?}")]
     Timeout(Duration),
-    /// The configured timeout exceeds the platform Instant range.
-    #[error("directory timeout {0:?} cannot be represented")]
+    /// The clock cannot represent the end of this time.
+    #[error("a limit of {0:?} is too long")]
     DeadlineOverflow(Duration),
-    /// The body exceeded its configured retained-byte limit.
-    #[error("directory body exceeds {0} bytes")]
+    /// The list is longer than this limit in bytes.
+    #[error("the list has more than {0} bytes")]
     TooLarge(NonZeroUsize),
-    /// The response body was not UTF-8.
-    #[error("directory body is not UTF-8: {0}")]
+    /// The list is not UTF-8.
+    #[error("the list is not UTF-8: {0}")]
     Text(#[from] std::string::FromUtf8Error),
-    /// A recognized protocol row contained invalid host data.
+    /// A line of the list is malformed.
     #[error(transparent)]
     Host(#[from] HostFileError),
 }
 
-/// Opt-in client for untrusted directory data over plaintext HTTP.
+/// Fetches the list of the XLX registry. The program decides which of its
+/// addresses it trusts.
 ///
-/// The selected URL provides no transport confidentiality or authenticated
-/// content. A response is bounded and structurally validated before returning
-/// entries; the application decides whether an address is trusted.
+/// The limits are 10 seconds and 2 MiB, unless [`Self::with_limits`] sets
+/// others.
 ///
 /// ```no_run
-/// use std::num::NonZeroUsize;
-/// use std::time::Duration;
 /// use dstar_gateway::insecure_plaintext_xlx_directory::InsecurePlaintextXlxDirectoryFetcher;
-/// # async fn fetch() -> Result<(), Box<dyn std::error::Error>> {
-/// let fetcher = InsecurePlaintextXlxDirectoryFetcher::new()?
-///     .with_limits(Duration::from_secs(5), NonZeroUsize::new(65_536).ok_or("zero limit")?);
-/// let entries = fetcher.fetch_over_plaintext_http().await?;
-/// for (protocol, entry) in entries {
-///     println!("{protocol:?}: {}", entry.name());
+///
+/// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// let fetcher = InsecurePlaintextXlxDirectoryFetcher::new()?;
+/// for entry in fetcher.fetch_over_plaintext_http().await? {
+///     println!("{} {} {}", entry.name, entry.protocol, entry.endpoint);
 /// }
-/// # Ok(()) }
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Debug, Clone)]
 pub struct InsecurePlaintextXlxDirectoryFetcher {
@@ -64,13 +61,12 @@ pub struct InsecurePlaintextXlxDirectoryFetcher {
 }
 
 impl InsecurePlaintextXlxDirectoryFetcher {
-    /// Build a client with ten-second and two-MiB local limits.
-    ///
-    /// Redirects are disabled; an unexpected redirect is an HTTP status error.
+    /// Creates a client that follows no redirect.
     ///
     /// # Errors
     ///
-    /// Returns the underlying HTTP-client initialization error.
+    /// [`InsecurePlaintextXlxDirectoryFetchError::Http`] if the HTTP client
+    /// cannot start.
     pub fn new() -> Result<Self, InsecurePlaintextXlxDirectoryFetchError> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -78,10 +74,8 @@ impl InsecurePlaintextXlxDirectoryFetcher {
         Ok(Self::with_client(client))
     }
 
-    /// Use a caller-configured HTTP client with the default local limits.
-    ///
-    /// The caller controls proxy/redirect/TLS behavior. The total deadline and
-    /// retained body limit still apply independently of that client.
+    /// Uses this HTTP client, which decides about proxies and redirects. The
+    /// limits for time and length stay.
     #[must_use]
     pub const fn with_client(client: reqwest::Client) -> Self {
         Self {
@@ -91,10 +85,7 @@ impl InsecurePlaintextXlxDirectoryFetcher {
         }
     }
 
-    /// Set the total request/body deadline and maximum retained bytes.
-    ///
-    /// Zero time expires immediately. Unrepresentable spans return
-    /// [`InsecurePlaintextXlxDirectoryFetchError::DeadlineOverflow`] before I/O.
+    /// Sets the time for the whole request, and the longest list in bytes.
     #[must_use]
     pub const fn with_limits(mut self, timeout: Duration, limit: NonZeroUsize) -> Self {
         self.timeout = timeout;
@@ -102,29 +93,32 @@ impl InsecurePlaintextXlxDirectoryFetcher {
         self
     }
 
-    /// Retrieve and parse recognized REF/XRF/DCS rows over plaintext HTTP.
+    /// Fetches the list and reads it with [`parse_xlx_directory`].
     ///
-    /// Each returned pair describes one row's protocol and checked host entry.
+    /// The entries have the source [`HostSource::XlxDirectory`], so a
+    /// [`HostDirectory`] never prefers them to those of another list.
+    ///
+    /// [`HostSource::XlxDirectory`]: dstar_gateway_core::hosts::HostSource::XlxDirectory
+    /// [`HostDirectory`]: dstar_gateway_core::hosts::HostDirectory
     ///
     /// # Errors
     ///
-    /// Returns typed deadline, byte-limit, HTTP/status, UTF-8 or host-row errors.
-    /// A malformed recognized row rejects the complete response.
+    /// [`InsecurePlaintextXlxDirectoryFetchError`]. One malformed line refuses
+    /// the whole list.
     ///
     /// # Cancellation
     ///
-    /// Dropping the future abandons its response. Previously sent request
-    /// bytes may have reached the server; the reusable client remains usable.
+    /// Dropping the future ends the request. The client can be used again.
     pub async fn fetch_over_plaintext_http(
         &self,
-    ) -> Result<Vec<(ProtocolKind, HostEntry)>, InsecurePlaintextXlxDirectoryFetchError> {
+    ) -> Result<Vec<HostEntry>, InsecurePlaintextXlxDirectoryFetchError> {
         self.fetch_url(DIRECTORY_URL).await
     }
 
     async fn fetch_url(
         &self,
         url: &str,
-    ) -> Result<Vec<(ProtocolKind, HostEntry)>, InsecurePlaintextXlxDirectoryFetchError> {
+    ) -> Result<Vec<HostEntry>, InsecurePlaintextXlxDirectoryFetchError> {
         if self.timeout.is_zero() {
             return Err(InsecurePlaintextXlxDirectoryFetchError::Timeout(
                 self.timeout,
@@ -160,6 +154,8 @@ impl InsecurePlaintextXlxDirectoryFetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dstar_gateway_core::ProtocolKind;
+    use dstar_gateway_core::hosts::HostSource;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -216,10 +212,12 @@ mod tests {
         task.await??;
         let (url, task) = serve(b"REF030 localhost 20001\n".to_vec()).await?;
         let rows = fetcher.fetch_url(&url).await?;
-        assert_eq!(rows.len(), 1);
         assert_eq!(
-            rows.first().map(|(protocol, _)| *protocol),
-            Some(ProtocolKind::DPlus)
+            rows.iter()
+                .map(|row| (row.protocol, row.source))
+                .collect::<Vec<_>>(),
+            [(ProtocolKind::DPlus, HostSource::XlxDirectory)],
+            "rows of the response"
         );
         task.await??;
         Ok(())

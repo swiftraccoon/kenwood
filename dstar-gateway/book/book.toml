@@ -4,9 +4,8 @@ authors = ["swiftraccoon"]
 language = "en"
 src = "src"
 
-# Fail the build when SUMMARY.md names a chapter that does not exist.
-# The default (true) silently generates an empty placeholder instead,
-# which is how a SUMMARY listing outgrew its written pages.
+# The build fails if SUMMARY.md names a page that does not exist. By default
+# mdbook makes an empty one.
 [build]
 create-missing = false
 

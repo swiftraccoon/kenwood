@@ -1,29 +1,34 @@
-//! Tokio async shell driving the sans-io `dstar-gateway-core`.
+//! Links to reflectors with tokio.
 //!
-//! This module is the async API over the sans-io core.
+//! [`Connector`] takes all steps, from the name of a reflector to the running
+//! [`AsyncSession`]. A program that opens the UDP socket itself takes the last
+//! ones by hand:
 //!
-//! Entry points:
-//! - [`ShellError`]: shell-level errors (wraps core `Error` + adds
-//!   channel/task-closed variants)
-//! - [`AsyncSession`]: user-facing handle over a spawned session;
-//!   use [`AsyncSession::spawn`] to wire up the internal session loop
-//!
-//! The internal `SessionLoop` type is crate-private; it's constructed
-//! by [`AsyncSession::spawn`] and should not be touched directly by
-//! consumers.
+//! 1. A [`Session`](dstar_gateway_core::Session) prepares the request. For
+//!    `DPlus` it needs the answer of the login server, which
+//!    [`AuthClient`](crate::auth::AuthClient) gets.
+//! 2. [`drive_connecting`] sends the request and waits for the reflector.
+//! 3. [`AsyncSession::spawn`] starts the task that keeps the link.
 
-pub use any_session::{AnyAsyncSession, AnyEvent};
-pub(crate) use command::Command;
+pub(crate) use command::{Command, Reply};
 pub use connect::{ConnectError, drive_connecting};
 pub use error::ShellError;
+pub(crate) use error::disconnect_result;
 pub use handle::AsyncSession;
+pub use link::{Connector, Link, LinkError, LinkFailure, LinkTarget};
 pub(crate) use session_loop::SessionLoop;
 pub use stream_id::fresh_stream_id;
 
-mod any_session;
 mod command;
 mod connect;
 mod error;
 mod handle;
+mod link;
 mod session_loop;
 mod stream_id;
+
+/// The present time for a session. It is that of tokio's clock, which also ends
+/// the waits here and which a test can pause.
+fn now() -> std::time::Instant {
+    tokio::time::Instant::now().into_std()
+}

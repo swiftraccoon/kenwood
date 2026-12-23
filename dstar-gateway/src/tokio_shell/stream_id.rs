@@ -1,23 +1,13 @@
-//! Clock-seeded stream-ID generation for fresh TX streams.
-//!
-//! The sans-io core deliberately owns no clock, so the seed comes from
-//! this shell layer: [`fresh_stream_id`] hashes the wall clock into
-//! [`StreamId::from_seed`], which maps the protocol-reserved zero to a
-//! valid ID. Stream IDs only need to differ from the previous stream
-//! on the same link (receivers key their per-stream state on the ID
-//! changing), so a cheap time seed is sufficient; no cryptographic
-//! generator is required.
+//! Numbers for the voice streams that a program sends.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dstar_gateway_core::types::StreamId;
 
-/// Generate a stream ID for a fresh TX stream, seeded from the wall
-/// clock (sub-second nanoseconds XOR whole seconds).
+/// A number for a new voice stream, made from the time of day.
 ///
-/// The zero seed the protocol reserves is mapped to a valid ID by
-/// [`StreamId::from_seed`], so this never fails and never needs a
-/// retry loop.
+/// Receivers tell by the number that another stream begins. Two calls within
+/// the resolution of the clock return the same one.
 #[must_use]
 pub fn fresh_stream_id() -> StreamId {
     let elapsed = SystemTime::now()
@@ -25,8 +15,7 @@ pub fn fresh_stream_id() -> StreamId {
         .unwrap_or_default();
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "stream IDs are 16-bit on the wire; folding the clock down to the low 16 \
-                  bits is the seed derivation, not an accidental loss"
+        reason = "the low 16 bits, which change fastest, are the seed"
     )]
     let seed = (elapsed.subsec_nanos() ^ elapsed.as_secs() as u32) as u16;
     StreamId::from_seed(seed)

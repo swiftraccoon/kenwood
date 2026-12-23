@@ -1,109 +1,116 @@
-# D-STAR stack architecture
+# How the D-STAR crates share the work
 
-The stack separates wire/state logic from network I/O. Protocol comparisons
-use the public revisions in [REFERENCES](REFERENCES.md); behavior changes are
-recorded in [CHANGELOG](CHANGELOG.md).
+For people who change `dstar-gateway-core`, `dstar-gateway` or
+`dstar-gateway-server`, or who build a driver of their own: which crate does
+what, and why. What an item does stands in its documentation. The public source
+of each rule of the protocols stands in [REFERENCES](REFERENCES.md).
 
-| Crate | Responsibility |
-| --- | --- |
-| dstar-gateway-core | Directional codecs, checked transmit values, lossless receive fields, client/server state machines, slow data and DPRS. Uses std, opens no socket and reads no clock. |
-| dstar-gateway | Tokio and synchronous client drivers, TCP authentication and optional HTTP directory retrieval. Owns network I/O and obtains time. |
-| dstar-gateway-server | Protocol endpoints, authorization, client pools, stream caches, recipient budgets and reflector task coordination. |
+## The three crates
 
-## Core state and wire boundaries
+| Crate | Does | Leaves to others |
+|---|---|---|
+| `dstar-gateway-core` | reads and writes packets, follows a link from both sides, reads and writes slow data, merges lists of reflectors | sockets, clock, tasks |
+| `dstar-gateway` | runs a link for a station: name lookup, login, UDP socket, clock, task | |
+| `dstar-gateway-server` | runs a reflector: UDP sockets, clock, who may link, limits, who hears whom | |
 
-`Session<P, S>` constrains client operations through sealed protocol and
-state markers. Consuming transitions return `Failed<S, E>` with the session
-and typed error. Driver input, timeout and in-place disconnect can change
-runtime state later; every send checks that runtime state.
+`dstar-gateway` and `dstar-gateway-server` do not know each other. Neither
+exports the types of the core again, so a program depends on the core as well.
 
-`SessionCore` accepts named `SessionConfig` and `ClientProtocol` values.
-DCS configuration contains a required target identity. Transmit indices use
-`FrameSequence`; routing prefixes reserve the eighth callsign byte for a
-module. `RepeaterIdentity` carries the local prefix and module in control
-packets. Receive arrays, header flags and sequence bytes retain unknown values.
+## A link from the side of a station
 
-`ServerSessionCore` checks per-peer transitions at runtime. It retains linked
-identity/module, admits an active stream and rejects unrelated stream endings.
-Client and server share the directional codecs rather than a server typestate
-facade.
+```text
+program  <-- commands, events -->  task  <-- datagrams -->  reflector
+         AsyncSession                Session<P, Connected>
+```
 
-Ready transmits and events are caller-drained queues. Equal transmit release
-times preserve FIFO. Public time-bearing mutations reject unrepresentable
-timer spans before changing state; timeout at the clock limit closes once.
-The core's unbounded queues require the embedding driver to keep draining.
+The task owns the session and the socket. `AsyncSession` reaches it through two
+queues. With the feature `blocking` there is no task: each call of
+`BlockingSession` moves the session on.
 
-## Client drivers and completion
+`Connector` does everything before that: lookup, login, and the handshake with
+one address after the other. `drive_connecting` is the handshake alone.
 
-`drive_connecting` owns the asynchronous handshake pump. One absolute
-deadline bounds sends, receives and timer work. Timers are processed before
-receive, including under continuous input. Cancellation drops the consumed
-session while the caller retains the socket.
+## A reflector
 
-`AsyncSession` retains the spawned task handle, command/event channels and
-a peer-activity watch receiver. A send reply follows core acceptance and
-flushing every ready datagram to the local socket. Each UDP send has a
-two-second local budget. Cancellation after enqueue can still transmit;
-local completion does not establish peer receipt.
+```text
+datagram --> ProtocolEndpoint --> ServerSessionCore of the station
+                   |                      |
+                   |<------ events -------+
+                   +--> stations on the module with the same protocol
+                   +--> endpoints of the other protocols --> their stations
+```
 
-Commands have 32 FIFO slots; events have 256. A full event queue still permits
-outbound commands and UDP sends. Input and protocol timers wait for event
-capacity, so callers must keep consuming events. Foreign source datagrams do
-not update peer activity.
+There is one endpoint for each protocol, with its own socket and task. It
+decides who may link, and which station a module carries. Stations with the same
+protocol get a voice datagram as it came. For the others, the endpoint of their
+protocol writes it anew.
 
-Normal terminal state exits the task. `join` drains pending events and
-returns the task result once; a cancelled wait retains the task for another
-call. `disconnect` waits for UNLINK acknowledgement or its protocol timeout,
-then joins completion. Dropping a handle closes its channels without awaiting
-graceful unlink.
+## Errors
 
-The `blocking` feature has a separate synchronous I/O pump and the same
-checked core. Its socket is configured for blocking mode; per-call receive
-waits total at most 100 ms, with separate two-second send timeouts.
-Polling returns queued events before reading. None means idle or closed;
-`is_closed` distinguishes them. Explicit TX, disconnect and `into_parts`
-cover the caller-driven resource lifecycle.
+| Error | Of |
+|---|---|
+| `DecodeError` | a datagram that is no packet |
+| `TypeError`, `TextFieldError` | a value or a text that does not fit |
+| `StateError` | an operation that the state of a session does not allow |
+| `AuthResponseError` | the answer of the login server |
+| `dstar_gateway::tokio_shell::ShellError` | a running session: refused operation, socket, task |
+| `ConnectError`, `LinkError`, `AuthError` | the way to a link |
+| `dstar_gateway_server::ReflectorError` | a reflector or one of its endpoints |
 
-## Authentication, directory and errors
+The core has no I/O error. An error of the other two holds the one that caused
+it.
 
-`AuthClient` owns one transient TCP stream. DNS and all sequential address
-attempts share the configured connect deadline; writing has an independent
-budget. Reading has a fixed total deadline, an idle deadline and a retained
-byte limit. Builder settings and Default/new share one documented policy.
-Cancellation closes the stream; resolver work already started by the OS may
-finish afterward.
+## Decisions
 
-Optional directory retrieval uses a configured client, total deadline and
-retained body limit, then checked UTF-8/host parsing. The selected plaintext
-HTTP endpoint provides no authenticated address provenance.
+### The core does no I/O and reads no clock
 
-Core errors retain protocol/state/type causes and include a tagged
-`std::io::Error` variant for I/O drivers; they contain no Tokio types.
-Shell errors retain core causes, task join failures, local send deadlines and
-terminal disconnect outcomes. A shared typed cause allows the failed command
-and task completion to report the same UDP failure. Authentication and directory
-errors retain their underlying I/O/parser/HTTP causes with explicit resource
-and deadline variants.
+A test passes in the bytes and the time and compares what comes out, without a
+network and without waiting. The tokio task, the blocking session and the
+reflector follow the same rules.
 
-## Diagnostics and validation
+The price: a program without `dstar-gateway` writes the loop itself, and has to
+empty the queues of the session, which have no limit.
 
-Decoders distinguish fatal framing errors from the recoverable conditions
-they diagnose. `DiagnosticSink` receives those implemented observations;
-raw receive bytes and checked text views remain available to callers.
-Recording a diagnostic does not itself reject a parsed packet. A caller can
-collect observations and reject the returned value according to its policy.
+Rejected: a session with a socket, because its tests would need a runtime and
+real time. Rejected: a trait for sockets, because time and cancellation would
+need traits as well, and the drivers that exist do without.
 
-Validation includes unit tests, independently specified golden bytes,
-encoder/decoder properties, compile-fail state checks, loopback I/O tests,
-doctests and mutation proofs of load-bearing guards. Ten standalone fuzz
-targets cover decode/parser boundaries; selected targets additionally assert
-round trips or scrambling invariants. Stable compilation and nightly fuzz
-execution are separate checks.
+### The state of a link is in the type and is checked as well
 
-Live-reflector tests require their feature and ignored-test selection. Voice
-TX additionally checks `DSTAR_TEST_TX_OK=1`. Protocol and loopback checks
-establish no radio hardware behavior.
+`Session<P, S>` has only the methods that its state allows: voice cannot be sent
+before the link stands, and `DPlus` cannot link before its login. The compiler
+finds these mistakes.
 
-The [book](book/) introduces client use, and the
-[ADRs](adr/) record architectural decisions. Full-tree checks follow the
-workspace [contributor workflow](../CONTRIBUTING.md).
+A datagram or a timeout can still end the link behind the type. So every method
+also checks the state and returns `StateError::WrongState`.
+
+The type parameters end where they rule out nothing. `SessionCore`, `Event`,
+`AsyncSession` and the whole server have the protocol as a value, so a program
+that reads its reflector from a file has one path for all protocols.
+
+Rejected: one type with an enum for the state, because every method would exist
+in every state. Rejected: a server session with its state in the type, because
+the next datagram decides that state, not the program.
+
+### One packet type for both directions
+
+A reflector returns polls unchanged, and in `DPlus` also link and unlink
+requests, so the bytes do not tell who sent them. `Packet` therefore covers
+both directions, and each session ignores what its side never receives.
+
+A test that encodes and decodes cannot find a mistake that both share. The
+packets in the tests are therefore written by hand.
+
+Rejected: a packet type for each direction, because the common packets would
+stand in both, and reading a recording would need two decoders.
+
+### Odd packets are read and reported
+
+Reflectors send flags and frame numbers that no document describes. The decoder
+returns such a packet with its bytes and reports what is odd to a
+`DiagnosticSink`. The caller decides whether it matters. A session ignores a
+datagram that is no packet; the link goes on.
+
+Rejected: a strict and a lenient decoder, because they would drift apart.
+Rejected: a Cargo feature, because it would decide for every user of the crate
+in the same build.

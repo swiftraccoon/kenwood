@@ -1,10 +1,12 @@
-//! `DPlus` TCP authentication client.
+//! The login that `REF` reflectors (`DPlus`) ask for.
 //!
-//! Retrieves the cached host list from `auth.dstargateway.org:20001`.
-//! The configured `DPlus` session attaches this list before its UDP LINK.
-//! Returns a
-//! [`dstar_gateway_core::codec::dplus::HostList`] of known REF
-//! reflectors cached by the auth server.
+//! A station logs in at `auth.dstargateway.org:20001` over TCP. The server
+//! answers with the list of the `REF` reflectors and their addresses.
+//!
+//! [`Connector`](crate::tokio_shell::Connector) logs in by itself. A program
+//! uses [`AuthClient`] for the list alone, or for a
+//! [`Session`](dstar_gateway_core::Session) of its own, which takes the list
+//! before it can ask for the link.
 
 pub use client::{AuthClient, AuthError, AuthPhase, DEFAULT_AUTH_ENDPOINT};
 

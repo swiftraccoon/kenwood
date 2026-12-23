@@ -1,58 +1,76 @@
-# dstar-gateway (tokio shell)
+# dstar-gateway
 
-Async wrapper over `dstar-gateway-core`. This layer is the clock source for the
-sans-io core, so `Instant::now()` is allowed here and nowhere below it.
+Sockets, clock and tasks around `dstar-gateway-core`, for the side of a station.
+How the three D-STAR crates share the work, and why, is in `ARCHITECTURE.md`.
 
-This crate owns the workspace's only mdBook (`book/`); `lint.sh` builds it with
-`mdbook build dstar-gateway/book`.
+## Shared by all programs: do not write it again
 
-## Shared entry points (do not hand-roll replacements)
+- `tokio_shell::Connector` links to a reflector of any protocol: name lookup,
+  login, one handshake after the other, session. A step or a limit that one
+  program needs goes into it.
+- `tokio_shell::drive_connecting` does one handshake, for code that opens its
+  socket itself.
+- `tokio_shell::fresh_stream_id` makes the number of a stream to send.
+- `AsyncSession` and `dstar_gateway_core::Event` are the same for every
+  protocol. A program matches on `Event` and defines no copy of it.
 
-- `tokio_shell::drive_connecting(session, socket, deadline)` pumps a `Session<P, Connecting>` to `Connected` with typed `ConnectError`. All reflector clients delegate here; per-protocol preludes such as DPlus auth stay caller-side.
-- `tokio_shell::fresh_stream_id()` is the clock-seeded TX stream-ID source and maps the reserved zero.
-- `tokio_shell::AnyAsyncSession` and `AnyEvent` are the protocol-erased session handle and event, and are lossless because the core `Event<P>` is phantom-generic. Consumers alias their session types onto these instead of hand-rolling three-armed enums.
-- TX order is `AsyncSession::spawn(connected, socket)`, then `send_header(hdr, sid)`, then repeated `send_voice(sid, seq, frame)`, then `send_eot(sid, seq)`, then `disconnect()` (which takes no timeout argument).
+## Sessions
 
-## Session-loop silent death
+- A session in `tokio_shell` gets the time from `tokio_shell::now`, which reads
+  tokio's clock, so that a test can pause it. `blocking_shell` calls
+  `Instant::now()`.
+- An error of `Session::handle_input` ends the session. A datagram that cannot
+  be read is not one: the core ignores it. Keep that decision in the core, and
+  do not catch errors in the loop.
+- These lines in the log tell what happened to a session:
 
-- `SessionLoop::run()` is instrumented: every exit path logs.
-- Client `handle_*_input` methods swallow decoder errors as `tracing::debug` diagnostics and **never** propagate them with `?`.
-- A `handle_input` error in the session loop kills the entire session, so the fix always belongs at the decode boundary, not in the loop.
-- Log greps: `mio::poll: deregistering` after a VoiceEnd means the session loop died; `session loop exited` shows clean versus error exit; `rejected datagram` is lenient decode dropping an unrecognized packet, which is normal for reflectors.
-- `AuthClient` gives DNS and all sequential address attempts one configured connect deadline. Each address has at most 3 s within that budget; this is not RFC 8305 Happy Eyeballs.
+| Line | Meaning |
+|---|---|
+| `session loop exited cleanly` | the link ended or the handle was dropped |
+| `session loop exited with error` | it failed; the line has the error, usually of the socket |
+| `ignored a datagram that is no packet of the protocol` (debug) | normal, reflectors send such packets |
 
-## Features and testing
+- `AuthClient` tries the addresses of the server one after the other. It does
+  not follow RFC 8305 (Happy Eyeballs).
 
-- `insecure-plaintext-xlx-directory` is a reqwest opt-in to the selected plaintext HTTP directory URL; responses have no authenticated provenance. `hardware-tests` and `examples-network` gate live-network code, and `blocking` adds the sync shell.
-- `tests/conformance.rs` is `#[ignore]`d and replays pcaps. The corpus under `tests/conformance/corpus/<proto>/` is deliberately not committed; drop local `.pcap` files there and run with `--ignored`.
-- Compile-fail expectations re-bless with `TRYBUILD=overwrite cargo test -p dstar-gateway --test trybuild_compile_fail`. Fuzz targets live in the core crate.
-- Examples `04` through `10` carry `required-features` (`examples-network`, plus `blocking` for the blocking CLI), which is why a plain `cargo build --examples` silently skips most of them.
+## Documents
 
-## Hardware tests
+- The first lines of each document say what it is for. A fact stands in one of
+  them and nowhere else.
+- `CHANGELOG.md` covers all three D-STAR crates. The workflow `changelog.yml`
+  refuses a pull request that changes their Rust files and not this one.
+- `REFERENCES.md` has a row for each citation of a public source in the three
+  crates. A new citation gets its row in the same change. Before you change a
+  revision there, compare every cited line with the new one.
+- `book/` is the only mdBook of the workspace, and `lint.sh` builds it. The page
+  `first-link.md` includes `examples/connect.rs`, and the doctests compile the
+  program of `own-program.md`.
 
-Triple-gated by the `hardware-tests` feature, `--ignored`, and env vars. Each
-`DSTAR_TEST_REFLECTOR_*` value is a host NAME and the test appends the port
-(`:20001` DPlus, `:30001` DExtra, `:30051` DCS). `DSTAR_TEST_REFLECTOR_CALLSIGN`
-is the routing callsign in the TX header, kept separate from the DNS hostname in
-`DSTAR_TEST_REFLECTOR_DPLUS`. The voice-burst TX test additionally requires
-`DSTAR_TEST_TX_OK=1`; without it the test returns early and keys nothing.
-
-```bash
-DSTAR_TEST_CALLSIGN=<CALL> \
-DSTAR_TEST_REFLECTOR_DPLUS=REF030 \
-DSTAR_TEST_REFLECTOR_DEXTRA=XLX307 \
-DSTAR_TEST_REFLECTOR_DCS=DCS001 \
-DSTAR_TEST_REFLECTOR_CALLSIGN=REF030 \
-cargo test -p dstar-gateway --features hardware-tests --test hardware -- --test-threads=1 --ignored
-```
-
-## Reference clones
-
-`REFERENCES.md` cites `g4klx/ircDDBGateway` and `LX3JL/xlxd` by file and line
-against pinned commits. Clone them into the gitignored reference directory so
-those citations resolve locally:
+To read the cited lines, clone the sources into the git-ignored directory `ref/`
+and check out the revisions that `REFERENCES.md` names:
 
 ```bash
 git clone https://github.com/g4klx/ircDDBGateway ref/ircDDBGateway
 git clone https://github.com/LX3JL/xlxd ref/xlxd
 ```
+
+## Tests
+
+- Ordinary tests use fake reflectors on the loopback interface
+  (`tests/common`).
+- `tests/hardware.rs` links to real reflectors, and one test sends voice that
+  others hear. It needs the feature `hardware-tests`, `--ignored` and, to send,
+  `DSTAR_TEST_TX_OK=1`. Remove none of these conditions. The file lists its
+  variables.
+- `tests/conformance.rs` reads captured traffic, which is not committed; see
+  `tests/conformance/corpus/README.md`.
+- `tests/compile_fail/` holds programs that must not compile. After a change of
+  an error message or of the API, write their `.stderr` files anew:
+
+```bash
+TRYBUILD=overwrite cargo test -p dstar-gateway --test trybuild_compile_fail
+```
+
+- The fuzz targets are in `dstar-gateway-core/fuzz`.
+- `examples/common` reads the arguments that describe a link. An example that
+  sends to others does so only with an argument that says it.

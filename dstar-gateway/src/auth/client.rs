@@ -1,17 +1,15 @@
-//! Bounded `DPlus` TCP authentication and host-list retrieval.
-//!
-//! The 56-byte request follows
-//! `ircDDBGateway/Common/DPlusAuthenticator.cpp:111-143`.
+//! The client of the login server.
 
+use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
-use dstar_gateway_core::codec::dplus::{HostList, parse_auth_response};
-use dstar_gateway_core::error::IoOperation;
+use dstar_gateway_core::NullSink;
+use dstar_gateway_core::codec::dplus::{AuthResponseError, parse_auth_response};
+use dstar_gateway_core::hosts::HostDirectory;
 use dstar_gateway_core::types::Callsign;
-use dstar_gateway_core::validator::NullSink;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -19,7 +17,7 @@ use tokio::net::TcpStream;
 #[path = "client_tests.rs"]
 mod tests;
 
-/// Default authentication host and port used by ircDDBGateway.
+/// Name and port of the login server.
 pub const DEFAULT_AUTH_ENDPOINT: &str = "auth.dstargateway.org:20001";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -27,11 +25,26 @@ const ADDRESS_TIMEOUT: Duration = Duration::from_secs(3);
 const RESPONSE_LIMIT: NonZeroUsize = NonZeroUsize::new(2 * 1024 * 1024).unwrap();
 const AUTH_PACKET_LEN: usize = 56;
 
-/// `DPlus` authentication with bounded DNS/connect, write and response phases.
+/// Logs stations in at the `DPlus` login server.
 ///
-/// Defaults are ten seconds for DNS plus all TCP attempts, ten seconds for
-/// writing, five seconds total response time, five seconds between reads,
-/// and a two-MiB response limit. These are local resource policies.
+/// | Step | Limit by default |
+/// |---|---|
+/// | Name lookup and connection | 10 s in all, 3 s for each address |
+/// | Sending the login | 10 s |
+/// | The whole answer | 5 s and 2 MiB |
+/// | The wait for the next part of it | 5 s |
+///
+/// With a limit of zero the step fails at once.
+///
+/// ```no_run
+/// use dstar_gateway::auth::AuthClient;
+///
+/// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// let reflectors = AuthClient::new().authenticate("N0CALL".parse()?).await?;
+/// println!("{} reflectors", reflectors.len());
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AuthClient {
     endpoint: Option<SocketAddr>,
@@ -48,7 +61,7 @@ impl Default for AuthClient {
 }
 
 impl AuthClient {
-    /// Construct the default bounded client described by [`AuthClient`].
+    /// Creates a client with the default limits.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -60,84 +73,64 @@ impl AuthClient {
         }
     }
 
-    /// Set an IP endpoint, bypassing hostname resolution.
+    /// Sets the address of another login server.
     #[must_use]
     pub const fn with_endpoint(mut self, endpoint: SocketAddr) -> Self {
         self.endpoint = Some(endpoint);
         self
     }
 
-    /// Set the total DNS/connect budget and the independent write budget.
-    ///
-    /// Each resolved address receives at most three seconds within the shared
-    /// connect deadline. Zero expires immediately; an unrepresentable deadline
-    /// returns [`AuthError::DeadlineOverflow`] before starting authentication.
+    /// Sets the limit for the name lookup and the connection together, and the
+    /// same limit again for sending the login.
     #[must_use]
     pub const fn with_connect_timeout(mut self, duration: Duration) -> Self {
         self.connect_timeout = duration;
         self
     }
 
-    /// Set the total response budget, measured from the end of request writing.
-    ///
-    /// Partial responses never renew this deadline. Zero expires immediately.
+    /// Sets the limit for the whole answer, however much of it has arrived.
     #[must_use]
     pub const fn with_read_timeout(mut self, duration: Duration) -> Self {
         self.read_timeout = duration;
         self
     }
 
-    /// Set the maximum idle interval between response reads.
-    ///
-    /// The total response deadline still applies while data keeps arriving.
+    /// Sets the limit for the wait for the next part of the answer.
     #[must_use]
     pub const fn with_idle_timeout(mut self, duration: Duration) -> Self {
         self.idle_timeout = duration;
         self
     }
 
-    /// Set the maximum retained response bytes before parsing.
+    /// Sets the longest answer in bytes.
     #[must_use]
     pub const fn with_response_limit(mut self, limit: NonZeroUsize) -> Self {
         self.response_limit = limit;
         self
     }
 
-    /// Current IP endpoint override, or None for the default DNS endpoint.
+    /// The address from [`Self::with_endpoint`]. `None` stands for
+    /// [`DEFAULT_AUTH_ENDPOINT`].
     #[must_use]
     pub const fn endpoint(&self) -> Option<SocketAddr> {
         self.endpoint
     }
 
-    /// Authenticate over one transient TCP connection and return its host list.
+    /// Logs the station in and returns the reflectors that the server lists.
     ///
-    /// Responses accumulate until EOF, within both total/idle deadlines and
-    /// the configured byte limit. Parsing uses the core's diagnostic-skipping
-    /// host-list policy.
+    /// Entries of the answer that describe no usable `REF` reflector are left
+    /// out, see [`parse_auth_response`].
     ///
     /// # Errors
     ///
-    /// Returns [`AuthError::DeadlineOverflow`] for unrepresentable configured
-    /// spans before I/O, [`AuthError::Timeout`] for a phase deadline,
-    /// [`AuthError::ResponseTooLarge`] before retaining excess response bytes,
-    /// or a typed I/O/parser error.
+    /// [`AuthError`] names the step that failed. With
+    /// [`AuthError::DeadlineOverflow`] nothing was sent.
     ///
     /// # Cancellation
     ///
-    /// Dropping this future closes its TCP stream. A partly written request
-    /// may already have reached the server. An OS DNS lookup already started
-    /// by Tokio may finish after the future is dropped.
-    ///
-    /// ```no_run
-    /// use dstar_gateway::auth::AuthClient;
-    /// use dstar_gateway_core::Callsign;
-    /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    /// let hosts = AuthClient::new()
-    ///     .authenticate(Callsign::try_from_str("W1AW")?).await?;
-    /// println!("{} known hosts", hosts.len());
-    /// # Ok(()) }
-    /// ```
-    pub async fn authenticate(&self, callsign: Callsign) -> Result<HostList, AuthError> {
+    /// Dropping the future closes the connection. The server may have the login
+    /// by then. A name lookup that has begun goes on in the background.
+    pub async fn authenticate(&self, callsign: Callsign) -> Result<HostDirectory, AuthError> {
         for (duration, phase) in [
             (self.connect_timeout, AuthPhase::Connect),
             (self.read_timeout, AuthPhase::Read),
@@ -154,13 +147,13 @@ impl AuthClient {
         .await?
         .map_err(|source| AuthError::Io {
             source,
-            operation: IoOperation::TcpAuthWrite,
+            phase: AuthPhase::Write,
         })?;
         let response = self.read_response(&mut stream).await?;
         parse_auth_response(&response, &mut NullSink).map_err(Into::into)
     }
 
-    /// Resolve and sequentially attempt addresses inside the caller's deadline.
+    /// Connects to the first address of the server that answers.
     async fn connect(&self) -> Result<TcpStream, AuthError> {
         let host = self.endpoint.map_or_else(
             || DEFAULT_AUTH_ENDPOINT.to_owned(),
@@ -170,7 +163,7 @@ impl AuthClient {
             .await
             .map_err(|source| AuthError::Io {
                 source,
-                operation: IoOperation::TcpAuthConnect,
+                phase: AuthPhase::Connect,
             })?;
         let mut last_error = std::io::Error::new(
             std::io::ErrorKind::AddrNotAvailable,
@@ -190,11 +183,11 @@ impl AuthClient {
         }
         Err(AuthError::Io {
             source: last_error,
-            operation: IoOperation::TcpAuthConnect,
+            phase: AuthPhase::Connect,
         })
     }
 
-    /// Retain at most the configured byte limit until EOF or a fixed deadline.
+    /// Reads until the server closes the connection.
     async fn read_response(&self, stream: &mut TcpStream) -> Result<Vec<u8>, AuthError> {
         if self.read_timeout.is_zero() {
             return Err(AuthError::Timeout {
@@ -217,7 +210,7 @@ impl AuthClient {
             })??
             .map_err(|source| AuthError::Io {
                 source,
-                operation: IoOperation::TcpAuthRead,
+                phase: AuthPhase::Read,
             })?;
             if count == 0 {
                 return Ok(response);
@@ -234,7 +227,7 @@ impl AuthClient {
     }
 }
 
-/// Convert a configured span into a representable absolute Tokio deadline.
+/// The end of a time that begins now.
 fn deadline(duration: Duration, phase: AuthPhase) -> Result<tokio::time::Instant, AuthError> {
     Instant::now()
         .checked_add(duration)
@@ -242,7 +235,7 @@ fn deadline(duration: Duration, phase: AuthPhase) -> Result<tokio::time::Instant
         .ok_or(AuthError::DeadlineOverflow { duration, phase })
 }
 
-/// Bound every await in a phase by the same absolute deadline.
+/// Waits for a step, but no longer than `duration`.
 async fn within<F: Future>(
     duration: Duration,
     phase: AuthPhase,
@@ -262,7 +255,9 @@ async fn within<F: Future>(
         })
 }
 
-/// Build the reference 56-byte request; unused bytes remain spaces.
+/// The login of a station, as
+/// `ircDDBGateway/Common/DPlusAuthenticator.cpp:111-143` builds it. Spaces fill
+/// the rest.
 fn build_auth_packet(callsign: Callsign) -> [u8; AUTH_PACKET_LEN] {
     let mut packet = [b' '; AUTH_PACKET_LEN];
     for (start, bytes) in [
@@ -279,55 +274,65 @@ fn build_auth_packet(callsign: Callsign) -> [u8; AUTH_PACKET_LEN] {
     packet
 }
 
-/// Authentication phase, resource or parser failure.
+/// Why a login failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AuthError {
-    /// An underlying socket/resolver operation failed.
-    #[error("DPlus auth I/O error during {operation:?}: {source}")]
+    /// The name lookup or the connection failed.
+    #[error("{phase} failed: {source}")]
     Io {
-        /// Original operating-system error.
+        /// Error of the operating system.
         source: std::io::Error,
-        /// Failed resolver/socket operation.
-        operation: IoOperation,
+        /// The step.
+        phase: AuthPhase,
     },
-    /// A total phase or idle deadline elapsed.
-    #[error("DPlus auth timed out after {elapsed:?} during {phase:?}")]
+    /// A step took longer than its limit.
+    #[error("{phase} timed out after {elapsed:?}")]
     Timeout {
-        /// Configured deadline span.
+        /// The limit.
         elapsed: Duration,
-        /// Phase whose deadline expired.
+        /// The step.
         phase: AuthPhase,
     },
-    /// A configured span exceeds the platform's Instant range.
-    #[error("DPlus auth deadline {duration:?} cannot be represented during {phase:?}")]
+    /// The clock cannot represent the end of a limit.
+    #[error("a limit of {duration:?} for {phase} is too long")]
     DeadlineOverflow {
-        /// Unrepresentable configured span.
+        /// The limit.
         duration: Duration,
-        /// Phase using that span.
+        /// The step.
         phase: AuthPhase,
     },
-    /// Incoming data exceeded the configured retained-byte limit.
-    #[error("DPlus auth response exceeds {limit} bytes (at least {observed_at_least} received)")]
+    /// The answer is longer than the limit.
+    #[error("the login server sent {observed_at_least} bytes or more; maximum is {limit}")]
     ResponseTooLarge {
-        /// Maximum bytes retained.
+        /// The limit in bytes.
         limit: NonZeroUsize,
-        /// Minimum observed size at rejection.
+        /// How many bytes had arrived.
         observed_at_least: usize,
     },
-    /// The bounded response has a fatal host-list framing error.
+    /// The answer is no list of reflectors.
     #[error(transparent)]
-    Parse(#[from] dstar_gateway_core::codec::dplus::DPlusError),
+    Parse(#[from] AuthResponseError),
 }
 
-/// Deadline phase used by [`AuthError`].
+/// A step of the login.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AuthPhase {
-    /// DNS resolution and all TCP connection attempts.
+    /// The name lookup and the connection.
     Connect,
-    /// Writing the fixed 56-byte request.
+    /// Sending the login.
     Write,
-    /// Reading the host-list response through EOF.
+    /// Reading the answer, until the server closes the connection.
     Read,
+}
+
+impl fmt::Display for AuthPhase {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Connect => "connecting to the login server",
+            Self::Write => "sending the login",
+            Self::Read => "reading the answer of the login server",
+        })
+    }
 }

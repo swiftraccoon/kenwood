@@ -1,40 +1,18 @@
-//! Replay captured reflector traffic through the parsers.
+//! Reads captured traffic of real reflectors.
 //!
-//! Catches regressions in parser strictness. The real pcap corpus
-//! lives in an external git submodule (see
-//! `tests/conformance/corpus/README.md`). The corpus is not
-//! committed, so the replay tests are `#[ignore]`d: check out the
-//! corpus and run them explicitly with `--ignored`.
-//!
-//! # Packet framing
-//!
-//! Each file in the corpus is a libpcap-format `.pcap` capture. The
-//! replay walks every packet, strips the link-layer / IP / UDP
-//! headers, and hands the UDP payload to the matching protocol's
-//! lenient decoders. A capture holds packets in both directions, so
-//! each payload is tried against both decoders. Individual rejects
-//! are expected (reflectors emit unrecognized packet lengths as a
-//! matter of course), but every capture file must contain at least
-//! one payload the protocol accepts, and nothing may panic. Accept
-//! and reject counts are printed per file for manual inspection.
-//!
-//! Supported link layers:
-//!
-//! - Ethernet II (EN10MB): IPv4 payload starts at offset 14
-//! - BSD loopback (NULL): IPv4 payload starts at offset 4
-//! - Raw IPv4: payload starts at offset 0
-//!
-//! IPv6 is not supported (reflector captures are IPv4 in practice).
+//! The captures are not part of the repository;
+//! `tests/conformance/corpus/README.md` tells where to put your own.
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::path::Path;
 
-use dstar_gateway_core::codec::{dcs, dextra, dplus};
-use dstar_gateway_core::validator::VecSink;
+use dstar_gateway_core::ProtocolKind;
+use dstar_gateway_core::codec::Packet;
 use pcap_parser::traits::PcapReaderIterator;
 use pcap_parser::{LegacyPcapReader, PcapBlockOwned, PcapError};
 
+use aprs as _;
 use dstar_gateway as _;
 #[cfg(feature = "insecure-plaintext-xlx-directory")]
 use reqwest as _;
@@ -44,20 +22,13 @@ use tracing as _;
 use tracing_subscriber as _;
 use trybuild as _;
 
-/// Maximum pcap block we'll buffer at once. `65_536` is enough for
-/// any single Ethernet frame (max 1500 bytes of payload), with
-/// headroom.
+/// Room for one record of a capture.
 const PCAP_BUFFER_BYTES: usize = 65_536;
 
-/// Walk every `.pcap` file under `dir` and hand each captured UDP
-/// payload to `decoder`, which reports whether the payload was
-/// accepted by at least one direction's decoder. Asserts that every
-/// pcap file contains at least one accepted payload: a file where
-/// both decoders reject everything means parser strictness regressed
-/// (or the capture is mislabeled). Missing directories are skipped
-/// with a note so an `--ignored` run without the corpus reports what
-/// it skipped instead of failing.
-fn replay_dir(dir: &Path, mut decoder: impl FnMut(&[u8], &mut VecSink) -> bool) {
+/// Reads the UDP datagrams of every `.pcap` file in `dir` as packets of
+/// `protocol`. Fails for a file without a single packet, and skips a missing
+/// directory.
+fn replay_dir(dir: &Path, protocol: ProtocolKind) {
     if !dir.exists() {
         eprintln!(
             "conformance corpus not present at {}; skipping",
@@ -78,11 +49,11 @@ fn replay_dir(dir: &Path, mut decoder: impl FnMut(&[u8], &mut VecSink) -> bool) 
         if path.extension() != Some(OsStr::new("pcap")) {
             continue;
         }
-        let mut sink = VecSink::default();
+        let mut sink = Vec::new();
         let mut accepted: usize = 0;
         let mut rejected: usize = 0;
         let count = replay_pcap_file(&path, |bytes| {
-            if decoder(bytes, &mut sink) {
+            if Packet::decode(protocol, bytes, &mut sink).is_ok() {
                 accepted = accepted.saturating_add(1);
             } else {
                 rejected = rejected.saturating_add(1);
@@ -98,18 +69,17 @@ fn replay_dir(dir: &Path, mut decoder: impl FnMut(&[u8], &mut VecSink) -> bool) 
         );
         assert!(
             accepted > 0,
-            "no UDP payload in {} decoded in either direction ({count} payloads, \
-             {rejected} rejected); parser strictness regressed or the capture is \
-             mislabeled",
+            "none of the {count} datagrams in {} is a {protocol} packet: the codec \
+             refuses too much, or the capture is of another protocol",
             path.display()
         );
     }
 }
 
-/// Open `path` as a legacy libpcap file and invoke `decoder` once per
-/// UDP payload. Returns the number of UDP payloads successfully
-/// extracted. Errors open/read the file, non-UDP packets, and packets
-/// that don't parse as IPv4 are silently skipped.
+/// Passes the UDP datagrams of a capture to `decoder` and returns their number.
+///
+/// Whatever is not UDP over IPv4 is left out. A file that cannot be read is
+/// named on stderr.
 fn replay_pcap_file<F>(path: &Path, mut decoder: F) -> usize
 where
     F: FnMut(&[u8]),
@@ -155,14 +125,10 @@ where
     count
 }
 
-/// Strip Ethernet / BSD-loopback / raw link layers + IPv4 + UDP to
-/// return a borrowed slice of just the UDP payload. Returns `None` for
-/// any frame that isn't IPv4/UDP or is too short to parse.
+/// The UDP datagram in a frame of Ethernet, BSD loopback or raw IPv4. `None` if
+/// the frame has no UDP over IPv4 or is too short.
 fn strip_to_udp_payload(frame: &[u8]) -> Option<&[u8]> {
-    // Heuristically detect where IPv4 starts by peeking at the version
-    // nibble at the three most common offsets. The version nibble of
-    // an IPv4 header is always 0x4, so we look for the first offset
-    // that has `bytes[offset] >> 4 == 4`.
+    // The first four bits of an IPv4 header are the version, 4.
     let ip_offset = if frame.get(14).is_some_and(|b| b >> 4 == 4) {
         14 // Ethernet II + IPv4
     } else if frame.get(4).is_some_and(|b| b >> 4 == 4) {
@@ -175,76 +141,45 @@ fn strip_to_udp_payload(frame: &[u8]) -> Option<&[u8]> {
 
     let ip_header = frame.get(ip_offset..)?;
 
-    // IP version must be 4 (we already checked, but re-verify for
-    // clarity).
     if ip_header.first().map(|b| b >> 4) != Some(4) {
         return None;
     }
 
-    // IP protocol must be UDP (17).
+    // The protocol, 17 for UDP.
     if ip_header.get(9) != Some(&17) {
         return None;
     }
 
-    // IP header length is in 32-bit words in the low nibble of byte 0.
-    // Multiply by 4 to get bytes. Minimum legal header is 20 bytes (5
-    // words); shorter than that is malformed.
+    // The length of the IP header in words of four bytes.
     let ihl_words = ip_header.first()? & 0x0F;
     let ip_header_len = (ihl_words as usize).checked_mul(4)?;
     if ip_header_len < 20 {
         return None;
     }
 
-    // UDP header is always 8 bytes. Skip it to reach the payload.
+    // The UDP header has eight bytes.
     let udp_header_offset = ip_offset.checked_add(ip_header_len)?;
     let udp_payload_offset = udp_header_offset.checked_add(8)?;
     frame.get(udp_payload_offset..)
 }
 
 #[test]
-#[ignore = "requires the pcap corpus under tests/conformance/corpus/dplus (not committed); see tests/conformance/corpus/README.md"]
-fn replay_dplus_corpus() {
-    replay_dir(
-        Path::new("tests/conformance/corpus/dplus"),
-        |bytes, sink| {
-            // A captured pcap may contain packets in either direction,
-            // so try both decoders. A payload counts as accepted when
-            // either direction parses it; rejects surface in the
-            // per-file counts asserted by `replay_dir`.
-            dplus::decode_server_to_client(bytes, sink).is_ok()
-                || dplus::decode_client_to_server(bytes, sink).is_ok()
-        },
-    );
-}
-
-#[test]
-#[ignore = "requires the pcap corpus under tests/conformance/corpus/dextra (not committed); see tests/conformance/corpus/README.md"]
-fn replay_dextra_corpus() {
-    replay_dir(
-        Path::new("tests/conformance/corpus/dextra"),
-        |bytes, sink| {
-            dextra::decode_server_to_client(bytes, sink).is_ok()
-                || dextra::decode_client_to_server(bytes, sink).is_ok()
-        },
-    );
-}
-
-#[test]
-#[ignore = "requires the pcap corpus under tests/conformance/corpus/dcs (not committed); see tests/conformance/corpus/README.md"]
-fn replay_dcs_corpus() {
-    replay_dir(Path::new("tests/conformance/corpus/dcs"), |bytes, sink| {
-        dcs::decode_server_to_client(bytes, sink).is_ok()
-            || dcs::decode_client_to_server(bytes, sink).is_ok()
-    });
+#[ignore = "requires the pcap corpus (not committed); see tests/conformance/corpus/README.md"]
+fn replay_corpus() {
+    for (protocol, directory) in [
+        (ProtocolKind::DPlus, "tests/conformance/corpus/dplus"),
+        (ProtocolKind::DExtra, "tests/conformance/corpus/dextra"),
+        (ProtocolKind::Dcs, "tests/conformance/corpus/dcs"),
+    ] {
+        replay_dir(Path::new(directory), protocol);
+    }
 }
 
 #[cfg(test)]
 mod strip_tests {
     use super::strip_to_udp_payload;
 
-    /// Build a minimal Ethernet + IPv4 + UDP frame with `payload` as
-    /// the UDP body. Used to verify the stripper correctly unwraps
-    /// each layer.
+    /// The datagram `payload` in UDP, IPv4 and Ethernet.
     fn ethernet_ipv4_udp(payload: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let mut frame = Vec::new();
         // Ethernet II: 14 bytes (dst MAC, src MAC, ethertype).
@@ -275,7 +210,7 @@ mod strip_tests {
         Ok(frame)
     }
 
-    /// BSD loopback frame: 4-byte AF indicator + IPv4 + UDP + payload.
+    /// The datagram `payload` in UDP, IPv4 and the four bytes of BSD loopback.
     fn bsd_loopback_ipv4_udp(payload: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let mut frame = vec![0x02, 0x00, 0x00, 0x00]; // AF_INET
         frame.push(0x45); // version + ihl
@@ -325,7 +260,7 @@ mod strip_tests {
     #[test]
     fn non_udp_ipv4_returns_none() -> Result<(), Box<dyn std::error::Error>> {
         let mut frame = ethernet_ipv4_udp(b"x")?;
-        // Flip the protocol byte from 17 (UDP) to 6 (TCP).
+        // The protocol: TCP instead of UDP.
         if let Some(b) = frame.get_mut(14 + 9) {
             *b = 6;
         }

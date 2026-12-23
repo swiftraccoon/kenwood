@@ -1,4 +1,4 @@
-//! Loopback authentication resource and deadline regressions.
+//! The login client with servers on this computer.
 
 use super::*;
 use tokio::net::TcpListener;
@@ -19,6 +19,51 @@ fn defaults_share_nonzero_phase_budgets_and_reference_packet() {
     assert_eq!(packet.get(28..33), Some(b"W7IB2".as_slice()));
     assert_eq!(packet.get(40..47), Some(b"DHS0257".as_slice()));
     assert!(packet.get(20..28).is_some_and(|bytes| bytes == [b' '; 8]));
+}
+
+#[test]
+fn an_error_names_the_step_that_failed() {
+    let refused = || std::io::Error::other("refused");
+    let limit = RESPONSE_LIMIT;
+    for (error, expected) in [
+        (
+            AuthError::Io {
+                source: refused(),
+                phase: AuthPhase::Connect,
+            },
+            "connecting to the login server failed: refused",
+        ),
+        (
+            AuthError::Io {
+                source: refused(),
+                phase: AuthPhase::Write,
+            },
+            "sending the login failed: refused",
+        ),
+        (
+            AuthError::Timeout {
+                elapsed: Duration::from_secs(5),
+                phase: AuthPhase::Read,
+            },
+            "reading the answer of the login server timed out after 5s",
+        ),
+        (
+            AuthError::DeadlineOverflow {
+                duration: Duration::from_secs(5),
+                phase: AuthPhase::Connect,
+            },
+            "a limit of 5s for connecting to the login server is too long",
+        ),
+        (
+            AuthError::ResponseTooLarge {
+                limit,
+                observed_at_least: 2_097_153,
+            },
+            "the login server sent 2097153 bytes or more; maximum is 2097152",
+        ),
+    ] {
+        assert_eq!(error.to_string(), expected, "{error:?}");
+    }
 }
 
 #[tokio::test]

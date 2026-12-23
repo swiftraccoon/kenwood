@@ -1,66 +1,60 @@
-//! Drive a sans-io client session's connect handshake over a real socket.
-//!
-//! Every reflector client repeats the same pump: drain `poll_transmit` to
-//! the UDP socket, await an inbound datagram (or a short timer tick so the
-//! core can fire keepalives and retransmits), feed `handle_input`, and
-//! promote the typestate as soon as the state machine reports `Connected`.
-//! [`drive_connecting`] owns that loop with typed failures; callers keep
-//! only their protocol-specific preludes (`DPlus` authentication, session
-//! configuration).
+//! The handshake with a reflector.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use dstar_gateway_core::session::Driver as _;
 use dstar_gateway_core::session::client::{
-    ClientStateKind, Connected, Connecting, Protocol, Session,
+    ClientStateKind, Connected, Connecting, Protocol, Session, StateError,
 };
 use tokio::net::UdpSocket;
 
-/// Why a reflector connect handshake did not reach `Connected`.
+use super::now;
+
+/// Why a handshake did not end with a link.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConnectError {
-    /// The state machine closed the link: the reflector rejected it.
+    /// The reflector refused the link. If the limit is longer than
+    /// [`ProtocolKind::inactivity_timeout`], a reflector that does not answer
+    /// has the same result.
+    ///
+    /// [`ProtocolKind::inactivity_timeout`]: dstar_gateway_core::ProtocolKind::inactivity_timeout
     #[error("the reflector rejected the connection")]
     Rejected,
 
-    /// No acknowledgement arrived within the caller's deadline.
-    #[error("timed out after {0:?} waiting for reflector acknowledgement")]
+    /// The reflector did not answer within this time.
+    #[error("the reflector did not answer within {0:?}")]
     TimedOut(Duration),
 
-    /// The requested total deadline exceeds the platform's Instant range.
-    #[error("handshake deadline {0:?} cannot be represented")]
+    /// The clock cannot represent the end of this time.
+    #[error("a limit of {0:?} for the handshake is too long")]
     DeadlineOverflow(Duration),
 
-    /// Socket I/O failed during the handshake.
-    #[error("handshake I/O failed")]
+    /// The UDP socket failed.
+    #[error("UDP failed during the handshake: {0}")]
     Io(#[from] std::io::Error),
 
-    /// An inbound datagram could not be decoded.
-    #[error("handshake decode failed: {0}")]
-    Protocol(#[source] dstar_gateway_core::error::Error),
-
-    /// The state machine reported `Connected` but promotion failed.
-    #[error("promotion to Connected failed: {0}")]
-    Promote(#[source] dstar_gateway_core::error::Error),
+    /// The session refused a step.
+    #[error("handshake failed: {0}")]
+    State(#[from] StateError),
 }
 
-/// Drive a `Connecting` session to `Connected` over `socket`.
+/// Sends the request of a session and waits until the reflector accepts it.
 ///
-/// `deadline` bounds the whole handshake. On success the promoted session
-/// is ready for [`AsyncSession::spawn`](crate::tokio_shell::AsyncSession).
+/// `deadline` is the limit for the whole handshake. The session repeats a
+/// request without an answer after 1 s, then after 2 s and 4 s, and so on. Pass
+/// the result to [`AsyncSession::spawn`](super::AsyncSession::spawn), which has
+/// an example.
 ///
 /// # Errors
 ///
-/// [`ConnectError::Rejected`] when the state machine closes,
-/// [`ConnectError::TimedOut`] at the total deadline,
-/// [`ConnectError::DeadlineOverflow`] before I/O for an unrepresentable span,
-/// and typed I/O, protocol or promotion failures otherwise.
+/// [`ConnectError`]. With [`ConnectError::DeadlineOverflow`] nothing was sent.
 ///
 /// # Cancellation
 ///
-/// The function owns the session; cancellation drops it. Datagrams already
-/// sent may have reached the peer, and the caller retains the socket.
+/// Dropping the future drops the session and sends no unlink packet. A
+/// reflector that has accepted the link then waits for keepalives until its own
+/// timeout.
 pub async fn drive_connecting<P: Protocol>(
     mut session: Session<P, Connecting>,
     socket: &UdpSocket,
@@ -72,8 +66,7 @@ pub async fn drive_connecting<P: Protocol>(
     let mut buf = [0_u8; 2048];
 
     loop {
-        let now = Instant::now();
-        session.handle_timeout(now);
+        session.handle_timeout(now());
         match session.state_kind() {
             ClientStateKind::Connected => break,
             ClientStateKind::Closed => return Err(ConnectError::Rejected),
@@ -84,9 +77,8 @@ pub async fn drive_connecting<P: Protocol>(
             return Err(ConnectError::TimedOut(deadline));
         }
 
-        // Drain any outbound packets the core wants on the wire.
-        while let Some(tx) = session.poll_transmit(Instant::now()) {
-            let _sent = tokio::time::timeout_at(cutoff, socket.send_to(tx.payload, tx.dst))
+        while let Some(tx) = session.poll_transmit() {
+            let _sent = tokio::time::timeout_at(cutoff, socket.send_to(&tx.payload, tx.dst))
                 .await
                 .map_err(|_| ConnectError::TimedOut(deadline))??;
         }
@@ -99,16 +91,12 @@ pub async fn drive_connecting<P: Protocol>(
                 let Some(bytes) = buf.get(..n) else {
                     continue;
                 };
-                session
-                    .handle_input(Instant::now(), src, bytes)
-                    .map_err(ConnectError::Protocol)?;
+                session.handle_input(now(), src, bytes)?;
             }
             Ok(Err(error)) => return Err(ConnectError::Io(error)),
             Err(_elapsed) => {}
         }
     }
 
-    session
-        .promote()
-        .map_err(|failed| ConnectError::Promote(failed.error))
+    session.promote().map_err(|failed| failed.error.into())
 }

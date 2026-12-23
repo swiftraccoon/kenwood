@@ -1,47 +1,53 @@
-//! Synchronous client driving with bounded idle reads and explicit shutdown.
+//! A session on the thread of the caller.
 
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
-use dstar_gateway_core::error::{Error as CoreError, IoOperation};
 use dstar_gateway_core::session::Driver;
 use dstar_gateway_core::session::client::{
     ClientStateKind, Connected, DisconnectReason, Event, Protocol, Session,
 };
 use dstar_gateway_core::{DstarHeader, FrameSequence, StreamId, VoiceFrame};
 
-use crate::tokio_shell::ShellError;
+use super::{BUFFER_BYTES, receive};
+use crate::tokio_shell::{ShellError, disconnect_result};
 
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
 
 const IDLE_WAIT: Duration = Duration::from_millis(100);
-const MIN_WAIT: Duration = Duration::from_millis(1);
 const SEND_WAIT: Duration = Duration::from_secs(2);
 const DISCONNECT_WAIT: Duration = Duration::from_secs(5);
 
-/// A connected client and exclusively owned synchronous UDP socket.
-///
-/// Calls drive I/O on the calling thread. Existing events are returned before
-/// waiting; otherwise receive waits total at most 100 ms, subject to OS
-/// scheduling and timeout resolution. Socket send calls have a two-second
-/// timeout. Use [`Self::is_closed`] to distinguish closure from an idle None.
+/// A link to a reflector that works while one of its methods runs.
 ///
 /// ```no_run
-/// # use std::net::UdpSocket;
-/// # use dstar_gateway::blocking_shell::BlockingSession;
-/// # use dstar_gateway_core::{Connected, DExtra, Event, Session};
-/// # fn run(session: Session<DExtra, Connected>, socket: UdpSocket)
-/// # -> Result<(), Box<dyn std::error::Error>> {
-/// let mut client = BlockingSession::new(session, socket)?;
-/// while !client.is_closed() {
-///     if let Some(event) = client.run_until_event()? {
+/// use std::net::UdpSocket;
+/// use std::time::{Duration, Instant};
+///
+/// use dstar_gateway::blocking_shell::{BlockingSession, drive_connecting};
+/// use dstar_gateway_core::{Configured, DExtra, Module, Session};
+///
+/// # fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// let socket = UdpSocket::bind("0.0.0.0:0")?;
+/// let connecting = Session::<DExtra, Configured>::builder()
+///     .callsign("N0CALL".parse()?)
+///     .local_module(Module::B)
+///     .reflector_module(Module::A)
+///     .peer("192.0.2.1:30001".parse()?)
+///     .build()
+///     .connect(Instant::now())?;
+/// let connected = drive_connecting(connecting, &socket, Duration::from_secs(5))?;
+///
+/// let mut session = BlockingSession::new(connected, socket)?;
+/// while !session.is_closed() {
+///     if let Some(event) = session.run_until_event()? {
 ///         println!("{event:?}");
 ///     }
 /// }
-/// let (_session, _socket) = client.into_parts();
-/// # Ok(()) }
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Debug)]
 pub struct BlockingSession<P> {
@@ -51,18 +57,19 @@ pub struct BlockingSession<P> {
 }
 
 impl<P: Protocol> BlockingSession<P> {
-    /// Take ownership of an already connected session and its bound socket.
+    /// Takes a session that is linked, and its socket.
     ///
-    /// Sets blocking mode and the local write timeout.
+    /// Sets the socket to blocking mode and its write timeout to two seconds.
     ///
     /// # Errors
     ///
-    /// Returns a typed socket error if either setting fails.
+    /// [`ShellError::Receive`] or [`ShellError::Send`] if the socket refuses
+    /// that.
     pub fn new(session: Session<P, Connected>, socket: UdpSocket) -> Result<Self, ShellError> {
-        socket.set_nonblocking(false).map_err(receive_error)?;
+        socket.set_nonblocking(false).map_err(ShellError::Receive)?;
         socket
             .set_write_timeout(Some(SEND_WAIT))
-            .map_err(send_error)?;
+            .map_err(ShellError::Send)?;
         Ok(Self {
             session,
             socket,
@@ -70,94 +77,103 @@ impl<P: Protocol> BlockingSession<P> {
         })
     }
 
-    /// Whether the runtime state has reached its terminal closed state.
+    /// Whether the link is over.
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.session.state_kind() == ClientStateKind::Closed
     }
 
-    /// Return both owned resources, preserving the current runtime state.
+    /// Why the link ended. `None` until [`Self::run_until_event`] or
+    /// [`Self::disconnect`] has seen its end.
+    #[must_use]
+    pub const fn disconnect_reason(&self) -> Option<DisconnectReason> {
+        self.disconnect_reason
+    }
+
+    /// Returns the session and the socket.
     ///
-    /// Call [`Self::disconnect`] first when a graceful unlink is required.
+    /// Nothing is sent. A link that stands goes on with whoever uses them next;
+    /// [`Self::disconnect`] ends it.
     #[must_use]
     pub fn into_parts(self) -> (Session<P, Connected>, UdpSocket) {
         (self.session, self.socket)
     }
 
-    /// Send a header; success means its ready datagrams reached the local socket.
+    /// Starts a voice stream.
+    ///
+    /// The number tells the stream from the one before;
+    /// [`fresh_stream_id`](crate::tokio_shell::fresh_stream_id) makes one. A
+    /// stream that was running is over. `Ok` means that the UDP socket took the
+    /// packet: reflectors do not confirm voice.
     ///
     /// # Errors
     ///
-    /// Returns the typed core state/codec or UDP/timeout configuration error.
+    /// [`ShellError::State`] if the link has ended, and [`ShellError::Send`].
     pub fn send_header(
         &mut self,
         header: &DstarHeader,
         stream: StreamId,
     ) -> Result<(), ShellError> {
-        self.session.send_header(Instant::now(), header, stream)?;
+        self.session.send_header(header, stream)?;
         self.flush_transmit()
     }
 
-    /// Send one checked frame index and voice frame.
+    /// Sends a frame of the stream, which is due every 20 ms.
+    ///
+    /// [`Self::run_until_event`] can wait five times as long, so a program that
+    /// receives while it sends voice uses [`tokio_shell`](crate::tokio_shell).
     ///
     /// # Errors
     ///
-    /// Returns the typed core state/codec or UDP error. Partial prior sends may
-    /// already have reached the peer.
+    /// Those of [`Self::send_header`], and [`ShellError::State`] also if the
+    /// stream has no header or has ended.
     pub fn send_voice(
         &mut self,
         stream: StreamId,
         sequence: FrameSequence,
         frame: &VoiceFrame,
     ) -> Result<(), ShellError> {
-        self.session
-            .send_voice(Instant::now(), stream, sequence, frame)?;
+        self.session.send_voice(stream, sequence, frame)?;
         self.flush_transmit()
     }
 
-    /// Send an EOT for the outbound stream, with the termination bit encoded.
+    /// Ends the stream. `sequence` is the number that its next frame would have
+    /// had.
     ///
     /// # Errors
     ///
-    /// Returns the typed core state/codec or UDP error.
+    /// Those of [`Self::send_voice`].
     pub fn send_eot(
         &mut self,
         stream: StreamId,
         sequence: FrameSequence,
     ) -> Result<(), ShellError> {
-        self.session.send_eot(Instant::now(), stream, sequence)?;
+        self.session.send_eot(stream, sequence)?;
         self.flush_transmit()
     }
 
-    /// Drive until one event is available, closure, or a 100-ms idle window.
+    /// Waits up to 100 ms for the next event.
     ///
-    /// None means no event is currently available; inspect [`Self::is_closed`]
-    /// and continue polling while linked. Due timers run before receive,
-    /// including under continuous foreign or malformed traffic.
+    /// `None` means that none came, or that the link is over, which
+    /// [`Self::is_closed`] tells. The call sends the keepalives that are due and
+    /// sets the read timeout of the socket.
     ///
     /// # Errors
     ///
-    /// Returns typed core or socket errors. The socket's read/write timeouts are
-    /// adjusted by this driver and remain on the socket returned by `into_parts`.
-    pub fn run_until_event(&mut self) -> Result<Option<Event<P>>, ShellError> {
+    /// [`ShellError::Receive`] and [`ShellError::Send`] if the socket fails.
+    pub fn run_until_event(&mut self) -> Result<Option<Event>, ShellError> {
         let cutoff = Instant::now()
             .checked_add(IDLE_WAIT)
             .ok_or(ShellError::DisconnectStalled)?;
-        let mut buffer = [0_u8; 2048];
+        let mut buffer = [0; BUFFER_BYTES];
         loop {
-            if let Some(event) = self.session.poll_event() {
-                if let Event::Disconnected { reason } = &event {
-                    self.disconnect_reason = Some(*reason);
-                }
+            if let Some(event) = self.next_event() {
                 return Ok(Some(event));
             }
             let now = Instant::now();
             self.session.handle_timeout(now);
             self.flush_transmit()?;
-            if let Some(event) = self.session.poll_event() {
-                if let Event::Disconnected { reason } = &event {
-                    self.disconnect_reason = Some(*reason);
-                }
+            if let Some(event) = self.next_event() {
                 return Ok(Some(event));
             }
             if self.is_closed() || now >= cutoff {
@@ -167,38 +183,39 @@ impl<P: Protocol> BlockingSession<P> {
                 .session
                 .poll_timeout()
                 .map_or(cutoff, |wake| wake.min(cutoff));
-            let wait = wake.saturating_duration_since(now).max(MIN_WAIT);
-            self.socket
-                .set_read_timeout(Some(wait))
-                .map_err(receive_error)?;
-            match self.socket.recv_from(&mut buffer) {
-                Ok((length, source)) => {
-                    self.session.handle_input(
-                        Instant::now(),
-                        source,
-                        buffer.get(..length).unwrap_or(&[]),
-                    )?;
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) => {}
-                Err(error) => return Err(receive_error(error)),
+            let received = receive(&self.socket, &mut buffer, wake).map_err(ShellError::Receive)?;
+            if let Some((datagram, source)) = received {
+                self.session
+                    .handle_input(Instant::now(), source, datagram)?;
             }
         }
     }
 
-    /// Unlink, drive terminal events and return the acknowledgement outcome.
+    /// The next event. Keeps the reason when it is the end of the link.
+    fn next_event(&mut self) -> Option<Event> {
+        let event = self.session.poll_event()?;
+        if let Event::Disconnected { reason } = event {
+            self.disconnect_reason = Some(reason);
+        }
+        Some(event)
+    }
+
+    /// Ends the link.
     ///
-    /// The core permits two seconds for the peer, inside a five-second local
-    /// driving deadline. Queued receive events are consumed during shutdown.
+    /// Asks the reflector to end it, drops the queued events and waits until
+    /// the session is over: the reflector has two seconds to confirm. Many
+    /// `DExtra` reflectors never do, so a missing answer is no error;
+    /// [`Self::disconnect_reason`] tells the two cases apart.
     ///
     /// # Errors
     ///
-    /// Returns typed I/O/core failures, `DisconnectStalled` for the local deadline,
-    /// `DisconnectUnacknowledged` for protocol timeout, or
-    /// `DisconnectedBeforeUnlink` for another terminal cause.
+    /// - [`ShellError::DisconnectedBeforeUnlink`] if the link had ended for
+    ///   another reason.
+    /// - [`ShellError::State`] if the link ended and nobody has read that event
+    ///   yet. [`Self::run_until_event`] has the reason.
+    /// - [`ShellError::DisconnectStalled`] if the session is not over after
+    ///   five seconds.
+    /// - [`ShellError::Receive`] and [`ShellError::Send`] if the socket fails.
     pub fn disconnect(&mut self) -> Result<(), ShellError> {
         if let Some(reason) = self.disconnect_reason {
             return disconnect_result(reason);
@@ -221,36 +238,12 @@ impl<P: Protocol> BlockingSession<P> {
     }
 
     fn flush_transmit(&mut self) -> Result<(), ShellError> {
-        while let Some(transmit) = self.session.poll_transmit(Instant::now()) {
+        while let Some(transmit) = self.session.poll_transmit() {
             let _sent = self
                 .socket
-                .send_to(transmit.payload, transmit.dst)
-                .map_err(send_error)?;
+                .send_to(&transmit.payload, transmit.dst)
+                .map_err(ShellError::Send)?;
         }
         Ok(())
-    }
-}
-
-fn receive_error(source: std::io::Error) -> ShellError {
-    CoreError::Io {
-        source,
-        operation: IoOperation::UdpRecv,
-    }
-    .into()
-}
-
-fn send_error(source: std::io::Error) -> ShellError {
-    CoreError::Io {
-        source,
-        operation: IoOperation::UdpSend,
-    }
-    .into()
-}
-
-const fn disconnect_result(reason: DisconnectReason) -> Result<(), ShellError> {
-    match reason {
-        DisconnectReason::UnlinkAcked => Ok(()),
-        DisconnectReason::DisconnectTimeout => Err(ShellError::DisconnectUnacknowledged),
-        reason => Err(ShellError::DisconnectedBeforeUnlink { reason }),
     }
 }

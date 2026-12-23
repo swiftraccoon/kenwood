@@ -1,326 +1,103 @@
-//! Loopback `FakeReflector` harness for the tokio-shell integration tests.
-//!
-//! Lives under `tests/common/`. Binds a loopback UDP socket and
-//! spawns a tokio task that speaks just enough of `DExtra`, `DPlus`,
-//! or `DCS` to drive a full connect / voice / disconnect cycle
-//! against a `dstar_gateway_core::Session<P, _>`.
-//!
-//! The loopback helper records every
-//! datagram in a single `Vec<Vec<u8>>` so tests can assert on the
-//! exact wire shape produced by the new tokio shell's `SessionLoop`.
-//!
-//! The helper is single-session: it latches onto the first client
-//! that speaks to it and doesn't try to multiplex.
+//! A reflector on this computer that answers one station and records all that
+//! it receives.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use dstar_gateway_core::types::ProtocolKind;
 use tokio::net::UdpSocket;
-use tokio::sync::Mutex;
 
-/// Loopback fake reflector used by the tokio-shell integration tests.
+/// Answers link requests, polls and unlinks with packets written by hand, so
+/// that no encoder of the workspace checks itself.
 #[derive(Debug)]
 pub(crate) struct FakeReflector {
     socket: Arc<UdpSocket>,
-    received: Arc<Mutex<Vec<Vec<u8>>>>,
-    peer: Arc<Mutex<Option<SocketAddr>>>,
+    record: Arc<Mutex<Record>>,
+}
+
+#[derive(Debug, Default)]
+struct Record {
+    station: Option<SocketAddr>,
+    datagrams: Vec<Vec<u8>>,
 }
 
 impl FakeReflector {
-    /// Spawn a fake `DExtra` reflector.
-    ///
-    /// Responds to 11-byte LINK packets with a 14-byte ACK (echoing
-    /// the sender callsign and module) and echoes 9-byte poll packets.
-    /// Voice packets (56-byte header, 27-byte data/EOT) are recorded
-    /// but not forwarded.
-    pub(crate) async fn spawn_dextra() -> Result<Self, std::io::Error> {
-        let (socket, received, peer) = Self::new_state().await?;
-        let sock_clone = Arc::clone(&socket);
-        let received_clone = Arc::clone(&received);
-        let peer_clone = Arc::clone(&peer);
-        drop(tokio::spawn(async move {
-            let mut buf = [0u8; 2048];
-            loop {
-                let Ok((n, src)) = sock_clone.recv_from(&mut buf).await else {
-                    return;
-                };
-                let slice = buf.get(..n).unwrap_or(&[]);
-                received_clone.lock().await.push(slice.to_vec());
-                *peer_clone.lock().await = Some(src);
+    /// Accept every link of `protocol`.
+    pub(crate) async fn spawn(protocol: ProtocolKind) -> std::io::Result<Self> {
+        Self::spawn_with(protocol, *b"OKRW").await
+    }
 
-                match n {
-                    // LINK (11 bytes): reply with a 14-byte ACK.
-                    // `write_connect_reply` in the core codec writes:
-                    //   [0..7]  first 7 chars of callsign
-                    //   [7]     memset pad slot (space)
-                    //   [8]     client/repeater module (8th char)
-                    //   [9]     reflector module
-                    //   [10..13] b"ACK"
-                    //   [13]    0x00 NUL terminator
-                    // The 11-byte LINK request shares the layout of
-                    // bytes [0..10] with the ACK, so we can echo the
-                    // first 10 bytes of the request and append the
-                    // "ACK" tag at [10..13] followed by NUL at [13].
-                    11 => {
-                        if buf.get(9) == Some(&b' ') {
-                            continue;
-                        }
-                        let mut ack = [0u8; 14];
-                        if let Some(prefix) = buf.get(..10)
-                            && let Some(dst) = ack.get_mut(..10)
-                        {
-                            dst.copy_from_slice(prefix);
-                        }
-                        if let Some(dst) = ack.get_mut(10..13) {
-                            dst.copy_from_slice(b"ACK");
-                        }
-                        if let Some(nul) = ack.get_mut(13) {
-                            *nul = 0x00;
-                        }
-                        drop(sock_clone.send_to(&ack, src).await);
-                    }
-                    // 9-byte poll: echo back.
-                    9 => {
-                        if let Some(slice) = buf.get(..9) {
-                            drop(sock_clone.send_to(slice, src).await);
-                        }
-                    }
-                    _ => {}
+    /// Refuse every `DPlus` link.
+    pub(crate) async fn spawn_refusing() -> std::io::Result<Self> {
+        Self::spawn_with(ProtocolKind::DPlus, *b"BUSY").await
+    }
+
+    async fn spawn_with(protocol: ProtocolKind, login: [u8; 4]) -> std::io::Result<Self> {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+        let record = Arc::new(Mutex::new(Record::default()));
+        let (receiver, log) = (Arc::clone(&socket), Arc::clone(&record));
+        drop(tokio::spawn(async move {
+            let mut buffer = [0; 2048];
+            while let Ok((length, station)) = receiver.recv_from(&mut buffer).await {
+                let datagram = buffer.get(..length).unwrap_or_default();
+                {
+                    let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
+                    log.station = Some(station);
+                    log.datagrams.push(datagram.to_vec());
+                }
+                if let Some(answer) = answer(protocol, login, datagram) {
+                    drop(receiver.send_to(&answer, station).await);
                 }
             }
         }));
-
-        Ok(Self {
-            socket,
-            received,
-            peer,
-        })
+        Ok(Self { socket, record })
     }
 
-    /// Spawn a fake `DPlus` reflector that accepts the 2-step login.
-    ///
-    /// - 5-byte `[0x05, 0x00, 0x18, 0x00, 0x01]` LINK1 → echoed as
-    ///   `LINK1_ACK` (same bytes).
-    /// - 28-byte LINK2 → 8-byte `OKRW` reply.
-    /// - 3-byte poll `[0x03, 0x60, 0x00]` → echoed.
-    /// - 5-byte `[..., 0x00]` UNLINK → echoed as `UNLINK_ACK`.
-    pub(crate) async fn spawn_dplus_accepting() -> Result<Self, std::io::Error> {
-        Self::spawn_dplus(DPlusMode::Accept).await
-    }
-
-    /// Spawn a fake `DPlus` reflector that rejects the step-2 login
-    /// with `BUSY` instead of `OKRW`.
-    pub(crate) async fn spawn_dplus_rejecting() -> Result<Self, std::io::Error> {
-        Self::spawn_dplus(DPlusMode::RejectWithBusy).await
-    }
-
-    async fn spawn_dplus(mode: DPlusMode) -> Result<Self, std::io::Error> {
-        let (socket, received, peer) = Self::new_state().await?;
-        let sock_clone = Arc::clone(&socket);
-        let received_clone = Arc::clone(&received);
-        let peer_clone = Arc::clone(&peer);
-        drop(tokio::spawn(async move {
-            let mut buf = [0u8; 2048];
-            loop {
-                let Ok((n, src)) = sock_clone.recv_from(&mut buf).await else {
-                    return;
-                };
-                let slice = buf.get(..n).unwrap_or(&[]);
-                received_clone.lock().await.push(slice.to_vec());
-                *peer_clone.lock().await = Some(src);
-
-                match n {
-                    5 => {
-                        let ctrl = buf.get(4).copied().unwrap_or(0);
-                        if ctrl == 0x01 {
-                            // LINK1 → echo LINK1 back.
-                            drop(
-                                sock_clone
-                                    .send_to(&[0x05, 0x00, 0x18, 0x00, 0x01], src)
-                                    .await,
-                            );
-                        } else if ctrl == 0x00 {
-                            // UNLINK → echo UNLINK back as UNLINK_ACK.
-                            drop(
-                                sock_clone
-                                    .send_to(&[0x05, 0x00, 0x18, 0x00, 0x00], src)
-                                    .await,
-                            );
-                        }
-                    }
-                    28 => {
-                        // LINK2 login: reply OKRW or BUSY.
-                        let reply: [u8; 8] = match mode {
-                            DPlusMode::Accept => [0x08, 0xC0, 0x04, 0x00, b'O', b'K', b'R', b'W'],
-                            DPlusMode::RejectWithBusy => {
-                                [0x08, 0xC0, 0x04, 0x00, b'B', b'U', b'S', b'Y']
-                            }
-                        };
-                        drop(sock_clone.send_to(&reply, src).await);
-                    }
-                    3 => {
-                        // Poll → echo.
-                        if let Some(slice) = buf.get(..3) {
-                            drop(sock_clone.send_to(slice, src).await);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }));
-
-        Ok(Self {
-            socket,
-            received,
-            peer,
-        })
-    }
-
-    /// Spawn a fake DCS reflector.
-    ///
-    /// - 519-byte LINK → 14-byte ACK (echoing the sender's callsign
-    ///   prefix and module).
-    /// - 17-byte poll → echoed.
-    /// - 19-byte UNLINK → also answered with a 14-byte ACK-shaped
-    ///   reply so the core's disconnect timer short-circuits rather
-    ///   than waiting for the 2 s timeout.
-    /// - 100-byte voice frames are recorded but not forwarded.
-    pub(crate) async fn spawn_dcs() -> Result<Self, std::io::Error> {
-        let (socket, received, peer) = Self::new_state().await?;
-        let sock_clone = Arc::clone(&socket);
-        let received_clone = Arc::clone(&received);
-        let peer_clone = Arc::clone(&peer);
-        drop(tokio::spawn(async move {
-            let mut buf = [0u8; 2048];
-            loop {
-                let Ok((n, src)) = sock_clone.recv_from(&mut buf).await else {
-                    return;
-                };
-                let slice = buf.get(..n).unwrap_or(&[]);
-                received_clone.lock().await.push(slice.to_vec());
-                *peer_clone.lock().await = Some(src);
-
-                match n {
-                    // 519-byte LINK → 14-byte ACK.
-                    // Echo the LINK prefix [0..10] (callsign + modules
-                    // + reserved 0x00) and append b"ACK\0" at
-                    // [10..14]. Matches `write_connect_reply` in the
-                    // core codec: tag at [10..13], NUL at [13].
-                    519 => {
-                        let mut reply = [0u8; 14];
-                        if let Some(prefix) = buf.get(..10)
-                            && let Some(dst) = reply.get_mut(..10)
-                        {
-                            dst.copy_from_slice(prefix);
-                        }
-                        if let Some(dst) = reply.get_mut(10..13) {
-                            dst.copy_from_slice(b"ACK");
-                        }
-                        if let Some(nul) = reply.get_mut(13) {
-                            *nul = 0x00;
-                        }
-                        drop(sock_clone.send_to(&reply, src).await);
-                    }
-                    // 17-byte poll → echo (symmetric keepalive).
-                    17 => {
-                        if let Some(slice) = buf.get(..17) {
-                            drop(sock_clone.send_to(slice, src).await);
-                        }
-                    }
-                    // DCS UNLINK receives a NAK with a space target module.
-                    19 => {
-                        let mut reply = [0u8; 14];
-                        if let Some(prefix) = buf.get(..10)
-                            && let Some(dst) = reply.get_mut(..10)
-                        {
-                            dst.copy_from_slice(prefix);
-                        }
-                        if let Some(dst) = reply.get_mut(10..13) {
-                            dst.copy_from_slice(b"NAK");
-                        }
-                        if let Some(nul) = reply.get_mut(13) {
-                            *nul = 0x00;
-                        }
-                        drop(sock_clone.send_to(&reply, src).await);
-                    }
-                    _ => {}
-                }
-            }
-        }));
-
-        Ok(Self {
-            socket,
-            received,
-            peer,
-        })
-    }
-
-    /// The loopback address the fake reflector is bound to.
-    ///
-    /// # Errors
-    ///
-    /// Returns the underlying I/O error if the socket address cannot be
-    /// retrieved.
-    pub(crate) fn local_addr(&self) -> Result<SocketAddr, std::io::Error> {
+    /// Address of the reflector.
+    pub(crate) fn address(&self) -> std::io::Result<SocketAddr> {
         self.socket.local_addr()
     }
 
-    /// Snapshot of every datagram received so far.
-    pub(crate) async fn received_packets(&self) -> Vec<Vec<u8>> {
-        self.received.lock().await.clone()
+    /// Address of the station that sent the last datagram.
+    pub(crate) fn station(&self) -> Option<SocketAddr> {
+        self.record
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .station
     }
 
-    /// Convenience wrapper: total number of received datagrams.
-    pub(crate) async fn received_count(&self) -> usize {
-        self.received.lock().await.len()
+    /// Every datagram so far, in the order of arrival.
+    pub(crate) fn received(&self) -> Vec<Vec<u8>> {
+        self.record
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .datagrams
+            .clone()
     }
 
-    /// Inject bytes from the fake server to the client.
-    ///
-    /// Requires that the client has already sent at least one packet
-    /// so the server knows its ephemeral source address. Returns an
-    /// error if no client address has been learned yet.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`std::io::Error`] with kind [`std::io::ErrorKind::NotConnected`]
-    /// if no client address has been observed yet, or any error from
-    /// the underlying `send_to` call.
-    pub(crate) async fn send_to_peer(&self, bytes: &[u8]) -> std::io::Result<()> {
-        let peer = {
-            let guard = self.peer.lock().await;
-            *guard
-        };
-        match peer {
-            Some(addr) => {
-                let _ = self.socket.send_to(bytes, addr).await?;
-                Ok(())
-            }
-            None => Err(std::io::Error::new(
-                std::io::ErrorKind::NotConnected,
-                "no client address observed yet",
-            )),
-        }
-    }
-
-    async fn new_state() -> Result<
-        (
-            Arc<UdpSocket>,
-            Arc<Mutex<Vec<Vec<u8>>>>,
-            Arc<Mutex<Option<SocketAddr>>>,
-        ),
-        std::io::Error,
-    > {
-        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let peer = Arc::new(Mutex::new(None));
-        Ok((socket, received, peer))
+    /// Send a datagram to the station.
+    pub(crate) async fn send(&self, datagram: &[u8]) -> std::io::Result<()> {
+        let station = self.station().ok_or(std::io::ErrorKind::NotConnected)?;
+        let _length = self.socket.send_to(datagram, station).await?;
+        Ok(())
     }
 }
 
-/// Behaviour of the fake `DPlus` reflector on the step-2 LINK2 reply.
-#[derive(Debug, Clone, Copy)]
-enum DPlusMode {
-    Accept,
-    RejectWithBusy,
+/// What a reflector of `protocol` answers. `login` is the word for a `DPlus`
+/// login.
+fn answer(protocol: ProtocolKind, login: [u8; 4], datagram: &[u8]) -> Option<Vec<u8>> {
+    // DExtra and DCS repeat the station and the modules of a request.
+    let reply = |word: &[u8; 4]| Some([datagram.get(..10)?, word].concat());
+    match (protocol, datagram.len()) {
+        // A DExtra unlink names no module, and nobody confirms it.
+        (ProtocolKind::DExtra, 11) if datagram.get(9) == Some(&b' ') => None,
+        (ProtocolKind::DExtra, 11) | (ProtocolKind::Dcs, 519) => reply(b"ACK\0"),
+        (ProtocolKind::Dcs, 19) => reply(b"NAK\0"),
+        (ProtocolKind::DPlus, 28) => Some([*b"\x08\xC0\x04\0", login].concat()),
+        // Polls, and the first login packet and the unlink of DPlus.
+        (ProtocolKind::DPlus, 3 | 5) | (ProtocolKind::DExtra, 9) | (ProtocolKind::Dcs, 17) => {
+            Some(datagram.to_vec())
+        }
+        _ => None,
+    }
 }

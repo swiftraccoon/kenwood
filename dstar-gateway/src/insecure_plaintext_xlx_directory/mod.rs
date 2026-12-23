@@ -1,11 +1,9 @@
-//! Explicitly insecure plaintext-HTTP fetcher for the XLX directory.
+//! Fetches the list of reflectors from the XLX registry, over plain HTTP.
 //!
-//! The selected URL is
-//! `http://xlxapi.rlx.lu/api.php?do=GetReflectorHostname`.
-//! Fetches through this module have no transport confidentiality,
-//! authenticity, or integrity: an intermediary can observe or replace the
-//! response. Enabling the feature and calling the fetch method are both
-//! deliberate opt-ins; shipped workspace applications do neither.
+//! The address is `http://xlxapi.rlx.lu/api.php?do=GetReflectorHostname`.
+//! Anybody on the way can read the list and change it, so an entry can lead to
+//! any host. No program of the workspace fetches it, and the feature
+//! `insecure-plaintext-xlx-directory` has to be enabled.
 
 pub use fetcher::{InsecurePlaintextXlxDirectoryFetchError, InsecurePlaintextXlxDirectoryFetcher};
 

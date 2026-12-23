@@ -1,0 +1,186 @@
+//! An [`AsyncSession`](dstar_gateway::tokio_shell::AsyncSession) works the same
+//! way for every protocol, against fake reflectors.
+
+// Dependencies that this test does not use.
+#[cfg(feature = "insecure-plaintext-xlx-directory")]
+use reqwest as _;
+
+use aprs as _;
+use pcap_parser as _;
+use thiserror as _;
+use tracing as _;
+use tracing_subscriber as _;
+use trybuild as _;
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use common::fake_reflector::FakeReflector;
+use common::{failing_login, target};
+use dstar_gateway::tokio_shell::{AsyncSession, Connector};
+use dstar_gateway_core::codec::{Packet, StreamEncoder};
+use dstar_gateway_core::session::client::{Event, VoiceEndReason};
+use dstar_gateway_core::session::server::{ServerEvent, ServerSessionCore};
+use dstar_gateway_core::types::{Callsign, FrameSequence, Module, ProtocolKind, StreamId, Suffix};
+use dstar_gateway_core::{DstarHeader, HeaderFlags, NullSink, VoiceFrame};
+use tokio::net::UdpSocket;
+use tokio::time::timeout;
+
+mod common;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const STREAM: StreamId = StreamId::new(0x1234).unwrap();
+const VOICE: VoiceFrame = VoiceFrame {
+    ambe: [0x11; 9],
+    slow_data: [0x22; 3],
+};
+/// Header without spare flags, which every protocol carries unchanged.
+const HEADER: DstarHeader = DstarHeader {
+    flags: HeaderFlags::NONE,
+    rpt2: Callsign::from_wire_bytes(*b"REF030 C"),
+    rpt1: Callsign::from_wire_bytes(*b"W1AW   B"),
+    ur_call: Callsign::from_wire_bytes(*b"CQCQCQ  "),
+    my_call: Callsign::from_wire_bytes(*b"W1AW    "),
+    my_suffix: Suffix::from_wire_bytes(*b"TEST"),
+};
+
+/// Link to a new fake reflector of `protocol`.
+async fn link(
+    protocol: ProtocolKind,
+) -> Result<(FakeReflector, AsyncSession), Box<dyn std::error::Error>> {
+    let reflector = FakeReflector::spawn(protocol).await?;
+    let target = target(protocol, reflector.address()?)?;
+    let link = Connector::new()
+        .with_auth_client(failing_login())
+        .connect(&target)
+        .await?;
+    Ok((reflector, link.session))
+}
+
+/// Next event of the session, within a second.
+async fn next(session: &mut AsyncSession) -> Result<Event, Box<dyn std::error::Error>> {
+    timeout(Duration::from_secs(1), session.next_event())
+        .await?
+        .ok_or_else(|| "the session ended".into())
+}
+
+#[tokio::test]
+async fn a_reflector_understands_link_stream_and_unlink() -> TestResult {
+    let station = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40_000);
+    for protocol in ProtocolKind::ALL {
+        let (reflector, mut session) = link(protocol).await?;
+        session.send_header(HEADER, STREAM).await?;
+        let mut sequence = FrameSequence::ZERO;
+        for _ in 0..5 {
+            session.send_voice(STREAM, sequence, VOICE).await?;
+            sequence = sequence.next();
+        }
+        session.send_eot(STREAM, sequence).await?;
+        // A DExtra reflector does not confirm the end.
+        session.disconnect().await?;
+
+        let mut server = ServerSessionCore::new(protocol, station, Module::C);
+        for datagram in reflector.received() {
+            let packet = Packet::decode(protocol, &datagram, &mut NullSink)?;
+            server.handle_packet(Instant::now(), packet);
+        }
+        let events: Vec<ServerEvent> = std::iter::from_fn(|| server.pop_event()).collect();
+
+        let mut expected = vec![
+            ServerEvent::ClientLinked {
+                peer: station,
+                callsign: HEADER.my_call,
+                module: Module::C,
+            },
+            ServerEvent::ClientStreamStarted {
+                peer: station,
+                stream_id: STREAM,
+                header: HEADER,
+            },
+        ];
+        expected.extend((0..5).map(|seq| ServerEvent::ClientStreamFrame {
+            peer: station,
+            stream_id: STREAM,
+            seq,
+            frame: VOICE,
+        }));
+        expected.push(ServerEvent::ClientStreamEnded {
+            peer: station,
+            stream_id: STREAM,
+            seq: 5 | 0x40,
+        });
+        expected.push(ServerEvent::ClientUnlinked { peer: station });
+        assert_eq!(events, expected, "{protocol}");
+    }
+    Ok(())
+}
+
+/// Packets of a reflector for a stream with one frame.
+fn stream_packets(protocol: ProtocolKind) -> Vec<Vec<u8>> {
+    let stream = StreamEncoder {
+        protocol,
+        stream_id: STREAM,
+        header: HEADER,
+    };
+    let first = FrameSequence::ZERO;
+    let mut packets = Vec::from_iter(stream.encode_header());
+    packets.push(stream.encode_frame(first, &VOICE));
+    packets.push(stream.encode_end(first.next()));
+    packets
+}
+
+#[tokio::test]
+async fn a_received_stream_gives_the_same_events_for_every_protocol() -> TestResult {
+    for protocol in ProtocolKind::ALL {
+        let (reflector, mut session) = link(protocol).await?;
+        for packet in stream_packets(protocol) {
+            reflector.send(&packet).await?;
+        }
+        let expected = [
+            Event::Connected {
+                peer: reflector.address()?,
+            },
+            Event::VoiceStart {
+                stream_id: STREAM,
+                header: HEADER,
+                diagnostics: Vec::new(),
+            },
+            Event::VoiceFrame {
+                stream_id: STREAM,
+                seq: 0,
+                frame: VOICE,
+            },
+            Event::VoiceEnd {
+                stream_id: STREAM,
+                reason: VoiceEndReason::Eot,
+            },
+        ];
+        for event in expected {
+            assert_eq!(next(&mut session).await?, event, "{protocol}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_reflector_counts_as_activity() -> TestResult {
+    let (reflector, session) = link(ProtocolKind::DExtra).await?;
+    let mut activity = session.activity();
+    let before = *activity.borrow_and_update();
+
+    let stranger = UdpSocket::bind("127.0.0.1:0").await?;
+    let station = reflector.station().ok_or("no station")?;
+    let _length = stranger.send_to(b"XRF030  \0", station).await?;
+    assert!(
+        timeout(Duration::from_millis(250), activity.changed())
+            .await
+            .is_err(),
+        "a datagram of a stranger is no activity"
+    );
+
+    reflector.send(b"XRF030  \0").await?;
+    timeout(Duration::from_secs(2), activity.changed()).await??;
+    assert!(*activity.borrow() > before, "a poll of the reflector is");
+    Ok(())
+}

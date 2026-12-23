@@ -1,16 +1,15 @@
-# Conformance corpus
+# Captured traffic of reflectors
 
-This directory holds pcap captures of reflector traffic for the
-conformance replay tests in `dstar-gateway/tests/conformance.rs`. The
-captures are not committed; drop local `.pcap` files here and run the
-tests with `--ignored`. On an empty corpus the tests no-op and stay
-green.
+Put `.pcap` captures here to read them with the codecs of the workspace, each
+into the directory of its protocol: `dplus/`, `dextra/` or `dcs/`. Then run:
 
-The corpus is expected to have one subdirectory per protocol
-(`dplus/`, `dextra/`, `dcs/`) containing captured traffic as
-`.pcap` files. `tests/conformance.rs` uses `pcap-parser` to strip
-the Ethernet/IPv4/UDP headers and feeds the UDP payloads through
-each protocol's `decode_server_to_client` and
-`decode_client_to_server` entry points. Unknown or malformed
-packets are expected (reflectors emit plenty) and surface as
-diagnostics on a `VecSink`.
+```bash
+cargo test -p dstar-gateway --test conformance -- --ignored --nocapture
+```
+
+The test prints for each file how many datagrams are packets of the protocol,
+and fails if none is. Others are normal: reflectors send many that nobody has
+described. A directory that is missing is skipped.
+
+Captures contain callsigns and addresses of other people. Git ignores these
+directories.

@@ -1,141 +1,137 @@
 # dstar-gateway
 
-Tokio and synchronous drivers for the sans-io
-[`dstar-gateway-core`](https://github.com/swiftraccoon/kenwood/tree/main/dstar-gateway-core)
-client. The client supports `DPlus`, `DExtra` and DCS reflector sessions,
-TCP authentication and an optional untrusted HTTP directory client.
-[`dstar-gateway-server`](https://github.com/swiftraccoon/kenwood/tree/main/dstar-gateway-server)
-provides the separate multi-client reflector.
+Links a program to a D-STAR reflector: it logs in, receives and sends voice, and
+ends the link. It speaks `DPlus`, `DExtra` and `DCS`, with tokio or without.
 
-These unpublished APIs may change. Wire comparisons use the pinned public
-sources in
-[REFERENCES](https://github.com/swiftraccoon/kenwood/blob/main/dstar-gateway/REFERENCES.md);
-model crates specify radio firmware/interface behavior separately.
+To use a reflector without writing a program, take
+[`sextant`](https://github.com/swiftraccoon/kenwood/tree/main/sextant), which
+listens and talks in a window,
+[`thd75-listen`](https://github.com/swiftraccoon/kenwood/tree/main/thd75-listen),
+which plays a reflector on the command line, or
+[`stargazer`](https://github.com/swiftraccoon/kenwood/tree/main/stargazer),
+which records.
 
-## Connect, receive and disconnect
+## Quick start
 
-This network example expects a local `DExtra` reflector:
+Start the reflector for tests that belongs to this workspace. It needs neither
+the internet nor a registered callsign:
 
-```rust,no_run
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use dstar_gateway::tokio_shell::{AsyncSession, drive_connecting};
-use dstar_gateway_core::{DExtra, Module, RoutingCallsign, Session};
-use tokio::net::UdpSocket;
-
-# async fn run() -> Result<(), Box<dyn std::error::Error>> {
-let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
-let connecting = Session::<DExtra, _>::builder()
-    .callsign(RoutingCallsign::new("W1AW")?)
-    .local_module(Module::B)
-    .reflector_module(Module::C)
-    .peer("127.0.0.1:30001".parse()?)
-    .build()
-    .connect(Instant::now())?;
-let connected = drive_connecting(connecting, &socket, Duration::from_secs(5)).await?;
-let mut client = AsyncSession::spawn(connected, socket);
-let stop = tokio::time::sleep(Duration::from_secs(10));
-tokio::pin!(stop);
-loop {
-    tokio::select! {
-        () = &mut stop => break,
-        event = client.next_event() => match event {
-            Some(event) => println!("{event:?}"),
-            None => break,
-        }
-    }
-}
-client.disconnect().await?;
-# Ok(()) }
+```bash
+cargo run -p dstar-gateway-server --bin polaris
 ```
 
-`drive_connecting` bounds UDP sends, receives and timer work by one total
-deadline; an unrepresentable duration fails before sending. Cancellation drops
-the consumed session; already sent datagrams may have reached the peer.
-The caller retains the socket. DNS and authentication precede that handshake
-and have their own configured limits.
+Link to its module A in a second terminal. The example prints for one minute
+what happens there:
 
-For `DPlus`, call `AuthClient::authenticate`, then attach the resulting host
-list through the configured session's `authenticate` method before linking.
-For DCS, additionally supply
-`.dcs_reflector(DcsReflector::new("DCS030")?)`; its target identity is required.
-The checked
-[core workflow](https://swiftraccoon.github.io/kenwood/dstar_gateway_core/)
-describes headers, frame indices and protocol state failures.
+```bash
+cargo run -p dstar-gateway --example connect -- N0CALL XRF000 127.0.0.1:30001 A
+```
 
-## Completion and queue ownership
+Talk to it from a third one. This sends 1.2 seconds of silence:
 
-`send_header`, `send_voice` and `send_eot` succeed after every currently
-ready datagram has been handed to the local UDP socket. This is local send
-completion, not remote acknowledgement. Each UDP send has a two-second local
-deadline. Cancelling before enqueue sends no command; after enqueue, the
-task may still transmit. Errors retain the underlying typed cause.
+```bash
+cargo run -p dstar-gateway --example send_voice -- W1AW XRF000 127.0.0.1:30001 A --transmit
+```
 
-`next_event` returns None after the task exits and its queued events drain.
-`join` drains remaining events and returns the task result once. Cancelling
-a join retains its task handle for another wait. Repeated calls after the
-result was consumed return success.
+For another reflector, give your callsign, its name, its address with the port,
+and the module. The first letters of the name tell the protocol: `REF` is
+`DPlus`, `XRF` and `XLX` are `DExtra`, `DCS` is DCS. A `REF` reflector takes
+only callsigns that are registered with the `DPlus` login server.
 
-`disconnect` sends UNLINK, consumes queued events and awaits the core's
-terminal outcome and task completion. The peer has two seconds within a
-five-second shell deadline. No acknowledgement returns
-`ShellError::DisconnectUnacknowledged`; channel/task/I/O failures remain typed.
-`disconnect_reason` retains an observed terminal reason. Dropping a handle
-closes its channels and requests local task exit; explicit disconnect/join is
-the completion boundary.
+## In a program of your own
 
-Commands use a 32-entry FIFO and events a 256-entry FIFO. Event capacity
-represents roughly five seconds at 50 voice frames/s, shared with control
-events. Commands and their socket writes continue while the event queue is
-full. Receive and protocol timers pause until callers consume events.
-`AnyAsyncSession`/`AnyEvent` expose the same operations without a protocol
-type parameter.
+```toml
+[dependencies]
+dstar-gateway = { git = "https://github.com/swiftraccoon/kenwood" }
+dstar-gateway-core = { git = "https://github.com/swiftraccoon/kenwood" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
 
-## Authentication and directory limits
+This one prints who talks:
 
-`AuthClient::new` and Default share ten seconds for DNS plus all TCP
-connection attempts, ten seconds for writing, five seconds total response
-time, a five-second idle limit, and at most two MiB retained response data.
-The address attempts are sequential, each capped at three seconds inside the
-shared connect budget. Builder methods configure these local resource limits.
-Continuous partial data never renews the total response deadline. Cancelling
-closes its TCP stream; an OS DNS lookup already started by Tokio may finish
-after cancellation.
+```rust,no_run
+use dstar_gateway::tokio_shell::{Connector, LinkTarget};
+use dstar_gateway_core::{ClientProtocol, Event, Module};
 
-The `insecure-plaintext-xlx-directory` feature exposes
-`InsecurePlaintextXlxDirectoryFetcher`. Its chosen endpoint uses plaintext
-HTTP; returned addresses have no authenticated provenance. Its fallible
-constructor disables redirects, defaults to ten seconds and two MiB, and
-accepts a caller-configured HTTP client and limits. Invalid recognized host
-rows reject the response with typed line errors.
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let target = LinkTarget {
+        protocol: ClientProtocol::DExtra,
+        endpoint: "127.0.0.1:30001".parse()?,
+        callsign: "N0CALL".parse()?,
+        local_module: Module::B,
+        reflector_module: Module::A,
+    };
+    let mut link = Connector::new().connect(&target).await?;
+    while let Some(event) = link.session.next_event().await {
+        if let Event::VoiceStart { header, .. } = event {
+            println!("{} calls {}", header.my_call, header.ur_call);
+        }
+    }
+    Ok(link.session.join().await?) // why the session ended
+}
+```
 
-## Synchronous use and examples
+- `Connector` looks up the name, logs in for `DPlus`, and tries one address
+  after the other, for 35 seconds at most.
+- Keep calling `next_event`: while 256 events wait, the session receives nothing
+  and sends no keepalives.
+- `AsyncSession::disconnect` ends the link. Without it, the reflector keeps the
+  link until it misses the keepalives.
 
-The `blocking` feature provides
-`blocking_shell::drive_connecting` and `BlockingSession` without a running
-Tokio runtime. Construction configures the owned socket for blocking I/O.
-Send, event polling, disconnect and `into_parts` cover its complete lifecycle.
-None from `run_until_event` means idle or closed; inspect `is_closed` and
-keep polling while linked. Receive waits total at most 100 ms per call,
-subject to OS scheduling/resolution; sends have separate two-second timeouts.
+## Send voice
 
-The
-[examples](https://github.com/swiftraccoon/kenwood/tree/main/dstar-gateway/examples)
-provide protocol-specific connection, TX, diagnostics, bounded DPRS
-reconstruction, reconnection, controlled bridging, synchronous driving and
-raw capture recipes. External-service examples require `examples-network`;
-local loopback examples compile by default. `hardware-tests` compiles ignored
-live-reflector tests. Ordinary tests use loopback fixtures; external
-reflector/RF cases remain gated.
+Everybody who listens to the module hears it. Send only with your own callsign.
 
-See the
-[book](https://github.com/swiftraccoon/kenwood/tree/main/dstar-gateway/book),
-[architecture](https://github.com/swiftraccoon/kenwood/blob/main/dstar-gateway/ARCHITECTURE.md),
-[changelog](https://github.com/swiftraccoon/kenwood/blob/main/dstar-gateway/CHANGELOG.md)
-and
-[contributor workflow](https://github.com/swiftraccoon/kenwood/blob/main/CONTRIBUTING.md).
+A transmission is a header, a frame every 20 ms, and an end:
+`AsyncSession::send_header`, `send_voice` and `send_eot`. `LinkTarget::routing`
+and `DstarHeader::for_relay` make the header. The example `send_voice` has the
+whole way.
 
-## License
+## Examples
 
-GPL-2.0-or-later. Upstream source-header license declarations are recorded
-separately in REFERENCES.
+Each file in
+[`examples`](https://github.com/swiftraccoon/kenwood/tree/main/dstar-gateway/examples)
+begins with its command line.
+
+| Example | What it does |
+|---|---|
+| `connect` | prints for one minute what happens on a module |
+| `send_voice` | sends 1.2 seconds of silence, with `--transmit` only |
+| `dprs_positions` | prints the positions that stations send beside their voice |
+| `reconnect` | links again after a failure, with growing waits |
+| `bridge` | passes voice between two modules, with `--forward` only |
+| `blocking` | prints events without a tokio runtime; needs `--features blocking` |
+| `record_datagrams` | drives a session itself and writes the packets to a file |
+
+## Features
+
+| Feature | Adds |
+|---|---|
+| `blocking` | `blocking_shell`: a session for programs without a tokio runtime. The crate depends on tokio all the same. |
+| `insecure-plaintext-xlx-directory` | a client for the list of the XLX registry. The list comes over plain HTTP, so anybody on the way can change it. |
+| `hardware-tests` | tests with real reflectors, which `cargo test` ignores |
+
+None is on by default.
+
+## Limits
+
+- Voice stays compressed.
+  [`mbelib-rs`](https://github.com/swiftraccoon/kenwood/tree/main/mbelib-rs)
+  decodes it.
+- A send that succeeds does not mean that the reflector received the packet.
+- The API is experimental and changes without notice.
+
+## More
+
+- [The book](https://github.com/swiftraccoon/kenwood/blob/main/dstar-gateway/book/src/SUMMARY.md)
+  explains D-STAR and leads to a first program.
+- [ARCHITECTURE](https://github.com/swiftraccoon/kenwood/blob/main/dstar-gateway/ARCHITECTURE.md)
+  says how the three D-STAR crates share the work, and why.
+- [REFERENCES](https://github.com/swiftraccoon/kenwood/blob/main/dstar-gateway/REFERENCES.md)
+  names the public source of each rule of the protocols.
+- [CHANGELOG](https://github.com/swiftraccoon/kenwood/blob/main/dstar-gateway/CHANGELOG.md)
+  says what has changed for programs that use the crates.
+
+Part of the [kenwood workspace](https://github.com/swiftraccoon/kenwood).
+License: GPL-2.0-or-later.

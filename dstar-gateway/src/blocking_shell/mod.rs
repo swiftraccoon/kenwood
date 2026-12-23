@@ -1,19 +1,92 @@
-//! Synchronous (non-tokio) shell driving the sans-io core.
+//! Links to reflectors on the thread of the caller, without a tokio runtime.
 //!
-//! The typed client API uses
-//! `std::net::UdpSocket` with read timeouts instead of tokio channels.
+//! Nothing runs in the background. A program calls
+//! [`BlockingSession::run_until_event`] in a loop, and each call also sends the
+//! keepalives that are due, so a program that stops calling loses its link.
 //!
-//! Useful for CLI scripts, test fixtures, and documentation examples
-//! that don't want to drag in a tokio runtime.
-//!
-//! Unlike the async [`super::tokio_shell::AsyncSession`], the blocking
-//! shell is **caller-driven**: the consumer calls
-//! [`BlockingSession::run_until_event`] in a loop to drive the driver
-//! state machine forward one step at a time. No spawned thread, no
-//! channels.
+//! The program looks up the address and opens the socket itself, prepares a
+//! [`Session`](dstar_gateway_core::Session), and passes both to
+//! [`drive_connecting`] and then to [`BlockingSession::new`]. The example
+//! `blocking` does this. The login for `DPlus` needs tokio, see
+//! [`auth`](crate::auth).
+
+use std::io::{self, ErrorKind};
+use std::net::{SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
 
 pub use connect::drive_connecting;
 pub use session::BlockingSession;
 
 mod connect;
 mod session;
+
+/// Room for a datagram. All D-STAR packets are shorter.
+const BUFFER_BYTES: usize = 2048;
+
+/// Waits for a datagram until `wake`, but at least a millisecond. `None` means
+/// that none came.
+fn receive<'a>(
+    socket: &UdpSocket,
+    buffer: &'a mut [u8; BUFFER_BYTES],
+    wake: Instant,
+) -> io::Result<Option<(&'a [u8], SocketAddr)>> {
+    let wait = wake.saturating_duration_since(Instant::now());
+    socket.set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+    match socket.recv_from(buffer) {
+        Ok((length, source)) => Ok(buffer.get(..length).map(|datagram| (datagram, source))),
+        // The error for a passed timeout depends on the platform.
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn a_passed_time_still_gives_the_datagram_that_is_there() -> TestResult {
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        let address = socket.local_addr()?;
+        let mut buffer = [0; BUFFER_BYTES];
+        let passed = Instant::now();
+        let received = receive(&socket, &mut buffer, passed)?;
+        assert_eq!(received, None, "nothing was sent");
+        let _sent = socket.send_to(b"W1AW", address)?;
+        let received = receive(&socket, &mut buffer, passed)?;
+        assert_eq!(
+            received,
+            Some((b"W1AW".as_slice(), address)),
+            "one datagram"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_datagram_ends_the_wait() -> TestResult {
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        let address = socket.local_addr()?;
+        let start = Instant::now();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            UdpSocket::bind("127.0.0.1:0")?.send_to(b"W1AW", address)
+        });
+        let mut buffer = [0; BUFFER_BYTES];
+        let received = receive(&socket, &mut buffer, start + Duration::from_secs(10))?;
+        assert!(
+            matches!(received, Some((b"W1AW", _))),
+            "the wait ended before the datagram: {received:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the wait went on after the datagram"
+        );
+        let sent = sender.join().map_err(|_| "the sender panicked")??;
+        assert_eq!(sent, 4, "sent bytes");
+        Ok(())
+    }
+}
