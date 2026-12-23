@@ -1,6 +1,10 @@
 version = 1
 
 [[packages]]
+name = "checked-newtype"
+path = "checked-newtype"
+
+[[packages]]
 name = "kenwood-schema"
 path = "kenwood-schema"
 

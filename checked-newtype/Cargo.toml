@@ -1,0 +1,15 @@
+[package]
+name = "checked-newtype"
+version = "0.1.0"
+authors = ["swiftraccoon"]
+categories = ["rust-patterns", "no-std::no-alloc"]
+edition = "2024"
+keywords = ["newtype", "macro", "conversion", "formatting", "validation"]
+license = "GPL-2.0-or-later"
+publish = false
+repository = "https://github.com/swiftraccoon/kenwood"
+rust-version = "1.99"
+description = "Macros for the standard formatting and conversion traits of checked newtypes"
+
+[lints]
+workspace = true

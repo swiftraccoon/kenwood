@@ -13,6 +13,7 @@ members = [
     "aprs",
     "aprs-is",
     "ax25-codec",
+    "checked-newtype",
     "kiss-tnc",
     "mbelib-rs",
     "mcp-d75-extract",
