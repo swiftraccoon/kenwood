@@ -1,37 +1,66 @@
 namespace lodestar {
+    /// Return the version of this library, such as `0.1.0`.
     string version();
 
+    /// Return the bytes that ask the radio, with the carriage return at the end.
     sequence<u8> encode_cat(CatCommand command);
 
+    /// Read one line from the radio, with or without its carriage return.
+    ///
+    /// Spaces around the line do not count.
     CatResponse parse_cat_line(sequence<u8> line);
 
+    /// Return the reflectors that come with the library, sorted by name.
+    ///
+    /// A name has one entry for each protocol.
     sequence<Reflector> default_reflectors();
 };
 
+/// A question to the radio.
 enum CatCommand {
+    /// Ask for the model, with `ID`.
     "Identify",
+    /// Ask for the firmware version, with `FV`.
     "FirmwareVersion",
 };
 
+/// What the radio answered.
 [Enum]
 interface CatResponse {
+    /// The model, such as `TH-D75`.
     Identify(string model);
+    /// The firmware version, such as `1.03`.
     FirmwareVersion(string version);
+    /// `?`: the radio refuses the command.
     Unknown();
+    /// `N`: the radio cannot do this in its present state.
     NotAvailableInMode();
+    /// Any other line, without the spaces around it. Bytes that are not UTF-8
+    /// are U+FFFD in it.
     Raw(string line);
 };
 
+/// Protocol that a reflector speaks.
 enum ReflectorProtocol {
+    /// `DPlus`, of `REF` reflectors. It needs a login with a registered callsign.
     "DPlus",
+    /// `DExtra`, of `XRF` and `XLX` reflectors.
     "DExtra",
+    /// DCS, of `DCS` reflectors.
     "Dcs",
 };
 
+/// A reflector and where to reach it.
+///
+/// The app can put anything into it, also what a person has entered.
+/// `ReflectorConnectionConfig` checks it before a link.
 dictionary Reflector {
+    /// Name in capital letters, such as `REF030`, `XRF030` or `DCS001`.
     string name;
+    /// Host name or IP address, without a port.
     string host;
+    /// UDP port: usually 20001 for `DPlus`, 30001 for `DExtra` and 30051 for DCS.
     u16 port;
+    /// Protocol that the reflector speaks on this port.
     ReflectorProtocol protocol;
-    string description;
 };

@@ -1,95 +1,99 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! MCP (Memory Control Program) protocol primitives.
+//! Commands, frames and settings of the TH-D75's programming mode (MCP).
 //!
-//! Pure-logic byte encoders/decoders for the TH-D75's binary MCP
-//! programming protocol. The orchestration (timing, transport, ACK
-//! exchange, reconnect after exit) happens on the Swift side; this
-//! module only produces and parses bytes.
+//! This module builds and reads bytes. The app has the connection, the time
+//! limits, the order of the steps and the reconnect after the end.
 //!
-//! The schema selects CAT model `TH-D75` and the exact firmware identities in
-//! [`MCP_D75_SCHEMA_FIRMWARE_IDENTITIES`] for USB CDC or Bluetooth SPP.
+//! # Protocol
 //!
-//! # Protocol summary
+//! - **Start:** `0M PROGRAM\r` as one CAT line at 9600 baud. The reply must be
+//!   exactly `0M\r` before another command may follow.
+//! - **Read:** `R`, the page as two bytes with the high byte first, and two
+//!   zero bytes. The radio answers with a page frame. The app confirms it with
+//!   `0x06`, and the radio returns the same byte.
+//! - **Write:** a page frame. The radio confirms it with `0x06`.
+//! - **End:** `E`. The radio confirms it with `0x06` and drops the connection.
 //!
-//! - **Entry:** send `0M PROGRAM\r` as one CAT line at 9600 baud.
-//!   Require exactly `0M\r` before sending any binary command.
-//! - **Read:** `R` + 2-byte BE page + `0x00 0x00` (5 bytes).
-//!   Radio replies with a full `W` write frame (261 bytes) plus a
-//!   trailing `ACK` (`0x06`).
-//! - **Write:** `W` + 2-byte BE page + `0x00 0x00` + 256 data bytes
-//!   (261 bytes total). Radio replies with a single `ACK` byte.
-//! - **Exit:** single byte `E`. The radio replies with a single `ACK`
-//!   byte, then drops the USB/BT connection; the caller must reconnect.
+//! A page frame has 261 bytes: `W`, the page as two bytes with the high byte
+//! first, two zero bytes and the 256 bytes of the page.
 //!
 //! # Reflector Terminal Mode
 //!
-//! Reflector Terminal Mode is a paired setting: Menu 985 selects the
-//! physical PC interface and Menu 650 selects the gateway mode. The typed
-//! schema returned by [`reflector_terminal_settings`] keeps both offsets and
-//! stored values on the Rust side so Swift never duplicates firmware-specific
-//! constants.
+//! This mode needs two settings: Menu 985 selects the interface that carries
+//! the gateway data, and Menu 650 turns the mode on.
+//! [`reflector_terminal_settings`] says where both are stored and which values
+//! they need. The places hold for the model and the firmware versions that
+//! [`mcp_d75_schema_target`] returns.
+//!
+//! ```
+//! use lodestar_core::{McpPage, PcOutputInterface, byte_of, page_of, reflector_terminal_settings};
+//!
+//! let settings = reflector_terminal_settings(PcOutputInterface::Usb);
+//! let mode_page = page_of(settings.mode_offset);
+//! assert_eq!(mode_page, 0x1C);
+//!
+//! // The page comes from the radio. Change one byte of it and write it back.
+//! let page = McpPage::new(mode_page, vec![0; 256])?;
+//! let changed = page.with_byte(byte_of(settings.mode_offset), settings.mode_value);
+//! let frame = changed.write_command()?;
+//! assert_eq!(frame.len(), 261);
+//! # Ok::<(), lodestar_core::McpError>(())
+//! ```
 
 use std::sync::Arc;
 
 use thiserror::Error;
 
-/// Single CAT command to enter programming mode at 9600 baud.
+/// Starts the programming mode.
 ///
-/// Send after a complete CAT reply. A leading carriage return would
-/// introduce a second request before the programming command.
-pub const ENTER_PROGRAMMING_CMD: &[u8] = b"0M PROGRAM\r";
+/// It follows a complete CAT reply. A carriage return in front of it would be
+/// a command of its own with a reply of its own.
+const ENTER_COMMAND: &[u8] = b"0M PROGRAM\r";
 
-/// Expected radio reply to [`ENTER_PROGRAMMING_CMD`].
-pub const ENTER_RESPONSE: &[u8] = b"0M\r";
+/// Whole reply to [`ENTER_COMMAND`].
+const ENTER_REPLY: &[u8] = b"0M\r";
 
-/// Single-byte acknowledgement used by the page and exit handshakes.
-pub const ACK: u8 = 0x06;
+/// Acknowledges a page frame and the exit.
+const ACK: u8 = 0x06;
 
-/// Single-byte command to exit programming mode. Radio replies with [`ACK`].
-pub const EXIT_CMD: u8 = b'E';
+/// Ends the programming mode.
+const EXIT_COMMAND: u8 = b'E';
 
-/// Bytes per MCP page.
-pub const PAGE_SIZE: usize = 256;
+/// Data bytes of one page.
+const PAGE_SIZE: usize = 256;
 
-/// Size of a full `W` write/read response frame (marker + 4-byte addr + page).
-pub const W_FRAME_SIZE: usize = 5 + PAGE_SIZE;
+/// Length of a page frame: `W`, the page, two zero bytes and the data.
+const PAGE_FRAME_SIZE: usize = 5 + PAGE_SIZE;
 
-/// Largest page index safe to overwrite. Pages above this sit in the
-/// factory calibration region and must never be touched.
-pub const MAX_WRITABLE_PAGE: u16 = 1952; // 0x07A0
+/// Last page that may be written. The factory calibration follows it.
+const MAX_WRITABLE_PAGE: u16 = 1952;
 
-/// MCP byte offset of the DV Gateway mode setting (Menu 650).
+/// Where Menu 985 is stored, the interface of the DV Gateway.
+const GATEWAY_INTERFACE_OFFSET: u16 = 0x1093;
+
+/// Where Menu 650 is stored, the mode of the DV Gateway.
+const GATEWAY_MODE_OFFSET: u16 = 0x1CA0;
+
+/// Value of Menu 650 that selects Reflector Terminal Mode.
 ///
-/// Values: `0` = Off, `1` = Reflector Terminal, `2` = Access Point.
-/// Setting this to `1` and exiting programming mode puts the radio
-/// into Reflector Terminal mode on the next reboot, at which point
-/// the selected PC interface speaks MMDVM binary framing instead of CAT ASCII.
-pub const GATEWAY_MODE_OFFSET: u16 = 0x1CA0;
+/// The radio takes it over when it restarts after the exit. The interface of
+/// Menu 985 then carries MMDVM frames instead of CAT lines.
+const GATEWAY_MODE_REFLECTOR_TERMINAL: u8 = 1;
 
-/// MCP byte offset of the DV Gateway interface setting (Menu 985).
-pub const GATEWAY_INTERFACE_OFFSET: u16 = 0x1093;
+/// Model that has the two settings at these places.
+const MODEL: &str = "TH-D75";
 
-/// Gateway mode value: Off.
-pub const GATEWAY_MODE_OFF: u8 = 0;
-/// Gateway mode value: Reflector Terminal.
-pub const GATEWAY_MODE_REFLECTOR_TERMINAL: u8 = 1;
-/// Gateway mode value: Access Point.
-pub const GATEWAY_MODE_ACCESS_POINT: u8 = 2;
+/// Firmware versions that have the two settings at these places.
+const FIRMWARE_IDENTITIES: [&str; 3] = ["1.03", "1.03.000", "1.03.AZM"];
 
-/// Exact CAT model qualified for the bundled MCP-D75 schema.
-pub const MCP_D75_SCHEMA_MODEL: &str = "TH-D75";
-
-/// Exact CAT firmware identities qualified for the bundled MCP-D75 schema.
-pub const MCP_D75_SCHEMA_FIRMWARE_IDENTITIES: &[&str] = &["1.03", "1.03.000", "1.03.AZM"];
-
-/// Physical host interface selected by Menu 985.
+/// The connection that carries the gateway data, as Menu 985 selects it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum PcOutputInterface {
-    /// USB CDC data interface.
+    /// The USB connection.
     Usb,
-    /// Bluetooth Classic SPP interface.
+    /// The Bluetooth connection.
     Bluetooth,
 }
 
@@ -102,78 +106,56 @@ impl PcOutputInterface {
     }
 }
 
-/// Exact model and firmware identities accepted for MCP-D75 schema access.
+/// The radios whose settings this library can change.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct McpD75SchemaTarget {
-    /// Exact CAT `ID` model string.
-    model: String,
-    /// Exact CAT `FV` strings whose memory layout has been qualified.
-    firmware_identities: Vec<String>,
+    /// Model that the radio must report, letter by letter.
+    pub model: String,
+    /// Firmware versions that the radio may report, letter by letter.
+    pub firmware_identities: Vec<String>,
 }
 
-impl McpD75SchemaTarget {
-    /// Exact CAT model required for the schema.
-    #[must_use]
-    pub fn model(&self) -> &str {
-        &self.model
-    }
-    /// Accepted exact firmware strings.
-    #[must_use]
-    pub fn firmware_identities(&self) -> &[String] {
-        &self.firmware_identities
-    }
+/// What the radio sends in programming mode.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct McpReplies {
+    /// Whole reply to the command that starts the programming mode.
+    pub enter: Vec<u8>,
+    /// Byte that confirms a written page and the end of the mode. After a page
+    /// is read, the app sends it and the radio returns it.
+    pub acknowledgement: u8,
+    /// Length of the page frame that answers a read command.
+    pub page_frame_size: u32,
 }
 
-/// Firmware-specific stored fields used to enter Reflector Terminal Mode.
+/// Where the settings for Reflector Terminal Mode are stored, and their values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct ReflectorTerminalSettings {
-    /// MCP offset of Menu 985.
-    interface_offset: u16,
-    /// Stored Menu 985 value for the requested physical link.
-    interface_value: u8,
-    /// MCP offset of Menu 650.
-    mode_offset: u16,
-    /// Stored Menu 650 value for Reflector Terminal Mode.
-    mode_value: u8,
+    /// Memory offset of Menu 985, the interface of the DV Gateway.
+    pub interface_offset: u16,
+    /// Value of Menu 985 for the chosen interface.
+    pub interface_value: u8,
+    /// Memory offset of Menu 650, the mode of the DV Gateway.
+    pub mode_offset: u16,
+    /// Value of Menu 650 for Reflector Terminal Mode.
+    pub mode_value: u8,
 }
 
-impl ReflectorTerminalSettings {
-    /// Byte offset of the interface setting in the MCP image.
-    #[must_use]
-    pub const fn interface_offset(self) -> u16 {
-        self.interface_offset
-    }
-    /// Stored interface value selected by the checked enum.
-    #[must_use]
-    pub const fn interface_value(self) -> u8 {
-        self.interface_value
-    }
-    /// Byte offset of the gateway mode setting in the MCP image.
-    #[must_use]
-    pub const fn mode_offset(self) -> u16 {
-        self.mode_offset
-    }
-    /// Stored Reflector Terminal value.
-    #[must_use]
-    pub const fn mode_value(self) -> u8 {
-        self.mode_value
-    }
-}
-
-/// Return the exact MCP-D75 schema qualification contract.
+/// Return the model and the firmware versions whose settings this library can
+/// change.
+///
+/// Another version can keep other settings at the same places. Compare both
+/// before you change one.
 #[must_use]
 #[uniffi::export]
 pub fn mcp_d75_schema_target() -> McpD75SchemaTarget {
     McpD75SchemaTarget {
-        model: MCP_D75_SCHEMA_MODEL.to_owned(),
-        firmware_identities: MCP_D75_SCHEMA_FIRMWARE_IDENTITIES
-            .iter()
-            .map(|identity| (*identity).to_owned())
-            .collect(),
+        model: MODEL.to_owned(),
+        firmware_identities: FIRMWARE_IDENTITIES.map(str::to_owned).to_vec(),
     }
 }
 
-/// Return the paired Menu 985 and Menu 650 values for one host interface.
+/// Return the settings that send the gateway data to `interface` and turn
+/// Reflector Terminal Mode on.
 #[must_use]
 #[uniffi::export]
 pub fn reflector_terminal_settings(interface: PcOutputInterface) -> ReflectorTerminalSettings {
@@ -185,89 +167,102 @@ pub fn reflector_terminal_settings(interface: PcOutputInterface) -> ReflectorTer
     }
 }
 
-/// Errors surfaced by the MCP primitives.
+/// Why the data of a page or a page frame is refused.
 #[derive(Debug, Clone, Error, PartialEq, Eq, uniffi::Error)]
 #[non_exhaustive]
 pub enum McpError {
-    /// Page number is in the factory calibration region and must not be written.
+    /// The page holds factory calibration or lies behind it.
     #[error("page {page} is in factory calibration region (max writable is {max})")]
     FactoryCalibrationPage {
-        /// The out-of-range page index.
+        /// The refused page.
         page: u16,
-        /// The largest writable page index.
+        /// The last page that may be written.
         max: u16,
     },
-    /// Write data was not exactly 256 bytes.
-    #[error("write data must be {expected} bytes, got {got}")]
+    /// The data of a page has another length than 256 bytes.
+    #[error("a page has {expected} bytes, got {got}")]
     WrongPageSize {
-        /// Required page size (always 256).
+        /// Length of a page.
         expected: u32,
-        /// Size actually supplied.
+        /// Length of the data.
         got: u32,
     },
-    /// Response frame was too short to parse.
-    #[error("response too short: got {got} bytes, expected at least {expected}")]
-    ResponseTooShort {
-        /// Bytes received.
-        got: u32,
-        /// Minimum bytes expected.
+    /// A page frame has another length than 261 bytes.
+    #[error("a page frame has {expected} bytes, got {got}")]
+    WrongFrameSize {
+        /// Length of a page frame.
         expected: u32,
+        /// Length of the received bytes.
+        got: u32,
     },
-    /// First byte of a `W` response wasn't `'W'`.
+    /// A page frame does not begin with `W`.
     #[error("expected 'W' marker, got 0x{actual:02x}")]
     BadMarker {
-        /// The byte that was there instead of `'W'`.
+        /// The first byte.
         actual: u8,
     },
-    /// Response addressed a nonzero byte offset within the page.
+    /// A page frame does not begin at the first byte of its page.
     #[error("expected page-aligned W response, got offset {actual}")]
     NonZeroOffset {
-        /// The big-endian offset encoded in header bytes 3-4.
+        /// The offset in bytes 3 and 4 of the frame.
         actual: u16,
     },
 }
 
-/// Which page contains the given MCP byte offset.
+/// Return the page that holds the byte at an offset of the memory.
 #[must_use]
 #[uniffi::export]
 pub fn page_of(offset: u16) -> u16 {
     offset >> 8
 }
 
-/// Byte index within the page for the given MCP byte offset.
+/// Return the place of the byte at an offset of the memory within its page.
 #[must_use]
 #[uniffi::export]
 pub fn byte_of(offset: u16) -> u8 {
-    // `offset & 0xFF` is always in 0..=255 which fits in u8 losslessly.
-    (offset & 0xFF) as u8
+    let [_page, byte] = offset.to_be_bytes();
+    byte
 }
 
-/// Build the 11-byte `0M PROGRAM\r` command.
+/// Return the command that starts the programming mode, `0M PROGRAM\r`.
 #[must_use]
 #[uniffi::export]
 pub fn build_enter_cmd() -> Vec<u8> {
-    ENTER_PROGRAMMING_CMD.to_vec()
+    ENTER_COMMAND.to_vec()
 }
 
-/// Build the 1-byte `E` exit command.
+/// Return the command that ends the programming mode, `E`.
 #[must_use]
 #[uniffi::export]
 pub fn build_exit_cmd() -> Vec<u8> {
-    vec![EXIT_CMD]
+    vec![EXIT_COMMAND]
 }
 
-/// Build a 5-byte `R` read command for a single page.
-///
-/// Format: `R` + 2-byte BE page + `0x00 0x00`.
+/// Return the 5 bytes that ask for one page.
 #[must_use]
 #[uniffi::export]
 pub fn build_read_page_cmd(page: u16) -> Vec<u8> {
-    let addr = page.to_be_bytes();
-    vec![b'R', addr[0], addr[1], 0x00, 0x00]
+    let [high, low] = page.to_be_bytes();
+    vec![b'R', high, low, 0, 0]
 }
 
-/// Parsed `W` response from the radio (either from a read command or
-/// echoed back during the write handshake).
+/// Return what the radio sends in programming mode.
+#[must_use]
+#[uniffi::export]
+pub fn mcp_replies() -> McpReplies {
+    McpReplies {
+        enter: ENTER_REPLY.to_vec(),
+        acknowledgement: ACK,
+        page_frame_size: reported_size(PAGE_FRAME_SIZE),
+    }
+}
+
+/// A number of bytes as the errors and records report it.
+fn reported_size(size: usize) -> u32 {
+    u32::try_from(size).unwrap_or(u32::MAX)
+}
+
+/// One page of the memory: its address and its 256 bytes. It never changes.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Object)]
 pub struct McpPage {
     page: u16,
@@ -276,37 +271,37 @@ pub struct McpPage {
 
 #[uniffi::export]
 impl McpPage {
-    /// Construct an immutable page from exactly 256 bytes.
+    /// Take the data of a page.
     ///
-    /// Any 16-bit page address can be observed; [`Self::write_command`]
-    /// separately rejects addresses above the writable region.
+    /// Any address will do here. Only `write_command` refuses the pages that must
+    /// not be written.
     ///
     /// # Errors
     ///
-    /// Returns [`McpError::WrongPageSize`] for any other data length.
+    /// `WrongPageSize`: the data does not have 256 bytes.
     #[uniffi::constructor]
     pub fn new(page: u16, data: Vec<u8>) -> Result<Arc<Self>, McpError> {
-        let actual = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        let got = reported_size(data.len());
         let data = data.try_into().map_err(|_| McpError::WrongPageSize {
-            expected: 256,
-            got: actual,
+            expected: reported_size(PAGE_SIZE),
+            got,
         })?;
         Ok(Arc::new(Self { page, data }))
     }
 
-    /// The observed page address.
+    /// Return the address of the page.
     #[must_use]
     pub const fn page(&self) -> u16 {
         self.page
     }
 
-    /// Copy the complete 256-byte contents for the foreign caller.
+    /// Return the 256 bytes of the page.
     #[must_use]
     pub fn data(&self) -> Vec<u8> {
         self.data.to_vec()
     }
 
-    /// Copy this page with one byte changed; every `u8` offset is in range.
+    /// Return a copy with another value at one place.
     #[must_use]
     pub fn with_byte(&self, offset: u8, value: u8) -> Arc<Self> {
         let mut data = self.data;
@@ -320,12 +315,11 @@ impl McpPage {
         })
     }
 
-    /// Encode this page as one 261-byte `W` request.
+    /// Return the frame that writes the page.
     ///
     /// # Errors
     ///
-    /// Returns [`McpError::FactoryCalibrationPage`] above
-    /// [`MAX_WRITABLE_PAGE`]. Encoding performs no I/O or protocol retry.
+    /// `FactoryCalibrationPage`: the page comes after page 1952.
     pub fn write_command(&self) -> Result<Vec<u8>, McpError> {
         if self.page > MAX_WRITABLE_PAGE {
             return Err(McpError::FactoryCalibrationPage {
@@ -334,268 +328,165 @@ impl McpPage {
             });
         }
         let [high, low] = self.page.to_be_bytes();
-        let mut command = Vec::with_capacity(W_FRAME_SIZE);
+        let mut command = Vec::with_capacity(PAGE_FRAME_SIZE);
         command.extend_from_slice(&[b'W', high, low, 0, 0]);
         command.extend_from_slice(&self.data);
         Ok(command)
     }
 
-    /// Parse the first 261 bytes of a page-aligned `W` response.
+    /// Read the frame with which the radio answers a read command.
     ///
-    /// Bytes after the page are ignored, including a separately handled ACK.
+    /// Compare the address with the page that you asked for: the frame can be a
+    /// late answer to an earlier command.
     ///
     /// # Errors
     ///
-    /// Returns [`McpError::ResponseTooShort`] below 261 bytes,
-    /// [`McpError::BadMarker`] without `W`, or [`McpError::NonZeroOffset`]
-    /// when header bytes 3-4 contain a nonzero big-endian offset.
+    /// - `WrongFrameSize`: there are not 261 bytes.
+    /// - `BadMarker`: the first byte is not `W`.
+    /// - `NonZeroOffset`: bytes 3 and 4 are not zero.
     #[uniffi::constructor(name = "parse")]
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "UniFFI constructors receive owned foreign byte vectors"
-    )]
     pub fn parse(bytes: Vec<u8>) -> Result<Arc<Self>, McpError> {
-        if bytes.len() < W_FRAME_SIZE {
-            return Err(McpError::ResponseTooShort {
-                got: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-                expected: u32::try_from(W_FRAME_SIZE).unwrap_or(u32::MAX),
-            });
-        }
-        // Indices 0..5 are always present because we checked `.len() >= W_FRAME_SIZE`.
-        let marker = bytes.first().copied().unwrap_or(0);
+        let got = reported_size(bytes.len());
+        let frame: [u8; PAGE_FRAME_SIZE] =
+            bytes.try_into().map_err(|_| McpError::WrongFrameSize {
+                expected: reported_size(PAGE_FRAME_SIZE),
+                got,
+            })?;
+        let [marker, high, low, offset_high, offset_low, data @ ..] = frame;
         if marker != b'W' {
             return Err(McpError::BadMarker { actual: marker });
         }
-        // Bytes 1..=2 hold the big-endian page; bytes 3..=4 are a zero offset.
-        let hi = bytes.get(1).copied().unwrap_or(0);
-        let lo = bytes.get(2).copied().unwrap_or(0);
-        let page = u16::from_be_bytes([hi, lo]);
-        let offset_hi = bytes.get(3).copied().unwrap_or(0);
-        let offset_lo = bytes.get(4).copied().unwrap_or(0);
-        let offset = u16::from_be_bytes([offset_hi, offset_lo]);
+        let offset = u16::from_be_bytes([offset_high, offset_low]);
         if offset != 0 {
             return Err(McpError::NonZeroOffset { actual: offset });
         }
-        let data = bytes
-            .get(5..5 + PAGE_SIZE)
-            .ok_or_else(|| McpError::ResponseTooShort {
-                got: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-                expected: u32::try_from(W_FRAME_SIZE).unwrap_or(u32::MAX),
-            })?
-            .to_vec();
-        Self::new(page, data)
+        Ok(Arc::new(Self {
+            page: u16::from_be_bytes([high, low]),
+            data,
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ACK, ENTER_PROGRAMMING_CMD, EXIT_CMD, GATEWAY_INTERFACE_OFFSET, GATEWAY_MODE_OFFSET,
-        GATEWAY_MODE_REFLECTOR_TERMINAL, MAX_WRITABLE_PAGE, MCP_D75_SCHEMA_FIRMWARE_IDENTITIES,
-        MCP_D75_SCHEMA_MODEL, McpError, McpPage, PAGE_SIZE, PcOutputInterface, W_FRAME_SIZE,
-        build_enter_cmd, build_exit_cmd, build_read_page_cmd, byte_of, mcp_d75_schema_target,
-        page_of, reflector_terminal_settings,
+        MAX_WRITABLE_PAGE, McpError, McpPage, PAGE_FRAME_SIZE, PAGE_SIZE, build_read_page_cmd,
+        byte_of, page_of,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn enter_cmd_is_one_cr_terminated_cat_line() {
-        assert_eq!(build_enter_cmd(), ENTER_PROGRAMMING_CMD);
-        assert_eq!(build_enter_cmd(), b"0M PROGRAM\r");
+    fn the_page_address_is_sent_with_the_high_byte_first() -> TestResult {
+        let read = build_read_page_cmd(0x1234);
+        assert_eq!(read, [b'R', 0x12, 0x34, 0, 0], "read");
+        let write = McpPage::new(0x0123, vec![0; PAGE_SIZE])?.write_command()?;
+        assert!(write.starts_with(&[b'W', 0x01, 0x23, 0, 0]), "{write:?}");
+        Ok(())
     }
 
     #[test]
-    fn exit_cmd_is_single_byte() {
-        assert_eq!(build_exit_cmd(), vec![EXIT_CMD]);
-        assert_eq!(EXIT_CMD, b'E');
-    }
-
-    #[test]
-    fn ack_is_0x06() {
-        assert_eq!(ACK, 0x06);
-    }
-
-    #[test]
-    fn read_cmd_format() {
-        let cmd = build_read_page_cmd(0x001C);
-        assert_eq!(cmd, vec![b'R', 0x00, 0x1C, 0x00, 0x00]);
-    }
-
-    #[test]
-    fn read_cmd_big_endian() {
-        let cmd = build_read_page_cmd(0x1234);
-        assert_eq!(cmd, vec![b'R', 0x12, 0x34, 0x00, 0x00]);
-    }
-
-    #[test]
-    fn write_cmd_rejects_short_data() {
-        let result = McpPage::new(0, vec![0; 100]);
-        assert!(
-            matches!(
-                result,
+    fn a_page_has_exactly_256_bytes() {
+        for size in [0, 255, 257] {
+            assert_eq!(
+                McpPage::new(0, vec![0; size]),
                 Err(McpError::WrongPageSize {
                     expected: 256,
-                    got: 100
-                })
-            ),
-            "got {result:?}"
-        );
+                    got: u32::try_from(size).unwrap_or(u32::MAX),
+                }),
+                "{size} bytes"
+            );
+        }
     }
 
     #[test]
-    fn write_cmd_rejects_factory_pages() -> TestResult {
-        let page = McpPage::new(MAX_WRITABLE_PAGE + 1, vec![0; PAGE_SIZE])?;
-        let result = page.write_command();
-        assert!(
-            matches!(result, Err(McpError::FactoryCalibrationPage { .. })),
-            "got {result:?}"
-        );
+    fn a_page_frame_has_exactly_261_bytes() -> TestResult {
+        let frame = McpPage::new(0x1C, vec![0; PAGE_SIZE])?.write_command()?;
+        assert_eq!(frame.len(), PAGE_FRAME_SIZE, "a written frame");
+        for size in [0, 5, 260, 262] {
+            let mut bytes = frame.clone();
+            bytes.resize(size, 0);
+            assert_eq!(
+                McpPage::parse(bytes),
+                Err(McpError::WrongFrameSize {
+                    expected: 261,
+                    got: u32::try_from(size)?,
+                }),
+                "{size} bytes"
+            );
+        }
         Ok(())
     }
 
     #[test]
-    fn write_cmd_happy_path() -> TestResult {
-        let mut data = vec![0u8; PAGE_SIZE];
-        *data.get_mut(0).ok_or("data[0] missing")? = 0xAB;
-        *data.get_mut(255).ok_or("data[255] missing")? = 0xCD;
-        let cmd = McpPage::new(0x1C, data)?.write_command()?;
-        assert_eq!(cmd.len(), W_FRAME_SIZE);
-        assert_eq!(cmd.first().copied(), Some(b'W'));
-        assert_eq!(cmd.get(1).copied(), Some(0x00));
-        assert_eq!(cmd.get(2).copied(), Some(0x1C));
-        assert_eq!(cmd.get(3).copied(), Some(0x00));
-        assert_eq!(cmd.get(4).copied(), Some(0x00));
-        assert_eq!(cmd.get(5).copied(), Some(0xAB));
-        assert_eq!(cmd.get(260).copied(), Some(0xCD));
-        Ok(())
-    }
+    fn a_frame_without_the_marker_or_with_an_offset_is_refused() -> TestResult {
+        let frame = McpPage::new(0x1C, vec![0; PAGE_SIZE])?.write_command()?;
 
-    #[test]
-    fn parse_w_frame_round_trip() -> TestResult {
-        let mut data = vec![0u8; PAGE_SIZE];
-        *data.get_mut(0xA0).ok_or("data[0xA0] missing")? = GATEWAY_MODE_REFLECTOR_TERMINAL;
-        let cmd = McpPage::new(0x1C, data.clone())?.write_command()?;
-        let parsed = McpPage::parse(cmd)?;
-        assert_eq!(parsed.page, 0x1C);
-        assert_eq!(parsed.data(), data);
-        Ok(())
-    }
-
-    #[test]
-    fn parse_w_frame_rejects_bad_marker() -> TestResult {
-        let mut bytes = vec![0u8; W_FRAME_SIZE];
-        *bytes.get_mut(0).ok_or("bytes[0] missing")? = b'X';
-        let result = McpPage::parse(bytes);
-        assert!(
-            matches!(result, Err(McpError::BadMarker { actual: b'X' })),
-            "got {result:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn parse_w_frame_rejects_short() {
-        let result = McpPage::parse(vec![b'W', 0x00, 0x1C, 0x00, 0x00]);
-        assert!(
-            matches!(result, Err(McpError::ResponseTooShort { .. })),
-            "got {result:?}"
-        );
-    }
-
-    #[test]
-    fn parse_w_frame_rejects_nonzero_offset() -> TestResult {
-        let mut bytes = McpPage::new(0x1C, vec![0; PAGE_SIZE])?.write_command()?;
-        *bytes.get_mut(4).ok_or("offset byte missing")? = 1;
-        let result = McpPage::parse(bytes);
-        assert_eq!(result, Err(McpError::NonZeroOffset { actual: 1 }));
-        Ok(())
-    }
-
-    #[test]
-    fn page_and_byte_of_gateway_offset() {
-        assert_eq!(page_of(GATEWAY_MODE_OFFSET), 0x1C);
-        assert_eq!(byte_of(GATEWAY_MODE_OFFSET), 0xA0);
-    }
-
-    #[test]
-    fn terminal_schema_maps_both_physical_interfaces() {
-        let usb = reflector_terminal_settings(PcOutputInterface::Usb);
-        let bluetooth = reflector_terminal_settings(PcOutputInterface::Bluetooth);
-
-        assert_eq!(usb.interface_offset, GATEWAY_INTERFACE_OFFSET);
-        assert_eq!(usb.interface_value, 0);
-        assert_eq!(bluetooth.interface_offset, GATEWAY_INTERFACE_OFFSET);
-        assert_eq!(bluetooth.interface_value, 1);
-        assert_eq!(usb.mode_offset, GATEWAY_MODE_OFFSET);
-        assert_eq!(usb.mode_value, GATEWAY_MODE_REFLECTOR_TERMINAL);
-        assert_eq!(bluetooth.mode_offset, GATEWAY_MODE_OFFSET);
-        assert_eq!(bluetooth.mode_value, GATEWAY_MODE_REFLECTOR_TERMINAL);
-    }
-
-    #[test]
-    fn schema_target_includes_azimuth_firmware_identity() {
-        let target = mcp_d75_schema_target();
-        assert_eq!(target.model, MCP_D75_SCHEMA_MODEL);
+        let mut unmarked = frame.clone();
+        *unmarked.first_mut().ok_or("marker")? = b'X';
         assert_eq!(
-            target.firmware_identities,
-            MCP_D75_SCHEMA_FIRMWARE_IDENTITIES
+            McpPage::parse(unmarked),
+            Err(McpError::BadMarker { actual: b'X' }),
+            "marker"
         );
-        assert!(
-            target
-                .firmware_identities
-                .iter()
-                .any(|identity| identity == "1.03.AZM")
-        );
-    }
 
-    #[test]
-    fn patch_page_byte_flips_offset() -> TestResult {
-        let data = vec![0u8; PAGE_SIZE];
-        let original = McpPage::new(0x1C, data)?;
-        let patched = original.with_byte(0xA0, GATEWAY_MODE_REFLECTOR_TERMINAL);
+        let mut shifted = frame;
+        *shifted.get_mut(3).ok_or("offset")? = 1;
         assert_eq!(
-            patched.data().get(0xA0).copied(),
-            Some(GATEWAY_MODE_REFLECTOR_TERMINAL)
-        );
-        assert_eq!(patched.data().get(0xA1).copied(), Some(0));
-        assert_eq!(
-            original.data().get(0xA0).copied(),
-            Some(0),
-            "immutable source page changed"
+            McpPage::parse(shifted),
+            Err(McpError::NonZeroOffset { actual: 0x0100 }),
+            "offset"
         );
         Ok(())
     }
 
     #[test]
-    fn patch_page_byte_rejects_wrong_size() {
-        let result = McpPage::new(0, vec![0; 10]);
-        assert!(
-            matches!(result, Err(McpError::WrongPageSize { .. })),
-            "got {result:?}"
-        );
-    }
-
-    #[test]
-    fn page_parse_keeps_readonly_addresses_and_ignores_trailing_ack() -> TestResult {
-        let mut bytes = McpPage::new(MAX_WRITABLE_PAGE, vec![0xA5; PAGE_SIZE])?.write_command()?;
-        let address = u16::MAX.to_be_bytes();
-        bytes
+    fn a_calibration_page_can_be_read_but_not_written() -> TestResult {
+        let mut frame = McpPage::new(MAX_WRITABLE_PAGE, vec![0xA5; PAGE_SIZE])?.write_command()?;
+        let calibration = MAX_WRITABLE_PAGE + 1;
+        frame
             .get_mut(1..3)
-            .ok_or("address bytes")?
-            .copy_from_slice(&address);
-        bytes.extend_from_slice(&[ACK, b'X']);
-        let page = McpPage::parse(bytes)?;
-        assert_eq!(page.page(), u16::MAX);
-        assert_eq!(page.data(), vec![0xA5; PAGE_SIZE]);
-        assert!(
-            matches!(
-                page.write_command(),
-                Err(McpError::FactoryCalibrationPage { .. })
-            ),
-            "observed calibration page became writable"
-        );
-        assert_eq!(page.with_byte(255, 1).data().last(), Some(&1));
+            .ok_or("address")?
+            .copy_from_slice(&calibration.to_be_bytes());
+
+        let page = McpPage::parse(frame)?;
+        assert_eq!(page.page(), calibration, "page address");
+        assert_eq!(page.data(), vec![0xA5; PAGE_SIZE], "page data");
+        let refused = Err(McpError::FactoryCalibrationPage {
+            page: calibration,
+            max: MAX_WRITABLE_PAGE,
+        });
+        assert_eq!(page.write_command(), refused, "as it was read");
+        let changed = page.with_byte(0, 0);
+        assert_eq!(changed.write_command(), refused, "with a changed byte");
         Ok(())
+    }
+
+    #[test]
+    fn with_byte_changes_one_byte_of_a_copy() -> TestResult {
+        let original = McpPage::new(0x1C, vec![0; PAGE_SIZE])?;
+        for position in [0, 0xA0, 0xFF] {
+            let mut expected = vec![0; PAGE_SIZE];
+            *expected
+                .get_mut(usize::from(position))
+                .ok_or("position in the page")? = 1;
+            let changed = original.with_byte(position, 1);
+            assert_eq!(changed.data(), expected, "position {position}");
+            assert_eq!(changed.page(), original.page(), "page address");
+        }
+        assert_eq!(original.data(), vec![0; PAGE_SIZE], "the original changed");
+        Ok(())
+    }
+
+    #[test]
+    fn an_offset_is_a_page_and_a_position() {
+        assert_eq!((page_of(0x1CA0), byte_of(0x1CA0)), (0x1C, 0xA0), "0x1CA0");
+        for offset in 0..=u16::MAX {
+            assert_eq!(
+                usize::from(page_of(offset)) * PAGE_SIZE + usize::from(byte_of(offset)),
+                usize::from(offset),
+                "page and position"
+            );
+        }
     }
 }

@@ -33,7 +33,7 @@ struct MenuBarExtraContent: View {
 
         Divider()
 
-        if reflector.state == .connected {
+        if reflector.wantsLink {
             Button("Disconnect Reflector") {
                 Task { await reflector.disconnect() }
             }
@@ -43,7 +43,7 @@ struct MenuBarExtraContent: View {
                 Task { await transport.disconnect() }
             }
         }
-        if reflector.state == .connected || transport.state == .connected {
+        if reflector.wantsLink || transport.state == .connected {
             Divider()
         }
 

@@ -7,6 +7,18 @@ import UserNotifications
 
 private let log = Logger(subsystem: "org.swiftraccoon.lodestar", category: "notifications")
 
+/// What the coordinators tell the user outside of the window. Tests put a
+/// stand-in here, so that nothing appears on the screen.
+@MainActor
+protocol UserNotifier {
+    func reflectorDisconnected(reason: String)
+    func reflectorReconnected(name: String)
+    func radioDisconnected()
+    func autoConnectFailed(what: String, reason: String)
+}
+
+extension NotificationManager: UserNotifier {}
+
 /// Thin wrapper around `UNUserNotificationCenter` for the passive
 /// signals the app surfaces when its window isn't front-most:
 /// reflector disconnect, radio BT drop, auto-reconnect outcomes.

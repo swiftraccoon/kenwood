@@ -10,7 +10,7 @@ final class StationActionsTests: XCTestCase {
         position: GpsPosition? = nil
     ) -> ReflectorCoordinator.HeardEntry {
         ReflectorCoordinator.HeardEntry(
-            mycall: "W7YAA",
+            mycall: "W1AW",
             suffix: "5100",
             urcall: "CQCQCQ",
             endedAt: Date(timeIntervalSince1970: 1_784_500_000),
@@ -24,9 +24,9 @@ final class StationActionsTests: XCTestCase {
 
     private func position() -> GpsPosition {
         GpsPosition(
-            callsign: "W7YAA",
-            latitude: 43.9048,
-            longitude: -116.6838,
+            callsign: "W1AW",
+            latitude: 44.25,
+            longitude: -116.75,
             symbol: "/-",
             comment: nil
         )
@@ -40,7 +40,7 @@ final class StationActionsTests: XCTestCase {
 
     // TX message adds copy-message; no coordinate actions without GPS.
     func testTextAddsCopyMessage() {
-        let ref = StationRef(entry: entry(text: "kelly/5100"))
+        let ref = StationRef(entry: entry(text: "Test message"))
         XCTAssertEqual(ref.availableActions, [.lookUpQrz, .copyCallsign, .copyMessage])
     }
 
@@ -52,7 +52,7 @@ final class StationActionsTests: XCTestCase {
 
     // Full entry offers everything, in fixed display order.
     func testFullEntryOffersAllActions() {
-        let ref = StationRef(entry: entry(text: "kelly/5100", position: position()))
+        let ref = StationRef(entry: entry(text: "Test message", position: position()))
         XCTAssertEqual(
             ref.availableActions,
             [.lookUpQrz, .copyCallsign, .copyMessage, .copyCoordinates, .openInMaps]
@@ -63,19 +63,19 @@ final class StationActionsTests: XCTestCase {
     func testStreamSnapshotConversion() {
         let snap = ReflectorCoordinator.StreamSnapshot(
             id: 0x1234,
-            mycall: "KB6MAT",
+            mycall: "N0CALL",
             suffix: "",
             urcall: "CQCQCQ",
-            rpt1: "KB6MAT B",
+            rpt1: "N0CALL B",
             rpt2: "REF030 C",
             framesReceived: 1346,
             startedAt: Date(timeIntervalSince1970: 1_784_500_000),
-            latestText: "Mat in California,US",
+            latestText: "Test message",
             latestPosition: position()
         )
         let ref = StationRef(stream: snap)
         XCTAssertTrue(ref.isLive)
-        XCTAssertEqual(ref.mycall, "KB6MAT")
+        XCTAssertEqual(ref.mycall, "N0CALL")
         XCTAssertEqual(
             ref.availableActions,
             [.lookUpQrz, .copyCallsign, .copyMessage, .copyCoordinates, .openInMaps]
@@ -85,14 +85,14 @@ final class StationActionsTests: XCTestCase {
     // Display shows MYCALL/SUFFIX; bare MYCALL when the suffix is empty.
     func testDisplayCallsignJoinsSuffix() {
         let ref = StationRef(entry: entry())
-        XCTAssertEqual(ref.displayCallsign, "W7YAA/5100")
+        XCTAssertEqual(ref.displayCallsign, "W1AW/5100")
         let bare = StationRef(
             entry: ReflectorCoordinator.HeardEntry(
-                mycall: "W7YAA", suffix: "", urcall: "CQCQCQ",
+                mycall: "W1AW", suffix: "", urcall: "CQCQCQ",
                 endedAt: Date(timeIntervalSince1970: 0), duration: 1,
                 frames: 1, endReason: "EOT", text: nil, position: nil
             )
         )
-        XCTAssertEqual(bare.displayCallsign, "W7YAA")
+        XCTAssertEqual(bare.displayCallsign, "W1AW")
     }
 }

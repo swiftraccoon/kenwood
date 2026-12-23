@@ -259,7 +259,7 @@ struct ChainPane: View {
                 }
             }
             Spacer()
-            if reflector.state == .connected {
+            if reflector.wantsLink {
                 reflectorMenu
             }
         }

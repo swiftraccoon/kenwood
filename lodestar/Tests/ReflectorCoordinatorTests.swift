@@ -6,49 +6,25 @@ import XCTest
 
 @MainActor
 final class ReflectorCoordinatorTests: XCTestCase {
-    /// The coordinator persists through `UserDefaults.standard`, so
-    /// tests that touch persisted settings snapshot and restore the
-    /// affected keys; otherwise running the suite would silently
-    /// rewrite the developer's own app settings (e.g. mute monitor
-    /// audio on the next launch).
-    private let touchedKeys = [
-        "lodestar.recentlyHeardArchive",
-        "lodestar.persistRecentlyHeard",
-        "lodestar.monitorAudio",
-    ]
-    private var savedDefaults: [String: Any] = [:]
+    private var settings = SavedSettings([])
 
-    override func setUp() {
-        super.setUp()
-        let defaults = UserDefaults.standard
-        savedDefaults = [:]
-        for key in touchedKeys {
-            if let value = defaults.object(forKey: key) {
-                savedDefaults[key] = value
-            }
-            defaults.removeObject(forKey: key)
-        }
+    override func setUp() async throws {
+        settings = SavedSettings(Station.settings + [
+            "lodestar.recentlyHeardArchive", "lodestar.persistRecentlyHeard",
+        ])
     }
 
-    override func tearDown() {
-        let defaults = UserDefaults.standard
-        for key in touchedKeys {
-            if let value = savedDefaults[key] {
-                defaults.set(value, forKey: key)
-            } else {
-                defaults.removeObject(forKey: key)
-            }
-        }
-        super.tearDown()
+    override func tearDown() async throws {
+        settings.restore()
     }
 
     func testEventsApplyInArrivalOrder() async throws {
         // setUp cleared the persisted keys, so `recentlyHeard` starts
         // empty regardless of prior app runs: hermetic like CI.
-        let coordinator = ReflectorCoordinator()
-        // Silence on-device playback: the voiceFrame events below carry
-        // 12 zero bytes that would otherwise reach the audio pipeline.
-        coordinator.monitorAudioEnabled = false
+        let station = Station()
+        let coordinator = station.coordinator
+        await coordinator.connect(to: .first)
+        let observer = station.network.sessions[0].observer
         var seen: [String] = []
         coordinator.relayHook = { event in
             switch event {
@@ -60,21 +36,12 @@ final class ReflectorCoordinatorTests: XCTestCase {
         }
         // Fire a start + 20 frames + end from off the main actor, the
         // way the tokio callback does.
-        let header = Data(repeating: 0, count: 41)
-        let voice = Data(repeating: 0, count: 12)
         await Task.detached {
-            coordinator.onEvent(event: .voiceStart(
-                streamId: 1, mycall: "W1AW", suffix: "", urcall: "CQCQCQ",
-                rpt1: "", rpt2: "", headerBytes: header
-            ))
-            for i in 0..<20 {
-                coordinator.onEvent(event: .voiceFrame(
-                    streamId: 1, seq: UInt8(i), voiceBytes: voice
-                ))
+            observer.onEvent(event: .start(of: 1, from: "W1AW"))
+            for seq in UInt8(0)..<20 {
+                observer.onEvent(event: .frame(of: 1, seq))
             }
-            coordinator.onEvent(event: .voiceEnd(
-                streamId: 1, reason: .eot, text: nil, position: nil
-            ))
+            observer.onEvent(event: .end(of: 1))
         }.value
         // Poll until all 22 events pump through the serial mailbox, with a
         // 2 s deadline. A fixed sleep is flaky on a loaded machine; polling
@@ -94,7 +61,7 @@ final class ReflectorCoordinatorTests: XCTestCase {
     func testHeardEntryIdentitySurvivesPersistenceRoundTrip() throws {
         // setUp cleared the archive, so both coordinators below see
         // only what this test writes.
-        let coordinator = ReflectorCoordinator()
+        let coordinator = Station().coordinator
         coordinator.persistRecentlyHeard = true
         coordinator.logLocalTransmission(
             mycall: "W1AW", suffix: "", urcall: "CQCQCQ",
@@ -102,7 +69,7 @@ final class ReflectorCoordinatorTests: XCTestCase {
         )
         let originalId = try XCTUnwrap(coordinator.recentlyHeard.first?.id)
 
-        let reloaded = ReflectorCoordinator()
+        let reloaded = Station().coordinator
         XCTAssertEqual(reloaded.recentlyHeard.first?.id, originalId,
                        "list identity must survive a relaunch")
     }

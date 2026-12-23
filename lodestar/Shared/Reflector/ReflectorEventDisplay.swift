@@ -7,10 +7,10 @@ extension DisconnectCause {
     /// Operator-facing description of why the link ended.
     var displayText: String {
         switch self {
-        case .rejected: return "link rejected by reflector"
         case .unlinkAcked: return "unlinked"
-        case .keepaliveTimeout: return "keepalive timeout"
         case .disconnectTimeout: return "disconnect not acknowledged"
+        case .keepaliveTimeout: return "keepalive timeout"
+        case .networkFailed: return "network failed"
         case .unknown: return "unknown reason"
         }
     }

@@ -50,9 +50,9 @@ public final class TransportCoordinator {
     }
 
     /// Handle to the underlying transport, exposed only so
-    /// `RelayCoordinator` can run an `MmdvmReader`/`MmdvmWriter`
-    /// alongside the coordinator's own calls. All I/O still serialises
-    /// through the transport actor.
+    /// `RelayCoordinator` can read and write MMDVM frames alongside the
+    /// coordinator's own calls. All I/O still serialises through the
+    /// transport actor.
     public var relayTransport: RadioTransport? {
         state == .connected ? transport : nil
     }
@@ -74,12 +74,6 @@ public final class TransportCoordinator {
         IOBluetoothTransport.pairedDevices()
     }
 
-    /// Notification seam for launch auto-connect failures. Tests replace this
-    /// instead of posting into the developer's Notification Center.
-    var autoConnectFailureNotifier: @MainActor (String) -> Void = { reason in
-        NotificationManager.shared.autoConnectFailed(what: "Radio", reason: reason)
-    }
-
     /// Backoff schedule for post-drop reconnects. Overridable in tests.
     public var reconnectDelaysNs: [UInt64] = [3_000_000_000, 10_000_000_000, 30_000_000_000]
 
@@ -88,6 +82,7 @@ public final class TransportCoordinator {
     var terminalModePollDelayNs: UInt64 = 3_000_000_000
     var terminalModeTransitionWindow: Duration = .seconds(90)
 
+    private let notifier: any UserNotifier
     private var transport: RadioTransport?
     private var stateObserver: Task<Void, Never>?
     /// Synchronous fence for state observers. Task cancellation is
@@ -118,7 +113,13 @@ public final class TransportCoordinator {
     private static let rememberedAddressKey = "lodestar.rememberedRadioAddress"
     private static let rememberedNameKey = "lodestar.rememberedRadioName"
 
-    public init() {
+    public convenience init() {
+        self.init(notifier: NotificationManager.shared)
+    }
+
+    /// Tests pass a stand-in for the notifications.
+    init(notifier: any UserNotifier) {
+        self.notifier = notifier
         let defaults = UserDefaults.standard
         self.autoConnectRadio = defaults.bool(forKey: Self.autoConnectKey)
         self.rememberedRadioAddress = defaults.string(forKey: Self.rememberedAddressKey)
@@ -303,7 +304,7 @@ public final class TransportCoordinator {
         select(device)
         await connect()
         if case .failed(let message) = state {
-            autoConnectFailureNotifier(message)
+            notifier.autoConnectFailed(what: "Radio", reason: message)
         }
     }
 
@@ -842,7 +843,7 @@ public final class TransportCoordinator {
         radioMode = .unknown
         transport = nil
         stopObservingState()
-        NotificationManager.shared.radioDisconnected()
+        notifier.radioDisconnected()
         scheduleRadioReconnect()
     }
 

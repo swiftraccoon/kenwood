@@ -1,9 +1,4 @@
 name: Lodestar
-# Optional machine-local overrides (signing team for device deploys).
-# The file is gitignored; absence is fine: CI builds stay ad-hoc.
-include:
-  - path: project-local.yml
-    optional: true
 options:
   bundleIdPrefix: org.swiftraccoon.lodestar
   deploymentTarget:
@@ -32,8 +27,20 @@ settings:
     CODE_SIGNING_ALLOWED: YES
     CODE_SIGNING_REQUIRED: YES
 
+targetTemplates:
+  # Signed by the team of Signing.local.xcconfig when that file exists.
+  TeamSigned:
+    configFiles:
+      Debug: Signing.xcconfig
+      Release: Signing.xcconfig
+    settings:
+      base:
+        # Otherwise XcodeGen sets another identity for an iPad app.
+        CODE_SIGN_IDENTITY: "$(inherited)"
+
 targets:
   LodestarIPad:
+    templates: [TeamSigned]
     type: application
     platform: iOS
     sources:
@@ -98,6 +105,7 @@ targets:
         SUPPORTS_MACCATALYST: NO
 
   LodestarDriver:
+    templates: [TeamSigned]
     type: driver-extension
     # DriverKit dexts compile against the `driverkit` SDK, NOT
     # `iphoneos`: they're a separate toolchain even though they run
@@ -180,6 +188,7 @@ targets:
   # format, MFi accessories). Read-only inspection; no radio control;
   # the "iPhone is out of scope" platform decision (CAT/serial/BT) stands.
   USBProbe:
+    templates: [TeamSigned]
     type: application
     platform: iOS
     sources:

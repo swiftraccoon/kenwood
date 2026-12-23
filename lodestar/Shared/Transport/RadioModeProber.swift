@@ -84,60 +84,30 @@ public struct RadioModeProber {
             await drainCatLine(until: deadline)
             return .cat
         }
-        guard first == 0xE0 else {
+        guard first == probe.first else {
             return .unrecognized(firstByte: first)
         }
 
-        // Read exactly the advertised MMDVM frame length. This both prevents
-        // a prefix or echoed request from proving terminal mode and leaves a
-        // coalesced following frame for the relay reader.
-        var frameBytes = [first]
-        guard let length = try await readOneByte(until: deadline) else {
-            return .unrecognized(firstByte: first)
-        }
-        frameBytes.append(length)
-        let frameLength: Int
-        if length == 0 {
-            guard let extended = try await readOneByte(until: deadline) else {
+        // Read byte by byte up to the end of one frame, so that a frame
+        // behind it stays in the transport for the relay reader. Only an
+        // answer with a version proves terminal mode, not a prefix or an
+        // echo of the probe.
+        let received = RadioFrameReader()
+        var frames = received.push(bytes: Data([first]))
+        while frames.isEmpty {
+            guard let byte = try await readOneByte(until: deadline) else {
                 return .unrecognized(firstByte: first)
             }
-            frameBytes.append(extended)
-            frameLength = Int(extended) + 255
-        } else {
-            frameLength = Int(length)
+            frames = received.push(bytes: Data([byte]))
         }
-        guard frameLength >= 3 else {
+        guard case .version(let version, let description) = frames.first else {
+            log.warning("radio-mode probe: the answer has no version")
             return .unrecognized(firstByte: first)
         }
-        while frameBytes.count < frameLength {
-            let chunk = try await readChunkWithTimeout(
-                transport: transport,
-                maxBytes: frameLength - frameBytes.count,
-                deadline: deadline
-            )
-            try Task.checkCancellation()
-            guard let chunk, !chunk.isEmpty else {
-                return .unrecognized(firstByte: first)
-            }
-            frameBytes.append(contentsOf: chunk)
-        }
-
-        do {
-            let decoded = try decodeMmdvmBytes(bytes: Data(frameBytes))
-            guard decoded.bytesConsumed == frameBytes.count,
-                  let frame = decoded.frame,
-                  frame.command == 0x00 else {
-                return .unrecognized(firstByte: first)
-            }
-            let version = try parseMmdvmVersionPayload(payload: frame.payload)
-            log.info(
-                "radio-mode probe: proved MMDVM protocol \(version.protocol), \(version.description, privacy: .public)"
-            )
-            return .mmdvm
-        } catch {
-            log.warning("radio-mode probe: invalid GetVersion response: \(error)")
-            return .unrecognized(firstByte: first)
-        }
+        log.info(
+            "radio-mode probe: proved MMDVM protocol \(version), \(description, privacy: .public)"
+        )
+        return .mmdvm
     }
 
     private func readOneByte(

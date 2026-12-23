@@ -1,49 +1,89 @@
 # lodestar-core
 
-This crate does **not** depend on `kenwood-thd75`: the CAT/MCP code here is a
-port, not a dependency. Keep it that way.
+The Rust side of the app Lodestar, exposed to Swift through UniFFI. It does
+**not** depend on `kenwood-thd75`: what it states about the radio is a copy.
+Keep it that way. Only the tests use `kenwood-thd75`, to compare the two.
 
 ## Commands
 
-`./lodestar-core/scripts/build-xcframework.sh` runs from anywhere; it derives the
-workspace root from its own location.
+- `./lodestar-core/scripts/build-xcframework.sh` runs from anywhere and writes
+  `lodestar/LodestarKit.xcframework` and `lodestar/Generated`. The targets that
+  it needs are in the README. The library has parts for iPad, simulator and Mac,
+  and **none for Mac Catalyst**, which has no `IOBluetoothDevice`.
+- The script runs `src/bin/uniffi-bindgen.rs`, so the generator always has the
+  version of the `uniffi` dependency. A new dependency needs a
+  `use <name> as _;` there.
+- On macOS, `./lint.sh` (full, or with `-p lodestar-core`) also builds and tests
+  the app.
+- Nothing compiles the Swift examples of the README. After a change to them, or
+  to an item that they use, check them in a file of their own:
 
-- Needs the Apple targets installed: `rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin`.
-- Outputs `lodestar/LodestarKit.xcframework` with three slices (`ios-arm64`, `ios-arm64_x86_64-simulator`, `macos-arm64_x86_64`; **no Mac Catalyst slice**) plus a regenerated `lodestar/Generated/LodestarCore.swift`. Inside each slice the UniFFI-emitted `*.modulemap` is copied to `Headers/module.modulemap` so Xcode auto-discovers the `LodestarCoreFFI` C module with no `MODULEMAP_FILE` build setting. A content-hashed cache short-circuits an unchanged rebuild.
-- `src/bin/uniffi-bindgen.rs` is a crate-local binary so the generator can never drift from the `uniffi` dependency version; the xcframework script runs it.
+  ```bash
+  cargo build -p lodestar-core
+  cargo run -p lodestar-core --bin uniffi-bindgen -- generate --language swift \
+      --library target/debug/liblodestar_core.a --out-dir OUT
+  swiftc -typecheck -Xcc -fmodule-map-file=OUT/LodestarCoreFFI.modulemap \
+      -I OUT OUT/LodestarCore.swift EXAMPLES.swift
+  ```
 
-## FFI contract (this crate owns it; Swift consumes)
+## Interface for Swift
 
-- `CatCommand`: `Identify` (`ID\r`) and `FirmwareVersion` (`FV\r`). `CatResponse`: `Identify`, `FirmwareVersion`, `Unknown` (radio replied `?`), `NotAvailableInMode` (`N`), `Raw`.
-- `ReflectorConnectionConfig::new` validates the foreign connection candidate without I/O; `ReflectorSession::connect` consumes that checked configuration asynchronously. `ReflectorObserver` callbacks run on the session task and must return promptly.
-- `ReflectorEvent` carries `SlowDataUpdate` (sticky; fires whenever assembled text or DPRS position changes mid-stream) and `Unknown { detail }` alongside the voice and lifecycle variants. Adding a variant is a Swift-side breaking change; `Unknown` exists so an unrecognised event is never conflated with teardown.
-- `header_bytes` is the raw 41-byte on-wire D-STAR header (MMDVM command `0x10`); `voice_bytes` is a raw 12-byte frame, 9 bytes AMBE plus 3 bytes slow data (MMDVM command `0x11`).
-- One background task per session owns the `AsyncSession<P>` and pumps `next_event()`. `disconnect()` signals it over a `oneshot` and awaits the task; the TX path reaches the same task through a bounded `mpsc` with per-command `oneshot` replies.
-- DPlus connect runs `AuthClient::authenticate()` over TCP before the UDP handshake. When both fail the returned error says so and points at XRF/DCS, which need no auth. Consumers surface that message instead of inventing one.
-- `VoiceStreamId` and `VoiceSequence` use checked foreign lifting; transmission rejects zero IDs and indices above 20 before queueing. Swift aliases remain `UInt16` and `UInt8`; generated values wrap indices modulo 21. Raw radio bytes remain separate observations.
-- MCP pages have immutable 256-byte contents. Only `McpPage::write_command` admits a writable address; a parsed calibration page remains read-only.
+- The `///` comments of exported items become the documentation that Xcode
+  shows. Write no links and no Rust examples there; those stand in the texts of
+  the modules. The fields of a `uniffi::Record` are public in Swift, also if
+  they are private in Rust, so each needs a comment.
+- An item of `lodestar.udl` has its text there and in Rust. Keep both the same.
+- A new case of `ReflectorEvent`, `DisconnectCause` or `VoiceEndCause` breaks a
+  `switch` of the app; change both in one commit. What has no case of its own
+  becomes `Unknown`, never the end of a link.
+- Each session reports `Connected` first, and one `Disconnected` and `Ended` at
+  its end, whatever ends the link. The app relies on that.
+- The app shows the text in a `ReflectorError` to a person. It says what helps,
+  such as a reflector that needs no login.
+- Stream numbers and frame places come in as `VoiceStreamId` and
+  `VoiceSequence`, which refuse a wrong number before anything is queued.
+- The command bytes of MMDVM stand in `mmdvm-core` only. Swift gets a
+  `RadioFrame`, and whole frames for the radio from the `mmdvm_` functions.
+- Only `McpPage::write_command` makes a command that writes. It refuses the
+  pages with the calibration of the radio.
+- The lists in `data/` are read, checked and merged by
+  `dstar_gateway_core::hosts`, not here.
 
-## Known duplication sites (propagate fixes)
+## Copy of the TH-D75 protocol
 
-- `drive_handshake_to_connected` delegates to `dstar_gateway::tokio_shell::drive_connecting`, as do the Sextant and Stargazer equivalents. Protocol fixes go there.
-- `mcp.rs` owns Lodestar's typed MCP-D75 schema: model and firmware identities, Menu 985 interface routing at `0x1093`, Menu 650 gateway mode at `0x1CA0`. These duplicate `kenwood-thd75`, whose registry pins remain the watchdog. Swift consumes the UniFFI schema and must not duplicate identities, offsets or stored values.
-- `reflector.rs` owns host-list machinery; sextant's `hosts.rs` is a deliberately separate implementation, with the rationale in `sextant/AGENTS.md`.
+- `cat.rs` and `mcp.rs` repeat what `kenwood-thd75` states: the queries `ID` and
+  `FV`, the accepted model and firmware versions, the commands, replies and page
+  frames of the programming mode, the last writable page, and the offsets and
+  values of Menus 985 and 650. `thd75_agreement.rs` compares all of it. A value
+  that is added here is added there in the same commit.
+- When the comparison fails, correct the crate that is wrong, never the test.
+  The menu registry of `kenwood-thd75` is generated; an offset there is right.
+- Swift takes these values from the exported functions and states none of them.
+  Its tests write the bytes out.
+- The waits of `McpSession.swift` (5 ms before the entry command, 50 ms after
+  its reply, 10 ms after a page command) are its own. No test compares them with
+  those of `kenwood-thd75`.
 
 ## UniFFI gotchas (single owner for the workspace)
 
-- Mixed UDL plus `#[uniffi::export]` crates require `uniffi-bindgen generate --library <path/to/lib.a>`. UDL-only mode silently omits proc-macro items, and the generated Swift simply will not contain them.
-- Crate-local `uniffi.toml` is discovered through the enabled `cargo-metadata` feature. The `--config` argument accepts a global configuration, not the crate-local file.
-- `uniffi::export(async_runtime = "tokio")` needs the `"tokio"` feature on the `uniffi` dependency. Async methods on `#[derive(uniffi::Object)]` types take `self: Arc<Self>`.
+- A crate with both a UDL file and `#[uniffi::export]` needs
+  `uniffi-bindgen generate --library <path/to/lib.a>`. With the UDL file as the
+  input, the Swift code lacks every item of the macros, without a message.
+- The generator finds `uniffi.toml` of the crate through the feature
+  `cargo-metadata`. Its argument `--config` is for a global configuration.
+- `uniffi::export(async_runtime = "tokio")` needs the feature `tokio` of
+  `uniffi`. Async methods of a `uniffi::Object` take `self: Arc<Self>`.
+- Bytes are `Data` in Swift, but `[UInt8]` in a function of the UDL file.
+- An argument that a custom type refuses is thrown in Swift as an internal error
+  of the bindings, which has no public type, not as the error of the function.
+- Cancelling a Swift task does not stop a Rust future. It runs to its end.
 
-## Lint opt-outs versus the workspace
+## Lints
 
-Three crate-level exceptions are forced by UniFFI scaffolding: `unsafe_code = "forbid"` (it emits
-`#[unsafe(no_mangle)]`), `clippy::missing_const_for_fn`, and
-`unused_qualifications` (it emits `std::vec::Vec<u8>`). UDL-exposed
-`fn(Vec<u8>)` entry points additionally carry a file-local
-`#[expect(clippy::needless_pass_by_value, reason = "UniFFI FFI boundary requires owned Vec<u8>")]`.
-
-Keep generated UDL scaffolding in its private module and re-export its public
-items at the crate root. Its generated-only `#[expect(clippy::large_const_arrays)]`
-covers UniFFI's non-`Copy` 32 KiB compile-time metadata buffer, consumed to create
-the exact-sized exported byte array. Handwritten modules retain the denied lint.
+- They differ from the workspace because of the code that UniFFI generates: no
+  `unsafe_code` rule (each module here forbids unsafe code itself), no
+  `unused_qualifications`, and `missing_const_for_fn` allowed.
+- Keep the generated code in its private module, whose `#[expect]` covers the
+  large constant arrays, and export its items at the crate root.
+- An exported function that only reads a `Vec` or a record carries
+  `#[expect(clippy::needless_pass_by_value)]`; UniFFI passes both by value.

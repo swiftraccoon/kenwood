@@ -7,16 +7,6 @@ import OSLog
 
 private let log = Logger(subsystem: "org.swiftraccoon.lodestar", category: "relay")
 
-/// MMDVM command byte constants from `mmdvm-core::command`. Copied
-/// here because UniFFI doesn't ship plain Rust `const` values to
-/// Swift; they're protocol constants, not crate-version-sensitive.
-private enum MmdvmCmd {
-    static let dstarHeader: UInt8 = 0x10
-    static let dstarData: UInt8 = 0x11
-    static let dstarLost: UInt8 = 0x12
-    static let dstarEot: UInt8 = 0x13
-}
-
 /// Generates valid D-STAR indices independently of raw radio counter bytes.
 struct RelayVoiceSequence: Sendable {
     private var index: UInt8 = 0
@@ -33,15 +23,17 @@ struct RelayVoiceSequence: Sendable {
 /// Bridges MMDVM D-STAR frames between a TH-D75 in Reflector Terminal
 /// Mode and an active `ReflectorSession`. When started:
 ///
-/// - **Radio → Reflector:** reads MMDVM frames off the BT transport,
-///   filters for `DStarHeader` / `DStarData` / `DStarEot`, and calls
+/// - **Radio → Reflector:** reads MMDVM frames off the transport and
+///   passes each header, voice frame and end of a transmission to
 ///   `ReflectorSession.sendHeader` / `sendVoice` / `sendEot`.
 /// - **Reflector → Radio:** hooks into `ReflectorCoordinator` so every
 ///   reflector voice event is re-wrapped as an MMDVM frame and sent
 ///   back down the transport.
 ///
 /// Both directions run only while the radio mode is `.mmdvm` and the
-/// reflector session is connected; `stop()` is idempotent.
+/// reflector session is connected; `stop()` is idempotent. A
+/// transmission that runs when the relay stops gets its end, on
+/// whichever side is still there.
 @Observable
 @MainActor
 public final class RelayCoordinator {
@@ -66,7 +58,14 @@ public final class RelayCoordinator {
     /// Reflector→radio mailbox: the relay hook yields here and ONE
     /// task drains it, preserving header→data→EOT write order.
     private var relayEventContinuation: AsyncStream<ReflectorEvent>.Continuation?
+
+    /// Ends by itself when the mailbox is finished and empty. Never
+    /// cancel it: a cancelled write breaks the Bluetooth link to the
+    /// radio.
     private var relayEventPump: Task<Void, Never>?
+
+    /// The radio has a part of a transmission, and no end yet.
+    private var radioIsReceiving = false
 
     /// Outbound (radio→reflector) stream state. `nil` between streams.
     private var outboundStreamId: UInt16?
@@ -99,13 +98,18 @@ public final class RelayCoordinator {
     public func start() async {
         guard state != .running, state != .starting else { return }
         state = .starting
+        lastError = nil
+        // What the last run still writes comes first. Nothing below
+        // waits, so a `stop()` finds the relay whole or not at all.
+        await relayEventPump?.value
+        guard state == .starting else { return }
 
         // Gate on preconditions.
         guard transportCoordinator.radioMode == .mmdvm else {
             failWith("radio is not in MMDVM mode (current: \(transportCoordinator.radioMode))")
             return
         }
-        guard reflectorCoordinator.activeSession != nil else {
+        guard let session = reflectorCoordinator.activeSession else {
             failWith("no active reflector session")
             return
         }
@@ -124,16 +128,16 @@ public final class RelayCoordinator {
         relayEventContinuation = continuation
         relayEventPump = Task { [weak self] in
             for await event in events {
-                guard let self else { return }
-                await self.handleReflectorEvent(event, transport: transport)
+                await self?.handleReflectorEvent(event, transport: transport)
             }
+            await self?.endLastTransmission(on: transport)
         }
         reflectorCoordinator.relayHook = { [weak self] event in
             self?.relayEventContinuation?.yield(event)
         }
 
         // Radio→reflector: start the MMDVM reader.
-        await startReader(on: transport)
+        startReader(on: transport, session: session)
 
         state = .running
         // The radio speaker now owns the audio path; silence the
@@ -143,81 +147,80 @@ public final class RelayCoordinator {
     }
 
     /// Start the MMDVM reader and pump its frames into the reflector
-    /// session until the stream ends, then run full teardown. Extracted
-    /// from `start()` so the DEBUG test helper can exercise the
-    /// reader-ended teardown path without a live reflector session;
-    /// `activeSession` is re-read here (rather than captured by the
-    /// caller) so it can legitimately be `nil` under the test helper.
-    private func startReader(on transport: RadioTransport) async {
+    /// session until the stream ends, then run full teardown.
+    private func startReader(
+        on transport: RadioTransport,
+        session: any ReflectorSessionProtocol
+    ) {
         let reader = MmdvmReader(transport: transport)
-        self.mmdvmReader = reader
-        await reader.start()
-        let frames = await reader.frames
-        let session = reflectorCoordinator.activeSession
+        mmdvmReader = reader
         readerTask = Task { [weak self] in
-            for await frame in frames {
-                guard let session else {
-                    log.warning("Relay: no active reflector session; stopping reader")
-                    break
-                }
-                await self?.handleRadioFrame(frame, session: session, transport: transport)
+            await reader.start()
+            for await frame in reader.frames {
+                await self?.handleRadioFrame(frame, session: session)
             }
-            // Stream ended (transport closed or reader stopped).
-            await self?.markStopped()
+            // Stream ended (transport closed or reader stopped). A
+            // transmission of the radio that still runs breaks off here.
+            if self?.outboundStreamId != nil {
+                await self?.handleRadioFrame(.lost, session: session)
+            }
+            self?.markStopped()
         }
     }
 
-    /// Stop the relay. Idempotent.
+    /// Stop the relay. Idempotent. Returns when both sides have the end
+    /// of a transmission that was running.
     public func stop() async {
-        if let r = mmdvmReader { await r.stop() }
-        markStopped()
-        state = .stopped
+        // The three of one run: another can begin while this waits.
+        let (reader, radioToReflector, reflectorToRadio) =
+            (mmdvmReader, readerTask, relayEventPump)
+        if reader == nil { state = .stopped }
+        await reader?.stop()
+        await radioToReflector?.value
+        await reflectorToRadio?.value
     }
 
     // MARK: - Internal
 
     private func handleRadioFrame(
-        _ frame: MmdvmFrame,
-        session: ReflectorSession,
-        transport _: RadioTransport
+        _ frame: RadioFrame,
+        session: any ReflectorSessionProtocol
     ) async {
         framesFromRadio += 1
         do {
-            switch frame.command {
-            case MmdvmCmd.dstarHeader:
+            switch frame {
+            case .header(let mycall, let suffix, let urcall, let headerBytes):
                 // New inbound stream from the radio. Generate a fresh
-                // stream ID (non-zero) and forward the 41-byte header.
+                // stream ID (non-zero) and forward the header.
                 let streamId = Self.freshStreamId()
                 outboundStreamId = streamId
                 outboundSequence = RelayVoiceSequence()
-                // Decode the radio's header so we can synthesise a
+                // Keep the callsigns so we can synthesise a
                 // recently-heard entry for our own TX on EOT; the
                 // reflector won't echo it back.
-                if let decoded = decodeRadioHeader(bytes: frame.payload) {
-                    localTx = LocalTxTracker(
-                        mycall: decoded.mycall,
-                        suffix: decoded.suffix,
-                        urcall: decoded.urcall,
-                        startedAt: Date(),
-                        frames: 0
-                    )
-                }
+                localTx = LocalTxTracker(
+                    mycall: mycall,
+                    suffix: suffix,
+                    urcall: urcall,
+                    startedAt: Date(),
+                    frames: 0
+                )
                 log.info("Relay: radio → reflector HEADER, streamId=0x\(String(streamId, radix: 16))")
                 try await session.sendHeader(
-                    headerBytes: frame.payload,
+                    headerBytes: headerBytes,
                     streamId: streamId
                 )
-            case MmdvmCmd.dstarData:
+            case .voice(let voiceBytes):
                 guard let sid = outboundStreamId else {
-                    log.warning("Relay: ignoring DStarData with no header yet")
+                    log.warning("Relay: ignoring voice with no header yet")
                     return
                 }
                 let seq = outboundSequence.take()
                 if localTx != nil {
                     localTx?.frames &+= 1
                 }
-                try await session.sendVoice(streamId: sid, seq: seq, voiceBytes: frame.payload)
-            case MmdvmCmd.dstarEot, MmdvmCmd.dstarLost:
+                try await session.sendVoice(streamId: sid, seq: seq, voiceBytes: voiceBytes)
+            case .end, .lost:
                 guard let sid = outboundStreamId else { return }
                 let seq = outboundSequence.current
                 // send_eot returns the assembled TX message (Kenwood
@@ -238,10 +241,9 @@ public final class RelayCoordinator {
                 }
                 localTx = nil
                 log.info("Relay: radio → reflector EOT")
-            default:
-                // Any other MMDVM command (status, version, etc.) is
-                // informational at the relay layer; skip.
-                break
+            case .version, .other:
+                // Nothing that a reflector gets.
+                log.info("Relay: ignoring \(String(describing: frame))")
             }
             // Frames are flowing again; clear any stale relay error.
             lastError = nil
@@ -252,20 +254,22 @@ public final class RelayCoordinator {
     }
 
     private func handleReflectorEvent(_ event: ReflectorEvent, transport: RadioTransport) async {
-        let writer = MmdvmWriter(transport: transport)
         do {
             switch event {
             case .voiceStart(_, _, _, _, _, _, let headerBytes):
                 framesFromReflector += 1
-                try await writer.send(command: MmdvmCmd.dstarHeader, payload: headerBytes)
+                radioIsReceiving = true
+                try await transport.write(Array(mmdvmHeaderFrame(headerBytes: headerBytes)))
                 log.info("Relay: reflector → radio HEADER (\(headerBytes.count) bytes)")
             case .voiceFrame(_, _, let voiceBytes):
                 framesFromReflector += 1
-                try await writer.send(command: MmdvmCmd.dstarData, payload: voiceBytes)
+                radioIsReceiving = true
+                try await transport.write(Array(mmdvmVoiceFrame(voiceBytes: voiceBytes)))
             case .voiceEnd:
-                try await writer.send(command: MmdvmCmd.dstarEot, payload: Data())
+                radioIsReceiving = false
+                try await transport.write(Array(mmdvmEndFrame()))
                 log.info("Relay: reflector → radio EOT")
-            case .connected, .disconnected, .pollEcho, .slowDataUpdate, .ended, .unknown:
+            case .connected, .disconnected, .keepalive, .slowDataUpdate, .ended, .unknown:
                 // Slow-data text / GPS is surfaced by the reflector
                 // coordinator for the UI; it isn't relayed to the
                 // radio as a standalone frame (the text/GPS bytes
@@ -278,19 +282,29 @@ public final class RelayCoordinator {
         }
     }
 
-    /// Teardown shared by `stop()` and the reader-ended path. Clears
-    /// the reflector→radio hook so a dead transport can't keep
-    /// receiving events, and flushes any in-progress local TX.
+    /// The relay writes nothing more to the radio. If the radio still
+    /// waits for the end of a transmission, send it.
+    private func endLastTransmission(on transport: RadioTransport) async {
+        guard radioIsReceiving else { return }
+        radioIsReceiving = false
+        do {
+            try await transport.write(Array(mmdvmEndFrame()))
+            log.info("Relay: reflector → radio EOT, the transmission broke off")
+        } catch {
+            log.info("Relay: the radio left during a transmission: \(error)")
+        }
+    }
+
+    /// Teardown of a run, after its reader has ended. Clears the
+    /// reflector→radio hook so a dead transport can't keep receiving
+    /// events, and flushes any in-progress local TX.
     private func markStopped() {
         relayEventContinuation?.finish()
         relayEventContinuation = nil
-        relayEventPump?.cancel()
-        relayEventPump = nil
         reflectorCoordinator.relayHook = nil
         // The relay has released the audio path; let the on-device
         // monitor resume (subject to the user's monitor toggle).
         reflectorCoordinator.suppressMonitorForRelay = false
-        readerTask?.cancel()
         readerTask = nil
         mmdvmReader = nil
         outboundStreamId = nil
@@ -302,10 +316,8 @@ public final class RelayCoordinator {
             )
             localTx = nil
         }
-        if state == .running || state == .starting {
-            state = .stopped
-            log.info("Relay: stopped (reader ended or stop())")
-        }
+        state = .stopped
+        log.info("Relay: stopped (reader ended or stop())")
     }
 
     private func failWith(_ msg: String) {
@@ -323,14 +335,4 @@ public final class RelayCoordinator {
         } while sid == 0
         return sid
     }
-
-    #if DEBUG
-    /// Test-only: enter `.running` with a live reader but no session,
-    /// so teardown paths can be exercised without a reflector.
-    public func simulateRunningForTests() {
-        guard let transport = transportCoordinator.relayTransport else { return }
-        state = .running
-        Task { await self.startReader(on: transport) }
-    }
-    #endif
 }

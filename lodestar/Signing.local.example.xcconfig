@@ -1,0 +1,5 @@
+// Copy this file to Signing.local.xcconfig and enter the ID of your paid Apple
+// Developer team. The app and its USB driver need the same team.
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+CODE_SIGN_STYLE = Automatic
+CODE_SIGN_IDENTITY = Apple Development

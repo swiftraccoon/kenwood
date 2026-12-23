@@ -1,26 +1,30 @@
-//! Checked foreign representations of D-STAR stream and superframe values.
+//! Numbers of a transmission and of its frames, checked.
+//!
+//! A call from Swift with a number that does not fit throws an internal error
+//! of the bindings. It is no case of the errors of this crate.
 
-use std::fmt;
-
+use checked_newtype::{checked_integer_traits, forward_formats};
 use dstar_gateway_core::{FrameSequence, StreamId};
 
-/// A nonzero D-STAR voice stream identifier, lifted from a foreign `u16`.
+/// Number that all frames of one transmission carry, from 1 to 65535.
+///
+/// In Swift it is a `UInt16`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VoiceStreamId(StreamId);
 
 impl VoiceStreamId {
-    /// Validate a stream identifier before queueing a transmission.
+    /// Check a number.
     ///
     /// # Errors
     ///
-    /// Returns [`WireValueError::ZeroStreamId`] for zero.
+    /// [`WireValueError::ZeroStreamId`] for 0.
     pub fn new(raw: u16) -> Result<Self, WireValueError> {
         StreamId::new(raw)
             .map(Self)
             .ok_or(WireValueError::ZeroStreamId)
     }
 
-    /// The nonzero wire value.
+    /// The number.
     #[must_use]
     pub const fn get(self) -> u16 {
         self.0.get()
@@ -31,50 +35,43 @@ impl VoiceStreamId {
     }
 }
 
-impl TryFrom<u16> for VoiceStreamId {
-    type Error = WireValueError;
-    fn try_from(raw: u16) -> Result<Self, Self::Error> {
-        Self::new(raw)
-    }
-}
-
-impl From<VoiceStreamId> for u16 {
-    fn from(value: VoiceStreamId) -> Self {
-        value.get()
-    }
-}
+checked_integer_traits!(VoiceStreamId, u16, get, WireValueError);
+forward_formats!(VoiceStreamId, get: Display);
 
 uniffi::custom_type!(VoiceStreamId, u16, {
     lower: |value| value.get(),
     try_lift: |raw| Ok(VoiceStreamId::new(raw)?),
 });
 
-/// A D-STAR index in `0..=20`, without header or end-of-transmission bits.
+/// Place of a voice frame in its group of 21, from 0 to 20.
+///
+/// In Swift it is a `UInt8`. The bits that mark a header or the end of a
+/// transmission do not belong to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VoiceSequence(FrameSequence);
 
 impl VoiceSequence {
-    /// The synchronization index at the beginning of a superframe.
+    /// The first frame of a group, which carries the sync pattern.
     pub const ZERO: Self = Self(FrameSequence::ZERO);
 
-    /// Validate an index without normalizing flag bits or malformed values.
+    /// Check a place.
     ///
     /// # Errors
     ///
-    /// Returns [`WireValueError::InvalidSequence`] for values above 20.
+    /// [`WireValueError::InvalidSequence`] above 20.
     pub fn new(raw: u8) -> Result<Self, WireValueError> {
         FrameSequence::new(raw)
             .map(Self)
             .ok_or(WireValueError::InvalidSequence { raw })
     }
 
-    /// The index within its 21-frame superframe.
+    /// The place.
     #[must_use]
     pub const fn get(self) -> u8 {
         self.0.get()
     }
 
-    /// The next index, wrapping from 20 to zero.
+    /// The place of the following frame. After 20 comes 0.
     #[must_use]
     pub const fn next(self) -> Self {
         Self(self.0.next())
@@ -85,85 +82,24 @@ impl VoiceSequence {
     }
 }
 
-impl TryFrom<u8> for VoiceSequence {
-    type Error = WireValueError;
-    fn try_from(raw: u8) -> Result<Self, Self::Error> {
-        Self::new(raw)
-    }
-}
-
-impl From<VoiceSequence> for u8 {
-    fn from(value: VoiceSequence) -> Self {
-        value.get()
-    }
-}
+checked_integer_traits!(VoiceSequence, u8, get, WireValueError);
+forward_formats!(VoiceSequence, get: Display);
 
 uniffi::custom_type!(VoiceSequence, u8, {
     lower: |value| value.get(),
     try_lift: |raw| Ok(VoiceSequence::new(raw)?),
 });
 
-impl fmt::Display for VoiceStreamId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.get(), f)
-    }
-}
-impl fmt::Binary for VoiceStreamId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Binary::fmt(&self.get(), f)
-    }
-}
-impl fmt::Octal for VoiceStreamId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Octal::fmt(&self.get(), f)
-    }
-}
-impl fmt::LowerHex for VoiceStreamId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::LowerHex::fmt(&self.get(), f)
-    }
-}
-impl fmt::UpperHex for VoiceStreamId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::UpperHex::fmt(&self.get(), f)
-    }
-}
-impl fmt::Display for VoiceSequence {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.get(), f)
-    }
-}
-impl fmt::Binary for VoiceSequence {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Binary::fmt(&self.get(), f)
-    }
-}
-impl fmt::Octal for VoiceSequence {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Octal::fmt(&self.get(), f)
-    }
-}
-impl fmt::LowerHex for VoiceSequence {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::LowerHex::fmt(&self.get(), f)
-    }
-}
-impl fmt::UpperHex for VoiceSequence {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::UpperHex::fmt(&self.get(), f)
-    }
-}
-
-/// Invalid D-STAR values rejected before protocol work is accepted.
+/// A number that no voice frame can carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum WireValueError {
-    /// Zero cannot identify a voice stream.
+    /// The number of a transmission is 0.
     #[error("voice stream identifier must be nonzero")]
     ZeroStreamId,
-    /// The candidate includes flags or lies outside the superframe.
+    /// The place of a frame is above 20.
     #[error("voice sequence {raw} is outside 0..=20")]
     InvalidSequence {
-        /// Rejected original byte.
+        /// The place that was passed.
         raw: u8,
     },
 }
@@ -173,16 +109,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn foreign_values_use_the_same_checked_construction() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn swift_can_pass_only_valid_numbers() -> Result<(), Box<dyn std::error::Error>> {
         assert!(
             <VoiceStreamId as uniffi::Lift<crate::UniFfiTag>>::try_lift(0).is_err(),
-            "foreign zero stream was admitted"
+            "0 is no number of a transmission"
         );
         for raw in [21, 0x40, 0x80, 255] {
             assert!(
                 <VoiceSequence as uniffi::Lift<crate::UniFfiTag>>::try_lift(raw).is_err(),
-                "foreign sequence was normalized: {raw}"
+                "{raw} is no place of a frame"
             );
         }
         assert_eq!(VoiceStreamId::new(u16::MAX)?.get(), u16::MAX);

@@ -1,540 +1,468 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Reflector session wrapper for the Rust-to-Swift FFI boundary.
+//! A link to a reflector: connect, receive, transmit, disconnect.
 //!
-//! Each connect spawns a tokio task that owns an
-//! `dstar_gateway::tokio_shell::AsyncSession<P>` for one of the three
-//! D-STAR reflector protocols (`DPlus` / `DExtra` / `Dcs`). The task
-//! pumps `AsyncSession::next_event()` in a loop and dispatches
-//! translated events to a Swift-implemented [`ReflectorObserver`]
-//! callback. A oneshot channel carries the graceful-disconnect signal
-//! from the foreground `ReflectorSession` handle to the task.
+//! Check what a person has entered, link, and take the events:
 //!
-//! `DPlus` also runs the [`AuthClient`] TCP handshake before the UDP
-//! connect. A failed authentication is retained while the UDP handshake is
-//! attempted with an empty host list; a combined failure reports both details.
+//! ```no_run
+//! use std::sync::Arc;
+//!
+//! use lodestar_core::session::{ReflectorEvent, ReflectorObserver};
+//! use lodestar_core::{
+//!     Reflector, ReflectorConnectionCandidate, ReflectorConnectionConfig, ReflectorProtocol,
+//!     ReflectorSession, VoiceSequence, VoiceStreamId,
+//! };
+//!
+//! #[derive(Debug)]
+//! struct Printer;
+//!
+//! impl ReflectorObserver for Printer {
+//!     fn on_event(&self, event: ReflectorEvent) {
+//!         println!("{event:?}");
+//!     }
+//! }
+//!
+//! /// Links, sends one voice frame with its header, and ends the link.
+//! async fn send_one(header: [u8; 41], voice: [u8; 12]) -> Result<(), Box<dyn std::error::Error>> {
+//!     let configuration = ReflectorConnectionConfig::new(ReflectorConnectionCandidate {
+//!         callsign: "N0CALL".to_owned(),
+//!         reflector: Reflector {
+//!             name: "XRF030".to_owned(),
+//!             host: "xrf030.example.org".to_owned(),
+//!             port: 30001,
+//!             protocol: ReflectorProtocol::DExtra,
+//!         },
+//!         local_module: "B".to_owned(),
+//!         reflector_module: "C".to_owned(),
+//!     })?;
+//!     let session = ReflectorSession::connect(configuration, Arc::new(Printer)).await?;
+//!     let (stream, first) = (VoiceStreamId::new(1)?, VoiceSequence::ZERO);
+//!     session.clone().send_header(header.to_vec(), stream).await?;
+//!     session.clone().send_voice(stream, first, voice.to_vec()).await?;
+//!     let _text = session.clone().send_eot(stream, first.next()).await?;
+//!     session.disconnect().await?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! # Cancellation
+//!
+//! This is about a dropped future in Rust. A call from Swift always runs to its
+//! end.
+//!
+//! - [`ReflectorSession::connect`] closes its socket. A reflector that has
+//!   accepted the link is not told.
+//! - A `send` function has sent nothing if its request was still waiting for
+//!   one of the 64 places in the queue. After that, the packet goes out all the
+//!   same.
+//! - [`ReflectorSession::disconnect`] has begun to end the link. A further call
+//!   waits for the rest and returns the result.
 
-use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 
 use dstar_gateway::auth::AuthClient;
-use dstar_gateway::tokio_shell::AsyncSession;
-use dstar_gateway_core::codec::dplus::HostList;
-use dstar_gateway_core::dprs::{DprsReport, Latitude, Longitude};
+use dstar_gateway::tokio_shell::{
+    AsyncSession, ConnectError, Connector, LinkError, LinkFailure, LinkTarget,
+};
 use dstar_gateway_core::header::{DstarHeader, ENCODED_LEN as HEADER_ENCODED_LEN};
-use dstar_gateway_core::hosts::HostAddress;
+use dstar_gateway_core::hosts::{HostAddress, HostEndpoint};
 use dstar_gateway_core::session::client::{
-    Connected, Connecting, DExtra, DPlus, Dcs, DisconnectReason, Event, Session, VoiceEndReason,
+    ClientProtocol, DisconnectReason, Event, VoiceEndReason,
 };
-use dstar_gateway_core::slowdata::{SlowDataTextCollector, descramble};
 use dstar_gateway_core::voice::VoiceFrame;
-use dstar_gateway_core::{
-    Callsign, DcsReflector, FrameSequence, Module, RelayRouting, RoutingCallsign, StreamId,
-};
+use dstar_gateway_core::{Callsign, FrameSequence, Module, RoutingCallsign, StreamId};
 use thiserror::Error;
-use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
-use tracing::debug;
 
-use crate::reflector::{Reflector, ReflectorProtocol};
+use crate::reflector::Reflector;
+use crate::slow_data::{GpsPosition, StreamSlowData};
 use crate::wire::{VoiceSequence, VoiceStreamId};
 
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
 
-/// Handshake timeout: how long the session waits for the reflector to
-/// ACK the LINK before giving up.
-const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-const SETUP_BUDGET: std::time::Duration = std::time::Duration::from_secs(35);
-
-/// Editable foreign connection inputs; construction of the executable
-/// [`ReflectorConnectionConfig`] validates the complete candidate without I/O.
+/// What a person enters to link to a reflector. Nothing of it is checked yet.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ReflectorConnectionCandidate {
-    /// Local station prefix, occupying at most seven routing bytes.
+    /// Callsign of the station, at most 7 characters, without a module. It is
+    /// sent as it is written here, so use capital letters.
     pub callsign: String,
-    /// Directory or manually entered endpoint candidate.
+    /// The reflector.
     pub reflector: Reflector,
-    /// Local A-Z module letter.
+    /// Module of the station, one letter from `A` to `Z`. A small letter means
+    /// the same.
     pub local_module: String,
-    /// Remote A-Z module letter.
+    /// Module of the reflector, likewise.
     pub reflector_module: String,
 }
 
-/// Immutable checked identity, endpoint and protocol used by a connection.
+/// A checked station and the module of the reflector that it links to.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Object)]
 pub struct ReflectorConnectionConfig {
-    station: RoutingCallsign,
+    target: LinkTarget,
     reflector: RoutingCallsign,
-    address: HostAddress,
-    port: NonZeroU16,
-    local: Module,
-    remote: Module,
-    protocol: ReflectorProtocol,
-    dcs: Option<DcsReflector>,
 }
 
 #[uniffi::export]
 impl ReflectorConnectionConfig {
-    /// Validate all fields before DNS, authentication or socket creation.
+    /// Check what was entered. This looks nothing up and sends nothing.
     ///
     /// # Errors
     ///
-    /// Returns [`ReflectorError::InvalidCallsign`],
-    /// [`ReflectorError::InvalidModule`] or [`ReflectorError::InvalidEndpoint`]
-    /// for malformed routing identities, module letters, address or zero port.
+    /// - `InvalidCallsign`: the callsign or the name of the reflector is empty, has
+    ///   more than 7 characters, or one that is not printable ASCII. The name of a
+    ///   DCS reflector must also begin with `DCS`.
+    /// - `InvalidModule`: a module is not one letter from `A` to `Z` or `a` to `z`.
+    /// - `InvalidEndpoint`: the host is neither a host name nor an IP address, or
+    ///   the port is 0.
     #[uniffi::constructor]
     #[expect(
         clippy::needless_pass_by_value,
-        reason = "UniFFI constructors receive owned foreign records"
+        reason = "UniFFI passes a record by value"
     )]
     pub fn new(candidate: ReflectorConnectionCandidate) -> Result<Arc<Self>, ReflectorError> {
-        let station = RoutingCallsign::new(&candidate.callsign)
-            .map_err(|error| ReflectorError::InvalidCallsign(error.to_string()))?;
-        let reflector = RoutingCallsign::new(&candidate.reflector.name)
-            .map_err(|error| ReflectorError::InvalidCallsign(error.to_string()))?;
-        let address = HostAddress::new(&candidate.reflector.host)
-            .map_err(|error| ReflectorError::InvalidEndpoint(error.to_string()))?;
-        let port = NonZeroU16::new(candidate.reflector.port).ok_or_else(|| {
-            ReflectorError::InvalidEndpoint("UDP port must be nonzero".to_owned())
-        })?;
-        let local = parse_module(&candidate.local_module)?;
-        let remote = parse_module(&candidate.reflector_module)?;
-        let dcs = if candidate.reflector.protocol == ReflectorProtocol::Dcs {
-            Some(
-                DcsReflector::try_from(reflector)
-                    .map_err(|error| ReflectorError::InvalidCallsign(error.to_string()))?,
-            )
-        } else {
-            None
+        let callsign = |text: &str| {
+            text.parse::<RoutingCallsign>()
+                .map_err(|error| ReflectorError::InvalidCallsign(error.to_string()))
         };
-        Ok(Arc::new(Self {
-            station,
-            reflector,
-            address,
-            port,
-            local,
-            remote,
-            protocol: candidate.reflector.protocol,
-            dcs,
-        }))
+        let module = |text: &str| {
+            text.parse::<Module>()
+                .map_err(|error| ReflectorError::InvalidModule(format!("{text:?}: {error}")))
+        };
+        let reflector = callsign(&candidate.reflector.name)?;
+        let endpoint = HostEndpoint {
+            address: candidate
+                .reflector
+                .host
+                .parse::<HostAddress>()
+                .map_err(|error| ReflectorError::InvalidEndpoint(error.to_string()))?,
+            port: NonZeroU16::new(candidate.reflector.port).ok_or_else(|| {
+                ReflectorError::InvalidEndpoint("UDP port must be nonzero".to_owned())
+            })?,
+        };
+        let target = LinkTarget {
+            protocol: ClientProtocol::for_reflector(candidate.reflector.protocol.into(), reflector)
+                .map_err(|error| ReflectorError::InvalidCallsign(error.to_string()))?,
+            endpoint,
+            callsign: callsign(&candidate.callsign)?,
+            local_module: module(&candidate.local_module)?,
+            reflector_module: module(&candidate.reflector_module)?,
+        };
+        Ok(Arc::new(Self { target, reflector }))
     }
 }
 
-/// Opaque [`UniFFI`](https://mozilla.github.io/uniffi-rs/) handle to a
-/// live (or previously-live) reflector session.
+/// A link to a reflector.
+///
+/// A task in the background receives and sends. It passes each event to the
+/// observer, and sends what the `send` functions hand to it, in their order.
+///
+/// The link ends when you call `disconnect`, when the reflector falls silent,
+/// when the network fails, or when the last reference to the session goes.
+///
+/// Cancelling a Swift task does not stop a call. The call goes on and returns
+/// its result.
 #[derive(uniffi::Object)]
 pub struct ReflectorSession {
     backend: Mutex<Option<Backend>>,
-    callsign: String,
-    reflector_name: String,
-    local_module: String,
-    reflector_module: String,
-    protocol: ReflectorProtocol,
-    // Typed copies of the identity strings, validated at connect time
-    // and reused on every outbound header rewrite. Built here so the
-    // `send_header` hot path never has to re-parse.
-    station_callsign: RoutingCallsign,
-    local_module_typed: Module,
-    reflector_callsign: RoutingCallsign,
-    reflector_module_typed: Module,
+    configuration: Arc<ReflectorConnectionConfig>,
 }
 
 impl std::fmt::Debug for ReflectorSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReflectorSession")
-            .field("callsign", &self.callsign)
-            .field("reflector_name", &self.reflector_name)
-            .field("local_module", &self.local_module)
-            .field("reflector_module", &self.reflector_module)
-            .field("protocol", &self.protocol)
+            .field("configuration", &self.configuration)
             .finish_non_exhaustive()
     }
 }
 
 impl ReflectorSession {
-    async fn sender(&self) -> Result<tokio::sync::mpsc::Sender<TxCommand>, ReflectorError> {
-        self.backend
+    /// Hand a command to the background task and wait for its answer.
+    async fn request<T: Send>(
+        &self,
+        command: impl FnOnce(Reply<T>) -> TxCommand + Send,
+    ) -> Result<T, ReflectorError> {
+        let commands = self
+            .backend
             .lock()
             .await
             .as_ref()
             .filter(|backend| backend.shutdown.is_some() && !backend.join.is_finished())
             .map(|backend| backend.tx.clone())
-            .ok_or(ReflectorError::AlreadyDisconnected)
+            .ok_or(ReflectorError::AlreadyDisconnected)?;
+        let (reply, answer) = oneshot::channel();
+        commands
+            .send(command(reply))
+            .await
+            .map_err(|_| ReflectorError::AlreadyDisconnected)?;
+        answer
+            .await
+            .map_err(|_| ReflectorError::AlreadyDisconnected)?
+            .map_err(ReflectorError::Shell)
     }
 
-    /// Rewrite a radio-emitted D-STAR header for reflector ingestion.
+    /// The header that goes to the reflector for a header from the radio.
     ///
-    /// - `rpt1[0..7]` = operator callsign (7 bytes, space-padded).
-    /// - `rpt1[7]`    = local module letter.
-    /// - `rpt2[0..7]` = reflector callsign (e.g. `"REF030 "`).
-    /// - `rpt2[7]`    = reflector module letter.
-    /// - `ur_call`    = `"CQCQCQ"` (hotspot-to-reflector convention).
-    ///
-    /// `my_call` / `my_suffix` / flags pass through unchanged; they
-    /// identify the operator and their tail (`/D75`, `/M`, etc.).
+    /// The radio addresses its gateway, so RPT1, RPT2 and YOUR are those of the
+    /// link. Speaker, suffix and flags stay.
     fn build_reflector_header(&self, radio: &DstarHeader) -> DstarHeader {
-        // `for_relay` zeroes the flags (correct for a TX-from-scratch
-        // client); chain the radio's source flags back on for this relay.
-        DstarHeader::for_relay(
-            RelayRouting {
-                operator: self.station_callsign,
-                local_module: self.local_module_typed,
-                reflector: self.reflector_callsign,
-                reflector_module: self.reflector_module_typed,
-            },
-            radio.my_call,
-            radio.my_suffix,
-        )
-        .with_flags(radio.flags)
+        let ReflectorConnectionConfig { target, reflector } = &*self.configuration;
+        DstarHeader::for_relay(target.routing(*reflector), radio.my_call, radio.my_suffix)
+            .with_flags(radio.flags)
     }
 }
 
-/// Background task handle for a live reflector session.
+/// The background task of a session and the ways to it.
 struct Backend {
     shutdown: Option<oneshot::Sender<()>>,
     join: JoinHandle<Result<(), String>>,
     tx: tokio::sync::mpsc::Sender<TxCommand>,
 }
 
-/// TX commands the foreground session sends to its background task.
+/// Where the background task answers a command. The error is the text of a
+/// failure in `dstar-gateway`.
+type Reply<T> = oneshot::Sender<Result<T, String>>;
+
+/// What the `send` functions ask of the background task.
 #[derive(Debug)]
 enum TxCommand {
     Header {
         header: Box<DstarHeader>,
         stream_id: StreamId,
-        reply: oneshot::Sender<Result<(), String>>,
+        reply: Reply<()>,
     },
     Voice {
         stream_id: StreamId,
         seq: FrameSequence,
         frame: VoiceFrame,
-        reply: oneshot::Sender<Result<(), String>>,
+        reply: Reply<()>,
     },
     Eot {
         stream_id: StreamId,
         seq: FrameSequence,
-        /// Reply carries the assembled 20-char TX text (if the radio
-        /// sent a complete 4-block message during the stream) alongside
-        /// the shell result so Swift can include it in the local
-        /// recently-heard entry. `None` if no complete text was seen.
-        reply: oneshot::Sender<Result<Option<String>, String>>,
+        /// The text that the radio sent along, if all of it came.
+        reply: Reply<Option<String>>,
     },
 }
 
-/// Fields decoded from a 41-byte on-wire D-STAR header.
+/// Why a link ended.
 ///
-/// Used by the Swift side to surface "who am I transmitting as" when
-/// a local TX is relayed to the reflector. Reflectors typically do not
-/// echo the sender's packets back, so a recently-heard entry is
-/// synthesised for the relayed stream instead.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct DecodedRadioHeader {
-    /// Trimmed operator callsign (`MY`).
-    pub mycall: String,
-    /// Trimmed 4-char operator suffix.
-    pub suffix: String,
-    /// Trimmed destination / routing callsign (`URCALL`).
-    pub urcall: String,
-    /// Trimmed access-repeater callsign (`RPT1`).
-    pub rpt1: String,
-    /// Trimmed gateway-repeater callsign (`RPT2`).
-    pub rpt2: String,
-}
-
-/// Decode a 41-byte on-wire D-STAR header emitted by the TH-D75 in
-/// Reflector Terminal Mode. Returns `None` for any wrong-length input.
-///
-/// Every 41-byte value yields field observations; callsign formatting retains
-/// malformed bytes as diagnostic escapes. CRC checking is left to the caller.
-#[uniffi::export]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "UniFFI FFI boundary requires owned Vec<u8>"
-)]
-#[must_use]
-pub fn decode_radio_header(bytes: Vec<u8>) -> Option<DecodedRadioHeader> {
-    if bytes.len() != HEADER_ENCODED_LEN {
-        return None;
-    }
-    let mut arr = [0u8; HEADER_ENCODED_LEN];
-    arr.copy_from_slice(&bytes);
-    let h = DstarHeader::decode(&arr);
-    Some(DecodedRadioHeader {
-        mycall: h.my_call.to_string(),
-        suffix: h.my_suffix.to_string(),
-        urcall: h.ur_call.to_string(),
-        rpt1: h.rpt1.to_string(),
-        rpt2: h.rpt2.to_string(),
-    })
-}
-
-/// Parsed DPRS position report carried by slow-data GPS blocks.
-///
-/// All coordinates are decimal degrees; negative values are south/west.
-/// `callsign`, `symbol`, and `comment` are populated when the DPRS
-/// sentence decodes cleanly; `symbol` is a single APRS symbol char
-/// rendered as a one-character string for FFI simplicity.
-#[derive(Debug, Clone, PartialEq, uniffi::Record)]
-pub struct GpsPosition {
-    /// Reporting station callsign, trimmed.
-    callsign: String,
-    /// Latitude in decimal degrees (north positive).
-    latitude: f64,
-    /// Longitude in decimal degrees (east positive).
-    longitude: f64,
-    /// APRS symbol character (e.g. `"["` for a jogger).
-    symbol: String,
-    /// Free-form comment appended to the DPRS sentence, if any.
-    comment: Option<String>,
-}
-
-impl GpsPosition {
-    /// Reporting station text, empty for NMEA without an APRS source.
-    #[must_use]
-    pub fn callsign(&self) -> &str {
-        &self.callsign
-    }
-    /// Latitude in decimal degrees within `-90..=90`, north positive.
-    #[must_use]
-    pub const fn latitude(&self) -> f64 {
-        self.latitude
-    }
-    /// Longitude in decimal degrees within `-180..=180`, east positive.
-    #[must_use]
-    pub const fn longitude(&self) -> f64 {
-        self.longitude
-    }
-    /// APRS symbol code, empty for NMEA-only positions.
-    #[must_use]
-    pub fn symbol(&self) -> &str {
-        &self.symbol
-    }
-    /// Optional position comment.
-    #[must_use]
-    pub fn comment(&self) -> Option<&str> {
-        self.comment.as_deref()
-    }
-}
-
-/// Why the reflector link ended, typed so Swift can pattern-match
-/// instead of string-matching.
+/// The first two follow a call of `disconnect`. With the others, the link ended
+/// by itself. A link that the reflector refuses is an error of `connect`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum DisconnectCause {
-    /// Reflector rejected the LINK request.
-    Rejected,
-    /// Reflector acknowledged the unlink (expected after `disconnect`).
+    /// The reflector confirmed the end.
     UnlinkAcked,
-    /// No keepalive traffic inside the timeout window.
-    KeepaliveTimeout,
-    /// Reflector did not acknowledge the disconnect in time.
+    /// The reflector did not confirm the end within 2 seconds. Many never do, and
+    /// the link is over all the same.
     DisconnectTimeout,
-    /// A cause added upstream that this build doesn't know yet.
+    /// Nothing came from the reflector for 30 seconds with `DPlus`, or 60 seconds
+    /// with `DExtra` and DCS.
+    KeepaliveTimeout,
+    /// The network failed, or a fault in this library ended the link. The log has
+    /// the error.
+    NetworkFailed,
+    /// Another reason.
     Unknown,
 }
 
-/// Why a voice stream ended.
+/// Why a transmission ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum VoiceEndCause {
-    /// Real end-of-transmission frame arrived.
+    /// The sender ended it.
     Eot,
-    /// The stream went silent past the inactivity window.
+    /// No frame came for 2 seconds.
     Inactivity,
-    /// A cause added upstream that this build doesn't know yet.
+    /// Another reason.
     Unknown,
 }
 
-/// Translated reflector event surfaced to the Swift observer.
-#[derive(Debug, Clone, uniffi::Enum)]
+/// What happens on a link.
+///
+/// 1. `Connected` comes first.
+/// 2. Each transmission has one `VoiceStart`, its `VoiceFrame`s and one
+///    `VoiceEnd`. A `SlowDataUpdate` follows the frame that completes a text or
+///    a position. A `Keepalive` can come at any time.
+/// 3. `Disconnected` comes once, when the link is over, and says why.
+/// 4. `Ended` follows it and is the last one.
+///
+/// A transmission that is running when you call `disconnect`, or when the
+/// network fails, has no `VoiceEnd`.
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
 pub enum ReflectorEvent {
-    /// The reflector acknowledged the LINK/CONNECT and the session is live.
+    /// The reflector accepted the link.
     Connected,
-    /// Connection ended. `reason` is a typed [`DisconnectCause`]
-    /// (rejected, unlink-acked, keepalive-timeout, disconnect-timeout,
-    /// or unknown) so Swift can pattern-match instead of string-matching.
+    /// The link is over.
     Disconnected {
-        /// Typed disconnect reason.
+        /// Why it ended.
         reason: DisconnectCause,
     },
-    /// `DPlus` keepalive bounce, useful as a "still alive" signal.
-    PollEcho,
-    /// A remote station started transmitting.
+    /// The reflector is still there.
+    Keepalive,
+    /// A station began to transmit.
+    ///
+    /// The callsigns have no spaces at their end. A field with a byte that is not
+    /// printable ASCII shows all its bytes in hexadecimal.
     VoiceStart {
-        /// Sender-chosen stream identifier (non-zero u16).
+        /// Number of the transmission. Its frames and its end have the same one.
         stream_id: u16,
-        /// Transmitting station's callsign (MY).
+        /// MY: callsign of the speaker.
         mycall: String,
-        /// Transmitting station's 4-char suffix.
+        /// The four characters behind MY.
         suffix: String,
-        /// Destination / routing callsign (URCALL).
+        /// YOUR: whom the transmission is for, `CQCQCQ` for everyone.
         urcall: String,
-        /// Access repeater callsign (RPT1).
+        /// RPT1: the repeater that took the transmission.
         rpt1: String,
-        /// Gateway repeater callsign (RPT2).
+        /// RPT2: the gateway that passed it on.
         rpt2: String,
-        /// Raw 41-byte on-wire D-STAR header. Ready to wrap as an
-        /// MMDVM D-STAR header frame (command 0x10) and send to the radio.
+        /// The whole header, 41 bytes. `mmdvm_header_frame` makes the frame for
+        /// the radio of it.
         header_bytes: Vec<u8>,
     },
-    /// A voice frame arrived mid-stream.
+    /// One voice frame, 20 ms of a transmission.
     VoiceFrame {
-        /// Stream identifier this frame belongs to.
+        /// Number of the transmission.
         stream_id: u16,
-        /// Sequence number within the stream.
+        /// Place of the frame in its group of 21, from 0 to 20. The value is passed
+        /// on as it came, so a damaged frame can have another one.
         seq: u8,
-        /// Raw 12-byte voice frame (9 bytes AMBE + 3 bytes slow-data).
-        /// Ready to wrap as an MMDVM D-STAR data frame (command 0x11)
-        /// and send to the radio.
+        /// 9 bytes of AMBE voice and 3 bytes of slow data. `mmdvm_voice_frame`
+        /// makes the frame for the radio of them.
         voice_bytes: Vec<u8>,
     },
-    /// Slow-data metadata for the current stream updated. Fires any
-    /// time the assembled text or parsed GPS position changes; the
-    /// UI uses it to show live "now transmitting" details before the
-    /// stream ends.
+    /// The text or the position of the running transmission has changed.
     SlowDataUpdate {
-        /// Stream identifier this update belongs to.
+        /// Number of the transmission.
         stream_id: u16,
-        /// Latest assembled 20-byte TX message, if any. Sticky: once
-        /// set, continues to be reported on every subsequent update
-        /// for this stream.
+        /// The last text of the transmission, if one was complete.
         text: Option<String>,
-        /// Latest parsed DPRS position, if any. Sticky, same as `text`.
+        /// The last position of the transmission, if there was one.
         position: Option<GpsPosition>,
     },
-    /// The current voice stream ended.
+    /// The transmission ended.
     VoiceEnd {
-        /// Stream identifier that ended.
+        /// Number of the transmission.
         stream_id: u16,
-        /// Typed reason the stream ended (EOT, inactivity, or unknown).
+        /// Why it ended.
         reason: VoiceEndCause,
-        /// Slow-data text assembled over the stream, if a complete
-        /// 20-byte message arrived. This is the "TX message" operators
-        /// set on their radios (Kenwood's stored comment field) and
-        /// the commonest reason to show "recently heard" entries with
-        /// context beyond the callsign.
+        /// The last text of the transmission, if one was complete: the message of
+        /// up to 20 characters that is set in the radio of the speaker.
         text: Option<String>,
-        /// Final parsed DPRS position seen on the stream, if any.
+        /// The last position of the transmission, if there was one.
         position: Option<GpsPosition>,
     },
-    /// The background task ended: session is finished, no further events.
+    /// The session is over. No other event follows.
     Ended,
-    /// An event variant this build doesn't recognise, surfaced for
-    /// diagnostics instead of being conflated with session teardown.
+    /// An event that this version of the library does not know.
     Unknown {
-        /// Debug rendering of the unrecognised event.
+        /// The event in words for a developer.
         detail: String,
     },
 }
 
-/// Foreign-implemented trait that receives translated reflector events.
+/// Receives the events of a session.
 ///
-/// Swift implements this protocol and passes an instance when calling
-/// [`ReflectorSession::connect`]. The background task holds the observer via
-/// `Arc<dyn ReflectorObserver>` and releases it when the session ends.
+/// The app writes a class for it and passes an object of that class to
+/// `connect`. The session lets go of the object after `Ended`.
 #[uniffi::export(rust, foreign)]
 pub trait ReflectorObserver: Send + Sync + std::fmt::Debug {
-    /// Called once per reflector event. Must not block for long: the
-    /// session task awaits completion before pumping the next event.
+    /// Take one event.
+    ///
+    /// One background thread makes this call for all sessions. Until it returns, no
+    /// session receives or sends. Return quickly, and do not wait here for another
+    /// function of a session.
     fn on_event(&self, event: ReflectorEvent);
 }
 
-/// Error variants surfaced across the FFI boundary.
+/// Why there is no link, or why a call failed.
 #[derive(Debug, Clone, PartialEq, Eq, Error, uniffi::Error)]
 #[non_exhaustive]
 pub enum ReflectorError {
-    /// Caller-supplied callsign is not a valid D-STAR callsign.
+    /// A callsign or the name of a reflector cannot be sent.
     #[error("invalid callsign: {0}")]
     InvalidCallsign(String),
-    /// Module letter was missing or not A-Z.
+    /// A module is not one letter from `A` to `Z` or `a` to `z`.
     #[error("invalid module letter: {0}")]
     InvalidModule(String),
-    /// Host syntax or UDP port was invalid before any I/O.
+    /// The host is neither a host name nor an IP address, or the port is 0.
     #[error("invalid reflector endpoint: {0}")]
     InvalidEndpoint(String),
-    /// DNS lookup for the reflector host failed.
+    /// The host name could not be looked up within 5 seconds, or has no address.
     #[error("DNS lookup failed: {0}")]
     DnsFailed(String),
-    /// UDP socket bind failed.
+    /// The system gave no UDP socket.
     #[error("socket bind failed: {0}")]
     SocketBindFailed(String),
-    /// Session builder rejected the parameters.
+    /// The first packet to the reflector could not be made.
     #[error("session build failed: {0}")]
     BuildFailed(String),
-    /// `DPlus` `AuthClient` TCP handshake failed.
+    /// The login at the `DPlus` server failed. From `connect` it means that the
+    /// link failed as well, and the text has both reasons.
     #[error("authentication failed: {0}")]
     AuthFailed(String),
-    /// Handshake did not complete within the timeout.
+    /// The reflector refused the link, or the network failed during the handshake.
     #[error("connect failed: {0}")]
     ConnectFailed(String),
-    /// Handshake timed out.
+    /// The reflector did not answer within 5 seconds.
     #[error("handshake timed out")]
     HandshakeTimeout,
-    /// The complete DNS, authentication and UDP connection budget expired.
+    /// The 35 seconds for all steps were over before the first handshake.
     #[error("reflector connection exceeded the 35-second setup deadline")]
     ConnectionTimeout,
-    /// Session is already disconnected.
+    /// The session has ended, or `disconnect` was called.
     #[error("already disconnected")]
     AlreadyDisconnected,
-    /// Underlying `dstar-gateway` shell returned an error.
+    /// The link refused what was asked for, or the network failed.
     #[error("session shell error: {0}")]
     Shell(String),
-    /// Background task died without a clean shutdown signal.
+    /// The background task of the session crashed.
     #[error("session task panicked: {0}")]
     TaskPanic(String),
-    /// D-STAR header payload was not exactly 41 bytes.
+    /// A header does not have 41 bytes.
     #[error("D-STAR header must be {expected} bytes, got {got}")]
     BadHeaderLength {
-        /// Required length (41).
+        /// The right length, 41.
         expected: u32,
-        /// Supplied length.
+        /// Length of the header in bytes.
         got: u32,
     },
-    /// Voice-frame payload was not exactly 12 bytes (9 AMBE + 3 slow-data).
+    /// A voice frame does not have 12 bytes.
     #[error("voice frame must be 12 bytes, got {got}")]
     BadVoiceLength {
-        /// Supplied length.
+        /// Length of the frame in bytes.
         got: u32,
     },
+}
+
+/// The header in bytes from Swift.
+pub(crate) fn header_of(bytes: &[u8]) -> Result<&[u8; HEADER_ENCODED_LEN], ReflectorError> {
+    bytes
+        .as_array()
+        .ok_or_else(|| ReflectorError::BadHeaderLength {
+            expected: u32::try_from(HEADER_ENCODED_LEN).unwrap_or(u32::MAX),
+            got: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+        })
+}
+
+/// The voice frame in bytes from Swift.
+pub(crate) fn voice_of(bytes: &[u8]) -> Result<&[u8; 12], ReflectorError> {
+    bytes
+        .as_array()
+        .ok_or_else(|| ReflectorError::BadVoiceLength {
+            got: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+        })
 }
 
 #[uniffi::export(async_runtime = "tokio")]
 impl ReflectorSession {
-    /// The operator callsign this session identifies as.
-    #[must_use]
-    pub fn callsign(self: Arc<Self>) -> String {
-        self.callsign.clone()
-    }
-
-    /// Name of the connected reflector.
-    #[must_use]
-    pub fn reflector_name(self: Arc<Self>) -> String {
-        self.reflector_name.clone()
-    }
-
-    /// Local module letter.
-    #[must_use]
-    pub fn local_module(self: Arc<Self>) -> String {
-        self.local_module.clone()
-    }
-
-    /// Reflector module letter.
-    #[must_use]
-    pub fn reflector_module(self: Arc<Self>) -> String {
-        self.reflector_module.clone()
-    }
-
-    /// Which D-STAR protocol this session uses.
-    #[must_use]
-    pub fn protocol(self: Arc<Self>) -> ReflectorProtocol {
-        self.protocol
-    }
-
-    /// `true` while the background task is still running.
+    /// Whether the session is still running.
+    ///
+    /// While `disconnect` waits for the end, this call waits too.
     pub async fn is_connected(self: Arc<Self>) -> bool {
         self.backend
             .lock()
@@ -543,162 +471,102 @@ impl ReflectorSession {
             .is_some_and(|backend| backend.shutdown.is_some() && !backend.join.is_finished())
     }
 
-    /// Send a D-STAR header opening a new outbound voice stream.
+    /// Begin a transmission with a header from the radio.
     ///
-    /// `header_bytes` must be exactly 41 bytes (the on-wire D-STAR
-    /// header format used by MMDVM). `stream_id` must be non-zero.
+    /// `header_bytes` are those of `RadioFrame::Header`. RPT1, RPT2 and YOUR are
+    /// replaced by those of the link; speaker, suffix and flags stay. The checksum
+    /// of the radio is not checked.
+    ///
+    /// `stream_id` is a number from 1 to 65535 that you choose for the
+    /// transmission. In Swift, 0 throws an error of the bindings.
+    ///
+    /// The call returns when the packet has left, which does not mean that it has
+    /// arrived. Do not repeat a failed call: the packet can have left all the same.
     ///
     /// # Errors
     ///
-    /// - [`ReflectorError::BadHeaderLength`] for an invalid payload.
-    ///   Stream identifiers use checked foreign lifting before queueing.
-    /// - [`ReflectorError::AlreadyDisconnected`] if the session has been torn down.
-    /// - [`ReflectorError::Shell`] for failures inside `dstar-gateway`.
-    ///
-    /// # Cancellation and completion
-    ///
-    /// The 64-request queue accepts work when `send` finishes. Cancelling
-    /// before acceptance queues nothing; abandoning the response afterwards
-    /// permits the datagram to finish. Success observes UDP send completion,
-    /// not reflector receipt. Never retry an uncertain send automatically.
-    /// [`Self::disconnect`] rejects new requests and waits for task completion.
+    /// - `BadHeaderLength`: the header does not have 41 bytes.
+    /// - `AlreadyDisconnected`: the session has ended, or `disconnect` was called.
+    /// - `Shell`: the network failed. This ends the session.
     pub async fn send_header(
         self: Arc<Self>,
         header_bytes: Vec<u8>,
         stream_id: VoiceStreamId,
     ) -> Result<(), ReflectorError> {
-        if header_bytes.len() != HEADER_ENCODED_LEN {
-            return Err(ReflectorError::BadHeaderLength {
-                expected: u32::try_from(HEADER_ENCODED_LEN).unwrap_or(u32::MAX),
-                got: u32::try_from(header_bytes.len()).unwrap_or(u32::MAX),
-            });
-        }
-        let sid = stream_id.core();
-        let mut arr = [0u8; HEADER_ENCODED_LEN];
-        arr.copy_from_slice(&header_bytes);
-        let radio_header = DstarHeader::decode(&arr);
-
-        // Build repeater routes from the session's validated callsigns and
-        // modules. The label `DIRECT  ` contains T at byte 5 and spaces at
-        // bytes 6 and 7; build_reflector_header sets the module at byte 7.
-        // The operator identity, suffix and source flags remain unchanged.
-        let ref_header = self.build_reflector_header(&radio_header);
-
-        let tx = self.sender().await?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        tx.send(TxCommand::Header {
-            header: Box::new(ref_header),
-            stream_id: sid,
-            reply: reply_tx,
+        let radio_header = DstarHeader::decode(header_of(&header_bytes)?);
+        let header = self.build_reflector_header(&radio_header);
+        self.request(|reply| TxCommand::Header {
+            header: Box::new(header),
+            stream_id: stream_id.core(),
+            reply,
         })
         .await
-        .map_err(|_| ReflectorError::AlreadyDisconnected)?;
-        reply_rx
-            .await
-            .map_err(|_| ReflectorError::AlreadyDisconnected)?
-            .map_err(ReflectorError::Shell)
     }
 
-    /// Send a single 12-byte voice frame (9 AMBE + 3 slow-data).
+    /// Send one voice frame of the transmission.
+    ///
+    /// `voice_bytes` are those of `RadioFrame::Voice`: 9 bytes of AMBE voice and 3
+    /// bytes of slow data. `seq` counts the frames from 0 to 20 and then from 0
+    /// again. In Swift, a higher number throws an error of the bindings.
     ///
     /// # Errors
     ///
-    /// Returns [`ReflectorError::BadVoiceLength`] unless exactly 12 bytes are
-    /// supplied. Connection, queue, cancellation and completion behavior
-    /// follows [`Self::send_header`]; `seq` is a checked 0-through-20 index.
+    /// - `BadVoiceLength`: the frame does not have 12 bytes.
+    /// - `AlreadyDisconnected`: the session has ended, or `disconnect` was called.
+    /// - `Shell`: no header was sent for this transmission, or the network failed.
     pub async fn send_voice(
         self: Arc<Self>,
         stream_id: VoiceStreamId,
         seq: VoiceSequence,
         voice_bytes: Vec<u8>,
     ) -> Result<(), ReflectorError> {
-        if voice_bytes.len() != 12 {
-            return Err(ReflectorError::BadVoiceLength {
-                got: u32::try_from(voice_bytes.len()).unwrap_or(u32::MAX),
-            });
-        }
-        let sid = stream_id.core();
-        let mut ambe = [0u8; 9];
-        let mut slow = [0u8; 3];
-        // `.get(range)` returns Option instead of panicking; the length
-        // check above guarantees both slices are present.
-        let ambe_src = voice_bytes
-            .get(..9)
-            .ok_or(ReflectorError::BadVoiceLength { got: 0 })?;
-        let slow_src = voice_bytes
-            .get(9..12)
-            .ok_or(ReflectorError::BadVoiceLength { got: 0 })?;
-        ambe.copy_from_slice(ambe_src);
-        slow.copy_from_slice(slow_src);
-        let frame = VoiceFrame {
-            ambe,
-            slow_data: slow,
-        };
-        let tx = self.sender().await?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        tx.send(TxCommand::Voice {
-            stream_id: sid,
+        let frame = VoiceFrame::from_bytes(*voice_of(&voice_bytes)?);
+        self.request(|reply| TxCommand::Voice {
+            stream_id: stream_id.core(),
             seq: seq.core(),
             frame,
-            reply: reply_tx,
+            reply,
         })
         .await
-        .map_err(|_| ReflectorError::AlreadyDisconnected)?;
-        reply_rx
-            .await
-            .map_err(|_| ReflectorError::AlreadyDisconnected)?
-            .map_err(ReflectorError::Shell)
     }
 
-    /// Send an EOT packet ending the current outbound stream.
+    /// End the transmission.
     ///
-    /// Returns the assembled 20-char "TX message" the radio sent in
-    /// slow data during the stream (the Kenwood 4-block text), or
-    /// `None` if no complete message was received. Swift uses this
-    /// for the local recently-heard entry.
+    /// `seq` is the number after that of the last frame. The result is the text
+    /// that the radio sent along in the slow data, if all of it came. The app shows
+    /// it for the own transmission.
     ///
     /// # Errors
     ///
-    /// Connection, queue, cancellation and completion behavior follows
-    /// [`Self::send_header`]. The checked sequence excludes EOT flag bits;
-    /// the protocol encoder adds termination separately.
+    /// - `AlreadyDisconnected`: the session has ended, or `disconnect` was called.
+    /// - `Shell`: no header was sent for this transmission, or the network failed.
     pub async fn send_eot(
         self: Arc<Self>,
         stream_id: VoiceStreamId,
         seq: VoiceSequence,
     ) -> Result<Option<String>, ReflectorError> {
-        let sid = stream_id.core();
-        let tx = self.sender().await?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        tx.send(TxCommand::Eot {
-            stream_id: sid,
+        self.request(|reply| TxCommand::Eot {
+            stream_id: stream_id.core(),
             seq: seq.core(),
-            reply: reply_tx,
+            reply,
         })
         .await
-        .map_err(|_| ReflectorError::AlreadyDisconnected)?;
-        reply_rx
-            .await
-            .map_err(|_| ReflectorError::AlreadyDisconnected)?
-            .map_err(ReflectorError::Shell)
     }
 
-    /// Graceful disconnect. Signals the background task to send the
-    /// goodbye packet and then awaits the task's completion.
+    /// End the link and wait until it has ended.
     ///
-    /// New sends are refused once shutdown starts. Cancelling this future
-    /// retains the task handle and its eventual result; another call can
-    /// resume waiting. After a completed call, another call returns
-    /// [`ReflectorError::AlreadyDisconnected`]. Dropping the session only
-    /// signals shutdown; it neither waits nor observes cleanup failures.
+    /// The reflector has 2 seconds to confirm the end. Without its answer the link
+    /// ends all the same, and that is no error. Before the call returns, the
+    /// observer gets `Disconnected` and `Ended`, and none of the events that were
+    /// still waiting.
+    ///
+    /// If the link had ended by itself, the first call succeeds as well.
     ///
     /// # Errors
     ///
-    /// - [`ReflectorError::AlreadyDisconnected`] if the session has
-    ///   already been torn down.
-    /// - [`ReflectorError::Shell`] if the background task's disconnect
-    ///   attempt returned an error from `dstar-gateway`.
-    /// - [`ReflectorError::TaskPanic`] if the task panicked.
+    /// - `AlreadyDisconnected`: an earlier call has ended the session.
+    /// - `Shell`: the link broke before it could be ended.
+    /// - `TaskPanic`: the background task of the session crashed.
     pub async fn disconnect(self: Arc<Self>) -> Result<(), ReflectorError> {
         let mut guard = self.backend.lock().await;
         let backend = guard.as_mut().ok_or(ReflectorError::AlreadyDisconnected)?;
@@ -717,437 +585,117 @@ impl ReflectorSession {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl ReflectorSession {
-    /// Connect a checked configuration, then start its single observer task.
+    /// Link to a reflector and start the session.
     ///
-    /// The complete DNS/authentication/UDP setup budget is 35 seconds. DNS has
-    /// five seconds; at most eight resolved endpoints are attempted with a
-    /// matching IPv4 or IPv6 socket and a five-second UDP handshake each.
-    /// Cancellation before return drops the in-progress socket and handshake.
-    /// The observer runs synchronously on the task and must return promptly.
+    /// The lookup of the host name, the login at the `DPlus` server and the
+    /// handshakes have 35 seconds together. If only the login fails, there is a
+    /// session, and the log has the reason.
     ///
     /// # Errors
     ///
-    /// Returns typed DNS, bind, authentication or handshake failures, or
-    /// [`ReflectorError::ConnectionTimeout`] at the complete setup deadline.
+    /// The case names the step that failed: `DnsFailed`, `SocketBindFailed`,
+    /// `BuildFailed`, `ConnectFailed`, `HandshakeTimeout` or `ConnectionTimeout`.
+    /// If the login failed before that step, the case is `AuthFailed`, and its text
+    /// has both reasons.
     #[uniffi::constructor(name = "connect")]
     pub async fn connect(
         configuration: Arc<ReflectorConnectionConfig>,
         observer: Arc<dyn ReflectorObserver>,
     ) -> Result<Arc<Self>, ReflectorError> {
-        with_setup_deadline(connect_checked(&configuration, observer)).await
+        let link = Connector::new().connect(&configuration.target).await?;
+        if let Some(Err(error)) = &link.login {
+            tracing::warn!(%error, "DPlus login failed; linked without it");
+        }
+        let (shutdown, stop) = oneshot::channel();
+        let (tx, requests) = tokio::sync::mpsc::channel(64);
+        let join = tokio::spawn(run_session_task(link.session, observer, stop, requests));
+        Ok(Arc::new(Self {
+            backend: Mutex::new(Some(Backend {
+                shutdown: Some(shutdown),
+                join,
+                tx,
+            })),
+            configuration,
+        }))
     }
 }
 
-async fn with_setup_deadline<T>(
-    operation: impl Future<Output = Result<T, ReflectorError>>,
-) -> Result<T, ReflectorError> {
-    tokio::time::timeout(SETUP_BUDGET, operation)
-        .await
-        .map_err(|_| ReflectorError::ConnectionTimeout)?
-}
-
-enum ConnectedReflector {
-    DExtra(AsyncSession<DExtra>),
-    Dcs(AsyncSession<Dcs>),
-    DPlus(AsyncSession<DPlus>),
-}
-
-async fn connect_checked(
-    config: &ReflectorConnectionConfig,
-    observer: Arc<dyn ReflectorObserver>,
-) -> Result<Arc<ReflectorSession>, ReflectorError> {
-    let peers = resolve_peers(config).await?;
-    let mut connected = None;
-    let mut last_failure = None;
-    for peer in peers {
-        let socket = match bind_local_socket(peer).await {
-            Ok(socket) => socket,
-            Err(error) => {
-                last_failure = Some(error);
-                continue;
-            }
+impl From<LinkError> for ReflectorError {
+    fn from(error: LinkError) -> Self {
+        let failure = match error.failure {
+            LinkFailure::Lookup(error) => Self::DnsFailed(error.to_string()),
+            LinkFailure::NoAddress => Self::DnsFailed(LinkFailure::NoAddress.to_string()),
+            LinkFailure::Bind(error) => Self::SocketBindFailed(error.to_string()),
+            LinkFailure::Session(error) => Self::BuildFailed(error.to_string()),
+            LinkFailure::TimedOut(_) => Self::ConnectionTimeout,
+            LinkFailure::Handshake(ConnectError::TimedOut(_)) => Self::HandshakeTimeout,
+            other => Self::ConnectFailed(other.to_string()),
         };
-        let result = match config.protocol {
-            ReflectorProtocol::DExtra => {
-                connect_dextra(config.station, peer, config.local, config.remote, socket)
-                    .await
-                    .map(ConnectedReflector::DExtra)
-            }
-            ReflectorProtocol::Dcs => {
-                let target = config.dcs.ok_or_else(|| {
-                    ReflectorError::BuildFailed(
-                        "DCS target missing from checked configuration".to_owned(),
-                    )
-                })?;
-                connect_dcs(
-                    config.station,
-                    peer,
-                    config.local,
-                    config.remote,
-                    target,
-                    socket,
-                )
-                .await
-                .map(ConnectedReflector::Dcs)
-            }
-            ReflectorProtocol::DPlus => {
-                connect_dplus(config.station, peer, config.local, config.remote, socket)
-                    .await
-                    .map(ConnectedReflector::DPlus)
-            }
-        };
-        match result {
-            Ok(session) => {
-                connected = Some(session);
-                break;
-            }
-            Err(error) => last_failure = Some(error),
+        match error.login {
+            None => failure,
+            Some(login) => Self::AuthFailed(format!(
+                "{failure}. DPlus auth also failed: {login}. Register your callsign at \
+                 dstargateway.org, or try an XRF/DCS reflector (those don't require auth)."
+            )),
         }
     }
-    let connected = connected.ok_or_else(|| {
-        last_failure.unwrap_or_else(|| {
-            ReflectorError::DnsFailed("resolver returned no usable endpoints".to_owned())
-        })
-    })?;
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let (tx_cmd, tx_rx) = tokio::sync::mpsc::channel::<TxCommand>(64);
-    let join = match connected {
-        ConnectedReflector::DExtra(session) => {
-            tokio::spawn(run_session_task(session, observer, shutdown_rx, tx_rx))
-        }
-        ConnectedReflector::Dcs(session) => {
-            tokio::spawn(run_session_task(session, observer, shutdown_rx, tx_rx))
-        }
-        ConnectedReflector::DPlus(session) => {
-            tokio::spawn(run_session_task(session, observer, shutdown_rx, tx_rx))
-        }
-    };
-
-    Ok(Arc::new(ReflectorSession {
-        backend: Mutex::new(Some(Backend {
-            shutdown: Some(shutdown_tx),
-            join,
-            tx: tx_cmd,
-        })),
-        callsign: config.station.to_string(),
-        reflector_name: config.reflector.to_string(),
-        local_module: config.local.to_string(),
-        reflector_module: config.remote.to_string(),
-        protocol: config.protocol,
-        station_callsign: config.station,
-        local_module_typed: config.local,
-        reflector_callsign: config.reflector,
-        reflector_module_typed: config.remote,
-    }))
 }
 
-/// Fetch the authoritative `DPlus` REF directory from the auth server.
-/// Requires a registered callsign; returns `AuthFailed` when the
-/// server rejects it or the TCP exchange fails.
+/// Log in at the `DPlus` server and return the reflectors that it lists, sorted
+/// by name.
+///
+/// The callsign must be registered at `dstargateway.org`. It is sent as it is
+/// written, so use capital letters.
 ///
 /// # Errors
 ///
-/// - [`ReflectorError::InvalidCallsign`] if `callsign` is not a valid
-///   D-STAR callsign.
-/// - [`ReflectorError::AuthFailed`] if the auth-server handshake fails.
+/// - `InvalidCallsign`: the callsign is empty, has more than 8 characters, or
+///   one that is not printable ASCII.
+/// - `AuthFailed`: the server cannot be reached, or its answer cannot be read.
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn fetch_dplus_directory(callsign: String) -> Result<Vec<Reflector>, ReflectorError> {
-    let cs = Callsign::try_from_str(&callsign)
+    let cs = callsign
+        .parse::<Callsign>()
         .map_err(|e| ReflectorError::InvalidCallsign(format!("{callsign}: {e}")))?;
-    let list = AuthClient::new()
+    let directory = AuthClient::new()
         .authenticate(cs)
         .await
         .map_err(|e| ReflectorError::AuthFailed(format!("{e}")))?;
-    Ok(list
-        .hosts()
-        .iter()
-        .map(|h| Reflector {
-            name: h.callsign.to_string(),
-            host: h.address.to_string(),
-            port: dstar_gateway_core::codec::dplus::consts::DEFAULT_PORT,
-            protocol: ReflectorProtocol::DPlus,
-            description: String::new(),
-        })
-        .collect())
+    Ok(directory.iter().map(Reflector::from).collect())
 }
 
-// ---------------------------------------------------------------------------
-// Background task
-// ---------------------------------------------------------------------------
-
-/// TX-side slow-data text tracker. Assembles the outgoing radio's
-/// Kenwood 4-block text (the 20-char "TX message") so it can be
-/// reported back to Swift when the stream ends; used for local
-/// recently-heard entries.
+/// Passes the events of the link on and does what the `send` functions ask for,
+/// until the link ends or `shutdown` fires.
 ///
-/// Outbound slow-data bytes retain MMDVM wire scrambling. The checked
-/// transmit index resets half-block assembly at zero and pairs adjacent
-/// odd/even indices within each 21-frame superframe.
-#[derive(Default)]
-struct TxTextState {
-    collector: SlowDataTextCollector,
-    latest: Option<String>,
-}
-
-impl TxTextState {
-    fn ingest(&mut self, slow_data: [u8; 3], sequence: FrameSequence) {
-        self.collector.push(slow_data, sequence.get());
-        if let Some(msg) = self.collector.take_message()
-            && let Some(cleaned) = clean_slow_data_text(msg.as_bytes())
-        {
-            self.latest = Some(cleaned);
-        }
-    }
-
-    fn take_text(&mut self) -> Option<String> {
-        self.latest.take()
-    }
-}
-
-/// Per-stream slow-data dispatcher (Kenwood / ircDDBGateway protocol).
-///
-/// Both text and GPS use the **same 6-byte fixed block** structure in
-/// the D-STAR slow-data stream: one type byte followed by 5 payload
-/// bytes, transmitted as two consecutive 3-byte halves. The high
-/// nibble of the type byte identifies the kind:
-///
-/// - `0x4X`: text block (Kenwood 4-block protocol, handled by
-///   [`SlowDataTextCollector`] which uses the low nibble as a block
-///   index 0..=3 and composes a 20-char message across 4 blocks).
-/// - `0x3X`: GPS block whose 5 payload bytes are appended to a running
-///   sentence buffer which is scanned for DPRS (`$$CRC...\r`) and
-///   NMEA (`$GPRMC...\n`, `$GPGGA...\n`) sentences.
-///
-/// Reference: `ircDDBGateway/Common/APRSCollector.cpp` (`SS_FIRST` /
-/// `SS_SECOND`, `SLOW_DATA_TYPE_MASK`, `addGPSData`).
-///
-/// Reset on each `VoiceStart`; flushed into the matching `VoiceEnd`.
-struct StreamSlowDataState {
-    stream_id: StreamId,
-
-    /// Assembled 6-byte block (first half in `[0..3]`, second half in
-    /// `[3..6]`). Populated across two `push` calls.
-    block_buffer: [u8; 6],
-    /// Which half the next frame completes.
-    block_phase: BlockPhase,
-
-    /// Kenwood 4-block text accumulator. Every frame is still fed
-    /// into it so it can commit complete 20-char messages; it
-    /// self-filters non-text type bytes internally.
-    text_collector: SlowDataTextCollector,
-
-    /// Growing buffer of GPS-block payloads. Sentences are delimited
-    /// by `\r` (`$$CRC...` DPRS) or `\n` (`$GPRMC` / `$GPGGA` NMEA).
-    gps_buffer: Vec<u8>,
-
-    last_sequence: Option<u8>,
-
-    latest_text: Option<String>,
-    latest_position: Option<GpsPosition>,
-}
-
-/// Which half of the 6-byte block the next frame completes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BlockPhase {
-    First,
-    Second,
-}
-
-/// Cap on the running GPS sentence buffer. A normal DPRS sentence is
-/// ~60 bytes; NMEA sentences are similar. Keeps a malformed /
-/// unterminated stream from growing without bound.
-const GPS_BUFFER_CAP: usize = 1024;
-
-/// High nibble of the slow-data type byte (mask).
-const SLOW_DATA_TYPE_MASK: u8 = 0xF0;
-/// High nibble marking a GPS block.
-const SLOW_DATA_TYPE_GPS: u8 = 0x30;
-/// High nibble marking a text block.
-const SLOW_DATA_TYPE_TEXT: u8 = 0x40;
-
-/// Result of pushing one voice frame's slow-data through the dispatcher.
-#[derive(Default, Debug)]
-struct SlowDataDelta {
-    text_changed: bool,
-    position_changed: bool,
-}
-
-impl SlowDataDelta {
-    const fn any(&self) -> bool {
-        self.text_changed || self.position_changed
-    }
-}
-
-impl StreamSlowDataState {
-    fn new(stream_id: StreamId) -> Self {
-        Self {
-            stream_id,
-            block_buffer: [0u8; 6],
-            block_phase: BlockPhase::First,
-            text_collector: SlowDataTextCollector::new(),
-            gps_buffer: Vec::new(),
-            last_sequence: None,
-            latest_text: None,
-            latest_position: None,
-        }
-    }
-
-    /// Ingest one voice-frame slow-data fragment. `seq` is the reflector
-    /// frame index (0 every 21 frames → D-STAR superframe sync).
-    fn push(&mut self, slow_data: [u8; 3], seq: u8) -> SlowDataDelta {
-        if seq >= 21 {
-            return SlowDataDelta::default();
-        }
-        if self
-            .last_sequence
-            .is_some_and(|last| seq != (last + 1) % 21)
-        {
-            self.block_phase = BlockPhase::First;
-        }
-        self.last_sequence = Some(seq);
-        tracing::trace!(
-            target: "lodestar_core::session::slow_data",
-            seq,
-            bytes = ?slow_data,
-            phase = ?self.block_phase,
-            "slow-data frame"
-        );
-
-        // D-STAR superframe sync: slow_data is filler (0x55 0x55 0x55).
-        // Any partial block is discarded protocol-wide.
-        if seq == 0 {
-            self.text_collector.push(slow_data, 0);
-            self.block_phase = BlockPhase::First;
-            return SlowDataDelta::default();
-        }
-
-        // Text collector tracks its own half-phase internally and
-        // self-filters non-text type bytes, so feed it every frame.
-        self.text_collector.push(slow_data, seq);
-
-        // Assemble the 6-byte block locally so we can inspect its
-        // type byte and route GPS payloads, even when the text
-        // collector decides the block isn't for it.
-        let plain = descramble(slow_data);
-        match (self.block_phase, seq.is_multiple_of(2)) {
-            (_, false) => {
-                if let Some(dst) = self.block_buffer.get_mut(0..3) {
-                    dst.copy_from_slice(&plain);
-                }
-                self.block_phase = BlockPhase::Second;
-                SlowDataDelta::default()
-            }
-            (BlockPhase::Second, true) => {
-                if let Some(dst) = self.block_buffer.get_mut(3..6) {
-                    dst.copy_from_slice(&plain);
-                }
-                self.block_phase = BlockPhase::First;
-                self.commit_block()
-            }
-            (BlockPhase::First, true) => SlowDataDelta::default(),
-        }
-    }
-
-    /// A complete 6-byte block has assembled. Dispatch by type nibble.
-    fn commit_block(&mut self) -> SlowDataDelta {
-        let type_byte = self.block_buffer.first().copied().unwrap_or(0);
-        let type_high = type_byte & SLOW_DATA_TYPE_MASK;
-
-        tracing::debug!(
-            target: "lodestar_core::session::slow_data",
-            type_byte = format_args!("0x{:02X}", type_byte),
-            block = format_args!(
-                "{:02X} {:02X} {:02X} {:02X} {:02X} {:02X}",
-                self.block_buffer[0], self.block_buffer[1], self.block_buffer[2],
-                self.block_buffer[3], self.block_buffer[4], self.block_buffer[5]
-            ),
-            payload_ascii = ?String::from_utf8_lossy(&self.block_buffer[1..6]),
-            "6-byte slow-data block assembled"
-        );
-
-        let mut delta = SlowDataDelta::default();
-        match type_high {
-            SLOW_DATA_TYPE_TEXT => {
-                // text_collector already saw both halves via its own
-                // push path; just check whether a 20-char message is
-                // now complete.
-                delta.text_changed = self.commit_text();
-            }
-            SLOW_DATA_TYPE_GPS => {
-                // 5 bytes of GPS sentence payload at positions 1..=5.
-                // Copy the bounded payload before updating sentence state.
-                let payload: [u8; 5] = self
-                    .block_buffer
-                    .get(1..6)
-                    .and_then(|s| <[u8; 5]>::try_from(s).ok())
-                    .unwrap_or([0u8; 5]);
-                let length = usize::from(type_byte & 0x0F);
-                if let Some(chunk) = payload.get(..length) {
-                    delta.position_changed = ingest_gps_chunk(self, chunk);
-                }
-            }
-            _ => {
-                // Header retx, fast data, squelch, unknown: ignore.
-            }
-        }
-        delta
-    }
-
-    /// Commit the text-collector's current message (if complete) into
-    /// `latest_text`. Returns `true` if the stored value changed.
-    fn commit_text(&mut self) -> bool {
-        let Some(msg) = self.text_collector.take_message() else {
-            return false;
-        };
-        let Some(cleaned) = clean_slow_data_text(msg.as_bytes()) else {
-            return false;
-        };
-        if Some(&cleaned) == self.latest_text.as_ref() {
-            return false;
-        }
-        self.latest_text = Some(cleaned);
-        true
-    }
-}
-
-/// Pump events from an `AsyncSession<P>` into an observer until either
-/// the shutdown signal fires or the session ends on its own. Also
-/// services TX commands from the foreground `ReflectorSession` handle.
-///
-/// Maintains a per-stream `SlowDataTextCollector` so the 20-byte TX
-/// text message (the comment Kenwood operators set on their radios)
-/// can be included in the final `VoiceEnd` event.
-async fn run_session_task<P>(
-    mut session: AsyncSession<P>,
+/// The observer gets [`ReflectorEvent::Connected`] first, and one
+/// [`ReflectorEvent::Disconnected`] with [`ReflectorEvent::Ended`] at the end,
+/// whatever ends the link. The text and the position that come in go into the
+/// events. The text that the radio sends goes into the answer to
+/// [`TxCommand::Eot`].
+async fn run_session_task(
+    mut session: AsyncSession,
     observer: Arc<dyn ReflectorObserver>,
     mut shutdown: oneshot::Receiver<()>,
     mut tx_rx: tokio::sync::mpsc::Receiver<TxCommand>,
-) -> Result<(), String>
-where
-    P: dstar_gateway_core::session::client::Protocol + std::fmt::Debug,
-{
-    let mut slow_state: Option<StreamSlowDataState> = None;
+) -> Result<(), String> {
+    let mut received: Option<(StreamId, StreamSlowData)> = None;
+    // Of the radio: a header begins it, and the end takes it.
+    let mut transmitted = StreamSlowData::default();
 
-    // TX-side text collector. Reset on every outbound Header; updated
-    // per Voice frame; consumed on Eot so the reply can carry the
-    // assembled TX message back to Swift for the local recently-heard.
-    let mut tx_text_state = TxTextState::default();
-
-    let result = loop {
+    observer.on_event(ReflectorEvent::Connected);
+    // `is_known`: the observer has got the reason why the link ended.
+    let (is_known, result) = loop {
         tokio::select! {
-            // Graceful shutdown: disconnect the session cleanly and exit.
+            // Also fires when the last reference to the session is gone.
             _ = &mut shutdown => {
-                let disconnect_result = session
-                    .disconnect()
-                    .await
-                    .map_err(|e| format!("{e}"));
-                break disconnect_result;
+                let is_known = session.disconnect_reason().is_some();
+                let result = session.disconnect().await;
+                break (is_known, result.map_err(|e| format!("{e}")));
             }
-            // TX path: forward radio → reflector frames.
             Some(cmd) = tx_rx.recv() => {
                 match cmd {
                     TxCommand::Header { header, stream_id, reply } => {
-                        tx_text_state = TxTextState::default();
+                        transmitted = StreamSlowData::default();
                         let r = session
                             .send_header(*header, stream_id)
                             .await
@@ -1155,7 +703,7 @@ where
                         drop(reply.send(r));
                     }
                     TxCommand::Voice { stream_id, seq, frame, reply } => {
-                        tx_text_state.ingest(frame.slow_data, seq);
+                        let _is_changed = transmitted.push(seq, frame.slow_data);
                         let r = session
                             .send_voice(stream_id, seq, frame)
                             .await
@@ -1163,8 +711,7 @@ where
                         drop(reply.send(r));
                     }
                     TxCommand::Eot { stream_id, seq, reply } => {
-                        let text = tx_text_state.take_text();
-                        tx_text_state = TxTextState::default();
+                        let text = std::mem::take(&mut transmitted).text;
                         let r = session
                             .send_eot(stream_id, seq)
                             .await
@@ -1174,342 +721,104 @@ where
                     }
                 }
             }
-            // Normal path: pump the next event and deliver it.
-            maybe_event = session.next_event() => {
-                match maybe_event {
-                    Some(event) => {
-                        handle_event(&event, observer.as_ref(), &mut slow_state);
+            event = session.next_event() => {
+                let Some(event) = event else {
+                    let is_known = session.disconnect_reason().is_some();
+                    if let Err(error) = session.join().await {
+                        tracing::warn!(%error, "the link to the reflector broke");
                     }
-                    None => {
-                        break Ok(());
-                    }
-                }
+                    break (is_known, Ok(()));
+                };
+                handle_event(event, observer.as_ref(), &mut received);
             }
         }
     };
+    if !is_known {
+        let reason = session
+            .disconnect_reason()
+            .map_or(DisconnectCause::NetworkFailed, map_disconnect_reason);
+        observer.on_event(ReflectorEvent::Disconnected { reason });
+    }
     observer.on_event(ReflectorEvent::Ended);
     result
 }
 
-/// Dispatch a single event from the underlying session. Updates the
-/// per-stream slow-data state (text + GPS) and synthesises:
-///   * `SlowDataUpdate` whenever a new text/position is assembled mid-stream,
-///   * enriched `VoiceEnd` carrying the final text + position when the stream ends.
-fn handle_event<P>(
-    event: &Event<P>,
+/// Passes an event on to the observer and collects the slow data of the stream.
+///
+/// A voice frame goes out before the [`ReflectorEvent::SlowDataUpdate`] that it
+/// completes, and [`ReflectorEvent::VoiceEnd`] has the last text and position.
+fn handle_event(
+    event: Event,
     observer: &dyn ReflectorObserver,
-    slow_state: &mut Option<StreamSlowDataState>,
-) where
-    P: dstar_gateway_core::session::client::Protocol + std::fmt::Debug,
-{
-    match event {
-        Event::VoiceStart { stream_id, .. } => {
-            *slow_state = Some(StreamSlowDataState::new(*stream_id));
-            observer.on_event(translate_event(event));
+    received: &mut Option<(StreamId, StreamSlowData)>,
+) {
+    let mut update = None;
+    observer.on_event(match event {
+        // The observer has this already. In the queue, it can get lost.
+        Event::Connected { .. } => return,
+        Event::Disconnected { reason } => ReflectorEvent::Disconnected {
+            reason: map_disconnect_reason(reason),
+        },
+        Event::Keepalive { .. } => ReflectorEvent::Keepalive,
+        Event::VoiceStart {
+            stream_id, header, ..
+        } => {
+            *received = Some((stream_id, StreamSlowData::default()));
+            ReflectorEvent::VoiceStart {
+                stream_id: stream_id.get(),
+                mycall: header.my_call.to_string(),
+                suffix: header.my_suffix.to_string(),
+                urcall: header.ur_call.to_string(),
+                rpt1: header.rpt1.to_string(),
+                rpt2: header.rpt2.to_string(),
+                header_bytes: header.encode().to_vec(),
+            }
         }
         Event::VoiceFrame {
             stream_id,
             seq,
             frame,
-            ..
         } => {
-            // Emit the raw voice event first: the relay layer consumes
-            // it for radio↔reflector pass-through without waiting on the
-            // slow-data decoders.
-            observer.on_event(translate_event(event));
-
-            if let Some(state) = slow_state.as_mut()
-                && state.stream_id == *stream_id
+            if let Some((_, said)) = received.as_mut().filter(|(id, _)| *id == stream_id)
+                && let Some(sequence) = FrameSequence::new(seq)
+                && said.push(sequence, frame.slow_data)
             {
-                let delta = state.push(frame.slow_data, *seq);
-                if delta.any() {
-                    observer.on_event(ReflectorEvent::SlowDataUpdate {
-                        stream_id: stream_id.get(),
-                        text: state.latest_text.clone(),
-                        position: state.latest_position.clone(),
-                    });
-                }
+                update = Some(ReflectorEvent::SlowDataUpdate {
+                    stream_id: stream_id.get(),
+                    text: said.text.clone(),
+                    position: said.position.clone(),
+                });
+            }
+            ReflectorEvent::VoiceFrame {
+                stream_id: stream_id.get(),
+                seq,
+                voice_bytes: frame.to_bytes().to_vec(),
             }
         }
         Event::VoiceEnd { stream_id, reason } => {
-            let (text, position) = slow_state
-                .take()
-                .filter(|s| s.stream_id == *stream_id)
-                .map_or((None, None), |s| (s.latest_text, s.latest_position));
-            observer.on_event(ReflectorEvent::VoiceEnd {
+            let said = received
+                .take_if(|(id, _)| *id == stream_id)
+                .map(|(_, said)| said)
+                .unwrap_or_default();
+            ReflectorEvent::VoiceEnd {
                 stream_id: stream_id.get(),
-                reason: map_voice_end_reason(*reason),
-                text,
-                position,
-            });
-        }
-        _ => {
-            observer.on_event(translate_event(event));
-        }
-    }
-}
-
-/// Every recognised GPS sentence prefix paired with its terminator.
-const GPS_SENTENCE_PATTERNS: [&[u8]; 3] = [b"$$CRC", b"$GPRMC", b"$GPGGA"];
-
-/// Append a 5-byte GPS block payload to the running buffer, then
-/// scan for complete sentences and parse each. Returns `true` if the
-/// latest position changed.
-///
-/// Three sentence formats are recognised (per ircDDBGateway APRSCollector):
-/// - `$$CRC` (DPRS), terminated by `\r` (0x0D).
-/// - `$GPRMC` (NMEA), terminated by `\n` (0x0A).
-/// - `$GPGGA` (NMEA), terminated by `\n` (0x0A).
-///
-/// The prefix may appear anywhere in the running buffer (not just
-/// byte 0), because GPS payload chunks span many blocks and the first few
-/// blocks can contain leading padding or the tail of a prior sentence.
-/// Any bytes preceding a recognised prefix are dropped as noise once
-/// the sentence lands.
-fn ingest_gps_chunk(state: &mut StreamSlowDataState, chunk: &[u8]) -> bool {
-    let mut changed = false;
-    for &byte in chunk {
-        if matches!(byte, b'\r' | b'\n') {
-            for start in 0..state.gps_buffer.len() {
-                let Some(tail) = state.gps_buffer.get(start..) else {
-                    continue;
-                };
-                if !GPS_SENTENCE_PATTERNS
-                    .iter()
-                    .any(|prefix| tail.starts_with(prefix))
-                {
-                    continue;
-                }
-                let Ok(sentence) = std::str::from_utf8(tail) else {
-                    continue;
-                };
-                if let Some(position) = parse_gps_sentence(sentence) {
-                    if state.latest_position.as_ref() != Some(&position) {
-                        state.latest_position = Some(position);
-                        changed = true;
-                    }
-                    break;
-                }
-            }
-            state.gps_buffer.clear();
-            continue;
-        }
-        if state.gps_buffer.len() == GPS_BUFFER_CAP {
-            drop(state.gps_buffer.drain(..GPS_BUFFER_CAP / 2));
-        }
-        state.gps_buffer.push(byte);
-    }
-    changed
-}
-
-/// Parse a complete GPS sentence into a [`GpsPosition`]. The prefix
-/// has already been identified by the ingest loop, so this dispatches
-/// directly.
-fn parse_gps_sentence(sentence: &str) -> Option<GpsPosition> {
-    if sentence.starts_with("$$CRC") {
-        return match sentence.parse::<DprsReport>() {
-            Ok(report) => Some(GpsPosition {
-                callsign: report.source().as_str().to_owned(),
-                latitude: report.latitude().degrees(),
-                longitude: report.longitude().degrees(),
-                symbol: report.symbol().code().as_char().to_string(),
-                comment: (!report.comment().as_str().is_empty())
-                    .then(|| report.comment().as_str().to_owned()),
-            }),
-            Err(e) => {
-                tracing::debug!(
-                    target: "lodestar_core::session::gps",
-                    error = %e,
-                    sentence,
-                    "DPRS parse failed"
-                );
-                None
-            }
-        };
-    }
-    let body = checked_nmea_body(sentence)?;
-    match body.split(',').next()? {
-        "GPRMC" => parse_nmea_rmc(body),
-        "GPGGA" => parse_nmea_gga(body),
-        _ => None,
-    }
-}
-
-/// Verify the complete ASCII XOR envelope, matching
-/// `ircDDBGateway/Common/APRSCollector.cpp::checkXOR`.
-fn checked_nmea_body(sentence: &str) -> Option<&str> {
-    if sentence.len() >= 300 || !sentence.is_ascii() {
-        return None;
-    }
-    let (body, checksum) = sentence.strip_prefix('$')?.split_once('*')?;
-    if checksum.len() != 2 || !checksum.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let expected = u8::from_str_radix(checksum, 16).ok()?;
-    (body.bytes().fold(0, |sum, byte| sum ^ byte) == expected).then_some(body)
-}
-
-/// Decode a comma-delimited NMEA coordinate field (`DDMM.MMMM`) plus
-/// a hemisphere char (`N`/`S` or `E`/`W`) into decimal degrees.
-fn nmea_coord_to_degrees(raw: &str, hemisphere: &str, deg_width: usize) -> Option<f64> {
-    let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
-    if whole.len() != deg_width + 2
-        || !whole.bytes().all(|byte| byte.is_ascii_digit())
-        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
-        || (raw.contains('.') && fraction.is_empty())
-    {
-        return None;
-    }
-    let deg: f64 = raw.get(..deg_width)?.parse().ok()?;
-    let minutes: f64 = raw.get(deg_width..)?.parse().ok()?;
-    let maximum = if deg_width == 2 { 90.0 } else { 180.0 };
-    if !minutes.is_finite() || deg > maximum || (deg >= maximum && minutes > 0.0) {
-        return None;
-    }
-    if !(0.0..60.0).contains(&minutes) {
-        return None;
-    }
-    let mut decimal = deg + minutes / 60.0;
-    match (deg_width, hemisphere) {
-        (2, "S") | (3, "W") => decimal = -decimal,
-        (2, "N") | (3, "E") => {}
-        _ => return None,
-    }
-    match deg_width {
-        2 => Latitude::new(decimal).ok().map(Latitude::degrees),
-        3 => Longitude::new(decimal).ok().map(Longitude::degrees),
-        _ => None,
-    }
-}
-
-/// Parse a `$GPRMC` sentence. Only lat/lon are extracted; the rest of
-/// the NMEA fields (speed, heading, date) are ignored, since the UI only
-/// shows position.
-fn parse_nmea_rmc(sentence: &str) -> Option<GpsPosition> {
-    // $GPRMC,hhmmss.ss,A,DDMM.MMMM,N,DDDMM.MMMM,W,speed,course,ddmmyy,...
-    //   0    1         2 3         4 5          6
-    let fields: Vec<&str> = sentence.split(',').collect();
-    if fields.get(2) != Some(&"A") || fields.get(12) == Some(&"N") {
-        return None;
-    }
-    let lat_raw = fields.get(3)?;
-    let lat_hem = fields.get(4)?;
-    let lon_raw = fields.get(5)?;
-    let lon_hem = fields.get(6)?;
-    let latitude = nmea_coord_to_degrees(lat_raw, lat_hem, 2)?;
-    let longitude = nmea_coord_to_degrees(lon_raw, lon_hem, 3)?;
-    Some(GpsPosition {
-        callsign: String::new(),
-        latitude,
-        longitude,
-        symbol: String::new(),
-        comment: None,
-    })
-}
-
-/// Parse a `$GPGGA` sentence. Same coordinate format as RMC, different
-/// field layout.
-fn parse_nmea_gga(sentence: &str) -> Option<GpsPosition> {
-    // $GPGGA,hhmmss.ss,DDMM.MMMM,N,DDDMM.MMMM,W,fix,sats,...
-    //   0    1         2         3 4          5
-    let fields: Vec<&str> = sentence.split(',').collect();
-    if !matches!(fields.get(6), Some(&("1" | "2" | "3" | "4" | "5" | "6"))) {
-        return None;
-    }
-    let lat_raw = fields.get(2)?;
-    let lat_hem = fields.get(3)?;
-    let lon_raw = fields.get(4)?;
-    let lon_hem = fields.get(5)?;
-    let latitude = nmea_coord_to_degrees(lat_raw, lat_hem, 2)?;
-    let longitude = nmea_coord_to_degrees(lon_raw, lon_hem, 3)?;
-    Some(GpsPosition {
-        callsign: String::new(),
-        latitude,
-        longitude,
-        symbol: String::new(),
-        comment: None,
-    })
-}
-
-/// Strip ASCII control bytes and trailing whitespace from a 20-byte
-/// slow-data text message. Returns `None` if the result would be empty.
-fn clean_slow_data_text(bytes: &[u8; 20]) -> Option<String> {
-    let raw = String::from_utf8_lossy(bytes);
-    let cleaned: String = raw
-        .chars()
-        .map(|c| if c.is_ascii_control() { ' ' } else { c })
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
-}
-
-/// Translate a `dstar-gateway-core` [`Event`] into the FFI-visible
-/// [`ReflectorEvent`].
-fn translate_event<P>(event: &Event<P>) -> ReflectorEvent
-where
-    P: dstar_gateway_core::session::client::Protocol + std::fmt::Debug,
-{
-    match event {
-        Event::Connected { .. } => ReflectorEvent::Connected,
-        Event::Disconnected { reason } => ReflectorEvent::Disconnected {
-            reason: map_disconnect_reason(*reason),
-        },
-        Event::PollEcho { .. } => ReflectorEvent::PollEcho,
-        Event::VoiceStart {
-            stream_id, header, ..
-        } => ReflectorEvent::VoiceStart {
-            stream_id: stream_id.get(),
-            mycall: header.my_call.to_string(),
-            suffix: header.my_suffix.to_string(),
-            urcall: header.ur_call.to_string(),
-            rpt1: header.rpt1.to_string(),
-            rpt2: header.rpt2.to_string(),
-            header_bytes: header.encode().to_vec(),
-        },
-        Event::VoiceFrame {
-            stream_id,
-            seq,
-            frame,
-            ..
-        } => {
-            let mut voice = Vec::with_capacity(12);
-            voice.extend_from_slice(&frame.ambe);
-            voice.extend_from_slice(&frame.slow_data);
-            ReflectorEvent::VoiceFrame {
-                stream_id: stream_id.get(),
-                seq: *seq,
-                voice_bytes: voice,
+                reason: map_voice_end_reason(reason),
+                text: said.text,
+                position: said.position,
             }
         }
-        Event::VoiceEnd { stream_id, reason } => ReflectorEvent::VoiceEnd {
-            stream_id: stream_id.get(),
-            reason: map_voice_end_reason(*reason),
-            // `handle_event` always produces the authoritative VoiceEnd
-            // with the assembled text + GPS; this fallback only fires
-            // for callers that bypass the state machine.
-            text: None,
-            position: None,
-        },
-        // `Event` is `#[non_exhaustive]` and carries a private
-        // `__Phantom` variant to thread `P`. Surface anything future as
-        // `Unknown` with its debug rendering instead of conflating it
-        // with session teardown.
         other => ReflectorEvent::Unknown {
             detail: format!("{other:?}"),
         },
+    });
+    if let Some(update) = update {
+        observer.on_event(update);
     }
 }
 
-/// Map a `dstar-gateway-core` [`DisconnectReason`] to the FFI-visible
-/// [`DisconnectCause`]. The catch-all covers `#[non_exhaustive]` causes
-/// added upstream that this build doesn't know yet.
+/// The reason why a link ended, in the form for Swift.
 const fn map_disconnect_reason(reason: DisconnectReason) -> DisconnectCause {
     match reason {
-        DisconnectReason::Rejected => DisconnectCause::Rejected,
         DisconnectReason::UnlinkAcked => DisconnectCause::UnlinkAcked,
         DisconnectReason::KeepaliveInactivity => DisconnectCause::KeepaliveTimeout,
         DisconnectReason::DisconnectTimeout => DisconnectCause::DisconnectTimeout,
@@ -1517,499 +826,12 @@ const fn map_disconnect_reason(reason: DisconnectReason) -> DisconnectCause {
     }
 }
 
-/// Map a `dstar-gateway-core` [`VoiceEndReason`] to the FFI-visible
-/// [`VoiceEndCause`]. The catch-all covers `#[non_exhaustive]` reasons
-/// added upstream that this build doesn't know yet.
+/// The reason why a transmission ended, in the form for Swift.
 const fn map_voice_end_reason(reason: VoiceEndReason) -> VoiceEndCause {
     match reason {
         VoiceEndReason::Eot => VoiceEndCause::Eot,
         VoiceEndReason::Inactivity => VoiceEndCause::Inactivity,
         _ => VoiceEndCause::Unknown,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Connect helpers (one per protocol)
-// ---------------------------------------------------------------------------
-
-/// Validate a single-character module letter supplied as a Swift `String`.
-fn parse_module(s: &str) -> Result<Module, ReflectorError> {
-    let ch = s
-        .chars()
-        .next()
-        .ok_or_else(|| ReflectorError::InvalidModule("empty".to_owned()))?;
-    if s.chars().count() != 1 {
-        return Err(ReflectorError::InvalidModule(format!(
-            "{s:?} must be a single character"
-        )));
-    }
-    Module::try_from_char(ch).map_err(|e| ReflectorError::InvalidModule(format!("{ch}: {e}")))
-}
-
-/// Resolve a reflector's host+port to a concrete [`std::net::SocketAddr`].
-async fn resolve_peers(
-    config: &ReflectorConnectionConfig,
-) -> Result<Vec<SocketAddr>, ReflectorError> {
-    if let Some(ip) = config.address.ip() {
-        return Ok(vec![SocketAddr::new(ip, config.port.get())]);
-    }
-    let host = config
-        .address
-        .dns_name()
-        .ok_or_else(|| ReflectorError::DnsFailed("checked DNS address missing".to_owned()))?;
-    let addrs = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        tokio::net::lookup_host((host, config.port.get())),
-    )
-    .await
-    .map_err(|_| ReflectorError::DnsFailed("DNS exceeded five seconds".to_owned()))?
-    .map_err(|error| ReflectorError::DnsFailed(error.to_string()))?;
-    let peers: Vec<_> = addrs.take(8).collect();
-    if peers.is_empty() {
-        return Err(ReflectorError::DnsFailed(
-            "resolver returned no addresses".to_owned(),
-        ));
-    }
-    Ok(peers)
-}
-
-/// Bind an ephemeral local UDP socket for a new reflector session.
-async fn bind_local_socket(peer: SocketAddr) -> Result<Arc<UdpSocket>, ReflectorError> {
-    let ip = if peer.is_ipv6() {
-        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
-    } else {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-    };
-    UdpSocket::bind(SocketAddr::new(ip, 0))
-        .await
-        .map(Arc::new)
-        .map_err(|e| ReflectorError::SocketBindFailed(format!("{e}")))
-}
-
-/// Drive a `Session<P, Connecting>` to `Connected` via the shared pump
-/// in `dstar_gateway::tokio_shell::drive_connecting`, mapping its typed
-/// failures onto [`ReflectorError`].
-async fn drive_handshake_to_connected<P>(
-    session: Session<P, Connecting>,
-    socket: &UdpSocket,
-) -> Result<Session<P, Connected>, ReflectorError>
-where
-    P: dstar_gateway_core::session::client::Protocol,
-{
-    dstar_gateway::tokio_shell::drive_connecting(session, socket, HANDSHAKE_TIMEOUT)
-        .await
-        .map_err(|error| match error {
-            dstar_gateway::tokio_shell::ConnectError::TimedOut(_) => {
-                ReflectorError::HandshakeTimeout
-            }
-            other => ReflectorError::ConnectFailed(other.to_string()),
-        })
-}
-
-/// Build, connect, and spawn a `DExtra` session.
-async fn connect_dextra(
-    station: RoutingCallsign,
-    peer: std::net::SocketAddr,
-    local_module: Module,
-    reflector_module: Module,
-    socket: Arc<UdpSocket>,
-) -> Result<AsyncSession<DExtra>, ReflectorError> {
-    let configured = Session::<DExtra, _>::builder()
-        .callsign(station)
-        .local_module(local_module)
-        .reflector_module(reflector_module)
-        .peer(peer)
-        .build();
-
-    let connecting = configured
-        .connect(std::time::Instant::now())
-        .map_err(|f| ReflectorError::BuildFailed(format!("enqueue LINK failed: {}", f.error)))?;
-
-    let connected = drive_handshake_to_connected(connecting, &socket).await?;
-    Ok(AsyncSession::spawn(connected, socket))
-}
-
-/// Build, connect, and spawn a `Dcs` session.
-async fn connect_dcs(
-    station: RoutingCallsign,
-    peer: std::net::SocketAddr,
-    local_module: Module,
-    reflector_module: Module,
-    reflector_callsign: DcsReflector,
-    socket: Arc<UdpSocket>,
-) -> Result<AsyncSession<Dcs>, ReflectorError> {
-    let configured = Session::<Dcs, _>::builder()
-        .callsign(station)
-        .local_module(local_module)
-        .reflector_module(reflector_module)
-        .dcs_reflector(reflector_callsign)
-        .peer(peer)
-        .build();
-
-    let connecting = configured
-        .connect(std::time::Instant::now())
-        .map_err(|f| ReflectorError::BuildFailed(format!("enqueue CONNECT failed: {}", f.error)))?;
-
-    let connected = drive_handshake_to_connected(connecting, &socket).await?;
-    Ok(AsyncSession::spawn(connected, socket))
-}
-
-/// Build, authenticate, and drive a full `DPlus` (REF) connect handshake.
-///
-/// Authentication failure is retained while the UDP handshake is attempted
-/// with an empty host list. If that also fails, both failures are returned.
-async fn connect_dplus(
-    station: RoutingCallsign,
-    peer: std::net::SocketAddr,
-    local_module: Module,
-    reflector_module: Module,
-    socket: Arc<UdpSocket>,
-) -> Result<AsyncSession<DPlus>, ReflectorError> {
-    let (hosts, auth_warning) = match AuthClient::new().authenticate(station.callsign()).await {
-        Ok(h) => (h, None),
-        Err(e) => {
-            let msg = format!("{e}");
-            debug!(
-                target: "lodestar_core::session",
-                error = %msg,
-                "DPlus auth failed, attempting connect with empty host list (previous auth may still be valid)"
-            );
-            (HostList::new(), Some(msg))
-        }
-    };
-
-    let configured = Session::<DPlus, _>::builder()
-        .callsign(station)
-        .local_module(local_module)
-        .reflector_module(reflector_module)
-        .peer(peer)
-        .build();
-
-    let authenticated = configured.authenticate(hosts).map_err(|f| {
-        ReflectorError::BuildFailed(format!("attach host list failed: {}", f.error))
-    })?;
-
-    let connecting = authenticated
-        .connect(std::time::Instant::now())
-        .map_err(|f| ReflectorError::BuildFailed(format!("enqueue LINK1 failed: {}", f.error)))?;
-
-    let handshake = drive_handshake_to_connected(connecting, &socket).await;
-    match handshake {
-        Ok(connected) => Ok(AsyncSession::spawn(connected, socket)),
-        Err(e) => {
-            if let Some(auth_warning) = auth_warning {
-                // Preserve independent authentication and handshake failures.
-                Err(ReflectorError::AuthFailed(format!(
-                    "{e}. DPlus auth also failed: {auth_warning}. \
-                     Register your callsign at dstargateway.org, or try an XRF/DCS reflector \
-                     (those don't require auth)."
-                )))
-            } else {
-                Err(e)
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tests: end-to-end slow-data GPS decoder
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod slow_data_gps_tests {
-    use super::*;
-    use dstar_gateway_core::StreamId;
-    use dstar_gateway_core::slowdata::scramble;
-
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    /// Re-implement ircDDBGateway's `CSlowDataEncoder::setGPSData` + `getData`
-    /// pair to produce the exact wire bytes (scrambled, in 3-byte frames)
-    /// a Kenwood radio / hotspot would emit for the given DPRS sentence.
-    ///
-    /// Layout (from `SlowDataEncoder.cpp:329-357`):
-    ///
-    /// ```text
-    /// for each chunk of up to 5 chars:
-    ///     emit byte: (SLOW_DATA_TYPE_GPS=0x30) | dataLen
-    ///     emit `dataLen` chars
-    /// pad remaining buffer up to the nearest 60-byte multiple; the
-    /// padding itself is emitted through the `(0x30 | 0) = 0x30`
-    /// short-chunk path, so the tail of the stream is a run of 0x30
-    /// bytes.
-    /// ```
-    fn encode_dprs_to_scrambled_frames(sentence: &str) -> Vec<[u8; 3]> {
-        const TYPE_GPS: u8 = 0x30;
-        const BLOCK_SIZE: usize = 6;
-        const FULL_BLOCK_SIZE: usize = BLOCK_SIZE * 10;
-
-        let bytes = sentence.as_bytes();
-        let data_size = 1 + bytes.len().saturating_sub(1) / BLOCK_SIZE + bytes.len();
-        let full_size = FULL_BLOCK_SIZE * (1 + (data_size.saturating_sub(1)) / FULL_BLOCK_SIZE);
-
-        let mut buf: Vec<u8> = Vec::with_capacity(full_size);
-        for chunk in bytes.chunks(5) {
-            // `chunks(5)` yields 1..=5 bytes, always fitting the low nibble.
-            buf.push(TYPE_GPS | u8::try_from(chunk.len()).unwrap_or(5));
-            buf.extend_from_slice(chunk);
-        }
-        // Once the sentence is exhausted the reference encoder keeps
-        // emitting `(TYPE_GPS | 0)` type bytes with no payload, so the
-        // tail of the stream is a run of bare 0x30 bytes.
-        while buf.len() < full_size {
-            buf.push(TYPE_GPS);
-        }
-        buf.truncate(full_size);
-
-        let mut frames: Vec<[u8; 3]> = Vec::new();
-        for chunk in buf.as_chunks::<3>().0 {
-            frames.push(scramble(*chunk));
-        }
-        frames
-    }
-
-    /// Feed the given scrambled frames through the real
-    /// `StreamSlowDataState.push` pipeline and return the extracted
-    /// latest position, if any.
-    fn decode_frames(frames: &[[u8; 3]]) -> Option<GpsPosition> {
-        let sid = StreamId::new(0x1234)?;
-        let mut state = StreamSlowDataState::new(sid);
-
-        let mut seq: u8 = 1;
-        for &frame in frames {
-            let _delta = state.push(frame, seq);
-            seq += 1;
-            if seq == 21 {
-                let _sync = state.push([0x55; 3], 0);
-                seq = 1;
-            }
-        }
-        state.latest_position
-    }
-
-    #[test]
-    fn decodes_dprs_sentence_with_cr_terminator() -> TestResult {
-        let sentence = "$$CRC7FE5,W1AW    >APDPRS,DSTAR*:!4321.12N/07123.45W>Test\r";
-        let frames = encode_dprs_to_scrambled_frames(sentence);
-        assert!(
-            frames.len() >= 20,
-            "encoder should produce at least one full 60-byte row, got {}",
-            frames.len()
-        );
-
-        let pos = decode_frames(&frames).ok_or("decoder should recover position")?;
-        assert_eq!(pos.callsign.trim(), "W1AW");
-        let expected_lat = 43.0 + 21.12 / 60.0;
-        let expected_lon = -(71.0 + 23.45 / 60.0);
-        assert!(
-            (pos.latitude - expected_lat).abs() < 0.01,
-            "lat {} not near {}",
-            pos.latitude,
-            expected_lat
-        );
-        assert!(
-            (pos.longitude - expected_lon).abs() < 0.01,
-            "lon {} not near {}",
-            pos.longitude,
-            expected_lon
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn no_terminator_means_no_position() {
-        let sentence = "$$CRC1234,W1AW    >APDPRS,DSTAR*:!4321.12N/07123.45W>Test";
-        let frames = encode_dprs_to_scrambled_frames(sentence);
-        assert!(decode_frames(&frames).is_none());
-    }
-
-    #[test]
-    fn nmea_rmc_sentence_decodes() -> TestResult {
-        let sentence = "$GPRMC,123456.00,A,4321.1200,N,07123.4500,W,0.0,0.0,010125,,*20\n";
-        let frames = encode_dprs_to_scrambled_frames(sentence);
-        let pos = decode_frames(&frames).ok_or("decoder should recover GPRMC")?;
-        let expected_lat = 43.0 + 21.12 / 60.0;
-        assert!(
-            (pos.latitude - expected_lat).abs() < 0.01,
-            "lat {}",
-            pos.latitude
-        );
-        Ok(())
-    }
-
-    fn nmea(body: &str) -> String {
-        let checksum = body.bytes().fold(0_u8, |sum, byte| sum ^ byte);
-        format!("${body}*{checksum:02X}\r\n")
-    }
-
-    #[test]
-    fn malformed_bytes_are_bounded_and_do_not_hide_a_following_fix() -> TestResult {
-        let mut state = StreamSlowDataState::new(StreamId::new(1).ok_or("stream")?);
-        for _ in 0..400 {
-            let _changed = ingest_gps_chunk(&mut state, &[0xFF; 5]);
-            assert!(
-                state.gps_buffer.len() <= GPS_BUFFER_CAP,
-                "GPS retention exceeded its byte cap"
-            );
-        }
-        let sentence = "$GPRMC,123456.00,A,4321.1200,N,07123.4500,W,0.0,0.0,010125,,*20\n";
-        for chunk in sentence.as_bytes().chunks(5) {
-            let _changed = ingest_gps_chunk(&mut state, chunk);
-        }
-        assert!(
-            state.latest_position.is_some(),
-            "valid following ASCII sentence was discarded"
-        );
-        assert!(
-            state.gps_buffer.is_empty(),
-            "complete sentence left retained bytes"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn malformed_utf8_through_the_real_dispatcher_remains_bounded_and_recovers() -> TestResult {
-        let stream = StreamId::new(1).ok_or("stream")?;
-        let mut state = StreamSlowDataState::new(stream);
-        let mut sequence = 1;
-        for _ in 0..400 {
-            for plain in [[0x35, 0xFF, 0xFF], [0xFF; 3]] {
-                let _changed = state.push(scramble(plain), sequence);
-                sequence += 1;
-                if sequence == 21 {
-                    let _sync = state.push([0x55; 3], 0);
-                    sequence = 1;
-                }
-            }
-            assert!(
-                state.gps_buffer.len() <= GPS_BUFFER_CAP,
-                "dispatcher expanded malformed bytes beyond the cap"
-            );
-        }
-        let sentence = "$GPRMC,123456.00,A,4321.1200,N,07123.4500,W,0.0,0.0,010125,,*20\n";
-        for frame in encode_dprs_to_scrambled_frames(sentence) {
-            let _changed = state.push(frame, sequence);
-            sequence += 1;
-            if sequence == 21 {
-                let _sync = state.push([0x55; 3], 0);
-                sequence = 1;
-            }
-        }
-        let position = state
-            .latest_position
-            .ok_or("valid following fix was lost")?;
-        assert!(
-            (position.latitude - (43.0 + 21.12 / 60.0)).abs() < 1e-9,
-            "following fix has the wrong latitude"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn numeric_integrity_and_fix_status_are_required() {
-        for (latitude, north_south, longitude, east_west) in [
-            ("9000.0001", "N", "07123.45", "W"),
-            ("4360.00", "N", "07123.45", "W"),
-            ("43NaN", "N", "07123.45", "W"),
-            ("4321.12", "E", "07123.45", "W"),
-            ("4321.12", "N", "18000.001", "E"),
-            ("4321.12", "N", "07123.45", "S"),
-            ("+321.12", "N", "07123.45", "W"),
-        ] {
-            let wire = nmea(&format!(
-                "GPRMC,123456,A,{latitude},{north_south},{longitude},{east_west},0,0,010125,,"
-            ));
-            assert!(
-                parse_gps_sentence(wire.trim_end()).is_none(),
-                "invalid coordinate admitted: {wire}"
-            );
-        }
-        for body in [
-            "GPRMC,123456,V,4321.12,N,07123.45,W,0,0,010125,,",
-            "GPGGA,123456,4321.12,N,07123.45,W,0,8,1,0,M,0,M,,",
-        ] {
-            assert!(
-                parse_gps_sentence(nmea(body).trim_end()).is_none(),
-                "invalid fix admitted: {body}"
-            );
-        }
-        assert!(
-            parse_gps_sentence("$GPRMC,123456.00,A,4321.1200,N,07123.4500,W,0.0,0.0,010125,,*31")
-                .is_none(),
-            "bad NMEA XOR was accepted"
-        );
-        assert!(
-            parse_gps_sentence("$$CRC1234,W1AW    >APDPRS,DSTAR*:!4321.12N/07123.45W>Test")
-                .is_none(),
-            "bad DPRS CRC was accepted"
-        );
-        let endpoints = nmea("GPRMC,123456,A,9000,N,18000,E,0,0,010125,,");
-        assert!(
-            parse_gps_sentence(endpoints.trim_end()).is_some(),
-            "geographic endpoints were rejected"
-        );
-        let gga = nmea("GPGGA,123456,4321.12,N,07123.45,W,1,8,1,0,M,0,M,,");
-        assert!(
-            parse_gps_sentence(gga.trim_end()).is_some(),
-            "valid GGA was rejected"
-        );
-    }
-
-    #[test]
-    fn a_position_comment_cannot_override_its_enclosing_valid_report() -> TestResult {
-        let embedded = nmea("GPRMC,000000,A,1000,N,02000,E,,,010125");
-        assert!(
-            parse_gps_sentence(embedded.trim_end()).is_some(),
-            "embedded NMEA fixture is invalid"
-        );
-        let body = format!(
-            "W1AW>APDPRS,DSTAR*:!3530.00N/08233.00W>{}",
-            embedded.trim_end()
-        );
-        let crc = dstar_gateway_core::dprs::compute_crc(format!("{body}\r").as_bytes());
-        let wire = format!("$$CRC{crc:04X},{body}\r");
-        let _verified: DprsReport = wire.parse()?;
-        let mut state = StreamSlowDataState::new(StreamId::new(1).ok_or("stream")?);
-        let _changed = ingest_gps_chunk(&mut state, wire.as_bytes());
-        let position = state
-            .latest_position
-            .ok_or("enclosing DPRS position missing")?;
-        assert!(
-            (position.latitude - 35.5).abs() < f64::EPSILON,
-            "embedded NMEA text replaced the enclosing report"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_scrambler_roundtrip_with_real_sentence() -> TestResult {
-        let sentence = "$$CRC0001,XXX\r";
-        let frames = encode_dprs_to_scrambled_frames(sentence);
-        let plain0 =
-            dstar_gateway_core::slowdata::descramble(*frames.first().ok_or("missing frame 0")?);
-        let plain1 =
-            dstar_gateway_core::slowdata::descramble(*frames.get(1).ok_or("missing frame 1")?);
-        let block: Vec<u8> = plain0.iter().chain(plain1.iter()).copied().collect();
-        assert_eq!(
-            block.first(),
-            Some(&0x35),
-            "first block type byte should be 0x35 (GPS|5)"
-        );
-        assert_eq!(block.get(1..6), Some(b"$$CRC".as_slice()));
-        Ok(())
-    }
-
-    /// Exercise the block-phase alignment: when joining mid-stream
-    /// by skipping the first frame, every downstream block read is
-    /// shifted by 3 bytes: the type nibble will be whatever byte 4
-    /// of the original block was, never 0x3X. No GPS should decode.
-    #[test]
-    fn misaligned_stream_join_drops_gps() -> TestResult {
-        let sentence = "$$CRC1234,W1AW    >APDPRS,DSTAR*:!4321.12N/07123.45W>\r";
-        let frames = encode_dprs_to_scrambled_frames(sentence);
-        let shifted = frames.get(1..).ok_or("need at least one frame")?;
-        assert!(decode_frames(shifted).is_none());
-        Ok(())
     }
 }
 
@@ -2021,11 +843,7 @@ mod cause_mapping_tests {
     };
 
     #[test]
-    fn disconnect_reasons_map_to_typed_causes() {
-        assert_eq!(
-            map_disconnect_reason(DisconnectReason::Rejected),
-            DisconnectCause::Rejected
-        );
+    fn each_end_of_a_link_has_its_cause() {
         assert_eq!(
             map_disconnect_reason(DisconnectReason::UnlinkAcked),
             DisconnectCause::UnlinkAcked
@@ -2041,7 +859,7 @@ mod cause_mapping_tests {
     }
 
     #[test]
-    fn voice_end_reasons_map_to_typed_causes() {
+    fn each_end_of_a_transmission_has_its_cause() {
         assert_eq!(
             map_voice_end_reason(VoiceEndReason::Eot),
             VoiceEndCause::Eot

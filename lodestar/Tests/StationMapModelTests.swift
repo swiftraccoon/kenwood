@@ -36,8 +36,8 @@ final class StationMapModelTests: XCTestCase {
     // One pin per callsign: the most recent position wins.
     // recentlyHeard is newest-first, so the FIRST match per call is kept.
     func testDuplicateCallsignKeepsNewestPosition() {
-        let newer = entry(mycall: "W7YAA", endedAt: Date(timeIntervalSince1970: 200), lat: 44.0, lon: -116.0)
-        let older = entry(mycall: "W7YAA", endedAt: Date(timeIntervalSince1970: 100), lat: 43.0, lon: -117.0)
+        let newer = entry(mycall: "W1AW", endedAt: Date(timeIntervalSince1970: 200), lat: 44.0, lon: -116.0)
+        let older = entry(mycall: "W1AW", endedAt: Date(timeIntervalSince1970: 100), lat: 43.0, lon: -117.0)
         let anns = StationMapPane.annotations(heard: [newer, older], liveStream: nil)
         XCTAssertEqual(anns.count, 1)
         XCTAssertEqual(anns[0].latitude, 44.0)
@@ -46,18 +46,18 @@ final class StationMapModelTests: XCTestCase {
     // A live stream with GPS becomes a live pin and supersedes the
     // same station's heard-history pin.
     func testLiveStreamSupersedesHeardPin() {
-        let heard = entry(mycall: "KB6MAT", endedAt: Date(timeIntervalSince1970: 100), lat: 34.0, lon: -117.0)
+        let heard = entry(mycall: "N0CALL", endedAt: Date(timeIntervalSince1970: 100), lat: 34.0, lon: -117.0)
         let snap = ReflectorCoordinator.StreamSnapshot(
-            id: 1, mycall: "KB6MAT", suffix: "", urcall: "CQCQCQ",
-            rpt1: "KB6MAT B", rpt2: "REF030 C", framesReceived: 10,
+            id: 1, mycall: "N0CALL", suffix: "", urcall: "CQCQCQ",
+            rpt1: "N0CALL B", rpt2: "REF030 C", framesReceived: 10,
             startedAt: Date(timeIntervalSince1970: 300),
             latestText: nil,
-            latestPosition: GpsPosition(callsign: "KB6MAT", latitude: 34.5347, longitude: -117.2015, symbol: "/-", comment: nil)
+            latestPosition: GpsPosition(callsign: "N0CALL", latitude: 34.25, longitude: -117.75, symbol: "/-", comment: nil)
         )
         let anns = StationMapPane.annotations(heard: [heard], liveStream: snap)
         XCTAssertEqual(anns.count, 1)
         XCTAssertTrue(anns[0].isLive)
-        XCTAssertEqual(anns[0].latitude, 34.5347)
+        XCTAssertEqual(anns[0].latitude, 34.25)
     }
 
     // MARK: - Camera fitting region
@@ -71,10 +71,10 @@ final class StationMapModelTests: XCTestCase {
     // (the ".automatic zooms to street level on one pin" bug).
     func testFittingRegionSingleStationUsesMinimumSpan() throws {
         let region = try XCTUnwrap(
-            StationMapPane.fittingRegion(for: [annotation("W7YAA", lat: 43.9, lon: -116.7)])
+            StationMapPane.fittingRegion(for: [annotation("W1AW", lat: 44.0, lon: -116.0)])
         )
-        XCTAssertEqual(region.center.latitude, 43.9, accuracy: 0.001)
-        XCTAssertEqual(region.center.longitude, -116.7, accuracy: 0.001)
+        XCTAssertEqual(region.center.latitude, 44.0, accuracy: 0.001)
+        XCTAssertEqual(region.center.longitude, -116.0, accuracy: 0.001)
         XCTAssertEqual(region.span.latitudeDelta, 6.0, accuracy: 0.001)
         XCTAssertEqual(region.span.longitudeDelta, 6.0, accuracy: 0.001)
     }
@@ -83,8 +83,8 @@ final class StationMapModelTests: XCTestCase {
     // respects the floor.
     func testFittingRegionSpreadStationsFitsWithMargin() throws {
         let region = try XCTUnwrap(StationMapPane.fittingRegion(for: [
-            annotation("KB6MAT", lat: 34.0, lon: -117.0),
-            annotation("W7YAA", lat: 44.0, lon: -116.0),
+            annotation("N0CALL", lat: 34.0, lon: -117.0),
+            annotation("W1AW", lat: 44.0, lon: -116.0),
         ]))
         XCTAssertEqual(region.center.latitude, 39.0, accuracy: 0.001)
         XCTAssertEqual(region.center.longitude, -116.5, accuracy: 0.001)
@@ -99,10 +99,10 @@ final class StationMapModelTests: XCTestCase {
     // A live stream that hasn't reported GPS yet adds no pin but keeps
     // the station's historical pin (not superseded by nothing).
     func testLiveStreamWithoutPositionKeepsHeardPin() {
-        let heard = entry(mycall: "KB6MAT", endedAt: Date(timeIntervalSince1970: 100), lat: 34.0, lon: -117.0)
+        let heard = entry(mycall: "N0CALL", endedAt: Date(timeIntervalSince1970: 100), lat: 34.0, lon: -117.0)
         let snap = ReflectorCoordinator.StreamSnapshot(
-            id: 1, mycall: "KB6MAT", suffix: "", urcall: "CQCQCQ",
-            rpt1: "KB6MAT B", rpt2: "REF030 C", framesReceived: 10,
+            id: 1, mycall: "N0CALL", suffix: "", urcall: "CQCQCQ",
+            rpt1: "N0CALL B", rpt2: "REF030 C", framesReceived: 10,
             startedAt: Date(timeIntervalSince1970: 300),
             latestText: nil, latestPosition: nil
         )

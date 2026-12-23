@@ -6,6 +6,20 @@ import XCTest
 
 @MainActor
 final class TransportCoordinatorTests: XCTestCase {
+    private var settings = SavedSettings([])
+    private let notifier = FakeNotifier()
+
+    override func setUp() async throws {
+        settings = SavedSettings([
+            "lodestar.autoConnectRadio", "lodestar.rememberedRadioAddress",
+            "lodestar.rememberedRadioName",
+        ])
+    }
+
+    override func tearDown() async throws {
+        settings.restore()
+    }
+
     private func pageFrame(_ page: UInt16, data: [UInt8]) throws -> [UInt8] {
         Array(try McpPage(page: page, data: Data(data)).writeCommand())
     }
@@ -25,7 +39,7 @@ final class TransportCoordinatorTests: XCTestCase {
             name: "Headphones",
             address: "20-11-22-33-44-55"
         )
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         coordinator.bluetoothPairedDevicesProvider = { [radio, headset] }
 
         coordinator.refreshPairedDevices()
@@ -38,7 +52,7 @@ final class TransportCoordinatorTests: XCTestCase {
             name: "Field Radio",
             address: "30-11-22-33-44-55"
         )
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         let mock = MockRadioTransport(device: selected)
         var openedDevices: [BluetoothDevice] = []
         await mock.script(
@@ -70,7 +84,7 @@ final class TransportCoordinatorTests: XCTestCase {
             name: "Serial Device",
             address: "30-11-22-33-44-55"
         )
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         let mock = MockRadioTransport(device: candidate)
         await mock.script(
             response: Array("?\r".utf8),
@@ -95,7 +109,7 @@ final class TransportCoordinatorTests: XCTestCase {
     }
 
     func testPickerCancellationPreventsStaleOpenFromPublishingConnection() async throws {
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         let mock = MockRadioTransport(openDelayNanoseconds: 500_000_000)
         coordinator.transportFactory = { _ in mock }
         coordinator.select(.mockTHD75)
@@ -115,7 +129,7 @@ final class TransportCoordinatorTests: XCTestCase {
     }
 
     func testPickerCancellationDuringProtocolProofPreventsStaleConnection() async throws {
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         let mock = MockRadioTransport(openDelayNanoseconds: 0)
         coordinator.transportFactory = { _ in mock }
         coordinator.select(.mockTHD75)
@@ -140,7 +154,7 @@ final class TransportCoordinatorTests: XCTestCase {
     }
 
     func testConnectUsesInjectedTransportFactory() async throws {
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         let mock = MockRadioTransport()
         // connect() runs the MMDVM GetVersion probe. The mock does not
         // echo writes, and the prober's timeout can't cancel a blocked
@@ -159,7 +173,7 @@ final class TransportCoordinatorTests: XCTestCase {
     }
 
     func testUnexpectedDropResetsRadioMode() async throws {
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         let mock = MockRadioTransport()
         coordinator.transportFactory = { _ in mock }
         coordinator.select(.mockTHD75)
@@ -176,10 +190,11 @@ final class TransportCoordinatorTests: XCTestCase {
                        "BT drop must clear radioMode so the relay reconciler stops wanting relay")
         XCTAssertNil(coordinator.relayTransport, "dead transport must be released")
         XCTAssertEqual(coordinator.state, .disconnected)
+        XCTAssertEqual(notifier.told, ["radio disconnected"])
     }
 
     func testUnexpectedDropSchedulesReconnect() async throws {
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         let first = MockRadioTransport()
         let second = MockRadioTransport()
         var handedOut = 0
@@ -203,7 +218,7 @@ final class TransportCoordinatorTests: XCTestCase {
     }
 
     func testUnexpectedFailureDetachesPoisonedTransportAndAllowsManualReconnect() async throws {
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         let first = MockRadioTransport()
         let second = MockRadioTransport()
         var handedOut = 0
@@ -247,7 +262,7 @@ final class TransportCoordinatorTests: XCTestCase {
     }
 
     func testUnexpectedFailureSchedulesReconnect() async throws {
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         let first = MockRadioTransport()
         let second = MockRadioTransport()
         var handedOut = 0
@@ -276,7 +291,7 @@ final class TransportCoordinatorTests: XCTestCase {
     }
 
     func testUserDisconnectDoesNotTripUnexpectedPath() async throws {
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         let mock = MockRadioTransport()
         var handedOut = 0
         coordinator.transportFactory = { _ in
@@ -294,10 +309,11 @@ final class TransportCoordinatorTests: XCTestCase {
                        "user disconnect must not schedule a reconnect")
         XCTAssertEqual(coordinator.state, .disconnected)
         XCTAssertNil(coordinator.relayTransport)
+        XCTAssertEqual(notifier.told, [], "the user knows already")
     }
 
     func testUserDisconnectCancelsPendingReconnect() async throws {
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         let first = MockRadioTransport()
         var handedOut = 0
         coordinator.transportFactory = { _ in
@@ -325,7 +341,7 @@ final class TransportCoordinatorTests: XCTestCase {
     }
 
     func testManualConnectCannotReplaceAnOpeningReconnect() async throws {
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         let first = MockRadioTransport()
         let second = MockRadioTransport()
         let forbiddenThird = MockRadioTransport()
@@ -373,7 +389,7 @@ final class TransportCoordinatorTests: XCTestCase {
     }
 
     func testBackgroundDisconnectsAndForegroundReconnects() async throws {
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         let first = MockRadioTransport()
         let second = MockRadioTransport()
         var handedOut = 0
@@ -403,7 +419,7 @@ final class TransportCoordinatorTests: XCTestCase {
     }
 
     func testBackgroundDuringIdentifyDefersForegroundReconnectUntilLeaseRelease() async throws {
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         let first = MockRadioTransport(closeDelayNanoseconds: 100_000_000)
         let second = MockRadioTransport()
         var handedOut = 0
@@ -456,7 +472,7 @@ final class TransportCoordinatorTests: XCTestCase {
     }
 
     func testForegroundWithoutPriorConnectionDoesNotConnect() async throws {
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         var handedOut = 0
         coordinator.transportFactory = { _ in
             handedOut += 1
@@ -469,7 +485,7 @@ final class TransportCoordinatorTests: XCTestCase {
     }
 
     func testBackgroundWhileDisconnectedIsANoOp() async throws {
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         coordinator.transportFactory = { _ in MockRadioTransport() }
         await coordinator.handleScenePhaseBackground()
         XCTAssertEqual(coordinator.state, .disconnected)
@@ -480,7 +496,7 @@ final class TransportCoordinatorTests: XCTestCase {
     }
 
     func testMcpQualificationFailureKeepsProvenCatTransportConnected() async throws {
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         let mock = MockRadioTransport()
         coordinator.transportFactory = { _ in mock }
         coordinator.select(.mockTHD75)
@@ -507,7 +523,7 @@ final class TransportCoordinatorTests: XCTestCase {
     }
 
     func testMcpRefusesToStartWhileIdentifyOwnsParkedRead() async throws {
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         let mock = MockRadioTransport()
         coordinator.transportFactory = { _ in mock }
         coordinator.select(.mockTHD75)
@@ -540,7 +556,7 @@ final class TransportCoordinatorTests: XCTestCase {
     }
 
     func testMmdvmModeNeverReceivesCatOrMcpTraffic() async throws {
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         let mock = MockRadioTransport()
         coordinator.transportFactory = { _ in mock }
         coordinator.select(.mockTHD75)
@@ -560,7 +576,7 @@ final class TransportCoordinatorTests: XCTestCase {
     }
 
     func testOverlappingCoordinatorMcpFlowsCannotCreateTwoSessions() async throws {
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         let cat = MockRadioTransport()
         let terminal = MockRadioTransport()
         var handedOut = 0
@@ -647,7 +663,7 @@ final class TransportCoordinatorTests: XCTestCase {
         let cat = MockRadioTransport(device: device, pcOutputInterface: .usb)
         let earlyCat = MockRadioTransport(device: device, pcOutputInterface: .usb)
         let terminal = MockRadioTransport(device: device, pcOutputInterface: .usb)
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         var openedDevices: [BluetoothDevice] = []
         var handedOut = 0
         coordinator.transportFactory = { selected in
@@ -740,7 +756,7 @@ final class TransportCoordinatorTests: XCTestCase {
     }
 
     func testAmbiguousMcpExitDetachesTransportAndRequiresPowerCycle() async throws {
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         let mock = MockRadioTransport()
         coordinator.transportFactory = { _ in mock }
         coordinator.reconnectDelaysNs = []
@@ -799,7 +815,7 @@ final class TransportCoordinatorTests: XCTestCase {
     }
 
     func testConnectFailureReleasesTransport() async throws {
-        let coordinator = TransportCoordinator()
+        let coordinator = TransportCoordinator(notifier: notifier)
         coordinator.transportFactory = { _ in FailingTransport() }
         coordinator.select(.mockTHD75)
         await coordinator.connect()
@@ -808,5 +824,26 @@ final class TransportCoordinatorTests: XCTestCase {
         }
         XCTAssertNil(coordinator.relayTransport,
                      "failed connect must not leave a dangling transport")
+        XCTAssertEqual(notifier.told, [], "the user is looking at the window")
+    }
+
+    func testTheUserIsToldWhenTheRadioDoesNotConnectAtTheStart() async {
+        let coordinator = TransportCoordinator(notifier: notifier)
+        let mock = MockRadioTransport()
+        await mock.script(response: mmdvmVersionResponse(), for: Array(mmdvmGetVersionProbe()))
+        coordinator.transportFactory = { _ in mock }
+        coordinator.select(.mockTHD75)
+        await coordinator.connect()
+        await coordinator.disconnect()
+
+        coordinator.autoConnectRadio = true
+        coordinator.bluetoothPairedDevicesProvider = { [.mockTHD75] }
+        coordinator.transportFactory = { _ in FailingTransport() }
+        await coordinator.tryAutoConnect()
+
+        XCTAssertEqual(notifier.told.count, 1)
+        let told = notifier.told.first ?? ""
+        XCTAssertTrue(told.hasPrefix("Radio failed: "), told)
+        XCTAssertTrue(told.contains("boom"), told)
     }
 }

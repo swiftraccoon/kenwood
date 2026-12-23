@@ -24,23 +24,22 @@ public final class ReflectorDirectoryStore {
     private let cacheUrl: URL?
     private let bundledEntries: [DirectoryEntry]
 
-    /// Cached row: mirrors `DirectoryEntry` with Codable types.
-    private struct CachedEntry: Codable {
+    /// One reflector of the DPlus login server's list.
+    private struct CachedReflector: Codable {
         let name: String
         let host: String
         let port: UInt16
-        let protocolName: String
-        let sourceName: String
     }
 
+    /// The last answer of the DPlus login server.
     private struct CacheFile: Codable {
         let fetchedAt: Date
-        let entries: [CachedEntry]
+        let reflectors: [CachedReflector]
     }
 
     /// `cacheUrl: nil` disables persistence (tests, previews).
     /// Default production location:
-    /// `<Application Support>/Lodestar/reflectors.json`.
+    /// `<Application Support>/Lodestar/dplus-reflectors.json`.
     public init(cacheUrl: URL? = ReflectorDirectoryStore.defaultCacheUrl()) {
         self.cacheUrl = cacheUrl
         let bundled = defaultReflectors().map {
@@ -51,22 +50,25 @@ public final class ReflectorDirectoryStore {
         var status = "\(bundled.count) reflectors · bundled list"
         if let cacheUrl,
            let data = try? Data(contentsOf: cacheUrl),
-           let cache = try? JSONDecoder().decode(CacheFile.self, from: data) {
-            // Only DPlus-auth rows are accepted. Older releases wrote XLX
-            // registry rows to this same cache; ignoring every other source
-            // prevents those plaintext-derived addresses from influencing a
-            // connection after upgrade.
-            let cached = cache.entries.compactMap(Self.dPlusEntry(from:))
-            if !cached.isEmpty {
-                merged = mergeDirectories(entries: bundled + cached)
-                status = "\(merged.count) reflectors · last DPlus update \(cache.fetchedAt.formatted(date: .abbreviated, time: .shortened))"
+           let cache = try? JSONDecoder().decode(CacheFile.self, from: data),
+           !cache.reflectors.isEmpty {
+            let cached = cache.reflectors.map {
+                DirectoryEntry(
+                    reflector: Reflector(
+                        name: $0.name, host: $0.host, port: $0.port,
+                        protocol: .dPlus
+                    ),
+                    source: .dPlusAuth
+                )
             }
+            merged = mergeDirectories(entries: bundled + cached)
+            status = "\(merged.count) reflectors · last DPlus update \(cache.fetchedAt.formatted(date: .abbreviated, time: .shortened))"
         }
         self.entries = merged
         self.statusLine = status
     }
 
-    /// `<Application Support>/Lodestar/reflectors.json`, creating the
+    /// `<Application Support>/Lodestar/dplus-reflectors.json`, creating the
     /// directory on first use. `nil` when Application Support is
     /// unavailable (sandbox misconfiguration).
     public static func defaultCacheUrl() -> URL? {
@@ -75,7 +77,7 @@ public final class ReflectorDirectoryStore {
         ).first else { return nil }
         let dir = base.appendingPathComponent("Lodestar", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("reflectors.json")
+        return dir.appendingPathComponent("dplus-reflectors.json")
     }
 
     /// Fetch the DPlus auth list, then re-merge and cache its REF rows.
@@ -114,47 +116,21 @@ public final class ReflectorDirectoryStore {
 
     private func saveCache() {
         guard let cacheUrl else { return }
-        // Persist only DPlus-auth rows. Bundled entries reload from the
-        // binary, and legacy XLX-derived rows must never be written again.
+        // The other entries are part of the app.
         let rows = entries
             .filter { $0.source == .dPlusAuth }
-            .map(Self.cached(from:))
-        let file = CacheFile(fetchedAt: .now, entries: rows)
+            .map {
+                CachedReflector(
+                    name: $0.reflector.name, host: $0.reflector.host,
+                    port: $0.reflector.port
+                )
+            }
+        let file = CacheFile(fetchedAt: .now, reflectors: rows)
         guard let data = try? JSONEncoder().encode(file) else { return }
         try? FileManager.default.createDirectory(
             at: cacheUrl.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
         try? data.write(to: cacheUrl, options: .atomic)
-    }
-
-    private static func cached(from entry: DirectoryEntry) -> CachedEntry {
-        CachedEntry(
-            name: entry.reflector.name,
-            host: entry.reflector.host,
-            port: entry.reflector.port,
-            protocolName: protocolName(entry.reflector.protocol),
-            sourceName: "auth"
-        )
-    }
-
-    private static func dPlusEntry(from cached: CachedEntry) -> DirectoryEntry? {
-        guard cached.sourceName == "auth",
-              cached.protocolName == "dplus" else { return nil }
-        return DirectoryEntry(
-            reflector: Reflector(
-                name: cached.name, host: cached.host, port: cached.port,
-                protocol: .dPlus, description: ""
-            ),
-            source: .dPlusAuth
-        )
-    }
-
-    private static func protocolName(_ p: ReflectorProtocol) -> String {
-        switch p {
-        case .dPlus: return "dplus"
-        case .dExtra: return "dextra"
-        case .dcs: return "dcs"
-        }
     }
 }

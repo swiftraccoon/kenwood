@@ -70,8 +70,8 @@ public final class SessionCoordinator {
     /// Graceful shutdown: send the reflector unlink packet and close
     /// the radio transport so the reflector clears the session
     /// immediately instead of waiting ~30–60 s for keepalive timeout.
-    /// Called on `scenePhase` transitions to `.background` / `.inactive`
-    /// so the next launch's auto-connect lands cleanly.
+    /// Called when the app goes to the background and wants no link, so
+    /// the next launch's auto-connect lands cleanly.
     public func shutdown() async {
         deactivate()
         await relay.stop()
@@ -148,15 +148,21 @@ public final class SessionCoordinator {
     /// Compare preconditions (`wantsRelay`) against the relay's
     /// current state and start/stop as needed. Idempotent; safe to
     /// call on every tick.
-    private func reconcileRelay() async {
-        let want = wantsRelay
-        let running = relay.state == .running || relay.state == .starting
-        if want && !running {
-            log.info("SessionCoordinator: auto-starting relay")
-            await relay.start()
-        } else if !want && running {
-            log.info("SessionCoordinator: auto-stopping relay (preconditions lost)")
-            await relay.stop()
-        }
+    ///
+    /// Nothing watches the preconditions while the relay starts or
+    /// stops, so this compares again when they have changed meanwhile.
+    func reconcileRelay() async {
+        var want: Bool
+        repeat {
+            want = wantsRelay
+            let running = relay.state == .running || relay.state == .starting
+            if want && !running {
+                log.info("SessionCoordinator: auto-starting relay")
+                await relay.start()
+            } else if !want && running {
+                log.info("SessionCoordinator: auto-stopping relay (preconditions lost)")
+                await relay.stop()
+            }
+        } while want != wantsRelay
     }
 }

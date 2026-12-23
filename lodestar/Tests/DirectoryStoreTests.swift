@@ -17,24 +17,24 @@ final class DirectoryStoreTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let cacheUrl = dir.appendingPathComponent("reflectors.json")
+        let cacheUrl = dir.appendingPathComponent("dplus-reflectors.json")
         let store = ReflectorDirectoryStore(cacheUrl: cacheUrl)
         let bundled = try XCTUnwrap(store.entries.first {
             $0.source == .bundled && $0.reflector.protocol == .dPlus
         })
         store.integrateDPlus(fetched: [Reflector(
             name: bundled.reflector.name, host: "auth-shadow.example", port: 20001,
-            protocol: .dPlus, description: ""
+            protocol: .dPlus
         ), Reflector(
             name: "REF888", host: "removed.example", port: 20001,
-            protocol: .dPlus, description: ""
+            protocol: .dPlus
         ), Reflector(
             name: "XLX999", host: "wrong-protocol.example", port: 30001,
-            protocol: .dExtra, description: ""
+            protocol: .dExtra
         )])
         store.integrateDPlus(fetched: [Reflector(
             name: "REF999", host: "fresh.example", port: 20001,
-            protocol: .dPlus, description: ""
+            protocol: .dPlus
         )])
         XCTAssertFalse(store.entries.contains { $0.reflector.name == "REF888" })
         XCTAssertFalse(store.entries.contains { $0.reflector.name == "XLX999" })
@@ -62,41 +62,5 @@ final class DirectoryStoreTests: XCTestCase {
             reloadedEmptySnapshot.entries.allSatisfy { $0.source == .bundled },
             "an empty successful refresh must remove the prior auth snapshot"
         )
-    }
-
-    func testLegacyXlxCacheRowsAreIgnored() throws {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let cacheUrl = dir.appendingPathComponent("reflectors.json")
-        let legacyCache: [String: Any] = [
-            "fetchedAt": 0.0,
-            "entries": [
-                [
-                    "name": "XLX999",
-                    "host": "attacker-controlled.example",
-                    "port": 30001,
-                    "protocolName": "dextra",
-                    "sourceName": "xlx",
-                ],
-                [
-                    "name": "MISLABELLED-AUTH-ROW",
-                    "host": "mislabelled-auth.example",
-                    "port": 30001,
-                    "protocolName": "dextra",
-                    "sourceName": "auth",
-                ],
-            ],
-        ]
-        let data = try JSONSerialization.data(withJSONObject: legacyCache)
-        try data.write(to: cacheUrl)
-
-        let store = ReflectorDirectoryStore(cacheUrl: cacheUrl)
-        XCTAssertFalse(store.entries.contains { $0.reflector.name == "XLX999" })
-        XCTAssertFalse(store.entries.contains {
-            $0.reflector.name == "MISLABELLED-AUTH-ROW"
-        })
-        XCTAssertTrue(store.entries.allSatisfy { $0.source == .bundled })
     }
 }

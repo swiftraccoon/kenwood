@@ -6,6 +6,18 @@ import OSLog
 
 private let log = Logger(subsystem: "org.swiftraccoon.lodestar", category: "audio")
 
+/// What `ReflectorCoordinator` needs of the sound. Tests put a stand-in
+/// here, so that they open no audio device.
+@MainActor
+protocol ReflectorAudioOutput: AnyObject {
+    var isSuspended: Bool { get set }
+    func beginKeepAlive()
+    func endKeepAlive()
+    func enqueue(_ pcm: [Int16])
+}
+
+extension ReflectorAudioPlayer: ReflectorAudioOutput {}
+
 /// Plays the 8 kHz mono PCM produced by `RxAudioPipeline` through the
 /// system output. `AVAudioEngine` handles the sample-rate conversion
 /// from 8 kHz to the hardware rate; enhanced PCM buffers are scheduled

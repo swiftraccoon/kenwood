@@ -7,16 +7,23 @@ import OSLog
 
 private let log = Logger(subsystem: "org.swiftraccoon.lodestar", category: "reflector")
 
-/// UI-facing state store for the active D-STAR reflector session.
+/// UI-facing state store for the link to a D-STAR reflector.
 ///
-/// Implements the Rust-side `ReflectorObserver` callback protocol and
-/// marshals each event onto the main actor where SwiftUI views can
-/// observe it via `@Observable`. Owns the `ReflectorSession` handle so
-/// the coordinator outlives any individual view and survives tab
-/// switches without tearing the session down.
+/// Marshals each event of a session onto the main actor where SwiftUI
+/// views can observe the state via `@Observable`. Owns the
+/// `ReflectorSession` handle so the coordinator outlives any individual
+/// view and survives tab switches without tearing the session down.
 @Observable
 @MainActor
-public final class ReflectorCoordinator: ReflectorObserver {
+public final class ReflectorCoordinator {
+    /// Links to a reflector and passes the events to the observer.
+    typealias MakeSession = @MainActor (
+        ReflectorConnectionConfig, any ReflectorObserver
+    ) async throws -> any ReflectorSessionProtocol
+
+    /// Returns after this time, or when the task is cancelled.
+    typealias Wait = @MainActor (Duration) async -> Void
+
     // MARK: - Persisted settings
 
     /// Operator callsign. Persisted via `UserDefaults`.
@@ -105,51 +112,70 @@ public final class ReflectorCoordinator: ReflectorObserver {
     public private(set) var lastStreamStats: RxStreamStats?
 
     /// On-device playback engine for decoded reflector voice.
-    public let audioPlayer = ReflectorAudioPlayer()
+    private let audio: any ReflectorAudioOutput
     private let rxPipeline = RxAudioPipeline()
 
     private func updateMonitorSuspension() {
-        audioPlayer.isSuspended = !monitorAudioEnabled || suppressMonitorForRelay
+        audio.isSuspended = !monitorAudioEnabled || suppressMonitorForRelay
     }
 
     // MARK: - Runtime state
 
     public private(set) var state: State = .disconnected
-    public private(set) var currentStream: StreamSnapshot?
     public private(set) var recentlyHeard: [HeardEntry] = []
     public private(set) var lastError: String?
-    public private(set) var isBusy: Bool = false
-    public private(set) var connectedReflector: Reflector?
 
-    /// Every event applied to the coordinator is also forwarded to
-    /// this hook (after state update). `RelayCoordinator` sets this
-    /// to wire reflector→radio voice frames.
+    /// The transmission that runs on the present link.
+    public var currentStream: StreamSnapshot? { link?.stream }
+
+    /// The reflector of the present link, also while it is being made.
+    public var connectedReflector: Reflector? { link?.reflector }
+
+    /// A link is being made or ended.
+    public var isBusy: Bool { state == .connecting || unlinking != nil }
+
+    /// A link is up, or a broken one is being made again. For that long
+    /// the app stays awake in the background, and `disconnect()` ends it.
+    public var wantsLink: Bool {
+        link?.session != nil || attempts?.occasion == .brokenLink
+    }
+
+    /// Every event of the present link is also forwarded to this hook
+    /// (after state update). `RelayCoordinator` sets this to wire
+    /// reflector→radio voice frames.
     public var relayHook: (@MainActor (ReflectorEvent) -> Void)?
 
     /// The live session handle. Exposed so `RelayCoordinator` can call
     /// `sendHeader`/`sendVoice`/`sendEot` for the radio→reflector path.
-    public var activeSession: ReflectorSession? { session }
+    public var activeSession: (any ReflectorSessionProtocol)? { link?.session }
 
     // MARK: - Private
 
-    private var session: ReflectorSession?
+    private let makeSession: MakeSession
+    private let notifier: any UserNotifier
+    private let wait: Wait
+
+    /// The present link, or the one that is being made. A link that the
+    /// user ends, or replaces by another one, is no longer here: what
+    /// its session still reports changes nothing but its transmission.
+    private var link: Link?
+
+    /// Ends the sessions that are no longer wanted, one after the other.
+    private var unlinking: Task<Void, Never>?
+
+    /// The attempts to link that run by themselves, one series at a time.
+    /// Every action of the user ends them.
+    private var attempts: (occasion: Occasion, task: Task<Void, Never>)?
+
+    /// The audio keeps the app awake in the background.
+    private var isKeptAwake = false
 
     /// Serial event mailbox. The Rust callback thread yields into the
     /// continuation; ONE main-actor pump task applies events in
     /// arrival order. Independent `Task {}` spawns per event would
     /// race each other and could apply voiceFrame before voiceStart.
-    private let eventContinuation: AsyncStream<ReflectorEvent>.Continuation
+    private let mailbox: AsyncStream<(Link, ReflectorEvent)>.Continuation
     private var eventPump: Task<Void, Never>?
-
-    /// `true` when the user just tapped "Disconnect reflector", so
-    /// the subsequent `.disconnected` event is expected and the
-    /// auto-reconnect scheduler should NOT fire. Cleared once the
-    /// event is applied.
-    private var userInitiatedDisconnect: Bool = false
-
-    /// Scheduled auto-reconnect task, held so it can be cancelled on
-    /// manual user actions (e.g. picking a different reflector).
-    private var reconnectTask: Task<Void, Never>?
 
     private static let callsignKey = "lodestar.callsign"
     private static let localModuleKey = "lodestar.localModule"
@@ -164,12 +190,37 @@ public final class ReflectorCoordinator: ReflectorObserver {
 
     // MARK: - Init
 
-    public init() {
-        var continuation: AsyncStream<ReflectorEvent>.Continuation!
-        let stream = AsyncStream<ReflectorEvent>(bufferingPolicy: .unbounded) { c in
+    public convenience init() {
+        self.init(
+            makeSession: { configuration, observer in
+                try await ReflectorSession.connect(
+                    configuration: configuration, observer: observer
+                )
+            },
+            audio: ReflectorAudioPlayer(),
+            notifier: NotificationManager.shared,
+            wait: { try? await Task.sleep(for: $0) }
+        )
+    }
+
+    /// Tests pass stand-ins for the network, the audio device, the
+    /// notifications and the time.
+    init(
+        makeSession: @escaping MakeSession,
+        audio: any ReflectorAudioOutput,
+        notifier: any UserNotifier,
+        wait: @escaping Wait
+    ) {
+        self.makeSession = makeSession
+        self.audio = audio
+        self.notifier = notifier
+        self.wait = wait
+
+        var continuation: AsyncStream<(Link, ReflectorEvent)>.Continuation!
+        let stream = AsyncStream<(Link, ReflectorEvent)>(bufferingPolicy: .unbounded) { c in
             continuation = c
         }
-        self.eventContinuation = continuation
+        self.mailbox = continuation
 
         let defaults = UserDefaults.standard
         self.callsign = defaults.string(forKey: Self.callsignKey) ?? ""
@@ -179,8 +230,8 @@ public final class ReflectorCoordinator: ReflectorObserver {
         self.rememberedReflectorName = defaults.string(forKey: Self.rememberedNameKey)
         self.favoriteReflectorNames = defaults.stringArray(forKey: Self.favoritesKey) ?? []
         self.persistRecentlyHeard = defaults.bool(forKey: Self.persistHeardKey)
-        // Default inline limit = 5; clamp 1…50 on load in case an old
-        // value got out of range.
+        // The default is 5. Any program can write settings, so the value
+        // is kept within 1…50.
         let storedLimit = defaults.integer(forKey: Self.inlineHeardLimitKey)
         self.inlineHeardLimit = max(1, min(50, storedLimit == 0 ? 5 : storedLimit))
         self.monitorAudioEnabled = defaults.object(forKey: Self.monitorAudioKey) as? Bool ?? true
@@ -189,9 +240,9 @@ public final class ReflectorCoordinator: ReflectorObserver {
         }
 
         eventPump = Task { @MainActor [weak self] in
-            for await event in stream {
+            for await (link, event) in stream {
                 guard let self else { return }
-                self.apply(event)
+                self.apply(event, of: link)
             }
         }
 
@@ -202,73 +253,36 @@ public final class ReflectorCoordinator: ReflectorObserver {
         // The pump task holds the stream strongly, so dropping the
         // continuation alone never terminates it; finish explicitly
         // or the parked pump task leaks per coordinator instance.
-        eventContinuation.finish()
+        mailbox.finish()
     }
 
     // MARK: - Actions
 
+    /// Link to a reflector for the user, in place of the present link.
+    /// Attempts that run by themselves end.
     public func connect(to reflector: Reflector) async {
         guard !callsign.isEmpty else {
-            state = .failed("Enter your operator callsign first.")
-            lastError = state.errorMessage
+            let message = "Enter your operator callsign first."
+            if link == nil { state = .failed(message) }
+            lastError = message
             return
         }
-
-        // If already connected (or mid-connect) to something, tear that
-        // session down first. This is the "switch reflector" path, the
-        // picker sheet's only call site. Without this, picking a new
-        // reflector while connected silently no-ops.
-        if session != nil {
-            await disconnect()
-        }
-
-        isBusy = true
-        defer { isBusy = false }
-        state = .connecting
-        lastError = nil
-        connectedReflector = reflector
-
-        do {
-            let observer: any ReflectorObserver = self
-            let configuration = try ReflectorConnectionConfig(candidate: ReflectorConnectionCandidate(
-                callsign: callsign,
-                reflector: reflector,
-                localModule: localModule,
-                reflectorModule: reflectorModule
-            ))
-            let s = try await ReflectorSession.connect(
-                configuration: configuration,
-                observer: observer
-            )
-            session = s
-            state = .connected
-            // Remember this reflector so `tryAutoConnect()` can find it
-            // on the next launch. Captured unconditionally; the user's
-            // `autoConnectReflector` toggle controls whether we act on it.
-            rememberedReflectorName = reflector.name
-            // A live link starts the audio render pipeline even before
-            // any voice arrives; background execution rides on it.
-            audioPlayer.beginKeepAlive()
-        } catch {
-            let msg = error.displayMessage
-            state = .failed(msg)
-            lastError = msg
-            connectedReflector = nil
-        }
+        stopAttempts()
+        _ = await makeLink(to: reflector)
+        updateKeepAlive()
     }
 
     /// Auto-reconnect to the remembered reflector on launch, if enabled
     /// and the remembered name is present in the bundled directory.
     /// Idempotent and silent when conditions aren't met.
     ///
-    /// Retries with backoff on rejection: if the app was recently
-    /// terminated without a graceful `disconnect()`, reflectors hold
-    /// the previous UDP session in memory for 30–60 s until keepalive
-    /// timeout and reject fresh LINK attempts during that window.
-    /// The backoff schedule gives the reflector time to clear the stale session.
+    /// Makes four attempts within about half a minute: if the app was
+    /// recently terminated without a graceful `disconnect()`, reflectors
+    /// hold the previous UDP session in memory for 30–60 s until
+    /// keepalive timeout and reject fresh LINK attempts during that
+    /// window.
     public func tryAutoConnect() async {
-        guard autoConnectReflector, session == nil else { return }
-        guard case .disconnected = state else { return }
+        guard autoConnectReflector, attempts == nil, state == .disconnected else { return }
         guard let name = rememberedReflectorName else { return }
         guard !callsign.isEmpty else {
             // No callsign yet; can't connect. The user will configure
@@ -281,68 +295,19 @@ public final class ReflectorCoordinator: ReflectorObserver {
             return
         }
 
-        // Delays chosen so the total backoff window (~30 s) exceeds
-        // the typical reflector keepalive-timeout window for stale
-        // sessions. `0` = try immediately on the first attempt.
-        let delaysNs: [UInt64] = [0, 3_000_000_000, 10_000_000_000, 20_000_000_000]
-        for (attempt, delay) in delaysNs.enumerated() {
-            if delay > 0 {
-                try? await Task.sleep(nanoseconds: delay)
-            }
-            // Between retries, re-check: user might have manually
-            // connected, toggled the setting off, or disconnected.
-            // We retry when the previous attempt ended in `.failed`
-            // or we're still at `.disconnected`, but NOT while a
-            // `.connecting` / `.connected` session is in flight or live.
-            guard autoConnectReflector, session == nil else { return }
-            switch state {
-            case .connecting, .connected:
-                return
-            case .disconnected, .failed:
-                // If the previous attempt failed, clear the error so
-                // the next connect() starts from a clean slate.
-                if case .failed = state {
-                    state = .disconnected
-                    lastError = nil
-                }
-            }
-
-            await connect(to: r)
-            if case .connected = state {
-                if attempt > 0 {
-                    // Clear whatever transient error the earlier
-                    // attempt surfaced: the retry succeeded.
-                    lastError = nil
-                }
-                return
-            }
-        }
-        // All attempts failed; whatever `connect(to:)` left in
-        // `state` / `lastError` is the final answer.
-        if case .failed(let message) = state {
-            NotificationManager.shared.autoConnectFailed(what: "Reflector", reason: message)
-        }
+        await startAttempts(to: r, because: .launch).value
     }
 
+    /// End the link for the user, and the attempts that run by
+    /// themselves. Returns when the reflector has confirmed the end or
+    /// had its time for that.
     public func disconnect() async {
-        guard let s = session else { return }
-        userInitiatedDisconnect = true
-        reconnectTask?.cancel()
-        reconnectTask = nil
-        isBusy = true
-        defer { isBusy = false }
-        do {
-            try await s.disconnect()
-        } catch {
-            lastError = "disconnect: \(error.displayMessage)"
-        }
-        session = nil
-        connectedReflector = nil
-        currentStream = nil
+        stopAttempts()
+        let former = link
+        link = nil
         state = .disconnected
-        // User chose to unlink; release the audio keep-alive so the
-        // app can suspend normally in the background.
-        audioPlayer.endKeepAlive()
+        await unlink(former)
+        updateKeepAlive()
     }
 
     public func clearHeardHistory() {
@@ -386,64 +351,170 @@ public final class ReflectorCoordinator: ReflectorObserver {
         }
     }
 
-    // MARK: - ReflectorObserver (callback from tokio background task)
+    // MARK: - Making links
 
-    public nonisolated func onEvent(event: ReflectorEvent) {
-        // Yield into the serial mailbox; the single main-actor pump
-        // task (started in `init`) applies events strictly in arrival
-        // order so `@Observable` change tracking fires on the same
-        // actor SwiftUI is rendering on and voiceFrame can never
-        // overtake its voiceStart.
-        eventContinuation.yield(event)
+    /// Link to `reflector`, in place of the present link. Returns whether
+    /// the new link is up.
+    ///
+    /// The last call counts. One before it that has not come to its end
+    /// gives up its link as soon as it has it.
+    private func makeLink(to reflector: Reflector) async -> Bool {
+        let former = self.link
+        let link = Link(reflector: reflector)
+        self.link = link
+        state = .connecting
+        lastError = nil
+        await unlink(former)
+        guard self.link === link else { return false }
+        do {
+            let configuration = try ReflectorConnectionConfig(candidate: ReflectorConnectionCandidate(
+                callsign: callsign,
+                reflector: reflector,
+                localModule: localModule,
+                reflectorModule: reflectorModule
+            ))
+            link.session = try await makeSession(
+                configuration, LinkObserver(link: link, mailbox: mailbox)
+            )
+            guard self.link === link else {
+                // The user wants something else by now, or the link broke
+                // before this call came back.
+                await unlink(link)
+                return false
+            }
+            state = .connected
+            // Remember this reflector so `tryAutoConnect()` can find it
+            // on the next launch. Captured unconditionally; the user's
+            // `autoConnectReflector` toggle controls whether we act on it.
+            rememberedReflectorName = reflector.name
+            return true
+        } catch {
+            guard self.link === link else { return false }
+            self.link = nil
+            state = .failed(error.displayMessage)
+            lastError = error.displayMessage
+            return false
+        }
+    }
+
+    /// End the session of `former`. Returns when every session before it
+    /// has ended too: a reflector can refuse a station that is still
+    /// linked.
+    private func unlink(_ former: Link?) async {
+        let earlier = unlinking
+        guard earlier != nil || former?.session != nil else { return }
+        let task = Task {
+            await earlier?.value
+            do {
+                try await former?.session?.disconnect()
+            } catch {
+                log.warning("The link had ended before: \(error.displayMessage)")
+            }
+        }
+        unlinking = task
+        await task.value
+        if unlinking == task { unlinking = nil }
+    }
+
+    /// Try to link after each pause, until a link is up. This takes the
+    /// place of attempts that still run.
+    ///
+    /// The task is cancelled as soon as the user acts, and touches
+    /// nothing after that.
+    @discardableResult
+    private func startAttempts(
+        to reflector: Reflector, because occasion: Occasion
+    ) -> Task<Void, Never> {
+        stopAttempts()
+        let task = Task { @MainActor [weak self, wait] in
+            for pause in occasion.pauses {
+                await wait(pause)
+                guard let self, !Task.isCancelled else { return }
+                if occasion == .launch, !self.autoConnectReflector {
+                    self.attempts = nil
+                    return
+                }
+                let isLinked = await self.makeLink(to: reflector)
+                guard !Task.isCancelled else { return }
+                if isLinked { break }
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.attempts = nil
+            self.updateKeepAlive()
+            switch (occasion, self.state) {
+            case (.brokenLink, .connected):
+                self.notifier.reflectorReconnected(name: reflector.name)
+            case (.launch, .failed(let message)):
+                self.notifier.autoConnectFailed(what: "Reflector", reason: message)
+            default:
+                break
+            }
+        }
+        attempts = (occasion, task)
+        updateKeepAlive()
+        return task
+    }
+
+    private func stopAttempts() {
+        attempts?.task.cancel()
+        attempts = nil
+    }
+
+    /// Let the audio run while a link is up, and while a broken one is
+    /// being made again: with it, the app stays awake in the background.
+    /// Without either, release it, so that the app can suspend.
+    private func updateKeepAlive() {
+        if wantsLink {
+            audio.beginKeepAlive()
+        } else if isKeptAwake {
+            audio.endKeepAlive()
+        }
+        isKeptAwake = wantsLink
     }
 
     // MARK: - Event application
 
-    private func apply(_ event: ReflectorEvent) {
+    /// Apply an event of `link`. If that is not the present link, the
+    /// event changes only the transmission that runs on it.
+    private func apply(_ event: ReflectorEvent, of link: Link) {
+        let isPresent = link === self.link
         defer {
             // Forward to the relay hook after state is updated. If the
             // hook throws or blocks, subsequent events wait; keep it fast.
-            relayHook?(event)
+            if isPresent { relayHook?(event) }
         }
         switch event {
-        case .connected:
-            state = .connected
-            audioPlayer.beginKeepAlive()
+        case .connected, .keepalive, .ended:
+            // `makeLink(to:)` says when a link is up, and `.disconnected`
+            // when it is over.
+            break
 
         case .disconnected(let reason):
-            state = .disconnected
-            let wasUserInitiated = userInitiatedDisconnect
-            userInitiatedDisconnect = false
             let reasonText = reason.displayText
+            if let s = link.stream {
+                appendHeard(
+                    from: s,
+                    endReason: "interrupted: \(reasonText)",
+                    text: s.latestText,
+                    position: s.latestPosition
+                )
+                link.stream = nil
+            }
+            guard isPresent else { break }
+            // The link broke. The sound that is left is dropped with the
+            // next stream.
+            self.link = nil
+            state = .disconnected
             lastError = "reflector disconnected: \(reasonText)"
-            // No endKeepAlive here for unexpected drops: the audio
-            // pipeline must keep the process alive through the
-            // reconnect backoff so a backgrounded app can relink.
-            // The backoff task releases it if all attempts fail;
-            // user-initiated disconnects released it already.
-            // Flush decoder state; the tail PCM is discarded because the
-            // link is gone and there's nothing left to play through.
-            do {
-                _ = try rxPipeline.endStream()
-            } catch {
-                log.error("RX audio could not finish after disconnect: \(error.displayMessage)")
-                rxPipeline.startStream()
-            }
-            finalizeCurrentStream(reason: reasonText)
-            if !wasUserInitiated {
-                NotificationManager.shared.reflectorDisconnected(reason: reasonText)
-                scheduleUnexpectedReconnect()
-            }
-
-        case .pollEcho:
-            break
+            notifier.reflectorDisconnected(reason: reasonText)
+            startAttempts(to: link.reflector, because: .brokenLink)
 
         case .voiceStart(let streamId, let mycall, let suffix, let urcall, let rpt1, let rpt2, _):
             // `_` = headerBytes. ReflectorCoordinator shows metadata
             // only; `RelayCoordinator` consumes the raw header to
-            // forward to the radio as an MMDVM DStarHeader frame.
-            rxPipeline.startStream()
-            currentStream = StreamSnapshot(
+            // forward it to the radio.
+            if isPresent { rxPipeline.startStream() }
+            link.stream = StreamSnapshot(
                 id: streamId,
                 mycall: mycall,
                 suffix: suffix,
@@ -457,13 +528,13 @@ public final class ReflectorCoordinator: ReflectorObserver {
             )
 
         case .voiceFrame(let streamId, let seq, let voiceBytes):
-            if var s = currentStream, s.id == streamId {
-                s.framesReceived &+= 1
-                currentStream = s
+            if link.stream?.id == streamId {
+                link.stream?.framesReceived &+= 1
             }
+            guard isPresent else { break }
             do {
                 let pcm = try rxPipeline.pushVoice(seq: seq, voiceBytes: voiceBytes)
-                audioPlayer.enqueue(pcm)
+                audio.enqueue(pcm)
             } catch {
                 let detail = "RX audio frame was rejected: \(error.displayMessage)"
                 lastError = detail
@@ -471,60 +542,43 @@ public final class ReflectorCoordinator: ReflectorObserver {
             }
 
         case .slowDataUpdate(let streamId, let text, let position):
-            if var s = currentStream, s.id == streamId {
-                s.latestText = text
-                s.latestPosition = position
-                currentStream = s
+            if link.stream?.id == streamId {
+                link.stream?.latestText = text
+                link.stream?.latestPosition = position
             }
 
         case .voiceEnd(let streamId, let reason, let text, let position):
-            do {
-                let streamEnd = try rxPipeline.endStream()
-                audioPlayer.enqueue(streamEnd.tailPcm)
-                lastStreamStats = streamEnd.stats
-                if let s = currentStream, s.id == streamId {
-                    // Prefer the authoritative values carried on VoiceEnd;
-                    // fall back to whatever the snapshot last saw.
-                    var endReason = reason.displayText
+            var endReason = reason.displayText
+            if isPresent {
+                do {
+                    let streamEnd = try rxPipeline.endStream()
+                    audio.enqueue(streamEnd.tailPcm)
+                    lastStreamStats = streamEnd.stats
                     if streamEnd.stats.lost > 0 {
                         endReason += " · \(streamEnd.stats.lost) lost"
                     }
-                    appendHeard(
-                        from: s,
-                        endReason: endReason,
-                        text: text ?? s.latestText,
-                        position: position ?? s.latestPosition
-                    )
+                } catch {
+                    endReason = "interrupted: audio processing failed"
+                    lastError = "RX audio could not finish: \(error.displayMessage)"
+                    lastStreamStats = nil
+                    rxPipeline.startStream()
                 }
-            } catch {
-                lastError = "RX audio could not finish: \(error.displayMessage)"
-                lastStreamStats = nil
-                finalizeCurrentStream(reason: "audio processing failed")
-                rxPipeline.startStream()
             }
-            currentStream = nil
+            if let s = link.stream, s.id == streamId {
+                // Prefer the values carried on VoiceEnd; fall back to
+                // whatever the snapshot last saw.
+                appendHeard(
+                    from: s,
+                    endReason: endReason,
+                    text: text ?? s.latestText,
+                    position: position ?? s.latestPosition
+                )
+            }
+            link.stream = nil
 
         case .unknown(let detail):
             log.warning("Unrecognised reflector event: \(detail)")
-
-        case .ended:
-            state = .disconnected
-            session = nil
-            connectedReflector = nil
-            audioPlayer.endKeepAlive()
         }
-    }
-
-    private func finalizeCurrentStream(reason: String) {
-        if let s = currentStream {
-            appendHeard(
-                from: s,
-                endReason: "interrupted: \(reason)",
-                text: s.latestText,
-                position: s.latestPosition
-            )
-        }
-        currentStream = nil
     }
 
     private func appendHeard(
@@ -559,10 +613,8 @@ public final class ReflectorCoordinator: ReflectorObserver {
     /// Codable projection of `HeardEntry` for UserDefaults archival.
     /// `HeardEntry` cannot be encoded directly because it embeds
     /// `GpsPosition` (a UniFFI-generated type without Codable).
-    /// `id` is optional so archives written before it existed still
-    /// decode (they get fresh UUIDs on load, once).
     private struct PersistedHeard: Codable {
-        let id: UUID?
+        let id: UUID
         let mycall: String
         let suffix: String
         let urcall: String
@@ -608,7 +660,7 @@ public final class ReflectorCoordinator: ReflectorObserver {
                 position = nil
             }
             return HeardEntry(
-                id: id ?? UUID(),
+                id: id,
                 mycall: mycall,
                 suffix: suffix,
                 urcall: urcall,
@@ -637,54 +689,59 @@ public final class ReflectorCoordinator: ReflectorObserver {
         return archive.map { $0.toEntry() }
     }
 
-    /// Schedule a best-effort reconnect after the reflector drops the
-    /// session unexpectedly (network blip, reflector restart, keepalive
-    /// timeout). Backoff: 5s / 15s / 45s, mirroring the pattern
-    /// `tryAutoConnect` uses for launch-time stale-session recovery.
-    ///
-    /// Only fires when the previous link was a user-picked reflector
-    /// (the reconnect target). Cancels any prior pending
-    /// reconnect task before scheduling, preventing stacked retries
-    /// during a rapid flap.
-    private func scheduleUnexpectedReconnect() {
-        guard let reflector = connectedReflector else { return }
-        reconnectTask?.cancel()
-        reconnectTask = Task { @MainActor [weak self] in
-            let delays: [UInt64] = [5_000_000_000, 15_000_000_000, 45_000_000_000]
-            for delay in delays {
-                try? await Task.sleep(nanoseconds: delay)
-                guard let self else { return }
-                guard Task.isCancelled == false else { return }
-                // User may have picked a different reflector, or
-                // toggled off auto-reconnect preconditions. Re-check.
-                guard self.session == nil else { return }
-                guard case .disconnected = self.state else { return }
-                await self.connect(to: reflector)
-                if case .connected = self.state {
-                    NotificationManager.shared.reflectorReconnected(name: reflector.name)
-                    return
-                }
+    // MARK: - Nested types
+
+    /// Why the app links without being asked.
+    private enum Occasion {
+        /// The app has started, and shall use the last reflector again.
+        case launch
+        /// The link broke.
+        case brokenLink
+
+        /// Pauses before the attempts.
+        var pauses: [Duration] {
+            switch self {
+            case .launch: [.zero, .seconds(3), .seconds(10), .seconds(20)]
+            case .brokenLink: [.seconds(5), .seconds(15), .seconds(45)]
             }
-            // Backoff exhausted; release the audio keep-alive so the
-            // app can suspend instead of rendering silence forever for
-            // a link that isn't coming back.
-            guard let self, !Task.isCancelled else { return }
-            self.audioPlayer.endKeepAlive()
         }
     }
 
-    // MARK: - Nested types
+    /// One link: its session and the transmission that runs on it.
+    @Observable
+    @MainActor
+    fileprivate final class Link {
+        let reflector: Reflector
+        /// `nil` until the reflector has accepted the link.
+        var session: (any ReflectorSessionProtocol)?
+        var stream: StreamSnapshot?
+
+        init(reflector: Reflector) {
+            self.reflector = reflector
+        }
+    }
+
+    /// Receives the events of one session on a background thread, and
+    /// puts them into the mailbox together with the link they belong to.
+    private final class LinkObserver: ReflectorObserver {
+        private let link: Link
+        private let mailbox: AsyncStream<(Link, ReflectorEvent)>.Continuation
+
+        init(link: Link, mailbox: AsyncStream<(Link, ReflectorEvent)>.Continuation) {
+            self.link = link
+            self.mailbox = mailbox
+        }
+
+        func onEvent(event: ReflectorEvent) {
+            mailbox.yield((link, event))
+        }
+    }
 
     public enum State: Equatable {
         case disconnected
         case connecting
         case connected
         case failed(String)
-
-        var errorMessage: String? {
-            if case .failed(let m) = self { return m }
-            return nil
-        }
     }
 
     public struct StreamSnapshot: Identifiable, Equatable, Sendable {

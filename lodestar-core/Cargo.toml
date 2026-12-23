@@ -24,17 +24,22 @@ path = "src/bin/uniffi-bindgen.rs"
 # UniFFI `tokio` feature enables `#[uniffi::export(async_runtime = "tokio")]`
 # which we need for the reflector session's async FFI surface.
 uniffi = { version = "0.32.2", features = ["cli", "tokio"] }
+# Standard conversions and formats of the checked wire values.
+checked-newtype = { path = "../checked-newtype" }
 # Sans-io D-STAR types (Callsign, Module, ProtocolKind, hosts file parsing, etc.)
 dstar-gateway-core = { path = "../dstar-gateway-core" }
 # Async tokio shell for reflector sessions (UDP socket + session loop).
 dstar-gateway = { path = "../dstar-gateway" }
 # Sans-io MMDVM wire-frame codec (`[0xE0, len, cmd, payload...]`).
 mmdvm-core = { path = "../mmdvm-core" }
+# Positions in slow data: D-PRS sentences and the sentences of GPS receivers.
+aprs = { path = "../aprs" }
+nmea-codec = { path = "../nmea-codec" }
 # AMBE 3600x2400 decode plus the causal live waveform enhancer for
 # always-enhanced on-device reflector audio monitoring.
 mbelib-rs = { path = "../mbelib-rs", features = ["wave-enhance"] }
 # Runtime: reused across FFI calls that drive reflector I/O.
-tokio = { version = "1.54.1", features = ["net", "time", "sync", "rt", "macros", "io-util"] }
+tokio = { version = "1.54.1", features = ["sync", "rt", "macros"] }
 # Error wrapping for the FFI-visible ReflectorError enum.
 thiserror = "2.0.21"
 # Tracing for diagnostics inside the async session tasks.
@@ -46,15 +51,15 @@ tracing-subscriber = { version = "0.3.23", features = ["registry", "env-filter"]
 uniffi = { version = "0.32.2", features = ["build"] }
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["test-util"] }
+# Only for the tests that compare this crate's copy of the radio's commands and
+# memory offsets with the original. The library must not depend on it.
+kenwood-thd75 = { path = "../thd75", default-features = false }
+tokio = { version = "1.54.1", features = ["net", "test-util", "time"] }
 uniffi = { version = "0.32.2", features = ["bindgen-tests"] }
 
-# KNOWN DIVERGENCE FROM WORKSPACE: inherit workspace strictness but opt
-# out of `unsafe_code` enforcement because UniFFI's generated scaffolding
-# emits `#[unsafe(no_mangle)]`, fundamental to the Rust-to-Swift FFI.
-# This crate exists for that FFI, so unsafe is inherent to its purpose.
-# The `kenwood-transport` Bluetooth helper and `kenwood-thd75` Vision OCR
-# bridge instead retain package-level denial with narrow audited exceptions.
+# KNOWN DIVERGENCE FROM WORKSPACE: this block repeats the lints of the
+# workspace without `unsafe_code`, because the code that UniFFI generates has
+# `#[unsafe(no_mangle)]` functions. The code of this crate has no unsafe block.
 [lints.rust]
 elided_lifetimes_in_paths = "deny"
 missing_debug_implementations = "deny"
@@ -63,13 +68,10 @@ trivial_casts = "deny"
 trivial_numeric_casts = "deny"
 unreachable_pub = "deny"
 unused_results = "deny"
-# `unused_qualifications = "deny"` is intentionally omitted: UniFFI's
-# generated scaffolding emits fully qualified paths like
-# `std::vec::Vec<u8>` that trip this lint, and the scaffolding is
-# spliced into lib.rs by `include_scaffolding!`, so the lint cannot be
-# scoped out of the generated code. NOTE: no clippy lint backstops this
-# for hand-written code; redundant qualification here is caught only
-# in review.
+# `unused_qualifications` is missing: `include_scaffolding!` puts generated
+# code with full paths such as `std::vec::Vec<u8>` into lib.rs, and the lint
+# cannot be switched off for that code alone. Nothing else finds a needless
+# path in the other code of this crate.
 let_underscore_drop = "deny"
 non_ascii_idents = "deny"
 single_use_lifetimes = "deny"

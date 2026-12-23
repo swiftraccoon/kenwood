@@ -60,7 +60,7 @@ struct AppCommands: Commands {
                 Task { await reflector.disconnect() }
             }
             .keyboardShortcut("d", modifiers: [.command])
-            .disabled(reflector.state != .connected)
+            .disabled(!reflector.wantsLink)
 
             Divider()
 

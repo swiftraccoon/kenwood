@@ -3,56 +3,26 @@
 
 #![doc = include_str!("../README.md")]
 
-//! Lodestar core: Rust library powering the Lodestar native macOS and
-//! iPadOS D-STAR gateway app for the Kenwood TH-D75.
-//!
-//! Surfaces to Swift via `UniFFI`:
-//!
-//! - `version()`: crate semver.
-//! - [`audio`]: `RxAudioPipeline`, which AMBE-decodes reflector voice frames
-//!   into live-enhanced 8 kHz PCM with loss concealment, reorder
-//!   rejection, and click-free stream edges for on-device monitoring.
-//! - [`cat`]: minimal CAT codec covering the `ID` identify and `FV`
-//!   firmware-version commands.
-//! - [`mcp`]: programming-protocol primitives plus the qualified Menu 985
-//!   and Menu 650 schema for entering Reflector Terminal Mode.
-//! - [`mmdvm`]: MMDVM frame codec and the `GetVersion` probe used for
-//!   radio-mode detection.
-//! - [`reflector`]: `DPlus` / `DExtra` / `DCS` reflector list loaded
-//!   from bundled `ircDDBGateway` host files, plus Pi-Star hosts-text
-//!   parsing and a provenance-aware merge over bundled and `DPlus`
-//!   auth-server sources.
-//! - [`session`]: async [`ReflectorSession::connect`]
-//!   driving the full radio-to-reflector voice loop, plus the
-//!   [`session::ReflectorObserver`] callback trait Swift implements to
-//!   receive voice events, slow-data text updates, and parsed GPS
-//!   positions.
-//! - Logging bridge: [`init_tracing`] installs a `tracing` subscriber that
-//!   forwards each event to a Swift-implemented [`LogSink`] (tagged with
-//!   [`LogLevel`]) for the in-app Log Viewer and Apple's Unified Log.
-
 pub use audio::{RxAudioError, RxAudioPipeline, RxStreamEnd, RxStreamStats};
 pub use cat::{CatCommand, CatResponse, encode_cat, parse_cat_line};
 pub use mcp::{
-    GATEWAY_INTERFACE_OFFSET, GATEWAY_MODE_ACCESS_POINT, GATEWAY_MODE_OFF, GATEWAY_MODE_OFFSET,
-    GATEWAY_MODE_REFLECTOR_TERMINAL, MCP_D75_SCHEMA_FIRMWARE_IDENTITIES, MCP_D75_SCHEMA_MODEL,
-    McpD75SchemaTarget, McpError, McpPage, PcOutputInterface, ReflectorTerminalSettings,
-    build_enter_cmd, build_exit_cmd, build_read_page_cmd, byte_of, mcp_d75_schema_target, page_of,
-    reflector_terminal_settings,
+    McpD75SchemaTarget, McpError, McpPage, McpReplies, PcOutputInterface,
+    ReflectorTerminalSettings, build_enter_cmd, build_exit_cmd, build_read_page_cmd, byte_of,
+    mcp_d75_schema_target, mcp_replies, page_of, reflector_terminal_settings,
 };
 pub use mmdvm::{
-    MMDVM_CMD_GET_VERSION, MMDVM_START_BYTE, MmdvmDecodeResult, MmdvmFrame, MmdvmFrameError,
-    MmdvmVersionResponse, build_mmdvm_frame, decode_mmdvm_bytes, mmdvm_get_version_probe,
-    parse_mmdvm_version_payload,
+    RadioFrame, RadioFrameReader, mmdvm_end_frame, mmdvm_get_version_probe, mmdvm_header_frame,
+    mmdvm_voice_frame,
 };
 pub use reflector::{
     DirectoryEntry, DirectorySource, Reflector, ReflectorProtocol, default_reflectors,
-    merge_directories, parse_hosts_text,
+    merge_directories,
 };
 pub use session::{
     DisconnectCause, ReflectorConnectionCandidate, ReflectorConnectionConfig, ReflectorError,
     ReflectorSession, VoiceEndCause, fetch_dplus_directory,
 };
+pub use slow_data::GpsPosition;
 pub use tracing_layer::init_tracing;
 pub use uniffi_scaffolding::*;
 pub use wire::{VoiceSequence, VoiceStreamId, WireValueError};
@@ -70,12 +40,17 @@ pub mod reflector;
 #[forbid(unsafe_code)]
 pub mod session;
 #[forbid(unsafe_code)]
+pub mod slow_data;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod thd75_agreement;
+#[forbid(unsafe_code)]
 mod wire;
 
-/// Generated `UniFFI` exports for the UDL interface.
+/// The code that `UniFFI` generates from `lodestar.udl`.
 #[expect(
     clippy::large_const_arrays,
-    reason = "UniFFI's non-Copy 32 KiB metadata buffer must remain const for consuming into_array"
+    reason = "the generated code turns its buffer of 32 KiB into an array at compile time"
 )]
 mod uniffi_scaffolding {
     use crate::{
@@ -86,41 +61,46 @@ mod uniffi_scaffolding {
     uniffi::include_scaffolding!("lodestar");
 }
 
-/// Returns the semantic version of this crate as configured in `Cargo.toml`.
+/// Return the version of this library, such as `0.1.0`.
 #[must_use]
 pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
 }
 
-/// Level label passed to a [`LogSink`]; mirrors `tracing::Level`.
+/// How important a log message is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum LogLevel {
-    /// `tracing::Level::TRACE`: finest-grained diagnostic.
+    /// Every small step.
     Trace,
-    /// `tracing::Level::DEBUG`: development diagnostic.
+    /// Details for a developer.
     Debug,
-    /// `tracing::Level::INFO`: normal operational event.
+    /// Normal operation.
     Info,
-    /// `tracing::Level::WARN`: unexpected but recoverable event.
+    /// Something went wrong, and the library goes on.
     Warn,
-    /// `tracing::Level::ERROR`: unrecoverable error.
+    /// Something failed.
     Error,
 }
 
-/// Foreign-implemented sink that receives one call per Rust `tracing`
-/// event. Swift writes a concrete implementation that forwards each
-/// event to `os_log` with subsystem `org.swiftraccoon.lodestar.rust`
-/// so the crate's `tracing::debug!` / `tracing::trace!` calls end up in
-/// Apple's Unified Log and the app's Log Viewer.
+/// Takes the log messages of the library.
+///
+/// The app writes a class for it and passes an object of that class to
+/// `init_tracing`.
 #[uniffi::export(rust, foreign)]
 pub trait LogSink: Send + Sync + std::fmt::Debug {
-    /// Called once per tracing event. `target` is the
-    /// `tracing::Event::metadata().target()` (usually the module path
-    /// or an override like `"lodestar_core::session::slow_data"`).
+    /// Take one message.
+    ///
+    /// - `target` is the part of the library that logs, mostly the path of a Rust
+    ///   module, such as `dstar_gateway::tokio_shell`.
+    /// - `message` is the text, followed by further values as `name=value`.
+    ///
+    /// The thread that logs waits for the return, and several threads can call at
+    /// the same time. Return quickly, and call nothing of this library from here,
+    /// because that can log again.
     fn log(&self, level: LogLevel, target: String, message: String);
 }
 
-/// Tracing event projection used by [`init_tracing`].
+/// Passes the messages of `tracing` on to the app.
 mod tracing_layer {
     use super::{LogLevel, LogSink};
     use std::fmt::Write as _;
@@ -131,26 +111,24 @@ mod tracing_layer {
     use tracing_subscriber::layer::Context;
     use tracing_subscriber::registry::LookupSpan;
 
-    /// Tracing layer that forwards admitted events to the foreign sink.
+    /// Passes each message that the filter selects on to the sink.
     struct SinkLayer {
         sink: Arc<dyn LogSink>,
     }
 
     impl SinkLayer {
-        /// Wrap a foreign sink.
         #[must_use]
         fn new(sink: Arc<dyn LogSink>) -> Self {
             Self { sink }
         }
     }
 
-    /// Attempt to install the process-wide tracing subscriber using `RUST_LOG`.
+    /// Pass the log messages of the library to `sink` from now on.
     ///
-    /// Missing or invalid filters use
-    /// `info,lodestar_core=debug,dstar_gateway_core=debug,dstar_gateway=debug`.
-    /// Only admitted events reach `sink`. An existing subscriber is retained;
-    /// installation failure is ignored. The sink runs synchronously on each
-    /// emitting thread and must return promptly without reentering tracing.
+    /// The first call counts, and a later one does nothing. The environment
+    /// variable `RUST_LOG` selects the messages. Without it, `info` and everything
+    /// more important comes from all parts, and also `debug` from `lodestar_core`,
+    /// `dstar_gateway_core` and `dstar_gateway`.
     #[uniffi::export]
     pub fn init_tracing(sink: Arc<dyn LogSink>) {
         use tracing_subscriber::EnvFilter;
@@ -193,6 +171,7 @@ mod tracing_layer {
         }
     }
 
+    /// The text of a message with its other values behind it.
     struct MessageCollector(String);
     impl Visit for MessageCollector {
         fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {

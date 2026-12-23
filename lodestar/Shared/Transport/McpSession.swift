@@ -30,6 +30,7 @@ public actor McpSession {
     private var operationInFlight = false
     private var exclusiveFlowInProgress = false
     private var exitAcknowledged = false
+    private let replies = mcpReplies()
     private let pageReadTimeoutSeconds: Double
     private let catTimeoutSeconds: Double
 
@@ -96,7 +97,7 @@ public actor McpSession {
                 timeoutNanoseconds: 5_000_000_000
             )
 
-            let expected = Array("0M\r".utf8)
+            let expected = Array(replies.enter)
             var buffer: [UInt8] = []
             let deadline = ContinuousClock.now.advanced(by: .seconds(5))
 
@@ -178,7 +179,7 @@ public actor McpSession {
             try await Task.sleep(nanoseconds: 10_000_000)
 
             let ack = try await readExact(count: 1, timeoutSeconds: 5)
-            guard let actual = ack.first, actual == 0x06 else {
+            guard let actual = ack.first, actual == replies.acknowledgement else {
                 let got = ack.first ?? 0
                 log.error("MCP write: bad ACK 0x\(String(got, radix: 16))")
                 throw McpOrchestratorError.badWriteAck(actual: got)
@@ -214,7 +215,8 @@ public actor McpSession {
         }
     }
 
-    /// From an idle, active session send one `E`, require `0x06` and close.
+    /// From an idle, active session send one exit command, require its
+    /// acknowledgement and close.
     public func exitProgramming() async throws {
         try requireNoExclusiveFlow(operation: "exit programming mode")
         try await exitProgrammingOwned()
@@ -259,8 +261,8 @@ public actor McpSession {
     /// Route DV Gateway to `interface` and enable Reflector Terminal Mode.
     ///
     /// One programming session reads both affected pages before writing
-    /// either one, patches Menu 985 at `0x1093` and Menu 650 at `0x1CA0`,
-    /// verifies every changed page by read-back, then exits programming mode.
+    /// either one, patches Menu 985 and Menu 650, verifies every changed page
+    /// by read-back, then exits programming mode.
     /// Once programming entry begins, this session owns cleanup and closes the
     /// transport. A successful exit reboots the radio into the new mode.
     public func enableReflectorTerminalMode(
@@ -336,7 +338,10 @@ public actor McpSession {
             )
         }
         guard model == target.model else {
-            throw McpOrchestratorError.unsupportedModel(actual: model)
+            throw McpOrchestratorError.unsupportedModel(
+                actual: model,
+                accepted: target.model
+            )
         }
 
         let firmware = try await transactCat(.firmwareVersion)
@@ -431,7 +436,7 @@ public actor McpSession {
         try await Task.sleep(nanoseconds: 10_000_000)
 
         let frame = try await readExact(
-            count: 261, timeoutSeconds: pageReadTimeoutSeconds
+            count: Int(replies.pageFrameSize), timeoutSeconds: pageReadTimeoutSeconds
         )
         let parsed = try McpPage.parse(bytes: frame)
 
@@ -440,14 +445,14 @@ public actor McpSession {
         // the echoed page is stale; only a fully realigned exchange may
         // be retried.
         try await writeWithDeadline(
-            [0x06],
+            [replies.acknowledgement],
             operation: "MCP page read ACK",
             timeoutNanoseconds: 1_000_000_000
         )
         try await Task.sleep(nanoseconds: 10_000_000)
         do {
             let ack = try await readExact(count: 1, timeoutSeconds: 1)
-            guard let actual = ack.first, actual == 0x06 else {
+            guard let actual = ack.first, actual == replies.acknowledgement else {
                 let got = ack.first ?? 0
                 throw McpOrchestratorError.badPageReadAck(
                     page: parsed.page(), actual: got
@@ -492,7 +497,7 @@ public actor McpSession {
             )
 
             let ack = try await readExact(count: 1, timeoutSeconds: 1)
-            guard let actual = ack.first, actual == 0x06 else {
+            guard let actual = ack.first, actual == replies.acknowledgement else {
                 let got = ack.first ?? 0
                 log.error("MCP exit: bad ACK 0x\(String(got, radix: 16))")
                 throw McpOrchestratorError.badExitAck(actual: got)
@@ -679,8 +684,8 @@ public enum McpOrchestratorError: Error, Equatable, Sendable {
     case writeTimeout(operation: String)
     /// A CAT response did not match the command used for qualification.
     case unexpectedCatResponse(command: String, actual: String)
-    /// Firmware-offset MCP access is limited to the exact TH-D75 model.
-    case unsupportedModel(actual: String)
+    /// Firmware-offset MCP access is limited to the schema-qualified model.
+    case unsupportedModel(actual: String, accepted: String)
     /// Firmware-offset MCP access is limited to the schema-qualified identities.
     case unsupportedFirmware(actual: String, accepted: [String])
     /// A paired Menu 985/Menu 650 update failed, with conservative write state.
@@ -689,9 +694,9 @@ public enum McpOrchestratorError: Error, Equatable, Sendable {
         possiblyWrittenPages: [UInt16],
         verifiedWrittenPages: [UInt16]
     )
-    /// Did not receive `0M\r` from the radio within the timeout.
+    /// Did not receive the whole entry reply from the radio within the timeout.
     case enterTimeout(receivedSoFar: [UInt8])
-    /// Received something other than `0M\r` during entry.
+    /// Received something other than the entry reply.
     case enterUnexpectedReply(received: [UInt8])
     /// Entry or the following wait failed. The transport closed without sending an exit byte.
     case entryUnconfirmed(detail: String)
@@ -705,7 +710,7 @@ public enum McpOrchestratorError: Error, Equatable, Sendable {
     case badPageReadAck(page: UInt16, actual: UInt8)
     /// The radio's trailing ACK after a page read could not be proved.
     case pageReadAckNotProved(page: UInt16, detail: String)
-    /// Radio replied with a non-0x06 byte after a page write.
+    /// Radio replied with another byte than the acknowledgement after a page write.
     case badWriteAck(actual: UInt8)
     /// Page read-back differed from the 256 bytes sent.
     case writeVerificationMismatch(
@@ -713,7 +718,8 @@ public enum McpOrchestratorError: Error, Equatable, Sendable {
     )
     /// Page read-back had an unexpected length.
     case writeVerificationLengthMismatch(page: UInt16, expected: Int, actual: Int)
-    /// Radio replied with a non-0x06 byte after the programming-mode exit.
+    /// Radio replied with another byte than the acknowledgement after the
+    /// programming-mode exit.
     case badExitAck(actual: UInt8)
     /// The one-shot MCP exit could not be proved.
     case exitNotProved(detail: String)
@@ -739,12 +745,12 @@ extension McpOrchestratorError: LocalizedError {
             return "\(operation) write did not complete before its safety deadline."
         case .unexpectedCatResponse(let command, let actual):
             return "CAT \(command) returned \(actual); refusing firmware-offset MCP access."
-        case .unsupportedModel(let actual):
+        case .unsupportedModel(let actual, let accepted):
             return "Refusing firmware-offset MCP access to model \(actual); "
-                + "the validated target is exactly TH-D75."
+                + "the validated target is exactly \(accepted)."
         case .unsupportedFirmware(let actual, let accepted):
             return "Refusing firmware-offset MCP access to firmware \(actual); "
-                + "the validated TH-D75 firmware identities are "
+                + "the validated firmware identities are "
                 + accepted.joined(separator: ", ") + "."
         case .terminalSettingsUpdateFailed(
             let detail,

@@ -49,12 +49,13 @@ struct LodestarShell: View {
                 // running audio pipeline (UIBackgroundModes: audio)
                 // holds the process open, and with it the reflector
                 // UDP session and the USB user client, so the relay
-                // keeps relaying with the screen off. Only an idle
-                // app (no reflector link) shuts down and suspends
-                // normally; without the graceful unlink, reflectors
-                // hold the stale session for 30–60 s and the next
-                // launch's auto-connect gets rejected.
-                if reflector.state != .connected {
+                // keeps relaying with the screen off. So does an app
+                // that makes a broken link again. Only an idle app (no
+                // reflector link) shuts down and suspends normally;
+                // without the graceful unlink, reflectors hold the
+                // stale session for 30–60 s and the next launch's
+                // auto-connect gets rejected.
+                if !reflector.wantsLink {
                     Task { @MainActor in
                         #if os(iOS)
                         // USB user-client connections don't survive
