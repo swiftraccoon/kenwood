@@ -1,4 +1,6 @@
-//! Swift-facing view of the generated MCP-D75 setting schema.
+//! The settings that the radio keeps in its memory, and changes of them.
+//!
+//! Nothing here asks the radio.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -8,16 +10,16 @@ use kenwood_thd75::memory::{MCP_D75_MENU_FIELDS, MenuField, PatchPlanner, PatchS
 
 use crate::SettingSnapshotId;
 
-/// Top-level MCP-D75 setting group.
+/// Group of a setting, the part of its identifier before the first dot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum SettingMenu {
-    /// General radio settings.
+    /// `radio`: general settings.
     Radio,
-    /// GPS settings.
+    /// `gps`: GPS receiver, positions and track log.
     Gps,
-    /// APRS settings.
+    /// `aprs`: APRS and packet radio.
     Aprs,
-    /// D-STAR settings.
+    /// `dv`: D-STAR.
     Dv,
 }
 
@@ -33,309 +35,291 @@ impl SettingMenu {
     }
 }
 
-/// Value shape accepted by one setting.
+/// Which [`SettingValue`] a setting has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum SettingValueKind {
-    /// A true or false value.
+    /// [`SettingValue::Boolean`].
     Boolean,
-    /// One choice from a finite raw-value domain.
+    /// [`SettingValue::Unsigned`], one of [`SettingRecord::options`] or
+    /// [`SettingRecord::allowed_values`].
     Choice,
-    /// An unsigned integer.
+    /// [`SettingValue::Unsigned`] in a range.
     UnsignedInteger,
-    /// A signed integer.
+    /// [`SettingValue::Signed`] in a range.
     SignedInteger,
-    /// Text with a fixed maximum encoded width.
+    /// [`SettingValue::Text`] of at most [`SettingRecord::byte_length`] bytes.
     Text,
-    /// An exact-length byte sequence.
+    /// [`SettingValue::Bytes`] of exactly [`SettingRecord::byte_length`] bytes.
     Bytes,
 }
 
-/// Character encoding accepted by one fixed-width text setting.
+/// Which characters a text setting takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum SettingTextEncoding {
-    /// The field accepts arbitrary UTF-8 whose encoded bytes fit its width.
+    /// All, in UTF-8.
     Utf8,
-    /// The radio's model-dependent memory-map encoding is only safe for ASCII.
+    /// ASCII only.
     MemoryMapAscii,
 }
 
-/// How the app must present a stored setting value.
+/// How to show the value of a setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum SettingPresentation {
-    /// The typed stored value is also the user-facing value.
+    /// As it is stored.
     Direct,
-    /// The stored integer requires the declared scaling transform.
+    /// Converted by [`decode_setting_display_value`] and
+    /// [`encode_setting_display_value`].
     ScaledInteger,
-    /// Large binary content requires a specialized editor.
+    /// As a picture: the one that the radio shows when it starts.
     Blob,
 }
 
-/// Radio lifecycle required to change one stored setting.
+/// Whether
+/// [`AutomationController::apply_setting_changes`](crate::AutomationController::apply_setting_changes)
+/// writes a setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum SettingWritePolicy {
-    /// The setting may be changed through the ordinary stale-safe MCP batch.
+    /// It does.
     Generic,
-    /// The setting requires a purpose-built operation that owns disruption,
-    /// restart, and reconnection outside the generic editor.
+    /// It refuses to, because the change would cut the connection.
     DedicatedLifecycle,
 }
 
-/// One labeled raw value in a finite setting domain.
+/// A choice of a setting.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Object)]
 pub struct SettingOption {
-    /// Raw integer stored by the radio.
     raw_value: u64,
-    /// English MCP-D75 label when one is available.
     label: Option<String>,
-    /// Stable source member name for diagnostics and unlabeled choices.
     member: String,
 }
 
 #[uniffi::export]
 impl SettingOption {
-    /// Return the exact stored integer choice.
+    /// Return the number that the radio stores.
     #[must_use]
     pub const fn raw_value(&self) -> u64 {
         self.raw_value
     }
-    /// Copy the English label, when the schema supplies one.
+    /// Return its English text, if there is one.
     #[must_use]
     pub fn label(&self) -> Option<String> {
         self.label.clone()
     }
-    /// Copy the stable source member name.
+    /// Return its name for programs, to show if there is no [`Self::label`].
     #[must_use]
     pub fn member(&self) -> String {
         self.member.clone()
     }
 }
 
-/// Display-to-storage integer transform declared by the schema.
+/// Conversion between the number that a user sees and the stored one:
+///
+/// `stored = round(shown * numerator / denominator)`
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Object)]
 pub struct SettingStorageTransform {
-    /// Unit accepted by the transform.
     input_unit: String,
-    /// Encoding multiplier in `raw = round(display * numerator / denominator)`.
     numerator: i64,
-    /// Encoding divisor in `raw = round(display * numerator / denominator)`.
     denominator: i64,
-    /// Decimal places used when presenting a decoded value.
     display_decimal_places: u8,
 }
 
 #[uniffi::export]
 impl SettingStorageTransform {
-    /// Copy the declared input unit.
+    /// Return the unit of the shown number.
     #[must_use]
     pub fn input_unit(&self) -> String {
         self.input_unit.clone()
     }
-    /// Return the positive encoding multiplier.
+    /// Return the numerator, a positive number.
     #[must_use]
     pub const fn numerator(&self) -> i64 {
         self.numerator
     }
-    /// Return the positive encoding divisor.
+    /// Return the denominator, a positive number.
     #[must_use]
     pub const fn denominator(&self) -> i64 {
         self.denominator
     }
-    /// Return the number of decimal places used by the catalog projection.
+    /// Return how many decimal places to show.
     #[must_use]
     pub const fn display_decimal_places(&self) -> u8 {
         self.display_decimal_places
     }
 }
 
-/// Complete app-facing metadata for one stored MCP-D75 field.
-///
-/// Created only by [`setting_catalog`]. Getters return immutable scalar values
-/// or owned foreign snapshots; no constructor or setter permits conflicting
-/// value-shape, layout, transform or lifecycle metadata.
+/// A setting: its name, its values and where the radio stores it.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Object)]
 pub struct SettingRecord {
-    /// Stable identifier used by reads, plans, and writes.
     id: String,
-    /// Human-readable name derived from the stable identifier.
     display_name: String,
-    /// Top-level setting group.
     menu: SettingMenu,
-    /// Accepted value shape.
+    menu_number: Option<String>,
     value_kind: SettingValueKind,
-    /// Exact text encoding constraint for fixed strings; absent for non-text fields.
     text_encoding: Option<SettingTextEncoding>,
-    /// Required presentation path for the raw typed value.
     presentation: SettingPresentation,
-    /// Absolute byte offset in a raw MCP image.
     offset: u64,
-    /// Encoded byte width.
     byte_length: u64,
-    /// Owned bit mask for a packed field.
     bit_mask: Option<u8>,
-    /// Right shift for a packed integer field.
     bit_shift: Option<u8>,
-    /// Inclusive unsigned minimum when applicable.
     unsigned_min: Option<u64>,
-    /// Inclusive unsigned maximum when applicable.
     unsigned_max: Option<u64>,
-    /// Inclusive signed minimum when applicable.
     signed_min: Option<i64>,
-    /// Inclusive signed maximum when applicable.
     signed_max: Option<i64>,
-    /// Qualified enum type from the schema, when applicable.
     enum_type: Option<String>,
-    /// Finite labeled choices.
     options: Vec<Arc<SettingOption>>,
-    /// Finite unlabeled raw choices.
     allowed_values: Vec<u64>,
-    /// Optional display-to-storage transform.
     storage_transform: Option<Arc<SettingStorageTransform>>,
-    /// Whether the value is a large persistent blob.
     is_blob: bool,
-    /// Lifecycle policy enforced before any generic setting write.
     write_policy: SettingWritePolicy,
-    /// Whether changing this field requires a radio restart.
     requires_restart: bool,
-    /// Whether changing this field invalidates the active transport session.
     requires_reconnect: bool,
-    /// User-facing reason a dedicated-lifecycle field is read-only here.
     write_restriction: Option<String>,
 }
 
 #[uniffi::export]
 impl SettingRecord {
-    /// Copy the stable setting identifier.
+    /// Return the identifier, such as `radio.Beep`.
     #[must_use]
     pub fn id(&self) -> String {
         self.id.clone()
     }
-    /// Copy the human-readable setting name.
+    /// Return a name for a user, made from the identifier.
     #[must_use]
     pub fn display_name(&self) -> String {
         self.display_name.clone()
     }
-    /// Return the top-level schema group.
+    /// Return the group.
     #[must_use]
     pub const fn menu(&self) -> SettingMenu {
         self.menu
     }
-    /// Return the accepted stored value shape.
+    /// Return the number of the menu in which the radio shows the setting, such
+    /// as `506` or `91A`, or `None` for the few settings that are in no menu.
+    #[must_use]
+    pub fn menu_number(&self) -> Option<String> {
+        self.menu_number.clone()
+    }
+    /// Return which kind of value it has.
     #[must_use]
     pub const fn value_kind(&self) -> SettingValueKind {
         self.value_kind
     }
-    /// Return the exact fixed-string encoding, when applicable.
+    /// Return which characters a text can have, `None` for other values.
     #[must_use]
     pub const fn text_encoding(&self) -> Option<SettingTextEncoding> {
         self.text_encoding
     }
-    /// Return the required presentation path.
+    /// Return how to show the value.
     #[must_use]
     pub const fn presentation(&self) -> SettingPresentation {
         self.presentation
     }
-    /// Return the absolute image byte offset.
+    /// Return the offset in a memory image, in bytes.
     #[must_use]
     pub const fn offset(&self) -> u64 {
         self.offset
     }
-    /// Return the encoded byte width.
+    /// Return the size in bytes.
     #[must_use]
     pub const fn byte_length(&self) -> u64 {
         self.byte_length
     }
-    /// Return the packed-field ownership mask, when applicable.
+    /// Return the bits of the byte that belong to the setting, if not all do.
     #[must_use]
     pub const fn bit_mask(&self) -> Option<u8> {
         self.bit_mask
     }
-    /// Return the packed integer right shift, when applicable.
+    /// Return the number of the lowest bit of a number that has a
+    /// [`Self::bit_mask`].
     #[must_use]
     pub const fn bit_shift(&self) -> Option<u8> {
         self.bit_shift
     }
-    /// Return the unsigned inclusive minimum, when applicable.
+    /// Return the smallest number, for settings without a sign.
     #[must_use]
     pub const fn unsigned_min(&self) -> Option<u64> {
         self.unsigned_min
     }
-    /// Return the unsigned inclusive maximum, when applicable.
+    /// Return the largest number, for settings without a sign.
     #[must_use]
     pub const fn unsigned_max(&self) -> Option<u64> {
         self.unsigned_max
     }
-    /// Return the signed inclusive minimum, when applicable.
+    /// Return the smallest number, for settings with a sign.
     #[must_use]
     pub const fn signed_min(&self) -> Option<i64> {
         self.signed_min
     }
-    /// Return the signed inclusive maximum, when applicable.
+    /// Return the largest number, for settings with a sign.
     #[must_use]
     pub const fn signed_max(&self) -> Option<i64> {
         self.signed_max
     }
-    /// Copy the qualified enum name, when applicable.
+    /// Return the name of the list of choices that the setting shares with others.
     #[must_use]
     pub fn enum_type(&self) -> Option<String> {
         self.enum_type.clone()
     }
-    /// Copy immutable references to the finite labeled choices.
+    /// Return the choices.
     #[must_use]
     pub fn options(&self) -> Vec<Arc<SettingOption>> {
         self.options.clone()
     }
-    /// Copy the finite unlabeled raw choices.
+    /// Return the choices that have neither text nor name.
     #[must_use]
     pub fn allowed_values(&self) -> Vec<u64> {
         self.allowed_values.clone()
     }
-    /// Share the immutable scaling projection, when present.
+    /// Return the conversion for [`SettingPresentation::ScaledInteger`].
     #[must_use]
     pub fn storage_transform(&self) -> Option<Arc<SettingStorageTransform>> {
         self.storage_transform.clone()
     }
-    /// Return whether the field requires a blob editor.
+    /// Return whether the value is a picture ([`SettingPresentation::Blob`]).
     #[must_use]
     pub const fn is_blob(&self) -> bool {
         self.is_blob
     }
-    /// Return the enforced write lifecycle.
+    /// Return whether the setting can be written.
     #[must_use]
     pub const fn write_policy(&self) -> SettingWritePolicy {
         self.write_policy
     }
-    /// Return whether changing the field requires a restart.
+    /// Return whether a change restarts the radio. Known only for settings that
+    /// cannot be written.
     #[must_use]
     pub const fn requires_restart(&self) -> bool {
         self.requires_restart
     }
-    /// Return whether changing the field invalidates the transport.
+    /// Return whether a change cuts the connection. Known only for settings that
+    /// cannot be written.
     #[must_use]
     pub const fn requires_reconnect(&self) -> bool {
         self.requires_reconnect
     }
-    /// Copy the reason the generic editor cannot change this field.
+    /// Return why the setting cannot be written, as a text for a user.
     #[must_use]
     pub fn write_restriction(&self) -> Option<String> {
         self.write_restriction.clone()
     }
 }
 
-/// Generated catalog metadata that cannot be projected faithfully.
+/// Why [`setting_catalog`] failed: the list in `kenwood-thd75` has an entry
+/// that this crate cannot show.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum SettingCatalogError {
-    /// A field names a group outside the four supported schema groups.
+    /// The group is not in [`SettingMenu`].
     #[error("setting {setting_id} has unknown menu group {menu}")]
     UnknownMenu {
-        /// Stable setting identifier.
+        /// Identifier of the setting.
         setting_id: String,
-        /// Unrecognized generated group.
+        /// Name of the group.
         menu: String,
     },
-    /// An image offset or width cannot fit the foreign `u64` representation.
+    /// The offset or the size is too large.
     #[error("setting {setting_id} has an unrepresentable image layout")]
     UnrepresentableLayout {
-        /// Stable setting identifier.
+        /// Identifier of the setting.
         setting_id: String,
     },
 }
@@ -360,65 +344,67 @@ impl SettingLifecycle {
     };
 }
 
-/// Rejected raw/display conversion.
+/// Why a value could not be converted.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum SettingConversionError {
-    /// The setting identifier is not in the 400-field catalog.
+    /// There is no setting with this identifier.
     #[error("unknown setting identifier {setting_id}")]
     UnknownSetting {
-        /// Rejected identifier.
+        /// Identifier that was given.
         setting_id: String,
     },
-    /// The field does not declare a display scaling transform.
+    /// The setting is shown as it is stored.
     #[error("setting {setting_id} does not use a scaled display value")]
     NoTransform {
-        /// Rejected identifier.
+        /// Identifier of the setting.
         setting_id: String,
     },
-    /// The supplied display number is not finite or cannot be represented.
+    /// The number is not finite, is negative or is too large.
     #[error("invalid display value for {setting_id}: {detail}")]
     InvalidDisplayValue {
-        /// Setting identifier.
+        /// Identifier of the setting.
         setting_id: String,
-        /// Rejection detail.
+        /// What is wrong.
         detail: String,
     },
-    /// The converted raw value lies outside the authoritative field domain.
-    #[error("converted value for {setting_id} is outside its domain: {detail}")]
+    /// The setting does not take the converted number.
+    #[error("the value for {setting_id} is not allowed: {detail}")]
     OutOfRange {
-        /// Setting identifier.
+        /// Identifier of the setting.
         setting_id: String,
-        /// Schema validation detail.
+        /// What the setting takes.
         detail: String,
     },
 }
 
-/// Typed value read from or proposed for a radio setting.
+/// Value of a setting as the radio stores it.
+///
+/// [`SettingRecord::value_kind`] tells which kind a setting has.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum SettingValue {
-    /// Boolean value.
+    /// On or off.
     Boolean {
-        /// Value payload.
+        /// The value.
         value: bool,
     },
-    /// Unsigned integer or choice raw value.
+    /// A number without a sign, also for a choice.
     Unsigned {
-        /// Value payload.
+        /// The value.
         value: u64,
     },
-    /// Signed integer value.
+    /// A number with a sign.
     Signed {
-        /// Value payload.
+        /// The value.
         value: i64,
     },
-    /// Text value.
+    /// A text.
     Text {
-        /// Value payload.
+        /// The value.
         value: String,
     },
-    /// Exact byte value.
+    /// Bytes.
     Bytes {
-        /// Value payload.
+        /// The value.
         value: Vec<u8>,
     },
 }
@@ -435,73 +421,78 @@ impl SettingValue {
     }
 }
 
-/// One optimistic setting mutation bound to a retained snapshot.
+/// A change of a setting.
 ///
-/// `snapshot_id` and `expected_value` must come from the same
-/// [`SettingReadResult`](crate::SettingReadResult). The core checks both the
-/// typed value and every byte of each cached source page before any write.
+/// `snapshot_id` and `expected_value` come from the same
+/// [`SettingReadResult`](crate::SettingReadResult). If the radio has another
+/// value by then, nothing is written.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SettingChange {
-    /// Stable setting identifier.
+    /// Identifier of the setting.
     pub setting_id: String,
-    /// Snapshot that supplied `expected_value`.
+    /// Number of the set of values that was read.
     pub snapshot_id: SettingSnapshotId,
-    /// Value shown to the user during review.
+    /// Value in that set, as the user saw it.
     pub expected_value: SettingValue,
     /// Value to write.
     pub desired_value: SettingValue,
 }
 
-/// Validation result for one proposed change.
+/// Result of the check of one change.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SettingChangeValidation {
-    /// Stable setting identifier supplied by the plan.
+    /// Identifier of the setting.
     pub setting_id: String,
-    /// Whether this individual change has valid types and domains.
+    /// Whether the setting takes the value.
     pub accepted: bool,
-    /// Rejection detail when `accepted` is false.
+    /// Why not.
     pub detail: Option<String>,
 }
 
-/// Pure validation report for a complete proposed setting batch.
+/// Result of the check of several changes.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SettingPlanValidation {
-    /// Whether the entire batch can be staged.
+    /// Whether they can be written.
     pub accepted: bool,
-    /// Per-change type and domain results.
+    /// One result for each change, in the order of the call.
     pub changes: Vec<SettingChangeValidation>,
-    /// Batch-level rejection such as mixed snapshots or duplicate fields.
+    /// Why not, if [`Self::accepted`] is false.
     pub batch_error: Option<String>,
 }
 
-/// Return all 400 stored MCP-D75 setting records.
+/// Return all 400 settings.
 ///
-/// The records are projected directly from `kenwood-thd75`'s generated
-/// registry, so the app and Rust write path cannot drift onto separate field
-/// definitions. Most records permit generic stale-safe writes; disruptive
-/// records declare [`SettingWritePolicy::DedicatedLifecycle`] and are
-/// rejected by the generic planner.
+/// Two of them cannot be written ([`SettingWritePolicy::DedicatedLifecycle`]):
+/// `dv.DvGatewayModeDvGateway` (Menu 650) and `radio.UsbFunction` (Menu 980).
 ///
 /// # Errors
 ///
-/// Returns [`SettingCatalogError`] if a generated group or image layout cannot
-/// be represented faithfully. No partial catalog is returned.
+/// Returns [`SettingCatalogError`] if an entry of the list in `kenwood-thd75`
+/// cannot be shown.
+///
+/// # Examples
+///
+/// ```
+/// use azimuth_core::{SettingValueKind, setting_catalog};
+///
+/// let settings = setting_catalog()?;
+/// let beep = settings.iter().find(|setting| setting.id() == "radio.Beep").ok_or("no beep")?;
+/// assert_eq!(beep.value_kind(), SettingValueKind::Boolean);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[uniffi::export]
 pub fn setting_catalog() -> Result<Vec<Arc<SettingRecord>>, SettingCatalogError> {
     MCP_D75_MENU_FIELDS.iter().map(setting_record).collect()
 }
 
-/// Convert a raw stored integer to its declared display unit.
+/// Convert a stored number to the one that a user sees.
 ///
-/// Current transformed coordinate fields return seconds rounded to one
-/// decimal place. All other fields return
-/// [`SettingConversionError::NoTransform`] so Swift cannot accidentally label
-/// a raw integer as a display value.
+/// Only the GPS coordinates need it: seconds with one decimal place.
 ///
 /// # Errors
 ///
-/// Returns an error for an unknown field, a direct field, or malformed
-/// transform metadata.
+/// Returns [`SettingConversionError`] if the setting is unknown or is shown as
+/// it is stored.
 #[uniffi::export]
 pub fn decode_setting_display_value(
     setting_id: String,
@@ -517,19 +508,16 @@ pub fn decode_setting_display_value(
         .decode_display(raw_value)
         .ok_or_else(|| SettingConversionError::InvalidDisplayValue {
             setting_id,
-            detail: "raw value is not representable through the storage transform".to_owned(),
+            detail: "the stored number has no value on the display".to_owned(),
         })
 }
 
-/// Convert a display-unit value to the authoritative raw stored integer.
-///
-/// This applies `round(display * numerator / denominator)` and then runs the
-/// same field-domain validator used by batch execution.
+/// Convert the number that a user enters to the stored one.
 ///
 /// # Errors
 ///
-/// Returns an error for an unknown or direct field, a non-finite value, or a
-/// converted integer outside the field's schema domain.
+/// Returns [`SettingConversionError`] if the setting is unknown or is shown as
+/// it is stored, or if it does not take the number.
 #[uniffi::export]
 pub fn encode_setting_display_value(
     setting_id: String,
@@ -554,12 +542,12 @@ pub fn encode_setting_display_value(
     Ok(raw)
 }
 
-/// Validate a complete setting plan without touching the radio.
+/// Check changes without the radio.
 ///
-/// The same planner runs again inside
+/// There must be at least one change. All name the same set of values, each
+/// names another setting, and each setting takes its new value.
 /// [`AutomationController::apply_setting_changes`](crate::AutomationController::apply_setting_changes)
-/// before the radio operation. This function is suitable for rejecting
-/// malformed on-device model output before it reaches the review UI.
+/// checks the same.
 #[must_use]
 #[uniffi::export]
 #[expect(
@@ -588,9 +576,9 @@ pub(crate) fn validate_changes(changes: &[SettingChange]) -> SettingPlanValidati
         .collect();
 
     let batch_error = if changes.is_empty() {
-        Some("a setting plan must contain at least one change".to_owned())
+        Some("there is no change".to_owned())
     } else if validations.iter().any(|result| !result.accepted) {
-        Some("one or more setting changes failed schema validation".to_owned())
+        Some("at least one change is not valid".to_owned())
     } else {
         validate_batch(changes).err()
     };
@@ -662,7 +650,7 @@ fn validate_write_policy(field: &MenuField) -> Result<(), String> {
         return Ok(());
     }
     Err(lifecycle.write_restriction.map_or_else(
-        || "this setting requires a dedicated radio lifecycle".to_owned(),
+        || "this setting cannot be changed with the others".to_owned(),
         str::to_owned,
     ))
 }
@@ -671,16 +659,16 @@ fn validate_batch(changes: &[SettingChange]) -> Result<(), String> {
     let snapshot = changes
         .first()
         .map(|change| change.snapshot_id)
-        .ok_or_else(|| "a setting plan must contain at least one change".to_owned())?;
+        .ok_or_else(|| "there is no change".to_owned())?;
     if changes.iter().any(|change| change.snapshot_id != snapshot) {
-        return Err("all setting changes must use the same snapshot".to_owned());
+        return Err("the changes name different sets of values".to_owned());
     }
 
     let mut identifiers = BTreeSet::new();
     for change in changes {
         if !identifiers.insert(change.setting_id.as_str()) {
             return Err(format!(
-                "setting {} appears more than once in the batch",
+                "setting {} is changed more than once",
                 change.setting_id
             ));
         }
@@ -738,6 +726,7 @@ fn setting_record(field: &MenuField) -> Result<Arc<SettingRecord>, SettingCatalo
         id: field.descriptor.name.to_owned(),
         display_name: humanize_identifier(field.descriptor.name),
         menu,
+        menu_number: field.menu_number().map(|number| number.to_string()),
         value_kind: value_kind(field),
         text_encoding: match codec.spec() {
             CodecSpec::FixedString {
@@ -801,7 +790,7 @@ fn setting_lifecycle(identifier: &str) -> SettingLifecycle {
             requires_restart: true,
             requires_reconnect: true,
             write_restriction: Some(
-                "Menu 650 changes the radio's control protocol and reboots the radio; use the dedicated DV Gateway lifecycle instead of the generic settings editor.",
+                "Menu 650 (DV Gateway) restarts the radio and changes what it speaks on the connection. Use the controls for DV Gateway instead.",
             ),
         },
         USB_FUNCTION_SETTING_ID => SettingLifecycle {
@@ -809,7 +798,7 @@ fn setting_lifecycle(identifier: &str) -> SettingLifecycle {
             requires_restart: true,
             requires_reconnect: true,
             write_restriction: Some(
-                "Menu 980 replaces the active USB control interface; changing it needs a purpose-built disconnect and reconnect lifecycle that is unavailable in the generic settings editor.",
+                "Menu 980 (USB function) can end the USB connection. Change it on the radio.",
             ),
         },
         _ => SettingLifecycle::GENERIC,
@@ -868,7 +857,7 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn catalog_projects_every_authoritative_field_once() -> TestResult {
+    fn the_catalog_has_every_setting_once() -> TestResult {
         let catalog = setting_catalog()?;
         let identifiers: BTreeSet<&str> = catalog.iter().map(|record| record.id.as_str()).collect();
 
@@ -883,7 +872,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_preserves_schema_shapes() -> TestResult {
+    fn a_record_has_length_values_and_encoding_of_its_field() -> TestResult {
         let catalog = setting_catalog()?;
         for (record, field) in catalog.iter().zip(MCP_D75_MENU_FIELDS) {
             assert_eq!(record.id, field.descriptor.name);
@@ -910,7 +899,24 @@ mod tests {
     }
 
     #[test]
-    fn catalog_exports_exact_text_encoding_constraints() -> TestResult {
+    fn a_record_has_the_number_of_its_menu() -> TestResult {
+        let catalog = setting_catalog()?;
+        for (identifier, number) in [
+            ("aprs.TncDataBand", Some("506")),
+            ("radio.UsbAudioOutLevel", Some("91A")),
+            ("radio.PoweronBitmap", None),
+        ] {
+            let record = catalog
+                .iter()
+                .find(|record| record.id == identifier)
+                .ok_or(identifier)?;
+            assert_eq!(record.menu_number().as_deref(), number, "{identifier}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn texts_name_their_encoding() -> TestResult {
         let catalog = setting_catalog()?;
         let power_on = catalog
             .iter()
@@ -927,7 +933,7 @@ mod tests {
     }
 
     #[test]
-    fn disruptive_settings_export_dedicated_lifecycle_truth() -> TestResult {
+    fn two_settings_need_their_own_operation() -> TestResult {
         let catalog = setting_catalog()?;
         let dedicated: Vec<&Arc<SettingRecord>> = catalog
             .iter()
@@ -945,15 +951,15 @@ mod tests {
             assert!(record.requires_restart, "{} must report restart", record.id);
             assert!(
                 record.requires_reconnect,
-                "{} must report transport replacement",
+                "{} must report a new connection",
                 record.id
             );
             assert!(
                 record
                     .write_restriction
                     .as_deref()
-                    .is_some_and(|detail| detail.contains("generic settings editor")),
-                "{} must explain why the generic editor is unavailable",
+                    .is_some_and(|detail| detail.starts_with("Menu ")),
+                "{} must say what to do instead",
                 record.id
             );
         }
@@ -961,7 +967,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_validation_rejects_unknown_and_out_of_domain_values() -> TestResult {
+    fn unknown_settings_and_wrong_values_are_refused() -> TestResult {
         let invalid = vec![
             SettingChange {
                 setting_id: "radio.AutoWeatherScan".to_owned(),
@@ -988,7 +994,7 @@ mod tests {
     }
 
     #[test]
-    fn valid_batch_builds_one_coalesced_patch_plan() -> TestResult {
+    fn two_changes_in_one_byte_make_one_patch() -> TestResult {
         let changes = vec![
             SettingChange {
                 setting_id: "radio.TxEqualizerFmNfm".to_owned(),
@@ -1013,7 +1019,7 @@ mod tests {
     }
 
     #[test]
-    fn generic_validation_rejects_disruptive_settings_and_mixed_batches() -> TestResult {
+    fn a_batch_with_a_setting_that_needs_its_own_operation_is_refused() -> TestResult {
         let ordinary = SettingChange {
             setting_id: "radio.Beep".to_owned(),
             snapshot_id: SettingSnapshotId::new(11)?,
@@ -1045,8 +1051,8 @@ mod tests {
                     .changes
                     .first()
                     .and_then(|change| change.detail.as_deref())
-                    .is_some_and(|detail| detail.contains("generic settings editor")),
-                "{} must name the required lifecycle: {report:?}",
+                    .is_some_and(|detail| detail.starts_with("Menu ")),
+                "{} must say what to do instead: {report:?}",
                 disruptive.setting_id
             );
         }
@@ -1062,7 +1068,7 @@ mod tests {
     }
 
     #[test]
-    fn off_menu_snapshot_value_can_be_replaced_but_not_requested() -> TestResult {
+    fn a_value_that_the_menu_does_not_offer_can_only_be_replaced() -> TestResult {
         let replace = SettingChange {
             setting_id: "radio.Pf1PfKey".to_owned(),
             snapshot_id: SettingSnapshotId::new(12)?,
@@ -1102,7 +1108,7 @@ mod tests {
     }
 
     #[test]
-    fn scaled_coordinate_helpers_keep_raw_and_seconds_distinct() -> TestResult {
+    fn a_stored_coordinate_converts_to_seconds_and_back() -> TestResult {
         let identifier = "gps.MyPositionList[0].LatitudeSecondEncoded".to_owned();
         let raw = encode_setting_display_value(identifier.clone(), 30.0)?;
         let seconds = decode_setting_display_value(identifier, raw)?;
@@ -1113,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn blob_and_all_scaled_fields_require_specialized_presentation() -> TestResult {
+    fn coordinates_and_the_picture_have_a_presentation_of_their_own() -> TestResult {
         let catalog = setting_catalog()?;
         let scaled = catalog
             .iter()
@@ -1130,7 +1136,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_rejects_unknown_groups_instead_of_relabeling_them() -> TestResult {
+    fn a_field_of_an_unknown_menu_is_an_error() -> TestResult {
         let mut field = *MCP_D75_MENU_FIELDS.first().ok_or("missing schema field")?;
         field.menu = "unknown";
         let result = setting_record(&field);

@@ -1,4 +1,4 @@
-//! Multi-slot and group changes against one immutable radio read.
+//! Changes of several memories, and of the names of groups.
 
 use std::sync::Arc;
 
@@ -7,81 +7,81 @@ use kenwood_thd75::types::{ChannelDisplayName, MemoryGroup, RegularChannel};
 
 use super::{AutomationError, ChannelPlan, MemoryBook, MemoryForm, MemoryPreview, invalid};
 
-/// A single assignment in a simultaneous move or swap.
+/// A memory and its new number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct MemoryMove {
-    /// Occupied source slot from 0 through 999.
+    /// Number of the memory, 0 to 999.
     pub source: u16,
-    /// Empty slot or another selected source from 0 through 999.
+    /// Its new number: that of an empty memory, or of one that moves too.
     pub destination: u16,
 }
 
-/// A group label. An empty name clears the label.
+/// Name of a memory group.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct GroupLabel {
-    /// Memory group from 0 through 29.
+    /// Number of the group, 0 to 29.
     pub group: u8,
-    /// Up to 16 printable ASCII bytes.
+    /// Name of at most 16 printable ASCII characters. Empty for none.
     pub name: String,
 }
 
-/// A proposed group label change in the direction of the preview.
+/// A change of a group's name.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct GroupLabelDifference {
-    /// Memory group from 0 through 29.
+    /// Number of the group, 0 to 29.
     pub group: u8,
-    /// Label in the comparison image.
+    /// Its name now.
     pub before: String,
-    /// Label after verification.
+    /// Its name after the change.
     pub after: String,
 }
 
-/// Ascending order within the selected slots, breaking ties by slot number.
+/// What memories are sorted by, lowest first. Equal ones keep their order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum MemoryOrder {
-    /// Receive frequency in hertz.
+    /// Receive frequency.
     Frequency,
-    /// Display name in ASCII order.
+    /// Name, in the order of the ASCII codes.
     Name,
-    /// Memory group number.
+    /// Number of the group.
     Group,
 }
 
-/// One batch candidate. All assignments are validated before the preview.
+/// A change of several memories or names at once.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum MemoryBatch {
-    /// Replace visible fields of programmed channels, preserving opaque bits.
+    /// Replace memories that are not empty.
     Edit {
-        /// Complete candidate records, one per selected slot.
+        /// One filled form for each memory.
         entries: Vec<MemoryForm>,
     },
-    /// Delete programmed slots.
+    /// Delete memories.
     Delete {
-        /// Distinct slots to clear.
+        /// Numbers of the memories, each once.
         slots: Vec<u16>,
     },
-    /// Move records simultaneously. Cycles and swaps retain every source.
+    /// Give memories new numbers. Two memories can change places.
     Move {
-        /// Pair each source with exactly one distinct destination.
+        /// One entry for each memory that moves.
         moves: Vec<MemoryMove>,
     },
-    /// Rearrange records within their existing slot numbers.
+    /// Sort memories among the numbers that they have.
     Sort {
-        /// Distinct programmed slots.
+        /// Numbers of the memories, each once. None may be empty.
         slots: Vec<u16>,
-        /// Ascending sort key.
+        /// What to sort by.
         order: MemoryOrder,
     },
-    /// Remove selected channels matching a keeper's frequency and mode.
+    /// Delete memories that have the receive frequency and mode of another one.
     ResolveDuplicates {
-        /// Guard this programmed channel without deleting it.
+        /// Number of the memory that stays.
         keep: u16,
-        /// Other programmed matches to remove.
+        /// Numbers of the memories to delete.
         remove: Vec<u16>,
     },
-    /// Change labels without changing group membership.
+    /// Name memory groups. Their memories stay as they are.
     RenameGroups {
-        /// One replacement per selected group.
+        /// One new name for each group.
         labels: Vec<GroupLabel>,
     },
 }
@@ -96,11 +96,11 @@ fn selected(numbers: &[u16]) -> Result<Vec<RegularChannel>, AutomationError> {
 
 #[uniffi::export]
 impl MemoryBook {
-    /// Read all group labels in number order from this snapshot.
+    /// Return the names of all 30 groups, in the order of their numbers.
     ///
     /// # Errors
     ///
-    /// Returns a channel error for a malformed label.
+    /// Returns [`AutomationError::ChannelOperation`] if one cannot be decoded.
     pub fn group_labels(&self) -> Result<Vec<GroupLabel>, AutomationError> {
         MemoryGroup::all()
             .map(|group| {
@@ -113,12 +113,13 @@ impl MemoryBook {
             .collect()
     }
 
-    /// Validate a batch and build a serial-bound comparison without radio I/O.
+    /// Preview a change of several memories or names.
     ///
     /// # Errors
     ///
-    /// Rejects empty changes, repeated or invalid selections, malformed records,
-    /// occupied move targets outside the source set and mismatched duplicates.
+    /// Returns [`AutomationError::ChannelOperation`] if nothing would change, a
+    /// number or field is wrong or given twice, a memory would be overwritten, or a
+    /// memory to delete is no duplicate.
     pub fn preview_batch(
         &self,
         batch: &MemoryBatch,
@@ -171,7 +172,7 @@ impl MemoryBook {
 
 #[uniffi::export]
 impl MemoryPreview {
-    /// Return changed group labels in number order, reversing the labels on rollback.
+    /// Return the changed names of groups, in the order of their numbers.
     #[must_use]
     pub fn group_differences(&self) -> Vec<GroupLabelDifference> {
         self.plan

@@ -16,11 +16,7 @@ final class AzimuthCoreCatalogTests: XCTestCase {
         XCTAssertNotNil(catalog.definition(id: "radio.Beep"))
         XCTAssertNotNil(catalog.definition(id: "gps.BuiltInGps"))
         XCTAssertNotNil(catalog.definition(id: "aprs.MessageGroup"))
-        if case .reviewedSchema(let version) = catalog.source {
-            XCTAssertEqual(version, "MCP-D75 schema 3")
-        } else {
-            XCTFail("Shipping catalog must identify the reviewed schema")
-        }
+        XCTAssertEqual(catalog.source, .builtIn)
     }
 
     func testDisruptiveCorePoliciesKeepMenus650And980ReadOnly() async throws {
@@ -65,49 +61,24 @@ final class AzimuthCoreCatalogTests: XCTestCase {
         }
     }
 
-    func testHandheldMenuNumbersAreCompleteConservativeAndSearchable() async throws {
+    func testSettingsShowAndFindTheMenuNumberFromTheCore() async throws {
         let catalog = try await AzimuthCoreCatalogProvider().catalog()
 
-        XCTAssertEqual(catalog.definition(id: "radio.Beep")?.menuNumbers, ["914"])
-        XCTAssertEqual(catalog.definition(id: "radio.UsbAudioOutLevel")?.menuNumbers, ["91A"])
-        XCTAssertEqual(catalog.definition(id: "radio.UsbFunction")?.menuNumbers, ["980"])
+        XCTAssertEqual(catalog.definition(id: "radio.Beep")?.menuNumberLabel, "Menu 914")
         XCTAssertEqual(
-            catalog.definition(id: "gps.MyPositionList[4].Name")?.menuNumbers,
-            ["401"]
+            catalog.definition(id: "radio.UsbAudioOutLevel")?.menuNumberLabel,
+            "Menu 91A"
         )
-        XCTAssertEqual(
-            catalog.definition(id: "aprs.ObjectList[2].ObjectComment")?.menuNumbers,
-            ["516"]
-        )
-        XCTAssertEqual(
-            catalog.definition(id: "dv.MyCallsignDvGatewayList[5].MyCallsignDvGateway")?.menuNumbers,
-            ["651"]
-        )
-
-        let intentionallyUnnumbered = Set(
-            [
-                "radio.PoweronBitmap",
-                "radio.EarphoneAntenna",
-                "aprs.CursorControl",
-                "aprs.NavitraGroupModeOnOff",
-                "aprs.NavitraGroupCode",
-                "aprs.NavitraMessageSelect",
-                "aprs.BeaconType",
-            ] + (0..<5).map { "aprs.NavitraMessageList[\($0)].NavitraMessage" }
-        )
-        let actualUnnumbered = Set(
-            catalog.definitions
-                .filter { $0.menuNumbers.isEmpty }
-                .map(\.id)
-        )
-
-        XCTAssertEqual(actualUnnumbered, intentionallyUnnumbered)
-        XCTAssertEqual(catalog.definitions.filter { !$0.menuNumbers.isEmpty }.count, 388)
-        XCTAssertTrue(
-            catalog.definitions
-                .flatMap(\.menuNumbers)
-                .allSatisfy { $0.range(of: #"^[0-9]{2}[0-9A-F]$"#, options: .regularExpression) != nil }
-        )
+        let withoutMenu = try XCTUnwrap(catalog.definition(id: "radio.PoweronBitmap"))
+        XCTAssertNil(withoutMenu.menuNumber)
+        XCTAssertNil(withoutMenu.menuNumberLabel)
+        for record in try settingCatalog() {
+            XCTAssertEqual(
+                catalog.definition(id: record.id())?.menuNumber,
+                record.menuNumber(),
+                record.id()
+            )
+        }
         XCTAssertTrue(
             catalog.filtered(query: "980", group: nil).contains { $0.id == "radio.UsbFunction" }
         )
@@ -470,7 +441,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             transport: IntegrationTestTransport(),
             connectCore: { _ in core },
             makeDashboard: { session },
-            prepareRadioForAutomation: { _ in .cat }
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.commands) }
         )
         try await controller.connect()
         let model = AzimuthSceneModel(
@@ -699,7 +670,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         XCTAssertEqual(
             controller.currentIFDSPUSBInputProof,
             try IFDSPUSBInputProof(
-                catSerialNumber: "C3C10368",
+                catSerialNumber: "SYN00001",
                 macOSUSBDeviceRegistryEntryID: 0x2002
             )
         )
@@ -713,9 +684,9 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         try await controller.connect()
         try await controller.refreshSettings()
 
-        XCTAssertEqual(controller.currentState.telemetry.firmware, "V1.03.AZM")
+        XCTAssertEqual(controller.currentState.telemetry.firmware, "1.03.TST")
         XCTAssertEqual(controller.currentState.telemetry.operatingMode, "Automation ABI 3")
-        XCTAssertEqual(controller.currentRadioSerialNumber, "C3C10368")
+        XCTAssertEqual(controller.currentRadioSerialNumber, "SYN00001")
 
         let report = try await controller.applySettings(
             [
@@ -773,7 +744,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         await controller.disconnect()
     }
 
-    func testBluetoothCATPreflightConnectsAndPublishesBluetoothTransport() async throws {
+    func testBluetoothRadioThatTakesCommandsConnectsAndPublishesItsTransport() async throws {
         let transport = IntegrationTestTransport(connectionKind: .bluetooth)
         let core = IntegrationTestCore()
         let connector = IntegrationTestCoreConnector(core: core)
@@ -782,7 +753,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in .cat }
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.commands) }
         )
 
         try await controller.connect()
@@ -805,7 +776,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in .cat }
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.commands) }
         )
 
         do {
@@ -831,14 +802,14 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         )
         let bluetoothCore = IntegrationTestCore()
         let connector = IntegrationTestCoreConnector(core: bluetoothCore)
-        let preflight = IntegrationTestModePreflight(modes: [.cat])
+        let answers = IntegrationTestRadioAnswers([.commands])
         let mutationFactoryCalls = IntegrationTestCallCounter()
         let controller = try AzimuthLiveRadioController(
             transport: transport,
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in try preflight.nextMode() },
+            makeLinkCheck: { _ in answers.check() },
             disableDVGatewayOverConnectedCAT: { _, _ in
                 mutationFactoryCalls.record()
                 throw DvGatewayCatDisableError.ControllerUnavailable(
@@ -860,13 +831,13 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         XCTAssertEqual(bluetoothCore.closeCallCount, 0)
         XCTAssertEqual(bluetoothCore.screenCaptureCallCount, 1)
         XCTAssertEqual(connector.callCount, 1)
-        XCTAssertEqual(preflight.callCount, 1)
+        XCTAssertEqual(answers.forms, [.everything])
         XCTAssertEqual(transport.usbSelectionCount, 0)
         XCTAssertEqual(transport.bluetoothRestoreCount, 0)
         XCTAssertNil(transport.lastReconnectSerialNumber)
         XCTAssertEqual(transport.device.connectionKind, .bluetooth)
         XCTAssertTrue(controller.currentState.connection.isConnected)
-        XCTAssertEqual(controller.currentRadioSerialNumber, "C3C10368")
+        XCTAssertEqual(controller.currentRadioSerialNumber, "SYN00001")
         XCTAssertNil(controller.currentIFDSPUSBInputProof)
         XCTAssertTrue(transport.retainedIFDSPHandoff)
         XCTAssertTrue(controller.automaticIFDSPDVGatewayRecoveryAvailable)
@@ -883,7 +854,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in .cat },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.commands) },
             automaticCATRecoveryAvailable: true
         )
         try await controller.connect()
@@ -901,7 +872,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         XCTAssertFalse(transport.retainedIFDSPHandoff)
         XCTAssertEqual(core.closeCallCount, 0)
         XCTAssertTrue(controller.currentState.connection.isConnected)
-        XCTAssertEqual(controller.currentRadioSerialNumber, "C3C10368")
+        XCTAssertEqual(controller.currentRadioSerialNumber, "SYN00001")
         await controller.disconnect()
     }
 
@@ -916,7 +887,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in .cat },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.commands) },
             disableDVGatewayOverConnectedCAT: { _, _ in
                 factoryCalls.record()
                 throw DvGatewayCatDisableError.ControllerUnavailable(
@@ -943,7 +914,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         XCTAssertFalse(transport.retainedIFDSPHandoff)
         XCTAssertEqual(core.closeCallCount, 0)
         XCTAssertTrue(controller.currentState.connection.isConnected)
-        XCTAssertEqual(controller.currentRadioSerialNumber, "C3C10368")
+        XCTAssertEqual(controller.currentRadioSerialNumber, "SYN00001")
         await controller.disconnect()
     }
 
@@ -954,13 +925,11 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let bluetoothCore = IntegrationTestCore()
         let usbCore = IntegrationTestCore()
         let connector = IntegrationTestCoreConnector(cores: [bluetoothCore, usbCore])
-        let preflight = IntegrationTestModePreflight(
-            modes: [.cat, .cat, .cat]
-        )
+        let answers = IntegrationTestRadioAnswers([.commands, .commands])
         let disable = IntegrationTestCatDisableOperation {
             return DvGatewayCatDisableResult(
                 outcome: .changedRadioRebooting,
-                radioSerialNumber: "C3C10368"
+                radioSerialNumber: "SYN00001"
             )
         }
         let controller = try AzimuthLiveRadioController(
@@ -968,10 +937,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in try preflight.nextMode() },
-            proveRadioCATWithoutPacketModeRecovery: { _ in
-                try preflight.nextMode()
-            },
+            makeLinkCheck: { _ in answers.check() },
             disableDVGatewayOverConnectedCAT: {
                 transport,
                 expectedRadioSerialNumber in
@@ -987,7 +953,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         try await controller.connect()
 
         XCTAssertTrue(controller.automaticIFDSPDVGatewayRecoveryAvailable)
-        XCTAssertEqual(controller.currentRadioSerialNumber, "C3C10368")
+        XCTAssertEqual(controller.currentRadioSerialNumber, "SYN00001")
         XCTAssertEqual(disable.callCount, 0)
 
         do {
@@ -999,7 +965,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
 
         XCTAssertEqual(bluetoothCore.closeCallCount, 0)
         XCTAssertEqual(connector.callCount, 1)
-        XCTAssertEqual(preflight.callCount, 1)
+        XCTAssertEqual(answers.forms, [.everything])
         XCTAssertEqual(transport.usbSelectionCount, 0)
 
         let recoveryTask = Task {
@@ -1010,23 +976,23 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         try await recoveryTask.value
 
         XCTAssertEqual(disable.callCount, 1)
-        XCTAssertEqual(disable.lastExpectedRadioSerialNumber, "C3C10368")
+        XCTAssertEqual(disable.lastExpectedRadioSerialNumber, "SYN00001")
         XCTAssertEqual(transport.usbAvailabilityCheckCount, 2)
         XCTAssertEqual(transport.usbSelectionCount, 1)
         XCTAssertNil(transport.lastReconnectSerialNumber)
         XCTAssertEqual(bluetoothCore.closeCallCount, 1)
         XCTAssertEqual(connector.callCount, 2)
-        XCTAssertEqual(preflight.callCount, 2)
+        XCTAssertEqual(answers.forms, [.everything, .onlyTheModel])
         XCTAssertEqual(
             controller.currentState.connection,
             .connected(device: "Kenwood TH-D75", transport: "USB-C")
         )
         XCTAssertEqual(transport.device.connectionKind, .usb)
-        XCTAssertEqual(controller.currentRadioSerialNumber, "C3C10368")
+        XCTAssertEqual(controller.currentRadioSerialNumber, "SYN00001")
         XCTAssertEqual(
             controller.currentIFDSPUSBInputProof,
             try IFDSPUSBInputProof(
-                catSerialNumber: "C3C10368",
+                catSerialNumber: "SYN00001",
                 macOSUSBDeviceRegistryEntryID: 0x2002
             )
         )
@@ -1045,7 +1011,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             XCTFail("Menu 650 operation must not run without a sole USB endpoint")
             return DvGatewayCatDisableResult(
                 outcome: .changedRadioRebooting,
-                radioSerialNumber: "C3C10368"
+                radioSerialNumber: "SYN00001"
             )
         }
         let controller = try AzimuthLiveRadioController(
@@ -1053,7 +1019,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in .cat },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.commands) },
             disableDVGatewayOverConnectedCAT: {
                 transport,
                 expectedRadioSerialNumber in
@@ -1082,7 +1048,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         XCTAssertEqual(core.closeCallCount, 0)
         XCTAssertEqual(connector.callCount, 1)
         XCTAssertTrue(controller.currentState.connection.isConnected)
-        XCTAssertEqual(controller.currentRadioSerialNumber, "C3C10368")
+        XCTAssertEqual(controller.currentRadioSerialNumber, "SYN00001")
         await controller.disconnect()
     }
 
@@ -1095,7 +1061,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             XCTFail("An overlapping operation must stop before the actor command runs")
             return DvGatewayCatDisableResult(
                 outcome: .changedRadioRebooting,
-                radioSerialNumber: "C3C10368"
+                radioSerialNumber: "SYN00001"
             )
         }
         let controller = try AzimuthLiveRadioController(
@@ -1103,7 +1069,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in .cat },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.commands) },
             disableDVGatewayOverConnectedCAT: {
                 core,
                 expectedRadioSerialNumber in
@@ -1134,7 +1100,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         XCTAssertEqual(disable.callCount, 0)
         XCTAssertEqual(core.closeCallCount, 0)
         XCTAssertTrue(controller.currentState.connection.isConnected)
-        XCTAssertEqual(controller.currentRadioSerialNumber, "C3C10368")
+        XCTAssertEqual(controller.currentRadioSerialNumber, "SYN00001")
 
         core.releaseBlockedSettingRead()
         try await refreshTask.value
@@ -1145,16 +1111,16 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let transport = IntegrationIFDSPGatewayRecoveryTransport(
             ifDSPUSBSerialNumber: nil
         )
-        let bluetoothCore = IntegrationTestCore(radioSerialNumber: "C3C10368")
-        let wrongUSBcore = IntegrationTestCore(radioSerialNumber: "D4D20469")
+        let bluetoothCore = IntegrationTestCore(radioSerialNumber: "SYN00001")
+        let wrongUSBcore = IntegrationTestCore(radioSerialNumber: "SYN00002")
         let connector = IntegrationTestCoreConnector(
             cores: [bluetoothCore, wrongUSBcore]
         )
-        let preflight = IntegrationTestModePreflight(modes: [.cat, .cat, .cat])
+        let answers = IntegrationTestRadioAnswers([.commands, .commands])
         let disable = IntegrationTestCatDisableOperation {
             DvGatewayCatDisableResult(
                 outcome: .changedRadioRebooting,
-                radioSerialNumber: "C3C10368"
+                radioSerialNumber: "SYN00001"
             )
         }
         let controller = try AzimuthLiveRadioController(
@@ -1162,10 +1128,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in try preflight.nextMode() },
-            proveRadioCATWithoutPacketModeRecovery: { _ in
-                try preflight.nextMode()
-            },
+            makeLinkCheck: { _ in answers.check() },
             disableDVGatewayOverConnectedCAT: {
                 transport,
                 expectedRadioSerialNumber in
@@ -1188,17 +1151,18 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
                 return XCTFail("Expected a same-radio USB failure, got \(error)")
             }
             XCTAssertTrue(detail.contains("Menu 650 was changed to Off"))
-            XCTAssertTrue(detail.contains("proved CAT radio D4D20469"))
-            XCTAssertTrue(detail.contains("bound to radio C3C10368"))
+            XCTAssertTrue(detail.contains("proved CAT radio SYN00002"))
+            XCTAssertTrue(detail.contains("bound to radio SYN00001"))
         }
 
         XCTAssertEqual(transport.usbAvailabilityCheckCount, 1)
         XCTAssertEqual(transport.usbSelectionCount, 1)
         XCTAssertEqual(disable.callCount, 1)
-        XCTAssertEqual(disable.lastExpectedRadioSerialNumber, "C3C10368")
+        XCTAssertEqual(disable.lastExpectedRadioSerialNumber, "SYN00001")
         XCTAssertEqual(bluetoothCore.closeCallCount, 1)
         XCTAssertEqual(wrongUSBcore.closeCallCount, 1)
         XCTAssertEqual(connector.callCount, 2)
+        XCTAssertEqual(answers.forms, [.everything, .onlyTheModel])
         XCTAssertEqual(transport.device.connectionKind, .usb)
         XCTAssertNil(controller.currentRadioSerialNumber)
         XCTAssertNil(controller.currentIFDSPUSBInputProof)
@@ -1210,11 +1174,11 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let transport = IntegrationIFDSPGatewayRecoveryTransport()
         let core = IntegrationTestCore(dvGatewayModeRawValue: 1)
         let connector = IntegrationTestCoreConnector(core: core)
-        let preflight = IntegrationTestModePreflight(modes: [.cat, .cat])
+        let answers = IntegrationTestRadioAnswers([.commands])
         let disable = IntegrationTestCatDisableOperation {
             throw DvGatewayCatDisableError.RadioIdentityMismatch(
-                expected: "C3C10368",
-                actual: "D4D20469"
+                expected: "SYN00001",
+                actual: "SYN00002"
             )
         }
         let controller = try AzimuthLiveRadioController(
@@ -1222,7 +1186,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in try preflight.nextMode() },
+            makeLinkCheck: { _ in answers.check() },
             disableDVGatewayOverConnectedCAT: {
                 transport,
                 expectedRadioSerialNumber in
@@ -1245,13 +1209,13 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .operationFailed(let detail) = error else {
                 return XCTFail("Expected an identity-qualified operation failure, got \(error)")
             }
-            XCTAssertTrue(detail.contains("approved CAT session belonged to radio C3C10368"))
-            XCTAssertTrue(detail.contains("identifies as radio D4D20469"))
+            XCTAssertTrue(detail.contains("approved CAT session belonged to radio SYN00001"))
+            XCTAssertTrue(detail.contains("identifies as radio SYN00002"))
             XCTAssertTrue(detail.contains("No radio setting was changed"))
         }
 
         XCTAssertEqual(disable.callCount, 1)
-        XCTAssertEqual(disable.lastExpectedRadioSerialNumber, "C3C10368")
+        XCTAssertEqual(disable.lastExpectedRadioSerialNumber, "SYN00001")
         XCTAssertEqual(core.dvGatewayModeRawValueSnapshot, 1)
         XCTAssertEqual(core.closeCallCount, 1)
         XCTAssertEqual(connector.callCount, 1)
@@ -1270,14 +1234,14 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             radioSerialNumber: "invalid"
         )
         let connector = IntegrationTestCoreConnector(core: core)
-        let preflight = IntegrationTestModePreflight(modes: [.cat, .cat])
+        let answers = IntegrationTestRadioAnswers([.commands])
         let factoryCalls = IntegrationTestCallCounter()
         let controller = try AzimuthLiveRadioController(
             transport: transport,
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in try preflight.nextMode() },
+            makeLinkCheck: { _ in answers.check() },
             disableDVGatewayOverConnectedCAT: {
                 _,
                 expectedRadioSerialNumber in
@@ -1317,14 +1281,14 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let transport = IntegrationIFDSPGatewayRecoveryTransport()
         let core = IntegrationTestCore(dvGatewayModeRawValue: 1)
         let connector = IntegrationTestCoreConnector(core: core)
-        let preflight = IntegrationTestModePreflight(modes: [.cat, .cat])
+        let answers = IntegrationTestRadioAnswers([.commands])
         let disable = IntegrationTestBlockingCatDisableOperation()
         let controller = try AzimuthLiveRadioController(
             transport: transport,
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in try preflight.nextMode() },
+            makeLinkCheck: { _ in answers.check() },
             disableDVGatewayOverConnectedCAT: {
                 transport,
                 expectedRadioSerialNumber in
@@ -1364,7 +1328,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             XCTAssertTrue(detail.contains("same-radio USB-C handoff was stopped"))
         }
         XCTAssertTrue(disable.hasFinished)
-        XCTAssertEqual(disable.lastExpectedRadioSerialNumber, "C3C10368")
+        XCTAssertEqual(disable.lastExpectedRadioSerialNumber, "SYN00001")
         XCTAssertEqual(core.closeCallCount, 1)
         XCTAssertEqual(controller.currentState.connection, .disconnected)
     }
@@ -1378,7 +1342,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in .mmdvm },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.dstarModem) },
             recoverUSBMMDVM: { serialNumber, _ in recovery.operation(serialNumber) },
             automaticCATRecoveryAvailable: true
         )
@@ -1404,7 +1368,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .capabilityUnavailable(let reason) = error else {
                 return XCTFail("Expected unavailable USB recovery, got \(error)")
             }
-            XCTAssertTrue(reason.contains("validated USB MMDVM response"))
+            XCTAssertTrue(reason.contains("only after the radio's D-STAR modem answered over USB-C"))
         }
         XCTAssertEqual(recovery.callCount, 0)
     }
@@ -1412,14 +1376,14 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
     func testBluetoothMMDVMOffersAndRunsConsentedExactUSBHandoff() async throws {
         let transport = IntegrationBluetoothMMDVMUSBTransport()
         let connector = IntegrationTestCoreConnector(core: IntegrationTestCore())
-        let preflight = IntegrationTestModePreflight(modes: [.mmdvm, .cat])
+        let answers = IntegrationTestRadioAnswers([.dstarModem, .commands])
         let recovery = IntegrationTestCATRecovery()
         let controller = try AzimuthLiveRadioController(
             transport: transport,
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in try preflight.nextMode() },
+            makeLinkCheck: { _ in answers.check() },
             recoverUSBMMDVM: { serialNumber, _ in recovery.operation(serialNumber) },
             automaticCATRecoveryAvailable: true
         )
@@ -1452,8 +1416,8 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
     func testBluetoothMMDVMRoutesGatewayOverExactUSBThenRequalifiesBluetooth() async throws {
         let transport = IntegrationBluetoothMMDVMUSBTransport()
         let connector = IntegrationTestCoreConnector(core: IntegrationTestCore())
-        let preflight = IntegrationTestModePreflight(
-            modes: [.mmdvm, .cat, .cat, .cat]
+        let answers = IntegrationTestRadioAnswers(
+            [.dstarModem, .commands, .nothing, .commands, .commands]
         )
         let menu650Recovery = IntegrationTestCATRecovery()
         let usbRouting = IntegrationTestDvGatewayUsbRouting()
@@ -1462,10 +1426,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in try preflight.nextMode() },
-            proveRadioCATWithoutPacketModeRecovery: { _ in
-                try preflight.nextMode()
-            },
+            makeLinkCheck: { _ in answers.check() },
             recoverUSBMMDVM: { serialNumber, _ in
                 menu650Recovery.operation(serialNumber)
             },
@@ -1494,10 +1455,15 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
 
         XCTAssertEqual(transport.usbSelectionCount, 1)
         XCTAssertEqual(transport.bluetoothRestoreCount, 1)
-        XCTAssertEqual(transport.lastBluetoothExpectedSerial, "C3C10368")
+        XCTAssertEqual(transport.lastBluetoothExpectedSerial, "SYN00001")
         XCTAssertEqual(usbRouting.callCount, 1)
         XCTAssertEqual(menu650Recovery.callCount, 0)
         XCTAssertEqual(connector.callCount, 1)
+        XCTAssertEqual(
+            answers.forms,
+            [.everything, .everything, .onlyTheModel, .onlyTheModel, .everything],
+            "A radio that restarts gets only the question for its model"
+        )
         XCTAssertFalse(controller.automaticBluetoothCATRoutingAvailable)
         XCTAssertEqual(
             controller.currentState.connection,
@@ -1509,15 +1475,13 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
     func testTwoUnresponsiveBluetoothSessionsReopenOnceAndReportBluetoothFailure() async throws {
         let transport = IntegrationTestTransport(connectionKind: .bluetooth)
         let connector = IntegrationTestCoreConnector(core: IntegrationTestCore())
-        let preflight = IntegrationTestModePreflight(
-            modes: [.unresponsive, .unresponsive]
-        )
+        let answers = IntegrationTestRadioAnswers([.nothing, .nothing])
         let controller = try AzimuthLiveRadioController(
             transport: transport,
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in try preflight.nextMode() }
+            makeLinkCheck: { _ in answers.check() }
         )
 
         do {
@@ -1527,19 +1491,20 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .operationFailed(let reason) = error else {
                 return XCTFail("Expected a Bluetooth operation error, got \(error)")
             }
-            XCTAssertTrue(reason.contains("Bluetooth control link once"))
-            XCTAssertTrue(reason.contains("Bluetooth connection is enabled"))
-            XCTAssertFalse(reason.contains("CDC control-line reset"))
+            XCTAssertTrue(reason.contains("did not answer over Bluetooth"))
+            XCTAssertTrue(reason.contains("Switch it off and on"))
+            XCTAssertTrue(reason.contains("Menu 650"))
+            XCTAssertFalse(reason.contains("USB-C"))
         }
 
-        XCTAssertEqual(preflight.callCount, 2)
+        XCTAssertEqual(answers.forms, [.everything, .everything])
         XCTAssertEqual(transport.openCallCount, 2)
         XCTAssertEqual(transport.closeCallCount, 2)
         XCTAssertEqual(connector.callCount, 0)
         XCTAssertFalse(controller.automaticCATRecoveryAvailable)
     }
 
-    func testMMDVMPreflightStopsBeforeCoreAndPreservesTypedRecoveryCondition() async throws {
+    func testDSTARModemStopsBeforeCoreAndPreservesTypedRecoveryCondition() async throws {
         let transport = IntegrationTestTransport()
         let core = IntegrationTestCore()
         let connector = IntegrationTestCoreConnector(core: core)
@@ -1549,7 +1514,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in .mmdvm },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.dstarModem) },
             recoverUSBMMDVM: { serialNumber, _ in recovery.operation(serialNumber) },
             automaticCATRecoveryAvailable: true
         )
@@ -1567,8 +1532,8 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         guard case .failed(let message) = controller.currentState.connection else {
             return XCTFail("The workspace should publish an actionable connection failure")
         }
-        XCTAssertTrue(message.contains("valid MMDVM response"))
-        XCTAssertTrue(message.contains("CAT control is unavailable"))
+        XCTAssertTrue(message.contains("DV Gateway mode (Menu 650)"))
+        XCTAssertTrue(message.contains("no commands over USB-C"))
     }
 
     func testDeniedBluetoothAuthorizationDoesNotConsumeMMDVMRecoveryOrLaunchHelper() async throws {
@@ -1578,7 +1543,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let recovery = IntegrationTestCATRecovery()
         let controller = try AzimuthLiveRadioController(
             transport: transport,
-            prepareRadioForAutomation: { _ in .mmdvm },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.dstarModem) },
             authorizeBluetoothRecovery: {
                 try await authorization.authorize()
             },
@@ -1618,7 +1583,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let recovery = IntegrationTestCATRecovery()
         let controller = try AzimuthLiveRadioController(
             transport: transport,
-            prepareRadioForAutomation: { _ in .mmdvm },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.dstarModem) },
             authorizeBluetoothRecovery: {
                 try await authorization.authorize()
             },
@@ -1659,17 +1624,18 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let transport = IntegrationTestTransport()
         let core = IntegrationTestCore()
         let connector = IntegrationTestCoreConnector(core: core)
-        let preflight = IntegrationTestModePreflight(modes: [.mmdvm, .cat, .cat])
+        // While the radio restarts, its port can be there without an answer,
+        // or go away during the question.
+        let answers = IntegrationTestRadioAnswers(
+            [.dstarModem, .nothing, nil, .commands, .commands]
+        )
         let recovery = IntegrationTestCATRecovery()
         let controller = try AzimuthLiveRadioController(
             transport: transport,
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in try preflight.nextMode() },
-            proveRadioCATWithoutPacketModeRecovery: { _ in
-                try preflight.nextMode()
-            },
+            makeLinkCheck: { _ in answers.check() },
             recoverUSBMMDVM: { serialNumber, _ in recovery.operation(serialNumber) },
             automaticCATRecoveryAvailable: true,
             catRecoveryWindow: .seconds(1),
@@ -1687,8 +1653,12 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         try await controller.restoreCATFromUSBMMDVM()
 
         XCTAssertEqual(recovery.callCount, 1)
-        XCTAssertEqual(recovery.lastExpectedSerialNumber, "C3C10368")
-        XCTAssertEqual(preflight.callCount, 3)
+        XCTAssertEqual(recovery.lastExpectedSerialNumber, "SYN00001")
+        XCTAssertEqual(
+            answers.forms,
+            [.everything, .onlyTheModel, .onlyTheModel, .onlyTheModel, .everything],
+            "A radio that restarts gets only the question for its model"
+        )
         XCTAssertEqual(connector.callCount, 1)
         XCTAssertTrue(controller.currentState.connection.isConnected)
         await controller.disconnect()
@@ -1705,7 +1675,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             ),
             (
                 .OperationAndReleaseFailed(
-                    operation: .radioIdentityMismatch(expected: "C3C10368", actual: "C5310165"),
+                    operation: .radioIdentityMismatch(expected: "SYN00001", actual: "SYN00002"),
                     releaseDetail: "helper release refused"
                 ),
                 "No setting was changed"
@@ -1714,11 +1684,11 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         for (failure, expectedMessage) in cases {
             let transport = IntegrationTestTransport()
             let connector = IntegrationTestCoreConnector(core: IntegrationTestCore())
-            let preflight = IntegrationTestModePreflight(modes: [.mmdvm])
+            let answers = IntegrationTestRadioAnswers([.dstarModem])
             let controller = try AzimuthLiveRadioController(
                 transport: transport,
                 connectCore: { transport in try await connector.connect(transport: transport) },
-                prepareRadioForAutomation: { _ in try preflight.nextMode() },
+                makeLinkCheck: { _ in answers.check() },
                 recoverUSBMMDVM: { _, _ in
                     IntegrationTestImmediateCATRecoveryOperation { throw failure }
                 },
@@ -1742,7 +1712,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
                 XCTAssertTrue(detail.contains("Reconnect before another operation"), detail)
             }
             XCTAssertEqual(connector.callCount, 0)
-            XCTAssertEqual(preflight.callCount, 1)
+            XCTAssertEqual(answers.forms, [.everything])
             XCTAssertFalse(controller.automaticCATRecoveryAvailable)
             await controller.disconnect()
         }
@@ -1756,17 +1726,14 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         )
         let core = IntegrationTestCore()
         let connector = IntegrationTestCoreConnector(core: core)
-        let preflight = IntegrationTestModePreflight(modes: [.mmdvm, .cat, .cat])
+        let answers = IntegrationTestRadioAnswers([.dstarModem, .commands, .commands])
         let recovery = IntegrationTestCATRecovery()
         let controller = try AzimuthLiveRadioController(
             transport: transport,
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in try preflight.nextMode() },
-            proveRadioCATWithoutPacketModeRecovery: { _ in
-                try preflight.nextMode()
-            },
+            makeLinkCheck: { _ in answers.check() },
             recoverUSBMMDVM: { serialNumber, qualifiedAddress in
                 recovery.operation(
                     serialNumber,
@@ -1786,7 +1753,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
 
         try await controller.restoreCATFromUSBMMDVM()
 
-        XCTAssertEqual(recovery.lastExpectedSerialNumber, "C3C10368")
+        XCTAssertEqual(recovery.lastExpectedSerialNumber, "SYN00001")
         XCTAssertEqual(
             recovery.lastQualifiedBluetoothAddress,
             "AA:BB:CC:DD:EE:FF"
@@ -1802,7 +1769,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let recovery = IntegrationTestCATRecovery()
         let controller = try AzimuthLiveRadioController(
             transport: transport,
-            prepareRadioForAutomation: { _ in .mmdvm },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.dstarModem) },
             recoverUSBMMDVM: { serialNumber, _ in recovery.operation(serialNumber) },
             automaticCATRecoveryAvailable: true
         )
@@ -1842,7 +1809,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         )
         let controller = try AzimuthLiveRadioController(
             transport: transport,
-            prepareRadioForAutomation: { _ in .mmdvm },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.dstarModem) },
             automaticCATRecoveryAvailable: true
         )
 
@@ -1879,7 +1846,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let recovery = IntegrationTestBlockingCATRecovery()
         let controller = try AzimuthLiveRadioController(
             transport: transport,
-            prepareRadioForAutomation: { _ in .mmdvm },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.dstarModem) },
             recoverUSBMMDVM: { serialNumber, _ in recovery.operation(serialNumber) },
             automaticCATRecoveryAvailable: true
         )
@@ -1922,7 +1889,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let recovery = IntegrationTestBlockingCATRecovery()
         let controller = try AzimuthLiveRadioController(
             transport: transport,
-            prepareRadioForAutomation: { _ in .mmdvm },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.dstarModem) },
             recoverUSBMMDVM: { serialNumber, _ in recovery.operation(serialNumber) },
             automaticCATRecoveryAvailable: true
         )
@@ -1962,7 +1929,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         transport.blockOpen(call: 2)
         let controller = try AzimuthLiveRadioController(
             transport: transport,
-            prepareRadioForAutomation: { _ in .mmdvm },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.dstarModem) },
             recoverUSBMMDVM: { _, _ in
                 IntegrationTestImmediateCATRecoveryOperation {
                     .changedRadioRebooting
@@ -2006,7 +1973,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let recovery = IntegrationTestCATRecovery()
         let controller = try AzimuthLiveRadioController(
             transport: transport,
-            prepareRadioForAutomation: { _ in .unresponsive },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.nothing) },
             recoverUSBMMDVM: { serialNumber, _ in recovery.operation(serialNumber) },
             automaticCATRecoveryAvailable: true
         )
@@ -2025,7 +1992,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .capabilityUnavailable(let reason) = error else {
                 return XCTFail("Expected capabilityUnavailable, got \(error)")
             }
-            XCTAssertTrue(reason.contains("validated USB MMDVM response"))
+            XCTAssertTrue(reason.contains("only after the radio's D-STAR modem answered over USB-C"))
         }
         XCTAssertEqual(recovery.callCount, 0)
     }
@@ -2035,7 +2002,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let recovery = IntegrationTestCATRecovery()
         let controller = try AzimuthLiveRadioController(
             transport: transport,
-            prepareRadioForAutomation: { _ in .mmdvm },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.dstarModem) },
             recoverUSBMMDVM: { serialNumber, _ in recovery.operation(serialNumber) },
             automaticCATRecoveryAvailable: true
         )
@@ -2055,7 +2022,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .capabilityUnavailable(let reason) = error else {
                 return XCTFail("Expected capabilityUnavailable, got \(error)")
             }
-            XCTAssertTrue(reason.contains("stable radio serial number"))
+            XCTAssertTrue(reason.contains("the USB port gives the radio's serial number"))
         }
         XCTAssertEqual(recovery.callCount, 0)
     }
@@ -2068,10 +2035,10 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in .mmdvm },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.dstarModem) },
             recoverUSBMMDVM: { _, _ in
                 IntegrationTestImmediateCATRecoveryOperation {
-                    transport.setHardwareSerialNumber("C5310165")
+                    transport.setHardwareSerialNumber("SYN00002")
                     return .changedRadioRebooting
                 }
             },
@@ -2092,20 +2059,20 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             XCTFail("A different USB radio must not be accepted after recovery")
         } catch {
             XCTAssertTrue(error.localizedDescription.contains("different USB radio"))
-            XCTAssertTrue(error.localizedDescription.contains("C3C10368"))
-            XCTAssertTrue(error.localizedDescription.contains("C5310165"))
+            XCTAssertTrue(error.localizedDescription.contains("SYN00001"))
+            XCTAssertTrue(error.localizedDescription.contains("SYN00002"))
         }
         XCTAssertEqual(connector.callCount, 0)
     }
 
     func testRecoveryFinalConnectRechecksIdentityAfterCDCReopen() async throws {
         let transport = IntegrationTestTransport()
-        transport.setHardwareSerialNumber("C5310165", onOpen: 4)
+        transport.setHardwareSerialNumber("SYN00002", onOpen: 4)
         let connector = IntegrationTestCoreConnector(
-            core: IntegrationTestCore(radioSerialNumber: "C5310165")
+            core: IntegrationTestCore(radioSerialNumber: "SYN00002")
         )
-        let preflight = IntegrationTestModePreflight(
-            modes: [.mmdvm, .cat, .unresponsive, .cat]
+        let answers = IntegrationTestRadioAnswers(
+            [.dstarModem, .commands, .nothing, .commands]
         )
         let recovery = IntegrationTestCATRecovery()
         let controller = try AzimuthLiveRadioController(
@@ -2113,10 +2080,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in try preflight.nextMode() },
-            proveRadioCATWithoutPacketModeRecovery: { _ in
-                try preflight.nextMode()
-            },
+            makeLinkCheck: { _ in answers.check() },
             recoverUSBMMDVM: { serialNumber, _ in recovery.operation(serialNumber) },
             automaticCATRecoveryAvailable: true,
             catRecoveryWindow: .seconds(1),
@@ -2134,11 +2098,11 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             try await controller.restoreCATFromUSBMMDVM()
             XCTFail("A replacement radio on the CDC retry must not enter the core")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("proved CAT radio C5310165"))
-            XCTAssertTrue(error.localizedDescription.contains("C3C10368"))
+            XCTAssertTrue(error.localizedDescription.contains("proved CAT radio SYN00002"))
+            XCTAssertTrue(error.localizedDescription.contains("SYN00001"))
         }
         XCTAssertEqual(transport.openCallCount, 4)
-        XCTAssertEqual(preflight.callCount, 4)
+        XCTAssertEqual(answers.forms, [.everything, .onlyTheModel, .everything, .everything])
         XCTAssertEqual(connector.callCount, 1)
     }
 
@@ -2146,20 +2110,18 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let transport = IntegrationTestTransport()
         let core = IntegrationTestCore()
         let connector = IntegrationTestCoreConnector(core: core)
-        let preflight = IntegrationTestModePreflight(
-            modes: [.unresponsive, .cat]
-        )
+        let answers = IntegrationTestRadioAnswers([.nothing, .commands])
         let controller = try AzimuthLiveRadioController(
             transport: transport,
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in try preflight.nextMode() }
+            makeLinkCheck: { _ in answers.check() }
         )
 
         try await controller.connect()
 
-        XCTAssertEqual(preflight.callCount, 2)
+        XCTAssertEqual(answers.forms, [.everything, .everything])
         XCTAssertEqual(transport.openCallCount, 2)
         XCTAssertEqual(transport.closeCallCount, 1)
         XCTAssertEqual(connector.callCount, 1)
@@ -2171,53 +2133,95 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let transport = IntegrationTestTransport()
         let core = IntegrationTestCore()
         let connector = IntegrationTestCoreConnector(core: core)
-        let preflight = IntegrationTestModePreflight(
-            modes: [.unresponsive, .unresponsive]
-        )
+        let answers = IntegrationTestRadioAnswers([.nothing, .nothing])
         let controller = try AzimuthLiveRadioController(
             transport: transport,
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in try preflight.nextMode() }
+            makeLinkCheck: { _ in answers.check() }
         )
 
         do {
             try await controller.connect()
             XCTFail("Two silent CDC sessions must not enter automation control")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("CDC control-line reset"))
+            XCTAssertTrue(error.localizedDescription.contains("did not answer over USB-C"))
+            XCTAssertTrue(error.localizedDescription.contains("Switch it off and on"))
+            XCTAssertTrue(error.localizedDescription.contains("Menu 650"))
         }
 
-        XCTAssertEqual(preflight.callCount, 2)
+        XCTAssertEqual(answers.forms, [.everything, .everything])
         XCTAssertEqual(transport.openCallCount, 2)
         XCTAssertEqual(transport.closeCallCount, 2)
         XCTAssertEqual(connector.callCount, 0)
+    }
+
+    /// Uses the check of the core.
+    func testConnectionThatEndsDuringTheCheckIsReportedWithoutAReopen() async throws {
+        // `read` returns no bytes, which means that the connection has ended.
+        let transport = IntegrationTestTransport()
+        let connector = IntegrationTestCoreConnector(core: IntegrationTestCore())
+        let controller = try AzimuthLiveRadioController(
+            transport: transport,
+            connectCore: { transport in
+                try await connector.connect(transport: transport)
+            }
+        )
+
+        do {
+            try await controller.connect()
+            XCTFail("No session can begin on a connection that has ended")
+        } catch {
+            let message = error.localizedDescription
+            XCTAssertTrue(message.hasPrefix("The connection to the radio failed: "), message)
+            XCTAssertEqual(controller.currentState.connection, .failed(message: message))
+        }
+
+        XCTAssertEqual(transport.openCallCount, 1)
+        XCTAssertEqual(transport.closeCallCount, 1)
+        XCTAssertEqual(connector.callCount, 0)
+    }
+
+    func testCoreGetsTheWordsOfTheConnectionForAFailure() async throws {
+        let closed = AzimuthUSBSerialTransport(
+            link: AzimuthUnavailableUSBSerialLink(reason: "no port in this test")
+        )
+
+        do {
+            try await AzimuthCoreByteTransport(radioTransport: closed).write(bytes: Data([0x0D]))
+            XCTFail("A closed connection takes no bytes")
+        } catch ByteTransportError.Platform(let message) {
+            XCTAssertEqual(message, AzimuthRadioTransportError.notConnected.errorDescription)
+        }
     }
 
     func testDisconnectCancelsAndAwaitsConnectionBeforeAReopen() async throws {
         let transport = IntegrationTestTransport()
         let core = IntegrationTestCore()
         let connector = IntegrationTestCoreConnector(core: core)
-        let preflight = IntegrationTestBlockingModePreflight()
+        let firstCheck = IntegrationTestBlockingLinkCheck()
+        let checks = IntegrationTestCallCounter()
         let controller = try AzimuthLiveRadioController(
             transport: transport,
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in
-                try await preflight.nextMode()
+            makeLinkCheck: { _ in
+                checks.record()
+                guard checks.callCount > 1 else { return firstCheck }
+                return IntegrationTestLinkCheck(.commands)
             }
         )
         let staleConnect = Task { try await controller.connect() }
-        try await waitUntil { preflight.hasStarted }
+        try await waitUntil { firstCheck.hasStarted }
 
         let disconnect = Task { await controller.disconnect() }
-        try await waitUntil { preflight.cancellationObserved }
+        try await waitUntil { firstCheck.cancellationObserved }
 
-        XCTAssertFalse(preflight.hasFinished)
+        XCTAssertFalse(firstCheck.hasFinished)
         XCTAssertEqual(transport.closeCallCount, 0)
-        preflight.releaseFirstCall()
+        firstCheck.release()
         await disconnect.value
 
         do {
@@ -2229,7 +2233,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             XCTFail("unexpected stale-connection error: \(error)")
         }
 
-        XCTAssertTrue(preflight.hasFinished)
+        XCTAssertTrue(firstCheck.hasFinished)
         XCTAssertEqual(transport.openCallCount, 1)
         XCTAssertEqual(transport.closeCallCount, 1)
         XCTAssertEqual(connector.callCount, 0)
@@ -2237,7 +2241,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
 
         try await controller.connect()
 
-        XCTAssertEqual(preflight.callCount, 2)
+        XCTAssertEqual(checks.callCount, 2)
         XCTAssertEqual(transport.openCallCount, 2)
         XCTAssertEqual(transport.closeCallCount, 1)
         XCTAssertEqual(connector.callCount, 1)
@@ -2432,7 +2436,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             XCTFail("Consent offer must not inspect or change the radio")
             return AprsCurrentModeRecoveryResult(
                 outcome: .alreadyOffCatReady,
-                radioSerialNumber: "C3C10368",
+                radioSerialNumber: "SYN00001",
                 kissInterfaceRawValue: 0,
                 dataBand: .a
             )
@@ -2440,7 +2444,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let controller = try AzimuthLiveRadioController(
             transport: transport,
             connectCore: { _ in core },
-            prepareRadioForAutomation: { _ in .cat },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.commands) },
             recoverAPRSCurrentModeOverConnectedCAT: {
                 core,
                 serial,
@@ -2497,7 +2501,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let controller = try AzimuthLiveRadioController(
             transport: transport,
             connectCore: { _ in core },
-            prepareRadioForAutomation: { _ in .cat },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.commands) },
             automaticCATRecoveryAvailable: false
         )
         try await controller.connect()
@@ -2552,12 +2556,11 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let connector = IntegrationTestCoreConnector(
             cores: [firstCore, recoveredCore]
         )
-        let normalPreflight = IntegrationTestModePreflight(modes: [.cat])
-        let catOnlyRecoveryPreflight = IntegrationTestModePreflight(modes: [.cat])
+        let answers = IntegrationTestRadioAnswers([.commands, .nothing, .commands])
         let recovery = IntegrationTestAPRSCurrentModeRecoveryOperation {
             AprsCurrentModeRecoveryResult(
                 outcome: .alreadyOffCatReady,
-                radioSerialNumber: "C3C10368",
+                radioSerialNumber: "SYN00001",
                 kissInterfaceRawValue: 0,
                 dataBand: .b
             )
@@ -2567,10 +2570,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in try normalPreflight.nextMode() },
-            proveRadioCATWithoutPacketModeRecovery: { _ in
-                try catOnlyRecoveryPreflight.nextMode()
-            },
+            makeLinkCheck: { _ in answers.check() },
             recoverAPRSCurrentModeOverConnectedCAT: {
                 core,
                 serial,
@@ -2600,7 +2600,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         try await controller.recoverDVGatewayAndRetryAPRS()
 
         XCTAssertEqual(recovery.callCount, 1)
-        XCTAssertEqual(recovery.lastExpectedRadioSerialNumber, "C3C10368")
+        XCTAssertEqual(recovery.lastExpectedRadioSerialNumber, "SYN00001")
         XCTAssertEqual(recovery.lastExpectedKISSInterfaceRawValue, 0)
         XCTAssertEqual(firstCore.startAprsCallCount, 1)
         XCTAssertEqual(firstCore.closeCallCount, 1)
@@ -2608,16 +2608,19 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         XCTAssertEqual(
             recoveredCore.lastAprsStartAuthority,
             .currentModeRecovery(
-                expectedRadioSerialNumber: "C3C10368",
+                expectedRadioSerialNumber: "SYN00001",
                 expectedDataBand: .b
             )
         )
         XCTAssertEqual(connector.callCount, 2)
-        XCTAssertEqual(normalPreflight.callCount, 1)
-        XCTAssertEqual(catOnlyRecoveryPreflight.callCount, 1)
-        XCTAssertEqual(transport.sameRadioUSBRefreshCallCount, 2)
+        XCTAssertEqual(
+            answers.forms,
+            [.everything, .onlyTheModel, .onlyTheModel],
+            "A radio that restarts gets only the question for its model"
+        )
+        XCTAssertEqual(transport.sameRadioUSBRefreshCallCount, 3)
         XCTAssertEqual(transport.device, reenumeratedUSBDevice)
-        XCTAssertEqual(transport.openCallCount, 2)
+        XCTAssertEqual(transport.openCallCount, 3)
         XCTAssertEqual(controller.currentAPRSState.status.phase, .active)
         XCTAssertEqual(
             controller.currentAPRSState.status.configuration?.stationCallsign,
@@ -2653,7 +2656,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let recovery = IntegrationTestAPRSCurrentModeRecoveryOperation {
             AprsCurrentModeRecoveryResult(
                 outcome: .changedRadioRebooting,
-                radioSerialNumber: "C3C10368",
+                radioSerialNumber: "SYN00001",
                 kissInterfaceRawValue: 1,
                 dataBand: .b
             )
@@ -2663,8 +2666,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             connectCore: { coreTransport in
                 try await connector.connect(transport: coreTransport)
             },
-            prepareRadioForAutomation: { _ in .cat },
-            proveRadioCATWithoutPacketModeRecovery: { _ in .cat },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.commands) },
             recoverAPRSCurrentModeOverConnectedCAT: {
                 core,
                 serial,
@@ -2690,7 +2692,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         XCTAssertEqual(transport.bluetoothReconnectQualificationCount, 1)
         XCTAssertEqual(
             transport.lastBluetoothReconnectSerialNumber,
-            "C3C10368"
+            "SYN00001"
         )
         XCTAssertEqual(baseTransport.openCallCount, 2)
         XCTAssertEqual(firstCore.closeCallCount, 1)
@@ -2698,11 +2700,11 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         XCTAssertEqual(
             recoveredCore.lastAprsStartAuthority,
             .currentModeRecovery(
-                expectedRadioSerialNumber: "C3C10368",
+                expectedRadioSerialNumber: "SYN00001",
                 expectedDataBand: .b
             )
         )
-        XCTAssertEqual(controller.currentRadioSerialNumber, "C3C10368")
+        XCTAssertEqual(controller.currentRadioSerialNumber, "SYN00001")
         XCTAssertEqual(controller.currentAPRSState.status.phase, .active)
         await controller.disconnect()
     }
@@ -2726,7 +2728,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let controller = try AzimuthLiveRadioController(
             transport: transport,
             connectCore: { _ in core },
-            prepareRadioForAutomation: { _ in .cat },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.commands) },
             recoverAPRSCurrentModeOverConnectedCAT: {
                 core,
                 serial,
@@ -2778,7 +2780,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let recovery = IntegrationTestAPRSCurrentModeRecoveryOperation {
             AprsCurrentModeRecoveryResult(
                 outcome: .alreadyOffCatReady,
-                radioSerialNumber: "C3C10368",
+                radioSerialNumber: "SYN00001",
                 kissInterfaceRawValue: 1,
                 dataBand: .b
             )
@@ -2788,7 +2790,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             connectCore: { coreTransport in
                 try await connector.connect(transport: coreTransport)
             },
-            prepareRadioForAutomation: { _ in .cat },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.commands) },
             recoverAPRSCurrentModeOverConnectedCAT: { core, serial, route in
                 recovery.operation(
                     core: core,
@@ -2840,7 +2842,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let recovery = IntegrationTestAPRSCurrentModeRecoveryOperation {
             AprsCurrentModeRecoveryResult(
                 outcome: .alreadyOffCatReady,
-                radioSerialNumber: "C3C10368",
+                radioSerialNumber: "SYN00001",
                 kissInterfaceRawValue: 0,
                 dataBand: .a
             )
@@ -2850,8 +2852,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             connectCore: { coreTransport in
                 try await connector.connect(transport: coreTransport)
             },
-            prepareRadioForAutomation: { _ in .cat },
-            proveRadioCATWithoutPacketModeRecovery: { _ in .cat },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.commands) },
             recoverAPRSCurrentModeOverConnectedCAT: { core, serial, route in
                 recovery.operation(
                     core: core,
@@ -2874,7 +2875,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             guard case .operationFailed(let detail) = error else {
                 return XCTFail("Expected an identity-qualified failure, got \(error)")
             }
-            XCTAssertTrue(detail.contains("C3C10368"))
+            XCTAssertTrue(detail.contains("SYN00001"))
             XCTAssertTrue(detail.contains("FFFFFFFF"))
         }
 
@@ -2905,7 +2906,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let recovery = IntegrationTestAPRSCurrentModeRecoveryOperation {
             AprsCurrentModeRecoveryResult(
                 outcome: .alreadyOffCatReady,
-                radioSerialNumber: "C3C10368",
+                radioSerialNumber: "SYN00001",
                 kissInterfaceRawValue: 0,
                 dataBand: .a
             )
@@ -2915,8 +2916,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
             connectCore: { transport in
                 try await connector.connect(transport: transport)
             },
-            prepareRadioForAutomation: { _ in .cat },
-            proveRadioCATWithoutPacketModeRecovery: { _ in .cat },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.commands) },
             recoverAPRSCurrentModeOverConnectedCAT: {
                 core,
                 serial,
@@ -2968,7 +2968,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let controller = try AzimuthLiveRadioController(
             transport: transport,
             connectCore: { _ in core },
-            prepareRadioForAutomation: { _ in .cat },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.commands) },
             recoverAPRSCurrentModeOverConnectedCAT: {
                 actor,
                 serial,
@@ -3022,7 +3022,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         let controller = try AzimuthLiveRadioController(
             transport: transport,
             connectCore: { _ in core },
-            prepareRadioForAutomation: { _ in .cat },
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.commands) },
             recoverAPRSCurrentModeOverConnectedCAT: {
                 actor,
                 serial,
@@ -3230,7 +3230,7 @@ final class AzimuthLiveRadioControllerTests: XCTestCase {
         try AzimuthLiveRadioController(
             transport: transport,
             connectCore: { _ in core },
-            prepareRadioForAutomation: { _ in .cat }
+            makeLinkCheck: { _ in IntegrationTestLinkCheck(.commands) }
         )
     }
 
@@ -3275,64 +3275,91 @@ private final class IntegrationTestCoreConnector: @unchecked Sendable {
     }
 }
 
-private final class IntegrationTestModePreflight: @unchecked Sendable {
-    private let lock = NSLock()
-    private var remainingModes: [AzimuthRadioWireMode]
-    private var calls = 0
-
-    init(modes: [AzimuthRadioWireMode]) {
-        remainingModes = modes
+/// A check of the connection that finds what the test says.
+private final class IntegrationTestLinkCheck: RadioLinkCheckProtocol, @unchecked Sendable {
+    /// What the controller asks the radio.
+    enum Form: Equatable, Sendable {
+        case everything
+        case onlyTheModel
     }
 
-    var callCount: Int { lock.withLock { calls } }
+    private let answer: @Sendable (Form) throws -> RadioAnswer
 
-    func nextMode() throws -> AzimuthRadioWireMode {
-        try lock.withLock {
-            guard !remainingModes.isEmpty else {
-                throw AzimuthRadioModePreflightError.cdcUnresponsive
+    init(_ answer: RadioAnswer) {
+        self.answer = { _ in answer }
+    }
+
+    init(_ answer: @escaping @Sendable (Form) throws -> RadioAnswer) {
+        self.answer = answer
+    }
+
+    func cancel() {}
+    func run() async throws -> RadioAnswer { try answer(.everything) }
+    func takesCommands() async throws -> Bool { try answer(.onlyTheModel) == .commands }
+}
+
+/// The answers of a radio, one for each check. At `nil`, and after the last
+/// one, the connection fails.
+private final class IntegrationTestRadioAnswers: @unchecked Sendable {
+    private let lock = NSLock()
+    private var remaining: [RadioAnswer?]
+    private var asked: [IntegrationTestLinkCheck.Form] = []
+
+    init(_ answers: [RadioAnswer?]) {
+        remaining = answers
+    }
+
+    /// What the controller asked in each check.
+    var forms: [IntegrationTestLinkCheck.Form] { lock.withLock { asked } }
+
+    func check() -> IntegrationTestLinkCheck {
+        IntegrationTestLinkCheck { [self] form in
+            try lock.withLock {
+                asked.append(form)
+                guard !remaining.isEmpty, let answer = remaining.removeFirst() else {
+                    throw RadioLinkCheckError.ConnectionFailed(detail: "the port is gone")
+                }
+                return answer
             }
-            calls += 1
-            return remainingModes.removeFirst()
         }
     }
 }
 
-private final class IntegrationTestBlockingModePreflight: @unchecked Sendable {
+/// A check that ends when the test releases it. After `cancel` it ends as the
+/// one of the core does.
+private final class IntegrationTestBlockingLinkCheck: RadioLinkCheckProtocol, @unchecked Sendable {
     private let lock = NSLock()
-    private var calls = 0
     private var started = false
     private var cancelled = false
     private var finished = false
     private var continuation: CheckedContinuation<Void, Never>?
 
-    var callCount: Int { lock.withLock { calls } }
     var hasStarted: Bool { lock.withLock { started } }
     var cancellationObserved: Bool { lock.withLock { cancelled } }
     var hasFinished: Bool { lock.withLock { finished } }
 
-    func nextMode() async throws -> AzimuthRadioWireMode {
-        let shouldBlock = lock.withLock { () -> Bool in
-            calls += 1
-            return calls == 1
-        }
-        guard shouldBlock else { return .cat }
-
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                lock.withLock {
-                    self.continuation = continuation
-                    started = true
-                }
-            }
-        } onCancel: {
-            self.lock.withLock { self.cancelled = true }
-        }
-        lock.withLock { finished = true }
-        try Task.checkCancellation()
-        return .cat
+    func cancel() {
+        lock.withLock { cancelled = true }
     }
 
-    func releaseFirstCall() {
+    func run() async throws -> RadioAnswer {
+        await withCheckedContinuation { continuation in
+            lock.withLock {
+                self.continuation = continuation
+                started = true
+            }
+        }
+        let wasCancelled = lock.withLock {
+            finished = true
+            return cancelled
+        }
+        if wasCancelled { throw RadioLinkCheckError.Cancelled }
+        return .commands
+    }
+
+    func takesCommands() async throws -> Bool { try await run() == .commands }
+
+    func release() {
         let pending = lock.withLock {
             let pending = continuation
             continuation = nil
@@ -3397,7 +3424,7 @@ private final class IntegrationTestDvGatewayUsbRouting:
         lock.withLock { calls += 1 }
         return DvGatewayUsbRoutingResult(
             outcome: .changedRadioRebooting,
-            radioSerialNumber: "C3C10368"
+            radioSerialNumber: "SYN00001"
         )
     }
 }
@@ -3536,7 +3563,7 @@ private final class IntegrationTestBlockingAPRSCurrentModeRecoveryOperation:
         pending?.resume(
             returning: AprsCurrentModeRecoveryResult(
                 outcome: outcome,
-                radioSerialNumber: "C3C10368",
+                radioSerialNumber: "SYN00001",
                 kissInterfaceRawValue: 0,
                 dataBand: .a
             )
@@ -3641,7 +3668,7 @@ private final class IntegrationTestBlockingCatDisableOperation:
         pending?.resume(
             returning: DvGatewayCatDisableResult(
                 outcome: .changedRadioRebooting,
-                radioSerialNumber: "C3C10368"
+                radioSerialNumber: "SYN00001"
             )
         )
     }
@@ -3774,7 +3801,7 @@ private final class IntegrationTestTransport:
     private var registryEntryIDAccesses = 0
 
     init(
-        hardwareSerialNumber: String? = "C3C10368",
+        hardwareSerialNumber: String? = "SYN00001",
         connectionKind: AzimuthRadioConnectionKind = .usb,
         device: AzimuthRadioDevice? = nil
     ) {
@@ -3956,7 +3983,7 @@ private final class IntegrationIFDSPGatewayRecoveryTransport:
 
     init(
         soleUSBAvailable: Bool = true,
-        ifDSPUSBSerialNumber: String? = "C3C10368"
+        ifDSPUSBSerialNumber: String? = "SYN00001"
     ) {
         self.soleUSBAvailable = soleUSBAvailable
         self.ifDSPUSBSerialNumber = ifDSPUSBSerialNumber
@@ -4337,7 +4364,7 @@ private final class IntegrationTestMemoryPreview: MemoryPreview, @unchecked Send
 
 private final class IntegrationTestChange: PendingChange, @unchecked Sendable {
     override func details() -> ChangeDetails {
-        ChangeDetails(serial: "C3C10368", kind: .tuning, pages: [7], ready: true, band: .b,
+        ChangeDetails(serial: "SYN00001", kind: .tuning, pages: [7], ready: true, band: .b,
                       originalHz: 223_000_000, targetHz: 223_060_000)
     }
 }
@@ -4396,7 +4423,7 @@ private final class IntegrationTestCore: AutomationControllerProtocol, @unchecke
         kissInterfaceRawValue: UInt64 = 0,
         tncDataBandRawValue: UInt64 = 0,
         dvGatewayModeRawValue: UInt64 = 0,
-        radioSerialNumber: String = "C3C10368",
+        radioSerialNumber: String = "SYN00001",
         aprsStartErrors: [any Error] = []
     ) {
         self.kissInterfaceRawValue = kissInterfaceRawValue
@@ -4513,7 +4540,8 @@ private final class IntegrationTestCore: AutomationControllerProtocol, @unchecke
             features: 0x7F,
             maxKey: 24,
             maxPhase: 1,
-            radioSerialNumber: radioSerialNumber
+            radioSerialNumber: radioSerialNumber,
+            firmware: "1.03.TST"
         )
     }
 

@@ -331,16 +331,15 @@ struct RadioSettingDefinition: Identifiable, Hashable, Sendable {
     let title: String
     let summary: String
     let domain: RadioSettingDomain
-    let menuNumbers: [String]
+    /// The menu in which the radio shows the setting, such as 506 or 91A.
+    let menuNumber: String?
     let schemaReference: String?
     let requiresRestart: Bool
     let requiresReconnect: Bool
     let isSpecializedEditor: Bool
 
     var menuNumberLabel: String? {
-        guard !menuNumbers.isEmpty else { return nil }
-        let prefix = menuNumbers.count == 1 ? "Menu" : "Menus"
-        return "\(prefix) \(menuNumbers.joined(separator: " / "))"
+        menuNumber.map { "Menu \($0)" }
     }
 }
 
@@ -364,7 +363,8 @@ enum ProposedSettingValue: Hashable, Sendable {
 
 enum RadioSettingCatalogSource: Equatable, Sendable {
     case designPreview
-    case reviewedSchema(version: String)
+    /// The list of all settings in the core. It holds no values.
+    case builtIn
     case radioSnapshot(device: String, capturedAt: Date)
 
     var isLive: Bool {
@@ -515,7 +515,7 @@ extension RadioSettingCatalog {
             title: title,
             summary: summary,
             domain: domain,
-            menuNumbers: [],
+            menuNumber: nil,
             schemaReference: nil,
             requiresRestart: restart,
             requiresReconnect: reconnect,

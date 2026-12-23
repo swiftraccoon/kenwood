@@ -62,8 +62,10 @@ final class APRSOperationsWorkspaceTests: XCTestCase {
         )
 
         var configuration = APRSSessionConfiguration.receiveOnly
-        configuration.stationCallsign = "TOOLONG-16"
-        XCTAssertNotNil(APRSSessionConfigurationValidator.firstError(in: configuration))
+        for station in ["TOOLONG", "K1ABC-0", "K1ABC-07", "K1ABC-16", "K1ABC-"] {
+            configuration.stationCallsign = station
+            XCTAssertNotNil(APRSSessionConfigurationValidator.firstError(in: configuration), station)
+        }
 
         configuration.stationCallsign = "K1ABC-7"
         configuration.symbolTable = "//"
@@ -122,11 +124,12 @@ final class APRSOperationsWorkspaceTests: XCTestCase {
     func testSettingQueryIncludesOnlyAPRSAndUsesMenuOrder() {
         let menu590 = definition(id: "aprs.PcOutput", group: .aprs, menu: "590", title: "PC Output")
         let menu500 = definition(id: "aprs.MyCallsign", group: .aprs, menu: "500", title: "My Callsign")
+        let noMenu = definition(id: "aprs.CursorControl", group: .aprs, menu: nil, title: "Cursor Control")
         let radio = definition(id: "radio.BatterySaver", group: .radio, menu: "920", title: "Battery Saver")
 
         XCTAssertEqual(
-            APRSSettingQuery().apply(to: [menu590, radio, menu500]).map(\.id),
-            [menu500.id, menu590.id]
+            APRSSettingQuery().apply(to: [noMenu, menu590, radio, menu500]).map(\.id),
+            [menu500.id, menu590.id, noMenu.id]
         )
         XCTAssertEqual(
             APRSSettingQuery(text: "590").apply(to: [menu590, menu500]).map(\.id),
@@ -163,7 +166,7 @@ final class APRSOperationsWorkspaceTests: XCTestCase {
     private func definition(
         id: String,
         group: RadioSettingGroup,
-        menu: String,
+        menu: String?,
         title: String
     ) -> RadioSettingDefinition {
         RadioSettingDefinition(
@@ -172,7 +175,7 @@ final class APRSOperationsWorkspaceTests: XCTestCase {
             title: title,
             summary: "Summary for \(title)",
             domain: .boolean,
-            menuNumbers: [menu],
+            menuNumber: menu,
             schemaReference: nil,
             requiresRestart: false,
             requiresReconnect: false,

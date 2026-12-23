@@ -1,10 +1,11 @@
-//! Rust-owned qualified automation and stale-safe setting execution.
+//! The session with the radio: one task that has the connection, and the calls
+//! that reach it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
 
+use ax25_codec::Ax25Packet;
 use kenwood_schema::DecodedFieldValue;
 use kenwood_thd75::error::Error as RadioError;
 use kenwood_thd75::memory::{MCP_D75_MENU_FIELDS, MenuField, PatchSet, menu_field};
@@ -14,15 +15,17 @@ use kenwood_thd75::radio::automation::{
     AutomationAbi, AutomationSession, AutomationSnapshot, FrontPanelKey as RadioFrontPanelKey,
     GuardedKeyError, GuardedKeyOutcomeKind,
 };
-use kenwood_thd75::radio::kiss_session::KissSession;
+use kenwood_thd75::radio::kiss::KissSession;
 use kenwood_thd75::radio::menu::MenuFieldSnapshot;
 use kenwood_thd75::radio::programming::{
     McpPage, McpPageExchange, McpPageExchangeError, McpPageExchangeOperationError, WritableMcpPage,
 };
 use kenwood_thd75::screen::{SCREEN_HEIGHT, SCREEN_WIDTH};
-use kenwood_thd75::types::{SerialNumber, TncDataBand as RadioTncDataBand, TncMode, TncState};
-use kenwood_transport::{Transport as RadioTransport, TransportError};
-use kiss_tnc::KissCommand;
+use kenwood_thd75::types::{
+    FirmwareIdentity, SerialNumber, TncDataBand as RadioTncDataBand, TncMode, TncState,
+};
+use kenwood_transport::Transport as RadioTransport;
+use kiss_link::PacketPort;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::aprs::{
@@ -46,60 +49,75 @@ use crate::terminal_mode::{
 use crate::transport::{ByteTransport, SwiftByteTransport};
 use crate::tuning::{VfoAction, VfoReport, VfoRequest, VfoState};
 
-/// Exact automation ABI record proved when a controller connects.
+/// What the radio reported when the session began: its serial number, its
+/// firmware version, and the automation in the firmware.
+///
+/// The automation is the part of firmware `1.03.AZM` that sends the screen and
+/// presses keys for a program.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct AutomationAbiRecord {
-    /// Firmware automation ABI version. V1.03.AZM reports `3`.
+    /// Version of the automation. `1.03.AZM` reports 3.
     version: u8,
-    /// Firmware feature bitmap. V1.03.AZM reports `0x7F`.
+    /// Bit mask of its functions. `1.03.AZM` reports `0x7F`.
     features: u8,
-    /// Largest accepted front-panel key identifier.
+    /// Highest key number that the radio takes.
     max_key: u8,
-    /// Largest accepted input phase.
+    /// Highest key event that the radio takes: 0 press, 1 release, 2 repeat.
     max_phase: u8,
-    /// Exact validated CAT `AE` serial for the connected TH-D75.
+    /// Serial number that the radio gave (CAT `AE`).
     radio_serial_number: String,
+    /// Firmware version that the radio gave (CAT `FV`), such as `1.03.AZM`.
+    firmware: String,
 }
 
 impl AutomationAbiRecord {
-    /// Return the qualified firmware ABI revision.
+    /// Return the version of the automation. `1.03.AZM` reports 3.
     #[must_use]
     pub const fn version(&self) -> u8 {
         self.version
     }
-    /// Return the qualified feature bitmap.
+    /// Return the bit mask of its functions. `1.03.AZM` reports `0x7F`.
     #[must_use]
     pub const fn features(&self) -> u8 {
         self.features
     }
-    /// Return the largest supported key identifier.
+    /// Return the highest key number that the radio takes.
     #[must_use]
     pub const fn max_key(&self) -> u8 {
         self.max_key
     }
-    /// Return the largest supported input phase.
+    /// Return the highest key event that the radio takes: 0 press, 1 release, 2
+    /// repeat.
     #[must_use]
     pub const fn max_phase(&self) -> u8 {
         self.max_phase
     }
-    /// Borrow the exact CAT identity retained during connection.
+    /// Return the serial number that the radio gave (CAT `AE`).
     #[must_use]
     pub fn radio_serial_number(&self) -> &str {
         &self.radio_serial_number
     }
+    /// Return the firmware version that the radio gave (CAT `FV`), such as
+    /// `1.03.AZM`.
+    #[must_use]
+    pub fn firmware(&self) -> &str {
+        &self.firmware
+    }
 
-    fn qualified(value: AutomationAbi, radio_serial_number: String) -> Self {
+    fn new(automation: AutomationAbi, serial: &SerialNumber, firmware: &FirmwareIdentity) -> Self {
         Self {
-            version: value.version(),
-            features: value.features(),
-            max_key: value.max_key(),
-            max_phase: value.max_phase(),
-            radio_serial_number,
+            version: automation.version(),
+            features: automation.features(),
+            max_key: automation.max_key(),
+            max_phase: automation.max_phase(),
+            radio_serial_number: serial.to_string(),
+            firmware: firmware.as_str().to_owned(),
         }
     }
 }
 
-/// One of the 25 exact front-panel dispatcher identifiers.
+/// A key that the firmware can press: one of the radio, or a PF key of a
+/// microphone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FrontPanelKey {
     /// Mode key.
@@ -186,187 +204,187 @@ impl From<FrontPanelKey> for RadioFrontPanelKey {
     }
 }
 
-/// Stable authenticated LCD frame ready for display by Swift.
+/// A picture of the radio's screen, 240 by 180 pixels.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RemoteScreenFrame {
-    /// One-use host lease. A guarded tap must return this exact value.
+    /// Number of the picture, for [`AutomationController::guarded_tap`].
     lease_id: ScreenLeaseId,
-    /// Screen width in pixels. Always 240.
+    /// Width in pixels, always 240.
     width: u32,
-    /// Screen height in pixels. Always 180.
+    /// Height in pixels, always 180.
     height: u32,
-    /// Bytes per row in `rgba8888`. Always 960.
+    /// Bytes in a row of `rgba8888`, always 960.
     row_bytes: u32,
-    /// Canonical top-down RGB565 little-endian pixels from the firmware.
+    /// Pixels as the radio sends them: RGB565, low byte first, top row first.
     rgb565_le: Vec<u8>,
-    /// Top-down RGBA8888 pixels for direct app rendering.
+    /// The same pixels as RGBA with 8 bits each, opaque, top row first.
     rgba8888: Vec<u8>,
-    /// Firmware framebuffer generation.
+    /// Count of pictures that the firmware has published.
     generation: u32,
-    /// Host-verified reflected IEEE CRC-32 of `rgb565_le`.
+    /// CRC-32 (IEEE) of `rgb565_le`, the same as the one that the radio sent.
     crc32: u32,
-    /// Exact cumulative automation command count.
+    /// Count of key and picture commands that the firmware has done.
     command_count: u32,
-    /// Exact even firmware seqlock value.
+    /// Counter of the firmware that is even while the picture is whole.
     seqlock: u32,
 }
 
 impl RemoteScreenFrame {
-    /// Return the one-use token matched against the actor's retained snapshot.
+    /// Return the number of the picture, for [`AutomationController::guarded_tap`].
     #[must_use]
     pub const fn lease_id(&self) -> ScreenLeaseId {
         self.lease_id
     }
-    /// Return the frame width in pixels.
+    /// Return the width in pixels, always 240.
     #[must_use]
     pub const fn width(&self) -> u32 {
         self.width
     }
-    /// Return the frame height in pixels.
+    /// Return the height in pixels, always 180.
     #[must_use]
     pub const fn height(&self) -> u32 {
         self.height
     }
-    /// Return the RGBA byte stride.
+    /// Return the bytes in a row of [`Self::rgba8888`], always 960.
     #[must_use]
     pub const fn row_bytes(&self) -> u32 {
         self.row_bytes
     }
-    /// Borrow canonical top-down RGB565 little-endian bytes.
+    /// Return the pixels as the radio sends them: RGB565, low byte first, top row
+    /// first.
     #[must_use]
     pub fn rgb565_le(&self) -> &[u8] {
         &self.rgb565_le
     }
-    /// Borrow top-down RGBA8888 display bytes.
+    /// Return the same pixels as RGBA with 8 bits each, opaque, top row first.
     #[must_use]
     pub fn rgba8888(&self) -> &[u8] {
         &self.rgba8888
     }
-    /// Return the authenticated framebuffer generation.
+    /// Return the count of pictures that the firmware has published.
     #[must_use]
     pub const fn generation(&self) -> u32 {
         self.generation
     }
-    /// Return the verified RGB565 checksum.
+    /// Return the CRC-32 (IEEE) of [`Self::rgb565_le`], the same as the one that
+    /// the radio sent.
     #[must_use]
     pub const fn crc32(&self) -> u32 {
         self.crc32
     }
-    /// Return the firmware's cumulative automation command count.
+    /// Return the count of key and picture commands that the firmware has done.
     #[must_use]
     pub const fn command_count(&self) -> u32 {
         self.command_count
     }
-    /// Return the authenticated even seqlock.
+    /// Return the counter of the firmware that is even while the picture is whole.
     #[must_use]
     pub const fn seqlock(&self) -> u32 {
         self.seqlock
     }
 }
 
-/// Semantic outcome of one guarded tap.
+/// What became of a key press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum GuardedTapDisposition {
-    /// The framebuffer matched and the press/release pair completed.
+    /// The screen was still that of the picture. The key was pressed and released.
     Dispatched,
-    /// The framebuffer changed, so firmware dispatched no input.
+    /// The screen had changed. No key was pressed.
     ContextChanged,
-    /// The complete press/release pair was authenticated after the host deadline.
+    /// The key was pressed and released, but later than 1.5 seconds after the call.
     DispatchedAfterDeadline,
 }
 
 impl GuardedTapDisposition {
     const fn label(self) -> &'static str {
         match self {
-            Self::Dispatched => "dispatched",
-            Self::ContextChanged => "context changed; no input dispatched",
-            Self::DispatchedAfterDeadline => "dispatched and released after deadline",
+            Self::Dispatched => "the key was pressed",
+            Self::ContextChanged => "the screen had changed and no key was pressed",
+            Self::DispatchedAfterDeadline => "the key was pressed too late",
         }
     }
 }
 
-/// Guarded input outcome plus the required post-input screen capture.
+/// What became of a key press, and the screen after it.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct GuardedTapResult {
-    /// Authenticated input disposition.
+    /// Whether the key was pressed.
     pub disposition: GuardedTapDisposition,
-    /// Fresh screen captured after the disposition was authenticated.
+    /// A new picture, taken afterwards.
     pub screen: RemoteScreenFrame,
 }
 
-/// One typed value resolved from a live setting snapshot.
+/// A setting and its value in the radio.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SettingValueRecord {
-    /// Stable catalog identifier.
+    /// Identifier of the setting, such as `radio.Beep`.
     pub setting_id: String,
-    /// Decoded live value.
+    /// Value as the radio stores it.
     pub value: SettingValue,
 }
 
-/// Values read together during one sparse MCP session.
+/// Setting values that were read together.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SettingReadResult {
-    /// Opaque optimistic-concurrency snapshot identifier.
+    /// Number of the set, for a [`SettingChange`].
     pub snapshot_id: SettingSnapshotId,
-    /// Typed values keyed by `setting_id`.
+    /// One value for each setting that was asked for.
     pub values: Vec<SettingValueRecord>,
 }
 
-/// Result for one accepted change after post-exit live verification.
+/// Whether a change was needed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum SettingChangeOutcome {
-    /// The desired value differed from the reviewed value and its containing
-    /// page was written and verified.
+    /// The new value was written and read back.
     Applied,
-    /// The desired value already matched the reviewed value.
+    /// The setting had the wanted value already.
     AlreadyCurrent,
 }
 
-/// Per-change result from a completed setting batch.
+/// What became of one change.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SettingChangeResult {
-    /// Stable catalog identifier.
+    /// Identifier of the setting.
     pub setting_id: String,
-    /// Whether execution wrote the desired value.
+    /// Whether the change was needed.
     pub outcome: SettingChangeOutcome,
-    /// Verified final typed value.
+    /// Value that the radio has now.
     pub value: SettingValue,
 }
 
-/// Completed stale-safe setting batch.
+/// What [`AutomationController::apply_setting_changes`] did.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SettingApplyReport {
-    /// Reviewed snapshot consumed by this batch.
+    /// Number of the set that the changes named. It cannot be used again.
     pub previous_snapshot_id: SettingSnapshotId,
-    /// MCP pages actually written and immediately read-back verified.
+    /// Numbers of the memory pages that were written and read back.
     pub pages_written: Vec<u16>,
-    /// Result for every accepted change in caller order.
+    /// One result for each change, in the order of the call.
     pub changes: Vec<SettingChangeResult>,
-    /// Values fetched in a second live MCP session after the write session
-    /// exited and CAT was restored, plus their new concurrency token.
+    /// All settings of the old set, read again after the write, as a new set.
     pub refreshed_values: SettingReadResult,
 }
 
-/// Radio-side ownership state for a live USB IF-DSP session.
+/// Whether the radio is set up for IF-DSP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum IfDspRadioPhase {
-    /// No radio state is reserved for IF capture.
+    /// The radio has its own settings.
     Inactive,
-    /// Band B is in verified Single Band / USB / open-squelch / IF-output mode.
+    /// Band B sends its intermediate frequency (IF) over USB audio.
     Active,
-    /// The original snapshot is still owned, but IF output is not verified.
-    /// Only restoration is safe in this state.
+    /// Settings of the radio are still changed and could not be put back. Call
+    /// [`AutomationController::restore_if_dsp`] again.
     NeedsRestoration,
 }
 
-/// Verified radio facts returned at IF-DSP lifecycle boundaries.
+/// State of the radio for IF-DSP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct IfDspRadioStatus {
-    /// Whether the controller currently owns a saved IF session.
+    /// Whether the radio is set up.
     pub phase: IfDspRadioPhase,
-    /// Current Band-B center frequency while active.
+    /// Receive frequency of Band B in hertz, in the phase `Active` only.
     pub band_b_frequency_hz: Option<u32>,
-    /// Fixed center of the physical real low-IF stream.
+    /// Where the receive frequency lies in the audio stream: 12,000 Hz.
     pub if_center_hz: u32,
 }
 
@@ -396,233 +414,245 @@ impl IfDspRadioStatus {
     }
 }
 
-/// Completion boundary reached before a setting batch failed.
+/// How far a write of settings came before it failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum SettingApplyPhase {
-    /// Schema or operation preflight; no writes have started.
+    /// The check of model and firmware. Nothing was written.
     Preflight,
-    /// MCP compare, write, readback or exit; inspect possibly written pages.
+    /// Comparing, writing or reading back pages, or ending the programming mode.
     Exchange,
-    /// Writes and their immediate verification completed; live refresh failed.
+    /// Everything was written and read back. Reading the values again failed.
     LiveRefresh,
-    /// Live pages were read but could not be decoded.
+    /// The values were read again, but could not be decoded.
     LiveDecode,
-    /// Live values were decoded and retained but differ from the requested values.
+    /// The values were read again and are not the wanted ones.
     LiveVerification,
 }
 
-/// Clear errors surfaced across the Swift boundary.
+/// Why a call of [`AutomationController`] failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum AutomationError {
-    /// A pending change could not be inspected, restored or accepted.
+    /// The directory for recovery files is wrong, or the record of an unfinished
+    /// change cannot be read, deleted or reversed.
     #[error("Recovery file: {detail}")]
     Journal {
-        /// Storage, verification or radio failure.
+        /// What went wrong.
         detail: String,
     },
-    /// A live CAT dashboard request failed or blocked a conflicting operation.
+    /// The dashboard failed, or it runs and has to be stopped before this call.
     #[error("Live dashboard: {detail}")]
     Dashboard {
-        /// Failure or required action before retrying.
+        /// What went wrong, or what to do first.
         detail: String,
     },
-    /// An invalid memory candidate, changed radio or failed page exchange.
+    /// A memory is wrong, the radio or its memories are not those that were read,
+    /// or the transfer failed.
     #[error("Memory operation failed: {detail}")]
     ChannelOperation {
-        /// Candidate validation error, channel conflict or transfer details.
+        /// What went wrong. Names the pages that can have been written.
         detail: String,
     },
-    /// An invalid frequency, incompatible radio state or failed VFO exchange.
+    /// A frequency is wrong, the radio is not in the state that tuning needs, or
+    /// the exchange failed.
     #[error("VFO operation failed: {detail}")]
     VfoOperation {
-        /// Validation, readback or radio error.
+        /// What went wrong.
         detail: String,
     },
-    /// USB transport setup or I/O failed.
-    #[error("USB transport failed: {detail}")]
-    UsbTransport {
-        /// Underlying transport detail.
-        detail: String,
-    },
-    /// Exact automation identity, hook, runtime, ABI, or aperture proof failed.
-    #[error("automation qualification failed: {detail}")]
+    /// [`AutomationController::connect`] failed: no answer, another model or
+    /// firmware, or a failed check of the automation.
+    #[error("could not start a session with the radio: {detail}")]
     AutomationQualification {
-        /// Qualification detail.
+        /// Which check failed.
         detail: String,
     },
-    /// A setting operation completed, but automation control could not be restored.
-    #[error("{operation} completed, but automation restoration failed: {detail}")]
+    /// The radio could not be put back or checked after the call. The session has
+    /// ended. `detail` also says how the call itself went.
+    #[error("{operation} ended, but the radio could not be checked afterwards: {detail}")]
     AutomationRestoration {
-        /// Operation whose result could not be returned as a healthy controller.
+        /// Name of the call.
         operation: String,
-        /// Restoration detail.
+        /// What went wrong.
         detail: String,
     },
-    /// The controller task is no longer running.
-    #[error("radio controller is closed")]
+    /// The session has ended. Connect again.
+    #[error("the session has ended; connect again")]
     ControllerClosed,
-    /// An internal response channel ended unexpectedly.
-    #[error("internal controller response failed: {detail}")]
+    /// The session ended before it answered the call, or this library made a
+    /// mistake.
+    #[error("internal error: {detail}")]
     Internal {
-        /// Internal diagnostic detail.
+        /// What went wrong.
         detail: String,
     },
-    /// Stable authenticated screen capture failed.
+    /// The radio did not send a whole picture.
     #[error("screen capture failed: {detail}")]
     ScreenCapture {
-        /// Capture detail.
+        /// What went wrong.
         detail: String,
     },
-    /// No unused authenticated screen is available for guarded input.
-    #[error("guarded input requires a fresh unused screen")]
+    /// There is no picture that can be used for a key press. Take one first.
+    #[error("take a new picture of the screen before pressing a key")]
     ScreenLeaseUnavailable,
-    /// Every nonzero controller identifier was consumed; reconnect to start anew.
-    #[error("controller identifier space is exhausted; close and reconnect")]
+    /// The numbers for pictures, sets of values or APRS have come to their end.
+    /// Connect again.
+    #[error("the numbers of this session are used up; close it and connect again")]
     IdentifierExhausted,
-    /// The UI attempted input from an older screen than the controller holds.
-    #[error("stale screen lease {received}; current lease is {expected}")]
+    /// The call names an older picture. No key was pressed.
+    #[error("picture {received} is not the latest one, which is {expected}; no key was pressed")]
     ScreenLeaseStale {
-        /// Current one-use lease.
+        /// Number of the latest picture, which can still be used.
         expected: ScreenLeaseId,
-        /// Lease supplied by Swift.
+        /// Number that the call gave.
         received: ScreenLeaseId,
     },
-    /// Firmware-guarded input failed before a complete semantic result.
-    #[error("guarded input failed: {detail}")]
+    /// The exchange for a key press failed. Whether the key was pressed is not
+    /// known.
+    #[error("key press failed: {detail}")]
     GuardedInput {
-        /// Guarded-input detail.
+        /// What went wrong.
         detail: String,
     },
-    /// Input disposition was known, but its mandatory recapture failed.
-    #[error("post-tap screen capture failed after {disposition}: {detail}")]
+    /// The key press has an outcome, but the picture after it failed.
+    #[error("{disposition}, but the screen could not be read afterwards: {detail}")]
     PostTapCapture {
-        /// Authenticated input disposition.
+        /// What became of the key press, in words.
         disposition: String,
-        /// Capture detail.
+        /// Why there is no picture.
         detail: String,
     },
-    /// Live setting resolution failed.
+    /// An identifier is unknown or given twice, or values could not be read or
+    /// decoded.
     #[error("setting read failed: {detail}")]
     SettingsRead {
-        /// Read or decoding detail.
+        /// What went wrong.
         detail: String,
     },
-    /// A proposed setting batch failed complete preflight validation.
-    #[error("invalid setting plan: {detail}")]
+    /// A change is wrong, or the changes do not fit together. Nothing was sent.
+    #[error("the setting changes are not valid: {detail}")]
     InvalidSettingsPlan {
-        /// Plan rejection detail.
+        /// What is wrong with the changes.
         detail: String,
     },
-    /// The reviewed page snapshot is absent, already consumed, or superseded.
-    #[error("setting snapshot {snapshot_id} is unavailable; read the values again")]
+    /// The set of values cannot be used any more. Read the values again.
+    #[error("the setting values {snapshot_id} cannot be used any more; read the values again")]
     SettingsSnapshotUnavailable {
-        /// Requested snapshot identifier.
+        /// Number that the call gave.
         snapshot_id: SettingSnapshotId,
     },
-    /// A typed expected value did not match the reviewed snapshot.
-    #[error("setting precondition failed for {setting_id}: expected {expected}, reviewed {actual}")]
+    /// A change expects another value than the set has. Nothing was sent.
+    #[error("setting {setting_id} was expected to be {expected}, but it is {actual}")]
     SettingPreconditionFailed {
-        /// Setting whose typed precondition failed.
+        /// Identifier of the setting.
         setting_id: String,
-        /// Caller-supplied expected value.
+        /// Value that the change expects.
         expected: String,
-        /// Value decoded from the retained review snapshot.
+        /// Value in the set, or that the set does not have the setting.
         actual: String,
     },
-    /// Live bytes changed after review; the compare phase performed zero writes.
-    #[error("reviewed setting snapshot is stale; no settings were written: {detail}")]
+    /// The radio's memory is not as it was read. Nothing was written. Read the
+    /// values again.
+    #[error("the settings changed after they were read; nothing was written: {detail}")]
     SettingsSnapshotStale {
-        /// First byte mismatch reported by the radio layer.
+        /// Page and byte of the first difference.
         detail: String,
     },
-    /// Setting execution failed with explicit progress and independent cleanup.
+    /// A write of settings failed. `phase` says how far it came.
     #[error("setting apply failed during {phase:?}: {detail}; cleanup: {cleanup_detail:?}")]
     SettingsApply {
-        /// Last completion boundary reached by this attempt.
+        /// How far the write came.
         phase: SettingApplyPhase,
-        /// Pages whose write may have started, in execution order.
+        /// Numbers of the pages that can have been written, in their order.
         possibly_written_pages: Vec<u16>,
-        /// Independent MCP-exit or CAT-restoration failure, when reported.
+        /// What went wrong when the programming mode ended.
         cleanup_detail: Option<String>,
-        /// Apply, verification, or cleanup detail.
+        /// What went wrong first.
         detail: String,
     },
-    /// Closing the radio transport failed.
+    /// KISS, IF-DSP or the connection could not be ended.
     #[error("radio shutdown failed: {detail}")]
     Shutdown {
-        /// Shutdown detail.
+        /// What went wrong.
         detail: String,
     },
-    /// A live KISS session prevents CAT automation operations on the same serial link.
+    /// APRS runs and has to be stopped before this call.
     #[error(
         "APRS KISS mode is active; stop APRS monitoring before using screen, settings, or front-panel control"
     )]
     AprsModeActive,
-    /// An APRS operation requires an active KISS session.
+    /// The call needs APRS, which does not run.
     #[error("APRS KISS mode is not active")]
     AprsModeInactive,
-    /// The radio returned an aligned `N` for the single KISS transition.
-    /// CAT and the existing automation attestation remain valid.
+    /// The radio refuses KISS in its present mode. The session goes on.
     #[error("APRS KISS is unavailable in the current radio mode: {detail}")]
     AprsCurrentModeUnavailable {
-        /// Exact CAT diagnostic retained for logs. User-facing status uses a
-        /// semantic explanation rather than exposing the `TN` mnemonic.
+        /// The answer of the radio, for a log. Tell a user to change the radio's mode.
         detail: String,
     },
-    /// The retained setting snapshot or completed recovery result could not
-    /// authorize this exact APRS transition.
-    #[error("APRS start authority is invalid or stale: {detail}")]
+    /// The [`AprsStartAuthority`] does not fit the radio.
+    #[error("APRS was not started, because the radio is not as it was read: {detail}")]
     AprsStartAuthority {
-        /// Exact missing, mismatched, or malformed proof detail.
+        /// What is missing or different.
         detail: String,
     },
-    /// APRS session configuration failed validation before any mode change.
+    /// A field of [`AprsSessionConfig`] is wrong. Nothing was sent.
     #[error("invalid APRS configuration: {detail}")]
     InvalidAprsConfiguration {
-        /// Validation detail.
+        /// Which field is wrong.
         detail: String,
     },
-    /// An APRS session or explicit packet operation failed.
+    /// KISS could not be started or ended, or a packet is wrong or was not sent.
     #[error("APRS operation failed: {detail}")]
     AprsOperation {
-        /// Operation detail.
+        /// What went wrong.
         detail: String,
     },
-    /// IF-DSP owns a saved radio state and blocks conflicting CAT operations.
+    /// IF-DSP runs and has to be ended before this call.
     #[error(
         "IF-DSP mode is active; stop IF-DSP before using APRS, screen, settings, or front-panel control"
     )]
     IfDspModeActive,
-    /// An IF-DSP operation requires a prepared radio session.
+    /// The call needs IF-DSP, which is not set up.
     #[error("IF-DSP radio mode is not active")]
     IfDspModeInactive,
-    /// The radio rejected Band-B control in its current mode, and exact
-    /// readbacks proved that no saved IF-DSP value remains dirty.
+    /// The radio refuses IF output in its present mode. All its settings are as
+    /// before.
     #[error("IF-DSP is unavailable in the current radio mode: {detail}")]
     IfDspCurrentModeUnavailable {
-        /// Diagnostic command detail for logs; clients should present an
-        /// actionable mode-change instruction instead of raw CAT mnemonics.
+        /// The answer of the radio, for a log. Tell a user to change the radio's mode.
         detail: String,
     },
-    /// IF-DSP radio setup, verification, or retuning failed.
+    /// IF-DSP could not be set up or tuned. The radio has its own settings again.
     #[error("IF-DSP radio operation failed: {detail}")]
     IfDspOperation {
-        /// Exact failed step and radio detail.
+        /// Which step went wrong.
         detail: String,
     },
-    /// Best-effort IF-DSP restoration did not reproduce every saved value.
-    #[error("IF-DSP radio restoration was incomplete: {detail}")]
+    /// Settings of the radio could not be put back. Call
+    /// [`AutomationController::restore_if_dsp`] again.
+    #[error("the radio does not have all its settings again after IF-DSP: {detail}")]
     IfDspRestoration {
-        /// Saved fields that failed write or readback verification.
+        /// Which settings are still changed.
         detail: String,
     },
 }
 
-/// Rust-owned qualified automation controller.
+/// A session with one radio, from [`Self::connect`] to [`Self::close`].
 ///
-/// All commands are serialized by one actor that owns `Radio` and its
-/// borrowing `AutomationSession`. Swift cannot bypass qualification, reuse a
-/// screen lease, or interleave MCP writes with guarded input.
+/// One task has the connection and does one call after the other. APRS, IF-DSP
+/// and the dashboard each take the radio for themselves: until one of them has
+/// ended, the calls for the screen, settings, memories and tuning return an
+/// error that names it.
+///
+/// Settings, memories, tuning, the dashboard and APRS suspend the automation.
+/// Such a call checks the firmware again before it returns, and pictures from
+/// before it cannot be used any more. If that check fails, the call returns
+/// [`AutomationError::AutomationRestoration`] and the session has ended:
+/// connect again.
+///
+/// A call runs to its end once it has begun. Cancelling the Swift task that
+/// waits for it does not stop it. Dropping the object ends the session too, but
+/// only [`Self::close`] waits for the end and reports errors.
 #[derive(uniffi::Object)]
 pub struct AutomationController {
     files: ChangeFiles,
@@ -655,33 +685,39 @@ impl Drop for AutomationController {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl AutomationController {
-    /// Return the exact ABI proved at connection time.
+    /// Return what the firmware and the radio reported when the session began.
     #[must_use]
     pub fn abi(self: Arc<Self>) -> AutomationAbiRecord {
         self.abi.clone()
     }
 
-    /// Return current APRS status, incremental activity rows, and heard stations.
+    /// Return the state of APRS, the stations heard and the activities behind
+    /// `after_sequence`.
     ///
-    /// Pass the last observed sequence to receive only newer rows. A `None`
-    /// sequence returns the complete retained journal. This is synchronous
-    /// because the journal is updated by the controller actor independently of
-    /// Swift polling.
+    /// Pass the `latest_sequence` of the last call to get new activities only, or
+    /// `None` for all that are kept. Does not wait for the radio.
     #[must_use]
     pub fn aprs_snapshot(self: Arc<Self>, after_sequence: Option<u64>) -> AprsOperationalSnapshot {
         lock_aprs_store(&self.aprs).snapshot(after_sequence)
     }
 
-    /// Leave qualified automation CAT control and begin continuously draining KISS packets.
+    /// Put the radio into KISS mode and begin to receive packets.
     ///
-    /// Screen capture, guarded taps, and persistent setting operations are
-    /// unavailable until [`Self::stop_aprs`] completes. Starting is RX-only
-    /// when `station_callsign` is blank.
+    /// Nothing is transmitted. With an empty callsign the session can only receive.
+    /// Pictures and settings read before cannot be used any more.
+    /// [`Self::stop_aprs`] ends APRS.
     ///
     /// # Errors
     ///
-    /// Returns a configuration, radio mode, or transport error. This method
-    /// does not transmit an RF data packet.
+    /// - [`AutomationError::InvalidAprsConfiguration`] for a wrong field, before
+    ///   anything is sent.
+    /// - [`AutomationError::AprsStartAuthority`] if `authority` does not fit the
+    ///   radio.
+    /// - [`AutomationError::AprsCurrentModeUnavailable`] if the radio refuses KISS
+    ///   and no band in DV or DR mode is the reason, as in DV Gateway mode.
+    ///   [`Self::recover_aprs_current_mode`] turns that mode off.
+    /// - [`AutomationError::AprsOperation`] if a band is in DV or DR mode, if Menu
+    ///   983 names the other interface, or if the change to KISS failed.
     pub async fn start_aprs(
         self: Arc<Self>,
         config: AprsSessionConfig,
@@ -702,14 +738,12 @@ impl AutomationController {
         response.await.map_err(response_lost)?
     }
 
-    /// Send KISS Return and restore qualified automation CAT control.
-    ///
-    /// This future resolves successfully only after automation has been requalified;
-    /// callers never need to reconnect merely to leave APRS mode.
+    /// End KISS mode. The other calls can be used again when this one has returned.
     ///
     /// # Errors
     ///
-    /// Returns an APRS-mode or automation-restoration error.
+    /// Returns [`AutomationError::AprsModeInactive`] if APRS does not run. Any
+    /// other error ends the session.
     pub async fn stop_aprs(self: Arc<Self>) -> Result<AprsSessionStatus, AutomationError> {
         let (reply, response) = oneshot::channel();
         self.commands
@@ -719,16 +753,19 @@ impl AutomationController {
         response.await.map_err(response_lost)?
     }
 
-    /// Send one unacknowledged APRS message packet and journal its exact bytes.
+    /// Transmit an APRS message once. Ask the user before this call.
     ///
-    /// This is a one-shot packet operation: it does not retry or correlate an
-    /// APRS acknowledgement. The UI must describe that distinction and obtain
-    /// deliberate RF-transmit confirmation.
+    /// `text` has at most 67 characters. With a `message_id` of one to five letters
+    /// or digits the addressee is asked to acknowledge; the acknowledgement appears
+    /// as a received activity. Nothing is sent again. Returns the activity with the
+    /// bytes that were sent.
     ///
     /// # Errors
     ///
-    /// Returns an error when KISS is inactive, source identity is absent, the
-    /// message is invalid, or the transport write fails.
+    /// Returns [`AutomationError::AprsModeInactive`] if APRS does not run, and
+    /// [`AutomationError::AprsOperation`] if the session has no callsign, an
+    /// argument is wrong or the write failed. After a failed write the packet can
+    /// still have been sent.
     pub async fn send_aprs_message(
         self: Arc<Self>,
         addressee: String,
@@ -748,15 +785,16 @@ impl AutomationController {
         response.await.map_err(response_lost)?
     }
 
-    /// Send one APRS position packet and journal its exact bytes.
+    /// Transmit a position once. Ask the user before this call: the position
+    /// becomes public.
     ///
-    /// The UI must obtain deliberate RF-transmit confirmation. No periodic or
-    /// `SmartBeaconing` timer is enabled by this operation.
+    /// `latitude` and `longitude` are decimal degrees, north and east positive.
+    /// `comment` has at most 43 characters. Returns the activity with the bytes
+    /// that were sent.
     ///
     /// # Errors
     ///
-    /// Returns an error when KISS is inactive, source identity is absent, the
-    /// coordinates are invalid, or the transport write fails.
+    /// As [`Self::send_aprs_message`].
     pub async fn send_aprs_position(
         self: Arc<Self>,
         latitude: f64,
@@ -776,19 +814,21 @@ impl AutomationController {
         response.await.map_err(response_lost)?
     }
 
-    /// Save every affected radio value, configure Band B for USB IF output,
-    /// and verify all readbacks inside the existing attested automation
-    /// session.
+    /// Let Band B send its intermediate frequency (IF) over USB audio.
     ///
-    /// Audio capture must not start until this future succeeds. APRS and all
-    /// screen/settings/front-panel operations are rejected while the returned
-    /// session remains active.
+    /// Keeps the settings that it changes, then selects single band and Band B, USB
+    /// mode, an open squelch, steps of 5 kHz and the IF output, and reads each
+    /// back. Band B must be in VFO mode. Record the audio only after this call has
+    /// returned. Pictures and settings read before cannot be used any more.
+    /// [`Self::restore_if_dsp`] puts the radio's settings back.
     ///
     /// # Errors
     ///
-    /// Returns an IF setup/restoration error, or an explicit APRS/IF ownership
-    /// conflict. A partial setup is restored immediately before an error is
-    /// returned.
+    /// - [`AutomationError::IfDspCurrentModeUnavailable`] if the radio refuses the
+    ///   IF output in its present mode.
+    /// - [`AutomationError::IfDspOperation`] if a step failed. As in the case
+    ///   above, the radio has its own settings again.
+    /// - [`AutomationError::IfDspRestoration`] if they could not be put back.
     pub async fn prepare_if_dsp(self: Arc<Self>) -> Result<IfDspRadioStatus, AutomationError> {
         let (reply, response) = oneshot::channel();
         self.commands
@@ -798,31 +838,25 @@ impl AutomationController {
         response.await.map_err(response_lost)?
     }
 
-    /// Synchronously request cancellation of DV Gateway disable
-    /// before its atomic MCP mutation gate.
+    /// Cancel [`Self::disable_dv_gateway`] unless the radio is in programming mode
+    /// already.
     ///
-    /// Once the mutation gate has opened, the bounded write, verification,
-    /// cleanup, and truthful outcome complete before the async operation
-    /// returns.
+    /// The call then finishes and returns its result.
     pub fn cancel_dv_gateway_disable(self: Arc<Self>) {
         self.dv_gateway_disable_cancellation.request();
     }
 
-    /// Inspect Menu 650 on this already-authenticated CAT actor, set it to Off
-    /// only when needed, and terminate actor ownership for an exact reconnect.
+    /// Turn DV Gateway mode (Menu 650) off, and end the session.
     ///
-    /// The supplied identity must equal both the actor's retained connection
-    /// ABI and a fresh CAT `AE` read immediately before the mutation gate.
-    /// Exact model, firmware, and MCP schema are also requalified before that
-    /// gate. The operation always consumes this actor's radio transport; the
-    /// caller reconnects the same selected endpoint after this result.
+    /// Checks model, firmware and serial number, and writes only if the mode is on;
+    /// the radio then restarts. Connect again afterwards, also after an error. The
+    /// session stays open only if `expected_radio_serial_number` is wrong already
+    /// in [`Self::abi`], or if APRS, IF-DSP or the dashboard runs.
     ///
     /// # Errors
     ///
-    /// Returns a typed invalid/mismatched identity or unavailable-controller
-    /// error before the command is accepted. Once accepted, returns the exact
-    /// qualification, cancellation, radio-operation, or uncertain-outcome
-    /// failure after the actor has relinquished the transport.
+    /// Returns a [`DvGatewayCatDisableError`] that says whether the mode was
+    /// changed.
     pub async fn disable_dv_gateway(
         self: Arc<Self>,
         expected_radio_serial_number: String,
@@ -835,7 +869,7 @@ impl AutomationController {
         let retained =
             SerialNumber::try_from(self.abi.radio_serial_number.clone()).map_err(|error| {
                 DvGatewayCatDisableError::ControllerUnavailable {
-                    detail: format!("the retained automation ABI serial is invalid: {error}"),
+                    detail: format!("the serial number of the session is not valid: {error}"),
                 }
             })?;
         if expected != retained {
@@ -854,35 +888,38 @@ impl AutomationController {
             })
             .await
             .map_err(|_| DvGatewayCatDisableError::ControllerUnavailable {
-                detail: "the automation command channel is closed".to_owned(),
+                detail: "the session has ended".to_owned(),
             })?;
         response
             .await
             .map_err(|_| DvGatewayCatDisableError::ControllerUnavailable {
-                detail: "the automation actor ended without returning the Menu 650 outcome"
-                    .to_owned(),
+                detail: "the session ended during the call; look at Menu 650".to_owned(),
             })?
     }
 
-    /// Synchronously cancel APRS current-mode recovery before its atomic MCP
-    /// gate.
+    /// Cancel [`Self::recover_aprs_current_mode`] unless the radio is in
+    /// programming mode already.
+    ///
+    /// The call then finishes and returns its result.
     pub fn cancel_aprs_current_mode_recovery(self: Arc<Self>) {
         self.aprs_current_mode_recovery_cancellation.request();
     }
 
-    /// Re-read the expected radio serial, the live Menu 983 route, and the
-    /// strict Menu 506 TNC band, then set Menu 650 to Off only when needed.
+    /// Turn DV Gateway mode (Menu 650) off so that APRS can start, and end the
+    /// session.
     ///
-    /// Menu 983, Menu 506, and Menu 650 are read in the same MCP transaction.
-    /// A live route mismatch or invalid Menu 506 value performs zero writes.
-    /// Once accepted, this operation consumes the actor's transport so the
-    /// caller can reconnect the same exact endpoint and retry the retained
-    /// APRS configuration once.
+    /// Call it after [`Self::start_aprs`] returned
+    /// [`AutomationError::AprsCurrentModeUnavailable`]. Reads Menu 983 (KISS
+    /// interface), Menu 506 (TNC data band) and Menu 650 in one programming
+    /// session. Writes nothing if Menu 983 names another interface or Menu 506 has
+    /// no valid band. Connect again afterwards and start APRS with
+    /// [`AprsStartAuthority::CurrentModeRecovery`]. The session stays open in the
+    /// same cases as with [`Self::disable_dv_gateway`].
     ///
     /// # Errors
     ///
-    /// Returns typed identity, route, qualification, cancellation, operation,
-    /// and uncertain-outcome failures.
+    /// Returns an [`AprsCurrentModeRecoveryError`] that says whether the mode was
+    /// changed.
     pub async fn recover_aprs_current_mode(
         self: Arc<Self>,
         expected_radio_serial_number: String,
@@ -896,7 +933,7 @@ impl AutomationController {
         let retained =
             SerialNumber::try_from(self.abi.radio_serial_number.clone()).map_err(|error| {
                 AprsCurrentModeRecoveryError::ControllerUnavailable {
-                    detail: format!("the retained automation ABI serial is invalid: {error}"),
+                    detail: format!("the serial number of the session is not valid: {error}"),
                 }
             })?;
         if expected != retained {
@@ -916,26 +953,21 @@ impl AutomationController {
             })
             .await
             .map_err(|_| AprsCurrentModeRecoveryError::ControllerUnavailable {
-                detail: "the automation command channel is closed".to_owned(),
+                detail: "the session has ended".to_owned(),
             })?;
         response
             .await
             .map_err(|_| AprsCurrentModeRecoveryError::ControllerUnavailable {
-                detail: "the automation actor ended without returning the APRS recovery outcome"
-                    .to_owned(),
+                detail: "the session ended during the call; look at Menu 650".to_owned(),
             })?
     }
 
-    /// Return the actor's current IF-DSP reservation without changing the radio.
-    ///
-    /// This lets a caller reconcile ownership after cancellation or a failed
-    /// setup response. `NeedsRestoration` means the saved snapshot is retained
-    /// and conflicting radio operations remain blocked.
+    /// Return whether the radio is set up for IF-DSP. The radio is not asked.
     ///
     /// # Errors
     ///
-    /// Returns [`AutomationError::ControllerClosed`] when the owning actor has
-    /// ended, or [`AutomationError::Internal`] if its response channel closes.
+    /// Returns [`AutomationError::ControllerClosed`] or
+    /// [`AutomationError::Internal`] if the session has ended.
     pub async fn if_dsp_status(self: Arc<Self>) -> Result<IfDspRadioStatus, AutomationError> {
         let (reply, response) = oneshot::channel();
         self.commands
@@ -945,18 +977,20 @@ impl AutomationController {
         response.await.map_err(response_lost)
     }
 
-    /// Retune Band B using the hardware-required AF → tune → IF sequence.
+    /// Tune Band B, which sends its IF, to `frequency_hz`.
     ///
-    /// The original pre-session frequency remains in the saved restoration
-    /// snapshot. Retuning uses bounded UP/DW steps with a frequency readback
-    /// after every step, then independently proves that the IF output was
-    /// re-engaged. Any retune failure ends the IF session; an incomplete
-    /// restore is retained as `NeedsRestoration`.
+    /// The radio steps up or down and each step is read back. Meanwhile the audio
+    /// is not the IF. The new frequency must be a whole number of tuning steps, at
+    /// most 1,000, away from the present one and from the one before IF-DSP. This
+    /// holds for the steps of 5 kHz and for the step size that the radio had
+    /// before.
     ///
     /// # Errors
     ///
-    /// Returns an inactive-session, radio tuning, IF re-engagement, or exact
-    /// automation-restoration error.
+    /// - [`AutomationError::IfDspModeInactive`] if IF-DSP is not set up.
+    /// - [`AutomationError::IfDspOperation`] if a check or a step failed. IF-DSP
+    ///   has ended and the radio has its own settings again.
+    /// - [`AutomationError::IfDspRestoration`] if they could not be put back.
     pub async fn retune_if_dsp(
         self: Arc<Self>,
         frequency_hz: u32,
@@ -972,19 +1006,13 @@ impl AutomationController {
         response.await.map_err(response_lost)?
     }
 
-    /// Stop owning IF mode and attempt to restore every saved radio value.
-    ///
-    /// A failed field remains represented as `NeedsRestoration` so callers can
-    /// retry restoration without mistaking the physical IF output for active.
-    /// The saved tuning step is restored before the original frequency is
-    /// walked back. Success is returned only after every step passes readback;
-    /// the existing attested automation session remains valid without a second
-    /// firmware qualification.
+    /// End IF-DSP, put the radio's settings back and read each of them.
     ///
     /// # Errors
     ///
-    /// Returns an inactive-session, partial-restoration, or automation
-    /// restoration error.
+    /// Returns [`AutomationError::IfDspModeInactive`] if IF-DSP is not set up, and
+    /// [`AutomationError::IfDspRestoration`] if a setting is still changed. The
+    /// call can then be repeated.
     pub async fn restore_if_dsp(self: Arc<Self>) -> Result<IfDspRadioStatus, AutomationError> {
         let (reply, response) = oneshot::channel();
         self.commands
@@ -994,16 +1022,15 @@ impl AutomationController {
         response.await.map_err(response_lost)?
     }
 
-    /// Capture a stable authenticated 240x180 LCD frame.
+    /// Take a picture of the screen.
     ///
-    /// A successful call invalidates any older screen lease, including one
-    /// whose frame bytes remain visible in the app.
+    /// Its number is good for one [`Self::guarded_tap`]. The numbers of earlier
+    /// pictures cannot be used any more, also if this call fails.
     ///
     /// # Errors
     ///
-    /// Returns [`AutomationError::ScreenCapture`] for firmware instability or
-    /// strict-protocol failure, or [`AutomationError::ControllerClosed`] when
-    /// the owning actor ended.
+    /// Returns [`AutomationError::ScreenCapture`] if the radio did not send a whole
+    /// picture. An answer that cannot be understood ends the session.
     pub async fn capture_screen(self: Arc<Self>) -> Result<RemoteScreenFrame, AutomationError> {
         let (reply, response) = oneshot::channel();
         self.commands
@@ -1013,15 +1040,20 @@ impl AutomationController {
         response.await.map_err(response_lost)?
     }
 
-    /// Consume one screen lease for one firmware-guarded key tap.
+    /// Press and release a key if the screen is still that of picture `lease_id`.
     ///
-    /// The returned result always includes a post-tap recapture. That new
-    /// screen has its own one-use lease for a subsequent action.
+    /// The radio compares the screen itself, right before it presses the key. The
+    /// number is used up, and the result has a new picture. After a pressed key,
+    /// read the settings again before you change them.
     ///
     /// # Errors
     ///
-    /// Stale or reused leases are rejected before I/O. Transport or protocol
-    /// errors poison the exact automation session and close the controller.
+    /// - [`AutomationError::ScreenLeaseUnavailable`] if there is no picture, and
+    ///   [`AutomationError::ScreenLeaseStale`] if there is a newer one, which stays
+    ///   usable. No key was pressed.
+    /// - [`AutomationError::GuardedInput`] if the exchange failed. The session has
+    ///   ended.
+    /// - [`AutomationError::PostTapCapture`] if only the new picture failed.
     pub async fn guarded_tap(
         self: Arc<Self>,
         lease_id: ScreenLeaseId,
@@ -1039,24 +1071,18 @@ impl AutomationController {
         response.await.map_err(response_lost)?
     }
 
-    /// Run an exclusive CAT dashboard until [`DashboardSession::stop`].
+    /// Follow the state of both bands until [`DashboardSession::stop`].
     ///
-    /// Create a fresh session and retain it to read [`DashboardSession::snapshot`].
-    /// The actor saves auto information, enabling it only when needed. It
-    /// refreshes both bands and radio status at startup and every 15 seconds.
-    /// Signal strength follows pushed squelch transitions. No BY or SM timer
-    /// runs. Screen leases expire. Competing operations are refused.
-    ///
-    /// Stopping, cancellation and shutdown let the actor finish any active
-    /// command and restore temporary auto information. Await completion before
-    /// reusing the controller. Shutdown skips automation requalification.
+    /// Make a new session for each call and read [`DashboardSession::snapshot`]
+    /// while it runs. The call turns the radio's auto information (CAT `AI`) on if
+    /// it is off, and puts it back at the end. [`Self::close`] ends the dashboard
+    /// too.
     ///
     /// # Errors
     ///
-    /// Active APRS or IF capture refuses startup. Returns
-    /// [`AutomationError::Dashboard`] on a reused session or observation
-    /// failure. An unverified restoration closes the connection and reports
-    /// [`AutomationError::AutomationRestoration`].
+    /// Returns [`AutomationError::Dashboard`] if `session` was used before or an
+    /// exchange failed, and [`AutomationError::AutomationRestoration`] if auto
+    /// information could not be put back.
     pub async fn monitor_dashboard(
         self: Arc<Self>,
         session: Arc<DashboardSession>,
@@ -1070,24 +1096,31 @@ impl AutomationController {
         response.await.map_err(response_lost)?
     }
 
-    /// Inspect the authenticated radio's local recovery files without radio I/O.
+    /// Return the changes of memories and of the frequency that still have a
+    /// recovery file.
+    ///
+    /// The file of a change stays until [`Self::resolve_change`] or an undo removes
+    /// it, also after a change that went well and in later sessions. The radio is
+    /// not asked.
     ///
     /// # Errors
     ///
-    /// Returns a journal error if a file cannot be read and validated.
+    /// Returns [`AutomationError::Journal`] if a file cannot be read.
     pub fn pending_changes(&self) -> Result<Vec<Arc<PendingChange>>, AutomationError> {
         self.files.pending()
     }
 
-    /// Resolve a reviewed journal. Keeping removes only the file. Restoration
-    /// checks the radio and current state and can restart the radio. Await
-    /// completion before issuing further operations.
+    /// Accept a change, which deletes its recovery file, or reverse it.
+    ///
+    /// [`ChangeDecision::Restore`] compares the radio with the file, writes the
+    /// former state and reads it back. The radio can restart. Read the settings
+    /// again afterwards.
     ///
     /// # Errors
     ///
-    /// Returns a journal error for a changed file, wrong radio, unsupported
-    /// current state or failed recovery. APRS, IF and monitoring block this
-    /// command. Loss of automation closes the controller.
+    /// Returns [`AutomationError::Journal`] if the file is not the reviewed one any
+    /// more, the radio is another one or is in neither state of the change, or an
+    /// exchange failed. The file then stays.
     pub async fn resolve_change(
         self: Arc<Self>,
         change: Arc<PendingChange>,
@@ -1106,24 +1139,23 @@ impl AutomationController {
         response.await.map_err(response_lost)?
     }
 
-    /// Read all regular memories or apply the exact reviewed preview.
+    /// Read all memories, or write a change of them.
     ///
-    /// Pass `None` for a sparse read. A preview binds the target serial and
-    /// the complete pages to compare before any write. Successful writes
-    /// return a book with a reverse preview for explicit rollback. Both
-    /// directions read back each changed page. The returned book retains
-    /// the original snapshot outside the reviewed slots.
+    /// `None` reads. A preview is written if the memories in the radio are still
+    /// those that were read. Each page is read back. The returned book can undo the
+    /// change with [`MemoryBook::rollback_preview`]. The radio can restart, and the
+    /// settings have to be read again.
     ///
-    /// Wait for completion. Once queued, cancellation may leave changes on
-    /// the radio. A programming exit can restart the radio. Settings snapshots
-    /// and screen leases expire. No retry or rollback runs automatically.
+    /// The change has a recovery file from before the first write.
+    /// [`Self::resolve_change`] or the undo removes it; until then the next change
+    /// is refused.
     ///
     /// # Errors
     ///
-    /// Refuses operations while IF capture or APRS owns the session. Returns
-    /// [`AutomationError::ChannelOperation`] for a changed serial, transfer
-    /// failure or stale page, and [`AutomationError::AutomationRestoration`]
-    /// if CAT cannot resume.
+    /// Returns [`AutomationError::ChannelOperation`] if the preview belongs to
+    /// another radio, the memories in the radio are others or the transfer failed,
+    /// and [`AutomationError::Journal`] if a recovery file exists or cannot be
+    /// written.
     pub async fn program_memories(
         self: Arc<Self>,
         preview: Option<Arc<MemoryPreview>>,
@@ -1137,24 +1169,18 @@ impl AutomationController {
         response.await.map_err(response_lost)?
     }
 
-    /// Inspect, change or restore the selected VFO and report CAT counters.
+    /// Read, change or restore the frequency of the selected band.
     ///
-    /// Direct changes journal the selected VFO before a write. The separate
-    /// Band B 223 MHz request permits USB programming. Restoration checks the
-    /// last changed record and radio identity with [`Radio::restore_direct_tune`].
-    /// Requalification invalidates prior screen leases. A change or restore
-    /// also retires the settings snapshot. The controller never changes bands
-    /// or packet mode to satisfy a request. Pending journals survive closing.
-    ///
-    /// Cancellation after queueing may leave a change in effect. The actor
-    /// completes accepted commands and requalifies automation before replying.
+    /// A change has a recovery file from before the first write.
+    /// [`Self::resolve_change`] or a restoring action removes it; until then the
+    /// next change is refused. The call does not select a band. After a change,
+    /// read the settings again.
     ///
     /// # Errors
     ///
-    /// Returns [`AutomationError::VfoOperation`] for invalid MHz, a missing or
-    /// stale restore point, an incompatible profile or radio failure. Active
-    /// IF capture and KISS refuse the command. Requalification errors close
-    /// the controller and report [`AutomationError::AutomationRestoration`].
+    /// Returns [`AutomationError::VfoOperation`] if the frequency is wrong, the
+    /// radio is not in the state that the action needs, there is nothing to
+    /// restore, a recovery file exists or an exchange failed.
     pub async fn vfo(self: Arc<Self>, action: VfoAction) -> Result<VfoReport, AutomationError> {
         let request = VfoRequest::try_from(action)?;
         let (reply, response) = oneshot::channel();
@@ -1165,17 +1191,16 @@ impl AutomationController {
         response.await.map_err(response_lost)?
     }
 
-    /// Resolve authoritative live setting values in one sparse MCP session.
+    /// Read settings in one programming session.
     ///
-    /// `None` reads all non-blob settings. `Some(ids)` reads only those
-    /// fields, including a blob when explicitly requested. The returned
-    /// snapshot token and typed values must be copied into any later
-    /// [`SettingChange`].
+    /// `None` reads all except the start-up picture. The display shows `PROG MCP`
+    /// meanwhile, and the radio restarts its USB interface afterwards. The new set
+    /// replaces the last one.
     ///
     /// # Errors
     ///
-    /// Returns an error for unknown identifiers, a non-V1.03 target, MCP I/O,
-    /// decoding failure, or failed automation restoration.
+    /// Returns [`AutomationError::SettingsRead`] if an identifier is unknown or
+    /// given twice, or if the exchange failed.
     pub async fn read_setting_values(
         self: Arc<Self>,
         setting_ids: Option<Vec<String>>,
@@ -1188,24 +1213,25 @@ impl AutomationController {
         response.await.map_err(response_lost)?
     }
 
-    /// Apply one setting batch against its retained snapshot and expected values.
+    /// Write settings, and read them back twice.
     ///
-    /// Rust reruns complete schema validation, verifies every typed expected
-    /// value against its retained snapshot, then enters one MCP session. The
-    /// radio layer reads all affected live pages and compares every byte with
-    /// the reviewed pages before starting any write. A mismatch returns
-    /// [`AutomationError::SettingsSnapshotStale`] with zero writes. Matching
-    /// pages are changed and immediately read-back verified. After CAT is
-    /// restored, the complete retained snapshot is fetched again in a second
-    /// MCP session. The report is returned only when those post-exit live
-    /// values match every accepted change.
+    /// 1. The changes are checked as
+    ///    [`validate_setting_changes`](crate::validate_setting_changes) does it,
+    ///    and must name the last set that was read and the values in it.
+    /// 2. In one programming session, all pages that will change are read and
+    ///    compared with that set. Any difference ends the call before the first
+    ///    write. The pages are then written, and each is read back.
+    /// 3. A second programming session reads all settings of the set again. They
+    ///    are the next set.
     ///
     /// # Errors
     ///
-    /// Returns a typed preflight, precondition, stale snapshot, MCP apply, or
-    /// automation-restoration error. Multi-page radio writes are not physically
-    /// atomic; an I/O failure can occur after an earlier page was verified,
-    /// and [`AutomationError::SettingsApply`] reports that condition.
+    /// - Nothing was written: [`AutomationError::InvalidSettingsPlan`],
+    ///   [`AutomationError::SettingsSnapshotUnavailable`],
+    ///   [`AutomationError::SettingPreconditionFailed`] and
+    ///   [`AutomationError::SettingsSnapshotStale`].
+    /// - [`AutomationError::SettingsApply`] names the phase and the pages that can
+    ///   have been written. A change of several pages can stop between two of them.
     pub async fn apply_setting_changes(
         self: Arc<Self>,
         changes: Vec<SettingChange>,
@@ -1218,12 +1244,13 @@ impl AutomationController {
         response.await.map_err(response_lost)?
     }
 
-    /// Close the USB connection and stop the controller actor.
+    /// End the session: finish the calls before this one, leave KISS, put the
+    /// settings that IF-DSP changed back and close the connection.
     ///
     /// # Errors
     ///
-    /// Returns [`AutomationError::Shutdown`] if the foreign transport cannot
-    /// close, or [`AutomationError::ControllerClosed`] if it already ended.
+    /// Returns [`AutomationError::Shutdown`] if one of these steps failed, and
+    /// [`AutomationError::ControllerClosed`] if the session had ended before.
     pub async fn close(self: Arc<Self>) -> Result<(), AutomationError> {
         let (reply, response) = oneshot::channel();
         self.commands
@@ -1236,20 +1263,21 @@ impl AutomationController {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl AutomationController {
-    /// Connect through Swift's USB byte stream and prove the automation extension.
+    /// Connect to a radio and check that its firmware is `1.03.AZM`.
     ///
-    /// Qualification attests a valid CAT serial response, the exact TH-D75 model,
-    /// CAT firmware identity `1.03.AZM`, patched hooks, complete V1.03.AZM runtime,
-    /// ABI, aperture bounds, and stable metadata. It then runs the missing-snapshot
-    /// refusal canary before returning the controller.
-    /// Pass an absolute private application support directory for the
-    /// serial-specific memory and tuning journals.
+    /// Reads the serial number, compares model, firmware and the code of the
+    /// automation in the radio's memory, and checks that the radio refuses a key
+    /// without a picture.
+    ///
+    /// `recovery_directory` is the absolute path of a directory for this app only,
+    /// such as one in its application support directory. The recovery files for
+    /// memories and the frequency are kept there, by serial number.
     ///
     /// # Errors
     ///
-    /// Returns [`AutomationError::AutomationQualification`] or
-    /// [`AutomationError::UsbTransport`] without a controller if any proof or I/O
-    /// step fails.
+    /// Returns [`AutomationError::AutomationQualification`] if the radio does not
+    /// answer or a check fails, and [`AutomationError::Journal`] if the path is not
+    /// absolute.
     #[uniffi::constructor]
     pub async fn connect(
         transport: Arc<dyn ByteTransport>,
@@ -1258,7 +1286,7 @@ impl AutomationController {
         let directory = std::path::PathBuf::from(recovery_directory);
         if !directory.is_absolute() {
             return Err(changes::failure(
-                "Use a private application support directory.",
+                "The directory for recovery files needs an absolute path.",
             ));
         }
         let (commands, receiver) = mpsc::channel(8);
@@ -1490,7 +1518,7 @@ impl DeferredReply {
                 let mut store = lock_aprs_store(aprs);
                 store.mark_inactive();
                 store.push_session_note(
-                    "The APRS start caller went away; KISS was stopped and CAT control was restored automatically.",
+                    "The call that started APRS was cancelled. The radio takes commands again.",
                 );
             }
         }
@@ -1531,7 +1559,7 @@ impl DeferredReply {
             Self::Vfo { reply, result } => {
                 let detail = match result {
                     Ok(_) => detail,
-                    Err(error) => format!("{error}. Automation could not resume. {detail}"),
+                    Err(error) => format!("{error}. The session could not go on. {detail}"),
                 };
                 drop(reply.send(Err(AutomationError::AutomationRestoration {
                     operation: "VFO request".to_owned(),
@@ -1552,7 +1580,7 @@ impl DeferredReply {
             }
             Self::StopAprs { reply } => {
                 lock_aprs_store(aprs).mark_failed(format!(
-                    "KISS ended, but automation restoration failed: {detail}"
+                    "the radio could not be checked after KISS: {detail}"
                 ));
                 drop(reply.send(Err(AutomationError::AutomationRestoration {
                     operation: "APRS stop".to_owned(),
@@ -1563,18 +1591,16 @@ impl DeferredReply {
                 reply,
                 detail: start_detail,
             } => {
-                let combined = format!(
-                    "{start_detail}; automation cleanup qualification also failed: {detail}"
-                );
+                let combined = format!("{start_detail}; the check of the radio failed: {detail}");
                 lock_aprs_store(aprs).mark_failed(combined.clone());
                 drop(reply.send(Err(AutomationError::AutomationRestoration {
-                    operation: "APRS start cleanup".to_owned(),
+                    operation: "APRS start".to_owned(),
                     detail: combined,
                 })));
             }
             Self::AbandonedAprsStart => {
                 lock_aprs_store(aprs).mark_failed(format!(
-                    "the APRS start caller went away and automation restoration failed: {detail}"
+                    "the call that started APRS was cancelled, and the radio could not be checked after KISS: {detail}"
                 ));
             }
         }
@@ -1648,13 +1674,13 @@ async fn retune_if_dsp_in_session(
                 *active_session = None;
                 Err(AutomationError::IfDspOperation {
                     detail: format!(
-                        "retune failed ({retune_detail}); the original radio state was restored and the IF-DSP session was stopped"
+                        "{retune_detail}; IF-DSP has ended, and the radio has all its settings again"
                     ),
                 })
             } else {
                 active.output_verified = false;
                 Err(AutomationError::IfDspRestoration {
-                    detail: format!("retune failed ({retune_detail}); {}", report.summary()),
+                    detail: format!("{retune_detail}; {}", report.summary()),
                 })
             }
         }
@@ -1689,6 +1715,9 @@ struct SettingsSnapshot {
 
 const APRS_KISS_INTERFACE_SETTING_ID: &str = "radio.KissModeInterface";
 const APRS_TNC_DATA_BAND_SETTING_ID: &str = "aprs.TncDataBand";
+
+/// What the user reads if the radio answers `TN` with `N`.
+const KISS_REFUSED_DETAIL: &str = "the radio refuses KISS in its present mode";
 
 fn invalid_aprs_start_authority(detail: impl Into<String>) -> AutomationError {
     AutomationError::AprsStartAuthority {
@@ -1726,7 +1755,7 @@ fn checked_aprs_start_authority(
             let expected_serial =
                 SerialNumber::try_from(expected_radio_serial_number).map_err(|error| {
                     invalid_aprs_start_authority(format!(
-                        "expected CAT serial identity is invalid: {error}"
+                        "the given serial number is not valid: {error}"
                     ))
                 })?;
             Ok(CheckedAprsStartAuthority::CurrentModeRecovery {
@@ -1745,14 +1774,12 @@ fn snapshot_unsigned_value(
         .iter()
         .find(|record| record.setting_id == setting_id)
         .ok_or_else(|| {
-            invalid_aprs_start_authority(format!(
-                "settings snapshot omitted required field {setting_id}"
-            ))
+            invalid_aprs_start_authority(format!("setting {setting_id} was not read"))
         })?;
     match &value.value {
         SettingValue::Unsigned { value } => Ok(*value),
         other => Err(invalid_aprs_start_authority(format!(
-            "settings snapshot decoded {setting_id} as {other:?}, not an unsigned choice"
+            "setting {setting_id} was read as {other:?} and not as a number"
         ))),
     }
 }
@@ -1773,7 +1800,7 @@ fn resolve_settings_snapshot_aprs_authority(
     ] {
         if !snapshot.field_ids.iter().any(|field| field == required) {
             return Err(invalid_aprs_start_authority(format!(
-                "settings snapshot {snapshot_id} did not review {required}"
+                "setting {required} is not among the values {snapshot_id}"
             )));
         }
     }
@@ -1785,18 +1812,18 @@ fn resolve_settings_snapshot_aprs_authority(
     let route = snapshot_unsigned_value(&values, APRS_KISS_INTERFACE_SETTING_ID)?;
     if route != u64::from(expected_kiss_interface.as_raw()) {
         return Err(invalid_aprs_start_authority(format!(
-            "reviewed Menu 983 route was {route}, not selected endpoint route {expected_kiss_interface:?}"
+            "Menu 983 was read as {route}, which is not {expected_kiss_interface:?}"
         )));
     }
     let raw_band = snapshot_unsigned_value(&values, APRS_TNC_DATA_BAND_SETTING_ID)?;
     let raw_band = u8::try_from(raw_band).map_err(|_| {
         invalid_aprs_start_authority(format!(
-            "reviewed Menu 506 value {raw_band} does not fit its wire byte"
+            "Menu 506 was read as {raw_band}, which is not a band"
         ))
     })?;
     RadioTncDataBand::try_from(raw_band).map_err(|error| {
         invalid_aprs_start_authority(format!(
-            "reviewed Menu 506 value is not a selectable TNC band: {error}"
+            "Menu 506 was read as a value that is not a band: {error}"
         ))
     })
 }
@@ -1809,18 +1836,18 @@ fn validate_current_mode_recovery_authority(
 ) -> Result<RadioTncDataBand, AutomationError> {
     if actual_serial != expected_serial {
         return Err(invalid_aprs_start_authority(format!(
-            "post-reboot CAT serial {actual_serial} does not match recovered radio {expected_serial}"
+            "the radio has serial number {actual_serial}, not {expected_serial}"
         )));
     }
     if actual_tnc_state.mode != TncMode::Off {
         return Err(invalid_aprs_start_authority(format!(
-            "post-reboot TN mode is {}, not Off",
+            "the mode of the TNC is {}, not Off",
             actual_tnc_state.mode
         )));
     }
     if actual_tnc_state.data_band != expected_data_band {
         return Err(invalid_aprs_start_authority(format!(
-            "post-reboot TN data band {} does not match recovered Menu 506 band {expected_data_band}",
+            "the data band of the TNC is {}, not {expected_data_band}",
             actual_tnc_state.data_band
         )));
     }
@@ -1848,7 +1875,7 @@ async fn resolve_aprs_start_authority<T: RadioTransport>(
             let (actual_serial, actual_tnc_state) =
                 session.aprs_recovery_state().await.map_err(|error| {
                     invalid_aprs_start_authority(format!(
-                        "post-reboot CAT identity/TNC-state proof failed: {error}"
+                        "could not read the serial number and the state of the TNC: {error}"
                     ))
                 })?;
             validate_current_mode_recovery_authority(
@@ -1869,7 +1896,7 @@ struct PendingScreen {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "the single owner actor keeps CAT, KISS, and IF session transitions visibly exhaustive"
+    reason = "one task owns the radio and changes between CAT, KISS and the IF session"
 )]
 async fn run_controller(
     transport: SwiftByteTransport,
@@ -1879,8 +1906,8 @@ async fn run_controller(
     directory: std::path::PathBuf,
 ) {
     let mut radio = Radio::new(transport);
-    let serial = match verify_radio_serial_identity(&mut radio).await {
-        Ok(serial) => serial,
+    let (serial, firmware) = match read_identity(&mut radio).await {
+        Ok(identity) => identity,
         Err(detail) => {
             drop(ready.send(Err(AutomationError::AutomationQualification { detail })));
             drop(radio.disconnect().await);
@@ -1919,7 +1946,7 @@ async fn run_controller(
                     let report = restore_if_dsp_radio(&mut radio, active.saved).await;
                     if !report.is_exact() {
                         failure_detail = format!(
-                            "{failure_detail}; emergency IF-DSP restoration also failed: {}",
+                            "{failure_detail}; IF-DSP could not be ended either: {}",
                             report.summary()
                         );
                     }
@@ -1938,10 +1965,8 @@ async fn run_controller(
         };
 
         if let Some(reply) = initial_ready.take() {
-            drop(reply.send(Ok(AutomationAbiRecord::qualified(
-                session.abi(),
-                serial.to_string(),
-            ))));
+            let abi = AutomationAbiRecord::new(session.abi(), &serial, &firmware);
+            drop(reply.send(Ok(abi)));
         }
         if let Some(reply) = deferred_reply.take() {
             reply.complete(&aprs);
@@ -2062,11 +2087,11 @@ async fn run_controller(
                 reply,
             } => {
                 settings_snapshot = None;
-                let journal_result = lock_aprs_store(&aprs).begin_start(config);
-                let mut kiss = match radio.into_kiss_session() {
+                let started = lock_aprs_store(&aprs).begin_start(config);
+                let kiss = match radio.into_kiss_session() {
                     Ok(kiss) => kiss,
-                    Err(failure) => {
-                        let (returned_radio, error) = *failure;
+                    Err(failed) => {
+                        let (returned_radio, error) = failed.into_parts();
                         radio = returned_radio;
                         restore_cat_after_kiss_return = true;
                         let detail = format!("could not enter KISS mode: {error}");
@@ -2075,111 +2100,13 @@ async fn run_controller(
                     }
                 };
 
-                let configuration_result = match journal_result {
-                    Ok(()) => apply_aprs_kiss_config(&mut kiss, &checked)
-                        .await
-                        .map_err(|error| error.to_string()),
-                    Err(error) => Err(error.to_string()),
+                let ended = run_aprs(kiss, started, &checked, reply, &mut receiver, &aprs).await;
+                let Some((returned_radio, pending)) = ended else {
+                    return;
                 };
-                if let Err(error) = configuration_result {
-                    let detail = format!("could not apply KISS parameters: {error}");
-                    match kiss.exit().await {
-                        Ok(returned_radio) => {
-                            // The deferred-restore flag below owns the
-                            // CAT re-proof on the next loop turn.
-                            radio = returned_radio.into_radio_unproven();
-                            restore_cat_after_kiss_return = true;
-                            deferred_reply = Some(DeferredReply::FailedAprsStart { reply, detail });
-                            continue;
-                        }
-                        Err(failure) => {
-                            let (_kiss, exit_error) = *failure;
-                            let combined =
-                                format!("{detail}; KISS Return also failed: {exit_error}");
-                            lock_aprs_store(&aprs).mark_failed(combined.clone());
-                            drop(
-                                reply
-                                    .send(Err(AutomationError::AprsOperation { detail: combined })),
-                            );
-                            return;
-                        }
-                    }
-                }
-
-                let status = {
-                    let mut store = lock_aprs_store(&aprs);
-                    store.push_session_note("KISS runtime parameters were applied without transmitting an RF data packet.");
-                    store.mark_active();
-                    store.status()
-                };
-                if reply.send(Ok(status)).is_err() {
-                    lock_aprs_store(&aprs).mark_restoring();
-                    match kiss.exit().await {
-                        Ok(returned_radio) => {
-                            radio = returned_radio.into_radio_unproven();
-                            restore_cat_after_kiss_return = true;
-                            deferred_reply = Some(DeferredReply::AbandonedAprsStart);
-                            continue;
-                        }
-                        Err(failure) => {
-                            let (_kiss, error) = *failure;
-                            lock_aprs_store(&aprs).mark_failed(format!(
-                                "the APRS start caller went away and KISS Return failed: {error}"
-                            ));
-                            return;
-                        }
-                    }
-                }
-
-                match aprs_loop(&mut kiss, &mut receiver, &aprs).await {
-                    AprsBreak::Stop { reply } => {
-                        lock_aprs_store(&aprs).mark_restoring();
-                        match kiss.exit().await {
-                            Ok(returned_radio) => {
-                                // Deferred restore re-proves CAT next turn.
-                                radio = returned_radio.into_radio_unproven();
-                                restore_cat_after_kiss_return = true;
-                                deferred_reply = Some(DeferredReply::StopAprs { reply });
-                            }
-                            Err(failure) => {
-                                let (_kiss, error) = *failure;
-                                let detail = format!("KISS Return failed: {error}");
-                                lock_aprs_store(&aprs).mark_failed(detail.clone());
-                                drop(reply.send(Err(AutomationError::AprsOperation { detail })));
-                                return;
-                            }
-                        }
-                    }
-                    AprsBreak::Shutdown { reply } => {
-                        lock_aprs_store(&aprs).mark_restoring();
-                        let result = match kiss.exit().await {
-                            Ok(returned_radio) => {
-                                // Shutting down: disconnect, no re-proof.
-                                returned_radio
-                                    .into_radio_unproven()
-                                    .disconnect()
-                                    .await
-                                    .map_err(|error| AutomationError::Shutdown {
-                                        detail: error.to_string(),
-                                    })
-                            }
-                            Err(failure) => {
-                                let (_kiss, error) = *failure;
-                                Err(AutomationError::Shutdown {
-                                    detail: format!("KISS Return failed during shutdown: {error}"),
-                                })
-                            }
-                        };
-                        if let Some(reply) = reply {
-                            drop(reply.send(result));
-                        }
-                        return;
-                    }
-                    AprsBreak::Fatal | AprsBreak::SenderClosed => {
-                        drop(kiss.exit().await);
-                        return;
-                    }
-                }
+                // The next turn of the loop checks the firmware.
+                radio = returned_radio;
+                deferred_reply = Some(pending);
             }
             ActorBreak::FailedAprsTransition {
                 config,
@@ -2241,12 +2168,12 @@ async fn run_controller(
                 let result = match (restoration_failure, disconnect_result) {
                     (None, result) => result,
                     (Some(detail), Ok(())) => Err(AutomationError::Shutdown {
-                        detail: format!("IF-DSP restoration was incomplete: {detail}"),
+                        detail: format!("IF-DSP could not be ended: {detail}"),
                     }),
                     (Some(restore), Err(AutomationError::Shutdown { detail })) => {
                         Err(AutomationError::Shutdown {
                             detail: format!(
-                                "IF-DSP restoration was incomplete ({restore}); disconnect also failed: {detail}"
+                                "IF-DSP could not be ended ({restore}); closing the connection failed too: {detail}"
                             ),
                         })
                     }
@@ -2283,14 +2210,20 @@ async fn qualify_automation(
     Ok(session)
 }
 
-async fn verify_radio_serial_identity(
-    radio: &mut Radio<SwiftByteTransport>,
-) -> Result<SerialNumber, String> {
-    radio
+/// Ask the radio for its serial number and its firmware version.
+async fn read_identity<T: RadioTransport>(
+    radio: &mut Radio<T>,
+) -> Result<(SerialNumber, FirmwareIdentity), String> {
+    let (serial, _model_code) = radio
         .get_serial_information()
         .await
-        .map(|information| information.into_parts().0)
-        .map_err(|error| format!("CAT serial identity failed: {error}"))
+        .map_err(|error| format!("could not read the serial number: {error}"))?
+        .into_parts();
+    let firmware = radio
+        .get_firmware_version()
+        .await
+        .map_err(|error| format!("could not read the firmware version: {error}"))?;
+    Ok((serial, firmware))
 }
 
 fn is_aligned_tn_current_mode_refusal(error: &RadioError) -> bool {
@@ -2298,6 +2231,27 @@ fn is_aligned_tn_current_mode_refusal(error: &RadioError) -> bool {
         error,
         RadioError::NotAvailableInCurrentMode { mnemonic } if mnemonic == "TN"
     )
+}
+
+/// Record that KISS mode did not begin although the radio takes commands, and
+/// return the error for the caller.
+fn refuse_aprs_start(
+    aprs: &Mutex<AprsActivityStore>,
+    config: AprsSessionConfig,
+    error: &RadioError,
+) -> AutomationError {
+    let detail = error.to_string();
+    let (shown, returned) = if is_aligned_tn_current_mode_refusal(error) {
+        let returned = AutomationError::AprsCurrentModeUnavailable { detail };
+        (KISS_REFUSED_DETAIL.to_owned(), returned)
+    } else {
+        let returned = AutomationError::AprsOperation {
+            detail: format!("could not enter KISS mode: {detail}"),
+        };
+        (detail, returned)
+    };
+    let recorded = lock_aprs_store(aprs).record_start_refusal(config, &shown);
+    recorded.err().unwrap_or(returned)
 }
 
 fn invalidate_aprs_start_leases(
@@ -2314,10 +2268,7 @@ fn aprs_start_reply_abandoned(
     reply.is_closed()
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the exhaustive command dispatcher makes mode-conflict replies auditable"
-)]
+#[expect(clippy::too_many_lines, reason = "one arm for each command")]
 async fn automation_loop(
     session: &mut AutomationSession<'_, SwiftByteTransport>,
     receiver: &mut mpsc::Receiver<ControllerCommand>,
@@ -2468,9 +2419,8 @@ async fn automation_loop(
                 if aprs_start_reply_abandoned(&reply) {
                     continue;
                 }
-                // Authority is now proved. Revoke both leases synchronously
-                // before the sole TN transition can suspend or change the
-                // transport protocol.
+                // Before the first `await` of the change to KISS: a picture or a
+                // settings snapshot of before must not be used after it.
                 invalidate_aprs_start_leases(&mut pending_screen, settings_snapshot);
                 match session.transition_to_kiss(data_band).await {
                     Ok(()) => {
@@ -2480,23 +2430,8 @@ async fn automation_loop(
                             reply,
                         };
                     }
-                    Err(error) if is_aligned_tn_current_mode_refusal(&error) => {
-                        let detail = error.to_string();
-                        let mut store = lock_aprs_store(aprs);
-                        let recorded = store.record_start_refusal(
-                            config,
-                            "APRS KISS is unavailable in the radio's current mode. The existing CAT connection remains active.",
-                        );
-                        drop(store);
-                        let error = recorded
-                            .err()
-                            .unwrap_or(AutomationError::AprsCurrentModeUnavailable { detail });
-                        drop(reply.send(Err(error)));
-                    }
                     Err(error) if session.is_valid() => {
-                        drop(reply.send(Err(AutomationError::AprsOperation {
-                            detail: format!("could not enter KISS mode: {error}"),
-                        })));
+                        drop(reply.send(Err(refuse_aprs_start(aprs, config, &error))));
                     }
                     Err(error) => {
                         return ActorBreak::FailedAprsTransition {
@@ -2572,8 +2507,7 @@ async fn automation_loop(
                 if if_dsp_active {
                     drop(
                         reply.send(Err(DvGatewayCatDisableError::RadioQualification {
-                            detail: "IF-DSP already owns the radio; no setting was changed"
-                                .to_owned(),
+                            detail: "IF-DSP is running; no setting was changed".to_owned(),
                         })),
                     );
                 } else {
@@ -2593,8 +2527,7 @@ async fn automation_loop(
                 if if_dsp_active {
                     drop(
                         reply.send(Err(AprsCurrentModeRecoveryError::RadioQualification {
-                            detail: "IF-DSP already owns the radio; no setting was changed"
-                                .to_owned(),
+                            detail: "IF-DSP is running; no setting was changed".to_owned(),
                         })),
                     );
                 } else {
@@ -2620,8 +2553,10 @@ enum DashboardExit {
     },
 }
 
-/// Keep the dashboard future alive through cancellation and shutdown. A
-/// cancelled idle read is safe, but an in-flight command must finish.
+/// Run the dashboard until it ends, and refuse all other commands meanwhile.
+///
+/// It is stopped and awaited, never dropped: a command that was sent needs its
+/// answer.
 async fn dashboard_loop<T: RadioTransport>(
     radio: &mut Radio<T>,
     receiver: &mut mpsc::Receiver<ControllerCommand>,
@@ -2699,29 +2634,101 @@ enum AprsBreak {
     SenderClosed,
 }
 
-async fn apply_aprs_kiss_config(
-    kiss: &mut KissSession<SwiftByteTransport>,
+/// Set up the TNC, run APRS until a command or a failure ends it, and leave
+/// KISS mode. `started` is the result of opening the journal, `reply` waits for
+/// the start.
+///
+/// Return the radio, ready for commands, and the answer that waits for the
+/// check of its firmware. Return `None` if the session has ended.
+async fn run_aprs<T: RadioTransport + 'static>(
+    mut kiss: KissSession<T>,
+    started: Result<(), AutomationError>,
     config: &AprsConfiguration,
-) -> Result<(), RadioError> {
-    kiss.set_receive_timeout(Duration::from_millis(250));
-    kiss.set_tx_delay(config.tx_delay()).await?;
-    kiss.set_persistence(config.persistence()).await?;
-    kiss.set_slot_time(config.slot_time()).await?;
-    kiss.set_tx_tail(config.tx_tail()).await?;
-    kiss.set_duplex(config.duplex()).await?;
-    kiss.set_hardware_data_rate(config.data_rate()).await?;
-    Ok(())
+    reply: oneshot::Sender<Result<AprsSessionStatus, AutomationError>>,
+    receiver: &mut mpsc::Receiver<ControllerCommand>,
+    aprs: &Mutex<AprsActivityStore>,
+) -> Option<(Radio<T>, DeferredReply)> {
+    let configured = match started {
+        Ok(()) => kiss
+            .configure(config.modem())
+            .await
+            .map_err(|error| error.to_string()),
+        Err(error) => Err(error.to_string()),
+    };
+    let pending = if let Err(error) = configured {
+        let detail = format!("could not apply KISS parameters: {error}");
+        DeferredReply::FailedAprsStart { reply, detail }
+    } else {
+        let status = {
+            let mut store = lock_aprs_store(aprs);
+            store.push_session_note("The KISS parameters are set. Nothing was transmitted.");
+            store.mark_active();
+            store.status()
+        };
+        if reply.send(Ok(status)).is_err() {
+            DeferredReply::AbandonedAprsStart
+        } else {
+            match aprs_loop(&mut kiss, receiver, aprs).await {
+                AprsBreak::Stop { reply } => DeferredReply::StopAprs { reply },
+                AprsBreak::Shutdown { reply } => {
+                    lock_aprs_store(aprs).mark_restoring();
+                    let result = shut_down_after_kiss(kiss).await;
+                    if let Some(reply) = reply {
+                        drop(reply.send(result));
+                    }
+                    return None;
+                }
+                AprsBreak::Fatal | AprsBreak::SenderClosed => {
+                    drop(shut_down_after_kiss(kiss).await);
+                    return None;
+                }
+            }
+        }
+    };
+
+    lock_aprs_store(aprs).mark_restoring();
+    match kiss.exit().await {
+        Ok(radio) => Some((radio, pending)),
+        Err(failed) => {
+            let (radio, error) = failed.into_parts();
+            pending.fail(error.to_string(), aprs);
+            drop(radio.disconnect().await);
+            None
+        }
+    }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "the KISS owner loop keeps every controller command response explicit"
-)]
-async fn aprs_loop(
-    kiss: &mut KissSession<SwiftByteTransport>,
+/// End KISS mode and close the connection.
+async fn shut_down_after_kiss<T: RadioTransport + 'static>(
+    kiss: KissSession<T>,
+) -> Result<(), AutomationError> {
+    match kiss.exit().await {
+        Ok(radio) => radio
+            .disconnect()
+            .await
+            .map_err(|error| AutomationError::Shutdown {
+                detail: error.to_string(),
+            }),
+        Err(failed) => {
+            let (radio, error) = failed.into_parts();
+            drop(radio.disconnect().await);
+            Err(AutomationError::Shutdown {
+                detail: format!("leaving KISS failed: {error}"),
+            })
+        }
+    }
+}
+
+#[expect(clippy::too_many_lines, reason = "one arm for each command")]
+async fn aprs_loop<P>(
+    kiss: &mut P,
     receiver: &mut mpsc::Receiver<ControllerCommand>,
     activity_store: &Mutex<AprsActivityStore>,
-) -> AprsBreak {
+) -> AprsBreak
+where
+    P: PacketPort,
+    P::Error: std::fmt::Display,
+{
     loop {
         tokio::select! {
             biased;
@@ -2771,14 +2778,13 @@ async fn aprs_loop(
                     }
                     ControllerCommand::DisableDvGateway { reply, .. } => {
                         drop(reply.send(Err(DvGatewayCatDisableError::RadioQualification {
-                            detail: "APRS owns the radio; no setting was changed".to_owned(),
+                            detail: "APRS is running; no setting was changed".to_owned(),
                         })));
                     }
                     ControllerCommand::RecoverAprsCurrentMode { reply, .. } => {
                         drop(reply.send(Err(
                             AprsCurrentModeRecoveryError::RadioQualification {
-                                detail: "APRS already owns the radio; no setting was changed"
-                                    .to_owned(),
+                                detail: "APRS is running; no setting was changed".to_owned(),
                             },
                         )));
                     }
@@ -2793,27 +2799,8 @@ async fn aprs_loop(
                             &text,
                             message_id.as_deref(),
                         );
-                        match packet {
-                            Ok(packet) => {
-                                let raw_ax25 = packet.to_bytes();
-                                match kiss.send_data(&raw_ax25).await {
-                                    Ok(()) => {
-                                        let record = lock_aprs_store(activity_store)
-                                            .push_transmitted(&packet);
-                                        drop(reply.send(Ok(record)));
-                                    }
-                                    Err(error) => {
-                                        let detail = format!("message transmit failed: {error}");
-                                        lock_aprs_store(activity_store)
-                                            .push_operation_error(detail.clone());
-                                        drop(reply.send(Err(AutomationError::AprsOperation {
-                                            detail,
-                                        })));
-                                    }
-                                }
-                            }
-                            Err(error) => drop(reply.send(Err(error))),
-                        }
+                        let sent = transmit_aprs(kiss, activity_store, "message", packet).await;
+                        drop(reply.send(sent));
                     }
                     ControllerCommand::SendAprsPosition {
                         latitude,
@@ -2823,47 +2810,16 @@ async fn aprs_loop(
                     } => {
                         let packet = lock_aprs_store(activity_store)
                             .build_position(latitude, longitude, &comment);
-                        match packet {
-                            Ok(packet) => {
-                                let raw_ax25 = packet.to_bytes();
-                                match kiss.send_data(&raw_ax25).await {
-                                    Ok(()) => {
-                                        let record = lock_aprs_store(activity_store)
-                                            .push_transmitted(&packet);
-                                        drop(reply.send(Ok(record)));
-                                    }
-                                    Err(error) => {
-                                        let detail = format!("position transmit failed: {error}");
-                                        lock_aprs_store(activity_store)
-                                            .push_operation_error(detail.clone());
-                                        drop(reply.send(Err(AutomationError::AprsOperation {
-                                            detail,
-                                        })));
-                                    }
-                                }
-                            }
-                            Err(error) => drop(reply.send(Err(error))),
-                        }
+                        let sent = transmit_aprs(kiss, activity_store, "position", packet).await;
+                        drop(reply.send(sent));
                     }
                 }
             }
-            incoming_frame = kiss.receive_frame() => {
-                match incoming_frame {
-                    Ok(frame) if frame.command == KissCommand::Data => {
-                        drop(lock_aprs_store(activity_store).push_received_ax25(frame.data));
+            heard = kiss.receive() => {
+                match heard {
+                    Ok(heard) => {
+                        drop(lock_aprs_store(activity_store).push_received(heard));
                     }
-                    Ok(frame) => {
-                        lock_aprs_store(activity_store).push_kiss_control(
-                            &format!("{:?}", frame.command),
-                            &frame.data,
-                        );
-                    }
-                    Err(RadioError::Timeout(_)) => {}
-                    Err(RadioError::Transport(TransportError::Read(error)))
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) => {}
                     Err(error) => {
                         lock_aprs_store(activity_store).mark_failed(format!(
                             "KISS receive failed: {error}"
@@ -2874,6 +2830,30 @@ async fn aprs_loop(
             }
         }
     }
+}
+
+/// Send `packet` and put the transmission or its failure into the store.
+async fn transmit_aprs<P>(
+    kiss: &mut P,
+    activity_store: &Mutex<AprsActivityStore>,
+    kind: &str,
+    packet: Result<Ax25Packet, AutomationError>,
+) -> Result<AprsActivityRecord, AutomationError>
+where
+    P: PacketPort,
+    P::Error: std::fmt::Display,
+{
+    let packet = packet?;
+    let sent = match kiss.queue_packet(&packet) {
+        Ok(()) => kiss.flush().await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = sent {
+        let detail = format!("{kind} transmit failed: {error}");
+        lock_aprs_store(activity_store).push_operation_error(detail.clone());
+        return Err(AutomationError::AprsOperation { detail });
+    }
+    Ok(lock_aprs_store(activity_store).push_transmitted(&packet))
 }
 
 fn lock_aprs_store(store: &Mutex<AprsActivityStore>) -> MutexGuard<'_, AprsActivityStore> {
@@ -2931,9 +2911,8 @@ async fn guarded_tap(
         disposition,
         GuardedTapDisposition::Dispatched | GuardedTapDisposition::DispatchedAfterDeadline
     ) {
-        // The physical key may have changed any persistent setting. Revoke
-        // the MCP snapshot before the post-dispatch capture can suspend or
-        // fail, so it can never authorize a later APRS transition.
+        // The key can have changed any setting. Before the first `await` of the
+        // new picture, so that a failure there keeps no old snapshot.
         *settings_snapshot = None;
     }
 
@@ -2966,7 +2945,7 @@ fn remote_screen(snapshot: &AutomationSnapshot, lease_id: ScreenLeaseId) -> Remo
     }
 }
 
-/// Render each checked RGB565 pixel as opaque RGBA in top-down row order.
+/// Convert the picture to four bytes per pixel, from the top row down.
 fn render_rgba8888(frame: &kenwood_thd75::screen::ScreenFrame) -> Vec<u8> {
     let rgb888 = frame.to_rgb888();
     let mut output = Vec::with_capacity(SCREEN_WIDTH * SCREEN_HEIGHT * 4);
@@ -3027,7 +3006,7 @@ async fn apply_settings<T: RadioTransport>(
         return Err(AutomationError::InvalidSettingsPlan {
             detail: validation
                 .batch_error
-                .unwrap_or_else(|| "setting plan validation failed".to_owned()),
+                .unwrap_or_else(|| "at least one change is not valid".to_owned()),
         });
     }
     let (patches, fields) = build_patch_plan(changes)
@@ -3036,7 +3015,7 @@ async fn apply_settings<T: RadioTransport>(
         .first()
         .map(|change| change.snapshot_id)
         .ok_or_else(|| AutomationError::InvalidSettingsPlan {
-            detail: "a setting plan must contain at least one change".to_owned(),
+            detail: "there is no change".to_owned(),
         })?;
     let snapshot = cached_snapshot
         .as_ref()
@@ -3064,7 +3043,7 @@ async fn apply_settings<T: RadioTransport>(
                     .ok_or(AutomationError::SettingsSnapshotUnavailable { snapshot_id })?;
                 let replacement = replacements.get(&raw_page).copied().ok_or_else(|| {
                     AutomationError::Internal {
-                        detail: format!("replacement for MCP page 0x{raw_page:04X} is missing"),
+                        detail: format!("page 0x{raw_page:04X} to write is missing"),
                     }
                 })?;
                 Ok(McpPageExchange::new(page, expected, replacement))
@@ -3110,7 +3089,7 @@ async fn refresh_settings_after_apply<T: RadioTransport>(
                 possibly_written_pages: pages_written.to_vec(),
                 cleanup_detail: None,
                 detail: format!(
-                    "settings were applied, but cached MCP page 0x{page:04X} could not be selected for live refresh: {error}"
+                    "the settings were written, but page 0x{page:04X} cannot be read again: {error}"
                 ),
             })
         })
@@ -3128,7 +3107,7 @@ async fn refresh_settings_after_apply<T: RadioTransport>(
             possibly_written_pages: pages_written.to_vec(),
             cleanup_detail: None,
             detail: format!(
-                "settings were applied and live pages were refreshed, but their stored values could not be decoded: {error}"
+                "the settings were written and read again, but the values could not be decoded: {error}"
             ),
         }
     })?;
@@ -3163,7 +3142,7 @@ fn verify_refreshed_changes(
                     possibly_written_pages: pages_written.to_vec(),
                     cleanup_detail: None,
                     detail: format!(
-                        "post-exit live refresh omitted requested setting {}",
+                        "the settings were written, but {} was not read again",
                         change.setting_id
                     ),
                 }
@@ -3174,7 +3153,7 @@ fn verify_refreshed_changes(
                     possibly_written_pages: pages_written.to_vec(),
                     cleanup_detail: None,
                     detail: format!(
-                        "post-exit live read-back for {} was {actual:?}, not the requested value {:?}; pages {pages_written:?} were written and the cached snapshot now reflects the radio",
+                        "{} was read again as {actual:?}, not as {:?}; pages {pages_written:?} were written",
                         change.setting_id, change.desired_value
                     ),
                 });
@@ -3204,10 +3183,7 @@ fn verify_setting_preconditions(
             return Err(AutomationError::SettingPreconditionFailed {
                 setting_id: change.setting_id.clone(),
                 expected: format!("{:?}", change.expected_value),
-                actual: format!(
-                    "setting was not included in reviewed snapshot {}",
-                    snapshot.id
-                ),
+                actual: format!("not among the values {}", snapshot.id),
             });
         }
     }
@@ -3328,7 +3304,7 @@ fn decode_values(
         .iter()
         .map(|identifier| {
             let field = menu_field(identifier).ok_or_else(|| AutomationError::SettingsRead {
-                detail: format!("unknown cached setting identifier {identifier}"),
+                detail: format!("unknown setting identifier {identifier} in the values"),
             })?;
             let value =
                 snapshot
@@ -3366,12 +3342,12 @@ fn replacement_pages(
                 .get(&raw_page)
                 .copied()
                 .ok_or_else(|| AutomationError::Internal {
-                    detail: format!("reviewed MCP page 0x{raw_page:04X} is missing"),
+                    detail: format!("page 0x{raw_page:04X} as it was read is missing"),
                 })?;
         let patch = patches
             .page(page)
             .ok_or_else(|| AutomationError::Internal {
-                detail: format!("patch for MCP page 0x{raw_page:04X} is missing"),
+                detail: format!("the change of page 0x{raw_page:04X} is missing"),
             })?;
         patch.apply_to_page(&mut replacement);
         let _previous = replacements.insert(raw_page, replacement);
@@ -3390,7 +3366,7 @@ fn map_refresh_error(error: &RadioError, pages_written: &[u16]) -> AutomationErr
         possibly_written_pages: pages_written.to_vec(),
         cleanup_detail,
         detail: format!(
-            "settings were applied and verified on pages {pages_written:?}, but the post-exit live refresh failed: {error}; reconnect and read the radio before making another change"
+            "pages {pages_written:?} were written and read back, but reading the settings again failed: {error}; connect again and read them before another change"
         ),
     }
 }
@@ -3409,7 +3385,7 @@ fn map_exchange_error(error: &McpPageExchangeError) -> AutomationError {
     let detail = if possibly_written.is_empty() {
         error.to_string()
     } else {
-        format!("{error}; writes may have started for pages {possibly_written:?}")
+        format!("{error}; pages {possibly_written:?} can have been written")
     };
     let cleanup_detail = match error {
         McpPageExchangeError::Cleanup { cleanup, .. }
@@ -3437,7 +3413,7 @@ fn map_guarded_error(error: GuardedKeyError) -> AutomationError {
 
 fn response_lost(_error: oneshot::error::RecvError) -> AutomationError {
     AutomationError::Internal {
-        detail: "controller ended before returning the requested result".to_owned(),
+        detail: "the session ended before it answered".to_owned(),
     }
 }
 
@@ -3453,16 +3429,23 @@ const fn take_identifier(next: &mut u64) -> Result<NonZeroU64, AutomationError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aprs::{AprsActivityDirection, AprsActivityKind, AprsSessionPhase};
     use kenwood_thd75::protocol::programming;
     use kenwood_thd75::screen::{SCREEN_BYTES, ScreenFrame};
-    use kenwood_thd75::types::{RadioModel, TncDataBand};
+    use kenwood_thd75::types::{Band, TncDataBand};
     use kenwood_transport::MockTransport;
-    use kiss_tnc::FEND;
+    use std::time::Duration;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    /// The byte at both ends of a KISS frame.
+    const FEND: u8 = 0xC0;
+
+    /// The byte that begins an escape in a KISS frame.
+    const FESC: u8 = 0xDB;
+
     #[test]
-    fn setting_refresh_retains_write_progress_and_independent_cleanup() {
+    fn a_failed_second_read_names_the_written_pages_and_the_cleanup() {
         let failure = RadioError::McpOperationAndCleanupFailed {
             operation: Box::new(RadioError::McpInterrupted),
             cleanup: Box::new(RadioError::MemoryReadStreamPoisoned),
@@ -3474,13 +3457,13 @@ mod tests {
                 possibly_written_pages, cleanup_detail: Some(cleanup), detail,
             } if possibly_written_pages == [0x10, 0x11]
                 && cleanup == RadioError::MemoryReadStreamPoisoned.to_string()
-                && detail.contains("post-exit live refresh failed")),
-            "post-write progress or independent refresh cleanup was lost"
+                && detail.contains("reading the settings again failed")),
+            "the written pages or the failed cleanup are missing"
         );
     }
 
     #[test]
-    fn setting_failure_retains_write_progress_and_independent_cleanup() -> TestResult {
+    fn a_failed_write_names_the_written_pages_and_the_cleanup() -> TestResult {
         let page = WritableMcpPage::new(0x10)?;
         let failure = McpPageExchangeError::OperationAndCleanup {
             possibly_written_pages: vec![page],
@@ -3501,8 +3484,51 @@ mod tests {
         Ok(())
     }
 
+    /// What a radio with the automation reports.
+    fn reported() -> Result<AutomationAbiRecord, Box<dyn std::error::Error>> {
+        Ok(AutomationAbiRecord::new(
+            AutomationAbi::SUPPORTED,
+            &SerialNumber::new("SYN00001")?,
+            &FirmwareIdentity::new("1.03.AZM")?,
+        ))
+    }
+
     #[tokio::test]
-    async fn dashboard_rejects_capture_and_restores_ai_on_cancel_or_shutdown() -> TestResult {
+    async fn a_session_keeps_what_the_radio_says_about_itself() -> TestResult {
+        let mut mock = MockTransport::new();
+        mock.expect(b"AE\r", b"AE SYN00001,K01\r");
+        mock.expect(b"FV\r", b"FV 1.03.AZM\r");
+        let (serial, firmware) = read_identity(&mut Radio::new(mock)).await?;
+        let abi = AutomationAbiRecord::new(AutomationAbi::SUPPORTED, &serial, &firmware);
+        assert_eq!(abi, reported()?);
+        assert_eq!(abi.radio_serial_number(), "SYN00001");
+        assert_eq!(abi.firmware(), "1.03.AZM");
+
+        for (script, missing) in [
+            ([(b"AE\r", b"?\r".as_slice())].as_slice(), "serial number"),
+            (
+                &[
+                    (b"AE\r", b"AE SYN00001,K01\r".as_slice()),
+                    (b"FV\r", b"?\r"),
+                ],
+                "firmware version",
+            ),
+        ] {
+            let mut mock = MockTransport::new();
+            for (question, answer) in script {
+                mock.expect(*question, *answer);
+            }
+            let result = read_identity(&mut Radio::new(mock)).await;
+            assert!(
+                matches!(&result, Err(detail) if detail.contains(missing)),
+                "{result:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_dashboard_refuses_other_calls_and_puts_ai_back_at_the_end() -> TestResult {
         for close in [false, true] {
             let mut mock = crate::dashboard::tests::until_stopped();
             let session = DashboardSession::new();
@@ -3548,12 +3574,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn vfo_restoration_failure_preserves_the_operation_error() -> TestResult {
+    async fn an_error_afterwards_keeps_the_error_of_the_tuning() -> TestResult {
         let (commands, mut receiver) = mpsc::channel(1);
         let controller = Arc::new(AutomationController {
             commands,
             files: ChangeFiles::new(&std::env::temp_dir(), &SerialNumber::new("SYN00001")?),
-            abi: AutomationAbiRecord::qualified(AutomationAbi::SUPPORTED, "SYN00001".to_owned()),
+            abi: reported()?,
             aprs: Arc::new(Mutex::new(AprsActivityStore::default())),
             dv_gateway_disable_cancellation: Arc::new(RecoveryCancellation::default()),
             aprs_current_mode_recovery_cancellation: Arc::new(RecoveryCancellation::default()),
@@ -3588,12 +3614,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_aprs_candidates_are_rejected_before_entering_the_actor_queue() -> TestResult {
+    async fn wrong_aprs_arguments_are_refused_before_the_session_gets_them() -> TestResult {
         let (commands, mut receiver) = mpsc::channel(8);
         let controller = Arc::new(AutomationController {
             commands,
-            files: ChangeFiles::new(&std::env::temp_dir(), &SerialNumber::new("C3C10368")?),
-            abi: AutomationAbiRecord::qualified(AutomationAbi::SUPPORTED, "C3C10368".to_owned()),
+            files: ChangeFiles::new(&std::env::temp_dir(), &SerialNumber::new("SYN00001")?),
+            abi: reported()?,
             aprs: Arc::new(Mutex::new(AprsActivityStore::default())),
             dv_gateway_disable_cancellation: Arc::new(RecoveryCancellation::default()),
             aprs_current_mode_recovery_cancellation: Arc::new(RecoveryCancellation::default()),
@@ -3646,15 +3672,6 @@ mod tests {
         Ok(())
     }
 
-    fn expect_cat_recovery_preamble(transport: &mut MockTransport) {
-        transport.expect(b"\r", b"");
-        transport.expect(b"\r", b"");
-        transport.expect(&[0x03], b"");
-        transport.expect(&[FEND, 0xFF, FEND], b"");
-        transport.expect(b"\rTC 1\r", b"");
-        transport.expect(b"TN 0,0\r", b"");
-    }
-
     fn mcp_read_response(page: u16, data: &[u8; PAGE_SIZE]) -> Vec<u8> {
         let [high, low] = page.to_be_bytes();
         let mut response = vec![b'W', high, low, 0, 0];
@@ -3691,7 +3708,7 @@ mod tests {
     }
 
     #[test]
-    fn screen_rendering_preserves_top_down_pixels_and_opaque_alpha() -> TestResult {
+    fn a_picture_is_converted_from_the_top_row_down() -> TestResult {
         let mut raw = vec![0_u8; SCREEN_BYTES];
         raw.get_mut(..6)
             .ok_or("RGB565 pixel prefix")?
@@ -3714,7 +3731,7 @@ mod tests {
     }
 
     #[test]
-    fn setting_pages_include_cross_page_fields() -> TestResult {
+    fn a_field_over_several_pages_reads_all_of_them() -> TestResult {
         let field = menu_field("radio.PoweronBitmap").ok_or("bitmap field missing")?;
         let pages = pages_for_fields(&[field])?;
 
@@ -3723,7 +3740,7 @@ mod tests {
     }
 
     #[test]
-    fn setting_snapshot_decode_preserves_off_menu_pf_assignment() -> TestResult {
+    fn a_stored_value_that_the_menu_does_not_offer_is_read() -> TestResult {
         let mut page = [0_u8; PAGE_SIZE];
         page[0x7A] = 31;
         let pages = BTreeMap::from([(0x10, page)]);
@@ -3742,7 +3759,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn setting_apply_refuses_post_exit_live_readback_mismatch() -> TestResult {
+    async fn a_setting_that_the_radio_did_not_keep_is_an_error() -> TestResult {
         let page = McpPage::new(0x10)?;
         let before = [0_u8; PAGE_SIZE];
         let mut requested = before;
@@ -3755,8 +3772,7 @@ mod tests {
         transport.expect(b"FV\r", b"FV 1.03.AZM\r");
         expect_mcp_page_exchange(&mut transport, page, &before, &requested)?;
 
-        // The immediate in-session verification above succeeds, but the
-        // second session observes that the radio did not retain the change.
+        // The second session finds the old value.
         transport.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
         expect_mcp_page_read(&mut transport, page, &before);
         expect_mcp_exit(&mut transport);
@@ -3787,11 +3803,11 @@ mod tests {
             matches!(
                 &result,
                 Err(AutomationError::SettingsApply { phase: SettingApplyPhase::LiveVerification, possibly_written_pages, detail, .. })
-                    if detail.contains("post-exit live read-back")
+                    if detail.contains("was read again as")
                         && detail.contains("radio.Beep")
                         && possibly_written_pages == &[0x10]
             ),
-            "a reverted post-exit value must not be reported as verified: {result:?}"
+            "a value that changed back is not reported as written: {result:?}"
         );
         let refreshed = cached_snapshot
             .as_ref()
@@ -3807,7 +3823,7 @@ mod tests {
     }
 
     #[test]
-    fn setting_apply_rejects_an_unreviewed_field_from_a_cached_page() -> TestResult {
+    fn a_setting_that_was_not_read_is_refused() -> TestResult {
         let page = McpPage::new(0x10)?;
         let snapshot = SettingsSnapshot {
             id: SettingSnapshotId::new(71)?,
@@ -3832,15 +3848,15 @@ mod tests {
                     actual,
                     ..
                 }) if setting_id == "radio.BeepVolume"
-                    && actual.contains("not included in reviewed snapshot 71")
+                    && actual.contains("not among the values 71")
             ),
-            "sharing a cached page must not authorize an unreviewed field"
+            "a setting on a page that was read is refused if it was not asked for itself"
         );
         Ok(())
     }
 
     #[tokio::test]
-    async fn setting_apply_reports_and_caches_second_live_mcp_snapshot() -> TestResult {
+    async fn the_second_read_is_returned_and_kept() -> TestResult {
         let page = McpPage::new(0x10)?;
         let before = [0_u8; PAGE_SIZE];
         let mut requested = before;
@@ -3910,7 +3926,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn setting_apply_surfaces_failed_post_exit_refresh() -> TestResult {
+    async fn a_failed_second_read_is_an_error() -> TestResult {
         let page = McpPage::new(0x10)?;
         let before = [0_u8; PAGE_SIZE];
         let mut requested = before;
@@ -3967,7 +3983,7 @@ mod tests {
     }
 
     #[test]
-    fn identifiers_fail_on_exhaustion_without_reusing_a_lease() -> Result<(), AutomationError> {
+    fn no_number_is_given_twice() -> Result<(), AutomationError> {
         let mut next = u64::MAX;
         assert_eq!(take_identifier(&mut next)?.get(), u64::MAX);
         assert!(matches!(
@@ -3979,7 +3995,7 @@ mod tests {
     }
 
     #[test]
-    fn only_aligned_tn_not_available_is_aprs_current_mode_refusal() {
+    fn only_n_as_answer_to_tn_means_that_the_mode_refuses_kiss() {
         assert!(is_aligned_tn_current_mode_refusal(
             &RadioError::NotAvailableInCurrentMode {
                 mnemonic: "TN".to_owned(),
@@ -4026,7 +4042,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_snapshot_aprs_authority_is_exact_and_fail_closed() -> TestResult {
+    fn aprs_starts_only_with_the_settings_that_were_read() -> TestResult {
         for (raw_band, expected) in [(0_u8, RadioTncDataBand::A), (1_u8, RadioTncDataBand::B)] {
             let snapshot =
                 aprs_authority_snapshot(77, 1, raw_band, complete_aprs_authority_fields())?;
@@ -4080,9 +4096,9 @@ mod tests {
     }
 
     #[test]
-    fn current_mode_recovery_authority_requires_exact_ae_off_mode_and_band() -> TestResult {
-        let expected_serial = SerialNumber::new("C3C10368")?;
-        let other_serial = SerialNumber::new("C5310165")?;
+    fn after_a_recovery_aprs_starts_only_with_the_same_radio_and_band() -> TestResult {
+        let expected_serial = SerialNumber::new("SYN00001")?;
+        let other_serial = SerialNumber::new("SYN00002")?;
         let off_a = TncState {
             mode: TncMode::Off,
             data_band: RadioTncDataBand::A,
@@ -4134,7 +4150,7 @@ mod tests {
     }
 
     #[test]
-    fn abandoned_start_reply_is_detected_before_authority_consumption() {
+    fn a_caller_that_has_gone_is_noticed() {
         let (reply, response) = oneshot::channel::<Result<AprsSessionStatus, AutomationError>>();
         assert!(!aprs_start_reply_abandoned(&reply));
         drop(response);
@@ -4142,7 +4158,7 @@ mod tests {
     }
 
     #[test]
-    fn proved_aprs_start_revokes_core_settings_write_authority_before_tn() -> TestResult {
+    fn a_start_of_aprs_drops_the_settings_that_were_read() -> TestResult {
         let mut pending_screen = None;
         let mut settings_snapshot = Some(SettingsSnapshot {
             id: SettingSnapshotId::new(73)?,
@@ -4160,100 +4176,273 @@ mod tests {
         Ok(())
     }
 
+    /// The app offers to turn DV Gateway mode off after the first of these errors,
+    /// which would not help for the others.
     #[test]
-    fn refused_aprs_status_is_semantic_and_does_not_leak_tn() -> TestResult {
-        let store = Mutex::new(AprsActivityStore::default());
-        let public_detail = "APRS KISS is unavailable in the radio's current mode. The existing CAT connection remains active.";
-        {
-            let mut journal = lock_aprs_store(&store);
-            journal.record_start_refusal(AprsSessionConfig::default(), public_detail)?;
+    fn a_start_that_the_radio_refuses_says_what_is_wrong() {
+        let refusals = [
+            (
+                RadioError::NotAvailableInCurrentMode {
+                    mnemonic: "TN".to_owned(),
+                },
+                true,
+                KISS_REFUSED_DETAIL,
+            ),
+            (
+                RadioError::KissNeedsFm { band: Band::A },
+                false,
+                "KISS mode needs FM, and band A is in DV or DR mode",
+            ),
+            (RadioError::KissOnOtherPort, false, "Menu 983"),
+        ];
+        for (refusal, other_mode, shown) in refusals {
+            let store = Mutex::new(AprsActivityStore::default());
+            let error = refuse_aprs_start(&store, AprsSessionConfig::default(), &refusal);
+            match error {
+                AutomationError::AprsCurrentModeUnavailable { .. } => {
+                    assert!(other_mode, "{refusal}: {error}");
+                }
+                AutomationError::AprsOperation { ref detail } => {
+                    assert!(!other_mode && detail.contains(shown), "{refusal}: {error}");
+                }
+                _ => unreachable!("{refusal}: {error}"),
+            }
+            let status = lock_aprs_store(&store).status();
+            assert_eq!(status.phase, AprsSessionPhase::Inactive, "{refusal}");
+            assert!(
+                status
+                    .last_error
+                    .is_some_and(|detail| detail.contains(shown)),
+                "{refusal}"
+            );
         }
+    }
+
+    #[test]
+    fn a_refused_start_is_told_in_plain_words() -> TestResult {
+        let store = Mutex::new(AprsActivityStore::default());
+        lock_aprs_store(&store)
+            .record_start_refusal(AprsSessionConfig::default(), KISS_REFUSED_DETAIL)?;
 
         let snapshot = lock_aprs_store(&store).snapshot(None);
         assert_eq!(
             snapshot.status.phase,
             crate::aprs::AprsSessionPhase::Inactive
         );
-        assert_eq!(snapshot.status.last_error.as_deref(), Some(public_detail));
+        assert_eq!(
+            snapshot.status.last_error.as_deref(),
+            Some(KISS_REFUSED_DETAIL)
+        );
         assert_eq!(snapshot.status.started_at_unix_ms, None);
         assert!(
-            !snapshot.activities.iter().any(|record| record
-                .summary
-                .contains("screen and settings control are paused")),
-            "a semantic refusal must not claim CAT ownership moved to KISS"
+            !snapshot
+                .activities
+                .iter()
+                .any(|record| record.summary.contains("Switching the radio to KISS")),
+            "a refused start does not say that the radio went to KISS"
         );
         assert!(
             !snapshot
                 .activities
                 .iter()
                 .any(|record| record.summary.contains("TN")),
-            "the Swift-installed core snapshot must not expose raw CAT mnemonics"
+            "the texts for a user name no command of the radio"
         );
         Ok(())
     }
 
-    #[tokio::test]
-    async fn kiss_return_is_synchronized_before_strict_automation_qualification() -> TestResult {
-        let mut transport = MockTransport::new();
+    /// Expect the start of KISS mode on Band A and the values of the default
+    /// configuration. `heard` is what the radio receives after that.
+    fn expect_kiss_setup(transport: &mut MockTransport, heard: &[u8]) {
+        transport.expect(b"TN\r", b"TN 0,0\r");
         transport.expect(b"TN 2,0\r", b"TN 2,0\r");
-        transport.expect(&[FEND, 0xFF, FEND], &[]);
-        transport.expect(b"ID\r", b"ID TH-D75\r");
-        transport.expect(b"ID\r", b"ID TH-D75\r");
+        expect_kiss_end(transport);
+        transport.expect(b"TN 2,0\r", b"TN 2,0\r");
+        for (command, value) in [(1, 50), (2, 128), (3, 10), (4, 3), (5, 0)] {
+            transport.expect(&[FEND, command, value, FEND], b"");
+        }
+        transport.expect(&[FEND, 6, 0, FEND], heard);
+    }
+
+    /// Expect the end of KISS mode, and the question whether the radio takes
+    /// commands.
+    fn expect_kiss_end(transport: &mut MockTransport) {
+        transport.expect(&[FEND, 0xFF, FEND], b"");
+        transport.expect(b"TN\r", b"TN 0,0\r");
+    }
+
+    /// Run APRS on a radio with this script. `commands` gets the way to the
+    /// session when it waits for packets, and its result is returned with the
+    /// answer to the start.
+    async fn run_scripted_aprs<F, O>(
+        transport: MockTransport,
+        store: &Mutex<AprsActivityStore>,
+        config: AprsSessionConfig,
+        commands: impl FnOnce(mpsc::Sender<ControllerCommand>) -> F,
+    ) -> Result<
+        (
+            Option<(Radio<MockTransport>, DeferredReply)>,
+            Result<AprsSessionStatus, AutomationError>,
+            O,
+        ),
+        Box<dyn std::error::Error>,
+    >
+    where
+        F: Future<Output = O>,
+    {
+        let checked = config.validate()?;
+        let started = lock_aprs_store(store).begin_start(config);
+        let kiss = Radio::new(transport).enter_kiss(TncDataBand::A).await?;
+        let (reply, start) = oneshot::channel();
+        let (sender, mut receiver) = mpsc::channel(1);
+        let (ended, commanded) = tokio::join!(
+            run_aprs(kiss, started, &checked, reply, &mut receiver, store),
+            async {
+                // The clock is paused, so this is over when the session waits.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                commands(sender.clone()).await
+            }
+        );
+        // The session ends too when nobody can send it a command any more.
+        drop(sender);
+        Ok((ended, start.await?, commanded))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn aprs_goes_on_after_a_damaged_frame_until_it_is_stopped() -> TestResult {
+        let packet = Ax25Packet::from_text(b"N0CALL-7>APRS:>on the air")?;
+        // An escape that does not exist, one byte that is no packet, and a packet.
+        let mut heard = vec![FEND, 0, FESC, 0, FEND, FEND, 0, 1, FEND, FEND, 0];
+        heard.extend_from_slice(&packet.to_bytes());
+        heard.push(FEND);
+        let mut transport = MockTransport::new();
         transport.pend_when_empty();
+        expect_kiss_setup(&mut transport, &heard);
+        expect_kiss_end(&mut transport);
+        transport.expect(b"TN\r", b"TN 0,0\r");
 
-        let radio = Radio::new(transport);
-        let kiss = radio
-            .enter_kiss(TncDataBand::A)
-            .await
-            .map_err(|failure| failure.1)?;
-        // Take the unproven hatch deliberately: the point of this test
-        // is that the radio itself stays fail-closed until restored.
-        let mut radio = kiss
-            .exit()
-            .await
-            .map_err(|failure| failure.1)?
-            .into_radio_unproven();
-
-        let direct_qualification = radio.qualify_automation().await;
-        assert!(
-            matches!(direct_qualification, Err(RadioError::CatRecoveryRequired)),
-            "KISS exit must keep the strict qualifier fail-closed: {direct_qualification:?}"
+        let store = Mutex::new(AprsActivityStore::default());
+        let (ended, start, stopped) = run_scripted_aprs(
+            transport,
+            &store,
+            AprsSessionConfig::default(),
+            async |commands| {
+                let (reply, stopped) = oneshot::channel();
+                let sent = commands.send(ControllerCommand::StopAprs { reply }).await;
+                sent.map(|()| stopped)
+            },
+        )
+        .await?;
+        assert_eq!(start?.phase, AprsSessionPhase::Active, "the start");
+        let received = lock_aprs_store(&store).snapshot(None);
+        let kinds: Vec<_> = received
+            .activities
+            .iter()
+            .filter(|row| row.direction == AprsActivityDirection::Rx)
+            .map(|row| row.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                AprsActivityKind::DecodeError,
+                AprsActivityKind::DecodeError,
+                AprsActivityKind::Status
+            ],
+            "one row for each frame, in order"
         );
 
-        radio.restore_cat_after_mode_exit().await?;
-        assert_eq!(radio.identify().await?.model, RadioModel::ThD75);
+        let (mut radio, pending) = ended.ok_or("the session has ended")?;
+        assert_eq!(radio.get_tnc_mode().await?.mode, TncMode::Off, "KISS mode");
+        assert_eq!(
+            received.status.phase,
+            AprsSessionPhase::Restoring,
+            "the check of the firmware is left"
+        );
+        pending.complete(&store);
+        assert_eq!(
+            stopped?.await??.phase,
+            AprsSessionPhase::Inactive,
+            "the stop"
+        );
         Ok(())
     }
 
-    #[tokio::test]
-    async fn kiss_return_cat_synchronization_reopens_after_bad_identity() -> TestResult {
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_fails_ends_aprs_and_the_session() -> TestResult {
         let mut transport = MockTransport::new();
-        transport.expect(b"TN 2,0\r", b"TN 2,0\r");
-        transport.expect(&[FEND, 0xFF, FEND], &[]);
-        transport.expect(b"ID\r", b"ID OTHER\r");
-        expect_cat_recovery_preamble(&mut transport);
-        transport.expect(b"ID\r", b"ID OTHER\r");
-        transport.expect_reopen(Ok(()));
-        transport.expect(b"ID\r", b"ID TH-D75\r");
-        transport.expect(b"ID\r", b"ID TH-D75\r");
         transport.pend_when_empty();
-
-        let radio = Radio::new(transport);
-        let kiss = radio
-            .enter_kiss(TncDataBand::A)
-            .await
-            .map_err(|failure| failure.1)?;
-        let desynced = kiss.exit().await.map_err(|failure| failure.1)?;
-        let mut radio = match desynced.restore().await {
-            Ok(radio) => radio,
-            Err(failure) => return Err(failure.1.into()),
+        expect_kiss_setup(&mut transport, b"");
+        // The connection fails while the packet is written: it is not scripted.
+        let store = Mutex::new(AprsActivityStore::default());
+        let config = AprsSessionConfig {
+            station_callsign: "N0CALL".to_owned(),
+            ..AprsSessionConfig::default()
         };
-        assert_eq!(radio.identify().await?.model, RadioModel::ThD75);
+        let (ended, start, sent) = run_scripted_aprs(transport, &store, config, async |commands| {
+            let (reply, sent) = oneshot::channel();
+            let command = ControllerCommand::SendAprsMessage {
+                addressee: "W1AW".to_owned(),
+                text: "hello".to_owned(),
+                message_id: None,
+                reply,
+            };
+            commands.send(command).await.map(|()| sent)
+        })
+        .await?;
+        assert_eq!(start?.phase, AprsSessionPhase::Active, "the start");
+        assert!(ended.is_none(), "the session has ended: {ended:?}");
+        let sent = sent?.await?;
+        assert!(
+            matches!(&sent, Err(AutomationError::AprsOperation { detail })
+                if detail.starts_with("message transmit failed")),
+            "{sent:?}"
+        );
+        let snapshot = lock_aprs_store(&store).snapshot(None);
+        assert_eq!(snapshot.status.phase, AprsSessionPhase::Failed, "the state");
+        assert_eq!(snapshot.status.transmitted_packets, 0, "sent packets");
+        assert!(
+            snapshot
+                .status
+                .last_error
+                .is_some_and(|error| error.starts_with("KISS receive failed")),
+            "the reason is shown"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_tells_that_the_radio_did_not_come_back() -> TestResult {
+        let mut transport = MockTransport::new();
+        transport.pend_when_empty();
+        expect_kiss_setup(&mut transport, b"");
+        // The end of KISS mode is not scripted: the connection fails there.
+        let store = Mutex::new(AprsActivityStore::default());
+        let (ended, start, stopped) = run_scripted_aprs(
+            transport,
+            &store,
+            AprsSessionConfig::default(),
+            async |commands| {
+                let (reply, stopped) = oneshot::channel();
+                let sent = commands.send(ControllerCommand::StopAprs { reply }).await;
+                sent.map(|()| stopped)
+            },
+        )
+        .await?;
+        assert_eq!(start?.phase, AprsSessionPhase::Active, "the start");
+        assert!(ended.is_none(), "the session has ended: {ended:?}");
+        let stopped = stopped?.await?;
+        assert!(
+            matches!(&stopped, Err(AutomationError::AutomationRestoration { operation, .. })
+                if operation == "APRS stop"),
+            "{stopped:?}"
+        );
+        let status = lock_aprs_store(&store).status();
+        assert_eq!(status.phase, AprsSessionPhase::Failed, "the state");
         Ok(())
     }
 
     #[test]
-    fn aprs_stop_reply_is_released_only_after_automation_restoration_completes() -> TestResult {
+    fn stop_aprs_returns_after_the_firmware_was_checked_again() -> TestResult {
         let store = Mutex::new(AprsActivityStore::default());
         {
             let mut journal = lock_aprs_store(&store);
@@ -4273,8 +4462,7 @@ mod tests {
             crate::aprs::AprsSessionPhase::Restoring
         );
 
-        // `run_controller` invokes this only after `qualify_automation` returns a
-        // proven automation session.
+        // `run_controller` calls this after `qualify_automation`.
         deferred.complete(&store);
         let status = response.try_recv()??;
         assert_eq!(status.phase, crate::aprs::AprsSessionPhase::Inactive);
@@ -4283,7 +4471,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_automation_restoration_never_reports_aprs_as_stopped_cleanly() -> TestResult {
+    fn stop_aprs_fails_if_the_firmware_check_fails() -> TestResult {
         let store = Mutex::new(AprsActivityStore::default());
         {
             let mut journal = lock_aprs_store(&store);
@@ -4309,13 +4497,13 @@ mod tests {
         assert!(
             status
                 .last_error
-                .is_some_and(|detail| { detail.contains("automation restoration failed") })
+                .is_some_and(|detail| detail.contains("could not be checked after KISS"))
         );
         Ok(())
     }
 
     #[test]
-    fn failed_aprs_start_reports_inactive_only_after_automation_cleanup() -> TestResult {
+    fn a_failed_start_returns_after_the_firmware_was_checked_again() -> TestResult {
         let store = Mutex::new(AprsActivityStore::default());
         lock_aprs_store(&store).begin_start(AprsSessionConfig::default())?;
         let (reply, mut response) = oneshot::channel();
@@ -4348,7 +4536,7 @@ mod tests {
     }
 
     #[test]
-    fn all_front_panel_keys_map_to_exact_distinct_raw_ids() {
+    fn every_key_has_a_code_of_its_own() {
         let keys = [
             FrontPanelKey::Mode,
             FrontPanelKey::Menu,

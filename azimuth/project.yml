@@ -1,9 +1,5 @@
 name: Azimuth
 
-include:
-  - path: project-local.yml
-    optional: true
-
 options:
   bundleIdPrefix: org.swiftraccoon.azimuth
   deploymentTarget:
@@ -26,8 +22,20 @@ settings:
     CODE_SIGNING_ALLOWED: YES
     CODE_SIGNING_REQUIRED: YES
 
+targetTemplates:
+  # Signed by the team of Signing.local.xcconfig when that file exists.
+  TeamSigned:
+    configFiles:
+      Debug: Signing.xcconfig
+      Release: Signing.xcconfig
+    settings:
+      base:
+        # Otherwise XcodeGen sets another identity for an iPad app.
+        CODE_SIGN_IDENTITY: "$(inherited)"
+
 targets:
   AzimuthIPad:
+    templates: [TeamSigned]
     type: application
     platform: iOS
     sources:
@@ -78,6 +86,7 @@ targets:
         SUPPORTS_MACCATALYST: NO
 
   AzimuthDriver:
+    templates: [TeamSigned]
     type: driver-extension
     platform: iOS
     sources:
@@ -100,6 +109,7 @@ targets:
         DRIVERKIT_DEPLOYMENT_TARGET: "23.0"
 
   AzimuthMac:
+    templates: [TeamSigned]
     type: application
     platform: macOS
     sources:
@@ -177,6 +187,7 @@ targets:
         ENABLE_HARDENED_RUNTIME: YES
 
   AzimuthBluetoothHelper:
+    templates: [TeamSigned]
     type: tool
     platform: macOS
     sources:
@@ -202,6 +213,7 @@ targets:
         OTHER_CODE_SIGN_FLAGS: "$(inherited) -i $(PRODUCT_BUNDLE_IDENTIFIER)"
 
   AzimuthTests:
+    templates: [TeamSigned]
     type: bundle.unit-test
     platform: macOS
     sources:

@@ -1,80 +1,81 @@
-//! Local CSV imports and selective FM corrections.
+//! Memories from a `RepeaterBook` export.
 
 use kenwood_thd75::memory::repeaterbook::{Correction, CsvLine, MatchStatus, RepeaterBook};
 
 use super::{Arc, AutomationError, MemoryBook, MemoryPreview, RegularChannel, invalid};
 
-/// A parsed local export bound to the exact radio snapshot used for matching.
+/// The repeaters of a `RepeaterBook` export, beside the memories of a radio.
 #[derive(Debug, uniffi::Object)]
 pub struct RepeaterDirectory {
     book: Arc<MemoryBook>,
     export: RepeaterBook,
 }
 
-/// A source row. Non-importable rows remain visible for review.
+/// A repeater of the export.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct DirectoryRow {
-    /// One-based physical line of this record.
+    /// Line of the file where it begins, counted from 1.
     pub line: u64,
-    /// Repeater call.
+    /// Callsign.
     pub call: String,
-    /// Location, county and state from the export.
+    /// Place, county and state.
     pub place: String,
-    /// Repeater output MHz.
+    /// Frequency on which the repeater transmits, in MHz.
     pub output: String,
-    /// Repeater input MHz.
+    /// Frequency on which the repeater receives, in MHz.
     pub input: String,
-    /// Uplink and downlink signaling.
+    /// Signaling to the repeater and from it.
     pub tones: String,
-    /// Listed operating modes.
+    /// Modes that the export lists.
     pub modes: String,
-    /// Whether the model supports importing this as a new FM channel.
+    /// Whether it can become an FM memory.
     pub importable: bool,
 }
 
-/// An FM channel matched by name and output to exactly one source record.
+/// An FM memory that differs from the one repeater with its name and receive
+/// frequency.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct DirectoryDifference {
-    /// Programmed radio slot.
+    /// Number of the memory.
     pub number: u16,
-    /// Unique matching physical CSV line.
+    /// Line of the repeater in the file.
     pub line: u64,
-    /// Current effective input MHz if it can be computed.
+    /// Transmit frequency of the memory in MHz, if it can be computed.
     pub input: Option<String>,
-    /// Current effective uplink and downlink signaling.
+    /// Signaling of the memory for transmitting and receiving.
     pub tones: String,
-    /// True when the input differs from the selected row.
+    /// Whether the transmit frequency differs.
     pub input_differs: bool,
-    /// True when specified signaling differs from the selected row.
+    /// Whether signaling that the export names differs.
     pub tone_differs: bool,
 }
 
-/// Candidate mapping for bulk import. The destination must be empty.
+/// A repeater to import, and the memory for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct DirectoryPlacement {
-    /// One-based physical line of a parsed record.
+    /// Line of the repeater in the file.
     pub line: u64,
-    /// Regular channel number.
+    /// Number of an empty memory.
     pub number: u16,
 }
 
-/// Subset of a matching repeater row to correct.
+/// What to correct in a memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum DirectoryFields {
-    /// Correct the effective transmit frequency.
+    /// The transmit frequency.
     Input,
-    /// Correct only signaling specified by the export.
+    /// The signaling that the export names.
     Tone,
-    /// Correct input and specified signaling.
+    /// Both.
     Both,
 }
 
-/// A single selected correction.
+/// A memory to correct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct DirectoryCorrection {
-    /// Programmed regular channel number.
+    /// Number of the memory.
     pub number: u16,
-    /// Fields to include in the preview.
+    /// What to correct.
     pub fields: DirectoryFields,
 }
 
@@ -84,11 +85,12 @@ fn index(line: CsvLine) -> u64 {
 
 #[uniffi::export]
 impl MemoryBook {
-    /// Parse an eleven-column UTF-8 `RepeaterBook` export without I/O.
+    /// Read a `RepeaterBook` export: the text of a CSV file with eleven columns.
     ///
     /// # Errors
     ///
-    /// Rejects invalid records or headers.
+    /// Returns [`AutomationError::ChannelOperation`] if the header or a line is
+    /// wrong.
     pub fn repeaters(
         self: Arc<Self>,
         csv: &str,
@@ -100,7 +102,7 @@ impl MemoryBook {
 
 #[uniffi::export]
 impl RepeaterDirectory {
-    /// Return every CSV row in source order.
+    /// Return all repeaters in the order of the file.
     #[must_use]
     pub fn rows(&self) -> Vec<DirectoryRow> {
         self.export
@@ -123,11 +125,16 @@ impl RepeaterDirectory {
             .collect()
     }
 
-    /// Return only unique FM matches with differing input or specified tones.
+    /// Return the FM memories whose transmit frequency or signaling differs from
+    /// the export.
+    ///
+    /// A memory is compared with the repeater that has its name as callsign and its
+    /// receive frequency as output. It is left out if there is none or more than
+    /// one.
     ///
     /// # Errors
     ///
-    /// Rejects undecodable radio channels.
+    /// Returns [`AutomationError::ChannelOperation`] if a memory cannot be decoded.
     pub fn corrections(&self) -> Result<Vec<DirectoryDifference>, AutomationError> {
         let matches = self.export.compare(&self.book.image).map_err(invalid)?;
         Ok(matches
@@ -149,12 +156,13 @@ impl RepeaterDirectory {
             .collect())
     }
 
-    /// Plan the selected CSV lines as new FM channels.
+    /// Preview repeaters as new FM memories.
     ///
     /// # Errors
     ///
-    /// Rejects missing or unsupported lines, invalid or occupied slots,
-    /// repeated destinations and an empty batch. No partial plan is returned.
+    /// Returns [`AutomationError::ChannelOperation`] if `selected` is empty, a line
+    /// is no repeater that can be imported, or a memory is not empty or given
+    /// twice.
     pub fn preview_import(
         &self,
         selected: Vec<DirectoryPlacement>,
@@ -172,12 +180,13 @@ impl RepeaterDirectory {
         )
     }
 
-    /// Plan only the selected input or signaling differences.
+    /// Preview corrections of memories.
     ///
     /// # Errors
     ///
-    /// Rejects unavailable, repeated or ambiguous slots, unrepresentable
-    /// changes and batches with no differences.
+    /// Returns [`AutomationError::ChannelOperation`] if a memory is given twice,
+    /// has no single matching repeater or has reverse on, or if nothing would
+    /// change.
     pub fn preview_corrections(
         &self,
         selected: Vec<DirectoryCorrection>,

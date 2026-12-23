@@ -49,7 +49,7 @@ final class AzimuthCATRecoveryPromptHardwareTests: XCTestCase {
             )
         )
         guard case .failed = connection else {
-            return XCTFail("The MMDVM preflight must stop at the consent prompt.")
+            return XCTFail("Connecting must stop at the question to the user.")
         }
         XCTAssertEqual(
             recoveryFactoryCallCount,

@@ -126,9 +126,7 @@ private struct IFDSPUSBInputProofUnavailable: LocalizedError, Sendable {
 @MainActor
 final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSPModeControlling {
     typealias CoreConnector = @Sendable (ByteTransport) async throws -> any AutomationControllerProtocol
-    typealias RadioModePreflight = @Sendable (
-        any AzimuthRadioTransport
-    ) async throws -> AzimuthRadioWireMode
+    typealias RadioLinkCheckFactory = @Sendable (ByteTransport) -> any RadioLinkCheckProtocol
     typealias USBMMDVMRecoveryFactory = @Sendable (
         _ expectedRadioSerialNumber: String,
         _ qualifiedBluetoothAddress: String?
@@ -164,8 +162,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
     private let schema: AzimuthCoreSettingSchema
     private let connectCore: CoreConnector
     private let makeDashboard: @Sendable () -> DashboardSession
-    private let prepareRadioForAutomation: RadioModePreflight
-    private let proveRadioCATWithoutPacketModeRecovery: RadioModePreflight
+    private let makeLinkCheck: RadioLinkCheckFactory
     private let authorizeBluetoothRecovery: BluetoothRecoveryAuthorization
     private let makeUSBMMDVMRecovery: USBMMDVMRecoveryFactory
     private let makeBluetoothMMDVMUSBRouting: BluetoothMMDVMUSBRoutingFactory
@@ -187,8 +184,8 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
     private var nextCaptureID: UInt64 = 0
     private var connectionSlot: ConnectionSlot?
     private var nextConnectionID: UInt64 = 0
-    private var preflightSlot: RadioModePreflightSlot?
-    private var nextPreflightID: UInt64 = 0
+    private var linkCheckSlot: LinkCheckSlot?
+    private var nextLinkCheckID: UInt64 = 0
     private var disconnectInProgress = false
     private var sessionEpoch: UInt64 = 0
     private var screenPauseDepth = 0
@@ -271,9 +268,10 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
         let task: Task<Void, Error>
     }
 
-    private struct RadioModePreflightSlot {
+    private struct LinkCheckSlot {
         let id: UInt64
-        let task: Task<AzimuthRadioWireMode, Error>
+        let check: any RadioLinkCheckProtocol
+        let task: Task<RadioAnswer, Error>
     }
 
     private struct USBMMDVMRecoverySlot {
@@ -327,14 +325,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
             )
         },
         makeDashboard: @escaping @Sendable () -> DashboardSession = { DashboardSession() },
-        prepareRadioForAutomation: @escaping RadioModePreflight = { transport in
-            try await AzimuthRadioModePreflight(transport: transport).prepareForAutomation()
-        },
-        proveRadioCATWithoutPacketModeRecovery:
-            @escaping RadioModePreflight = { transport in
-                try await AzimuthRadioModePreflight(transport: transport)
-                    .proveCATWithoutPacketModeRecovery()
-            },
+        makeLinkCheck: @escaping RadioLinkCheckFactory = { RadioLinkCheck(transport: $0) },
         authorizeBluetoothRecovery: @escaping BluetoothRecoveryAuthorization = {},
         recoverUSBMMDVM: @escaping USBMMDVMRecoveryFactory = {
             expectedRadioSerialNumber,
@@ -386,9 +377,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
         schema = try AzimuthCoreSettingSchema(records: records)
         self.connectCore = connectCore
         self.makeDashboard = makeDashboard
-        self.prepareRadioForAutomation = prepareRadioForAutomation
-        self.proveRadioCATWithoutPacketModeRecovery =
-            proveRadioCATWithoutPacketModeRecovery
+        self.makeLinkCheck = makeLinkCheck
         self.authorizeBluetoothRecovery = authorizeBluetoothRecovery
         makeUSBMMDVMRecovery = recoverUSBMMDVM
         makeBluetoothMMDVMUSBRouting = routeBluetoothMMDVMToUSB
@@ -417,15 +406,16 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
     }
 
     func connect() async throws {
-        try await connect(
-            expectedRadioSerialNumber: nil,
-            allowsPacketModeRecovery: true
-        )
+        try await connect(expectedRadioSerialNumber: nil, gently: false)
     }
 
+    /// Open the connection and begin a session.
+    ///
+    /// `gently` is for a radio that restarts: see `askRadio(gently:)`. The
+    /// connection is then opened only once.
     private func connect(
         expectedRadioSerialNumber: String?,
-        allowsPacketModeRecovery: Bool
+        gently: Bool
     ) async throws {
         guard !disconnectInProgress else {
             throw RadioControllerError.capabilityUnavailable(
@@ -445,7 +435,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
             guard let self else { throw CancellationError() }
             try await self.runConnectionAttempt(
                 expectedRadioSerialNumber: expectedRadioSerialNumber,
-                allowsPacketModeRecovery: allowsPacketModeRecovery
+                gently: gently
             )
         }
         connectionSlot = ConnectionSlot(id: connectionID, task: task)
@@ -458,39 +448,46 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
         }
     }
 
-    private func runRadioModePreflight(
-        allowsPacketModeRecovery: Bool
-    ) async throws -> AzimuthRadioWireMode {
-        guard preflightSlot == nil else {
+    /// Find out what answers on the open connection.
+    ///
+    /// `gently` sends only the question for the model, and never finds the
+    /// D-STAR modem. After any answer but `.commands`, close the connection
+    /// before the next check.
+    private func askRadio(gently: Bool) async throws -> RadioAnswer {
+        guard linkCheckSlot == nil else {
             throw RadioControllerError.capabilityUnavailable(
-                "Wait for the current radio mode check to finish."
+                "Wait for the current check of the connection to finish."
             )
         }
 
-        let preflightID = nextPreflightID
-        nextPreflightID &+= 1
-        let task = Task { @MainActor [weak self] in
-            guard let self else { throw CancellationError() }
-            if allowsPacketModeRecovery {
-                return try await self.prepareRadioForAutomation(self.transport)
+        let checkID = nextLinkCheckID
+        nextLinkCheckID &+= 1
+        let check = makeLinkCheck(coreTransport)
+        let task = Task {
+            if gently {
+                return try await check.takesCommands() ? RadioAnswer.commands : .nothing
             }
-            return try await self.proveRadioCATWithoutPacketModeRecovery(
-                self.transport
-            )
+            return try await check.run()
         }
-        preflightSlot = RadioModePreflightSlot(id: preflightID, task: task)
-        defer { clearPreflightSlot(id: preflightID) }
+        linkCheckSlot = LinkCheckSlot(id: checkID, check: check, task: task)
+        defer { clearLinkCheckSlot(id: checkID) }
 
-        return try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
+        do {
+            // Cancelling a Swift task does not stop the core. Its own `cancel`
+            // does, and `run` then returns.
+            return try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                check.cancel()
+            }
+        } catch RadioLinkCheckError.Cancelled {
+            throw CancellationError()
         }
     }
 
     private func runConnectionAttempt(
         expectedRadioSerialNumber: String?,
-        allowsPacketModeRecovery: Bool
+        gently: Bool
     ) async throws {
         guard !currentState.connection.isConnected else { return }
         let connectionDescription = transport.device.connection
@@ -552,15 +549,13 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
                 "[Azimuth Radio] \(connectionDescription, privacy: .public) transport open succeeded"
             )
 
-            connectionStage = "radio mode preflight"
-            var wireMode = try await runRadioModePreflight(
-                allowsPacketModeRecovery: allowsPacketModeRecovery
-            )
+            connectionStage = "check of what answers"
+            var answer = try await askRadio(gently: gently)
             try requireEpoch(epoch)
-            if wireMode == .unresponsive, allowsPacketModeRecovery {
-                connectionStage = "\(connectionDescription) session recovery"
+            if answer == .nothing, !gently {
+                connectionStage = "\(connectionDescription) reopen"
                 azimuthRadioCoreLog.notice(
-                    "[Azimuth Radio] \(connectionDescription, privacy: .public) session was unresponsive; reopening once"
+                    "[Azimuth Radio] Nothing answered over \(connectionDescription, privacy: .public); reopening once"
                 )
                 await transport.close()
                 try requireEpoch(epoch)
@@ -571,32 +566,25 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
                     stage: "the \(connectionDescription) recovery reopen"
                 )
                 azimuthRadioCoreLog.notice(
-                    "[Azimuth Radio] \(connectionDescription, privacy: .public) session reopened; retrying mode probe"
+                    "[Azimuth Radio] \(connectionDescription, privacy: .public) reopened; checking again"
                 )
-                connectionStage = "radio mode preflight retry"
-                wireMode = try await runRadioModePreflight(
-                    allowsPacketModeRecovery: allowsPacketModeRecovery
-                )
+                connectionStage = "second check of what answers"
+                answer = try await askRadio(gently: gently)
                 try requireEpoch(epoch)
             }
-            if allowsPacketModeRecovery, wireMode == .mmdvm {
-                if connectionKind == .usb {
-                    usbMmdvmExpectedRadioSerialNumber = await transport.hardwareSerialNumber
-                    throw AzimuthRadioModePreflightError.usbMmdvmMode
-                }
-                throw AzimuthRadioModePreflightError.bluetoothMmdvmMode
-            }
-            guard wireMode == .cat else {
-                if !allowsPacketModeRecovery {
-                    throw RadioControllerError.operationFailed(
-                        "The selected endpoint opened, but ordinary CAT was not ready during this recovery poll. Azimuth sent no packet-mode recovery command and will wait before probing the same endpoint again."
-                    )
-                }
-                if connectionKind == .usb {
-                    throw AzimuthRadioModePreflightError.cdcUnresponsive
-                }
+            switch answer {
+            case .commands:
+                break
+            case .dstarModem where connectionKind == .usb:
+                usbMmdvmExpectedRadioSerialNumber = await transport.hardwareSerialNumber
+                throw RadioControllerError.usbMmdvmMode
+            case .dstarModem:
+                throw RadioControllerError.bluetoothMmdvmMode
+            case .nothing:
                 throw RadioControllerError.operationFailed(
-                    "Azimuth reopened the TH-D75 Bluetooth control link once and repeated the packet-mode recovery sequence, but the radio did not answer with an isolated CAT identity or a valid MMDVM response. Confirm the radio's Bluetooth connection is enabled, then reconnect."
+                    gently
+                        ? "\(connectionDescription) opened, but the radio did not take commands yet."
+                        : Self.noAnswerDescription(connection: connectionDescription)
                 )
             }
 
@@ -641,7 +629,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
                 device: transport.device.name,
                 transport: transport.device.connection
             )
-            connectedState.telemetry.firmware = "V1.03.AZM"
+            connectedState.telemetry.firmware = abi.firmware
             connectedState.telemetry.operatingMode = "Automation ABI \(abi.version)"
             inspectChanges(connectedCore, state: &connectedState)
             publish(connectedState)
@@ -686,9 +674,9 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
             azimuthRadioCoreLog.notice("[Azimuth Radio] Connection ready")
         } catch {
             let detectedUSBMMDVM =
-                (error as? AzimuthRadioModePreflightError) == .usbMmdvmMode
+                (error as? RadioControllerError) == .usbMmdvmMode
             let detectedBluetoothMMDVM =
-                (error as? AzimuthRadioModePreflightError) == .bluetoothMmdvmMode
+                (error as? RadioControllerError) == .bluetoothMmdvmMode
             azimuthRadioCoreLog.error(
                 "[Azimuth Radio] Connection failed during \(connectionStage, privacy: .public) type=\(azimuthRadioErrorIdentity(error), privacy: .public) detail=\(error.localizedDescription, privacy: .private)"
             )
@@ -723,12 +711,8 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
             publishAPRSUnavailable(
                 "APRS is unavailable because the radio connection failed."
             )
-            if error is CancellationError { throw error }
-            if detectedUSBMMDVM {
-                throw RadioControllerError.usbMmdvmMode
-            }
-            if detectedBluetoothMMDVM {
-                throw RadioControllerError.bluetoothMmdvmMode
+            if error is CancellationError || detectedUSBMMDVM || detectedBluetoothMMDVM {
+                throw error
             }
             if let identityMismatch = error as? ExpectedCATRadioIdentityMismatch {
                 throw identityMismatch
@@ -747,7 +731,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
               case .failed = currentState.connection,
               let bluetoothMmdvmUSBSelector else {
             throw RadioControllerError.capabilityUnavailable(
-                "USB-C CAT handoff requires a validated Bluetooth MMDVM response and exactly one verified TH-D75 USB-C endpoint."
+                "USB-C can take over only after the radio's D-STAR modem answered over Bluetooth, and only if exactly one TH-D75 is connected to this Mac by USB-C. Connect again."
             )
         }
 
@@ -759,10 +743,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
             try requireEpoch(authorizedEpoch)
             bluetoothMmdvmUSBHandoffPending = false
             bluetoothMmdvmUSBHandoffAvailable = false
-            try await connect(
-                expectedRadioSerialNumber: nil,
-                allowsPacketModeRecovery: true
-            )
+            try await connect(expectedRadioSerialNumber: nil, gently: false)
         } catch {
             if error is CancellationError || disconnectInProgress {
                 throw CancellationError()
@@ -790,7 +771,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
               case .failed = currentState.connection,
               let bluetoothMmdvmUSBSelector else {
             throw RadioControllerError.capabilityUnavailable(
-                "Automatic Bluetooth CAT routing requires a validated Bluetooth MMDVM response and exactly one verified TH-D75 USB-C endpoint connected to this Mac."
+                "Azimuth can route the gateway to USB-C only after the radio's D-STAR modem answered over Bluetooth, and only if exactly one TH-D75 is connected to this Mac by USB-C. Connect again."
             )
         }
 
@@ -841,13 +822,11 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
 
             try await transport.open()
             try requireEpoch(epoch)
-            let usbMode = try await runRadioModePreflight(
-                allowsPacketModeRecovery: true
-            )
+            let answer = try await askRadio(gently: false)
             try requireEpoch(epoch)
-            guard usbMode == .cat else {
+            guard answer == .commands else {
                 throw RadioControllerError.operationFailed(
-                    "The alternate USB-C endpoint did not prove CAT mode, so Azimuth did not change Menu 985 or Menu 650."
+                    "The radio takes no commands over USB-C either, so Azimuth changed neither Menu 985 nor Menu 650."
                 )
             }
 
@@ -948,7 +927,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
         }
         try await connect(
             expectedRadioSerialNumber: expectedRadioSerialNumber,
-            allowsPacketModeRecovery: true
+            gently: false
         )
     }
 
@@ -1175,7 +1154,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
               let expectedRadioSerialNumber = usbMmdvmExpectedRadioSerialNumber,
               case .failed = currentState.connection else {
             throw RadioControllerError.capabilityUnavailable(
-                "Automatic CAT recovery requires a validated USB MMDVM response and a stable radio serial number from that USB device."
+                "Azimuth can turn DV Gateway off only after the radio's D-STAR modem answered over USB-C, and only if the USB port gives the radio's serial number. Connect again."
             )
         }
 
@@ -1321,7 +1300,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
         endExclusive(operation)
         try await connect(
             expectedRadioSerialNumber: expectedRadioSerialNumber,
-            allowsPacketModeRecovery: true
+            gently: false
         )
     }
 
@@ -1331,7 +1310,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
               case .failed = currentState.connection,
               let sameRadioBluetoothSelector else {
             throw RadioControllerError.capabilityUnavailable(
-                "Bluetooth CAT handoff requires a validated USB MMDVM response and a stable same-radio serial identity."
+                "Bluetooth can take over only after the radio's D-STAR modem answered over USB-C, and only if the USB port gives the radio's serial number. Connect again."
             )
         }
 
@@ -1345,7 +1324,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
             try requireEpoch(authorizedEpoch)
             try await connect(
                 expectedRadioSerialNumber: expectedRadioSerialNumber,
-                allowsPacketModeRecovery: true
+                gently: false
             )
         } catch {
             await transport.close()
@@ -1392,10 +1371,10 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
             _ = try? await connectionSlot.task.value
             clearConnectionSlot(id: connectionSlot.id)
         }
-        if let preflightSlot {
-            preflightSlot.task.cancel()
-            _ = try? await preflightSlot.task.value
-            clearPreflightSlot(id: preflightSlot.id)
+        if let linkCheckSlot {
+            linkCheckSlot.check.cancel()
+            _ = try? await linkCheckSlot.task.value
+            clearLinkCheckSlot(id: linkCheckSlot.id)
         }
         if let closeSlot = connectedCatCoreCloseSlot {
             // The old automation actor remains the transport owner until this
@@ -1608,7 +1587,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
             let message = Self.describe(error)
             switch error {
             case AutomationError.AutomationRestoration, AutomationError.ControllerClosed,
-                 AutomationError.UsbTransport, AutomationError.Internal:
+                 AutomationError.Internal:
                 await transitionToLostConnection(message: message, epoch: context.epoch)
             default:
                 var state = currentState
@@ -1647,7 +1626,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
             let message = Self.describe(error)
             switch error {
             case AutomationError.AutomationRestoration, AutomationError.ControllerClosed,
-                 AutomationError.UsbTransport, AutomationError.Internal:
+                 AutomationError.Internal:
                 await transitionToLostConnection(message: message, epoch: context.epoch)
             default:
                 var state = currentState
@@ -1709,7 +1688,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
             let message = Self.describe(error)
             switch error {
             case AutomationError.AutomationRestoration, AutomationError.ControllerClosed,
-                 AutomationError.UsbTransport, AutomationError.Internal:
+                 AutomationError.Internal:
                 await transitionToLostConnection(message: message, epoch: context.epoch)
             case AutomationError.Dashboard where Task.isCancelled && session.snapshot() == nil:
                 return
@@ -1769,7 +1748,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
             let message = Self.describe(error)
             switch error {
             case AutomationError.AutomationRestoration, AutomationError.ControllerClosed,
-                 AutomationError.UsbTransport, AutomationError.Internal:
+                 AutomationError.Internal:
                 await transitionToLostConnection(message: message, epoch: context.epoch)
             default:
                 var state = currentState
@@ -2968,24 +2947,18 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
                     try requireEpoch(epoch)
                     continue
                 }
-                let mode = try await runRadioModePreflight(
-                    allowsPacketModeRecovery: false
-                )
+                let answer = try await askRadio(gently: true)
                 try Task.checkCancellation()
                 try requireEpoch(epoch)
-                switch mode {
-                case .cat:
+                if answer == .commands {
                     azimuthRadioCoreLog.notice(
-                        "[Azimuth Radio] USB CAT returned after MMDVM recovery"
+                        "[Azimuth Radio] The radio takes commands over USB-C again"
                     )
                     await transport.close()
                     try requireEpoch(epoch)
                     return
-                case .mmdvm:
-                    lastObservation = "USB-C was still carrying MMDVM data."
-                case .unresponsive:
-                    lastObservation = "USB-C reopened but did not answer CAT."
                 }
+                lastObservation = "USB-C opened again, but the radio did not take commands yet."
             } catch is CancellationError {
                 if epoch == sessionEpoch {
                     await transport.close()
@@ -2997,7 +2970,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
                 }
                 throw error
             } catch {
-                lastObservation = Self.describe(error)
+                lastObservation = Self.sentence(Self.describe(error))
             }
             try requireEpoch(epoch)
             await transport.close()
@@ -3013,7 +2986,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
         case .alreadyOffCatReady: "Menu 650 was already Off"
         }
         throw RadioControllerError.operationFailed(
-            "\(menuState), but USB CAT did not return during the \(seconds)-second recovery window. \(lastObservation) Power-cycle the radio before retrying."
+            "\(menuState), but the radio took no commands over USB-C within \(seconds) seconds. \(lastObservation) Switch the radio off and on, then connect again."
         )
     }
 
@@ -3037,24 +3010,18 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
                     expectedRadioSerialNumber,
                     stage: "the post-routing Bluetooth reopen"
                 )
-                let mode = try await runRadioModePreflight(
-                    allowsPacketModeRecovery: false
-                )
+                let answer = try await askRadio(gently: true)
                 try Task.checkCancellation()
                 try requireEpoch(epoch)
-                switch mode {
-                case .cat:
+                if answer == .commands {
                     azimuthRadioCoreLog.notice(
-                        "[Azimuth Radio] Bluetooth CAT returned after DV Gateway routing"
+                        "[Azimuth Radio] The radio takes commands over Bluetooth again"
                     )
                     await transport.close()
                     try requireEpoch(epoch)
                     return
-                case .mmdvm:
-                    lastObservation = "Bluetooth was still carrying MMDVM data."
-                case .unresponsive:
-                    lastObservation = "Bluetooth reopened but did not answer CAT."
                 }
+                lastObservation = "Bluetooth opened again, but the radio did not take commands yet."
             } catch is CancellationError {
                 if epoch == sessionEpoch {
                     await transport.close()
@@ -3066,7 +3033,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
                 }
                 throw error
             } catch {
-                lastObservation = Self.describe(error)
+                lastObservation = Self.sentence(Self.describe(error))
             }
             try requireEpoch(epoch)
             await transport.close()
@@ -3084,7 +3051,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
             "Menu 985 was already routed to USB-C"
         }
         throw RadioControllerError.operationFailed(
-            "\(routingState), but Bluetooth CAT did not return during the \(seconds)-second recovery window. \(lastObservation) Power-cycle the radio before reconnecting Bluetooth."
+            "\(routingState), but the radio took no commands over Bluetooth within \(seconds) seconds. \(lastObservation) Switch the radio off and on, then connect again."
         )
     }
 
@@ -3133,10 +3100,8 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
     /// hints when its tty path changes; Bluetooth is already rebound to its
     /// exact paired address and expected CAT serial before this loop begins.
     /// Every successful candidate must still prove the approved `AE` identity
-    /// in the newly created automation core. Poll attempts use CAT-only
-    /// preflight and never send packet-mode recovery bytes, so an early-open
-    /// endpoint cannot overwrite the Menu 506 band returned by the approved
-    /// MCP operation.
+    /// in the newly created automation core. Before that, an attempt only asks
+    /// the radio for its model, because the radio can still be restarting.
     private func waitForSameEndpointAfterAPRSRecovery(
         proof: APRSDVGatewayRecoveryProof,
         recoveryGeneration: UInt64,
@@ -3178,7 +3143,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
             do {
                 try await connect(
                     expectedRadioSerialNumber: proof.radioSerialNumber,
-                    allowsPacketModeRecovery: false
+                    gently: true
                 )
                 try requireAPRSRecovery(recoveryGeneration)
                 guard Self.aprsRecoveryDeviceMatches(
@@ -3205,18 +3170,8 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
                 throw identityMismatch
             } catch is CancellationError {
                 throw CancellationError()
-            } catch let error as RadioControllerError {
-                switch error {
-                case .usbMmdvmMode, .bluetoothMmdvmMode:
-                    lastObservation = "The selected endpoint was still carrying DV Gateway packet data."
-                case .operationFailed(let detail),
-                     .capabilityUnavailable(let detail):
-                    lastObservation = detail
-                default:
-                    lastObservation = error.localizedDescription
-                }
             } catch {
-                lastObservation = Self.describe(error)
+                lastObservation = Self.sentence(Self.describe(error))
             }
 
             try requireAPRSRecovery(recoveryGeneration)
@@ -3300,7 +3255,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
                 try requireIFDSPUSBHandoff(handoffGeneration)
                 try await connect(
                     expectedRadioSerialNumber: expectedRadioSerialNumber,
-                    allowsPacketModeRecovery: false
+                    gently: true
                 )
                 try requireIFDSPUSBHandoff(handoffGeneration)
                 guard transport.device.connectionKind == .usb,
@@ -3328,17 +3283,8 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
                 throw proofError
             } catch is CancellationError {
                 throw CancellationError()
-            } catch let error as RadioControllerError {
-                switch error {
-                case .usbMmdvmMode:
-                    lastObservation = "USB-C was still carrying MMDVM data."
-                case .operationFailed(let detail):
-                    lastObservation = detail
-                default:
-                    lastObservation = error.localizedDescription
-                }
             } catch {
-                lastObservation = Self.describe(error)
+                lastObservation = Self.sentence(Self.describe(error))
             }
             try requireIFDSPUSBHandoff(handoffGeneration)
             await transport.close()
@@ -3598,7 +3544,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
         let transportState = await transport.state
         let fatalCoreError: Bool
         switch error {
-        case AutomationError.ControllerClosed, AutomationError.UsbTransport:
+        case AutomationError.ControllerClosed:
             fatalCoreError = true
         default:
             fatalCoreError = false
@@ -3748,9 +3694,9 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
         connectionSlot = nil
     }
 
-    private func clearPreflightSlot(id: UInt64) {
-        guard preflightSlot?.id == id else { return }
-        preflightSlot = nil
+    private func clearLinkCheckSlot(id: UInt64) {
+        guard linkCheckSlot?.id == id else { return }
+        linkCheckSlot = nil
     }
 
     private func clearUSBMMDVMRecoverySlot(id: UInt64) {
@@ -3891,13 +3837,22 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
         return .operationFailed(Self.describe(error))
     }
 
+    /// What to do when neither commands nor the D-STAR modem answered.
+    private static func noAnswerDescription(connection: String) -> String {
+        "The radio did not answer over \(connection). Switch it off and on, then connect again. If it still does not answer, set Menu 650 (DV Gateway) and Menus 405 and 590 (PC output) to Off. DV Gateway and KISS use the interface that is set in Menus 985 and 983; the radio takes commands on the other one."
+    }
+
+    /// Return `text` with a period at its end.
+    private static func sentence(_ text: String) -> String {
+        text.hasSuffix(".") ? text : text + "."
+    }
+
     private static func describe(_ error: Error) -> String {
         switch error {
         case AutomationError.Journal(let detail): return detail
         case AutomationError.Dashboard(let detail): return detail
         case AutomationError.VfoOperation(let detail): return detail
         case AutomationError.ChannelOperation(let detail): return detail
-        case AutomationError.UsbTransport(let detail): return "Radio transport failed: \(detail)"
         case AutomationError.AutomationQualification(let detail):
             return "Automation qualification failed: \(detail)"
         case AutomationError.AutomationRestoration(let operation, let detail):
@@ -3949,6 +3904,8 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
         case AutomationError.IfDspRestoration(let detail):
             return "IF-DSP could not restore and verify every saved radio value: \(detail)"
         case AutomationError.Shutdown(let detail): return "Radio shutdown failed: \(detail)"
+        case RadioLinkCheckError.ConnectionFailed(let detail):
+            return sentence("The connection to the radio failed: \(detail)")
         case DvGatewayRecoveryError.Cancelled:
             return "Automatic CAT recovery was cancelled before Menu 650 could be changed."
         case DvGatewayRecoveryError.OperationAlreadyRun:
@@ -3960,7 +3917,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
         case DvGatewayRecoveryError.InvalidExpectedRadioSerial(let detail):
             return "The retained CAT radio serial is invalid. Reconnect and verify the selected radio. \(detail)"
         case DvGatewayRecoveryError.BluetoothIdentityUnavailable(let detail):
-            return "Azimuth opened Bluetooth but could not read that radio's serial identity. \(detail)"
+            return "Azimuth could not find the radio by its serial number over Bluetooth: \(detail)."
         case DvGatewayRecoveryError.RadioIdentityMismatch(let expected, let actual):
             return "Azimuth refused to change Menu 650 because Bluetooth reached radio \(actual), but USB-C identified radio \(expected)."
         case DvGatewayRecoveryError.RadioOperation(let detail):
@@ -3974,7 +3931,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
         case DvGatewayCatDisableError.Cancelled:
             return "IF-DSP DV Gateway recovery was cancelled before Menu 650 could be changed."
         case DvGatewayCatDisableError.ControllerUnavailable(let detail):
-            return "The authenticated Bluetooth radio session ended before Azimuth could inspect Menu 650. \(detail) No radio setting was changed."
+            return "There is no session with the radio: \(detail). Reconnect before another operation."
         case DvGatewayCatDisableError.InvalidExpectedRadioSerial(let detail):
             return "Azimuth refused to open the Menu 650 mutation gate because the approved CAT session serial is invalid. \(detail) No radio setting was changed."
         case DvGatewayCatDisableError.CatIdentityUnavailable(let detail):
@@ -3994,7 +3951,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
         case AprsCurrentModeRecoveryError.Cancelled:
             return "APRS recovery was cancelled before the persistent-setting mutation gate. No radio setting was changed."
         case AprsCurrentModeRecoveryError.ControllerUnavailable(let detail):
-            return "The authenticated CAT actor ended before Azimuth could verify Menu 983, Menu 506, and Menu 650 together. \(detail) No radio setting was changed."
+            return "There is no session with the radio: \(detail). Reconnect the selected endpoint before trying again."
         case AprsCurrentModeRecoveryError.InvalidExpectedRadioSerial(let detail):
             return "Azimuth refused to open APRS recovery because the approved CAT serial is invalid. \(detail) No radio setting was changed."
         case AprsCurrentModeRecoveryError.CatIdentityUnavailable(let detail):
@@ -4067,7 +4024,7 @@ final class AzimuthLiveRadioController: RadioControlling, APRSControlling, IFDSP
         case .bluetoothUnavailable(let detail):
             return "The Bluetooth connection could not be opened. \(detail)"
         case .controllerUnavailable(let detail):
-            return "The CAT controller ended before accepting recovery. \(detail)"
+            return "There is no session with the radio: \(detail)."
         case .invalidExpectedRadioSerial(let detail):
             return "The retained CAT radio serial is invalid. \(detail)"
         case .catIdentityUnavailable(let detail):

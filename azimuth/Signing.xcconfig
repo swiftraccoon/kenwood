@@ -1,0 +1,3 @@
+// Your team for a physical iPad stands in Signing.local.xcconfig, which git
+// ignores. Without that file the project is signed for this Mac alone.
+#include? "Signing.local.xcconfig"

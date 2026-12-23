@@ -166,9 +166,10 @@ private enum AzimuthBluetoothTransportTarget: Sendable {
 /// Normal Azimuth radio transport over one paired macOS Bluetooth SPP link.
 ///
 /// The transport never opens by display name. Its factory receives the exact
-/// address retained in `endpoint`. Exact-address links remain raw until the
-/// controller runs its packet-mode preflight; same-radio fallback links expose
-/// the CAT serial proved by the generated core through `hardwareSerialNumber`.
+/// address retained in `endpoint`. Nothing is known about the radio behind an
+/// exact-address link until the controller has asked it; same-radio fallback
+/// links expose the CAT serial proved by the generated core through
+/// `hardwareSerialNumber`.
 public actor AzimuthBluetoothRadioTransport: AzimuthRadioTransport {
     public nonisolated let device: AzimuthRadioDevice
     public nonisolated let stateStream: AsyncStream<AzimuthRadioTransportState>

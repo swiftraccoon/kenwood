@@ -134,9 +134,11 @@ final class AzimuthCoreByteTransport: ByteTransport, @unchecked Sendable {
         azimuthCoreIOLog.error("[Azimuth Core I/O] \(kind, privacy: .public)#\(operation, privacy: .public) failed type=\(errorType, privacy: .public) elapsedMs=\(elapsedMilliseconds(since: started), privacy: .public) detail=\(error.localizedDescription, privacy: .private)")
     }
 
+    /// The core puts this text into its own errors, which the user reads.
     private static func platformError(_ error: Error) -> ByteTransportError {
         if let transportError = error as? ByteTransportError { return transportError }
-        return .Platform(message: String(describing: error))
+        let description = (error as? LocalizedError)?.errorDescription
+        return .Platform(message: description ?? String(describing: error))
     }
 }
 
@@ -149,7 +151,7 @@ enum AzimuthCoreIntegrationError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .catalogCount(let expected, let actual):
-            return "AzimuthCore supplied \(actual) settings; schema 3 requires \(expected)."
+            return "AzimuthCore supplied \(actual) settings instead of \(expected)."
         case .duplicateSettingID(let id):
             return "AzimuthCore supplied duplicate setting ID \(id)."
         case .unsupportedSetting(let id, let reason):
@@ -200,7 +202,7 @@ struct AzimuthCoreSettingSchema: Sendable {
         self.records = records
         recordsByID = indexed
         productCatalog = RadioSettingCatalog(
-            source: .reviewedSchema(version: "MCP-D75 schema 3"),
+            source: .builtIn,
             definitions: definitions
         )
     }
@@ -216,7 +218,7 @@ struct AzimuthCoreSettingSchema: Sendable {
             title: record.displayName(),
             summary: record.writeRestriction() ?? summary(for: record, specialized: specialized),
             domain: mapped.domain,
-            menuNumbers: THD75MenuNumberIndex.numbers(for: identifier),
+            menuNumber: record.menuNumber(),
             schemaReference: "MCP-D75 \(menuName(record.menu())) • 0x\(String(record.offset(), radix: 16, uppercase: true))",
             requiresRestart: record.requiresRestart(),
             requiresReconnect: record.requiresReconnect(),

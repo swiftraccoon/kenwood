@@ -1,4 +1,4 @@
-//! Borrow the radio's script so tests can check the final exchange.
+//! A borrowed [`MockTransport`], so that a test can look at it afterwards.
 
 use kenwood_transport::{MockTransport, Transport, TransportError};
 

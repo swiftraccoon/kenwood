@@ -1,4 +1,8 @@
-//! Swift-facing macOS Bluetooth Classic SPP byte transport.
+//! Bluetooth to the radio on a Mac.
+//!
+//! The app's helper program `AzimuthBluetoothHelper` does the Bluetooth work. A
+//! process can have one connection at a time. On other systems every call that
+//! needs Bluetooth returns [`BluetoothLinkError::UnsupportedPlatform`].
 
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -24,125 +28,118 @@ use crate::terminal_mode::{
     open_selected_bluetooth_transport, transport_error_detail,
 };
 
-/// Largest byte vector accepted by one Swift-facing link operation.
-///
-/// One foreign call carries at most 4,096 CAT, MCP, KISS or MMDVM bytes.
+/// Most bytes of one read or write.
 const MAXIMUM_BLUETOOTH_TRANSFER_BYTES: u32 = 4_096;
 
-/// A paired macOS Bluetooth Classic device.
-///
-/// `display_name` is presentation only. `address` is the exact stable selector
-/// that must be passed back when constructing an address-bound link.
+/// A device that is paired with the Mac.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct BluetoothPairedDevice {
-    /// Exact Bluetooth address returned by `IOBluetooth`.
+    /// Its address, for [`BluetoothLinkTarget`].
     pub address: String,
-    /// Human-readable paired-device name.
+    /// Its name, to show. It does not tell whether the device is a TH-D75.
     pub display_name: String,
 }
 
-/// One bounded paired-device discovery snapshot for the connection picker.
-///
-/// Every record is an unqualified paired device. Its exact address is stable
-/// selection identity; its display name is presentation only. Opening a record
-/// still requires strict CAT identity qualification before Azimuth treats it
-/// as a TH-D75.
+/// The devices that are paired with the Mac.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct BluetoothDeviceDiscovery {
-    /// Every paired device from the bounded native snapshot.
+    /// All paired devices, by name and then address.
     pub devices: Vec<BluetoothPairedDevice>,
 }
 
-/// How a normal Azimuth Bluetooth link chooses one paired radio.
+/// Which device a [`BluetoothByteTransport`] opens.
+///
+/// A serial number has eight characters. An address has six pairs of
+/// hexadecimal digits with `-` or `:` between them.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum BluetoothLinkTarget {
-    /// Open one paired SPP device by its exact Bluetooth address.
+    /// The device with this address. The radio is not asked anything.
     ExactAddress {
-        /// Exact 17-character address returned by
-        /// [`discover_paired_bluetooth_devices`].
+        /// Address of the device.
         address: String,
     },
-    /// Enumerate paired devices and select only the radio whose CAT serial
-    /// exactly matches the stable serial previously learned from USB.
+    /// The radio with this serial number, as it was read over USB.
+    ///
+    /// The first `open` asks the paired devices one after the other: at most eight
+    /// devices, and no longer than 100 seconds. Later ones use the address that was
+    /// found.
     ExpectedUsbSerial {
-        /// Exact validated eight-character TH-D75 serial number.
+        /// Serial number of the radio.
         serial_number: String,
     },
-    /// Open one already resolved address and re-prove the expected CAT serial.
-    ///
-    /// This avoids another paired-device scan without weakening the physical
-    /// radio identity gate. It retains the exact address from a successful
-    /// [`Self::ExpectedUsbSerial`] selection.
+    /// The device with this address, if it is the radio with this serial number.
     ExactAddressExpectedUsbSerial {
-        /// Exact 17-character paired Bluetooth address.
+        /// Address of the device.
         address: String,
-        /// Exact validated eight-character TH-D75 serial number.
+        /// Serial number of the radio.
         serial_number: String,
     },
 }
 
-/// Failure from paired-device discovery or a normal Bluetooth byte link.
+/// Why a Bluetooth call failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum BluetoothLinkError {
-    /// Native `IOBluetooth` SPP is available only in the macOS build.
-    #[error("native TH-D75 Bluetooth control is available only on macOS")]
+    /// This system has no Bluetooth connection to the radio: only a Mac has.
+    #[error("Bluetooth to the radio works only on a Mac")]
     UnsupportedPlatform,
-    /// An address selector was not an exact Bluetooth address.
-    #[error("Bluetooth address must contain six two-digit hexadecimal octets: {address}")]
+    /// The address has the wrong form.
+    #[error("{address} is not a Bluetooth address, which has six pairs of hexadecimal digits")]
     InvalidAddress {
-        /// Rejected address.
+        /// Address that was given.
         address: String,
     },
-    /// The expected USB serial did not satisfy the radio's exact serial type.
-    #[error("expected USB radio serial is invalid: {detail}")]
+    /// The serial number has the wrong form.
+    #[error("the given serial number is not valid: {detail}")]
     InvalidExpectedUsbSerial {
-        /// Validation detail.
+        /// What is wrong.
         detail: String,
     },
-    /// The embedded signed helper or paired SPP endpoint was unavailable.
+    /// The helper is missing or failed, no paired device has the serial number, or
+    /// the device could not be opened, read or written.
     #[error("Bluetooth {operation} failed: {detail}")]
     BluetoothUnavailable {
-        /// Bounded operation which failed.
+        /// What was tried, in words.
         operation: String,
-        /// Native/helper error chain.
+        /// What went wrong.
         detail: String,
     },
-    /// The opened SPP endpoint did not provide a valid bounded CAT identity.
-    #[error("could not prove the Bluetooth radio CAT serial: {detail}")]
+    /// The device did not tell the serial number of a TH-D75.
+    #[error("could not read the serial number of the Bluetooth radio: {detail}")]
     CatIdentityUnavailable {
-        /// Protocol, timeout, or transport detail.
+        /// What went wrong.
         detail: String,
     },
-    /// Serial-based selection reopened a different radio than the one requested.
-    #[error("Bluetooth radio serial {actual} does not match expected USB radio serial {expected}")]
+    /// It is another radio.
+    #[error("the Bluetooth radio has serial number {actual}, not {expected}")]
     SerialMismatch {
-        /// USB serial requested by the caller.
+        /// Serial number that was given.
         expected: String,
-        /// CAT serial returned after the selected SPP endpoint opened.
+        /// Serial number of the radio.
         actual: String,
     },
-    /// A byte operation was requested without an open SPP link.
-    #[error("the Bluetooth radio link is not open")]
+    /// The connection is not open.
+    #[error("the Bluetooth connection is not open")]
     NotOpen,
-    /// A close, reopen, write, or explicit cancellation interrupted a pending
-    /// blocking RFCOMM read before it returned any bytes.
-    #[error("the pending Bluetooth read was interrupted")]
+    /// A write, a close or [`BluetoothByteTransport::cancel_pending_read`] ended
+    /// the waiting read, or came between the last read and this one. No bytes are
+    /// lost: read again.
+    #[error("the Bluetooth read was interrupted; read again")]
     ReadInterrupted,
-    /// Explicit cancellation interrupted a pending Bluetooth helper open.
-    #[error("the pending Bluetooth open was interrupted")]
+    /// [`BluetoothByteTransport::cancel_pending_open`] ended the opening.
+    #[error("opening the Bluetooth connection was cancelled")]
     OpenInterrupted,
-    /// A read or write exceeded the bounded foreign-call transfer size.
-    #[error("Bluetooth transfer length {requested} is outside 1..={maximum} bytes")]
+    /// A read or write of no bytes or of too many.
+    #[error("one Bluetooth read or write has 1 to {maximum} bytes, not {requested}")]
     InvalidTransferLength {
-        /// Requested byte count.
+        /// Bytes that were asked for.
         requested: u32,
-        /// Largest accepted byte count.
+        /// Most bytes of one call: 4,096.
         maximum: u32,
     },
-    /// Internal link state could not be read safely.
-    #[error("Bluetooth link state is unavailable: {detail}")]
+    /// An earlier call panicked. Make a new object.
+    #[error("the Bluetooth object cannot be used any more, make a new one: {detail}")]
     StateUnavailable {
-        /// Lock failure detail.
+        /// What went wrong.
         detail: String,
     },
 }
@@ -202,18 +199,12 @@ impl Transport for OpenBluetoothTransport {
     }
 }
 
-/// One normal, selectable macOS Bluetooth Classic SPP byte link.
+/// A Bluetooth connection to one paired radio.
 ///
-/// The object is permanently bound either to an exact paired-device address or
-/// to an exact USB radio serial. An exact-address target opens raw SPP so
-/// Azimuth's mode preflight can identify and recover CAT, KISS, or MMDVM state.
-/// A serial-qualified target first exits transient packet modes, then performs
-/// a fresh bounded CAT `AE` proof and exposes that matched serial through
-/// [`Self::matched_cat_serial`]. The recovered stream remains owned as a raw
-/// protocol session so the caller's normal mode preflight sees a clean link.
-/// The underlying TH-D75 transport retains its process-wide one-helper lease,
-/// so a second live Bluetooth owner fails instead of competing for the radio's
-/// single SPP channel.
+/// It does the Bluetooth work of a [`ByteTransport`](crate::ByteTransport) that
+/// the app writes. Such an adapter handles reads and writes of no bytes itself,
+/// splits longer ones, and calls [`Self::cancel_pending_read`] when its task is
+/// cancelled.
 #[derive(Debug, uniffi::Object)]
 pub struct BluetoothByteTransport {
     #[cfg(target_os = "macos")]
@@ -237,15 +228,13 @@ pub struct BluetoothByteTransport {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl BluetoothByteTransport {
-    /// Construct a closed link for an exact address or USB-serial target.
-    ///
-    /// Construction performs syntax validation only and never launches the
-    /// helper or opens a radio. Call [`Self::open`] for the bounded native work.
+    /// Make a closed connection. Nothing is opened yet.
     ///
     /// # Errors
     ///
     /// Returns [`BluetoothLinkError::InvalidAddress`] or
-    /// [`BluetoothLinkError::InvalidExpectedUsbSerial`] for an invalid target.
+    /// [`BluetoothLinkError::InvalidExpectedUsbSerial`] if the target has the wrong
+    /// form.
     #[uniffi::constructor]
     pub fn new(target: BluetoothLinkTarget) -> Result<Arc<Self>, BluetoothLinkError> {
         #[cfg(target_os = "macos")]
@@ -305,18 +294,16 @@ impl BluetoothByteTransport {
         }))
     }
 
-    /// Open the bound SPP endpoint.
+    /// Open the connection. Does nothing if it is open.
     ///
-    /// Address targets open that address as an unqualified byte stream so the
-    /// caller can run Azimuth's packet-mode preflight. USB-serial targets use
-    /// the signed helper's bounded paired-device snapshot and identity probes
-    /// to auto-match the same physical radio. Both serial-qualified target
-    /// forms recover transient packet mode and query the final opened endpoint
-    /// again before exposing it to byte operations.
+    /// With a serial number, packet mode of the radio is ended first, and the radio
+    /// is asked for its number. Without one, the radio can be in any mode.
     ///
     /// # Errors
     ///
-    /// Returns a typed platform, helper, selection, identity, or mismatch error.
+    /// Returns [`BluetoothLinkError::OpenInterrupted`] after
+    /// [`Self::cancel_pending_open`], and otherwise what went wrong with the
+    /// helper, the device or the serial number.
     #[cfg_attr(
         not(target_os = "macos"),
         expect(
@@ -380,12 +367,16 @@ impl BluetoothByteTransport {
         }
     }
 
-    /// Write one bounded byte vector to the open RFCOMM stream.
+    /// Send 1 to 4,096 bytes.
+    ///
+    /// The waiting read, or else the next one, ends with
+    /// [`BluetoothLinkError::ReadInterrupted`]: read again.
     ///
     /// # Errors
     ///
-    /// Returns [`BluetoothLinkError::NotOpen`], a transfer-bound error, a typed
-    /// unsupported-platform error, or the complete native transport error.
+    /// Returns [`BluetoothLinkError::InvalidTransferLength`],
+    /// [`BluetoothLinkError::NotOpen`], or
+    /// [`BluetoothLinkError::BluetoothUnavailable`] if the write failed.
     #[cfg_attr(
         not(target_os = "macos"),
         expect(
@@ -419,15 +410,15 @@ impl BluetoothByteTransport {
         }
     }
 
-    /// Wait for and return no more than `max_length` RFCOMM bytes.
-    ///
-    /// An empty vector is never used as an idle tick. Native EOF is returned as
-    /// an error, matching Azimuth's existing blocking byte-transport contract.
+    /// Wait for bytes and return at most `max_length` of them, which is 1 to 4,096.
+    /// The result is never empty.
     ///
     /// # Errors
     ///
-    /// Returns [`BluetoothLinkError::NotOpen`], a transfer-bound error, a typed
-    /// unsupported-platform error, or the complete native transport error.
+    /// Returns [`BluetoothLinkError::InvalidTransferLength`],
+    /// [`BluetoothLinkError::NotOpen`], [`BluetoothLinkError::ReadInterrupted`], or
+    /// [`BluetoothLinkError::BluetoothUnavailable`] if the connection has ended or
+    /// the read failed.
     #[cfg_attr(
         not(target_os = "macos"),
         expect(
@@ -480,14 +471,14 @@ impl BluetoothByteTransport {
         }
     }
 
-    /// Close the current helper and clear the matched CAT identity.
+    /// Close the connection. Does nothing if it is closed.
     ///
-    /// Closing an already closed object is a successful no-op.
+    /// The waiting read, or else the first one after the next open, ends with
+    /// [`BluetoothLinkError::ReadInterrupted`]: read again.
     ///
     /// # Errors
     ///
-    /// Returns the native close error on macOS. Other platforms have no native
-    /// resource to close and also return success.
+    /// Returns [`BluetoothLinkError::BluetoothUnavailable`] if closing failed.
     #[cfg_attr(
         not(target_os = "macos"),
         expect(
@@ -525,60 +516,46 @@ impl BluetoothByteTransport {
         }
     }
 
-    /// Reopen the same target using its original qualification policy.
-    ///
-    /// This operation is valid both after [`Self::close`] and while the link is
-    /// open. The prior helper is fully closed before a new one is requested.
+    /// Close the connection if it is open, and open the same target again.
     ///
     /// # Errors
     ///
-    /// Returns the same typed failures as [`Self::open`], plus any native close
-    /// failure from the previous helper.
+    /// As [`Self::close`] and [`Self::open`].
     pub async fn reopen(&self) -> Result<(), BluetoothLinkError> {
         self.close().await?;
         self.open().await
     }
 
-    /// Apply a serial baud request.
-    ///
-    /// Bluetooth Classic RFCOMM has no host line-coding baud control. The
-    /// TH-D75's SPP link uses its fixed radio-side rate, so this method is an
-    /// intentional no-op for every baud value and does not require an open link.
+    /// Do nothing: Bluetooth has no speed to set.
     pub fn set_baud_rate(&self, baud: u32) {
         accept_fixed_rfcomm_baud(baud);
     }
 
-    /// Interrupt one pending blocking read without closing the RFCOMM link.
+    /// End the waiting read, or else the next one, with
+    /// [`BluetoothLinkError::ReadInterrupted`]. The connection stays open.
     ///
-    /// Swift must call this from its task-cancellation handler because dropping
-    /// a Swift `async` wrapper does not implicitly cancel the underlying `UniFFI`
-    /// Rust future. The interrupted [`Self::read`] returns
-    /// [`BluetoothLinkError::ReadInterrupted`] without consuming bytes. Calling
-    /// this method while no read is active leaves one sticky interrupt for the
-    /// next read, closing the cancellation-before-future-registration race.
+    /// Call this when the Swift task of a read is cancelled: that alone does not
+    /// end the read.
     pub fn cancel_pending_read(&self) {
         #[cfg(target_os = "macos")]
         self.interrupt_pending_read();
     }
 
-    /// Interrupt one pending helper open without waiting for its full bound.
+    /// End the opening that runs with [`BluetoothLinkError::OpenInterrupted`].
     ///
-    /// The request is sticky across future registration. If no open is active,
-    /// the next [`Self::open`] returns [`BluetoothLinkError::OpenInterrupted`]
-    /// before launching a helper.
+    /// If none runs, the next one ends so, unless [`Self::close`] is called before.
     pub fn cancel_pending_open(&self) {
         #[cfg(target_os = "macos")]
         self.interrupt_pending_open();
     }
 
-    /// Return the exact CAT serial proved during the latest successful open.
+    /// Return the serial number that the radio told when it was opened.
     ///
-    /// Returns `None` for a raw exact-address link, before open, and after close.
+    /// `None` if the connection is closed or its target has no serial number.
     ///
     /// # Errors
     ///
-    /// Returns [`BluetoothLinkError::StateUnavailable`] if a prior panic
-    /// poisoned the small identity lock.
+    /// Returns [`BluetoothLinkError::StateUnavailable`] after a panic.
     pub fn matched_cat_serial(&self) -> Result<Option<String>, BluetoothLinkError> {
         self.matched_identity
             .lock()
@@ -588,15 +565,12 @@ impl BluetoothByteTransport {
             })
     }
 
-    /// Return the canonical exact address reached by the latest open.
-    ///
-    /// Returns `None` before open, after close, or after a failed open. A
-    /// serial-qualified result is published only after its final CAT proof.
+    /// Return the address of the open device, in upper case with `-`. `None` if the
+    /// connection is closed.
     ///
     /// # Errors
     ///
-    /// Returns [`BluetoothLinkError::StateUnavailable`] if a prior panic
-    /// poisoned the small identity lock.
+    /// Returns [`BluetoothLinkError::StateUnavailable`] after a panic.
     pub fn matched_address(&self) -> Result<Option<String>, BluetoothLinkError> {
         self.matched_identity
             .lock()
@@ -796,16 +770,13 @@ fn validate_target_without_opening(target: BluetoothLinkTarget) -> Result<(), Bl
     }
 }
 
-/// Enumerate the bounded paired-device snapshot through Azimuth's signed helper.
-///
-/// Every bounded device is returned with its exact canonical address and
-/// display name. Discovery performs no radio I/O and makes no TH-D75 identity
-/// claim. Exact selection is followed by CAT qualification during connection.
+/// List the devices that are paired with the Mac. No device is asked anything.
 ///
 /// # Errors
 ///
-/// Returns [`BluetoothLinkError::UnsupportedPlatform`] outside macOS, or a
-/// bounded helper/discovery failure on macOS.
+/// Returns [`BluetoothLinkError::UnsupportedPlatform`] on other systems, and
+/// [`BluetoothLinkError::BluetoothUnavailable`] if the helper is missing or
+/// failed.
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn discover_paired_bluetooth_devices()
 -> Result<BluetoothDeviceDiscovery, BluetoothLinkError> {
@@ -813,14 +784,14 @@ pub async fn discover_paired_bluetooth_devices()
     {
         let helper = bundled_bluetooth_helper_executable().map_err(|error| {
             BluetoothLinkError::BluetoothUnavailable {
-                operation: "helper resolution".to_owned(),
+                operation: "helper".to_owned(),
                 detail: error.to_string(),
             }
         })?;
         let native = enumerate_paired_bluetooth_devices(helper)
             .await
             .map_err(|error| BluetoothLinkError::BluetoothUnavailable {
-                operation: "paired-device enumeration".to_owned(),
+                operation: "device list".to_owned(),
                 detail: error.to_string(),
             })?;
         bluetooth_device_discovery_from_native(&native)
@@ -839,8 +810,6 @@ fn bluetooth_device_discovery_from_native(
     let mut devices = native
         .iter()
         .map(|device| BluetoothPairedDevice {
-            // The shared inventory has already validated and canonicalized
-            // this address; strings are only the UniFFI presentation boundary.
             address: device.address().as_str().to_owned(),
             display_name: device.display_name().to_owned(),
         })
@@ -861,8 +830,8 @@ fn bluetooth_device_discovery_from_native(
         .any(|pair| matches!(pair, [left, right] if left == right))
     {
         return Err(BluetoothLinkError::BluetoothUnavailable {
-            operation: "paired-device enumeration".to_owned(),
-            detail: "native helper returned duplicate paired-device addresses".to_owned(),
+            operation: "device list".to_owned(),
+            detail: "macOS gave one address to two devices".to_owned(),
         });
     }
     Ok(BluetoothDeviceDiscovery { devices })
@@ -901,7 +870,7 @@ async fn open_native_transport(
 ) -> Result<OpenedNativeBluetoothTransport, BluetoothLinkError> {
     let helper = bundled_bluetooth_helper_executable().map_err(|error| {
         BluetoothLinkError::BluetoothUnavailable {
-            operation: "helper resolution".to_owned(),
+            operation: "helper".to_owned(),
             detail: error.to_string(),
         }
     })?;
@@ -953,7 +922,7 @@ async fn open_exact_address_transport(
     })
     .await
     .map_err(|error| BluetoothLinkError::BluetoothUnavailable {
-        operation: "helper task".to_owned(),
+        operation: "helper".to_owned(),
         detail: error.to_string(),
     })?
     .map_err(map_open_transport_error)
@@ -964,7 +933,7 @@ fn map_open_transport_error(error: TransportError) -> BluetoothLinkError {
     match error {
         TransportError::BluetoothOpenInterrupted => BluetoothLinkError::OpenInterrupted,
         other => BluetoothLinkError::BluetoothUnavailable {
-            operation: "exact-address open".to_owned(),
+            operation: "open".to_owned(),
             detail: transport_error_detail(&other),
         },
     }
@@ -979,7 +948,7 @@ fn map_recovery_open_error(
             BluetoothLinkError::OpenInterrupted
         }
         other => BluetoothLinkError::BluetoothUnavailable {
-            operation: "USB-serial auto-match".to_owned(),
+            operation: "search by serial number".to_owned(),
             detail: other.to_string(),
         },
     }
@@ -1015,7 +984,7 @@ async fn recover_and_qualify_serial<T: Transport>(
     let mut radio = Radio::connect_with_tnc_exit(transport)
         .await
         .map_err(|error| BluetoothLinkError::CatIdentityUnavailable {
-            detail: format!("packet-mode recovery before CAT identity failed: {error}"),
+            detail: format!("could not end the packet mode of the radio: {error}"),
         })?;
     let actual = match radio.get_serial_information().await {
         Ok(information) => information.into_parts().0,
@@ -1039,7 +1008,7 @@ async fn recover_and_qualify_serial<T: Transport>(
             let (radio, error) = *failure;
             drop(radio.disconnect().await);
             return Err(BluetoothLinkError::CatIdentityUnavailable {
-                detail: format!("CAT identity left an unsafe raw boundary: {error}"),
+                detail: format!("the answer of the radio did not end cleanly: {error}"),
             });
         }
     };
@@ -1056,7 +1025,7 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn exact_address_validation_accepts_one_consistent_separator() {
+    fn an_address_has_one_kind_of_separator() {
         assert!(is_exact_bluetooth_address("00-1A-7D-DA-71-13"));
         assert!(is_exact_bluetooth_address("00:1a:7d:da:71:13"));
         assert!(!is_exact_bluetooth_address("TH-D75"));
@@ -1065,34 +1034,34 @@ mod tests {
     }
 
     #[test]
-    fn exact_address_canonicalization_uses_native_hyphen_form() {
+    fn an_address_becomes_upper_case_with_hyphens() {
         assert_eq!(
-            canonicalize_bluetooth_address("40:f3:b0:ae:1c:95").as_deref(),
-            Some("40-F3-B0-AE-1C-95")
+            canonicalize_bluetooth_address("02:a1:b2:c3:d4:e5").as_deref(),
+            Some("02-A1-B2-C3-D4-E5")
         );
         assert_eq!(
-            canonicalize_bluetooth_address("40-f3-b0-ae-1c-95").as_deref(),
-            Some("40-F3-B0-AE-1C-95")
+            canonicalize_bluetooth_address("02-a1-b2-c3-d4-e5").as_deref(),
+            Some("02-A1-B2-C3-D4-E5")
         );
         assert_eq!(canonicalize_bluetooth_address("TH-D75"), None);
     }
 
     #[test]
-    fn constructor_validates_all_target_dialects() -> TestResult {
+    fn the_form_of_a_target_is_checked() -> TestResult {
         let exact = BluetoothByteTransport::new(BluetoothLinkTarget::ExactAddress {
             address: "00-1A-7D-DA-71-13".to_owned(),
         })?;
         assert_eq!(exact.matched_cat_serial()?, None);
 
         let expected = BluetoothByteTransport::new(BluetoothLinkTarget::ExpectedUsbSerial {
-            serial_number: "C3C10368".to_owned(),
+            serial_number: "SYN00001".to_owned(),
         })?;
         assert_eq!(expected.matched_cat_serial()?, None);
 
         let resolved =
             BluetoothByteTransport::new(BluetoothLinkTarget::ExactAddressExpectedUsbSerial {
-                address: "40:f3:b0:ae:1c:95".to_owned(),
-                serial_number: "C3C10368".to_owned(),
+                address: "02:a1:b2:c3:d4:e5".to_owned(),
+                serial_number: "SYN00001".to_owned(),
             })?;
         assert_eq!(resolved.matched_address()?, None);
 
@@ -1108,19 +1077,19 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn constructor_stores_native_exact_address_form() -> TestResult {
+    fn an_address_is_stored_in_upper_case_with_hyphens() -> TestResult {
         let link = BluetoothByteTransport::new(BluetoothLinkTarget::ExactAddress {
-            address: "40:f3:b0:ae:1c:95".to_owned(),
+            address: "02:a1:b2:c3:d4:e5".to_owned(),
         })?;
         let ValidatedBluetoothLinkTarget::ExactAddress(address) = &link.target else {
             return Err("constructor did not retain an exact-address target".into());
         };
-        assert_eq!(address, "40-F3-B0-AE-1C-95");
+        assert_eq!(address, "02-A1-B2-C3-D4-E5");
 
         let resolved =
             BluetoothByteTransport::new(BluetoothLinkTarget::ExactAddressExpectedUsbSerial {
-                address: "40:f3:b0:ae:1c:95".to_owned(),
-                serial_number: "C3C10368".to_owned(),
+                address: "02:a1:b2:c3:d4:e5".to_owned(),
+                serial_number: "SYN00001".to_owned(),
             })?;
         let ValidatedBluetoothLinkTarget::ExactAddressExpectedUsbSerial {
             address,
@@ -1129,23 +1098,23 @@ mod tests {
         else {
             return Err("constructor did not retain an address-and-serial target".into());
         };
-        assert_eq!(address, "40-F3-B0-AE-1C-95");
-        assert_eq!(serial_number.as_str(), "C3C10368");
+        assert_eq!(address, "02-A1-B2-C3-D4-E5");
+        assert_eq!(serial_number.as_str(), "SYN00001");
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn only_raw_exact_address_skips_cat_identity_during_open() -> TestResult {
+    fn only_a_target_without_a_serial_number_skips_the_check() -> TestResult {
         let exact = ValidatedBluetoothLinkTarget::ExactAddress("00-1A-7D-DA-71-13".to_owned());
         assert_eq!(exact.expected_serial(), None);
 
-        let expected = SerialNumber::new("C3C10368")?;
+        let expected = SerialNumber::new("SYN00001")?;
         let serial_target = ValidatedBluetoothLinkTarget::ExpectedUsbSerial(expected.clone());
         assert_eq!(serial_target.expected_serial(), Some(&expected));
 
         let resolved = ValidatedBluetoothLinkTarget::ExactAddressExpectedUsbSerial {
-            address: "40-F3-B0-AE-1C-95".to_owned(),
+            address: "02-A1-B2-C3-D4-E5".to_owned(),
             serial_number: expected.clone(),
         };
         assert_eq!(resolved.expected_serial(), Some(&expected));
@@ -1153,7 +1122,7 @@ mod tests {
     }
 
     #[test]
-    fn transfer_bound_refuses_empty_and_oversized_calls() {
+    fn empty_and_too_long_transfers_are_refused() {
         assert!(matches!(
             validate_transfer_length_u32(0),
             Err(BluetoothLinkError::InvalidTransferLength { .. })
@@ -1167,7 +1136,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fixed_rfcomm_baud_is_a_no_op_without_an_open_link() -> TestResult {
+    async fn setting_the_speed_does_nothing() -> TestResult {
         let link = BluetoothByteTransport::new(BluetoothLinkTarget::ExactAddress {
             address: "00-1A-7D-DA-71-13".to_owned(),
         })?;
@@ -1180,15 +1149,12 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn read_interrupt_generation_closes_the_registration_race() -> TestResult {
+    async fn an_interruption_before_the_wait_is_not_lost() -> TestResult {
         let link = BluetoothByteTransport::new(BluetoothLinkTarget::ExactAddress {
             address: "00-1A-7D-DA-71-13".to_owned(),
         })?;
         let generation = link.read_interrupt_generation.load(Ordering::Acquire);
 
-        // Interrupt before the waiter registers. The generation check must
-        // still complete immediately instead of depending on notification
-        // timing.
         link.cancel_pending_read();
         tokio::time::timeout(
             std::time::Duration::from_millis(50),
@@ -1201,7 +1167,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn interrupt_before_read_is_sticky_until_the_read_consumes_it() -> TestResult {
+    async fn a_cancellation_without_a_read_ends_the_next_one() -> TestResult {
         let link = BluetoothByteTransport::new(BluetoothLinkTarget::ExactAddress {
             address: "00-1A-7D-DA-71-13".to_owned(),
         })?;
@@ -1214,9 +1180,9 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn cancel_before_open_registration_is_sticky() -> TestResult {
+    async fn a_cancellation_without_an_open_ends_the_next_one() -> TestResult {
         let link = BluetoothByteTransport::new(BluetoothLinkTarget::ExactAddress {
-            address: "40-F3-B0-AE-1C-95".to_owned(),
+            address: "02-A1-B2-C3-D4-E5".to_owned(),
         })?;
 
         link.cancel_pending_open();
@@ -1226,9 +1192,9 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn close_consumes_a_late_open_cancellation_before_reopen() -> TestResult {
+    async fn close_forgets_a_cancellation_of_an_open() -> TestResult {
         let link = BluetoothByteTransport::new(BluetoothLinkTarget::ExactAddress {
-            address: "40-F3-B0-AE-1C-95".to_owned(),
+            address: "02-A1-B2-C3-D4-E5".to_owned(),
         })?;
 
         link.cancel_pending_open();
@@ -1241,14 +1207,14 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn expected_serial_cache_survives_close_but_published_identity_does_not() -> TestResult {
+    async fn after_close_only_the_address_for_the_next_open_is_kept() -> TestResult {
         let link = BluetoothByteTransport::new(BluetoothLinkTarget::ExpectedUsbSerial {
-            serial_number: "C3C10368".to_owned(),
+            serial_number: "SYN00001".to_owned(),
         })?;
-        link.replace_cached_expected_serial_address(Some("40-F3-B0-AE-1C-95".to_owned()))?;
+        link.replace_cached_expected_serial_address(Some("02-A1-B2-C3-D4-E5".to_owned()))?;
         link.replace_matched_identity(
-            Some("40-F3-B0-AE-1C-95".to_owned()),
-            Some("C3C10368".to_owned()),
+            Some("02-A1-B2-C3-D4-E5".to_owned()),
+            Some("SYN00001".to_owned()),
         )?;
 
         link.close().await?;
@@ -1257,45 +1223,45 @@ mod tests {
         assert_eq!(link.matched_cat_serial()?, None);
         assert_eq!(
             link.cached_expected_serial_address()?.as_deref(),
-            Some("40-F3-B0-AE-1C-95")
+            Some("02-A1-B2-C3-D4-E5")
         );
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn serial_qualification_recovers_kiss_before_ae_and_preserves_raw_link() -> TestResult {
-        let mut transport = serial_qualification_transport(b"\xC0\x00\xC0", "C3C10368");
+    async fn the_serial_number_is_read_after_leaving_kiss() -> TestResult {
+        let mut transport = serial_qualification_transport(b"\xC0\x00\xC0", "SYN00001");
         transport.expect(b"raw probe", b"raw reply");
-        let expected = SerialNumber::new("C3C10368")?;
+        let expected = SerialNumber::new("SYN00001")?;
 
         let mut qualified = recover_and_qualify_serial(transport, &expected).await?;
         qualified.transport.write(b"raw probe").await?;
         let mut buffer = [0_u8; 16];
         let count = qualified.transport.read(&mut buffer).await?;
 
-        assert_eq!(qualified.serial_number, "C3C10368");
+        assert_eq!(qualified.serial_number, "SYN00001");
         assert_eq!(buffer.get(..count), Some(b"raw reply".as_slice()));
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn serial_qualification_recovers_transient_mmdvm_before_ae() -> TestResult {
-        let transport = serial_qualification_transport(&[0xE0, 0x03, 0x00], "C3C10368");
-        let expected = SerialNumber::new("C3C10368")?;
+    async fn the_serial_number_is_read_after_leaving_mmdvm() -> TestResult {
+        let transport = serial_qualification_transport(&[0xE0, 0x03, 0x00], "SYN00001");
+        let expected = SerialNumber::new("SYN00001")?;
 
         let qualified = recover_and_qualify_serial(transport, &expected).await?;
 
-        assert_eq!(qualified.serial_number, "C3C10368");
+        assert_eq!(qualified.serial_number, "SYN00001");
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn serial_qualification_rejects_a_different_radio_after_recovery() -> TestResult {
-        let transport = serial_qualification_transport(b"TN 0,0\r", "C5310165");
-        let expected = SerialNumber::new("C3C10368")?;
+    async fn another_serial_number_is_refused() -> TestResult {
+        let transport = serial_qualification_transport(b"TN 0,0\r", "SYN00002");
+        let expected = SerialNumber::new("SYN00001")?;
 
         let Err(error) = recover_and_qualify_serial(transport, &expected).await else {
             return Err("a different physical radio passed serial qualification".into());
@@ -1303,16 +1269,16 @@ mod tests {
         assert!(matches!(
             error,
             BluetoothLinkError::SerialMismatch { expected, actual }
-                if expected == "C3C10368" && actual == "C5310165"
+                if expected == "SYN00001" && actual == "SYN00002"
         ));
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn cancellation_interrupts_the_owned_recovery_and_identity_future() -> TestResult {
-        let transport = serial_qualification_transport(b"TN 0,0\r", "C3C10368");
-        let expected = SerialNumber::new("C3C10368")?;
+    async fn a_cancellation_ends_the_check_of_the_serial_number_at_once() -> TestResult {
+        let transport = serial_qualification_transport(b"TN 0,0\r", "SYN00001");
+        let expected = SerialNumber::new("SYN00001")?;
         let cancellation = Arc::new(RecoveryCancellation::default());
         let requester = Arc::clone(&cancellation);
         let cancel = tokio::spawn(async move {
@@ -1329,26 +1295,24 @@ mod tests {
         assert!(matches!(result, Err(BluetoothLinkError::OpenInterrupted)));
         assert!(
             started.elapsed() < std::time::Duration::from_millis(250),
-            "cancellation waited for the recovery preamble instead of dropping its owned transport"
+            "cancellation waited for the end of KISS mode instead of dropping its owned transport"
         );
         Ok(())
     }
 
+    /// A radio that takes commands after the end of KISS mode. `residue` comes
+    /// after its answer.
     #[cfg(target_os = "macos")]
     fn serial_qualification_transport(
-        recovery_residue: &[u8],
+        residue: &[u8],
         serial_number: &str,
     ) -> kenwood_transport::MockTransport {
         use kenwood_transport::MockTransport;
 
         let mut transport = MockTransport::new();
         transport.expect(b"ID\r", b"N\r");
-        transport.expect(b"\r", b"");
-        transport.expect(b"\r", b"");
-        transport.expect(&[0x03], b"");
         transport.expect(&[0xC0, 0xFF, 0xC0], b"");
-        transport.expect(b"\rTC 1\r", b"");
-        transport.expect(b"TN 0,0\r", recovery_residue);
+        transport.expect_reads(b"TN\r", [b"TN 0,0\r".to_vec(), residue.to_vec()]);
         transport.expect(b"ID\r", b"ID TH-D75\r");
         transport.expect(b"AE\r", format!("AE {serial_number},K01\r").as_bytes());
         transport.pend_when_empty();

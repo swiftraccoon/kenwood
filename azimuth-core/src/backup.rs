@@ -1,88 +1,82 @@
-//! Read-only TH-D75 backup summaries for a file selected in the app.
+//! What a saved memory of a TH-D75 holds, without the radio.
 
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use kenwood_thd75::memory::MemoryImage;
 use kenwood_thd75::memory::backup::ChannelQuery;
 use kenwood_thd75::types::{CrossToneType, MemoryGroup, ShiftDirection, StoredChannel, ToneMode};
 
-/// File kind selected by the native file picker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
-pub enum BackupKind {
-    /// A raw MCP image or a complete configuration identified by its header.
-    Image,
-    /// A file with the `.d75` extension. The configuration header is mandatory.
-    Configuration,
-}
-
-/// Display fields of a programmed regular channel.
+/// A memory in a backup.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct BackupChannel {
-    /// Regular memory number on the radio.
+    /// Number of the memory, 0 to 999.
     pub number: u16,
-    /// Channel display name, possibly empty.
+    /// Its name, which can be empty.
     pub name: String,
-    /// Stored group number if the slot has a decoded group.
+    /// Number of its memory group, 0 to 29.
     pub group: Option<u8>,
     /// Receive frequency in hertz.
     pub receive_hz: u32,
-    /// Mode displayed by the radio.
+    /// Mode, such as `FM` or `DV`.
     pub mode: String,
-    /// Shift or split information, including reversal if enabled.
+    /// Where the memory transmits, such as `Simplex`, `-0.600000 MHz` or
+    /// `Split TX 146.520000 MHz`, with `reversed` behind it if reverse is on.
     pub duplex: String,
-    /// Active signaling mode with applicable tone or code.
+    /// Tone or code, such as `CTCSS 88.5 Hz`, or `Tone off`.
     pub signaling: String,
-    /// Whether another programmed slot has the same receive frequency and mode.
+    /// Whether another memory has the same receive frequency and mode. Tone, shift
+    /// and group can differ.
     pub shared_frequency: bool,
 }
 
-/// Offline observations. Missing summary fields indicate undecodable values.
+/// Memories and some settings of a backup.
+///
+/// A setting is `None` if its stored value is not valid.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct BackupReview {
-    /// All programmed regular slots in ascending memory number order.
+    /// The memories that are not empty, in the order of their numbers.
     pub channels: Vec<BackupChannel>,
-    /// D-STAR repeater count decoded from the image.
+    /// Entries in the D-STAR repeater list.
     pub repeater_count: Option<u16>,
-    /// APRS position source, translated from storage order into CAT order.
+    /// Position that APRS uses: `GPS`, or `My Position 1` to `My Position 5`.
     pub position_source: Option<String>,
-    /// Stored APRS beacon control mode.
+    /// How APRS beacons are sent: `Manual`, `PTT`, `Auto` or `SmartBeaconing`.
     pub beacon_mode: Option<String>,
-    /// Packet data rate for the TNC.
+    /// Speed of the TNC: `1200 bps` or `9600 bps`.
     pub packet_rate: Option<String>,
 }
 
-/// A backup that could not be reviewed completely.
+/// Why a backup could not be shown.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum BackupReviewError {
-    /// File structure or memory image validation failed.
+    /// The file has the wrong length or beginning.
     #[error("cannot read TH-D75 backup: {detail}")]
     Image {
-        /// Decoder failure without file contents.
+        /// What is wrong.
         detail: String,
     },
-    /// A regular channel could not be decoded.
+    /// A memory in it cannot be decoded.
     #[error("cannot list TH-D75 channels: {detail}")]
     Channel {
-        /// Channel decoder failure.
+        /// Which memory, and why.
         detail: String,
     },
 }
 
 fn signaling(channel: &StoredChannel) -> String {
     match channel.tone_mode {
-        ToneMode::Tone => format!("Tone {} Hz", channel.tone_code.as_hz()),
-        ToneMode::Ctcss => format!("CTCSS {} Hz", channel.ctcss_code.as_hz()),
+        ToneMode::Tone => format!("Tone {}", channel.tone_code),
+        ToneMode::Ctcss => format!("CTCSS {}", channel.ctcss_code),
         ToneMode::Dcs => format!("DCS {}", channel.dcs_code),
         ToneMode::CrossTone => {
-            let tone = channel.tone_code.as_hz();
-            let ctcss = channel.ctcss_code.as_hz();
+            let tone = channel.tone_code;
+            let ctcss = channel.ctcss_code;
             let dcs = channel.dcs_code;
             match channel.cross_tone.tone_type() {
                 CrossToneType::DcsOff => format!("TX {dcs} · RX off"),
-                CrossToneType::ToneDcs => format!("TX {tone} Hz · RX {dcs}"),
-                CrossToneType::DcsCtcss => format!("TX {dcs} · RX {ctcss} Hz"),
-                CrossToneType::ToneCtcss => format!("TX {tone} Hz · RX {ctcss} Hz"),
+                CrossToneType::ToneDcs => format!("TX {tone} · RX {dcs}"),
+                CrossToneType::DcsCtcss => format!("TX {dcs} · RX {ctcss}"),
+                CrossToneType::ToneCtcss => format!("TX {tone} · RX {ctcss}"),
             }
         }
         ToneMode::Off => "Tone off".to_owned(),
@@ -107,25 +101,32 @@ fn duplex(channel: &StoredChannel) -> String {
     label
 }
 
-/// Inspect an in-memory MCP backup or complete SD card configuration without radio I/O.
+/// Read a backup: a memory image or a `.d75` file.
 ///
-/// The shared-frequency flag compares receive frequency and mode across all
-/// programmed regular channels. Differences in group, tone and transmit settings
-/// are retained for review. This function never opens a file or alters the input.
+/// `name` is the name of the file. If it ends in `.d75`, `bytes` must be a
+/// complete `.d75` file of 500,736 bytes, else a memory image of 500,480 bytes.
 ///
 /// # Errors
 ///
-/// Returns [`BackupReviewError::Image`] for invalid length or header and
-/// [`BackupReviewError::Channel`] for a malformed channel. No partial channel
-/// list is returned. Individual summary fields can be unavailable.
+/// Returns [`BackupReviewError`] if the length or the header is wrong, or a
+/// memory cannot be decoded.
+///
+/// # Examples
+///
+/// ```rust,no_run
+/// use azimuth_core::inspect_backup;
+///
+/// let bytes = std::fs::read("radio.d75")?;
+/// let review = inspect_backup("radio.d75".to_owned(), bytes)?;
+/// for channel in review.channels.iter().filter(|channel| channel.shared_frequency) {
+///     println!("{} {} {}", channel.number, channel.name, channel.signaling);
+/// }
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[uniffi::export]
-pub fn inspect_backup(kind: BackupKind, bytes: Vec<u8>) -> Result<BackupReview, BackupReviewError> {
-    let path = match kind {
-        BackupKind::Image => Path::new("memory.bin"),
-        BackupKind::Configuration => Path::new("settings.d75"),
-    };
+pub fn inspect_backup(name: String, bytes: Vec<u8>) -> Result<BackupReview, BackupReviewError> {
     let image =
-        MemoryImage::from_backup_bytes(path, bytes).map_err(|error| BackupReviewError::Image {
+        MemoryImage::from_backup(name, bytes).map_err(|error| BackupReviewError::Image {
             detail: error.to_string(),
         })?;
     let search = |duplicates_only| {
@@ -192,23 +193,25 @@ mod tests {
     use kenwood_thd75::RegularChannel;
     use kenwood_thd75::memory::ChannelEntry;
     use kenwood_thd75::protocol::programming::TOTAL_SIZE;
-    use kenwood_thd75::types::{ChannelDisplayName, Frequency, MemoryChannelBand};
+    use kenwood_thd75::types::{ChannelDisplayName, Frequency, MemoryChannelBand, ToneCode};
 
     #[test]
-    fn split_and_cross_tone_preserve_transmit_and_receive_values()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn split_and_cross_tone_show_both_directions() -> Result<(), Box<dyn std::error::Error>> {
         let mut channel = StoredChannel::from_bytes(&[0; StoredChannel::BYTE_SIZE])?;
         channel.split = true;
         channel.transmit_offset_or_frequency = Frequency::new(146_906_250);
         channel.tone_mode = ToneMode::CrossTone;
         assert_eq!(duplex(&channel), "Split TX 146.906250 MHz");
         assert_eq!(signaling(&channel), "TX D023 · RX off");
+        channel.tone_code = ToneCode::TONE_1750HZ;
+        channel.cross_tone = CrossToneType::ToneCtcss.into();
+        assert_eq!(signaling(&channel), "TX 1750 Hz · RX 67.0 Hz");
         Ok(())
     }
 
     #[test]
-    fn review_rejects_truncated_sd_instead_of_treating_it_as_raw() {
-        let result = inspect_backup(BackupKind::Configuration, vec![0; TOTAL_SIZE]);
+    fn a_file_named_d75_needs_its_header() {
+        let result = inspect_backup("radio.d75".to_owned(), vec![0; TOTAL_SIZE]);
         assert!(
             matches!(result, Err(BackupReviewError::Image { .. })),
             "{result:?}"
@@ -216,8 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn review_preserves_distinct_tones_in_a_shared_pair() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn channels_with_the_same_pair_keep_their_tones() -> Result<(), Box<dyn std::error::Error>> {
         let mut image = MemoryImage::from_raw(vec![0; TOTAL_SIZE])?;
         let mut writer = image.channels_mut();
         for number in RegularChannel::all() {
@@ -240,7 +242,7 @@ mod tests {
                 false,
             )?)?;
         }
-        let review = inspect_backup(BackupKind::Image, image.into_raw())?;
+        let review = inspect_backup("memory.bin".to_owned(), image.into_raw())?;
         let [first, second, third] = review.channels.as_slice() else {
             return Err("expected exactly three channels".into());
         };

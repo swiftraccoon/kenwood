@@ -276,9 +276,9 @@ enum RadioControllerError: LocalizedError, Equatable, Sendable {
         case .adapterUnavailable:
             return "No TH-D75 control adapter is installed in this build."
         case .usbMmdvmMode:
-            return "After Azimuth sent the TH-D75 packet-mode exit sequence, the USB-C interface returned a valid MMDVM response, so CAT control is unavailable on that interface after recovery."
+            return "The radio is in DV Gateway mode (Menu 650) and takes no commands over USB-C. Set Menu 650 to Off on the radio, or, on a Mac, connect over Bluetooth."
         case .bluetoothMmdvmMode:
-            return "After Azimuth sent the TH-D75 packet-mode exit sequence, the selected Bluetooth interface returned a validated TH-D75 MMDVM version response instead of CAT. CAT control was unavailable on that Bluetooth connection during the probe."
+            return "The radio is in DV Gateway mode (Menu 650) and takes no commands over Bluetooth. Set Menu 650 to Off on the radio, or connect over USB-C."
         case .aprsDVGatewayRecoveryRequired:
             return "The TH-D75 refused KISS in its current mode. With approval, Azimuth can inspect Menu 983 (KISS interface), Menu 506 (TNC data band), and Menu 650 (DV Gateway) together. It will set Menu 650 to Off only if needed, reconnect the same endpoint and radio identity, and retry this APRS configuration once with the freshly verified TNC band."
         case .ifDspDVGatewayRecoveryRequired:
@@ -393,9 +393,9 @@ enum RadioCATRecoveryAlert: Equatable, Sendable {
     var title: String {
         switch self {
         case .usbMmdvmMode:
-            return "USB-C Remains in MMDVM Mode"
+            return "DV Gateway Mode Uses USB-C"
         case .bluetoothMmdvmMode:
-            return "Bluetooth Returned an MMDVM Response"
+            return "DV Gateway Mode Uses Bluetooth"
         case .recoveryFailed:
             return "CAT Recovery Failed"
         }
@@ -404,25 +404,25 @@ enum RadioCATRecoveryAlert: Equatable, Sendable {
     var message: String {
         switch self {
         case .usbMmdvmMode(true, true):
-            return "Azimuth already sent the transient packet-mode exit sequence, but the TH-D75 USB-C interface returned a validated MMDVM version response instead of CAT. Azimuth found paired Bluetooth devices and can try to locate and verify this same radio without changing Menu 650, or you can explicitly try automatic recovery to turn Menu 650 off and restore USB-C CAT. Turning Menu 650 off restarts the radio and can take more than a minute."
+            return "The radio is in DV Gateway mode (Menu 650) and takes no commands over USB-C. Use Bluetooth to control it: Azimuth looks for it among the paired devices and changes nothing on it. Or turn the mode off: Azimuth sets Menu 650 to Off over Bluetooth and connects over USB-C again. The radio restarts for that, which can take more than a minute."
         case .usbMmdvmMode(false, true):
-            return "Azimuth already sent the transient packet-mode exit sequence, but the TH-D75 USB-C interface returned a validated MMDVM version response instead of CAT. Azimuth found paired Bluetooth devices and can try to locate and verify this same radio without changing Menu 650. USB-C remains available to the gateway session."
+            return "The radio is in DV Gateway mode (Menu 650) and takes no commands over USB-C. Use Bluetooth to control it: Azimuth looks for it among the paired devices and changes nothing on it. USB-C stays free for the gateway."
         case .usbMmdvmMode(true, false):
-            return "Azimuth already sent the transient packet-mode exit sequence, but the TH-D75 USB-C interface returned a validated MMDVM version response instead of CAT. Azimuth found paired Bluetooth devices and can try to locate and verify this same radio, turn Menu 650 off if needed, and reconnect only after USB-C proves CAT. The radio restarts if Menu 650 changes, and recovery can take more than a minute."
+            return "The radio is in DV Gateway mode (Menu 650) and takes no commands over USB-C. Azimuth can look for it among the paired Bluetooth devices, set Menu 650 to Off there and connect over USB-C again. The radio restarts for that, which can take more than a minute."
         case .usbMmdvmMode(false, false):
             #if os(iOS)
-            return "Azimuth already sent the transient packet-mode exit sequence, but the TH-D75 USB-C interface returned a validated MMDVM version response instead of CAT. The gateway-owned USB interface does not route the programming commands needed to change Menu 650, and Azimuth has no second TH-D75 CAT control path on iPadOS, so it cannot safely change Menu 650 automatically. End any active MMDVM or DV Gateway session. If no host session is active, set Menu 650 (DV Gateway) to Off and power-cycle the radio, then reconnect."
+            return "The radio is in DV Gateway mode (Menu 650) and takes no commands over USB-C. If a program uses the gateway, end it first. Then set Menu 650 to Off on the radio, or Menu 985 to Bluetooth, switch the radio off and on, and connect again."
             #else
-            return "Azimuth already sent the transient packet-mode exit sequence, but the TH-D75 USB-C interface returned a validated MMDVM version response instead of CAT. Automatic recovery needs a configured, paired TH-D75 Bluetooth control link because the gateway-owned USB interface does not route the programming commands needed to change Menu 650. End any active MMDVM or DV Gateway session. If no host session is active, set Menu 650 (DV Gateway) to Off and power-cycle the radio, then reconnect."
+            return "The radio is in DV Gateway mode (Menu 650) and takes no commands over USB-C. It takes them over Bluetooth: pair it with this Mac, refresh the connections and connect again. Or, if no program uses the gateway, set Menu 650 to Off on the radio, switch it off and on, and connect again."
             #endif
         case .bluetoothMmdvmMode(true, true):
-            return "Azimuth's fresh probe received a validated TH-D75 MMDVM version response from the selected Bluetooth interface instead of CAT. That proves CAT was unavailable on that connection during the probe, but it does not by itself identify which radio setting selected MMDVM. Azimuth found exactly one verified TH-D75 USB-C endpoint on this Mac. You can try that endpoint for CAT without changing the radio. Or, with your approval, Azimuth can first prove CAT through USB-C, inspect the DV Gateway routing, route it to USB-C if needed, and reconnect the original Bluetooth endpoint after any required radio restart. A routing change restarts the radio and can take more than a minute."
+            return "The radio is in DV Gateway mode (Menu 650) and takes no commands over Bluetooth. A TH-D75 is also connected to this Mac by USB-C. If it is the same radio, use USB-C to control it and change nothing on it. Or route the gateway to USB-C: Azimuth sets Menu 985 to USB and Menu 650 to Reflector Terminal, and connects over Bluetooth again. The radio restarts for that, which can take more than a minute."
         case .bluetoothMmdvmMode(true, false):
-            return "Azimuth's fresh probe received a validated TH-D75 MMDVM version response from the selected Bluetooth interface instead of CAT. That proves CAT was unavailable on that connection during the probe, but it does not by itself identify which radio setting selected MMDVM. Azimuth found exactly one verified TH-D75 USB-C endpoint on this Mac. You can try that endpoint for CAT without changing the radio."
+            return "The radio is in DV Gateway mode (Menu 650) and takes no commands over Bluetooth. A TH-D75 is also connected to this Mac by USB-C. If it is the same radio, use USB-C to control it. This changes nothing on it."
         case .bluetoothMmdvmMode(false, true):
-            return "Azimuth's fresh probe received a validated TH-D75 MMDVM version response from the selected Bluetooth interface instead of CAT. That proves CAT was unavailable on that connection during the probe, but it does not by itself identify which radio setting selected MMDVM. Azimuth found exactly one verified TH-D75 USB-C endpoint on this Mac. With your approval, Azimuth can first prove CAT through USB-C, inspect the DV Gateway routing, route it to USB-C if needed, and reconnect the original Bluetooth endpoint after any required radio restart. A routing change restarts the radio and can take more than a minute."
+            return "The radio is in DV Gateway mode (Menu 650) and takes no commands over Bluetooth. A TH-D75 is also connected to this Mac by USB-C. If it is the same radio, Azimuth can set its Menu 985 to USB and its Menu 650 to Reflector Terminal, and connect over Bluetooth again. The radio restarts for that, which can take more than a minute."
         case .bluetoothMmdvmMode(false, false):
-            return "Azimuth's fresh probe received a validated TH-D75 MMDVM version response from the selected Bluetooth interface instead of CAT. That proves CAT was unavailable on that connection during the probe, but it does not by itself identify which radio setting selected MMDVM. Azimuth needs exactly one verified TH-D75 USB-C endpoint connected to this Mac before it can test an alternate CAT path or offer automatic routing. A cable connected to your iPad does not provide this Mac with that endpoint. Connect the radio to this Mac, refresh Connections, and retry. No radio setting was changed."
+            return "The radio is in DV Gateway mode (Menu 650) and takes no commands over Bluetooth. It takes them over USB-C: connect it to this Mac, as the only TH-D75, refresh the connections and connect again. A cable to your iPad does not help. Or set Menu 650 to Off on the radio. Azimuth changed no setting."
         case .recoveryFailed(let message, _, _, _, _):
             return message
         }

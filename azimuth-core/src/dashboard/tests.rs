@@ -1,8 +1,9 @@
-//! Scripted CAT and auto-information exchanges for the Swift dashboard.
+//! The dashboard against a radio with prepared answers.
 
 use super::*;
 use crate::script::Script;
 use kenwood_transport::MockTransport;
+use nmea_codec::RawSentence;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -66,7 +67,7 @@ async fn first_snapshot(
 }
 
 #[tokio::test]
-async fn stopping_preserves_the_current_reply_and_skips_remaining_status_reads() -> TestResult {
+async fn stop_waits_for_the_answer_and_skips_the_other_reads() -> TestResult {
     let session = DashboardSession::new();
     let mut mock = MockTransport::new();
     mock.expect(b"FQ 0\r", b"FQ 0,0146900000\r");
@@ -86,11 +87,10 @@ async fn stopping_preserves_the_current_reply_and_skips_remaining_status_reads()
 }
 
 #[tokio::test]
-async fn radio_fix_updates_without_squelch_or_gps_writes() -> TestResult {
+async fn a_position_of_the_radio_arrives_without_a_write() -> TestResult {
     let mut mock = setup(true);
-    let body = "GPGGA,120000.00,0100.000,S,00200.000,W,1,08,1.0,12.5,M,1.0,M,,";
-    let checksum = body.bytes().fold(0, |a, b| a ^ b);
-    let reply = format!("PT 0\r${body}*{checksum:02X}\r\n");
+    let gga = RawSentence::new("GPGGA,120000.00,0100.000,S,00200.000,W,1,08,1.0,12.5,M,1.0,M,,")?;
+    let reply = format!("PT 0\r{gga}\r\n");
     status(&mut mock, reply.as_bytes());
     let session = DashboardSession::new();
     let mut fixes = session.position.subscribe();
@@ -109,7 +109,7 @@ async fn radio_fix_updates_without_squelch_or_gps_writes() -> TestResult {
         }
         let fix = session.position().ok_or("missing fix")?;
         assert_eq!(session.snapshot().ok_or("missing snapshot")?.gps_reports, 1);
-        assert_eq!(fix.satellites, Some(8));
+        assert_eq!((fix.satellites, fix.quality), (Some(8), Some(1)));
         assert_eq!(fix.altitude_meters, Some(12.5));
         assert!((fix.latitude + 1.0).abs() < f64::EPSILON);
         assert!((fix.longitude + 2.0).abs() < f64::EPSILON);
@@ -122,7 +122,7 @@ async fn radio_fix_updates_without_squelch_or_gps_writes() -> TestResult {
 }
 
 #[tokio::test]
-async fn samples_each_opening_once_and_restores_temporary_ai() -> TestResult {
+async fn the_meter_is_read_once_when_squelch_opens_and_ai_is_put_back() -> TestResult {
     let mut mock = setup(false);
     mock.expect(b"AI 1\r", b"BY 0,0\rBY 1,1\rFQ 0,0146825000\rAI 1\r");
     status(&mut mock, b"FQ 1,0145245000\rBY 1,1\rSQ 0,02\rPT 0\r");
@@ -156,7 +156,7 @@ async fn samples_each_opening_once_and_restores_temporary_ai() -> TestResult {
 }
 
 #[tokio::test]
-async fn idle_gate_is_unknown_and_queued_close_cancels_sampling() -> TestResult {
+async fn a_closed_squelch_has_no_meter_reading() -> TestResult {
     let mut mock = setup(true);
     status(&mut mock, b"BY 1,1\rBY 1,0\rN\r");
     let snapshot = first_snapshot(mock).await?;
@@ -170,7 +170,7 @@ async fn idle_gate_is_unknown_and_queued_close_cancels_sampling() -> TestResult 
 }
 
 #[tokio::test]
-async fn unavailable_opening_sample_keeps_gate_without_retrying() -> TestResult {
+async fn a_refused_meter_reading_is_not_repeated() -> TestResult {
     let mut mock = setup(true);
     status(&mut mock, b"BY 1,1\rPT 0\r");
     mock.expect(b"SM 1\r", b"N\r");
@@ -182,7 +182,7 @@ async fn unavailable_opening_sample_keeps_gate_without_retrying() -> TestResult 
 }
 
 #[tokio::test]
-async fn close_during_sampling_wins_over_meter_reply() -> TestResult {
+async fn squelch_that_closes_during_the_reading_wins() -> TestResult {
     let mut mock = setup(true);
     status(&mut mock, b"BY 0,1\rPT 0\r");
     mock.expect(b"SM 0\r", b"BY 0,0\rSM 0,0004\r");
@@ -193,7 +193,7 @@ async fn close_during_sampling_wins_over_meter_reply() -> TestResult {
 }
 
 #[tokio::test]
-async fn failure_during_start_attempts_restoration_once() {
+async fn a_failed_start_puts_ai_back_once() {
     for restored in [false, true] {
         let mut mock = setup(false);
         mock.expect(b"AI 1\r", b"?\r");

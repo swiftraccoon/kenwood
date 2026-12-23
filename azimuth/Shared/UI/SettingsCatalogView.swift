@@ -196,8 +196,8 @@ struct SettingsCatalogView: View {
         switch model.catalog.source {
         case .designPreview:
             AzimuthStatusPill(title: "DESIGN DATA", symbol: "hammer.fill", color: AzimuthPalette.caution)
-        case .reviewedSchema(let version):
-            AzimuthStatusPill(title: version.uppercased(), symbol: "checkmark.seal.fill", color: AzimuthPalette.bearing)
+        case .builtIn:
+            AzimuthStatusPill(title: "BUILT-IN LIST", symbol: "checkmark.seal.fill", color: AzimuthPalette.bearing)
         case .radioSnapshot:
             AzimuthStatusPill(title: "LIVE SNAPSHOT", symbol: "bolt.horizontal.circle.fill", color: AzimuthPalette.signal)
         }

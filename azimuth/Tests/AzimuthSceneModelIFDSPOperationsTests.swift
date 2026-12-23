@@ -986,7 +986,7 @@ private extension IFDSPRadioModeStatus {
 
 private extension IFDSPUSBInputProof {
     static let testProof = try! IFDSPUSBInputProof(
-        catSerialNumber: "C3C10368",
+        catSerialNumber: "SYN00001",
         macOSUSBDeviceRegistryEntryID: nil
     )
 }

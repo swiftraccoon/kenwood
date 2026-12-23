@@ -1,4 +1,8 @@
-//! Per-radio journal review and explicit recovery across app launches.
+//! Changes of memories and of the frequency that still have a recovery file.
+//!
+//! Each radio has a directory of its own, named after its serial number in
+//! hexadecimal, with `channels.journal` for memories and `tune.journal` for the
+//! frequency.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -19,56 +23,60 @@ pub(crate) fn test_journal() -> RecoveryJournal {
     )
 }
 
-/// The write protected by a pending journal.
+/// What a change wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum ChangeKind {
-    /// Regular channels or memory-group labels.
+    /// Memories or names of memory groups.
     Memories,
-    /// A direct VFO change, possibly including a saved mode.
+    /// The frequency of a band.
     Tuning,
 }
 
-/// Information to display before accepting or reversing a pending change.
+/// What a recovery file says about its change.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ChangeDetails {
-    /// Radio serial number verified before programming.
+    /// Serial number of the radio.
     pub serial: String,
-    /// Operation type.
+    /// What was written.
     pub kind: ChangeKind,
-    /// All guarded page numbers, including comparisons.
+    /// Numbers of the memory pages that were compared or written.
     pub pages: Vec<u16>,
-    /// Whether preflight reached the point where recovery can check a write.
-    /// A record from an interrupted comparison permits only explicit removal.
+    /// Whether the comparison before the first write had ended.
+    ///
+    /// If not, nothing was written, and only [`ChangeDecision::Keep`] is possible.
     pub ready: bool,
-    /// Selected band for a tune.
+    /// Band that was tuned.
     pub band: Option<VfoBand>,
-    /// Original receive frequency in hertz for a tune.
+    /// Receive frequency before the change, in hertz.
     pub original_hz: Option<u32>,
-    /// Intended receive frequency in hertz for a tune.
+    /// Receive frequency after the change, in hertz.
     pub target_hz: Option<u32>,
 }
 
-/// Explicit action after reviewing one pending change.
+/// What to do with a change.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum ChangeDecision {
-    /// Retain the current state and remove the file without touching the radio.
+    /// Leave the radio as it is and delete the recovery file.
     Keep,
-    /// Verify the live radio and restore a recognized journal state.
+    /// Write the state from before the change, then delete the recovery file.
     Restore,
 }
 
-/// Terminal result for a reviewed journal.
+/// What
+/// [`AutomationController::resolve_change`](crate::AutomationController::resolve_change)
+/// did.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum ChangeResult {
-    /// Removed the journal without changing settings.
+    /// Deleted the recovery file only.
     Kept,
-    /// Verified that the original settings were already present.
+    /// Found the radio in the state from before the change, and wrote nothing.
     Unchanged,
-    /// Reversed the radio changes with readback.
+    /// Wrote the state from before the change and read it back.
     Restored,
 }
 
-/// A specific inspected journal. The client cannot supply pages or a path.
+/// A change that has a recovery file, from
+/// [`AutomationController::pending_changes`](crate::AutomationController::pending_changes).
 #[derive(uniffi::Object)]
 pub struct PendingChange {
     file: RecoveryJournal,
@@ -87,7 +95,7 @@ impl std::fmt::Debug for PendingChange {
 
 #[uniffi::export]
 impl PendingChange {
-    /// Return the exact summary associated with this review.
+    /// Return what the recovery file says.
     #[must_use]
     pub fn details(&self) -> ChangeDetails {
         self.details.clone()
@@ -164,8 +172,7 @@ pub(crate) struct ChangeFiles {
 
 impl ChangeFiles {
     pub(crate) fn new(directory: &Path, serial: &SerialNumber) -> Self {
-        // Valid AE serials may contain separators. Use fixed-width hex for
-        // the directory component so it cannot name a different directory.
+        // A serial number can contain a path separator, its hex digits cannot.
         let key = serial
             .as_str()
             .as_bytes()

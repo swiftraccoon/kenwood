@@ -1060,13 +1060,17 @@ struct APRSSettingQuery: Equatable, Sendable {
             .sorted(by: Self.settingOrder)
     }
 
+    /// The order of the radio's menus. Settings in no menu follow at the end.
     private static func settingOrder(
         _ left: RadioSettingDefinition,
         _ right: RadioSettingDefinition
     ) -> Bool {
-        let leftMenu = left.menuNumbers.compactMap(Int.init).min() ?? Int.max
-        let rightMenu = right.menuNumbers.compactMap(Int.init).min() ?? Int.max
-        if leftMenu != rightMenu { return leftMenu < rightMenu }
+        if left.menuNumber != right.menuNumber {
+            guard let leftMenu = left.menuNumber else { return false }
+            guard let rightMenu = right.menuNumber else { return true }
+            // All numbers have three characters, and 91A follows 919.
+            return leftMenu < rightMenu
+        }
         let titleOrder = left.title.localizedStandardCompare(right.title)
         if titleOrder != .orderedSame { return titleOrder == .orderedAscending }
         return left.id < right.id
@@ -1180,7 +1184,7 @@ enum APRSSessionConfigurationValidator {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .uppercased()
         if !station.isEmpty, !isValidStation(station) {
-            return "Station callsign must be 1–6 A–Z/0–9 characters with an optional SSID from 0 through 15."
+            return "Station callsign must be 1–6 A–Z/0–9 characters with an optional SSID from 1 through 15."
         }
         if !isPrintableASCIICharacter(configuration.symbolTable) {
             return "Symbol table must contain exactly one printable ASCII character."
@@ -1205,8 +1209,8 @@ enum APRSSessionConfigurationValidator {
             return false
         }
         guard parts.count == 2 else { return true }
-        guard let ssid = UInt8(parts[1]), ssid <= 15 else { return false }
-        return !parts[1].isEmpty
+        guard let ssid = UInt8(parts[1]), (1...15).contains(ssid) else { return false }
+        return parts[1] == String(ssid)
     }
 
     private static func isPrintableASCIICharacter(_ value: String) -> Bool {

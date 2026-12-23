@@ -27,14 +27,10 @@ final class AzimuthCATRecoveryPromptTests: XCTestCase {
         XCTAssertEqual(controller.usbFallbackCallCount, 0)
         XCTAssertEqual(controller.bluetoothRoutingCallCount, 0)
         let message = model.catRecoveryAlert?.message ?? ""
-        XCTAssertTrue(message.contains("validated TH-D75 MMDVM version response"))
-        XCTAssertTrue(message.contains("exactly one verified TH-D75 USB-C endpoint"))
-        XCTAssertTrue(message.contains("does not by itself identify which radio setting"))
-        XCTAssertTrue(message.contains("first prove CAT through USB-C"))
-        XCTAssertTrue(message.contains("route it to USB-C"))
-        XCTAssertFalse(message.contains("serial-identified"))
-        XCTAssertFalse(message.localizedCaseInsensitiveContains("persistent"))
-        XCTAssertFalse(message.contains("Menu 985"))
+        XCTAssertTrue(message.contains("no commands over Bluetooth"))
+        XCTAssertTrue(message.contains("If it is the same radio, use USB-C to control it"))
+        XCTAssertTrue(message.contains("sets Menu 985 to USB and Menu 650 to Reflector Terminal"))
+        XCTAssertTrue(message.contains("The radio restarts"))
 
         await model.connectViaUSBFromBluetoothMMDVM()
 
@@ -90,52 +86,56 @@ final class AzimuthCATRecoveryPromptTests: XCTestCase {
                 automaticBluetoothCATRoutingAvailable: false
             )
         )
-        XCTAssertTrue(model.catRecoveryAlert?.message.contains("to this Mac") == true)
-        XCTAssertTrue(model.catRecoveryAlert?.message.contains("your iPad") == true)
-        XCTAssertTrue(
-            model.catRecoveryAlert?.message.contains(
-                "exactly one verified TH-D75 USB-C endpoint"
-            ) == true
-        )
-        XCTAssertTrue(model.catRecoveryAlert?.message.contains("No radio setting was changed") == true)
+        let message = model.catRecoveryAlert?.message ?? ""
+        XCTAssertTrue(message.contains("connect it to this Mac, as the only TH-D75"))
+        XCTAssertTrue(message.contains("your iPad"))
+        XCTAssertTrue(message.contains("Azimuth changed no setting"))
         XCTAssertFalse(
             model.catRecoveryAlert?.automaticBluetoothCATRoutingAvailable == true
         )
         XCTAssertFalse(model.catRecoveryAlert?.isRecoveryOffer == true)
     }
 
-    func testBluetoothMMDVMCopyStatesOnlyFreshProbeEvidence() {
-        for usbFallbackAvailable in [false, true] {
-            for automaticRoutingAvailable in [false, true] {
-                let alert = RadioCATRecoveryAlert.bluetoothMmdvmMode(
-                    usbFallbackAvailable: usbFallbackAvailable,
-                    automaticBluetoothCATRoutingAvailable: automaticRoutingAvailable
+    func testDVGatewayAlertsNameTheMenuAndEveryChangeThatTheyOffer() {
+        for changesTheRadio in [false, true] {
+            for otherConnection in [false, true] {
+                let usb = RadioCATRecoveryAlert.usbMmdvmMode(
+                    automaticRecoveryAvailable: changesTheRadio,
+                    bluetoothFallbackAvailable: otherConnection
                 )
-
-                XCTAssertEqual(alert.title, "Bluetooth Returned an MMDVM Response")
-                XCTAssertTrue(
-                    alert.message.contains("validated TH-D75 MMDVM version response")
+                let bluetooth = RadioCATRecoveryAlert.bluetoothMmdvmMode(
+                    usbFallbackAvailable: otherConnection,
+                    automaticBluetoothCATRoutingAvailable: changesTheRadio
                 )
+                XCTAssertEqual(usb.title, "DV Gateway Mode Uses USB-C")
+                XCTAssertEqual(bluetooth.title, "DV Gateway Mode Uses Bluetooth")
+                XCTAssertTrue(usb.message.contains("no commands over USB-C"), usb.message)
                 XCTAssertTrue(
-                    alert.message.contains("exactly one verified TH-D75 USB-C endpoint")
+                    bluetooth.message.contains("no commands over Bluetooth"),
+                    bluetooth.message
                 )
-                XCTAssertTrue(
-                    alert.message.contains(
-                        "does not by itself identify which radio setting selected MMDVM"
+                for message in [usb.message, bluetooth.message] {
+                    XCTAssertTrue(message.contains("DV Gateway mode (Menu 650)"), message)
+                    XCTAssertEqual(
+                        message.contains("The radio restarts for that"),
+                        changesTheRadio,
+                        message
                     )
+                }
+                XCTAssertEqual(
+                    bluetooth.message.contains("Reflector Terminal"),
+                    changesTheRadio,
+                    bluetooth.message
                 )
-                XCTAssertFalse(alert.message.contains("serial-identified"))
-                XCTAssertFalse(alert.message.localizedCaseInsensitiveContains("persistent"))
-                XCTAssertFalse(alert.message.contains("Menu 985"))
-                XCTAssertFalse(alert.message.contains("gateway is routed"))
             }
         }
 
-        let errorMessage = RadioControllerError.bluetoothMmdvmMode.localizedDescription
-        XCTAssertTrue(errorMessage.contains("validated TH-D75 MMDVM version response"))
-        XCTAssertFalse(errorMessage.localizedCaseInsensitiveContains("persistent"))
-        XCTAssertFalse(errorMessage.contains("DV Gateway"))
-        XCTAssertFalse(errorMessage.contains("Menu 985"))
+        let usbError = RadioControllerError.usbMmdvmMode.localizedDescription
+        XCTAssertTrue(usbError.contains("no commands over USB-C"), usbError)
+        XCTAssertTrue(usbError.contains("Set Menu 650 to Off"), usbError)
+        let bluetoothError = RadioControllerError.bluetoothMmdvmMode.localizedDescription
+        XCTAssertTrue(bluetoothError.contains("no commands over Bluetooth"), bluetoothError)
+        XCTAssertTrue(bluetoothError.contains("Set Menu 650 to Off"), bluetoothError)
     }
 
     func testGatewayRoutingWithoutVerifiedUSBExplainsEndpointRequirement() async {
@@ -234,11 +234,7 @@ final class AzimuthCATRecoveryPromptTests: XCTestCase {
             )
         )
         XCTAssertTrue(model.catRecoveryAlert?.message.contains("radio restarts") == true)
-        XCTAssertTrue(
-            model.catRecoveryAlert?.message.contains(
-                "already sent the transient packet-mode exit sequence"
-            ) == true
-        )
+        XCTAssertTrue(model.catRecoveryAlert?.message.contains("set Menu 650 to Off") == true)
 
         model.dismissCATRecoveryAlert()
 
@@ -539,7 +535,7 @@ final class AzimuthCATRecoveryPromptTests: XCTestCase {
             )
         )
         XCTAssertTrue(
-            model.catRecoveryAlert?.message.contains("needs a configured, paired TH-D75") == true
+            model.catRecoveryAlert?.message.contains("pair it with this Mac") == true
         )
     }
 
@@ -566,7 +562,7 @@ final class AzimuthCATRecoveryPromptTests: XCTestCase {
             )
         )
         XCTAssertTrue(
-            model.catRecoveryAlert?.message.contains("try to locate and verify") == true
+            model.catRecoveryAlert?.message.contains("looks for it among the paired devices") == true
         )
     }
 

@@ -37,7 +37,7 @@ struct AzimuthShell: View {
             }
         }
         .alert(
-            model.catRecoveryAlert?.title ?? "USB-C Is in MMDVM Mode",
+            model.catRecoveryAlert?.title ?? "DV Gateway Mode",
             isPresented: Binding(
                 get: { model.catRecoveryAlert != nil },
                 set: { if !$0 { model.dismissCATRecoveryAlert() } }
@@ -73,7 +73,7 @@ struct AzimuthShell: View {
                 }
             }
         } message: {
-            Text(model.catRecoveryAlert?.message ?? "CAT control is unavailable.")
+            Text(model.catRecoveryAlert?.message ?? "The radio takes no commands on this connection.")
         }
     }
 

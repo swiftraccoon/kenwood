@@ -1,16 +1,15 @@
 # Azimuth
 
-Azimuth is a native iPadOS and macOS control center and field guide for the
-Kenwood TH-D75.
-
-## Product tour
+iPadOS and macOS app for the Kenwood TH-D75 with firmware `1.03.AZM`: the
+radio's screen and keys, memories, APRS, a spectrum of the received signal,
+every setting, and guides.
 
 <p align="center">
   <a href="screenshots/01-radio-remote-control.webp">
-    <img src="screenshots/01-radio-remote-control.webp" alt="Azimuth Radio workspace showing the live TH-D75 display and authenticated remote controls" width="100%">
+    <img src="screenshots/01-radio-remote-control.webp" alt="The Radio workspace with the screen and keys of the TH-D75" width="100%">
   </a>
   <br>
-  <sub>Live TH-D75 color display, all 25 authenticated controls, and negotiated capabilities. Click for the full-size view.</sub>
+  <sub>The screen of the TH-D75 and its 25 keys. Click for the full size.</sub>
 </p>
 
 <p align="center">
@@ -23,186 +22,182 @@ Kenwood TH-D75.
 </p>
 
 <details>
-<summary><strong>Explore all six workspaces</strong>: compact gallery</summary>
+<summary><strong>All six workspaces</strong></summary>
 <br>
 <table>
   <tr>
     <td width="50%" align="center">
       <a href="screenshots/01-radio-remote-control.webp"><img src="screenshots/01-radio-remote-control.webp" alt="Radio workspace" width="100%"></a><br>
-      <strong>Radio</strong><br><sub>Live LCD and authenticated 25-key remote panel.</sub>
+      <strong>Radio</strong><br><sub>Screen and keys of the radio.</sub>
     </td>
     <td width="50%" align="center">
       <a href="screenshots/02-aprs-packet-activity.webp"><img src="screenshots/02-aprs-packet-activity.webp" alt="APRS operations workspace" width="100%"></a><br>
-      <strong>APRS</strong><br><sub>Host-owned KISS, decoded and raw activity, counters, heard stations, map, and confirmed manual TX.</sub>
+      <strong>APRS</strong><br><sub>Packets, counters, heard stations, map, sending.</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <a href="screenshots/03-if-dsp-spectrum-waterfall.webp"><img src="screenshots/03-if-dsp-spectrum-waterfall.webp" alt="IF-DSP spectrum and waterfall workspace" width="100%"></a><br>
-      <strong>IF-DSP</strong><br><sub>Current-frequency physical IF capture, demodulation, spectrum, waterfall, levels, and loss diagnostics.</sub>
+      <strong>IF-DSP</strong><br><sub>Spectrum, waterfall, demodulation, levels, lost samples.</sub>
     </td>
     <td width="50%" align="center">
       <a href="screenshots/04-settings-catalog.webp"><img src="screenshots/04-settings-catalog.webp" alt="TH-D75 settings catalog" width="100%"></a><br>
-      <strong>Settings</strong><br><sub>Complete 400-record catalog, direct menu numbers where defined, 399 live scalar values, and one specialized bitmap.</sub>
+      <strong>Settings</strong><br><sub>400 settings with their menu numbers and values.</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <a href="screenshots/05-assistant-on-device-automation.webp"><img src="screenshots/05-assistant-on-device-automation.webp" alt="On-device Assistant workspace" width="100%"></a><br>
-      <strong>Assistant</strong><br><sub>Approval-gated planning with on-device iPadOS dictation.</sub>
+      <strong>Assistant</strong><br><sub>Changes proposed from plain language, written after your approval.</sub>
     </td>
     <td width="50%" align="center">
       <a href="screenshots/06-learn-capability-center.webp"><img src="screenshots/06-learn-capability-center.webp" alt="Azimuth learning center" width="100%"></a><br>
-      <strong>Learn</strong><br><sub>Task-oriented field guides for the complete radio.</sub>
+      <strong>Learn</strong><br><sub>Guides to the features of the radio.</sub>
     </td>
   </tr>
 </table>
 </details>
 
-## Product pillars
+## Quick start
 
-- **Radio at a distance.** Show the V1.03.AZM-authenticated 240×180 LCD and
-  route every virtual key through the firmware's one-use full-frame guard.
-- **Monitor both bands.** In Radio, choose Start in Live dashboard. Watch
-  frequencies, modes, squelch thresholds and signal readings. Review battery,
-  GPS fixes and APRS settings alongside CAT errors and latency. Choose Stop
-  to return to the remote display.
-- **Read and tune the selected VFO.** In Radio, choose Read VFO to see the
-  band, frequency, battery and CAT counters. Enter the target in MHz and
-  choose Tune.
-  Azimuth checks the radio before and after a direct `FQ` change. Restore
-  checks the same radio and tuning record before returning to the previous
-  frequency. Stop APRS and IF analysis before tuning. Restore the previous
-  frequency or keep the current settings before tuning again.
-- **Edit regular memories.** Open Radio memories, choose Read memories
-  and keep the control link connected through the radio restart. Create
-  an empty slot or select a channel to edit, copy or delete. Review the
-  exact field changes and confirm before writing. Use Batch to edit selected
-  fields, move or swap channels, sort numbered slots, resolve duplicates,
-  delete channels or rename groups. The review includes changed group names.
-- **Review a backup offline.** Choose Open backup in Radio to read a raw
-  500,480-byte MCP image or a complete 500,736-byte `.d75` configuration.
-  Check the D-STAR repeater count and APRS settings. Search programmed
-  channels by name, number or MHz. The shared-frequency filter groups
-  channels by receive frequency and mode so you can compare tones, shifts
-  and groups. Opening the file requires no connected radio.
-- **APRS operations.** Own the KISS session, configure packet parameters,
-  continuously drain and decode received AX.25, and retain counters, a packet
-  journal, heard stations, a map, and the raw frames. A blank callsign keeps
-  the session receive-only. Message and position transmission require explicit
-  confirmation for each packet. There is no periodic beaconing or automatic
-  message retry.
-- **Physical IF analysis.** On iPadOS and macOS, save and read-back-verify the
-  radio state, reserve Band B, and capture the real 48 kHz mono `ADC stream IN`
-  feed at the current VFO frequency. On macOS, CAT `AE` proves the radio, and
-  Azimuth opens the CoreAudio input only when its IORegistry USB-device ancestor
-  is the same nonzero ancestor as the proved USB CDC interface. USB descriptor
-  serials are not used as radio identity. Azimuth never falls back to the
-  default input, a display-name match, or a sole generic USB device. USB, LSB,
-  CW, and AM processing drives the spectrum, waterfall, passband, level,
-  clipping, and capture-loss views. Bounded retuning uses individually
-  read-back-verified UP/DW steps and restores the original frequency.
-  Demodulated audio playback remains disabled
-  until a safe non-radio output route is verified.
-- **Every setting, understandable.** Present the complete 400-record MCP
-  catalog with search, direct radio menu numbers where defined, official option
-  domains, staged diffs, confirmation, stale-value protection, and read-back
-  verification. The app reads all 399 scalar values; 397 use the generic live
-  editor. The power-on bitmap and disruptive Menu 650/980 settings remain
-  read-only there; disruptive changes are available only through a dedicated
-  lifecycle on platforms where Azimuth can safely own the required transport.
-  The initial connection intentionally defers the full MCP settings snapshot.
-  An explicit settings read enters MCP programming mode; exiting MCP restarts
-  the radio, after which Azimuth reopens and requalifies CAT automatically.
-- **Ask Azimuth.** Use Apple's on-device Foundation Models framework to turn
-  natural language into a typed, explainable before-and-after plan. The model
-  never emits raw CAT bytes or memory offsets. Azimuth validates every item,
-  presents Accept and Decline, and automatically performs the complete batch
-  through the trusted radio controller only after the operator accepts it.
-- **Learn the D75.** Ship an original, searchable capability guide with
-  task-oriented walkthroughs and contextual help.
-- **Choose the macOS control link.** Use USB-C on M-series iPads through
-  USBDriverKit. On macOS, choose either the system USB serial device or an exact
-  paired Bluetooth address; Azimuth keeps one CAT/MCP owner active at a time.
-  USB discovery records the interface's nonzero IORegistry USB-device ancestor,
-  not just a reusable `/dev/cu.usbmodem*` pathname. Every accepted CAT session
-  still proves the TH-D75 model and `AE` serial; descriptor serials are not
-  treated as radio identity. The Bluetooth picker shows every paired device by
-  its native display name and exact address. On first use, Azimuth asks for
-  macOS Bluetooth access in the foreground before launching its isolated RFCOMM
-  helper; a denial leaves USB-C usable and points to Privacy & Security >
-  Bluetooth. Choosing a Bluetooth device opens only that exact address, then
-  requires strict CAT model and serial identity before accepting it as a TH-D75.
-  If USB-C positively answers as MMDVM, Azimuth first offers a non-destructive
-  handoff to the same radio over Bluetooth. Turning Menu 650 off and returning
-  control to USB remains a separate, explicitly approved operation. If
-  Bluetooth positively answers as MMDVM, Azimuth can offer a non-destructive
-  handoff to the sole VID/PID-qualified USB-C endpoint, then accepts it only if
-  CAT proves the same `AE` radio. That action changes only the selected host
-  transport and leaves Menu 650 untouched. iPadOS has no second TH-D75 CAT path
-  while USB-C carries MMDVM, so the app explains the manual recovery instead of
-  presenting a false automatic option.
+On a Mac with Xcode, Rust and [XcodeGen](https://github.com/yonaskolb/XcodeGen):
 
-## Importing repeaters
+```bash
+../azimuth-core/scripts/build-xcframework.sh
+xcodegen generate
+open Azimuth.xcodeproj
+```
 
-Read memories first, then choose RepeaterBook CSV and select a local UTF-8
-export of up to 8 MiB. The eleven columns in order are output frequency,
-input frequency, offset, uplink tone, downlink tone, call, location, county,
-state, modes and digital access.
+1. Run the scheme `AzimuthMac` (macOS 26 or later) or `AzimuthIPad` (an iPad
+   with an M-series chip and iPadOS 26 or later). An iPad needs a paid Apple
+   team: copy `Signing.local.example.xcconfig` to `Signing.local.xcconfig` and
+   enter its ID.
+2. Connect the radio by USB-C. A Mac also reaches a paired radio over Bluetooth.
+3. Choose the radio. Azimuth reads its model, firmware and serial number before
+   it shows any control.
 
-- **Import new** assigns the selected FM rows to empty channels in file order,
-  starting at the chosen slot. Search by call, place or output MHz. Review
-  the assigned numbers and signaling before applying the batch.
-- **Correct existing** shows differences for unique FM matches by call and
-  output frequency. Choose input, tone or both for each memory. Unselected
-  rows and unspecified tone directions retain their settings.
+## Workspaces
 
-Every batch compares all affected pages before its first write and verifies
-each replacement by reading it back. A neighboring edit can invalidate the
-batch. Interrupted writes can leave partial changes. Follow the reported
-recovery instructions and read fresh memories before planning more changes.
-Review rollback shows the reverse changes on the current memory snapshot.
-Rollback checks the same radio and current pages again.
+| Workspace | What it does |
+| --- | --- |
+| Radio | Screen, keys, dashboard of both bands, direct tuning, memories, backups |
+| APRS | Decoded and raw packets, heard stations, map, messages and positions |
+| IF-DSP | Spectrum and waterfall of Band B, with USB, LSB, CW and AM demodulation |
+| Settings | All 400 settings by name, value and menu number |
+| Assistant | Settings changes from plain language, on the device |
+| Learn | Guides to the features of the radio |
 
-## Recovering a change
+APRS, IF-DSP and the workspaces that use commands take turns on the radio's one
+connection. Stopping one checks the radio again before the next starts.
 
-Azimuth keeps separate memory and tuning records for each radio in its
-private Application Support directory. A pending record blocks another
-change of the same kind. A fresh read, disconnect or restart preserves it.
-Reconnect to the same radio and open Change recovery in Radio.
+## Connections
 
-- **Review restore** checks the radio and recorded state before reversing
-  recognized changes. Leave the controls idle and stay connected. Check
-  unexpected settings against a backup before proceeding.
-- **Keep current settings** removes the local record and ends rollback.
-  Check the radio first, especially after an interruption. If comparison
-  stopped before writing, only this option is available.
+- One connection is active at a time. On a Mac choose the USB port or the exact
+  Bluetooth address; the list shows every paired device by name and address.
+- The radio is identified by the model and serial number that it reports, never
+  by the name of a port or a USB descriptor.
+- macOS asks for Bluetooth access at first use. Without it USB still works; the
+  switch is under Privacy & Security > Bluetooth.
+- A radio in DV Gateway mode (Menu 650) takes no commands on that link. On a Mac
+  Azimuth offers the same radio's other link, USB or Bluetooth, which changes
+  nothing on the radio. Switching Menu 650 off is a separate step that asks
+  first. An iPad has one link only, so Azimuth shows what to press on the radio.
 
-## GPS and APRS positions
+## Radio
 
-Enable GPS and PC output on the TH-D75. Set the PC output interface to
-match the control link and select GGA and RMC. Live dashboard counts valid
-sentences, including those without a fix. A current fix shows coordinates
-and the available quality, satellite, altitude, speed and course values.
-Azimuth retains up to 120 recent fixes in memory until Clear track or
-disconnect. Map display of your track is opt-in.
+- **Screen and keys.** Every key press is checked against the screen that you
+  saw and is followed by a new picture (240 × 180 pixels).
+- **Live dashboard.** Start shows frequency, mode, squelch and signal of both
+  bands, battery, GPS and APRS settings, errors and response times. Stop,
+  another workspace or the background returns to the screen. The dashboard
+  pauses the keys and turns on auto information if needed; stopping puts it
+  back, so keep the radio connected. Status is read every 15 seconds, the signal
+  once per squelch opening; both are unknown until the squelch first changes. A
+  refused reading shows as unavailable. While APRS runs, packet counts and the
+  latest packet stand here.
+- **Tune.** Read VFO, enter the frequency in MHz, then Tune. Restore goes back
+  to the frequency before. The limits are under [Direct tuning](#direct-tuning).
+- **Memories.** Read memories restarts the radio; keep the connection. Then
+  create, edit, copy or delete channels. Batch edits fields of many channels,
+  moves, swaps and sorts them, removes duplicates and renames groups. The
+  changes are listed before anything is written.
+- **Backups.** Open backup reads a memory image (500,480 bytes) or a `.d75` file
+  (500,736 bytes) without a radio: search channels by name, number or MHz, and
+  find channels that share a frequency and mode.
 
-Stop the dashboard and open APRS. Heard stations shows distances and
-initial true bearings from the last recorded fix, with its timestamp.
-Open a station to inspect its received positions from the packet journal.
-KISS owns the link during APRS operation, so CAT GPS updates pause.
-For a one-shot report, enter coordinates manually or explicitly select
-the latest TH-D75 fix. The selected fix must still be under ten seconds
-old when you confirm. An expired or cleared selection blocks transmission.
-Position packets disclose your coordinates to other stations.
+### Import repeaters
 
-## Safety contract
+Read memories, choose RepeaterBook CSV and select a UTF-8 export of up to 8 MiB
+with these columns: output frequency, input frequency, offset, uplink tone,
+downlink tone, call, location, county, state, modes, digital access.
 
-Direct tuning requires a K01 radio on 1.03.AZM, VFO mode, manual beaconing
-and USB audio. Keep tone, fine tuning, TNC and auto information off.
-Both frequencies must lie on the receive step grid within a single interval.
-The upper endpoint is excluded except for Band B at 223.060 MHz. Keep
-the front panel idle during tuning.
+- **Import new** puts the selected FM rows into empty channels from the slot
+  that you choose. Search by call, place or MHz.
+- **Correct existing** compares FM channels with one match by call and output
+  frequency. Choose input, tone or both for each.
+
+All affected pages are compared before the first write and read back after each.
+An interrupted write can leave a part of the changes: read the memories again.
+Review rollback shows the way back.
+
+### Undo a change
+
+Azimuth keeps the state before a memory or tuning change in its Application
+Support folder, one record per radio. A pending record blocks the next change of
+its kind, also after a restart. Open Change recovery in Radio:
+
+- **Review restore** compares the radio with the record and reverses the change.
+  Leave the keys alone meanwhile.
+- **Keep current settings** deletes the record. If the comparison stopped before
+  a write, this is the only choice.
+
+## APRS
+
+- Azimuth runs the radio's TNC in KISS mode and decodes what it receives.
+- It needs Menu 983 (KISS) on the link in use and a TNC band in Menu 506. It
+  reads both first and stops with an explanation if one does not fit.
+- Without a callsign the session only receives. Messages and positions are sent
+  one at a time, each after a confirmation. There is no beacon and no
+  repetition.
+- Heard stations show distance and first bearing from your last GPS fix, and
+  the positions in their packets.
+
+**Your position.** Turn on GPS and PC output on the radio, set the output to the
+link in use and select GGA and RMC. The dashboard shows the fix and keeps the
+last 120 in memory until Clear track or disconnect; your track appears on the
+map only if you turn that on. KISS mode pauses GPS output.
+A position packet takes typed coordinates or the radio's fix, which must be less
+than ten seconds old when you confirm. It makes the coordinates public.
+
+## IF-DSP
+
+- Uses the radio's 48 kHz mono USB audio at the present frequency of Band B. The
+  radio's state is read, saved and put back.
+- On a Mac the audio input must belong to the same USB device as the radio that
+  answered. Azimuth never uses the default input or one with a similar name.
+- Retuning goes in single steps, each read back.
+- Demodulated audio is not played.
+
+## Settings
+
+- An explicit read shows 399 values. The radio restarts afterwards, and Azimuth
+  connects again.
+- 397 settings can be edited: changes are staged, listed, confirmed, compared
+  with the radio's present values and read back. The start-up picture, Menu 650
+  and Menu 980 are read only here.
+
+## Assistant
+
+Apple's Foundation Models on the device turn a request into a list of settings
+with their values before and after. The model names settings and values only; it
+cannot send anything. Azimuth checks each item and writes after you accept.
+
+## Direct tuning
+
+Needs a K01 radio with firmware 1.03.AZM in VFO mode, manual beaconing and USB
+audio, with tone, fine tuning, TNC and auto information off. Stop APRS and
+IF-DSP first. Both frequencies must be on the receive step and in one of these
+ranges (the upper end belongs only to Band B at 223.060 MHz):
 
 | Band | MHz | Mode | Shift | Reverse | RX step (kHz) | TX step (kHz) |
 |------|-----|------|-------|---------|---------------|---------------|
@@ -215,90 +210,48 @@ the front panel idle during tuning.
 | B | 223.000–223.060 | DV | Simplex | Off | 20 | 20 |
 | B | 445–447 | FM or DV | Simplex | Off | 5 | 5 |
 
-For Band B at 223 MHz use USB and single-band display. Back up the radio
-before confirming USB programming. This operation checks saved mode on
-page 7, can temporarily select DV and verifies restoration. Keep USB
-attached through any radio restart.
+Band B at 223 MHz also needs USB and single-band display. This change checks the
+stored mode in programming mode and can restart the radio: make a backup and
+keep the cable connected.
 
-Live dashboard pauses remote controls and temporarily enables auto
-information if needed. It takes the first squelch state from a radio
-notification, samples signal once per opening and clears the reading to S0
-at closure. Until the first notification the gate and signal are unknown.
-The dashboard refreshes radio status every 15 seconds. Refused readings
-appear as unavailable. GPS reports update independently of this interval.
+## Menu 650
 
-The dashboard displays the last KISS session's activity while CAT owns
-the link. During a KISS session the Radio view shows live packet counts
-and the most recent packet instead. CAT health covers typed exchanges
-across the connection. Missed notifications count monitor queue overflows.
-Keep the radio connected while stopping so Azimuth can restore the prior
-auto-information state and verify control. Leaving Radio or moving the app
-out of the foreground also requests a stop.
+Azimuth never changes Menu 650 (DV Gateway) while it connects. Four actions on a
+Mac can, each after its own confirmation. Three set it to Off:
 
-The model cannot touch the radio. It proposes catalog setting identifiers and
-typed values only. Azimuth validates them against the live catalog and retained
-preconditions, presents a concrete diff, and sends nothing unless the operator
-explicitly accepts it. Accepted changes use stale-value checks and verified
-post-exit read-back. Menu 650, Menu 980, RF transmission, reset, and firmware
-workflows remain outside the generic settings planner and require dedicated UI.
-APRS and IF-DSP temporarily own the serial session, so CAT-backed screen and
-settings operations resume only after their stop-and-requalification path
-succeeds. Azimuth does not change Menu 650 during connection probing. On macOS,
-if IF-DSP is rejected in the current radio mode while CAT is connected over
-Bluetooth and the radio is also present over USB-C, it offers a dedicated
-`Inspect DV Gateway and Start IF-DSP` action. Azimuth changes nothing unless
-the operator explicitly accepts that action. It then inspects Menu 650, sets it
-to Off only if needed, waits for any required restart, and accepts the USB-C
-path only after CAT proves the same `AE` radio before starting IF capture.
-Starting APRS consumes one reviewed settings snapshot that proves Menu 983
-routes KISS to the selected USB-C or Bluetooth control link and that Menu 506
-contains a valid Band A or Band B selection. Packet speed remains a separate
-KISS setting. A route mismatch or invalid TNC band stops before packet-mode
-entry. If the radio then refuses KISS in its current mode, Azimuth can offer,
-behind a second confirmation, a same-radio inspection of Menu 983, Menu 506,
-and Menu 650;
-it changes Menu 650 only when needed and retries once with the freshly verified
-band.
+- **Turn Off DV Gateway and Restore USB-C**, when the radio is in DV Gateway
+  mode over USB and a Bluetooth device is paired.
+- **Inspect DV Gateway and Start IF-DSP**, when the radio's mode refuses the
+  audio stream while commands go over Bluetooth and USB is connected too.
+- **Inspect DV Gateway and Retry APRS**, when the radio refuses KISS mode. It
+  checks Menus 983 and 506 as well.
+
+**Route Gateway to USB-C** sets it to Reflector Terminal and Menu 985 to USB,
+when the radio is in DV Gateway mode over Bluetooth and USB is connected too.
+Bluetooth then takes commands again.
 
 ## Development
 
 ```bash
-../azimuth-core/scripts/build-xcframework.sh
-xcodegen generate
-open Azimuth.xcodeproj
+xcodebuild test -project Azimuth.xcodeproj -scheme AzimuthMac -destination 'platform=macOS'
 ```
 
-The macOS build signs the embedded Bluetooth helper after copying it and before
-Xcode signs the enclosing app. This preserves exactly the sandbox and inheritance
-entitlements, without the extra permissions Xcode injects during Test/Profile
-builds. Other App Sandbox permissions are incompatible with
-[sandbox inheritance](https://developer.apple.com/library/archive/documentation/Miscellaneous/Reference/EntitlementKeyReference/Chapters/EnablingAppSandbox.html).
-The packaging tests validate the actual embedded signature, confirm the host is
-sandboxed, and run a no-radio echo through the helper:
+- The Simulator covers the interface, the assistant, the catalog and recorded
+  connections. The USB driver needs an iPad with an M-series chip and a radio.
+- The Mac app runs Bluetooth in a helper that is signed with the sandbox and
+  inheritance entitlements alone;
+  [any other one breaks inheritance](https://developer.apple.com/library/archive/documentation/Miscellaneous/Reference/EntitlementKeyReference/Chapters/EnablingAppSandbox.html).
+  `-only-testing:AzimuthTests/AzimuthBluetoothHelperPackagingTests` checks it
+  without a radio.
+- `AZIMUTH_VERBOSE_USB_TRACE=1` in the scheme logs every USB packet.
 
-```bash
-xcodebuild test -project Azimuth.xcodeproj -scheme AzimuthMac \
-  -destination 'platform=macOS' \
-  -only-testing:AzimuthTests/AzimuthBluetoothHelperPackagingTests
-```
+Tests with a radio run only when a variable asks for them:
 
-USBDriverKit requires a physical M-series iPad and a TH-D75. The Simulator is
-for UI, assistant, catalog, and recorded-transport tests. On macOS, live IF
-capture uses the explicit CoreAudio input whose nonzero IORegistry USB-device
-ancestor matches the currently opened, CAT-qualified TH-D75 CDC interface.
-CAT `AE`, not the USB descriptor serial, proves radio identity. A missing or
-mismatched ancestor stops capture; Azimuth never substitutes the default input,
-a name match, or the only USB audio device.
+| Variable | Test |
+| --- | --- |
+| `AZIMUTH_HARDWARE_IPAD_MMDVM_PROMPT=1` | A radio in DV Gateway mode: connecting stops at the question |
+| `AZIMUTH_HARDWARE_BLUETOOTH_PRIMARY=1` | Commands over Bluetooth on a Mac |
+| `AZIMUTH_HARDWARE_BLUETOOTH_RECOVERY=1` | Changes Menu 650 on the radio |
 
-Lifecycle, recovery, and failure diagnostics are logged by default. Set the
-scheme environment variable `AZIMUTH_VERBOSE_USB_TRACE=1` when packet-by-packet
-core, transport, and doorbell tracing is needed.
-
-Hardware acceptance tests are opt-in. On a physical iPad with the radio already
-in DV Gateway/MMDVM mode, set `AZIMUTH_HARDWARE_IPAD_MMDVM_PROMPT=1` to verify
-that ordinary connection stops at the recovery prompt without constructing or
-running a Menu 650 operation. macOS Bluetooth-primary and destructive recovery
-tests use `AZIMUTH_HARDWARE_BLUETOOTH_PRIMARY=1` and
-`AZIMUTH_HARDWARE_BLUETOOTH_RECOVERY=1` respectively; see
-`AzimuthCATRecoveryPromptHardwareTests` and
-`AzimuthCATRecoveryHardwareTests` for the required variables.
+`AzimuthCATRecoveryPromptHardwareTests` and `AzimuthCATRecoveryHardwareTests`
+list the variables that go with them.

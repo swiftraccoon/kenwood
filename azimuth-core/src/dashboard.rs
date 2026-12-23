@@ -1,4 +1,8 @@
-//! Exclusive live CAT reception with saved auto-information state.
+//! The dashboard: the state of both bands, kept up to date while it runs.
+//!
+//! It reads everything at the start and every 15 seconds. In between, the radio
+//! reports changes of the frequency, mode, squelch and reception by itself (CAT
+//! `AI`), and each time a squelch opens the signal strength is read once.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +13,7 @@ use kenwood_thd75::radio::live_gps::LiveGpsFix;
 use kenwood_thd75::types::{Band, Frequency, SquelchLevel};
 use kenwood_thd75::{BandState, Error, LinkHealth, MonitorEvent, MonitorSubscription, Radio};
 use kenwood_transport::Transport;
+use nmea_codec::FixKind;
 use tokio::sync::watch;
 
 use crate::{AutomationError, VfoBand};
@@ -16,97 +21,106 @@ use crate::{AutomationError, VfoBand};
 #[cfg(test)]
 pub(crate) mod tests;
 
-/// A recent NMEA fix received on the radio link. Optional fields come only
-/// from decoded sentences. The age is measured when Swift requests the fix.
+/// A position from the radio's GPS receiver.
+///
+/// Fields are `None` if the radio's NMEA sentences did not have them.
 #[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
 pub struct DashboardPosition {
-    /// Latitude in decimal degrees, positive north.
+    /// Latitude in decimal degrees, north positive.
     pub latitude: f64,
-    /// Longitude in decimal degrees, positive east.
+    /// Longitude in decimal degrees, east positive.
     pub longitude: f64,
-    /// Ground speed in knots.
+    /// Speed over ground in knots.
     pub speed_knots: Option<f64>,
-    /// Altitude above mean sea level in metres.
+    /// Altitude above mean sea level in meters.
     pub altitude_meters: Option<f64>,
-    /// True course in degrees.
+    /// Course over ground in degrees from true north.
     pub course_degrees: Option<f64>,
-    /// Satellites used in the fix.
+    /// Satellites that were used.
     pub satellites: Option<u8>,
-    /// NMEA fix quality code.
+    /// Fix quality of the NMEA sentence `GGA`: 1 GPS, 2 differential GPS.
     pub quality: Option<u8>,
-    /// Elapsed milliseconds since the last position, rounded up.
+    /// Milliseconds since the position was received, rounded up.
     pub age_ms: u64,
 }
 
-/// The last observed receive state for one band. Missing fields represent
-/// unavailable or unobserved values, including after a notification gap.
+/// State of a band.
+///
+/// A field is `None` if the radio did not tell it, or after messages were lost,
+/// until the next reading.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct DashboardBand {
     /// Receive frequency in hertz.
     pub frequency_hz: Option<u32>,
-    /// Operating mode from MD.
+    /// Mode, such as `FM` or `DV`.
     pub mode: Option<String>,
-    /// Configured squelch threshold from zero through six.
+    /// Squelch level, 0 to 6.
     pub squelch: Option<u8>,
-    /// Last pushed BY state. Unknown until a notification arrives.
+    /// Whether the squelch is open. `None` until it changes for the first time.
     pub busy: Option<bool>,
-    /// S-meter label, zero while closed and unknown before an opening sample.
+    /// Signal strength: `S0`, `S1`, `S3`, `S5`, `S7` or `S9`. Read once when the
+    /// squelch opens, and `S0` while it is closed.
     pub meter: Option<String>,
 }
 
-/// A snapshot of the open dashboard. CAT counters span the controller
-/// connection, including work completed before the dashboard started.
+/// State of the radio.
+///
+/// `refreshes` and `notifications` count from the start of the dashboard,
+/// `gps_reports` from the start of the connection or of the GPS output, the
+/// other counters from the start of the session.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct DashboardSnapshot {
-    /// Current Band A observations.
+    /// Band A.
     pub band_a: DashboardBand,
-    /// Current Band B observations.
+    /// Band B.
     pub band_b: DashboardBand,
-    /// Selected band at the last status refresh.
+    /// Selected band.
     pub selected: Option<VfoBand>,
-    /// Single or dual display configuration.
+    /// `Dual Band` or `Single Band`.
     pub display: Option<String>,
-    /// Battery state reported by BL.
+    /// Battery: `Empty`, `1/3`, `2/3`, `Full` or `Charging`.
     pub battery: Option<String>,
-    /// Whether the built-in GPS receiver is enabled. This is independent of fix quality.
+    /// Whether the GPS receiver is on.
     pub gps_enabled: Option<bool>,
-    /// Whether GPS output to the configured PC port is enabled.
+    /// Whether the radio sends NMEA sentences to its PC interface.
     pub gps_output: Option<bool>,
-    /// Parsed GGA and RMC reports on this connection, including void fixes.
-    /// Reconnection or disabling GPS or PC output resets the counter.
+    /// Sentences `GGA` and `RMC` that were received, also those without a position.
     pub gps_reports: u64,
-    /// Selected APRS position source.
+    /// Position that APRS uses: `GPS`, or `My Position 1` to `My Position 5`.
     pub position_source: Option<String>,
-    /// Packet mode and configured data band when active.
+    /// Mode of the TNC with its band, such as `APRS · Band A`, or `Off`.
     pub packet_mode: Option<String>,
-    /// APRS beacon control setting.
+    /// How APRS beacons are sent: `Manual`, `PTT`, `Auto` or `SmartBeaconing`.
     pub beacon: Option<String>,
-    /// True when the dashboard temporarily enabled auto information.
+    /// Whether the dashboard turned auto information on and will turn it off again.
     pub temporary_ai: bool,
-    /// Number of completed periodic status reads for this dashboard.
+    /// Complete readings, one at the start and one every 15 seconds.
     pub refreshes: u64,
-    /// Number of delivered CAT notifications during this dashboard.
+    /// Changes that the radio reported by itself.
     pub notifications: u64,
-    /// Completed typed CAT commands including failures.
+    /// Commands that were answered or failed.
     pub exchanges: u64,
-    /// Typed CAT exchanges that failed.
+    /// Commands that failed.
     pub errors: u64,
-    /// CAT command timeouts within the error count.
+    /// Failed commands that got no answer in time.
     pub timeouts: u64,
-    /// Reconnect attempts.
+    /// Attempts to open the connection again.
     pub reconnects: u64,
-    /// Reconnects that restored the cached CAT state.
+    /// Attempts after which the radio answered as before.
     pub restored: u64,
-    /// Monitor queue entries lost to overflow.
+    /// Messages of the radio that were lost because too many waited.
     pub missed_notifications: u64,
-    /// Time in microseconds for the last completed CAT exchange.
+    /// Time of the last command in microseconds.
     pub last_latency_us: Option<u64>,
-    /// Slowest completed CAT exchange in microseconds.
+    /// Time of the slowest command in microseconds.
     pub max_latency_us: Option<u64>,
 }
 
-/// One dashboard run. Create a new session for each start. Reading the
-/// latest observation never sends a command or consumes an event.
+/// One run of the dashboard.
+///
+/// Pass it to
+/// [`AutomationController::monitor_dashboard`](crate::AutomationController::monitor_dashboard)
+/// once, and read it meanwhile. Reading does not wait for the radio.
 #[derive(Debug, uniffi::Object)]
 pub struct DashboardSession {
     used: AtomicBool,
@@ -117,7 +131,7 @@ pub struct DashboardSession {
 
 #[uniffi::export]
 impl DashboardSession {
-    /// Create a session without starting radio I/O.
+    /// Make a session that has not begun.
     #[must_use]
     #[uniffi::constructor]
     pub fn new() -> Arc<Self> {
@@ -129,35 +143,41 @@ impl DashboardSession {
         })
     }
 
-    /// Return the latest observation, or `None` until startup has completed.
-    /// The last sample is retained after stopping.
+    /// Return the latest state, or `None` before the first reading has ended. The
+    /// last state stays when the dashboard has stopped.
     #[must_use]
     pub fn snapshot(&self) -> Option<DashboardSnapshot> {
         self.latest.borrow().clone()
     }
 
-    /// Return the latest valid fix for up to ten seconds from reception.
-    /// Reads the local cache without enabling the receiver, changing output
-    /// routing or sending any radio command.
+    /// Return the latest position if it is less than ten seconds old and the
+    /// dashboard runs.
+    ///
+    /// The radio sends one only if its GPS receiver and PC output are on, the
+    /// output goes to this interface, and `GGA` and `RMC` are among its sentences.
+    /// The dashboard changes none of these settings.
     #[must_use]
     pub fn position(&self) -> Option<DashboardPosition> {
-        let fix = (*self.position.borrow())?;
-        let age_ms = u64::try_from(fix.age().as_nanos().div_ceil(1_000_000)).ok()?;
+        let live = (*self.position.borrow())?;
+        let age_ms = u64::try_from(live.age().as_nanos().div_ceil(1_000_000)).ok()?;
+        let fix = live.fix();
         (age_ms < 10_000).then(|| DashboardPosition {
-            latitude: fix.latitude_degrees(),
-            longitude: fix.longitude_degrees(),
+            latitude: fix.position().latitude.degrees(),
+            longitude: fix.position().longitude.degrees(),
             speed_knots: fix.speed_knots(),
             course_degrees: fix.course_degrees(),
             altitude_meters: fix.altitude_meters(),
             satellites: fix.satellites(),
-            quality: fix.quality(),
+            quality: fix.kind().and_then(FixKind::digit),
             age_ms,
         })
     }
 
-    /// Request shutdown at the next safe boundary. Wait for
-    /// [`crate::AutomationController::monitor_dashboard`] to finish before
-    /// resuming control. Calling this more than once has no further effect.
+    /// End the dashboard after the command that runs now.
+    ///
+    /// The radio can be used again when
+    /// [`AutomationController::monitor_dashboard`](crate::AutomationController::monitor_dashboard)
+    /// has returned.
     pub fn stop(&self) {
         let _prior = self.stopped.send_replace(true);
     }
@@ -236,8 +256,8 @@ impl DashboardSession {
             tokio::pin!(refresh);
             loop {
                 let _old_fix = self.position.send_replace(radio.live_gps_fix());
-                // Apply everything that was queued before the last command
-                // reply before publishing the initial snapshot.
+                // What the radio sent before the last answer belongs into this
+                // snapshot.
                 if paused.queued_notifications() == 0 {
                     let report = sample.snapshot(
                         &paused,
@@ -277,8 +297,8 @@ impl DashboardSession {
         Ok(())
     }
 
-    /// Finish an outstanding command even after a stop, then skip all
-    /// remaining reads. A framed refusal affects only the queried field.
+    /// Run a command, unless the dashboard was stopped. `None` if the radio refuses
+    /// it in its present mode.
     async fn query<T>(
         &self,
         command: impl Future<Output = Result<T, Error>>,

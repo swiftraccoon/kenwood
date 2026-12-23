@@ -1,4 +1,4 @@
-//! Editable fields and exact per-field picker domains.
+//! A memory as text fields and choices.
 
 use std::collections::BTreeSet;
 
@@ -12,62 +12,62 @@ use kenwood_thd75::types::{
 
 use super::{AutomationError, invalid};
 
-/// Picker on a regular memory form.
+/// A field of a memory that has a list of choices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, uniffi::Enum)]
 pub enum MemoryField {
-    /// Band marker in the channel flags.
+    /// Frequency range of the memory.
     Band,
-    /// Group number for group scan.
+    /// Memory group.
     Group,
-    /// Exclude this channel from scans.
+    /// Whether scans skip the memory.
     Lockout,
-    /// Operating mode.
+    /// Mode, such as FM or DV.
     Mode,
-    /// Receive frequency step.
+    /// Tuning step for receiving.
     ReceiveStep,
-    /// Transmit frequency step.
+    /// Tuning step for transmitting.
     TransmitStep,
-    /// Fine tuning enable.
+    /// Whether fine tuning is on.
     Fine,
-    /// Fine tuning step.
+    /// Step of the fine tuning.
     FineStep,
-    /// Interpret transmit MHz as an absolute frequency.
+    /// Whether [`MemoryForm::transmit_mhz`] is a frequency and not an offset.
     Split,
-    /// Repeater shift direction.
+    /// Direction of the repeater offset.
     Shift,
-    /// Repeater reverse.
+    /// Whether receive and transmit frequency are exchanged.
     Reverse,
-    /// Active signaling mode.
+    /// Which of tone, CTCSS, DCS and cross tone is used.
     Signaling,
-    /// Transmit tone index.
+    /// Tone that is transmitted.
     Tone,
-    /// Receive decoder index.
+    /// CTCSS frequency.
     Ctcss,
-    /// DCS index.
+    /// DCS code.
     Dcs,
-    /// Cross-tone combination.
+    /// Kinds of cross tone for transmitting and receiving.
     Cross,
-    /// D-STAR squelch type.
+    /// Kind of D-STAR squelch.
     Squelch,
-    /// D-STAR squelch code.
+    /// Code of the D-STAR squelch.
     DigitalCode,
 }
 
-/// Editable selection. The value must match a choice for this field.
+/// The choice for one field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct MemorySelection {
-    /// Semantic field identifier.
+    /// The field.
     pub field: MemoryField,
-    /// Candidate checked against the field's model domain at preview time.
+    /// Code from [`memory_choices`].
     pub value: u8,
 }
 
-/// A selectable code and display label.
+/// A choice of a field.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MemoryChoice {
-    /// Code to store in the selection.
+    /// Its code.
     pub value: u8,
-    /// Readable value with units where applicable.
+    /// Text for a user, with a unit where there is one.
     pub title: String,
 }
 
@@ -95,8 +95,8 @@ fn title(field: MemoryField, value: u8) -> Option<String> {
         }
         MemoryField::Shift => ShiftDirection::try_from(value).ok()?.to_string(),
         MemoryField::Signaling => ToneMode::try_from(value).ok()?.to_string(),
-        MemoryField::Tone => format!("{} Hz", ToneCode::new(value).ok()?.as_hz()),
-        MemoryField::Ctcss => format!("{} Hz", CtcssCode::new(value).ok()?.as_hz()),
+        MemoryField::Tone => ToneCode::new(value).ok()?.to_string(),
+        MemoryField::Ctcss => CtcssCode::new(value).ok()?.to_string(),
         MemoryField::Dcs => DcsCode::new(value).ok()?.to_string(),
         MemoryField::Cross => match CrossToneType::try_from(value).ok()? {
             CrossToneType::DcsOff => "DCS / Off",
@@ -115,7 +115,7 @@ fn title(field: MemoryField, value: u8) -> Option<String> {
     })
 }
 
-/// Return all allowed codes for a field. Codes can be noncontiguous.
+/// Return the choices of a field. Their codes can have gaps.
 #[must_use]
 #[uniffi::export]
 pub fn memory_choices(field: MemoryField) -> Vec<MemoryChoice> {
@@ -129,25 +129,26 @@ pub fn memory_choices(field: MemoryField) -> Vec<MemoryChoice> {
         .collect()
 }
 
-/// An editable candidate for one regular memory. All strings and codes are
-/// checked against the model before a preview can be produced.
+/// A memory in the form that a user edits.
+///
+/// The `preview` methods of [`MemoryBook`](crate::MemoryBook) check it.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MemoryForm {
-    /// Destination slot, 0 through 999.
+    /// Number of the memory, 0 to 999.
     pub number: u16,
-    /// Display name, up to 16 printable ASCII bytes.
+    /// Name of at most 16 printable ASCII characters.
     pub name: String,
-    /// Decimal receive frequency in MHz.
+    /// Receive frequency in MHz, such as `145.500000`.
     pub receive_mhz: String,
-    /// Decimal offset in MHz, or absolute transmit MHz for a split.
+    /// Offset in MHz, or the transmit frequency if [`MemoryField::Split`] is on.
     pub transmit_mhz: String,
-    /// D-STAR destination.
+    /// D-STAR destination (URCALL).
     pub ur_call: String,
-    /// First repeater callsign.
+    /// D-STAR repeater of the own area (RPT1).
     pub rpt1: String,
-    /// Second repeater callsign.
+    /// D-STAR gateway or second repeater (RPT2).
     pub rpt2: String,
-    /// Exactly one candidate for each picker.
+    /// One choice for each [`MemoryField`].
     pub selections: Vec<MemorySelection>,
 }
 

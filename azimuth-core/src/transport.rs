@@ -1,4 +1,4 @@
-//! Adapter from Swift's USB or Bluetooth byte stream to the TH-D75 transport trait.
+//! The connection to the radio that the app provides.
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -6,75 +6,74 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use kenwood_transport::{Transport, TransportError};
 
-/// Physical interface of the open transport, independent of CAT identity.
+/// Which interface of the radio a connection uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum RadioConnection {
-    /// No identified open serial interface.
+    /// Not known, or no connection is open.
     Unknown,
-    /// The selected USB serial interface.
+    /// The USB serial interface.
     Usb,
-    /// The selected Bluetooth serial service.
+    /// The Bluetooth serial service.
     Bluetooth,
 }
 
-/// Error returned by the Swift serial transport.
+/// Why the app could not send or receive.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum ByteTransportError {
-    /// A platform serial operation failed.
+    /// The operating system or the connection reports an error.
     #[error("{message}")]
     Platform {
-        /// Human-readable platform error with enough detail for diagnostics.
+        /// The report, as it goes into a log.
         message: String,
     },
 }
 
-/// Async byte transport implemented by the iPadOS or macOS app.
+/// A connection to the radio, which the app provides.
 ///
-/// `read` must wait until bytes, EOF, or an error is available. Returning an
-/// empty vector means the device disconnected; it must not mean "no bytes
-/// yet." The returned vector must contain at most `max_length` bytes.
+/// The core calls it from a background thread. An implementation has to follow
+/// these rules:
 ///
-/// Writes complete only after accepting every byte, preserving order. Failure
-/// or cancellation may follow a written prefix; the protocol caller must
-/// retire that uncertain connection before another operation. Do not retry a
-/// prefix implicitly. Reads must retain buffered bytes between calls and must
-/// not poll an empty live stream by returning an empty vector.
+/// - The core can stop waiting for a call at any time and make the next one;
+///   the Swift task of the abandoned call is cancelled. Keep what a call uses
+///   until it has ended.
+/// - Keep received bytes that no `read` has taken yet.
+/// - Never send bytes again after a failed or abandoned `write`: a part of them
+///   can have reached the radio.
+/// - An empty `bytes` or a `max_length` of 0 does nothing.
+/// - `connection` and `set_baud_rate` hold up the core while they run. Return
+///   at once.
 ///
-/// The protocol layer supplies operation deadlines and may abandon a callback
-/// future. Implementations must keep native resources alive until an operation
-/// stops, and make `close` release them and wake parked reads. `reopen` closes
-/// the preceding connection, opens the same selected physical endpoint and
-/// propagates failure; it must never select another device. Empty writes and
-/// zero-length reads are no-ops. Implementations must serialize their native
-/// I/O safely and make `close` idempotent.
+/// On a Mac [`BluetoothByteTransport`](crate::BluetoothByteTransport) does the
+/// work behind such an implementation for Bluetooth.
 #[uniffi::export(rust, foreign)]
 #[async_trait]
 pub trait ByteTransport: Send + Sync + std::fmt::Debug {
-    /// Identify the selected physical interface. Unknown links cannot tune directly.
+    /// Return the interface of the radio. Direct tuning needs one that is known.
     fn connection(&self) -> RadioConnection;
 
-    /// Write every byte to the radio's selected serial stream.
+    /// Send all bytes in their order. Return when all are accepted, or fail.
     async fn write(&self, bytes: Vec<u8>) -> Result<(), ByteTransportError>;
 
-    /// Read no more than `max_length` bytes from the selected serial stream.
+    /// Wait for bytes and return at most `max_length` of them. An empty result
+    /// means that the connection has ended, never that nothing has come yet.
     async fn read(&self, max_length: u32) -> Result<Vec<u8>, ByteTransportError>;
 
-    /// Close the current connection.
+    /// Close the connection and end a waiting `read`. A second call does nothing.
     async fn close(&self) -> Result<(), ByteTransportError>;
 
-    /// Reopen the same serial endpoint after a radio restart.
+    /// Close the connection and open the same device again, as after a restart of
+    /// the radio. Fail rather than open another device.
     async fn reopen(&self) -> Result<(), ByteTransportError>;
 
-    /// Set the CDC baud rate used by the current radio mode.
+    /// Set the speed of the USB serial interface in bit/s.
     ///
     /// # Errors
     ///
-    /// Returns a platform error if the active USB connection cannot apply the
-    /// requested line coding.
+    /// Returns a [`ByteTransportError`] if the interface does not take the speed.
     fn set_baud_rate(&self, baud: u32) -> Result<(), ByteTransportError>;
 }
 
-/// TH-D75 transport backed by a foreign Swift callback object.
+/// The connection of the app as the radio library uses it.
 pub(crate) struct SwiftByteTransport {
     inner: Arc<dyn ByteTransport>,
 }
@@ -134,7 +133,7 @@ impl Transport for SwiftByteTransport {
             return Err(TransportError::Read(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
-                    "Swift USB read returned {} bytes for a maximum of {}",
+                    "the app returned {} bytes, at most {} were asked for",
                     bytes.len(),
                     buffer.len()
                 ),
@@ -143,7 +142,7 @@ impl Transport for SwiftByteTransport {
         let destination = buffer.get_mut(..bytes.len()).ok_or_else(|| {
             TransportError::Read(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "Swift USB read length did not fit the destination buffer",
+                "the bytes that the app returned do not fit the buffer",
             ))
         })?;
         destination.copy_from_slice(&bytes);
@@ -158,7 +157,7 @@ impl Transport for SwiftByteTransport {
         self.inner
             .set_baud_rate(baud.get())
             .map_err(|error| TransportError::Open {
-                path: "Swift USB transport".to_owned(),
+                path: "connection of the app".to_owned(),
                 source: std::io::Error::other(error),
             })
     }
@@ -235,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn adapter_classifies_only_the_selected_interface() {
+    fn the_connection_tells_which_interface_it_is() {
         for (kind, usb, bluetooth) in [
             (RadioConnection::Unknown, false, false),
             (RadioConnection::Usb, true, false),
@@ -252,7 +251,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adapter_copies_bounded_reads_and_writes() -> TestResult {
+    async fn bytes_pass_unchanged_in_both_directions() -> TestResult {
         let foreign = Arc::new(TestTransport::new(vec![b"ID TH-D75\r".to_vec()]));
         let mut adapter = SwiftByteTransport::new(foreign.clone());
         adapter.write(b"ID\r").await?;
@@ -270,7 +269,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adapter_rejects_foreign_overflow() {
+    async fn a_read_that_returns_too_many_bytes_fails() {
         let foreign = Arc::new(TestTransport::new(vec![vec![0_u8; 5]]));
         let mut adapter = SwiftByteTransport::new(foreign);
         let mut buffer = [0_u8; 4];
@@ -283,7 +282,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_operations_do_not_invoke_the_foreign_connection() -> TestResult {
+    async fn empty_reads_and_writes_do_not_reach_swift() -> TestResult {
         let foreign = Arc::new(TestTransport::new(vec![b"ID TH-D75\r".to_vec()]));
         let mut adapter = SwiftByteTransport::new(foreign.clone());
         adapter.write(&[]).await?;
@@ -307,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn platform_failure_retains_the_typed_foreign_cause() -> TestResult {
+    fn an_error_of_swift_stays_the_cause() -> TestResult {
         let original = ByteTransportError::Platform {
             message: "injected USB failure".to_owned(),
         };

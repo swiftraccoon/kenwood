@@ -195,7 +195,9 @@ private struct IFDSPSettingsDashboard: View {
             NavigationLink(value: RadioSettingDestination(id: item.settingID)) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        THD75MenuBadge(definition.menuNumberLabel ?? item.fallbackMenuLabel)
+                        if let menu = definition.menuNumberLabel {
+                            THD75MenuBadge(menu)
+                        }
                         Spacer()
                         liveReadStatus(for: item.settingID)
                     }
@@ -241,7 +243,6 @@ private struct IFDSPSettingsDashboard: View {
 
     private func missingSettingCard(_ item: IFDSPSetupItem) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            THD75MenuBadge(item.fallbackMenuLabel)
             Text(item.title)
                 .font(.subheadline.weight(.semibold))
             Text("UNAVAILABLE")
@@ -629,7 +630,6 @@ enum IFDSPEqualizerKind: String, Sendable {
 
 struct IFDSPSetupItem: Identifiable, Sendable {
     let settingID: String
-    let fallbackMenuLabel: String
     let title: String
     let detail: String
     let tint: Color
@@ -660,28 +660,24 @@ enum IFDSPSettingMap {
     static let setupItems: [IFDSPSetupItem] = [
         IFDSPSetupItem(
             settingID: "radio.UsbFunction",
-            fallbackMenuLabel: "Menu 980",
             title: "USB function",
             detail: "COM + AF/IF Output is required; changing this interface disrupts the live session.",
             tint: AzimuthPalette.signal
         ),
         IFDSPSetupItem(
             settingID: outputModeID,
-            fallbackMenuLabel: "Menu 102",
             title: "USB output select",
             detail: "Chooses AF audio, 12 kHz-centered IF, or pre-detection output.",
             tint: AzimuthPalette.bearing
         ),
         IFDSPSetupItem(
             settingID: "radio.SingleBandDisplay",
-            fallbackMenuLabel: "Menu 904",
             title: "Single-band display",
             detail: "Chooses the information displayed when the radio is already in single-band mode.",
             tint: AzimuthPalette.bearing
         ),
         IFDSPSetupItem(
             settingID: "radio.UsbAudioOutLevel",
-            fallbackMenuLabel: "Menu 91A",
             title: "USB audio level",
             detail: "Sets the level of the radio's output-only USB PCM stream.",
             tint: AzimuthPalette.signal

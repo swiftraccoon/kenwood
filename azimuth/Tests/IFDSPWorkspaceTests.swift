@@ -92,15 +92,15 @@ final class IFDSPWorkspaceTests: XCTestCase {
     func testSetupCardsUseTheFourDocumentedRadioMenus() async throws {
         let catalog = try await AzimuthCoreCatalogProvider().catalog()
         let expectedMenus = [
-            "radio.UsbFunction": ["980"],
-            "radio.DetectOutput": ["102"],
-            "radio.SingleBandDisplay": ["904"],
-            "radio.UsbAudioOutLevel": ["91A"],
+            "radio.UsbFunction": "980",
+            "radio.DetectOutput": "102",
+            "radio.SingleBandDisplay": "904",
+            "radio.UsbAudioOutLevel": "91A",
         ]
 
         XCTAssertEqual(Set(IFDSPSettingMap.setupSettingIDs), Set(expectedMenus.keys))
-        for (settingID, menuNumbers) in expectedMenus {
-            XCTAssertEqual(catalog.definition(id: settingID)?.menuNumbers, menuNumbers)
+        for (settingID, menuNumber) in expectedMenus {
+            XCTAssertEqual(catalog.definition(id: settingID)?.menuNumber, menuNumber)
         }
     }
 

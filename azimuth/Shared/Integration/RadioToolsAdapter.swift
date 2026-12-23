@@ -153,10 +153,9 @@ enum RadioSelectedFile {
 extension RadioBackup {
     static func open(_ url: URL) throws -> Self {
         let data = try RadioSelectedFile.read(url, maximum: 500_480 + 256)
-        let kind: BackupKind = url.pathExtension.lowercased() == "d75" ? .configuration : .image
         let report: BackupReview
         do {
-            report = try inspectBackup(kind: kind, bytes: data)
+            report = try inspectBackup(name: url.lastPathComponent, bytes: data)
         } catch BackupReviewError.Image(let detail), BackupReviewError.Channel(let detail) {
             throw RadioControllerError.operationFailed(detail)
         }

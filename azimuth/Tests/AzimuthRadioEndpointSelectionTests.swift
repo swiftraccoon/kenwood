@@ -8,7 +8,7 @@ import XCTest
 final class AzimuthRadioEndpointSelectionTests: XCTestCase {
     private let usb = RadioEndpoint(
         id: "usb:radio-a",
-        name: "TH-D75 C3C10368",
+        name: "TH-D75 SYN00001",
         transport: .usb,
         detail: "/dev/cu.usbmodem101"
     )

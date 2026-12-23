@@ -444,7 +444,9 @@ struct IFDSPWorkspace: View {
             if let definition = model.catalog.definition(id: item.settingID) {
                 NavigationLink(value: RadioSettingDestination(id: item.settingID)) {
                     HStack(spacing: 12) {
-                        THD75MenuBadge(definition.menuNumberLabel ?? item.fallbackMenuLabel)
+                        if let menu = definition.menuNumberLabel {
+                            THD75MenuBadge(menu)
+                        }
                         VStack(alignment: .leading, spacing: 3) {
                             Text(item.title)
                                 .font(.subheadline.weight(.semibold))
@@ -464,7 +466,7 @@ struct IFDSPWorkspace: View {
                 }
                 .buttonStyle(.plain)
             } else {
-                Text("\(item.fallbackMenuLabel) · \(item.title)")
+                Text(item.title)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
             }

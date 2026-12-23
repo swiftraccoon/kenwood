@@ -1,4 +1,9 @@
-//! Regular-channel snapshots and immutable, serial-bound previews.
+//! The memories of a radio, and changes that a user sees before they are
+//! written.
+//!
+//! [`AutomationController::program_memories`](crate::AutomationController::program_memories)
+//! reads a [`MemoryBook`]. Its `preview` methods make a [`MemoryPreview`]
+//! without the radio, and the same call writes it.
 
 use std::sync::Arc;
 
@@ -24,19 +29,21 @@ pub use import::{
 mod tests;
 pub use form::{MemoryChoice, MemoryField, MemoryForm, MemorySelection, memory_choices};
 
-/// A proposed change to one regular slot. An empty side denotes an unused slot.
+/// A change of one memory. `None` stands for an empty one.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MemoryDifference {
-    /// Regular channel number, 0 through 999.
+    /// Number of the memory, 0 to 999.
     pub number: u16,
-    /// Complete decoded fields required before applying the preview.
+    /// Its content now.
     pub before: Option<MemoryForm>,
-    /// Complete decoded fields after a successful apply.
+    /// Its content after the change.
     pub after: Option<MemoryForm>,
 }
 
-/// Immutable channel records read from one qualified radio. Only channel
-/// pages are populated. No file can construct a live snapshot.
+/// The memories 0 to 999 and the names of the groups 0 to 29, as read from one
+/// radio.
+///
+/// It does not change: a write returns a new book.
 #[derive(Debug, uniffi::Object)]
 pub struct MemoryBook {
     serial: SerialNumber,
@@ -44,8 +51,10 @@ pub struct MemoryBook {
     undo: Option<Arc<MemoryPreview>>,
 }
 
-/// Exact comparisons, replacements and target identity behind the displayed
-/// diff. Swift cannot alter the plan after review.
+/// A change of memories that has not been written.
+///
+/// It fits only the radio that the book came from, and only while the radio's
+/// memories are those of the book.
 #[derive(Debug, uniffi::Object)]
 pub struct MemoryPreview {
     serial: SerialNumber,
@@ -92,11 +101,11 @@ impl MemoryBook {
 
 #[uniffi::export]
 impl MemoryBook {
-    /// List the programmed regular memories in slot order, without I/O.
+    /// Return the memories that are not empty, in the order of their numbers.
     ///
     /// # Errors
     ///
-    /// Returns a channel error if any slot cannot be decoded.
+    /// Returns [`AutomationError::ChannelOperation`] if one cannot be decoded.
     pub fn memories(&self) -> Result<Vec<MemoryForm>, AutomationError> {
         let mut rows = Vec::new();
         for number in RegularChannel::all() {
@@ -108,11 +117,12 @@ impl MemoryBook {
         Ok(rows)
     }
 
-    /// Prepare an empty slot for creation, using the model's defaults.
+    /// Return a form for an empty memory. The receive frequency is left empty.
     ///
     /// # Errors
     ///
-    /// Rejects invalid and occupied slots.
+    /// Returns [`AutomationError::ChannelOperation`] if the memory is not empty or
+    /// `number` is over 999.
     pub fn new_memory(&self, number: u16) -> Result<MemoryForm, AutomationError> {
         let slot = RegularChannel::new(number).map_err(invalid)?;
         if self
@@ -127,13 +137,12 @@ impl MemoryBook {
         MemoryForm::new(slot)
     }
 
-    /// Validate all visible fields and preview creation or replacement.
-    /// Opaque bits of edited channels come from the read snapshot.
+    /// Preview a filled form: a new memory with `create`, else a changed one.
     ///
     /// # Errors
     ///
-    /// Rejects bad fields, creating over a channel, editing an empty slot
-    /// and unchanged values. No radio I/O occurs.
+    /// Returns [`AutomationError::ChannelOperation`] if a field is wrong, nothing
+    /// would change, the memory is not empty with `create`, or is empty without it.
     pub fn preview_memory(
         &self,
         candidate: &MemoryForm,
@@ -148,11 +157,12 @@ impl MemoryBook {
         self.preview(plan.map_err(invalid)?)
     }
 
-    /// Preview copying a programmed memory to an empty slot.
+    /// Preview a copy of a memory into an empty one.
     ///
     /// # Errors
     ///
-    /// Rejects an empty source, occupied destination or invalid slot.
+    /// Returns [`AutomationError::ChannelOperation`] if `source` is empty,
+    /// `destination` is not, or one of them is over 999.
     pub fn preview_copy(
         &self,
         source: u16,
@@ -163,17 +173,20 @@ impl MemoryBook {
         self.preview(ChannelPlan::copy(&self.image, source, destination).map_err(invalid)?)
     }
 
-    /// Preview erasing one regular memory.
+    /// Preview the deletion of a memory.
     ///
     /// # Errors
     ///
-    /// Rejects invalid, empty or undecodable slots.
+    /// Returns [`AutomationError::ChannelOperation`] if the memory is empty or
+    /// `number` is over 999.
     pub fn preview_delete(&self, number: u16) -> Result<Arc<MemoryPreview>, AutomationError> {
         let slot = RegularChannel::new(number).map_err(invalid)?;
         self.preview(ChannelPlan::delete(&self.image, slot).map_err(invalid)?)
     }
 
-    /// Return the reverse preview for the preceding verified apply, if present.
+    /// Return the change that undoes the one this book came from.
+    ///
+    /// `None` for a book that was read, or that an undo returned.
     #[must_use]
     pub fn rollback_preview(&self) -> Option<Arc<MemoryPreview>> {
         self.undo.clone()
@@ -182,11 +195,11 @@ impl MemoryBook {
 
 #[uniffi::export]
 impl MemoryPreview {
-    /// Return slot changes in channel order, reversing both sides for rollback.
+    /// Return the changed memories, in the order of their numbers.
     ///
     /// # Errors
     ///
-    /// Returns a channel error if a stored record cannot be displayed.
+    /// Returns [`AutomationError::ChannelOperation`] if one cannot be decoded.
     pub fn differences(&self) -> Result<Vec<MemoryDifference>, AutomationError> {
         self.plan
             .changes()
@@ -206,7 +219,8 @@ impl MemoryPreview {
             .collect()
     }
 
-    /// Number of page writes after comparison, counting repeated flag pages.
+    /// Return how many times a memory page is written. A page with the marks of
+    /// several memories can count more than once.
     #[must_use]
     pub fn write_count(&self) -> u32 {
         u32::try_from(self.plan.writes().count())

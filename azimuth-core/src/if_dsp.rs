@@ -1,4 +1,9 @@
-//! Swift-facing live IF DSP processor.
+//! Spectrum and levels from the intermediate frequency (IF) that the radio
+//! sends over USB audio.
+//!
+//! [`AutomationController::prepare_if_dsp`](crate::AutomationController::prepare_if_dsp)
+//! sets the radio up. The app records the audio and passes it to
+//! [`IfDspProcessor::process_pcm`]. Nothing here uses the radio.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -7,31 +12,31 @@ use if_dsp::{
     SpectrumEstimator,
 };
 
-/// FFT size used by the live IF spectrum.
+/// Samples of a spectrum: 513 levels, 46.875 Hz apart.
 const SPECTRUM_FFT_SIZE: FftSize = match FftSize::new(1_024) {
     Ok(size) => size,
     Err(_) => unreachable!(),
 };
-/// Publish roughly ten spectra per second at the required 48 kHz input rate.
+/// Samples between two spectra: ten spectra per second.
 const SPECTRUM_INTERVAL_SAMPLES: u64 = 4_800;
-/// Hann coherent gain, expressed as the sum of a 1,024-sample Hann window.
+/// Sum of the Hann window over 1,024 samples.
 const SPECTRUM_WINDOW_SUM: f32 = 512.0;
-/// The lowest displayed level. This also represents mathematical silence.
+/// Lowest level, also for silence.
 const LEVEL_FLOOR_DBFS: f32 = -120.0;
-/// Protect the FFI boundary from accidental unbounded allocations.
+/// Most samples of one call: one second.
 const MAX_INPUT_SAMPLES: usize = 48_000;
-/// Safe passband bounds below the 6 kHz complex-baseband Nyquist limit.
+/// Narrowest and widest filter.
 const MIN_FILTER_HZ: f32 = 100.0;
 const MAX_FILTER_HZ: f32 = 5_500.0;
 
-/// Demodulator selected for the 12 kHz low-IF stream.
+/// How the IF is demodulated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum IfDspMode {
     /// Upper sideband.
     Usb,
     /// Lower sideband.
     Lsb,
-    /// CW with a 700 Hz sidetone.
+    /// Morse code, with a tone of 700 Hz.
     Cw,
     /// Amplitude modulation.
     Am,
@@ -48,82 +53,89 @@ impl From<IfDspMode> for DemodMode {
     }
 }
 
-/// Operator-controlled IF demodulator configuration.
+/// Mode and filter.
 #[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
 pub struct IfDspConfiguration {
-    /// Demodulation mode.
+    /// How the IF is demodulated.
     pub mode: IfDspMode,
-    /// Passband width in hertz. `None` selects the mode default.
+    /// Width of the filter in hertz, 100 to 5,500. `None` for the usual width of
+    /// the mode.
     pub filter_hz: Option<f32>,
 }
 
-/// A calibrated input spectrum derived from physical PCM samples.
+/// Spectrum of the audio since the last one.
+///
+/// Its frequencies are offsets from the receive frequency, which lies at 12 kHz
+/// in the audio.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct IfDspSpectrum {
-    /// Frequency offset of the first bin from the 12 kHz IF center.
+    /// Offset of the first level in hertz: -12,000.
     pub first_bin_offset_hz: f32,
-    /// Distance between adjacent bins.
+    /// Distance between two levels in hertz: 46.875.
     pub bin_width_hz: f32,
-    /// One-sided Hann-windowed amplitude spectrum in dBFS.
+    /// 513 levels in dBFS, -120 or higher. A sine wave of full scale has 0.
     pub levels_dbfs: Vec<f32>,
-    /// Strongest-bin offset from the 12 kHz IF center.
+    /// Offset of the highest level in hertz.
     pub peak_offset_hz: f32,
-    /// Strongest-bin amplitude in dBFS.
+    /// The highest level in dBFS.
     pub peak_level_dbfs: f32,
 }
 
-/// Result of processing one block of real 48 kHz mono IF PCM.
+/// What [`IfDspProcessor::process_pcm`] measured.
+///
+/// The counters begin with the processor or with [`IfDspProcessor::reset`].
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct IfDspFrame {
-    /// Increasing block sequence since construction or reset, saturating at `u64::MAX`.
+    /// Number of the call, counted from 1.
     pub sequence: u64,
-    /// Total physical input samples processed since construction or reset.
+    /// Samples of all calls.
     pub input_sample_count: u64,
-    /// Smoothed input RMS level in dBFS.
+    /// Level of the audio in dBFS (RMS), smoothed over some calls.
     pub input_level_dbfs: f32,
-    /// Smoothed demodulated-output RMS level in dBFS.
+    /// Level behind the filter and the demodulator in dBFS (RMS), smoothed in the
+    /// same way.
     pub output_level_dbfs: f32,
-    /// Latest spectrum when its ten-hertz publication interval elapsed.
-    /// An absent value means the caller should retain its previous spectrum.
+    /// A new spectrum if at least 4,800 samples came since the last one, so at most
+    /// ten per second. If `None`, go on showing the last one.
     pub spectrum: Option<IfDspSpectrum>,
-    /// Cumulative accepted input samples at full scale (`-1` or `1`).
+    /// Samples at full scale, `-1` or `1`. If they rise, the audio is too loud.
     pub clipped_sample_count: u64,
 }
 
-/// Input or configuration rejected at the DSP boundary.
+/// Why a block or a configuration was refused. Nothing has changed then.
 #[derive(Debug, Clone, PartialEq, thiserror::Error, uniffi::Error)]
 pub enum IfDspError {
-    /// A passband was outside the safe DSP range.
+    /// The filter is not between 100 and 5,500 Hz.
     #[error("IF DSP filter must be between 100 and 5500 Hz; received {filter_hz}")]
     InvalidFilter {
-        /// Rejected passband width.
+        /// Width that was given, in hertz.
         filter_hz: f32,
     },
-    /// The checked DSP pipeline could not construct or replace its configuration.
+    /// The filter could not be built.
     #[error("IF DSP configuration failed: {reason}")]
     DspConfiguration {
-        /// Scalar, passband, coefficient or timing failure from the DSP library.
+        /// What went wrong.
         reason: String,
     },
-    /// A PCM sample was NaN or infinite.
+    /// A sample is infinite or not a number.
     #[error("IF DSP PCM sample {sample_index} was not finite")]
     NonFiniteSample {
-        /// Index within the rejected block.
+        /// Index of the sample in the block.
         sample_index: u64,
     },
-    /// A finite PCM sample exceeded the normalized full-scale range.
+    /// A sample is below -1 or above 1.
     #[error("IF DSP PCM sample {sample_index} is outside -1..=1")]
     SampleOutOfRange {
-        /// Index within the rejected block.
+        /// Index of the sample in the block.
         sample_index: u64,
     },
-    /// A single FFI call exceeded the bounded block contract.
+    /// There are more than 48,000 samples.
     #[error("IF DSP block has {sample_count} samples; maximum is 48000")]
     BlockTooLarge {
-        /// Rejected block length.
+        /// Samples that were given.
         sample_count: u64,
     },
-    /// The processor mutex was poisoned by a prior foreign panic.
+    /// An earlier call panicked. Make a new processor.
     #[error("IF DSP processor state is unavailable")]
     StateUnavailable,
 }
@@ -263,7 +275,25 @@ impl ProcessorState {
     }
 }
 
-/// Thread-safe sans-I/O IF processor used by the Apple audio-capture service.
+/// Measures the IF of the radio: levels, and a spectrum ten times per second.
+///
+/// It can be called from any thread, one call after the other. A call can take
+/// too long for the real-time thread of the audio system: record there and pass
+/// the samples on.
+///
+/// # Examples
+///
+/// ```
+/// use azimuth_core::{IfDspConfiguration, IfDspMode, IfDspProcessor};
+///
+/// let processor = IfDspProcessor::new(IfDspConfiguration {
+///     mode: IfDspMode::Usb,
+///     filter_hz: None,
+/// })?;
+/// let measured = processor.process_pcm(vec![0.0; 4_800])?;
+/// assert_eq!(measured.spectrum.ok_or("no spectrum")?.levels_dbfs.len(), 513);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, uniffi::Object)]
 pub struct IfDspProcessor {
     state: Mutex<ProcessorState>,
@@ -271,12 +301,12 @@ pub struct IfDspProcessor {
 
 #[uniffi::export]
 impl IfDspProcessor {
-    /// Construct a processor for normalized, real, mono, 48 kHz PCM.
+    /// Make a processor.
     ///
     /// # Errors
     ///
-    /// Returns [`IfDspError::InvalidFilter`] for an unsafe passband or
-    /// [`IfDspError::DspConfiguration`] for a checked DSP setup failure.
+    /// Returns [`IfDspError::InvalidFilter`] or [`IfDspError::DspConfiguration`] if
+    /// the filter cannot be used.
     #[uniffi::constructor]
     pub fn new(configuration: IfDspConfiguration) -> Result<Arc<Self>, IfDspError> {
         Ok(Arc::new(Self {
@@ -284,21 +314,20 @@ impl IfDspProcessor {
         }))
     }
 
-    /// Return the active operator configuration.
+    /// Return mode and filter.
     ///
     /// # Errors
     ///
-    /// Returns [`IfDspError::StateUnavailable`] if the processor is poisoned.
+    /// Returns [`IfDspError::StateUnavailable`] after a panic.
     pub fn configuration(self: Arc<Self>) -> Result<IfDspConfiguration, IfDspError> {
         Ok(lock(&self.state)?.configuration)
     }
 
-    /// Apply a mode and passband change without resetting stream counters.
+    /// Change mode and filter. The counters go on.
     ///
     /// # Errors
     ///
-    /// Returns an invalid-filter, DSP-configuration or unavailable-state error.
-    /// Rejection preserves configuration, measurements and stream history.
+    /// As [`Self::new`], and [`IfDspError::StateUnavailable`] after a panic.
     pub fn set_configuration(
         self: Arc<Self>,
         configuration: IfDspConfiguration,
@@ -306,17 +335,15 @@ impl IfDspProcessor {
         lock(&self.state)?.set_configuration(configuration)
     }
 
-    /// Process one physical PCM block and return live measurements.
+    /// Measure a block of audio: mono, 48,000 samples per second, each from -1
+    /// to 1.
     ///
-    /// Input must be finite, real, mono, 48 kHz PCM within `-1..=1`. The Apple
-    /// integration converts the selected USB input to that format before
-    /// calling this method and never calls it from the real-time audio thread.
+    /// A block has at most 48,000 samples.
     ///
     /// # Errors
     ///
-    /// Returns an error for an oversized block, non-finite or out-of-range PCM,
-    /// or poisoned processor state. Rejection preserves the complete stream
-    /// state. Counters saturate at `u64::MAX`; reset starts them at zero.
+    /// Returns [`IfDspError`] if the block is too long or a sample is wrong. The
+    /// block is then left out as a whole.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "UniFFI transfers sequences as owned vectors across the foreign boundary"
@@ -340,13 +367,12 @@ impl IfDspProcessor {
         Ok(lock(&self.state)?.process(&samples))
     }
 
-    /// Reset DSP history, measurements, and counters while retaining config.
+    /// Forget the audio so far and set the counters to 0. Mode and filter stay.
     ///
     /// # Errors
     ///
-    /// Returns [`IfDspError::StateUnavailable`] if the processor is poisoned or
-    /// [`IfDspError::DspConfiguration`] if rebuilding the DSP pipeline fails.
-    /// Failure preserves the previous processor and counters.
+    /// Returns [`IfDspError::StateUnavailable`] after a panic, and
+    /// [`IfDspError::DspConfiguration`] if the filter could not be built again.
     pub fn reset(self: Arc<Self>) -> Result<(), IfDspError> {
         lock(&self.state)?.reset()
     }
@@ -445,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn physical_if_tone_produces_calibrated_spectrum_and_output_level() -> Result<(), IfDspError> {
+    fn a_tone_has_its_frequency_and_level_in_the_spectrum() -> Result<(), IfDspError> {
         let processor = IfDspProcessor::new(configuration(IfDspMode::Usb))?;
         let frame = processor.process_pcm(tone(13_000.0, 9_600))?;
         let spectrum = frame.spectrum.ok_or(IfDspError::StateUnavailable)?;
@@ -475,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn spectrum_is_rate_limited_and_reset_clears_counters() -> Result<(), IfDspError> {
+    fn a_spectrum_comes_ten_times_a_second_and_reset_clears_counters() -> Result<(), IfDspError> {
         let processor = IfDspProcessor::new(configuration(IfDspMode::Am))?;
         let first = processor.clone().process_pcm(vec![0.0; 2_400])?;
         assert!(first.spectrum.is_none(), "first half interval");
@@ -490,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn configuration_changes_and_invalid_input_are_explicit() -> Result<(), IfDspError> {
+    fn a_wrong_filter_or_sample_is_refused() -> Result<(), IfDspError> {
         let processor = IfDspProcessor::new(configuration(IfDspMode::Usb))?;
         processor.clone().set_configuration(IfDspConfiguration {
             mode: IfDspMode::Cw,
@@ -518,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn rejected_pcm_preserves_counters_and_filter_history() -> Result<(), IfDspError> {
+    fn a_refused_block_changes_nothing() -> Result<(), IfDspError> {
         let changed = IfDspProcessor::new(configuration(IfDspMode::Usb))?;
         let original = IfDspProcessor::new(configuration(IfDspMode::Usb))?;
         let prefix = tone(13_000.0, 137);
@@ -543,8 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn rejected_combined_mode_and_width_change_preserves_measurements_and_history()
-    -> Result<(), IfDspError> {
+    fn a_refused_configuration_changes_nothing() -> Result<(), IfDspError> {
         let config = configuration(IfDspMode::Usb);
         let mut changed = ProcessorState::new(config)?;
         let mut original = ProcessorState::new(config)?;

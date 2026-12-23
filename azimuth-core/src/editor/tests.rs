@@ -1,4 +1,4 @@
-//! Exercise the Swift-facing snapshots with scripted live MCP exchanges.
+//! Memories of a radio with prepared answers.
 
 use super::*;
 use crate::script::Script;
@@ -33,7 +33,7 @@ fn example() -> Result<Arc<MemoryPreview>, Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn bulk_edits_guard_selected_slots_and_allow_only_simultaneous_swaps() -> TestResult {
+fn batches_change_only_the_named_memories() -> TestResult {
     let first = example()?;
     let mut book = MemoryBook {
         image: first.after.clone(),
@@ -97,7 +97,7 @@ fn bulk_edits_guard_selected_slots_and_allow_only_simultaneous_swaps() -> TestRe
 }
 
 #[test]
-fn group_preview_checks_labels_even_when_no_channel_changes() -> TestResult {
+fn a_group_name_is_a_change_of_its_own() -> TestResult {
     let book = blank()?;
     assert_eq!(book.group_labels()?.len(), 30);
     let batch = |group| MemoryBatch::RenameGroups {
@@ -122,7 +122,7 @@ fn group_preview_checks_labels_even_when_no_channel_changes() -> TestResult {
 }
 
 #[test]
-fn directory_requires_empty_slots_and_corrects_only_selected_fields() -> TestResult {
+fn a_directory_fills_empty_memories_and_corrects_named_fields() -> TestResult {
     let csv = concat!(
         "Output Freq,Input Freq,Offset,Uplink Tone,Downlink Tone,Call,Location,County,State,Modes,Digital Access\n",
         "145.100000,144.50000,-,100.0,,W1AW,Example,,,FM ,\n",
@@ -164,7 +164,7 @@ fn directory_requires_empty_slots_and_corrects_only_selected_fields() -> TestRes
 }
 
 #[test]
-fn form_validation_precedes_immutable_create_copy_edit_and_delete() -> TestResult {
+fn a_preview_checks_the_form_and_shows_the_difference() -> TestResult {
     let creation = example()?;
     assert_eq!(creation.write_count(), 3);
     let book = MemoryBook {
@@ -270,7 +270,7 @@ fn exchange(
 }
 
 #[tokio::test]
-async fn sparse_read_covers_only_regular_flags_records_names_and_labels() -> TestResult {
+async fn reading_memories_reads_only_their_pages() -> TestResult {
     let preview = example()?;
     let mut mock = MockTransport::new();
     begin(&mut mock);
@@ -302,7 +302,7 @@ async fn sparse_read_covers_only_regular_flags_records_names_and_labels() -> Tes
 }
 
 #[tokio::test]
-async fn guarded_apply_and_explicit_rollback_verify_each_page() -> TestResult {
+async fn a_change_and_its_undo_read_each_page_back() -> TestResult {
     let preview = example()?;
     let mut mock = MockTransport::new();
     exchange(
@@ -345,7 +345,7 @@ async fn guarded_apply_and_explicit_rollback_verify_each_page() -> TestResult {
 }
 
 #[tokio::test]
-async fn replaced_radio_rejected_before_programming() -> TestResult {
+async fn another_radio_is_refused_before_the_programming_mode() -> TestResult {
     let mut mock = MockTransport::new();
     mock.expect(b"AE\r", b"AE SYN00002,K01\r");
     let mut radio = Radio::new(Script(&mut mock));

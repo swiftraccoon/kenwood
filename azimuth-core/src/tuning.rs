@@ -1,4 +1,4 @@
-//! Selected-band CAT tuning and in-session restoration.
+//! Reading and changing the frequency of the selected band.
 
 use crate::PendingChange;
 use kenwood_thd75::Radio;
@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::automation::AutomationError;
 
-/// Band named in a VFO request or observed on the radio.
+/// A band of the radio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum VfoBand {
     /// Band A.
@@ -37,58 +37,69 @@ impl From<Band> for VfoBand {
     }
 }
 
-/// Operation on the qualified controller's selected band.
+/// What [`AutomationController::vfo`](crate::AutomationController::vfo) does.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum VfoAction {
-    /// Read the selected band, frequency and battery state without a tuning write.
+    /// Read the selected band, its frequency and the battery.
     Read,
-    /// Request a short frequency write with complete before and after checks.
+    /// Set the frequency of the selected band, which must be in VFO mode.
+    ///
+    /// Needs a radio of type K01 with TNC and auto information off, manual beacons
+    /// and USB audio. [`Radio::direct_tune`] of `kenwood-thd75` lists the ranges,
+    /// modes and steps that it takes; anything else is refused before a write.
     Tune {
-        /// Already selected band. The driver never selects a band for this operation.
+        /// The band that is selected now. The call does not select it.
         band: VfoBand,
-        /// Decimal MHz, validated by [`Frequency::from_mhz_str`] before queueing.
+        /// Frequency in MHz, such as `145.245`.
         mhz: String,
     },
-    /// Tune the selected Band B DV VFO over USB, permitting the guarded
-    /// saved-mode page check and conditional restoration.
+    /// Set Band B, in DV mode and with steps of 20 kHz, to a frequency at 223 MHz.
+    ///
+    /// Needs a USB connection, single band display, and a battery that is charging
+    /// or at least two thirds full. Keep a backup of the radio's memory: the call
+    /// reads the mode that the radio has stored for this range, changes it to DV
+    /// for a moment if it is FM, and puts it back. The radio's USB interface
+    /// restarts after each of these steps.
     TuneUsb223 {
-        /// Decimal MHz, 223.000 through 223.060 on a 20 kHz grid.
+        /// `223.000`, `223.020`, `223.040` or `223.060`.
         mhz: String,
     },
-    /// Restore the last verified USB 223 MHz change, including its mode page.
+    /// Undo the last [`Self::TuneUsb223`] of this session.
     RestoreUsb223,
-    /// Verify the last changed VFO and restore its prior frequency.
+    /// Undo the last [`Self::Tune`] of this session.
     Restore,
 }
 
-/// Result of an explicit VFO operation, including a snapshot of CAT counters.
+/// The frequency after a [`VfoAction`], and counters of the connection.
+///
+/// The counters begin with the session.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct VfoReport {
-    /// Band read or verified by the operation.
+    /// Band that was read or tuned.
     pub band: VfoBand,
-    /// Reported receive frequency in hertz.
+    /// Its receive frequency in hertz.
     pub frequency_hz: u32,
-    /// Band with a retained restore point, if any.
+    /// Band whose last change can be undone in this session.
     pub restore_band: Option<VfoBand>,
-    /// Previous frequency in hertz, present exactly when `restore_band` is present.
+    /// Frequency in hertz that an undo sets.
     pub restore_hz: Option<u32>,
-    /// Completed typed CAT exchanges, including rejected commands and errors.
+    /// Commands that were answered or failed.
     pub exchanges: u64,
-    /// CAT exchanges that returned an error.
+    /// Commands that failed.
     pub errors: u64,
-    /// Timeouts included in the CAT error count.
+    /// Failed commands that got no answer in time.
     pub timeouts: u64,
-    /// Reconnect attempts since the controller opened.
+    /// Attempts to open the connection again.
     pub reconnects: u64,
-    /// Reconnects that restored the retained CAT state.
+    /// Attempts after which the radio answered as before.
     pub restored: u64,
-    /// Battery level returned by BL during a read. Changes omit this query.
+    /// `Empty`, `1/3`, `2/3`, `Full` or `Charging`, for [`VfoAction::Read`] only.
     pub battery: Option<String>,
-    /// Notifications lost to monitor queue overflow since connection.
+    /// Messages of the radio that were lost because too many waited.
     pub missed_notifications: u64,
-    /// Last completed typed CAT exchange in microseconds.
+    /// Time of the last command in microseconds.
     pub last_latency_us: Option<u64>,
-    /// Slowest completed typed CAT exchange in microseconds.
+    /// Time of the slowest command in microseconds.
     pub max_latency_us: Option<u64>,
 }
 
@@ -135,7 +146,8 @@ fn vfo_error(error: impl std::fmt::Display) -> AutomationError {
     }
 }
 
-/// Retain the verified in-session receipt only while its journal is current.
+/// The last change of the session, for as long as its recovery file is the
+/// same.
 #[derive(Default)]
 pub(crate) struct VfoState {
     receipt: Option<(DirectTuneReceipt, Arc<PendingChange>)>,
@@ -251,7 +263,7 @@ mod tests {
     use kenwood_transport::{MockTransport, TransportError};
 
     #[test]
-    fn tuning_candidates_validate_exact_decimal_mhz() -> Result<(), Box<dyn std::error::Error>> {
+    fn only_a_plain_number_is_a_frequency() -> Result<(), Box<dyn std::error::Error>> {
         let request = |mhz: &str| {
             VfoRequest::try_from(VfoAction::Tune {
                 band: VfoBand::B,
@@ -262,7 +274,7 @@ mod tests {
             assert!(request(text).is_err(), "invalid MHz accepted: {text}");
         }
         let VfoRequest::Tune(band, target) = request("145.245")? else {
-            return Err("missing typed tune request".into());
+            return Err("no tune request".into());
         };
         assert_eq!(band, Band::B);
         assert_eq!(target.as_hz(), 145_245_000);
@@ -286,7 +298,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_and_missing_restore_point_are_write_free()
+    async fn reading_and_a_restore_without_a_change_write_nothing()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut mock = MockTransport::new();
         mock.expect(b"BC\r", b"BC 1\r");
@@ -363,8 +375,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reopened_journal_recognizes_manual_restore_and_rejects_old_review()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn after_a_restart_a_restore_by_hand_is_noticed() -> Result<(), Box<dyn std::error::Error>>
+    {
         let mut mock = MockTransport::new();
         expect_snapshot(&mut mock, 145_240_000);
         mock.expect(b"FQ 1,0145245000\r", b"FQ 1,0145245000\r");
@@ -396,7 +408,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_tune_blocks_replacement_and_survives_stale_readback()
+    async fn one_change_blocks_the_next_until_it_is_restored()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut mock = MockTransport::new();
         expect_snapshot(&mut mock, 145_240_000);

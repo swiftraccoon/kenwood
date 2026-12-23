@@ -128,7 +128,7 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
             try IFDSPMacAudioDeviceSelector.selectTHD75Input(
                 from: devices,
                 expectedUSBDeviceRegistryEntryID: 1_042,
-                expectedCATSerialNumber: "C3C10368"
+                expectedCATSerialNumber: "SYN00001"
             )
         ) { error in
             XCTAssertEqual(
@@ -154,7 +154,7 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
         let selected = try IFDSPMacAudioDeviceSelector.selectTHD75Input(
             from: [first, second],
             expectedUSBDeviceRegistryEntryID: 1_042,
-            expectedCATSerialNumber: "C3C10368"
+            expectedCATSerialNumber: "SYN00001"
         )
 
         XCTAssertEqual(selected.audioDeviceID, 42)
@@ -164,13 +164,13 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
             try IFDSPMacAudioDeviceSelector.selectTHD75Input(
                 from: [first, second],
                 expectedUSBDeviceRegistryEntryID: 9_999,
-                expectedCATSerialNumber: "C3C10368"
+                expectedCATSerialNumber: "SYN00001"
             )
         ) { error in
             XCTAssertEqual(
                 error as? IFDSPMacAudioError,
                 .expectedRadioAudioUnavailable(
-                    expectedCATSerialNumber: "C3C10368",
+                    expectedCATSerialNumber: "SYN00001",
                     expectedUSBDeviceRegistryEntryID: 9_999,
                     verifiedDeviceCount: 2
                 )
@@ -180,7 +180,7 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
             try IFDSPMacAudioDeviceSelector.selectTHD75Input(
                 from: [first, second],
                 expectedUSBDeviceRegistryEntryID: 0,
-                expectedCATSerialNumber: "C3C10368"
+                expectedCATSerialNumber: "SYN00001"
             )
         ) { error in
             XCTAssertEqual(
@@ -199,7 +199,7 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
         let selected = try IFDSPMacAudioDeviceSelector.selectTHD75Input(
             from: [device],
             expectedUSBDeviceRegistryEntryID: 1_042,
-            expectedCATSerialNumber: "C5310165"
+            expectedCATSerialNumber: "SYN00002"
         )
 
         XCTAssertEqual(selected.audioDeviceID, 42)
@@ -219,13 +219,13 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
             try IFDSPMacAudioDeviceSelector.selectTHD75Input(
                 from: [first, second],
                 expectedUSBDeviceRegistryEntryID: 1_041,
-                expectedCATSerialNumber: "C3C10368"
+                expectedCATSerialNumber: "SYN00001"
             )
         ) { error in
             XCTAssertEqual(
                 error as? IFDSPMacAudioError,
                 .ambiguousExpectedRadioAudio(
-                    expectedCATSerialNumber: "C3C10368",
+                    expectedCATSerialNumber: "SYN00001",
                     matchCount: 2
                 )
             )
@@ -234,10 +234,10 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
 
     func testInputProofValidatesCATSerialAndRegistryIdentity() throws {
         let valid = try IFDSPUSBInputProof(
-            catSerialNumber: "C3C10368",
+            catSerialNumber: "SYN00001",
             macOSUSBDeviceRegistryEntryID: 1_042
         )
-        XCTAssertEqual(valid.catSerialNumber, "C3C10368")
+        XCTAssertEqual(valid.catSerialNumber, "SYN00001")
         XCTAssertEqual(valid.macOSUSBDeviceRegistryEntryID, 1_042)
 
         XCTAssertThrowsError(try IFDSPUSBInputProof(
@@ -250,7 +250,7 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
             )
         }
         XCTAssertThrowsError(try IFDSPUSBInputProof(
-            catSerialNumber: "C3C10368",
+            catSerialNumber: "SYN00001",
             macOSUSBDeviceRegistryEntryID: 0
         )) { error in
             XCTAssertEqual(
@@ -334,7 +334,7 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
             try IFDSPMacAudioDeviceSelector.selectTHD75Input(
                 from: [device],
                 expectedUSBDeviceRegistryEntryID: 1_042,
-                expectedCATSerialNumber: "C3C10368"
+                expectedCATSerialNumber: "SYN00001"
             )
         ) { error in
             XCTAssertEqual(
@@ -749,7 +749,7 @@ final class IFDSPMacAudioStreamServiceTests: XCTestCase {
     }
 
     private func makeInputProof(
-        catSerialNumber: String = "C3C10368",
+        catSerialNumber: String = "SYN00001",
         registryEntryID: UInt64? = 1_042
     ) throws -> IFDSPUSBInputProof {
         try IFDSPUSBInputProof(

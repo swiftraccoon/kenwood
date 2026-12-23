@@ -29,14 +29,19 @@ default = []
 aprs = { path = "../aprs" }
 async-trait = "0.1.92"
 ax25-codec = { path = "../ax25-codec" }
+checked-newtype = { path = "../checked-newtype" }
 if-dsp = { path = "../if-dsp" }
 kenwood-schema = { path = "../kenwood-schema" }
 kenwood-thd75 = { path = "../thd75" }
 kenwood-transport = { path = "../kenwood-transport", default-features = false }
-kiss-tnc = { path = "../kiss-tnc" }
+kiss-link = { path = "../kiss-link" }
+nmea-codec = { path = "../nmea-codec" }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
 uniffi = { version = "0.32.2", features = ["tokio"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 kenwood-transport = { path = "../kenwood-transport", default-features = false, features = [

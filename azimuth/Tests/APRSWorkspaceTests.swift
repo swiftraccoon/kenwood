@@ -81,7 +81,7 @@ final class APRSWorkspaceTests: XCTestCase {
 
     private func testCatalog() -> RadioSettingCatalog {
         RadioSettingCatalog(
-            source: .reviewedSchema(version: "test"),
+            source: .builtIn,
             definitions: [
                 definition(
                     id: APRSSettingID.myCallsign,
@@ -142,7 +142,7 @@ final class APRSWorkspaceTests: XCTestCase {
             title: title,
             summary: "Test APRS setting.",
             domain: domain,
-            menuNumbers: ["500"],
+            menuNumber: "500",
             schemaReference: nil,
             requiresRestart: false,
             requiresReconnect: false,

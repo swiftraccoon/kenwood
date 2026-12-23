@@ -14,8 +14,8 @@ import XCTest
 /// It accepts either a verified write or proof that Menu 650 was already off.
 /// The non-destructive primary-link test uses
 /// `AZIMUTH_HARDWARE_BLUETOOTH_PRIMARY=1` and the exact paired address in
-/// `AZIMUTH_HARDWARE_BLUETOOTH_ADDRESS`; it runs the ordinary Azimuth mode
-/// preflight, automation qualification, settings read, and screen capture.
+/// `AZIMUTH_HARDWARE_BLUETOOTH_ADDRESS`; it runs the ordinary check of what
+/// answers, automation qualification, settings read, and screen capture.
 /// When the selected Bluetooth interface intentionally carries persistent
 /// MMDVM traffic, `AZIMUTH_HARDWARE_BLUETOOTH_MMDVM=1` plus the same exact
 /// address proves discovery, exact-address opening, and typed MMDVM detection

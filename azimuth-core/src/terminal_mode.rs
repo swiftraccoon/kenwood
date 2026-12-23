@@ -1,13 +1,16 @@
-//! Pre-automation recovery from a USB interface that answers as MMDVM.
+//! DV Gateway mode (Menu 650), in which one interface of the radio speaks MMDVM
+//! instead of CAT.
 //!
-//! Retain each recovery future through completion. Request cancellation through
-//! its operation object and continue awaiting `run`: cancellation prevents MCP
-//! entry only before the atomic gate. Dropping a Rust future can interrupt its
-//! pending protocol exchange and leaves completion and release unobserved.
+//! The radio can be reached on its other interface meanwhile. If USB speaks
+//! MMDVM, [`DvGatewayRecoveryOperation`] turns the mode off over Bluetooth. If
+//! Bluetooth does, [`DvGatewayUsbRoutingOperation`] moves the mode to USB.
+//!
+//! In Rust, wait for the end of a `run`: dropping it can leave the radio in
+//! programming mode.
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 #[cfg(target_os = "macos")]
@@ -18,11 +21,9 @@ use kenwood_thd75::{
     radio::programming::DetachedMcpPageUpdate,
     types::{PcOutputInterface, SerialNumber},
 };
-use kenwood_transport::Transport;
-#[cfg(any(target_os = "macos", test))]
-use kenwood_transport::TransportError;
 #[cfg(target_os = "macos")]
 use kenwood_transport::bluetooth::{self, BluetoothOpenCancellation, PairedBluetoothDevice};
+use kenwood_transport::{Transport, TransportError};
 
 use crate::aprs::{AprsKissInterface, TncDataBand};
 use crate::transport::{ByteTransport, SwiftByteTransport};
@@ -30,18 +31,16 @@ use crate::transport::{ByteTransport, SwiftByteTransport};
 #[cfg(target_os = "macos")]
 const BLUETOOTH_HELPER_EXECUTABLE: &str = "AzimuthBluetoothHelper";
 
-/// Paired-device qualification must fit inside this complete wall-clock budget.
+/// Time for the search for a serial number among the paired devices.
 #[cfg(target_os = "macos")]
 const BLUETOOTH_DEVICE_PROBE_WINDOW: std::time::Duration = std::time::Duration::from_secs(100);
 
-/// One probe can use a 22-second native open, followed by 800ms of packet-exit
-/// delays, up to five seconds of residue drain, one five-second CAT command,
-/// and bounded teardown. Sixty seconds admits that complete operation with
-/// margin; do not begin another device when less remains.
+/// Time that must be left to begin with another device: 22 s to open it, 0.8 s
+/// and up to 5 s to end packet mode, 5 s for the answer, and closing.
 #[cfg(target_os = "macos")]
 const BLUETOOTH_DEVICE_PROBE_RESERVE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Independent count ceiling below the signed helper's framing limit.
+/// Devices that a search asks at most.
 #[cfg(target_os = "macos")]
 const MAX_BLUETOOTH_DEVICE_PROBES: usize = 8;
 
@@ -50,30 +49,22 @@ fn bluetooth_device_probe_fits(remaining: std::time::Duration) -> bool {
     remaining >= BLUETOOTH_DEVICE_PROBE_RESERVE
 }
 
-/// Serialize only Azimuth's short helper validation/enumeration processes.
+/// Lets one task at a time list the paired devices or test the helper.
 ///
-/// The lower transport's process-wide lease remains authoritative. In
-/// particular, this gate never covers a live RFCOMM transport, so discovery
-/// still fails closed instead of queueing behind a connected radio.
+/// It is not held by an open connection: a list then fails and does not wait.
 #[cfg(target_os = "macos")]
 static BLUETOOTH_HELPER_ENUMERATION_GATE: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
 
-/// Serialize bounded identity scans without queueing live RFCOMM ownership.
+/// Lets one task at a time search for a serial number.
 ///
-/// Enumeration has its own shorter gate above. This gate covers only the
-/// sequential open/ID/AE/close operations used by serial matching. The lower
-/// process lease still makes a scan fail
-/// closed when a normal Bluetooth link already owns the radio.
+/// It is not held by an open connection: a search then fails and does not wait.
 #[cfg(target_os = "macos")]
 static BLUETOOTH_DEVICE_QUALIFICATION_GATE: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
 
 const CANCELLATION_REQUESTED: u8 = 1 << 0;
 const MCP_OPERATION_STARTED: u8 = 1 << 1;
-const OPERATION_FRESH: u8 = 0;
-const OPERATION_RUNNING: u8 = 1;
-const OPERATION_FINISHED: u8 = 2;
 
 pub(crate) fn is_exact_bluetooth_address(address: &str) -> bool {
     let bytes = address.as_bytes();
@@ -131,8 +122,7 @@ impl RecoveryCancellation {
             .state
             .fetch_or(CANCELLATION_REQUESTED, Ordering::AcqRel);
         if previous & CANCELLATION_REQUESTED == 0 {
-            // `notify_one` retains a permit when the run future is between its
-            // atomic check and registering its single cancellation waiter.
+            // `notify_one` also reaches a waiter that registers later.
             self.notification.notify_one();
         }
     }
@@ -176,13 +166,14 @@ impl RecoveryCancellation {
     }
 }
 
-struct OperationRunGuard<'a> {
-    state: &'a AtomicU8,
-}
+/// Lets an object run once.
+#[derive(Debug, Default)]
+pub(crate) struct RunOnce(AtomicBool);
 
-impl Drop for OperationRunGuard<'_> {
-    fn drop(&mut self) {
-        self.state.store(OPERATION_FINISHED, Ordering::Release);
+impl RunOnce {
+    /// Return true at the first call only.
+    pub(crate) fn begin(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
     }
 }
 
@@ -193,7 +184,7 @@ enum BluetoothDeviceProbe {
     IdentityFailed(String),
 }
 
-#[cfg(any(target_os = "macos", test))]
+/// Return the text of `error` with all its causes.
 pub(crate) fn transport_error_detail(error: &TransportError) -> String {
     use std::error::Error as _;
 
@@ -251,13 +242,8 @@ fn map_transport_failure(error: &TransportError) -> DvGatewayRecoveryError {
     }
 }
 
-/// Classify one completed fixed-channel open attempt.
-///
-/// `Ok(Some(transport))` on success; `Ok(None)` when the caller should try the
-/// next paired candidate, namely an absent device or an open failure at any
-/// stage except `StartupDeadline` and `ServiceResolution`; and `Err` for those
-/// two stages and for unconfirmed cleanup, cancellation and helper failures,
-/// which end the whole discovery pass.
+/// Decide after an attempt to open a paired device: `Ok(None)` to try the next
+/// one, an error to end the search.
 #[cfg(any(target_os = "macos", test))]
 fn fixed_channel_open_result<T>(
     result: Result<T, TransportError>,
@@ -284,21 +270,16 @@ fn fixed_channel_open_result<T>(
     }
 }
 
-/// Launch and validate the embedded Bluetooth recovery helper without opening
-/// a radio, consulting paired devices, or changing any setting.
+/// Check that the app's Bluetooth helper starts and answers.
 ///
-/// On macOS this exercises the signed sandbox-inheriting helper's private
-/// sentinel dispatch, readiness handshake, bidirectional pipe framing, and
-/// clean exit using a fixed no-radio echo. Bluetooth authorization, discovery,
-/// paired-device qualification and radio I/O remain separate foreground product
-/// operations.
+/// On a Mac, Bluetooth goes through the program `AzimuthBluetoothHelper` beside
+/// the app's own executable. This call uses neither Bluetooth nor a radio.
 ///
 /// # Errors
 ///
-/// Returns [`DvGatewayRecoveryError::UnsupportedPlatform`] outside macOS, or
-/// [`DvGatewayRecoveryError::BluetoothUnavailable`] when the embedded helper
-/// is absent, cannot launch under the host sandbox, times out, or returns an
-/// invalid echo.
+/// Returns [`DvGatewayRecoveryError::UnsupportedPlatform`] on other systems,
+/// and [`DvGatewayRecoveryError::BluetoothUnavailable`] if the helper is
+/// missing, does not start or gives a wrong answer.
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn validate_bluetooth_recovery_helper() -> Result<(), DvGatewayRecoveryError> {
     #[cfg(target_os = "macos")]
@@ -306,8 +287,7 @@ pub async fn validate_bluetooth_recovery_helper() -> Result<(), DvGatewayRecover
         let helper_executable = bundled_bluetooth_helper_executable()?;
         let validation_guard = BLUETOOTH_HELPER_ENUMERATION_GATE.lock().await;
         tokio::task::spawn_blocking(move || {
-            // Keep the guard until the native child is confirmed reaped, even
-            // if the async caller drops its waiter.
+            // Held until the helper has ended, also if nobody waits any more.
             let _validation_guard = validation_guard;
             bluetooth::BluetoothTransport::validate_helper_launch_with_executable(helper_executable)
         })
@@ -342,8 +322,7 @@ async fn enumerate_paired_bluetooth_devices_with_guard(
     open_cancellation: BluetoothOpenCancellation,
 ) -> Result<Vec<PairedBluetoothDevice>, DvGatewayRecoveryError> {
     tokio::task::spawn_blocking(move || {
-        // Keep the guard inside the blocking closure. Dropping the async
-        // waiter must not admit another helper before this process exits.
+        // Held until the helper has ended, also if nobody waits any more.
         let _enumeration_guard = enumeration_guard;
         bluetooth::BluetoothTransport::paired_devices_with_helper_executable_cancellable(
             helper_executable,
@@ -474,7 +453,7 @@ async fn query_bluetooth_device_identity<T: Transport>(
     };
     if let Err(error) = model_identity {
         return Ok(BluetoothDeviceProbe::IdentityFailed(format!(
-            "exact CAT ID failed: {error}"
+            "could not read the model: {error}"
         )));
     }
     let identity = {
@@ -492,7 +471,9 @@ async fn query_bluetooth_device_identity<T: Transport>(
     cancellation.check()?;
     Ok(match identity {
         Ok(information) => BluetoothDeviceProbe::Identified(information.into_parts().0),
-        Err(error) => BluetoothDeviceProbe::IdentityFailed(format!("CAT AE failed: {error}")),
+        Err(error) => BluetoothDeviceProbe::IdentityFailed(format!(
+            "could not read the serial number: {error}"
+        )),
     })
 }
 
@@ -519,8 +500,7 @@ async fn select_matching_bluetooth_device(
     cancellation.check()?;
     if devices.is_empty() {
         return Err(DvGatewayRecoveryError::BluetoothUnavailable {
-            detail: "macOS reported no paired Bluetooth devices; pair the TH-D75 and retry"
-                .to_owned(),
+            detail: "no Bluetooth device is paired; pair the TH-D75 and try again".to_owned(),
         });
     }
     let _qualification_guard = acquire_bluetooth_device_qualification_gate(cancellation).await?;
@@ -534,10 +514,8 @@ async fn select_matching_bluetooth_device(
         cancellation.check()?;
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if !bluetooth_device_probe_fits(remaining) {
-            stopped_reason = Some(
-                "too little time remained in the 100-second qualification window to safely begin another bounded probe"
-                    .to_owned(),
-            );
+            stopped_reason =
+                Some("the rest of the 100 seconds is too short for another device".to_owned());
             break;
         }
         attempted += 1;
@@ -546,58 +524,53 @@ async fn select_matching_bluetooth_device(
             BluetoothDeviceProbe::Unavailable => {}
             BluetoothDeviceProbe::Identified(actual) => {
                 if &actual == expected {
-                    // Reopen this exact address and verify the same CAT serial
-                    // serial again before the MCP mutation gate. Unrelated
-                    // paired devices cannot invalidate that positive proof.
+                    // The caller opens this address again and compares the
+                    // serial number once more.
                     return Ok(device.clone());
                 }
                 nonmatching.push(format!(
-                    "{} ({}) reported {actual}",
+                    "{} ({}) has {actual}",
                     device.display_name(),
                     device.address()
                 ));
             }
             BluetoothDeviceProbe::IdentityFailed(error) => {
                 identity_failures.push(format!(
-                    "{} ({}) did not answer CAT AE: {error}",
+                    "{} ({}): {error}",
                     device.display_name(),
                     device.address()
                 ));
             }
         }
         if std::time::Instant::now() > deadline {
-            stopped_reason = Some(
-                "the 100-second Bluetooth device qualification deadline was exceeded".to_owned(),
-            );
+            stopped_reason = Some("the 100 seconds for the search are over".to_owned());
             break;
         }
     }
 
     if stopped_reason.is_none() && attempted < devices.len() {
         stopped_reason = Some(format!(
-            "the {MAX_BLUETOOTH_DEVICE_PROBES}-device qualification cap was reached"
+            "the search ends after {MAX_BLUETOOTH_DEVICE_PROBES} devices"
         ));
     }
 
     if let Some(reason) = stopped_reason {
         return Err(DvGatewayRecoveryError::BluetoothIdentityUnavailable {
             detail: format!(
-                "Bluetooth device qualification was incomplete: tried {attempted} of {} paired devices because {reason}; no setting was changed",
+                "only {attempted} of {} paired devices were asked for their serial number: {reason}; no setting was changed",
                 devices.len()
             ),
         });
     }
 
-    let mut detail = format!(
-        "no paired Bluetooth device proved USB radio serial {expected}; tried {attempted} of {} devices",
-        devices.len()
-    );
+    let mut detail =
+        format!("none of the {attempted} paired devices answered with serial number {expected}");
     if !nonmatching.is_empty() {
-        detail.push_str("; different radios: ");
+        detail.push_str("; other radios: ");
         detail.push_str(&nonmatching.join(", "));
     }
     if !identity_failures.is_empty() {
-        detail.push_str("; unresolved devices: ");
+        detail.push_str("; no serial number: ");
         detail.push_str(&identity_failures.join(", "));
     }
     Err(DvGatewayRecoveryError::BluetoothIdentityUnavailable { detail })
@@ -639,9 +612,7 @@ pub(crate) async fn open_selected_bluetooth_transport(
         });
     }
 
-    // With no explicit selection, never trust a paired device's display name.
-    // Enumerate the bounded snapshot and match the exact CAT serial retained
-    // from the selected USB connection before opening the setting endpoint.
+    // The name of a paired device does not tell which radio it is.
     let devices =
         enumerate_paired_bluetooth_devices_cancellable(helper_executable.clone(), cancellation)
             .await?;
@@ -652,7 +623,7 @@ pub(crate) async fn open_selected_bluetooth_transport(
     let transport = open_exact_bluetooth_device(selected, helper_executable, cancellation)
         .await?
         .ok_or_else(|| DvGatewayRecoveryError::BluetoothUnavailable {
-            detail: "the serial-matched Bluetooth radio became unavailable before the selected Bluetooth handoff completed; bring the radio within range and retry"
+            detail: "the radio was found, but could not be opened again; bring it within range and try again"
                 .to_owned(),
         })?;
     Ok(OpenedBluetoothSelection {
@@ -718,15 +689,12 @@ async fn verify_schema_target_before_mcp<T: Transport>(
         })
 }
 
-/// Result of routing persistent Reflector Terminal traffic to USB-C.
+/// Whether [`DvGatewayUsbRoutingOperation::run`] changed the radio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum DvGatewayUsbRoutingOutcome {
-    /// Menu 985 and/or Menu 650 changed and the radio is rebooting.
+    /// Menu 985 or Menu 650 was changed, and the radio restarts.
     ChangedRadioRebooting,
-    /// Menu 985 already selected USB and Menu 650 was already Reflector Terminal.
-    ///
-    /// The MCP exit still resets the radio, so the caller must complete its
-    /// reboot wait before accepting Bluetooth CAT.
+    /// Both menus were set already. The radio restarts nevertheless.
     AlreadyRouted,
 }
 
@@ -739,299 +707,299 @@ impl From<DetachedMcpPageUpdate> for DvGatewayUsbRoutingOutcome {
     }
 }
 
-/// Completed USB routing result and the radio identity needed for Bluetooth.
-///
-/// `radio_serial_number` is the exact CAT `AE` identity read from the
-/// schema-qualified radio immediately before the
-/// Menu 985 / Menu 650 mutation gate. The caller must require this same serial
-/// when it reopens the retained Bluetooth address after the reboot.
+/// Result of [`DvGatewayUsbRoutingOperation::run`].
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct DvGatewayUsbRoutingResult {
-    /// Whether the verified routing transaction changed persistent settings.
+    /// Whether settings were changed.
     pub outcome: DvGatewayUsbRoutingOutcome,
-    /// Exact radio serial returned by CAT `AE` on the qualified USB link.
+    /// Serial number of the radio. Expect the same over Bluetooth after the
+    /// restart.
     pub radio_serial_number: String,
 }
 
-/// Completed Menu 650 disable result for an already-open CAT connection.
-///
-/// `radio_serial_number` is the exact CAT `AE` identity read immediately
-/// before the mutation gate. The caller must bind its post-reboot reconnect to
-/// this serial instead of accepting an unqualified transport reopen.
+/// Result of
+/// [`AutomationController::disable_dv_gateway`](crate::AutomationController::disable_dv_gateway).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct DvGatewayCatDisableResult {
-    /// Whether the verified Menu 650 transaction changed persistent storage.
+    /// Whether Menu 650 was changed.
     pub outcome: DvGatewayRecoveryOutcome,
-    /// Exact radio serial returned by CAT `AE` before the Menu 650 operation.
+    /// Serial number of the radio. Expect the same after the restart.
     pub radio_serial_number: String,
 }
 
-/// Completed Menu 650 recovery with same-session KISS route verification.
+/// Result of
+/// [`AutomationController::recover_aprs_current_mode`](crate::AutomationController::recover_aprs_current_mode).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct AprsCurrentModeRecoveryResult {
-    /// Whether Menu 650 changed or was already Off.
+    /// Whether Menu 650 was changed.
     pub outcome: DvGatewayRecoveryOutcome,
-    /// Exact CAT `AE` identity proved immediately before MCP.
+    /// Serial number of the radio, for
+    /// [`AprsStartAuthority::CurrentModeRecovery`](crate::AprsStartAuthority::CurrentModeRecovery).
     pub radio_serial_number: String,
-    /// Live Menu 983 value proved in the same MCP transaction as Menu 650.
+    /// Interface for KISS (Menu 983): 0 USB, 1 Bluetooth.
     pub kiss_interface_raw_value: u8,
-    /// Live Menu 506 value proved in the same MCP transaction as Menu 650.
+    /// Band of the TNC (Menu 506), for
+    /// [`AprsStartAuthority::CurrentModeRecovery`](crate::AprsStartAuthority::CurrentModeRecovery).
     pub data_band: TncDataBand,
 }
 
-/// Failure of Menu 650 recovery with same-session KISS route verification.
+/// Why
+/// [`AutomationController::recover_aprs_current_mode`](crate::AutomationController::recover_aprs_current_mode)
+/// failed.
+///
+/// Nothing was written unless a variant says otherwise.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum AprsCurrentModeRecoveryError {
-    /// Cancellation won before the MCP operation gate.
-    #[error("APRS current-mode recovery was cancelled before any setting could be changed")]
+    /// The call was cancelled in time.
+    #[error("preparing the radio for APRS was cancelled; no setting was changed")]
     Cancelled,
-    /// The authenticated automation actor could not accept the operation.
-    #[error("the authenticated automation controller is no longer available: {detail}")]
+    /// The session has ended. If it ended during the call, Menu 650 can have
+    /// changed, and `detail` says so.
+    #[error("there is no session with the radio: {detail}")]
     ControllerUnavailable {
-        /// Exact actor/channel failure.
+        /// What went wrong.
         detail: String,
     },
-    /// The expected CAT serial supplied by the caller was malformed.
-    #[error("the expected CAT radio serial is invalid: {detail}")]
+    /// The given serial number has the wrong form.
+    #[error("the given serial number is not valid: {detail}")]
     InvalidExpectedRadioSerial {
-        /// Exact validation failure.
+        /// What is wrong.
         detail: String,
     },
-    /// Fresh CAT `AE` identity was unavailable before MCP.
-    #[error("could not read the selected CAT radio's serial identity: {detail}")]
+    /// The radio did not tell its serial number.
+    #[error("could not read the serial number of the radio: {detail}")]
     CatIdentityUnavailable {
-        /// CAT query detail.
+        /// What went wrong.
         detail: String,
     },
-    /// Fresh CAT identity did not match the expected serial.
-    #[error(
-        "selected CAT radio serial {actual} does not match the expected radio serial {expected}; no setting was changed"
-    )]
+    /// It is another radio.
+    #[error("the radio has serial number {actual}, not {expected}; no setting was changed")]
     RadioIdentityMismatch {
-        /// Expected serial supplied by the caller.
+        /// Serial number that was given.
         expected: String,
-        /// Fresh identity.
+        /// Serial number of the radio.
         actual: String,
     },
-    /// Model, firmware, or MCP schema qualification failed before the gate.
-    #[error("could not qualify the selected CAT radio for APRS recovery: {detail}")]
+    /// Model or firmware is another one, or APRS, IF-DSP or the dashboard runs.
+    #[error("the radio is not ready for this: {detail}")]
     RadioQualification {
-        /// Qualification detail.
+        /// What is different, or what runs.
         detail: String,
     },
-    /// Live Menu 983 did not match the route the caller requested.
-    #[error(
-        "Menu 983 now routes KISS to raw interface {actual}, not the requested interface {expected}; no setting was changed"
-    )]
+    /// Menu 983 names the other interface.
+    #[error("Menu 983 sends KISS to interface {actual}, not to {expected}; no setting was changed")]
     KissInterfaceMismatch {
-        /// Expected raw route supplied by the caller.
+        /// Interface that was given: 0 USB, 1 Bluetooth.
         expected: u8,
-        /// Fresh raw route read inside MCP.
+        /// Interface in Menu 983.
         actual: u8,
     },
-    /// Menu 983 mismatch proved zero writes, but MCP/CAT cleanup could not be
-    /// completed and the endpoint must be reopened explicitly.
+    /// Menu 983 names the other interface, and the programming mode or the
+    /// connection could not be ended.
     #[error(
-        "Menu 983 routes KISS to raw interface {actual}, not the requested interface {expected}; no setting was changed, but MCP cleanup failed: {detail}"
+        "Menu 983 sends KISS to interface {actual}, not to {expected}; no setting was changed; {detail}"
     )]
     KissInterfaceMismatchAndCleanupFailed {
-        /// Expected raw route supplied by the caller.
+        /// Interface that was given: 0 USB, 1 Bluetooth.
         expected: u8,
-        /// Fresh raw route read inside MCP.
+        /// Interface in Menu 983.
         actual: u8,
-        /// Cleanup and recovery detail.
+        /// What went wrong at the end.
         detail: String,
     },
-    /// Live Menu 506 was outside its strict A/B domain.
-    #[error("Menu 506 has invalid raw TNC data band {actual}; no setting was changed")]
+    /// Menu 506 has a value that is no band.
+    #[error("Menu 506 is {actual}, which is not a band; no setting was changed")]
     InvalidTncDataBand {
-        /// Fresh raw value read inside MCP.
+        /// Value in Menu 506.
         actual: u8,
     },
-    /// Invalid Menu 506 proved zero writes, but MCP/CAT cleanup failed.
-    #[error(
-        "Menu 506 has invalid raw TNC data band {actual}; no setting was changed, but MCP cleanup failed: {detail}"
-    )]
+    /// Menu 506 has a value that is no band, and the programming mode or the
+    /// connection could not be ended.
+    #[error("Menu 506 is {actual}, which is not a band; no setting was changed; {detail}")]
     InvalidTncDataBandAndCleanupFailed {
-        /// Fresh raw value read inside MCP.
+        /// Value in Menu 506.
         actual: u8,
-        /// Cleanup and recovery detail.
+        /// What went wrong at the end.
         detail: String,
     },
-    /// The same-session Menu 983/Menu 506 proof or Menu 650 operation failed safely.
-    #[error("could not complete APRS current-mode recovery: {detail}")]
+    /// A write failed. Menu 650 can have changed. The radio takes commands again.
+    #[error("could not prepare the radio for APRS: {detail}")]
     RadioOperation {
-        /// Underlying operation detail.
+        /// What went wrong.
         detail: String,
     },
-    /// The guarded transaction proved that no persistent write started, but
-    /// its operation or CAT cleanup did not complete normally.
-    #[error("APRS current-mode recovery did not complete, but no setting was changed: {detail}")]
+    /// The exchange failed before a write.
+    #[error("could not prepare the radio for APRS; no setting was changed: {detail}")]
     NoSettingChanged {
-        /// Exact operation, cleanup, recovery, or transport-release detail.
+        /// What went wrong.
         detail: String,
     },
-    /// Menu 983, Menu 506, and Menu 650 completed with a verified result, but
-    /// releasing the consumed CAT transport failed afterward.
-    #[error("APRS current-mode recovery completed, but releasing CAT failed: {detail}")]
+    /// Everything went well, but the connection could not be closed.
+    #[error("the radio is prepared for APRS, but closing the connection failed: {detail}")]
     CompletedButReleaseFailed {
-        /// Complete verified recovery result retained despite the close error.
+        /// The result.
         result: AprsCurrentModeRecoveryResult,
-        /// Exact transport-release failure.
+        /// Why the connection could not be closed.
         detail: String,
     },
-    /// A write may have started and neither its result nor cleanup was proved.
+    /// A write failed, and the programming mode could not be ended. Switch the
+    /// radio off and on, and look at Menu 650.
     #[error(
-        "the APRS recovery write outcome is uncertain: {detail}; power-cycle the radio and inspect Menu 650 before retrying"
+        "Menu 650 can have changed: {detail}; switch the radio off and on and look at Menu 650 before you try again"
     )]
     OutcomeUncertain {
-        /// Original operation and failed recovery detail.
+        /// What went wrong.
         detail: String,
     },
 }
 
-/// Operation failure retained independently from a later transport close failure.
+/// What failed before the connection could not be closed either.
+///
+/// It stands in the variants `OperationAndReleaseFailed` and has the meaning of
+/// the variant with the same name there.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Enum)]
 pub enum RecoveryOperationFailure {
-    /// Cancellation prevented the MCP mutation gate.
-    #[error("cancelled before the MCP mutation gate")]
+    /// The call was cancelled in time.
+    #[error("the call was cancelled; no setting was changed")]
     Cancelled,
-    /// A single-use object had already run.
-    #[error("operation already run")]
+    /// The object was used before.
+    #[error("the object was used before")]
     OperationAlreadyRun,
-    /// An exact Bluetooth selector was malformed.
-    #[error("invalid Bluetooth address {address}")]
+    /// The Bluetooth address has the wrong form.
+    #[error("{address} is not a Bluetooth address")]
     InvalidBluetoothAddress {
-        /// Rejected selector.
+        /// Address that was given.
         address: String,
     },
-    /// The platform cannot provide the required Bluetooth connection.
-    #[error("Bluetooth recovery is unsupported on this platform")]
+    /// There is no Bluetooth connection on this system.
+    #[error("Bluetooth to the radio works only on a Mac")]
     UnsupportedPlatform,
-    /// The alternate Bluetooth connection could not be opened.
-    #[error("Bluetooth unavailable: {detail}")]
+    /// Bluetooth could not be opened.
+    #[error("could not open Bluetooth to the radio: {detail}")]
     BluetoothUnavailable {
-        /// Open/discovery failure.
+        /// What went wrong.
         detail: String,
     },
-    /// The actor ended before accepting the operation.
-    #[error("controller unavailable: {detail}")]
+    /// The session has ended.
+    #[error("there is no session with the radio: {detail}")]
     ControllerUnavailable {
-        /// Actor/channel failure.
+        /// What went wrong.
         detail: String,
     },
-    /// The caller's expected CAT serial was malformed.
-    #[error("invalid expected CAT serial: {detail}")]
+    /// The given serial number has the wrong form.
+    #[error("the given serial number is not valid: {detail}")]
     InvalidExpectedRadioSerial {
-        /// Validation failure.
+        /// What is wrong.
         detail: String,
     },
-    /// The selected connection did not return a usable CAT identity.
-    #[error("CAT identity unavailable: {detail}")]
+    /// The radio did not tell its serial number.
+    #[error("could not read the serial number of the radio: {detail}")]
     CatIdentityUnavailable {
-        /// Identity query failure.
+        /// What went wrong.
         detail: String,
     },
-    /// The selected connection reached another radio.
-    #[error("CAT identity mismatch: expected {expected}, received {actual}")]
+    /// It is another radio.
+    #[error("the radio has serial number {actual}, not {expected}")]
     RadioIdentityMismatch {
-        /// Retained expected CAT serial.
+        /// Serial number that was given.
         expected: String,
-        /// Fresh CAT serial.
+        /// Serial number of the radio.
         actual: String,
     },
-    /// Model, firmware or schema qualification failed.
-    #[error("radio qualification failed: {detail}")]
+    /// Model or firmware is another one.
+    #[error("the radio is not ready for this: {detail}")]
     RadioQualification {
-        /// Qualification failure.
+        /// What is different.
         detail: String,
     },
-    /// The operation failed after MCP recovery completed.
-    #[error("radio operation failed: {detail}")]
+    /// The exchange failed. The radio takes commands again.
+    #[error("the exchange with the radio failed: {detail}")]
     RadioOperation {
-        /// Operation and recovery detail.
+        /// What went wrong.
         detail: String,
     },
-    /// A persistent write may have started without a verified final result.
-    #[error("radio outcome uncertain: {detail}")]
+    /// A write failed, and the programming mode could not be ended.
+    #[error("settings can have changed: {detail}")]
     OutcomeUncertain {
-        /// Operation and failed recovery detail.
+        /// What went wrong.
         detail: String,
     },
 }
 
-/// Failure while disabling DV Gateway mode over an already-open CAT link.
+/// Why
+/// [`AutomationController::disable_dv_gateway`](crate::AutomationController::disable_dv_gateway)
+/// failed.
+///
+/// Nothing was written unless a variant says otherwise.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum DvGatewayCatDisableError {
-    /// The operation was cancelled before the Menu 650 mutation gate.
-    #[error("DV Gateway disable was cancelled before Menu 650 could be changed")]
+    /// The call was cancelled in time.
+    #[error("turning DV Gateway off was cancelled; no setting was changed")]
     Cancelled,
-    /// The authenticated automation actor ended before accepting the operation.
-    #[error("the authenticated automation controller is no longer available: {detail}")]
+    /// The session has ended. If it ended during the call, Menu 650 can have
+    /// changed, and `detail` says so.
+    #[error("there is no session with the radio: {detail}")]
     ControllerUnavailable {
-        /// Exact actor/channel failure.
+        /// What went wrong.
         detail: String,
     },
-    /// The serial retained from the connected CAT session is not a valid exact
-    /// CAT `AE` identity.
-    #[error("the expected CAT radio serial is invalid: {detail}")]
+    /// The given serial number has the wrong form.
+    #[error("the given serial number is not valid: {detail}")]
     InvalidExpectedRadioSerial {
-        /// Exact validation failure.
+        /// What is wrong.
         detail: String,
     },
-    /// CAT `AE` did not return a usable radio serial.
-    #[error("could not read the selected CAT radio's serial identity: {detail}")]
+    /// The radio did not tell its serial number.
+    #[error("could not read the serial number of the radio: {detail}")]
     CatIdentityUnavailable {
-        /// CAT identity-query detail.
+        /// What went wrong.
         detail: String,
     },
-    /// The selected CAT endpoint now answers as a different physical radio
-    /// than the one identified when the session was connected.
-    #[error(
-        "selected CAT radio serial {actual} does not match the expected radio serial {expected}; no setting was changed"
-    )]
+    /// It is another radio.
+    #[error("the radio has serial number {actual}, not {expected}; no setting was changed")]
     RadioIdentityMismatch {
-        /// CAT serial retained from the connected session.
+        /// Serial number that was given.
         expected: String,
-        /// Fresh CAT `AE` serial read immediately before the mutation gate.
+        /// Serial number of the radio.
         actual: String,
     },
-    /// Exact model, firmware, or MCP schema qualification failed before the
-    /// mutation gate.
-    #[error("could not qualify the selected CAT radio for DV Gateway disable: {detail}")]
+    /// Model or firmware is another one, or APRS, IF-DSP or the dashboard runs.
+    #[error("the radio is not ready for this: {detail}")]
     RadioQualification {
-        /// Exact qualification detail.
+        /// What is different, or what runs.
         detail: String,
     },
-    /// The verified Menu 650 update failed after the mutation gate opened.
+    /// The exchange failed. If `detail` does not say that nothing was changed, Menu
+    /// 650 can have changed.
     #[error("could not turn Menu 650 (DV Gateway) off: {detail}")]
     RadioOperation {
-        /// Underlying radio-operation detail after MCP recovery completed.
+        /// What went wrong.
         detail: String,
     },
-    /// The Menu 650 update failed and its final persistent value is uncertain.
+    /// A write failed, and the programming mode could not be ended. Switch the
+    /// radio off and on, and look at Menu 650.
     #[error(
-        "the Menu 650 write outcome is uncertain: {detail}; power-cycle the radio and inspect Menu 650 before retrying"
+        "Menu 650 can have changed: {detail}; switch the radio off and on and look at Menu 650 before you try again"
     )]
     OutcomeUncertain {
-        /// Original operation and failed-recovery detail.
+        /// What went wrong.
         detail: String,
     },
-    /// The update completed, but closing its consumed CAT connection failed.
-    #[error("DV Gateway disable completed, but releasing CAT failed: {detail}")]
+    /// Everything went well, but the connection could not be closed.
+    #[error("DV Gateway is off, but closing the connection failed: {detail}")]
     CompletedButReleaseFailed {
-        /// Verified update and exact CAT identity.
+        /// The result.
         result: DvGatewayCatDisableResult,
-        /// Transport close failure.
+        /// Why the connection could not be closed.
         detail: String,
     },
-    /// The operation and its final transport close both failed.
-    #[error("{operation}; releasing CAT also failed: {release_detail}")]
+    /// The call failed, and the connection could not be closed.
+    #[error("{operation}; closing the connection failed too: {release_detail}")]
     OperationAndReleaseFailed {
-        /// Original operation classification and payload.
+        /// Why the call failed.
         #[source]
         operation: RecoveryOperationFailure,
-        /// Independent transport close failure.
+        /// Why the connection could not be closed.
         release_detail: String,
     },
 }
@@ -1049,6 +1017,18 @@ fn detached_update_has_possible_writes(error: &RadioError) -> bool {
         return false;
     };
     !error.possibly_written_pages().is_empty()
+}
+
+fn exchange_and_end_failed(exchange: &RadioError, end: &RadioError) -> String {
+    format!("{exchange}; ending the programming mode failed too: {end}")
+}
+
+fn end_failed_twice(first: &str, second: &RadioError) -> String {
+    format!("ending the programming mode failed twice: {first}; {second}")
+}
+
+fn close_failed_too(before: &impl std::fmt::Display, close: &RadioError) -> String {
+    format!("{before}; closing the connection failed too: {close}")
 }
 
 async fn verify_cat_disable_schema<T: Transport>(
@@ -1142,14 +1122,13 @@ async fn disable_dv_gateway_over_cat_inner<T: Transport>(
                 }),
                 Err(recovery_error) if possibly_wrote => {
                     Err(DvGatewayCatDisableError::OutcomeUncertain {
-                        detail: format!(
-                            "operation failed ({operation_error}); MCP recovery also failed ({recovery_error})"
-                        ),
+                        detail: exchange_and_end_failed(&operation_error, &recovery_error),
                     })
                 }
                 Err(recovery_error) => Err(DvGatewayCatDisableError::RadioOperation {
                     detail: format!(
-                        "operation failed before any persistent write ({operation_error}); MCP recovery also failed ({recovery_error}); no setting was changed"
+                        "{}; no setting was changed",
+                        exchange_and_end_failed(&operation_error, &recovery_error)
                     ),
                 }),
             };
@@ -1170,7 +1149,7 @@ fn cat_disable_release_failure(
         DvGatewayCatDisableError::CompletedButReleaseFailed { result, detail } => {
             return DvGatewayCatDisableError::CompletedButReleaseFailed {
                 result,
-                detail: format!("{detail}; releasing CAT also failed: {release_error}"),
+                detail: close_failed_too(&detail, release_error),
             };
         }
         DvGatewayCatDisableError::OperationAndReleaseFailed {
@@ -1179,9 +1158,7 @@ fn cat_disable_release_failure(
         } => {
             return DvGatewayCatDisableError::OperationAndReleaseFailed {
                 operation,
-                release_detail: format!(
-                    "{release_detail}; releasing CAT also failed: {release_error}"
-                ),
+                release_detail: close_failed_too(&release_detail, release_error),
             };
         }
         DvGatewayCatDisableError::Cancelled => RecoveryOperationFailure::Cancelled,
@@ -1267,6 +1244,7 @@ async fn verify_aprs_recovery_serial<T: Transport>(
         .0)
 }
 
+/// A wrong Menu 983 or 506, found before anything was written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ZeroWriteAprsRecoveryMismatch {
     KissInterfaceClean {
@@ -1419,9 +1397,7 @@ async fn recover_aprs_current_mode_over_cat_inner<T: Transport>(
                             AprsCurrentModeRecoveryError::KissInterfaceMismatchAndCleanupFailed {
                                 expected,
                                 actual,
-                                detail: format!(
-                                    "MCP cleanup failed ({cleanup}); explicit MCP recovery also failed ({recovery})"
-                                ),
+                                detail: end_failed_twice(&cleanup, &recovery),
                             },
                         ),
                     },
@@ -1436,9 +1412,7 @@ async fn recover_aprs_current_mode_over_cat_inner<T: Transport>(
                         Err(recovery) => Err(
                             AprsCurrentModeRecoveryError::InvalidTncDataBandAndCleanupFailed {
                                 actual,
-                                detail: format!(
-                                    "MCP cleanup failed ({cleanup}); explicit MCP recovery also failed ({recovery})"
-                                ),
+                                detail: end_failed_twice(&cleanup, &recovery),
                             },
                         ),
                     },
@@ -1473,14 +1447,10 @@ fn classify_aprs_recovery_operation_failure(
             detail: operation_error.to_string(),
         },
         Err(recovery_error) if possibly_wrote => AprsCurrentModeRecoveryError::OutcomeUncertain {
-            detail: format!(
-                "operation failed ({operation_error}); MCP recovery also failed ({recovery_error})"
-            ),
+            detail: exchange_and_end_failed(operation_error, &recovery_error),
         },
         Err(recovery_error) => AprsCurrentModeRecoveryError::NoSettingChanged {
-            detail: format!(
-                "operation failed ({operation_error}); MCP recovery also failed ({recovery_error})"
-            ),
+            detail: exchange_and_end_failed(operation_error, &recovery_error),
         },
     }
 }
@@ -1494,7 +1464,7 @@ fn aprs_recovery_release_failure(
             AprsCurrentModeRecoveryError::KissInterfaceMismatchAndCleanupFailed {
                 expected,
                 actual,
-                detail: format!("releasing the CAT transport failed: {release_error}"),
+                detail: format!("closing the connection failed: {release_error}"),
             }
         }
         AprsCurrentModeRecoveryError::KissInterfaceMismatchAndCleanupFailed {
@@ -1504,34 +1474,28 @@ fn aprs_recovery_release_failure(
         } => AprsCurrentModeRecoveryError::KissInterfaceMismatchAndCleanupFailed {
             expected,
             actual,
-            detail: format!("{detail}; releasing the CAT transport also failed: {release_error}"),
+            detail: close_failed_too(&detail, release_error),
         },
         AprsCurrentModeRecoveryError::InvalidTncDataBand { actual } => {
             AprsCurrentModeRecoveryError::InvalidTncDataBandAndCleanupFailed {
                 actual,
-                detail: format!("releasing the CAT transport failed: {release_error}"),
+                detail: format!("closing the connection failed: {release_error}"),
             }
         }
         AprsCurrentModeRecoveryError::InvalidTncDataBandAndCleanupFailed { actual, detail } => {
             AprsCurrentModeRecoveryError::InvalidTncDataBandAndCleanupFailed {
                 actual,
-                detail: format!(
-                    "{detail}; releasing the CAT transport also failed: {release_error}"
-                ),
+                detail: close_failed_too(&detail, release_error),
             }
         }
         AprsCurrentModeRecoveryError::OutcomeUncertain { detail } => {
             AprsCurrentModeRecoveryError::OutcomeUncertain {
-                detail: format!(
-                    "{detail}; releasing the CAT transport also failed: {release_error}"
-                ),
+                detail: close_failed_too(&detail, release_error),
             }
         }
         AprsCurrentModeRecoveryError::NoSettingChanged { detail } => {
             AprsCurrentModeRecoveryError::NoSettingChanged {
-                detail: format!(
-                    "{detail}; releasing the CAT transport also failed: {release_error}"
-                ),
+                detail: close_failed_too(&detail, release_error),
             }
         }
         error @ (AprsCurrentModeRecoveryError::Cancelled
@@ -1541,147 +1505,118 @@ fn aprs_recovery_release_failure(
         | AprsCurrentModeRecoveryError::RadioIdentityMismatch { .. }
         | AprsCurrentModeRecoveryError::RadioQualification { .. }) => {
             AprsCurrentModeRecoveryError::NoSettingChanged {
-                detail: format!(
-                    "{error}; releasing the CAT transport also failed: {release_error}"
-                ),
+                detail: close_failed_too(&error, release_error),
             }
         }
         other => AprsCurrentModeRecoveryError::RadioOperation {
-            detail: format!("{other}; releasing the CAT transport also failed: {release_error}"),
+            detail: close_failed_too(&other, release_error),
         },
     }
 }
 
-/// Failure while routing Reflector Terminal traffic from Bluetooth to USB-C.
+/// Why [`DvGatewayUsbRoutingOperation::run`] failed.
+///
+/// Nothing was written unless a variant says otherwise.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum DvGatewayUsbRoutingError {
-    /// Routing was cancelled before the Menu 985 / Menu 650 mutation gate.
-    #[error("DV Gateway USB routing was cancelled before any setting could be changed")]
+    /// The run was cancelled in time.
+    #[error("moving DV Gateway to USB was cancelled; no setting was changed")]
     Cancelled,
-    /// This single-use routing object has already run.
-    #[error("this DV Gateway USB routing operation has already run")]
+    /// The object was used before. Make a new one.
+    #[error("the object was used before; make a new one")]
     OperationAlreadyRun,
-    /// CAT `AE` did not return a usable radio serial over the selected USB link.
-    #[error("could not read the selected USB radio's CAT serial identity: {detail}")]
+    /// The radio did not tell its serial number.
+    #[error("could not read the serial number of the radio: {detail}")]
     UsbCatIdentityUnavailable {
-        /// CAT identity-query detail.
+        /// What went wrong.
         detail: String,
     },
-    /// Exact model/firmware qualification failed before the mutation gate.
-    #[error("could not qualify the selected USB radio for DV Gateway routing: {detail}")]
+    /// Model or firmware is another one.
+    #[error("the radio is not ready for this: {detail}")]
     RadioQualification {
-        /// Exact CAT model/firmware qualification detail.
+        /// What is different.
         detail: String,
     },
-    /// The verified two-page update failed after the mutation gate opened.
-    #[error("could not route DV Gateway to USB-C: {detail}")]
+    /// The exchange failed. If `detail` does not say that nothing was changed,
+    /// Menus 985 and 650 can have changed.
+    #[error("could not move DV Gateway to USB: {detail}")]
     RadioOperation {
-        /// Underlying radio-operation detail after MCP recovery completed.
+        /// What went wrong.
         detail: String,
     },
-    /// A two-page update failed and the final Menu 985 / Menu 650 state is uncertain.
+    /// A write failed, and the programming mode could not be ended. Switch the
+    /// radio off and on, and look at Menus 985 and 650.
     #[error(
-        "the Menu 985 / Menu 650 routing outcome is uncertain: {detail}; power-cycle the radio and inspect both settings before retrying"
+        "Menus 985 and 650 can have changed: {detail}; switch the radio off and on and look at both before you try again"
     )]
     OutcomeUncertain {
-        /// Original operation and failed-recovery detail.
+        /// What went wrong.
         detail: String,
     },
-    /// Routing completed, but closing the consumed USB connection failed.
-    #[error("DV Gateway USB routing completed, but releasing USB failed: {detail}")]
+    /// Everything went well, but the connection could not be closed.
+    #[error("DV Gateway uses USB, but closing the connection failed: {detail}")]
     CompletedButReleaseFailed {
-        /// Verified routing result and exact CAT identity.
+        /// The result.
         result: DvGatewayUsbRoutingResult,
-        /// Transport close failure.
+        /// Why the connection could not be closed.
         detail: String,
     },
-    /// Routing and closing the consumed connection both failed.
-    #[error("{operation}; releasing USB also failed: {release_detail}")]
+    /// The run failed, and the connection could not be closed.
+    #[error("{operation}; closing the connection failed too: {release_detail}")]
     OperationAndReleaseFailed {
-        /// Original operation classification and payload.
+        /// Why the run failed.
         #[source]
         operation: RecoveryOperationFailure,
-        /// Independent transport close failure.
+        /// Why the connection could not be closed.
         release_detail: String,
     },
 }
 
-/// One single-use, synchronously cancellable operation that routes persistent
-/// Reflector Terminal traffic to the already-open USB-C connection.
-///
-/// Swift owns exact USB discovery and transport opening. This object owns the
-/// radio protocol from CAT serial qualification through the verified Menu 985 /
-/// Menu 650 transaction and its cleanup. It never discovers another transport.
+/// Moves DV Gateway mode to USB, so that Bluetooth speaks CAT again. An object
+/// runs once.
 #[derive(Debug, uniffi::Object)]
 pub struct DvGatewayUsbRoutingOperation {
     transport: Arc<dyn ByteTransport>,
     cancellation: RecoveryCancellation,
-    run_state: AtomicU8,
-}
-
-impl DvGatewayUsbRoutingOperation {
-    fn begin_run(&self) -> Result<OperationRunGuard<'_>, DvGatewayUsbRoutingError> {
-        let _previous = self
-            .run_state
-            .compare_exchange(
-                OPERATION_FRESH,
-                OPERATION_RUNNING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .map_err(|_| DvGatewayUsbRoutingError::OperationAlreadyRun)?;
-        Ok(OperationRunGuard {
-            state: &self.run_state,
-        })
-    }
+    run_once: RunOnce,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
 impl DvGatewayUsbRoutingOperation {
-    /// Create one routing attempt for an already-open USB radio transport.
-    ///
-    /// The caller must retain the exact Bluetooth endpoint which positively
-    /// answered MMDVM, select and open the intended USB radio, and complete CAT
-    /// preflight before constructing this object. The operation reads CAT `AE`
-    /// on that connection and returns the exact serial for reconnection.
+    /// Make an operation for the radio at `transport`, an open USB connection that
+    /// answers CAT commands.
     #[uniffi::constructor]
     pub fn new(transport: Arc<dyn ByteTransport>) -> Arc<Self> {
         Arc::new(Self {
             transport,
             cancellation: RecoveryCancellation::default(),
-            run_state: AtomicU8::new(OPERATION_FRESH),
+            run_once: RunOnce::default(),
         })
     }
 
-    /// Request cancellation synchronously.
+    /// Cancel [`Self::run`] unless the radio is in programming mode already.
     ///
-    /// Cancellation before the atomic mutation gate prevents all Menu 985 and
-    /// Menu 650 writes. Once the gate opens, the bounded two-page operation and
-    /// any required MCP recovery finish before `run` returns.
+    /// The run then finishes and returns its result.
     pub fn cancel(&self) {
         self.cancellation.request();
     }
 
-    /// Route Reflector Terminal traffic to USB-C exactly once.
+    /// Set Menu 985 to USB and Menu 650 to Reflector Terminal.
     ///
-    /// The operation first proves the exact supported model, firmware, and MCP
-    /// schema. It then obtains the authoritative radio serial from CAT `AE`,
-    /// atomically crosses the mutation gate, and applies the typed
-    /// `set_reflector_terminal_mode_detached(USB)` transaction. The caller owns
-    /// the reboot wait and must use the returned serial for its exact-address
-    /// Bluetooth CAT identity proof.
+    /// Checks model, firmware and serial number first. The connection is closed at
+    /// the end, also after an error, and the radio restarts. Then open Bluetooth
+    /// again and compare the serial number with the returned one.
     ///
     /// # Errors
     ///
-    /// Returns [`DvGatewayUsbRoutingError::Cancelled`] only when cancellation
-    /// wins before the mutation gate, or
-    /// [`DvGatewayUsbRoutingError::OperationAlreadyRun`] after an earlier run.
-    /// Post-gate failures distinguish completed cleanup from an uncertain radio
-    /// outcome.
+    /// Returns [`DvGatewayUsbRoutingError`], which says whether the settings can
+    /// have changed.
     pub async fn run(
         self: Arc<Self>,
     ) -> Result<DvGatewayUsbRoutingResult, DvGatewayUsbRoutingError> {
-        let _run_guard = self.begin_run()?;
+        if !self.run_once.begin() {
+            return Err(DvGatewayUsbRoutingError::OperationAlreadyRun);
+        }
         check_usb_routing_cancellation(&self.cancellation)?;
         let radio = Radio::new(SwiftByteTransport::new(Arc::clone(&self.transport)));
         route_dv_gateway_to_usb(radio, &self.cancellation).await
@@ -1765,9 +1700,8 @@ async fn route_dv_gateway_to_usb_inner<T: Transport>(
     verify_usb_routing_schema(radio, cancellation).await?;
     let radio_serial_number = verify_usb_cat_serial(radio, cancellation).await?;
 
-    // This atomic transition is the mutation boundary. Cancellation which
-    // linearized first prevents MCP entry. Once MCP wins, never drop the
-    // two-page future at an arbitrary binary-protocol boundary.
+    // From here on a cancellation has no effect: programming mode must not be
+    // left in the middle of an exchange.
     cancellation
         .begin_mcp_operation()
         .map_err(|_cancelled| DvGatewayUsbRoutingError::Cancelled)?;
@@ -1785,14 +1719,13 @@ async fn route_dv_gateway_to_usb_inner<T: Transport>(
                 }),
                 Err(recovery_error) if possibly_wrote => {
                     Err(DvGatewayUsbRoutingError::OutcomeUncertain {
-                        detail: format!(
-                            "operation failed ({operation_error}); MCP recovery also failed ({recovery_error})"
-                        ),
+                        detail: exchange_and_end_failed(&operation_error, &recovery_error),
                     })
                 }
                 Err(recovery_error) => Err(DvGatewayUsbRoutingError::RadioOperation {
                     detail: format!(
-                        "operation failed before any persistent write ({operation_error}); MCP recovery also failed ({recovery_error}); no setting was changed"
+                        "{}; no setting was changed",
+                        exchange_and_end_failed(&operation_error, &recovery_error)
                     ),
                 }),
             };
@@ -1826,7 +1759,7 @@ fn usb_routing_release_failure(
         DvGatewayUsbRoutingError::CompletedButReleaseFailed { result, detail } => {
             return DvGatewayUsbRoutingError::CompletedButReleaseFailed {
                 result,
-                detail: format!("{detail}; releasing USB also failed: {release}"),
+                detail: close_failed_too(&detail, release),
             };
         }
         DvGatewayUsbRoutingError::OperationAndReleaseFailed {
@@ -1835,7 +1768,7 @@ fn usb_routing_release_failure(
         } => {
             return DvGatewayUsbRoutingError::OperationAndReleaseFailed {
                 operation,
-                release_detail: format!("{release_detail}; releasing USB also failed: {release}"),
+                release_detail: close_failed_too(&release_detail, release),
             };
         }
         DvGatewayUsbRoutingError::OperationAlreadyRun => {
@@ -1848,12 +1781,12 @@ fn usb_routing_release_failure(
     }
 }
 
-/// Result of clearing Menu 650 over the radio's alternate control link.
+/// Whether Menu 650 was changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum DvGatewayRecoveryOutcome {
-    /// Menu 650 changed and the radio is rebooting into ordinary CAT mode.
+    /// It was on and is off now. The radio restarts.
     ChangedRadioRebooting,
-    /// Menu 650 was already off and the alternate link returned to CAT.
+    /// It was off already. The radio takes CAT commands.
     AlreadyOffCatReady,
 }
 
@@ -1866,107 +1799,108 @@ impl From<DetachedMcpPageUpdate> for DvGatewayRecoveryOutcome {
     }
 }
 
-/// Optional exact paired endpoint for a Menu 650 recovery attempt.
+/// Which paired device to open.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum BluetoothRecoverySelector {
-    /// Open one exact address and then re-prove the USB radio serial.
+    /// The one with this address.
     ExactAddress {
-        /// Six hexadecimal octets separated consistently by `-` or `:`.
+        /// Six pairs of hexadecimal digits with `-` or `:` between them.
         address: String,
     },
 }
 
-/// Failure while asking the paired radio to leave DV Gateway mode.
+/// Why [`DvGatewayRecoveryOperation::run`] failed.
+///
+/// Nothing was written unless a variant says otherwise.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum DvGatewayRecoveryError {
-    /// Recovery was cancelled before the Menu 650 mutation gate opened.
-    #[error("DV Gateway recovery was cancelled before Menu 650 could be changed")]
+    /// The run was cancelled in time.
+    #[error("turning DV Gateway off was cancelled; no setting was changed")]
     Cancelled,
-    /// This single-use recovery object has already run.
-    #[error("this DV Gateway recovery operation has already run")]
+    /// The object was used before. Make a new one.
+    #[error("the object was used before; make a new one")]
     OperationAlreadyRun,
-    /// An explicit Bluetooth selector was not an exact address.
-    #[error("Bluetooth address must contain six two-digit hexadecimal octets: {address}")]
+    /// The Bluetooth address has the wrong form.
+    #[error("{address} is not a Bluetooth address, which has six pairs of hexadecimal digits")]
     InvalidBluetoothAddress {
-        /// Rejected selector.
+        /// Address that was given.
         address: String,
     },
-    /// Bluetooth Classic SPP is not available on this operating system.
-    #[error("automatic DV Gateway recovery requires the macOS Bluetooth Classic connection")]
+    /// There is no Bluetooth connection on this system: only on a Mac.
+    #[error("Bluetooth to the radio works only on a Mac")]
     UnsupportedPlatform,
-    /// The paired radio's alternate Bluetooth control link could not be opened.
-    #[error("could not open the paired TH-D75 Bluetooth control link: {detail}")]
+    /// Bluetooth could not be opened, or no device is paired.
+    #[error("could not open Bluetooth to the radio: {detail}")]
     BluetoothUnavailable {
-        /// Underlying native transport detail.
+        /// What went wrong.
         detail: String,
     },
-    /// The expected CAT `AE` serial supplied at construction was malformed.
-    #[error("the expected CAT radio serial is invalid: {detail}")]
+    /// The given serial number has the wrong form.
+    #[error("the given serial number is not valid: {detail}")]
     InvalidExpectedRadioSerial {
-        /// Exact serial validation failure.
+        /// What is wrong.
         detail: String,
     },
-    /// The alternate Bluetooth radio did not answer its serial query.
-    #[error("could not read the Bluetooth radio identity: {detail}")]
+    /// The radio did not tell its serial number, or none of the paired devices has
+    /// the given one.
+    #[error("could not find the radio by its serial number: {detail}")]
     BluetoothIdentityUnavailable {
-        /// CAT identity-query detail.
+        /// What went wrong.
         detail: String,
     },
-    /// Bluetooth reached a different physical radio than the USB device.
+    /// It is another radio.
     #[error(
-        "Bluetooth radio serial {actual} does not match USB radio serial {expected}; no setting was changed"
+        "the Bluetooth radio has serial number {actual}, not {expected}; no setting was changed"
     )]
     RadioIdentityMismatch {
-        /// Exact CAT `AE` serial retained from the selected USB connection.
+        /// Serial number that was given.
         expected: String,
-        /// Exact serial returned by CAT `AE` over Bluetooth.
+        /// Serial number of the radio.
         actual: String,
     },
-    /// The verified Menu 650 operation failed and its cleanup completed.
+    /// Model or firmware is another one, or the exchange failed. In the second case
+    /// Menu 650 can have changed, unless `detail` says that nothing was.
     #[error("could not turn Menu 650 (DV Gateway) off: {detail}")]
     RadioOperation {
-        /// Underlying radio or cleanup detail.
+        /// What went wrong.
         detail: String,
     },
-    /// The Menu 650 operation was interrupted and its final value is uncertain.
+    /// A write failed, and the programming mode could not be ended. Switch the
+    /// radio off and on, and look at Menu 650.
     #[error(
-        "the Menu 650 write outcome is uncertain: {detail}; power-cycle the radio and inspect Menu 650 before retrying"
+        "Menu 650 can have changed: {detail}; switch the radio off and on and look at Menu 650 before you try again"
     )]
     OutcomeUncertain {
-        /// Original operation and failed-recovery detail.
+        /// What went wrong.
         detail: String,
     },
-    /// Menu 650 completed, but the consumed Bluetooth connection did not close.
-    #[error("DV Gateway recovery completed, but releasing Bluetooth failed: {detail}")]
+    /// Everything went well, but Bluetooth could not be closed.
+    #[error("DV Gateway is off, but closing the connection failed: {detail}")]
     CompletedButReleaseFailed {
-        /// Verified Menu 650 update.
+        /// The result.
         outcome: DvGatewayRecoveryOutcome,
-        /// Transport close failure.
+        /// Why Bluetooth could not be closed.
         detail: String,
     },
-    /// Recovery and closing the Bluetooth connection both failed.
-    #[error("{operation}; releasing Bluetooth also failed: {release_detail}")]
+    /// The run failed, and Bluetooth could not be closed.
+    #[error("{operation}; closing the connection failed too: {release_detail}")]
     OperationAndReleaseFailed {
-        /// Original operation classification and payload.
+        /// Why the run failed.
         #[source]
         operation: RecoveryOperationFailure,
-        /// Independent transport close failure.
+        /// Why Bluetooth could not be closed.
         release_detail: String,
     },
 }
 
-/// One single-use, synchronously cancellable Menu 650 recovery attempt.
-///
-/// Swift cancellation does not implicitly cancel a `UniFFI` async Rust future.
-/// This object provides an explicit synchronous cancellation signal. Await
-/// `run` after requesting cancellation to observe helper, radio and cleanup
-/// completion.
+/// Turns DV Gateway mode off over Bluetooth, when USB speaks MMDVM. An object
+/// runs once.
 #[derive(uniffi::Object)]
 pub struct DvGatewayRecoveryOperation {
     expected_radio_serial_number: SerialNumber,
     bluetooth_address: Option<String>,
     cancellation: RecoveryCancellation,
-    run_state: AtomicU8,
+    run_once: RunOnce,
 }
 
 impl std::fmt::Debug for DvGatewayRecoveryOperation {
@@ -1978,42 +1912,24 @@ impl std::fmt::Debug for DvGatewayRecoveryOperation {
                 &self.expected_radio_serial_number,
             )
             .field("bluetooth_address", &self.bluetooth_address)
-            .field("run_state", &self.run_state.load(Ordering::Acquire))
+            .field("run_once", &self.run_once)
             .finish_non_exhaustive()
-    }
-}
-
-impl DvGatewayRecoveryOperation {
-    fn begin_run(&self) -> Result<OperationRunGuard<'_>, DvGatewayRecoveryError> {
-        let _previous = self
-            .run_state
-            .compare_exchange(
-                OPERATION_FRESH,
-                OPERATION_RUNNING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .map_err(|_| DvGatewayRecoveryError::OperationAlreadyRun)?;
-        Ok(OperationRunGuard {
-            state: &self.run_state,
-        })
     }
 }
 
 #[uniffi::export(async_runtime = "tokio")]
 impl DvGatewayRecoveryOperation {
-    /// Create one recovery attempt for the exact CAT `AE` serial.
+    /// Make an operation for the radio with this serial number.
     ///
-    /// `bluetooth_selector` may identify one paired device by exact address.
-    /// Passing `None` performs bounded paired-device enumeration and exact CAT
-    /// serial matching.
+    /// `bluetooth_selector` names its Bluetooth address. `None` asks the paired
+    /// devices one after the other for their serial number: at most eight devices,
+    /// and no longer than 100 seconds.
     ///
     /// # Errors
     ///
-    /// Returns [`DvGatewayRecoveryError::InvalidBluetoothAddress`] when the
-    /// explicit selector is not an exact six-octet Bluetooth address, or
-    /// [`DvGatewayRecoveryError::InvalidExpectedRadioSerial`] when the serial
-    /// is malformed. Both inputs validate on every supported platform.
+    /// Returns [`DvGatewayRecoveryError::InvalidBluetoothAddress`] or
+    /// [`DvGatewayRecoveryError::InvalidExpectedRadioSerial`] if an argument has
+    /// the wrong form.
     #[uniffi::constructor]
     pub fn new(
         expected_radio_serial_number: String,
@@ -2035,39 +1951,31 @@ impl DvGatewayRecoveryOperation {
             expected_radio_serial_number,
             bluetooth_address,
             cancellation: RecoveryCancellation::default(),
-            run_state: AtomicU8::new(OPERATION_FRESH),
+            run_once: RunOnce::default(),
         }))
     }
 
-    /// Request cancellation synchronously.
+    /// Cancel [`Self::run`] unless the radio is in programming mode already.
     ///
-    /// Cancellation before the MCP mutation gate prevents all Menu 650 writes.
-    /// Once the gate has opened, the radio operation and any required cleanup
-    /// run to completion; a completed outcome or radio error takes precedence
-    /// over the later cancellation request.
+    /// The run then finishes and returns its result.
     pub fn cancel(&self) {
         self.cancellation.request();
     }
 
-    /// Run this recovery attempt exactly once.
+    /// Turn Menu 650 off if it is on.
     ///
-    /// The caller must first close the USB connection that answered MMDVM and
-    /// retain its exact CAT serial from the selected radio. The operation opens Bluetooth,
-    /// proves the same physical radio by exact CAT serial, verifies the exact
-    /// supported radio and firmware, and conditionally writes Menu 650 with
-    /// read-back verification. The caller still owns the USB reboot wait.
+    /// Close the USB connection first. The call opens Bluetooth, ends packet mode,
+    /// compares serial number, model and firmware, and closes Bluetooth at the end.
+    /// Wait for the restart of the radio before you open USB again.
     ///
     /// # Errors
     ///
-    /// Returns [`DvGatewayRecoveryError::Cancelled`] only when cancellation
-    /// wins before the MCP mutation gate, or
-    /// [`DvGatewayRecoveryError::OperationAlreadyRun`] after any earlier run.
-    /// Other errors retain identity, radio-operation and uncertain-outcome
-    /// distinctions. A completed update with failed connection release returns
-    /// [`DvGatewayRecoveryError::CompletedButReleaseFailed`]; a failed update
-    /// and failed release retain both failures independently.
+    /// Returns [`DvGatewayRecoveryError`], which says whether Menu 650 can have
+    /// changed.
     pub async fn run(self: Arc<Self>) -> Result<DvGatewayRecoveryOutcome, DvGatewayRecoveryError> {
-        let _run_guard = self.begin_run()?;
+        if !self.run_once.begin() {
+            return Err(DvGatewayRecoveryError::OperationAlreadyRun);
+        }
         self.cancellation.check()?;
 
         #[cfg(target_os = "macos")]
@@ -2103,11 +2011,7 @@ async fn disable_dv_gateway_mode_via_bluetooth(
     )
     .await?;
 
-    // A prior client may have left this independently selected SPP endpoint in
-    // transient KISS or MMDVM mode after the paired-device probe disconnected.
-    // Recover the CAT boundary again before trusting AE or crossing the MCP
-    // mutation gate. The owned future is cancellation-selected so dropping it
-    // also drops the helper-backed transport during preamble sleeps or drain.
+    // Another program can have left this interface in KISS or MMDVM mode.
     let connection = Radio::connect_with_tnc_exit(selection.transport);
     tokio::pin!(connection);
     let connected = tokio::select! {
@@ -2119,7 +2023,7 @@ async fn disable_dv_gateway_mode_via_bluetooth(
         return Err(DvGatewayRecoveryError::Cancelled);
     };
     let radio = connected.map_err(|error| DvGatewayRecoveryError::RadioOperation {
-        detail: format!("Bluetooth packet-mode recovery failed: {error}"),
+        detail: format!("could not end the packet mode of the radio: {error}"),
     })?;
     disable_dv_gateway_over_bluetooth(radio, expected_serial, cancellation).await
 }
@@ -2152,9 +2056,8 @@ async fn disable_dv_gateway_over_bluetooth_inner<T: Transport>(
     verify_matching_radio_serial(radio, expected_serial, cancellation).await?;
     verify_schema_target_before_mcp(radio, cancellation).await?;
 
-    // This atomic transition is the mutation boundary. If cancel linearized
-    // first, MCP never begins. Once MCP wins, the setter future is never
-    // dropped and cancellation cannot obscure its completed outcome.
+    // From here on a cancellation has no effect: programming mode must not be
+    // left in the middle of an exchange.
     cancellation.begin_mcp_operation()?;
     let update = match radio.disable_dv_gateway_detached_unverified().await {
         Ok(update) => update,
@@ -2167,14 +2070,13 @@ async fn disable_dv_gateway_over_bluetooth_inner<T: Transport>(
                 }),
                 Err(recovery_error) if possibly_wrote => {
                     Err(DvGatewayRecoveryError::OutcomeUncertain {
-                        detail: format!(
-                            "operation failed ({operation_error}); MCP recovery also failed ({recovery_error})"
-                        ),
+                        detail: exchange_and_end_failed(&operation_error, &recovery_error),
                     })
                 }
                 Err(recovery_error) => Err(DvGatewayRecoveryError::RadioOperation {
                     detail: format!(
-                        "operation failed before any persistent write ({operation_error}); MCP recovery also failed ({recovery_error}); no setting was changed"
+                        "{}; no setting was changed",
+                        exchange_and_end_failed(&operation_error, &recovery_error)
                     ),
                 }),
             };
@@ -2221,7 +2123,7 @@ fn bluetooth_recovery_release_failure(
         DvGatewayRecoveryError::CompletedButReleaseFailed { outcome, detail } => {
             return DvGatewayRecoveryError::CompletedButReleaseFailed {
                 outcome,
-                detail: format!("{detail}; releasing Bluetooth also failed: {release}"),
+                detail: close_failed_too(&detail, release),
             };
         }
         DvGatewayRecoveryError::OperationAndReleaseFailed {
@@ -2230,9 +2132,7 @@ fn bluetooth_recovery_release_failure(
         } => {
             return DvGatewayRecoveryError::OperationAndReleaseFailed {
                 operation,
-                release_detail: format!(
-                    "{release_detail}; releasing Bluetooth also failed: {release}"
-                ),
+                release_detail: close_failed_too(&release_detail, release),
             };
         }
     };
@@ -2306,7 +2206,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn usb_routing_preflight_always_closes_and_retains_both_failures()
+    async fn routing_closes_the_connection_and_reports_both_errors()
     -> Result<(), Box<dyn std::error::Error>> {
         for fail_close in [false, true] {
             let mut script = MockTransport::new();
@@ -2338,33 +2238,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cat_disable_retains_identity_failure_when_close_also_fails()
+    async fn turning_off_over_cat_reports_a_wrong_radio_and_a_failed_close()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut script = MockTransport::new();
         script.expect(b"ID\r", b"ID TH-D75\r");
         script.expect(b"FV\r", b"FV 1.03.AZM\r");
-        script.expect(b"AE\r", b"AE C5310165,K01\r");
+        script.expect(b"AE\r", b"AE SYN00002,K01\r");
         let (radio, closes) = closing_radio(script, true);
-        let expected = SerialNumber::new("C3C10368")?;
+        let expected = SerialNumber::new("SYN00001")?;
         let result =
             disable_dv_gateway_over_cat(radio, &expected, &RecoveryCancellation::default()).await;
         assert_eq!(closes.load(Ordering::Acquire), 1);
         assert!(
             matches!(result, Err(DvGatewayCatDisableError::OperationAndReleaseFailed {
             operation: RecoveryOperationFailure::RadioIdentityMismatch { ref expected, ref actual }, ..
-        }) if expected == "C3C10368" && actual == "C5310165"),
+        }) if expected == "SYN00001" && actual == "SYN00002"),
             "{result:?}"
         );
         Ok(())
     }
 
     #[tokio::test]
-    async fn bluetooth_recovery_retains_identity_failure_when_close_also_fails()
+    async fn turning_off_over_bluetooth_reports_a_wrong_radio_and_a_failed_close()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut script = MockTransport::new();
-        script.expect(b"AE\r", b"AE C5310165,K01\r");
+        script.expect(b"AE\r", b"AE SYN00002,K01\r");
         let (radio, closes) = closing_radio(script, true);
-        let expected = SerialNumber::new("C3C10368")?;
+        let expected = SerialNumber::new("SYN00001")?;
         let result =
             disable_dv_gateway_over_bluetooth(radio, &expected, &RecoveryCancellation::default())
                 .await;
@@ -2372,14 +2272,14 @@ mod tests {
         assert!(
             matches!(result, Err(DvGatewayRecoveryError::OperationAndReleaseFailed {
             operation: RecoveryOperationFailure::RadioIdentityMismatch { ref expected, ref actual }, ..
-        }) if expected == "C3C10368" && actual == "C5310165"),
+        }) if expected == "SYN00001" && actual == "SYN00002"),
             "{result:?}"
         );
         Ok(())
     }
 
     #[test]
-    fn fixed_channel_candidate_failures_allow_the_next_candidate()
+    fn the_search_goes_on_after_a_device_that_does_not_open()
     -> Result<(), Box<dyn std::error::Error>> {
         use kenwood_transport::error::BluetoothOpenStage;
 
@@ -2413,7 +2313,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_channel_candidate_terminal_failures_are_not_downgraded() {
+    fn the_search_ends_after_a_failure_of_the_helper() {
         use kenwood_transport::error::{BluetoothCloseFailure, BluetoothOpenStage};
 
         let terminal_errors = [
@@ -2460,8 +2360,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_channel_candidate_success_preserves_the_original_owner()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn an_opened_device_is_passed_on() -> Result<(), Box<dyn std::error::Error>> {
         let owner = Box::new(42);
         let original = std::ptr::from_ref(owner.as_ref());
         let admitted = fixed_channel_open_result(Ok(owner))?.ok_or("successful owner lost")?;
@@ -2546,37 +2445,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cat_disable_retains_completed_update_when_close_fails()
+    async fn turning_off_over_cat_reports_the_result_and_a_failed_close()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut script = MockTransport::new();
         script.expect(b"ID\r", b"ID TH-D75\r");
         script.expect(b"FV\r", b"FV 1.03.AZM\r");
-        script.expect(b"AE\r", b"AE C3C10368,K01\r");
+        script.expect(b"AE\r", b"AE SYN00001,K01\r");
         expect_gateway_disable_update(&mut script)?;
         let (radio, closes) = closing_radio(script, true);
-        let expected = SerialNumber::new("C3C10368")?;
+        let expected = SerialNumber::new("SYN00001")?;
         let result =
             disable_dv_gateway_over_cat(radio, &expected, &RecoveryCancellation::default()).await;
         assert_eq!(closes.load(Ordering::Acquire), 1);
         assert!(
             matches!(result, Err(DvGatewayCatDisableError::CompletedButReleaseFailed {
             result: DvGatewayCatDisableResult { outcome: DvGatewayRecoveryOutcome::ChangedRadioRebooting, ref radio_serial_number }, ..
-        }) if radio_serial_number == "C3C10368"),
+        }) if radio_serial_number == "SYN00001"),
             "{result:?}"
         );
         Ok(())
     }
 
     #[tokio::test]
-    async fn bluetooth_recovery_retains_completed_update_when_close_fails()
+    async fn turning_off_over_bluetooth_reports_the_result_and_a_failed_close()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut script = MockTransport::new();
-        script.expect(b"AE\r", b"AE C3C10368,K01\r");
+        script.expect(b"AE\r", b"AE SYN00001,K01\r");
         script.expect(b"ID\r", b"ID TH-D75\r");
         script.expect(b"FV\r", b"FV 1.03.AZM\r");
         expect_gateway_disable_update(&mut script)?;
         let (radio, closes) = closing_radio(script, true);
-        let expected = SerialNumber::new("C3C10368")?;
+        let expected = SerialNumber::new("SYN00001")?;
         let result =
             disable_dv_gateway_over_bluetooth(radio, &expected, &RecoveryCancellation::default())
                 .await;
@@ -2595,12 +2494,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn usb_routing_retains_completed_update_when_close_fails()
+    async fn routing_reports_the_result_and_a_failed_close()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut script = MockTransport::new();
         script.expect(b"ID\r", b"ID TH-D75\r");
         script.expect(b"FV\r", b"FV 1.03.AZM\r");
-        script.expect(b"AE\r", b"AE C3C10368,K01\r");
+        script.expect(b"AE\r", b"AE SYN00001,K01\r");
         script.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
         let interface_page = McpPage::new(GATEWAY_INTERFACE_PAGE)?;
         let mut before = [0_u8; programming::PAGE_SIZE];
@@ -2622,14 +2521,14 @@ mod tests {
         assert!(
             matches!(result, Err(DvGatewayUsbRoutingError::CompletedButReleaseFailed {
             result: DvGatewayUsbRoutingResult { outcome: DvGatewayUsbRoutingOutcome::ChangedRadioRebooting, ref radio_serial_number }, ..
-        }) if radio_serial_number == "C3C10368"),
+        }) if radio_serial_number == "SYN00001"),
             "{result:?}"
         );
         Ok(())
     }
 
     #[test]
-    fn detached_update_outcomes_keep_reboot_ownership_explicit() {
+    fn turning_off_tells_whether_the_radio_restarts() {
         assert_eq!(
             DvGatewayRecoveryOutcome::from(DetachedMcpPageUpdate::ChangedRadioRebooting),
             DvGatewayRecoveryOutcome::ChangedRadioRebooting
@@ -2641,7 +2540,7 @@ mod tests {
     }
 
     #[test]
-    fn aprs_zero_write_entry_and_read_failures_remain_no_setting_changed_after_recovery() {
+    fn a_failure_before_a_write_says_that_nothing_was_changed() {
         use kenwood_thd75::radio::programming::DetachedMcpPageUpdateError;
 
         let entry_failure = RadioError::DetachedMcpPageUpdate(DetachedMcpPageUpdateError::Entry {
@@ -2667,7 +2566,7 @@ mod tests {
     }
 
     #[test]
-    fn usb_routing_outcomes_keep_reboot_ownership_explicit() {
+    fn routing_tells_whether_a_setting_was_changed() {
         assert_eq!(
             DvGatewayUsbRoutingOutcome::from(DetachedMcpPageUpdate::ChangedRadioRebooting),
             DvGatewayUsbRoutingOutcome::ChangedRadioRebooting
@@ -2679,7 +2578,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pre_cancelled_usb_routing_is_single_use_and_never_touches_transport()
+    async fn a_cancelled_routing_does_nothing_and_cannot_run_again()
     -> Result<(), Box<dyn std::error::Error>> {
         let operation = DvGatewayUsbRoutingOperation::new(Arc::new(UnusedByteTransport));
         operation.cancel();
@@ -2695,8 +2594,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn usb_routing_rejects_invalid_cat_serial_before_mcp_gate()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn routing_needs_a_serial_number() -> Result<(), Box<dyn std::error::Error>> {
         let mut transport = MockTransport::new();
         transport.expect(b"ID\r", b"ID TH-D75\r");
         transport.expect(b"FV\r", b"FV 1.03.AZM\r");
@@ -2718,8 +2616,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn usb_routing_schema_rejection_stays_before_mcp_gate()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn routing_needs_the_known_firmware() -> Result<(), Box<dyn std::error::Error>> {
         let mut transport = MockTransport::new();
         transport.expect(b"ID\r", b"ID TH-D75\r");
         transport.expect(b"FV\r", b"FV 1.04\r");
@@ -2740,12 +2637,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn usb_routing_changes_only_menu_985_when_reflector_mode_is_already_enabled()
+    async fn routing_writes_only_menu_985_if_the_mode_is_on()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut transport = MockTransport::new();
         transport.expect(b"ID\r", b"ID TH-D75\r");
         transport.expect(b"FV\r", b"FV 1.03.AZM\r");
-        transport.expect(b"AE\r", b"AE C3C10368,K01\r");
+        transport.expect(b"AE\r", b"AE SYN00001,K01\r");
         transport.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
 
         let mut interface_before = [0_u8; programming::PAGE_SIZE];
@@ -2775,7 +2672,7 @@ mod tests {
             result,
             DvGatewayUsbRoutingResult {
                 outcome: DvGatewayUsbRoutingOutcome::ChangedRadioRebooting,
-                radio_serial_number: "C3C10368".to_owned(),
+                radio_serial_number: "SYN00001".to_owned(),
             }
         );
         assert_ne!(
@@ -2786,7 +2683,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cat_disable_schema_rejection_stays_before_mcp_gate()
+    async fn turning_off_over_cat_needs_the_known_firmware()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut transport = MockTransport::new();
         transport.expect(b"ID\r", b"ID TH-D75\r");
@@ -2794,7 +2691,7 @@ mod tests {
         let radio = Radio::new(transport);
         let cancellation = RecoveryCancellation::default();
 
-        let expected_serial = SerialNumber::new("C3C10368")?;
+        let expected_serial = SerialNumber::new("SYN00001")?;
         let result = disable_dv_gateway_over_cat(radio, &expected_serial, &cancellation).await;
 
         assert!(matches!(
@@ -2809,12 +2706,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cat_disable_returns_serial_and_verified_reboot_outcome()
+    async fn turning_off_over_cat_returns_the_serial_number()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut transport = MockTransport::new();
         transport.expect(b"ID\r", b"ID TH-D75\r");
         transport.expect(b"FV\r", b"FV 1.03.AZM\r");
-        transport.expect(b"AE\r", b"AE C3C10368,K01\r");
+        transport.expect(b"AE\r", b"AE SYN00001,K01\r");
         transport.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
 
         let mut mode_before = [0_u8; programming::PAGE_SIZE];
@@ -2831,14 +2728,14 @@ mod tests {
 
         let radio = Radio::new(transport);
         let cancellation = RecoveryCancellation::default();
-        let expected_serial = SerialNumber::new("C3C10368")?;
+        let expected_serial = SerialNumber::new("SYN00001")?;
         let result = disable_dv_gateway_over_cat(radio, &expected_serial, &cancellation).await?;
 
         assert_eq!(
             result,
             DvGatewayCatDisableResult {
                 outcome: DvGatewayRecoveryOutcome::ChangedRadioRebooting,
-                radio_serial_number: "C3C10368".to_owned(),
+                radio_serial_number: "SYN00001".to_owned(),
             }
         );
         assert_ne!(
@@ -2849,12 +2746,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn aprs_recovery_rejects_stale_menu_983_with_zero_writes()
+    async fn a_recovery_with_another_kiss_interface_writes_nothing()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut transport = MockTransport::new();
         transport.expect(b"ID\r", b"ID TH-D75\r");
         transport.expect(b"FV\r", b"FV 1.03.AZM\r");
-        transport.expect(b"AE\r", b"AE C3C10368,K01\r");
+        transport.expect(b"AE\r", b"AE SYN00001,K01\r");
         transport.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
         let interface_page = McpPage::new(GATEWAY_INTERFACE_PAGE)?;
         let mut interface = [0_u8; programming::PAGE_SIZE];
@@ -2871,11 +2768,11 @@ mod tests {
         transport.expect(&[programming::EXIT], &[programming::ACK]);
         transport.expect_reopen(Ok(()));
         transport.expect(b"ID\r", b"ID TH-D75\r");
-        transport.expect(b"AE\r", b"AE C3C10368,K01\r");
+        transport.expect(b"AE\r", b"AE SYN00001,K01\r");
 
         let radio = Radio::new(transport);
         let cancellation = RecoveryCancellation::default();
-        let expected_serial = SerialNumber::new("C3C10368")?;
+        let expected_serial = SerialNumber::new("SYN00001")?;
         let result = recover_aprs_current_mode_over_cat(
             radio,
             &expected_serial,
@@ -2900,12 +2797,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn aprs_recovery_returns_same_session_menu_983_proof()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn a_recovery_returns_interface_and_band() -> Result<(), Box<dyn std::error::Error>> {
         let mut transport = MockTransport::new();
         transport.expect(b"ID\r", b"ID TH-D75\r");
         transport.expect(b"FV\r", b"FV 1.03.AZM\r");
-        transport.expect(b"AE\r", b"AE C3C10368,K01\r");
+        transport.expect(b"AE\r", b"AE SYN00001,K01\r");
         transport.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
         let interface_page = McpPage::new(GATEWAY_INTERFACE_PAGE)?;
         let mut interface = [0_u8; programming::PAGE_SIZE];
@@ -2929,7 +2825,7 @@ mod tests {
 
         let radio = Radio::new(transport);
         let cancellation = RecoveryCancellation::default();
-        let expected_serial = SerialNumber::new("C3C10368")?;
+        let expected_serial = SerialNumber::new("SYN00001")?;
         let result = recover_aprs_current_mode_over_cat(
             radio,
             &expected_serial,
@@ -2942,7 +2838,7 @@ mod tests {
             result,
             AprsCurrentModeRecoveryResult {
                 outcome: DvGatewayRecoveryOutcome::ChangedRadioRebooting,
-                radio_serial_number: "C3C10368".to_owned(),
+                radio_serial_number: "SYN00001".to_owned(),
                 kiss_interface_raw_value: 1,
                 data_band: TncDataBand::B,
             }
@@ -2951,13 +2847,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn aprs_recovery_rejects_invalid_menu_506_values_with_zero_writes()
+    async fn a_recovery_without_a_valid_band_writes_nothing()
     -> Result<(), Box<dyn std::error::Error>> {
         for invalid_band in [2_u8, 3_u8] {
             let mut transport = MockTransport::new();
             transport.expect(b"ID\r", b"ID TH-D75\r");
             transport.expect(b"FV\r", b"FV 1.03.AZM\r");
-            transport.expect(b"AE\r", b"AE C3C10368,K01\r");
+            transport.expect(b"AE\r", b"AE SYN00001,K01\r");
             transport.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
 
             let interface_page = McpPage::new(GATEWAY_INTERFACE_PAGE)?;
@@ -2977,11 +2873,11 @@ mod tests {
             transport.expect(&[programming::EXIT], &[programming::ACK]);
             transport.expect_reopen(Ok(()));
             transport.expect(b"ID\r", b"ID TH-D75\r");
-            transport.expect(b"AE\r", b"AE C3C10368,K01\r");
+            transport.expect(b"AE\r", b"AE SYN00001,K01\r");
 
             let radio = Radio::new(transport);
             let cancellation = RecoveryCancellation::default();
-            let expected_serial = SerialNumber::new("C3C10368")?;
+            let expected_serial = SerialNumber::new("SYN00001")?;
             let result = recover_aprs_current_mode_over_cat(
                 radio,
                 &expected_serial,
@@ -3001,14 +2897,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cat_disable_refuses_changed_radio_identity_before_mcp_gate()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn turning_off_over_cat_refuses_another_radio() -> Result<(), Box<dyn std::error::Error>>
+    {
         let mut transport = MockTransport::new();
         transport.expect(b"ID\r", b"ID TH-D75\r");
         transport.expect(b"FV\r", b"FV 1.03.AZM\r");
-        transport.expect(b"AE\r", b"AE C5310165,K01\r");
+        transport.expect(b"AE\r", b"AE SYN00002,K01\r");
         let radio = Radio::new(transport);
-        let expected_serial = SerialNumber::new("C3C10368")?;
+        let expected_serial = SerialNumber::new("SYN00001")?;
         let cancellation = RecoveryCancellation::default();
 
         let result = disable_dv_gateway_over_cat(radio, &expected_serial, &cancellation).await;
@@ -3018,7 +2914,7 @@ mod tests {
             Err(DvGatewayCatDisableError::RadioIdentityMismatch {
                 expected,
                 actual,
-            }) if expected == "C3C10368" && actual == "C5310165"
+            }) if expected == "SYN00001" && actual == "SYN00002"
         ));
         assert_eq!(
             cancellation.state.load(Ordering::Acquire) & MCP_OPERATION_STARTED,
@@ -3028,9 +2924,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pre_cancelled_operation_stops_before_identity_or_mutation()
+    async fn a_cancelled_operation_does_nothing_and_cannot_run_again()
     -> Result<(), Box<dyn std::error::Error>> {
-        let operation = DvGatewayRecoveryOperation::new("C3C10368".to_owned(), None)?;
+        let operation = DvGatewayRecoveryOperation::new("SYN00001".to_owned(), None)?;
         operation.cancel();
 
         let first = Arc::clone(&operation).run().await;
@@ -3045,7 +2941,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_constructor_validates_serial_before_platform_work()
+    fn an_operation_needs_a_serial_number_of_the_right_form()
     -> Result<(), Box<dyn std::error::Error>> {
         let result = DvGatewayRecoveryOperation::new("not-a-valid-radio-serial".to_owned(), None);
         assert!(
@@ -3055,28 +2951,27 @@ mod tests {
             ),
             "{result:?}"
         );
-        let operation = DvGatewayRecoveryOperation::new("C3C10368".to_owned(), None)?;
-        assert_eq!(operation.expected_radio_serial_number.as_str(), "C3C10368");
+        let operation = DvGatewayRecoveryOperation::new("SYN00001".to_owned(), None)?;
+        assert_eq!(operation.expected_radio_serial_number.as_str(), "SYN00001");
         Ok(())
     }
 
     #[test]
-    fn recovery_selector_requires_and_canonicalizes_an_exact_address()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn an_operation_needs_an_address_of_the_right_form() -> Result<(), Box<dyn std::error::Error>> {
         let operation = DvGatewayRecoveryOperation::new(
-            "C3C10368".to_owned(),
+            "SYN00001".to_owned(),
             Some(BluetoothRecoverySelector::ExactAddress {
-                address: "40:f3:b0:ae:1c:95".to_owned(),
+                address: "02:a1:b2:c3:d4:e5".to_owned(),
             }),
         )?;
         assert_eq!(
             operation.bluetooth_address.as_deref(),
-            Some("40-F3-B0-AE-1C-95")
+            Some("02-A1-B2-C3-D4-E5")
         );
 
         assert!(matches!(
             DvGatewayRecoveryOperation::new(
-                "C3C10368".to_owned(),
+                "SYN00001".to_owned(),
                 Some(BluetoothRecoverySelector::ExactAddress {
                     address: "TH-D75".to_owned(),
                 }),
@@ -3087,7 +2982,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancellation_signal_wakes_and_mcp_gate_has_a_total_order()
+    async fn a_cancellation_counts_only_before_the_programming_mode()
     -> Result<(), Box<dyn std::error::Error>> {
         let pre_gate = Arc::new(RecoveryCancellation::default());
         let waiter_signal = Arc::clone(&pre_gate);
@@ -3113,7 +3008,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn short_helper_enumerations_share_one_gate() -> Result<(), Box<dyn std::error::Error>> {
+    async fn the_helper_runs_once_at_a_time() -> Result<(), Box<dyn std::error::Error>> {
         let first = BLUETOOTH_HELPER_ENUMERATION_GATE.lock().await;
         let (started_sender, started_receiver) = tokio::sync::oneshot::channel();
         let (acquired_sender, mut acquired_receiver) = tokio::sync::oneshot::channel();
@@ -3136,7 +3031,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn device_probe_admission_keeps_the_complete_recovery_budget() {
+    fn another_device_is_asked_only_if_the_time_is_enough() {
         assert!(!bluetooth_device_probe_fits(
             std::time::Duration::from_secs(59)
         ));
@@ -3146,7 +3041,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn cancelled_recovery_does_not_wait_for_or_launch_queued_enumeration()
+    async fn a_cancelled_search_does_not_wait_for_the_helper()
     -> Result<(), Box<dyn std::error::Error>> {
         let first = BLUETOOTH_HELPER_ENUMERATION_GATE.lock().await;
         let cancellation = RecoveryCancellation::default();
@@ -3171,12 +3066,12 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn mismatched_bluetooth_serial_fails_before_any_mcp_write()
+    async fn another_serial_number_over_bluetooth_is_an_error()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut transport = MockTransport::new();
-        transport.expect(b"AE\r", b"AE C5310165,K01\r");
+        transport.expect(b"AE\r", b"AE SYN00002,K01\r");
         let mut radio = Radio::new(transport);
-        let expected = SerialNumber::new("C3C10368")?;
+        let expected = SerialNumber::new("SYN00001")?;
         let cancellation = RecoveryCancellation::default();
 
         let Err(error) = verify_matching_radio_serial(&mut radio, &expected, &cancellation).await
@@ -3188,27 +3083,27 @@ mod tests {
             matches!(
                 &error,
                 DvGatewayRecoveryError::RadioIdentityMismatch { expected, actual }
-                    if expected == "C3C10368" && actual == "C5310165"
+                    if expected == "SYN00001" && actual == "SYN00002"
             ),
-            "serial mismatch lost the two exact identities: {error}"
+            "the error does not have both serial numbers: {error}"
         );
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn paired_device_proof_requires_exact_thd75_id_before_ae()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn only_a_th_d75_is_asked_for_its_serial_number() -> Result<(), Box<dyn std::error::Error>>
+    {
         let cancellation = RecoveryCancellation::default();
 
         let mut exact_transport = MockTransport::new();
         exact_transport.expect(b"ID\r", b"ID TH-D75\r");
-        exact_transport.expect(b"AE\r", b"AE C3C10368,K01\r");
+        exact_transport.expect(b"AE\r", b"AE SYN00001,K01\r");
         let mut exact_radio = Radio::new(exact_transport);
         let exact = query_bluetooth_device_identity(&mut exact_radio, &cancellation).await?;
         assert!(matches!(
             exact,
-            BluetoothDeviceProbe::Identified(serial) if serial.as_str() == "C3C10368"
+            BluetoothDeviceProbe::Identified(serial) if serial.as_str() == "SYN00001"
         ));
 
         let mut other_transport = MockTransport::new();
@@ -3218,15 +3113,15 @@ mod tests {
         assert!(matches!(
             other,
             BluetoothDeviceProbe::IdentityFailed(detail)
-                if detail.contains("exact CAT ID failed")
+                if detail.contains("could not read the model")
         ));
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn schema_rejection_stays_before_the_mcp_gate() -> Result<(), Box<dyn std::error::Error>>
-    {
+    async fn turning_off_over_bluetooth_needs_the_known_firmware()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut transport = MockTransport::new();
         transport.expect(b"ID\r", b"ID TH-D75\r");
         transport.expect(b"FV\r", b"FV 1.04\r");
