@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "durable-file",
     "kenwood-schema",
     "kenwood-transport",
     "thd75",

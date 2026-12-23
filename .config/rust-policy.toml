@@ -5,6 +5,10 @@ name = "checked-newtype"
 path = "checked-newtype"
 
 [[packages]]
+name = "durable-file"
+path = "durable-file"
+
+[[packages]]
 name = "kenwood-schema"
 path = "kenwood-schema"
 

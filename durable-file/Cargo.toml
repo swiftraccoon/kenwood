@@ -1,0 +1,18 @@
+[package]
+name = "durable-file"
+version = "0.1.0"
+authors = ["swiftraccoon"]
+categories = ["filesystem"]
+edition = "2024"
+keywords = ["file", "atomic", "fsync", "durable"]
+license = "GPL-2.0-or-later"
+publish = false
+repository = "https://github.com/swiftraccoon/kenwood"
+rust-version = "1.99"
+description = "Files that appear whole or not at all"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true
