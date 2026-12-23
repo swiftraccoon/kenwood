@@ -1,102 +1,111 @@
-//! Checked target identity required by DCS control packets.
+//! The names of `DCS` reflectors.
 
 use std::fmt;
 use std::str::FromStr;
 
 use super::{Callsign, RoutingCallsign, TypeError};
 
-/// Uppercase seven-byte reflector prefix beginning with `DCS`.
+/// The name of a `DCS` reflector, which the packets that begin, keep and end a
+/// `DCS` link contain.
 ///
-/// LINK, UNLINK and POLL packets embed this exact identity. Construction
-/// validates its prefix and routing width; remote existence is determined
-/// by the configured endpoint.
+/// ```
+/// use dstar_gateway_core::{Callsign, DcsReflector};
+///
+/// let reflector: DcsReflector = "dcs001".parse()?;
+/// assert_eq!(Callsign::from(reflector).as_bytes(), b"DCS001  ");
+/// # Ok::<(), dstar_gateway_core::TypeError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DcsReflector(RoutingCallsign);
 
-impl DcsReflector {
-    /// Validate the DCS prefix of an already checked routing field.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TypeError::InvalidDcsReflector`] without an uppercase `DCS` prefix.
-    pub const fn try_from_routing(value: RoutingCallsign) -> Result<Self, TypeError> {
-        if matches!(value.as_bytes(), [b'D', b'C', b'S', ..]) {
-            Ok(Self(value))
+/// Reads up to seven characters that begin with `DCS`, in upper or lower case,
+/// and turns them into capitals.
+///
+/// # Errors
+///
+/// - [`TypeError::InvalidRoutingCallsign`] for text that is no
+///   [`RoutingCallsign`]
+/// - [`TypeError::InvalidDcsReflector`] for another beginning
+impl FromStr for DcsReflector {
+    type Err = TypeError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        text.to_ascii_uppercase()
+            .parse::<RoutingCallsign>()?
+            .try_into()
+    }
+}
+
+/// Takes a callsign that begins with `DCS` in capitals.
+///
+/// # Errors
+///
+/// [`TypeError::InvalidDcsReflector`] for another beginning.
+impl TryFrom<RoutingCallsign> for DcsReflector {
+    type Error = TypeError;
+
+    fn try_from(callsign: RoutingCallsign) -> Result<Self, Self::Error> {
+        if callsign.as_bytes().starts_with(b"DCS") {
+            Ok(Self(callsign))
         } else {
             Err(TypeError::InvalidDcsReflector)
         }
     }
-
-    /// Validate the DCS prefix and canonicalize ASCII letters to uppercase.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TypeError::InvalidDcsReflector`] without the `DCS` prefix,
-    /// or [`TypeError::InvalidRoutingCallsign`] for an invalid routing field.
-    pub fn new(value: &str) -> Result<Self, TypeError> {
-        let value = value.to_ascii_uppercase();
-        Self::try_from_routing(RoutingCallsign::new(&value)?)
-    }
-
-    /// Padded eight-byte identity, with a space in its module slot.
-    #[must_use]
-    pub const fn callsign(self) -> Callsign {
-        self.0.callsign()
-    }
-
-    /// Checked prefix for constructing repeater routing.
-    #[must_use]
-    pub const fn routing(self) -> RoutingCallsign {
-        self.0
-    }
-}
-
-impl FromStr for DcsReflector {
-    type Err = TypeError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::new(value)
-    }
-}
-
-impl TryFrom<&str> for DcsReflector {
-    type Error = TypeError;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl TryFrom<Callsign> for DcsReflector {
-    type Error = TypeError;
-
-    fn try_from(value: Callsign) -> Result<Self, Self::Error> {
-        Self::new(value.text().map_err(|_| TypeError::InvalidDcsReflector)?)
-    }
-}
-
-impl TryFrom<RoutingCallsign> for DcsReflector {
-    type Error = TypeError;
-
-    fn try_from(value: RoutingCallsign) -> Result<Self, Self::Error> {
-        Self::try_from_routing(value)
-    }
-}
-
-impl From<DcsReflector> for Callsign {
-    fn from(value: DcsReflector) -> Self {
-        value.callsign()
-    }
 }
 
 impl From<DcsReflector> for RoutingCallsign {
-    fn from(value: DcsReflector) -> Self {
-        value.routing()
+    fn from(reflector: DcsReflector) -> Self {
+        reflector.0
+    }
+}
+
+/// Fills the eighth place with a space.
+impl From<DcsReflector> for Callsign {
+    fn from(reflector: DcsReflector) -> Self {
+        reflector.0.into()
     }
 }
 
 impl fmt::Display for DcsReflector {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, formatter)
+        self.0.fmt(formatter)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn a_name_is_typed_in_either_case_and_sent_in_capitals() -> TestResult {
+        for text in ["DCS001", "dcs001", "Dcs001 "] {
+            let reflector: DcsReflector = text.parse()?;
+            assert_eq!(reflector.to_string(), "DCS001", "{text:?}");
+            let field = Callsign::from(reflector);
+            assert_eq!(field.as_bytes(), b"DCS001  ", "{text:?}");
+            let same = DcsReflector::try_from(RoutingCallsign::from(reflector));
+            assert_eq!(same, Ok(reflector), "{text:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn other_names_are_refused() -> TestResult {
+        for text in ["REF001", "D001", "DC", "001DCS"] {
+            let refused = Err(TypeError::InvalidDcsReflector);
+            assert_eq!(text.parse::<DcsReflector>(), refused, "{text:?}");
+        }
+        for text in ["", "DCS00001"] {
+            let refused = Err(TypeError::InvalidRoutingCallsign);
+            assert_eq!(text.parse::<DcsReflector>(), refused, "{text:?}");
+        }
+        assert_eq!(
+            DcsReflector::try_from("dcs001".parse::<RoutingCallsign>()?),
+            Err(TypeError::InvalidDcsReflector),
+            "a packet has the name in capitals"
+        );
+        Ok(())
     }
 }

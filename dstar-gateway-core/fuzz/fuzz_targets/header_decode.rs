@@ -1,4 +1,4 @@
-//! Preserve decoded header fields through canonical CRC encoding.
+//! Read a header, write it, and read the same again.
 #![no_main]
 
 use dstar_gateway_core::{DstarHeader, ENCODED_LEN};
@@ -12,7 +12,7 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(
             DstarHeader::decode(&header.encode()),
             header,
-            "canonical CRC encoding preserves all decoded header fields"
+            "the header reads as it was written"
         );
     }
 });

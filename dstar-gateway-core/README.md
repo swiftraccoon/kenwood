@@ -1,209 +1,124 @@
 # dstar-gateway-core
 
-Sans-io D-STAR reflector codecs, checked transmit values and client/server
-session state machines for `DPlus`, `DExtra` and DCS. The caller supplies time,
-sends queued datagrams and feeds received bytes back into the machine. The
-library opens no sockets, starts no tasks and reads no clock.
+Reads and writes the packets between stations and D-STAR reflectors, and follows
+the state of a link. It knows the protocols `DPlus`, `DExtra` and `DCS`. No I/O
+and no clock.
 
-The [client shell](https://github.com/swiftraccoon/kenwood/tree/main/dstar-gateway)
-provides Tokio and blocking drivers. The
-[reflector server](https://github.com/swiftraccoon/kenwood/tree/main/dstar-gateway-server)
-provides multi-client I/O and fan-out. These experimental APIs may change
-before publication.
+A program that links to a reflector starts with
+[`dstar-gateway`](https://github.com/swiftraccoon/kenwood/tree/main/dstar-gateway),
+which adds the sockets and the clock.
 
-## Drive a client
+## Quick start
 
-`Session<P, S>` consumes its wrapper during link transitions. A `Failed`
-transition returns the session and typed error. Driver callbacks and in-place
-disconnect can change runtime state later; send operations check that state
-and return `StateError::WrongState` after closure or disconnect.
-
-This executable example exchanges bytes with a codec-generated peer and
-performs no network I/O:
+Write the first packet of a transmission, and read it as the reflector does:
 
 ```rust
-use std::assert_matches;
+use dstar_gateway_core::codec::{Packet, StreamEncoder, VoicePacket};
+use dstar_gateway_core::{DstarHeader, HeaderFlags, NullSink, ProtocolKind, StreamId, Suffix};
 
-use dstar_gateway_core::{
-    Callsign, Configured, DExtra, Driver, DstarHeader, Event, FrameSequence,
-    Module, RelayRouting, RepeaterIdentity, RoutingCallsign, Session, StreamId, Suffix, VoiceFrame,
+let stream = StreamEncoder {
+    protocol: ProtocolKind::DExtra,
+    stream_id: StreamId::new(0x1234).ok_or("no stream has the number 0")?,
+    header: DstarHeader {
+        flags: HeaderFlags::NONE,
+        rpt2: "XRF000 A".parse()?, // module A of the reflector
+        rpt1: "N0CALL B".parse()?, // module B of the station
+        ur_call: "CQCQCQ".parse()?,
+        my_call: "N0CALL".parse()?,
+        my_suffix: Suffix::EMPTY,
+    },
 };
-use dstar_gateway_core::codec::dextra;
+let datagram = stream.encode_header().ok_or("DCS has no packet for a header")?;
 
-let station = RoutingCallsign::new("W1AW")?;
-let reflector = RoutingCallsign::new("XRF030")?;
-let peer = "127.0.0.1:30001".parse()?;
-let now = std::time::Instant::now(); // The application's clock.
-let configured = Session::<DExtra, Configured>::builder()
-    .callsign(station)
-    .local_module(Module::B)
-    .reflector_module(Module::C)
-    .peer(peer)
-    .build();
-let mut connecting = configured.connect(now)?;
-let link = connecting.poll_transmit(now).ok_or("LINK missing")?;
-assert_eq!(link.dst, peer);
-assert_eq!(link.payload.len(), 11);
-
-let mut reply = [0_u8; 14];
-let local = RepeaterIdentity { callsign: station, module: Module::B };
-let length = dextra::encode_connect_ack(&mut reply, local, Module::C)?;
-connecting.handle_input(now, peer, reply.get(..length).ok_or("ACK length")?)?;
-let mut connected = connecting.promote()?;
-assert_matches!(connected.poll_event(), Some(Event::Connected { .. }));
-
-let header = DstarHeader::for_relay(RelayRouting {
-    operator: station,
-    local_module: Module::B,
-    reflector,
-    reflector_module: Module::C,
-}, Callsign::try_from_str("W1AW")?, Suffix::EMPTY);
-let stream = StreamId::try_from(0x1234_u16)?;
-connected.send_header(now, &header, stream)?;
-connected.send_voice(now, stream, FrameSequence::ZERO, &VoiceFrame::silence())?;
-connected.send_eot(now, stream, FrameSequence::ZERO.next())?;
-let mut packets = Vec::new();
-while let Some(transmit) = connected.poll_transmit(now) {
-    packets.push(transmit.payload.to_vec());
-}
-assert_eq!(packets.iter().map(Vec::len).collect::<Vec<_>>(), [56, 27, 27]);
-assert!(connected.poll_timeout().is_some());
+let packet = Packet::decode(ProtocolKind::DExtra, &datagram, &mut NullSink)?;
+let Packet::Voice(VoicePacket::Header { header, .. }) = packet else {
+    return Err("another packet".into());
+};
+assert_eq!(header.my_call.to_string(), "N0CALL");
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-An I/O driver drains ready transmits and events before waiting for input or
-`Driver::poll_timeout`, then calls `handle_timeout` when that deadline is
-due. Datagrams from another peer are ignored. Unknown or malformed reflector
-traffic is logged and ignored; structured recoverable observations are also
-available through `Session::diagnostics`. Equal release times preserve FIFO
-packet order. A caller must keep draining the unbounded sans-io queues.
+## What to use
 
-DCS control packets carry their target identity. Its builder additionally
-requires `.dcs_reflector(DcsReflector::new("DCS030")?)`; omitting that setter
-prevents `build`. Direct runtime callers use `SessionCore::new(SessionConfig)`
-with `ClientProtocol::Dcs(target)`. No target identity is inferred from an IP
-address or substituted by default.
+| To | Use |
+|---|---|
+| read a packet of any protocol | `codec::Packet::decode` |
+| write the packets of a transmission | `codec::StreamEncoder` |
+| link to a reflector | `Session`, or `SessionCore` with checks at run time |
+| serve a station as a reflector | `ServerSessionCore` |
+| read text and positions beside the voice | `SlowDataCollector` |
+| send them | `SlowDataTextMessage`, `GpsLine` |
+| find lost and late frames | `FrameOrder` |
+| know what a station asks its gateway for: link, unlink, echo | `UrCallAction` |
+| read and merge lists of reflectors | `hosts` |
+| record a transmission and send it back | `echo::EchoUnit` |
 
-Clock-bearing entry points check protocol deadline representability.
-`enqueue_connect`, `enqueue_disconnect` and `handle_input` return
-`StateError::DeadlineOverflow` before changing state when the supplied instant
-is too close to the platform limit. `handle_timeout` instead closes once with
-`DisconnectReason::ClockRange` and clears pending timers and transmits.
+Each has an example in its documentation.
 
-## Drive a server
+## Link with a loop of your own
 
-`ServerSessionCore` handles one configured peer and reflector module. The shell
-routes each source address to its own instance and performs authorization.
-LINK ordering, stable linked identity and active-stream matching are checked
-at runtime. A closed session ignores subsequent input.
+A session takes the time and the datagrams that arrive, and returns the ones to
+send. `Driver` describes the loop. Here the example answers for the reflector:
 
 ```rust
-use dstar_gateway_core::{
-    DExtra, Module, ProtocolKind, RepeaterIdentity, RoutingCallsign, ServerEvent, ServerSessionCore,
-};
-use dstar_gateway_core::codec::dextra;
+use dstar_gateway_core::{Configured, DExtra, Driver, Event, Module, Session};
 
+let reflector = "127.0.0.1:30001".parse()?;
 let now = std::time::Instant::now();
-let peer = "127.0.0.1:30001".parse()?;
-let station = RoutingCallsign::new("W1AW")?;
-let mut server = ServerSessionCore::new(ProtocolKind::DExtra, peer, Module::C);
-let mut request = [0_u8; 11];
-let local = RepeaterIdentity { callsign: station, module: Module::B };
-let length = dextra::encode_connect_link(&mut request, local, Module::C)?;
-server.handle_input(now, request.get(..length).ok_or("LINK length")?)?;
-assert!(matches!(server.pop_event::<DExtra>(), Some(ServerEvent::ClientLinked { .. })));
-let ack = server.pop_transmit(now).ok_or("ACK missing")?;
-assert_eq!(ack.dst, peer);
-assert_eq!(ack.payload.len(), 14);
+let mut connecting = Session::<DExtra, Configured>::builder()
+    .callsign("N0CALL".parse()?)
+    .local_module(Module::B)
+    .reflector_module(Module::A)
+    .peer(reflector)
+    .build()
+    .connect(now)?;
+let request = connecting.poll_transmit().ok_or("no request")?;
+assert_eq!(request.payload, b"N0CALL  BA\0");
+
+connecting.handle_input(now, reflector, b"N0CALL  BAACK\0")?;
+assert!(matches!(connecting.poll_event(), Some(Event::Connected { .. })));
+let connected = connecting.promote()?; // it can send voice and end the link
+assert!(connected.poll_timeout().is_some()); // when the next keepalive is due
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-`pop_event::<P>` returns `None` without consuming an event if `P` differs from
-the stored protocol. Unknown datagram lengths are ignored. Other fatal codec
-errors return `Error::Protocol`. A LINK with an invalid station prefix returns
-`Error::Type` before accepting that identity. The I/O driver reports these errors.
+## Read text and positions
 
-## Wire bytes and checked transmit fields
-
-`Callsign::from_wire_bytes`, `Suffix::from_wire_bytes`, `DstarHeader::decode`
-and decoded packet records preserve receive fields. Checked `text()` views
-borrow printable ASCII; `Display` escapes nonprintable bytes for diagnostics.
-The directional codecs accept a caller's output buffer and return its written
-length or a typed error. Their decoder results retain the entire sequence
-byte, including EOT and unknown bits, with diagnostics for recoverable faults.
-
-New transmit frame indices use `FrameSequence`, restricted to `0..=20`.
-`next()` wraps to zero; the encoder adds termination bits separately. Repeater
-routing uses `RoutingCallsign`, which reserves the eighth byte for a module
-and rejects text that would be truncated. `HeaderFlags` preserves three wire
-bytes and provides independent `HeaderFlag` operations plus a mutually
-exclusive `RepeaterControl` field. DSVT encoding zeroes flags before computing
-its CRC; DCS encoding preserves the original flags.
-
-Module-bearing control encoders take `RepeaterIdentity`, keeping its checked
-station prefix and client module together. ACK/NAK decoders retain the echoed
-client module. Clients match station, local module, target module and handshake
-phase before completing a link or disconnect. `ModuleSlot::Empty` represents
-the space target used by NAK and unlink replies; a delayed LINK ACK never
-completes UNLINK.
-
-## D-PRS, slow data and host lists
+Each frame has three bytes beside its voice, the slow data. A collector puts
+them together, one for each transmission:
 
 ```rust
-use dstar_gateway_core::{
-    DprsComment, DprsPosition, DprsReport, DprsSource, DprsSymbol, Latitude,
-    Longitude, SlowDataTextMessage, SymbolCode, SymbolTable,
-};
+use dstar_gateway_core::{FrameSequence, SlowData, SlowDataCollector, VoiceFrame};
 
-let report = DprsReport::new(
-    DprsSource::new("W1AW")?,
-    DprsPosition { latitude: Latitude::new(35.5)?, longitude: Longitude::new(-82.55)? },
-    DprsSymbol::new(SymbolTable::Primary, SymbolCode::new('>')?),
-    DprsComment::new("Asheville test")?,
-);
-let sentence = report.to_sentence();
-let received: DprsReport = sentence.parse()?;
-assert_eq!(received, report);
-let message = SlowDataTextMessage::try_from("W1AW reflector test")?;
-assert_eq!(message.encode().len(), 8); // Eight scrambled three-byte chunks.
-# Ok::<(), Box<dyn std::error::Error>>(())
+fn print_slow_data(collector: &mut SlowDataCollector, number: FrameSequence, frame: &VoiceFrame) {
+    for received in collector.push(number, frame.slow_data) {
+        match received {
+            Ok(SlowData::Text(message)) => println!("{message}"),
+            Ok(SlowData::Gps(line)) => println!("{line}"),
+            Ok(_) => {}
+            Err(error) => eprintln!("{error}"),
+        }
+    }
+}
 ```
 
-`DprsReport::parse` takes an explicit `ChecksumPolicy`; `FromStr` verifies
-the CRC by default. The checksum includes the terminating carriage return.
-Diagnostic checksum bypass still validates source, coordinate grammar,
-symbol selectors and plain comments. Coordinates round to hundredths of a
-minute when encoded. Plain comments hold at most 43 printable ASCII bytes,
-excluding `|` and `~`; other APRS extensions need their own parser.
+A GPS line is an NMEA sentence, which
+[`nmea-codec`](https://github.com/swiftraccoon/kenwood/tree/main/nmea-codec)
+reads, or an APRS packet (D-PRS), which `dprs::DprsPacket` of
+[`aprs`](https://github.com/swiftraccoon/kenwood/tree/main/aprs) reads.
 
-`SlowDataAssembler` reconstructs blocks from paired received chunks.
-`SlowDataTextCollector` combines the four fixed five-byte text blocks into a
-20-byte message. Both preserve receive bytes and expose checked text views.
-`echo::EchoUnit` records a bounded stream and returns its replay frames after
-an injected-time delay; the caller paces and transmits that replay.
+## Limits
 
-`hosts::HostFile` loads and merges typed `HostEntry` values. Names normalize to
-uppercase catalog tokens, addresses are checked IP literals or DNS names,
-and ports are nonzero. Parsing stages every row before changing the existing
-map; a malformed row returns its one-based line and typed cause. Borrowed and
-consuming iteration, `Extend` and `FromIterator` share last-entry-wins behavior.
-See the executable `HostFile` and `DprsReport` module examples for file merging
-and diagnostic parsing. Catalog names require separate validation before use
-as filesystem components.
+- Voice stays compressed.
+  [`mbelib-rs`](https://github.com/swiftraccoon/kenwood/tree/main/mbelib-rs)
+  decodes it.
+- `DPlus` needs a login over TCP, which `dstar-gateway` does. This crate reads
+  the answer of the server.
+- Calls that ircDDB routes to a callsign (G2) are not part of it.
+- The packets are those of `ircDDBGateway` and `xlxd`.
+  [REFERENCES](https://github.com/swiftraccoon/kenwood/blob/main/dstar-gateway/REFERENCES.md)
+  names the revisions and lines.
+- The API is experimental and changes without notice.
 
-## Protocol references and validation
-
-Wire comparisons use [ircDDBGateway revision
-`f5ab9f7`](https://github.com/g4klx/ircDDBGateway/tree/f5ab9f7c93c6f28147b84a8f9667f6cc4c027eaa)
-and [xlxd revision
-`bf5d014`](https://github.com/LX3JL/xlxd/tree/bf5d0148dbdf2534af129ca3cc034c5051dcfc8d).
-D-PRS position grammar follows [APRS 1.0.1](https://www.aprs.org/doc/APRS101.PDF)
-and the pinned `Common/APRSCollector.cpp` checksum and source formatting.
-These references establish reflector and packet behavior; model crates
-document radio firmware and interface contracts separately.
-
-The workspace [contributor workflow](https://github.com/swiftraccoon/kenwood/blob/main/CONTRIBUTING.md)
-defines validation. Unit, golden-wire, property, compile-fail and doctest
-suites run on pinned Rust 1.99.1. The independent fuzz workspace has ten
-targets, its own inherited lint policy and formatter check. Stable fuzz
-compilation and nightly fuzz execution are separate checks.
+Part of the [kenwood workspace](https://github.com/swiftraccoon/kenwood).
+License: GPL-2.0-or-later.

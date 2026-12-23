@@ -1,21 +1,25 @@
-//! D-STAR reflector module letter (A-Z).
-//!
-//! D-STAR reflectors host multiple independent voice modules, each
-//! identified by a single uppercase letter. This type enforces the
-//! A-Z range at construction so mis-typed modules cannot reach the
-//! wire.
-//!
-//! See `ircDDBGateway/Common/DStarDefines.h` for the underlying
-//! `LONG_CALLSIGN_LENGTH` discipline this constant pairs with.
+//! The module letters of reflectors, repeaters and stations.
+
+use std::str::FromStr;
+
+use checked_newtype::forward_formats;
 
 use super::type_error::TypeError;
 
-/// D-STAR reflector module letter (A-Z).
+/// The letter of a module, `A` to `Z`.
 ///
-/// # Invariants
+/// A reflector has several modules, and the stations that are linked to the
+/// same one hear each other. The radios of a repeater have such letters, too.
 ///
-/// The wrapped byte is always in `b'A'..=b'Z'`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// ```
+/// use dstar_gateway_core::Module;
+///
+/// assert_eq!(Module::try_from('C')?, Module::C);
+/// assert_eq!("c".parse::<Module>()?, Module::C);
+/// assert_eq!(Module::C.to_string(), "C");
+/// # Ok::<(), dstar_gateway_core::TypeError>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[doc(alias = "channel-module")]
 #[doc(alias = "module-letter")]
 pub struct Module(u8);
@@ -74,101 +78,65 @@ impl Module {
     /// Module Z.
     pub const Z: Self = Self(b'Z');
 
-    /// Attempt to build a `Module` from a character.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TypeError::InvalidModule`] if `c` is not ASCII A-Z.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use dstar_gateway_core::Module;
-    /// let m = Module::try_from_char('C')?;
-    /// assert_eq!(m.as_char(), 'C');
-    /// # Ok::<(), dstar_gateway_core::TypeError>(())
-    /// ```
-    pub const fn try_from_char(c: char) -> Result<Self, TypeError> {
-        if c.is_ascii_uppercase() {
-            Ok(Self(c as u8))
-        } else {
-            Err(TypeError::InvalidModule { got: c })
-        }
-    }
-
-    /// Attempt to build a `Module` from a raw byte.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TypeError::InvalidModule`] if `b` is not in `b'A'..=b'Z'`.
-    pub const fn try_from_byte(b: u8) -> Result<Self, TypeError> {
-        if b.is_ascii_uppercase() {
-            Ok(Self(b))
-        } else {
-            Err(TypeError::InvalidModule { got: b as char })
-        }
-    }
-
-    /// Return the module as a character.
+    /// The letter as a character.
     #[must_use]
     pub const fn as_char(self) -> char {
         self.0 as char
     }
 
-    /// Return the module as a raw byte.
+    /// The letter as its ASCII byte.
     #[must_use]
     pub const fn as_byte(self) -> u8 {
         self.0
     }
 }
 
-impl std::fmt::Display for Module {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_char())
-    }
-}
+forward_formats!(Module, as_char: Display);
 
+/// Takes a capital letter.
+///
+/// # Errors
+///
+/// [`TypeError::InvalidModule`] for every other character.
 impl TryFrom<char> for Module {
     type Error = TypeError;
 
-    fn try_from(value: char) -> Result<Self, Self::Error> {
-        Self::try_from_char(value)
+    fn try_from(letter: char) -> Result<Self, Self::Error> {
+        u8::try_from(letter)
+            .ok()
+            .filter(u8::is_ascii_uppercase)
+            .map(Self)
+            .ok_or(TypeError::InvalidModule { got: letter })
     }
 }
 
+/// Takes a capital letter as its ASCII byte, as it stands in a packet.
+///
+/// # Errors
+///
+/// [`TypeError::InvalidModule`] for every other byte.
 impl TryFrom<u8> for Module {
     type Error = TypeError;
 
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::try_from_byte(value)
+    fn try_from(byte: u8) -> Result<Self, Self::Error> {
+        Self::try_from(char::from(byte))
     }
 }
 
-impl std::str::FromStr for Module {
+/// Reads one letter in upper or lower case, as people type it.
+///
+/// # Errors
+///
+/// [`TypeError::InvalidModuleLength`] for text that is not one byte long, and
+/// [`TypeError::InvalidModule`] for a byte that is no letter.
+impl FromStr for Module {
     type Err = TypeError;
 
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value.len() != 1 {
-            return Err(TypeError::InvalidModuleLength { got: value.len() });
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text.as_bytes() {
+            [letter] => Self::try_from(letter.to_ascii_uppercase()),
+            bytes => Err(TypeError::InvalidModuleLength { got: bytes.len() }),
         }
-        let byte = value
-            .as_bytes()
-            .first()
-            .copied()
-            .ok_or(TypeError::InvalidModuleLength { got: 0 })?;
-        Self::try_from_byte(byte)
-    }
-}
-
-impl From<Module> for char {
-    fn from(value: Module) -> Self {
-        value.as_char()
-    }
-}
-
-impl From<Module> for u8 {
-    fn from(value: Module) -> Self {
-        value.as_byte()
     }
 }
 
@@ -179,49 +147,51 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn module_accepts_a_through_z() -> TestResult {
-        for c in 'A'..='Z' {
-            let m = Module::try_from_char(c)?;
-            assert_eq!(m.as_char(), c, "round-trip char must match");
+    fn a_module_is_a_capital_letter() -> TestResult {
+        for letter in 'A'..='Z' {
+            let module = Module::try_from(letter)?;
+            assert_eq!(module.as_char(), letter, "the character");
+            assert_eq!(Module::try_from(module.as_byte())?, module, "the byte");
+        }
+        for got in ['a', '1', '@', '[', '\u{c4}', '\u{141}'] {
+            assert_eq!(
+                Module::try_from(got),
+                Err(TypeError::InvalidModule { got }),
+                "{got:?}"
+            );
+        }
+        for byte in [0, b'@', b'[', b'a', 0xC4] {
+            assert_eq!(
+                Module::try_from(byte),
+                Err(TypeError::InvalidModule {
+                    got: char::from(byte)
+                }),
+                "{byte:#04X}"
+            );
         }
         Ok(())
     }
 
     #[test]
-    fn module_rejects_lowercase() {
-        let Err(err) = Module::try_from_char('a') else {
-            unreachable!("lowercase must be rejected");
-        };
-        assert!(matches!(err, TypeError::InvalidModule { got: 'a' }));
+    fn text_is_one_letter_in_either_case() -> TestResult {
+        for (text, module) in [("C", Module::C), ("c", Module::C), ("z", Module::Z)] {
+            assert_eq!(text.parse::<Module>()?, module, "{text:?}");
+        }
+        for (text, error) in [
+            ("", TypeError::InvalidModuleLength { got: 0 }),
+            ("CC", TypeError::InvalidModuleLength { got: 2 }),
+            (" C", TypeError::InvalidModuleLength { got: 2 }),
+            ("\u{c4}", TypeError::InvalidModuleLength { got: 2 }),
+            ("1", TypeError::InvalidModule { got: '1' }),
+        ] {
+            assert_eq!(text.parse::<Module>(), Err(error), "{text:?}");
+        }
+        Ok(())
     }
 
     #[test]
-    fn module_rejects_digit() {
-        let Err(err) = Module::try_from_char('1') else {
-            unreachable!("digit must be rejected");
-        };
-        assert!(matches!(err, TypeError::InvalidModule { got: '1' }));
-    }
-
-    #[test]
-    fn module_rejects_unicode() {
-        let Err(err) = Module::try_from_char('Ä') else {
-            unreachable!("non-ASCII must be rejected");
-        };
-        assert!(matches!(err, TypeError::InvalidModule { got: 'Ä' }));
-    }
-
-    #[test]
-    fn module_rejects_byte_outside_range() {
-        let Err(err) = Module::try_from_byte(0x40) else {
-            unreachable!("byte 0x40 (@) must be rejected");
-        };
-        assert!(matches!(err, TypeError::InvalidModule { .. }));
-    }
-
-    #[test]
-    fn module_display_single_char() {
-        let m = Module::C;
-        assert_eq!(format!("{m}"), "C");
+    fn a_module_displays_its_letter() {
+        assert_eq!(Module::C.to_string(), "C", "alone");
+        assert_eq!(format!("{:>3}", Module::C), "  C", "padded");
     }
 }

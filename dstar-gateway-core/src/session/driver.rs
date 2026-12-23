@@ -1,79 +1,105 @@
-//! Sans-io `Driver` trait.
+//! The interface between a session and the shell that moves its datagrams.
 
 use std::net::SocketAddr;
 use std::time::Instant;
 
-/// One outbound datagram from the sans-io core.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Transmit<'a> {
-    /// Destination address.
+/// A datagram to send.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Transmit {
+    /// Address of the receiver.
     pub dst: SocketAddr,
-    /// Wire bytes (borrowed from the session's internal scratch buffer).
-    pub payload: &'a [u8],
+    /// Content of the datagram.
+    pub payload: Vec<u8>,
 }
 
-impl<'a> Transmit<'a> {
-    /// Construct a transmit from a destination + borrowed payload.
-    #[must_use]
-    pub const fn new(dst: SocketAddr, payload: &'a [u8]) -> Self {
-        Self { dst, payload }
-    }
-}
-
-/// Sans-io driver. Mirrors `quinn-proto::Connection` and
-/// `rustls::Connection`.
+/// A session that does no I/O and reads no clock.
 ///
-/// The shell calls these methods in a loop. The core never calls
-/// back into the shell. **Time is injected via the `now: Instant`
-/// parameter on every call**, and implementors of this trait must NOT
-/// consult `Instant::now()` themselves.
+/// A shell owns the socket and the clock, and calls the session in a loop:
+///
+/// 1. send what [`poll_transmit`](Self::poll_transmit) returns, until it
+///    returns `None`;
+/// 2. take the events of [`poll_event`](Self::poll_event) in the same way;
+/// 3. wait for a datagram, but no longer than
+///    [`poll_timeout`](Self::poll_timeout) says;
+/// 4. pass on the datagram with [`handle_input`](Self::handle_input), or the
+///    time with [`handle_timeout`](Self::handle_timeout).
+///
+/// The time that a call passes must not lie before that of an earlier call. A
+/// session holds any number of datagrams and events until they are taken.
+///
+/// This shell uses a socket of the standard library:
+///
+/// ```
+/// use std::error::Error;
+/// use std::io::ErrorKind;
+/// use std::net::UdpSocket;
+/// use std::time::{Duration, Instant};
+///
+/// use dstar_gateway_core::{Driver, Event, StateError};
+///
+/// /// Runs a session until its link ends.
+/// fn run<D>(session: &mut D, socket: &UdpSocket) -> Result<(), Box<dyn Error>>
+/// where
+///     D: Driver<Event = Event, Error = StateError>,
+/// {
+///     let mut buffer = [0; 2048];
+///     loop {
+///         while let Some(datagram) = session.poll_transmit() {
+///             socket.send_to(&datagram.payload, datagram.dst)?;
+///         }
+///         while let Some(event) = session.poll_event() {
+///             println!("{event:?}");
+///             if let Event::Disconnected { .. } = event {
+///                 return Ok(());
+///             }
+///         }
+///         let wait = session.poll_timeout().map(|due| {
+///             let left = due.saturating_duration_since(Instant::now());
+///             left.max(Duration::from_millis(1)) // a socket refuses zero
+///         });
+///         socket.set_read_timeout(wait)?;
+///         match socket.recv_from(&mut buffer) {
+///             Ok((length, peer)) => {
+///                 session.handle_input(Instant::now(), peer, &buffer[..length])?;
+///             }
+///             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+///             Err(error) => return Err(error.into()),
+///         }
+///         session.handle_timeout(Instant::now());
+///     }
+/// }
+/// ```
 pub trait Driver {
-    /// Consumer-visible event type.
+    /// What the session reports.
     type Event;
-    /// Per-protocol structured error type.
+    /// Why the session could not take a datagram.
     type Error;
 
-    /// Feed an inbound datagram. Parses, advances state, may push
-    /// events / outbound packets / timer updates.
+    /// Takes a datagram that arrived from `peer`.
+    ///
+    /// Datagrams of other senders and those that cannot be read are ignored.
     ///
     /// # Errors
     ///
-    /// Returns the implementation's typed state, deadline or protocol error.
-    /// Its receive contract specifies which malformed packets are ignored.
+    /// The implementation tells which ones. The session goes on after an error.
     fn handle_input(
         &mut self,
         now: Instant,
         peer: SocketAddr,
-        bytes: &[u8],
+        datagram: &[u8],
     ) -> Result<(), Self::Error>;
 
-    /// Tell the core that wall time has advanced.
+    /// Does what is due at `now`. Calling it early does nothing.
     fn handle_timeout(&mut self, now: Instant);
 
-    /// Pop the next outbound datagram, if any.
-    fn poll_transmit(&mut self, now: Instant) -> Option<Transmit<'_>>;
+    /// Next datagram to send, in the order in which they have to leave.
+    fn poll_transmit(&mut self) -> Option<Transmit>;
 
-    /// Pop the next consumer-visible event.
+    /// Next event.
     fn poll_event(&mut self) -> Option<Self::Event>;
 
-    /// Earliest instant at which the core needs to be re-entered.
+    /// Time of the next [`handle_timeout`](Self::handle_timeout).
     ///
-    /// `None` means "no pending timer, only wake me on input".
+    /// `None` as long as nothing but a call can change the session.
     fn poll_timeout(&self) -> Option<Instant>;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::{IpAddr, Ipv4Addr};
-
-    const ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30001);
-
-    #[test]
-    fn transmit_new_constructs() {
-        let payload: &[u8] = &[0x05, 0x00, 0x18, 0x00, 0x01];
-        let tx = Transmit::new(ADDR, payload);
-        assert_eq!(tx.dst, ADDR);
-        assert_eq!(tx.payload, payload);
-    }
 }

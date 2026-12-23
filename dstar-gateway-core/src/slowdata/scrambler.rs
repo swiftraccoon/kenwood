@@ -1,12 +1,10 @@
-//! Slow data XOR scrambler.
-//!
-//! Reference: `ircDDBGateway/Common/DStarDefines.h:111-113`
-//! (`SCRAMBLER_BYTE1 = 0x70U`, `SCRAMBLER_BYTE2 = 0x4FU`,
-//! `SCRAMBLER_BYTE3 = 0x93U`).
+//! The scrambler of slow data.
 
+/// `ircDDBGateway/Common/DStarDefines.h:111-113` (`SCRAMBLER_BYTE1` to
+/// `SCRAMBLER_BYTE3`).
 const SCRAMBLER_KEY: [u8; 3] = [0x70, 0x4F, 0x93];
 
-/// Descramble 3 bytes of slow data using the D-STAR XOR key.
+/// Descrambles the slow data of a frame: XOR with `70 4F 93`.
 #[must_use]
 pub const fn descramble(bytes: [u8; 3]) -> [u8; 3] {
     [
@@ -16,9 +14,7 @@ pub const fn descramble(bytes: [u8; 3]) -> [u8; 3] {
     ]
 }
 
-/// Scramble 3 bytes of slow data using the D-STAR XOR key.
-///
-/// `scramble(descramble(b)) == b` for any input, since XOR is symmetric.
+/// Scrambles the slow data of a frame. This is the same as [`descramble`].
 #[must_use]
 pub const fn scramble(bytes: [u8; 3]) -> [u8; 3] {
     descramble(bytes)
@@ -30,8 +26,7 @@ mod tests {
 
     #[test]
     fn descramble_then_scramble_roundtrips() {
-        // Exhaustive over the first 4096 possible inputs is too much.
-        // Pick a sampling of byte patterns.
+        // XOR treats every byte alike, so a few patterns are enough.
         for a in [0u8, 1, 0x42, 0x7F, 0x80, 0xFE, 0xFF] {
             for b in [0u8, 1, 0x42, 0x7F, 0x80, 0xFE, 0xFF] {
                 for c in [0u8, 1, 0x42, 0x7F, 0x80, 0xFE, 0xFF] {

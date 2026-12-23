@@ -1,48 +1,34 @@
-//! Errors raised by the slow data assembler.
+//! Slow data that could not be used.
 
-/// Slow data assembly errors.
-#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
+use super::gps::GpsLine;
+
+/// Received slow data that is incomplete or damaged.
+///
+/// [`SlowDataCollector`](super::SlowDataCollector) drops it and reads on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SlowDataError {
-    /// Block length byte (low nibble of byte 0) is zero.
-    #[error("slow data block has zero length")]
-    ZeroLength,
-
-    /// Block length exceeds the buffer capacity (max 18 bytes after the type byte).
-    #[error("slow data block length {got} exceeds max 18")]
-    LengthOverflow {
-        /// Observed length value.
-        got: usize,
+    /// Voice frames are missing within a GPS line.
+    #[error("GPS line dropped: {missing} voice frames are missing in it")]
+    GpsGap {
+        /// Number of missing frames, 1 through 17.
+        missing: u8,
     },
-
-    /// Buffer for the assembler ran out of room; should not happen
-    /// in well-formed input.
-    #[error("slow data assembler internal buffer overflow")]
-    BufferOverflow,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn zero_length_display() {
-        let err = SlowDataError::ZeroLength;
-        assert!(err.to_string().contains("zero length"));
-    }
-
-    #[test]
-    fn length_overflow_display() {
-        let err = SlowDataError::LengthOverflow { got: 25 };
-        assert!(err.to_string().contains("25"));
-    }
-
-    #[test]
-    fn buffer_overflow_display() {
-        let err = SlowDataError::BufferOverflow;
-        assert_eq!(
-            err.to_string(),
-            "slow data assembler internal buffer overflow"
-        );
-    }
+    /// A GPS line holds a byte that is not printable ASCII.
+    #[error("GPS line dropped: byte {byte:#04x} is not printable ASCII")]
+    GpsByte {
+        /// The byte.
+        byte: u8,
+    },
+    /// A GPS line is longer than [`GpsLine::MAX_LEN`].
+    #[error("GPS line dropped: it is longer than {} bytes", GpsLine::MAX_LEN)]
+    GpsTooLong,
+    /// The checksum of a repeated header is wrong.
+    #[error("repeated header dropped: its checksum is {on_wire:#06x}, not {computed:#06x}")]
+    HeaderChecksum {
+        /// Checksum in the header.
+        on_wire: u16,
+        /// Checksum of its other bytes.
+        computed: u16,
+    },
 }

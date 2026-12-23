@@ -1,37 +1,26 @@
 #![doc = include_str!("../README.md")]
 
-pub use dprs::{
-    ChecksumPolicy, DprsComment, DprsError, DprsPosition, DprsReport, DprsSource, DprsSourceError,
-    DprsSymbol, Latitude, Longitude, SymbolCode, SymbolOverlay, SymbolTable, compute_crc,
-};
-pub use error::{
-    DExtraError, DPlusError, DcsError, EncodeError, Error, IoOperation, ProtocolError, StateError,
-    StateOperation, TimeoutError,
-};
+pub use diagnostic::{AuthHostSkipReason, Diagnostic, DiagnosticSink, NullSink};
 pub use header::{
-    DstarHeader, ENCODED_LEN, HeaderFlag, HeaderFlags, RelayRouting, RepeaterControl, crc_ccitt,
+    DstarHeader, ENCODED_LEN, HeaderFlag, HeaderFlags, RelayRouting, RepeaterControl,
 };
-pub use hosts::{HostEntry, HostFile};
+pub use hosts::{HostDirectory, HostEndpoint, HostEntry, HostSource};
 pub use session::client::{
-    AnySession, Authenticated, ClientProtocol, ClientState, ClientStateKind, Closed, Configured,
-    Connected, Connecting, DExtra, DPlus, Dcs, DisconnectReason, Disconnecting, Event, Failed,
-    Missing, NoAuthRequired, Protocol, Provided, Session, SessionBuilder, SessionConfig,
-    SessionCore, VoiceEndReason,
+    Authenticated, ClientProtocol, ClientState, ClientStateKind, Closed, Configured, Connected,
+    Connecting, DExtra, DPlus, Dcs, DisconnectReason, Disconnecting, Event, Failed, Missing,
+    NoAuthRequired, Protocol, Session, SessionBuilder, SessionConfig, SessionCore, StateError,
+    StateOperation, VoiceEndReason,
 };
-pub use session::server::{ClientRejectedReason, ForwardableFrame, ServerEvent, ServerSessionCore};
+pub use session::server::{RejectReason, ServerEvent, ServerSessionCore};
 pub use session::{Driver, Transmit};
 pub use slowdata::{
-    MAX_MESSAGE_LEN, SlowDataAssembler, SlowDataBlock, SlowDataBlockKind, SlowDataError,
-    SlowDataText, SlowDataTextCollector, SlowDataTextMessage, SlowDataTextMessageError, descramble,
-    scramble,
+    GpsLine, GpsLineError, SlowData, SlowDataBlock, SlowDataBlockKind, SlowDataCollector,
+    SlowDataError, SlowDataTextMessage, descramble, scramble,
 };
 pub use types::{
-    BandLetter, Callsign, DcsReflector, FrameSequence, Module, ModuleSlot, ProtocolKind,
+    Callsign, DcsReflector, FrameArrival, FrameOrder, FrameSequence, Module, ProtocolKind,
     ReflectorCallsign, RepeaterIdentity, RoutingCallsign, StreamId, Suffix, TextFieldError,
     TypeError, UrCallAction, WireTextError,
-};
-pub use validator::{
-    AuthHostSkipReason, CallsignField, Diagnostic, DiagnosticSink, NullSink, TracingSink, VecSink,
 };
 pub use voice::{AMBE_SILENCE, DSTAR_SYNC_BYTES, VoiceFrame};
 
@@ -43,13 +32,13 @@ use proptest as _;
 use trybuild as _;
 
 pub mod codec;
-pub mod dprs;
 pub mod echo;
-pub mod error;
 pub mod header;
 pub mod hosts;
 pub mod session;
 pub mod slowdata;
 pub mod types;
-pub mod validator;
 pub mod voice;
+
+mod bytes;
+mod diagnostic;

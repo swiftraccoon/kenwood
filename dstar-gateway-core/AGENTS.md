@@ -1,52 +1,84 @@
-# dstar-gateway-core (sans-io)
+# dstar-gateway-core
 
-Runtime-agnostic, I/O-free D-STAR core.
+Packets, sessions and slow data of D-STAR reflectors, without I/O. How the three
+D-STAR crates share the work, and why, is in `dstar-gateway/ARCHITECTURE.md`.
 
-- **The core must never call `Instant::now()`**; always use the injected `now` parameter. The tokio shell (`dstar-gateway`) is the clock source.
-- The modem-side echo policy, with its own frame cap, lives in `mmdvm::dstar`, not here. This crate's `echo` module is the sans-io record-and-replay state machine only.
-- Reference sources are ircDDBGateway and xlxd, cited de-pathed per the root `AGENTS.md` section `Reference hierarchy`. They are truth for D-STAR **reflector** protocols only, never for TH-D75 CAT or MCP.
+## Boundaries
 
-## Lenient parsing (do not tighten)
+- **The crate must never call `Instant::now()`.** Whatever needs the time takes
+  `now`. `dstar-gateway` and `dstar-gateway-server` read the clock.
+- All programs read slow data with `SlowDataCollector` and send the blocks of
+  `SlowDataTextMessage` and `GpsLine`. None pairs or scrambles fragments itself.
+- A line of GPS data leaves this crate as text. What it says belongs to
+  `aprs::dprs` (D-PRS) and `nmea-codec`; no coordinate type belongs here.
+- `mmdvm::dstar` records the echo of a modem itself, with its own limit. `echo`
+  here records and returns a stream and nothing more.
+- `ircDDBGateway` and `xlxd` are the reference for the protocols of
+  **reflectors**, never for CAT or MCP of a radio.
+  `dstar-gateway/REFERENCES.md` has the revisions; cite them as
+  `ircDDBGateway/Common/HeaderData.cpp:590`.
 
-- All `decode_*` functions take `&mut dyn DiagnosticSink`.
-- Unknown-length datagrams are swallowed as debug diagnostics in `handle_*_input`. They are **never** propagated with `?`, because that kills the session loop.
-- REF030 sends a 10-byte packet after every voice EOT, so the decoder must tolerate unknown lengths.
+## Conversions
 
-## Header rpt1/rpt2 convention (verified against xlxd and ircDDBGateway)
+There is one way for each. No trait stands beside a function that does the same,
+and no accessor beside a `From`.
 
-- `rpt1` is the operator callsign (7 bytes padded) plus the local module letter at byte 7.
-- `rpt2` is the reflector callsign (7 bytes padded) plus the reflector module letter at byte 7.
-- xlxd checks `rpt1[7]` against its configured module count. At [revision `bf5d014`](https://github.com/LX3JL/xlxd/tree/bf5d0148dbdf2534af129ca3cc034c5051dcfc8d), `creflector.h:88` delegates to `creflector.cpp:559-566`: `0 <= module - 'A' < NB_OF_MODULES`. `main.h:64` sets that count to 10, admitting A-J, including G. `cdplusprotocol.cpp:209-250` logs a non-existing module. `Module` validates A-Z syntax; reflector configuration determines which letters are available.
-- DCS LINK and UNLINK embed the target callsign at `[11..19]`; POLL uses `[9..17]`.
-- `SessionBuilder::dcs_reflector(DcsReflector)` is required before a DCS client can build. Direct runtime configuration carries it in `ClientProtocol::Dcs`; no default target is substituted.
+| Between a value and | In | Out |
+|---|---|---|
+| text | `str::parse`; rules and errors stand at `impl FromStr` | `Display`; `text` where received bytes can be no text |
+| the bytes of a packet | `from_wire_bytes`, `from_bytes`, `from_padded_bytes` | `as_bytes`, `to_bytes` |
+| a number | `const fn new`, which returns an `Option` for use in constants | `get` |
+| another value | `From`, `TryFrom` | `From`, `TryFrom` |
 
-## Typestate sessions
+- `Module` is a letter: `TryFrom<char>` and `TryFrom<u8>` take a capital, as it
+  stands in a packet. `parse` takes both cases, as people type it.
+- `HostName` and `GpsLine` take `checked_text_traits!` and therefore have a
+  public `new(&str)`, like every text value of the workspace. Texts and examples
+  show `parse`.
 
-`Session<P, S>` uses sealed protocol and state markers; transitions consume
-`self`, and `Failed<S, E>` returns the original session on error.
-`ServerSessionCore` checks server transitions at runtime. Prefer the infallible
-fixture constructors in tests: `Module::A` through `Module::Z`, the const
-`Callsign::from_wire_bytes` and `Suffix::from_wire_bytes`, and
-`StreamId::new(n).unwrap()` in a `const` context, where a `None` fails compilation.
+## Reading packets: do not make it stricter
 
-Trybuild cases in `tests/compile_fail/` pin the client typestate, and each has a
-checked-in `.stderr`, so any
-rustc or error-message change needs a re-bless:
+- `Packet::decode` reads the packets of both directions, because the bytes do
+  not tell who sent them. What is odd in a packet goes to the `DiagnosticSink`.
+- `SessionCore::handle_input` writes a debug line for a datagram that is no
+  packet, and goes on. **Never** pass a `DecodeError` on with `?` there: it ends
+  the loop of the session.
+- Unknown lengths are normal: `REF030` sends ten bytes after the end of every
+  voice stream.
+
+## Protocol facts for changes
+
+- RPT1 of a header is the station with its module, RPT2 the reflector with its
+  module. `DstarHeader::for_relay` writes them; do not swap them.
+- `Module` allows A to Z. Each reflector has its own choice: `xlxd` at `bf5d014`
+  has A to J (`main.h:64`, `creflector.cpp:559-566`), compares the module in
+  RPT1 with them, and logs another one (`cdplusprotocol.cpp:209-250`).
+- The packets of `DCS` name the reflector. The program has to give that name;
+  never derive it from the address or assume one.
+
+## Lists of reflectors
+
+- `hosts` is the one place that reads and merges lists of reflectors.
+  `HostDirectory::insert` decides which of two entries counts.
+- A malformed line refuses its whole list. Never skip it or guess a port.
+- Anybody can change the list of the XLX registry on its way, because it comes
+  over plain HTTP. Its entries have the lowest rank and never replace another
+  one. No program of this workspace fetches it.
+- Names, default ports and the first letters of reflector names are in
+  `ProtocolKind`, and in no program.
+
+## Tests
+
+- The tests of both sessions run for every protocol, with the packets of
+  `src/session/fixtures.rs`. The control packets there and all packets in
+  `tests/codec.rs` are written by hand, so that no encoder checks itself.
+- `tests/compile_fail/` holds programs that must not compile. After a change of
+  an error message or of the API, write their `.stderr` files anew and read the
+  difference:
 
 ```bash
 TRYBUILD=overwrite cargo test -p dstar-gateway-core --test trybuild_compile_fail
 ```
 
-## Fuzzing
-
-Targets live in `fuzz/` and require nightly: `cargo +nightly fuzz list`, then
-`cargo +nightly fuzz run <target>`.
-
-## Host directories
-
-`hosts::{HostName, HostAddress, HostEntry, HostFile}` validate and merge
-Pi-Star-style host lists. Parsing is transactional and reports the original
-line and typed failure; malformed ports or incomplete lines never fall back or
-disappear. `HostName` is a catalog token, not a filesystem component. New
-host-list work starts here; model/application layers retain their own directory
-records and filesystem validation.
+- The fuzz targets in `fuzz/` need nightly: `cargo +nightly fuzz list`, then
+  `cargo +nightly fuzz run <target>`.

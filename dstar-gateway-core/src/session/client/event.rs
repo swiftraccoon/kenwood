@@ -1,180 +1,132 @@
-//! Consumer-visible events from the client session.
-//!
-//! [`Event`] is the consumer-visible enum surfaced by the typestate
-//! session. Each variant carries the same data regardless of
-//! protocol: the `P: Protocol` parameter is carried through a
-//! hidden phantom variant so the type is generic without bloating
-//! the other variants with a `PhantomData` field each.
+//! Events of a client session.
 
-use std::convert::Infallible;
-use std::marker::PhantomData;
+use std::fmt;
 use std::net::SocketAddr;
 
+use crate::diagnostic::Diagnostic;
 use crate::header::DstarHeader;
 use crate::types::StreamId;
-use crate::validator::Diagnostic;
 use crate::voice::VoiceFrame;
 
-/// One event surfaced by the client session machine.
-///
-/// The `P: Protocol` parameter is a phantom; every variant carries
-/// the same data regardless of protocol. The phantom is for
-/// compile-time discrimination only, confined to a hidden
-/// [`Event::__Phantom`] variant that cannot be constructed (its
-/// payload is an uninhabited [`Infallible`]).
-///
-/// All variants are populated: [`Event::Connected`], [`Event::Disconnected`],
-/// [`Event::PollEcho`], and the voice events.
+/// What a client session tells its caller, the same for every protocol.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Event<P> {
-    /// Session has transitioned to `Connected`.
+pub enum Event {
+    /// The reflector accepted the link.
     Connected {
-        /// Peer address of the reflector.
+        /// Address of the reflector.
         peer: SocketAddr,
     },
 
-    /// Session has transitioned to `Disconnected`.
+    /// The link ended, and a running voice stream with it. This is the last
+    /// event of a session.
     Disconnected {
-        /// Why the session disconnected.
+        /// Why it ended.
         reason: DisconnectReason,
     },
 
-    /// Reflector keepalive echo received.
-    PollEcho {
-        /// Peer that sent the echo.
+    /// A keepalive of the reflector arrived: its answer to a poll, or one that it
+    /// sent by itself, as `DCS` reflectors do.
+    Keepalive {
+        /// Address of the reflector.
         peer: SocketAddr,
     },
 
-    /// A new voice stream started.
+    /// A voice stream started.
     VoiceStart {
-        /// Stream id.
+        /// Identifier that the frames and the end of the stream repeat.
         stream_id: StreamId,
-        /// Decoded D-STAR header.
+        /// Who transmits, and along which route.
         header: DstarHeader,
-        /// Diagnostics observed during header parsing.
+        /// What the decoder noted about the datagram that opened the stream.
         diagnostics: Vec<Diagnostic>,
     },
 
-    /// A voice data frame within an active stream.
+    /// A frame of the running voice stream.
     VoiceFrame {
-        /// Stream id.
+        /// Stream that the frame belongs to.
         stream_id: StreamId,
-        /// Frame seq.
+        /// Sequence byte as received. `0..=20` is the frame's place in its
+        /// superframe; [`FrameOrder`](crate::FrameOrder) finds gaps and late
+        /// frames with it.
         seq: u8,
-        /// Voice frame.
+        /// Voice and slow data.
         frame: VoiceFrame,
     },
 
-    /// Voice stream ended (real EOT or synthesized after timeout).
+    /// The voice stream ended.
     VoiceEnd {
-        /// Stream id.
+        /// Stream that ended.
         stream_id: StreamId,
-        /// Real EOT vs synthesized after inactivity.
+        /// Whether the sender ended it.
         reason: VoiceEndReason,
-    },
-
-    /// Hidden phantom variant that carries the `P` type parameter.
-    ///
-    /// This variant cannot be constructed because its payload is
-    /// [`Infallible`]. It exists only so the `Event<P>` type is
-    /// generic over `P` without embedding a `PhantomData` field in
-    /// every public variant.
-    #[doc(hidden)]
-    __Phantom {
-        /// Uninhabited, which prevents construction of this variant.
-        never: Infallible,
-        /// Phantom marker for `P`.
-        _protocol: PhantomData<P>,
     },
 }
 
-/// Why the session disconnected.
+/// Why a link ended.
+///
+/// It prints in words, for a message:
+///
+/// ```
+/// use dstar_gateway_core::DisconnectReason;
+///
+/// let reason = DisconnectReason::Rejected;
+/// assert_eq!(format!("The link ended: {reason}."), "The link ended: the reflector refused it.");
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DisconnectReason {
-    /// An injected instant cannot represent the protocol timer deadlines.
+    /// The clock of the caller cannot express the next deadline.
     ClockRange,
-    /// Reflector explicitly NAK'd the connection.
+    /// The reflector refused the link.
     Rejected,
-    /// Reflector acknowledged the unlink.
+    /// The reflector confirmed the end of the link.
     UnlinkAcked,
-    /// Local timeout from keepalive inactivity.
+    /// Nothing came from the reflector for
+    /// [`ProtocolKind::inactivity_timeout`](crate::ProtocolKind::inactivity_timeout),
+    /// or it did not accept the link within that time.
     KeepaliveInactivity,
-    /// Local timeout: the disconnect ACK never arrived.
+    /// The station ended the link, and the reflector did not confirm it within
+    /// two seconds. `DExtra` reflectors do not answer the request at all.
     DisconnectTimeout,
 }
 
+impl fmt::Display for DisconnectReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Self::ClockRange => "the next deadline is out of the clock's range",
+            Self::Rejected => "the reflector refused it",
+            Self::UnlinkAcked => "the reflector confirmed the end",
+            Self::KeepaliveInactivity => "nothing came from the reflector for too long",
+            Self::DisconnectTimeout => "the reflector did not confirm the end",
+        })
+    }
+}
+
 /// Why a voice stream ended.
+///
+/// It prints in words, for a message:
+///
+/// ```
+/// use dstar_gateway_core::VoiceEndReason;
+///
+/// let reason = VoiceEndReason::Inactivity;
+/// assert_eq!(format!("Stream lost: {reason}."), "Stream lost: its frames stopped coming.");
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VoiceEndReason {
-    /// Real EOT packet received.
+    /// The packet that ends a stream arrived.
     Eot,
-    /// No voice frames for the protocol's inactivity window, so the
-    /// end was synthesized.
+    /// No frame came for two seconds.
     Inactivity,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::session::client::protocol::{DExtra, DPlus, Dcs};
-    use std::net::{IpAddr, Ipv4Addr};
-
-    const ADDR_DEXTRA: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30001);
-    const ADDR_DPLUS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 20001);
-    const ADDR_DCS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30051);
-
-    #[test]
-    fn event_connected_constructible_dextra() {
-        let e: Event<DExtra> = Event::Connected { peer: ADDR_DEXTRA };
-        assert!(matches!(e, Event::Connected { .. }));
-    }
-
-    #[test]
-    fn event_connected_constructible_dplus() {
-        let e: Event<DPlus> = Event::Connected { peer: ADDR_DPLUS };
-        assert!(matches!(e, Event::Connected { .. }));
-    }
-
-    #[test]
-    fn event_connected_constructible_dcs() {
-        let e: Event<Dcs> = Event::Connected { peer: ADDR_DCS };
-        assert!(matches!(e, Event::Connected { .. }));
-    }
-
-    #[test]
-    fn event_disconnected_carries_reason() {
-        let e: Event<DExtra> = Event::Disconnected {
-            reason: DisconnectReason::KeepaliveInactivity,
-        };
-        assert!(
-            matches!(e, Event::Disconnected { reason } if reason == DisconnectReason::KeepaliveInactivity),
-            "expected Disconnected/KeepaliveInactivity, got {e:?}"
-        );
-    }
-
-    #[test]
-    fn event_poll_echo_carries_peer() {
-        let e: Event<DExtra> = Event::PollEcho { peer: ADDR_DEXTRA };
-        assert!(
-            matches!(e, Event::PollEcho { peer } if peer == ADDR_DEXTRA),
-            "expected PollEcho, got {e:?}"
-        );
-    }
-
-    #[test]
-    fn disconnect_reason_variants_distinct() {
-        assert_ne!(DisconnectReason::Rejected, DisconnectReason::UnlinkAcked);
-        assert_ne!(
-            DisconnectReason::KeepaliveInactivity,
-            DisconnectReason::DisconnectTimeout
-        );
-    }
-
-    #[test]
-    fn voice_end_reason_variants_distinct() {
-        assert_ne!(VoiceEndReason::Eot, VoiceEndReason::Inactivity);
+impl fmt::Display for VoiceEndReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Self::Eot => "the sender ended it",
+            Self::Inactivity => "its frames stopped coming",
+        })
     }
 }

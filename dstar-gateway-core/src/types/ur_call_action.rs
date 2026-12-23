@@ -1,107 +1,84 @@
-//! Lossless classification of D-STAR destination callsigns and gateway commands.
+//! What the destination field of a header asks a gateway for.
 
 use super::{Callsign, Module, ReflectorCallsign};
 
-/// Parsed action from an eight-byte D-STAR URCALL field.
+/// What a station asks for with the destination field (URCALL) of its header.
 ///
-/// A received destination may request a gateway operation instead of callsign
-/// routing. Classification recognizes exact wire patterns; unknown or malformed
-/// fields remain available without byte replacement or normalization.
+/// | Field | Meaning |
+/// |---|---|
+/// | `CQCQCQ`, or another text that begins with `CQCQ` | [`Self::Cq`] |
+/// | `REF001AL` | [`Self::Link`]: module A of reflector `REF001` |
+/// | seven spaces and `L` | [`Self::LinkStartup`] |
+/// | `U` in the last place, usually after seven spaces | [`Self::Unlink`] |
+/// | seven spaces and `E` | [`Self::Echo`] |
+/// | seven spaces and `I` | [`Self::Info`] |
+/// | everything else | [`Self::Callsign`] |
 ///
-/// # Special URCALL patterns
+/// Reference: `ircDDBGateway/Common/RepeaterHandler.cpp` (`processRepeater`,
+/// `reflectorCommandHandler`).
 ///
-/// - `"CQCQCQ  "`: broadcast CQ.
-/// - `"       E"`: echo test.
-/// - `"       U"`: unlink from the reflector.
-/// - `"       I"`: request gateway information.
-/// - `"REF001 A"`: link to reflector REF001, module A. A reflector name
-///   occupies up to seven right-padded bytes; its module occupies byte eight.
+/// ```
+/// use dstar_gateway_core::{Callsign, Module, UrCallAction};
+///
+/// let field = Callsign::from_wire_bytes(*b"REF030CL");
+/// let UrCallAction::Link { reflector, module } = UrCallAction::from(field) else {
+///     return Err("a link request was expected".into());
+/// };
+/// assert_eq!(reflector.to_string(), "REF030");
+/// assert_eq!(module, Module::C);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UrCallAction {
-    /// Broadcast CQ: no special routing.
+    /// Call everybody.
     Cq,
-    /// Echo test: record and play back the transmission.
-    Echo,
-    /// Unlink: disconnect from the current reflector.
-    Unlink,
-    /// Request information from the gateway.
-    Info,
-    /// Link to a reflector and module.
+    /// Link a reflector.
     Link {
-        /// Validated reflector name, such as `REF001`, `XRF012`, or `DCS003`.
+        /// The name of the reflector, which has at most six characters.
         reflector: ReflectorCallsign,
-        /// Module letter (A-Z).
+        /// The module of the reflector.
         module: Module,
     },
-    /// Route to a destination that is not a recognized special command.
+    /// Link the reflector that the gateway links by itself when it starts.
+    LinkStartup,
+    /// End the link to a reflector.
+    Unlink,
+    /// Send this transmission back.
+    Echo,
+    /// Say what the gateway is linked to.
+    Info,
+    /// Call the station or repeater in this field.
     ///
-    /// The callsign retains all eight receive bytes, including malformed or
-    /// non-UTF-8 content. Classification never replaces, truncates, or pads it.
+    /// A field that is no text, or only resembles one of the others, is here
+    /// too, with all its bytes.
     Callsign(Callsign),
 }
 
-impl UrCallAction {
-    /// Classify an exact-width D-STAR URCALL field.
-    ///
-    /// Special commands require all eight bytes to match their protocol
-    /// representation. Any other field remains a lossless destination.
-    #[must_use]
-    pub fn classify(ur_call: Callsign) -> Self {
-        Self::classify_wire_bytes(*ur_call.as_bytes())
-    }
-
-    /// Classify eight URCALL bytes without decoding them as text first.
-    ///
-    /// This is the raw receive-boundary form of [`Self::classify`]. Unknown
-    /// and malformed values return [`Self::Callsign`] with unchanged bytes.
-    #[must_use]
-    pub fn classify_wire_bytes(bytes: [u8; 8]) -> Self {
-        match bytes {
-            exact if exact == *b"CQCQCQ  " => Self::Cq,
-            exact if exact == *b"       E" => Self::Echo,
-            exact if exact == *b"       U" => Self::Unlink,
-            exact if exact == *b"       I" => Self::Info,
-            other => Self::classify_link(other)
-                .unwrap_or_else(|| Self::Callsign(Callsign::from_wire_bytes(other))),
+impl From<Callsign> for UrCallAction {
+    fn from(field: Callsign) -> Self {
+        match field.as_bytes() {
+            [b'C', b'Q', b'C', b'Q', ..] => Self::Cq,
+            b"       E" => Self::Echo,
+            b"       I" => Self::Info,
+            b"       L" => Self::LinkStartup,
+            [name @ .., module, b'L'] => link(*name, *module).unwrap_or(Self::Callsign(field)),
+            [.., b'U'] => Self::Unlink,
+            _ => Self::Callsign(field),
         }
-    }
-
-    fn classify_link(bytes: [u8; 8]) -> Option<Self> {
-        let [
-            first,
-            second,
-            third,
-            fourth,
-            fifth,
-            sixth,
-            seventh,
-            module_byte,
-        ] = bytes;
-        let reflector_bytes = [first, second, third, fourth, fifth, sixth, seventh];
-        let known_prefix = matches!(reflector_bytes.get(..3)?, b"REF" | b"XRF" | b"DCS" | b"XLX");
-        if !known_prefix || !is_right_padded_reflector_name(reflector_bytes) {
-            return None;
-        }
-
-        let module = Module::try_from_byte(module_byte).ok()?;
-        let reflector_text = std::str::from_utf8(&reflector_bytes).ok()?;
-        let reflector =
-            ReflectorCallsign::try_from_str(reflector_text.trim_end_matches(' ')).ok()?;
-        Some(Self::Link { reflector, module })
     }
 }
 
-/// Check the reflector portion without accepting internal padding or controls.
-fn is_right_padded_reflector_name(bytes: [u8; 7]) -> bool {
-    let mut reached_padding = false;
-    for byte in bytes {
-        if byte == b' ' {
-            reached_padding = true;
-        } else if reached_padding || !byte.is_ascii_alphanumeric() {
-            return false;
-        }
+/// The request to link `module` of the reflector with a certain name, or `None`
+/// when one of them is none.
+fn link(name: [u8; 6], module: u8) -> Option<UrCallAction> {
+    let name = str::from_utf8(&name).ok()?.trim_end_matches(' ');
+    if !name.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return None;
     }
-    true
+    Some(UrCallAction::Link {
+        reflector: name.parse().ok()?,
+        module: module.try_into().ok()?,
+    })
 }
 
 #[cfg(test)]
@@ -110,156 +87,77 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    #[test]
-    fn urcall_classification_preserves_non_utf8_bytes() {
-        let bytes = [b'W', b'1', 0xff, b'A', b'W', b' ', b' ', b' '];
-        let action = UrCallAction::classify_wire_bytes(bytes);
-        let UrCallAction::Callsign(callsign) = action else {
-            unreachable!("opaque URCALL must remain a destination callsign");
-        };
-        assert_eq!(callsign.as_bytes(), &bytes);
+    fn action(field: [u8; 8]) -> UrCallAction {
+        UrCallAction::from(Callsign::from_wire_bytes(field))
     }
 
     #[test]
-    fn urcall_cq() {
-        assert_eq!(
-            UrCallAction::classify_wire_bytes(*b"CQCQCQ  "),
-            UrCallAction::Cq
-        );
-    }
-
-    #[test]
-    fn urcall_echo() {
-        assert_eq!(
-            UrCallAction::classify_wire_bytes(*b"       E"),
-            UrCallAction::Echo
-        );
-    }
-
-    #[test]
-    fn urcall_unlink() {
-        assert_eq!(
-            UrCallAction::classify_wire_bytes(*b"       U"),
-            UrCallAction::Unlink
-        );
-    }
-
-    #[test]
-    fn urcall_info() {
-        assert_eq!(
-            UrCallAction::classify_wire_bytes(*b"       I"),
-            UrCallAction::Info
-        );
-    }
-
-    #[test]
-    fn urcall_link_ref() -> TestResult {
-        let action = UrCallAction::classify_wire_bytes(*b"REF001 A");
-        let UrCallAction::Link { reflector, module } = action else {
-            unreachable!("valid REF command must classify as a link");
-        };
-        assert_eq!(reflector, ReflectorCallsign::try_from_str("REF001")?);
-        assert_eq!(module, Module::A);
-        Ok(())
-    }
-
-    #[test]
-    fn urcall_link_xrf() -> TestResult {
-        let action = UrCallAction::classify_wire_bytes(*b"XRF012 C");
-        let UrCallAction::Link { reflector, module } = action else {
-            unreachable!("valid XRF command must classify as a link");
-        };
-        assert_eq!(reflector, ReflectorCallsign::try_from_str("XRF012")?);
-        assert_eq!(module, Module::C);
-        Ok(())
-    }
-
-    #[test]
-    fn urcall_link_dcs() -> TestResult {
-        let action = UrCallAction::classify_wire_bytes(*b"DCS003 B");
-        let UrCallAction::Link { reflector, module } = action else {
-            unreachable!("valid DCS command must classify as a link");
-        };
-        assert_eq!(reflector, ReflectorCallsign::try_from_str("DCS003")?);
-        assert_eq!(module, Module::B);
-        Ok(())
-    }
-
-    #[test]
-    fn urcall_link_xlx() -> TestResult {
-        let action = UrCallAction::classify_wire_bytes(*b"XLX999 A");
-        let UrCallAction::Link { reflector, module } = action else {
-            unreachable!("valid XLX command must classify as a link");
-        };
-        assert_eq!(reflector, ReflectorCallsign::try_from_str("XLX999")?);
-        assert_eq!(module, Module::A);
-        Ok(())
-    }
-
-    #[test]
-    fn urcall_link_accepts_seven_byte_reflector_name() -> TestResult {
-        let action = UrCallAction::classify_wire_bytes(*b"REF1234A");
-        let UrCallAction::Link { reflector, module } = action else {
-            unreachable!("seven-byte reflector name must classify as a link");
-        };
-        assert_eq!(reflector, ReflectorCallsign::try_from_str("REF1234")?);
-        assert_eq!(module, Module::A);
-        Ok(())
-    }
-
-    #[test]
-    fn urcall_callsign() {
-        let action = UrCallAction::classify_wire_bytes(*b"W1AW    ");
-        assert_eq!(
-            action,
-            UrCallAction::Callsign(Callsign::from_wire_bytes(*b"W1AW    "))
-        );
-    }
-
-    #[test]
-    fn urcall_unknown_single_char() {
-        let bytes = *b"       X";
-        let action = UrCallAction::classify_wire_bytes(bytes);
-        assert_eq!(
-            action,
-            UrCallAction::Callsign(Callsign::from_wire_bytes(bytes))
-        );
-    }
-
-    #[test]
-    fn urcall_near_match_is_not_fabricated_into_cq() {
-        let bytes = *b"CQCQCQ X";
-        let action = UrCallAction::classify_wire_bytes(bytes);
-        assert_eq!(
-            action,
-            UrCallAction::Callsign(Callsign::from_wire_bytes(bytes))
-        );
-    }
-
-    #[test]
-    fn urcall_malformed_reflector_command_remains_lossless() {
-        let bytes = [b'R', b'E', b'F', 0, b'0', b'1', b' ', b'A'];
-        let action = UrCallAction::classify_wire_bytes(bytes);
-        assert_eq!(
-            action,
-            UrCallAction::Callsign(Callsign::from_wire_bytes(bytes))
-        );
-    }
-
-    #[test]
-    fn urcall_link_rejects_internal_padding_and_lowercase_module() {
-        for bytes in [*b"REF 01 A", *b"REF001 a"] {
-            let action = UrCallAction::classify_wire_bytes(bytes);
+    fn a_link_request_has_a_name_a_module_and_the_letter_l() -> TestResult {
+        for (field, reflector, module) in [
+            (*b"REF001AL", "REF001", Module::A),
+            (*b"XRF012CL", "XRF012", Module::C),
+            (*b"DCS003BL", "DCS003", Module::B),
+            (*b"XLX9ZZZL", "XLX9ZZ", Module::Z),
+            (*b"REF01 LL", "REF01", Module::L),
+        ] {
             assert_eq!(
-                action,
-                UrCallAction::Callsign(Callsign::from_wire_bytes(bytes))
+                action(field),
+                UrCallAction::Link {
+                    reflector: reflector.parse()?,
+                    module,
+                },
+                "{:?}",
+                Callsign::from_wire_bytes(field)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_general_call_and_a_single_letter_have_their_own_meaning() {
+        for (field, expected) in [
+            (*b"CQCQCQ  ", UrCallAction::Cq),
+            (*b"CQCQCQ X", UrCallAction::Cq),
+            (*b"       L", UrCallAction::LinkStartup),
+            (*b"       U", UrCallAction::Unlink),
+            (*b"REF001AU", UrCallAction::Unlink),
+            (*b"       E", UrCallAction::Echo),
+            (*b"       I", UrCallAction::Info),
+        ] {
+            assert_eq!(
+                action(field),
+                expected,
+                "{:?}",
+                Callsign::from_wire_bytes(field)
             );
         }
     }
 
     #[test]
-    fn urcall_classifies_lossless_callsign_value() {
-        let callsign = Callsign::from_wire_bytes(*b"       U");
-        assert_eq!(UrCallAction::classify(callsign), UrCallAction::Unlink);
+    fn every_other_field_is_a_callsign_with_all_its_bytes() {
+        for field in [
+            *b"W1AW    ",
+            *b"W1AW   B",
+            // The name of a reflector as a header has it, not a request.
+            *b"REF001 A",
+            // The name of a station, not of a reflector.
+            *b"W1AW  AL",
+            *b"REF001 L",
+            *b"REF001aL",
+            *b"REF001AX",
+            *b"REF 01AL",
+            *b" REF01AL",
+            *b"       X",
+            *b"CQ      ",
+            [b'R', b'E', b'F', 0xFF, b'0', b'1', b'A', b'L'],
+            [b'R', b'E', b'F', 0, b'0', b'1', b'A', b'L'],
+        ] {
+            let callsign = Callsign::from_wire_bytes(field);
+            assert_eq!(
+                action(field),
+                UrCallAction::Callsign(callsign),
+                "{callsign:?}"
+            );
+        }
     }
 }

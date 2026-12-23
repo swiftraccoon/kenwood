@@ -1,26 +1,25 @@
-//! `Failed<S, E>`: typestate-friendly error wrapper.
+//! The session of a step that failed.
 
-/// A failed state transition.
-///
-/// `session` is the session in its **original** state (the
-/// transition failed, so the state did not change). `error` is the
-/// reason the transition failed. Used by fallible transitions so
-/// callers can retry without rebuilding from scratch.
+use std::fmt;
+
+use super::error::StateError;
+
+/// A step of a session from one state to the next failed.
 #[derive(Debug)]
-pub struct Failed<S, E> {
-    /// The session, still in its pre-transition state.
+pub struct Failed<S> {
+    /// The session, unchanged.
     pub session: S,
-    /// Why the transition failed.
-    pub error: E,
+    /// Why the step failed.
+    pub error: StateError,
 }
 
-impl<S: std::fmt::Debug, E: std::error::Error + 'static> std::fmt::Display for Failed<S, E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "session transition failed: {}", self.error)
+impl<S> fmt::Display for Failed<S> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "the session did not change: {}", self.error)
     }
 }
 
-impl<S: std::fmt::Debug, E: std::error::Error + 'static> std::error::Error for Failed<S, E> {
+impl<S: fmt::Debug> std::error::Error for Failed<S> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.error)
     }
@@ -28,18 +27,27 @@ impl<S: std::fmt::Debug, E: std::error::Error + 'static> std::error::Error for F
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
+
     use super::*;
 
-    #[derive(Debug)]
-    struct DummySession;
-
     #[test]
-    fn failed_carries_session_and_error() {
-        let f = Failed {
-            session: DummySession,
-            error: std::io::Error::new(std::io::ErrorKind::TimedOut, "test"),
+    fn a_failed_step_names_its_cause() -> Result<(), Box<dyn Error>> {
+        let failed = Failed {
+            session: "session",
+            error: StateError::DeadlineOverflow,
         };
-        let _: &dyn std::error::Error = &f;
-        assert!(f.to_string().contains("test"));
+        assert_eq!(
+            failed.to_string(),
+            "the session did not change: the passed time is too close to the end of the clock",
+            "text of the failed step"
+        );
+        let cause = failed.source().ok_or("a failed step has a cause")?;
+        assert_eq!(
+            cause.to_string(),
+            StateError::DeadlineOverflow.to_string(),
+            "cause of the failed step"
+        );
+        Ok(())
     }
 }

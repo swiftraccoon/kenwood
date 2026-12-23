@@ -8,7 +8,7 @@ keywords = ["dstar", "fuzzing"]
 license = "GPL-2.0-or-later"
 publish = false
 repository = "https://github.com/swiftraccoon/kenwood"
-description = "Fuzz targets for the D-STAR gateway protocol core"
+description = "Fuzz targets for the packets of D-STAR reflectors"
 
 [package.metadata]
 cargo-fuzz = true
@@ -81,50 +81,8 @@ debug = 1
 [[bin]]
 bench = false
 doc = false
-name = "dplus_decode_server_to_client"
-path = "fuzz_targets/dplus_decode_server_to_client.rs"
-test = false
-
-[[bin]]
-bench = false
-doc = false
-name = "dplus_decode_client_to_server"
-path = "fuzz_targets/dplus_decode_client_to_server.rs"
-test = false
-
-[[bin]]
-bench = false
-doc = false
 name = "dplus_parse_auth_response"
 path = "fuzz_targets/dplus_parse_auth_response.rs"
-test = false
-
-[[bin]]
-bench = false
-doc = false
-name = "dextra_decode_server_to_client"
-path = "fuzz_targets/dextra_decode_server_to_client.rs"
-test = false
-
-[[bin]]
-bench = false
-doc = false
-name = "dextra_decode_client_to_server"
-path = "fuzz_targets/dextra_decode_client_to_server.rs"
-test = false
-
-[[bin]]
-bench = false
-doc = false
-name = "dcs_decode_server_to_client"
-path = "fuzz_targets/dcs_decode_server_to_client.rs"
-test = false
-
-[[bin]]
-bench = false
-doc = false
-name = "dcs_decode_client_to_server"
-path = "fuzz_targets/dcs_decode_client_to_server.rs"
 test = false
 
 [[bin]]
@@ -137,13 +95,13 @@ test = false
 [[bin]]
 bench = false
 doc = false
-name = "slow_data_descramble"
-path = "fuzz_targets/slow_data_descramble.rs"
+name = "packet_decode"
+path = "fuzz_targets/packet_decode.rs"
 test = false
 
 [[bin]]
 bench = false
 doc = false
-name = "dprs_parse"
-path = "fuzz_targets/dprs_parse.rs"
+name = "slow_data_collector"
+path = "fuzz_targets/slow_data_collector.rs"
 test = false

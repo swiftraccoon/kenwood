@@ -1,19 +1,17 @@
-//! Observable states of one reflector client.
+//! The states of a server session.
 
-/// Runtime state of [`super::ServerSessionCore`].
-///
-/// `DPlus` exposes both pre-link handshake phases as [`Self::Unknown`].
+/// The state of a [`ServerSessionCore`](super::ServerSessionCore).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ServerStateKind {
-    /// No completed link handshake.
+    /// The station has no link. A `DPlus` station can have sent the first of its
+    /// two requests.
     Unknown,
-    /// Linked and waiting for a voice header.
+    /// The station is linked.
     Linked,
-    /// A voice stream is active.
+    /// The station is linked, and its voice stream runs or fell silent without
+    /// an end.
     Streaming,
-    /// An unlink request is being completed.
-    Unlinking,
-    /// The client is disconnected; subsequent input is ignored.
+    /// The link has ended. The session ignores everything.
     Closed,
 }

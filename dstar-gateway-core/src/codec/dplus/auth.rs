@@ -1,431 +1,394 @@
-//! `DPlus` auth chunk parser.
+//! Reader for the answer of the `DPlus` login server.
 //!
-//! Parses the framed TCP response from `auth.dstargateway.org:20001`
-//! into a list of known reflector callsigns and IP addresses.
+//! `auth.dstargateway.org:20001` answers a login over TCP with the list of the
+//! `REF` reflectors and their IP addresses. The list comes in chunks: a header
+//! of eight bytes, then records of 26 bytes.
 //!
-//! Reference: `ircDDBGateway/Common/DPlusAuthenticator.cpp:151-192`.
+//! `ircDDBGateway/Common/DPlusAuthenticator.cpp:151-192`.
 
 use std::net::IpAddr;
 
-use crate::hosts::HostName;
-use crate::validator::{AuthHostSkipReason, Diagnostic, DiagnosticSink};
+use crate::diagnostic::{AuthHostSkipReason, Diagnostic, DiagnosticSink};
+use crate::hosts::{HostDirectory, HostEndpoint, HostEntry, HostName, HostSource};
+use crate::types::ProtocolKind;
 
-use super::error::DPlusError;
+const CHUNK_HEADER_LEN: usize = 8;
+const RECORD_LEN: usize = 26;
+const ADDRESS_LEN: usize = 16;
+const CALLSIGN_LEN: usize = 8;
 
-const CHUNK_HEADER_SIZE: usize = 8;
-const RECORD_SIZE: usize = 26;
-const IP_FIELD_SIZE: usize = 16;
-const CALLSIGN_FIELD_SIZE: usize = 8;
-
-/// A single entry from the `DPlus` auth server's host list response.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct DPlusHost {
-    /// Reflector callsign (e.g. `"REF030"`), trimmed of trailing spaces.
-    pub callsign: HostName,
-    /// Reflector IP address parsed from the record's literal.
-    pub address: IpAddr,
+/// The answer of the `DPlus` login server is no list of reflectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum AuthResponseError {
+    /// The answer ends within a chunk.
+    #[error("login answer ends in the chunk at byte {offset}: {have} of {need} bytes")]
+    Truncated {
+        /// Position of the chunk in the answer.
+        offset: usize,
+        /// Bytes that the chunk needs.
+        need: usize,
+        /// Bytes that are there.
+        have: usize,
+    },
+    /// The two high bits in the second byte of a chunk are not both set.
+    #[error("login answer has the flags {byte:#04x} in the chunk at byte {offset}")]
+    InvalidFlags {
+        /// Position of the chunk in the answer.
+        offset: usize,
+        /// The byte.
+        byte: u8,
+    },
+    /// The third byte of a chunk is not 1.
+    #[error("login answer has the type {byte:#04x} in the chunk at byte {offset}")]
+    InvalidType {
+        /// Position of the chunk in the answer.
+        offset: usize,
+        /// The byte.
+        byte: u8,
+    },
+    /// The length of a chunk does not even cover its header.
+    #[error("login answer has a chunk of {claimed} bytes at byte {offset}")]
+    Undersized {
+        /// Position of the chunk in the answer.
+        offset: usize,
+        /// The length.
+        claimed: usize,
+    },
 }
 
-/// Parsed host list from the `DPlus` auth TCP response.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct HostList {
-    hosts: Vec<DPlusHost>,
-}
-
-impl HostList {
-    /// Create an empty host list.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { hosts: Vec::new() }
-    }
-
-    /// Return a slice of all parsed hosts.
-    #[must_use]
-    pub fn hosts(&self) -> &[DPlusHost] {
-        &self.hosts
-    }
-
-    /// Borrow entries in their response or insertion order.
-    pub fn iter(&self) -> std::slice::Iter<'_, DPlusHost> {
-        self.hosts.iter()
-    }
-
-    /// Number of hosts in the list.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.hosts.len()
-    }
-
-    /// True if the list is empty.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.hosts.is_empty()
-    }
-
-    /// Look up a host by callsign (case-insensitive).
-    #[must_use]
-    pub fn find(&self, callsign: &str) -> Option<&DPlusHost> {
-        self.hosts
-            .iter()
-            .find(|host| host.callsign.as_str().eq_ignore_ascii_case(callsign))
-    }
-}
-
-impl<'a> IntoIterator for &'a HostList {
-    type Item = &'a DPlusHost;
-    type IntoIter = std::slice::Iter<'a, DPlusHost>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.hosts.iter()
-    }
-}
-
-impl IntoIterator for HostList {
-    type Item = DPlusHost;
-    type IntoIter = std::vec::IntoIter<DPlusHost>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.hosts.into_iter()
-    }
-}
-
-impl Extend<DPlusHost> for HostList {
-    fn extend<T: IntoIterator<Item = DPlusHost>>(&mut self, values: T) {
-        self.hosts.extend(values);
-    }
-}
-
-impl FromIterator<DPlusHost> for HostList {
-    fn from_iter<T: IntoIterator<Item = DPlusHost>>(values: T) -> Self {
-        Self {
-            hosts: values.into_iter().collect(),
-        }
-    }
-}
-
-/// Parse a `DPlus` auth TCP response into a [`HostList`].
+/// Reads the answer of the `DPlus` login server.
 ///
-/// Lenient parser: malformed records are skipped with a diagnostic.
-/// Fatal errors (truncated chunk header, invalid flags, invalid type
-/// byte, undersized chunk length) return `Err`.
+/// The entries have the source [`HostSource::DPlusAuth`] and the default port
+/// of `DPlus`. A record that is inactive, incomplete or malformed, and one for
+/// an `XRF` reflector, is skipped and reported to `diagnostics`.
 ///
 /// # Errors
 ///
-/// Returns `DPlusError::AuthChunk*` variants for fatal format errors.
+/// [`AuthResponseError`] for a chunk whose header is wrong.
 pub fn parse_auth_response(
-    data: &[u8],
-    sink: &mut dyn DiagnosticSink,
-) -> Result<HostList, DPlusError> {
-    let mut hosts = Vec::new();
-    let mut cursor = 0usize;
-
-    while cursor < data.len() {
-        let chunk_len = validate_chunk_header(data, cursor)?;
-        let chunk_end = cursor + chunk_len;
-        let chunk = data.get(cursor..chunk_end).unwrap_or(&[]);
-        parse_chunk_records(chunk, cursor, &mut hosts, sink);
-        cursor = chunk_end;
+    answer: &[u8],
+    diagnostics: &mut dyn DiagnosticSink,
+) -> Result<HostDirectory, AuthResponseError> {
+    let mut hosts = HostDirectory::new();
+    let mut rest = answer;
+    while !rest.is_empty() {
+        let offset = answer.len() - rest.len();
+        let (chunk, later) = split_chunk(rest, offset)?;
+        read_records(chunk, offset, &mut hosts, diagnostics);
+        rest = later;
     }
-
-    Ok(HostList { hosts })
+    Ok(hosts)
 }
 
-/// Validate a chunk header at `cursor` and return the declared chunk length.
-fn validate_chunk_header(data: &[u8], cursor: usize) -> Result<usize, DPlusError> {
-    let remaining = data.len() - cursor;
-    if remaining < 3 {
-        return Err(DPlusError::AuthChunkTruncated {
-            offset: cursor,
-            need: 3,
-            have: remaining,
+/// Splits off the first chunk, which begins at `offset` in the answer.
+fn split_chunk(rest: &[u8], offset: usize) -> Result<(&[u8], &[u8]), AuthResponseError> {
+    let truncated = |need| AuthResponseError::Truncated {
+        offset,
+        need,
+        have: rest.len(),
+    };
+    let [low, flags, kind, ..] = *rest else {
+        return Err(truncated(3));
+    };
+    if flags & 0xC0 != 0xC0 {
+        return Err(AuthResponseError::InvalidFlags {
+            offset,
+            byte: flags,
         });
     }
-
-    let b0 = *data.get(cursor).unwrap_or(&0);
-    let b1 = *data.get(cursor + 1).unwrap_or(&0);
-    let b2 = *data.get(cursor + 2).unwrap_or(&0);
-
-    let chunk_len = (usize::from(b1 & 0x0F) * 256) + usize::from(b0);
-
-    if (b1 & 0xC0) != 0xC0 {
-        return Err(DPlusError::AuthChunkFlagsInvalid {
-            offset: cursor,
-            byte: b1,
+    if kind != 1 {
+        return Err(AuthResponseError::InvalidType { offset, byte: kind });
+    }
+    let length = usize::from(u16::from_le_bytes([low, flags & 0x0F]));
+    if length < CHUNK_HEADER_LEN {
+        return Err(AuthResponseError::Undersized {
+            offset,
+            claimed: length,
         });
     }
-    if b2 != 0x01 {
-        return Err(DPlusError::AuthChunkTypeInvalid {
-            offset: cursor,
-            byte: b2,
-        });
-    }
-    if chunk_len < CHUNK_HEADER_SIZE {
-        return Err(DPlusError::AuthChunkUndersized {
-            offset: cursor,
-            claimed: chunk_len,
-        });
-    }
-    if cursor + chunk_len > data.len() {
-        return Err(DPlusError::AuthChunkTruncated {
-            offset: cursor,
-            need: chunk_len,
-            have: data.len() - cursor,
-        });
-    }
-    Ok(chunk_len)
+    rest.split_at_checked(length)
+        .ok_or_else(|| truncated(length))
 }
 
-/// Walk records in a single chunk (skipping the 8-byte header), filtering
-/// and appending to `hosts`. Malformed records emit a diagnostic and are
-/// skipped. Trailing non-record bytes also emit a diagnostic.
-fn parse_chunk_records(
+/// Adds the records of the chunk at `offset` to `hosts`.
+fn read_records(
     chunk: &[u8],
-    chunk_offset: usize,
-    hosts: &mut Vec<DPlusHost>,
-    sink: &mut dyn DiagnosticSink,
+    offset: usize,
+    hosts: &mut HostDirectory,
+    diagnostics: &mut dyn DiagnosticSink,
 ) {
-    let mut i = CHUNK_HEADER_SIZE;
-    while i + RECORD_SIZE <= chunk.len() {
-        let record_offset = chunk_offset + i;
-        let record = chunk.get(i..i + RECORD_SIZE).unwrap_or(&[]);
-        i += RECORD_SIZE;
-
-        if let Some(host) = parse_record(record, record_offset, sink) {
-            hosts.push(host);
+    let (_, records) = chunk.split_at(CHUNK_HEADER_LEN);
+    let (records, trailing) = records.as_chunks::<RECORD_LEN>();
+    for (index, record) in records.iter().enumerate() {
+        match parse_record(record) {
+            Ok(host) => hosts.insert(host),
+            Err(reason) => diagnostics.record(Diagnostic::AuthHostSkipped {
+                offset: offset + CHUNK_HEADER_LEN + index * RECORD_LEN,
+                reason,
+            }),
         }
     }
-
-    // Trailing bytes inside this chunk that didn't form a complete record.
-    let leftover = chunk.len() - i;
-    if leftover > 0 {
-        sink.record(Diagnostic::AuthChunkTrailingBytes {
-            offset: chunk_offset + i,
-            bytes: leftover,
+    if !trailing.is_empty() {
+        diagnostics.record(Diagnostic::AuthChunkTrailingBytes {
+            offset: offset + chunk.len() - trailing.len(),
+            bytes: trailing.len(),
         });
     }
 }
 
-/// Parse a single 26-byte record into a [`DPlusHost`] or skip it via a
-/// diagnostic.
-fn parse_record(
-    record: &[u8],
-    record_offset: usize,
-    sink: &mut dyn DiagnosticSink,
-) -> Option<DPlusHost> {
-    let ip_bytes = record.get(..IP_FIELD_SIZE).unwrap_or(&[]);
-    let callsign_bytes = record
-        .get(IP_FIELD_SIZE..IP_FIELD_SIZE + CALLSIGN_FIELD_SIZE)
-        .unwrap_or(&[]);
-    let active_byte = record.get(25).copied().unwrap_or(0);
-    let active = (active_byte & 0x80) == 0x80;
+/// Reads one record: address, callsign, module and flags.
+fn parse_record(record: &[u8; RECORD_LEN]) -> Result<HostEntry, AuthHostSkipReason> {
+    let (address, rest) = record.split_at(ADDRESS_LEN);
+    let (callsign, _) = rest.split_at(CALLSIGN_LEN);
+    let [.., flags] = *record;
+    let address = text(address);
+    let callsign = text(callsign);
 
-    let ip_str = std::str::from_utf8(ip_bytes)
-        .unwrap_or("")
-        .trim_matches(['\0', ' ']);
-    let callsign_str = std::str::from_utf8(callsign_bytes)
-        .unwrap_or("")
-        .trim_matches(['\0', ' ']);
+    if flags & 0x80 == 0 {
+        return Err(AuthHostSkipReason::Inactive);
+    }
+    if address.is_empty() {
+        return Err(AuthHostSkipReason::EmptyIp);
+    }
+    if callsign.is_empty() {
+        return Err(AuthHostSkipReason::EmptyCallsign);
+    }
+    if callsign.starts_with("XRF") {
+        return Err(AuthHostSkipReason::XrfPrefix);
+    }
+    let address: IpAddr = address
+        .parse()
+        .map_err(|_error| AuthHostSkipReason::MalformedIp)?;
+    let name = HostName::new(callsign).map_err(|_error| AuthHostSkipReason::MalformedCallsign)?;
+    let protocol = ProtocolKind::DPlus;
+    Ok(HostEntry {
+        name,
+        protocol,
+        endpoint: HostEndpoint {
+            address: address.into(),
+            port: protocol.default_port(),
+        },
+        source: HostSource::DPlusAuth,
+    })
+}
 
-    if !active {
-        sink.record(Diagnostic::AuthHostSkipped {
-            offset: record_offset,
-            reason: AuthHostSkipReason::Inactive,
-        });
-        return None;
-    }
-    if ip_str.is_empty() {
-        sink.record(Diagnostic::AuthHostSkipped {
-            offset: record_offset,
-            reason: AuthHostSkipReason::EmptyIp,
-        });
-        return None;
-    }
-    if callsign_str.is_empty() {
-        sink.record(Diagnostic::AuthHostSkipped {
-            offset: record_offset,
-            reason: AuthHostSkipReason::EmptyCallsign,
-        });
-        return None;
-    }
-    if callsign_str.starts_with("XRF") {
-        sink.record(Diagnostic::AuthHostSkipped {
-            offset: record_offset,
-            reason: AuthHostSkipReason::XrfPrefix,
-        });
-        return None;
-    }
-
-    let Ok(address) = ip_str.parse::<IpAddr>() else {
-        sink.record(Diagnostic::AuthHostSkipped {
-            offset: record_offset,
-            reason: AuthHostSkipReason::MalformedIp,
-        });
-        return None;
-    };
-
-    let Ok(callsign) = HostName::new(callsign_str) else {
-        sink.record(Diagnostic::AuthHostSkipped {
-            offset: record_offset,
-            reason: AuthHostSkipReason::MalformedCallsign,
-        });
-        return None;
-    };
-    Some(DPlusHost { callsign, address })
+/// Text of a field without the zeros and spaces around it. Empty if it is no
+/// text.
+fn text(field: &[u8]) -> &str {
+    str::from_utf8(field)
+        .unwrap_or_default()
+        .trim_matches(['\0', ' '])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::validator::VecSink;
-
-    /// Build one chunk wrapping the given host records.
-    fn build_chunk(records: &[[u8; 26]]) -> Vec<u8> {
-        let body_len = 8 + records.len() * 26;
-        assert!(body_len <= 0x0FFF);
-        let mut chunk = Vec::with_capacity(body_len);
-        #[expect(clippy::cast_possible_truncation, reason = "mask guarantees 0..=255")]
-        let lo = (body_len & 0xFF) as u8;
-        #[expect(clippy::cast_possible_truncation, reason = "mask guarantees 0..=15")]
-        let hi = ((body_len >> 8) & 0x0F) as u8;
-        chunk.push(lo);
-        chunk.push(0xC0 | hi);
-        chunk.push(0x01);
-        chunk.extend_from_slice(&[0u8; 5]);
-        for r in records {
-            chunk.extend_from_slice(r);
-        }
-        assert_eq!(chunk.len(), body_len);
-        chunk
-    }
-
-    /// Build one 26-byte host record: space-padded ASCII IP, space-padded
-    /// callsign, module byte 0, active flag set.
-    fn build_record(ip: &str, call: &str) -> Result<[u8; 26], Box<dyn std::error::Error>> {
-        let mut rec = [b' '; 26];
-        let ip_bytes = ip.as_bytes();
-        assert!(ip_bytes.len() <= 16);
-        rec.get_mut(..ip_bytes.len())
-            .ok_or("ip_bytes within rec")?
-            .copy_from_slice(ip_bytes);
-        let cs_bytes = call.as_bytes();
-        assert!(cs_bytes.len() <= 8);
-        rec.get_mut(16..16 + cs_bytes.len())
-            .ok_or("cs_bytes within rec")?
-            .copy_from_slice(cs_bytes);
-        rec[24] = 0;
-        rec[25] = 0x80; // active
-        Ok(rec)
-    }
+    use crate::diagnostic::NullSink;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    fn chunk(records: &[[u8; RECORD_LEN]]) -> Result<Vec<u8>, std::num::TryFromIntError> {
+        let length = CHUNK_HEADER_LEN + records.len() * RECORD_LEN;
+        let [low, high] = u16::try_from(length)?.to_le_bytes();
+        let mut chunk = vec![low, 0xC0 | high, 1, 0, 0, 0, 0, 0];
+        chunk.extend(records.as_flattened());
+        Ok(chunk)
+    }
+
+    /// Record with spaces behind the address and the callsign.
+    fn record(address: &str, callsign: &str) -> [u8; RECORD_LEN] {
+        let text = format!("{address:16}{callsign:8}");
+        crate::bytes::joined(&[text.as_bytes(), &[0, 0x80]])
+    }
+
+    fn entries(hosts: &HostDirectory) -> Vec<String> {
+        hosts
+            .iter()
+            .map(|host| {
+                format!(
+                    "{} {} {} {}",
+                    host.name, host.protocol, host.endpoint, host.source
+                )
+            })
+            .collect()
+    }
+
     #[test]
-    fn empty_input_returns_empty_list() -> TestResult {
-        let mut sink = VecSink::default();
-        let list = parse_auth_response(&[], &mut sink)?;
-        assert_eq!(list.len(), 0);
+    fn records_become_entries_of_the_login_server() -> TestResult {
+        let answer = [
+            chunk(&[
+                record("192.0.2.30", "REF030"),
+                record("192.0.2.1", "REF001"),
+            ])?,
+            chunk(&[
+                record("192.0.2.31", "REF030"),
+                record("192.0.2.45", "XLX307"),
+            ])?,
+        ]
+        .concat();
+        let mut diagnostics = Vec::new();
+        let hosts = parse_auth_response(&answer, &mut diagnostics)?;
+        assert_eq!(
+            entries(&hosts),
+            [
+                "REF001 DPlus 192.0.2.1:20001 DPlus login server",
+                "REF030 DPlus 192.0.2.31:20001 DPlus login server",
+                "XLX307 DPlus 192.0.2.45:20001 DPlus login server",
+            ],
+            "the later of two records for a reflector counts"
+        );
+        assert_eq!(diagnostics, [], "nothing was skipped");
         Ok(())
     }
 
     #[test]
-    fn single_record_parses() -> TestResult {
-        let rec = build_record("192.168.1.1", "REF030")?;
-        let data = build_chunk(&[rec]);
-        let mut sink = VecSink::default();
-        let list = parse_auth_response(&data, &mut sink)?;
-        assert_eq!(list.len(), 1);
+    fn a_chunk_can_be_longer_than_255_bytes() -> TestResult {
+        let records: Vec<[u8; RECORD_LEN]> = (1..=100)
+            .map(|number| record("192.0.2.1", &format!("REF{number:03}")))
+            .collect();
+        let hosts = parse_auth_response(&chunk(&records)?, &mut NullSink)?;
+        assert_eq!(hosts.len(), 100, "all records of the chunk");
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_answer_lists_nothing() -> TestResult {
+        let hosts = parse_auth_response(&[], &mut NullSink)?;
+        assert!(hosts.is_empty(), "no chunk, no reflector: {hosts:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn fields_may_be_filled_up_with_zeros() -> TestResult {
+        let text = record("192.0.2.30", "REF030").map(|byte| if byte == b' ' { 0 } else { byte });
+        let hosts = parse_auth_response(&chunk(&[text])?, &mut NullSink)?;
         assert_eq!(
-            list.hosts()
-                .first()
-                .ok_or("expected at least one host")?
-                .callsign
-                .as_str(),
-            "REF030"
+            entries(&hosts),
+            ["REF030 DPlus 192.0.2.30:20001 DPlus login server"],
+            "zeros do not belong to the text"
         );
         Ok(())
     }
 
     #[test]
-    fn inactive_record_is_skipped_with_diagnostic() -> TestResult {
-        let mut inactive = build_record("192.168.1.1", "REF030")?;
-        inactive[25] = 0x00; // clear active bit
-        let data = build_chunk(&[inactive]);
-        let mut sink = VecSink::default();
-        let list = parse_auth_response(&data, &mut sink)?;
-        assert_eq!(list.len(), 0);
-        assert_eq!(sink.len(), 1);
+    fn a_record_that_is_no_reflector_is_skipped_with_its_reason() -> TestResult {
+        let mut inactive = record("192.0.2.30", "REF030");
+        inactive[25] = 0x7F;
+        for (record_two, reason) in [
+            (inactive, AuthHostSkipReason::Inactive),
+            (record("", "REF030"), AuthHostSkipReason::EmptyIp),
+            (record("192.0.2.30", ""), AuthHostSkipReason::EmptyCallsign),
+            (
+                record("192.0.2.30", "XRF030"),
+                AuthHostSkipReason::XrfPrefix,
+            ),
+            (
+                record("host.example", "REF030"),
+                AuthHostSkipReason::MalformedIp,
+            ),
+            (
+                record("192.0.2.30", "REF 030"),
+                AuthHostSkipReason::MalformedCallsign,
+            ),
+        ] {
+            let answer = chunk(&[record("192.0.2.1", "REF001"), record_two])?;
+            let mut diagnostics = Vec::new();
+            let hosts = parse_auth_response(&answer, &mut diagnostics)?;
+            assert_eq!(hosts.len(), 1, "the other record stays, {reason:?}");
+            assert_eq!(
+                diagnostics,
+                [Diagnostic::AuthHostSkipped { offset: 34, reason }],
+                "diagnostic for {reason:?}"
+            );
+        }
         Ok(())
     }
 
     #[test]
-    fn xrf_prefix_is_skipped() -> TestResult {
-        let rec = build_record("192.168.1.1", "XRF030")?;
-        let data = build_chunk(&[rec]);
-        let mut sink = VecSink::default();
-        let list = parse_auth_response(&data, &mut sink)?;
-        assert_eq!(list.len(), 0);
-        assert_eq!(sink.len(), 1);
+    fn bytes_behind_the_last_record_are_reported() -> TestResult {
+        let first = chunk(&[])?;
+        let mut second = chunk(&[record("192.0.2.1", "REF001")])?;
+        second.extend([7, 7, 7]);
+        if let Some(length) = second.first_mut() {
+            *length += 3;
+        }
+        let mut diagnostics = Vec::new();
+        let hosts = parse_auth_response(&[first, second].concat(), &mut diagnostics)?;
+        assert_eq!(hosts.len(), 1, "the record in front of them counts");
+        assert_eq!(
+            diagnostics,
+            [Diagnostic::AuthChunkTrailingBytes {
+                offset: 42,
+                bytes: 3,
+            }],
+            "place and number of the bytes"
+        );
         Ok(())
     }
 
     #[test]
-    fn malformed_ip_is_skipped_with_diagnostic() -> TestResult {
-        let rec = build_record("notanipaddr", "REF030")?;
-        let data = build_chunk(&[rec]);
-        let mut sink = VecSink::default();
-        let list = parse_auth_response(&data, &mut sink)?;
-        assert_eq!(list.len(), 0);
-        assert_eq!(sink.len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_flags_returns_error() -> TestResult {
-        let mut data = build_chunk(&[build_record("10.0.0.1", "REF001")?]);
-        *data.get_mut(1).ok_or("index 1 within data")? = 0x80; // corrupt flags (must have top two bits set)
-        let mut sink = VecSink::default();
-        let Err(err) = parse_auth_response(&data, &mut sink) else {
-            return Err("expected error for invalid flags".into());
+    fn a_chunk_with_a_wrong_header_refuses_the_answer() -> TestResult {
+        let good = chunk(&[record("192.0.2.1", "REF001")])?;
+        let changed = |place: usize, byte: u8| {
+            let mut second = good.clone();
+            if let Some(target) = second.get_mut(place) {
+                *target = byte;
+            }
+            [good.as_slice(), &second].concat()
         };
-        assert!(matches!(err, DPlusError::AuthChunkFlagsInvalid { .. }));
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_type_byte_returns_error() -> TestResult {
-        let mut data = build_chunk(&[build_record("10.0.0.1", "REF001")?]);
-        *data.get_mut(2).ok_or("index 2 within data")? = 0x02;
-        let mut sink = VecSink::default();
-        let Err(err) = parse_auth_response(&data, &mut sink) else {
-            return Err("expected error for invalid type".into());
-        };
-        assert!(matches!(err, DPlusError::AuthChunkTypeInvalid { .. }));
-        Ok(())
-    }
-
-    #[test]
-    fn truncated_chunk_returns_error() -> TestResult {
-        let full = build_chunk(&[build_record("10.0.0.1", "REF001")?]);
-        let truncated = full
-            .get(..full.len() - 1)
-            .ok_or("truncated slice within full")?;
-        let mut sink = VecSink::default();
-        let Err(err) = parse_auth_response(truncated, &mut sink) else {
-            return Err("expected error for truncated chunk".into());
-        };
-        assert!(matches!(err, DPlusError::AuthChunkTruncated { .. }));
-        Ok(())
-    }
-
-    #[test]
-    fn case_insensitive_lookup() -> TestResult {
-        let rec = build_record("10.0.0.1", "REF030")?;
-        let data = build_chunk(&[rec]);
-        let mut sink = VecSink::default();
-        let list = parse_auth_response(&data, &mut sink)?;
-        assert!(list.find("ref030").is_some());
-        assert!(list.find("Ref030").is_some());
-        assert!(list.find("XYZ999").is_none());
+        let cut = |length: usize| changed(9, b'9').into_iter().take(length).collect();
+        for (answer, error, text) in [
+            (
+                changed(1, 0x80),
+                AuthResponseError::InvalidFlags {
+                    offset: 34,
+                    byte: 0x80,
+                },
+                "login answer has the flags 0x80 in the chunk at byte 34",
+            ),
+            (
+                changed(2, 2),
+                AuthResponseError::InvalidType {
+                    offset: 34,
+                    byte: 2,
+                },
+                "login answer has the type 0x02 in the chunk at byte 34",
+            ),
+            (
+                changed(0, 7),
+                AuthResponseError::Undersized {
+                    offset: 34,
+                    claimed: 7,
+                },
+                "login answer has a chunk of 7 bytes at byte 34",
+            ),
+            (
+                cut(67),
+                AuthResponseError::Truncated {
+                    offset: 34,
+                    need: 34,
+                    have: 33,
+                },
+                "login answer ends in the chunk at byte 34: 33 of 34 bytes",
+            ),
+            (
+                cut(36),
+                AuthResponseError::Truncated {
+                    offset: 34,
+                    need: 3,
+                    have: 2,
+                },
+                "login answer ends in the chunk at byte 34: 2 of 3 bytes",
+            ),
+        ] {
+            assert_eq!(error.to_string(), text, "text for {error:?}");
+            assert_eq!(
+                parse_auth_response(&answer, &mut NullSink).err(),
+                Some(error),
+                "{text}"
+            );
+        }
         Ok(())
     }
 }

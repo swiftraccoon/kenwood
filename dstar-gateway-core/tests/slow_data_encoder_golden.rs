@@ -1,125 +1,131 @@
-//! Golden-byte regression tests for `SlowDataTextMessage::encode`.
+//! Exact fragments of encoded slow data.
 //!
-//! These vectors pin the exact scrambled output of the encoder against
-//! hand-computed byte sequences derived from the D-STAR slow-data
-//! text-block algorithm (ircDDBGateway reference). Any byte-level drift
-//! in the encoder will fail these tests loudly.
-//!
-//! Method for hand-computing a vector for input `"<text>"`:
-//!   1. Validate at most 20 bytes of printable ASCII and pad to exactly
-//!      20 bytes with ASCII spaces.
-//!   2. For each block index i ∈ 0..=3:
-//!      a. Let `chunk = padded[i*5..i*5+5]` (5 bytes).
-//!      b. Let `block = [0x40 | i, chunk[0], chunk[1], chunk[2], chunk[3], chunk[4]]`.
-//!      c. half1 = block[0..3] XOR [0x70, 0x4F, 0x93].
-//!      d. half2 = block[3..6] XOR [0x70, 0x4F, 0x93].
+//! The expected bytes were computed by hand from the block layout of
+//! `ircDDBGateway/Common/SlowDataEncoder.cpp`: a type byte, five bytes of
+//! payload, and each half combined with `70 4F 93`.
 
-// Integration tests are separate compilation units, so each one must
-// silence `unused_crate_dependencies` for workspace crates it doesn't
-// directly reference beyond `src/lib.rs`.
+use checked_newtype as _;
 use proptest as _;
-use static_assertions as _;
 use thiserror as _;
 use tracing as _;
 use trybuild as _;
 
-use dstar_gateway_core::slowdata::{SlowDataTextMessage, SlowDataTextMessageError};
+use dstar_gateway_core::{GpsLine, SlowDataBlock, SlowDataTextMessage, TextFieldError};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-#[test]
-fn golden_hi_padded() -> TestResult {
-    // "Hi" padded to "Hi                  ":
-    //   Block 0: [0x40, 'H', 'i', ' ', ' ', ' '] = [0x40, 0x48, 0x69, 0x20, 0x20, 0x20]
-    //     half1 = [0x40^0x70, 0x48^0x4F, 0x69^0x93] = [0x30, 0x07, 0xFA]
-    //     half2 = [0x20^0x70, 0x20^0x4F, 0x20^0x93] = [0x50, 0x6F, 0xB3]
-    //   Block 1: [0x41, ' ', ' ', ' ', ' ', ' '] = [0x41, 0x20, 0x20, 0x20, 0x20, 0x20]
-    //     half1 = [0x41^0x70, 0x20^0x4F, 0x20^0x93] = [0x31, 0x6F, 0xB3]
-    //     half2 = [0x50, 0x6F, 0xB3]
-    //   Block 2: type=0x42, rest spaces
-    //     half1 = [0x32, 0x6F, 0xB3]
-    //     half2 = [0x50, 0x6F, 0xB3]
-    //   Block 3: type=0x43, rest spaces
-    //     half1 = [0x33, 0x6F, 0xB3]
-    //     half2 = [0x50, 0x6F, 0xB3]
-    let out = SlowDataTextMessage::try_from_text("Hi")?.encode();
-    assert_eq!(out.len(), 8);
-    assert_eq!(*out.first().ok_or("index 0 in range")?, [0x30, 0x07, 0xFA]);
-    assert_eq!(*out.get(1).ok_or("index 1 in range")?, [0x50, 0x6F, 0xB3]);
-    assert_eq!(*out.get(2).ok_or("index 2 in range")?, [0x31, 0x6F, 0xB3]);
-    assert_eq!(*out.get(3).ok_or("index 3 in range")?, [0x50, 0x6F, 0xB3]);
-    assert_eq!(*out.get(4).ok_or("index 4 in range")?, [0x32, 0x6F, 0xB3]);
-    assert_eq!(*out.get(5).ok_or("index 5 in range")?, [0x50, 0x6F, 0xB3]);
-    assert_eq!(*out.get(6).ok_or("index 6 in range")?, [0x33, 0x6F, 0xB3]);
-    assert_eq!(*out.get(7).ok_or("index 7 in range")?, [0x50, 0x6F, 0xB3]);
-    Ok(())
+/// The second half of a text block that ends in three spaces.
+const SPACES: [u8; 3] = [0x50, 0x6F, 0xB3];
+
+fn text(text: &str) -> Result<[[[u8; 3]; 2]; 4], TextFieldError> {
+    Ok(text
+        .parse::<SlowDataTextMessage>()?
+        .blocks()
+        .map(SlowDataBlock::fragments))
+}
+
+fn line(text: &str) -> Result<Vec<[[u8; 3]; 2]>, Box<dyn std::error::Error>> {
+    Ok(text
+        .parse::<GpsLine>()?
+        .blocks()
+        .into_iter()
+        .map(SlowDataBlock::fragments)
+        .collect())
 }
 
 #[test]
-fn golden_empty_is_an_explicit_all_space_message() -> TestResult {
-    let out = SlowDataTextMessage::try_from_text("")?.encode();
-    assert_eq!(out[0], [0x30, 0x6F, 0xB3]);
-    assert_eq!(out[1], [0x50, 0x6F, 0xB3]);
-    assert_eq!(out[6], [0x33, 0x6F, 0xB3]);
-    assert_eq!(out[7], [0x50, 0x6F, 0xB3]);
-    Ok(())
-}
-
-#[test]
-fn golden_exactly_20_chars_preserves_all_chars() -> TestResult {
-    // All-'A' 20-char message. Each block: [0x40|i, 'A','A','A','A','A']
-    //   block[0] = 0x40|i
-    //   half1 = [(0x40|i)^0x70, 'A'^0x4F, 'A'^0x93] = [0x30|i, 0x0E, 0xD2]
-    //   half2 = ['A'^0x70, 'A'^0x4F, 'A'^0x93]      = [0x31, 0x0E, 0xD2]
-    //   (0x41 = 'A')
-    let out = SlowDataTextMessage::try_from_text("AAAAAAAAAAAAAAAAAAAA")?.encode();
-    assert_eq!(out.len(), 8);
-    assert_eq!(*out.first().ok_or("index 0 in range")?, [0x30, 0x0E, 0xD2]);
-    assert_eq!(*out.get(1).ok_or("index 1 in range")?, [0x31, 0x0E, 0xD2]);
-    assert_eq!(*out.get(2).ok_or("index 2 in range")?, [0x31, 0x0E, 0xD2]);
-    assert_eq!(*out.get(3).ok_or("index 3 in range")?, [0x31, 0x0E, 0xD2]);
-    assert_eq!(*out.get(4).ok_or("index 4 in range")?, [0x32, 0x0E, 0xD2]);
-    assert_eq!(*out.get(5).ok_or("index 5 in range")?, [0x31, 0x0E, 0xD2]);
-    assert_eq!(*out.get(6).ok_or("index 6 in range")?, [0x33, 0x0E, 0xD2]);
-    assert_eq!(*out.get(7).ok_or("index 7 in range")?, [0x31, 0x0E, 0xD2]);
-    Ok(())
-}
-
-#[test]
-fn long_input_is_rejected_without_truncation() {
+fn a_short_text_is_filled_with_spaces() -> TestResult {
     assert_eq!(
-        SlowDataTextMessage::try_from_text("1234567890ABCDEFGHIJKLMN"),
-        Err(SlowDataTextMessageError::TooLong {
-            length: 24,
-            maximum: 20,
-        })
+        text("Hi")?,
+        [
+            [[0x30, 0x07, 0xFA], SPACES], // 40 'H' 'i'
+            [[0x31, 0x6F, 0xB3], SPACES], // 41 ' ' ' '
+            [[0x32, 0x6F, 0xB3], SPACES], // 42 ' ' ' '
+            [[0x33, 0x6F, 0xB3], SPACES], // 43 ' ' ' '
+        ],
+        "four blocks of \"Hi\""
+    );
+    Ok(())
+}
+
+#[test]
+fn an_empty_text_is_a_message_of_spaces() -> TestResult {
+    assert_eq!(
+        text("")?,
+        [
+            [[0x30, 0x6F, 0xB3], SPACES],
+            [[0x31, 0x6F, 0xB3], SPACES],
+            [[0x32, 0x6F, 0xB3], SPACES],
+            [[0x33, 0x6F, 0xB3], SPACES],
+        ],
+        "four blocks of an empty text"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_text_of_20_bytes_fills_the_message() -> TestResult {
+    const LETTERS: [u8; 3] = [0x31, 0x0E, 0xD2]; // 'A' 'A' 'A'
+    assert_eq!(
+        text("AAAAAAAAAAAAAAAAAAAA")?,
+        [
+            [[0x30, 0x0E, 0xD2], LETTERS], // 40 'A' 'A'
+            [[0x31, 0x0E, 0xD2], LETTERS],
+            [[0x32, 0x0E, 0xD2], LETTERS],
+            [[0x33, 0x0E, 0xD2], LETTERS],
+        ],
+        "four blocks of 20 letters"
+    );
+    Ok(())
+}
+
+#[test]
+fn each_part_carries_its_five_bytes() -> TestResult {
+    assert_eq!(
+        text("HELLO WORLD")?,
+        [
+            [[0x30, 0x07, 0xD6], [0x3C, 0x03, 0xDC]], // 40 'H' 'E', 'L' 'L' 'O'
+            [[0x31, 0x6F, 0xC4], [0x3F, 0x1D, 0xDF]], // 41 ' ' 'W', 'O' 'R' 'L'
+            [[0x32, 0x0B, 0xB3], SPACES],             // 42 'D' ' '
+            [[0x33, 0x6F, 0xB3], SPACES],             // 43 ' ' ' '
+        ],
+        "four blocks of \"HELLO WORLD\""
+    );
+    Ok(())
+}
+
+#[test]
+fn a_text_over_20_bytes_is_rejected() {
+    assert_eq!(
+        "1234567890ABCDEFGHIJKLMN".parse::<SlowDataTextMessage>(),
+        Err(TextFieldError::TooLong { got: 24, max: 20 }),
+        "24 bytes"
     );
 }
 
 #[test]
-fn golden_alphanumeric_roundtrip_exact() -> TestResult {
-    // "HELLO WORLD" padded to "HELLO WORLD         "
-    // Block 0: [0x40, 'H','E','L','L','O'] = [0x40, 0x48, 0x45, 0x4C, 0x4C, 0x4F]
-    //   half1 = [0x40^0x70, 0x48^0x4F, 0x45^0x93] = [0x30, 0x07, 0xD6]
-    //   half2 = [0x4C^0x70, 0x4C^0x4F, 0x4F^0x93] = [0x3C, 0x03, 0xDC]
-    // Block 1: [0x41, ' ','W','O','R','L']
-    //   half1 = [0x41^0x70, 0x20^0x4F, 0x57^0x93] = [0x31, 0x6F, 0xC4]
-    //   half2 = [0x4F^0x70, 0x52^0x4F, 0x4C^0x93] = [0x3F, 0x1D, 0xDF]
-    // Block 2: [0x42, 'D',' ',' ',' ',' ']
-    //   half1 = [0x42^0x70, 0x44^0x4F, 0x20^0x93] = [0x32, 0x0B, 0xB3]
-    //   half2 = [0x20^0x70, 0x20^0x4F, 0x20^0x93] = [0x50, 0x6F, 0xB3]
-    // Block 3: [0x43, ' ',' ',' ',' ',' ']
-    //   half1 = [0x33, 0x6F, 0xB3]
-    //   half2 = [0x50, 0x6F, 0xB3]
-    let out = SlowDataTextMessage::try_from_text("HELLO WORLD")?.encode();
-    assert_eq!(out.len(), 8);
-    assert_eq!(*out.first().ok_or("index 0 in range")?, [0x30, 0x07, 0xD6]);
-    assert_eq!(*out.get(1).ok_or("index 1 in range")?, [0x3C, 0x03, 0xDC]);
-    assert_eq!(*out.get(2).ok_or("index 2 in range")?, [0x31, 0x6F, 0xC4]);
-    assert_eq!(*out.get(3).ok_or("index 3 in range")?, [0x3F, 0x1D, 0xDF]);
-    assert_eq!(*out.get(4).ok_or("index 4 in range")?, [0x32, 0x0B, 0xB3]);
-    assert_eq!(*out.get(5).ok_or("index 5 in range")?, [0x50, 0x6F, 0xB3]);
-    assert_eq!(*out.get(6).ok_or("index 6 in range")?, [0x33, 0x6F, 0xB3]);
-    assert_eq!(*out.get(7).ok_or("index 7 in range")?, [0x50, 0x6F, 0xB3]);
+fn an_nmea_line_ends_with_two_bytes() -> TestResult {
+    assert_eq!(
+        line("$GPGGA,1")?,
+        [
+            [[0x45, 0x6B, 0xD4], [0x20, 0x08, 0xD4]], // 35 '$' 'G', 'P' 'G' 'G'
+            [[0x45, 0x0E, 0xBF], [0x41, 0x42, 0x99]], // 35 'A' ',', '1' CR LF
+        ],
+        "two full blocks"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_dprs_line_ends_with_one_byte_and_zeros_fill_its_last_block() -> TestResult {
+    assert_eq!(
+        line("$$CRC8FF2,W")?,
+        [
+            [[0x45, 0x6B, 0xB7], [0x33, 0x1D, 0xD0]], // 35 '$' '$', 'C' 'R' 'C'
+            [[0x45, 0x77, 0xD5], [0x36, 0x7D, 0xBF]], // 35 '8' 'F', 'F' '2' ','
+            [[0x42, 0x18, 0x9E], [0x70, 0x4F, 0x93]], // 32 'W' CR, 00 00 00
+        ],
+        "two full blocks and one of two bytes"
+    );
     Ok(())
 }

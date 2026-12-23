@@ -1,17 +1,10 @@
-//! Sans-io D-STAR echo test unit.
+//! Records a transmission and gives it back, so that a station can hear itself.
 //!
-//! An echo test records one incoming voice stream and replays it to the
-//! sender after a short pause, per the ircDDBGateway `EchoUnit`
-//! convention: a stream is an echo request when its UR field is
-//! `"       E"` (or when the host arms the unit for the next stream),
-//! and the playback header answers as the station itself with the
-//! `ECHO` suffix and `CQCQCQ` destination, preserving the original
-//! flags and repeater fields.
-//!
-//! The unit is sans-io like the rest of this crate: feed it stream
-//! events with an injected `now`, then poll [`EchoUnit::poll_playback`]
-//! until it hands over the recorded stream exactly once. Frame pacing
-//! and transmission belong to the caller.
+//! A station asks for it with seven spaces and an `E` as the destination of its
+//! header. [`EchoUnit`] takes the stream and returns it after a pause. The
+//! caller sends it, one frame every 20 ms. As in `ircDDBGateway`, the answer
+//! goes to `CQCQCQ` and comes from the station that answers, with the suffix
+//! `ECHO`; the flags and the repeaters are those of the recording.
 
 use std::time::{Duration, Instant};
 
@@ -19,27 +12,25 @@ use crate::header::DstarHeader;
 use crate::types::{Callsign, Suffix};
 use crate::voice::VoiceFrame;
 
-/// Default recording cap: 60 seconds at 50 frames per second.
+/// Frames that [`EchoUnit::new`] records at most: 60 seconds.
 pub const DEFAULT_MAX_FRAMES: usize = 60 * 50;
 
-/// Local playback policy: wait 500 ms after the recorded stream ends.
-///
-/// This is shorter than ircDDBGateway's two-second `REPLY_TIME`.
+/// Pause between the end of a recording and its playback in [`EchoUnit::new`]:
+/// 500 ms. `ircDDBGateway` waits two seconds (`REPLY_TIME`).
 pub const DEFAULT_REPLY_DELAY: Duration = Duration::from_millis(500);
 
-/// The UR field value that requests an echo test.
+/// The destination that asks for an echo.
 const ECHO_UR: [u8; 8] = *b"       E";
 
-/// The `MY` suffix used on echo playback.
+/// The suffix of the station that answers.
 const ECHO_SUFFIX: [u8; 4] = *b"ECHO";
 
-/// A recorded stream ready to transmit.
+/// A recorded stream to send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EchoPlayback {
-    /// Playback header: `MY` = the station, suffix `ECHO`,
-    /// UR `CQCQCQ`, original flags and repeater fields preserved.
+    /// Its header, as the [module](self) describes it.
     pub header: DstarHeader,
-    /// The recorded AMBE frames, in receive order.
+    /// Its frames in the order in which they came.
     pub frames: Vec<VoiceFrame>,
 }
 
@@ -57,9 +48,34 @@ enum State {
     },
 }
 
-/// Sans-io echo recorder and replay scheduler.
+/// Records one stream and returns it after a pause.
 ///
-/// See the [module documentation](self) for the protocol convention.
+/// ```
+/// use std::time::{Duration, Instant};
+///
+/// use dstar_gateway_core::echo::EchoUnit;
+/// use dstar_gateway_core::{DstarHeader, HeaderFlags, Suffix, VoiceFrame};
+///
+/// let header = DstarHeader {
+///     flags: HeaderFlags::NONE,
+///     rpt2: "N0CALL G".parse()?,
+///     rpt1: "N0CALL B".parse()?,
+///     ur_call: "       E".parse()?,
+///     my_call: "W1AW".parse()?,
+///     my_suffix: Suffix::EMPTY,
+/// };
+/// let mut echo = EchoUnit::new();
+/// assert!(echo.on_voice_start(&header));
+/// echo.on_voice_frame(VoiceFrame::silence());
+/// let end = Instant::now();
+/// assert_eq!(echo.on_voice_end(end), Some(1));
+///
+/// let later = end + Duration::from_millis(500);
+/// let answer = echo.poll_playback(later, "N0CALL".parse()?).ok_or("too early")?;
+/// assert_eq!(answer.header.my_suffix.to_string(), "ECHO");
+/// assert_eq!(answer.frames.len(), 1);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EchoUnit {
     state: State,
@@ -75,14 +91,14 @@ impl Default for EchoUnit {
 }
 
 impl EchoUnit {
-    /// Create a unit with [`DEFAULT_MAX_FRAMES`] and
-    /// [`DEFAULT_REPLY_DELAY`].
+    /// A unit with [`DEFAULT_MAX_FRAMES`] and [`DEFAULT_REPLY_DELAY`].
     #[must_use]
     pub const fn new() -> Self {
         Self::with_limits(DEFAULT_MAX_FRAMES, DEFAULT_REPLY_DELAY)
     }
 
-    /// Create a unit with explicit recording and delay limits.
+    /// A unit that records at most `max_frames` frames of 20 ms and waits
+    /// `reply_delay` before the playback.
     #[must_use]
     pub const fn with_limits(max_frames: usize, reply_delay: Duration) -> Self {
         Self {
@@ -93,39 +109,39 @@ impl EchoUnit {
         }
     }
 
-    /// Whether a stream header requests an echo test by UR convention.
+    /// Whether the station asks for an echo with this header.
     #[must_use]
     pub fn is_echo_request(header: &DstarHeader) -> bool {
         header.ur_call.as_bytes() == &ECHO_UR
     }
 
-    /// Arm the unit: the next stream records regardless of its UR field.
+    /// Records the next stream, whatever its destination is.
     pub const fn arm(&mut self) {
         self.armed = true;
     }
 
-    /// Whether the unit is currently armed for the next stream.
+    /// Whether [`Self::arm`] waits for the next stream.
     #[must_use]
     pub const fn is_armed(&self) -> bool {
         self.armed
     }
 
-    /// Whether the unit is idle: not recording and not holding a
-    /// recording for playback. Arming alone leaves the unit idle.
+    /// Whether there is no recording, neither one that runs nor one that waits
+    /// for its playback.
     #[must_use]
     pub const fn is_idle(&self) -> bool {
         matches!(self.state, State::Idle)
     }
 
-    /// Whether a stream is currently being recorded.
+    /// Whether a recording runs.
     #[must_use]
     pub const fn is_recording(&self) -> bool {
         matches!(self.state, State::Recording { .. })
     }
 
-    /// Begin recording if this stream is an echo request or the unit
-    /// is armed. Returns whether recording started; arming is consumed
-    /// either way once a stream starts.
+    /// Takes the header of a stream, and returns whether it is recorded: when
+    /// the station asks for an echo, or after [`Self::arm`]. A recording that
+    /// waits for its playback is lost then.
     pub fn on_voice_start(&mut self, header: &DstarHeader) -> bool {
         let wanted = self.armed || Self::is_echo_request(header);
         self.armed = false;
@@ -138,8 +154,8 @@ impl EchoUnit {
         wanted
     }
 
-    /// Record one voice frame; silently ignored when not recording or
-    /// once the recording cap is reached.
+    /// Takes a frame of the stream. It is dropped if no recording runs, or if the
+    /// recording is full.
     pub fn on_voice_frame(&mut self, frame: VoiceFrame) {
         if let State::Recording { frames, .. } = &mut self.state
             && frames.len() < self.max_frames
@@ -148,9 +164,8 @@ impl EchoUnit {
         }
     }
 
-    /// End the stream: a recording transitions to the waiting window.
-    /// Returns the number of recorded frames, or `None` when the unit
-    /// was not recording.
+    /// Takes the end of the stream, and returns the number of recorded frames,
+    /// or `None` if no recording ran. The pause begins at `now`.
     pub fn on_voice_end(&mut self, now: Instant) -> Option<usize> {
         let state = std::mem::replace(&mut self.state, State::Idle);
         if let State::Recording { header, frames } = state {
@@ -167,11 +182,8 @@ impl EchoUnit {
         }
     }
 
-    /// Hand over the recorded stream once the reply delay has elapsed.
-    ///
-    /// Returns `Some` exactly once per recording; `station` becomes the
-    /// playback header's `MY` field. The caller transmits the header,
-    /// paces the frames, and sends the EOT.
+    /// Returns the recording once, when the pause is over. `station` is the one
+    /// that answers.
     pub fn poll_playback(&mut self, now: Instant, station: Callsign) -> Option<EchoPlayback> {
         let ready = matches!(
             &self.state,
@@ -232,7 +244,7 @@ mod tests {
     #[test]
     fn playback_waits_for_the_reply_delay_and_fires_once() {
         let mut unit = EchoUnit::with_limits(10, Duration::from_millis(500));
-        let station = Callsign::from_wire_bytes(*b"KQ4NIT  ");
+        let station = Callsign::from_wire_bytes(*b"N0CALL  ");
         let t0 = Instant::now();
 
         assert!(unit.is_idle());

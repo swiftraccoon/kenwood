@@ -1,18 +1,20 @@
-//! Validated DNS hostnames and unscoped IP literals, without a port or URI scheme.
+//! The address of a host, without a port.
 
 use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
 
-/// A DNS hostname or an IPv4/IPv6 literal from a host-file address column.
+/// A DNS name or an IP address.
 ///
-/// DNS labels follow RFC 1035 section 2.3.1 with RFC 1123 section 2.1's
-/// leading-digit allowance: 1..=63 ASCII letters, digits or hyphens per label,
-/// with alphanumeric edges and an ASCII letter in the final label. The name has at most
-/// 253 bytes before an optional
-/// root dot. Single-label names and ASCII IDNA labels are supported. IP literals
-/// have no scope identifier; bracketed IPv6 is accepted and stored as an IP.
-/// Construction performs no DNS or other I/O. See [host loading](super::HostFile).
+/// ```
+/// use dstar_gateway_core::hosts::HostAddress;
+///
+/// let name: HostAddress = "reflector.example".parse()?;
+/// assert_eq!(name.dns_name(), Some("reflector.example"));
+/// let ip: HostAddress = "2001:db8::1".parse()?;
+/// assert!(ip.ip().is_some_and(|ip| ip.is_ipv6()));
+/// # Ok::<(), dstar_gateway_core::hosts::HostAddressError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HostAddress(Address);
 
@@ -23,13 +25,42 @@ enum Address {
 }
 
 impl HostAddress {
-    /// Validate an entire hostname or IP literal without trimming or repair.
-    ///
-    /// # Errors
-    ///
-    /// Returns a typed [`HostAddressError`] for an empty address, oversized
-    /// name/label, empty label, non-hostname byte, or label-edge hyphen.
-    pub fn new(value: &str) -> Result<Self, HostAddressError> {
+    /// The IP address, or `None` for a name.
+    #[must_use]
+    pub const fn ip(&self) -> Option<IpAddr> {
+        match self.0 {
+            Address::Ip(ip) => Some(ip),
+            Address::Dns(_) => None,
+        }
+    }
+
+    /// The name as it was given, with a dot at its end if it had one, or `None`
+    /// for an IP address.
+    #[must_use]
+    pub fn dns_name(&self) -> Option<&str> {
+        match &self.0 {
+            Address::Dns(name) => Some(name),
+            Address::Ip(_) => None,
+        }
+    }
+}
+
+/// Reads a DNS name or an IP address, which may stand in brackets. Nothing is
+/// resolved.
+///
+/// - A name has up to 253 characters and may end with a dot. The parts between
+///   the dots have 1 to 63 letters, digits and hyphens each. No part begins or
+///   ends with a hyphen, and the last one has a letter (RFC 1035 section 2.3.1,
+///   RFC 1123 section 2.1). One part alone is a name, too.
+/// - An IPv6 address has no scope such as `%2`.
+///
+/// # Errors
+///
+/// [`HostAddressError`], with the place in the name.
+impl FromStr for HostAddress {
+    type Err = HostAddressError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let literal = value
             .strip_prefix('[')
             .and_then(|value| value.strip_suffix(']'));
@@ -77,45 +108,11 @@ impl HostAddress {
         }
         Ok(Self(Address::Dns(value.to_owned())))
     }
-
-    /// IP address for a literal, or `None` for a DNS hostname.
-    #[must_use]
-    pub const fn ip(&self) -> Option<IpAddr> {
-        match self.0 {
-            Address::Ip(ip) => Some(ip),
-            Address::Dns(_) => None,
-        }
-    }
-
-    /// Borrow the original validated DNS hostname, including an optional root dot.
-    #[must_use]
-    pub fn dns_name(&self) -> Option<&str> {
-        match &self.0 {
-            Address::Dns(name) => Some(name),
-            Address::Ip(_) => None,
-        }
-    }
 }
 
 impl From<IpAddr> for HostAddress {
     fn from(value: IpAddr) -> Self {
         Self(Address::Ip(value))
-    }
-}
-
-impl FromStr for HostAddress {
-    type Err = HostAddressError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::new(value)
-    }
-}
-
-impl TryFrom<&str> for HostAddress {
-    type Error = HostAddressError;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::new(value)
     }
 }
 
@@ -128,50 +125,52 @@ impl fmt::Display for HostAddress {
     }
 }
 
-/// Hostname syntax rejected without resolving or opening an endpoint.
+/// Why a text is no [`HostAddress`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum HostAddressError {
-    /// No address or only the DNS root was supplied.
+    /// There is no text, or only a dot.
     #[error("host address is empty")]
     Empty,
-    /// The hostname before an optional root dot exceeds 253 bytes.
+    /// The name has more than 253 characters.
     #[error("hostname has {bytes} bytes; at most 253 are supported")]
     NameTooLong {
-        /// Observed byte length.
+        /// Bytes in the name, without a dot at its end.
         bytes: usize,
     },
-    /// Two dots or an initial dot produced an empty label.
+    /// A part between two dots, or in front of the first one, is empty.
     #[error("hostname label {index} is empty")]
     EmptyLabel {
-        /// Zero-based label index.
+        /// Number of the part, counted from 0.
         index: usize,
     },
-    /// A hostname label exceeds the DNS 63-byte limit.
+    /// A part between the dots has more than 63 characters.
     #[error("hostname label {index} has {bytes} bytes; at most 63 are supported")]
     LabelTooLong {
-        /// Zero-based label index.
+        /// Number of the part, counted from 0.
         index: usize,
-        /// Observed label byte length.
+        /// Bytes in the part.
         bytes: usize,
     },
-    /// A label contains a byte outside ASCII letters, digits and hyphen.
-    #[error("hostname label {index} byte {offset} is invalid: 0x{byte:02X}")]
+    /// A part has a character that is no ASCII letter, digit or hyphen.
+    #[error(
+        "byte {byte:#04X} at offset {offset} of hostname label {index} is no letter, digit or hyphen"
+    )]
     InvalidByte {
-        /// Zero-based label index.
+        /// Number of the part, counted from 0.
         index: usize,
-        /// Zero-based byte offset within that label.
+        /// Position of its first byte in the part, counted from 0.
         offset: usize,
-        /// Rejected original byte.
+        /// Its first byte.
         byte: u8,
     },
-    /// A label starts or ends with a hyphen.
+    /// A part begins or ends with a hyphen.
     #[error("hostname label {index} starts or ends with a hyphen")]
     HyphenAtEdge {
-        /// Zero-based label index.
+        /// Number of the part, counted from 0.
         index: usize,
     },
-    /// A non-IP hostname's final label contains no ASCII letter.
+    /// The last part of the name has no letter.
     #[error("a hostname's final label must contain an ASCII letter")]
     NonalphabeticTopLabel,
 }
@@ -183,11 +182,11 @@ mod tests {
     #[test]
     fn address_boundary_distinguishes_literals_names_and_endpoint_syntax()
     -> Result<(), Box<dyn std::error::Error>> {
-        let ipv6 = HostAddress::new("[2001:db8::1]")?;
+        let ipv6: HostAddress = "[2001:db8::1]".parse()?;
         assert_eq!(ipv6.ip(), Some("2001:db8::1".parse()?));
         assert_eq!(ipv6.to_string(), "2001:db8::1");
         assert_eq!(
-            HostAddress::new("9-radio.example.")?.dns_name(),
+            "9-radio.example.".parse::<HostAddress>()?.dns_name(),
             Some("9-radio.example.")
         );
         for invalid in [
@@ -207,24 +206,21 @@ mod tests {
             "host.1-2",
         ] {
             assert!(
-                HostAddress::new(invalid).is_err(),
+                invalid.parse::<HostAddress>().is_err(),
                 "unexpected accepted address {invalid:?}"
             );
         }
         let label = "a".repeat(63);
         let maximum = format!("{label}.{label}.{label}.{}", "b".repeat(61));
         assert_eq!(maximum.len(), 253);
+        assert!(maximum.parse::<HostAddress>().is_ok(), "the longest name");
         assert!(
-            HostAddress::new(&maximum).is_ok(),
-            "the maximum DNS name remains representable"
+            format!("{maximum}b").parse::<HostAddress>().is_err(),
+            "one character more"
         );
         assert!(
-            HostAddress::new(&format!("{maximum}b")).is_err(),
-            "DNS name length is checked before use"
-        );
-        assert!(
-            HostAddress::new(&"a".repeat(64)).is_err(),
-            "individual labels are bounded"
+            "a".repeat(64).parse::<HostAddress>().is_err(),
+            "a part of 64 characters"
         );
         Ok(())
     }

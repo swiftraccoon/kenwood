@@ -1,85 +1,73 @@
-//! Validation errors for type construction.
+//! The reasons why something is no value of a type.
 
-/// Validation errors for `dstar-gateway-core` strong types.
-///
-/// All `try_from_*` constructors on the typed primitives in
-/// [`crate::types`] return this error on rejection.
+/// Why a text or another value is no value of a type in [`crate::types`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum TypeError {
-    /// The supplied reflector identity lacks the DCS protocol prefix.
-    #[error("DCS reflector identity must begin with DCS")]
+    /// The text is not the name of a [`ProtocolKind`](super::ProtocolKind).
+    #[error("reflector protocol must be DPlus, DExtra or DCS")]
+    UnknownProtocol,
+    /// The name of a [`DcsReflector`](super::DcsReflector) has another
+    /// beginning.
+    #[error("the name of a DCS reflector must begin with DCS")]
     InvalidDcsReflector,
-    /// A routing prefix cannot fit its seven-byte printable field.
-    #[error("routing callsign must contain one through seven printable ASCII bytes")]
+    /// It does not fit into a [`RoutingCallsign`](super::RoutingCallsign).
+    #[error("a callsign must have one to seven characters, all of them printable ASCII")]
     InvalidRoutingCallsign,
-    /// A transmit index includes flags or lies outside the 21-frame domain.
-    #[error("D-STAR frame index {got} is outside 0..=20")]
-    InvalidFrameSequence {
-        /// The rejected raw value.
-        got: u8,
-    },
-    /// Supplied module character is not ASCII A-Z.
-    #[error("invalid module letter '{got}' (must be ASCII A-Z)")]
+    /// The character is not the letter of a [`Module`](super::Module).
+    #[error("{got:?} is no module: a module is a letter from A to Z")]
     InvalidModule {
-        /// The rejected character.
+        /// The character.
         got: char,
     },
-    /// Text for a module does not contain exactly one ASCII byte.
-    #[error("module text has {got} bytes; exactly one ASCII letter is required")]
+    /// The text is not the one letter of a [`Module`](super::Module).
+    #[error("a module is one letter from A to Z, not a text of {got} bytes")]
     InvalidModuleLength {
-        /// Supplied byte length.
+        /// Bytes in the text.
         got: usize,
     },
-
-    /// Supplied callsign is empty, too long, or contains non-ASCII.
+    /// The text is no [`Callsign`](super::Callsign).
     #[error("invalid callsign: {reason}")]
     InvalidCallsign {
-        /// Typed text-field rejection.
+        /// Why it is none.
         #[source]
         reason: TextFieldError,
     },
-
-    /// Supplied suffix is too long, or contains non-ASCII.
+    /// The text is no [`Suffix`](super::Suffix).
     #[error("invalid suffix: {reason}")]
     InvalidSuffix {
-        /// Typed text-field rejection.
+        /// Why it is none.
         #[source]
         reason: TextFieldError,
     },
-
-    /// Supplied reflector callsign does not match a known protocol prefix.
-    #[error("reflector callsign must begin with REF, XRF, XLX or DCS")]
+    /// The name of a [`ReflectorCallsign`](super::ReflectorCallsign) has another
+    /// beginning.
+    #[error("the name of a reflector must begin with REF, XRF, XLX or DCS")]
     InvalidReflectorCallsign,
-
-    /// Supplied band letter is not A, B, C, or D.
-    #[error("invalid band letter '{got}' (must be A, B, C, or D)")]
-    InvalidBandLetter {
-        /// The rejected character.
-        got: char,
-    },
 }
 
-/// Rejection of a printable fixed-width text field.
+/// Why a text does not fit into a field of a packet.
+///
+/// Spaces at the end of the text do not count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum TextFieldError {
-    /// Removing trailing padding left an empty required field.
-    #[error("required text field is empty")]
+    /// There is no text, and the field needs one.
+    #[error("text is empty")]
     Empty,
-    /// Text exceeds the field width after trailing padding is removed.
+    /// The text is longer than the field.
     #[error("text has {got} bytes; maximum is {max}")]
     TooLong {
-        /// Supplied unpadded byte length.
+        /// Bytes in the text.
         got: usize,
-        /// Maximum field width in bytes.
+        /// Bytes in the field.
         max: usize,
     },
-    /// Text contains a byte outside ASCII space through tilde.
+    /// The text has a character that is not printable ASCII.
     #[error("byte {byte:#04X} at offset {offset} is not printable ASCII")]
     NonPrintable {
-        /// Zero-based byte offset.
+        /// Position of its first byte, counted from 0.
         offset: usize,
-        /// Rejected byte.
+        /// Its first byte.
         byte: u8,
     },
 }

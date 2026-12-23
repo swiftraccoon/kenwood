@@ -1,7 +1,7 @@
 error[E0599]: the method `connect` exists for struct `Session<dstar_gateway_core::DPlus, dstar_gateway_core::Configured>`, but its trait bounds were not satisfied
-  --> tests/compile_fail/dplus_connect_without_authenticate.rs:24:31
+  --> tests/compile_fail/dplus_connect_without_authenticate.rs:14:31
    |
-24 |     let _connecting = session.connect(Instant::now());
+14 |     let _connecting = session.connect(Instant::now());
    |                               ^^^^^^^ method cannot be called due to unsatisfied trait bounds
    |
   ::: src/session/client/protocol.rs

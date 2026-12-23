@@ -1,17 +1,20 @@
-//! Header flag fields from `ircDDBGateway/Common/DStarDefines.h`.
+//! The flags of a header.
+//!
+//! `ircDDBGateway/Common/DStarDefines.h`.
 
-/// An independently combinable bit in the first header byte.
+/// A flag in the first byte of [`HeaderFlags`]. Each is set or not, whatever
+/// the others are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HeaderFlag {
-    /// Data-mode bit, `0x80`.
+    /// Bit `0x80`: data mode.
     Data,
-    /// Repeater-routing bit, `0x40`.
+    /// Bit `0x40`: the transmission goes through a repeater.
     Repeater,
-    /// Interrupted-transmission bit, `0x20`.
+    /// Bit `0x20`: the transmission was interrupted.
     Interrupted,
-    /// Control-signaling bit, `0x10`.
+    /// Bit `0x10`: control signal.
     ControlSignal,
-    /// Urgent bit, `0x08`.
+    /// Bit `0x08`: urgent.
     Urgent,
 }
 
@@ -27,24 +30,25 @@ impl HeaderFlag {
     }
 }
 
-/// Mutually exclusive repeater-control code in the low three flag bits.
+/// The code for repeater control in the low three bits of the first byte of
+/// [`HeaderFlags`]. Only one of them can be set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RepeaterControl {
-    /// Zero control code.
+    /// `0`: no code.
     Normal,
-    /// Relay unavailable, `1`.
+    /// `1`: relay unavailable.
     RelayUnavailable,
-    /// No response, `2`.
+    /// `2`: no response.
     NoResponse,
-    /// Acknowledgment, `3`.
+    /// `3`: acknowledgment.
     Acknowledge,
-    /// Resend requested, `4`.
+    /// `4`: request to send again.
     ResendRequested,
-    /// Code `5`, unnamed in the reference constants and preserved on receive.
+    /// `5`: has no name in `ircDDBGateway`.
     Unassigned,
-    /// Automatic reply, `6`.
+    /// `6`: automatic reply.
     AutoReply,
-    /// Repeater control, `7`.
+    /// `7`: repeater control.
     Control,
 }
 
@@ -63,37 +67,45 @@ impl RepeaterControl {
     }
 }
 
-/// Three lossless header bytes with typed flag and control operations.
+/// The three flag bytes of a header.
 ///
-/// All byte combinations are representable. Reserved bytes and the unnamed
-/// control code survive receive, relay and encoding without normalization.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+/// The first one has five [`HeaderFlag`]s and a [`RepeaterControl`]. The other
+/// two are reserved. Received bytes stay as they are, whatever they hold.
+///
+/// ```
+/// use dstar_gateway_core::{HeaderFlag, HeaderFlags};
+///
+/// let flags = HeaderFlags::NONE.with(HeaderFlag::Repeater, true);
+/// assert!(flags.contains(HeaderFlag::Repeater));
+/// assert_eq!(flags.as_bytes(), &[0x40, 0, 0]);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HeaderFlags([u8; 3]);
 
 impl HeaderFlags {
-    /// Three zero flag bytes.
+    /// No flag and no code: three zeros.
     pub const NONE: Self = Self([0; 3]);
 
-    /// Preserve all three wire bytes, including reserved data.
+    /// The flags as they were received.
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 3]) -> Self {
         Self(bytes)
     }
 
-    /// Complete flag bytes in their wire order.
+    /// The flags as they are sent.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 3] {
         &self.0
     }
 
-    /// Whether the selected independent flag bit is set.
+    /// Whether `flag` is set.
     #[must_use]
     pub const fn contains(self, flag: HeaderFlag) -> bool {
         let [control, _, _] = self.0;
         control & flag.mask() != 0
     }
 
-    /// Set or clear one flag while preserving control and reserved bits.
+    /// The flags with `flag` set or cleared.
     #[must_use]
     pub const fn with(self, flag: HeaderFlag, enabled: bool) -> Self {
         let [control, second, third] = self.0;
@@ -105,7 +117,7 @@ impl HeaderFlags {
         Self([control, second, third])
     }
 
-    /// Repeater-control code carried by the low three bits.
+    /// The code for repeater control.
     #[must_use]
     pub const fn control(self) -> RepeaterControl {
         let [control, _, _] = self.0;
@@ -121,28 +133,10 @@ impl HeaderFlags {
         }
     }
 
-    /// Replace only the mutually exclusive repeater-control field.
+    /// The flags with another code for repeater control.
     #[must_use]
     pub const fn with_control(self, code: RepeaterControl) -> Self {
         let [control, second, third] = self.0;
         Self([(control & !0x07) | code.bits(), second, third])
-    }
-}
-
-impl From<[u8; 3]> for HeaderFlags {
-    fn from(value: [u8; 3]) -> Self {
-        Self::from_bytes(value)
-    }
-}
-
-impl From<HeaderFlags> for [u8; 3] {
-    fn from(value: HeaderFlags) -> Self {
-        value.0
-    }
-}
-
-impl AsRef<[u8; 3]> for HeaderFlags {
-    fn as_ref(&self) -> &[u8; 3] {
-        self.as_bytes()
     }
 }

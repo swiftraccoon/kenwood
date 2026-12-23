@@ -1,13 +1,15 @@
-//! Sans-io session machinery.
+//! Sessions that do no I/O and read no clock.
 //!
-//! The `Driver` trait is the contract every session implements.
-//! See [`driver`] for the trait definition. Per-protocol client
-//! sessions live in [`client`]. Server sessions live in [`server`].
+//! [`client`] has the session of a station with a reflector, [`server`] that of
+//! a reflector with one of its stations. A shell drives a client session
+//! through the [`Driver`] trait.
 
 pub use driver::{Driver, Transmit};
 
 pub mod client;
-pub mod driver;
-pub mod outbox;
 pub mod server;
-pub mod timer_wheel;
+
+mod driver;
+#[cfg(test)]
+mod fixtures;
+mod stream;

@@ -1,37 +1,36 @@
-//! Sealed `ClientState` markers for the typestate session.
-//!
-//! Markers describe consuming transitions. Driver input, timeouts and
-//! in-place disconnect can subsequently change runtime state; send methods
-//! check that state and return [`crate::StateError::WrongState`] on refusal.
+//! The states of a client session, as types and as a value.
 
-/// Sealed marker for client connection states.
+use std::fmt;
+
+/// A state as a type, the second parameter of [`Session`](super::Session). No
+/// other type can implement it.
 pub trait ClientState: sealed::Sealed + 'static {}
 
 mod sealed {
     pub trait Sealed {}
 }
 
-/// Built but no I/O happened.
+/// [`ClientStateKind::Configured`] as a type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Configured;
 
-/// (`DPlus` only) TCP auth completed, host list cached.
+/// [`ClientStateKind::Authenticated`] as a type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Authenticated;
 
-/// LINK1 sent, awaiting LINK1-ACK or LINK2-ACK.
+/// [`ClientStateKind::Connecting`] as a type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Connecting;
 
-/// Wrapper produced by a completed connection transition, exposing `send_*`.
+/// [`ClientStateKind::Connected`] as a type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Connected;
 
-/// UNLINK sent, awaiting confirmation or timeout.
+/// [`ClientStateKind::Disconnecting`] as a type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Disconnecting;
 
-/// Terminal state; must be rebuilt to use again.
+/// [`ClientStateKind::Closed`] as a type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Closed;
 
@@ -48,22 +47,36 @@ impl ClientState for Disconnecting {}
 impl sealed::Sealed for Closed {}
 impl ClientState for Closed {}
 
-/// Runtime discriminator mirroring the typestate markers.
+/// The state of a client session. It prints as one word in small letters.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClientStateKind {
-    /// Configured.
+    /// Nothing was sent.
     Configured,
-    /// Authenticated (`DPlus` only).
+    /// `DPlus` only: the answer of the login server is there.
     Authenticated,
-    /// Connecting.
+    /// The station has asked for the link.
     Connecting,
-    /// Connected.
+    /// The link stands.
     Connected,
-    /// Disconnecting.
+    /// The station has asked to end the link.
     Disconnecting,
-    /// Closed.
+    /// The link has ended, or did not come about. Another one needs a new
+    /// session.
     Closed,
+}
+
+impl fmt::Display for ClientStateKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.pad(match self {
+            Self::Configured => "configured",
+            Self::Authenticated => "authenticated",
+            Self::Connecting => "connecting",
+            Self::Connected => "connected",
+            Self::Disconnecting => "disconnecting",
+            Self::Closed => "closed",
+        })
+    }
 }
 
 #[cfg(test)]

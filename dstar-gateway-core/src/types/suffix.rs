@@ -1,157 +1,85 @@
-//! 4-byte D-STAR `my_suffix` field (short extended callsign suffix).
-//!
-//! The D-STAR radio header carries a 4-byte suffix after the MY
-//! callsign, typically used for `/P`, `/M`, `ECHO`, or similar tags.
-//! Same construction discipline as [`super::callsign::Callsign`]:
-//! strict on the TX path, lenient on the RX path.
+//! The suffix behind the callsign of a station.
 
-use super::type_error::{TextFieldError, TypeError};
-use super::wire_text::{WireTextError, diagnostic_wire_bytes, trimmed_printable_ascii};
+use std::fmt;
+use std::str::FromStr;
 
-/// 4-byte D-STAR callsign suffix.
+use super::type_error::TypeError;
+use super::wire_text::{WireTextError, padded, trimmed_printable_ascii, write_field};
+
+/// The suffix behind the callsign of a station in a D-STAR header: four bytes,
+/// filled up with spaces.
+///
+/// Stations put a tag there, such as `/P`, `/M` or `ECHO`. As in a
+/// [`Callsign`](super::Callsign), [`str::parse`] checks a suffix that is to be
+/// sent, and a received one keeps all its bytes.
+///
+/// `Display` writes the text without the spaces at its end, or every byte in
+/// hexadecimal if the field is no text.
+///
+/// ```
+/// use dstar_gateway_core::Suffix;
+///
+/// let suffix: Suffix = "/P".parse()?;
+/// assert_eq!(suffix.as_bytes(), b"/P  ");
+/// assert_eq!("".parse::<Suffix>()?, Suffix::EMPTY);
+/// # Ok::<(), dstar_gateway_core::TypeError>(())
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[doc(alias = "callsign-suffix")]
 #[doc(alias = "operator-suffix")]
 pub struct Suffix([u8; 4]);
 
 impl Suffix {
-    /// Empty (all-spaces) suffix.
+    /// No suffix: four spaces.
     pub const EMPTY: Self = Self(*b"    ");
 
-    /// Try to build a `Suffix` from a string slice.
-    ///
-    /// - Must be printable ASCII
-    /// - Trailing ASCII-space padding is removed before the length check
-    /// - The trimmed length must be 0..=4 bytes
-    /// - Result is space-padded to exactly 4 bytes
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TypeError::InvalidSuffix`] if `s` is longer than 4
-    /// bytes (after padding removal) or contains a byte outside printable
-    /// ASCII.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use dstar_gateway_core::Suffix;
-    /// let s = Suffix::try_from_str("ECHO")?;
-    /// assert_eq!(s.as_bytes(), b"ECHO");
-    /// # Ok::<(), dstar_gateway_core::TypeError>(())
-    /// ```
-    pub fn try_from_str(s: &str) -> Result<Self, TypeError> {
-        let trimmed = s.trim_end_matches(' ');
-        if trimmed.len() > 4 {
-            return Err(TypeError::InvalidSuffix {
-                reason: TextFieldError::TooLong {
-                    got: trimmed.len(),
-                    max: 4,
-                },
-            });
-        }
-        if let Some((offset, byte)) = trimmed
-            .bytes()
-            .enumerate()
-            .find(|(_, byte)| !(b' '..=b'~').contains(byte))
-        {
-            return Err(TypeError::InvalidSuffix {
-                reason: TextFieldError::NonPrintable { offset, byte },
-            });
-        }
-        let mut buf = [b' '; 4];
-        let src = trimmed.as_bytes();
-        if let Some(dst) = buf.get_mut(..trimmed.len())
-            && let Some(s) = src.get(..trimmed.len())
-        {
-            dst.copy_from_slice(s);
-        }
-        Ok(Self(buf))
-    }
-
-    /// Build a `Suffix` directly from 4 wire bytes, storing them
-    /// verbatim. Same rationale as [`super::callsign::Callsign::from_wire_bytes`].
+    /// The field as it was received.
     #[must_use]
     pub const fn from_wire_bytes(bytes: [u8; 4]) -> Self {
         Self(bytes)
     }
 
-    /// Return the 4-byte padded representation.
+    /// The field as it is sent.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 4] {
         &self.0
     }
 
-    /// Return validated protocol text without trailing space padding.
-    ///
-    /// [`Self::from_wire_bytes`] preserves arbitrary receive bytes, so this
-    /// view fails explicitly rather than replacing malformed data.
-    /// [`Self::as_bytes`] always exposes the exact field.
+    /// The text without the spaces at its end.
     ///
     /// # Errors
     ///
-    /// Returns [`WireTextError`] at the first byte outside printable ASCII.
+    /// [`WireTextError`] for the first byte that is not printable ASCII. Only a
+    /// received field can have one.
     pub fn text(&self) -> Result<&str, WireTextError> {
         trimmed_printable_ascii(&self.0)
     }
 }
 
-impl std::str::FromStr for Suffix {
+/// Reads up to four characters of printable ASCII. Spaces at the end do not
+/// count, and small letters stay as they are.
+///
+/// # Errors
+///
+/// [`TypeError::InvalidSuffix`], with the reason.
+impl FromStr for Suffix {
     type Err = TypeError;
 
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::try_from_str(value)
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        padded(text)
+            .map(Self)
+            .map_err(|reason| TypeError::InvalidSuffix { reason })
     }
 }
 
-impl TryFrom<&str> for Suffix {
-    type Error = TypeError;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::try_from_str(value)
+impl fmt::Display for Suffix {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_field(&self.0, formatter)
     }
 }
 
-impl AsRef<[u8; 4]> for Suffix {
-    fn as_ref(&self) -> &[u8; 4] {
-        self.as_bytes()
-    }
-}
-
-impl AsRef<[u8]> for Suffix {
-    fn as_ref(&self) -> &[u8] {
-        self.as_bytes()
-    }
-}
-
-impl From<[u8; 4]> for Suffix {
-    fn from(value: [u8; 4]) -> Self {
-        Self::from_wire_bytes(value)
-    }
-}
-
-impl From<Suffix> for [u8; 4] {
-    fn from(value: Suffix) -> Self {
-        value.0
-    }
-}
-
-impl Default for Suffix {
-    fn default() -> Self {
-        Self::EMPTY
-    }
-}
-
-impl std::fmt::Display for Suffix {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.text() {
-            Ok(text) => f.write_str(text),
-            Err(_) => f.write_str(&diagnostic_wire_bytes(&self.0)),
-        }
-    }
-}
-
-impl std::fmt::Debug for Suffix {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Suffix {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Suffix")
             .field("bytes", &self.0)
@@ -162,90 +90,80 @@ impl std::fmt::Debug for Suffix {
 
 #[cfg(test)]
 mod tests {
+    use super::super::TextFieldError;
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn suffix_empty_is_all_spaces() {
-        assert_eq!(Suffix::EMPTY.as_bytes(), b"    ");
-        assert_eq!(Suffix::EMPTY.text(), Ok(""));
-    }
-
-    #[test]
-    fn suffix_from_str_accepts_short() -> TestResult {
-        let s = Suffix::try_from_str("P")?;
-        assert_eq!(s.as_bytes(), b"P   ");
+    fn text_fills_the_field_up_with_spaces() -> TestResult {
+        for (text, field) in [
+            ("P", b"P   "),
+            ("ECHO", b"ECHO"),
+            ("ECHO  ", b"ECHO"),
+            ("", Suffix::EMPTY.as_bytes()),
+        ] {
+            let suffix: Suffix = text.parse()?;
+            assert_eq!(suffix.as_bytes(), field, "{text:?}");
+            assert_eq!(suffix.text(), Ok(text.trim_end()), "{text:?}");
+            assert_eq!(suffix.to_string(), text.trim_end(), "{text:?}");
+        }
         Ok(())
     }
 
     #[test]
-    fn suffix_from_str_accepts_exact() -> TestResult {
-        let s = Suffix::try_from_str("ECHO")?;
-        assert_eq!(s.as_bytes(), b"ECHO");
-        Ok(())
+    fn text_that_is_no_suffix_tells_why() {
+        for (text, reason) in [
+            ("TOOLONG", TextFieldError::TooLong { got: 7, max: 4 }),
+            (
+                "\u{e9}",
+                TextFieldError::NonPrintable {
+                    offset: 0,
+                    byte: 0xC3,
+                },
+            ),
+            // A tab is no padding.
+            (
+                "P\t",
+                TextFieldError::NonPrintable {
+                    offset: 1,
+                    byte: b'\t',
+                },
+            ),
+        ] {
+            assert_eq!(
+                text.parse::<Suffix>(),
+                Err(TypeError::InvalidSuffix { reason }),
+                "{text:?}"
+            );
+        }
     }
 
     #[test]
-    fn suffix_from_str_accepts_empty() -> TestResult {
-        let s = Suffix::try_from_str("")?;
-        assert_eq!(s, Suffix::EMPTY);
-        Ok(())
-    }
-
-    #[test]
-    fn suffix_from_str_rejects_too_long() {
-        let Err(err) = Suffix::try_from_str("TOOLONG") else {
-            unreachable!("7 chars must be rejected");
-        };
-        assert!(matches!(err, TypeError::InvalidSuffix { .. }));
-    }
-
-    #[test]
-    fn suffix_from_str_rejects_non_ascii() {
-        let Err(err) = Suffix::try_from_str("é") else {
-            unreachable!("non-ASCII must be rejected");
-        };
-        assert!(matches!(err, TypeError::InvalidSuffix { .. }));
-    }
-
-    #[test]
-    fn suffix_rejects_control_instead_of_trimming_it() {
-        let Err(err) = Suffix::try_from_str("P\t") else {
-            unreachable!("a tab is data, not suffix padding");
-        };
-        assert!(matches!(err, TypeError::InvalidSuffix { .. }));
-    }
-
-    #[test]
-    fn suffix_from_wire_bytes_roundtrip() {
-        let s = Suffix::from_wire_bytes(*b"ECHO");
-        assert_eq!(s.as_bytes(), b"ECHO");
-        assert_eq!(s.text(), Ok("ECHO"));
-    }
-
-    #[test]
-    fn suffix_from_wire_bytes_stores_non_ascii_verbatim() {
-        let bytes = [b'A', 0xC3, b'C', b' '];
-        let s = Suffix::from_wire_bytes(bytes);
-        assert_eq!(s.as_bytes(), &bytes);
+    fn a_received_field_keeps_bytes_that_are_no_text() {
+        let suffix = Suffix::from_wire_bytes(*b"A\xC3C ");
+        assert_eq!(suffix.as_bytes(), b"A\xC3C ", "the bytes");
         assert_eq!(
-            s.text(),
+            suffix.text(),
             Err(WireTextError {
                 index: 1,
                 byte: 0xC3,
-            })
+            }),
+            "text"
+        );
+        assert_eq!(
+            suffix.to_string(),
+            "<invalid wire bytes: 41 C3 43 20>",
+            "display form"
         );
     }
 
     #[test]
-    fn suffix_display_trimmed() -> TestResult {
-        let s = Suffix::try_from_str("P")?;
-        assert_eq!(format!("{s}"), "P");
-        assert!(
-            format!("{s:?}").contains('P'),
-            "debug output should include validated suffix text"
+    fn the_debug_form_has_the_bytes_and_the_text() {
+        assert_eq!(
+            format!("{:?}", Suffix::from_wire_bytes(*b"P   ")),
+            r#"Suffix { bytes: [80, 32, 32, 32], text: Ok("P") }"#,
+            "debug form"
         );
-        Ok(())
     }
 }

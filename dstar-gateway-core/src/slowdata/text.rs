@@ -1,172 +1,146 @@
-//! Lossless D-STAR slow-data text values.
+//! Text messages in slow data.
 
-use crate::types::WireTextError;
-use crate::types::wire_text::trimmed_printable_ascii;
+use std::fmt;
+use std::str::FromStr;
 
-use super::text_collector::MAX_MESSAGE_LEN;
+use crate::types::wire_text::{padded, trimmed_printable_ascii, write_field};
+use crate::types::{TextFieldError, WireTextError};
 
-/// A string cannot be represented by a D-STAR slow-data text message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum SlowDataTextMessageError {
-    /// The UTF-8 input occupies more bytes than the fixed-width wire field.
-    #[error("slow-data text is {length} bytes; maximum is {maximum} bytes")]
-    TooLong {
-        /// Exact byte length supplied by the caller.
-        length: usize,
-        /// Maximum wire length accepted by the protocol.
-        maximum: usize,
-    },
-    /// The input contains a byte outside printable ASCII.
-    #[error(transparent)]
-    InvalidText(#[from] WireTextError),
-}
+use super::block::SlowDataBlock;
 
-/// One complete fixed-width D-STAR slow-data text message.
+/// The text message of a transmission: 20 bytes, filled up with spaces.
 ///
-/// The receive path stores all 20 wire bytes exactly, including padding and
-/// malformed bytes. [`Self::text`] is a separate validated view, so callers
-/// cannot mistake replacement characters for bytes actually sent over RF.
+/// [`str::parse`] checks a text that is to be sent. A received message comes
+/// from [`Self::from_wire_bytes`] and keeps all its bytes, whether they are
+/// text or not.
+///
+/// `Display` writes the text without the spaces at its end, or every byte in
+/// hexadecimal if the message is no text.
+///
+/// ```
+/// use dstar_gateway_core::SlowDataTextMessage;
+///
+/// let message: SlowDataTextMessage = "CQ TEST".parse()?;
+/// assert_eq!(message.as_bytes(), b"CQ TEST             ");
+/// assert_eq!(message.text(), Ok("CQ TEST"));
+/// # Ok::<(), dstar_gateway_core::TextFieldError>(())
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SlowDataTextMessage([u8; MAX_MESSAGE_LEN]);
+pub struct SlowDataTextMessage([u8; Self::LEN]);
 
 impl SlowDataTextMessage {
-    /// Construct a transmit message from printable ASCII text.
-    ///
-    /// The input is preserved exactly and padded on the right with ASCII
-    /// spaces to the 20-byte wire width. Empty text is a valid all-space
-    /// message; callers that mean “send no message” should use `Option`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SlowDataTextMessageError::TooLong`] when `text` occupies
-    /// more than 20 bytes, or [`SlowDataTextMessageError::InvalidText`] at
-    /// the first byte outside printable ASCII.
-    pub fn try_from_text(text: &str) -> Result<Self, SlowDataTextMessageError> {
-        let text_bytes = text.as_bytes();
-        if text_bytes.len() > MAX_MESSAGE_LEN {
-            return Err(SlowDataTextMessageError::TooLong {
-                length: text_bytes.len(),
-                maximum: MAX_MESSAGE_LEN,
-            });
-        }
+    /// Bytes in a message: four parts of five bytes.
+    pub const LEN: usize = 20;
 
-        for (index, byte) in text_bytes.iter().copied().enumerate() {
-            if !(b' '..=b'~').contains(&byte) {
-                return Err(WireTextError { index, byte }.into());
-            }
-        }
-
-        let mut bytes = [b' '; MAX_MESSAGE_LEN];
-        let Some(destination) = bytes.get_mut(..text_bytes.len()) else {
-            unreachable!("validated text length fits the fixed-width message");
-        };
-        destination.copy_from_slice(text_bytes);
-        Ok(Self(bytes))
-    }
-
-    /// Preserve one complete message exactly as received from the wire.
+    /// The message as it was received.
     #[must_use]
-    pub const fn from_wire_bytes(bytes: [u8; MAX_MESSAGE_LEN]) -> Self {
+    pub const fn from_wire_bytes(bytes: [u8; Self::LEN]) -> Self {
         Self(bytes)
     }
 
-    /// Return the exact fixed-width wire bytes, including trailing padding.
+    /// The message as it is sent.
     #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; MAX_MESSAGE_LEN] {
+    pub const fn as_bytes(&self) -> &[u8; Self::LEN] {
         &self.0
     }
 
-    /// Consume the value and return its exact fixed-width wire bytes.
-    #[must_use]
-    pub const fn into_bytes(self) -> [u8; MAX_MESSAGE_LEN] {
-        self.0
-    }
-
-    /// Return validated text without trailing ASCII-space padding.
-    ///
-    /// Leading and interior spaces are meaningful and remain intact.
+    /// The text without the spaces at its end.
     ///
     /// # Errors
     ///
-    /// Returns [`WireTextError`] at the first byte outside printable ASCII.
+    /// [`WireTextError`] for the first byte that is not printable ASCII. Only a
+    /// received message can have one.
     pub fn text(&self) -> Result<&str, WireTextError> {
         trimmed_printable_ascii(&self.0)
     }
-}
 
-impl TryFrom<&str> for SlowDataTextMessage {
-    type Error = SlowDataTextMessageError;
-
-    fn try_from(text: &str) -> Result<Self, Self::Error> {
-        Self::try_from_text(text)
+    /// The four blocks that carry the message. Received bytes go out as they
+    /// came in.
+    ///
+    /// Reference: `ircDDBGateway/Common/SlowDataEncoder.cpp`.
+    #[must_use]
+    pub const fn blocks(self) -> [SlowDataBlock; 4] {
+        let [a0, a1, a2, a3, a4, rest @ ..] = self.0;
+        let [b0, b1, b2, b3, b4, rest @ ..] = rest;
+        let [c0, c1, c2, c3, c4, last @ ..] = rest;
+        [
+            SlowDataBlock::new(0x40, [a0, a1, a2, a3, a4]),
+            SlowDataBlock::new(0x41, [b0, b1, b2, b3, b4]),
+            SlowDataBlock::new(0x42, [c0, c1, c2, c3, c4]),
+            SlowDataBlock::new(0x43, last),
+        ]
     }
 }
 
-impl AsRef<[u8; MAX_MESSAGE_LEN]> for SlowDataTextMessage {
-    fn as_ref(&self) -> &[u8; MAX_MESSAGE_LEN] {
-        self.as_bytes()
+/// Collects the four parts of one message after the other.
+#[derive(Debug, Clone)]
+pub(super) struct TextParts {
+    bytes: [u8; SlowDataTextMessage::LEN],
+    /// Bit `n` is set when part `n` has arrived.
+    received: u8,
+}
+
+impl TextParts {
+    const ALL: u8 = 0b1111;
+
+    pub(super) const fn new() -> Self {
+        Self {
+            bytes: [b' '; SlowDataTextMessage::LEN],
+            received: 0,
+        }
+    }
+
+    /// Stores a part and returns the message that it completes.
+    ///
+    /// Parts may come in any order, and a repeated part replaces the earlier
+    /// one. Returns the block itself if its number is above 3.
+    pub(super) fn push(
+        &mut self,
+        block: SlowDataBlock,
+    ) -> Result<Option<SlowDataTextMessage>, SlowDataBlock> {
+        let (parts, _) = self.bytes.as_chunks_mut::<{ SlowDataBlock::PAYLOAD_LEN }>();
+        let Some(part) = parts.get_mut(usize::from(block.count())) else {
+            return Err(block);
+        };
+        *part = block.payload();
+        self.received |= 1 << block.count();
+        if self.received != Self::ALL {
+            return Ok(None);
+        }
+        let message = SlowDataTextMessage(self.bytes);
+        *self = Self::new();
+        Ok(Some(message))
     }
 }
 
-impl std::fmt::Debug for SlowDataTextMessage {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+/// Reads up to 20 characters of printable ASCII. Spaces at the end do not
+/// count. An empty text is a message of 20 spaces.
+///
+/// # Errors
+///
+/// [`TextFieldError::TooLong`] for more characters, and
+/// [`TextFieldError::NonPrintable`] for the first that is not printable ASCII.
+impl FromStr for SlowDataTextMessage {
+    type Err = TextFieldError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        padded(text).map(Self)
+    }
+}
+
+impl fmt::Display for SlowDataTextMessage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_field(&self.0, formatter)
+    }
+}
+
+impl fmt::Debug for SlowDataTextMessage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("SlowDataTextMessage")
             .field("bytes", &self.0)
             .field("text", &self.text())
             .finish()
-    }
-}
-
-/// One five-byte slow-data text block with exact receive bytes.
-///
-/// This is the block-level representation produced by
-/// [`super::SlowDataAssembler`]. A complete radio message is represented by
-/// [`SlowDataTextMessage`] instead.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SlowDataText {
-    bytes: [u8; 5],
-}
-
-impl SlowDataText {
-    /// Preserve one decoded block payload exactly.
-    #[must_use]
-    pub const fn from_wire_bytes(bytes: [u8; 5]) -> Self {
-        Self { bytes }
-    }
-
-    /// Return the exact decoded block payload.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; 5] {
-        &self.bytes
-    }
-
-    /// Return validated text without trailing ASCII-space padding.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WireTextError`] at the first byte outside printable ASCII.
-    pub fn text(&self) -> Result<&str, WireTextError> {
-        trimmed_printable_ascii(&self.bytes)
-    }
-}
-
-impl AsRef<[u8; 5]> for SlowDataText {
-    fn as_ref(&self) -> &[u8; 5] {
-        self.as_bytes()
-    }
-}
-
-impl From<[u8; 5]> for SlowDataText {
-    fn from(bytes: [u8; 5]) -> Self {
-        Self::from_wire_bytes(bytes)
-    }
-}
-
-impl From<SlowDataText> for [u8; 5] {
-    fn from(value: SlowDataText) -> Self {
-        value.bytes
     }
 }
 
@@ -177,76 +151,108 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn complete_message_preserves_bytes_and_validates_text() {
-        let message = SlowDataTextMessage::from_wire_bytes(*b"CQ TEST             ");
-        assert_eq!(message.as_bytes(), b"CQ TEST             ");
-        assert_eq!(message.text(), Ok("CQ TEST"));
-    }
-
-    #[test]
-    fn transmit_constructor_preserves_text_and_pads_to_wire_width() -> TestResult {
-        let message = SlowDataTextMessage::try_from_text(" A B")?;
-        assert_eq!(message.as_bytes(), b" A B                ");
-        assert_eq!(message.text(), Ok(" A B"));
+    fn text_fills_the_message_up_with_spaces() -> TestResult {
+        for (text, bytes) in [
+            (" A B", b" A B                "),
+            ("", b"                    "),
+            ("a text of 20 letters", b"a text of 20 letters"),
+        ] {
+            let message: SlowDataTextMessage = text.parse()?;
+            assert_eq!(message.as_bytes(), bytes, "{text:?}");
+            assert_eq!(message.text(), Ok(text), "{text:?}");
+        }
         Ok(())
     }
 
     #[test]
-    fn transmit_constructor_represents_empty_text_as_all_spaces() -> TestResult {
-        let message = SlowDataTextMessage::try_from_text("")?;
-        assert_eq!(message.as_bytes(), b"                    ");
-        assert_eq!(message.text(), Ok(""));
-        Ok(())
+    fn text_that_does_not_fit_tells_why() {
+        for (text, error) in [
+            (
+                "123456789012345678901",
+                TextFieldError::TooLong { got: 21, max: 20 },
+            ),
+            (
+                "A\nB",
+                TextFieldError::NonPrintable {
+                    offset: 1,
+                    byte: b'\n',
+                },
+            ),
+            (
+                "A\u{e9}",
+                TextFieldError::NonPrintable {
+                    offset: 1,
+                    byte: 0xC3,
+                },
+            ),
+        ] {
+            assert_eq!(text.parse::<SlowDataTextMessage>(), Err(error), "{text:?}");
+        }
     }
 
     #[test]
-    fn transmit_constructor_rejects_oversize_input_without_truncation() {
-        assert_eq!(
-            SlowDataTextMessage::try_from_text("123456789012345678901"),
-            Err(SlowDataTextMessageError::TooLong {
-                length: 21,
-                maximum: 20,
-            })
-        );
-    }
-
-    #[test]
-    fn transmit_constructor_rejects_non_printable_input_at_exact_byte() {
-        assert_eq!(
-            SlowDataTextMessage::try_from_text("A\nB"),
-            Err(SlowDataTextMessageError::InvalidText(WireTextError {
-                index: 1,
-                byte: b'\n',
-            }))
-        );
-        assert_eq!(
-            SlowDataTextMessage::try_from_text("Aé"),
-            Err(SlowDataTextMessageError::InvalidText(WireTextError {
-                index: 1,
-                byte: 0xC3,
-            }))
-        );
-    }
-
-    #[test]
-    fn complete_message_reports_invalid_byte_without_replacement() {
-        let mut bytes = *b"CQ TEST             ";
-        bytes[2] = 0xFF;
+    fn a_received_message_keeps_bytes_that_are_no_text() {
+        let bytes = *b"CQ\xFFTEST             ";
         let message = SlowDataTextMessage::from_wire_bytes(bytes);
-        assert_eq!(message.as_bytes(), &bytes);
+        assert_eq!(message.as_bytes(), &bytes, "the bytes");
         assert_eq!(
             message.text(),
             Err(WireTextError {
                 index: 2,
                 byte: 0xFF,
+            }),
+            "text"
+        );
+    }
+
+    /// Store parts and return the messages that they complete.
+    fn messages(parts: &mut TextParts, blocks: &[(u8, &[u8; 5])]) -> Vec<SlowDataTextMessage> {
+        blocks
+            .iter()
+            .filter_map(|&(number, payload)| {
+                parts
+                    .push(SlowDataBlock::new(0x40 | number, *payload))
+                    .ok()
+                    .flatten()
             })
+            .collect()
+    }
+
+    #[test]
+    fn four_parts_in_any_order_make_a_message() {
+        let mut parts = TextParts::new();
+        assert_eq!(
+            messages(
+                &mut parts,
+                &[(2, b"CCCCC"), (0, b"AAAAA"), (3, b"DDDDD"), (1, b"BBBBB")]
+            ),
+            [SlowDataTextMessage(*b"AAAAABBBBBCCCCCDDDDD")],
+            "the number gives the place"
         );
     }
 
     #[test]
-    fn block_text_preserves_control_byte_and_rejects_text_view() {
-        let text = SlowDataText::from_wire_bytes([b'A', 0, b'B', b' ', b' ']);
-        assert_eq!(text.as_bytes(), &[b'A', 0, b'B', b' ', b' ']);
-        assert_eq!(text.text(), Err(WireTextError { index: 1, byte: 0 }));
+    fn a_complete_message_starts_the_next_one() {
+        let mut parts = TextParts::new();
+        let first = [(0, b"Hello"), (1, b" worl"), (2, b"d    "), (3, b"     ")];
+        assert_eq!(
+            messages(&mut parts, &first).len(),
+            1,
+            "the message is complete once"
+        );
+        assert_eq!(
+            messages(&mut parts, &[(3, b"12345")]),
+            [],
+            "parts of the message before do not count"
+        );
+    }
+
+    #[test]
+    fn numbers_above_three_are_no_part_of_a_message() {
+        let mut parts = TextParts::new();
+        for number in 4..=0x0F {
+            let block = SlowDataBlock::new(0x40 | number, *b"XXXXX");
+            assert_eq!(parts.push(block), Err(block), "number {number}");
+        }
     }
 }

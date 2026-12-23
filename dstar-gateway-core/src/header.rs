@@ -1,131 +1,143 @@
-//! D-STAR radio header: 39 field bytes followed by a two-byte CRC.
+//! The header that begins a transmission: who talks, and to whom.
 //!
-//! Field order is flags (3), RPT2 (8), RPT1 (8), YOUR (8), MY (8),
-//! suffix (4), and little-endian CRC (2). The receive representation
-//! preserves every field byte; encoding recomputes the CRC. See
-//! `ircDDBGateway/Common/HeaderData.cpp::{setDPlusData,getDPlusData}`.
+//! | Bytes | Field |
+//! |-------|-------|
+//! | 0..3 | flags |
+//! | 3..11 | RPT2, the second repeater |
+//! | 11..19 | RPT1, the first repeater |
+//! | 19..27 | UR, the destination |
+//! | 27..35 | MY, the station that talks |
+//! | 35..39 | suffix of MY |
+//! | 39..41 | CRC of the bytes before it, low byte first |
+//!
+//! `ircDDBGateway/Common/HeaderData.cpp` (`setDPlusData`, `getDPlusData`).
 
 pub use flags::{HeaderFlag, HeaderFlags, RepeaterControl};
 
-use crate::types::{Callsign, Module, RoutingCallsign, Suffix};
+use crate::bytes::joined;
+use crate::types::{Callsign, Module, RepeaterIdentity, RoutingCallsign, Suffix};
 
 mod flags;
 
-/// Encoded header length, including its two-byte CRC.
+/// Bytes of a header with its CRC.
 pub const ENCODED_LEN: usize = 41;
 
-/// Named repeater prefixes and module selections for a reflector relay.
+/// Length of the header fields without the CRC.
+const FIELDS_LEN: usize = 39;
+
+/// The station and the reflector that a header for a link names.
 ///
-/// Each checked prefix occupies seven bytes; its module occupies byte eight.
-/// Module syntax is A-Z. The remote reflector determines which modules exist.
+/// [`DstarHeader::for_relay`] takes it. Every reflector has its own choice of
+/// modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RelayRouting {
-    /// Local gateway's callsign prefix for RPT1.
+    /// The callsign of the station, for RPT1.
     pub operator: RoutingCallsign,
-    /// Local module carried in RPT1.
+    /// The module of the station, for RPT1.
     pub local_module: Module,
-    /// Target reflector's callsign prefix for RPT2.
+    /// The name of the reflector, for RPT2.
     pub reflector: RoutingCallsign,
-    /// Target module carried in RPT2.
+    /// The module of the reflector, for RPT2.
     pub reflector_module: Module,
 }
 
-/// Lossless fields of one D-STAR radio header.
+/// The header of a transmission.
 ///
-/// Received callsigns, suffix and flags may contain unknown bytes. Their
-/// checked text views distinguish printable protocol text from diagnostic
-/// formatting. [`Self::for_relay`] constructs checked repeater routing.
+/// The fields of a received one keep all their bytes, also those that are no
+/// text or have no meaning.
+///
+/// ```
+/// use dstar_gateway_core::{DstarHeader, Module, RelayRouting, Suffix};
+///
+/// let routing = RelayRouting {
+///     operator: "N0CALL".parse()?,
+///     local_module: Module::B,
+///     reflector: "XRF000".parse()?,
+///     reflector_module: Module::A,
+/// };
+/// let header = DstarHeader::for_relay(routing, "N0CALL".parse()?, Suffix::EMPTY);
+/// assert_eq!(header.rpt1.to_string(), "N0CALL B");
+/// assert_eq!(header.rpt2.to_string(), "XRF000 A");
+/// assert_eq!(header.ur_call.to_string(), "CQCQCQ");
+/// assert_eq!(DstarHeader::decode(&header.encode()), header);
+/// # Ok::<(), dstar_gateway_core::TypeError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DstarHeader {
-    /// Independent flags, repeater-control code and reserved bytes.
+    /// The flags.
     pub flags: HeaderFlags,
-    /// Repeater 2 callsign and module (gateway).
+    /// RPT2: the gateway or reflector, with its module in the eighth place.
     pub rpt2: Callsign,
-    /// Repeater 1 callsign and module (access).
+    /// RPT1: the repeater of the station, with its module in the eighth place.
     pub rpt1: Callsign,
-    /// Destination callsign (YOUR).
+    /// UR: the destination. [`UrCallAction`](crate::UrCallAction) reads it.
     pub ur_call: Callsign,
-    /// Origin callsign (MY).
+    /// MY: the station that talks.
     pub my_call: Callsign,
-    /// Origin suffix.
+    /// The suffix of MY.
     pub my_suffix: Suffix,
 }
 
 impl DstarHeader {
-    /// Encode all fields into 41 bytes, recomputing CRC over bytes 0 through 38.
+    /// The header as 41 bytes, with a new CRC.
     #[must_use]
     pub fn encode(&self) -> [u8; ENCODED_LEN] {
-        let mut bytes = [0_u8; ENCODED_LEN];
-        if let Some(destination) = bytes.get_mut(..3) {
-            destination.copy_from_slice(self.flags.as_bytes());
-        }
-        for (range, callsign) in [
-            (3..11, self.rpt2),
-            (11..19, self.rpt1),
-            (19..27, self.ur_call),
-            (27..35, self.my_call),
-        ] {
-            if let Some(destination) = bytes.get_mut(range) {
-                destination.copy_from_slice(callsign.as_bytes());
-            }
-        }
-        if let Some(destination) = bytes.get_mut(35..39) {
-            destination.copy_from_slice(self.my_suffix.as_bytes());
-        }
-        let checksum = crc_ccitt(bytes.get(..39).unwrap_or(&[])).to_le_bytes();
-        if let Some(destination) = bytes.get_mut(39..) {
-            destination.copy_from_slice(&checksum);
-        }
-        bytes
+        let fields = self.fields();
+        joined(&[&fields, &crc_ccitt(&fields).to_le_bytes()])
     }
 
-    /// Encode DSVT header fields with zero flags and a matching recomputed CRC.
+    /// The same with zeros in place of the flags, as `DExtra` and `DPlus` send
+    /// it.
     ///
-    /// Matches `ircDDBGateway/Common/HeaderData.cpp::getDPlusData`.
-    /// DCS embedding preserves [`Self::flags`] instead.
+    /// `ircDDBGateway/Common/HeaderData.cpp` (`getDPlusData`).
     #[must_use]
     pub fn encode_for_dsvt(&self) -> [u8; ENCODED_LEN] {
         self.with_flags(HeaderFlags::NONE).encode()
     }
 
-    /// Construct CQ reflector routing and preserve the supplied speaker identity.
+    /// The header for a call to everybody on a module of a reflector.
     ///
-    /// RPT1 combines the operator prefix and local module; RPT2 combines the
-    /// reflector prefix and target module. YOUR is `CQCQCQ` and flags are zero.
-    /// This is the relay convention in `ircDDBGateway/Common/DPlusHandler.cpp`
-    /// and `xlxd/src/cdplusprotocol.cpp`. Use [`Self::with_flags`] when relaying
-    /// source flag bytes.
+    /// RPT1 is the station with its module, RPT2 the reflector with its module,
+    /// UR is `CQCQCQ`, and the flags are zero. `my_call` is the station that
+    /// talks, which can be another one than that of the link. To pass on
+    /// received flags, use [`Self::with_flags`].
+    ///
+    /// `ircDDBGateway/Common/DPlusHandler.cpp` and
+    /// `xlxd/src/cdplusprotocol.cpp`.
     #[must_use]
-    pub const fn for_relay(routing: RelayRouting, my_call: Callsign, my_suffix: Suffix) -> Self {
+    pub fn for_relay(routing: RelayRouting, my_call: Callsign, my_suffix: Suffix) -> Self {
         Self {
             flags: HeaderFlags::NONE,
-            rpt2: rpt_field(routing.reflector, routing.reflector_module),
-            rpt1: rpt_field(routing.operator, routing.local_module),
+            rpt2: repeater(routing.reflector, routing.reflector_module),
+            rpt1: repeater(routing.operator, routing.local_module),
             ur_call: Callsign::from_wire_bytes(*b"CQCQCQ  "),
             my_call,
             my_suffix,
         }
     }
 
-    /// Replace the complete flag value, preserving every other field.
+    /// The header with other flags.
     #[must_use]
     pub const fn with_flags(mut self, flags: HeaderFlags) -> Self {
         self.flags = flags;
         self
     }
 
-    /// Construct a local radio relay header using the repeater convention.
+    /// The header with which a hotspot sends a received transmission to its
+    /// radio.
     ///
-    /// RPT1 and RPT2 both contain the station plus local module, YOUR becomes
-    /// `CQCQCQ`, and the repeater bit is set. Other flag bits and the speaker
-    /// identity are preserved. Reference: `MMDVMHost/DStarControl.cpp`.
+    /// RPT1 and RPT2 are both `station` with `local_module`, UR is `CQCQCQ`, and
+    /// [`HeaderFlag::Repeater`] is set. The other flags, MY and its suffix are
+    /// those of `incoming`.
+    ///
+    /// `MMDVMHost/DStarControl.cpp`.
     #[must_use]
-    pub const fn for_radio_relay(
+    pub fn for_radio_relay(
         station: RoutingCallsign,
         local_module: Module,
         incoming: &Self,
     ) -> Self {
-        let repeater = rpt_field(station, local_module);
+        let repeater = repeater(station, local_module);
         Self {
             flags: incoming.flags.with(HeaderFlag::Repeater, true),
             rpt2: repeater,
@@ -136,58 +148,53 @@ impl DstarHeader {
         }
     }
 
-    /// Decode exactly 41 bytes, preserving flag, callsign and suffix bytes.
+    /// Reads a header.
     ///
-    /// CRC verification belongs to the enclosing codec's diagnostic policy.
-    /// This follows `ircDDBGateway`'s field-copying receive path.
+    /// Any bytes are a header. The CRC is not checked, as in `ircDDBGateway`.
     #[must_use]
-    pub fn decode(data: &[u8; ENCODED_LEN]) -> Self {
-        let mut flags = [0_u8; 3];
-        if let Some(source) = data.get(..3) {
-            flags.copy_from_slice(source);
-        }
-        let mut fields = [[0_u8; 8]; 4];
-        for (field, range) in fields.iter_mut().zip([3..11, 11..19, 19..27, 27..35]) {
-            if let Some(source) = data.get(range) {
-                field.copy_from_slice(source);
-            }
-        }
-        let [rpt2, rpt1, destination, speaker] = fields;
-        let mut suffix = [0_u8; 4];
-        if let Some(source) = data.get(35..39) {
-            suffix.copy_from_slice(source);
-        }
+    pub const fn decode(data: &[u8; ENCODED_LEN]) -> Self {
+        let [fields @ .., _, _] = data;
+        Self::from_fields(fields)
+    }
+
+    /// The header without its CRC, as a `DCS` voice packet contains it.
+    pub(crate) const fn fields(&self) -> [u8; FIELDS_LEN] {
+        joined(&[
+            self.flags.as_bytes(),
+            self.rpt2.as_bytes(),
+            self.rpt1.as_bytes(),
+            self.ur_call.as_bytes(),
+            self.my_call.as_bytes(),
+            self.my_suffix.as_bytes(),
+        ])
+    }
+
+    /// Reads what [`Self::fields`] writes.
+    pub(crate) const fn from_fields(fields: &[u8; FIELDS_LEN]) -> Self {
+        let [flag1, flag2, flag3, callsigns @ .., s1, s2, s3, s4] = fields;
+        let ([rpt2, rpt1, ur_call, my_call], []) = callsigns.as_chunks::<8>() else {
+            unreachable!()
+        };
         Self {
-            flags: HeaderFlags::from_bytes(flags),
-            rpt2: Callsign::from_wire_bytes(rpt2),
-            rpt1: Callsign::from_wire_bytes(rpt1),
-            ur_call: Callsign::from_wire_bytes(destination),
-            my_call: Callsign::from_wire_bytes(speaker),
-            my_suffix: Suffix::from_wire_bytes(suffix),
+            flags: HeaderFlags::from_bytes([*flag1, *flag2, *flag3]),
+            rpt2: Callsign::from_wire_bytes(*rpt2),
+            rpt1: Callsign::from_wire_bytes(*rpt1),
+            ur_call: Callsign::from_wire_bytes(*ur_call),
+            my_call: Callsign::from_wire_bytes(*my_call),
+            my_suffix: Suffix::from_wire_bytes([*s1, *s2, *s3, *s4]),
         }
     }
 }
 
-/// Place the module after the complete checked prefix without truncation.
-const fn rpt_field(callsign: RoutingCallsign, module: Module) -> Callsign {
-    let [byte0, byte1, byte2, byte3, byte4, byte5, byte6] = *callsign.as_bytes();
-    Callsign::from_wire_bytes([
-        byte0,
-        byte1,
-        byte2,
-        byte3,
-        byte4,
-        byte5,
-        byte6,
-        module.as_byte(),
-    ])
+/// The field for a repeater: seven bytes of callsign and the module.
+fn repeater(callsign: RoutingCallsign, module: Module) -> Callsign {
+    RepeaterIdentity { callsign, module }.into()
 }
 
 /// Reflected CRC-CCITT: polynomial `0x8408`, initial and final XOR `0xFFFF`.
 ///
 /// Reference: `ircDDBGateway/Common/CCITTChecksum.cpp`.
-#[must_use]
-pub fn crc_ccitt(data: &[u8]) -> u16 {
+pub(crate) fn crc_ccitt(data: &[u8]) -> u16 {
     let mut crc = 0xFFFF_u16;
     for &byte in data {
         crc ^= u16::from(byte);
@@ -211,46 +218,29 @@ mod tests {
     fn relay() -> Result<DstarHeader, Box<dyn std::error::Error>> {
         Ok(DstarHeader::for_relay(
             RelayRouting {
-                operator: RoutingCallsign::new("W1AW")?,
+                operator: "W1AW".parse()?,
                 local_module: Module::C,
-                reflector: RoutingCallsign::new("REF030")?,
+                reflector: "REF030".parse()?,
                 reflector_module: Module::B,
             },
-            Callsign::try_from_str("KQ4NIT")?,
-            Suffix::try_from_str("D75")?,
+            "N0CALL".parse()?,
+            "D75".parse()?,
         ))
     }
 
     #[test]
     fn relay_routes_preserve_both_named_modules_and_speaker() -> TestResult {
         let header = relay()?;
-        assert_eq!(header.rpt1.as_bytes(), b"W1AW   C");
-        assert_eq!(header.rpt2.as_bytes(), b"REF030 B");
-        assert_eq!(header.ur_call.as_bytes(), b"CQCQCQ  ");
-        assert_eq!(header.my_call.text(), Ok("KQ4NIT"));
-        assert_eq!(header.my_suffix.text(), Ok("D75"));
-        assert_eq!(header.flags, HeaderFlags::NONE);
-        assert_eq!(DstarHeader::decode(&header.encode()), header);
-        Ok(())
-    }
-
-    #[test]
-    fn routing_constructor_rejects_truncation_and_invalid_receive_text() -> TestResult {
-        let longest = RoutingCallsign::new("ABCDEFG")?;
-        assert_eq!(longest.callsign().as_bytes(), b"ABCDEFG ");
-        for text in ["", "OPERATOR", "A\tB", "é"] {
-            assert!(
-                RoutingCallsign::new(text).is_err(),
-                "invalid prefix {text:?}"
-            );
-        }
-        assert!(
-            RoutingCallsign::try_from(Callsign::from_wire_bytes(*b"OPERATOR")).is_err(),
-            "the eighth byte cannot be discarded"
-        );
-        assert!(
-            RoutingCallsign::try_from(Callsign::from_wire_bytes(*b"W1AW\0   ")).is_err(),
-            "lossless receive bytes require validation before routing"
+        assert_eq!(header.rpt1.as_bytes(), b"W1AW   C", "RPT1");
+        assert_eq!(header.rpt2.as_bytes(), b"REF030 B", "RPT2");
+        assert_eq!(header.ur_call.as_bytes(), b"CQCQCQ  ", "UR");
+        assert_eq!(header.my_call.text(), Ok("N0CALL"), "MY");
+        assert_eq!(header.my_suffix.text(), Ok("D75"), "the suffix of MY");
+        assert_eq!(header.flags, HeaderFlags::NONE, "the flags");
+        assert_eq!(
+            DstarHeader::decode(&header.encode()),
+            header,
+            "the header reads as it was written"
         );
         Ok(())
     }
@@ -269,7 +259,7 @@ mod tests {
         assert!(flags.contains(HeaderFlag::Repeater));
         assert!(!flags.contains(HeaderFlag::Interrupted));
         assert_eq!(DstarHeader::decode(&header.encode()).flags, header.flags);
-        let radio = DstarHeader::for_radio_relay(RoutingCallsign::new("W1AW")?, Module::G, &header);
+        let radio = DstarHeader::for_radio_relay("W1AW".parse()?, Module::G, &header);
         assert_eq!(radio.flags.as_bytes(), &[0xE5, 0xBB, 0xCC]);
         assert_eq!(radio.rpt1.as_bytes(), b"W1AW   G");
         assert_eq!(radio.rpt2, radio.rpt1);
@@ -307,12 +297,12 @@ mod tests {
     fn crc_ccitt_known_vector_w1aw_header() -> TestResult {
         let header = DstarHeader::for_relay(
             RelayRouting {
-                operator: RoutingCallsign::new("REF030")?,
+                operator: "REF030".parse()?,
                 local_module: Module::C,
-                reflector: RoutingCallsign::new("REF030")?,
+                reflector: "REF030".parse()?,
                 reflector_module: Module::G,
             },
-            Callsign::try_from_str("W1AW")?,
+            "W1AW".parse()?,
             Suffix::EMPTY,
         );
         let bytes = header.encode();

@@ -1,51 +1,130 @@
-//! Validation for textual views of lossless D-STAR wire fields.
+//! Text in the fields of a packet: written into them and read back.
 
-/// A byte in a D-STAR wire field cannot be represented as protocol text.
-///
-/// Receive-side types retain every byte exactly. This error is returned only
-/// when a caller asks for a textual view of bytes that are not printable
-/// ASCII.
+use std::fmt;
+
+use super::TextFieldError;
+
+/// A received field is no text: it has a byte that is not printable ASCII.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("wire text byte {byte:#04x} at index {index} is not printable ASCII")]
+#[error("byte {byte:#04X} at offset {index} is not printable ASCII")]
 pub struct WireTextError {
-    /// Zero-based position of the invalid byte.
+    /// Position of the first such byte, counted from 0.
     pub index: usize,
-    /// Exact byte found at `index`.
+    /// The byte.
     pub byte: u8,
 }
 
-/// Validate printable ASCII and remove only trailing ASCII-space padding.
-pub(crate) fn trimmed_printable_ascii(bytes: &[u8]) -> Result<&str, WireTextError> {
-    for (index, byte) in bytes.iter().copied().enumerate() {
-        if !(b' '..=b'~').contains(&byte) {
-            return Err(WireTextError { index, byte });
-        }
-    }
-
-    let end = bytes
+/// First byte that is not printable ASCII, with its position.
+fn first_unprintable(bytes: &[u8]) -> Option<(usize, u8)> {
+    bytes
         .iter()
-        .rposition(|byte| *byte != b' ')
-        .map_or(0, |position| position + 1);
-    let Some(text_bytes) = bytes.get(..end) else {
-        unreachable!("the computed padding boundary is within the validated slice");
-    };
-    std::str::from_utf8(text_bytes)
-        .map_or_else(|_| unreachable!("printable ASCII is valid UTF-8"), Ok)
+        .copied()
+        .enumerate()
+        .find(|(_, byte)| !(b' '..=b'~').contains(byte))
 }
 
-/// Render every byte as hex for compatibility-oriented diagnostic views.
-pub(crate) fn diagnostic_wire_bytes(bytes: &[u8]) -> String {
-    let hexadecimal = bytes
-        .iter()
-        .map(|byte| format!("{byte:02X}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    format!("<invalid wire bytes: {hexadecimal}>")
+/// Field that holds `text`, filled up with spaces.
+///
+/// Spaces at the end of the text do not count towards its length.
+///
+/// # Errors
+///
+/// [`TextFieldError::TooLong`] or [`TextFieldError::NonPrintable`] for text
+/// that the field cannot hold.
+pub(crate) fn padded<const N: usize>(text: &str) -> Result<[u8; N], TextFieldError> {
+    let text = text.trim_end_matches(' ').as_bytes();
+    if text.len() > N {
+        return Err(TextFieldError::TooLong {
+            got: text.len(),
+            max: N,
+        });
+    }
+    if let Some((offset, byte)) = first_unprintable(text) {
+        return Err(TextFieldError::NonPrintable { offset, byte });
+    }
+    let mut field = [b' '; N];
+    for (place, byte) in field.iter_mut().zip(text) {
+        *place = *byte;
+    }
+    Ok(field)
+}
+
+/// Text of a field without the spaces at its end.
+///
+/// # Errors
+///
+/// [`WireTextError`] for the first byte that is not printable ASCII.
+pub(crate) fn trimmed_printable_ascii(bytes: &[u8]) -> Result<&str, WireTextError> {
+    if let Some((index, byte)) = first_unprintable(bytes) {
+        return Err(WireTextError { index, byte });
+    }
+    let Ok(text) = str::from_utf8(bytes) else {
+        unreachable!("printable ASCII is valid UTF-8");
+    };
+    Ok(text.trim_end_matches(' '))
+}
+
+/// Display form of a field: its text, or its bytes if they are no text.
+pub(crate) fn write_field(bytes: &[u8], formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    if let Ok(text) = trimmed_printable_ascii(bytes) {
+        return formatter.write_str(text);
+    }
+    formatter.write_str("<invalid wire bytes:")?;
+    for byte in bytes {
+        write!(formatter, " {byte:02X}")?;
+    }
+    formatter.write_str(">")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_fills_its_field_up_with_spaces() {
+        for (text, field) in [
+            ("AB", *b"AB  "),
+            ("A B     ", *b"A B "),
+            ("ABCD", *b"ABCD"),
+            ("", *b"    "),
+        ] {
+            assert_eq!(padded(text), Ok(field), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn space_and_tilde_are_the_first_and_the_last_printable_character() {
+        for (bytes, unprintable) in [
+            (b" ~", None),
+            (b" \x1F", Some((1, 0x1F))),
+            (b"~\x7F", Some((1, 0x7F))),
+        ] {
+            assert_eq!(first_unprintable(bytes), unprintable, "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn text_that_does_not_fit_tells_why() {
+        for (text, error) in [
+            ("ABCDE", TextFieldError::TooLong { got: 5, max: 4 }),
+            (
+                "A\n",
+                TextFieldError::NonPrintable {
+                    offset: 1,
+                    byte: b'\n',
+                },
+            ),
+            (
+                "\u{e9}",
+                TextFieldError::NonPrintable {
+                    offset: 0,
+                    byte: 0xC3,
+                },
+            ),
+        ] {
+            assert_eq!(padded::<4>(text), Err(error), "{text:?}");
+        }
+    }
 
     #[test]
     fn returns_text_without_trailing_padding() {
@@ -80,10 +159,13 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_view_preserves_every_byte() {
+    fn a_field_displays_its_text_or_else_every_byte() {
+        let display = |bytes| fmt::from_fn(move |formatter| write_field(bytes, formatter));
+        assert_eq!(display(b"A B ").to_string(), "A B", "text");
         assert_eq!(
-            diagnostic_wire_bytes(&[b'A', 0x80, b' ']),
-            "<invalid wire bytes: 41 80 20>"
+            display(b"A\x80 ").to_string(),
+            "<invalid wire bytes: 41 80 20>",
+            "no text"
         );
     }
 }

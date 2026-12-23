@@ -1,23 +1,31 @@
-//! Case-insensitive identifiers used as the first host-file column.
+//! The names in lists of reflectors.
 
-use std::fmt;
-use std::str::FromStr;
+use checked_newtype::checked_text_traits;
 
-/// Nonempty printable-ASCII host-file token without `#`, canonicalized to uppercase.
+/// The name of a reflector in a list, such as `REF030`.
 ///
-/// This catalog identifier has no whitespace and is independent of fixed-width
-/// on-air callsigns. A caller using a name in a filesystem path must separately
-/// validate that path component. See the [host-file example](super::HostFile).
+/// It has one or more characters of printable ASCII, but no space and no `#`.
+/// Small letters become capitals.
+///
+/// Do not use it as the name of a file: it can hold `/` and `..`.
+///
+/// ```
+/// use dstar_gateway_core::hosts::HostName;
+///
+/// let name: HostName = "ref030".parse()?;
+/// assert_eq!(name.as_str(), "REF030");
+/// # Ok::<(), dstar_gateway_core::hosts::HostNameError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HostName(String);
 
 impl HostName {
-    /// Validate an entire token and normalize ASCII letter case.
+    /// Checks a name.
     ///
     /// # Errors
     ///
-    /// Returns [`HostNameError::Empty`] for an empty name, or
-    /// [`HostNameError::InvalidByte`] for `#`, whitespace, controls, or non-ASCII.
+    /// [`HostNameError::Empty`] for no text, and [`HostNameError::InvalidByte`]
+    /// for the first character that a name cannot have.
     pub fn new(value: &str) -> Result<Self, HostNameError> {
         if value.is_empty() {
             return Err(HostNameError::Empty);
@@ -32,60 +40,28 @@ impl HostName {
         Ok(Self(value.to_ascii_uppercase()))
     }
 
-    /// Borrow the canonical catalog identifier.
+    /// The name in capitals.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-impl FromStr for HostName {
-    type Err = HostNameError;
+checked_text_traits!(HostName, HostNameError);
 
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::new(value)
-    }
-}
-
-impl TryFrom<&str> for HostName {
-    type Error = HostNameError;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl AsRef<str> for HostName {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl From<HostName> for String {
-    fn from(value: HostName) -> Self {
-        value.0
-    }
-}
-
-impl fmt::Display for HostName {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-/// Host-file identifier rejected before collection insertion.
+/// Why a text is no [`HostName`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum HostNameError {
-    /// No token was supplied.
+    /// There is no text.
     #[error("host name is empty")]
     Empty,
-    /// A token byte is `#` or outside printable ASCII excluding space.
-    #[error("host name byte {index} is not printable token ASCII: 0x{byte:02X}")]
+    /// The text has a space, a `#` or a character that is not printable ASCII.
+    #[error("byte {byte:#04X} at offset {index} cannot stand in a host name")]
     InvalidByte {
-        /// Zero-based byte index.
+        /// Position of its first byte, counted from 0.
         index: usize,
-        /// Rejected original byte.
+        /// Its first byte.
         byte: u8,
     },
 }

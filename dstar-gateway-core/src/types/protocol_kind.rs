@@ -1,88 +1,123 @@
-//! Runtime protocol discriminator.
+//! The three D-STAR reflector protocols as a value.
 //!
-//! Compile-time protocol distinction lives in the typestate marker
-//! types `DPlus`, `DExtra`, `Dcs`. This enum is the runtime mirror,
-//! used in error variants, diagnostics, log fields, and anywhere a
-//! `Protocol` type parameter has been erased.
+//! The marker types `DPlus`, `DExtra` and `Dcs` tell the protocols apart at
+//! compile time. [`ProtocolKind`] does it where the protocol comes from a list,
+//! a form or a file, and in errors and log fields.
 
-/// D-STAR reflector protocol discriminator.
+use std::num::NonZeroU16;
+use std::str::FromStr;
+use std::time::Duration;
+
+use checked_newtype::forward_formats;
+
+use super::type_error::TypeError;
+
+const DPLUS_PORT: NonZeroU16 = NonZeroU16::new(20001).unwrap();
+const DEXTRA_PORT: NonZeroU16 = NonZeroU16::new(30001).unwrap();
+const DCS_PORT: NonZeroU16 = NonZeroU16::new(30051).unwrap();
+
+/// D-STAR reflector protocol.
 ///
-/// Runtime mirror of the compile-time `Protocol` marker traits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
+/// The text form is the name; reading it ignores the case of the letters.
+///
+/// ```
+/// use dstar_gateway_core::ProtocolKind;
+/// let protocol: ProtocolKind = "dplus".parse()?;
+/// assert_eq!(protocol.to_string(), "DPlus");
+/// assert_eq!(protocol.default_port().get(), 20001);
+/// # Ok::<(), dstar_gateway_core::TypeError>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ProtocolKind {
-    /// `DPlus` (REF reflectors, UDP port 20001 + TCP auth).
+    /// `DPlus`, spoken by `REF` reflectors. A TCP login comes before the link.
     DPlus,
-    /// `DExtra` (XRF/XLX reflectors, UDP port 30001).
+    /// `DExtra`, spoken by `XRF` and `XLX` reflectors.
     DExtra,
-    /// `DCS` (DCS reflectors, UDP port 30051).
+    /// `DCS`, spoken by `DCS` reflectors.
     Dcs,
 }
 
 impl ProtocolKind {
-    /// Default UDP port for this protocol.
-    ///
-    /// Per `ircDDBGateway/Common/DStarDefines.h:115-117`.
+    /// All protocols, in their order.
+    pub const ALL: [Self; 3] = [Self::DPlus, Self::DExtra, Self::Dcs];
+
+    /// Name of the protocol: `DPlus`, `DExtra` or `DCS`.
     #[must_use]
-    pub const fn default_port(self) -> u16 {
+    pub const fn name(self) -> &'static str {
         match self {
-            Self::DPlus => 20001,
-            Self::DExtra => 30001,
-            Self::Dcs => 30051,
+            Self::DPlus => "DPlus",
+            Self::DExtra => "DExtra",
+            Self::Dcs => "DCS",
         }
     }
 
-    /// Identify the protocol from its default UDP port.
+    /// UDP port on which a reflector listens unless its entry names another:
+    /// 20001 for `DPlus`, 30001 for `DExtra`, 30051 for `DCS`.
     ///
-    /// The exact inverse of [`ProtocolKind::default_port`]: `20001` is
-    /// `DPlus`, `30001` is `DExtra`, `30051` is `DCS`. Returns `None` for
-    /// every other port; nonstandard deployments need explicit protocol
-    /// selection rather than a guess.
+    /// `ircDDBGateway/Common/DStarDefines.h:115-117`; for `DPlus` also
+    /// `xlxd/src/main.h:93`.
     #[must_use]
-    pub const fn from_port(port: u16) -> Option<Self> {
-        match port {
-            20001 => Some(Self::DPlus),
-            30001 => Some(Self::DExtra),
-            30051 => Some(Self::Dcs),
-            _ => None,
+    pub const fn default_port(self) -> NonZeroU16 {
+        match self {
+            Self::DPlus => DPLUS_PORT,
+            Self::DExtra => DEXTRA_PORT,
+            Self::Dcs => DCS_PORT,
         }
     }
 
-    /// Whether this protocol requires TCP authentication before UDP linking.
+    /// Time between two keepalive polls of a station: 1 s for `DPlus`, 10 s for
+    /// `DExtra`, 5 s for `DCS`.
     ///
-    /// Only `DPlus` requires this; see
-    /// `ircDDBGateway/Common/DPlusAuthenticator.cpp:62-200`.
+    /// `ircDDBGateway/Common/DPlusHandler.cpp:57`, `DExtraHandler.cpp:51` and
+    /// `DCSHandler.cpp:54`; for `DPlus` also `xlxd/src/main.h:94`.
     #[must_use]
-    pub const fn needs_auth(self) -> bool {
-        matches!(self, Self::DPlus)
+    pub const fn poll_interval(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::DPlus => 1,
+            Self::DExtra => 10,
+            Self::Dcs => 5,
+        })
     }
 
-    /// Identify the protocol from a reflector callsign prefix.
+    /// Silence after which a station gives a reflector up: 30 s for `DPlus`,
+    /// 60 s for `DExtra` and `DCS`.
     ///
-    /// Examines the first three characters (case-insensitive):
+    /// `ircDDBGateway/Common/DPlusHandler.cpp:58`, `DExtraHandler.cpp:52` and
+    /// `DCSHandler.cpp:55`.
+    #[must_use]
+    pub const fn inactivity_timeout(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::DPlus => 30,
+            Self::DExtra | Self::Dcs => 60,
+        })
+    }
+
+    /// Protocol that a reflector with this name speaks.
     ///
-    /// - `"XRF"` or `"XLX"` → [`ProtocolKind::DExtra`]
-    /// - `"REF"` → [`ProtocolKind::DPlus`]
-    /// - `"DCS"` → [`ProtocolKind::Dcs`]
-    ///
-    /// Returns `None` for any other prefix or input shorter than 3 ASCII chars.
+    /// The first three characters decide, in upper or lower case: `REF` is
+    /// `DPlus`, `XRF` and `XLX` are `DExtra`, `DCS` is `DCS`. Every other name
+    /// gives `None`.
     #[must_use]
     pub fn from_reflector_prefix(name: &str) -> Option<Self> {
-        let bytes = name.as_bytes();
-        if bytes.len() < 3 {
-            return None;
-        }
-        let prefix: [u8; 3] = [
-            bytes.first()?.to_ascii_uppercase(),
-            bytes.get(1)?.to_ascii_uppercase(),
-            bytes.get(2)?.to_ascii_uppercase(),
-        ];
-        match &prefix {
-            b"XRF" | b"XLX" => Some(Self::DExtra),
-            b"REF" => Some(Self::DPlus),
-            b"DCS" => Some(Self::Dcs),
+        match name.get(..3)?.to_ascii_uppercase().as_str() {
+            "REF" => Some(Self::DPlus),
+            "XRF" | "XLX" => Some(Self::DExtra),
+            "DCS" => Some(Self::Dcs),
             _ => None,
         }
+    }
+}
+
+forward_formats!(ProtocolKind, name: Display);
+
+impl FromStr for ProtocolKind {
+    type Err = TypeError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|protocol| protocol.name().eq_ignore_ascii_case(value))
+            .ok_or(TypeError::UnknownProtocol)
     }
 }
 
@@ -90,88 +125,76 @@ impl ProtocolKind {
 mod tests {
     use super::*;
 
-    #[test]
-    fn protocol_kind_default_port_dplus() {
-        assert_eq!(ProtocolKind::DPlus.default_port(), 20001);
-    }
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn protocol_kind_default_port_dextra() {
-        assert_eq!(ProtocolKind::DExtra.default_port(), 30001);
-    }
-
-    #[test]
-    fn protocol_kind_default_port_dcs() {
-        assert_eq!(ProtocolKind::Dcs.default_port(), 30051);
-    }
-
-    #[test]
-    fn protocol_kind_needs_auth_only_dplus() {
-        assert!(ProtocolKind::DPlus.needs_auth());
-        assert!(!ProtocolKind::DExtra.needs_auth());
-        assert!(!ProtocolKind::Dcs.needs_auth());
-    }
-
-    #[test]
-    fn protocol_kind_from_reflector_prefix_xrf() {
-        assert_eq!(
-            ProtocolKind::from_reflector_prefix("XRF030"),
-            Some(ProtocolKind::DExtra)
-        );
-    }
-
-    #[test]
-    fn protocol_kind_from_reflector_prefix_xlx() {
-        assert_eq!(
-            ProtocolKind::from_reflector_prefix("XLX307"),
-            Some(ProtocolKind::DExtra)
-        );
-    }
-
-    #[test]
-    fn protocol_kind_from_reflector_prefix_ref() {
-        assert_eq!(
-            ProtocolKind::from_reflector_prefix("REF030"),
-            Some(ProtocolKind::DPlus)
-        );
-    }
-
-    #[test]
-    fn protocol_kind_from_reflector_prefix_dcs() {
-        assert_eq!(
-            ProtocolKind::from_reflector_prefix("DCS001"),
-            Some(ProtocolKind::Dcs)
-        );
-    }
-
-    #[test]
-    fn protocol_kind_from_reflector_prefix_case_insensitive() {
-        assert_eq!(
-            ProtocolKind::from_reflector_prefix("ref030"),
-            Some(ProtocolKind::DPlus)
-        );
-        assert_eq!(
-            ProtocolKind::from_reflector_prefix("Ref030"),
-            Some(ProtocolKind::DPlus)
-        );
-    }
-
-    #[test]
-    fn protocol_kind_from_reflector_prefix_unknown() {
-        assert_eq!(ProtocolKind::from_reflector_prefix("FOO123"), None);
-    }
-
-    #[test]
-    fn protocol_kind_from_reflector_prefix_too_short() {
-        assert_eq!(ProtocolKind::from_reflector_prefix("XR"), None);
-    }
-
-    #[test]
-    fn protocol_kind_from_port_inverts_default_port() {
-        for kind in [ProtocolKind::DPlus, ProtocolKind::DExtra, ProtocolKind::Dcs] {
-            assert_eq!(ProtocolKind::from_port(kind.default_port()), Some(kind));
+    fn every_protocol_has_its_port_and_a_name_that_reads_back() -> TestResult {
+        for (protocol, name, port) in [
+            (ProtocolKind::DPlus, "DPlus", 20001),
+            (ProtocolKind::DExtra, "DExtra", 30001),
+            (ProtocolKind::Dcs, "DCS", 30051),
+        ] {
+            assert_eq!(protocol.default_port().get(), port, "port of {name}");
+            assert_eq!(protocol.to_string(), name, "name of {protocol:?}");
+            for text in [
+                name.to_owned(),
+                name.to_lowercase(),
+                name.to_uppercase(),
+                format!("{protocol:?}"),
+            ] {
+                assert_eq!(text.parse::<ProtocolKind>()?, protocol, "{text}");
+            }
         }
-        assert_eq!(ProtocolKind::from_port(30052), None);
-        assert_eq!(ProtocolKind::from_port(0), None);
+        for unknown in ["", "D-Plus", "DPlus ", "REF", "CCS"] {
+            assert_eq!(
+                unknown.parse::<ProtocolKind>(),
+                Err(TypeError::UnknownProtocol),
+                "{unknown:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_station_polls_many_times_before_it_gives_up() {
+        for (protocol, interval, timeout) in [
+            (ProtocolKind::DPlus, 1, 30),
+            (ProtocolKind::DExtra, 10, 60),
+            (ProtocolKind::Dcs, 5, 60),
+        ] {
+            assert_eq!(
+                protocol.poll_interval().as_secs(),
+                interval,
+                "seconds between two polls of {protocol}"
+            );
+            assert_eq!(
+                protocol.inactivity_timeout().as_secs(),
+                timeout,
+                "seconds of silence that end a link of {protocol}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_three_letters_of_a_reflector_tell_its_protocol() {
+        for (name, protocol) in [
+            ("REF030", Some(ProtocolKind::DPlus)),
+            ("ref030", Some(ProtocolKind::DPlus)),
+            ("Ref030", Some(ProtocolKind::DPlus)),
+            ("XRF030", Some(ProtocolKind::DExtra)),
+            ("XLX307", Some(ProtocolKind::DExtra)),
+            ("DCS001", Some(ProtocolKind::Dcs)),
+            ("DCS", Some(ProtocolKind::Dcs)),
+            ("FOO123", None),
+            ("XR", None),
+            ("", None),
+            ("D\u{c9}CS", None),
+        ] {
+            assert_eq!(
+                ProtocolKind::from_reflector_prefix(name),
+                protocol,
+                "{name:?}"
+            );
+        }
     }
 }
