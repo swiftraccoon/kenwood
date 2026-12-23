@@ -9,6 +9,10 @@ name = "durable-file"
 path = "durable-file"
 
 [[packages]]
+name = "cli-console"
+path = "cli-console"
+
+[[packages]]
 name = "kenwood-schema"
 path = "kenwood-schema"
 

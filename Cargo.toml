@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "cli-console",
     "durable-file",
     "kenwood-schema",
     "kenwood-transport",

@@ -1,0 +1,38 @@
+[package]
+name = "cli-console"
+version = "0.1.0"
+authors = ["swiftraccoon"]
+categories = ["accessibility", "command-line-interface"]
+edition = "2024"
+keywords = ["accessibility", "cli", "logging", "screen-reader", "terminal"]
+license = "GPL-2.0-or-later"
+publish = false
+repository = "https://github.com/swiftraccoon/kenwood"
+rust-version = "1.99"
+description = "Printed lines, log files, variables and exit codes of command-line programs"
+
+[features]
+# Parses the command line and prints help and usage errors like other messages.
+clap = ["dep:clap"]
+# Reads the variables of a program from the environment and from a file.
+env-file = []
+# Writes tracing events to stderr and to a new file for each session.
+logging = ["dep:time", "dep:tracing-appender", "dep:tracing-subscriber"]
+
+[dependencies]
+clap = { version = "4.6.7", features = ["derive"], optional = true }
+thiserror = "2.0.21"
+time = { version = "0.3.55", default-features = false, features = [
+    "formatting",
+    "macros",
+    "std",
+], optional = true }
+tracing-appender = { version = "0.2.5", optional = true }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"], optional = true }
+
+[dev-dependencies]
+proptest = "1.12.0"
+tempfile = "3.27.0"
+
+[lints]
+workspace = true
