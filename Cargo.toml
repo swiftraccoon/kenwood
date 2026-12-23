@@ -26,6 +26,7 @@ members = [
     "tmd750-repl",
     "tmd750-fw",
     "tmd750-fw-cli",
+    "tmd750-panel",
     "mmdvm",
     "mmdvm-core",
     "nmea-codec",
