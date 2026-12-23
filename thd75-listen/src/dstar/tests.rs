@@ -1,6 +1,7 @@
-//! Scripted receive-only modem sessions and speech boundaries.
+//! A scripted radio, recordings, and the begin and end of the sound.
 
 use super::*;
+use cli_console::accessibility::check_output;
 use dstar_gateway_core::{HeaderFlags, Suffix, VoiceFrame};
 use kenwood_transport::MockTransport;
 
@@ -10,14 +11,14 @@ fn spoken_status_and_callsigns_are_separate_from_audio() -> Result<(), Failure> 
     let destination = Callsign::from_wire_bytes(*b"CQCQCQ  ");
     let line = announcement(source, destination);
     assert_eq!(line, "Receiving W1AW for CQCQCQ.");
-    thd75_repl::lint::check_output(&line)?;
-    thd75_repl::lint::check_output(LISTENING)?;
-    thd75_repl::lint::check_output(TERMINAL_ACTIVE)?;
-    thd75_repl::lint::check_output(&Receiver::default().summary())?;
+    check_output(&line)?;
+    check_output(LISTENING)?;
+    check_output(TERMINAL_ACTIVE)?;
+    check_output(&Receiver::default().summary())?;
     let malformed = Callsign::from_wire_bytes(*b"A\r\n\x1b[2J ");
     let line = announcement(malformed, malformed);
     assert_eq!(line, "Receiving unknown for unknown.");
-    thd75_repl::lint::check_output(&line)?;
+    check_output(&line)?;
     Ok(())
 }
 
@@ -34,7 +35,7 @@ pub(super) fn header() -> DstarHeader {
 
 pub(super) fn voice() -> VoiceFrame {
     VoiceFrame {
-        // REF030 speech frame from the mbelib-rs synthesis tuning fixtures.
+        // Speech, from the tests of `mbelib-rs`.
         ambe: [0xf8, 0x98, 0x96, 0x1a, 0x62, 0x7b, 0xc0, 0x3c, 0x90],
         ..VoiceFrame::silence()
     }
@@ -64,7 +65,7 @@ fn source_options_are_disjoint_and_checked_before_io() -> Result<(), Failure> {
     for invalid in [
         &[flag, peer, "W1AW", "C", "0"][..],
         &[flag, peer, "W1AW", "C", "65536"],
-        &[flag, peer, "W1AW", "c", "5"],
+        &[flag, peer, "W1AW", "1", "5"],
         &[flag, peer, "W1AW", "AB", "5"],
         &[flag, peer, "", "C", "5"],
         &[flag, peer, "ABCDEFGH", "C", "5"],

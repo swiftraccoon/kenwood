@@ -1,78 +1,63 @@
-//! Pure format functions for every user-facing listener string.
+//! Texts of the program.
 //!
-//! Same accessibility contract as the `thd75-repl` output module: one
-//! self-contained spoken line per datum, label-colon-value shapes,
-//! units spelled out, `Error: ` prefix on errors. Tests run every
-//! string through `thd75_repl::lint`.
+//! A line has one fact and is understood by itself, and units are words, so
+//! that a screen reader can speak it. The tests check that with
+//! [`cli_console::accessibility`]. The messages of the D-STAR sources stand
+//! where they are printed.
 
+use cli_console::accessibility::megahertz;
 use if_dsp::DemodMode;
 
 use crate::parser::{FilterWidth, ListenerFrequency, SignalLevel, Volume};
 
-/// `TH-D75 IF listener, version {v}.`
+/// Return the first line of a session: `TH-D75 IF listener, version 0.1.0.`
 #[must_use]
 pub fn banner(version: &str) -> String {
     format!("TH-D75 IF listener, version {version}.")
 }
 
-/// `{x} megahertz` with trailing zeros trimmed (`435.64 megahertz`).
-#[must_use]
-pub fn mhz(frequency: ListenerFrequency) -> String {
-    let mhz = f64::from(frequency.as_hz()) / 1_000_000.0;
-    let s = format!("{mhz:.6}");
-    let s = s.trim_end_matches('0');
-    let s = if s.ends_with('.') {
-        format!("{s}0")
-    } else {
-        s.to_string()
-    };
-    format!("{s} megahertz")
-}
-
-/// `Listening on {mhz}, {mode} mode. Type help for commands.`
+/// Return the line after the start:
+/// `Listening on 435.64 megahertz, USB mode. Type help for commands.`
 #[must_use]
 pub fn ready(frequency: ListenerFrequency, mode: DemodMode) -> String {
     format!(
         "Listening on {}, {mode} mode. Type help for commands.",
-        mhz(frequency)
+        megahertz(frequency.as_hz())
     )
 }
 
-/// `Tuned to {mhz}.`
+/// Return the answer to `tune`: `Tuned to 435.64 megahertz.`
 #[must_use]
 pub fn tuned(frequency: ListenerFrequency) -> String {
-    format!("Tuned to {}.", mhz(frequency))
+    format!("Tuned to {}.", megahertz(frequency.as_hz()))
 }
 
-/// `Mode set to {mode}.`
+/// Return the answer to `mode`: `Mode set to USB.`
 #[must_use]
 pub fn mode_set(mode: DemodMode) -> String {
     format!("Mode set to {mode}.")
 }
 
-/// `Filter width set to {x} kilohertz.`
+/// Return the answer to `filter`: `Filter width set to 2.4 kilohertz.`
 #[must_use]
 pub fn filter_set(width: FilterWidth) -> String {
     format!("Filter width set to {} kilohertz.", width.hz() / 1_000.0)
 }
 
-/// `Volume set to {p} percent.`
+/// Return the answer to `volume`: `Volume set to 50 percent.`
 #[must_use]
 pub fn volume_set(volume: Volume) -> String {
     format!("Volume set to {} percent.", volume.percent())
 }
 
-/// `Signal: {x} decibels below full scale.`
-///
-/// The validated input carries a finite reading clamped to -120 through
-/// zero dBFS; the spoken form uses its magnitude.
+/// Return the answer to `signal`: `Signal: 12.3 decibels below full scale.`
 #[must_use]
 pub fn signal(level: SignalLevel) -> String {
     let below = level.dbfs().abs();
     format!("Signal: {below:.1} decibels below full scale.")
 }
 
-/// Multi-line status block; every line is self-contained.
+/// Return the answer to `status`: one line for each value and counter.
 #[must_use]
 pub fn status(
     frequency: ListenerFrequency,
@@ -83,7 +68,7 @@ pub fn status(
 ) -> String {
     format!(
         "Frequency: {}\nMode: {mode}\nFilter width: {} kilohertz\nVolume: {} percent\nAudio input blocks: {}\nAudio output blocks: {}\nAudio input overruns: {}\nAudio output underruns: {}",
-        mhz(frequency),
+        megahertz(frequency.as_hz()),
         filter.hz() / 1_000.0,
         volume.percent(),
         stream.input_blocks,
@@ -93,44 +78,102 @@ pub fn status(
     )
 }
 
-/// Audio stream health counters for the status block.
+/// Counters of the sound since the start of the session.
+///
+/// While sound is played, the first two grow.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct StreamHealth {
-    /// Input callbacks delivered so far.
+    /// Blocks that came from the radio.
     pub input_blocks: usize,
-    /// Output callbacks served so far.
+    /// Blocks that the sound output asked for.
     pub output_blocks: usize,
-    /// Input chunks dropped because processing fell behind.
+    /// Blocks from the radio that were dropped because the computer was too
+    /// slow.
     pub overruns: usize,
-    /// Output callbacks that ran short of samples.
+    /// Blocks for the sound output in which samples were missing.
     pub underruns: usize,
 }
 
-/// `Radio restored. Goodbye.`
+/// Return the last line of a session after which the radio is as before.
 #[must_use]
 pub const fn goodbye() -> &'static str {
     "Radio restored. Goodbye."
 }
 
-/// `Warning: could not restore {item}. Check the radio.`
+/// Return the line for a setting that is not set back:
+/// `Warning: could not restore Band B frequency. Check the radio.`
 #[must_use]
 pub fn restore_warning(item: &str) -> String {
     format!("Warning: could not restore {item}. Check the radio.")
 }
 
-/// `Error: {message}` - the canonical error prefix.
-#[must_use]
-pub fn error(e: impl std::fmt::Display) -> String {
-    format!("Error: {e}")
-}
-
-/// One-shot notice when the audio output falls behind.
+/// Return the line for the first time that samples were missing.
 #[must_use]
 pub const fn underrun_notice() -> &'static str {
     "Audio output fell behind once. Continuing."
 }
 
-/// The command list, one command per line.
+/// Return all forms of the command line, for `--help`.
+#[must_use]
+pub const fn usage() -> &'static str {
+    "\
+Listen to D-STAR reflectors, to recordings, and to SSB, CW and AM with a TH-D75.
+
+thd75-listen --dstar-ref HOST:PORT CALLSIGN MODULE SECONDS
+  Play the calls on one module of a REF reflector for so many seconds.
+  It needs the network and no radio, and it never transmits.
+  PORT is usually 20001. SECONDS is a number from 1 through 65535.
+  CALLSIGN is your own in capital letters, registered for D-STAR.
+
+thd75-listen --dstar-list CALLSIGN [PREFIX]
+  Print the names and addresses of the REF reflectors.
+  It needs the network and your registered callsign.
+  PREFIX, such as REF03, selects the names that begin with it.
+
+thd75-listen --dstar-file PATH
+  Play a recording: a call header of 41 bytes, then voice frames of 9 bytes.
+
+thd75-listen --dstar-bt PEER SECONDS
+  Play what is spoken into a TH-D75 in Reflector Terminal Mode.
+  It needs Linux or macOS and a radio that is paired over Bluetooth.
+  Set Menu 650 to Reflector TERM Mode and Menu 985 to Bluetooth first.
+  PEER is the address of the radio. On macOS its name works as well.
+  The radio stays in this mode at the end.
+
+These options come last and go with the forms that play D-STAR.
+  --history: list the last 20 calls at the end.
+  --controls: type volume 50, mute, unmute, history or stop while it plays.
+  The option --controls goes with --dstar-ref only.
+
+These forms write sound to standard output and messages to standard error.
+The sound has one channel and 8000 samples per second.
+A sample is a signed number of 16 bits, low byte first.
+Pipe the sound to a player. This example is for Linux.
+thd75-listen --dstar-file call.bin | aplay -q -t raw -r 8000 -c 1 -f S16_LE
+
+thd75-listen [--port DEVICE] [--freq MEGAHERTZ]
+  Listen to SSB, CW and AM with a TH-D75 on a USB cable.
+  Set Menu 980 to COM plus AF IF Output, and the speaker to 48000 hertz.
+  Set Band B to VFO mode, at most 5 megahertz from the wanted frequency.
+  DEVICE is the serial port of the radio. Without it, the program finds one.
+  MEGAHERTZ is a multiple of 0.005 from 0.1 through 524.
+  Without it, the frequency is 435.640 megahertz.
+  At the prompt, the command help lists all commands.
+  The radio gets its settings back at the end.
+
+thd75-listen --help
+  Print this text. The option -h does the same.
+
+Exit code 0 is success, 1 is a failure, and 2 is a wrong command line."
+}
+
+/// Return the line after an error in the command line.
+#[must_use]
+pub const fn usage_hint() -> &'static str {
+    "Type thd75-listen --help for all forms of the command line."
+}
+
+/// Return the commands of the prompt, one on each line.
 #[must_use]
 pub const fn help() -> &'static str {
     "tune 435.640: Tune the radio, megahertz, 5 kilohertz steps
@@ -143,7 +186,7 @@ help: Show this list
 quit: Restore the radio and exit"
 }
 
-/// Guidance when the radio's audio interface cannot be found.
+/// Return what to check when the computer has no sound device of the radio.
 #[must_use]
 pub const fn no_device_guidance() -> &'static str {
     "The radio's audio device was not found.
@@ -153,7 +196,7 @@ Check that the radio is on and Menu 980 is COM plus AF IF Output.
 A radio that only charges never appears as an audio device."
 }
 
-/// Guidance when no TH-D75 USB serial port exists.
+/// Return what to check when the computer has no serial port of the radio.
 #[must_use]
 pub const fn no_serial_guidance() -> &'static str {
     "No TH-D75 USB serial port was found.
@@ -165,22 +208,14 @@ A radio that only charges never shows a serial port."
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thd75_repl::lint;
+    use cli_console::accessibility::check_output;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     fn assert_lint(s: &str) {
-        if let Err(v) = lint::check_output(s) {
+        if let Err(v) = check_output(s) {
             unreachable!("line {s:?} failed accessibility lint: {v:?}");
         }
-    }
-
-    #[test]
-    fn mhz_trims_trailing_zeros() -> TestResult {
-        assert_eq!(mhz("435.640".parse()?), "435.64 megahertz");
-        assert_eq!(mhz("146.000".parse()?), "146.0 megahertz");
-        assert_eq!(mhz("14.075".parse()?), "14.075 megahertz");
-        Ok(())
     }
 
     #[test]
@@ -189,6 +224,8 @@ mod tests {
         assert_lint(goodbye());
         assert_lint(underrun_notice());
         assert_lint(help());
+        assert_lint(usage());
+        assert_lint(usage_hint());
         assert_lint(no_device_guidance());
         assert_lint(no_serial_guidance());
     }
@@ -247,8 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn errors_and_warnings_lint() {
-        assert_lint(&error("something broke"));
+    fn warnings_lint() {
         assert_lint(&restore_warning("USB audio output"));
     }
 }

@@ -1,7 +1,9 @@
-//! Play D-STAR speech from a `DPlus` reflector, Bluetooth Terminal or file.
+//! Plays D-STAR speech of a `DPlus` reflector, of a radio in Reflector Terminal
+//! Mode, or of a recording.
 //!
-//! Only PCM goes to standard output. A slow player cannot block the modem
-//! task. A full audio queue ends the session with an error.
+//! The sound of a reflector or a radio goes to stdout through a queue of 25
+//! frames (half a second) and a thread, so that a slow player does not hold up
+//! the link. If the queue is full, the program ends with an error.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -11,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::sync_channel;
 use std::time::Duration;
 
+use cli_console::aeprintln;
 use dstar_gateway_core::{Callsign, DstarHeader, ENCODED_LEN};
 use kenwood_thd75::{DstarGateway, EitherTransport, Error, LinkDiagnosis, PersistentMmdvm, Radio};
 use mbelib_rs::AmbeDecoder;
@@ -25,20 +28,22 @@ mod reflector;
 #[cfg(test)]
 mod tests;
 
-type Failure = Box<dyn std::error::Error + Send + Sync>;
+pub(super) type Failure = Box<dyn std::error::Error + Send + Sync>;
 
-/// One 20 ms frame of 8 kHz mono signed 16-bit little-endian PCM.
+/// Sound of one voice frame: 160 samples of 16 bits, low byte first, for 20 ms.
 type Audio = [u8; 320];
 
 const LISTENING: &str = "Listening in D-STAR Terminal mode. Automatic echo is off.";
 const TERMINAL_ACTIVE: &str = "Terminal mode remains active.";
 
+/// Line for a call that begins.
 fn announcement(origin: Callsign, destination: Callsign) -> String {
     let origin = origin.text().unwrap_or("unknown");
     let destination = destination.text().unwrap_or("unknown");
     format!("Receiving {origin} for {destination}.")
 }
 
+/// Decodes one call after the other and counts what it got.
 #[derive(Default)]
 struct Receiver {
     decoder: Option<AmbeDecoder>,
@@ -50,6 +55,7 @@ struct Receiver {
 }
 
 impl Receiver {
+    /// Last line of a session.
     fn summary(&self) -> String {
         format!(
             "Received {} calls and {} voice frames. Losses {}.",
@@ -57,6 +63,7 @@ impl Receiver {
         )
     }
 
+    /// Begin a call. Its decoder knows nothing of the calls before.
     fn start(&mut self, header: &DstarHeader) {
         self.calls = self.calls.saturating_add(1);
         if self.history.len() == 20 {
@@ -64,9 +71,10 @@ impl Receiver {
         }
         self.history.push_back((header.my_call, 0));
         self.decoder = Some(AmbeDecoder::new());
-        eprintln!("{}", announcement(header.my_call, header.ur_call));
+        aeprintln!("{}", announcement(header.my_call, header.ur_call));
     }
 
+    /// Return the sound of a voice frame, or nothing between two calls.
     fn decode(&mut self, ambe: &[u8; 9]) -> Option<Audio> {
         let samples = self.decoder.as_mut()?.decode_frame(ambe);
         if let Some((_, count)) = self.history.back_mut() {
@@ -80,8 +88,10 @@ impl Receiver {
         Some(audio)
     }
 
-    /// Only a header starts synthesis. A gap invalidates the prediction
-    /// history even if further data arrives before the next header.
+    /// Take an event of the radio and return the sound of a voice frame.
+    ///
+    /// After a loss there is no sound until the next header, because the decoder
+    /// needs the frames before.
     fn consume(&mut self, event: &DstarEvent) -> Option<Audio> {
         match event {
             DstarEvent::VoiceStart(header) => self.start(header),
@@ -119,18 +129,24 @@ fn open(_peer: &str) -> Result<EitherTransport, Failure> {
     Err("Native Bluetooth reception requires Linux or macOS.".into())
 }
 
+/// Pass the sound of the radio to `send` for this time.
+///
+/// # Errors
+///
+/// Returns an error if the modem is not ready to receive at the start or at the
+/// end, if the link breaks, or if `send` fails.
 async fn listen(
     gateway: &mut DstarGateway<EitherTransport, PersistentMmdvm>,
     duration: Duration,
     mut send: impl FnMut(Audio) -> Result<(), Failure>,
 ) -> Result<Receiver, Failure> {
-    // The queued startup reply can describe the previous mode.
+    // The first answer can still show the mode before the start.
     let _initial = gateway.poll_status().await?;
     let status = gateway.poll_status().await?;
-    if status.mode != ModemMode::Dstar || status.tx() {
+    if status.mode != ModemMode::Dstar || status.flags.tx() {
         return Err("Expected D-STAR mode with transmit idle.".into());
     }
-    eprintln!("{LISTENING}");
+    aeprintln!("{LISTENING}");
     let mut receiver = Receiver::default();
     let end = tokio::time::Instant::now() + duration;
     while tokio::time::Instant::now() < end {
@@ -142,12 +158,16 @@ async fn listen(
         }
     }
     let status = gateway.poll_status().await?;
-    if status.mode != ModemMode::Dstar || status.tx() {
+    if status.mode != ModemMode::Dstar || status.flags.tx() {
         return Err("The radio left receive mode. Check its status.".into());
     }
     Ok(receiver)
 }
 
+/// Listen to a radio in Reflector Terminal Mode, and close its connection.
+///
+/// A radio that answers the CAT command `ID` within 2 seconds is not in this
+/// mode. The connection is closed in every case, and the mode stays on.
 async fn receive(
     transport: EitherTransport,
     duration: Duration,
@@ -167,7 +187,7 @@ async fn receive(
         radio.disconnect().await?;
         return Err("No modem reply. Check menus 650 and 985.".into());
     }
-    let config = DstarModemConfig::new("N0CALL")?.without_automatic_echo();
+    let config = DstarModemConfig::new("N0CALL")?;
     let mut gateway = DstarGateway::start_gateway_mode(radio, config)
         .await
         .map_err(|failure| failure.1)?;
@@ -180,12 +200,17 @@ async fn receive(
     received
 }
 
-enum Source {
+/// Where the speech comes from.
+pub(super) enum Source {
+    /// What is spoken into a paired radio.
     Bluetooth { peer: String, duration: Duration },
+    /// The calls on a module of a reflector.
     Reflector(Reflector),
+    /// One call in a file.
     Recording(PathBuf),
 }
 
+/// Read a number of seconds from 1 through 65535.
 fn duration(seconds: &str) -> Result<Duration, Failure> {
     let seconds = seconds
         .parse::<NonZeroU16>()
@@ -209,16 +234,21 @@ impl Source {
                 Ok(Self::Recording(path.into()))
             }
             [flag, ..] if flag == "--dstar-ref" => {
-                Err("Use --dstar-ref <host:port> <callsign> <module> <seconds>.".into())
+                Err("Use --dstar-ref HOST:PORT CALLSIGN MODULE SECONDS.".into())
             }
-            [flag, ..] if flag == "--dstar-file" => Err("Use --dstar-file <path>.".into()),
-            _ => Err("Use --dstar-bt <peer> <seconds>.".into()),
+            [flag, ..] if flag == "--dstar-file" => Err("Use --dstar-file PATH.".into()),
+            _ => Err("Use --dstar-bt PEER SECONDS.".into()),
         }
     }
 }
 
-/// A recording contains one CRC-checked radio header and at least
-/// one bare AMBE frame. Read one frame at a time without a live deadline.
+/// Play a recording: a header with a valid checksum, and at least one AMBE
+/// frame.
+///
+/// # Errors
+///
+/// Returns an error for a wrong checksum, before there is any sound, and for a
+/// last frame that is not complete, after the sound of the others.
 fn playback(mut input: impl BufRead, mut output: impl Write) -> Result<Receiver, Failure> {
     let mut bytes = [0; ENCODED_LEN];
     input.read_exact(&mut bytes)?;
@@ -239,16 +269,61 @@ fn playback(mut input: impl BufRead, mut output: impl Write) -> Result<Receiver,
     }
 }
 
-pub(super) fn run(args: impl Iterator<Item = String>) -> Result<(), Failure> {
-    let mut args = args.collect::<Vec<_>>();
-    if args.first().is_some_and(|flag| flag == "--dstar-list") {
-        return controls::directory(&args);
+/// What the command line asks for.
+pub(super) enum Request {
+    /// Print the list of reflectors.
+    Directory(controls::Directory),
+    /// Play a source.
+    Playback {
+        source: Source,
+        /// Take commands from stdin meanwhile.
+        interactive: bool,
+        /// List the last calls at the end.
+        history: bool,
+    },
+}
+
+impl Request {
+    /// Whether the first argument selects a D-STAR mode.
+    pub(super) fn is_named_by(args: &[String]) -> bool {
+        matches!(
+            args.first().map(String::as_str),
+            Some("--dstar-bt" | "--dstar-ref" | "--dstar-file" | "--dstar-list")
+        )
     }
-    let (interactive, history) = controls::options(&mut args);
-    let source = Source::parse(&args)?;
-    if interactive && !matches!(source, Source::Reflector(_)) {
-        return Err("Use --controls with --dstar-ref.".into());
+
+    /// Check the arguments without any input or output.
+    pub(super) fn parse(mut args: Vec<String>) -> Result<Self, Failure> {
+        if args.first().is_some_and(|flag| flag == "--dstar-list") {
+            return controls::Directory::parse(&args).map(Self::Directory);
+        }
+        let (interactive, history) = controls::options(&mut args);
+        let source = Source::parse(&args)?;
+        if interactive && !matches!(source, Source::Reflector(_)) {
+            return Err("Use --controls with --dstar-ref.".into());
+        }
+        Ok(Self::Playback {
+            source,
+            interactive,
+            history,
+        })
     }
+
+    /// Print the list, or play the source to its end.
+    pub(super) fn run(self) -> Result<(), Failure> {
+        match self {
+            Self::Directory(directory) => directory.print(),
+            Self::Playback {
+                source,
+                interactive,
+                history,
+            } => play(source, interactive, history),
+        }
+    }
+}
+
+/// Play a source. The sound goes to stdout, and everything else to stderr.
+fn play(source: Source, interactive: bool, history: bool) -> Result<(), Failure> {
     if std::io::stdout().is_terminal() {
         return Err("Pipe output to a mono PCM player at 8000 hertz.".into());
     }
@@ -258,7 +333,7 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<(), Failure> {
         if history {
             controls::history(&report);
         }
-        eprintln!("{}", report.summary());
+        aeprintln!("{}", report.summary());
         return Ok(());
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -287,7 +362,7 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<(), Failure> {
                 #[cfg(not(target_os = "linux"))]
                 let link = open(&peer)?;
                 let report = Box::pin(receive(link, duration, send)).await?;
-                eprintln!("{TERMINAL_ACTIVE}");
+                aeprintln!("{TERMINAL_ACTIVE}");
                 Ok(report)
             }
             Source::Reflector(server) => Box::pin(server.listen(send, interactive)).await,
@@ -302,6 +377,6 @@ pub(super) fn run(args: impl Iterator<Item = String>) -> Result<(), Failure> {
     if history {
         controls::history(&report);
     }
-    eprintln!("{}", report.summary());
+    aeprintln!("{}", report.summary());
     Ok(())
 }

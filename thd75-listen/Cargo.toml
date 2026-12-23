@@ -10,7 +10,7 @@ publish = false
 readme = "README.md"
 repository = "https://github.com/swiftraccoon/kenwood"
 rust-version = "1.99"
-description = "Accessible D-STAR voice and Kenwood TH-D75 USB IF listener"
+description = "Plays D-STAR reflectors, and receives SSB, CW and AM with a Kenwood TH-D75"
 
 [lib]
 name = "thd75_listen"
@@ -21,6 +21,8 @@ name = "thd75-listen"
 path = "src/main.rs"
 
 [dependencies]
+checked-newtype = { path = "../checked-newtype" }
+cli-console = { path = "../cli-console" }
 dstar-gateway = { path = "../dstar-gateway" }
 dstar-gateway-core = { path = "../dstar-gateway-core" }
 if-dsp = { path = "../if-dsp" }
@@ -31,11 +33,11 @@ mmdvm = { path = "../mmdvm", features = ["dstar"] }
 # alsa-sys `links = "alsa"` value must be unique in the graph).
 cpal = "0.18.2"
 rustyline = "19.0.0"
-tokio = { version = "1.54.1", features = ["net", "rt", "time"] }
+tokio = { version = "1.54.1", features = ["rt", "time"] }
 
 [dev-dependencies]
 kenwood-transport = { path = "../kenwood-transport" }
-thd75-repl = { path = "../thd75-repl" }
+tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["test-util"] }
 
 [lints]

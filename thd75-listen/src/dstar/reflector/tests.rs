@@ -1,47 +1,41 @@
-//! Scripted `DPlus` client events. No sockets or live radio are needed.
+//! Events of a `DPlus` client without a socket.
 
 use super::*;
 use crate::dstar::tests::{header, voice};
-use dstar_gateway_core::codec::dplus;
-use dstar_gateway_core::{Callsign, ClientProtocol, DisconnectReason, SessionConfig, SessionCore};
-use std::net::{IpAddr, Ipv4Addr};
+use cli_console::accessibility::check_output;
+use dstar_gateway::auth::AuthPhase;
+use dstar_gateway_core::codec::{Link2Result, StreamEncoder, dplus};
+use dstar_gateway_core::hosts::HostDirectory;
+use dstar_gateway_core::{Callsign, DisconnectReason, ProtocolKind, SessionConfig, SessionCore};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Instant;
 
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 20001);
 const REF: Callsign = Callsign::from_wire_bytes(*b"REF030 C");
 
 #[test]
 fn explicit_peers_and_status() -> Result<(), Failure> {
-    for value in [
+    assert_eq!(
+        endpoint("ref.example:20001")?.to_string(),
         "ref.example:20001",
-        "localhost:5",
-        "192.0.2.1:1",
-        "[::1]:65535",
-    ] {
-        assert_eq!(Peer::new(value)?.0, value);
-    }
-    for value in [
-        "ref.example",
-        ":1",
-        "host:",
-        "host:0",
-        "host:65536",
-        "bad\nhost:2",
-        "user@host:20001",
-        ".bad:1",
-        "a..b:1",
-        "host-:1",
-        "[::1]:0",
-        "192.0.2.1:0",
-    ] {
-        assert!(Peer::new(value).is_err(), "accepted invalid peer {value:?}");
+        "name and port"
+    );
+    for value in ["ref.example", "ref.example:0", "user@host:20001"] {
+        let refused = endpoint(value).err().ok_or("invalid peer accepted")?;
+        check_output(&refused.to_string())?;
     }
     let status = listening(Module::D);
     assert_eq!(status, "Listening on reflector module D.");
-    thd75_repl::lint::check_output(&status)?;
+    check_output(&status)?;
+    let warning = without_login(&AuthError::Timeout {
+        elapsed: Duration::from_secs(10),
+        phase: AuthPhase::Connect,
+    });
+    check_output(&warning)?;
     Ok(())
 }
 
-fn start(stream_id: StreamId, route: Callsign) -> Event<DPlus> {
+fn start(stream_id: StreamId, route: Callsign) -> Event {
     Event::VoiceStart {
         stream_id,
         header: DstarHeader {
@@ -53,7 +47,7 @@ fn start(stream_id: StreamId, route: Callsign) -> Event<DPlus> {
     }
 }
 
-fn data(stream_id: StreamId, seq: u8) -> Event<DPlus> {
+fn data(stream_id: StreamId, seq: u8) -> Event {
     Event::VoiceFrame {
         stream_id,
         seq,
@@ -122,9 +116,10 @@ fn sequence_wrap_duplicate_gap_and_invalid_index_reset_history() -> Result<(), F
     let next = stream
         .consume(&data(sid, 0))?
         .ok_or("missing wrapped frame")?;
-    assert_ne!(first, next, "decoder did not retain history across wrap");
+    assert_ne!(first, next, "the decoder forgot the frame before");
     assert_eq!(stream.receiver.losses, 0);
     assert_eq!(stream.consume(&data(sid, 3))?, Some(first));
+    assert!(stream.consume(&data(sid, 2))?.is_none(), "late frame");
     assert_eq!(stream.receiver.losses, 1);
     assert!(
         stream.consume(&data(sid, 21))?.is_none(),
@@ -138,25 +133,19 @@ fn sequence_wrap_duplicate_gap_and_invalid_index_reset_history() -> Result<(), F
 fn connected(now: Instant) -> Result<SessionCore, Failure> {
     let mut core = SessionCore::new(SessionConfig {
         protocol: ClientProtocol::DPlus,
-        callsign: RoutingCallsign::new("W1AW")?,
+        callsign: "W1AW".parse()?,
         local_module: Module::B,
         reflector_module: Module::C,
         peer: PEER,
     });
-    core.attach_host_list(dplus::HostList::new())?;
+    core.attach_host_list(HostDirectory::new())?;
     core.enqueue_connect(now)?;
-    let _link1 = core.pop_transmit(now).ok_or("missing first link packet")?;
-    let mut reply = [0; 16];
-    let len = dplus::encode_link1_ack(&mut reply)?;
-    core.handle_input(now, PEER, reply.get(..len).ok_or("link one")?)?;
-    let _link2 = core.pop_transmit(now).ok_or("missing second link packet")?;
-    let len = dplus::encode_link2_reply(&mut reply, dplus::Link2Result::Accept)?;
-    core.handle_input(now, PEER, reply.get(..len).ok_or("link two")?)?;
+    let _link1 = core.pop_transmit().ok_or("missing first link packet")?;
+    core.handle_input(now, PEER, &dplus::LINK1)?;
+    let _link2 = core.pop_transmit().ok_or("missing second link packet")?;
+    core.handle_input(now, PEER, &dplus::encode_link2_reply(Link2Result::Accept))?;
     assert!(
-        matches!(
-            core.pop_event::<DPlus>(),
-            Some(Event::Connected { peer: PEER })
-        ),
+        matches!(core.pop_event(), Some(Event::Connected { peer: PEER })),
         "handshake did not complete"
     );
     Ok(core)
@@ -167,20 +156,23 @@ fn reflector_wire_downlink_plays_exact_pcm_without_return_audio() -> Result<(), 
     let now = Instant::now();
     let mut core = connected(now)?;
     let mut stream = Downlink::new(Module::C);
-    let sid = StreamId::new(17).ok_or("valid stream ID")?;
-    let header = DstarHeader {
-        rpt1: REF,
-        ..header()
+    let sent = StreamEncoder {
+        protocol: ProtocolKind::DPlus,
+        stream_id: StreamId::new(17).ok_or("valid stream ID")?,
+        header: DstarHeader {
+            rpt1: REF,
+            ..header()
+        },
     };
-    let mut bytes = [0; 64];
-    let len = dplus::encode_voice_header(&mut bytes, sid, &header)?;
-    core.handle_input(now, PEER, bytes.get(..len).ok_or("header")?)?;
-    let len = dplus::encode_voice_data(&mut bytes, sid, FrameSequence::ZERO, &voice())?;
-    core.handle_input(now, PEER, bytes.get(..len).ok_or("voice")?)?;
-    let len = dplus::encode_voice_eot(&mut bytes, sid, FrameSequence::ZERO.next())?;
-    core.handle_input(now, PEER, bytes.get(..len).ok_or("EOT")?)?;
+    for packet in [
+        sent.encode_header().ok_or("header packet")?,
+        sent.encode_frame(FrameSequence::ZERO, &voice()),
+        sent.encode_end(FrameSequence::ZERO.next()),
+    ] {
+        core.handle_input(now, PEER, &packet)?;
+    }
     let mut actual = Vec::new();
-    while let Some(event) = core.pop_event::<DPlus>() {
+    while let Some(event) = core.pop_event() {
         if let Some(audio) = stream.consume(&event)? {
             actual.extend_from_slice(&audio);
         }
@@ -204,9 +196,6 @@ fn reflector_wire_downlink_plays_exact_pcm_without_return_audio() -> Result<(), 
         (1, 1, 0)
     );
     assert!(stream.active.is_none(), "EOT did not close the stream");
-    assert!(
-        core.pop_transmit(now).is_none(),
-        "unexpected return traffic"
-    );
+    assert!(core.pop_transmit().is_none(), "unexpected return traffic");
     Ok(())
 }

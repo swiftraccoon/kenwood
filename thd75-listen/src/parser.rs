@@ -1,77 +1,91 @@
-//! Validated command grammar and listener-specific scalar domains.
+//! Commands of the prompt and their values.
+//!
+//! ```
+//! use thd75_listen::parser::{Command, ParseError};
+//!
+//! let command: Command = "tune 435.640".parse()?;
+//! assert_eq!(command, Command::Tune("435.640".parse()?));
+//!
+//! let refused = "tune 435.641".parse::<Command>();
+//! assert_eq!(refused, Err(ParseError::OffRaster { hz: 435_641_000 }));
+//! # Ok::<(), ParseError>(())
+//! ```
 
 use std::fmt;
 use std::str::FromStr;
 
+use checked_newtype::{checked_integer_traits, checked_value_traits, finite_float_traits};
 use if_dsp::DemodMode;
 use kenwood_thd75::types::{Frequency, StepSize};
 
-/// A command or scalar rejected before radio or audio processing.
+/// Why a line is no command, or why a value is refused.
+///
+/// The message tells a person what to type instead.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParseError {
-    /// The command line contained no word.
+    /// The line has no word.
     Empty,
-    /// The first word did not name a command.
+    /// The first word is no command.
     UnknownCommand {
-        /// Rejected command word.
+        /// The word in small letters.
         command: String,
     },
-    /// The tune command lacked its MHz argument.
+    /// `tune` has no frequency.
     MissingFrequency,
-    /// The mode command lacked its mode argument.
+    /// `mode` has no mode.
     MissingMode,
-    /// The filter command lacked its kilohertz argument.
+    /// `filter` has no width.
     MissingFilter,
-    /// The volume command lacked its percentage argument.
+    /// `volume` has no number.
     MissingVolume,
-    /// A command had an additional argument.
+    /// There is a word too many.
     UnexpectedArgument {
-        /// First additional word.
+        /// The first word too many.
         argument: String,
     },
-    /// The MHz input was not accepted by the radio frequency parser.
+    /// The text is no frequency in megahertz.
     InvalidFrequency {
-        /// Rejected MHz text.
+        /// The text.
         input: String,
     },
-    /// A frequency lay outside 100 kHz through 524 MHz.
+    /// The frequency is below 100 kHz or above 524 MHz.
     FrequencyOutOfRange {
-        /// Rejected frequency in hertz.
+        /// The frequency in hertz.
         hz: u32,
     },
-    /// A frequency was not a multiple of 5 kHz.
+    /// The frequency is not a multiple of 5 kHz.
     OffRaster {
-        /// Rejected frequency in hertz.
+        /// The frequency in hertz.
         hz: u32,
     },
-    /// A mode was not USB, LSB, CW or AM.
+    /// The word is none of `usb`, `lsb`, `cw` and `am`.
     UnknownMode {
-        /// Rejected mode text.
+        /// The word in small letters.
         input: String,
     },
-    /// A filter argument was not a floating-point number.
+    /// The width is not a number.
     InvalidFilter {
-        /// Rejected kilohertz text.
+        /// The text.
         input: String,
     },
-    /// A filter was nonfinite or outside 200 through 6000 Hz.
+    /// The width is not from 0.2 to 6 kHz.
     FilterOutOfRange {
-        /// Rejected width in hertz.
+        /// The width in hertz.
         hz: f32,
     },
-    /// A volume argument was not an unsigned byte.
+    /// The volume is not a whole number from 0 to 255.
     InvalidVolume {
-        /// Rejected percentage text.
+        /// The text.
         input: String,
     },
-    /// A volume percentage exceeded 100.
+    /// The volume is above 100.
     VolumeOutOfRange {
-        /// Rejected percentage.
+        /// The volume in percent.
         percent: u8,
     },
-    /// A signal reading was NaN or infinite.
+    /// The level is not a finite number.
     NonFiniteSignal {
-        /// Rejected dBFS reading.
+        /// The level.
         db: f32,
     },
 }
@@ -97,7 +111,10 @@ impl fmt::Display for ParseError {
                 "Unexpected argument {argument:?}. Type help for command syntax."
             ),
             Self::InvalidFrequency { input } => {
-                write!(f, "Not a frequency: {input:?}. Example: tune 435.640.")
+                write!(
+                    f,
+                    "Not a frequency: {input:?}. Use megahertz, like 435.640."
+                )
             }
             Self::FrequencyOutOfRange { .. } => {
                 f.write_str("Frequency out of range. Use 0.1 through 524 megahertz.")
@@ -127,20 +144,19 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-/// A listener frequency from 100 kHz through 524 MHz, on the 5 kHz raster.
+/// Frequency for the radio: a multiple of 5 kHz from 100 kHz to 524 MHz.
 ///
-/// See the [command workflow](crate#library-workflow). The radio's current
-/// frequency also determines whether its bounded step walk can reach a target.
+/// Whether the radio can reach it from where it is, turns out when it tunes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ListenerFrequency(Frequency);
 
 impl ListenerFrequency {
-    /// Validate the listener's frequency range and raster.
+    /// Check a frequency.
     ///
     /// # Errors
     ///
-    /// Returns [`ParseError::FrequencyOutOfRange`] outside 100 kHz through
-    /// 524 MHz, or [`ParseError::OffRaster`] for a nonmultiple of 5 kHz.
+    /// - [`ParseError::FrequencyOutOfRange`]: it is below 100 kHz or above 524 MHz.
+    /// - [`ParseError::OffRaster`]: it is not a multiple of 5 kHz.
     pub fn new(frequency: Frequency) -> Result<Self, ParseError> {
         if !(100_000..=524_000_000).contains(&frequency.as_hz()) {
             return Err(ParseError::FrequencyOutOfRange {
@@ -155,40 +171,29 @@ impl ListenerFrequency {
         Ok(Self(frequency))
     }
 
-    /// Return the radio frequency without changing its value.
+    /// Return the frequency.
     #[must_use]
     pub const fn frequency(self) -> Frequency {
         self.0
     }
 
-    /// Return the frequency in integer hertz.
+    /// Return the frequency in hertz.
     #[must_use]
     pub const fn as_hz(self) -> u32 {
         self.0.as_hz()
     }
 }
 
-impl TryFrom<Frequency> for ListenerFrequency {
-    type Error = ParseError;
-    fn try_from(value: Frequency) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<ListenerFrequency> for Frequency {
-    fn from(value: ListenerFrequency) -> Self {
-        value.frequency()
-    }
-}
+checked_value_traits!(ListenerFrequency, Frequency, frequency, ParseError);
 
 impl FromStr for ListenerFrequency {
     type Err = ParseError;
-    /// Parse exact MHz text, then validate through [`Self::new`].
+    /// Read a frequency in megahertz, such as `435.640`.
     ///
     /// # Errors
     ///
-    /// Returns [`ParseError::InvalidFrequency`] for malformed MHz text, or
-    /// the range/raster error documented by [`Self::new`].
+    /// - [`ParseError::InvalidFrequency`]: the text is no frequency.
+    /// - The errors of [`new`](Self::new).
     fn from_str(input: &str) -> Result<Self, Self::Err> {
         let frequency =
             Frequency::from_mhz_str(input).map_err(|_| ParseError::InvalidFrequency {
@@ -198,22 +203,19 @@ impl FromStr for ListenerFrequency {
     }
 }
 
-/// A finite listener filter width from 200 through 6000 Hz.
+/// Width of the filter, from 200 to 6000 Hz.
 ///
-/// The active mode can impose a narrower upper bound. The binary checks that
-/// combined configuration before submitting it to the DSP worker.
+/// [`DemodMode`] has the default of each mode, and its limit, which is lower
+/// for the sidebands.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FilterWidth(f32);
 
-impl Eq for FilterWidth {}
-
 impl FilterWidth {
-    /// Validate a filter width in hertz.
+    /// Check a width in hertz.
     ///
     /// # Errors
     ///
-    /// Returns [`ParseError::FilterOutOfRange`] for nonfinite widths or values
-    /// outside 200 through 6000 Hz.
+    /// [`ParseError::FilterOutOfRange`]: it is not from 200 to 6000.
     pub fn new(hz: f32) -> Result<Self, ParseError> {
         if hz.is_finite() && (200.0..=6000.0).contains(&hz) {
             Ok(Self(hz))
@@ -229,29 +231,19 @@ impl FilterWidth {
     }
 }
 
-impl TryFrom<f32> for FilterWidth {
-    type Error = ParseError;
-    fn try_from(hz: f32) -> Result<Self, Self::Error> {
-        Self::new(hz)
-    }
-}
+checked_value_traits!(FilterWidth, f32, hz, ParseError);
+finite_float_traits!(FilterWidth, hz);
 
-impl From<FilterWidth> for f32 {
-    fn from(value: FilterWidth) -> Self {
-        value.hz()
-    }
-}
-
-/// An output volume percentage from zero (mute) through 100 (unity gain).
+/// Volume in percent, from 0 for silence to 100.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Volume(u8);
 
 impl Volume {
-    /// Validate a volume percentage.
+    /// Check a volume.
     ///
     /// # Errors
     ///
-    /// Returns [`ParseError::VolumeOutOfRange`] above 100.
+    /// [`ParseError::VolumeOutOfRange`]: it is above 100.
     pub const fn new(percent: u8) -> Result<Self, ParseError> {
         if percent <= 100 {
             Ok(Self(percent))
@@ -260,38 +252,25 @@ impl Volume {
         }
     }
 
-    /// Return the percentage.
+    /// Return the volume in percent.
     #[must_use]
     pub const fn percent(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for Volume {
-    type Error = ParseError;
-    fn try_from(percent: u8) -> Result<Self, Self::Error> {
-        Self::new(percent)
-    }
-}
+checked_integer_traits!(Volume, u8, percent, ParseError);
 
-impl From<Volume> for u8 {
-    fn from(value: Volume) -> Self {
-        value.percent()
-    }
-}
-
-/// A finite dBFS readout clamped to the display range of -120 through 0.
+/// Level of the received sound in dBFS, from -120 to 0, which is the loudest.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SignalLevel(f32);
 
-impl Eq for SignalLevel {}
-
 impl SignalLevel {
-    /// Reject nonfinite readings and clamp finite readings to -120 through 0 dBFS.
+    /// Make a level. A number outside of the range becomes its nearest end.
     ///
     /// # Errors
     ///
-    /// Returns [`ParseError::NonFiniteSignal`] for NaN or either infinity.
+    /// [`ParseError::NonFiniteSignal`]: `db` is infinite or not a number.
     pub const fn new(db: f32) -> Result<Self, ParseError> {
         if db.is_finite() {
             Ok(Self(db.clamp(-120.0, 0.0)))
@@ -300,57 +279,48 @@ impl SignalLevel {
         }
     }
 
-    /// Return the clamped reading in dBFS.
+    /// Return the level in dBFS.
     #[must_use]
     pub const fn dbfs(self) -> f32 {
         self.0
     }
 }
 
-impl TryFrom<f32> for SignalLevel {
-    type Error = ParseError;
-    fn try_from(db: f32) -> Result<Self, Self::Error> {
-        Self::new(db)
-    }
-}
+checked_value_traits!(SignalLevel, f32, dbfs, ParseError);
+finite_float_traits!(SignalLevel, dbfs);
 
-impl From<SignalLevel> for f32 {
-    fn from(value: SignalLevel) -> Self {
-        value.dbfs()
-    }
-}
-
-/// A prompt command whose scalar payloads are already validated.
+/// A command of the prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
-    /// Tune to a listener frequency; the radio checks step-walk reachability.
+    /// `tune 435.640`: tune the radio.
     Tune(ListenerFrequency),
-    /// Switch the computer-side demodulator.
+    /// `mode usb`, `lsb`, `cw` or `am`: receive another kind of signal. The filter
+    /// gets the default width of the mode.
     Mode(DemodMode),
-    /// Set a filter width, subject to the selected mode's DSP limit.
+    /// `filter 2.4`: set the width of the filter, in kilohertz.
     Filter(FilterWidth),
-    /// Set output volume.
+    /// `volume 50`: set the volume.
     Volume(Volume),
-    /// Report signal level.
+    /// `signal`: show the level.
     Signal,
-    /// Report tuning, mode, filter, volume and stream health.
+    /// `status`: show frequency, mode, filter, volume and the counters of the
+    /// sound.
     Status,
-    /// Print command syntax.
+    /// `help` or `?`: list the commands.
     Help,
-    /// Stop audio, restore radio settings and exit.
+    /// `quit`, `exit` or `q`: set the radio back and end.
     Quit,
 }
 
 impl FromStr for Command {
     type Err = ParseError;
 
-    /// Parse one command, accepting ASCII-insensitive keywords and mode names.
+    /// Read a line. Commands and modes can be written in capital letters, too.
     ///
     /// # Errors
     ///
-    /// Returns the corresponding [`ParseError`] for empty input, unknown
-    /// keywords/modes, missing/additional arguments, malformed values or scalar
-    /// domain violations. No radio or audio I/O occurs.
+    /// Returns a [`ParseError`] if the line is no command, or its value is missing
+    /// or refused.
     fn from_str(line: &str) -> Result<Self, Self::Err> {
         let mut words = line.split_whitespace();
         let keyword = words.next().ok_or(ParseError::Empty)?.to_ascii_lowercase();

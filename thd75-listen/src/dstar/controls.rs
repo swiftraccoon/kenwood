@@ -1,50 +1,60 @@
-//! User-controlled `DPlus` playback. Control input never carries radio commands.
+//! The list of reflectors, and the commands of `--controls`.
 
-use std::io::{self, BufRead, Write};
-use std::net::SocketAddr;
+use std::io::{self, BufRead};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use cli_console::{aeprintln, aprintln};
 use dstar_gateway::auth::AuthClient;
 use dstar_gateway_core::RoutingCallsign;
 use tokio::time::Instant;
 
 use super::{Audio, Failure, Receiver};
 
-pub(super) fn directory(args: &[String]) -> Result<(), Failure> {
-    let [_, user, rest @ ..] = args else {
-        return Err("Use --dstar-list <callsign> [REF prefix].".into());
-    };
-    let prefix = match rest {
-        [] => String::from("REF"),
-        [prefix] if valid_prefix(prefix) => prefix.to_ascii_uppercase(),
-        _ => return Err("Supply REF and up to three digits.".into()),
-    };
-    let callsign = RoutingCallsign::new(user)?;
-    let hosts = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(AuthClient::new().authenticate(callsign.callsign()))?;
-    let mut entries = hosts
-        .iter()
-        .filter_map(|host| {
-            let name = host.callsign.as_str();
-            (name.len() == 6 && valid_prefix(name) && name.starts_with(&prefix))
-                .then_some((name, SocketAddr::new(host.address, 20001)))
-        })
-        .collect::<Vec<_>>();
-    entries.sort_unstable();
-    entries.dedup();
-    if entries.is_empty() {
-        return Err("No matching reflectors in the DPlus directory.".into());
-    }
-    let mut output = io::stdout().lock();
-    for (name, address) in entries {
-        writeln!(output, "{name} {address}")?;
-    }
-    Ok(())
+/// Command line of `--dstar-list`.
+pub(crate) struct Directory {
+    callsign: RoutingCallsign,
+    prefix: String,
 }
 
+impl Directory {
+    pub(super) fn parse(args: &[String]) -> Result<Self, Failure> {
+        let [_, user, rest @ ..] = args else {
+            return Err("Use --dstar-list CALLSIGN [PREFIX].".into());
+        };
+        let prefix = match rest {
+            [] => String::from("REF"),
+            [prefix] if valid_prefix(prefix) => prefix.to_ascii_uppercase(),
+            _ => return Err("Supply REF and up to three digits.".into()),
+        };
+        let callsign = user.parse()?;
+        Ok(Self { callsign, prefix })
+    }
+
+    /// Log in and print the names and addresses of the reflectors.
+    pub(super) fn print(&self) -> Result<(), Failure> {
+        let hosts = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(AuthClient::new().authenticate(self.callsign.into()))?;
+        let mut entries = hosts
+            .iter()
+            .filter(|entry| {
+                let name = entry.name.as_str();
+                name.len() == 6 && valid_prefix(name) && name.starts_with(&self.prefix)
+            })
+            .peekable();
+        if entries.peek().is_none() {
+            return Err("No matching reflectors in the DPlus directory.".into());
+        }
+        for entry in entries {
+            aprintln!("{} {}", entry.name, entry.endpoint);
+        }
+        Ok(())
+    }
+}
+
+/// Whether this is `REF` with up to three digits, in capital or small letters.
 fn valid_prefix(value: &str) -> bool {
     value
         .to_ascii_uppercase()
@@ -52,6 +62,7 @@ fn valid_prefix(value: &str) -> bool {
         .is_some_and(|s| s.len() <= 3 && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Take `--controls` and `--history` from the end, in any order.
 pub(super) fn options(args: &mut Vec<String>) -> (bool, bool) {
     let mut interactive = false;
     let mut history = false;
@@ -66,20 +77,23 @@ pub(super) fn options(args: &mut Vec<String>) -> (bool, bool) {
     (interactive, history)
 }
 
+/// Print the last calls with the number of their frames.
 pub(super) fn history(receiver: &Receiver) {
     if receiver.history.is_empty() {
-        eprintln!("No stations heard.");
+        aeprintln!("No stations heard.");
     }
     for (origin, frames) in &receiver.history {
         let name = origin.text().unwrap_or("unknown");
-        eprintln!("Heard {name}. {frames} voice frames.");
+        aeprintln!("Heard {name}. {frames} voice frames.");
     }
 }
 
+/// Volume in percent. 50 halves the samples, unlike the volume for the IF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Volume(u8);
 
 impl Volume {
+    /// Read `volume` with a number from 0 to 100.
     fn parse(line: &str) -> Option<Self> {
         let level = line.strip_prefix("volume ")?.parse::<u8>().ok()?;
         (level <= 100).then_some(Self(level))
@@ -100,6 +114,7 @@ impl Volume {
     }
 }
 
+/// Commands that a person types while a reflector plays.
 pub(super) struct Controls {
     input: Option<mpsc::Receiver<String>>,
     volume: Volume,
@@ -109,12 +124,13 @@ pub(super) struct Controls {
 const HELP: &str = "Enter volume 0 to 100, mute, unmute, history or stop.";
 
 impl Controls {
+    /// Start to read stdin if `interactive` is true.
     pub(super) fn new(interactive: bool) -> Result<Self, Failure> {
         let input = if interactive {
             let (tx, rx) = mpsc::sync_channel(8);
-            eprintln!("{HELP}");
-            // Only this CLI process reads stdin. A blocked console reader
-            // must never delay unlink or hold the PCM writer open.
+            aeprintln!("{HELP}");
+            // Nobody waits for this thread: it can block in a read until the
+            // process ends.
             let _reader = std::thread::Builder::new()
                 .name("dstar-controls".into())
                 .spawn(move || {
@@ -135,6 +151,8 @@ impl Controls {
         })
     }
 
+    /// When to look for the next command: after 100 ms, or at `end` if there are no
+    /// commands.
     pub(super) fn deadline(&self, end: Instant) -> Instant {
         if self.input.is_some() {
             end.min(Instant::now() + Duration::from_millis(100))
@@ -143,6 +161,7 @@ impl Controls {
         }
     }
 
+    /// Do what the person has entered, and return whether to stop.
     pub(super) fn stop_requested(&mut self, receiver: &Receiver) -> bool {
         let Some(input) = &self.input else {
             return false;
@@ -157,7 +176,7 @@ impl Controls {
                     if let Some(level) = Volume::parse(command) {
                         self.volume = level;
                     } else {
-                        eprintln!("{HELP}");
+                        aeprintln!("{HELP}");
                     }
                 }
             }
@@ -165,6 +184,7 @@ impl Controls {
         false
     }
 
+    /// Set the volume of a frame.
     pub(super) fn adjust(&self, audio: &mut Audio) {
         if self.muted {
             audio.fill(0);
@@ -178,6 +198,7 @@ impl Controls {
 mod tests {
     use super::*;
     use crate::dstar::tests::{header, voice};
+    use cli_console::accessibility::check_output;
 
     #[test]
     fn volume_mute_and_stop_preserve_frame_boundaries() -> Result<(), Failure> {
@@ -216,8 +237,8 @@ mod tests {
                 .all(|p| i16::from_le_bytes(*p) == -16384),
             "volume changed"
         );
-        assert!(Volume::parse("volume 101").is_none(), "unbounded gain");
-        thd75_repl::lint::check_output(HELP)?;
+        assert!(Volume::parse("volume 101").is_none(), "above 100 percent");
+        check_output(HELP)?;
         Ok(())
     }
 

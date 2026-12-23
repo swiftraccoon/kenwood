@@ -1,80 +1,79 @@
-//! Accessible TH-D75 IF demodulator and D-STAR voice listener.
+//! Receives SSB, CW and AM with a TH-D75, and plays D-STAR speech.
 //!
-//! Contains the CAT setup, 12 kHz `ADC stream IN` capture, `if-dsp`
-//! demodulation, playback, and accessible prompt pipeline. Startup and the
-//! `tune` command land Band B on the requested frequency through the
-//! library's read-back-checked UP/DW stepping retune; off-step or distant targets
-//! are refused with guidance.
+//! For SSB, CW and AM the radio sends its IF over USB, as the sound device
+//! `ADC stream IN`:
 //!
-//! Design notes:
-//! - No `tokio::signal`: Ctrl-C arrives as a rustyline interrupt and
-//!   takes the quit path, leaving process SIGINT semantics untouched.
-//! - Audio flows callback -> bounded channel -> DSP thread -> bounded
-//!   channel -> callback; volume and signal level cross threads as
-//!   `AtomicU32` float bits; overruns/underruns are counters plus a
-//!   once-per-session announcement.
-//! - Radio state discipline lives in the library's IF-tap session:
-//!   `enter_if_tap` saves every touched setting (including the tuning step)
-//!   and checks engagement through CAT readback; `restore_if_tap` restores
-//!   the saved tuning step before walking the original frequency, and reports
-//!   per-step failures.
+//! 1. A callback of the sound input puts each block into a queue.
+//! 2. The thread `if-dsp` demodulates it and puts the sound into another queue.
+//! 3. A callback of the sound output plays it.
+//!
+//! A callback must not wait, so it drops a block for which the queue is full,
+//! plays silence for missing samples, and counts both. The volume, the level
+//! and the counters are atomics.
+//!
+//! `kenwood_thd75` saves the settings of the radio, changes them, tunes and
+//! sets them back. The module `dstar` has the D-STAR sources.
+
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 
 mod dstar;
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
+use checked_newtype as _;
+use cli_console::{Exit, Layout, Settings, aeprintln, aprintln, configure, finish};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use if_dsp::{Bandwidth, Channelizer, ChannelizerConfig, DemodMode, DspError};
 use kenwood_thd75::transport::SerialTransport;
 use kenwood_thd75::types::{Frequency, OperatingMode, StepSize, UsbAudioOutput};
 use kenwood_thd75::{IfTapConfig, IfTapRestoreReport, IfTapSavedState, Radio};
+#[cfg(test)]
+use tempfile as _;
 use thd75_listen::output;
 use thd75_listen::parser::{Command, FilterWidth, ListenerFrequency, SignalLevel, Volume};
-#[cfg(test)]
-use thd75_repl as _;
 
-/// Default startup frequency in hertz.
+/// Frequency without `--freq`, in hertz.
 const DEFAULT_FREQ_HZ: u32 = 435_640_000;
 
-/// Default volume percentage at startup.
+/// Volume at the start, in percent.
 const DEFAULT_VOLUME_PERCENT: u8 = 60;
 
-/// Bound on each audio channel (chunks, not samples): deep enough to
-/// ride out scheduling hiccups, shallow enough to cap latency.
+/// Blocks that can wait in each of the two queues of the sound.
 const CHANNEL_DEPTH: usize = 8;
 
-/// Commands from the prompt thread to the DSP thread.
+/// What the prompt tells the thread `if-dsp`.
 enum DspCmd {
-    /// Switch demodulation mode.
+    /// Receive another kind of signal.
     SetMode(DemodMode),
-    /// Change the audio passband width in hertz.
+    /// Set the width of the filter.
     SetFilter(Bandwidth),
 }
 
-/// State shared with the real-time audio callbacks via atomics.
+/// What the prompt, the thread `if-dsp` and the sound callbacks share.
 #[derive(Debug)]
 struct SharedAudio {
-    /// Output gain as `f32` bits.
+    /// Factor for the output, as the bits of an `f32`.
     volume_bits: AtomicU32,
-    /// Latest signal estimate in decibels (relative scale) as `f32` bits.
+    /// Latest level in dBFS, as the bits of an `f32`.
     level_db_bits: AtomicU32,
-    /// Input chunks dropped because the DSP thread fell behind.
+    /// Blocks of the radio that found the queue full and were dropped.
     overruns: AtomicUsize,
-    /// Output callbacks that ran short of samples.
+    /// Calls of the output callback for which samples were missing.
     underruns: AtomicUsize,
-    /// Input callbacks delivered (stream liveness).
+    /// Calls of the input callback.
     in_blocks: AtomicUsize,
-    /// Output callbacks served (stream liveness).
+    /// Calls of the output callback.
     out_blocks: AtomicUsize,
-    /// Set by the output callback on underrun; cleared when announced.
+    /// Whether samples were missing since the prompt last looked.
     underrun_flag: AtomicBool,
 }
 
-/// Logarithmic volume taper: 0 is mute, 100 is unity, each step below
-/// 100 removes half a decibel.
+/// Factor for a volume. 100 percent is 1, each percent less takes away half a
+/// decibel, and 0 is silence.
 fn taper(volume: Volume) -> f32 {
     let percent = volume.percent();
     if percent == 0 {
@@ -84,13 +83,11 @@ fn taper(volume: Volume) -> f32 {
     }
 }
 
-/// The DSP thread: demodulate incoming IF chunks, publish a signal
-/// level, and hand audio chunks to the output callback. Exits when
-/// either channel closes.
+/// Demodulate the blocks of the radio until one of the queues is closed.
 ///
 /// # Errors
 ///
-/// Returns a checked DSP reconfiguration failure before processing another block.
+/// Returns the error of a mode or a filter that the channelizer refuses.
 fn dsp_thread(
     mut channelizer: Channelizer,
     rx_in: &Receiver<Vec<f32>>,
@@ -108,11 +105,10 @@ fn dsp_thread(
             }
         }
         channelizer.process(&block, &mut audio);
-        // Signal level: exponentially smoothed RMS of the demodulated
-        // audio, published as decibels relative to full scale.
+        // The level is the RMS of the sound, smoothed over the blocks.
         #[expect(
             clippy::cast_precision_loss,
-            reason = "RMS normalization rounds the positive sample count to f32; this affects only the displayed signal estimate"
+            reason = "a rounded number of samples changes only the shown level"
         )]
         let block_len = audio.len().max(1) as f32;
         let sum_sq: f32 = audio.iter().map(|s| s * s).sum();
@@ -132,8 +128,7 @@ fn dsp_thread(
     Ok(())
 }
 
-/// Locate the radio's audio input device ("ADC stream IN") and the
-/// default output device.
+/// Find the sound input of the radio and the default sound output.
 fn find_audio_devices() -> Result<(cpal::Device, cpal::Device), String> {
     let host = cpal::default_host();
     let mut input = None;
@@ -157,7 +152,7 @@ fn find_audio_devices() -> Result<(cpal::Device, cpal::Device), String> {
     Ok((input, out))
 }
 
-/// Resolve the serial port: `--port` override or USB discovery.
+/// Return the port of `--port`, or the one of the first TH-D75 on USB.
 fn find_serial_port(port_arg: Option<String>) -> Result<String, String> {
     if let Some(port) = port_arg {
         return Ok(port);
@@ -169,65 +164,91 @@ fn find_serial_port(port_arg: Option<String>) -> Result<String, String> {
         .ok_or_else(|| output::no_serial_guidance().to_owned())
 }
 
-struct CliArgs {
+/// What the command line asks for.
+enum Request {
+    /// The forms of the command line.
+    Help,
+    /// Speech of a D-STAR source, or the list of reflectors.
+    Dstar(dstar::Request),
+    /// The IF of the radio, demodulated here.
+    Tap(TapArgs),
+}
+
+impl Request {
+    /// Read the command line without any input or output. `--help` counts
+    /// wherever it stands.
+    fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, dstar::Failure> {
+        let args: Vec<OsString> = args.into_iter().collect();
+        if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+            return Ok(Self::Help);
+        }
+        let args = args
+            .into_iter()
+            .map(OsString::into_string)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|arg| format!("the argument {} is not Unicode text", arg.display()))?;
+        if dstar::Request::is_named_by(&args) {
+            dstar::Request::parse(args).map(Self::Dstar)
+        } else {
+            Ok(Self::Tap(TapArgs::parse(args)?))
+        }
+    }
+}
+
+/// Command line for the IF of the radio.
+struct TapArgs {
     port: Option<String>,
     frequency: ListenerFrequency,
 }
 
-fn parse_args() -> Result<CliArgs, String> {
-    let mut port = None;
-    let mut frequency = ListenerFrequency::new(Frequency::new(DEFAULT_FREQ_HZ))
-        .map_err(|error| error.to_string())?;
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--port" => {
-                port = Some(args.next().ok_or("--port needs a device path")?);
-            }
-            "--freq" => {
-                let raw = args.next().ok_or("--freq needs megahertz")?;
-                match format!("tune {raw}").parse::<Command>() {
-                    Ok(Command::Tune(freq)) => frequency = freq,
-                    Ok(_) | Err(_) => return Err(format!("invalid --freq value {raw:?}")),
+impl TapArgs {
+    fn parse(args: Vec<String>) -> Result<Self, String> {
+        let mut port = None;
+        let mut frequency = ListenerFrequency::new(Frequency::new(DEFAULT_FREQ_HZ))
+            .map_err(|error| error.to_string())?;
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--port" => {
+                    port = Some(args.next().ok_or("--port needs a device path")?);
                 }
+                "--freq" => {
+                    let raw = args.next().ok_or("--freq needs megahertz")?;
+                    frequency = raw.parse().map_err(|error| format!("--freq: {error}"))?;
+                }
+                other => return Err(format!("unknown argument {other:?}")),
             }
-            other => return Err(format!("unknown argument {other:?}")),
         }
-    }
-    Ok(CliArgs { port, frequency })
-}
-
-fn main() -> std::process::ExitCode {
-    if matches!(
-        std::env::args().nth(1).as_deref(),
-        Some("--dstar-bt" | "--dstar-ref" | "--dstar-file" | "--dstar-list")
-    ) {
-        return match dstar::run(std::env::args().skip(1)) {
-            Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{}", output::error(error));
-                std::process::ExitCode::FAILURE
-            }
-        };
-    }
-    println!("{}", output::banner(env!("CARGO_PKG_VERSION")));
-    match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(e) => {
-            println!("{}", output::error(e));
-            std::process::ExitCode::FAILURE
-        }
+        Ok(Self { port, frequency })
     }
 }
 
-fn run() -> Result<(), String> {
-    let args = parse_args()?;
+fn main() -> Exit {
+    configure(Settings {
+        layout: Layout::Ascii,
+        ..Settings::default()
+    });
+    match Request::parse(std::env::args_os().skip(1)) {
+        Ok(Request::Help) => {
+            aprintln!("{}", output::usage());
+            finish(Ok::<(), String>(()))
+        }
+        Ok(Request::Dstar(request)) => finish(request.run()),
+        Ok(Request::Tap(args)) => finish(run(args)),
+        Err(error) => {
+            aeprintln!("Error: {error}\n{}", output::usage_hint());
+            Exit::Usage
+        }
+    }
+}
+
+fn run(args: TapArgs) -> Result<(), String> {
+    aprintln!("{}", output::banner(env!("CARGO_PKG_VERSION")));
     let config = IfTapConfig::new(OperatingMode::Usb)
         .map_err(|error| format!("configuring the radio for listening: {error}"))?
         .with_step(StepSize::Hz5000);
 
-    // Audio first: if the IF interface is absent there is no point in
-    // touching (and having to restore) the radio at all.
+    // Without its sound device, the settings of the radio can stay as they are.
     let (input_dev, output_dev) = find_audio_devices()?;
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -235,9 +256,7 @@ fn run() -> Result<(), String> {
         .build()
         .map_err(|e| format!("runtime: {e}"))?;
 
-    // Serial discovery and open must run inside the runtime context: the
-    // serial stream registers with the tokio reactor. Without this guard
-    // the library refuses with a typed error naming the missing runtime.
+    // The serial port needs the reactor of the runtime.
     let transport = {
         let _reactor = rt.enter();
         let port = find_serial_port(args.port)?;
@@ -250,10 +269,7 @@ fn run() -> Result<(), String> {
         .block_on(radio.identify())
         .map_err(|e| format!("the radio did not identify over CAT: {e}"))?;
 
-    // Engage the IF tap. The library saves every touched setting (band,
-    // band mode, output, squelch, operating mode, and the tuning step),
-    // applies the listening configuration, and proves IF output engaged by
-    // readback; a mid-configure failure rolls the radio back first.
+    // This saves the settings of the radio. If it fails, it sets them back.
     let saved: IfTapSavedState = match rt.block_on(radio.enter_if_tap(config)) {
         Ok(session) => session.into_saved_state(),
         Err(enter_error) => {
@@ -265,7 +281,6 @@ fn run() -> Result<(), String> {
         }
     };
 
-    // Report restoration failures or an unavailable CAT recovery path before return.
     let result = run_session(
         &rt,
         &mut radio,
@@ -283,12 +298,12 @@ fn run() -> Result<(), String> {
     if recovery_error.is_none() {
         let report = rt.block_on(radio.restore_if_tap(saved));
         if report.is_complete() {
-            println!("{}", output::goodbye());
+            aprintln!("{}", output::goodbye());
         } else {
             print_restore_report(&report);
         }
     } else {
-        println!(
+        aprintln!(
             "{}",
             output::restore_warning("all radio settings because CAT recovery failed")
         );
@@ -306,14 +321,13 @@ fn run() -> Result<(), String> {
     }
 }
 
-/// Configure the radio, start the audio pipeline, and run the prompt
-/// loop until quit. Stream handles live in this scope, so returning
-/// stops the audio before the caller restores the radio.
+/// Tune the radio, start the sound and take commands until `quit`.
+///
+/// The sound has stopped when this returns, so the caller can set the radio
+/// back.
 #[expect(
     clippy::too_many_lines,
-    reason = "linear startup sequence plus a flat command dispatcher; \
-              splitting would thread a dozen locals through helpers \
-              without reducing the real complexity"
+    reason = "one start in a fixed order and one match over the commands, which share a dozen values"
 )]
 fn run_session(
     rt: &tokio::runtime::Runtime,
@@ -326,11 +340,6 @@ fn run_session(
     let default_volume = Volume::new(DEFAULT_VOLUME_PERCENT).map_err(|error| error.to_string())?;
     let channelizer = Channelizer::new(ChannelizerConfig::default())
         .map_err(|error| format!("configuring audio processing: {error}"))?;
-    // Land Band B on the requested frequency. When it already matches this
-    // is a pure verification; otherwise the library steps there with the
-    // verified UP/DW commands, dropping the IF output during the walk
-    // (frequency writes are rejected while the tap is engaged) and
-    // re-engaging it afterwards with a readback proof.
     rt.block_on(retune(radio, saved, frequency.frequency()))?;
 
     let shared = Arc::new(SharedAudio {
@@ -369,7 +378,7 @@ fn run_session(
             in_config.into(),
             move |data: &[f32], _info: &cpal::InputCallbackInfo| {
                 let _ = in_shared.in_blocks.fetch_add(1, Ordering::Relaxed);
-                // Mono IF: keep the first channel of each frame.
+                // The IF is in the first channel of each frame.
                 let chunk: Vec<f32> = data
                     .chunks(in_channels.max(1))
                     .filter_map(|frame| frame.first().copied())
@@ -378,7 +387,7 @@ fn run_session(
                     let _ = in_shared.overruns.fetch_add(1, Ordering::Relaxed);
                 }
             },
-            |e| tracing_error(&e),
+            |e| ignore_stream_error(&e),
             None,
         )
         .map_err(|e| format!("opening the radio audio stream: {e}"))?;
@@ -427,12 +436,13 @@ fn run_session(
                     let _ = out_shared.underruns.fetch_add(1, Ordering::Relaxed);
                     out_shared.underrun_flag.store(true, Ordering::Relaxed);
                 }
-                // Bound memory if the DSP races ahead of a stalled device.
+                // More than two seconds behind the radio: go on with the latest
+                // second.
                 if pending.len() > 96_000 {
                     drop(pending.drain(..pending.len() - 48_000));
                 }
             },
-            |e| tracing_error(&e),
+            |e| ignore_stream_error(&e),
             None,
         )
         .map_err(|e| format!("opening the speaker stream: {e}"))?;
@@ -458,16 +468,17 @@ fn run_session(
     let mut current_mode = DemodMode::Usb;
     let mut current_volume = default_volume;
     let mut underrun_announced = false;
-    println!("{}", output::ready(current_frequency, current_mode));
+    aprintln!("{}", output::ready(current_frequency, current_mode));
 
-    loop {
+    // A session whose output nobody reads ends like one after `quit`.
+    while cli_console::check().is_ok() {
         let line = match rl.readline("listen> ") {
             Ok(line) => line,
             Err(
                 rustyline::error::ReadlineError::Interrupted | rustyline::error::ReadlineError::Eof,
             ) => break,
             Err(e) => {
-                println!("{}", output::error(format_args!("input failure: {e}")));
+                aprintln!("Error: input failure: {e}");
                 break;
             }
         };
@@ -478,7 +489,7 @@ fn run_session(
         let command = match line.parse::<Command>() {
             Ok(c) => c,
             Err(msg) => {
-                println!("{}", output::error(msg));
+                aprintln!("Error: {msg}");
                 continue;
             }
         };
@@ -486,25 +497,25 @@ fn run_session(
             Command::Tune(freq) => match rt.block_on(retune(radio, saved, freq.frequency())) {
                 Ok(()) => {
                     current_frequency = freq;
-                    println!("{}", output::tuned(freq));
+                    aprintln!("{}", output::tuned(freq));
                 }
-                Err(e) => println!("{}", output::error(e)),
+                Err(e) => aprintln!("Error: {e}"),
             },
             Command::Mode(mode) => {
                 let width = match FilterWidth::new(mode.default_filter_hz()) {
                     Ok(width) => width,
                     Err(error) => {
-                        println!("{}", output::error(error));
+                        aprintln!("Error: {error}");
                         continue;
                     }
                 };
                 if tx_cmd.send(DspCmd::SetMode(mode)).is_err() {
-                    println!("{}", output::error("audio engine stopped"));
+                    aprintln!("Error: audio engine stopped");
                     break;
                 }
                 current_mode = mode;
                 current_filter = width;
-                println!("{}", output::mode_set(mode));
+                aprintln!("{}", output::mode_set(mode));
             }
             Command::Filter(filter) => {
                 let checked = Bandwidth::new(filter.hz()).and_then(|width| {
@@ -513,29 +524,29 @@ fn run_session(
                 let width = match checked {
                     Ok(config) => config.filter_width(),
                     Err(error) => {
-                        println!("{}", output::error(error));
+                        aprintln!("Error: {error}");
                         continue;
                     }
                 };
                 if tx_cmd.send(DspCmd::SetFilter(width)).is_err() {
-                    println!("{}", output::error("audio engine stopped"));
+                    aprintln!("Error: audio engine stopped");
                     break;
                 }
                 current_filter = filter;
-                println!("{}", output::filter_set(filter));
+                aprintln!("{}", output::filter_set(filter));
             }
             Command::Volume(pct) => {
                 current_volume = pct;
                 shared
                     .volume_bits
                     .store(taper(pct).to_bits(), Ordering::Relaxed);
-                println!("{}", output::volume_set(pct));
+                aprintln!("{}", output::volume_set(pct));
             }
             Command::Signal => {
                 let db = f32::from_bits(shared.level_db_bits.load(Ordering::Relaxed));
                 match SignalLevel::new(db) {
-                    Ok(level) => println!("{}", output::signal(level)),
-                    Err(error) => println!("{}", output::error(error)),
+                    Ok(level) => aprintln!("{}", output::signal(level)),
+                    Err(error) => aprintln!("Error: {error}"),
                 }
             }
             Command::Status => {
@@ -545,7 +556,7 @@ fn run_session(
                     overruns: shared.overruns.load(Ordering::Relaxed),
                     underruns: shared.underruns.load(Ordering::Relaxed),
                 };
-                println!(
+                aprintln!(
                     "{}",
                     output::status(
                         current_frequency,
@@ -556,18 +567,17 @@ fn run_session(
                     )
                 );
             }
-            Command::Help => println!("{}", output::help()),
+            Command::Help => aprintln!("{}", output::help()),
             Command::Quit => break,
         }
         if !underrun_announced && shared.underrun_flag.swap(false, Ordering::Relaxed) {
             underrun_announced = true;
-            println!("{}", output::underrun_notice());
+            aprintln!("{}", output::underrun_notice());
         }
     }
 
-    // Stop audio before the caller restores the radio: dropping the
-    // streams ends the callbacks; closing the input channel ends the
-    // DSP thread.
+    // Without the streams the callbacks end, and with them the queue of the
+    // input, which ends the thread.
     drop(input_stream);
     drop(output_stream);
     drop(tx_cmd);
@@ -576,12 +586,8 @@ fn run_session(
         .map_err(|error| format!("audio processing: {error}"))
 }
 
-/// Land Band B on `target` under the engaged IF tap.
-///
-/// Delegates to the library's verified UP/DW stepping retune: an equal
-/// frequency verifies without touching the radio; otherwise the walk is
-/// bounded, verified by readback, and the IF output is re-engaged with a
-/// readback proof.
+/// Tune Band B. The IF is off meanwhile, because the radio does not tune while
+/// it is on.
 async fn retune(
     radio: &mut Radio<SerialTransport>,
     saved: &IfTapSavedState,
@@ -594,20 +600,73 @@ async fn retune(
         .map_err(|e| format!("retuning Band B: {e}"))
 }
 
-/// Speak one warning line per restore step that failed or was skipped.
+/// Print a warning for each setting that is not set back.
 fn print_restore_report(report: &IfTapRestoreReport) {
     for (step, _error) in report.failures() {
-        println!("{}", output::restore_warning(&step.to_string()));
+        aprintln!("{}", output::restore_warning(&step.to_string()));
     }
     for step in report.not_attempted() {
-        println!("{}", output::restore_warning(&step.to_string()));
+        aprintln!("{}", output::restore_warning(&step.to_string()));
     }
 }
 
-/// Ignore the callback error without allocating, locking or performing I/O.
+/// Drop an error of a sound stream, since a callback must not wait or print.
 ///
-/// Callback counters and underruns remain available through `status`; this
-/// hook does not record a separate device-error count.
-const fn tracing_error(e: &cpal::Error) {
-    let _ = e;
+/// If the error has ended the stream, the counters of `status` stand still.
+const fn ignore_stream_error(error: &cpal::Error) {
+    let _ = error;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cli_console::testing::commands;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// Give each command of the text to the parser, up to the pipe behind it.
+    ///
+    /// `example` replaces a word that stands for a value.
+    fn parse_all(
+        markdown: &str,
+        example: impl Fn(&str) -> String,
+    ) -> Result<Vec<Request>, Box<dyn std::error::Error>> {
+        commands(markdown, "thd75-listen")
+            .into_iter()
+            .map(|command| {
+                let words = command.iter().skip(1).take_while(|word| *word != "|");
+                Request::parse(words.map(|word| OsString::from(example(word))))
+                    .map_err(|error| format!("{command:?}: {error}").into())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_help_shows_what_the_program_accepts() -> TestResult {
+        let help = format!("```\n{}\n```", output::usage());
+        let forms = parse_all(&help, |word| {
+            match word.trim_matches(['[', ']']) {
+                "DEVICE" => "/dev/ttyACM0",
+                "MEGAHERTZ" => "145.24",
+                "HOST:PORT" => "ref.example:20001",
+                "CALLSIGN" => "W1AW",
+                "MODULE" => "C",
+                "SECONDS" => "60",
+                "PREFIX" => "REF03",
+                "PATH" => "call.bin",
+                "PEER" => "TH-D75",
+                word => word,
+            }
+            .to_owned()
+        })?;
+        assert_eq!(forms.len(), 7, "six forms and an example");
+        Ok(())
+    }
+
+    #[test]
+    fn the_readme_shows_what_the_program_accepts() -> TestResult {
+        let shown = parse_all(include_str!("../README.md"), str::to_owned)?;
+        assert_eq!(shown.len(), 7, "every task has a command");
+        Ok(())
+    }
 }

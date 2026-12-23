@@ -1,27 +1,62 @@
 # thd75-listen
 
-Accessible headless IF demodulator shell over the radio's USB audio capture stream.
+A program for the terminal and for screen readers. It receives SSB, CW and AM
+through the USB sound of a TH-D75, and plays D-STAR speech.
 
 ## Commands
 
 ```bash
-cargo run -p thd75-listen -- --freq 162.550 --port /dev/cu.usbmodem101
-echo "status" | cargo run -p thd75-listen 2>&1 | grep callback   # harness form, never `> log`
+cargo run -p thd75-listen -- --freq 162.550   # finds the radio; --port DEVICE chooses another port
+echo status | cargo run -p thd75-listen 2>&1 | grep blocks   # without a terminal; never `> file`
 ```
 
-- The IF path takes `--port <device>` and `--freq <MHz>`, parsed by hand in `src/main.rs` with no clap. `--freq` goes through the same `tune` grammar, so an off-step value is refused at startup.
-- All D-STAR sources reserve stdout for 8 kHz mono signed 16-bit little-endian PCM. Report calls and status on stderr. Discard decoder history at every loss or transmission boundary.
-- `--dstar-bt <peer> <seconds>` requires a persistent Terminal connection and disabled echo. Only this D-STAR mode opens a radio.
-- `--dstar-ref <host:port> <callsign> <module> <seconds>` is receive-only. Keep authentication, link control and keepalives separate from decoded media. Filter the REF module on incoming headers. Always disconnect after a timed window or output failure.
-- `--dstar-file <path>` reads one 41-byte CRC-checked radio header followed by bare nine-byte AMBE frames offline.
-- Headless-harness gotcha: with stdin from a pipe AND stdout redirected to a FILE (no tty anywhere), macOS throttles the process and audio callbacks stall after about 3 buffers. Piping stdout to another process keeps audio alive. Real terminal sessions are unaffected. The invocation is the variable; rustyline, cpal topology, device caching and serial coexistence are not.
-- `status` reports input and output callback counters: 3-and-frozen means a throttled process, advancing means the pipeline is alive. Check it first when audio is silent.
+- With stdin from a pipe **and** stdout in a file, macOS slows the process down,
+  and the sound callbacks stop after about 3 blocks. A pipe on stdout keeps them
+  going, and a real terminal does too. The cause is how the program is started,
+  not `rustyline`, `cpal`, the device or the serial port.
+- When there is no sound, look at `status` first. Block counters that stand
+  still mean a process that is slowed down; counters that grow mean that the
+  sound runs.
+- For a test by ear, tune to 162.550 in the mode `usb`: a NOAA weather station
+  is a steady warble.
 
-## Rules
+## Command line
 
-- No `tokio::signal` anywhere. Ctrl-C arrives as a rustyline `Interrupted` and takes the quit and restore path, so process SIGINT semantics stay untouched.
-- Audio callbacks take no locks and no unwraps. Chunks cross threads through bounded `sync_channel`s, volume and signal level cross as `AtomicU32` f32 bits, and overrun/underrun are counters plus a one-shot announce flag; never spam the prompt.
-- Radio state discipline is library-owned: `Radio::enter_if_tap` guards Band-B VFO mode, saves every touched setting including the tuning step, and checks IF engagement through CAT readback; `Radio::restore_if_tap` restores the saved tuning step before walking the original frequency. Do not reimplement either here.
-- `tune` accepts 5 kHz multiples (exact integer parse, no float rounding) and retunes through `retune_if_tap`; off-step or over-1000-step targets are refused with guidance. The library walk verifies every step before sending the next, so never add a shell-side step burst.
-- The IF tap only carries signal from the VHF/UHF front end, so satellite, 2 m, and 70 cm are the working envelope and anything below the VHF boundary is hiss only. Ear test: 162.550 in USB mode is a continuous NOAA warble.
-- Output strings are lint-tested through `thd75_repl::lint`, a dev-dependency, so an accessibility-rule change in that crate breaks these tests and only under `--all-targets`. One self-contained spoken line each.
+- It is read by hand in `src/main.rs`, without `clap`, before anything is
+  opened. A wrong one, also one that is not Unicode text, ends with exit code 2.
+- `output::usage` has every form. A test gives the forms and the commands of the
+  README to the parser, so change them together.
+- `--freq` takes the values of the command `tune` and refuses the others with
+  the same text, before anything is opened.
+
+## SSB, CW and AM
+
+- `kenwood_thd75` saves the settings of the radio, checks that the IF is on, and
+  sets everything back (`Radio::enter_if_tap`, `Radio::restore_if_tap`). Do not
+  repeat any of that here.
+- Tune with `retune_if_tap` only. It reads the frequency after each step before
+  it sends the next one; never send several steps at once.
+- No `tokio::signal` anywhere. Ctrl-C at the prompt comes from `rustyline` as
+  `Interrupted` and ends the session like `quit`, which sets the radio back.
+- A sound callback takes no lock, does not wait and does not print. Blocks go
+  through `sync_channel`s, the volume and the level through `AtomicU32`s as the
+  bits of an `f32`. Overruns and underruns are counted, and only the first
+  underrun is announced.
+
+## D-STAR
+
+- Stdout is for the sound alone: 8 kHz, mono, signed 16 bits, low byte first.
+  Calls and messages go to stderr.
+- The decoder begins anew at each call and after each loss.
+- `--dstar-ref` only listens. It ends the link after the time and after each
+  error, and plays only headers that name the module of a `REF` reflector.
+- `--dstar-bt` is the only D-STAR source that opens a radio. It needs one that
+  is in Reflector Terminal Mode already, and leaves the echo of `mmdvm` off.
+
+## Texts and tests
+
+- Print through `cli-console` in `Layout::Ascii`. Each line is understood by
+  itself when it is spoken. Tests check every text with
+  `cli_console::accessibility`.
+- `tests/program.rs` runs the program only with arguments that open no radio,
+  sound device or network connection.
