@@ -1,67 +1,27 @@
-//! TNC2-format APRS-IS line parsing and formatting.
+//! Packets as servers send them, and the names in them.
 
 use std::fmt::{self, Write as _};
 
+use ax25_codec::{PacketText, PacketTextError};
+
 use crate::q_construct::QConstruct;
-use crate::{AprsIsUplinkLine, AprsIsUplinkLineError};
 
-/// Parse an APRS-IS server line.
-///
-/// Returns `None` for comment/keepalive lines (starting with `#`),
-/// `Some(packet_str)` for APRS packet lines.
-#[must_use]
-pub fn parse_is_line(line: &str) -> Option<&str> {
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        None
-    } else {
-        Some(trimmed)
+/// Return `line` without the `CR` and `LF` bytes at its end.
+pub(crate) const fn without_line_end(mut line: &[u8]) -> &[u8] {
+    while let [rest @ .., b'\r' | b'\n'] = line {
+        line = rest;
     }
+    line
 }
 
-/// Build one validated APRS packet for transmission to APRS-IS.
-///
-/// Builds `source>destination,path:data\r\n`, joining path elements with
-/// commas. The returned proof type guarantees exactly one trailing `CRLF`, no
-/// framing bytes in the body, and the APRS-IS 512-byte line limit.
-///
-/// The strict parser checks source, destination and streamed path operands.
-/// For explicit Q-construct appending use [`crate::format_is_packet_with_qconstruct`].
-/// # Errors
-///
-/// Returns [`AprsIsUplinkLineError::EmbeddedNewline`] if any input contains a
-/// carriage return or line feed, or [`AprsIsUplinkLineError::TooLong`] if the
-/// completed wire line exceeds 512 bytes.
-/// [`AprsIsUplinkLineError::InvalidPacket`] retains malformed header diagnostics.
-pub fn format_is_packet<'path, I>(
-    source: &str,
-    destination: &str,
-    path: I,
-    data: &str,
-) -> Result<AprsIsUplinkLine, AprsIsUplinkLineError>
-where
-    I: IntoIterator<Item = &'path str>,
-{
-    let mut packet = format!("{source}>{destination}");
-    for p in path {
-        packet.push(',');
-        packet.push_str(p);
-    }
-    packet.push(':');
-    packet.push_str(data);
-    let line = AprsIsUplinkLine::from_body_bytes(packet.into_bytes())?;
-    let _packet = AprsIsLine::parse(line.body_bytes())?;
-    Ok(line)
-}
-
-/// Address-bearing part of an APRS-IS packet header.
+/// The place of a name in a packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AprsIsAddressField {
-    /// Packet source, before `>`.
+    /// The sender, in front of the `>`.
     Source,
-    /// Packet destination, after `>` and before the first comma or colon.
+    /// The destination, behind the `>`.
     Destination,
-    /// One comma-delimited path element.
+    /// A name in the path.
     Path,
 }
 
@@ -75,98 +35,123 @@ impl fmt::Display for AprsIsAddressField {
     }
 }
 
-/// Why bytes could not be parsed as one canonical APRS-IS packet line.
+/// What is wrong with the line of a packet.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum AprsIsLineError {
-    /// The line body was empty.
+    /// The line is empty.
     #[error("APRS-IS packet line is empty")]
     Empty,
-    /// A server comment was supplied where a packet was required.
+    /// The line begins with `#`: it is a comment of the server.
     #[error("APRS-IS server comment is not a packet line")]
     Comment,
-    /// A carriage return or line feed appeared inside the packet body.
+    /// A `CR` or `LF` stands inside the line.
     #[error("APRS-IS packet body contains framing byte {byte:#04X} at byte index {index}")]
     EmbeddedNewline {
-        /// Offset within the supplied bytes.
+        /// Where the byte is, counted from 0.
         index: usize,
-        /// The invalid `CR` or `LF` byte.
+        /// The byte.
         byte: u8,
     },
-    /// A required TNC2 separator was missing.
-    #[error("APRS-IS packet is missing the {separator:?} separator")]
-    MissingSeparator {
-        /// Separator that was required.
-        separator: char,
-    },
-    /// A header field was not ASCII text.
-    #[error("APRS-IS {field} contains non-ASCII byte {byte:#04X} at byte index {index}")]
-    NonAsciiIdentity {
-        /// Header field containing the byte.
-        field: AprsIsAddressField,
-        /// Offset within that field.
-        index: usize,
-        /// Invalid byte.
-        byte: u8,
-    },
-    /// A source, destination, or path identity violated APRS-IS text rules.
+    /// The line lacks a separator of a packet, or its names are not text.
+    #[error(transparent)]
+    Text(#[from] PacketTextError),
+    /// A name breaks a rule of [`AprsIsIdentity`].
     #[error("invalid APRS-IS {field} identity {value:?}: {reason}")]
     InvalidIdentity {
-        /// Header field containing the invalid identity.
+        /// Where the name stands.
         field: AprsIsAddressField,
-        /// Exact rejected field text.
+        /// The name.
         value: String,
-        /// Protocol rule that was violated.
+        /// The rule.
         reason: &'static str,
     },
-    /// A comma produced an empty path element.
-    #[error("APRS-IS path element {index} is empty")]
-    EmptyPathElement {
-        /// Zero-based path-element index.
-        index: usize,
-    },
-    /// More than one Q-construct appeared in the path.
+    /// The path has more than one Q-construct.
     #[error("APRS-IS path contains more than one Q-construct")]
     MultipleQConstructs,
-    /// A Q-construct carried an illegal TNC2 repeated marker.
-    #[error("APRS-IS Q-construct {value:?} is not canonical")]
-    NonCanonicalQConstruct {
-        /// Exact rejected path element.
+    /// An asterisk stands behind a Q-construct, which no digipeater repeats.
+    #[error("APRS-IS Q-construct {value:?} has an asterisk")]
+    RepeatedQConstruct {
+        /// The Q-construct with its asterisk.
         value: String,
     },
 }
 
-/// A validated APRS-IS source, destination, or path identity.
+/// The name of a station or server on APRS-IS, such as `N0CALL-TS`.
 ///
-/// APRS-IS identities are not limited to RF AX.25 SSIDs. Per the APRS-IS
-/// Connecting and Server Design specifications, they may contain a one- or
-/// two-character alphanumeric suffix and may be up to nine characters total;
-/// server examples include `AE5PL-TS` and `AE5PL-JS`. The exact input case is
-/// retained because an APRS-IS header must be forwarded without normalization.
+/// It has at most nine ASCII characters: letters and digits, and then perhaps a
+/// hyphen with an SSID of one or two letters or digits, but not `0`. The name
+/// of a source has at least three characters in front of the hyphen. An address
+/// on the radio is narrower: its SSID is a number up to 15.
+///
+/// The case of the letters stays as it is.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AprsIsIdentity(Box<str>);
 
 impl AprsIsIdentity {
-    /// Checks an identity for a source, destination, or path position.
-    ///
-    /// Sources require at least three base characters; other positions require
-    /// one. Every form has at most nine ASCII bytes and an optional nonzero
-    /// one- or two-character alphanumeric SSID.
+    /// Make a name for a place in a packet.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsIsLineError::NonAsciiIdentity`] or
-    /// [`AprsIsLineError::InvalidIdentity`] for the selected field's grammar.
+    /// Returns [`AprsIsLineError::InvalidIdentity`] with the rule that `value`
+    /// breaks.
     pub fn new(value: &str, field: AprsIsAddressField) -> Result<Self, AprsIsLineError> {
-        parse_identity(value.as_bytes(), field)
+        let invalid = |reason| AprsIsLineError::InvalidIdentity {
+            field,
+            value: value.to_owned(),
+            reason,
+        };
+
+        if value.len() > 9 {
+            return Err(invalid("identity exceeds 9 ASCII characters"));
+        }
+        let (base, suffix) = value
+            .split_once('-')
+            .map_or((value, None), |(base, suffix)| (base, Some(suffix)));
+        let minimum = if field == AprsIsAddressField::Source {
+            3
+        } else {
+            1
+        };
+        if base.len() < minimum {
+            return Err(invalid(if field == AprsIsAddressField::Source {
+                "source base must contain at least 3 alphanumeric characters"
+            } else {
+                "identity base must contain at least 1 alphanumeric character"
+            }));
+        }
+        if !base.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            return Err(invalid(
+                "base must contain only ASCII alphanumeric characters",
+            ));
+        }
+        if value.matches('-').count() > 1 {
+            return Err(invalid("identity may contain only one SSID separator"));
+        }
+        if let Some(suffix) = suffix {
+            if !(1..=2).contains(&suffix.len()) {
+                return Err(invalid("SSID must contain 1 or 2 characters"));
+            }
+            if !suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+                return Err(invalid(
+                    "SSID must contain only ASCII alphanumeric characters",
+                ));
+            }
+            if suffix == "0" {
+                return Err(invalid("SSID zero must be omitted"));
+            }
+        }
+
+        Ok(Self(value.into()))
     }
-    /// Return the exact validated identity.
+
+    /// Return the name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    /// Return the base identity before an optional SSID suffix.
+    /// Return the name without its SSID.
     #[must_use]
     pub fn base(&self) -> &str {
         self.0
@@ -187,7 +172,27 @@ impl AsRef<str> for AprsIsIdentity {
     }
 }
 
-/// One non-Q APRS-IS path token, including its optional repeated marker.
+/// Return whether a name in a packet is `TCPIP` or `TCPXX`, the marks of a
+/// packet from the internet. An SSID, an asterisk and the case of the letters
+/// do not matter.
+///
+/// For a gateway, a station is on the internet when its packet on APRS-IS has
+/// such a mark ([`AprsIsLine::is_from_internet`]), and also when it transmits a
+/// packet inside another one with such a name in the path.
+///
+/// ```
+/// use aprs_is::is_internet_marker;
+///
+/// assert!(is_internet_marker("TCPIP*"));
+/// assert!(!is_internet_marker("WIDE1-1"));
+/// ```
+#[must_use]
+pub fn is_internet_marker(name: &str) -> bool {
+    let base = name.split(['-', '*']).next().unwrap_or_default();
+    base.eq_ignore_ascii_case("TCPIP") || base.eq_ignore_ascii_case("TCPXX")
+}
+
+/// A name in the path of a packet, with its asterisk if it has one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AprsIsRouteEntry {
     identity: AprsIsIdentity,
@@ -195,13 +200,13 @@ pub struct AprsIsRouteEntry {
 }
 
 impl AprsIsRouteEntry {
-    /// Path identity without the trailing `*` marker.
+    /// Return the name without its asterisk.
     #[must_use]
     pub const fn identity(&self) -> &AprsIsIdentity {
         &self.identity
     }
 
-    /// Whether the TNC2 token ended in the has-been-repeated `*` marker.
+    /// Return whether an asterisk stands behind the name.
     #[must_use]
     pub const fn has_repeated(&self) -> bool {
         self.has_repeated
@@ -218,14 +223,12 @@ impl fmt::Display for AprsIsRouteEntry {
     }
 }
 
-/// One validated element in an APRS-IS packet path.
+/// One part of the path of a packet.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AprsIsPathElement {
-    /// APRS-IS identity, optionally carrying the TNC2 trailing `*`
-    /// has-been-repeated marker.
+    /// A station, a server or a mark such as `TCPIP*`.
     Route(AprsIsRouteEntry),
-    /// APRS-IS routing metadata. Q-constructs are not AX.25 addresses and
-    /// therefore have their own variant.
+    /// How the packet came to APRS-IS.
     QConstruct(QConstruct),
 }
 
@@ -238,14 +241,24 @@ impl fmt::Display for AprsIsPathElement {
     }
 }
 
-/// A strictly parsed APRS-IS packet line.
+/// A packet from a server, `SOURCE>DESTINATION,PATH:INFORMATION`.
 ///
-/// Source, destination, and every address-bearing path element are stored as
-/// APRS-IS identity types. The information field remains byte-native: APRS-IS
-/// feeds can carry non-UTF-8 Mic-E and weather bytes, and converting those
-/// bytes through a lossy `String` would silently corrupt a later RF frame.
-/// Only line-framing bytes (`CR` and `LF`) are forbidden in the information
-/// field because they cannot belong to one APRS-IS line.
+/// ```
+/// use aprs_is::{AprsIsLine, QConstruct};
+///
+/// let line = AprsIsLine::parse("W1AW-3>APZ001,WIDE1-1*,qAR,N0CALL-10:>On the radio")?;
+/// assert_eq!(line.source().as_str(), "W1AW-3");
+/// assert_eq!(line.qconstruct(), Some(QConstruct::QAR));
+/// assert_eq!(line.information(), b">On the radio");
+/// # Ok::<(), aprs_is::AprsIsLineError>(())
+/// ```
+///
+/// The information is bytes, which need not be UTF-8. The crate
+/// [`aprs`](https://github.com/swiftraccoon/kenwood/tree/main/aprs) reads it.
+///
+/// An asterisk marks only the name in front of it. In the text of a packet from
+/// the radio it also marks all digipeaters before that
+/// ([`Ax25Packet::from_text`](ax25_codec::Ax25Packet::from_text)).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AprsIsLine {
     source: AprsIsIdentity,
@@ -255,19 +268,11 @@ pub struct AprsIsLine {
 }
 
 impl AprsIsLine {
-    /// Parse exact APRS-IS packet bytes.
-    ///
-    /// The input may omit line framing, end in `LF`, or end in `CRLF`.
-    /// After removing that one optional terminator, any remaining `CR` or
-    /// `LF` is rejected instead of being copied into another protocol frame.
-    /// Header identities must satisfy APRS-IS's alphanumeric, optional-SSID,
-    /// and nine-byte rules; this parser never silently normalizes wire input.
+    /// Read a line, with or without its line end: `LF`, or `CR` and `LF`.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsIsLineError`] for comments, malformed TNC2 structure,
-    /// embedded framing bytes, non-ASCII header bytes, invalid APRS-IS
-    /// identities, empty path elements, or duplicate Q-constructs.
+    /// Returns [`AprsIsLineError`] with what is wrong.
     pub fn parse(bytes: impl AsRef<[u8]>) -> Result<Self, AprsIsLineError> {
         let supplied = bytes.as_ref();
         let body = supplied
@@ -289,108 +294,66 @@ impl AprsIsLine {
             return Err(AprsIsLineError::EmbeddedNewline { index, byte });
         }
 
-        let colon = body
-            .iter()
-            .position(|&byte| byte == b':')
-            .ok_or(AprsIsLineError::MissingSeparator { separator: ':' })?;
-        let header = body.get(..colon).unwrap_or_else(|| {
-            unreachable!("colon was found at a valid byte index in the packet body")
-        });
-        let information = body
-            .get(colon + 1..)
-            .unwrap_or_else(|| unreachable!("colon + 1 is at most the packet-body length"));
-        let greater_than = header
-            .iter()
-            .position(|&byte| byte == b'>')
-            .ok_or(AprsIsLineError::MissingSeparator { separator: '>' })?;
-        let source_bytes = header.get(..greater_than).unwrap_or_else(|| {
-            unreachable!("greater-than separator has a valid index in the packet header")
-        });
-        let destination_and_path = header.get(greater_than + 1..).unwrap_or_else(|| {
-            unreachable!("greater-than index + 1 is at most the packet-header length")
-        });
-
-        let (destination_bytes, path_bytes) = destination_and_path
-            .iter()
-            .position(|&byte| byte == b',')
-            .map_or((destination_and_path, None), |comma| {
-                let destination = destination_and_path.get(..comma).unwrap_or_else(|| {
-                    unreachable!("comma was found at a valid destination byte index")
-                });
-                let path = destination_and_path.get(comma + 1..).unwrap_or_else(|| {
-                    unreachable!("comma index + 1 is at most the header length")
-                });
-                (destination, Some(path))
-            });
-
-        let source = parse_address(source_bytes, AprsIsAddressField::Source)?;
-        let destination = parse_address(destination_bytes, AprsIsAddressField::Destination)?;
+        let text = PacketText::parse(body)?;
+        let source = AprsIsIdentity::new(text.source(), AprsIsAddressField::Source)?;
+        let destination = AprsIsIdentity::new(text.destination(), AprsIsAddressField::Destination)?;
         let mut path = Vec::new();
         let mut qconstruct = None;
-
-        if let Some(path_bytes) = path_bytes {
-            for (index, element) in path_bytes.split(|&byte| byte == b',').enumerate() {
-                if element.is_empty() {
-                    return Err(AprsIsLineError::EmptyPathElement { index });
+        for element in text.path() {
+            if let Some(construct) = QConstruct::from_path_element(element) {
+                if element != construct.as_str() {
+                    return Err(AprsIsLineError::RepeatedQConstruct {
+                        value: element.to_owned(),
+                    });
                 }
-                let element = ascii_field(element, AprsIsAddressField::Path)?;
-                if let Some(construct) = QConstruct::from_path_element(element) {
-                    if element != construct.as_str() {
-                        return Err(AprsIsLineError::NonCanonicalQConstruct {
-                            value: element.to_owned(),
-                        });
-                    }
-                    if qconstruct.replace(construct).is_some() {
-                        return Err(AprsIsLineError::MultipleQConstructs);
-                    }
-                    path.push(AprsIsPathElement::QConstruct(construct));
-                    continue;
+                if qconstruct.replace(construct).is_some() {
+                    return Err(AprsIsLineError::MultipleQConstructs);
                 }
-
-                let (address_text, has_repeated) = element
-                    .strip_suffix('*')
-                    .map_or((element, false), |address| (address, true));
-                let identity = parse_identity(address_text.as_bytes(), AprsIsAddressField::Path)?;
-                path.push(AprsIsPathElement::Route(AprsIsRouteEntry {
-                    identity,
-                    has_repeated,
-                }));
+                path.push(AprsIsPathElement::QConstruct(construct));
+                continue;
             }
+            let (name, has_repeated) = element
+                .strip_suffix('*')
+                .map_or((element, false), |name| (name, true));
+            path.push(AprsIsPathElement::Route(AprsIsRouteEntry {
+                identity: AprsIsIdentity::new(name, AprsIsAddressField::Path)?,
+                has_repeated,
+            }));
         }
 
         Ok(Self {
             source,
             destination,
             path,
-            information: information.into(),
+            information: text.information().into(),
         })
     }
 
-    /// Packet source address.
+    /// Return the name of the sender.
     #[must_use]
     pub const fn source(&self) -> &AprsIsIdentity {
         &self.source
     }
 
-    /// Packet destination address.
+    /// Return the destination.
     #[must_use]
     pub const fn destination(&self) -> &AprsIsIdentity {
         &self.destination
     }
 
-    /// Validated path elements in original order.
+    /// Return the path.
     #[must_use]
     pub fn path(&self) -> &[AprsIsPathElement] {
         &self.path
     }
 
-    /// Exact information-field bytes after the first `:`.
+    /// Return the information, every byte behind the first `:`.
     #[must_use]
     pub fn information(&self) -> &[u8] {
         &self.information
     }
 
-    /// The packet's Q-construct, when present.
+    /// Return the Q-construct of the path, if it has one.
     #[must_use]
     pub fn qconstruct(&self) -> Option<QConstruct> {
         self.path.iter().find_map(|element| match element {
@@ -399,124 +362,47 @@ impl AprsIsLine {
         })
     }
 
-    /// Exact validated TNC2 header, excluding the colon and information field.
+    /// Return whether `TCPIP*` or `TCPXX*` in the path marks a packet that its
+    /// sender gave to APRS-IS itself. A Q-construct alone does not say so.
     #[must_use]
-    pub fn tnc2_header(&self) -> String {
-        let mut header = format!("{}>{}", self.source, self.destination);
-        for element in &self.path {
-            header.push(',');
-            write!(&mut header, "{element}")
-                .unwrap_or_else(|_| unreachable!("writing to a String cannot fail"));
-        }
-        header
-    }
-
-    /// `true` when the APRS-IS packet must not be gated to RF.
-    ///
-    /// `NOGATE`, `RFONLY`, and unverified `TCPXX` tokens are matched by base
-    /// identity, ignoring an SSID and the separately stored trailing `*`.
-    /// Unverified-login `qAX` and non-propagating `qAZ` constructs also block
-    /// RF transmission; suffixed route tokens with those bases fail closed as
-    /// well. `TCPIP` deliberately does not: APRS-IS requires
-    /// client-originated Internet packets to carry `TCPIP*`, so treating it as
-    /// an RF opt-out would reject ordinary verified messages. RF-to-IS gating
-    /// applies the opposite-direction TCPIP loop check in `igate_rewritten_path`.
-    #[must_use]
-    pub fn blocks_gating_to_rf(&self) -> bool {
+    pub fn is_from_internet(&self) -> bool {
         self.path.iter().any(|element| match element {
-            AprsIsPathElement::QConstruct(QConstruct::QAX | QConstruct::QAZ) => true,
+            AprsIsPathElement::Route(route) => {
+                route.has_repeated && is_internet_marker(route.identity.as_str())
+            }
             AprsIsPathElement::QConstruct(_) => false,
-            AprsIsPathElement::Route(route) => matches_base_ignore_ascii_case(
-                route.identity(),
-                &["NOGATE", "RFONLY", "TCPXX", "qAX", "qAZ"],
-            ),
         })
     }
-}
 
-impl TryFrom<&[u8]> for AprsIsLine {
-    type Error = AprsIsLineError;
-
-    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-        Self::parse(bytes)
+    /// Return whether a gateway must not transmit this packet: it is a query to
+    /// all stations, whose information begins with `?`, or its path has
+    /// `NOGATE`, `RFONLY`, `TCPXX`, `qAX` or `qAZ`. An SSID, an asterisk and the
+    /// case of the letters do not matter.
+    ///
+    /// `TCPIP` is no reason, since every packet that a program sends to APRS-IS
+    /// has it.
+    #[must_use]
+    pub fn blocks_gating_to_rf(&self) -> bool {
+        self.information.starts_with(b"?")
+            || self.path.iter().any(|element| match element {
+                AprsIsPathElement::QConstruct(QConstruct::QAX | QConstruct::QAZ) => true,
+                AprsIsPathElement::QConstruct(_) => false,
+                AprsIsPathElement::Route(route) => matches_base_ignore_ascii_case(
+                    route.identity(),
+                    &["NOGATE", "RFONLY", "TCPXX", "qAX", "qAZ"],
+                ),
+            })
     }
-}
 
-impl TryFrom<&str> for AprsIsLine {
-    type Error = AprsIsLineError;
-
-    fn try_from(line: &str) -> Result<Self, Self::Error> {
-        Self::parse(line)
-    }
-}
-
-fn ascii_field(bytes: &[u8], field: AprsIsAddressField) -> Result<&str, AprsIsLineError> {
-    if let Some((index, &byte)) = bytes.iter().enumerate().find(|(_, byte)| !byte.is_ascii()) {
-        return Err(AprsIsLineError::NonAsciiIdentity { field, index, byte });
-    }
-    Ok(std::str::from_utf8(bytes)
-        .unwrap_or_else(|_| unreachable!("an all-ASCII byte slice is valid UTF-8")))
-}
-
-fn parse_address(
-    bytes: &[u8],
-    field: AprsIsAddressField,
-) -> Result<AprsIsIdentity, AprsIsLineError> {
-    parse_identity(bytes, field)
-}
-
-fn parse_identity(
-    bytes: &[u8],
-    field: AprsIsAddressField,
-) -> Result<AprsIsIdentity, AprsIsLineError> {
-    let value = ascii_field(bytes, field)?;
-    let invalid = |reason| AprsIsLineError::InvalidIdentity {
-        field,
-        value: value.to_owned(),
-        reason,
-    };
-
-    if value.len() > 9 {
-        return Err(invalid("identity exceeds 9 ASCII characters"));
-    }
-    let (base, suffix) = value
-        .split_once('-')
-        .map_or((value, None), |(base, suffix)| (base, Some(suffix)));
-    let minimum = if field == AprsIsAddressField::Source {
-        3
-    } else {
-        1
-    };
-    if base.len() < minimum {
-        return Err(invalid(if field == AprsIsAddressField::Source {
-            "source base must contain at least 3 alphanumeric characters"
-        } else {
-            "identity base must contain at least 1 alphanumeric character"
-        }));
-    }
-    if !base.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-        return Err(invalid(
-            "base must contain only ASCII alphanumeric characters",
-        ));
-    }
-    if value.matches('-').count() > 1 {
-        return Err(invalid("identity may contain only one SSID separator"));
-    }
-    if let Some(suffix) = suffix {
-        if !(1..=2).contains(&suffix.len()) {
-            return Err(invalid("SSID must contain 1 or 2 characters"));
+    /// Write the names as they stand in front of the information.
+    pub(crate) fn names(&self) -> String {
+        let mut names = format!("{}>{}", self.source, self.destination);
+        for element in &self.path {
+            names.push(',');
+            names.push_str(&element.to_string());
         }
-        if !suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-            return Err(invalid(
-                "SSID must contain only ASCII alphanumeric characters",
-            ));
-        }
-        if suffix == "0" {
-            return Err(invalid("SSID zero must be omitted"));
-        }
+        names
     }
-
-    Ok(AprsIsIdentity(value.into()))
 }
 
 fn matches_base_ignore_ascii_case(identity: &AprsIsIdentity, candidates: &[&str]) -> bool {
@@ -532,93 +418,7 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn parse_comment_line() {
-        assert_eq!(parse_is_line("# javAPRSSrvr 4.2.0b05"), None);
-    }
-
-    #[test]
-    fn parse_empty_line() {
-        assert_eq!(parse_is_line(""), None);
-        assert_eq!(parse_is_line("\r\n"), None);
-    }
-
-    #[test]
-    fn parse_packet_line() {
-        let line = "N0CALL>APK005,WIDE1-1:!4903.50N/07201.75W-Test\r\n";
-        assert_eq!(
-            parse_is_line(line),
-            Some("N0CALL>APK005,WIDE1-1:!4903.50N/07201.75W-Test")
-        );
-    }
-
-    #[test]
-    fn format_packet_no_path() -> TestResult {
-        let packet = format_is_packet("N0CALL", "APK005", [], "!4903.50N/07201.75W-Test")?;
-        assert_eq!(
-            packet.as_bytes(),
-            b"N0CALL>APK005:!4903.50N/07201.75W-Test\r\n"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn format_packet_with_path() -> TestResult {
-        let packet = format_is_packet(
-            "N0CALL",
-            "APK005",
-            ["WIDE1-1", "qAR", "W1AW"],
-            "!4903.50N/07201.75W-Test",
-        )?;
-        assert_eq!(
-            packet.as_bytes(),
-            b"N0CALL>APK005,WIDE1-1,qAR,W1AW:!4903.50N/07201.75W-Test\r\n"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn format_packet_rejects_framing_in_every_component() {
-        for result in [
-            format_is_packet("N0CALL\r\nFORGED", "APK005", [], "data"),
-            format_is_packet("N0CALL", "APK005\nFORGED", [], "data"),
-            format_is_packet("N0CALL", "APK005", ["WIDE1-1\rFORGED"], "data"),
-            format_is_packet("N0CALL", "APK005", [], "data\r\nFORGED>X:x"),
-        ] {
-            assert!(matches!(
-                result,
-                Err(AprsIsUplinkLineError::EmbeddedNewline { .. })
-            ));
-        }
-    }
-
-    #[test]
-    fn formatted_packets_validate_envelope_grammar_and_streamed_paths() -> TestResult {
-        for (source, destination, path) in [
-            ("NO", "APRS", vec![]),
-            ("N0_CALL", "APRS", vec![]),
-            ("N0CALL", "AP/RS", vec![]),
-            ("N0CALL", "APRS", vec!["BAD HOP"]),
-            ("N0CALL", "APRS", vec!["qAR*", "GATE"]),
-        ] {
-            let result = format_is_packet(source, destination, path, "data");
-            assert!(
-                matches!(result, Err(AprsIsUplinkLineError::InvalidPacket(_))),
-                "{result:?}"
-            );
-        }
-        let path = ["WIDE1-1", "qAR", "GATE"];
-        let line = format_is_packet(
-            "N0CALL",
-            "APRS",
-            path.into_iter().filter(|element| !element.is_empty()),
-            "data",
-        )?;
-        assert_eq!(line.as_bytes(), b"N0CALL>APRS,WIDE1-1,qAR,GATE:data\r\n");
-        Ok(())
-    }
-
-    #[test]
-    fn strict_line_parses_typed_fields_and_preserves_information_bytes() -> TestResult {
+    fn a_line_is_read_into_its_names_and_the_bytes_of_its_information() -> TestResult {
         let wire = b"N0CALL-7>APK005,WIDE1-1*,qAR,W1AW:`\xC1\x82\r\n";
         let parsed = AprsIsLine::parse(wire)?;
 
@@ -639,12 +439,11 @@ mod tests {
         );
         assert_eq!(parsed.information(), b"`\xC1\x82");
         assert_eq!(parsed.qconstruct(), Some(QConstruct::QAR));
-        assert_eq!(parsed.tnc2_header(), "N0CALL-7>APK005,WIDE1-1*,qAR,W1AW");
         Ok(())
     }
 
     #[test]
-    fn strict_line_accepts_no_path_and_empty_information() -> TestResult {
+    fn the_path_and_the_information_can_be_empty() -> TestResult {
         let parsed = AprsIsLine::parse("N0CALL>APK005:")?;
         assert_eq!(parsed.path(), []);
         assert_eq!(parsed.information(), b"");
@@ -653,55 +452,89 @@ mod tests {
     }
 
     #[test]
-    fn strict_line_rejects_missing_separators_and_empty_path_elements() {
-        assert!(matches!(
+    fn a_line_without_a_separator_or_with_an_empty_name_is_refused() {
+        assert_eq!(
             AprsIsLine::parse("no header separator"),
-            Err(AprsIsLineError::MissingSeparator { separator: ':' })
-        ));
-        assert!(matches!(
+            Err(PacketTextError::MissingSeparator(':').into()),
+            "a line without `:`"
+        );
+        assert_eq!(
             AprsIsLine::parse("ONLYDEST:no source separator"),
-            Err(AprsIsLineError::MissingSeparator { separator: '>' })
-        ));
-        assert!(matches!(
-            AprsIsLine::parse("N0CALL>APK005,:data"),
-            Err(AprsIsLineError::EmptyPathElement { index: 0 })
-        ));
+            Err(PacketTextError::MissingSeparator('>').into()),
+            "a line without `>`"
+        );
+        assert!(
+            matches!(
+                AprsIsLine::parse("N0CALL>APK005,:data"),
+                Err(AprsIsLineError::InvalidIdentity {
+                    field: AprsIsAddressField::Path,
+                    value,
+                    ..
+                }) if value.is_empty()
+            ),
+            "an empty name in the path"
+        );
     }
 
     #[test]
-    fn strict_line_rejects_crlf_contamination() {
-        for contaminated in [
+    fn an_asterisk_marks_only_its_own_name() -> TestResult {
+        let parsed = AprsIsLine::parse("N0CALL>APRS,WIDE1-1,WIDE2*,WIDE3-1:data")?;
+        let marks: Vec<_> = parsed
+            .path()
+            .iter()
+            .map(|element| {
+                matches!(element, AprsIsPathElement::Route(route) if route.has_repeated())
+            })
+            .collect();
+        assert_eq!(marks, [false, true, false], "{parsed:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_line_end_is_left_out() {
+        for (line, body) in [
+            (b"a b \r\n".as_slice(), b"a b ".as_slice()),
+            (b"a\r\nb\n\r\r", b"a\r\nb"),
+            (b"a", b"a"),
+            (b"\r\n", b""),
+            (b"", b""),
+        ] {
+            assert_eq!(without_line_end(line), body, "{}", line.escape_ascii());
+        }
+    }
+
+    #[test]
+    fn a_line_end_inside_the_line_is_refused() {
+        for line in [
             b"N0CALL>APK005:hello\r\nEVIL>APRS:forged\r\n".as_slice(),
             b"N0CALL>APK005:hello\rworld".as_slice(),
             b"N0CALL>APK005:hello\nworld".as_slice(),
         ] {
             assert!(
                 matches!(
-                    AprsIsLine::parse(contaminated),
+                    AprsIsLine::parse(line),
                     Err(AprsIsLineError::EmbeddedNewline { .. })
                 ),
-                "accepted contaminated line {contaminated:?}"
+                "accepted {}",
+                line.escape_ascii()
             );
         }
     }
 
     #[test]
-    fn strict_line_rejects_unicode_and_controls_in_every_identity_field() {
+    fn a_name_with_a_control_character_or_without_ascii_is_refused() {
         for invalid in [
             "NØCALL>APK005:data",
             "N0CALL>AP\u{0001}005:data",
             "N0CALL>APK005,WIDE\u{007f}:data",
             "N0CALL>APK005,WIDÉ:data",
         ] {
-            assert!(
-                AprsIsLine::parse(invalid).is_err(),
-                "accepted invalid identity in {invalid:?}"
-            );
+            assert!(AprsIsLine::parse(invalid).is_err(), "accepted {invalid:?}");
         }
     }
 
     #[test]
-    fn strict_line_rejects_noncanonical_addresses_and_paths() {
+    fn a_name_that_breaks_a_rule_is_refused() {
         for invalid in [
             "N0CALL-0>APK005:data",
             "NO>APK005:data",
@@ -710,28 +543,53 @@ mod tests {
             "N0CALL>APK005,qAR*:data",
             "N0CALL>APK005,qAR,qAC:data",
         ] {
-            assert!(
-                AprsIsLine::parse(invalid).is_err(),
-                "accepted noncanonical line {invalid:?}"
-            );
+            assert!(AprsIsLine::parse(invalid).is_err(), "accepted {invalid:?}");
         }
     }
 
     #[test]
-    fn strict_line_accepts_aprs_is_alphanumeric_identities_exactly() -> TestResult {
-        let parsed = AprsIsLine::parse("AE5PL-TS>aprs,TCPIP*,qAC,AE5PL-JS:data")?;
-        assert_eq!(parsed.source().as_str(), "AE5PL-TS");
-        assert_eq!(parsed.destination().as_str(), "aprs");
-        assert_eq!(parsed.tnc2_header(), "AE5PL-TS>aprs,TCPIP*,qAC,AE5PL-JS");
+    fn a_name_can_have_letters_in_its_ssid_and_keeps_its_case() -> TestResult {
+        let parsed = AprsIsLine::parse("N0CALL-TS>aprs,TCPIP*,qAC,N0CALL-JS:data")?;
         assert_eq!(
-            parsed.path().get(2).map(ToString::to_string).as_deref(),
-            Some("AE5PL-JS")
+            parsed.source().as_str(),
+            "N0CALL-TS",
+            "source with two letters for the SSID"
+        );
+        assert_eq!(
+            parsed.destination().as_str(),
+            "aprs",
+            "the letters keep their case"
+        );
+        let path: Vec<_> = parsed.path().iter().map(ToString::to_string).collect();
+        assert_eq!(path, ["TCPIP*", "qAC", "N0CALL-JS"], "names in the path");
+        Ok(())
+    }
+
+    #[test]
+    fn a_packet_from_the_internet_has_its_mark_with_an_asterisk() -> TestResult {
+        for path in [
+            "TCPIP*",
+            "tcpip*,qAC,T2TEST",
+            "tcpxx-1*,qAX,T2TEST",
+            "WIDE1-1,TCPIP*,qAC,T2TEST",
+        ] {
+            let line = AprsIsLine::parse(format!("W1AW>APRS,{path}:>text"))?;
+            assert!(line.is_from_internet(), "{path}");
+        }
+        for path in ["TCPIP", "TCPIPX*", "WIDE1-1*,qAR,N0CALL", "TCPIP,WIDE1*"] {
+            let line = AprsIsLine::parse(format!("W1AW>APRS,{path}:>text"))?;
+            assert!(!line.is_from_internet(), "{path}");
+        }
+        let others = AprsIsLine::parse("TCPIP>TCPXX,qAC,T2TEST:>text")?;
+        assert!(
+            !others.is_from_internet(),
+            "only a name in the path is a mark"
         );
         Ok(())
     }
 
     #[test]
-    fn no_gate_marker_applies_is_to_rf_security_semantics() -> TestResult {
+    fn a_marked_packet_must_not_be_transmitted() -> TestResult {
         for marker in [
             "NOGATE",
             "nogate-1*",
@@ -743,15 +601,27 @@ mod tests {
             "qAZ",
         ] {
             let parsed = AprsIsLine::parse(format!("SRC>B,{marker}:data"))?;
-            assert!(parsed.blocks_gating_to_rf(), "missed marker {marker}");
+            assert!(parsed.blocks_gating_to_rf(), "{marker} forbids it");
         }
         for allowed in ["WIDE1-1", "TCPIP", "TCPIP*", "TCPIP-1*", "qAC"] {
             let parsed = AprsIsLine::parse(format!("SRC>B,{allowed}:data"))?;
             assert!(
                 !parsed.blocks_gating_to_rf(),
-                "ordinary verified IS marker was blocked: {allowed}"
+                "{allowed} does not forbid it"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_query_to_all_stations_must_not_be_transmitted() -> TestResult {
+        let to_all = AprsIsLine::parse("W1AW>APRS,TCPIP*,qAC,T2TEST:?APRS?")?;
+        assert!(to_all.blocks_gating_to_rf(), "{to_all:?}");
+        let to_one = AprsIsLine::parse("W1AW>APRS,TCPIP*,qAC,T2TEST::N0CALL   :?APRSP")?;
+        assert!(
+            !to_one.blocks_gating_to_rf(),
+            "a query to one station is a message: {to_one:?}"
+        );
         Ok(())
     }
 }

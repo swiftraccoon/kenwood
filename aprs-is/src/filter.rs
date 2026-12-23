@@ -1,124 +1,96 @@
-//! Checked APRS-IS server filter clauses and ordered expression construction.
-//!
-//! Supported forms follow <https://www.aprs-is.net/javAPRSFilter.aspx>.
-//! Includes add subscriptions; exclusions remove matches from those
-//! subscriptions. Default server messaging delivery remains independent.
+//! Filters: what a server sends.
 
-use std::fmt;
-
-use aprs::{Latitude, Longitude};
+use checked_newtype::{
+    checked_string_traits, checked_value_traits, finite_float_traits, forward_formats,
+};
+use nmea_codec::Position;
 
 use crate::{AprsIsIdentity, QConstruct};
 
-/// Why a filter value or expression cannot be constructed.
+/// What is wrong with a filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum FilterError {
-    /// A distance was nonfinite, zero, or negative.
+    /// The radius is not above 0, or not finite.
     #[error("filter distance must be finite and positive")]
     InvalidDistance,
-    /// A list was empty or contained an invalid single-operand name pattern.
+    /// There is no name, or a name is empty, too long, or has a slash, a space
+    /// or a character that is not printable ASCII.
     #[error("filter patterns require nonempty ASCII names without slash or whitespace")]
     InvalidPatterns,
-    /// A type selector was empty or contained a letter outside `poimqstunw`.
+    /// There is no packet type, or a letter is not one of `poimqstunw`.
     #[error("filter types must be selected from poimqstunw")]
     InvalidTypes,
-    /// A symbol field contained a control, space, slash, or non-ASCII byte.
+    /// A symbol is a slash, a space or not printable ASCII.
     #[error("symbol selectors must be printable ASCII; encode slash as vertical bar")]
     InvalidSymbols,
-    /// An overlay was outside ASCII digits and uppercase letters.
+    /// An overlay is no digit or capital letter.
     #[error("filter overlays must be ASCII digits or uppercase letters")]
     InvalidOverlays,
-    /// A raw extension was empty or contained whitespace or control bytes.
+    /// The text of a clause is empty, or has a space or a character that is not
+    /// printable ASCII.
     #[error("a raw filter extension must be one nonempty ASCII clause")]
     InvalidExtension,
-    /// A Q-construct selector list was empty.
+    /// There is no Q-construct.
     #[error("a Q-construct filter must select at least one construct")]
     EmptyQConstructs,
-    /// North preceded south, or west exceeded east.
+    /// The first corner of an area is south or east of the second one.
     #[error("filter area requires north >= south and west <= east")]
     ReversedArea,
-    /// A strict-object clause appeared before another clause.
+    /// A clause stands behind an `os/` clause.
     #[error("a strict-object filter must be the final clause")]
     StrictObjectOrder,
-    /// More than nine range, area, or friend clauses occurred.
+    /// There are more than nine clauses of one kind: `r/`, `a/` or `f/`.
     #[error("filter expression exceeds a nine-clause spatial limit")]
     SpatialLimit,
-    /// The expression exceeded the complete APRS-IS wire-line limit.
+    /// The filter is longer than a line can be.
     #[error("filter expression exceeds the APRS-IS line bound")]
     TooLong,
 }
 
-/// A finite positive filter radius in kilometres.
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+/// The radius of a filter in kilometers, above 0.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FilterDistance(f64);
 
 impl FilterDistance {
-    /// Checks a radius expressed in kilometres.
+    /// Make a radius of `kilometers`.
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError::InvalidDistance`] for nonfinite, zero, or negative values.
-    pub fn new(kilometres: f64) -> Result<Self, FilterError> {
-        if !kilometres.is_finite() || kilometres <= 0.0 {
+    /// Returns [`FilterError::InvalidDistance`] if it is not above 0, or not
+    /// finite.
+    pub fn new(kilometers: f64) -> Result<Self, FilterError> {
+        if !kilometers.is_finite() || kilometers <= 0.0 {
             return Err(FilterError::InvalidDistance);
         }
-        Ok(Self(kilometres))
+        Ok(Self(kilometers))
     }
 
-    /// Returns the radius in kilometres.
+    /// Return the radius in kilometers.
     #[must_use]
-    pub const fn kilometres(self) -> f64 {
+    pub const fn kilometers(self) -> f64 {
         self.0
     }
 }
 
-impl fmt::Display for FilterDistance {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
+checked_value_traits!(FilterDistance, f64, kilometers, FilterError);
+finite_float_traits!(FilterDistance, kilometers);
+forward_formats!(FilterDistance, kilometers: Display, LowerExp, UpperExp);
 
-impl TryFrom<f64> for FilterDistance {
-    type Error = FilterError;
-    fn try_from(value: f64) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<FilterDistance> for f64 {
-    fn from(value: FilterDistance) -> Self {
-        value.kilometres()
-    }
-}
-
-impl fmt::LowerExp for FilterDistance {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::LowerExp::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::UpperExp for FilterDistance {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::UpperExp::fmt(&self.0, formatter)
-    }
-}
-
-/// A nonempty sequence of printable single-operand name patterns.
+/// One or more names for a filter. An asterisk stands for any characters.
 ///
-/// Slash and whitespace are rejected so each name remains one filter operand.
-/// Asterisks retain wildcard meaning; object selectors encode slash as `|`
-/// and wildcard as `~` according to the server grammar.
+/// In the name of an object a slash is written as `|` and an asterisk as `~`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FilterPatterns(Vec<String>);
 
 impl FilterPatterns {
-    /// Collects checked patterns in their supplied order.
+    /// Make a list of names.
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError::InvalidPatterns`] for an empty list, an empty or
-    /// oversized pattern, a slash, whitespace, or a non-ASCII byte.
+    /// Returns [`FilterError::InvalidPatterns`] for an empty list, and for a
+    /// name that is empty, has more than 512 bytes, or has a slash, a space or a
+    /// character that is not printable ASCII.
     pub fn new<I, S>(patterns: I) -> Result<Self, FilterError>
     where
         I: IntoIterator<Item = S>,
@@ -138,13 +110,13 @@ impl FilterPatterns {
         Ok(Self(patterns))
     }
 
-    /// Returns the validated patterns in wire order.
+    /// Return the names.
     #[must_use]
     pub fn patterns(&self) -> &[String] {
         &self.0
     }
 
-    /// Iterates over the checked patterns in wire order.
+    /// Go through the names.
     pub fn iter(&self) -> std::slice::Iter<'_, String> {
         self.0.iter()
     }
@@ -179,98 +151,112 @@ impl TryFrom<Vec<String>> for FilterPatterns {
     }
 }
 
-/// A nonempty sequence of packet-type selector letters from `poimqstunw`.
+/// The packet types of a filter, one or more of the letters `poimqstunw`. The
+/// [server](https://www.aprs-is.net/javAPRSFilter.aspx) gives their meaning.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FilterTypes(String);
 
 impl FilterTypes {
-    /// Checks the packet-type selector alphabet.
+    /// Make a list of packet types.
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError::InvalidTypes`] for empty or unknown selectors.
-    pub fn new(types: impl Into<String>) -> Result<Self, FilterError> {
-        let types = types.into();
+    /// Returns [`FilterError::InvalidTypes`] for no letter or another one.
+    pub fn new(types: &str) -> Result<Self, FilterError> {
+        Self::validate(types)?;
+        Ok(Self(types.to_owned()))
+    }
+
+    fn validate(types: &str) -> Result<(), FilterError> {
         if types.is_empty() || !types.bytes().all(|byte| b"poimqstunw".contains(&byte)) {
             return Err(FilterError::InvalidTypes);
         }
-        Ok(Self(types))
+        Ok(())
     }
 
-    /// Borrows the selector letters in their supplied order.
+    /// Return the letters.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// Printable symbol selectors, with `|` representing a slash symbol.
+/// The symbols of a filter, one character each, or none. A slash is written as
+/// `|`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct FilterSymbols(String);
 
 impl FilterSymbols {
-    /// Checks a primary or alternate symbol selector; an empty set is valid.
+    /// Make a list of symbols.
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError::InvalidSymbols`] for slash, whitespace, controls,
-    /// or non-ASCII bytes.
-    pub fn new(symbols: impl Into<String>) -> Result<Self, FilterError> {
-        let symbols = symbols.into();
+    /// Returns [`FilterError::InvalidSymbols`] for a slash, a space or a
+    /// character that is not printable ASCII.
+    pub fn new(symbols: &str) -> Result<Self, FilterError> {
+        Self::validate(symbols)?;
+        Ok(Self(symbols.to_owned()))
+    }
+
+    fn validate(symbols: &str) -> Result<(), FilterError> {
         if symbols
             .bytes()
             .any(|byte| !byte.is_ascii_graphic() || byte == b'/')
         {
             return Err(FilterError::InvalidSymbols);
         }
-        Ok(Self(symbols))
+        Ok(())
     }
 
-    /// Borrows the already escaped wire selectors.
+    /// Return the characters.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// A possibly empty set of uppercase-letter or digit symbol overlays.
+/// The symbol overlays of a filter, one digit or capital letter each, or none.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct FilterOverlays(String);
 
 impl FilterOverlays {
-    /// Checks overlay selectors, preserving their supplied order.
+    /// Make a list of overlays.
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError::InvalidOverlays`] for any other byte.
-    pub fn new(overlays: impl Into<String>) -> Result<Self, FilterError> {
-        let overlays = overlays.into();
+    /// Returns [`FilterError::InvalidOverlays`] for another character.
+    pub fn new(overlays: &str) -> Result<Self, FilterError> {
+        Self::validate(overlays)?;
+        Ok(Self(overlays.to_owned()))
+    }
+
+    fn validate(overlays: &str) -> Result<(), FilterError> {
         if overlays
             .bytes()
             .any(|byte| !byte.is_ascii_uppercase() && !byte.is_ascii_digit())
         {
             return Err(FilterError::InvalidOverlays);
         }
-        Ok(Self(overlays))
+        Ok(())
     }
 
-    /// Borrows the overlay selectors.
+    /// Return the characters.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// A nonempty selection of typed Q-constructs in wire order.
+/// One or more Q-constructs for a filter.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FilterQConstructs(Vec<QConstruct>);
 
 impl FilterQConstructs {
-    /// Collects selected constructs without inventing a default selector.
+    /// Make a list of Q-constructs.
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError::EmptyQConstructs`] for an empty iterator.
+    /// Returns [`FilterError::EmptyQConstructs`] for none.
     pub fn new(constructs: impl IntoIterator<Item = QConstruct>) -> Result<Self, FilterError> {
         let constructs: Vec<_> = constructs.into_iter().collect();
         if constructs.is_empty() {
@@ -279,13 +265,13 @@ impl FilterQConstructs {
         Ok(Self(constructs))
     }
 
-    /// Borrows the selected constructs.
+    /// Return the Q-constructs.
     #[must_use]
     pub fn constructs(&self) -> &[QConstruct] {
         &self.0
     }
 
-    /// Iterates over the selected constructs in wire order.
+    /// Go through the Q-constructs.
     pub fn iter(&self) -> std::slice::Iter<'_, QConstruct> {
         self.0.iter()
     }
@@ -320,199 +306,199 @@ impl TryFrom<Vec<QConstruct>> for FilterQConstructs {
     }
 }
 
-/// One ASCII extension clause whose server-specific grammar is unchecked.
+/// The text of one clause. Whether the server understands it is not checked.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FilterExtension(String);
 
 impl FilterExtension {
-    /// Checks extension framing while preserving its unmodified text.
+    /// Make a clause of text.
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError::InvalidExtension`] for empty, whitespace-bearing,
-    /// or non-ASCII clauses, or [`FilterError::TooLong`] above the wire-line bound.
-    pub fn new(clause: impl Into<String>) -> Result<Self, FilterError> {
-        let clause = clause.into();
+    /// Returns [`FilterError::InvalidExtension`] for an empty text, a space or a
+    /// character that is not printable ASCII, and [`FilterError::TooLong`] above
+    /// 512 bytes.
+    pub fn new(clause: &str) -> Result<Self, FilterError> {
+        Self::validate(clause)?;
+        Ok(Self(clause.to_owned()))
+    }
+
+    fn validate(clause: &str) -> Result<(), FilterError> {
         if clause.is_empty() || clause.bytes().any(|byte| !byte.is_ascii_graphic()) {
             return Err(FilterError::InvalidExtension);
         }
         if clause.len() > crate::MAX_IS_LINE_BYTES {
             return Err(FilterError::TooLong);
         }
-        Ok(Self(clause))
+        Ok(())
     }
 
-    /// Borrows the extension's wire text.
+    /// Return the text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-macro_rules! checked_text_conversions {
-    ($name:ty) => {
-        impl AsRef<str> for $name {
-            fn as_ref(&self) -> &str {
-                self.as_str()
-            }
-        }
-        impl std::str::FromStr for $name {
-            type Err = FilterError;
-            fn from_str(value: &str) -> Result<Self, Self::Err> {
-                Self::new(value)
-            }
-        }
-        impl TryFrom<String> for $name {
-            type Error = FilterError;
-            fn try_from(value: String) -> Result<Self, Self::Error> {
-                Self::new(value)
-            }
-        }
-        impl From<$name> for String {
-            fn from(value: $name) -> Self {
-                value.0
-            }
-        }
-        impl fmt::Display for $name {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str(self.as_str())
-            }
-        }
-    };
-}
+checked_string_traits!(FilterTypes, FilterError);
+checked_string_traits!(FilterSymbols, FilterError);
+checked_string_traits!(FilterOverlays, FilterError);
+checked_string_traits!(FilterExtension, FilterError);
 
-checked_text_conversions!(FilterTypes);
-checked_text_conversions!(FilterSymbols);
-checked_text_conversions!(FilterOverlays);
-checked_text_conversions!(FilterExtension);
-
-/// North-west and south-east corners of a non-wrapping filter rectangle.
+/// An area between two parallels and two meridians. It does not cross the
+/// longitude of 180 degrees; use two areas there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilterArea {
-    north: Latitude,
-    west: Longitude,
-    south: Latitude,
-    east: Longitude,
+    north_west: Position,
+    south_east: Position,
 }
 
 impl FilterArea {
-    /// Checks the ordering of four validated geographic coordinates.
+    /// Make the area between two corners.
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError::ReversedArea`] if north is south of the south edge
-    /// or west exceeds east. Use separate areas across the antimeridian.
-    pub fn new(
-        north: Latitude,
-        west: Longitude,
-        south: Latitude,
-        east: Longitude,
-    ) -> Result<Self, FilterError> {
-        if north < south || west > east {
+    /// Returns [`FilterError::ReversedArea`] if the first corner is south or
+    /// east of the second one.
+    pub fn new(north_west: Position, south_east: Position) -> Result<Self, FilterError> {
+        if north_west.latitude < south_east.latitude || north_west.longitude > south_east.longitude
+        {
             return Err(FilterError::ReversedArea);
         }
         Ok(Self {
-            north,
-            west,
-            south,
-            east,
+            north_west,
+            south_east,
         })
     }
 
-    /// Returns the north-west and south-east corners in that order.
+    /// Return the north-west corner.
     #[must_use]
-    pub const fn corners(self) -> [(Latitude, Longitude); 2] {
-        [(self.north, self.west), (self.south, self.east)]
+    pub const fn north_west(self) -> Position {
+        self.north_west
+    }
+
+    /// Return the south-east corner.
+    #[must_use]
+    pub const fn south_east(self) -> Position {
+        self.south_east
     }
 }
 
-/// One checked APRS-IS subscription or exclusion clause.
+/// Write a place as latitude and longitude in degrees, with a slash between.
+fn degrees(position: Position) -> String {
+    format!(
+        "{}/{}",
+        position.latitude.degrees(),
+        position.longitude.degrees()
+    )
+}
+
+/// One clause of a [filter](https://www.aprs-is.net/javAPRSFilter.aspx).
 ///
-/// [`Self::join`] checks cross-clause limits. Raw extensions preserve vendor
-/// syntax after clause-framing validation.
+/// The server sends the packets that one of the clauses asks for, without those
+/// that a [`Self::Negated`] clause leaves out. What it sends of itself, such as
+/// messages for the station, does not depend on the filter.
+///
+/// ```
+/// use aprs_is::{AprsIsFilter, FilterDistance, FilterPatterns};
+/// use nmea_codec::Position;
+///
+/// let around = AprsIsFilter::Range {
+///     center: Position::new(35.25, -97.75)?,
+///     distance_km: FilterDistance::new(100.0)?,
+/// };
+/// let objects = AprsIsFilter::StrictObject(FilterPatterns::new(["FIRE*", "EMS*"])?);
+/// let filter = AprsIsFilter::join([&around, &objects])?;
+/// assert_eq!(filter, "r/35.25/-97.75/100 os/FIRE*/EMS*");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// [`AprsIsConfig::with_filter`](crate::AprsIsConfig::with_filter) takes such a
+/// list of clauses.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum AprsIsFilter {
-    /// `r/lat/lon/km`: centre coordinate and positive radius.
+    /// `r/lat/lon/km`: positions around a place.
     Range {
-        /// Centre latitude in decimal degrees.
-        lat: Latitude,
-        /// Centre longitude in decimal degrees.
-        lon: Longitude,
-        /// Radius in kilometres.
+        /// The place.
+        center: Position,
+        /// The radius.
         distance_km: FilterDistance,
     },
-    /// `a/north/west/south/east`: checked rectangular area.
+    /// `a/north/west/south/east`: positions in an area.
     Area(FilterArea),
-    /// `p/...`: source callsign prefixes.
+    /// `p/...`: packets from callsigns that begin with one of these.
     Prefix(FilterPatterns),
-    /// `b/...`: exact source patterns with optional wildcards.
+    /// `b/...`: packets from these stations.
     Budlist(FilterPatterns),
-    /// `o/...`: exact object names with optional wildcards.
+    /// `o/...`: objects with these names.
     Object(FilterPatterns),
-    /// `os/...`: exact object or item patterns; this clause must come last.
+    /// `os/...`: objects and items with these names. It has to be the last
+    /// clause.
     StrictObject(FilterPatterns),
-    /// `t/...`: packet-type selectors.
+    /// `t/...`: packets of these types.
     Type(FilterTypes),
-    /// `t/types/call/km`: packet types around a station.
+    /// `t/types/call/km`: packets of these types around a station.
     TypeAround {
-        /// Packet-type selectors.
+        /// The types.
         types: FilterTypes,
-        /// Centre station identity.
+        /// The station.
         callsign: AprsIsIdentity,
-        /// Radius in kilometres.
+        /// The radius.
         distance_km: FilterDistance,
     },
-    /// `s/primary/alternate/overlays`: table and overlay selectors.
+    /// `s/primary/alternate/overlays`: packets with these symbols.
     Symbol {
-        /// Primary-table selectors.
+        /// Symbols of the primary table.
         primary: FilterSymbols,
-        /// Alternate-table selectors.
+        /// Symbols of the alternate table.
         alternate: FilterSymbols,
-        /// Overlay selectors.
+        /// Overlays.
         overlay: FilterOverlays,
     },
-    /// `d/...`: repeated stations, with optional wildcards.
+    /// `d/...`: packets that these digipeaters have repeated.
     Digi(FilterPatterns),
-    /// `e/...`: identities immediately following the Q-construct.
+    /// `e/...`: packets with one of these names behind the Q-construct.
     Entry(FilterPatterns),
-    /// `q/...`: constructs selected by case-sensitive final letters.
+    /// `q/...`: packets with these Q-constructs.
     QConstruct(FilterQConstructs),
-    /// `q//I`: positions from gates identified by `qAr`, `qAo`, or `qAR`.
+    /// `q//I`: positions of the gateways that `qAr`, `qAo` and `qAR` name.
     IgatePositions,
-    /// `m/km`: radius around the client's last reported position.
+    /// `m/km`: positions around the last one of this station.
     MyRange {
-        /// Radius in kilometres.
+        /// The radius.
         distance_km: FilterDistance,
     },
-    /// `g/...`: message addressees, with optional wildcards.
+    /// `g/...`: messages to these stations or groups.
     Group(FilterPatterns),
-    /// `f/call/km`: radius around a friend's last reported position.
+    /// `f/call/km`: positions around the last one of another station.
     Friend {
-        /// Centre station identity.
+        /// The other station.
         callsign: AprsIsIdentity,
-        /// Radius in kilometres.
+        /// The radius.
         distance_km: FilterDistance,
     },
-    /// `u/...`: packet destination patterns.
+    /// `u/...`: packets with these destinations.
     Unproto(FilterPatterns),
-    /// Excludes the inner subscription's matches; nested negation cancels.
+    /// A clause with `-` in front of it: the server leaves its packets out. Two
+    /// of them cancel each other.
     Negated(Box<Self>),
-    /// Checked clause framing with explicitly unchecked extension grammar.
+    /// A clause as text.
     Raw(FilterExtension),
 }
 
 impl AprsIsFilter {
-    /// Constructs a raw extension after clause-framing validation.
+    /// Make a clause of text, for a form that this type does not have.
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`FilterExtension::new`].
-    pub fn raw(clause: impl Into<String>) -> Result<Self, FilterError> {
+    /// As [`FilterExtension::new`].
+    pub fn raw(clause: &str) -> Result<Self, FilterError> {
         Ok(Self::Raw(FilterExtension::new(clause)?))
     }
 
-    /// Toggles the clause's exclusion prefix.
+    /// Make the clause that leaves out what `inner` asks for, or the other way
+    /// round.
     #[must_use]
     pub fn negated(inner: Self) -> Self {
         if let Self::Negated(inner) = inner {
@@ -522,22 +508,21 @@ impl AprsIsFilter {
         }
     }
 
-    /// Allocates the clause's canonical wire representation.
+    /// Return the text of the clause.
     #[must_use]
     pub fn to_wire(&self) -> String {
         match self {
             Self::Range {
-                lat,
-                lon,
+                center,
                 distance_km,
-            } => format!("r/{}/{}/{distance_km}", lat.as_degrees(), lon.as_degrees()),
-            Self::Area(area) => format!(
-                "a/{}/{}/{}/{}",
-                area.north.as_degrees(),
-                area.west.as_degrees(),
-                area.south.as_degrees(),
-                area.east.as_degrees()
-            ),
+            } => format!("r/{}/{distance_km}", degrees(*center)),
+            Self::Area(area) => {
+                format!(
+                    "a/{}/{}",
+                    degrees(area.north_west),
+                    degrees(area.south_east)
+                )
+            }
             Self::Prefix(parts) => format!("p/{}", parts.0.join("/")),
             Self::Budlist(parts) => format!("b/{}", parts.0.join("/")),
             Self::Object(parts) => format!("o/{}", parts.0.join("/")),
@@ -585,14 +570,14 @@ impl AprsIsFilter {
         }
     }
 
-    /// Joins streamed clauses, enforcing spatial limits and strict-object order.
+    /// Return the text of a filter, the clauses with a space between them.
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError::StrictObjectOrder`] if another clause follows `os`,
-    /// [`FilterError::SpatialLimit`] above nine range, area, or friend clauses,
-    /// or [`FilterError::TooLong`] above the wire-line bound. The configuration
-    /// builder additionally checks the login's total length.
+    /// Returns [`FilterError::StrictObjectOrder`] for a clause behind
+    /// [`Self::StrictObject`], [`FilterError::SpatialLimit`] for more than nine
+    /// clauses of one of the kinds `r/`, `a/` and `f/`, and
+    /// [`FilterError::TooLong`] above 512 bytes.
     pub fn join<'filters, I>(filters: I) -> Result<String, FilterError>
     where
         I: IntoIterator<Item = &'filters Self>,
@@ -639,40 +624,46 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn spatial_domains_and_wire_units() -> TestResult {
+    fn places_are_sent_in_degrees_and_distances_in_kilometers() -> TestResult {
         for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
             assert_eq!(
                 FilterDistance::new(invalid),
-                Err(FilterError::InvalidDistance)
+                Err(FilterError::InvalidDistance),
+                "{invalid}"
             );
         }
         let range = AprsIsFilter::Range {
-            lat: Latitude::new(35.25)?,
-            lon: Longitude::new(-97.75)?,
+            center: Position::new(35.25, -97.75)?,
             distance_km: FilterDistance::new(100.0)?,
         };
-        assert_eq!(range.to_wire(), "r/35.25/-97.75/100");
         assert_eq!(
-            FilterArea::new(
-                Latitude::new(0.0)?,
-                Longitude::new(1.0)?,
-                Latitude::new(1.0)?,
-                Longitude::new(2.0)?
-            ),
-            Err(FilterError::ReversedArea)
+            range.to_wire(),
+            "r/35.25/-97.75/100",
+            "latitude, longitude and kilometers"
         );
-        let area = FilterArea::new(
-            Latitude::new(2.0)?,
-            Longitude::new(-2.0)?,
-            Latitude::new(1.0)?,
-            Longitude::new(-1.0)?,
-        )?;
-        assert_eq!(AprsIsFilter::Area(area).to_wire(), "a/2/-2/1/-1");
+        let north_west = Position::new(2.0, -2.5)?;
+        let south_east = Position::new(1.0, -1.0)?;
+        let area = FilterArea::new(north_west, south_east)?;
+        assert_eq!(area.north_west(), north_west, "first corner");
+        assert_eq!(area.south_east(), south_east, "second corner");
+        assert_eq!(
+            AprsIsFilter::Area(area).to_wire(),
+            "a/2/-2.5/1/-1",
+            "both corners in their order"
+        );
+        // South of the other corner, and east of it.
+        for corner in [Position::new(0.0, -2.5)?, Position::new(2.0, 0.0)?] {
+            assert_eq!(
+                FilterArea::new(corner, south_east),
+                Err(FilterError::ReversedArea),
+                "{corner}"
+            );
+        }
         Ok(())
     }
 
     #[test]
-    fn name_type_and_symbol_selectors_preserve_their_grammar() -> TestResult {
+    fn names_types_and_symbols_are_checked_and_written_as_clauses() -> TestResult {
         let patterns = FilterPatterns::new(["KK", "W1*"])?;
         for (filter, expected) in [
             (AprsIsFilter::Prefix(patterns.clone()), "p/KK/W1*"),

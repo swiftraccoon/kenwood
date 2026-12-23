@@ -1,66 +1,22 @@
-//! Async TCP client for APRS-IS (Internet Service).
-//!
-//! Provides a [`AprsIsClient`] that connects to an APRS-IS server over
-//! TCP, authenticates, and exchanges APRS packets as line-delimited text.
-//! This is the complement to the pure-data helpers at the crate root
-//! (e.g. [`crate::parse_is_line`], [`crate::format_is_packet`],
-//! [`crate::build_login_string`]), which stay transport-agnostic.
-//!
-//! # Usage
-//!
-//! ```no_run
-//! use aprs_is::{AprsIsClient, AprsIsConfig, AprsIsEvent};
-//!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let config = AprsIsConfig::new("N0CALL")?
-//!     .with_raw_filter("r/35.25/-97.75/100")?;
-//! let mut client = AprsIsClient::connect(config).await?;
-//!
-//! loop {
-//!     match client.next_event().await? {
-//!         AprsIsEvent::Packet(pkt) => println!("Got: {}", pkt.line()),
-//!         AprsIsEvent::Comment(line) => println!("Server: {line}"),
-//!         AprsIsEvent::LoggedIn { server } => {
-//!             println!("Authenticated (server {server:?})");
-//!         }
-//!         AprsIsEvent::LoginRejected { reason } => {
-//!             println!("Login rejected: {reason}");
-//!             break;
-//!         }
-//!         AprsIsEvent::Disconnected => break,
-//!     }
-//! }
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! # Keepalive
-//!
-//! The client offers a 120-second idle-write policy. Call
-//! [`AprsIsClient::send_keepalive`] on a timer, or
-//! use [`AprsIsClient::maybe_send_keepalive`] which only sends if the
-//! keepalive interval has elapsed since the last write.
-//!
-//! # Reconnection
-//!
-//! On [`AprsIsEvent::Disconnected`], call [`AprsIsClient::reconnect`] to
-//! re-establish the TCP connection and re-login. Callers typically wrap
-//! this in an exponential backoff loop.
+//! The connection to a server of APRS-IS.
 
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
+use ax25_codec::Ax25Packet;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 use crate::error::AprsIsError;
 use crate::events::{AprsIsEvent, AprsIsPacket, LoginState};
-use crate::line::{format_is_packet, parse_is_line};
+use crate::line::without_line_end;
 use crate::login::{AprsIsConfig, Passcode, build_login_string};
 use crate::uplink::AprsIsUplinkLine;
 
-/// Recognizes a complete login-response prefix for this connection's identity.
+/// Read the answer to the login of `callsign`,
+/// `# logresp N0CALL verified, server T2TEST`: whether the server has verified
+/// it, and the name of the server.
 fn parse_logresp<'line>(line: &'line str, callsign: &str) -> Option<(bool, Option<&'line str>)> {
     let mut words = line.split_ascii_whitespace();
     if words.next()? != "#"
@@ -85,52 +41,32 @@ fn parse_logresp<'line>(line: &'line str, callsign: &str) -> Option<(bool, Optio
     Some((verified, server))
 }
 
-/// Default APRS-IS keepalive interval.
-///
-/// This is the client's optional idle-write policy. Server idle limits vary.
+/// How long nothing is sent until [`AprsIsClient::maybe_send_keepalive`] sends
+/// a comment. Servers differ in how long they keep a silent connection.
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(120);
 
-/// Total deadline for TCP establishment and writing the login line.
-/// Server login verification arrives later through [`AprsIsClient::next_event`].
+/// How long [`AprsIsClient::connect`] takes at most, with the login line.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Deadline for one complete outgoing line or explicit socket shutdown.
+/// How long it takes at most to send a line or to close the connection.
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Maximum length, in bytes, of a single inbound line read from the
-/// server before the reader gives up and resynchronises.
+/// The most bytes that a line from a server can have, with its line end. A
+/// longer one is [`AprsIsError::ReadLineTooLong`].
 ///
-/// The client connects to arbitrary internet servers, so a malicious or
-/// buggy peer can stream bytes without ever sending a `\n`; an unbounded
-/// `read_until(b'\n', ..)` would grow the line buffer until the process
-/// runs out of memory (a denial-of-service). This cap bounds the buffer.
-///
-/// The value is double [`crate::MAX_IS_LINE_BYTES`] (the outbound 512-byte
-/// protocol limit including `CRLF`), allowing additional room for comments.
-/// It is an implementation limit on all incoming lines. A line that
-/// exceeds this length (including its newline when present) yields
-/// [`AprsIsError::ReadLineTooLong`]; an exact-cap final line at EOF remains
-/// valid.
+/// It is twice [`MAX_IS_LINE_BYTES`](crate::MAX_IS_LINE_BYTES), as comments may
+/// be longer than packets.
 pub const MAX_IS_READ_LINE_BYTES: usize = 1024;
 
-/// Keepalive comment text (sent as `# aprs-is keepalive\r\n`).
 const KEEPALIVE_COMMENT: &str = "# aprs-is keepalive";
 
-/// Read one newline-terminated line from `reader` into `buf`, bounding
-/// the line length at `max` bytes.
+/// Read a line with its line end from `reader` to the end of `buf`, and return
+/// the length of `buf`. It is 0 at the end of the stream.
 ///
-/// Returns the complete retained byte count, including prefixes from cancelled
-/// calls and the terminating newline when present. Zero signals clean EOF.
-/// The caller clears the buffer and overflow flag after a completed line.
-///
-/// Unlike [`AsyncBufReadExt::read_until`], this caps the amount of data
-/// buffered for a single line: once more than `max` bytes arrive, the function
-/// drains and discards the rest of the oversized line up to (and including)
-/// the next newline so the stream stays framed, then returns
-/// [`AprsIsError::ReadLineTooLong`]. If EOF arrives first, the error is still
-/// returned rather than exposing the retained prefix as a packet. This
-/// prevents a server that never sends a newline from growing `buf` without
-/// bound.
+/// A line above `max` bytes is dropped up to its end, so a server cannot fill
+/// the memory, and the next line is read as usual. When the call is cancelled,
+/// `buf` and `overflowed` keep what came so far for the next call. The caller
+/// clears both after a line.
 async fn read_is_line<R>(
     reader: &mut R,
     buf: &mut Vec<u8>,
@@ -144,8 +80,7 @@ where
     loop {
         let chunk = reader.fill_buf().await.map_err(AprsIsError::Read)?;
         if chunk.is_empty() {
-            // EOF. Surface an in-cap unterminated final line, but never turn
-            // the retained prefix of an oversized line into a valid packet.
+            // The last line may lack its line end.
             return if *overflowed {
                 Err(AprsIsError::ReadLineTooLong { max })
             } else {
@@ -153,15 +88,10 @@ where
             };
         }
 
-        // Newline found in this chunk: the line ends at `pos`, and this
-        // arm always returns (Ok on accept, Err on over-cap reject).
         if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
-            // `pos` is in-bounds, so `get(..=pos)` is `Some`.
             let upto = chunk
                 .get(..=pos)
                 .unwrap_or_else(|| unreachable!("newline position is within the fill_buf slice"));
-            // Always consume through the newline so the stream stays
-            // framed regardless of whether we accept or reject.
             let consume_n = pos + 1;
             let fits = !*overflowed && copied.saturating_add(upto.len()) <= max;
             if fits {
@@ -172,21 +102,16 @@ where
             if fits {
                 return Ok(copied);
             }
-            // Over the cap: the oversized line has now been drained up to
-            // and including its newline, so the next read starts cleanly
-            // on the following line.
             return Err(AprsIsError::ReadLineTooLong { max });
         }
 
-        // No newline yet: copy what still fits under the cap, discard the
-        // rest, and keep looping until the newline arrives so a
-        // newline-less flood resynchronises instead of wedging.
+        // Keep what fits, and read on to the line end.
         let remaining = max.saturating_sub(copied);
         let take = remaining.min(chunk.len());
         if take > 0 {
-            let head = chunk.get(..take).unwrap_or_else(|| {
-                unreachable!("take is bounded by chunk.len() via the min above")
-            });
+            let head = chunk
+                .get(..take)
+                .unwrap_or_else(|| unreachable!("take is at most the length of the chunk"));
             buf.extend_from_slice(head);
             copied += take;
         }
@@ -195,38 +120,46 @@ where
         }
         let consume_n = chunk.len();
         reader.consume(consume_n);
-        // `copied` never exceeds `max`; once it reaches `max` we keep
-        // draining subsequent chunks (take == 0) until the newline, then
-        // return ReadLineTooLong above.
     }
 }
 
-/// Async TCP client for APRS-IS.
+/// A connection to a server of APRS-IS.
 ///
-/// Owns a single TCP connection to an APRS-IS server, handles the login
-/// handshake, and exposes line-at-a-time read/write methods.
+/// ```no_run
+/// use aprs_is::{AprsIsClient, AprsIsConfig, AprsIsEvent};
+/// use std::time::Duration;
 ///
-/// The client is `Send` and `Sync`; one task exclusively borrows it for each
-/// operation. Connection ownership is unique.
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let config = AprsIsConfig::receive_only("N0CALL")?.with_raw_filter("r/35.25/-97.75/100")?;
+/// let mut client = AprsIsClient::connect(config).await?;
+/// loop {
+///     client.maybe_send_keepalive().await?;
+///     let event = tokio::time::timeout(Duration::from_secs(20), client.next_event()).await;
+///     match event {
+///         Err(_nothing_came) => {}
+///         Ok(Ok(AprsIsEvent::Packet(packet))) => println!("{}", packet.line()),
+///         Ok(Ok(AprsIsEvent::LoginRejected { reason })) => return Err(reason.into()),
+///         Ok(Ok(AprsIsEvent::Disconnected)) => client.reconnect().await?,
+///         Ok(Ok(AprsIsEvent::LoggedIn { .. } | AprsIsEvent::Comment(_))) => {}
+///         Ok(Err(error)) => return Err(error.into()),
+///     }
+/// }
+/// # }
+/// ```
 ///
-/// # TLS support
+/// Nothing runs in the background: the program asks for each event, and calls
+/// for the keepalive and for a new connection.
 ///
-/// This client uses plaintext TCP. A caller that owns a TLS stream can use
-/// [`crate::build_login_string`], [`crate::AprsIsLine`], and
-/// [`crate::AprsIsUplinkLine`] for its connection's login and packet framing.
+/// The connection is TCP without encryption. A program with a TLS connection of
+/// its own can use [`build_login_string`],
+/// [`AprsIsLine`](crate::AprsIsLine) and [`AprsIsUplinkLine`].
 #[derive(Debug)]
 pub struct AprsIsClient {
     config: AprsIsConfig,
     reader: BufReader<OwnedReadHalf>,
     writer: Option<OwnedWriteHalf>,
-    /// Persistent byte buffer for the bounded line reader. The client reads raw
-    /// bytes (not `String` via `read_line`) so non-UTF-8 sequences in
-    /// APRS info fields (Mic-E, raw weather, Latin-1 comments) do not
-    /// surface as `io::ErrorKind::InvalidData` and tear down the
-    /// long-lived TCP session. The bytes are decoded via
-    /// `String::from_utf8_lossy` at the event boundary; callers that
-    /// need byte-exact fidelity get the raw bytes in
-    /// [`AprsIsPacket::raw`].
+    /// The bytes of a line as they came. The information of a packet need not be
+    /// UTF-8.
     line_buf: Vec<u8>,
     line_overflowed: bool,
     line_complete: bool,
@@ -235,32 +168,22 @@ pub struct AprsIsClient {
 }
 
 impl AprsIsClient {
-    /// Connect to the APRS-IS server and perform the login handshake.
+    /// Connect to the server of `config` and send the login line.
     ///
-    /// Establishes TCP, writes and flushes the login line, then returns.
-    /// Login verification (the `# logresp`
-    /// line) is reported asynchronously via [`AprsIsEvent::LoggedIn`]
-    /// from [`next_event`](Self::next_event).
-    /// Packet uploads remain disabled until [`Self::login_state`] becomes
-    /// [`LoginState::Verified`].
-    ///
-    /// TCP establishment and login writing share [`CONNECT_TIMEOUT`]. Cancelling
-    /// this future drops its newly opened socket; no client is returned.
+    /// The server answers later. [`Self::next_event`] returns its answer as
+    /// [`AprsIsEvent::LoggedIn`] or [`AprsIsEvent::LoginRejected`].
     ///
     /// # Errors
     ///
-    /// Returns [`AprsIsError::InvalidLoginField`] if a login field
-    /// (callsign / software name / version / filter) is invalid,
-    /// [`AprsIsError::InvalidUplinkLine`] if the completed login line
-    /// exceeds the APRS-IS 512-byte limit,
-    /// [`AprsIsError::Connect`] if TCP connect fails or times out, or
-    /// [`AprsIsError::Write`] if the login string cannot be sent.
+    /// Returns [`AprsIsError::Connect`] if the server cannot be reached,
+    /// [`AprsIsError::Write`] if the login line cannot be sent, and
+    /// [`AprsIsError::Connect`] or [`AprsIsError::LoginTimeout`] if that takes
+    /// longer than [`CONNECT_TIMEOUT`].
     pub async fn connect(config: AprsIsConfig) -> Result<Self, AprsIsError> {
         let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
         let addr = format!("{}:{}", config.server, config.port);
         tracing::info!(server = %addr, callsign = %config.callsign, "APRS-IS connecting");
 
-        // Login validation precedes every socket side effect.
         let login = build_login_string(&config)?;
         let login = AprsIsUplinkLine::from_wire_bytes(login.as_bytes())?;
 
@@ -277,7 +200,7 @@ impl AprsIsClient {
         })?
         .map_err(AprsIsError::Connect)?;
 
-        // Connecting.aspx recommends TCP_NODELAY for bidirectional clients.
+        // <https://www.aprs-is.net/Connecting.aspx> asks for this.
         stream.set_nodelay(true).map_err(AprsIsError::Connect)?;
 
         let (read_half, mut write_half) = stream.into_split();
@@ -304,15 +227,14 @@ impl AprsIsClient {
         })
     }
 
-    /// Connect with exponential backoff.
+    /// Connect as [`Self::connect`], and try again when that fails: after 1, 2,
+    /// 4 and more seconds, up to 60.
     ///
-    /// Retries the TCP connection up to `max_attempts` times, doubling
-    /// the delay from 1 second up to a cap of 60 seconds between attempts.
-    /// Pass `None` for `max_attempts` to retry forever.
+    /// `max_attempts` is how often it tries, and `None` means without end.
     ///
     /// # Errors
     ///
-    /// Returns the last [`AprsIsError`] after exhausting all attempts.
+    /// Returns the error of the last attempt.
     pub async fn connect_with_retry(
         config: AprsIsConfig,
         max_attempts: Option<NonZeroU32>,
@@ -344,14 +266,14 @@ impl AprsIsClient {
         }
     }
 
-    /// Reconnect to the APRS-IS server after a disconnect.
+    /// Connect and log in again with the same configuration, and close the old
+    /// connection. The server has to verify the login again.
     ///
-    /// Keeps the old connection until replacement TCP establishment and login
-    /// writing succeed. A cancelled or failed replacement retains the old state.
+    /// A call that fails or is cancelled leaves the old connection as it is.
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`connect`](Self::connect).
+    /// As [`Self::connect`].
     pub async fn reconnect(&mut self) -> Result<(), AprsIsError> {
         tracing::info!("APRS-IS reconnecting");
         let new = Self::connect(self.config.clone()).await?;
@@ -359,43 +281,22 @@ impl AprsIsClient {
         Ok(())
     }
 
-    /// Read the next event from the server.
+    /// Wait for the next line of the server, or for the end of the connection.
     ///
-    /// Returns when a complete line arrives or the connection closes.
-    /// No intrinsic read deadline applies. Cancellation retains partial bytes
-    /// and oversized-line draining state; the next call resumes the same line.
-    ///
-    /// # Encoding policy
-    ///
-    /// Bytes are read with a bounded byte-oriented reader (not
-    /// `read_line`) so that non-UTF-8 sequences common in APRS info
-    /// fields (Mic-E, raw weather data, Latin-1 comments) do not return
-    /// `io::ErrorKind::InvalidData` and tear down the connection.
-    /// Decoding to a Rust `String` happens via [`String::from_utf8_lossy`];
-    /// any non-UTF-8 byte becomes a U+FFFD replacement character in the
-    /// parsed view. For packet lines the original bytes are preserved
-    /// in [`AprsIsPacket::raw`] so callers needing byte-exact fidelity
-    /// (`IGate` forwarding, packet capture) can recover the wire-truth
-    /// form.
+    /// It waits as long as nothing comes. A cancelled call loses nothing: the
+    /// next one goes on with the same line.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsIsError::Read`] on socket errors, or
-    /// [`AprsIsError::ReadLineTooLong`] if the server sends more than
-    /// [`MAX_IS_READ_LINE_BYTES`] without a terminating newline (the
-    /// oversized line is discarded and the stream resynchronises, so the
-    /// caller may continue calling `next_event`).
+    /// Returns [`AprsIsError::Read`] when the connection fails, and
+    /// [`AprsIsError::ReadLineTooLong`] for a line above
+    /// [`MAX_IS_READ_LINE_BYTES`]. After that the next line can be read.
     pub async fn next_event(&mut self) -> Result<AprsIsEvent, AprsIsError> {
         if self.line_complete {
             self.line_buf.clear();
             self.line_overflowed = false;
             self.line_complete = false;
         }
-        // Bounded read: a malicious/buggy server could otherwise stream
-        // bytes with no `\n` and grow `line_buf` until OOM. See
-        // `read_is_line` and `MAX_IS_READ_LINE_BYTES`. On overflow the
-        // helper drains the oversized line up to the next newline and
-        // returns `ReadLineTooLong`, leaving the stream resynchronised.
         let result = read_is_line(
             &mut self.reader,
             &mut self.line_buf,
@@ -412,29 +313,15 @@ impl AprsIsClient {
             return Ok(AprsIsEvent::Disconnected);
         }
 
-        // Strip terminal line delimiters while retaining information bytes.
-        let raw_len = self
-            .line_buf
-            .iter()
-            .rposition(|&b| b != b'\r' && b != b'\n')
-            .map_or(0, |i| i + 1);
-        let raw_bytes = self.line_buf.get(..raw_len).unwrap_or_else(|| {
-            unreachable!("raw_len is bounded by line_buf.len() by construction")
-        });
-
-        // Lossy decode: every non-UTF-8 byte becomes U+FFFD. Used for
-        // line-level parsing (TNC2 monitor format) and the human-
-        // readable view; the raw bytes are kept separately for the
-        // packet event so wire-truth is recoverable downstream.
-        let line_str = String::from_utf8_lossy(raw_bytes);
-        let line: &str = line_str.as_ref();
-
-        if parse_is_line(line).is_some() {
+        // Everything but an empty line and a comment of the server is a packet.
+        let line = without_line_end(&self.line_buf);
+        if !matches!(line, [] | [b'#', ..]) {
             return Ok(AprsIsEvent::Packet(AprsIsPacket::from_received(
-                raw_bytes.to_vec(),
+                line.to_vec(),
             )));
         }
 
+        let line: &str = &String::from_utf8_lossy(line);
         if self.login_state == LoginState::Pending
             && let Some((verified, server)) = parse_logresp(line, &self.config.callsign)
         {
@@ -459,56 +346,40 @@ impl AprsIsClient {
         Ok(AprsIsEvent::Comment(line.to_owned()))
     }
 
-    /// Returns the server acknowledgement state for this connection.
+    /// Return what the server has said about the login.
     #[must_use]
     pub const fn login_state(&self) -> LoginState {
         self.login_state
     }
 
-    /// Send a formatted APRS packet to the server.
-    ///
-    /// The packet is formatted as `source>destination,path:data\r\n` via
-    /// [`crate::format_is_packet`] and written to the TCP socket.
+    /// Send a packet of this station, as the line of
+    /// [`AprsIsUplinkLine::from_packet`].
     ///
     /// # Errors
     ///
-    /// Returns [`AprsIsError::InvalidUplinkLine`] if any input inserts a
-    /// framing byte or makes the completed line exceed 512 bytes, or
-    /// [`AprsIsError::Write`] if the socket write or flush fails.
-    /// Login and stream availability errors follow [`Self::send_uplink_line`].
-    pub async fn send_packet(
-        &mut self,
-        source: &str,
-        destination: &str,
-        path: &[&str],
-        data: &str,
-    ) -> Result<(), AprsIsError> {
-        let line = format_is_packet(source, destination, path.iter().copied(), data)?;
+    /// Returns [`AprsIsError::InvalidUplinkLine`] if the packet cannot be such a
+    /// line, and the errors of [`Self::send_uplink_line`].
+    pub async fn send_packet(&mut self, packet: &Ax25Packet) -> Result<(), AprsIsError> {
+        let line = AprsIsUplinkLine::from_packet(packet)?;
         self.send_uplink_line(&line).await
     }
 
-    /// Send one already validated APRS-IS uplink line.
+    /// Send a line.
     ///
-    /// This is the byte-preserving send path for RF packets, including
-    /// Mic-E and other information fields that are not valid UTF-8.
+    /// A packet can go when the server has verified the login
+    /// ([`LoginState::Verified`]), and a comment, which begins with `#`, at any
+    /// time.
     ///
-    /// The [`AprsIsUplinkLine`] type proves that the bytes have exactly
-    /// one trailing `CRLF`, no embedded framing bytes, and fit within the
-    /// APRS-IS 512-byte line limit.
-    /// Packet lines require [`LoginState::Verified`]; comments and empty lines
-    /// are permitted in every login state. A rejected upload writes no bytes.
-    ///
-    /// Writing and flushing share [`SEND_TIMEOUT`]. Cancellation, a timeout,
-    /// or an I/O failure retires the outgoing stream because a partial line
-    /// may have reached the peer. Subsequent sends return
-    /// [`AprsIsError::ConnectionRetired`] until reconnection succeeds.
+    /// When the call is cancelled, fails or takes longer than [`SEND_TIMEOUT`],
+    /// a part of the line may be with the server. The client then sends nothing
+    /// more until [`Self::reconnect`].
     ///
     /// # Errors
     ///
-    /// Returns [`AprsIsError::Write`] if writing fails or times out, or
-    /// [`AprsIsError::ConnectionRetired`] if an earlier send retired the stream.
-    /// Returns [`AprsIsError::UnverifiedConnection`] for a packet upload before
-    /// the server's verified acknowledgement.
+    /// Returns [`AprsIsError::UnverifiedConnection`] for a packet while the login
+    /// is not verified, without sending anything, [`AprsIsError::Write`] if the
+    /// line cannot be sent, and [`AprsIsError::ConnectionRetired`] for each line
+    /// after such a failure.
     pub async fn send_uplink_line(&mut self, line: &AprsIsUplinkLine) -> Result<(), AprsIsError> {
         if self.writer.is_none() {
             return Err(AprsIsError::ConnectionRetired);
@@ -537,60 +408,43 @@ impl AprsIsClient {
         Ok(())
     }
 
-    /// Validate and send exact APRS-IS wire bytes.
-    ///
-    /// The bytes must end with exactly one `CRLF`; the body must contain
-    /// no carriage return or line feed; and the complete line must be no
-    /// longer than [`crate::MAX_IS_LINE_BYTES`]. Validation never decodes the
-    /// bytes as UTF-8, so accepted bytes reach the socket unchanged.
+    /// Send the bytes of a line with its line end, as
+    /// [`AprsIsUplinkLine::from_wire_bytes`] takes them.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsIsError::InvalidUplinkLine`] when framing, injection,
-    /// or length validation fails, or [`AprsIsError::Write`] when the
-    /// socket write or flush fails.
-    /// Login and stream availability errors follow [`Self::send_uplink_line`].
+    /// Returns [`AprsIsError::InvalidUplinkLine`] if they are not one line, and
+    /// the errors of [`Self::send_uplink_line`].
     pub async fn send_raw_bytes(&mut self, wire: &[u8]) -> Result<(), AprsIsError> {
         let line = AprsIsUplinkLine::from_wire_bytes(wire)?;
         self.send_uplink_line(&line).await
     }
 
-    /// Validate and send a UTF-8 APRS-IS wire line.
-    ///
-    /// This helper accepts text-only callers.
-    /// RF uplinks should use [`send_uplink_line`](Self::send_uplink_line)
-    /// or [`send_raw_bytes`](Self::send_raw_bytes) so no UTF-8 conversion
-    /// can alter the information bytes.
+    /// Send the text of a line with its line end, `\r\n`.
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`send_raw_bytes`](Self::send_raw_bytes).
+    /// As [`Self::send_raw_bytes`].
     pub async fn send_raw_line(&mut self, line: &str) -> Result<(), AprsIsError> {
         self.send_raw_bytes(line.as_bytes()).await
     }
 
-    /// Send a keepalive comment line unconditionally.
-    ///
-    /// Sends `# aprs-is keepalive\r\n` to the server. Call this
-    /// on a timer or use [`maybe_send_keepalive`](Self::maybe_send_keepalive)
-    /// to only send if the interval has elapsed.
+    /// Send the comment `# aprs-is keepalive`.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsIsError::Write`] if the write fails.
+    /// As [`Self::send_uplink_line`].
     pub async fn send_keepalive(&mut self) -> Result<(), AprsIsError> {
         self.send_raw_line(&format!("{KEEPALIVE_COMMENT}\r\n"))
             .await
     }
 
-    /// Send a keepalive if the keepalive interval has elapsed.
-    ///
-    /// No-op if less than [`KEEPALIVE_INTERVAL`] has passed since the
-    /// last write of any kind (keepalive or packet).
+    /// Send a comment if nothing was sent for [`KEEPALIVE_INTERVAL`]. Call this
+    /// in the loop that waits for events.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsIsError::Write`] if the write fails.
+    /// As [`Self::send_uplink_line`].
     pub async fn maybe_send_keepalive(&mut self) -> Result<(), AprsIsError> {
         if self.last_write.elapsed() >= KEEPALIVE_INTERVAL {
             self.send_keepalive().await?;
@@ -598,21 +452,18 @@ impl AprsIsClient {
         Ok(())
     }
 
-    /// Get the configuration this client was created with.
+    /// Return the configuration.
     #[must_use]
     pub const fn config(&self) -> &AprsIsConfig {
         &self.config
     }
 
-    /// Gracefully shut down the TCP connection.
-    ///
-    /// Consumes the client and bounds write-half shutdown by [`SEND_TIMEOUT`].
-    /// Cancellation drops both halves. An already retired write half requires
-    /// no further shutdown operation.
+    /// Close the connection. A cancelled call closes it too.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsIsError::Write`] if the shutdown flush fails.
+    /// Returns [`AprsIsError::Write`] if that fails or takes longer than
+    /// [`SEND_TIMEOUT`].
     pub async fn shutdown(mut self) -> Result<(), AprsIsError> {
         tracing::debug!("APRS-IS shutting down");
         if let Some(mut writer) = self.writer.take() {
@@ -641,23 +492,14 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    /// Read up to `buf.len()` bytes from `stream`. Returns `Some(n)` for
-    /// a non-empty read, or `None` on EOF or I/O error. Handlers treat
-    /// `None` as "stop capturing" and return early; dropping their
-    /// `oneshot` sender then fails the test body's [`recv_captured`]
-    /// await instead of being lost in the detached server task.
+    /// Read some bytes, or `None` at the end of the stream and after an error.
     async fn read_some(stream: &mut TcpStream, buf: &mut [u8]) -> Option<usize> {
         stream.read(buf).await.ok().filter(|n| *n > 0)
     }
 
-    /// Capture bytes from `stream` until `lines` newline bytes have been
-    /// seen, EOF is reached, or a read fails. Returns everything read.
+    /// Read until `lines` lines came or the stream ends, and return all bytes.
     ///
-    /// Framing on `\n` counts (rather than on `read` call boundaries)
-    /// makes the capture immune to TCP coalescing and fragmentation:
-    /// the client's login and packet writes may arrive merged into one
-    /// segment or split across several. Pass `usize::MAX` to capture
-    /// until the peer closes the connection.
+    /// Two lines can arrive in one read, and one line in two.
     async fn read_lines_capture(stream: &mut TcpStream, lines: usize) -> Vec<u8> {
         let mut captured = Vec::new();
         let mut seen = 0_usize;
@@ -677,11 +519,7 @@ mod tests {
         captured
     }
 
-    /// Await the bytes a mock-server handler captured, bounding the wait
-    /// so a wedged handler fails the test instead of hanging it. A
-    /// handler that exited without sending (dropped sender) fails the
-    /// test immediately. Decodes the bytes as UTF-8; everything these
-    /// tests put on the wire is ASCII.
+    /// The text that the server of a test received.
     async fn recv_captured(
         rx: oneshot::Receiver<Vec<u8>>,
     ) -> Result<String, Box<dyn std::error::Error>> {
@@ -689,8 +527,7 @@ mod tests {
         Ok(String::from_utf8(bytes)?)
     }
 
-    /// Await exact bytes captured by a mock server, including non-UTF-8
-    /// information fields.
+    /// The bytes that the server of a test received, within five seconds.
     async fn recv_captured_bytes(
         rx: oneshot::Receiver<Vec<u8>>,
     ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -700,25 +537,19 @@ mod tests {
         Ok(bytes)
     }
 
-    /// Write all of `data` to `stream`; swallow any I/O error since the
-    /// test will fail separately if the client doesn't see the line.
+    /// Write `data`. After an error the client misses a line, which fails the
+    /// test.
     async fn write_all_ignore(stream: &mut TcpStream, data: &[u8]) {
         if let Err(err) = stream.write_all(data).await {
             tracing::debug!(%err, "mock server write_all error");
         }
     }
 
-    /// Spawn a mock APRS-IS server that accepts one connection and runs
-    /// the given handler on it.
+    /// Start a server that runs `handler` with its first connection, and return
+    /// its address.
     ///
-    /// Returns the bound `SocketAddr` so tests can connect to it.
-    ///
-    /// The handler runs on a detached tokio task, so a panic inside it
-    /// (e.g. a failed `assert!`) is swallowed by the runtime and can
-    /// never fail the test. Handlers must therefore not assert. Instead
-    /// they capture the bytes they read (see [`read_lines_capture`]) and
-    /// ship them to the test body over a `oneshot` channel, and the test
-    /// body asserts on the wire content after [`recv_captured`].
+    /// A panic in the handler does not fail the test, so the handler sends what
+    /// it received through a channel and the test checks that.
     async fn spawn_mock_server<F, Fut>(handler: F) -> Result<std::net::SocketAddr, std::io::Error>
     where
         F: FnOnce(TcpStream) -> Fut + Send + 'static,
@@ -775,7 +606,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn packet_upload_waits_for_verified_login_without_retiring_writer() -> TestResult {
+    async fn a_packet_before_the_verified_login_is_refused_and_a_later_one_sent() -> TestResult {
         for (passcode, response, state) in [
             (
                 Passcode::ReceiveOnly,
@@ -858,7 +689,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_reads_retain_prefix_and_oversized_line_state() -> TestResult {
+    async fn a_cancelled_read_keeps_what_was_read() -> TestResult {
         for oversized in [false, true] {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let config = test_config(listener.local_addr()?);
@@ -999,9 +830,6 @@ mod tests {
 
     #[tokio::test]
     async fn next_event_survives_non_utf8_in_packet() -> TestResult {
-        // Mic-E and raw weather packets routinely carry bytes ≥ 0x80.
-        // The lossy display view replaces invalid UTF-8 with U+FFFD,
-        // while `raw` preserves the original bytes exactly.
         let payload: &[u8] = &[
             b'N', b'0', b'C', b'A', b'L', b'L', b'>', b'A', b'P', b'K', b'0', b'0', b'5', b':',
             b'`', // Mic-E type byte
@@ -1022,14 +850,10 @@ mod tests {
         let AprsIsEvent::Packet(ref pkt) = event else {
             return Err(format!("expected Packet, got {event:?}").into());
         };
-        // Raw bytes are byte-identical (minus the CRLF that the reader
-        // strips on every line).
         let expected_raw = payload
             .get(..payload.len().saturating_sub(2))
             .ok_or("payload too short")?;
         assert_eq!(pkt.raw(), expected_raw);
-        // The lossy view contains U+FFFD replacement characters for the
-        // invalid UTF-8 bytes but is otherwise the original ASCII.
         assert!(
             pkt.line().contains('\u{FFFD}'),
             "expected U+FFFD in lossy view, got {:?}",
@@ -1095,8 +919,6 @@ mod tests {
         })
         .await?;
 
-        // A login that SENT a real passcode and got "unverified" back
-        // was genuinely rejected (wrong passcode).
         let mut config = test_config(addr);
         config.passcode = Passcode::for_callsign("N0CALL");
         let mut client = AprsIsClient::connect(config).await?;
@@ -1122,9 +944,7 @@ mod tests {
         })
         .await?;
 
-        // "unverified" is the EXPECTED success response to a
-        // receive-only (passcode -1) login: the server keeps serving
-        // the filtered feed, it just will not gate our packets to RF.
+        // This is how a server accepts the passcode -1.
         let mut client = AprsIsClient::connect(test_config(addr)).await?;
         let event = client.next_event().await?;
         assert!(
@@ -1135,7 +955,7 @@ mod tests {
     }
 
     #[test]
-    fn login_responses_require_an_exact_prefix_status_and_matching_identity() {
+    fn an_answer_to_the_login_has_one_form_and_our_callsign() {
         assert_eq!(
             parse_logresp("# logresp n0call verified, server T2TEST", "N0CALL"),
             Some((true, Some("T2TEST")))
@@ -1199,19 +1019,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_packet_formats_line() -> TestResult {
+    async fn send_packet_writes_the_text_of_the_packet() -> TestResult {
         let (tx, rx) = oneshot::channel::<Vec<u8>>();
         let addr = spawn_verified_server(move |mut stream| async move {
-            // Login line + packet line.
             let captured = read_lines_capture(&mut stream, 2).await;
             drop(tx.send(captured));
         })
         .await?;
 
         let mut client = connect_verified(addr).await?;
-        client
-            .send_packet("N0CALL", "APK005", &["WIDE1-1"], "!4903.50N/07201.75W-Test")
-            .await?;
+        let packet = Ax25Packet::from_text(b"N0CALL>APK005,TCPIP*:!4903.50N/07201.75W-Test")?;
+        client.send_packet(&packet).await?;
 
         let wire = recv_captured(rx).await?;
         let mut lines = wire.split_inclusive('\n');
@@ -1219,7 +1037,7 @@ mod tests {
         assert!(login.contains("user N0CALL"), "login missing: {login:?}");
         let pkt = lines.next().ok_or("no packet line captured")?;
         assert_eq!(
-            pkt, "N0CALL>APK005,WIDE1-1:!4903.50N/07201.75W-Test\r\n",
+            pkt, "N0CALL>APK005,TCPIP*:!4903.50N/07201.75W-Test\r\n",
             "unexpected packet: {pkt:?}"
         );
         Ok(())
@@ -1229,7 +1047,6 @@ mod tests {
     async fn send_keepalive_sends_comment_line() -> TestResult {
         let (tx, rx) = oneshot::channel::<Vec<u8>>();
         let addr = spawn_mock_server(move |mut stream| async move {
-            // Login line + keepalive line.
             let captured = read_lines_capture(&mut stream, 2).await;
             drop(tx.send(captured));
         })
@@ -1258,17 +1075,14 @@ mod tests {
     async fn maybe_send_keepalive_noop_when_recent() -> TestResult {
         let (tx, rx) = oneshot::channel::<Vec<u8>>();
         let addr = spawn_mock_server(move |mut stream| async move {
-            // Capture everything until the client closes the connection.
             let captured = read_lines_capture(&mut stream, usize::MAX).await;
             drop(tx.send(captured));
         })
         .await?;
 
         let mut client = AprsIsClient::connect(test_config(addr)).await?;
-        // Called immediately after connect: last_write is fresh, no send.
         client.maybe_send_keepalive().await?;
-        // Close the socket so the capture ends at EOF, then prove the
-        // login line is the ONLY thing that went on the wire.
+        // The end of the connection ends the wait of the server.
         drop(client);
 
         let wire = recv_captured(rx).await?;
@@ -1304,7 +1118,6 @@ mod tests {
         let n = read_is_line(&mut reader, &mut buf, &mut false, MAX_IS_READ_LINE_BYTES).await?;
         assert_eq!(n, buf.len());
         assert_eq!(buf.as_slice(), b"N0CALL>APK005:hello\r\n");
-        // The next line is still readable (consume positioned correctly).
         buf.clear();
         let _ = read_is_line(&mut reader, &mut buf, &mut false, MAX_IS_READ_LINE_BYTES).await?;
         assert_eq!(buf.as_slice(), b"next line\n");
@@ -1313,8 +1126,6 @@ mod tests {
 
     #[tokio::test]
     async fn read_is_line_accepts_long_but_valid_line() -> TestResult {
-        // 600 bytes of payload + CRLF: under the 1024 cap, must parse in
-        // full without truncation.
         let mut data = vec![b'X'; 600];
         data.extend_from_slice(b"\r\n");
         let mut reader = BufReader::new(data.as_slice());
@@ -1327,9 +1138,6 @@ mod tests {
 
     #[tokio::test]
     async fn read_is_line_rejects_huge_no_newline_chunk_at_eof() -> TestResult {
-        // A server streams far more than the cap with NO newline, then
-        // EOF. The buffer must stay bounded by the cap rather than
-        // growing to the input size (the OOM vector).
         let data = vec![b'A'; MAX_IS_READ_LINE_BYTES * 64];
         let mut reader = BufReader::new(data.as_slice());
         let mut buf = Vec::new();
@@ -1351,7 +1159,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_is_line_accepts_exact_cap_at_eof() -> TestResult {
+    async fn read_is_line_accepts_the_longest_line_without_a_line_end() -> TestResult {
         let data = vec![b'A'; MAX_IS_READ_LINE_BYTES];
         let mut reader = BufReader::new(data.as_slice());
         let mut buf = Vec::new();
@@ -1363,9 +1171,6 @@ mod tests {
 
     #[tokio::test]
     async fn read_is_line_errors_then_resyncs_on_overflow() -> TestResult {
-        // A line that exceeds the cap *and* is eventually terminated must
-        // return ReadLineTooLong (not a silent truncate-then-misparse),
-        // leave the buffer bounded, and resync so the *next* line parses.
         let mut data = vec![b'B'; MAX_IS_READ_LINE_BYTES + 50];
         data.extend_from_slice(b"\r\n");
         data.extend_from_slice(b"N0CALL>APK005:ok\r\n");
@@ -1379,11 +1184,10 @@ mod tests {
         );
         assert!(
             buf.len() <= MAX_IS_READ_LINE_BYTES,
-            "overflow buffer not bounded: {}",
+            "the buffer has {} bytes",
             buf.len()
         );
 
-        // Resync: the following well-formed line is delivered intact.
         buf.clear();
         let _ = read_is_line(&mut reader, &mut buf, &mut false, MAX_IS_READ_LINE_BYTES).await?;
         assert_eq!(buf.as_slice(), b"N0CALL>APK005:ok\r\n");
@@ -1392,8 +1196,6 @@ mod tests {
 
     #[tokio::test]
     async fn send_packet_rejects_crlf_injection_in_data() -> TestResult {
-        // The mock server records every byte it receives so we can prove
-        // no forged second line is written.
         let (tx, rx) = oneshot::channel::<Vec<u8>>();
         let addr = spawn_mock_server(move |mut stream| async move {
             let captured = read_lines_capture(&mut stream, usize::MAX).await;
@@ -1402,11 +1204,8 @@ mod tests {
         .await?;
 
         let mut client = AprsIsClient::connect(test_config(addr)).await?;
-        // A data field carrying a forged second packet must be rejected
-        // at the send choke point.
-        let result = client
-            .send_packet("N0CALL", "APK005", &[], "a\r\nN0CALL>X:forged")
-            .await;
+        let packet = Ax25Packet::from_text(b"N0CALL>APK005:a\r\nN0CALL>X:forged")?;
+        let result = client.send_packet(&packet).await;
         assert!(
             matches!(
                 result,
@@ -1416,9 +1215,7 @@ mod tests {
             ),
             "expected an embedded-newline validation error, got {result:?}"
         );
-        // Close the socket so the capture ends at EOF, then prove the
-        // login line is the ONLY thing that went on the wire; the
-        // rejected send must not have written anything.
+        // The end of the connection ends the wait of the server.
         drop(client);
 
         let wire = recv_captured(rx).await?;
@@ -1448,7 +1245,6 @@ mod tests {
         .await?;
 
         let mut client = connect_verified(addr).await?;
-        // Embedded newline in the body is rejected.
         let injected = client.send_raw_line("good\r\nEVIL>X:forged\r\n").await;
         assert!(
             matches!(
@@ -1459,7 +1255,6 @@ mod tests {
             ),
             "expected an embedded-newline validation error, got {injected:?}"
         );
-        // A normal CRLF-terminated line is accepted.
         client.send_raw_line("N0CALL>APK005:ok\r\n").await?;
         Ok(())
     }
@@ -1521,38 +1316,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_packet_normal_still_sends() -> TestResult {
-        let (tx, rx) = oneshot::channel::<Vec<u8>>();
-        let addr = spawn_verified_server(move |mut stream| async move {
-            // Login line + packet line.
-            let captured = read_lines_capture(&mut stream, 2).await;
-            drop(tx.send(captured));
-        })
-        .await?;
-
-        let mut client = connect_verified(addr).await?;
-        client
-            .send_packet("N0CALL", "APK005", &[], "!4903.50N/07201.75W-Test")
-            .await?;
-
-        let wire = recv_captured(rx).await?;
-        let mut lines = wire.split_inclusive('\n');
-        let login = lines.next().ok_or("no login line captured")?;
-        assert!(
-            login.starts_with("user N0CALL"),
-            "unexpected login: {login:?}"
-        );
-        let pkt = lines.next().ok_or("no packet line captured")?;
-        assert_eq!(
-            pkt, "N0CALL>APK005:!4903.50N/07201.75W-Test\r\n",
-            "unexpected packet: {pkt:?}"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn connect_rejects_invalid_login_field() -> TestResult {
-        // A software_name with a space must fail before any socket work.
         let mut config = AprsIsConfig::new("N0CALL")?;
         config.software_name = "my app".to_owned();
         let result = AprsIsClient::connect(config).await;

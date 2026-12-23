@@ -1,72 +1,93 @@
-//! Validated, byte-preserving APRS-IS uplink lines.
+//! Lines for a server.
 
 use std::borrow::Cow;
 
-/// Maximum APRS-IS line length on the wire, in bytes, including the
-/// trailing `CRLF`.
-///
-/// Per <https://www.aprs-is.net/Connecting.aspx>, no line may exceed 512
-/// bytes including its `CRLF` framing.
+use ax25_codec::Ax25Packet;
+
+use crate::line::AprsIsLine;
+
+/// The most bytes that a line for a server can have, with its line end
+/// ([rule](https://www.aprs-is.net/Connecting.aspx)).
 pub const MAX_IS_LINE_BYTES: usize = 512;
 
-/// Why bytes cannot form one safe APRS-IS uplink line.
+/// What is wrong with a line for a server.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum AprsIsUplinkLineError {
-    /// A structured packet builder received an invalid TNC2 header.
-    #[error("invalid APRS-IS packet envelope: {0}")]
+    /// The frame is no APRS packet ([`Ax25Packet::is_ui_without_layer_3`]).
+    #[error("only a UI frame without layer 3 can be an APRS-IS packet")]
+    NotAprs,
+
+    /// A name in the packet cannot be one on APRS-IS.
+    #[error("invalid APRS-IS packet: {0}")]
     InvalidPacket(#[from] crate::AprsIsLineError),
-    /// Wire bytes did not end in exactly one `CRLF` terminator.
+
+    /// The bytes do not end in `CR` and `LF`.
     #[error("APRS-IS uplink bytes must end with CRLF")]
     MissingCrlf,
 
-    /// The line body contained a carriage return or line feed.
-    ///
-    /// Allowing either byte in the body would split one caller-supplied
-    /// write into multiple APRS-IS lines.
+    /// A `CR` or `LF` stands inside the line and would make two of it.
     #[error("APRS-IS uplink body contains framing byte 0x{byte:02X} at byte offset {offset}")]
     EmbeddedNewline {
-        /// Zero-based byte offset in the unframed line body.
+        /// Where the byte is, counted from 0.
         offset: usize,
-        /// The rejected byte, either carriage return or line feed.
+        /// The byte.
         byte: u8,
     },
 
-    /// The framed line exceeded the APRS-IS 512-byte wire limit.
+    /// The line is longer than [`MAX_IS_LINE_BYTES`].
     #[error("APRS-IS uplink line is {actual} bytes; the maximum is {max}")]
     TooLong {
-        /// Actual line length including `CRLF` framing.
+        /// The bytes that the line has, with its line end.
         actual: usize,
-        /// Protocol maximum, currently [`MAX_IS_LINE_BYTES`].
+        /// The bytes that it can have.
         max: usize,
     },
 }
 
-/// One validated APRS-IS line in its exact wire representation.
-///
-/// The stored bytes:
-///
-/// - end with exactly one `CRLF`,
-/// - contain no carriage return or line feed in the body, and
-/// - are no longer than [`MAX_IS_LINE_BYTES`].
-///
-/// Unlike a `String`, this type preserves all non-UTF-8 APRS information
-/// bytes. This matters for Mic-E and other binary-compatible RF formats.
+/// A line for a server: at most [`MAX_IS_LINE_BYTES`] bytes, with a `CR` and
+/// `LF` at the end and none inside. It need not be UTF-8.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AprsIsUplinkLine(Vec<u8>);
 
 impl AprsIsUplinkLine {
-    /// Build a wire line from unframed body bytes.
+    /// Make the line of a packet of this station.
     ///
-    /// This appends the one required `CRLF` terminator. The input must
-    /// not already contain framing bytes.
+    /// Give such a packet the path `TCPIP*`. A packet that was heard on the
+    /// radio needs [`Self::gated_from_rf`].
+    ///
+    /// ```
+    /// use aprs_is::AprsIsUplinkLine;
+    /// use ax25_codec::Ax25Packet;
+    ///
+    /// let packet = Ax25Packet::from_text(b"N0CALL-7>APZ001,TCPIP*:>On the internet")?;
+    /// let line = AprsIsUplinkLine::from_packet(&packet)?;
+    /// assert_eq!(line.as_bytes(), b"N0CALL-7>APZ001,TCPIP*:>On the internet\r\n");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     ///
     /// # Errors
     ///
-    /// Returns [`AprsIsUplinkLineError::EmbeddedNewline`] when `body`
-    /// contains carriage return or line feed, or
-    /// [`AprsIsUplinkLineError::TooLong`] when the body plus `CRLF`
-    /// exceeds [`MAX_IS_LINE_BYTES`].
+    /// Returns [`AprsIsUplinkLineError::NotAprs`] for a frame that is no APRS
+    /// packet, [`AprsIsUplinkLineError::InvalidPacket`] for a source with less
+    /// than three characters, and the errors of [`Self::from_body_bytes`].
+    pub fn from_packet(packet: &Ax25Packet) -> Result<Self, AprsIsUplinkLineError> {
+        Self::packet(packet.to_text().ok_or(AprsIsUplinkLineError::NotAprs)?)
+    }
+
+    /// Make a line of the bytes of a packet.
+    pub(crate) fn packet(body: Vec<u8>) -> Result<Self, AprsIsUplinkLineError> {
+        let line = Self::from_body_bytes(body)?;
+        let _packet = AprsIsLine::parse(line.body_bytes())?;
+        Ok(line)
+    }
+
+    /// Make a line of the bytes in front of its line end.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AprsIsUplinkLineError::EmbeddedNewline`] for a `CR` or `LF` in
+    /// `body`, and [`AprsIsUplinkLineError::TooLong`] for more than 510 bytes.
     pub fn from_body_bytes<'bytes, B: Into<Cow<'bytes, [u8]>>>(
         body: B,
     ) -> Result<Self, AprsIsUplinkLineError> {
@@ -91,18 +112,13 @@ impl AprsIsUplinkLine {
         Ok(Self(wire))
     }
 
-    /// Validate bytes that already carry their wire framing.
-    ///
-    /// The input must end with exactly one `CRLF`. Missing framing,
-    /// LF-only framing, and any earlier carriage return or line feed are
-    /// rejected rather than normalized.
+    /// Make a line of all its bytes, with the line end.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsIsUplinkLineError::MissingCrlf`] when the exact
-    /// terminator is absent, [`AprsIsUplinkLineError::EmbeddedNewline`]
-    /// when the body contains another framing byte, or
-    /// [`AprsIsUplinkLineError::TooLong`] when the input exceeds
+    /// Returns [`AprsIsUplinkLineError::MissingCrlf`] without a `CR` and `LF` at
+    /// the end, [`AprsIsUplinkLineError::EmbeddedNewline`] for another one in
+    /// front of them, and [`AprsIsUplinkLineError::TooLong`] for more than
     /// [`MAX_IS_LINE_BYTES`].
     pub fn from_wire_bytes<'bytes, B: Into<Cow<'bytes, [u8]>>>(
         wire: B,
@@ -121,13 +137,13 @@ impl AprsIsUplinkLine {
         Ok(Self(wire.into_owned()))
     }
 
-    /// Borrow the complete, CRLF-terminated wire bytes.
+    /// Return the bytes with the line end.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 
-    /// Borrow the line body without its trailing `CRLF`.
+    /// Return the bytes without the line end.
     #[must_use]
     pub fn body_bytes(&self) -> &[u8] {
         self.0
@@ -135,7 +151,7 @@ impl AprsIsUplinkLine {
             .unwrap_or_else(|| unreachable!("AprsIsUplinkLine always stores CRLF framing"))
     }
 
-    /// Consume the line and return its complete wire bytes.
+    /// Return the bytes with the line end, without copying them.
     #[must_use]
     pub fn into_bytes(self) -> Vec<u8> {
         self.0
@@ -145,22 +161,6 @@ impl AprsIsUplinkLine {
 impl AsRef<[u8]> for AprsIsUplinkLine {
     fn as_ref(&self) -> &[u8] {
         self.as_bytes()
-    }
-}
-
-impl TryFrom<Vec<u8>> for AprsIsUplinkLine {
-    type Error = AprsIsUplinkLineError;
-
-    fn try_from(wire: Vec<u8>) -> Result<Self, Self::Error> {
-        Self::from_wire_bytes(wire)
-    }
-}
-
-impl TryFrom<&[u8]> for AprsIsUplinkLine {
-    type Error = AprsIsUplinkLineError;
-
-    fn try_from(wire: &[u8]) -> Result<Self, Self::Error> {
-        Self::from_wire_bytes(wire)
     }
 }
 
@@ -191,7 +191,7 @@ mod tests {
     fn owned_wire_and_body_inputs_keep_their_allocations() -> TestResult {
         let wire = b"N0CALL>APRS:exact\r\n".to_vec();
         let pointer = wire.as_ptr();
-        let line = AprsIsUplinkLine::try_from(wire)?;
+        let line = AprsIsUplinkLine::from_wire_bytes(wire)?;
         assert_eq!(line.as_bytes().as_ptr(), pointer);
         let mut body = Vec::with_capacity(64);
         body.extend_from_slice(b"N0CALL>APRS:exact");
@@ -199,6 +199,47 @@ mod tests {
         let line = AprsIsUplinkLine::from_body_bytes(body)?;
         assert_eq!(line.as_bytes().as_ptr(), pointer);
         assert_eq!(line.as_bytes(), b"N0CALL>APRS:exact\r\n");
+        Ok(())
+    }
+
+    #[test]
+    fn a_packet_is_sent_as_its_text() -> TestResult {
+        let packet = Ax25Packet::from_text(b"N0CALL-7>APRS,TCPIP*:`\xC1\x82")?;
+        assert_eq!(
+            AprsIsUplinkLine::from_packet(&packet)?.as_bytes(),
+            b"N0CALL-7>APRS,TCPIP*:`\xC1\x82\r\n",
+            "the information keeps its bytes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_packet_that_aprs_is_does_not_accept_is_no_line() -> TestResult {
+        let short_source = Ax25Packet::from_text(b"N0>APRS:data")?;
+        let result = AprsIsUplinkLine::from_packet(&short_source);
+        assert!(
+            matches!(result, Err(AprsIsUplinkLineError::InvalidPacket(_))),
+            "{result:?}"
+        );
+
+        let two_lines = Ax25Packet::from_text(b"N0CALL>APRS:data\r\nFORGED>X:x")?;
+        let result = AprsIsUplinkLine::from_packet(&two_lines);
+        assert!(
+            matches!(result, Err(AprsIsUplinkLineError::EmbeddedNewline { .. })),
+            "{result:?}"
+        );
+
+        let connect = Ax25Packet::new(
+            short_source.header,
+            ax25_codec::Ax25Control::from(0x3F),
+            None,
+            Vec::new(),
+        )?;
+        assert_eq!(
+            AprsIsUplinkLine::from_packet(&connect),
+            Err(AprsIsUplinkLineError::NotAprs),
+            "a connect frame is no APRS packet"
+        );
         Ok(())
     }
 
@@ -217,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn wire_constructor_requires_exact_crlf() {
+    fn a_line_to_send_ends_with_crlf() {
         for invalid in [
             b"N0CALL>APRS:test".as_slice(),
             b"N0CALL>APRS:test\n".as_slice(),

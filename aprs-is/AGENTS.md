@@ -1,22 +1,34 @@
 # aprs-is
 
-Tokio shell over `aprs`. This layer calls `Instant::now()` freely and IS the
-clock source for the sans-io core below it. The DAG rule is in the root
-`AGENTS.md` section `Workspace boundaries`.
-
-```bash
-cargo run -p aprs-is --example monitor -- <CALL>   # receive-only APRS-IS network witness
-```
-
-The `examples/monitor.rs` name collides with the thd75 example of the same name
-in the shared target directory: always select the package explicitly. The
-on-air validation phase runner that pairs with this witness is listed in
-`thd75-repl/AGENTS.md`.
+Tokio client of APRS-IS. It owns the socket and the clock. The layering rule is
+in the root `AGENTS.md` section `Workspace boundaries`.
 
 ## Rules
 
-- `ax25-codec` is a direct dependency because `Ax25Address`, `RouteEntry` and `Ax25Packet` appear in the public IGate and q-construct signatures. They are NOT re-exported through `aprs`, so do not try to reach them that way.
-- The default server and port are set in `AprsIsConfig::new`, not in `client.rs`.
-- `AprsIsFilter` implements a subset of the APRS-IS filter grammar (`raw`, `negated`, `to_wire`, `join`); check the public grammar before assuming a filter form is supported. Structured payloads and combination limits are checked; raw extensions check framing only.
-- Reconnection is explicit. `connect_with_retry()` retries transport failures with a nonzero limit or indefinitely; `reconnect()` preserves the old client until replacement succeeds.
-- A packet upload requires `LoginState::Verified`, established by the matching server login response. `Passcode::Verified` supplies credentials only. Use `IgateMessaging::Bidirectional` for `qAR` and `IgateMessaging::ReceiveOnly` for `qAO`; both require verified Internet login.
+- `ax25-codec` divides a line at its separators (`PacketText`) and writes the
+  addresses of a packet. This crate checks the names, which on APRS-IS are more
+  than AX.25 addresses, and keeps each asterisk where it stands.
+- The information stays bytes here. Whoever wants to know what a packet says
+  decodes it with `aprs`.
+- `gated_from_rf` follows <https://www.aprs-is.net/IGating.aspx>. Each of its
+  rules holds for the packet that was heard and for the one inside of a
+  third-party packet. The names of the inner one are those of APRS-IS.
+- The default server and port are set in `AprsIsConfig::new`.
+- `AprsIsFilter` has only some of the clauses that servers know. Look into the
+  documentation of the servers before you add one.
+- `AprsIsFilter::raw` and `with_raw_filter` check that a text cannot leave its
+  place in the login line, and not whether a server understands it.
+- The client connects again only when its caller asks for it.
+- A packet needs `LoginState::Verified`, which only the answer of the server
+  gives. `Passcode::Number` is not enough.
+- `next_event` can be cancelled at any time without losing bytes. A send that
+  was cancelled ends all sending until `reconnect`, since a part of the line may
+  be with the server.
+
+## Tests
+
+- The tests connect to servers on `127.0.0.1` that they start themselves. No
+  test connects to the network.
+- `examples/monitor.rs` has the name of an example of `kenwood-thd75`, and both
+  use one target directory. Always name the package:
+  `cargo run -p aprs-is --example monitor`.

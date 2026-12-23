@@ -1,70 +1,46 @@
-//! APRS-IS Q-construct classification and `IGate` path rewriting.
-//!
-//! Q-constructs identify packet entry and tracing in the APRS-IS path.
-//! Servers insert constructs for their connection type; an RF `IGate` appends
-//! `qAR` for messaging support or `qAO` when it provides no return RF path.
-//!
-//! This module exposes:
-//!
-//! - The [`QConstruct`] enum (all ten spec values).
-//! - [`format_is_packet_with_qconstruct`]: a *naive* line builder
-//!   that simply appends `,qXX,GATE` to a path. Suitable when the
-//!   caller has already computed the correct construct and gate
-//!   callsign; not a full `IGate`.
-//! - [`igate_format_for_is`]: a *strict*, append-only `IGate` path
-//!   rewriter that implements the <https://www.aprs-is.net/q.aspx> and
-//!   <https://www.aprs-is.net/IGating.aspx> algorithm: refuses to gate
-//!   when the sender opted out, then gates the heard path **verbatim**
-//!   (every hop preserved, including its has-been-repeated `*` marker)
-//!   and appends exactly `,<qconstruct>,<IGATECALL>` to the end. The
-//!   q-construct is `qAR` for a usable RF return-message path and `qAO`
-//!   otherwise. Both require a verified Internet login when sent.
-//!   IGating.aspx is explicit: "No modification of
-//!   the TNC2 format line should be made except to add ,qAR,IGATECALL
-//!   to the end of the path."
-//!
+//! Q-constructs, and the way of a packet from the radio to APRS-IS.
 
-use ax25_codec::{Ax25Address, RouteEntry};
+use std::fmt;
 
+use ax25_codec::{Ax25Address, Ax25Packet};
+
+use crate::line::{AprsIsLine, AprsIsLineError, is_internet_marker, without_line_end};
 use crate::uplink::{AprsIsUplinkLine, AprsIsUplinkLineError};
 
-/// APRS-IS Q-construct tag (path identifier that records how a packet
-/// entered the APRS-IS network).
+/// How a packet came to APRS-IS ([rules](https://www.aprs-is.net/q.aspx)).
 ///
-/// Per <https://www.aprs-is.net/q.aspx>, every packet seen by an APRS-IS
-/// server records its entry connection or tracing mode with this path tag.
+/// It stands in the path, in front of the name of a gateway or server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QConstruct {
-    /// `qAC`: directly received from a matching verified client login.
+    /// `qAC`: a server received it from its sender, whose login is verified.
     QAC,
-    /// `qAX`: directly received from an unverified login; deprecated upstream.
+    /// `qAX`: a server received it from its sender, whose login is not
+    /// verified. It is deprecated.
     QAX,
-    /// `qAU`: received directly through UDP submission.
+    /// `qAU`: a server received it by UDP.
     QAU,
-    /// `qAo`: gated through a client-only port with matching legacy gate identity.
+    /// `qAo`: a gateway passed it on through a client-only port of a server.
     QAo,
-    /// `qAO`: RF gate without messaging, or indirect/send-only client-port traffic.
+    /// `qAO`: a gateway that transmits no messages passed it on, or it came
+    /// through a client-only port and not from its sender.
     QAO,
-    /// `qAS`: server-originated traffic or a server packet without a Q-construct.
+    /// `qAS`: a server made it, or received it from another server without a
+    /// Q-construct.
     QAS,
-    /// `qAr`: received indirectly from a remote gate using the legacy `,I` path.
+    /// `qAr`: a gateway passed it on with the old mark `,I` in the path, and it
+    /// came through another server.
     QAr,
-    /// `qAR`: gated from RF by a verified login.
+    /// `qAR`: a gateway with a verified login passed it on from the radio.
     QAR,
-    /// `qAZ`: server-client command packet. The packet is generated
-    /// by the server, client, or `IGate` and must not be propagated
-    /// further.
+    /// `qAZ`: a command between a server and a client, which nobody passes on.
     QAZ,
-    /// `qAI`: trace packet. Each server adds login identification
-    /// (this construct + originating server callsign) so the packet's
-    /// network path can be reconstructed. Defined in the q.aspx
-    /// Client Generated table.
+    /// `qAI`: a packet that shows its way. Each server adds its name to the
+    /// path.
     QAI,
 }
 
 impl QConstruct {
-    /// Wire form of the construct (the exact 3-character token inserted
-    /// into the APRS path).
+    /// Return the three characters in the path.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -81,14 +57,8 @@ impl QConstruct {
         }
     }
 
-    /// Parse a path element as a Q-construct if it matches one of the
-    /// well-known forms. Returns `None` otherwise.
-    ///
-    /// The trailing `*` (has-been-repeated) marker, if present, is
-    /// trimmed before matching: a path element like `qAR*` decodes to
-    /// `Some(QAR)`. Per q.aspx the construct should never carry that
-    /// marker on the wire, but tolerant parsing keeps the rewriter
-    /// robust against malformed upstream input.
+    /// Read a name of a path, with or without an asterisk behind it. The case of
+    /// the letters matters. Return `None` for a name that is no Q-construct.
     #[must_use]
     pub fn from_path_element(s: &str) -> Option<Self> {
         let s = s.strip_suffix('*').unwrap_or(s);
@@ -108,130 +78,83 @@ impl QConstruct {
     }
 }
 
-impl std::fmt::Display for QConstruct {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for QConstruct {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
-/// Format an APRS-IS packet with an explicit Q-construct appended.
+/// Why a gateway must not pass a packet from the radio on to APRS-IS
+/// ([rules](https://www.aprs-is.net/IGating.aspx)).
 ///
-/// Injects the Q-construct + gate callsign immediately after `path`,
-/// producing `source>destination,path,qXX,gate:data\r\n`.
-///
-/// The caller selects the construct and gate identity. Use
-/// [`igate_format_for_is`] to apply RF gating opt-outs and loop checks.
-///
-/// # Errors
-///
-/// Returns [`AprsIsUplinkLineError::EmbeddedNewline`] if any supplied text
-/// contains a carriage return or line feed, or
-/// [`AprsIsUplinkLineError::TooLong`] if the completed wire line exceeds 512
-/// bytes including its trailing `CRLF`.
-/// [`AprsIsUplinkLineError::InvalidPacket`] retains malformed header diagnostics,
-/// including a second Q-construct already present in the path.
-pub fn format_is_packet_with_qconstruct<'path, I>(
-    source: &str,
-    destination: &str,
-    path: I,
-    qconstruct: QConstruct,
-    gate_callsign: &'path str,
-    data: &str,
-) -> Result<AprsIsUplinkLine, AprsIsUplinkLineError>
-where
-    I: IntoIterator<Item = &'path str>,
-{
-    crate::format_is_packet(
-        source,
-        destination,
-        path.into_iter().chain([qconstruct.as_str(), gate_callsign]),
-        data,
-    )
-}
-
-// ---------------------------------------------------------------------------
-// IGate path rewriter (q.aspx)
-// ---------------------------------------------------------------------------
-
-/// Reasons an `IGate` refuses to gate an RF packet into APRS-IS.
-///
-/// Each variant corresponds to a specific gating rule from
-/// <https://www.aprs-is.net/IGating.aspx>. Returned directly by
-/// [`igate_rewritten_path`] and wrapped by
-/// [`IGateFormatError::GatingRefused`] from [`igate_format_for_is`] so
-/// callers can log why a packet was suppressed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Each rule holds for the packet that was heard, and for the packet inside of
+/// a third-party packet.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum IGateError {
-    /// The source callsign is `TCPIP` or `TCPXX`, indicating the packet
-    /// originated from APRS-IS; gating would create a loop.
+    /// The frame is no APRS packet ([`Ax25Packet::is_ui_without_layer_3`]).
+    #[error("frame is no APRS packet (UI frame without layer 3)")]
+    NotAprs,
+    /// The source is `TCPIP` or `TCPXX`: the packet came from APRS-IS.
+    #[error("source callsign is TCPIP/TCPXX (packet came from APRS-IS)")]
     SourceIsInternet,
-    /// The path contains a `NOGATE` element: the originator opted out
-    /// of gating.
+    /// `NOGATE` is in the path: the sender does not want it on APRS-IS.
+    #[error("path contains NOGATE marker")]
     PathBlocksGating,
-    /// The path contains an `RFONLY` element: same intent as
-    /// `NOGATE` but explicitly RF-only.
+    /// `RFONLY` is in the path: the sender wants it on the radio only.
+    #[error("path contains RFONLY marker")]
     PathIsRfOnly,
-    /// The path already contains `TCPIP` or `TCPXX`: the packet has
-    /// already been gated and gating again would create a loop.
+    /// `TCPIP`, `TCPXX` or a Q-construct is in the path: the packet came from
+    /// APRS-IS.
+    #[error("path contains TCPIP, TCPXX or a Q-construct (packet came from APRS-IS)")]
     PathAlreadyGated,
-    /// The `IGate`'s own callsign appears in the path: the packet has
-    /// already visited this station and re-gating would loop.
+    /// The gateway itself is in the path.
+    #[error("IGate's callsign is in the path (loop)")]
     LoopDetected,
-    /// The packet's info field begins with `}` (third-party header),
-    /// which per APRS 1.0.1 §17 means it has already been gated once.
-    ThirdPartyPacket,
+    /// The information begins with `?`: a query to all stations that hear it.
+    /// One to a single station is a message, and is passed on.
+    #[error("info field begins with '?' (query to all stations)")]
+    GenericQuery,
+    /// The information begins with `}`, and the text behind it is no packet.
+    #[error("no packet inside the third-party packet: {0}")]
+    InvalidThirdPartyPacket(#[source] AprsIsLineError),
+    /// The packet inside of a third-party packet has one more inside.
+    #[error("third-party packet inside a third-party packet")]
+    NestedThirdPartyPacket,
 }
 
-impl std::fmt::Display for IGateError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let reason = match self {
-            Self::SourceIsInternet => "source callsign is TCPIP/TCPXX (packet came from APRS-IS)",
-            Self::PathBlocksGating => "path contains NOGATE marker",
-            Self::PathIsRfOnly => "path contains RFONLY marker",
-            Self::PathAlreadyGated => "path already contains TCPIP/TCPXX",
-            Self::LoopDetected => "IGate's callsign is in the path (loop)",
-            Self::ThirdPartyPacket => "info field begins with '}' (third-party packet)",
-        };
-        f.write_str(reason)
-    }
-}
-
-impl std::error::Error for IGateError {}
-
-/// Why an RF packet could not become one APRS-IS uplink line.
+/// Why a gateway has no line for a packet from the radio.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum IGateFormatError {
-    /// APRS-IS gating rules prohibit forwarding this RF packet.
+    /// It must not pass the packet on.
     #[error("RF packet is not eligible for APRS-IS gating: {0}")]
     GatingRefused(#[from] IGateError),
 
-    /// The resulting bytes violate APRS-IS framing or length rules.
+    /// The packet is too long for a line, has a line end inside, or has a
+    /// source with less than three characters.
     #[error("RF packet cannot form a safe APRS-IS uplink line: {0}")]
     InvalidUplinkLine(#[from] AprsIsUplinkLineError),
 
-    /// The gate holds no station identity, so the q-construct path
-    /// (which embeds the gate callsign) cannot be formed.
+    /// The gateway has no address that could go into the path.
     #[error("IGate has no station identity to embed in the q-construct path")]
     MissingIdentity,
 }
 
-/// The RF return-message capability advertised for one forwarded packet.
+/// Whether a gateway can transmit a message to the station that it heard.
 ///
-/// The client-generated constructs follow <https://www.aprs-is.net/q.aspx>.
-/// An RF receive-only gate still uses a verified Internet login to upload.
+/// It needs a verified login in both cases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum IgateMessaging {
-    /// This gateway can return messages to the packet's RF source.
+pub enum IGateMessaging {
+    /// It can: `qAR`.
     Bidirectional,
-    /// This gateway has no RF return path to this source, including an RF
-    /// receive-only gateway or a source outside its return-message coverage.
+    /// It cannot, because it does not transmit or the station is out of its
+    /// reach: `qAO`.
     ReceiveOnly,
 }
 
-impl IgateMessaging {
-    /// Returns `qAR` for a return-message path or `qAO` without one.
+impl IGateMessaging {
+    /// Return the Q-construct that says so.
     #[must_use]
     pub const fn qconstruct(self) -> QConstruct {
         match self {
@@ -241,244 +164,133 @@ impl IgateMessaging {
     }
 }
 
-/// Format an APRS-IS line by rewriting an RF-heard packet's path per
-/// the canonical `IGate` algorithm at <https://www.aprs-is.net/q.aspx>
-/// and <https://www.aprs-is.net/IGating.aspx>.
-///
-/// # Algorithm
-///
-/// 1. **Refuse to gate** if any of the following apply:
-///    - `source.callsign` is `TCPIP` or `TCPXX`
-///      ([`IGateError::SourceIsInternet`]),
-///    - `info` begins with `}` (third-party packet)
-///      ([`IGateError::ThirdPartyPacket`]),
-///    - `rf_path` contains `NOGATE` ([`IGateError::PathBlocksGating`]),
-///    - `rf_path` contains `RFONLY` ([`IGateError::PathIsRfOnly`]),
-///    - `rf_path` contains `TCPIP` or `TCPXX`
-///      ([`IGateError::PathAlreadyGated`]),
-///    - `rf_path` contains the `IGate`'s own callsign
-///      ([`IGateError::LoopDetected`]).
-/// 2. **Gate the heard path verbatim.** Every hop in `rf_path` is
-///    preserved exactly as heard, **including its trailing `*`
-///    has-been-repeated marker**. IGating.aspx is explicit: "No
-///    modification of the TNC2 format line should be made except to add
-///    ,qAR,IGATECALL to the end of the path." q.aspx's RF-gating
-///    example confirms the marker survives: `AE5PL>APRS,WIDE1*` gates
-///    to `AE5PL>APRS,WIDE1*,qAR,AE5PL-10`. Unused hops are **not**
-///    dropped and `*` is **not** stripped; doing either would mislead
-///    receivers about the propagation history and violate the
-///    append-only rule.
-/// 3. **Append the q-construct + `IGate` callsign** at the end. The
-///    construct is [`QConstruct::QAR`] for an RF return-message path,
-///    [`QConstruct::QAO`] (letter O) without one.
-/// 4. **Normalize terminal TNC framing.** Some radios put one or more `CR`
-///    or `LF` delimiter bytes at the end of the AX.25 information field.
-///    TNC2/APRS-IS represents those as line framing, not payload, so they are
-///    removed before the one canonical `CRLF` is appended. Framing bytes
-///    anywhere else remain an error, preventing line injection.
-/// 5. **Serialize** as a validated, CRLF-terminated
-///    [`AprsIsUplinkLine`] without decoding the information bytes.
-///
-/// # Parameters
-///
-/// - `source`: AX.25 source address of the RF packet.
-/// - `destination`: AX.25 destination address (typically an `APxxxx`
-///   tocall).
-/// - `rf_path`: Digipeater path slots from the RF frame. Each slot is
-///   gated verbatim, preserving its has-been-repeated `*` marker.
-/// - `info`: Packet information field bytes. Non-UTF-8 Mic-E data is preserved
-///   exactly; terminal TNC `CR`/`LF` delimiters are normalized as described
-///   above.
-/// - `igate`: This `IGate`'s callsign + SSID, as appears on the wire
-///   after the q-construct.
-/// - `messaging`: The RF return-message capability for this source.
-///
-/// # Errors
-///
-/// Returns [`IGateFormatError::GatingRefused`] when the packet must not
-/// be gated. Returns [`IGateFormatError::InvalidUplinkLine`] if the
-/// information field contains a framing byte or the complete line would
-/// exceed the APRS-IS 512-byte limit.
-///
-/// # Examples
-///
-/// ```
-/// use ax25_codec::{Ax25Address, RouteEntry};
-/// use aprs_is::{IgateMessaging, igate_format_for_is};
-///
-/// # fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let src = Ax25Address::new("W1AW", 0)?;
-/// let dst = Ax25Address::new("APK005", 0)?;
-/// let mut wide1 = RouteEntry::new("WIDE1", 1)?;
-/// wide1.has_repeated = true;
-/// let path = vec![wide1];
-/// let igate = Ax25Address::new("N0CALL", 7)?;
-/// let messaging = IgateMessaging::Bidirectional;
-///
-/// let line = igate_format_for_is(
-///     &src, &dst, &path,
-///     b"!4903.50N/07201.75W-",
-///     &igate, messaging,
-/// )?;
-/// // The heard `WIDE1-1*` is preserved verbatim (marker and all);
-/// // only `,qAR,N0CALL-7` is appended.
-/// assert_eq!(
-///     line.as_bytes(),
-///     b"W1AW>APK005,WIDE1-1*,qAR,N0CALL-7:!4903.50N/07201.75W-\r\n",
-/// );
-/// # Ok(())
-/// # }
-/// ```
-///
-/// # Notes
-///
-/// - The output line is byte-for-byte ready to send to an APRS-IS
-///   server via [`crate::AprsIsClient::send_uplink_line`].
-/// - This function does **not** modify the input packet; rewriting is
-///   pure-data.
-pub fn igate_format_for_is(
-    source: &Ax25Address,
-    destination: &Ax25Address,
-    rf_path: &[RouteEntry],
-    info: &[u8],
-    igate: &Ax25Address,
-    messaging: IgateMessaging,
-) -> Result<AprsIsUplinkLine, IGateFormatError> {
-    let path_parts = igate_rewritten_path(source, rf_path, info, igate, messaging)?;
-    let source_str = source.to_string();
-    let destination_str = destination.to_string();
+impl AprsIsUplinkLine {
+    /// Make the line with which the gateway `igate` passes a packet from the
+    /// radio on to APRS-IS.
+    ///
+    /// ```
+    /// use aprs_is::{AprsIsUplinkLine, IGateMessaging};
+    /// use ax25_codec::Ax25Packet;
+    ///
+    /// let heard = Ax25Packet::from_text(b"W1AW-3>APZ001,WIDE1-1*:>On the radio")?;
+    /// let gateway = "N0CALL-10".parse()?;
+    /// let line = AprsIsUplinkLine::gated_from_rf(&heard, &gateway, IGateMessaging::ReceiveOnly)?;
+    /// assert_eq!(
+    ///     line.as_bytes(),
+    ///     b"W1AW-3>APZ001,WIDE1-1*,qAO,N0CALL-10:>On the radio\r\n",
+    /// );
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// The Q-construct of `messaging` and the address of the gateway go to the
+    /// end of the path. All else stays as it is: every digipeater, used or not,
+    /// and every byte of the information, except a line end behind it, which
+    /// some TNCs send.
+    ///
+    /// Another gateway can transmit a packet from its network inside one of its
+    /// own, a third-party packet, whose information begins with `}` (APRS 1.2,
+    /// chapter 17). Only the packet inside is passed on, without the addresses
+    /// of the one around it:
+    ///
+    /// ```
+    /// # use aprs_is::{AprsIsUplinkLine, IGateMessaging};
+    /// # use ax25_codec::Ax25Packet;
+    /// let heard = Ax25Packet::from_text(
+    ///     b"N0CALL-3>APZ001,WIDE1-1*:}W1AW-3>APZ001,HF,N0CALL-3*:>On another band",
+    /// )?;
+    /// let gateway = "N0CALL-10".parse()?;
+    /// let line = AprsIsUplinkLine::gated_from_rf(&heard, &gateway, IGateMessaging::ReceiveOnly)?;
+    /// assert_eq!(
+    ///     line.as_bytes(),
+    ///     b"W1AW-3>APZ001,HF,N0CALL-3*,qAO,N0CALL-10:>On another band\r\n",
+    /// );
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IGateFormatError::GatingRefused`] with the rule that forbids
+    /// it, and [`IGateFormatError::InvalidUplinkLine`] if a `CR` or `LF` stands
+    /// inside the information, the source has less than three characters or the
+    /// line is longer than [`MAX_IS_LINE_BYTES`](crate::MAX_IS_LINE_BYTES).
+    pub fn gated_from_rf(
+        packet: &Ax25Packet,
+        igate: &Ax25Address,
+        messaging: IGateMessaging,
+    ) -> Result<Self, IGateFormatError> {
+        if !packet.is_ui_without_layer_3() {
+            return Err(IGateError::NotAprs.into());
+        }
+        let header = &packet.header;
+        check_names(&header.source, &header.digipeaters, igate)?;
+        let mut names = header.to_string();
+        let mut information = without_line_end(packet.information());
 
-    let mut body = Vec::new();
-    body.extend_from_slice(source_str.as_bytes());
-    body.push(b'>');
-    body.extend_from_slice(destination_str.as_bytes());
-    for part in &path_parts {
-        body.push(b',');
-        body.extend_from_slice(part.as_bytes());
-    }
-    body.push(b':');
-    body.extend_from_slice(trim_terminal_tnc_framing(info));
-
-    Ok(AprsIsUplinkLine::from_body_bytes(&body)?)
-}
-
-fn trim_terminal_tnc_framing(mut info: &[u8]) -> &[u8] {
-    while matches!(info.last(), Some(b'\r' | b'\n')) {
-        info = info
-            .get(..info.len() - 1)
-            .unwrap_or_else(|| unreachable!("a last byte implies a non-empty slice"));
-    }
-    info
-}
-
-/// Convenience wrapper around [`igate_format_for_is`] for callers that
-/// already have a fully-formed `Ax25Packet` and just want the IS line.
-///
-/// Equivalent to passing `packet.header.source`, `packet.header.destination`,
-/// `packet.header.digipeaters`, and `packet.information()` to
-/// [`igate_format_for_is`].
-///
-/// # Errors
-///
-/// See [`igate_format_for_is`].
-pub fn igate_format_packet_for_is(
-    packet: &ax25_codec::Ax25Packet,
-    igate: &Ax25Address,
-    messaging: IgateMessaging,
-) -> Result<AprsIsUplinkLine, IGateFormatError> {
-    igate_format_for_is(
-        &packet.header.source,
-        &packet.header.destination,
-        packet.header.digipeaters.as_slice(),
-        packet.information(),
-        igate,
-        messaging,
-    )
-}
-
-/// Construct the rewritten path elements an `IGate` would emit for an RF
-/// packet, **without** building the final TNC2 line.
-///
-/// Exposed for callers that want to log or inspect the path before
-/// serialising. The returned vector contains everything between the
-/// `>DEST` and the `:` colon in the IS line: the heard digipeater
-/// path verbatim (each hop keeping its `*` has-been-repeated marker),
-/// followed by the q-construct and the `IGate` callsign.
-///
-/// # Errors
-///
-/// See [`igate_format_for_is`] for the gating-refusal cases.
-pub fn igate_rewritten_path(
-    source: &Ax25Address,
-    rf_path: &[RouteEntry],
-    info: &[u8],
-    igate: &Ax25Address,
-    messaging: IgateMessaging,
-) -> Result<Vec<String>, IGateError> {
-    let src_call = source.callsign.as_str();
-    if src_call == "TCPIP" || src_call == "TCPXX" {
-        return Err(IGateError::SourceIsInternet);
-    }
-    if info.first() == Some(&b'}') {
-        return Err(IGateError::ThirdPartyPacket);
-    }
-    for entry in rf_path {
-        let call = entry.address.callsign.as_str();
-        match call {
-            "NOGATE" => return Err(IGateError::PathBlocksGating),
-            "RFONLY" => return Err(IGateError::PathIsRfOnly),
-            "TCPIP" | "TCPXX" => return Err(IGateError::PathAlreadyGated),
-            _ if entry.address == *igate => return Err(IGateError::LoopDetected),
+        let inside;
+        if let Some(text) = information.strip_prefix(b"}") {
+            inside = AprsIsLine::parse(text).map_err(IGateError::InvalidThirdPartyPacket)?;
+            check_names(inside.source(), inside.path(), igate)?;
+            names = inside.names();
+            information = inside.information();
+        }
+        match information.first() {
+            Some(b'?') => return Err(IGateError::GenericQuery.into()),
+            Some(b'}') => return Err(IGateError::NestedThirdPartyPacket.into()),
             _ => {}
         }
-    }
 
-    // Append-only: gate the heard path verbatim (preserving each `*`),
-    // then add the q-construct + IGate callsign. See
-    // `igate_format_for_is` for the IGating.aspx / q.aspx rationale.
-    let qconstruct = messaging.qconstruct();
-    let mut path_parts: Vec<String> = Vec::with_capacity(rf_path.len() + 2);
-    for entry in rf_path {
-        path_parts.push(entry.to_string());
+        let mut line = format!("{names},{},{igate}:", messaging.qconstruct()).into_bytes();
+        line.extend_from_slice(information);
+        Ok(Self::packet(line)?)
     }
-    path_parts.push(qconstruct.as_str().to_owned());
-    path_parts.push(igate.to_string());
-    Ok(path_parts)
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+/// Check the rules for the names in front of the information.
+fn check_names(
+    source: &impl fmt::Display,
+    path: impl IntoIterator<Item = impl fmt::Display>,
+    igate: &Ax25Address,
+) -> Result<(), IGateError> {
+    if is_internet_marker(&source.to_string()) {
+        return Err(IGateError::SourceIsInternet);
+    }
+    let igate = igate.to_string();
+    for name in path {
+        let name = name.to_string();
+        let name = name.trim_end_matches('*');
+        let callsign = name.split('-').next().unwrap_or_default();
+        if callsign.eq_ignore_ascii_case("NOGATE") {
+            return Err(IGateError::PathBlocksGating);
+        }
+        if callsign.eq_ignore_ascii_case("RFONLY") {
+            return Err(IGateError::PathIsRfOnly);
+        }
+        if is_internet_marker(name) || QConstruct::from_path_element(name).is_some() {
+            return Err(IGateError::PathAlreadyGated);
+        }
+        if name.eq_ignore_ascii_case(&igate) {
+            return Err(IGateError::LoopDetected);
+        }
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Write as _;
+    use ax25_codec::{Ax25Control, Ax25Pid};
 
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    fn addr(call: &str, ssid: u8) -> Ax25Address {
-        Ax25Address::new(call, ssid)
-            .unwrap_or_else(|_| unreachable!("statically valid callsign in test: {call}-{ssid}"))
-    }
-
-    fn used_digi(call: &str, ssid: u8) -> RouteEntry {
-        let mut entry = RouteEntry::new(call, ssid)
-            .unwrap_or_else(|_| unreachable!("statically valid digi in test: {call}-{ssid}"));
-        entry.has_repeated = true;
-        entry
-    }
-
-    fn unused_digi(call: &str, ssid: u8) -> RouteEntry {
-        RouteEntry::new(call, ssid)
-            .unwrap_or_else(|_| unreachable!("statically valid digi in test: {call}-{ssid}"))
-    }
-
-    fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-        haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
+    /// The line with which `N0CALL-7` passes a packet on.
+    fn gate(
+        packet: &[u8],
+        messaging: IGateMessaging,
+    ) -> Result<Result<Vec<u8>, IGateFormatError>, Box<dyn std::error::Error>> {
+        let packet = Ax25Packet::from_text(packet)?;
+        let line = AprsIsUplinkLine::gated_from_rf(&packet, &"N0CALL-7".parse()?, messaging);
+        Ok(line.map(AprsIsUplinkLine::into_bytes))
     }
 
     #[test]
@@ -506,491 +318,281 @@ mod tests {
     }
 
     #[test]
-    fn qconstruct_from_path_element_strips_star() {
-        // The wire form should never carry the H-bit `*` on a
-        // q-construct slot, but tolerant parsing recognises it anyway.
+    fn a_q_construct_is_read_with_an_asterisk_behind_it() {
         assert_eq!(QConstruct::from_path_element("qAR*"), Some(QConstruct::QAR));
     }
 
     #[test]
-    fn format_is_packet_with_qconstruct_injects_tag() -> TestResult {
-        let pkt = format_is_packet_with_qconstruct(
-            "N0CALL",
-            "APK005",
-            ["WIDE1-1"],
-            QConstruct::QAC,
-            "N0CALL",
-            "!4903.50N/07201.75W-",
-        )?;
-        assert_eq!(
-            pkt.as_bytes(),
-            b"N0CALL>APK005,WIDE1-1,qAC,N0CALL:!4903.50N/07201.75W-\r\n"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn format_is_packet_with_qconstruct_rejects_framing_in_every_text_field() {
-        for result in [
-            format_is_packet_with_qconstruct(
-                "N0CALL\rFORGED",
-                "APK005",
-                [],
-                QConstruct::QAC,
-                "GATE",
-                "data",
+    fn a_gated_packet_has_the_q_construct_and_the_igate_behind_its_path() -> TestResult {
+        for (packet, bidirectional, receive_only) in [
+            (
+                b"W1AW>APK005:!4903.50N/07201.75W-".as_slice(),
+                b"W1AW>APK005,qAR,N0CALL-7:!4903.50N/07201.75W-\r\n".as_slice(),
+                b"W1AW>APK005,qAO,N0CALL-7:!4903.50N/07201.75W-\r\n".as_slice(),
             ),
-            format_is_packet_with_qconstruct(
-                "N0CALL",
-                "APK005\nFORGED",
-                [],
-                QConstruct::QAC,
-                "GATE",
-                "data",
+            // Used and unused digipeaters.
+            (
+                b"W1AW>APK005,WIDE1-1*,WIDE2-2*,WIDE3-3:!data",
+                b"W1AW>APK005,WIDE1-1*,WIDE2-2*,WIDE3-3,qAR,N0CALL-7:!data\r\n",
+                b"W1AW>APK005,WIDE1-1*,WIDE2-2*,WIDE3-3,qAO,N0CALL-7:!data\r\n",
             ),
-            format_is_packet_with_qconstruct(
-                "N0CALL",
-                "APK005",
-                ["WIDE1-1\r\nFORGED"],
-                QConstruct::QAC,
-                "GATE",
-                "data",
+            // Bytes that are not UTF-8.
+            (
+                b"W1AW>APK005:`\xC1\x82X",
+                b"W1AW>APK005,qAR,N0CALL-7:`\xC1\x82X\r\n",
+                b"W1AW>APK005,qAO,N0CALL-7:`\xC1\x82X\r\n",
             ),
-            format_is_packet_with_qconstruct(
-                "N0CALL",
-                "APK005",
-                [],
-                QConstruct::QAC,
-                "GATE\nFORGED",
-                "data",
-            ),
-            format_is_packet_with_qconstruct(
-                "N0CALL",
-                "APK005",
-                [],
-                QConstruct::QAC,
-                "GATE",
-                "data\r\nFORGED>APRS:packet",
+            // A query to one station is a message.
+            (
+                b"W1AW>APK005::N0CALL-3 :?APRSP",
+                b"W1AW>APK005,qAR,N0CALL-7::N0CALL-3 :?APRSP\r\n",
+                b"W1AW>APK005,qAO,N0CALL-7::N0CALL-3 :?APRSP\r\n",
             ),
         ] {
-            assert!(matches!(
-                result,
-                Err(AprsIsUplinkLineError::EmbeddedNewline { .. })
-            ));
-        }
-    }
-
-    #[test]
-    fn format_is_packet_with_qconstruct_enforces_wire_limit() -> TestResult {
-        let prefix = b"N0CALL>APK005,qAC,GATE:";
-        let maximum_data = "X".repeat(crate::MAX_IS_LINE_BYTES - prefix.len() - 2);
-        let maximum = format_is_packet_with_qconstruct(
-            "N0CALL",
-            "APK005",
-            [],
-            QConstruct::QAC,
-            "GATE",
-            &maximum_data,
-        )?;
-        assert_eq!(maximum.as_bytes().len(), crate::MAX_IS_LINE_BYTES);
-
-        let oversized_data = format!("{maximum_data}X");
-        assert!(matches!(
-            format_is_packet_with_qconstruct(
-                "N0CALL",
-                "APK005",
-                [],
-                QConstruct::QAC,
-                "GATE",
-                &oversized_data,
-            ),
-            Err(AprsIsUplinkLineError::TooLong { .. })
-        ));
-        Ok(())
-    }
-
-    // ----- igate_format_for_is rewriter -----
-
-    #[test]
-    fn igate_format_with_return_messaging_appends_qar() -> TestResult {
-        // A heard (H-bit set) hop is gated verbatim with its `*`
-        // marker; only `,qAR,N0CALL-7` is appended.
-        let src = addr("W1AW", 0);
-        let dst = addr("APK005", 0);
-        let path = vec![used_digi("WIDE1", 1)];
-        let igate = addr("N0CALL", 7);
-        let messaging = IgateMessaging::Bidirectional;
-
-        let line = igate_format_for_is(
-            &src,
-            &dst,
-            &path,
-            b"!4903.50N/07201.75W-",
-            &igate,
-            messaging,
-        )?;
-        assert_eq!(
-            line.as_bytes(),
-            b"W1AW>APK005,WIDE1-1*,qAR,N0CALL-7:!4903.50N/07201.75W-\r\n"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn igate_format_receive_only_appends_qao() -> TestResult {
-        // q.aspx: "Receive-only IGates will use [qAO] exclusively for
-        // all packets gated to APRS-IS." Capital letter O, not qAr.
-        let src = addr("W1AW", 0);
-        let dst = addr("APK005", 0);
-        let path = vec![used_digi("WIDE1", 1)];
-        let igate = addr("N0CALL", 7);
-        let messaging = IgateMessaging::ReceiveOnly;
-
-        let line = igate_format_for_is(
-            &src,
-            &dst,
-            &path,
-            b"!4903.50N/07201.75W-",
-            &igate,
-            messaging,
-        )?;
-        assert_eq!(
-            line.as_bytes(),
-            b"W1AW>APK005,WIDE1-1*,qAO,N0CALL-7:!4903.50N/07201.75W-\r\n"
-        );
-        // Guard against the qAO/qAr and qAO/qAo confusions.
-        assert!(
-            contains_bytes(line.as_bytes(), b",qAO,"),
-            "expected capital-O qAO: {line:?}"
-        );
-        assert!(
-            !contains_bytes(line.as_bytes(), b",qAr,"),
-            "must not emit server qAr: {line:?}"
-        );
-        assert!(
-            !contains_bytes(line.as_bytes(), b",qAo,"),
-            "must not emit server qAo: {line:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn igate_format_preserves_heard_path_verbatim() -> TestResult {
-        // IGating.aspx: append-only. The full heard path, including a
-        // *later* unrepeated hop, is preserved verbatim, with the
-        // has-been-repeated `*` on the hops that carry it. Only
-        // `,qAR,N0CALL-7` is appended.
-        let src = addr("W1AW", 0);
-        let dst = addr("APK005", 0);
-        let path = vec![
-            used_digi("WIDE1", 1),
-            used_digi("WIDE2", 2),
-            unused_digi("WIDE3", 3),
-        ];
-        let igate = addr("N0CALL", 7);
-        let messaging = IgateMessaging::Bidirectional;
-
-        let line = igate_format_for_is(&src, &dst, &path, b"!data", &igate, messaging)?;
-        assert_eq!(
-            line.as_bytes(),
-            b"W1AW>APK005,WIDE1-1*,WIDE2-2*,WIDE3-3,qAR,N0CALL-7:!data\r\n"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn igate_format_preserves_unused_digipeaters() -> TestResult {
-        // Append-only gating keeps every heard hop, including unused hops.
-        let src = addr("W1AW", 0);
-        let dst = addr("APK005", 0);
-        let path = vec![used_digi("WIDE1", 1), unused_digi("WIDE2", 1)];
-        let igate = addr("N0CALL", 7);
-        let messaging = IgateMessaging::Bidirectional;
-
-        let line = igate_format_for_is(&src, &dst, &path, b"test", &igate, messaging)?;
-        // Heard hop keeps `*`; unrepeated hop is kept without `*`.
-        assert!(
-            contains_bytes(line.as_bytes(), b",WIDE1-1*,WIDE2-1,qAR,"),
-            "full heard path should be preserved: {line:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn igate_format_emits_single_qconstruct() -> TestResult {
-        // A heard RF frame can never carry a q-construct: q-constructs
-        // only exist on APRS-IS (q.aspx), and `RouteEntry` callsigns are
-        // validated uppercase ASCII alphanumerics, so `qAR`/`qAS`/… can
-        // never appear as a heard hop. The only q-construct in the
-        // output is therefore the IGate-authoritative one, exactly once.
-        let src = addr("W1AW", 0);
-        let dst = addr("APK005", 0);
-        let path = vec![used_digi("WIDE1", 1)];
-        let igate = addr("N0CALL", 7);
-        let messaging = IgateMessaging::Bidirectional;
-
-        let line = igate_format_for_is(&src, &dst, &path, b"test", &igate, messaging)?;
-        assert_eq!(
-            line.as_bytes()
-                .windows(b",qAR,".len())
-                .filter(|window| *window == b",qAR,")
-                .count(),
-            1,
-            "exactly one qAR: {line:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn igate_format_refuses_nogate_path() {
-        let src = addr("W1AW", 0);
-        let dst = addr("APK005", 0);
-        let path = vec![used_digi("WIDE1", 1), used_digi("NOGATE", 0)];
-        let igate = addr("N0CALL", 7);
-        let messaging = IgateMessaging::Bidirectional;
-
-        let result = igate_format_for_is(&src, &dst, &path, b"test", &igate, messaging);
-        assert_eq!(
-            result,
-            Err(IGateFormatError::GatingRefused(
-                IGateError::PathBlocksGating
-            ))
-        );
-    }
-
-    #[test]
-    fn igate_format_refuses_rfonly_path() {
-        let src = addr("W1AW", 0);
-        let dst = addr("APK005", 0);
-        let path = vec![used_digi("RFONLY", 0)];
-        let igate = addr("N0CALL", 7);
-        let messaging = IgateMessaging::Bidirectional;
-
-        assert_eq!(
-            igate_format_for_is(&src, &dst, &path, b"test", &igate, messaging),
-            Err(IGateFormatError::GatingRefused(IGateError::PathIsRfOnly))
-        );
-    }
-
-    #[test]
-    fn igate_format_refuses_path_with_tcpip() {
-        let src = addr("W1AW", 0);
-        let dst = addr("APK005", 0);
-        let path = vec![used_digi("TCPIP", 0)];
-        let igate = addr("N0CALL", 7);
-        let messaging = IgateMessaging::Bidirectional;
-
-        assert_eq!(
-            igate_format_for_is(&src, &dst, &path, b"test", &igate, messaging),
-            Err(IGateFormatError::GatingRefused(
-                IGateError::PathAlreadyGated
-            ))
-        );
-    }
-
-    #[test]
-    fn igate_format_refuses_source_tcpip() {
-        let src = addr("TCPIP", 0);
-        let dst = addr("APK005", 0);
-        let path = vec![];
-        let igate = addr("N0CALL", 7);
-        let messaging = IgateMessaging::Bidirectional;
-
-        assert_eq!(
-            igate_format_for_is(&src, &dst, &path, b"test", &igate, messaging),
-            Err(IGateFormatError::GatingRefused(
-                IGateError::SourceIsInternet
-            ))
-        );
-    }
-
-    #[test]
-    fn igate_format_refuses_third_party() {
-        let src = addr("W1AW", 0);
-        let dst = addr("APK005", 0);
-        let path = vec![];
-        let igate = addr("N0CALL", 7);
-        let messaging = IgateMessaging::Bidirectional;
-
-        // Info field starts with `}` (third-party header).
-        assert_eq!(
-            igate_format_for_is(&src, &dst, &path, b"}wrapped", &igate, messaging),
-            Err(IGateFormatError::GatingRefused(
-                IGateError::ThirdPartyPacket
-            ))
-        );
-    }
-
-    #[test]
-    fn igate_format_refuses_loop_with_own_call() {
-        let src = addr("W1AW", 0);
-        let dst = addr("APK005", 0);
-        let igate = addr("N0CALL", 7);
-        // Same callsign+SSID in the path → loop.
-        let path = vec![used_digi("N0CALL", 7)];
-        let messaging = IgateMessaging::Bidirectional;
-
-        assert_eq!(
-            igate_format_for_is(&src, &dst, &path, b"test", &igate, messaging),
-            Err(IGateFormatError::GatingRefused(IGateError::LoopDetected))
-        );
-    }
-
-    #[test]
-    fn igate_format_handles_empty_path() -> TestResult {
-        // Direct hop, no digipeaters in the RF path.
-        let src = addr("W1AW", 0);
-        let dst = addr("APK005", 0);
-        let path = vec![];
-        let igate = addr("N0CALL", 7);
-        let messaging = IgateMessaging::Bidirectional;
-
-        let line = igate_format_for_is(
-            &src,
-            &dst,
-            &path,
-            b"!4903.50N/07201.75W-",
-            &igate,
-            messaging,
-        )?;
-        assert_eq!(
-            line.as_bytes(),
-            b"W1AW>APK005,qAR,N0CALL-7:!4903.50N/07201.75W-\r\n"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn igate_format_preserves_non_utf8_info_exactly() -> TestResult {
-        // Mic-E and binary weather data carry bytes at or above 0x80.
-        let src = addr("W1AW", 0);
-        let dst = addr("APK005", 0);
-        let path = vec![];
-        let igate = addr("N0CALL", 7);
-        let messaging = IgateMessaging::Bidirectional;
-
-        let info: &[u8] = &[b'`', 0xC1, 0x82, b'X'];
-        let line = igate_format_for_is(&src, &dst, &path, info, &igate, messaging)?;
-        let mut expected = b"W1AW>APK005,qAR,N0CALL-7:".to_vec();
-        expected.extend_from_slice(info);
-        expected.extend_from_slice(b"\r\n");
-        assert_eq!(line.as_bytes(), expected);
-        Ok(())
-    }
-
-    #[test]
-    fn igate_format_rejects_information_field_framing_bytes() {
-        let src = addr("W1AW", 0);
-        let dst = addr("APK005", 0);
-        let igate = addr("N0CALL", 7);
-        let messaging = IgateMessaging::Bidirectional;
-
-        let result =
-            igate_format_for_is(&src, &dst, &[], b"good\r\nEVIL>X:forged", &igate, messaging);
-        assert!(matches!(
-            result,
-            Err(IGateFormatError::InvalidUplinkLine(
-                AprsIsUplinkLineError::EmbeddedNewline { .. }
-            ))
-        ));
-    }
-
-    #[test]
-    fn igate_format_normalizes_only_terminal_tnc_framing() -> TestResult {
-        let src = addr("W1AW", 0);
-        let dst = addr("APK005", 0);
-        let igate = addr("N0CALL", 7);
-        let messaging = IgateMessaging::Bidirectional;
-
-        for terminated in [b">status\r".as_slice(), b">status\n", b">status\r\n"] {
-            let line = igate_format_for_is(&src, &dst, &[], terminated, &igate, messaging)?;
-            assert_eq!(line.as_bytes(), b"W1AW>APK005,qAR,N0CALL-7:>status\r\n");
-        }
-
-        let injected = igate_format_for_is(
-            &src,
-            &dst,
-            &[],
-            b">status\r\nEVIL>APRS:forged\r",
-            &igate,
-            messaging,
-        );
-        assert!(matches!(
-            injected,
-            Err(IGateFormatError::InvalidUplinkLine(
-                AprsIsUplinkLineError::EmbeddedNewline { .. }
-            ))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn igate_format_enforces_framed_line_limit() -> TestResult {
-        let src = addr("W1AW", 0);
-        let dst = addr("APK005", 0);
-        let igate = addr("N0CALL", 7);
-        let messaging = IgateMessaging::Bidirectional;
-        let prefix = b"W1AW>APK005,qAR,N0CALL-7:";
-
-        let maximum_info = vec![b'A'; crate::MAX_IS_LINE_BYTES - prefix.len() - 2];
-        let maximum = igate_format_for_is(&src, &dst, &[], &maximum_info, &igate, messaging)?;
-        assert_eq!(maximum.as_bytes().len(), crate::MAX_IS_LINE_BYTES);
-
-        let oversized_info = vec![b'A'; maximum_info.len() + 1];
-        assert!(matches!(
-            igate_format_for_is(&src, &dst, &[], &oversized_info, &igate, messaging),
-            Err(IGateFormatError::InvalidUplinkLine(
-                AprsIsUplinkLineError::TooLong { .. }
-            ))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn igate_error_display_messages_are_actionable() -> TestResult {
-        let mut s = String::new();
-        for err in [
-            IGateError::SourceIsInternet,
-            IGateError::PathBlocksGating,
-            IGateError::PathIsRfOnly,
-            IGateError::PathAlreadyGated,
-            IGateError::LoopDetected,
-            IGateError::ThirdPartyPacket,
-        ] {
-            s.clear();
-            write!(s, "{err}")?;
-            assert!(
-                !s.is_empty(),
-                "Display should produce a non-empty message for {err:?}"
+            assert_eq!(
+                gate(packet, IGateMessaging::Bidirectional)?.as_deref(),
+                Ok(bidirectional),
+                "{} with messages in both directions",
+                packet.escape_ascii()
+            );
+            assert_eq!(
+                gate(packet, IGateMessaging::ReceiveOnly)?.as_deref(),
+                Ok(receive_only),
+                "{} without a way back to the radio",
+                packet.escape_ascii()
             );
         }
         Ok(())
     }
 
     #[test]
-    fn igate_rewritten_path_returns_components() -> TestResult {
-        // Append-only: the heard path is preserved verbatim (with `*`
-        // on the heard hop and the unrepeated hop kept), then the
-        // q-construct and IGate callsign follow.
-        let src = addr("W1AW", 0);
-        let path = vec![used_digi("WIDE1", 1), unused_digi("WIDE2", 1)];
-        let igate = addr("N0CALL", 7);
-        let messaging = IgateMessaging::Bidirectional;
-
-        let parts = igate_rewritten_path(&src, &path, b"test", &igate, messaging)?;
-        assert_eq!(parts, vec!["WIDE1-1*", "WIDE2-1", "qAR", "N0CALL-7"]);
+    fn a_packet_is_refused_by_every_rule_also_inside_another_one() -> TestResult {
+        for (packet, reason) in [
+            ("TCPIP>APK005:test", IGateError::SourceIsInternet),
+            ("TCPXX-1>APK005:test", IGateError::SourceIsInternet),
+            (
+                "W1AW>APK005,WIDE1-1*,NOGATE:test",
+                IGateError::PathBlocksGating,
+            ),
+            ("W1AW>APK005,RFONLY*:test", IGateError::PathIsRfOnly),
+            ("W1AW>APK005,TCPIP*:test", IGateError::PathAlreadyGated),
+            ("W1AW>APK005,TCPXX*:test", IGateError::PathAlreadyGated),
+            ("W1AW>APK005,N0CALL-7*:test", IGateError::LoopDetected),
+            ("W1AW>APK005:?APRS?", IGateError::GenericQuery),
+        ] {
+            let inside = format!("N0CALL-3>APK005,WIDE1-1*:}}{packet}");
+            for heard in [packet, &inside] {
+                assert_eq!(
+                    gate(heard.as_bytes(), IGateMessaging::Bidirectional)?,
+                    Err(reason.clone().into()),
+                    "{heard}"
+                );
+            }
+        }
+        let other_ssid = gate(b"W1AW>APK005,N0CALL-8*:test", IGateMessaging::Bidirectional)?;
+        assert!(
+            other_ssid.is_ok(),
+            "another station of the same operator is no loop: {other_ssid:?}"
+        );
         Ok(())
     }
 
     #[test]
-    fn igate_rewritten_path_receive_only_uses_qao() -> TestResult {
-        let src = addr("W1AW", 0);
-        let path = vec![used_digi("WIDE1", 1)];
-        let igate = addr("N0CALL", 7);
-        let messaging = IgateMessaging::ReceiveOnly;
+    fn of_a_third_party_packet_only_the_one_inside_is_passed_on() -> TestResult {
+        for (inside, line) in [
+            (
+                b"W1AW>APK005,HF,N0CALL-3*:>text".as_slice(),
+                b"W1AW>APK005,HF,N0CALL-3*,qAR,N0CALL-7:>text\r\n".as_slice(),
+            ),
+            // The names need not be AX.25 addresses.
+            (
+                b"W1AW-TS>apk005,Gate2:>text",
+                b"W1AW-TS>apk005,Gate2,qAR,N0CALL-7:>text\r\n",
+            ),
+            // Separators and bytes that are not UTF-8 in the information.
+            (
+                b"W1AW>APK005:`\xC1\x82X>a:b,c}?",
+                b"W1AW>APK005,qAR,N0CALL-7:`\xC1\x82X>a:b,c}?\r\n",
+            ),
+            (
+                b"W1AW>APK005:>text\r\n",
+                b"W1AW>APK005,qAR,N0CALL-7:>text\r\n",
+            ),
+        ] {
+            let heard = [b"N0CALL-3>APK005,WIDE1-1*:}".as_slice(), inside].concat();
+            assert_eq!(
+                gate(&heard, IGateMessaging::Bidirectional)?.as_deref(),
+                Ok(line),
+                "{}",
+                heard.escape_ascii()
+            );
+        }
+        Ok(())
+    }
 
-        let parts = igate_rewritten_path(&src, &path, b"test", &igate, messaging)?;
-        assert_eq!(parts, vec!["WIDE1-1*", "qAO", "N0CALL-7"]);
+    #[test]
+    fn a_third_party_packet_is_refused_for_the_names_of_either_packet() -> TestResult {
+        for (heard, reason) in [
+            (
+                "N0CALL-3>APK005,NOGATE:}W1AW>APK005:test",
+                IGateError::PathBlocksGating,
+            ),
+            (
+                "N0CALL-3>APK005,RFONLY:}W1AW>APK005:test",
+                IGateError::PathIsRfOnly,
+            ),
+            (
+                "N0CALL-3>APK005,TCPIP*:}W1AW>APK005:test",
+                IGateError::PathAlreadyGated,
+            ),
+            (
+                "N0CALL-3>APK005,N0CALL-7*:}W1AW>APK005:test",
+                IGateError::LoopDetected,
+            ),
+            // Names that are no AX.25 addresses.
+            (
+                "N0CALL-3>APK005:}W1AW>APK005,nogate-x*:test",
+                IGateError::PathBlocksGating,
+            ),
+            (
+                "N0CALL-3>APK005:}W1AW>APK005,rfonly:test",
+                IGateError::PathIsRfOnly,
+            ),
+            (
+                "N0CALL-3>APK005:}W1AW>APK005,qAR,N0CALL-8:test",
+                IGateError::PathAlreadyGated,
+            ),
+            (
+                "N0CALL-3>APK005:}W1AW>APK005,n0call-7*:test",
+                IGateError::LoopDetected,
+            ),
+        ] {
+            assert_eq!(
+                gate(heard.as_bytes(), IGateMessaging::Bidirectional)?,
+                Err(reason.into()),
+                "{heard}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_third_party_packet_inside_another_one_is_refused() -> TestResult {
+        let heard = b"N0CALL-3>APK005:}N0CALL-4>APK005:}W1AW>APK005:test";
+        assert_eq!(
+            gate(heard, IGateMessaging::Bidirectional)?,
+            Err(IGateError::NestedThirdPartyPacket.into()),
+            "{}",
+            heard.escape_ascii()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_third_party_packet_with_no_packet_inside_is_refused() -> TestResult {
+        for inside in [
+            "",
+            "text",
+            "W1AW>APK005",
+            "W1AW:test",
+            "W1>APK005:test",
+            "W1AW 1>APK005:test",
+            "#W1AW>APK005:test",
+            "W1AW>APK005,WIDE1-1,:test",
+            "W1AW>APK005:two\rlines",
+        ] {
+            let heard = format!("N0CALL-3>APK005:}}{inside}");
+            let line = gate(heard.as_bytes(), IGateMessaging::Bidirectional)?;
+            assert!(
+                matches!(
+                    line,
+                    Err(IGateFormatError::GatingRefused(
+                        IGateError::InvalidThirdPartyPacket(_)
+                    ))
+                ),
+                "{heard:?}: {line:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_aprs_frames_are_gated() -> TestResult {
+        let igate = "N0CALL-7".parse()?;
+        let header = Ax25Packet::from_text(b"W1AW>APK005:")?.header;
+        for (control, protocol, gated) in [
+            (0x03, Some(Ax25Pid::NoLayer3), true),
+            (0x13, Some(Ax25Pid::NoLayer3), true),
+            (0x03, Some(Ax25Pid::Ip), false),
+            (0x00, Some(Ax25Pid::NoLayer3), false),
+            (0x3F, None, false),
+        ] {
+            let packet = Ax25Packet::new(
+                header.clone(),
+                Ax25Control::from(control),
+                protocol,
+                Vec::new(),
+            )?;
+            let result =
+                AprsIsUplinkLine::gated_from_rf(&packet, &igate, IGateMessaging::Bidirectional);
+            if gated {
+                assert!(result.is_ok(), "{packet}: {result:?}");
+            } else {
+                assert_eq!(result, Err(IGateError::NotAprs.into()), "{packet}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_line_end_of_the_tnc_is_left_out() -> TestResult {
+        for terminated in [
+            b"W1AW>APK005:>status\r".as_slice(),
+            b"W1AW>APK005:>status\n",
+            b"W1AW>APK005:>status\r\n",
+        ] {
+            assert_eq!(
+                gate(terminated, IGateMessaging::Bidirectional)?.as_deref(),
+                Ok(b"W1AW>APK005,qAR,N0CALL-7:>status\r\n".as_slice()),
+                "{}",
+                terminated.escape_ascii()
+            );
+        }
+        let injected = gate(
+            b"W1AW>APK005:>status\r\nEVIL>APRS:forged\r",
+            IGateMessaging::Bidirectional,
+        )?;
+        assert!(
+            matches!(
+                injected,
+                Err(IGateFormatError::InvalidUplinkLine(
+                    AprsIsUplinkLineError::EmbeddedNewline { .. }
+                ))
+            ),
+            "{injected:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_gated_line_keeps_the_limit_of_aprs_is() -> TestResult {
+        let added = b",qAR,N0CALL-7".len() + b"\r\n".len();
+        let mut packet = b"W1AW>APK005:".to_vec();
+        packet.resize(crate::MAX_IS_LINE_BYTES - added, b'A');
+        let maximum = gate(&packet, IGateMessaging::Bidirectional)??;
+        assert_eq!(maximum.len(), crate::MAX_IS_LINE_BYTES, "the longest line");
+
+        packet.push(b'A');
+        let oversized = gate(&packet, IGateMessaging::Bidirectional)?;
+        assert!(
+            matches!(
+                oversized,
+                Err(IGateFormatError::InvalidUplinkLine(
+                    AprsIsUplinkLineError::TooLong { .. }
+                ))
+            ),
+            "{oversized:?}"
+        );
         Ok(())
     }
 }

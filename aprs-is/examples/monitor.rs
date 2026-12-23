@@ -1,34 +1,26 @@
-//! Read-only APRS-IS witness monitor.
-//!
-//! Connects with a receive-only login and a filter that captures
-//! everything relevant to one station: packets from the callsign
-//! (`b/`), packets digipeated by it (`d/`), and messages addressed to
-//! it (`g/`). Prints each server line with a UTC `HH:MM:SS` label so
-//! output can be correlated with radio-side logs.
-//!
-//! Usage:
+//! Prints what APRS-IS has about a station: its packets, those that it has
+//! repeated as a digipeater, and the messages to it. It only receives.
 //!
 //! ```text
 //! cargo run -p aprs-is --example monitor -- W1AW
-//! cargo run -p aprs-is --example monitor -- W1AW r/35.30/-82.46/50
+//! cargo run -p aprs-is --example monitor -- W1AW r/35.25/-97.75/50
 //! ```
 //!
-//! The first argument is the base callsign without SSID; further
-//! arguments are appended verbatim to the server filter.
+//! The first argument is the callsign without SSID, and the others are more
+//! clauses of the filter. The times are UTC.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aprs_is::{AprsIsClient, AprsIsConfig, AprsIsEvent};
 
-// Examples are separate compilation units that see every crate
-// dependency; anchor the unused ones for unused_crate_dependencies.
-use aprs as _;
+// Dependencies of the crate that this program does not use.
 use ax25_codec as _;
-use proptest as _;
+use checked_newtype as _;
+use nmea_codec as _;
 use thiserror as _;
 use tracing as _;
 
-/// Seconds-precision UTC clock label, `HH:MM:SS`.
+/// Return the time of the day in UTC, `HH:MM:SS`.
 fn utc_label() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -53,8 +45,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         filter.push_str(&term);
     }
 
-    // Distinct SSID so a same-callsign igate can hold its own APRS-IS
-    // session at the same time.
+    // Another program with this callsign can stay logged in, as each one needs
+    // an SSID of its own.
     let config = AprsIsConfig::receive_only(&format!("{call}-14"))?.with_raw_filter(&filter)?;
 
     println!(
@@ -70,19 +62,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     loop {
+        if let Err(e) = client.maybe_send_keepalive().await {
+            println!("[{}] keepalive failed: {e}", utc_label());
+            break;
+        }
         match tokio::time::timeout(Duration::from_secs(20), client.next_event()).await {
-            Err(_) => {
-                // Idle window elapsed with no server traffic.
-                if let Err(e) = client.maybe_send_keepalive().await {
-                    println!("[{}] keepalive failed: {e}", utc_label());
-                    break;
-                }
-            }
+            Err(_nothing_came) => {}
             Ok(Ok(AprsIsEvent::Packet(pkt))) => {
                 println!("[{}] {}", utc_label(), pkt.line());
             }
             Ok(Ok(AprsIsEvent::Comment(line))) => {
-                println!("[{}] # {line}", utc_label());
+                println!("[{}] {line}", utc_label());
             }
             Ok(Ok(AprsIsEvent::LoggedIn { server })) => match server {
                 Some(s) => println!("[{}] logged in to {s}", utc_label()),

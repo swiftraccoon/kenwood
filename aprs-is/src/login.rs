@@ -1,21 +1,15 @@
-//! APRS-IS login string + passcode computation.
-//!
-//! # Passcode
-//!
-//! The APRS-IS passcode is computed from the callsign (without SSID)
-//! using a well-known hash algorithm. Use [`aprs_is_passcode`] to
-//! compute it.
+//! The login to a server, and its passcode.
 
 use crate::error::AprsIsError;
 use crate::{LoginField, LoginFieldError};
 use std::num::NonZeroU16;
 
-/// A passcode in the APRS-IS 15-bit wire domain, including zero.
+/// The number of a [`Passcode`], 0 to 32767.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct VerifiedPasscode(u16);
+pub struct PasscodeNumber(u16);
 
-impl VerifiedPasscode {
-    /// Returns `None` when `value` exceeds 32767.
+impl PasscodeNumber {
+    /// Make a number, or return `None` above 32767.
     #[must_use]
     pub const fn new(value: u16) -> Option<Self> {
         if value <= 0x7fff {
@@ -25,20 +19,20 @@ impl VerifiedPasscode {
         }
     }
 
-    /// Returns the validated wire value.
+    /// Return the number.
     #[must_use]
     pub const fn value(self) -> u16 {
         self.0
     }
 }
 
-impl std::fmt::Display for VerifiedPasscode {
+impl std::fmt::Display for PasscodeNumber {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(formatter)
     }
 }
 
-impl TryFrom<u16> for VerifiedPasscode {
+impl TryFrom<u16> for PasscodeNumber {
     type Error = std::num::TryFromIntError;
 
     fn try_from(value: u16) -> Result<Self, Self::Error> {
@@ -46,45 +40,37 @@ impl TryFrom<u16> for VerifiedPasscode {
     }
 }
 
-impl From<VerifiedPasscode> for u16 {
-    fn from(value: VerifiedPasscode) -> Self {
+impl From<PasscodeNumber> for u16 {
+    fn from(value: PasscodeNumber) -> Self {
         value.value()
     }
 }
 
-/// APRS-IS authentication passcode.
-///
-/// Per the APRS-IS authentication spec, a valid passcode is a 15-bit
-/// nonnegative integer computed from the callsign via the public
-/// [`aprs_is_passcode`] hash. Clients that don't hold a verified passcode
-/// (e.g. read-only monitors) may authenticate as "receive-only" which
-/// maps to the wire value `-1`.
-///
+/// What a client sends with its callsign to be allowed to send packets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Passcode {
-    /// A 15-bit credential awaiting the server's verification.
-    Verified(VerifiedPasscode),
-    /// Receive-only connection; the server delivers its feed and rejects
-    /// packets submitted by this client.
+    /// The number that goes with the callsign. The server checks it.
+    Number(PasscodeNumber),
+    /// No number. The client only receives, and the server takes no packets
+    /// from it.
     ReceiveOnly,
 }
 
 impl Passcode {
-    /// Compute the passcode for a callsign using the public APRS-IS
-    /// hash algorithm.
+    /// Compute the passcode of a callsign, as [`aprs_is_passcode`] does.
     #[must_use]
     pub fn for_callsign(callsign: &str) -> Self {
         let value = aprs_is_passcode(callsign);
         let value = u16::try_from(value).unwrap_or_else(|_| unreachable!("hash is 15-bit"));
-        Self::Verified(VerifiedPasscode(value))
+        Self::Number(PasscodeNumber(value))
     }
 
-    /// Convert to the wire representation used in the APRS-IS login
-    /// string. `Verified(n)` → `n`, `ReceiveOnly` → `-1`.
+    /// Return the number in the login line, which is -1 for
+    /// [`Self::ReceiveOnly`].
     #[must_use]
     pub const fn as_wire(self) -> i32 {
         match self {
-            Self::Verified(n) => n.value() as i32,
+            Self::Number(n) => n.value() as i32,
             Self::ReceiveOnly => -1,
         }
     }
@@ -96,38 +82,43 @@ impl std::fmt::Display for Passcode {
     }
 }
 
-/// APRS-IS (Internet Service) client configuration.
+/// Where a client logs in, with which name, and what it wants to receive.
 ///
-/// Connects to an APRS-IS server via TCP, authenticates with callsign
-/// and passcode, and allows sending/receiving APRS packets over the
-/// internet backbone.
+/// Without other settings the server is `rotate.aprs2.net`, port 14580, there
+/// is no filter, and the program is this crate.
+///
+/// ```
+/// use aprs_is::AprsIsConfig;
+///
+/// let config = AprsIsConfig::receive_only("N0CALL")?
+///     .with_software("my-program", "1.0")?
+///     .with_raw_filter("r/35.25/-97.75/100")?;
+/// assert_eq!(config.server(), "rotate.aprs2.net");
+/// # Ok::<(), aprs_is::AprsIsError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AprsIsConfig {
-    /// Callsign with optional SSID (e.g., "N0CALL-10").
     pub(crate) callsign: String,
-    /// APRS-IS passcode (computed from callsign, or `ReceiveOnly`).
     pub(crate) passcode: Passcode,
-    /// Server hostname (e.g., "rotate.aprs2.net").
     pub(crate) server: String,
-    /// Server port (default 14580).
     pub(crate) port: u16,
-    /// APRS-IS filter string (e.g., "r/35.25/-97.75/100" for 100km radius).
     pub(crate) filter: String,
-    /// Software name for login.
     pub(crate) software_name: String,
-    /// Software version for login.
     pub(crate) software_version: String,
 }
 
 impl AprsIsConfig {
-    /// Creates a checked APRS-IS login with the callsign-derived passcode.
+    /// Log in to send and receive, with the passcode of `callsign`.
     ///
-    /// Computes the passcode automatically from the callsign. Defaults to
-    /// `rotate.aprs2.net:14580` with no filter.
+    /// The name is a callsign of three or more letters and digits, alone or with
+    /// a hyphen and an SSID of one or two letters or digits. It has at most nine
+    /// characters. Use another SSID for each program that is logged in at the
+    /// same time.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsIsError::InvalidLoginField`] for an invalid login identity.
+    /// Returns [`AprsIsError::InvalidLoginField`] for any other name, and for
+    /// eight hexadecimal digits, as servers have such names.
     pub fn new(callsign: &str) -> Result<Self, AprsIsError> {
         validate_login_callsign(callsign)?;
         Ok(Self {
@@ -141,21 +132,20 @@ impl AprsIsConfig {
         })
     }
 
-    /// Create a receive-only APRS-IS configuration for the given
-    /// callsign. The server rejects packets submitted by this login.
+    /// Log in only to receive. The name is as in [`Self::new`].
     ///
     /// # Errors
     ///
-    /// Returns [`AprsIsError::InvalidLoginField`] for an invalid login identity.
+    /// As [`Self::new`].
     pub fn receive_only(callsign: &str) -> Result<Self, AprsIsError> {
         Self::new(callsign)?.with_passcode(Passcode::ReceiveOnly)
     }
 
-    /// Selects a DNS hostname or IP address and a nonzero TCP port.
+    /// Set the server, a host name or an IP address, and its port.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsIsError::InvalidLoginField`] for an invalid hostname.
+    /// Returns [`AprsIsError::InvalidLoginField`] for a text that is neither.
     pub fn with_endpoint(
         mut self,
         server: impl Into<String>,
@@ -185,22 +175,24 @@ impl AprsIsConfig {
         Ok(self)
     }
 
-    /// Selects authentication while preserving the complete login-line bound.
+    /// Set the passcode.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsIsError::InvalidUplinkLine`] if the login exceeds 512 bytes.
+    /// Returns [`AprsIsError::InvalidUplinkLine`] if the login line has more
+    /// than 512 bytes with it.
     pub fn with_passcode(mut self, passcode: Passcode) -> Result<Self, AprsIsError> {
         self.passcode = passcode;
         self.checked()
     }
 
-    /// Selects nonempty ASCII software-name and version words.
+    /// Set the name and the version of the program, one ASCII word each.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsIsError::InvalidLoginField`] for invalid words, or
-    /// [`AprsIsError::InvalidUplinkLine`] if the login exceeds 512 bytes.
+    /// Returns [`AprsIsError::InvalidLoginField`] for a text that is not one
+    /// word, and [`AprsIsError::InvalidUplinkLine`] if the login line has more
+    /// than 512 bytes with them.
     pub fn with_software(
         mut self,
         name: impl Into<String>,
@@ -211,23 +203,29 @@ impl AprsIsConfig {
         self.checked()
     }
 
-    /// Selects a raw server filter extension without interpreting its grammar.
+    /// Set the [filter](https://www.aprs-is.net/javAPRSFilter.aspx) as text, one
+    /// or more clauses with spaces between them. Whether the server understands
+    /// them is not checked.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsIsError::InvalidLoginField`] for non-ASCII or control bytes,
-    /// or [`AprsIsError::InvalidUplinkLine`] if the login exceeds 512 bytes.
+    /// Returns [`AprsIsError::InvalidLoginField`] for control characters and
+    /// text that is not ASCII, and [`AprsIsError::InvalidUplinkLine`] if the
+    /// login line has more than 512 bytes with it.
     pub fn with_raw_filter(mut self, filter: impl Into<String>) -> Result<Self, AprsIsError> {
         self.filter = filter.into();
         self.checked()
     }
 
-    /// Selects streamed clauses with checked order and spatial limits.
+    /// Set the filter as clauses, which [`AprsIsFilter::join`] puts together.
     ///
     /// # Errors
     ///
-    /// Returns [`AprsIsError::InvalidFilter`] for an invalid combination, or
-    /// [`AprsIsError::InvalidUplinkLine`] when the complete login exceeds 512 bytes.
+    /// Returns [`AprsIsError::InvalidFilter`] for clauses that do not go
+    /// together, and [`AprsIsError::InvalidUplinkLine`] if the login line has
+    /// more than 512 bytes with them.
+    ///
+    /// [`AprsIsFilter::join`]: crate::AprsIsFilter::join
     pub fn with_filter<'filters, I>(self, filters: I) -> Result<Self, AprsIsError>
     where
         I: IntoIterator<Item = &'filters crate::AprsIsFilter>,
@@ -241,25 +239,25 @@ impl AprsIsConfig {
         Ok(self)
     }
 
-    /// Returns the case-preserved checked login identity.
+    /// Return the name of the login.
     #[must_use]
     pub fn callsign(&self) -> &str {
         &self.callsign
     }
 
-    /// Returns the selected authentication mode.
+    /// Return the passcode.
     #[must_use]
     pub const fn passcode(&self) -> Passcode {
         self.passcode
     }
 
-    /// Returns the server hostname or IP address without a port.
+    /// Return the server without its port.
     #[must_use]
     pub fn server(&self) -> &str {
         &self.server
     }
 
-    /// Returns the nonzero TCP port.
+    /// Return the port of the server.
     #[must_use]
     pub const fn port(&self) -> NonZeroU16 {
         match NonZeroU16::new(self.port) {
@@ -268,36 +266,34 @@ impl AprsIsConfig {
         }
     }
 
-    /// Returns the unprefixed filter expression, or an empty string.
+    /// Return the filter as text, empty if there is none.
     #[must_use]
     pub fn filter(&self) -> &str {
         &self.filter
     }
 
-    /// Returns the software name and version as validated login words.
+    /// Return the name and the version of the program.
     #[must_use]
     pub fn software(&self) -> (&str, &str) {
         (&self.software_name, &self.software_version)
     }
 }
 
-/// Compute the APRS-IS passcode from a callsign.
+/// Compute the passcode of a callsign, 0 to 32767. The SSID and the case of the
+/// letters do not matter.
 ///
-/// The algorithm is a simple hash of the callsign characters (without SSID).
-/// This is NOT cryptographic -- it is a well-known public algorithm used
-/// by all APRS software.
+/// The passcode is no secret: every APRS program can compute it, and it does
+/// not show that somebody holds the callsign.
 ///
-/// # Algorithm
+/// The computation begins with 0x73E2. Exclusive or adds the characters in
+/// pairs, the first one of each in the high byte, and the highest bit is
+/// cleared.
 ///
-/// 1. Strip SSID (everything from `-` onward).
-/// 2. Uppercase the base callsign.
-/// 3. Starting with hash = 0x73E2, XOR each pair of bytes: first byte
-///    shifted left 8 bits, second byte as-is. If the callsign has an odd
-///    number of characters, the last byte is XOR'd shifted left 8 bits.
-/// 4. Mask with 0x7FFF to produce a nonnegative 15-bit value.
+/// ```
+/// assert_eq!(aprs_is::aprs_is_passcode("N0CALL-7"), 13023);
+/// ```
 #[must_use]
 pub fn aprs_is_passcode(callsign: &str) -> i32 {
-    // Strip SSID.
     let base = callsign
         .split('-')
         .next()
@@ -322,7 +318,7 @@ pub fn aprs_is_passcode(callsign: &str) -> i32 {
     i32::from(hash & 0x7FFF)
 }
 
-/// Validate an APRS-IS login identity against the published wire grammar.
+/// Check the name of a login.
 fn validate_login_callsign(value: &str) -> Result<(), AprsIsError> {
     let invalid = |reason| AprsIsError::InvalidLoginField {
         field: LoginField::Callsign,
@@ -365,12 +361,7 @@ fn validate_login_callsign(value: &str) -> Result<(), AprsIsError> {
     Ok(())
 }
 
-/// Validate a non-callsign login field that must be one non-empty word.
-///
-/// Per <https://www.aprs-is.net/Connecting.aspx>, the software name and
-/// version must each be one word ("Do not use spaces"). The login line is
-/// space-delimited, so any embedded whitespace or control character would
-/// shift the keyword parsing or inject another handshake line.
+/// Check that a value is one word, since spaces divide the login line.
 fn validate_login_word(field: LoginField, value: &str) -> Result<(), AprsIsError> {
     if value.is_empty() {
         return Err(AprsIsError::InvalidLoginField {
@@ -393,11 +384,7 @@ fn validate_login_word(field: LoginField, value: &str) -> Result<(), AprsIsError
     Ok(())
 }
 
-/// Validate the filter clause, which legitimately contains spaces
-/// between sub-clauses but must not carry a `CR`/`LF`.
-///
-/// Per <https://www.aprs-is.net/Connecting.aspx>, the server command permits
-/// spaces. This implementation accepts ASCII and rejects every control byte.
+/// Check a filter, which can have spaces and no line end.
 fn validate_filter(value: &str) -> Result<(), AprsIsError> {
     if !value.is_ascii() {
         return Err(AprsIsError::InvalidLoginField {
@@ -414,26 +401,25 @@ fn validate_filter(value: &str) -> Result<(), AprsIsError> {
     Ok(())
 }
 
-/// Build the APRS-IS login string.
+/// Make the [login line](https://www.aprs-is.net/Connecting.aspx) with its line
+/// end, for a program with a connection of its own.
+/// [`AprsIsClient::connect`](crate::AprsIsClient::connect) sends it by itself.
 ///
-/// Format: `user CALL pass PASSCODE vers SOFTNAME SOFTVER filter FILTER\r\n`
+/// ```
+/// use aprs_is::{AprsIsConfig, build_login_string};
 ///
-/// If the filter is empty, the `filter` clause is omitted.
-///
-/// The callsign is validated against APRS-IS's ASCII-alphanumeric,
-/// optional-SSID, and nine-byte identity grammar. Software name/version are
-/// validated as single whitespace-free words, and the filter is checked for
-/// embedded `CRLF` before the line is assembled. This is the choke point for
-/// the handshake: an unvalidated value could otherwise corrupt the
-/// space-delimited login line or inject a second handshake line onto the
-/// stream. See <https://www.aprs-is.net/Connecting.aspx> ("Login Format
-/// Rules"; software name/version "Do not use spaces").
+/// let config = AprsIsConfig::receive_only("N0CALL")?
+///     .with_software("my-program", "1.0")?
+///     .with_raw_filter("t/m")?;
+/// let line = build_login_string(&config)?;
+/// assert_eq!(line, "user N0CALL pass -1 vers my-program 1.0 filter t/m\r\n");
+/// # Ok::<(), aprs_is::AprsIsError>(())
+/// ```
 ///
 /// # Errors
 ///
-/// Returns [`AprsIsError::InvalidLoginField`] if the callsign violates the
-/// APRS-IS identity grammar, the software name/version is empty or contains
-/// whitespace/control characters, or the filter contains a `\r`/`\n`.
+/// Returns [`AprsIsError::InvalidLoginField`] for a setting that the line
+/// cannot have. The methods of [`AprsIsConfig`] refuse such a setting before.
 pub fn build_login_string(config: &AprsIsConfig) -> Result<String, AprsIsError> {
     validate_login_callsign(&config.callsign)?;
     validate_login_word(LoginField::SoftwareName, &config.software_name)?;
@@ -460,7 +446,7 @@ mod tests {
 
     #[test]
     fn passcode_n0call() {
-        // Well-known test vector: N0CALL -> 13023
+        // The value that other APRS programs compute.
         assert_eq!(aprs_is_passcode("N0CALL"), 13023);
     }
 
@@ -476,7 +462,6 @@ mod tests {
 
     #[test]
     fn passcode_is_positive() {
-        // The result must always be a nonnegative 15-bit value.
         let code = aprs_is_passcode("W1AW");
         assert!(
             (0..=0x7FFF).contains(&code),
@@ -486,7 +471,6 @@ mod tests {
 
     #[test]
     fn passcode_odd_length_callsign() {
-        // 5-character callsign (odd length).
         let code = aprs_is_passcode("K1ABC");
         assert!(
             (0..=0x7FFF).contains(&code),
@@ -496,7 +480,6 @@ mod tests {
 
     #[test]
     fn passcode_w1aw() {
-        // W1AW -> computed via standard APRS-IS algorithm.
         assert_eq!(aprs_is_passcode("W1AW"), 25988);
     }
 
@@ -529,16 +512,13 @@ mod tests {
     #[test]
     fn passcode_receive_only_as_wire() {
         assert_eq!(Passcode::ReceiveOnly.as_wire(), -1);
+        assert_eq!(PasscodeNumber::new(0).map(PasscodeNumber::value), Some(0));
         assert_eq!(
-            VerifiedPasscode::new(0).map(VerifiedPasscode::value),
-            Some(0)
-        );
-        assert_eq!(
-            VerifiedPasscode::new(32767).map(VerifiedPasscode::value),
+            PasscodeNumber::new(32767).map(PasscodeNumber::value),
             Some(32767)
         );
-        assert_eq!(VerifiedPasscode::new(32768), None);
-        assert_eq!(VerifiedPasscode::new(u16::MAX), None);
+        assert_eq!(PasscodeNumber::new(32768), None);
+        assert_eq!(PasscodeNumber::new(u16::MAX), None);
     }
 
     #[test]
@@ -571,9 +551,6 @@ mod tests {
 
     #[test]
     fn login_string_rejects_software_name_with_space() -> Result<(), Box<dyn std::error::Error>> {
-        // Connecting.html: "softwarename=one word name of the client
-        // software. Do not use spaces." A space would shift the
-        // space-delimited keyword parsing.
         let result = AprsIsConfig::new("N0CALL")?.with_software("my app", "1");
         assert!(
             matches!(
@@ -591,8 +568,6 @@ mod tests {
     #[test]
     fn login_string_rejects_software_version_with_space() -> Result<(), Box<dyn std::error::Error>>
     {
-        // Connecting.html: "softwarevers=version number of the client
-        // software. Do not use spaces."
         let result = AprsIsConfig::new("N0CALL")?.with_software("test", "1 0");
         assert!(
             matches!(
@@ -609,8 +584,7 @@ mod tests {
 
     #[test]
     fn login_string_rejects_filter_with_crlf() -> Result<(), Box<dyn std::error::Error>> {
-        // A `\r\n` in the filter would inject a second handshake line
-        // onto the stream after the login line.
+        // The text behind the line end would be a line of its own.
         let result = AprsIsConfig::new("N0CALL")?.with_raw_filter("r/1/2/3\r\ninject");
         assert!(
             matches!(
@@ -627,8 +601,6 @@ mod tests {
 
     #[test]
     fn login_string_rejects_callsign_with_whitespace() {
-        // A space/CRLF in the callsign would corrupt the `user CALL`
-        // keyword pair.
         let result = AprsIsConfig::new("N0 CALL");
         assert!(
             matches!(
@@ -643,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn login_string_enforces_complete_aprs_is_identity_grammar() {
+    fn login_string_rejects_a_callsign_that_aprs_is_does_not_allow() {
         for invalid in [
             "",
             "NO",
@@ -673,7 +645,7 @@ mod tests {
     }
 
     #[test]
-    fn login_string_accepts_case_preserved_two_character_ssid()
+    fn login_string_accepts_an_ssid_of_two_letters_and_keeps_the_case()
     -> Result<(), Box<dyn std::error::Error>> {
         let config = AprsIsConfig::new("ae5pl-TS")?;
         let login = build_login_string(&config)?;
@@ -683,7 +655,6 @@ mod tests {
 
     #[test]
     fn login_string_allows_filter_with_internal_spaces() -> Result<(), Box<dyn std::error::Error>> {
-        // Spaces separate clauses in the raw-expression extension.
         let config = AprsIsConfig::new("N0CALL")?.with_raw_filter("m/200 -p/CW")?;
         let login = build_login_string(&config)?;
         assert!(
@@ -694,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn config_builders_reject_invalid_endpoints_and_complete_login_overflow()
+    fn a_wrong_host_name_and_a_login_that_is_too_long_are_refused()
     -> Result<(), Box<dyn std::error::Error>> {
         for invalid in [
             "",

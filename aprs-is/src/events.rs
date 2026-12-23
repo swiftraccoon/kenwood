@@ -1,17 +1,17 @@
-//! Events emitted by the APRS-IS client.
+//! What comes from a server.
 
 use std::borrow::Cow;
 
-/// The server's correlated acknowledgement for the current connection.
+/// What a server has said about the login of a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LoginState {
-    /// No matching login response has arrived.
+    /// Nothing yet.
     Pending,
-    /// The server accepted the identity for packet uploads.
+    /// The passcode is that of the callsign, and packets can be sent.
     Verified,
-    /// The server accepted a feed-only login using passcode `-1`.
+    /// The login is accepted, and only receives.
     ReceiveOnly,
-    /// The server rejected the supplied nonnegative passcode.
+    /// The passcode is not that of the callsign.
     Rejected,
 }
 
@@ -26,11 +26,8 @@ impl std::fmt::Display for LoginState {
     }
 }
 
-/// An APRS-IS packet line as received from the server.
-///
-/// Retains the original bytes without trailing line terminators. [`Self::line`]
-/// derives a lossy UTF-8 view from those bytes for display; forwarding and
-/// captures use [`Self::raw`] to preserve binary information fields.
+/// The line of a packet from a server, without its line end.
+/// [`AprsIsLine::parse`](crate::AprsIsLine::parse) reads its parts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AprsIsPacket {
     raw: Vec<u8>,
@@ -41,19 +38,20 @@ impl AprsIsPacket {
         Self { raw }
     }
 
-    /// Borrows the exact received packet bytes without line terminators.
+    /// Return the bytes as they came.
     #[must_use]
     pub fn raw(&self) -> &[u8] {
         &self.raw
     }
 
-    /// Borrows valid UTF-8 or replaces malformed sequences with U+FFFD.
+    /// Return the line as text to show, with U+FFFD in the place of bytes that
+    /// are not UTF-8.
     #[must_use]
     pub fn line(&self) -> Cow<'_, str> {
         String::from_utf8_lossy(&self.raw)
     }
 
-    /// Transfers the exact received bytes without copying their allocation.
+    /// Return the bytes as they came, without copying them.
     #[must_use]
     pub fn into_bytes(self) -> Vec<u8> {
         self.raw
@@ -66,20 +64,20 @@ impl AsRef<[u8]> for AprsIsPacket {
     }
 }
 
-/// A correlated server response that rejected passcode authentication.
+/// Why a server has rejected a login.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum LoginRejection {
-    /// The server returned `unverified` for this connection's passcode login.
+    /// The passcode is not that of the callsign.
     #[error("server returned unverified: {response}")]
     Unverified {
-        /// Complete received response text without line terminators.
+        /// The answer of the server.
         response: String,
     },
 }
 
 impl LoginRejection {
-    /// Borrows the complete response for diagnostics.
+    /// Return the answer of the server.
     #[must_use]
     pub fn response(&self) -> &str {
         match self {
@@ -88,42 +86,30 @@ impl LoginRejection {
     }
 }
 
-/// An event from the APRS-IS server.
+/// What [`AprsIsClient::next_event`](crate::AprsIsClient::next_event) returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AprsIsEvent {
-    /// An APRS packet line was received (not a comment).
-    ///
-    /// Carries the raw wire bytes plus a lossy UTF-8 view; see
-    /// [`AprsIsPacket`] for the rationale.
+    /// A packet.
     Packet(AprsIsPacket),
 
-    /// A server comment line was received (starts with `#`).
-    ///
-    /// Comments carry server info, login responses, and keepalives.
-    /// The line is stripped of trailing `\r\n` and decoded via
-    /// [`String::from_utf8_lossy`]; APRS-IS comments are ASCII in
-    /// practice, but the lossy path keeps a stray binary byte from
-    /// killing the connection.
+    /// A line that begins with `#`, or an empty one: what the server says about
+    /// itself, often only to show that it is there.
     Comment(String),
 
-    /// The server acknowledged this connection's login identity.
-    ///
-    /// Emitted once for `verified`, or for `unverified` with receive-only
-    /// authentication. `server` is extracted from the response when present.
+    /// The server has accepted the login. Packets can be sent now, except on a
+    /// login that only receives.
     LoggedIn {
-        /// APRS-IS server hostname from the `logresp` line (e.g. `T2TEST`).
+        /// The name of the server, if it gives one.
         server: Option<String>,
     },
 
-    /// The server rejected the login (`# logresp ... unverified`).
-    ///
-    /// Emitted when the passcode does not validate for the given
-    /// callsign. `reason` carries the full comment text for diagnosis.
+    /// The passcode is not that of the callsign. The connection stays, and no
+    /// packets can be sent.
     LoginRejected {
-        /// Typed rejection retaining the server's complete response.
+        /// What the server says.
         reason: LoginRejection,
     },
 
-    /// The TCP connection was closed (EOF from server).
+    /// The server has closed the connection.
     Disconnected,
 }
