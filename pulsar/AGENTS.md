@@ -1,23 +1,31 @@
 # pulsar
 
-Receive-only BrandMeister DMR call recorder over `dmr-rewind`: one Open
-Terminal stream per `[[master]]`, one raw AMBE+2 container plus JSON sidecar
-per call.
+Receive-only recorder for DMR calls of BrandMeister on top of `dmr-rewind`: one
+connection for each `[[master]]`, and for each call an archive of the raw AMBE+2
+and a JSON file.
 
-```bash
-cargo run -p pulsar -- check --config pulsar.toml   # validate the file and password variables; no connection
-cargo run -p pulsar -- --config pulsar.toml         # record until Ctrl-C
-```
+## Rules
 
-`pulsar.toml` and `dmr-recordings/` are gitignored; `pulsar.example.toml` is the
-tracked starter.
-
-## Invariants
-
-- Receive-only: Pulsar never sends DMR voice or presents itself as a hotspot or repeater.
-- No audio decode and no WAV. DMR AMBE+2 is not the D-STAR AMBE 3600x2400 codec, and `mbelib-rs` deliberately does not implement AMBE+2; never route these frames to its decoder.
-- Write order: reserve the whole stem with `create_new`, install synced raw `.ambe` first and synced JSON last through non-overwriting hard links. Sync the hierarchy and ancestor directory entries before installation and the containing directory after each install on Unix. A recording exists iff its JSON exists, including an error after JSON installation; never overwrite that pair on retry. Any persistence failure stops the process rather than dropping later calls.
-- Completed calls pass through a bounded writer queue, so slow storage applies backpressure instead of growing memory.
-- `max_capture_records_per_call` is one budget shared by audio, voice-header and embedded link-control records. A call that exceeds it is discarded whole and stops Pulsar with an error; never write a truncated recording.
-- The container is a reader contract: magic `PLSRAMBE`, version 1, 34-byte little-endian records (`sequence u32`, `flags u16`, `subtype u8`, the 27 AMBE+2 bytes unchanged). A layout change changes the version.
-- Hotspot Security passwords come only from the environment variable that `password_env` names; never put one in TOML, a log line or a fixture.
+- Never send DMR voice, and never present the program as a hotspot or a
+  repeater.
+- Never decode the audio or write a WAV file. The AMBE+2 of DMR is not the AMBE
+  3600x2400 of D-STAR, and `mbelib-rs` does not implement AMBE+2; never pass
+  these frames to its decoder.
+- Save a call with `recorder_core::RecordingFiles`: the raw `.ambe` first, the
+  JSON last. A recording exists if and only if its JSON exists. After
+  `recorder_core::Error::MetadataVisible` it does; never save that call again.
+- A failure to save stops the process. Never go on and lose later calls.
+- Finished calls wait in a queue of fixed length, so that a slow disk holds up
+  the connections and does not fill the memory.
+- `max_capture_records_per_call` is one budget for the audio packets, the voice
+  headers and the embedded link control of a call. A call that exceeds it is
+  dropped whole and stops Pulsar with an error; never write a truncated
+  recording.
+- The layout of the `.ambe` file, described at `writer::ARCHIVE_HEADER`, is a
+  contract with its readers. A change of the layout changes the version.
+- The Hotspot Security password comes only from the environment variable that
+  `password_env` names. Never put one into TOML, a log line or a fixture.
+- `pulsar.toml` and `dmr-recordings/` are ignored by git; `pulsar.example.toml`
+  in the workspace root is the tracked sample.
+- Tests that need a server run one of their own on the loopback interface. No
+  test reaches BrandMeister.

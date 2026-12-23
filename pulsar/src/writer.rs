@@ -1,19 +1,39 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Atomic raw AMBE+2 and metadata persistence.
+//! Saves calls as files, and the layout of these files.
 //!
-//! Pulsar deliberately does not decode DMR AMBE+2. Each call is committed as
-//! a versioned `.ambe` transport archive followed by a `.json` metadata
-//! document. JSON is written last and therefore serves as the commit marker.
+//! [`Writer::write`] makes two files for a call. The metadata is saved last: a
+//! recording is complete when it exists.
+//!
+//! | File | Content |
+//! | --- | --- |
+//! | `<stem>.ambe` | the audio packets, in the layout of [`ARCHIVE_HEADER`] |
+//! | `<stem>.json` | the metadata, a [`RecordingDoc`] |
+//!
+//! # Names
+//!
+//! ```text
+//! <base>/BM-US-CHICAGO/GROUP-91/2026-01-02/20260102T030405678Z_W1AW-3101234_TG91_0000002A.json
+//! ```
+//!
+//! | Part | Content |
+//! | --- | --- |
+//! | `BM-US-CHICAGO` | name of the server, as [`file_name_part`] writes it |
+//! | `GROUP-91` | talkgroup, or `PRIVATE-` and the DMR ID that was called |
+//! | `2026-01-02` | date of the start in UTC |
+//! | `20260102T030405678Z` | start in UTC with milliseconds |
+//! | `W1AW-3101234` | call sign and DMR ID of the station, or `ID3101234` without a call sign |
+//! | `TG91` | talkgroup, or `ID` and the DMR ID that was called |
+//! | `0000002A` | sequence number of the first audio packet in hexadecimal, or `NOSEQ` without one |
+//!
+//! `UNKNOWN` stands for the destination and the station of a call without a
+//! header. If the name is taken, `-1` to `-999` follows.
 
-use std::fmt::Write as _;
-use std::fs;
-use std::fs::OpenOptions;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use dmr_rewind_core::{Callsign, TransportSequence};
+use recorder_core::{ArchiveHeader, RecordingFiles, file_name_part, hex_lower, utc_millis};
 use serde::Serialize;
 
 use crate::capture::{
@@ -21,14 +41,46 @@ use crate::capture::{
     VoiceHeaderRecord,
 };
 
-/// Eight-byte magic at the beginning of every Pulsar AMBE+2 archive.
-pub const AMBE_MAGIC: &[u8; 8] = b"PLSRAMBE";
-/// Pulsar AMBE+2 container format version.
-pub const AMBE_VERSION: u16 = 1;
-/// Bytes per audio record in container version 1.
-pub const AMBE_RECORD_LEN: u16 = 34;
+/// The first 16 bytes of an archive.
+///
+/// [`ArchiveHeader`] has their layout. A record of 34 bytes follows for each
+/// audio packet, in the order of arrival:
+///
+/// | Bytes | Content |
+/// | --- | --- |
+/// | 0 to 3 | sequence number of the datagram, low byte first |
+/// | 4 and 5 | flags of the datagram, low byte first |
+/// | 6 | subtype of the packet |
+/// | 7 to 33 | three AMBE+2 frames of 9 bytes, as received |
+pub const ARCHIVE_HEADER: ArchiveHeader = ArchiveHeader {
+    magic: *b"PLSRAMBE",
+    version: 1,
+    record_len: 34,
+};
 
-/// Top-level metadata JSON document (`pulsar-recording/1`).
+/// The metadata of a call, as the JSON file has them.
+///
+/// | Field | Content |
+/// | --- | --- |
+/// | `schema` | `pulsar-recording/1` |
+/// | `writer` | `pulsar/` and the version of the program |
+/// | `origin` | `master` and `host` as configured, `port`, the address `peer` and the `dmr_id` of the login |
+/// | `call` | `session_type`, `group` or `private`, with `source` and `destination`; `null` if no packet named them |
+/// | `started_at`, `ended_at` | times in UTC with milliseconds |
+/// | `wall_duration_s` | seconds between the two |
+/// | `end_reason` | `terminator`, `inactivity`, `replaced`, `disconnect` or `shutdown`, see [`EndReason`](crate::capture::EndReason) |
+/// | `audio` | the numbers of `packets`, `ambe_frames` and `bytes`, `codec_duration_s` in seconds, `first_transport_seq` and `last_transport_seq`, which are `null` without a packet |
+/// | `voice_headers`, `embedded_lc` | lists of the packets without voice |
+/// | `terminator` | the terminator, or `null` if another reason ended the call |
+/// | `raw` | `format`, `version` and `record_len` of the archive, and its `filename` |
+///
+/// `source` and `destination` have an `id`, which is 0 if it is not known. If a
+/// packet had a call sign, `callsign_wire_hex` has its ten bytes as received
+/// and `callsign` the text, unless it is empty.
+///
+/// A packet without voice has `transport_seq`, `flags`, `subtype` (1 for a
+/// voice header, 2 for a terminator, 7 for embedded data) and `data_hex`. An
+/// empty terminator has no `data_hex`.
 #[derive(Debug, Serialize)]
 pub struct RecordingDoc {
     schema: &'static str,
@@ -99,144 +151,53 @@ struct RawDoc {
     filename: Option<String>,
 }
 
-/// Recording persistence failure.
-#[derive(Debug, thiserror::Error)]
-pub enum WriteError {
-    /// Filesystem error annotated with its operation and path.
-    #[error("{operation:?} {path}: {source}")]
-    Io {
-        /// Operation that failed.
-        operation: WriteOperation,
-        /// Path involved.
-        path: PathBuf,
-        /// Underlying filesystem error.
-        #[source]
-        source: std::io::Error,
-    },
-    /// Metadata serialization failed.
-    #[error("serialize metadata: {0}")]
-    Serialize(#[from] serde_json::Error),
-    /// No unused suffix was available for an unlikely filename collision.
-    #[error("no free filename for stem {0} after 999 attempts")]
-    NameExhausted(String),
-}
-
-/// Filesystem stage whose failure is retained by [`WriteError::Io`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WriteOperation {
-    /// Create one missing output directory.
-    CreateDirectory,
-    /// Synchronize a created directory and its parent entry on Unix.
-    SyncHierarchy,
-    /// Atomically reserve a complete raw/JSON stem.
-    ReserveName,
-    /// Create the raw temporary file without replacing any file.
-    CreateRaw,
-    /// Write raw bytes.
-    WriteRaw,
-    /// Synchronize raw bytes.
-    SyncRaw,
-    /// Link the raw temporary file to its final name without replacement.
-    InstallRaw,
-    /// Remove the raw temporary link after installation.
-    RemoveRawTemporary,
-    /// Synchronize the raw directory entry on Unix.
-    SyncRawDirectory,
-    /// Create the JSON temporary file without replacement.
-    CreateMetadata,
-    /// Write JSON bytes.
-    WriteMetadata,
-    /// Synchronize JSON bytes.
-    SyncMetadata,
-    /// Link JSON to its final commit-marker name without replacement.
-    InstallMetadata,
-    /// Remove the JSON temporary link after installation.
-    RemoveMetadataTemporary,
-    /// Synchronize the JSON directory entry on Unix.
-    SyncMetadataDirectory,
-    /// Remove the transaction's reservation file.
-    ReleaseReservation,
-}
-
-/// Concurrent, non-overwriting Pulsar recording writer.
+/// Saves calls below a directory.
+///
+/// Writers in several threads or processes can share the directory.
 #[derive(Debug, Clone)]
 pub struct Writer {
     base: PathBuf,
 }
 
 impl Writer {
-    /// Create a writer rooted at the configured recordings directory.
+    /// Save below `base`. The directory is created with the first call.
     #[must_use]
     pub const fn new(base: PathBuf) -> Self {
         Self { base }
     }
 
-    /// Persist the raw archive first and metadata JSON last.
+    /// Save a call and return the path of its metadata.
     ///
-    /// Files are grouped as
-    /// `<base>/<master>/<destination>/<YYYY-MM-DD>/<stem>.*`. The returned
-    /// path is the JSON commit marker.
+    /// The [module](self) has the names of the two files. Each of them appears
+    /// whole or not at all, and none replaces another.
+    ///
+    /// This holds both files in memory and blocks until they are on the disk.
     ///
     /// # Errors
     ///
-    /// Returns [`WriteError`] for serialization or a named filesystem stage.
-    /// Independent writers/processes reserve an entire stem with `create_new`.
-    /// Final installation uses hard links, which fail rather than replacing an
-    /// existing destination. The filesystem must support same-directory hard links.
-    ///
-    /// This blocking operation allocates the complete raw and JSON byte buffers.
-    /// On Unix, newly created directories and their parent entries are synced
-    /// before installation; each final file entry is synced before proceeding.
-    /// Other platforms synchronize file contents but make no directory-durability
-    /// promise. An error after JSON installation may leave a visible complete
-    /// pair, including a directory-sync failure. Readers check for the JSON
-    /// marker; callers must not retry by overwriting that stem. A crash can leave
-    /// `.reserve`, `.tmp` or raw-only files, which later writes skip.
-    pub fn write(&self, recording: &CompletedRecording) -> Result<PathBuf, WriteError> {
-        self.write_with(recording, &mut |_, _| Ok(()))
-    }
-
-    fn write_with(
-        &self,
-        recording: &CompletedRecording,
-        observe: &mut impl FnMut(WriteOperation, &Path) -> std::io::Result<()>,
-    ) -> Result<PathBuf, WriteError> {
+    /// Returns a [`recorder_core::Error`] when a file could not be saved. An
+    /// archive without metadata can be left over then. After
+    /// [`recorder_core::Error::MetadataVisible`] the recording is complete all
+    /// the same; look at the path it names before you save the call again, which
+    /// makes a second recording.
+    pub fn write(&self, recording: &CompletedRecording) -> Result<PathBuf, recorder_core::Error> {
         let directory = self
             .base
-            .join(sanitize_component(&recording.origin.master))
+            .join(file_name_part(&recording.origin.master))
             .join(destination_component(recording))
             .join(recording.started_at.format("%Y-%m-%d").to_string());
-        create_directories(&directory, observe)?;
-
-        let reservation = reserve_stem(&directory, recording, observe)?;
-        let stem = &reservation.stem;
-        let ambe_filename = format!("{stem}.ambe");
-        let ambe_path = directory.join(&ambe_filename);
-        let json_path = directory.join(format!("{stem}.json"));
-        let result = (|| {
-            write_atomic(
-                &ambe_path,
-                &container_bytes(&recording.audio_packets),
-                FileKind::Raw,
-                observe,
-            )?;
-
-            let metadata =
-                serde_json::to_vec_pretty(&RecordingDoc::for_file(recording, Some(ambe_filename)))?;
-            write_atomic(&json_path, &metadata, FileKind::Metadata, observe)?;
-            Ok(())
-        })();
-        let release = reservation.release(observe);
-        result.and(release)?;
-        Ok(json_path)
+        let archive = container_bytes(&recording.audio_packets)?;
+        let files = RecordingFiles::create(&directory, &recording_stem(recording), &archive)?;
+        let metadata = RecordingDoc::for_file(recording, Some(files.archive_name()));
+        files.finish(&metadata)
     }
 }
 
 impl RecordingDoc {
-    /// Project immutable capture state to the stable `pulsar-recording/1` JSON view.
+    /// Describe a call that has no files.
     ///
-    /// The standalone view omits a raw filename; [`Writer::write`] adds the
-    /// reserved raw filename while committing the recording.
+    /// Its `raw` has no `filename`; [`Writer::write`] adds the name of the
+    /// archive.
     #[must_use]
     pub fn new(recording: &CompletedRecording) -> Self {
         Self::for_file(recording, None)
@@ -260,8 +221,8 @@ impl RecordingDoc {
                 dmr_id: recording.origin.dmr_id.get(),
             },
             call,
-            started_at: rfc3339_millis(recording.started_at),
-            ended_at: rfc3339_millis(recording.ended_at),
+            started_at: utc_millis(recording.started_at),
+            ended_at: utc_millis(recording.ended_at),
             wall_duration_s: recording.wall_duration_s(),
             end_reason: recording.end_reason.as_str(),
             audio: AudioDoc {
@@ -281,8 +242,8 @@ impl RecordingDoc {
             embedded_lc: recording.embedded_lc.iter().map(embedded_lc_doc).collect(),
             raw: RawDoc {
                 format: "PLSRAMBE",
-                version: AMBE_VERSION,
-                record_len: AMBE_RECORD_LEN,
+                version: ARCHIVE_HEADER.version,
+                record_len: ARCHIVE_HEADER.record_len,
                 filename: raw_filename,
             },
         }
@@ -295,23 +256,39 @@ impl From<&CompletedRecording> for RecordingDoc {
     }
 }
 
-/// Encode version-1 Pulsar raw-container bytes.
-#[must_use]
-pub fn container_bytes(packets: &[AudioPacket]) -> Vec<u8> {
-    let record_len = usize::from(AMBE_RECORD_LEN);
-    let mut bytes =
-        Vec::with_capacity(16usize.saturating_add(packets.len().saturating_mul(record_len)));
-    bytes.extend_from_slice(AMBE_MAGIC);
-    bytes.extend_from_slice(&AMBE_VERSION.to_le_bytes());
-    bytes.extend_from_slice(&AMBE_RECORD_LEN.to_le_bytes());
-    bytes.extend_from_slice(&0u32.to_le_bytes());
+/// Encode audio packets as an archive: [`ARCHIVE_HEADER`] and its records.
+///
+/// ```
+/// use dmr_rewind_core::{DmrAudioSubtype, PacketFlags};
+/// use pulsar::capture::AudioPacket;
+/// use pulsar::writer::{ARCHIVE_HEADER, container_bytes};
+///
+/// let voice = AudioPacket {
+///     transport_seq: 42.into(),
+///     flags: PacketFlags::NONE,
+///     subtype: DmrAudioSubtype::new(6)?,
+///     ambe: [0xA5; 27],
+/// };
+/// let archive = container_bytes(&[voice])?;
+/// assert_eq!(archive.len(), 16 + 34);
+/// assert_eq!(archive[..16], ARCHIVE_HEADER.to_bytes());
+/// assert_eq!(archive[16..23], [42, 0, 0, 0, 0, 0, 6]);
+/// assert_eq!(archive[23..], [0xA5; 27]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns [`recorder_core::Error::Allocation`] when there is no memory for it.
+pub fn container_bytes(packets: &[AudioPacket]) -> Result<Vec<u8>, recorder_core::Error> {
+    let mut archive = ARCHIVE_HEADER.begin(packets.len())?;
     for packet in packets {
-        bytes.extend_from_slice(&packet.transport_seq.get().to_le_bytes());
-        bytes.extend_from_slice(&packet.flags.bits().to_le_bytes());
-        bytes.push(packet.subtype.get());
-        bytes.extend_from_slice(&packet.ambe);
+        archive.extend_from_slice(&packet.transport_seq.get().to_le_bytes());
+        archive.extend_from_slice(&packet.flags.bits().to_le_bytes());
+        archive.push(packet.subtype.get());
+        archive.extend_from_slice(&packet.ambe);
     }
-    bytes
+    Ok(archive)
 }
 
 fn identity_doc(identity: &DmrIdentity) -> IdentityDoc {
@@ -353,20 +330,6 @@ fn embedded_lc_doc(record: &EmbeddedLcRecord) -> AncillaryDoc {
     }
 }
 
-fn rfc3339_millis(time: chrono::DateTime<chrono::Utc>) -> String {
-    time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    bytes.iter().fold(
-        String::with_capacity(bytes.len() * 2),
-        |mut output, byte| {
-            let _result = write!(output, "{byte:02x}");
-            output
-        },
-    )
-}
-
 fn destination_component(recording: &CompletedRecording) -> String {
     let Some(header) = &recording.header else {
         return "UNKNOWN".to_string();
@@ -382,7 +345,7 @@ fn recording_stem(recording: &CompletedRecording) -> String {
     let (source, destination) = recording.header.as_ref().map_or_else(
         || ("UNKNOWN".to_string(), "UNKNOWN".to_string()),
         |header| {
-            let source_call = sanitize_component(
+            let source_call = file_name_part(
                 &header
                     .source
                     .callsign
@@ -407,207 +370,6 @@ fn recording_stem(recording: &CompletedRecording) -> String {
     format!("{timestamp}_{source}_{destination}_{sequence}")
 }
 
-fn stem_available(directory: &Path, stem: &str) -> bool {
-    !directory.join(format!("{stem}.json")).exists()
-        && !directory.join(format!("{stem}.json.tmp")).exists()
-        && !directory.join(format!("{stem}.ambe")).exists()
-        && !directory.join(format!("{stem}.ambe.tmp")).exists()
-}
-
-/// Map untrusted text to a safe, nonempty path component.
-fn sanitize_component(raw: &str) -> String {
-    let sanitized: String = raw
-        .trim()
-        .chars()
-        .map(|character| match character {
-            'A'..='Z' | '0'..='9' => character,
-            'a'..='z' => character.to_ascii_uppercase(),
-            _ => '-',
-        })
-        .collect();
-    if sanitized.is_empty() || sanitized.chars().all(|character| character == '-') {
-        "UNKNOWN".to_string()
-    } else {
-        sanitized
-    }
-}
-
-fn io_error(operation: WriteOperation, path: &Path) -> impl FnOnce(std::io::Error) -> WriteError {
-    let path = path.to_path_buf();
-    move |source| WriteError::Io {
-        operation,
-        path,
-        source,
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum FileKind {
-    Raw,
-    Metadata,
-}
-
-fn write_atomic(
-    path: &Path,
-    bytes: &[u8],
-    kind: FileKind,
-    observe: &mut impl FnMut(WriteOperation, &Path) -> std::io::Result<()>,
-) -> Result<(), WriteError> {
-    let (create, write, sync, install, remove) = match kind {
-        FileKind::Raw => (
-            WriteOperation::CreateRaw,
-            WriteOperation::WriteRaw,
-            WriteOperation::SyncRaw,
-            WriteOperation::InstallRaw,
-            WriteOperation::RemoveRawTemporary,
-        ),
-        FileKind::Metadata => (
-            WriteOperation::CreateMetadata,
-            WriteOperation::WriteMetadata,
-            WriteOperation::SyncMetadata,
-            WriteOperation::InstallMetadata,
-            WriteOperation::RemoveMetadataTemporary,
-        ),
-    };
-    let mut temporary_name = path.as_os_str().to_owned();
-    temporary_name.push(".tmp");
-    let temporary_path = PathBuf::from(temporary_name);
-    observe(create, &temporary_path).map_err(io_error(create, &temporary_path))?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary_path)
-        .map_err(io_error(create, &temporary_path))?;
-    let staged = (|| {
-        observe(write, &temporary_path).map_err(io_error(write, &temporary_path))?;
-        file.write_all(bytes)
-            .map_err(io_error(write, &temporary_path))?;
-        observe(sync, &temporary_path).map_err(io_error(sync, &temporary_path))?;
-        file.sync_all().map_err(io_error(sync, &temporary_path))
-    })();
-    drop(file);
-    if let Err(error) = staged {
-        let _cleanup_result = fs::remove_file(&temporary_path);
-        return Err(error);
-    }
-    let installed = observe(install, path).and_then(|()| fs::hard_link(&temporary_path, path));
-    if let Err(source) = installed {
-        let _cleanup_result = fs::remove_file(&temporary_path);
-        return Err(io_error(install, path)(source));
-    }
-    observe(remove, &temporary_path).map_err(io_error(remove, &temporary_path))?;
-    fs::remove_file(&temporary_path).map_err(io_error(remove, &temporary_path))?;
-    #[cfg(unix)]
-    {
-        let operation = match kind {
-            FileKind::Raw => WriteOperation::SyncRawDirectory,
-            FileKind::Metadata => WriteOperation::SyncMetadataDirectory,
-        };
-        sync_directory(
-            path.parent().unwrap_or_else(|| Path::new(".")),
-            operation,
-            observe,
-        )?;
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn sync_directory(
-    directory: &Path,
-    operation: WriteOperation,
-    observe: &mut impl FnMut(WriteOperation, &Path) -> std::io::Result<()>,
-) -> Result<(), WriteError> {
-    let directory = if directory.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        directory
-    };
-    observe(operation, directory).map_err(io_error(operation, directory))?;
-    fs::File::open(directory)
-        .and_then(|handle| handle.sync_all())
-        .map_err(io_error(operation, directory))
-}
-
-fn create_directories(
-    directory: &Path,
-    observe: &mut impl FnMut(WriteOperation, &Path) -> std::io::Result<()>,
-) -> Result<(), WriteError> {
-    let mut missing = Vec::new();
-    let mut ancestor = directory;
-    while !ancestor.as_os_str().is_empty() && !ancestor.is_dir() {
-        missing.push(ancestor.to_path_buf());
-        ancestor = ancestor.parent().unwrap_or_else(|| Path::new(""));
-    }
-    for path in missing.into_iter().rev() {
-        observe(WriteOperation::CreateDirectory, &path)
-            .map_err(io_error(WriteOperation::CreateDirectory, &path))?;
-        match fs::create_dir(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {}
-            Err(source) => return Err(io_error(WriteOperation::CreateDirectory, &path)(source)),
-        }
-    }
-    #[cfg(unix)]
-    for path in directory.ancestors() {
-        sync_directory(path, WriteOperation::SyncHierarchy, observe)?;
-    }
-    Ok(())
-}
-
-struct Reservation {
-    stem: String,
-    path: PathBuf,
-    handle: Option<fs::File>,
-}
-
-impl Reservation {
-    fn release(
-        mut self,
-        observe: &mut impl FnMut(WriteOperation, &Path) -> std::io::Result<()>,
-    ) -> Result<(), WriteError> {
-        drop(self.handle.take());
-        observe(WriteOperation::ReleaseReservation, &self.path)
-            .map_err(io_error(WriteOperation::ReleaseReservation, &self.path))?;
-        fs::remove_file(&self.path)
-            .map_err(io_error(WriteOperation::ReleaseReservation, &self.path))
-    }
-}
-
-fn reserve_stem(
-    directory: &Path,
-    recording: &CompletedRecording,
-    observe: &mut impl FnMut(WriteOperation, &Path) -> std::io::Result<()>,
-) -> Result<Reservation, WriteError> {
-    let base = recording_stem(recording);
-    for suffix in 0..=999_u16 {
-        let stem = if suffix == 0 {
-            base.clone()
-        } else {
-            format!("{base}-{suffix}")
-        };
-        let path = directory.join(format!("{stem}.reserve"));
-        observe(WriteOperation::ReserveName, &path)
-            .map_err(io_error(WriteOperation::ReserveName, &path))?;
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(handle) => {
-                let reservation = Reservation {
-                    stem,
-                    path,
-                    handle: Some(handle),
-                };
-                if stem_available(directory, &reservation.stem) {
-                    return Ok(reservation);
-                }
-                reservation.release(observe)?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(source) => return Err(io_error(WriteOperation::ReserveName, &path)(source)),
-        }
-    }
-    Err(WriteError::NameExhausted(base))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,6 +379,7 @@ mod tests {
     };
     use chrono::{DateTime, Utc};
     use dmr_rewind_core::{Callsign, WireDmrId};
+    use std::fs;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -750,7 +513,7 @@ mod tests {
 
     #[test]
     fn container_uses_specified_header_and_record_layout() -> TestResult {
-        let bytes = container_bytes(&fixture()?.audio_packets);
+        let bytes = container_bytes(&fixture()?.audio_packets)?;
         assert_eq!(bytes.len(), 16 + 2 * 34);
         assert_eq!(bytes.get(..8).ok_or("missing magic")?, b"PLSRAMBE");
         assert_eq!(le16_at(&bytes, 8)?, 1);
@@ -811,25 +574,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_write_explicitly_releases_its_reservation() -> TestResult {
-        let temporary = tempfile::tempdir()?;
-        let writer = Writer::new(temporary.path().to_path_buf());
-        let mut directory = None;
-        let result = writer.write_with(&fixture()?, &mut |operation, path| {
-            if operation == WriteOperation::WriteRaw {
-                directory = path.parent().map(Path::to_path_buf);
-                return Err(std::io::Error::other("injected write failure"));
-            }
-            Ok(())
-        });
-        assert!(result.is_err());
-        for entry in fs::read_dir(directory.ok_or("raw stage not reached")?)? {
-            assert_ne!(entry?.path().extension(), Some("reserve".as_ref()));
-        }
-        Ok(())
-    }
-
-    #[test]
     fn orphan_raw_file_is_never_overwritten() -> TestResult {
         let temporary = tempfile::tempdir()?;
         let writer = Writer::new(temporary.path().to_path_buf());
@@ -883,14 +627,6 @@ mod tests {
     }
 
     #[test]
-    fn path_components_are_sanitized() {
-        assert_eq!(sanitize_component("BM-US"), "BM-US");
-        assert_eq!(sanitize_component("bm / us"), "BM---US");
-        assert_eq!(sanitize_component("../"), "UNKNOWN");
-        assert_eq!(sanitize_component(""), "UNKNOWN");
-    }
-
-    #[test]
     fn concurrent_writers_reserve_distinct_complete_pairs() -> TestResult {
         let temporary = tempfile::tempdir()?;
         let first_writer = Writer::new(temporary.path().to_path_buf());
@@ -903,23 +639,14 @@ mod tests {
             .ok_or("missing audio")?
             .ambe = [0x55; 27];
         let barrier = std::sync::Barrier::new(2);
-        let observer = |operation, _: &Path| {
-            if matches!(
-                operation,
-                WriteOperation::InstallRaw | WriteOperation::InstallMetadata
-            ) {
-                let _wait = barrier.wait();
-            }
-            Ok(())
-        };
         let (left, right) = std::thread::scope(|scope| {
             let left = scope.spawn(|| {
-                let mut observe = observer;
-                first_writer.write_with(&first, &mut observe)
+                let _wait = barrier.wait();
+                first_writer.write(&first)
             });
             let right = scope.spawn(|| {
-                let mut observe = observer;
-                second_writer.write_with(&second, &mut observe)
+                let _wait = barrier.wait();
+                second_writer.write(&second)
             });
             (left.join(), right.join())
         });
@@ -928,11 +655,13 @@ mod tests {
         assert_ne!(left, right);
         assert_eq!(
             fs::read(left.with_extension("ambe"))?,
-            container_bytes(&first.audio_packets)
+            container_bytes(&first.audio_packets)?,
+            "the archive of the first writer"
         );
         assert_eq!(
             fs::read(right.with_extension("ambe"))?,
-            container_bytes(&second.audio_packets)
+            container_bytes(&second.audio_packets)?,
+            "the archive of the second writer"
         );
         for path in [&left, &right] {
             let document: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
@@ -948,156 +677,21 @@ mod tests {
     }
 
     #[test]
-    fn filesystem_failures_report_stage_and_preserve_completion_boundary() -> TestResult {
-        let operations = [
-            WriteOperation::CreateDirectory,
-            WriteOperation::ReserveName,
-            WriteOperation::CreateRaw,
-            WriteOperation::WriteRaw,
-            WriteOperation::SyncRaw,
-            WriteOperation::InstallRaw,
-            WriteOperation::RemoveRawTemporary,
-            WriteOperation::CreateMetadata,
-            WriteOperation::WriteMetadata,
-            WriteOperation::SyncMetadata,
-            WriteOperation::InstallMetadata,
-            WriteOperation::RemoveMetadataTemporary,
-            WriteOperation::ReleaseReservation,
-        ];
-        for operation in operations {
-            verify_failure(operation)?;
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_destination_created_after_reservation_is_never_replaced() -> TestResult {
+    fn a_call_whose_archive_is_not_saved_has_no_metadata() -> TestResult {
         let temporary = tempfile::tempdir()?;
+        // A file has the name of the directory for this master.
+        fs::write(temporary.path().join("BM---US"), b"")?;
         let writer = Writer::new(temporary.path().to_path_buf());
-        let mut occupied = None;
-        let result = writer.write_with(&fixture()?, &mut |operation, path| {
-            if operation == WriteOperation::InstallRaw {
-                fs::write(path, b"preexisting recording")?;
-                occupied = Some(path.to_path_buf());
-            }
-            Ok(())
-        });
-        let occupied = occupied.ok_or("installation was not attempted")?;
-        assert_eq!(fs::read(&occupied)?, b"preexisting recording");
-        assert!(!occupied.with_extension("json").exists());
+        let result = writer.write(&fixture()?);
         assert!(
-            matches!(result, Err(WriteError::Io { operation: WriteOperation::InstallRaw, ref source, .. }) if source.kind() == std::io::ErrorKind::AlreadyExists),
-            "{result:?}"
+            matches!(result, Err(recorder_core::Error::Save(_))),
+            "the archive has no place: {result:?}"
         );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn directory_sync_failures_report_visible_json_and_complete_ancestor_order() -> TestResult {
-        for operation in [
-            WriteOperation::SyncHierarchy,
-            WriteOperation::SyncRawDirectory,
-            WriteOperation::SyncMetadataDirectory,
-        ] {
-            verify_failure(operation)?;
-        }
-        let temporary = tempfile::tempdir()?;
-        let base = temporary.path().join("new").join("nested");
-        let writer = Writer::new(base.clone());
-        let mut seen = Vec::new();
-        let _path = writer.write_with(&fixture()?, &mut |operation, path| {
-            seen.push((operation, path.to_path_buf()));
-            Ok(())
-        })?;
-        let first_file = seen
-            .iter()
-            .position(|(operation, _)| *operation == WriteOperation::CreateRaw)
-            .ok_or("no raw create")?;
-        for ancestor in base.ancestors() {
-            assert!(
-                seen.get(..first_file)
-                    .ok_or("short operations")?
-                    .contains(&(WriteOperation::SyncHierarchy, ancestor.to_path_buf())),
-                "ancestor {ancestor:?} must be synced before file installation"
-            );
-        }
-        let stages: Vec<_> = seen
-            .iter()
-            .map(|(operation, _)| *operation)
-            .filter(|operation| {
-                !matches!(
-                    operation,
-                    WriteOperation::CreateDirectory
-                        | WriteOperation::SyncHierarchy
-                        | WriteOperation::ReserveName
-                )
-            })
-            .collect();
         assert_eq!(
-            stages,
-            [
-                WriteOperation::CreateRaw,
-                WriteOperation::WriteRaw,
-                WriteOperation::SyncRaw,
-                WriteOperation::InstallRaw,
-                WriteOperation::RemoveRawTemporary,
-                WriteOperation::SyncRawDirectory,
-                WriteOperation::CreateMetadata,
-                WriteOperation::WriteMetadata,
-                WriteOperation::SyncMetadata,
-                WriteOperation::InstallMetadata,
-                WriteOperation::RemoveMetadataTemporary,
-                WriteOperation::SyncMetadataDirectory,
-                WriteOperation::ReleaseReservation
-            ]
+            fs::read_dir(temporary.path())?.count(),
+            1,
+            "nothing is added"
         );
-        Ok(())
-    }
-
-    fn verify_failure(expected: WriteOperation) -> TestResult {
-        let temporary = tempfile::tempdir()?;
-        let writer = Writer::new(temporary.path().join("new"));
-        let mut failed_path = None;
-        let result = writer.write_with(&fixture()?, &mut |operation, path| {
-            if operation == expected {
-                failed_path = Some(path.to_path_buf());
-                return Err(std::io::Error::other("injected failure"));
-            }
-            Ok(())
-        });
-        assert!(
-            matches!(result, Err(WriteError::Io { operation, .. }) if operation == expected),
-            "{expected:?}: {result:?}"
-        );
-        let failed = failed_path.ok_or("failure stage not reached")?;
-        let directory = if expected == WriteOperation::SyncMetadataDirectory {
-            failed
-        } else {
-            failed.parent().ok_or("no parent")?.to_path_buf()
-        };
-        let visible = directory
-            .read_dir()
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .any(|entry| {
-                entry
-                    .path()
-                    .extension()
-                    .is_some_and(|value| value == "json")
-            });
-        assert_eq!(
-            visible,
-            matches!(
-                expected,
-                WriteOperation::RemoveMetadataTemporary
-                    | WriteOperation::SyncMetadataDirectory
-                    | WriteOperation::ReleaseReservation
-            ),
-            "{expected:?}: JSON visibility"
-        );
-        let _retry = writer.write(&fixture()?)?;
         Ok(())
     }
 }

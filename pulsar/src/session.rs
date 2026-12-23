@@ -1,14 +1,26 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Open Terminal connection supervision and call recording.
+//! The recorder: connects to the servers, receives calls and saves them.
+//!
+//! Each server has a task of its own, which looks up the address, logs in and
+//! receives the calls. After a failure it waits for the time that
+//! [`recorder_core::Backoff`] gives and begins again. The files are saved by
+//! one more task.
+//!
+//! 32 finished calls can wait for the disk. The task of a server that has
+//! another one receives nothing until there is room, and packets can get lost.
+//!
+//! A call that cannot be saved ends the recorder, and so does a call with more
+//! packets than the limit. Otherwise calls would get lost without an error.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 use dmr_rewind::{Client, ClientConfig, Event, EventKind, Subscription};
 use dmr_rewind_core::{Callsign, ControlOctet, SessionType as WireSessionType, WireDmrId};
+use recorder_core::Backoff;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
@@ -19,96 +31,110 @@ use crate::capture::{
     TerminatorRecord, VoiceHeaderRecord,
 };
 use crate::config::{Config, MasterConfig, PasswordError};
-use crate::writer::{WriteError, Writer};
+use crate::writer::Writer;
 
-const STABLE_AFTER: Duration = Duration::from_secs(60);
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(250);
 const WRITE_QUEUE_CAPACITY: usize = 32;
 
 type WorkerOutput = (String, Result<(), Error>);
 type JoinedWorker = Option<Result<WorkerOutput, JoinError>>;
 
-/// Recorder supervision or persistence failure.
+/// Why a recorder did not start, or ended.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// Recorder construction was attempted outside a Tokio runtime.
+    /// The recorder was started outside of a Tokio runtime.
     #[error("start recorder in a Tokio runtime: {0}")]
     Runtime(#[source] tokio::runtime::TryCurrentError),
-    /// The recorder's result was already consumed.
+    /// An earlier call returned the result of the recorder.
     #[error("recorder completion was already collected")]
     AlreadyFinished,
-    /// The coordinator task panicked or the runtime cancelled it.
+    /// The task of the recorder panicked, or its runtime ended.
     #[error("recorder coordinator failed: {0}")]
     CoordinatorTask(#[source] JoinError),
-    /// A configured Hotspot Security password could not be loaded.
+    /// There is no password for a server.
     #[error("load credential for master {master:?}: {source}")]
     Password {
-        /// Operator-facing master name.
+        /// Name of the server.
         master: String,
-        /// Environment lookup failure.
+        /// Why there is none.
         #[source]
         source: PasswordError,
     },
-    /// The process could not install or wait for its interrupt handler.
+    /// The process cannot wait for Ctrl-C.
     #[error("wait for Ctrl-C: {0}")]
     Signal(#[source] std::io::Error),
-    /// A recorder worker stopped without a shutdown request.
+    /// The task of a server ended without a request and without an error.
     #[error("master worker {master:?} stopped unexpectedly")]
     WorkerStopped {
-        /// Operator-facing master name.
+        /// Name of the server.
         master: String,
     },
-    /// A recorder worker task panicked or was cancelled.
+    /// The task of a server panicked, or its runtime ended.
     #[error("master worker task failed: {0}")]
     WorkerTask(#[source] JoinError),
-    /// The dedicated recording-writer task stopped unexpectedly.
+    /// The task that saves the calls ended without an error.
     #[error("recording writer stopped unexpectedly")]
     WriterStopped,
-    /// The dedicated recording-writer task panicked or was cancelled.
+    /// The task that saves the calls panicked, or its runtime ended.
     #[error("recording writer task failed: {0}")]
     WriterWorkerTask(#[source] JoinError),
-    /// The recording writer stopped accepting completed calls.
+    /// A finished call was lost, because the task that saves the calls has
+    /// ended.
     #[error("recording writer is unavailable for master {master:?}")]
     WriterQueueClosed {
-        /// Operator-facing master name.
+        /// Name of the server.
         master: String,
     },
-    /// A blocking persistence task panicked or was cancelled.
+    /// Saving a call panicked, or its runtime ended.
     #[error("recording write task for master {master:?} failed: {source}")]
     WriteTask {
-        /// Operator-facing master name.
+        /// Name of the server.
         master: String,
-        /// Blocking-task failure.
+        /// How the task ended.
         #[source]
         source: JoinError,
     },
-    /// A completed recording could not be committed.
+    /// A call was not saved, or not completely.
     #[error("write recording for master {master:?}: {source}")]
     Write {
-        /// Operator-facing master name.
+        /// Name of the server.
         master: String,
-        /// Atomic writer failure.
+        /// What failed, and whether the recording is there all the same.
         #[source]
-        source: WriteError,
+        source: recorder_core::Error,
     },
-    /// A call exceeded the operator's configured retention limit.
+    /// A call has more packets than the limit and was dropped.
     #[error("capture call for master {master:?}: {source}")]
     Capture {
-        /// Operator-facing master name.
+        /// Name of the server.
         master: String,
-        /// Exact capture failure, including the configured boundary.
+        /// The limit and the number of packets.
         #[source]
         source: CaptureError,
     },
 }
 
-/// An owned running coordinator that drains all workers and persistence tasks.
+/// A running recorder.
 ///
-/// Dropping this handle requests shutdown. The coordinator keeps ownership of
-/// its workers and writer until draining finishes; the runtime must remain alive.
-/// Use [`Self::shutdown`] or [`Self::wait`] to observe completion/errors. Dropping
-/// a wait future leaves the task attached to this handle for a later wait.
+/// Its tasks run on the Tokio runtime in which it was started. Dropping it
+/// stops the recorder as well: the tasks save the open calls if the runtime
+/// lives long enough, but nobody learns whether that worked. [`Self::shutdown`]
+/// waits for them and returns the result.
+///
+/// ```no_run
+/// use std::path::Path;
+///
+/// use pulsar::{config::Config, session::Recorder};
+///
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let config = Config::load(Path::new("pulsar.toml"))?;
+/// let mut recorder = Recorder::start(config)?;
+/// // It records until something ends it.
+/// recorder.shutdown().await?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct Recorder {
     shutdown: watch::Sender<bool>,
@@ -116,12 +142,15 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    /// Load every credential, then start independent master workers.
+    /// Read the password of each server and begin to record.
+    ///
+    /// This returns before the first login. A login that fails is an event of
+    /// `tracing` and no error, because the recorder tries again.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Runtime`] without a Tokio runtime or [`Error::Password`]
-    /// before spawning any task when a credential cannot be loaded.
+    /// Returns [`Error::Runtime`] outside of a Tokio runtime, or
+    /// [`Error::Password`]. Nothing is started then.
     pub fn start(config: Config) -> Result<Self, Error> {
         let runtime = tokio::runtime::Handle::try_current().map_err(Error::Runtime)?;
         let call_hang = config.call_hang();
@@ -157,21 +186,22 @@ impl Recorder {
         })
     }
 
-    /// Request graceful shutdown without waiting for filesystem I/O.
+    /// Tell the recorder to stop, without waiting for it.
     pub fn request_shutdown(&self) {
         let _sent = self.shutdown.send(true);
     }
 
-    /// Wait for all workers and accepted writes, including blocking sync calls.
+    /// Wait until the recorder has ended and every finished call is saved.
     ///
-    /// Each Open Terminal close has its configured send deadline. Queue draining
-    /// and filesystem operations have no overall timeout. A full queue pauses
-    /// UDP reception and may cause packet loss. No task is aborted on cancellation.
+    /// Without a request to stop, a recorder ends only after a failure. The wait
+    /// has no time limit: saving takes as long as the disk needs. If this future
+    /// is dropped, the recorder goes on, and a later call can wait again.
     ///
     /// # Errors
     ///
-    /// Returns worker/persistence errors after draining remaining tasks, or
-    /// [`Error::AlreadyFinished`] if completion was previously collected.
+    /// Returns the failure that ended the recorder, or the first one after a
+    /// request to stop; later ones are not returned. Returns
+    /// [`Error::AlreadyFinished`] when an earlier call returned the result.
     pub async fn wait(&mut self) -> Result<(), Error> {
         let task = self.task.as_mut().ok_or(Error::AlreadyFinished)?;
         let result = task.await.map_err(Error::CoordinatorTask);
@@ -179,11 +209,15 @@ impl Recorder {
         result?
     }
 
-    /// Request shutdown and await the same completion boundary as [`Self::wait`].
+    /// Stop the recorder, and wait like [`Self::wait`].
+    ///
+    /// The open calls are saved with
+    /// [`EndReason::Shutdown`](crate::capture::EndReason::Shutdown), and the
+    /// servers are told that the sessions end.
     ///
     /// # Errors
     ///
-    /// Returns the errors documented by [`Self::wait`].
+    /// Returns the same errors as [`Self::wait`].
     pub async fn shutdown(&mut self) -> Result<(), Error> {
         self.request_shutdown();
         self.wait().await
@@ -193,41 +227,6 @@ impl Recorder {
 impl Drop for Recorder {
     fn drop(&mut self) {
         self.request_shutdown();
-    }
-}
-
-#[derive(Debug)]
-struct Backoff {
-    attempt: u32,
-    state: u64,
-}
-
-impl Backoff {
-    const fn new(seed: u64) -> Self {
-        Self {
-            attempt: 0,
-            state: if seed == 0 {
-                0x9E37_79B9_7F4A_7C15
-            } else {
-                seed
-            },
-        }
-    }
-
-    fn next_delay(&mut self) -> Duration {
-        let exponent = self.attempt.min(6);
-        let cap_ms = (1_000_u64 << exponent).min(60_000);
-        self.attempt = self.attempt.saturating_add(1);
-        let mut value = self.state;
-        value ^= value << 13;
-        value ^= value >> 7;
-        value ^= value << 17;
-        self.state = value;
-        Duration::from_millis(value % cap_ms)
-    }
-
-    const fn reset(&mut self) {
-        self.attempt = 0;
     }
 }
 
@@ -243,22 +242,16 @@ enum EventDisposition {
     Dropped,
 }
 
-/// Run every configured recorder until Ctrl-C.
+/// Record until Ctrl-C, then stop like [`Recorder::shutdown`].
 ///
-/// Each master is supervised independently. Transient DNS, UDP, handshake,
-/// authentication, and session failures reconnect with jittered exponential
-/// backoff. A persistence failure is fatal because continuing would silently
-/// discard completed calls.
+/// This is what the program `pulsar` does. Dropping the future has the effect
+/// of dropping a [`Recorder`].
 ///
 /// # Errors
 ///
-/// Returns [`Error`] when a credential cannot be loaded, signal handling
-/// fails, a worker task dies, or a recording cannot be committed.
-///
-/// Signal errors request shutdown and drain tasks before returning. Dropping
-/// this future requests shutdown and leaves the coordinator draining on the
-/// runtime. Callers that need to await cancellation use [`Recorder`] directly.
-/// Queue draining and blocking filesystem sync have no overall deadline.
+/// Returns the errors of [`Recorder::start`] and [`Recorder::wait`]. If the
+/// process cannot wait for Ctrl-C, the recorder is stopped and
+/// [`Error::Signal`] is returned.
 pub async fn record(config: Config) -> Result<(), Error> {
     let mut recorder = Recorder::start(config)?;
     record_until(&mut recorder, tokio::signal::ctrl_c()).await
@@ -324,7 +317,7 @@ async fn run_tasks(
     mut workers: JoinSet<WorkerOutput>,
     mut writer_task: JoinHandle<Result<(), Error>>,
 ) -> Result<(), Error> {
-    let (failure, writer_finished) = tokio::select! {
+    let (mut failure, writer_finished) = tokio::select! {
         () = wait_for_shutdown(&mut shutdown_rx) => (None, false),
         worker = workers.join_next() => (Some(worker_failure(worker)), false),
         result = &mut writer_task => (Some(writer_failure(result)), true),
@@ -334,27 +327,27 @@ async fn run_tasks(
         tracing::info!("shutdown requested");
     }
     let _send_result = shutdown_tx.send(true);
-    let workers_result = drain_workers(&mut workers).await;
-    let writer_result = if writer_finished {
-        Ok(())
-    } else {
-        match writer_task.await {
-            Ok(result) => result,
-            Err(source) => Err(Error::WriterWorkerTask(source)),
-        }
-    };
+    drain_workers(&mut workers, &mut failure).await;
+    if !writer_finished {
+        let result = writer_task.await;
+        keep_first(
+            &mut failure,
+            result.unwrap_or_else(|source| Err(Error::WriterWorkerTask(source))),
+        );
+    }
+    failure.map_or(Ok(()), Err)
+}
 
-    if let Some(failure) = failure {
-        if let Err(error) = workers_result {
-            tracing::error!(error = %error, "another recorder worker failed during shutdown");
-        }
-        if let Err(error) = writer_result {
-            tracing::error!(error = %error, "recording writer failed during shutdown");
-        }
-        Err(failure)
+/// Keeps the first failure, which the recorder returns, and logs every other
+/// one.
+fn keep_first(first: &mut Option<Error>, result: Result<(), Error>) {
+    let Err(error) = result else {
+        return;
+    };
+    if first.is_some() {
+        tracing::error!(%error, "another failure while the recorder ended");
     } else {
-        workers_result?;
-        writer_result
+        *first = Some(error);
     }
 }
 
@@ -377,18 +370,14 @@ fn writer_failure(result: Result<Result<(), Error>, JoinError>) -> Error {
     }
 }
 
-async fn drain_workers(workers: &mut JoinSet<WorkerOutput>) -> Result<(), Error> {
-    let mut failure = None;
+async fn drain_workers(workers: &mut JoinSet<WorkerOutput>, failure: &mut Option<Error>) {
     while let Some(worker) = workers.join_next().await {
         let result = match worker {
             Ok((_master, result)) => result,
             Err(source) => Err(Error::WorkerTask(source)),
         };
-        if failure.is_none() {
-            failure = result.err();
-        }
+        keep_first(failure, result);
     }
-    failure.map_or(Ok(()), Err)
 }
 
 async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
@@ -408,12 +397,7 @@ async fn supervise(
     recordings: mpsc::Sender<CompletedRecording>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), Error> {
-    let seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(1, |duration| {
-            duration.as_secs() ^ u64::from(duration.subsec_nanos()) | 1
-        });
-    let mut backoff = Backoff::new(seed ^ u64::from(master.port().get()));
+    let mut backoff = Backoff::default();
 
     loop {
         if *shutdown.borrow_and_update() {
@@ -471,9 +455,7 @@ async fn supervise(
                     PumpOutcome::Shutdown => return Ok(()),
                     PumpOutcome::Dropped => {}
                 }
-                if connected_at.elapsed() >= STABLE_AFTER {
-                    backoff.reset();
-                }
+                backoff.session_ended(connected_at.elapsed());
             }
         }
 
@@ -915,25 +897,6 @@ mod tests {
     }
 
     #[test]
-    fn backoff_respects_exponential_caps_and_reset() {
-        let mut backoff = Backoff::new(42);
-        for cap_ms in [1_000_u64, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000] {
-            assert!(backoff.next_delay().as_millis() < u128::from(cap_ms));
-        }
-        backoff.reset();
-        assert!(backoff.next_delay().as_millis() < 1_000);
-    }
-
-    #[test]
-    fn backoff_is_deterministic_for_a_seed() {
-        let mut left = Backoff::new(99);
-        let mut right = Backoff::new(99);
-        for _ in 0..10 {
-            assert_eq!(left.next_delay(), right.next_delay());
-        }
-    }
-
-    #[test]
     fn link_control_masks_protection_bits() {
         let group = header_from_link_control(
             ControlOctet::new(0x80),
@@ -1106,12 +1069,12 @@ mod tests {
         };
         assert_eq!(manager.on_audio(audio, now), Ok(()));
 
-        let link_control = dmr_rewind::FullLinkControl {
+        let link_control = dmr_rewind_core::FullLinkControl {
             flco: 0.into(),
             feature_id: 0.into(),
             service_options: 4.into(),
-            destination_id: dmr_rewind::DmrId::new(3_100)?,
-            source_id: dmr_rewind::DmrId::new(3_109_999)?,
+            destination_id: dmr_rewind_core::DmrId::new(3_100)?,
+            source_id: dmr_rewind_core::DmrId::new(3_109_999)?,
             tail: [0; 3],
         };
         let data = link_control.to_bytes();
@@ -1167,11 +1130,11 @@ mod tests {
         let server = tokio::spawn(run_fake_open_terminal(socket));
         let temporary = tempfile::tempdir()?;
         let master = MasterConfig::new(
-            MasterName::new("BM-TEST".to_owned())?,
-            MasterHost::new(server_address.ip().to_string())?,
+            MasterName::new("BM-TEST")?,
+            MasterHost::new(&server_address.ip().to_string())?,
             std::num::NonZeroU16::new(server_address.port()).ok_or("zero bound port")?,
             dmr_rewind::SubscriberId::new(3_101_234)?,
-            PasswordVariable::new("UNUSED_IN_TEST".to_owned())?,
+            PasswordVariable::new("UNUSED_IN_TEST")?,
             vec![dmr_rewind::DestinationId::new(91)?],
         )?
         .with_bind("127.0.0.1:0".parse()?)?;
@@ -1375,7 +1338,8 @@ mod tests {
             let _released = wait.await;
             ("pending".to_owned(), Ok(()))
         });
-        let mut draining = Box::pin(drain_workers(&mut workers));
+        let mut failure = None;
+        let mut draining = Box::pin(drain_workers(&mut workers, &mut failure));
         assert!(
             tokio::time::timeout(Duration::from_millis(10), &mut draining)
                 .await
@@ -1383,7 +1347,11 @@ mod tests {
             "one failure must not abandon other workers"
         );
         release.send(()).map_err(|()| "worker was aborted")?;
-        assert!(matches!(draining.await, Err(Error::WriterStopped)));
+        draining.await;
+        assert!(matches!(failure, Some(Error::WriterStopped)), "{failure:?}");
+
+        keep_first(&mut failure, Err(Error::AlreadyFinished));
+        assert!(matches!(failure, Some(Error::WriterStopped)), "{failure:?}");
         Ok(())
     }
 

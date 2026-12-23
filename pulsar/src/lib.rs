@@ -3,10 +3,9 @@
 
 #![doc = include_str!("../README.md")]
 
-// These dependencies are used by the binary target. Acknowledging them here
-// keeps the workspace's per-target dependency lint useful.
+// These packages do their work in the program.
 use clap as _;
-use tracing_subscriber as _;
+use cli_console as _;
 
 pub mod capture;
 pub mod config;

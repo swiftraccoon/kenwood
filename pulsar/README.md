@@ -1,195 +1,149 @@
 # pulsar
 
-Receive-only `BrandMeister` DMR call recorder over
-[Open Terminal](https://github.com/swiftraccoon/kenwood/tree/main/dmr-rewind-core).
-The library provides checked configuration, an I/O-free capture state machine,
-JSON projection, blocking persistence and an owned asynchronous recorder. The
-binary subscribes to configured group/private destinations and stores raw
-AMBE+2 plus metadata. It sends no DMR voice and has no audio decoder or WAV output.
-DMR AMBE+2 cannot be sent to the workspace's D-STAR AMBE 3600x2400 decoder.
+Records DMR calls from `BrandMeister` master servers over the Internet. Pulsar
+logs in with your DMR ID, needs no radio and no hotspot, and saves each call of
+the talkgroups that you choose: the received AMBE+2 audio and a description in
+JSON. It never transmits, and it does not decode the audio.
 
-## Configure and run
+## Start
 
-Copy the tracked `pulsar.example.toml` from the workspace root to `pulsar.toml`.
-Use your seven-digit subscriber DMR ID and a master you can access. Consult
-[`BrandMeister` account setup](https://help.brandmeister.network/dashboard/register-for-an-account/)
-and [Hotspot Security](https://help.brandmeister.network/dashboard/hotspot-security/)
-for service credentials. Passwords come only from named environment variables;
-never store a password in TOML or logs.
+You need a seven-digit DMR ID, an [account] at `BrandMeister` and the
+[Hotspot Security] password of this ID, which is not the password of the
+website.
 
-```toml
-recordings_dir = "dmr-recordings"
-max_capture_records_per_call = 20000
-call_hang_secs = 3
-server_timeout_secs = 15
+[account]: https://help.brandmeister.network/dashboard/register-for-an-account/
+[Hotspot Security]: https://help.brandmeister.network/dashboard/hotspot-security/
 
-[[master]]
-name = "chosen-master"
-host = "3104.master.brandmeister.network"
-port = 54006
-dmr_id = 3101234
-password_env = "PULSAR_CHOSEN_MASTER_PASSWORD"
-bind = "0.0.0.0:0"
-talkgroups = [91, 3100]
-private_ids = []
-```
-
-The destination list is an example. Select traffic appropriate to your lawful
-archival use and the practices of its community.
+In the directory of the workspace, copy the sample configuration:
 
 ```sh
-read -rs PULSAR_CHOSEN_MASTER_PASSWORD
-export PULSAR_CHOSEN_MASTER_PASSWORD
-cargo run -p pulsar -- check --config pulsar.toml
-cargo run -p pulsar -- --config pulsar.toml
+cp pulsar.example.toml pulsar.toml
 ```
 
-`check` loads configuration and referenced credentials without opening a
-connection. Normal operation runs until Ctrl-C, finalizes open calls and drains
-the writer queue. `cargo run -p pulsar -- --help` describes CLI arguments.
+Set `dmr_id`, `host` and `talkgroups` in the copy. Choose talkgroups that the
+law and their community allow you to record. Then enter the password, which is
+not shown, check the configuration and record:
 
-| Setting | Contract |
-| --- | --- |
-| `recordings_dir` | Nonempty path; defaults to `dmr-recordings`. |
-| `max_capture_records_per_call` | Required nonzero count representable by the host. |
-| `call_hang_secs` | Positive monotonic quiet interval; defaults to 3 seconds. |
-| `server_timeout_secs` | Valid-packet timeout greater than 5 seconds; defaults to 15. |
-| `[[master]].name` | Nonempty trimmed label, unique under ASCII case folding. |
-| `[[master]].host` | IP literal or ASCII DNS name, without a scheme or port. |
-| `[[master]].port` | Nonzero remote UDP port; defaults to 54006. |
-| `[[master]].dmr_id` | Seven-digit outbound subscriber allocation. |
-| `[[master]].password_env` | Name matching `[A-Za-z_][A-Za-z0-9_]*`. |
-| `[[master]].bind` | Local endpoint, default `0.0.0.0:0`; port zero is ephemeral. |
-| `[[master]].talkgroups` | Nonempty, distinct nonzero 24-bit group destinations. |
-| `[[master]].private_ids` | Distinct nonzero 24-bit private destinations; defaults empty. |
+```sh
+read -rs PULSAR_BM_PASSWORD
+export PULSAR_BM_PASSWORD
+cargo run -p pulsar -- check
+cargo run -p pulsar
+```
 
-DNS resolution is fallible network I/O and must return the bind's IP family.
-All subscriptions for one master share one terminal stream. Adding destinations
-does not provide simultaneous coverage of overlapping calls.
-
-## Recording and completion
-
-Files are grouped by sanitized master label, destination and UTC date. A
-recording exists when its JSON sidecar exists. The writer atomically reserves
-the whole stem across processes, writes/syncs temporary bytes, then installs
-raw `.ambe` first and synced JSON last with non-overwriting hard links. The
-filesystem must support same-directory hard links. On Unix, the directory
-hierarchy and ancestor entries are synced before installation; the containing
-directory is synced after each final file installation. Other platforms sync
-file contents and make no directory-durability promise.
-
-A crash may leave `.reserve`, `.tmp` or raw-only files; readers ignore those
-without JSON, and later writes skip their stems. An error after JSON
-installation can leave a visible complete pair, including a final directory-sync
-error. Inspect JSON visibility before recovery; existing recordings are never
-overwritten. Filesystem synchronization is blocking and has no overall timeout.
-
-Completed calls pass through a bounded writer queue. A full queue pauses UDP
-consumption and can lose datagrams. Persistence or capture-limit failure stops
-the recorder. The retention limit is one budget shared by audio packets, voice
-headers and embedded records. Overflow discards the entire partial call. A
-20,000-record budget covers twenty minutes when every record is a 60 ms audio
-packet; ancillary records consume the same budget.
-
-UTC timestamps describe recordings. Independently supplied monotonic elapsed
-readings determine inactivity, so UTC clock adjustments do not end calls early
-or postpone expiry. Missing metadata stays explicit. A conflicting terminator
-retains its raw bytes without replacing the active call's identity. Only an
-observed terminator produces a terminator-ended call.
-
-Version 1 stores the accepted 27 audio bytes unchanged, in arrival order. All
-integers are little-endian:
+`check` opens no connection. It prints the first error, or what Pulsar will
+record:
 
 ```text
-Header (16 bytes): magic [u8;8] = "PLSRAMBE", version u16 = 1,
-                   record_len u16 = 34, reserved u32 = 0
-Record (34 bytes): sequence u32, flags u16, subtype u8, ambe [u8;27]
+valid: 1 master connection(s), 2 subscription(s), output dmr-recordings, max 20000 capture records/call
 ```
 
-The `pulsar-recording/1` JSON view contains connection/call identity, UTC timing,
-end reason, counts, transport sequences, the raw filename, raw twelve-byte
-voice headers, variable embedded bodies and an empty or twelve-byte terminator.
-It retains master-provided callsign text as a lossy display view and exact ten
-wire bytes separately as `callsign_wire_hex`. The raw-container version remains 1.
+Pulsar records until Ctrl-C, which saves the calls that are still open. An event
+on stderr names the JSON file of each saved call. After a lost connection Pulsar
+logs in again. `cargo run -p pulsar -- --help` has the options and the exit
+codes, and says what else ends the program.
 
-## Library workflows
+## Settings
 
-```rust
-use std::time::Duration;
-use chrono::{DateTime, Utc};
-use dmr_rewind_core::{DmrAudioSubtype, PacketFlags};
-use pulsar::capture::{AudioPacket, CaptureManager, CaptureRecordLimit,
-    CaptureTime, FinishReason, StreamOrigin};
-use pulsar::config::Config;
-use pulsar::writer::{container_bytes, RecordingDoc};
+`pulsar.toml` begins with the settings that all servers share. A name that is
+not in these tables is an error.
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let config: Config = r#"
-max_capture_records_per_call = 1
-[[master]]
-name = "local"
-host = "127.0.0.1"
-dmr_id = 3101234
-password_env = "PULSAR_PASSWORD"
-talkgroups = [91]
-"#.parse()?;
-let master = config.masters().first().ok_or("no master")?;
-let origin = StreamOrigin::new(master, "127.0.0.1:54006".parse()?);
-let now = CaptureTime::new(DateTime::<Utc>::UNIX_EPOCH, Duration::ZERO);
-let packet = AudioPacket { transport_seq: u32::MAX.into(),
-    flags: PacketFlags::from_bits(0x8001), subtype: DmrAudioSubtype::new(6)?,
-    ambe: [0xA5;27] };
-let mut capture = CaptureManager::new(origin.clone(), config.max_capture_records_per_call());
-capture.on_audio(packet, now)?;
-assert!(capture.on_audio(packet, now).is_err());
-assert!(!capture.is_active());
+| Setting | Value |
+| --- | --- |
+| `recordings_dir` | directory of the recordings; `dmr-recordings` if not set |
+| `max_capture_records_per_call` | how many packets a call may have; must be set |
+| `call_hang_secs` | a call ends after this many seconds without a packet; at least 1, 3 if not set |
+| `server_timeout_secs` | a connection is lost after this many seconds without a packet from the server; at least 6, 15 if not set |
 
-let mut capture = CaptureManager::new(origin, CaptureRecordLimit::new(2)?);
-capture.on_audio(packet, now)?;
-let call = capture.finish(FinishReason::Shutdown,
-    CaptureTime::new(now.wall(), Duration::from_millis(60))).ok_or("no call")?;
-assert!(call.terminator().is_none());
-let raw = container_bytes(call.audio_packets());
-assert_eq!(raw.len(), 16 + 34);
-assert_eq!(raw.get(23..50), Some(&[0xA5;27][..]));
-let metadata = serde_json::to_value(RecordingDoc::from(&call))?;
-assert_eq!(metadata.pointer("/audio/packets").and_then(serde_json::Value::as_u64), Some(1));
-# Ok(())
-# }
+Then comes a `[[master]]` table for each server:
+
+| Setting | Value |
+| --- | --- |
+| `name` | your name for the server, a part of the paths; two servers cannot have the same one |
+| `host` | host name or IP address, without a scheme or a port |
+| `port` | UDP port; 54006 if not set |
+| `dmr_id` | your DMR ID, seven digits |
+| `password_env` | name of the environment variable that has the password: letters, digits and `_`, no digit first |
+| `talkgroups` | the talkgroups to record, 1 to 16777215; at least one, none twice |
+| `private_ids` | DMR IDs, none twice; private calls to them are recorded, too; none if not set |
+| `bind` | local address and port; any address and a free port if not set. Set `[::]:0` to reach a host name over IPv6 |
+
+Pulsar keeps the packets of a call in memory until it ends. A call with more
+than `max_capture_records_per_call` packets is not saved, and Pulsar ends with
+an error. 20000 packets are 20 minutes of voice, or less if the server also
+sends packets without voice.
+
+Never write the password into `pulsar.toml`.
+
+## Recordings
+
+Each call has two files with the same name:
+
+```text
+dmr-recordings/BM-US-CHICAGO/GROUP-91/2026-01-02/
+    20260102T030405678Z_W1AW-3101234_TG91_0000002A.ambe
+    20260102T030405678Z_W1AW-3101234_TG91_0000002A.json
 ```
 
-Completed records provide immutable accessors. Persistence adds the reserved raw
-filename while retaining the stable JSON view:
+- The directories are the server, the destination and the date. The name has the
+  start of the call, the station, the destination and the sequence number of the
+  first voice packet. Dates and times are UTC.
+- The `.ambe` file has the voice packets as they arrived.
+- The `.json` file has both sides of the call, the times, the reason why it
+  ended and the packets without voice. It is saved last: a recording is complete
+  when it exists. An `.ambe` file alone is left over from a failure.
+- No file is replaced. Several recorders can share a directory.
+
+The module [`pulsar::writer`] has the layout of both files and all forms of the
+names.
+
+[`pulsar::writer`]: https://swiftraccoon.github.io/kenwood/pulsar/writer/
+
+## Record from your own program
+
+```toml
+[dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[dependencies.pulsar]
+git = "https://github.com/swiftraccoon/kenwood"
+```
+
+This program records for an hour, or until something fails:
 
 ```rust,no_run
-use pulsar::{capture::CompletedRecording, writer::{Writer, WriteError}};
-fn persist(call: &CompletedRecording) -> Result<std::path::PathBuf, WriteError> {
-    Writer::new("dmr-recordings".into()).write(call)
-}
-```
+use std::{path::Path, time::Duration};
 
-`Recorder::wait` retains task ownership when its future is cancelled. Dropping
-the handle requests shutdown; its coordinator continues draining on the
-runtime. Keep the runtime alive and await completion to collect failures.
-Signal-handler failure takes the same drain path as an ordinary interrupt.
-Queue draining and blocking filesystem synchronization have no overall deadline.
+use pulsar::{config::Config, session::Recorder};
 
-```rust,no_run
-use std::time::Duration;
-use pulsar::{config::Config, session::{Error, Recorder}};
-async fn record_for_one_minute(config: Config) -> Result<(), Error> {
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = Config::load(Path::new("pulsar.toml"))?;
     let mut recorder = Recorder::start(config)?;
     tokio::select! {
-        completed = recorder.wait() => return completed,
-        () = tokio::time::sleep(Duration::from_secs(60)) => {}
+        failed = recorder.wait() => failed?,
+        () = tokio::time::sleep(Duration::from_secs(3600)) => {
+            recorder.shutdown().await?;
+        }
     }
-    recorder.shutdown().await
+    Ok(())
 }
 ```
 
-This unpublished API is experimental. Configuration uses checked constructors,
-accessors and `FromStr`; capture records carry canonical wire types; external
-completion reasons cannot invent terminators; metadata projection is
-`RecordingDoc::new`/`From`; and recorder handles expose explicit shutdown.
+If your packets come from another source, `pulsar::capture` joins them to calls
+and `pulsar::writer` saves these.
 
-Pulsar is GPL-2.0-or-later.
+## Limits
+
+- A server sends one call at a time on a connection. A call hides another one
+  that overlaps it, whichever of your talkgroups the two are on.
+- No crate of the workspace decodes AMBE+2, so there is no WAV file. `mbelib-rs`
+  decodes the AMBE of D-STAR, which is another format.
+- 32 finished calls can wait for the disk. A connection that has another one
+  receives nothing until there is room, and packets can get lost.
+- The traffic with the server is not encrypted; see the limits of
+  [`dmr-rewind`](https://github.com/swiftraccoon/kenwood/tree/main/dmr-rewind).
+- The API is experimental and changes without notice.
+
+Part of the [kenwood workspace](https://github.com/swiftraccoon/kenwood).
+License: GPL-2.0-or-later.

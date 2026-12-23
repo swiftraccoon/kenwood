@@ -1,43 +1,47 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Pure, I/O-free DMR call assembly.
+//! Joins the packets of a connection to calls, without I/O and without a clock.
 //!
-//! One `BrandMeister` Open Terminal connection carries at most one simultaneous
-//! call. The capture manager therefore keeps one optional call, tolerates media
-//! arriving before its superheader, and finalizes a prior call if a different
-//! superheader replaces it.
+//! A server sends one call at a time on a connection, so a [`CaptureManager`]
+//! has at most one open call. Any packet of a call opens one, apart from a
+//! terminator. The packet that says who calls whom can come later than the
+//! first audio, or never.
+//!
+//! A call ends with a terminator, with the announcement of another call, after
+//! a pause, or when the program ends it. The result is a
+//! [`CompletedRecording`], which
+//! [`Writer::write`](crate::writer::Writer::write) saves.
 
-use std::fmt;
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
+use checked_newtype::forward_formats;
 use chrono::{DateTime, Utc};
 use dmr_rewind_core::{Callsign, DmrAudioSubtype, PacketFlags, TransportSequence, WireDmrId};
 
-/// Number of AMBE+2 codewords in one 60 ms DMR audio packet.
+/// The number of AMBE+2 frames in an audio packet. Each has 20 ms of voice.
 pub const AMBE_FRAMES_PER_PACKET: u64 = 3;
-/// Number of codec bytes in one Open Terminal DMR audio packet.
+/// The number of AMBE+2 bytes in an audio packet.
 pub const AMBE_BYTES_PER_PACKET: u64 = 27;
 
-/// Maximum number of repeatable event records retained for one call.
+/// How many packets one call may have, at least 1.
 ///
-/// This is an operator storage policy, not a claim about a protocol maximum.
-/// The budget is shared by audio packets, voice-header records, and embedded
-/// link-control records. The single superheader and terminator fields do not
-/// grow with call duration and are not charged against this limit.
+/// The packets stay in memory until the call ends; this limits how many there
+/// are. Audio packets, voice headers and embedded data count together, the
+/// superheader and the terminator do not count. 20,000 audio packets are 20
+/// minutes of voice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CaptureRecordLimit(NonZeroUsize);
 
 impl CaptureRecordLimit {
-    /// Validate an operator-supplied per-call record limit.
+    /// Accept a limit of at least one packet.
     ///
     /// # Errors
     ///
-    /// Returns [`CaptureRecordLimitError::Zero`] for zero or
-    /// [`CaptureRecordLimitError::TooLarge`] when the count cannot be
-    /// represented on this platform.
+    /// Returns [`CaptureRecordLimitError::Zero`], or
+    /// [`CaptureRecordLimitError::TooLarge`] for a number that is no `usize`.
     pub fn new(count: u64) -> Result<Self, CaptureRecordLimitError> {
         let count = NonZeroU64::new(count).ok_or(CaptureRecordLimitError::Zero)?;
         let count = usize::try_from(count.get())
@@ -46,7 +50,7 @@ impl CaptureRecordLimit {
         Ok(Self(count))
     }
 
-    /// Maximum retained repeatable event records per call.
+    /// Return the number of packets.
     #[must_use]
     pub const fn get(self) -> usize {
         self.0.get()
@@ -66,41 +70,14 @@ impl From<CaptureRecordLimit> for usize {
     }
 }
 
-impl fmt::Display for CaptureRecordLimit {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.get(), formatter)
-    }
-}
+forward_formats!(CaptureRecordLimit, get: Display, Binary, Octal, LowerHex, UpperHex);
 
-impl fmt::Binary for CaptureRecordLimit {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Binary::fmt(&self.get(), formatter)
-    }
-}
-
-impl fmt::Octal for CaptureRecordLimit {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Octal::fmt(&self.get(), formatter)
-    }
-}
-
-impl fmt::LowerHex for CaptureRecordLimit {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::LowerHex::fmt(&self.get(), formatter)
-    }
-}
-
-impl fmt::UpperHex for CaptureRecordLimit {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::UpperHex::fmt(&self.get(), formatter)
-    }
-}
-
-/// UTC metadata and an independently supplied monotonic elapsed reading.
+/// When a packet arrived: the time of day and the reading of a steady clock.
 ///
-/// Use one monotonic origin for the lifetime of a capture manager. Decreasing
-/// elapsed readings are clamped to its preceding activity reading. UTC clock
-/// adjustments change metadata only and never determine inactivity.
+/// The time of day goes into the metadata. The steady clock alone decides how
+/// long a call has paused, so a change of the system time neither ends a call
+/// nor keeps it open. All readings for one [`CaptureManager`] come from the
+/// same clock. One that is earlier than the reading before counts as that one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureTime {
     wall: DateTime<Utc>,
@@ -108,64 +85,65 @@ pub struct CaptureTime {
 }
 
 impl CaptureTime {
-    /// Pair a UTC timestamp with elapsed time since a caller-owned clock origin.
+    /// Combine a time of day with the time since any fixed moment.
     #[must_use]
     pub const fn new(wall: DateTime<Utc>, elapsed: Duration) -> Self {
         Self { wall, elapsed }
     }
-    /// Return the UTC metadata timestamp.
+    /// Return the time of day.
     #[must_use]
     pub const fn wall(self) -> DateTime<Utc> {
         self.wall
     }
-    /// Return the monotonic elapsed reading.
+    /// Return the reading of the steady clock.
     #[must_use]
     pub const fn elapsed(self) -> Duration {
         self.elapsed
     }
 }
 
-/// Invalid per-call capture record policy.
+/// Why a [`CaptureRecordLimit`] was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CaptureRecordLimitError {
-    /// A zero-record limit cannot retain a recording.
+    /// The limit is zero.
     #[error("capture record count must be greater than zero")]
     Zero,
-    /// The count cannot be represented on this platform.
+    /// The limit is no `usize` on this computer.
     #[error("capture record count {count} exceeds this platform's addressable capacity")]
     TooLarge {
-        /// Rejected operator-supplied count.
+        /// Rejected limit.
         count: NonZeroU64,
     },
 }
 
-/// A live call exceeded its configured record-retention budget.
+/// Why a [`CaptureManager`] did not take a packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum CaptureError {
-    /// One more record arrived after the call reached its configured limit.
+    /// The call has as many packets as its limit allows. The whole call is
+    /// dropped, and the next packet begins another one.
     #[error(
         "capture record limit {limit} exceeded after {retained_records} retained records; partial call was discarded"
     )]
     RecordLimitExceeded {
-        /// Configured maximum retained records for one call.
+        /// The [`CaptureRecordLimit`].
         limit: usize,
-        /// Records retained before the rejected record arrived.
+        /// How many packets the call had.
         retained_records: usize,
     },
 }
 
-/// Kind of DMR voice session described by a superheader.
+/// The kind of a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionType {
-    /// Group call to a talkgroup.
+    /// Call to a talkgroup.
     Group,
-    /// Private call to an individual DMR ID.
+    /// Private call to a DMR ID.
     Private,
 }
 
 impl SessionType {
-    /// Lowercase value used in metadata.
+    /// Return `group` or `private`, as in the metadata.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -175,43 +153,40 @@ impl SessionType {
     }
 }
 
-/// DMR identity from an Open Terminal superheader.
+/// One side of a call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DmrIdentity {
-    /// Numeric DMR ID.
+    /// DMR ID or talkgroup, or 0 if it is not known.
     pub id: WireDmrId,
-    /// Exact padded bytes supplied by the master, or no callsign for full LC.
+    /// Call sign with its padding, or `None` if the packet has none. Only a
+    /// superheader has call signs.
     pub callsign: Option<Callsign>,
 }
 
-/// Call identity and routing information from an Open Terminal superheader.
+/// Who calls whom, from a superheader or from full link control.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuperHeader {
-    /// Group or private voice.
+    /// Call to a talkgroup or to a station.
     pub session_type: SessionType,
-    /// Transmitting station.
+    /// The station that calls.
     pub source: DmrIdentity,
-    /// Talkgroup or private destination.
+    /// The talkgroup or the station that is called.
     pub destination: DmrIdentity,
 }
 
-/// Where a call was received.
+/// The connection over which a call came.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamOrigin {
-    /// Configured master name.
     pub(crate) master: String,
-    /// Configured master host.
     pub(crate) host: String,
-    /// Configured master UDP port.
     pub(crate) port: std::num::NonZeroU16,
-    /// Resolved peer address for this session.
     pub(crate) peer: SocketAddr,
-    /// Seven-digit subscriber DMR ID used by this software terminal.
     pub(crate) dmr_id: dmr_rewind::SubscriberId,
 }
 
 impl StreamOrigin {
-    /// Record a validated master configuration and the connection's resolved peer.
+    /// Combine the configuration of a server with the address that its host led
+    /// to.
     #[must_use]
     pub fn new(master: &crate::config::MasterConfig, peer: SocketAddr) -> Self {
         Self {
@@ -222,12 +197,12 @@ impl StreamOrigin {
             dmr_id: master.dmr_id(),
         }
     }
-    /// Borrow the configured operator label.
+    /// Return the name that the user gave the server.
     #[must_use]
     pub fn master(&self) -> &str {
         &self.master
     }
-    /// Borrow the configured resolver host.
+    /// Return the configured host name or IP address.
     #[must_use]
     pub fn host(&self) -> &str {
         &self.host
@@ -237,61 +212,60 @@ impl StreamOrigin {
     pub const fn port(&self) -> std::num::NonZeroU16 {
         self.port
     }
-    /// Return the resolved peer.
+    /// Return the address and port of the server.
     #[must_use]
     pub const fn peer(&self) -> SocketAddr {
         self.peer
     }
-    /// Return the terminal subscriber ID.
+    /// Return the DMR ID of the login.
     #[must_use]
     pub const fn dmr_id(&self) -> dmr_rewind::SubscriberId {
         self.dmr_id
     }
 }
 
-/// One received DMR audio packet, archived exactly as delivered by Open Terminal.
+/// An audio packet as it arrived: 60 ms of voice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioPacket {
-    /// Open Terminal transport sequence number.
+    /// Sequence number of the datagram.
     pub transport_seq: TransportSequence,
-    /// Open Terminal header flags.
+    /// Flags of the datagram.
     pub flags: PacketFlags,
-    /// DMR packet subtype supplied by Open Terminal.
+    /// Subtype of the packet.
     pub subtype: DmrAudioSubtype,
-    /// Three packed 9-byte AMBE+2 mode-33 codewords.
+    /// Three AMBE+2 frames (mode 33) of 9 bytes.
     pub ambe: [u8; 27],
 }
 
-/// A DMR voice-header record observed during a call.
+/// A voice header as it arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VoiceHeaderRecord {
-    /// Open Terminal transport sequence number.
+    /// Sequence number of the datagram.
     pub transport_seq: TransportSequence,
-    /// Open Terminal header flags.
+    /// Flags of the datagram.
     pub flags: PacketFlags,
-    /// Raw 12-byte DMR voice-header payload.
+    /// Full link control.
     pub data: [u8; 12],
 }
 
-/// A DMR terminator with Full Link Control observed at the end of a call.
+/// A terminator as it arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminatorRecord {
-    /// Open Terminal transport sequence number.
+    /// Sequence number of the datagram.
     pub transport_seq: TransportSequence,
-    /// Open Terminal header flags.
+    /// Flags of the datagram.
     pub flags: PacketFlags,
-    /// Raw 12-byte terminator Full Link Control, when supplied by the master.
+    /// Full link control, or `None` for an empty terminator.
     pub data: Option<[u8; 12]>,
 }
 
-/// An uninterpreted DMR embedded-data record observed during a call.
+/// Embedded data as they arrived. Pulsar does not interpret them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddedLcRecord {
-    /// Open Terminal transport sequence number.
+    /// Sequence number of the datagram.
     pub transport_seq: TransportSequence,
-    /// Open Terminal header flags.
+    /// Flags of the datagram.
     pub flags: PacketFlags,
-    /// Exact embedded-data body bytes received from the master.
     data: Vec<u8>,
 }
 
@@ -303,11 +277,11 @@ impl EmbeddedLcRecord {
             data: event.into_data(),
         }
     }
-    /// Preserve an embedded body under the codec's outer payload bound.
+    /// Accept up to [`MAX_PAYLOAD_LEN`](dmr_rewind_core::MAX_PAYLOAD_LEN) bytes.
     ///
     /// # Errors
     ///
-    /// Returns [`dmr_rewind_core::CodecError::PayloadTooLong`] above the wire limit.
+    /// Returns [`dmr_rewind_core::CodecError::PayloadTooLong`] for more.
     pub fn new(
         transport_seq: TransportSequence,
         flags: PacketFlags,
@@ -325,30 +299,30 @@ impl EmbeddedLcRecord {
             data,
         })
     }
-    /// Borrow uninterpreted embedded bytes.
+    /// Return the bytes.
     #[must_use]
     pub fn data(&self) -> &[u8] {
         &self.data
     }
 }
 
-/// Why a captured call ended.
+/// Why a call ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndReason {
-    /// A DMR terminator was received.
+    /// A terminator arrived.
     Terminator,
-    /// No call traffic arrived during the configured hang interval.
+    /// No packet of the call arrived for the configured time.
     Inactivity,
-    /// A different superheader replaced the call on the connection.
+    /// Another call began on the connection.
     Replaced,
-    /// The Open Terminal session disconnected.
+    /// The connection ended during the call.
     Disconnect,
-    /// Pulsar shut down while the call was open.
+    /// The recorder was stopped during the call.
     Shutdown,
 }
 
 impl EndReason {
-    /// Lowercase value used in metadata.
+    /// Return the name in lower case, such as `terminator`, as in the metadata.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -361,14 +335,16 @@ impl EndReason {
     }
 }
 
-/// External completion causes that cannot invent an observed terminator.
+/// Why a program ends a call with [`CaptureManager::finish`].
+///
+/// The two other values of [`EndReason`] come from packets only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinishReason {
-    /// No call traffic arrived during the configured hang interval.
+    /// No packet of the call arrived for the configured time.
     Inactivity,
-    /// The terminal connection ended.
+    /// The connection ended.
     Disconnect,
-    /// Recorder shutdown was requested.
+    /// The recorder is stopped.
     Shutdown,
 }
 
@@ -382,100 +358,102 @@ impl From<FinishReason> for EndReason {
     }
 }
 
-/// A finished call ready for persistent storage.
+/// A call that ended, with its packets in the order of their arrival.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletedRecording {
-    /// Connection on which this call arrived.
     pub(crate) origin: StreamOrigin,
-    /// Superheader, if one arrived before the call ended.
     pub(crate) header: Option<SuperHeader>,
-    /// Wall clock when the first event for this call arrived.
     pub(crate) started_at: DateTime<Utc>,
-    /// Wall clock when the call was finalized.
     pub(crate) ended_at: DateTime<Utc>,
-    /// Reason the call was finalized.
     pub(crate) end_reason: EndReason,
-    /// Audio packets in arrival order.
     pub(crate) audio_packets: Vec<AudioPacket>,
-    /// Voice-header records in arrival order.
     pub(crate) voice_headers: Vec<VoiceHeaderRecord>,
-    /// Terminator Full Link Control, when a terminator ended the call.
     pub(crate) terminator: Option<TerminatorRecord>,
-    /// Embedded link-control records in arrival order.
     pub(crate) embedded_lc: Vec<EmbeddedLcRecord>,
 }
 
 impl CompletedRecording {
-    /// Borrow the connection identity.
+    /// Return the connection over which the call came.
     #[must_use]
     pub const fn origin(&self) -> &StreamOrigin {
         &self.origin
     }
-    /// Borrow observed or enriched routing metadata.
+    /// Return who called whom, or `None` if no packet of the call said it.
+    ///
+    /// It can come from several packets, each of which adds what the ones
+    /// before did not say.
     #[must_use]
     pub const fn header(&self) -> Option<&SuperHeader> {
         self.header.as_ref()
     }
-    /// Return the first-event UTC timestamp.
+    /// Return the time of the first packet.
     #[must_use]
     pub const fn started_at(&self) -> DateTime<Utc> {
         self.started_at
     }
-    /// Return the completion UTC timestamp.
+    /// Return the time at which the call was ended.
+    ///
+    /// After [`EndReason::Inactivity`] this is later than the last packet, by the
+    /// pause that ended the call.
     #[must_use]
     pub const fn ended_at(&self) -> DateTime<Utc> {
         self.ended_at
     }
-    /// Return the cause of completion.
+    /// Return why the call ended.
     #[must_use]
     pub const fn end_reason(&self) -> EndReason {
         self.end_reason
     }
-    /// Borrow audio packets in arrival order.
+    /// Return the audio packets.
     #[must_use]
     pub fn audio_packets(&self) -> &[AudioPacket] {
         &self.audio_packets
     }
-    /// Borrow received voice headers.
+    /// Return the voice headers.
     #[must_use]
     pub fn voice_headers(&self) -> &[VoiceHeaderRecord] {
         &self.voice_headers
     }
-    /// Borrow the observed terminator when it caused completion.
+    /// Return the terminator that ended the call.
+    ///
+    /// It can name other stations than [`Self::header`], which then keeps what
+    /// the packets before said.
     #[must_use]
     pub const fn terminator(&self) -> Option<&TerminatorRecord> {
         self.terminator.as_ref()
     }
-    /// Borrow uninterpreted embedded records.
+    /// Return the embedded data.
     #[must_use]
     pub fn embedded_lc(&self) -> &[EmbeddedLcRecord] {
         &self.embedded_lc
     }
-    /// Number of received 60 ms audio packets.
+    /// Return the number of audio packets.
     #[must_use]
     pub fn packet_count(&self) -> u64 {
         u64::try_from(self.audio_packets.len()).unwrap_or(u64::MAX)
     }
 
-    /// Number of packed 20 ms AMBE+2 codewords.
+    /// Return the number of AMBE+2 frames, three in each audio packet.
     #[must_use]
     pub fn ambe_frame_count(&self) -> u64 {
         self.packet_count().saturating_mul(AMBE_FRAMES_PER_PACKET)
     }
 
-    /// Number of raw AMBE+2 payload bytes.
+    /// Return the number of AMBE+2 bytes, 27 in each audio packet.
     #[must_use]
     pub fn audio_byte_count(&self) -> u64 {
         self.packet_count().saturating_mul(AMBE_BYTES_PER_PACKET)
     }
 
-    /// Codec duration based on received audio packets.
+    /// Return how many seconds of voice arrived, 0.06 in each audio packet.
     #[must_use]
     pub fn codec_duration_s(&self) -> f64 {
         Duration::from_millis(self.packet_count().saturating_mul(60)).as_secs_f64()
     }
 
-    /// Nonnegative wall-clock duration between the first event and finalization.
+    /// Return the seconds between [`Self::started_at`] and [`Self::ended_at`].
+    ///
+    /// They are 0 if the system time was set back by more than that.
     #[must_use]
     pub fn wall_duration_s(&self) -> f64 {
         self.ended_at
@@ -484,7 +462,7 @@ impl CompletedRecording {
             .map_or(0.0, |duration| duration.as_secs_f64())
     }
 
-    /// First audio packet's Open Terminal sequence number.
+    /// Return the sequence number of the first audio packet.
     #[must_use]
     pub fn first_transport_seq(&self) -> Option<TransportSequence> {
         self.audio_packets
@@ -492,7 +470,7 @@ impl CompletedRecording {
             .map(|packet| packet.transport_seq)
     }
 
-    /// Last audio packet's Open Terminal sequence number.
+    /// Return the sequence number of the last audio packet.
     #[must_use]
     pub fn last_transport_seq(&self) -> Option<TransportSequence> {
         self.audio_packets.last().map(|packet| packet.transport_seq)
@@ -531,7 +509,49 @@ impl OpenCall {
     }
 }
 
-/// Assembles events from one Open Terminal connection into completed calls.
+/// Joins the packets of one connection to calls.
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use chrono::{DateTime, Utc};
+/// use dmr_rewind_core::{DmrAudioSubtype, PacketFlags};
+/// use pulsar::capture::{
+///     AudioPacket, CaptureManager, CaptureRecordLimit, CaptureTime, EndReason,
+///     StreamOrigin,
+/// };
+/// # let config: pulsar::config::Config = r#"
+/// # max_capture_records_per_call = 1
+/// # [[master]]
+/// # name = "example"
+/// # host = "203.0.113.10"
+/// # dmr_id = 3101234
+/// # password_env = "PULSAR_PASSWORD"
+/// # talkgroups = [91]
+/// # "#.parse()?;
+/// # let master = config.masters().first().ok_or("no server")?;
+///
+/// // `master` is a `MasterConfig`.
+/// let origin = StreamOrigin::new(master, "203.0.113.10:54006".parse()?);
+/// let mut calls = CaptureManager::new(origin, CaptureRecordLimit::new(20_000)?);
+///
+/// let start = CaptureTime::new(DateTime::<Utc>::UNIX_EPOCH, Duration::ZERO);
+/// let voice = AudioPacket {
+///     transport_seq: 42.into(),
+///     flags: PacketFlags::NONE,
+///     subtype: DmrAudioSubtype::new(0)?,
+///     ambe: [0; 27],
+/// };
+/// calls.on_audio(voice, start)?;
+///
+/// // Nothing more arrives for three seconds.
+/// let pause = Duration::from_secs(3);
+/// let later = CaptureTime::new(start.wall() + pause, pause);
+/// let call = calls.finish_if_inactive(later, pause).ok_or("still open")?;
+/// assert_eq!(call.audio_packets(), [voice]);
+/// assert_eq!(call.end_reason(), EndReason::Inactivity);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug)]
 pub struct CaptureManager {
     origin: StreamOrigin,
@@ -540,8 +560,7 @@ pub struct CaptureManager {
 }
 
 impl CaptureManager {
-    /// Create a capture manager for one live Open Terminal connection with an
-    /// explicit per-call record-retention limit.
+    /// Begin without an open call. The limit holds for each call.
     #[must_use]
     pub const fn new(origin: StreamOrigin, record_limit: CaptureRecordLimit) -> Self {
         Self {
@@ -551,12 +570,18 @@ impl CaptureManager {
         }
     }
 
-    /// Attach a call superheader.
+    /// Take who calls whom, from a superheader or a voice header, and return the
+    /// call that this ends.
     ///
-    /// A header attaches to an existing headerless call without losing late
-    /// audio. An identical repeated header only refreshes activity. A different
-    /// header finalizes the prior call with [`EndReason::Replaced`] and starts
-    /// the newly announced call.
+    /// | Open call | Effect |
+    /// | --- | --- |
+    /// | none | a call begins |
+    /// | one that nothing has named yet | it gets this header |
+    /// | the same one | it gets the IDs and call signs that it lacks |
+    /// | another one | it ends with [`EndReason::Replaced`], and a call begins |
+    ///
+    /// Two headers name the same call if its kind and both IDs are equal. An ID
+    /// of 0 is one that is not known and equals every ID.
     pub fn on_super_header(
         &mut self,
         header: SuperHeader,
@@ -593,24 +618,26 @@ impl CaptureManager {
         }
     }
 
-    /// Append one 60 ms DMR audio packet, opening a headerless call if needed.
+    /// Add an audio packet. A call begins if none is open.
     ///
     /// # Errors
     ///
-    /// Returns [`CaptureError::RecordLimitExceeded`] and discards the entire
-    /// partial call when this packet would exceed the configured limit.
+    /// Returns [`CaptureError::RecordLimitExceeded`] and drops the call when it
+    /// has as many packets as the limit allows.
     pub fn on_audio(&mut self, packet: AudioPacket, now: CaptureTime) -> Result<(), CaptureError> {
         let open = self.open_for_record(now)?;
         open.audio_packets.push(packet);
         Ok(())
     }
 
-    /// Preserve a raw DMR voice-header record.
+    /// Add the bytes of a voice header. A call begins if none is open.
+    ///
+    /// The bytes do not name the call; pass their content to
+    /// [`Self::on_super_header`] first.
     ///
     /// # Errors
     ///
-    /// Returns [`CaptureError::RecordLimitExceeded`] and discards the entire
-    /// partial call when this record would exceed the configured limit.
+    /// Returns the same error as [`Self::on_audio`].
     pub fn on_voice_header(
         &mut self,
         record: VoiceHeaderRecord,
@@ -621,12 +648,11 @@ impl CaptureManager {
         Ok(())
     }
 
-    /// Preserve an uninterpreted embedded-data record.
+    /// Add embedded data. A call begins if none is open.
     ///
     /// # Errors
     ///
-    /// Returns [`CaptureError::RecordLimitExceeded`] and discards the entire
-    /// partial call when this record would exceed the configured limit.
+    /// Returns the same error as [`Self::on_audio`].
     pub fn on_embedded_lc(
         &mut self,
         record: EmbeddedLcRecord,
@@ -637,12 +663,10 @@ impl CaptureManager {
         Ok(())
     }
 
-    /// Enrich the current call from terminator Full Link Control.
+    /// Give the open call the header that a terminator has, if it has none, or
+    /// the IDs that it lacks.
     ///
-    /// A terminator describes the call already in progress, not a new call.
-    /// It may fill a missing header or missing
-    /// IDs on a compatible header, but a conflicting identity is ignored and
-    /// no call is opened or replaced.
+    /// Nothing changes if the terminator names another call.
     pub(crate) fn enrich_from_terminator(&mut self, header: SuperHeader) {
         let Some(open) = self.open.as_mut() else {
             return;
@@ -657,9 +681,8 @@ impl CaptureManager {
         }
     }
 
-    /// Finalize the current call after a received DMR terminator.
-    ///
-    /// Returns `None` if no event has opened a call.
+    /// End the open call with a terminator and return it, or `None` if no call is
+    /// open.
     pub fn on_terminator(
         &mut self,
         record: TerminatorRecord,
@@ -672,9 +695,7 @@ impl CaptureManager {
         Some(self.complete(open, EndReason::Terminator, now.wall))
     }
 
-    /// Finalize the call only when its inactivity is at least `hang`.
-    ///
-    /// UTC clock changes do not affect expiry; only monotonic elapsed time is used.
+    /// End the open call if its last packet is at least `hang` old, and return it.
     pub fn finish_if_inactive(
         &mut self,
         now: CaptureTime,
@@ -692,22 +713,20 @@ impl CaptureManager {
         }
     }
 
-    /// Finalize the current call with an externally determined reason.
-    ///
-    /// Session supervisors use this for disconnect and shutdown. Returns
-    /// `None` if no event has opened a call.
+    /// End the open call without a terminator and return it, or `None` if no call
+    /// is open.
     pub fn finish(&mut self, reason: FinishReason, now: CaptureTime) -> Option<CompletedRecording> {
         let open = self.open.take()?;
         Some(self.complete(open, reason.into(), now.wall))
     }
 
-    /// Whether a call is currently open.
+    /// Return whether a call is open.
     #[must_use]
     pub const fn is_active(&self) -> bool {
         self.open.is_some()
     }
 
-    /// Last activity time for the open call.
+    /// Return the time of the last packet of the open call.
     #[must_use]
     pub fn last_activity_at(&self) -> Option<DateTime<Utc>> {
         self.open.as_ref().map(|open| open.last_activity_at.wall)
