@@ -13,10 +13,6 @@ pub use client::{
     SuperHeaderEvent, TerminatorEvent, VoiceHeaderEvent,
 };
 pub use config::{ConfigError, DestinationId, SubscriberId, SubscriptionKind};
-pub use dmr_rewind_core::{
-    Callsign, DEFAULT_OPEN_TERMINAL_PORT, DmrId, FullLinkControl, PacketFlags, PacketType, Payload,
-    SessionType, SuperHeader,
-};
 
 mod client;
 mod config;

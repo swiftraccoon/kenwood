@@ -8,13 +8,14 @@ use std::io;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use checked_newtype as _;
 use dmr_rewind::{
     Client, ClientConfig, DestinationId, Error as ClientError, Event, EventKind, EventMetadata,
     SubscriberId, Subscription,
 };
 use dmr_rewind_core::{
     Callsign, CodecError, DmrAudioSubtype, FullLinkControl, MAX_DATAGRAM_LEN, MAX_PAYLOAD_LEN,
-    Packet, PacketFlags, PacketType, Payload, SERVICE_OPEN_TERMINAL, SessionType,
+    Packet, PacketFlags, PacketType, Payload, ServiceCode, SessionType,
     Subscription as WireSubscription, SuperHeader, VersionData, authentication_digest,
 };
 use socket2::SockRef;
@@ -151,7 +152,8 @@ async fn receive_initial_keepalive(socket: &UdpSocket) -> TestResult<SocketAddr>
         "keepalive must use the configured DMR ID"
     );
     assert_eq!(
-        version.service, SERVICE_OPEN_TERMINAL,
+        version.service,
+        ServiceCode::OPEN_TERMINAL,
         "client must select Open DMR Terminal service 0x21"
     );
     assert!(
@@ -200,7 +202,7 @@ async fn accept_authentication(
     let acknowledgement = if version_ack {
         Payload::KeepAlive(Some(VersionData {
             remote_id: 9_999_999.into(),
-            service: SERVICE_OPEN_TERMINAL,
+            service: ServiceCode::OPEN_TERMINAL,
             description: b"version-bearing acknowledgement".to_vec(),
         }))
     } else {

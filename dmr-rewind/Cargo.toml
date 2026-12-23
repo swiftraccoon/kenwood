@@ -13,6 +13,7 @@ rust-version = "1.99"
 description = "Receive-only Tokio client for BrandMeister's REWIND Open DMR Terminal"
 
 [dependencies]
+checked-newtype = { path = "../checked-newtype" }
 dmr-rewind-core = { path = "../dmr-rewind-core" }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["net", "time"] }

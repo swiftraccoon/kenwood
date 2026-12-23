@@ -1,90 +1,89 @@
-//! Construction-validated operator IDs and outbound subscription kinds.
+//! DMR IDs and kinds of calls for the settings, and why a setting is refused.
 
-use std::fmt;
 use std::time::Duration;
 
+use checked_newtype::{checked_integer_traits, forward_formats};
 use dmr_rewind_core::{DmrId, SessionType, WireDmrId};
 
-/// An invalid Open DMR Terminal setting, rejected before opening a socket.
+/// Why a setting was refused.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
-    /// The remote UDP port was zero.
+    /// The port of the server is zero.
     #[error("server port must be greater than zero")]
     ZeroServerPort,
-    /// A subscriber ID was outside the seven-digit service allocation range.
+    /// The DMR ID of the user does not have seven digits.
     #[error("dmr_id must be a seven-digit RadioID allocation; received {value}")]
     SubscriberId {
-        /// Rejected numeric ID.
+        /// Rejected ID.
         value: u32,
     },
-    /// A destination was zero or exceeded the 24-bit destination policy.
+    /// A destination is zero or above 16,777,215.
     #[error("subscription destination {value} is outside the nonzero 24-bit DMR ID range")]
     DestinationId {
-        /// Rejected numeric ID.
+        /// Rejected ID.
         value: u32,
     },
-    /// A receive-wire extension was supplied as an outbound subscription kind.
+    /// A session type is neither group nor private voice.
     #[error("subscription session type {raw} must be group or private voice")]
     SubscriptionKind {
-        /// Rejected wire session code.
+        /// Rejected code.
         raw: u32,
     },
-    /// The password contained no bytes.
+    /// The password is empty.
     #[error("hotspot-security password must not be empty")]
     EmptyPassword,
-    /// The description contained no bytes.
+    /// The name of the client is empty.
     #[error("client description must not be empty")]
     EmptyDescription,
-    /// A description exceeded the packet capacity after its fixed prefix.
+    /// The name of the client does not fit into a packet.
     #[error("client description is {actual} bytes; maximum is {maximum}")]
     DescriptionTooLong {
-        /// Supplied UTF-8 byte count.
+        /// Length of the name in bytes.
         actual: usize,
-        /// Maximum allowed UTF-8 byte count.
+        /// The limit in bytes.
         maximum: usize,
     },
-    /// The valid-packet timeout did not exceed a positive keepalive interval.
+    /// The keepalive interval is zero, or the timeout is not longer than it.
     #[error("timeout {timeout:?} must exceed the positive keepalive interval {keepalive:?}")]
     TimerRelationship {
-        /// Proposed valid-packet timeout.
+        /// The timeout.
         timeout: Duration,
-        /// Proposed keepalive interval.
+        /// The keepalive interval.
         keepalive: Duration,
     },
-    /// A send budget was zero.
+    /// The longest time for a step of the socket is zero.
     #[error("send timeout must be greater than zero")]
     ZeroSendTimeout,
-    /// A configured duration exceeded the runtime clock's representation.
+    /// A time is too long for the clock.
     #[error("duration {duration:?} is too large for the runtime clock")]
     ClockRange {
-        /// Rejected interval.
+        /// Rejected time.
         duration: Duration,
     },
-    /// A subscription list contained the same kind and destination twice.
+    /// A subscription is there twice.
     #[error("duplicate {kind:?} subscription for {destination}")]
     DuplicateSubscription {
-        /// Repeated voice-session kind.
+        /// Its kind.
         kind: SubscriptionKind,
-        /// Repeated destination.
+        /// Its destination.
         destination: DestinationId,
     },
-    /// Local and remote endpoints used different IP families.
+    /// One of the local address and the address of the server is IPv4, the other
+    /// one IPv6.
     #[error("local bind and server must use the same IP family")]
     AddressFamily,
 }
 
-/// A seven-digit operator subscriber allocation, from 1000000 through 9999999.
-///
-/// This outbound service policy is separate from received full-width wire IDs.
+/// The DMR ID of the user, 1,000,000 to 9,999,999.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SubscriberId(u32);
 
 impl SubscriberId {
-    /// Validate the seven-digit service allocation range.
+    /// Accept an ID of seven digits.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::SubscriberId`] outside 1000000 through 9999999.
+    /// Returns [`ConfigError::SubscriberId`] for any other number.
     pub const fn new(value: u32) -> Result<Self, ConfigError> {
         if value >= 1_000_000 && value <= 9_999_999 {
             Ok(Self(value))
@@ -93,25 +92,15 @@ impl SubscriberId {
         }
     }
 
-    /// Return the decimal subscriber ID.
+    /// Return the ID.
     #[must_use]
     pub const fn get(self) -> u32 {
         self.0
     }
 }
 
-impl TryFrom<u32> for SubscriberId {
-    type Error = ConfigError;
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<SubscriberId> for u32 {
-    fn from(value: SubscriberId) -> Self {
-        value.get()
-    }
-}
+checked_integer_traits!(SubscriberId, u32, get, ConfigError);
+forward_formats!(SubscriberId, get: Display);
 
 impl From<SubscriberId> for WireDmrId {
     fn from(value: SubscriberId) -> Self {
@@ -119,22 +108,16 @@ impl From<SubscriberId> for WireDmrId {
     }
 }
 
-impl fmt::Display for SubscriberId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
-    }
-}
-
-/// A nonzero outbound group/private destination fitting 24 bits.
+/// A talkgroup, or the DMR ID of a called station, 1 to 16,777,215.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DestinationId(DmrId);
 
 impl DestinationId {
-    /// Validate a destination in 1 through 16777215.
+    /// Accept an ID of up to 24 bits.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::DestinationId`] for zero or a value above 24 bits.
+    /// Returns [`ConfigError::DestinationId`] for zero and above 16,777,215.
     pub const fn new(value: u32) -> Result<Self, ConfigError> {
         if value == 0 {
             return Err(ConfigError::DestinationId { value });
@@ -145,25 +128,15 @@ impl DestinationId {
         }
     }
 
-    /// Return the decimal destination ID.
+    /// Return the ID.
     #[must_use]
     pub const fn get(self) -> u32 {
         self.0.get()
     }
 }
 
-impl TryFrom<u32> for DestinationId {
-    type Error = ConfigError;
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<DestinationId> for u32 {
-    fn from(value: DestinationId) -> Self {
-        value.get()
-    }
-}
+checked_integer_traits!(DestinationId, u32, get, ConfigError);
+forward_formats!(DestinationId, get: Display);
 
 impl From<DestinationId> for WireDmrId {
     fn from(value: DestinationId) -> Self {
@@ -177,18 +150,12 @@ impl From<DestinationId> for DmrId {
     }
 }
 
-impl fmt::Display for DestinationId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
-    }
-}
-
-/// The two outbound voice-session kinds accepted by Open DMR Terminal subscriptions.
+/// The kind of calls that a [`Subscription`](crate::Subscription) is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SubscriptionKind {
-    /// Subscribe to group voice calls.
+    /// Calls to a talkgroup.
     Group,
-    /// Subscribe to private voice calls.
+    /// Private calls to a DMR ID.
     Private,
 }
 
@@ -203,11 +170,11 @@ impl From<SubscriptionKind> for SessionType {
 
 impl TryFrom<SessionType> for SubscriptionKind {
     type Error = ConfigError;
-    /// Convert a named voice-session kind, rejecting unmodeled wire extensions.
+    /// Accept group and private voice.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::SubscriptionKind`] for an unknown session code.
+    /// Returns [`ConfigError::SubscriptionKind`] for any other code.
     fn try_from(value: SessionType) -> Result<Self, Self::Error> {
         match value {
             SessionType::GroupVoice => Ok(Self::Group),

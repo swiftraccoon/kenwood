@@ -1,193 +1,130 @@
 # dmr-rewind
 
-`dmr-rewind` is a receive-only Tokio client for `BrandMeister`'s REWIND
-**Open DMR Terminal** service. It authenticates a seven-digit DMR ID,
-subscribes to group and private destinations, maintains the UDP session,
-and yields typed DMR media and control events.
+Receives DMR calls from a `BrandMeister` master server over the Internet. The
+Tokio client logs in to the service Open DMR Terminal, asks for talkgroups,
+keeps the session alive and returns every packet of a call. It never transmits.
 
-The crate deliberately does not transmit DMR, decode AMBE+2, choose a
-`BrandMeister` master, resolve DNS, or reconnect. Those policies belong to
-the application supervising the client. [`pulsar`](https://github.com/swiftraccoon/kenwood/tree/main/pulsar) is the
-recorder built on this layer.
+Depend on this crate for the client, and on [`dmr-rewind-core`] for the packets
+and their fields, which the events contain. [`pulsar`] is a finished recorder
+that uses both.
 
-## Access and credentials
+[`dmr-rewind-core`]: https://github.com/swiftraccoon/kenwood/tree/main/dmr-rewind-core
+[`pulsar`]: https://github.com/swiftraccoon/kenwood/tree/main/pulsar
 
-Open DMR Terminal normally listens on UDP port **54006**. Its login is
-self-service:
+## What you need
 
-1. Register the seven-digit DMR ID that this software will use.
-2. In `BrandMeister` `SelfCare`, set a **Hotspot Security** password for that
-   DMR ID.
-3. Select a `BrandMeister` master that exposes Open DMR Terminal and use its
-   address with port 54006.
+1. A seven-digit DMR ID.
+2. A **Hotspot Security** password for this ID. Set it in `SelfCare` on the
+   website of `BrandMeister`. It is not the password of the website, an API key
+   or the password of a repeater.
+3. The address of a master server that offers Open DMR Terminal, usually on UDP
+   port 54006. Its operator can restrict the service, the talkgroups, the number
+   of connections and the use of recordings.
 
-The password is the Hotspot Security password, not the `BrandMeister`
-website password, a dashboard API key, or a repeater password. A master
-operator may still restrict the service, destinations, connection count,
-or recording use under local policy.
+## Start
 
-REWIND **Simple External Application** on UDP port **54005** is deliberately
-unsupported. That service uses administrator-provisioned application
-credentials and a different handshake. `dmr-rewind` exposes only the Open DMR
-Terminal login and never sends a Simple Application configuration request.
-
-## Example
-
-```rust,no_run
-use std::net::SocketAddr;
-use std::time::Duration;
-
-use dmr_rewind::{Client, ClientConfig, DestinationId, EventKind, SubscriberId, Subscription};
-
-# async fn example() -> Result<(), Box<dyn std::error::Error>> {
-let server: SocketAddr = "203.0.113.10:54006".parse()?;
-let password = std::env::var("BM_HOTSPOT_PASSWORD")?;
-let config = ClientConfig::new(server, SubscriberId::new(1_234_567)?, password)?
-    .with_subscriptions(vec![
-        Subscription::group(DestinationId::new(91)?),
-        Subscription::private(DestinationId::new(1_234_567)?),
-    ])?
-    .with_timeout(Duration::from_secs(15))?;
-
-let mut client = Client::connect(config).await?;
-println!("{} -> {}", client.local_addr()?, client.server_addr());
-loop {
-    match client.next_event().await?.into_kind() {
-        EventKind::Audio(packet) => {
-            // `packet.data()` contains the exact 27 AMBE+2 bytes. Metadata
-            // retains flags, sequence, receipt time, and the original UDP
-            // datagram.
-            println!("audio sequence {}", packet.metadata().sequence());
-        }
-        EventKind::Close(_) => break,
-        _ => {}
-    }
-}
-client.close().await?;
-assert!(client.is_closed());
-# Ok(())
-# }
+```toml
+[dependencies]
+dmr-rewind = { git = "https://github.com/swiftraccoon/kenwood" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-`ClientConfig` defaults to a five-second keepalive interval and a
-15-second valid-packet timeout, and a five-second budget for each control send
-and socket setup operation. Configuration construction and every consuming
-setter reject invalid settings before returning a usable value. Subscriber IDs
-follow the seven-digit service policy, destinations are nonzero 24-bit IDs,
-and unknown receive-wire session codes cannot become outbound subscriptions.
-The timeout must be longer than the positive keepalive interval. Duplicate
-subscriptions, empty credentials/descriptions, oversized descriptions, zero
-remote ports and mismatched local/remote IP families are rejected. Each subscription is installed sequentially and
-acknowledged before the next is sent.
-
-Call `Client::close` during an orderly shutdown. If the master sends a
-new challenge on an established session, the client authenticates again
-and reinstalls its subscriptions. A timeout or socket failure is returned
-to the caller so its supervisor can resolve the host again, choose another
-address, and reconnect with an appropriate backoff.
-
-Use `next_event_for` for periodic application work between receive waits. Its
-deadline bounds waiting for a datagram; an already started control send can
-extend the call by one configured send budget. Each send finishes or times out
-before returning the receive deadline. Dropping during a control send leaves
-it unconfirmed; the next operation returns `Error::ControlSendInterrupted` and
-the caller must drop that client and reconnect. No detached send continues.
-Dropping while waiting to receive retains queued events and recovery state;
-a datagram already received can have been consumed.
+This program prints who calls talkgroup 91:
 
 ```rust,no_run
-use std::time::Duration;
-use dmr_rewind::{Client, EventKind};
+use dmr_rewind::{
+    Client, ClientConfig, DestinationId, EventKind, SubscriberId, Subscription,
+};
 
-async fn poll(client: &mut Client) -> Result<bool, dmr_rewind::Error> {
-    match client.next_event_for(Duration::from_millis(250)).await? {
-        Some(event) => {
-            if matches!(event.kind(), EventKind::Close(_)) { return Ok(false); }
-            let metadata = event.metadata();
-            println!("sequence {}: {} bytes", metadata.sequence(), metadata.raw_datagram().len());
-            Ok(true)
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let server = "203.0.113.10:54006".parse()?; // the master server
+    let dmr_id = SubscriberId::new(1_234_567)?; // your DMR ID
+    let password = std::env::var("BM_HOTSPOT_PASSWORD")?;
+    let config = ClientConfig::new(server, dmr_id, password)?
+        .with_subscriptions(vec![Subscription::group(DestinationId::new(91)?)])?;
+
+    let mut client = Client::connect(config).await?;
+    loop {
+        match client.next_event().await?.into_kind() {
+            EventKind::VoiceHeader(start) => {
+                let call = start.link_control();
+                println!("{} calls {}", call.source_id, call.destination_id);
+            }
+            EventKind::Audio(voice) => {
+                let _frames = voice.data(); // 60 ms of AMBE+2 in 27 bytes
+            }
+            EventKind::Close(_) => return Ok(()), // the server ended the session
+            _ => {}
         }
-        None => Ok(true), // The application can service other work here.
     }
 }
 ```
 
-## Event fidelity
+`Subscription::private` asks for the private calls to a DMR ID. The client takes
+no host names; `tokio::net::lookup_host` finds the address of one.
 
-Events expose immutable metadata and packet-specific records through `kind()`
-or consuming `into_kind()`. Full-link-control bytes derive from one parsed
-representation; a caller cannot mutate the subtype, bytes, declared length or
-parsed fields independently. The event API retains:
+## Other work between two packets
 
-- the REWIND transport sequence and all flag bits;
-- exact 12-byte voice headers and either empty or exact 12-byte terminators;
-- exact 27-byte packed AMBE+2 audio and uninterpreted embedded-data bodies;
-- optional 32-byte superheader metadata;
-- reports, failures, busy notices, graceful close, and unknown extensions;
-- the complete original datagram and local receipt timestamp.
+`next_event_for` waits for a limited time. A timeout around `next_event` could
+end the session, because it can interrupt the client while it sends.
 
-Offline readers can parse captured datagrams through the same validation
-boundary, supplying their recorded receipt time. This checks bytes without
-authenticating the original sender:
+```rust,no_run
+use std::time::Duration;
+
+use dmr_rewind::{Client, Error, EventKind};
+
+/// Returns whether the session goes on.
+async fn poll(client: &mut Client) -> Result<bool, Error> {
+    let wait = Duration::from_millis(250);
+    let Some(event) = client.next_event_for(wait).await? else {
+        return Ok(true); // nothing arrived
+    };
+    println!("packet {}", event.metadata().sequence());
+    Ok(!matches!(event.kind(), EventKind::Close(_)))
+}
+```
+
+## End a session and connect again
+
+- `Client::close` tells the server that the session ends.
+- When the server asks for the login again during a session, the client answers
+  and asks for all talkgroups again. It returns the calls that arrive meanwhile
+  afterwards.
+- After an error the client does not connect again by itself. Drop it, look up
+  the address again and call `Client::connect`, with a longer wait after each
+  failure.
+
+## Read saved datagrams
+
+An event has the datagram that it was made of, `metadata().raw_datagram()`. A
+saved one becomes an event again:
 
 ```rust
 use std::time::SystemTime;
+
 use dmr_rewind::{Event, EventKind};
-use dmr_rewind_core::{DmrAudioSubtype, Packet, PacketFlags, PacketType, Payload};
 
-let packet = Packet::new(
-    PacketType::DmrAudio(DmrAudioSubtype::new(6)?), PacketFlags::from_bits(0x8001),
-    u32::MAX.into(), Payload::DmrAudio([0xa5; 27]),
-)?;
-let event = Event::from_datagram(packet.to_bytes(), SystemTime::UNIX_EPOCH)?;
-assert_eq!(event.metadata().sequence().get(), u32::MAX);
-assert_eq!(event.metadata().received_at(), SystemTime::UNIX_EPOCH);
-assert_eq!(event.metadata().raw_datagram(), packet.to_bytes());
-let EventKind::Audio(audio) = event.into_kind() else { unreachable!() };
-assert_eq!(audio.subtype().get(), 6);
-assert_eq!(audio.data(), [0xa5; 27]);
-assert!(Event::from_datagram(vec![0; 18], SystemTime::UNIX_EPOCH).is_err());
-# Ok::<(), Box<dyn std::error::Error>>(())
+let datagram = b"REWIND01\x12\x09\x01\0\x05\0\0\0\0\0".to_vec();
+let event = Event::from_datagram(datagram, SystemTime::UNIX_EPOCH)?;
+assert!(matches!(event.kind(), EventKind::Terminator(_)));
+assert_eq!(event.metadata().sequence().get(), 5);
+# Ok::<(), dmr_rewind_core::CodecError>(())
 ```
 
-One Open Terminal connection carries at most one active call. Several
-subscriptions share that slot, so overlapping calls can hide one another.
-Use additional connections only when the selected master's policy and
-capacity permit it.
+## Limits
 
-## Transport and secret handling
+- One connection carries one call at a time. With several subscriptions a call
+  hides another one that overlaps it. Use more connections only if the operator
+  of the server allows it.
+- REWIND is UDP without encryption. The password itself is not sent, but
+  everybody on the way can read the voice and the DMR IDs, and nothing protects
+  the packets against changes. Where this matters, use a network that you trust,
+  or a VPN if the server has one.
+- The crate has no decoder for AMBE+2.
+- The service Simple External Application, UDP port 54005, has another login and
+  is not supported.
+- The API is experimental and changes without notice.
 
-REWIND is unencrypted UDP. Authentication sends
-`SHA-256(challenge || hotspot-security-password)` instead of the password
-itself, but traffic metadata and voice payloads remain visible and do not
-have general peer-identity or integrity protection. Use a trusted network
-path or a mutually supported VPN where appropriate.
-
-The client connects its UDP socket to the selected peer, which lets the
-operating system reject datagrams from other source addresses. Credential
-fields have redacted `Debug` implementations; applications must still
-avoid logging the original password string or environment variable value.
-
-## Development
-
-From the repository root:
-
-```bash
-cargo test -p dmr-rewind
-cargo clippy -p dmr-rewind --all-targets -- -D warnings
-```
-
-Packets are converted through the core's `Packet::from_bytes` and `to_bytes`;
-payload and header inspection use accessors. Full-LC IDs are validated `DmrId`
-values. Embedded-data events retain variable byte vectors. The experimental
-`ClientEvent` and `ConnectError` compatibility aliases have been removed; use
-`Event` and `Error` directly.
-
-`ClientConfig::new` and its optional setters now return `Result`; use validated
-`SubscriberId`, `DestinationId` and `SubscriptionKind` values. `Event` protects
-its raw/parsed relationship; match `event.kind()` or `event.into_kind()` against
-`EventKind`, and use record/metadata accessors. Wire IDs, flags and subtypes use
-the core's canonical types. This is an unpublished experimental API migration.
-
-Wire encoding lives in [`dmr-rewind-core`](https://github.com/swiftraccoon/kenwood/tree/main/dmr-rewind-core). Both
-crates are GPL-2.0-or-later.
+Part of the [kenwood workspace](https://github.com/swiftraccoon/kenwood).
+License: GPL-2.0-or-later.

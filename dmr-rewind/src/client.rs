@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Connected UDP driver for the receive-only Open DMR Terminal flow.
+//! The client, its settings, its events and its errors.
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
@@ -12,40 +12,37 @@ use std::time::{Duration, SystemTime};
 
 use dmr_rewind_core::{
     DmrAudioSubtype, FullLinkControl, MAX_DATAGRAM_LEN, MAX_PAYLOAD_LEN, Packet, PacketFlags,
-    PacketType, Payload, SERVICE_OPEN_TERMINAL, Subscription as WireSubscription,
-    TransportSequence, VersionData, authentication_digest,
+    PacketType, Payload, ServiceCode, Subscription as WireSubscription, TransportSequence,
+    VersionData, authentication_digest,
 };
 use tokio::net::UdpSocket;
 use tokio::time::{Instant, timeout_at};
 
 use crate::config::{ConfigError, DestinationId, SubscriberId, SubscriptionKind};
 
-/// Default maximum interval without a valid server datagram.
+/// Default of [`ClientConfig::with_timeout`], 15 s.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Default periodic Open DMR Terminal keepalive interval.
+/// Default of [`ClientConfig::with_keepalive_interval`], 5 s.
 pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
-/// Default deadline for one socket setup operation or control datagram send.
+/// Default of [`ClientConfig::with_send_timeout`], 5 s.
 pub const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
-/// Maximum operational events retained while authentication/subscription
-/// recovery temporarily prevents delivery to the caller.
+/// Most events that the client keeps while it logs in and subscribes.
+///
+/// It returns them afterwards. One more is [`Error::PendingQueueOverflow`].
 pub const MAX_PENDING_EVENTS: usize = 1_024;
-/// Maximum exact datagram bytes retained by the handshake/recovery backlog.
+/// Most bytes that the datagrams of these events have together, 4 MiB.
 pub const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DESCRIPTION_LEN: usize = MAX_PAYLOAD_LEN - 5;
 
-/// One group- or private-voice destination requested from a master.
-///
-/// See the [connection example](crate#example).
+/// Calls to receive: those to a talkgroup or the private calls to a DMR ID.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Subscription {
-    /// Kind of DMR voice session.
     kind: SubscriptionKind,
-    /// Talkgroup or private DMR ID.
     destination_id: DestinationId,
 }
 
 impl Subscription {
-    /// Create a group-voice subscription.
+    /// The calls to a talkgroup.
     #[must_use]
     pub const fn group(destination_id: DestinationId) -> Self {
         Self {
@@ -54,7 +51,7 @@ impl Subscription {
         }
     }
 
-    /// Create a private-voice subscription.
+    /// The private calls to a DMR ID.
     #[must_use]
     pub const fn private(destination_id: DestinationId) -> Self {
         Self {
@@ -63,7 +60,7 @@ impl Subscription {
         }
     }
 
-    /// Construct one subscription from its validated kind and destination.
+    /// The calls of a kind to a destination.
     #[must_use]
     pub const fn new(kind: SubscriptionKind, destination_id: DestinationId) -> Self {
         Self {
@@ -72,25 +69,46 @@ impl Subscription {
         }
     }
 
-    /// Return the outbound voice-session kind.
+    /// Return whether it is about group or private calls.
     #[must_use]
     pub const fn kind(self) -> SubscriptionKind {
         self.kind
     }
 
-    /// Return the validated destination.
+    /// Return the talkgroup or the called DMR ID.
     #[must_use]
     pub const fn destination_id(self) -> DestinationId {
         self.destination_id
     }
 }
 
-/// Settings for one Open DMR Terminal connection.
+/// Where and how a [`Client`] logs in.
 ///
-/// Hostname resolution deliberately belongs to the caller. Supplying an exact
-/// [`SocketAddr`] lets a supervisor choose IPv4 or IPv6 and makes reconnect
-/// behavior explicit.
-/// See the [connection example](crate#example).
+/// | Setting | Default |
+/// | --- | --- |
+/// | [`with_subscriptions`](Self::with_subscriptions) | none |
+/// | [`with_timeout`](Self::with_timeout) | 15 s |
+/// | [`with_keepalive_interval`](Self::with_keepalive_interval) | 5 s |
+/// | [`with_send_timeout`](Self::with_send_timeout) | 5 s |
+/// | [`with_bind`](Self::with_bind) | any local address and port |
+/// | [`with_description`](Self::with_description) | `dmr-rewind/` and its version |
+///
+/// Each of them returns a [`ConfigError`] for a value that does not fit the
+/// others. The `Debug` output has no password.
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use dmr_rewind::{ClientConfig, SubscriberId};
+///
+/// let server = ([203, 0, 113, 10], 54006).into();
+/// let dmr_id = SubscriberId::new(1_234_567)?;
+/// let config = ClientConfig::new(server, dmr_id, "example".to_owned())?
+///     .with_timeout(Duration::from_secs(30))?;
+/// assert_eq!(config.keepalive_interval(), Duration::from_secs(5));
+/// assert!(!format!("{config:?}").contains("example"));
+/// # Ok::<(), dmr_rewind::ConfigError>(())
+/// ```
 #[derive(Clone)]
 pub struct ClientConfig {
     server: SocketAddr,
@@ -105,16 +123,14 @@ pub struct ClientConfig {
 }
 
 impl ClientConfig {
-    /// Create a configuration with protocol-default timers and no
-    /// subscriptions.
+    /// Start with the defaults.
     ///
-    /// `dmr_id` is the operator's seven-digit `RadioID` allocation and
-    /// `password` is that ID's `BrandMeister` hotspot-security password.
+    /// `password` is the Hotspot Security password that the user of `dmr_id`
+    /// has set at `BrandMeister`.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::ZeroServerPort`] or [`ConfigError::EmptyPassword`]
-    /// before retaining a usable configuration.
+    /// Returns [`ConfigError::ZeroServerPort`] or [`ConfigError::EmptyPassword`].
     pub fn new(
         server: SocketAddr,
         dmr_id: SubscriberId,
@@ -139,33 +155,35 @@ impl ClientConfig {
         Ok(config)
     }
 
-    /// Set the local UDP address.
+    /// Set the local address of the socket.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::AddressFamily`] when local and remote families differ.
+    /// Returns [`ConfigError::AddressFamily`] when one of the two addresses is
+    /// IPv4 and the other one IPv6.
     pub fn with_bind(mut self, bind: SocketAddr) -> Result<Self, ConfigError> {
         self.bind = bind;
         self.validate()?;
         Ok(self)
     }
 
-    /// Set the UTF-8 client description sent in keepalives.
+    /// Set the name with which the client introduces itself to the server.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::EmptyDescription`] or [`ConfigError::DescriptionTooLong`].
+    /// Returns [`ConfigError::EmptyDescription`], or
+    /// [`ConfigError::DescriptionTooLong`] above 65,484 bytes.
     pub fn with_description(mut self, description: String) -> Result<Self, ConfigError> {
         self.description = description;
         self.validate()?;
         Ok(self)
     }
 
-    /// Replace the group/private subscription list.
+    /// Set the calls to receive, in place of those set before.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::DuplicateSubscription`] for duplicate kind/destination pairs.
+    /// Returns [`ConfigError::DuplicateSubscription`] when one is there twice.
     pub fn with_subscriptions(
         mut self,
         subscriptions: Vec<Subscription>,
@@ -175,85 +193,90 @@ impl ClientConfig {
         Ok(self)
     }
 
-    /// Set the maximum interval without a valid server datagram.
+    /// Set how long the server may be silent.
+    ///
+    /// The time holds for each answer during the login and for the pause
+    /// between two datagrams afterwards.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::TimerRelationship`] when the timeout does not exceed
-    /// the keepalive, or [`ConfigError::ClockRange`] if it cannot form a deadline.
+    /// Returns [`ConfigError::TimerRelationship`] when it is not longer than the
+    /// keepalive interval, or [`ConfigError::ClockRange`] when it is too long for
+    /// the clock.
     pub fn with_timeout(mut self, timeout: Duration) -> Result<Self, ConfigError> {
         self.timeout = timeout;
         self.validate()?;
         Ok(self)
     }
 
-    /// Set the periodic keepalive interval.
+    /// Set the time between two keepalives of the client.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::TimerRelationship`] for zero or an interval not below
-    /// the timeout, or [`ConfigError::ClockRange`] for an unrepresentable deadline.
+    /// Returns [`ConfigError::TimerRelationship`] for zero and when it is not
+    /// shorter than the timeout.
     pub fn with_keepalive_interval(mut self, interval: Duration) -> Result<Self, ConfigError> {
         self.keepalive_interval = interval;
         self.validate()?;
         Ok(self)
     }
 
-    /// Set a positive deadline for each socket setup operation and control send.
+    /// Set the longest time for opening the socket, for connecting it, and for
+    /// each packet that the client sends.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::ZeroSendTimeout`] for zero, or [`ConfigError::ClockRange`]
-    /// when the runtime cannot represent its deadline.
+    /// Returns [`ConfigError::ZeroSendTimeout`] for zero, or
+    /// [`ConfigError::ClockRange`] when it is too long for the clock.
     pub fn with_send_timeout(mut self, timeout: Duration) -> Result<Self, ConfigError> {
         self.send_timeout = timeout;
         self.validate()?;
         Ok(self)
     }
 
-    /// Return the socket setup and control-send deadline interval.
+    /// Return the longest time for one step of the socket.
     #[must_use]
     pub const fn send_timeout(&self) -> Duration {
         self.send_timeout
     }
 
-    /// Return the configured master endpoint.
+    /// Return the address of the server.
     #[must_use]
     pub const fn server(&self) -> SocketAddr {
         self.server
     }
 
-    /// Return the configured local bind address.
+    /// Return the local address, port 0 for any port.
     #[must_use]
     pub const fn bind(&self) -> SocketAddr {
         self.bind
     }
 
-    /// Return the seven-digit DMR ID.
+    /// Return the DMR ID of the user.
     #[must_use]
     pub const fn dmr_id(&self) -> SubscriberId {
         self.dmr_id
     }
 
-    /// Return the client description.
+    /// Return the name of the client.
     #[must_use]
     pub fn description(&self) -> &str {
         &self.description
     }
 
-    /// Return the requested subscriptions.
+    /// Return the calls to receive.
     #[must_use]
     pub fn subscriptions(&self) -> &[Subscription] {
         &self.subscriptions
     }
 
-    /// Return the valid-packet timeout.
+    /// Return how long the server may be silent.
     #[must_use]
     pub const fn timeout(&self) -> Duration {
         self.timeout
     }
 
-    /// Return the keepalive interval.
+    /// Return the time between two keepalives.
     #[must_use]
     pub const fn keepalive_interval(&self) -> Duration {
         self.keepalive_interval
@@ -324,155 +347,109 @@ impl fmt::Debug for ClientConfig {
     }
 }
 
-/// Transport metadata shared by every received event.
-///
-/// See the [event example](crate#example) and
-/// [fidelity contract](crate#event-fidelity).
+/// Envelope, datagram and time of receipt of an [`Event`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EventMetadata {
-    /// REWIND transport sequence.
     sequence: TransportSequence,
-    /// REWIND envelope flags, including unknown future bits.
     flags: PacketFlags,
-    /// Payload length declared by the REWIND envelope.
     payload_len: u16,
-    /// Exact UDP datagram received from the connected master.
     raw_datagram: Vec<u8>,
-    /// Local wall-clock receipt time.
     received_at: SystemTime,
 }
 
-/// Exact DMR voice-header event.
-///
-/// See the [event example](crate#example) and
-/// [fidelity contract](crate#event-fidelity).
+/// A voice header: the voice of a call starts.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VoiceHeaderEvent {
-    /// Transport and receipt metadata.
     metadata: EventMetadata,
-    /// The authoritative full-link-control fields; raw data is derived from them.
     link_control: FullLinkControl,
 }
 
-/// Exact DMR terminator event.
-///
-/// See the [event example](crate#example) and
-/// [fidelity contract](crate#event-fidelity).
+/// A terminator: the voice of a call ends.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TerminatorEvent {
-    /// Transport and receipt metadata.
     metadata: EventMetadata,
-    /// The authoritative full-link-control fields, or an observed empty body.
     link_control: Option<FullLinkControl>,
 }
 
-/// Exact packed AMBE+2 audio event.
-///
-/// See the [event example](crate#example) and
-/// [fidelity contract](crate#event-fidelity).
+/// Voice of 60 ms.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AudioEvent {
-    /// Transport and receipt metadata.
     metadata: EventMetadata,
-    /// REWIND audio subtype in `0..=6`.
     subtype: DmrAudioSubtype,
-    /// Three exact nine-byte AMBE+2 mode-33 codewords.
     data: [u8; 27],
 }
 
-/// Uninterpreted DMR embedded-data event.
-///
-/// See the [event example](crate#example) and
-/// [fidelity contract](crate#event-fidelity).
+/// The embedded data of the voice, as bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EmbeddedDataEvent {
-    /// Transport and receipt metadata.
     metadata: EventMetadata,
-    /// Exact body bytes, bounded by the outer REWIND datagram limit.
     data: Vec<u8>,
 }
 
-/// Parsed 32-byte call-metadata superheader event.
-///
-/// See the [event example](crate#example) and
-/// [fidelity contract](crate#event-fidelity).
+/// The two sides of a call with their call signs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SuperHeaderEvent {
-    /// Transport and receipt metadata.
     metadata: EventMetadata,
-    /// Parsed source, destination, session type, and callsigns.
     data: dmr_rewind_core::SuperHeader,
 }
 
-/// Opaque server report, failure, or busy-notice event.
-///
-/// See the [event example](crate#example) and
-/// [fidelity contract](crate#event-fidelity).
+/// A report, a failure or a busy notice of the server, as bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NoticeEvent {
-    /// Transport and receipt metadata.
     metadata: EventMetadata,
-    /// Exact notice payload bytes.
     data: Vec<u8>,
 }
 
-/// Any decoded packet without a dedicated [`Event`] variant.
-///
-/// See the [event example](crate#example) and
-/// [fidelity contract](crate#event-fidelity).
+/// A packet that has no variant of its own in [`EventKind`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OtherEvent {
-    /// Transport and receipt metadata.
     metadata: EventMetadata,
-    /// Known or future REWIND packet type.
     packet_type: PacketType,
-    /// Typed or opaque decoded payload.
     payload: Payload,
 }
 
 impl EventMetadata {
-    /// Return the exact transport sequence word.
+    /// Return the sequence number of the packet.
     #[must_use]
     pub const fn sequence(&self) -> TransportSequence {
         self.sequence
     }
 
-    /// Return every envelope flag bit.
+    /// Return the flags of the packet, also those without a name.
     #[must_use]
     pub const fn flags(&self) -> PacketFlags {
         self.flags
     }
 
-    /// Return the validated envelope's declared payload byte count.
+    /// Return the length of the payload, in bytes.
     #[must_use]
     pub const fn payload_len(&self) -> u16 {
         self.payload_len
     }
 
-    /// Borrow the exact datagram, including its envelope.
+    /// Return the datagram with its envelope, as received.
     #[must_use]
     pub fn raw_datagram(&self) -> &[u8] {
         &self.raw_datagram
     }
 
-    /// Return the local wall-clock receipt timestamp.
+    /// Return when the datagram arrived, from the clock of this computer.
     #[must_use]
     pub const fn received_at(&self) -> SystemTime {
         self.received_at
     }
 
-    /// Transfer the exact datagram without cloning its allocation.
+    /// Take the datagram out, without a copy of it.
     #[must_use]
     pub fn into_raw_datagram(self) -> Vec<u8> {
         self.raw_datagram
     }
 }
 
-// Every concrete event retains the same immutable envelope view.
 macro_rules! metadata_accessors {
     ($($event:ty),+ $(,)?) => { $(
         impl $event {
-            /// Borrow the immutable transport and receipt metadata.
+            /// Return envelope, datagram and time of receipt.
             #[must_use]
             pub const fn metadata(&self) -> &EventMetadata { &self.metadata }
         }
@@ -490,13 +467,13 @@ metadata_accessors!(
 );
 
 impl VoiceHeaderEvent {
-    /// Return the authoritative full-link-control fields.
+    /// Return who calls whom.
     #[must_use]
     pub const fn link_control(&self) -> FullLinkControl {
         self.link_control
     }
 
-    /// Return the exact twelve wire bytes derived from full link control.
+    /// Return the same as twelve bytes, as received.
     #[must_use]
     pub const fn data(&self) -> [u8; 12] {
         self.link_control.to_bytes()
@@ -504,13 +481,13 @@ impl VoiceHeaderEvent {
 }
 
 impl TerminatorEvent {
-    /// Return full link control, or `None` for an observed empty terminator.
+    /// Return who called whom, or `None` if the terminator was empty.
     #[must_use]
     pub const fn link_control(&self) -> Option<FullLinkControl> {
         self.link_control
     }
 
-    /// Return the exact observed twelve-byte body, or `None` for an empty body.
+    /// Return the same as twelve bytes, as received.
     #[must_use]
     pub const fn data(&self) -> Option<[u8; 12]> {
         match self.link_control {
@@ -521,13 +498,13 @@ impl TerminatorEvent {
 }
 
 impl AudioEvent {
-    /// Return the validated audio subtype in zero through six.
+    /// Return the subtype of the packet, 0 to 6.
     #[must_use]
     pub const fn subtype(&self) -> DmrAudioSubtype {
         self.subtype
     }
 
-    /// Return the three exact nine-byte AMBE+2 codewords.
+    /// Return three AMBE+2 frames (mode 33) of 9 bytes and 20 ms each.
     #[must_use]
     pub const fn data(&self) -> [u8; 27] {
         self.data
@@ -535,13 +512,13 @@ impl AudioEvent {
 }
 
 impl EmbeddedDataEvent {
-    /// Borrow the uninterpreted body under the outer datagram limit.
+    /// Return the bytes.
     #[must_use]
     pub fn data(&self) -> &[u8] {
         &self.data
     }
 
-    /// Transfer the uninterpreted body without cloning its allocation.
+    /// Take the bytes out, without a copy of them.
     #[must_use]
     pub fn into_data(self) -> Vec<u8> {
         self.data
@@ -549,7 +526,7 @@ impl EmbeddedDataEvent {
 }
 
 impl SuperHeaderEvent {
-    /// Return the parsed call metadata with all four-byte identity bits intact.
+    /// Return who calls whom.
     #[must_use]
     pub const fn data(&self) -> dmr_rewind_core::SuperHeader {
         self.data
@@ -557,13 +534,13 @@ impl SuperHeaderEvent {
 }
 
 impl NoticeEvent {
-    /// Borrow the exact server notice bytes.
+    /// Return the bytes of the notice.
     #[must_use]
     pub fn data(&self) -> &[u8] {
         &self.data
     }
 
-    /// Transfer the notice bytes without cloning their allocation.
+    /// Take the bytes out, without a copy of them.
     #[must_use]
     pub fn into_data(self) -> Vec<u8> {
         self.data
@@ -571,19 +548,19 @@ impl NoticeEvent {
 }
 
 impl OtherEvent {
-    /// Return the known or unmodeled packet code.
+    /// Return what the packet is.
     #[must_use]
     pub const fn packet_type(&self) -> PacketType {
         self.packet_type
     }
 
-    /// Borrow the parsed payload.
+    /// Return the content of the packet.
     #[must_use]
     pub const fn payload(&self) -> &Payload {
         &self.payload
     }
 
-    /// Transfer the parsed payload without cloning its storage.
+    /// Take the content out, without a copy of it.
     #[must_use]
     pub fn into_payload(self) -> Payload {
         self.payload
@@ -597,52 +574,71 @@ struct PacketEnvelope {
     received_at: SystemTime,
 }
 
-/// One datagram with immutable, mutually consistent wire and parsed views.
+/// A packet from the server, with the datagram that it came in.
 ///
-/// Live clients construct events from received datagrams. [`Self::from_datagram`]
-/// supports offline captures and does not authenticate their sender. See the
-/// [event example](crate#example) and
-/// [fidelity contract](crate#event-fidelity).
+/// Nothing of the datagram is lost: [`Self::metadata`] has all of its bytes.
+///
+/// ```
+/// use std::time::SystemTime;
+///
+/// use dmr_rewind::{Event, EventKind};
+/// use dmr_rewind_core::{
+///     DmrAudioSubtype, Packet, PacketFlags, PacketType, Payload,
+/// };
+///
+/// let datagram = Packet::new(
+///     PacketType::DmrAudio(DmrAudioSubtype::new(6)?),
+///     PacketFlags::REAL_TIME_1,
+///     42.into(),
+///     Payload::DmrAudio([0xa5; 27]),
+/// )?
+/// .to_bytes();
+/// let event = Event::from_datagram(datagram, SystemTime::now())?;
+/// assert_eq!(event.metadata().sequence().get(), 42);
+/// if let EventKind::Audio(voice) = event.into_kind() {
+///     assert_eq!(voice.data(), [0xa5; 27]);
+/// }
+/// # Ok::<(), dmr_rewind_core::CodecError>(())
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Event {
     kind: EventKind,
 }
 
-/// The owned packet-specific view of a validated [`Event`].
-///
-/// Inspect through [`Event::kind`] or consume through [`Event::into_kind`].
-/// This enum is an inspection value, not an event-construction boundary.
+/// What arrived, from [`Event::kind`] or [`Event::into_kind`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum EventKind {
-    /// Twelve-byte DMR full-link-control voice header.
+    /// The voice of a call starts.
     VoiceHeader(VoiceHeaderEvent),
-    /// Twelve-byte DMR full-link-control terminator.
+    /// The voice of a call ends.
     Terminator(TerminatorEvent),
-    /// Twenty-seven-byte, three-codeword AMBE+2 burst.
+    /// Voice of 60 ms.
     Audio(AudioEvent),
-    /// Uninterpreted DMR embedded-data payload.
+    /// Embedded data of the voice.
     EmbeddedData(EmbeddedDataEvent),
-    /// Optional source/destination metadata supplied by the master.
+    /// The two sides of a call with their call signs. Not every call has it.
     SuperHeader(SuperHeaderEvent),
-    /// Server diagnostic report.
+    /// Report of the server.
     Report(NoticeEvent),
-    /// Server application failure notice.
+    /// Failure that the server reports.
     Failure(NoticeEvent),
-    /// Server busy notice.
+    /// The server is busy.
     BusyNotice(NoticeEvent),
-    /// The master closed this terminal session.
+    /// The server ended the session. The client is closed.
     Close(EventMetadata),
-    /// Any other known control/data packet or future extension.
+    /// Any other packet.
     Other(OtherEvent),
 }
 
 impl Event {
-    /// Parse exact datagram bytes and retain them with a caller-supplied receipt time.
+    /// Read a saved datagram the way the client reads a received one.
+    ///
+    /// `received_at` becomes [`EventMetadata::received_at`].
     ///
     /// # Errors
     ///
-    /// Returns the malformed-envelope/body errors from [`Packet::from_bytes`].
+    /// Returns the errors of [`Packet::from_bytes`].
     pub fn from_datagram(
         raw_datagram: Vec<u8>,
         received_at: SystemTime,
@@ -655,19 +651,19 @@ impl Event {
         }))
     }
 
-    /// Borrow the packet-specific view without exposing mutable state.
+    /// Return what arrived.
     #[must_use]
     pub const fn kind(&self) -> &EventKind {
         &self.kind
     }
 
-    /// Transfer the packet-specific view and its existing payload storage.
+    /// Take out what arrived, without a copy of it.
     #[must_use]
     pub fn into_kind(self) -> EventKind {
         self.kind
     }
 
-    /// Borrow transport and receipt metadata.
+    /// Return envelope, datagram and time of receipt.
     #[must_use]
     pub const fn metadata(&self) -> &EventMetadata {
         match &self.kind {
@@ -744,132 +740,140 @@ impl Event {
     }
 }
 
-/// Open DMR Terminal socket, protocol, or configuration failure.
+/// Why the client could not connect, send or receive.
 ///
-/// See the [fallible connection example](crate#example).
+/// [`Client::next_event`] says after which error the session goes on.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// A setting cannot produce a valid terminal session.
+    /// A setting was refused.
+    ///
+    /// No method of [`Client`] returns it. It is there for functions that make
+    /// a [`ClientConfig`] and return this error.
     #[error("invalid Open DMR Terminal configuration: {0}")]
     InvalidConfig(#[from] ConfigError),
-    /// The local UDP socket could not be created.
+    /// The socket could not be opened.
     #[error("bind UDP socket {address}: {source}")]
     Bind {
-        /// Requested local address.
+        /// Local address from [`ClientConfig::bind`].
         address: SocketAddr,
-        /// Operating-system error.
+        /// Error of the operating system.
         #[source]
         source: io::Error,
     },
-    /// The UDP socket could not be connected to the selected master.
+    /// The socket could not be connected to the server.
     #[error("connect UDP socket to {address}: {source}")]
     Connect {
-        /// Selected master address.
+        /// Address of the server.
         address: SocketAddr,
-        /// Operating-system error.
+        /// Error of the operating system.
         #[source]
         source: io::Error,
     },
-    /// A UDP datagram could not be sent.
+    /// A packet could not be sent. The client is closed.
     #[error("{operation}: {source}")]
     Send {
-        /// Protocol operation being attempted.
+        /// The packet.
         operation: ControlOperation,
-        /// Operating-system error.
+        /// Error of the operating system.
         #[source]
         source: io::Error,
     },
-    /// A UDP datagram could not be received.
+    /// The socket could not receive.
     #[error("receive from Open DMR Terminal master: {0}")]
     Receive(#[source] io::Error),
-    /// A datagram was malformed or an outbound packet could not be constructed.
+    /// The server sent a malformed datagram.
     #[error("REWIND codec: {0}")]
     Codec(#[from] dmr_rewind_core::CodecError),
-    /// A handshake phase received no valid response before its deadline.
+    /// The server did not answer a login or a subscription in time.
     #[error("Open DMR Terminal {phase} timed out after {timeout:?}")]
     HandshakeTimeout {
-        /// Human-readable handshake phase.
+        /// Answer that is missing, as text.
         phase: &'static str,
-        /// Configured per-phase timeout.
+        /// Time from [`ClientConfig::timeout`].
         timeout: Duration,
     },
-    /// A valid but phase-inappropriate control packet was received.
+    /// The server answered a login or a subscription with a packet that does not
+    /// belong there.
     #[error("unexpected {packet_type:?} packet while waiting for {phase}")]
     UnexpectedHandshakePacket {
-        /// Human-readable handshake phase.
+        /// Answer that the client waited for, as text.
         phase: &'static str,
-        /// Received packet type.
+        /// Packet that came.
         packet_type: PacketType,
     },
-    /// The master rejected authentication or another handshake operation.
+    /// The server refused a login or a subscription, or ended the session
+    /// instead.
     #[error("Open DMR Terminal handshake rejected: {message}")]
     HandshakeRejected {
-        /// Lossy, display-oriented server message.
+        /// Text of the server, or what happened if it sent none.
         message: String,
     },
-    /// An authentication challenge had an unsupported length.
+    /// A challenge of the server does not have four bytes.
     #[error("Open DMR Terminal challenge has {actual} bytes; exactly 4 required")]
     InvalidChallengeLength {
-        /// Received challenge byte count.
+        /// Number of bytes that it has.
         actual: usize,
     },
-    /// No valid datagram arrived during the configured session timeout.
+    /// The server was silent for too long.
     #[error("Open DMR Terminal session timed out after {timeout:?}")]
     SessionTimeout {
-        /// Configured valid-packet timeout.
+        /// Time from [`ClientConfig::timeout`].
         timeout: Duration,
     },
-    /// A requested deadline interval cannot be represented by the runtime clock.
+    /// The time for [`Client::next_event_for`] is too long for the clock.
     #[error("deadline interval {duration:?} is too large")]
     InvalidWaitDuration {
-        /// Requested interval from the current runtime instant.
+        /// The time.
         duration: Duration,
     },
-    /// Operational traffic exceeded the bounded handshake/recovery backlog.
+    /// More packets arrived during a login or a subscription than the client
+    /// keeps.
     #[error(
         "Open DMR Terminal handshake backlog exceeded its limit: {events} events/{bytes} bytes (maximum {max_events}/{max_bytes})"
     )]
     PendingQueueOverflow {
-        /// Event count the rejected insertion would have produced.
+        /// Number of packets with the one that is too many.
         events: usize,
-        /// Exact datagram bytes the rejected insertion would have retained.
+        /// Number of their bytes.
         bytes: usize,
-        /// Configured event-count ceiling.
+        /// [`MAX_PENDING_EVENTS`].
         max_events: usize,
-        /// Configured byte ceiling.
+        /// [`MAX_PENDING_BYTES`].
         max_bytes: usize,
     },
-    /// The local client was already closed.
+    /// The session has ended: the client was closed, the server closed it, or a
+    /// packet could not be sent.
     #[error("Open DMR Terminal client is closed")]
     ClientClosed,
-    /// A socket setup operation or control send exceeded its configured deadline.
+    /// A step of the socket took too long.
     #[error("{operation} exceeded its {timeout:?} deadline")]
     ControlTimeout {
-        /// Operation whose deadline expired.
+        /// The step.
         operation: ControlOperation,
-        /// Configured budget for that operation.
+        /// Time from [`ClientConfig::send_timeout`].
         timeout: Duration,
     },
-    /// A caller dropped a future while a control datagram send was pending.
+    /// An earlier call was dropped while the client sent a packet, so it is not
+    /// known whether the server got it.
     #[error("a control send was interrupted; drop this client and reconnect")]
     ControlSendInterrupted,
 }
 
-/// One bounded socket setup or outbound control operation.
+/// A step of the socket that can fail or take too long.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ControlOperation {
-    /// Create the local UDP endpoint.
+    /// Open the socket.
     Bind,
-    /// Connect it to the selected remote endpoint.
+    /// Connect the socket to the server.
     Connect,
-    /// Send the terminal description or keepalive.
+    /// Send a keepalive.
     Keepalive,
-    /// Send the challenge response.
+    /// Send the answer to a challenge.
     Authentication,
-    /// Install one group/private subscription.
+    /// Send the request for a subscription.
     Subscription,
-    /// Send a graceful Close datagram.
+    /// Send the end of the session.
     Close,
 }
 
@@ -959,12 +963,23 @@ enum RuntimeState {
     },
 }
 
-/// Authenticated, receive-only `BrandMeister` Open DMR Terminal client.
+/// A session with a `BrandMeister` master server.
 ///
-/// The client intentionally has no DMR transmit method. Reconnection and DNS
-/// policies belong to its caller.
-/// See the [connection example](crate#example) and
-/// [event contract](crate#event-fidelity).
+/// The client starts no task: it sends its keepalives while a call of
+/// [`Self::next_event`] or [`Self::next_event_for`] waits, so make these calls
+/// one after the other. The socket is connected to the server, and the
+/// operating system drops datagrams from other addresses. The `Debug` output
+/// has no password.
+///
+/// ```no_run
+/// use dmr_rewind::{Client, ClientConfig, Error};
+///
+/// async fn first_event(config: ClientConfig) -> Result<(), Error> {
+///     let mut client = Client::connect(config).await?;
+///     println!("{:?}", client.next_event().await?.kind());
+///     client.close().await
+/// }
+/// ```
 pub struct Client {
     socket: UdpSocket,
     server: SocketAddr,
@@ -1006,22 +1021,28 @@ impl fmt::Debug for Client {
 }
 
 impl Client {
-    /// Bind, authenticate, and install all configured subscriptions.
+    /// Open a socket, log in and ask for all subscriptions.
+    ///
+    /// The subscriptions go out one after the other, each after the server has
+    /// confirmed the one before. Every answer of the server may take
+    /// [`ClientConfig::timeout`], and every step of the socket
+    /// [`ClientConfig::send_timeout`]; there is no limit for all of them
+    /// together. [`Self::next_event`] returns the packets of calls that arrive
+    /// meanwhile.
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] for socket failures, malformed
-    /// packets, a rejected login, a phase timeout, or a bounded pending-event
-    /// backlog overflow.
-    ///
-    /// Each handshake receive phase uses the configured packet timeout. Each
-    /// socket bind, connect and control send has its own configured send budget;
-    /// these are per-operation deadlines, not one total handshake deadline.
+    /// Returns [`Error::Bind`], [`Error::Connect`], [`Error::Send`],
+    /// [`Error::Receive`] or [`Error::ControlTimeout`] when the network fails,
+    /// [`Error::HandshakeTimeout`] or [`Error::HandshakeRejected`] when the
+    /// server does not answer or refuses, and [`Error::Codec`],
+    /// [`Error::InvalidChallengeLength`] or
+    /// [`Error::UnexpectedHandshakePacket`] when it breaks the protocol. Too
+    /// many packets meanwhile are [`Error::PendingQueueOverflow`].
     ///
     /// # Cancellation
     ///
-    /// Dropping this future closes its local socket without sending Close.
-    /// Already sent handshake datagrams remain visible to the master.
+    /// Dropping the future closes the socket. The server is not told.
     pub async fn connect(config: ClientConfig) -> Result<Self, Error> {
         let socket = bounded_control(
             UdpSocket::bind(config.bind),
@@ -1079,47 +1100,49 @@ impl Client {
         Ok(client)
     }
 
-    /// Return the connected master endpoint.
+    /// Return the address of the server.
     #[must_use]
     pub const fn server_addr(&self) -> SocketAddr {
         self.server
     }
 
-    /// Return the socket's effective local address.
+    /// Return the local address and port of the socket.
     ///
     /// # Errors
     ///
-    /// Returns the operating-system socket error, if any.
+    /// Returns the error of the operating system.
     pub fn local_addr(&self) -> Result<SocketAddr, io::Error> {
         self.socket.local_addr()
     }
 
-    /// Return whether close, a failed send or an interrupted send ended this session.
+    /// Return whether the session has ended, because one side closed it or a
+    /// packet could not be sent completely.
     #[must_use]
     pub const fn is_closed(&self) -> bool {
         self.closed || self.control_pending
     }
 
-    /// Wait for the next operational packet.
+    /// Wait for the next packet, and keep the session alive meanwhile.
     ///
-    /// Keepalive acknowledgements are consumed internally. A fresh challenge
-    /// is authenticated and all subscriptions are reinstalled before normal
-    /// delivery resumes.
+    /// The client does not return the confirmations of its keepalives. When the
+    /// server sends a new challenge, it logs in and subscribes again, and
+    /// returns the packets of calls that arrive meanwhile afterwards.
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] for transport/codec failures, reauthentication
-    /// failure, pending-event backlog overflow, session timeout, or use after
-    /// close.
+    /// After [`Error::Codec`] the session goes on, and the next call waits for
+    /// the next packet. After every other error drop the client and connect
+    /// again: [`Error::SessionTimeout`] when the server was silent,
+    /// [`Error::Receive`], [`Error::Send`] or [`Error::ControlTimeout`] when the
+    /// network failed, [`Error::ClientClosed`] when the session has ended, and
+    /// those of [`Self::connect`] when a new login fails.
     ///
     /// # Cancellation
     ///
-    /// Dropping while receiving preserves queued events and recovery state; a
-    /// datagram already received can have been consumed. Dropping during a
-    /// control send leaves it unconfirmed: the next operation returns
-    /// [`Error::ControlSendInterrupted`], after which the caller drops this client
-    /// and reconnects. Use [`Self::next_event_for`] to bound receive waiting
-    /// without cancelling an in-progress control send.
+    /// Dropping the future while it waits loses no packet. Dropping it while it
+    /// sends one ends the session: the next call returns
+    /// [`Error::ControlSendInterrupted`]. Use [`Self::next_event_for`] for a
+    /// limited wait.
     pub async fn next_event(&mut self) -> Result<Event, Error> {
         loop {
             if let Some(event) = self.next_event_until(None).await? {
@@ -1128,27 +1151,18 @@ impl Client {
         }
     }
 
-    /// Wait for an operational packet with a receive deadline of `max_wait`.
+    /// Wait for the next packet, but not longer than `max_wait`.
     ///
-    /// Unlike placing an external timeout around [`Self::next_event`], this
-    /// method owns its deadline and persists authentication/subscription
-    /// recovery state across calls. It continues to send due keepalives and
-    /// enforce the configured session timeout while waiting.
-    /// Datagrams already queued for delivery are returned immediately. Control
-    /// sends use their configured deadline and can extend the call beyond
-    /// `max_wait` by at most one send budget. Already started sends are completed
-    /// before the receive deadline is reported; they are not cancelled by it.
+    /// Returns `Ok(None)` when none came. A packet that the client has started to
+    /// send is finished first, so the call can take
+    /// [`ClientConfig::send_timeout`] longer. Everything else is as with
+    /// [`Self::next_event`], also a login that goes on over several calls.
     ///
     /// # Errors
     ///
-    /// Returns the same failures as [`Self::next_event`], plus
-    /// [`Error::InvalidWaitDuration`] when `max_wait` overflows the runtime
-    /// clock.
-    ///
-    /// # Cancellation
-    ///
-    /// Returns `Ok(None)` at its receive deadline while retaining recovery state.
-    /// Dropping its future has the same effects as [`Self::next_event`].
+    /// Returns [`Error::InvalidWaitDuration`] when `max_wait` is too long for the
+    /// clock, which leaves the session as it is, and the errors of
+    /// [`Self::next_event`].
     pub async fn next_event_for(&mut self, max_wait: Duration) -> Result<Option<Event>, Error> {
         let caller_deadline = Instant::now()
             .checked_add(max_wait)
@@ -1400,21 +1414,21 @@ impl Client {
         })
     }
 
-    /// Send the protocol close packet and mark this local client closed.
+    /// Tell the server that the session ends.
+    ///
+    /// The call does not wait for an answer. On a client that is already closed
+    /// it does nothing. The socket stays open until the client is dropped.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Send`] or [`Error::ControlTimeout`] if the close datagram
-    /// could not be sent within its budget, or [`Error::ControlSendInterrupted`]
-    /// after a caller-cancelled control send.
+    /// Returns [`Error::Send`] or [`Error::ControlTimeout`] when the packet could
+    /// not be sent, and [`Error::ControlSendInterrupted`] when an earlier call
+    /// was dropped while it sent. The client is closed in each case.
     ///
     /// # Cancellation
     ///
-    /// The send has the configured send deadline. Dropping it while pending
-    /// leaves an unconfirmed send: the next operation reports
-    /// [`Error::ControlSendInterrupted`]. Drop the client to release its socket;
-    /// no background task continues the send. Successful completion marks it
-    /// closed without awaiting a response from the master.
+    /// When the future is dropped while it sends, it is not known whether the
+    /// server was told. The next call returns [`Error::ControlSendInterrupted`].
     pub async fn close(&mut self) -> Result<(), Error> {
         if self.closed {
             return Ok(());
@@ -1504,7 +1518,7 @@ impl Client {
         }
     }
 
-    /// Return `true` when reauthentication requires restarting subscriptions.
+    /// Return `true` after a new login, which needs all subscriptions again.
     async fn await_subscription_ack(&mut self, expected: Subscription) -> Result<bool, Error> {
         let phase = "subscription acknowledgement";
         let deadline = deadline_after(Instant::now(), self.timeout)?;
@@ -1562,7 +1576,7 @@ impl Client {
             PacketType::KeepAlive,
             Payload::KeepAlive(Some(VersionData {
                 remote_id: self.dmr_id.get().into(),
-                service: SERVICE_OPEN_TERMINAL,
+                service: ServiceCode::OPEN_TERMINAL,
                 description,
             })),
             ControlOperation::Keepalive,
@@ -1701,7 +1715,7 @@ enum ControlFailure {
     Deadline(Error),
 }
 
-/// Bound socket setup and datagram sends before polling their I/O future.
+/// Run one step of the socket for at most `budget`.
 async fn bounded_control<T>(
     operation: impl Future<Output = io::Result<T>>,
     budget: Duration,
