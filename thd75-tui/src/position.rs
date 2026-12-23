@@ -1,77 +1,49 @@
-//! Session-only position history and single-use RF position requests.
+//! The positions on the map, and the transmission of the own one.
+//!
+//! The own position leaves the radio only after `b` and `Y`, once for each
+//! time.
 
 use std::collections::VecDeque;
 use std::time::Instant;
 
+use aprs::AprsFrameHeader;
+use aprs_station::AprsStation;
+use ax25_codec::Ax25Address;
 use kenwood_thd75::radio::live_gps::LiveGpsFix;
 use kenwood_thd75::types::TncDataBand;
-use kenwood_thd75::{AprsClient, Ax25Address, Latitude, Longitude, PositionReportText};
-use kenwood_transport::Transport;
+use kiss_link::{KissLinkError, PacketPort};
+use nmea_codec::Position;
 
-use crate::app::{App, AprsMode, AprsStationCache};
+use crate::app::{App, AprsMode};
 use crate::editor::{Action, Sheet};
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Point {
-    lat: Latitude,
-    lon: Longitude,
+/// How far away `there` is and in which direction from true north, for example
+/// `12.3 km  045 deg`.
+pub(crate) fn range(here: Position, there: Position) -> String {
+    let heading = here.bearing_degrees(there).map_or_else(
+        || "n/a".into(),
+        |degrees| format!("{:03.0} deg", degrees.round().rem_euclid(360.0)),
+    );
+    format!("{:.1} km  {heading}", here.distance_km(there))
 }
 
-impl Point {
-    fn new(lat: f64, lon: f64) -> Result<Self, Failure> {
-        Ok(Self {
-            lat: Latitude::new(lat)?,
-            lon: Longitude::new(lon)?,
-        })
-    }
+/// Most own positions that are kept.
+const LOCAL_CAPACITY: usize = 64;
+/// Most received positions that are kept.
+const STATION_CAPACITY: usize = 256;
 
-    pub(crate) fn station(station: &AprsStationCache) -> Option<Self> {
-        Self::new(station.latitude?, station.longitude?).ok()
-    }
-
-    pub(crate) fn coordinates(self) -> String {
-        format!(
-            "{:.5} / {:.5}",
-            self.lat.as_degrees(),
-            self.lon.as_degrees()
-        )
-    }
-
-    /// Great-circle distance in kilometers and initial bearing clockwise from
-    /// true north. Coincident and antipodal points have no unique heading.
-    pub(crate) fn range(self, target: Self) -> (f64, Option<f64>) {
-        let (a, b) = (
-            self.lat.as_degrees().to_radians(),
-            target.lat.as_degrees().to_radians(),
-        );
-        let delta = (target.lon.as_degrees() - self.lon.as_degrees()).to_radians();
-        let east = delta.sin() * b.cos();
-        let north = a.cos().mul_add(b.sin(), -a.sin() * b.cos() * delta.cos());
-        let dot = a.sin().mul_add(b.sin(), a.cos() * b.cos() * delta.cos());
-        let cross = east.hypot(north);
-        let degrees = (cross > 1e-12).then(|| east.atan2(north).to_degrees().rem_euclid(360.0));
-        (6_371.0 * cross.atan2(dot), degrees)
-    }
-
-    pub(crate) fn label(self, target: Self) -> String {
-        let (km, degrees) = self.range(target);
-        let heading = degrees.map_or_else(
-            || "n/a".into(),
-            |v| format!("{:03.0} deg", v.round().rem_euclid(360.0)),
-        );
-        format!("{km:.1} km  {heading}")
-    }
-}
-
+/// A position on the map.
 #[derive(Debug)]
 pub(crate) struct Location {
-    pub source: Option<String>,
-    pub point: Point,
+    /// The station, `None` for the own radio.
+    pub source: Option<Ax25Address>,
+    pub position: Position,
     pub received: Instant,
 }
 
+/// All positions since the start of the program, the newest first.
 #[derive(Debug, Default)]
 pub(crate) struct Positions {
     fix: Option<LiveGpsFix>,
@@ -80,112 +52,114 @@ pub(crate) struct Positions {
 }
 
 impl Positions {
+    /// The own position, if it is less than 10 seconds old.
     pub(crate) fn fresh(&self) -> Option<LiveGpsFix> {
-        self.fix.filter(|fix| fix.is_fresh())
+        self.fix.filter(LiveGpsFix::is_fresh)
     }
 
+    /// Take over the last position of the radio's GPS. The map gets it if the
+    /// radio has moved.
     pub(crate) fn observe(&mut self, fix: Option<LiveGpsFix>) {
         self.fix = fix;
         if let Some(fix) = self.fresh()
-            && let Ok(point) = Point::new(fix.latitude_degrees(), fix.longitude_degrees())
-            && self.local.front().is_none_or(|last| last.point != point)
+            && let position = fix.fix().position()
+            && self
+                .local
+                .front()
+                .is_none_or(|last| last.position != position)
         {
             let now = Instant::now();
             self.local.push_front(Location {
                 source: None,
-                point,
+                position,
                 received: now.checked_sub(fix.age()).unwrap_or(now),
             });
-            self.local.truncate(64);
+            self.local.truncate(LOCAL_CAPACITY);
         }
     }
 
-    pub(crate) fn record(&mut self, source: String, lat: Latitude, lon: Longitude) {
+    /// Add a position that a station has sent.
+    pub(crate) fn record(&mut self, source: Ax25Address, position: Position) {
         self.stations.push_front(Location {
             source: Some(source),
-            point: Point { lat, lon },
+            position,
             received: Instant::now(),
         });
-        self.stations.truncate(256);
+        self.stations.truncate(STATION_CAPACITY);
     }
 }
 
-/// Bind the reviewed coordinates to the actual station and the exact fix
-/// handed from CAT to this KISS session. No query responder receives it.
+/// The position, callsign and band that a preview showed. Only these are
+/// transmitted: if one of them has changed since, nothing is.
 #[derive(Clone, Debug)]
 pub(crate) struct Beacon {
     fix: LiveGpsFix,
-    point: Point,
     source: Ax25Address,
     band: TncDataBand,
 }
 
 impl Beacon {
+    /// Show what `Y` would transmit.
     pub(crate) fn preview(app: &App) -> Result<Sheet, Failure> {
         let fix = app
             .positions
             .fresh()
-            .ok_or("No current fix. Leave APRS and check GPS and PC output.")?;
-        let point = Point::new(fix.latitude_degrees(), fix.longitude_degrees())?;
-        let session = app.packet_activity.as_ref().ok_or("Start APRS first.")?;
-        let source = session.local.clone().ok_or("No APRS station identity.")?;
+            .ok_or("There is no new GPS position. End APRS with a, then see page g.")?;
+        let session = app
+            .packet_activity
+            .as_ref()
+            .ok_or("APRS is not active. Start it with a.")?;
+        let source = session.local.clone();
         let band = session.band;
         let lines = vec![
-            format!("Transmit one public APRS position from {source} on {band}?"),
-            format!("Latitude / longitude    {}", point.coordinates()),
+            format!("Transmit your position once from {source} on {band}?"),
+            format!("Latitude, longitude     {}", fix.fix().position()),
             format!(
-                "Fix age {} s. Transmission requires a fix under 10 s.",
+                "It is {} s old. With 10 s or more it is not sent.",
                 fix.age().as_secs()
             ),
-            "No requested digipeaters. Other stations can publish this location.".to_owned(),
-            "Y transmits once. Esc cancels.".to_owned(),
+            "Everyone can receive it, and stations can put it on the Internet.".to_owned(),
+            "No digipeater is asked to repeat it.".to_owned(),
         ];
-        let beacon = Self {
-            fix,
-            point,
-            source,
-            band,
-        };
+        let beacon = Self { fix, source, band };
         beacon.check(app)?;
         Ok(Sheet::confirm(Action::Beacon(beacon), lines))
     }
 
+    /// Whether the screen still shows what the preview showed.
     pub(crate) fn check(&self, app: &App) -> Result<(), Failure> {
         if app.aprs_mode != AprsMode::Active
             || app.positions.fresh() != Some(self.fix)
-            || !app.packet_activity.as_ref().is_some_and(|session| {
-                session.band == self.band && session.local.as_ref() == Some(&self.source)
-            })
+            || !app
+                .packet_activity
+                .as_ref()
+                .is_some_and(|session| (session.band, &session.local) == (self.band, &self.source))
         {
-            return Err("Position or session changed. Check the fix and review again.".into());
+            return Err("The position is too old or has changed. Press b again.".into());
         }
         Ok(())
     }
 
-    pub(crate) async fn send(
+    /// Transmit the position, after everything was compared once more: with the
+    /// station, with `band`, where it sends, and with `fix`, the last position
+    /// from before APRS.
+    pub(crate) async fn send<P: PacketPort<Error = KissLinkError>>(
         &self,
-        client: &mut AprsClient<impl Transport>,
+        station: &mut AprsStation<P>,
+        band: TncDataBand,
         fix: Option<LiveGpsFix>,
     ) -> Result<String, Failure> {
-        let config = client.config();
+        let header = station.config().header.as_ref();
         if !self.fix.is_fresh()
             || fix != Some(self.fix)
-            || config.source() != Some(&self.source)
-            || config.data_band() != self.band
-            || config.auto_query_response()
-            || config.auto_ack()
-            || config.digipeater_path() != &kenwood_thd75::DigipeaterPath::empty()
+            || header.map(AprsFrameHeader::source) != Some(&self.source)
+            || band != self.band
         {
-            return Err("Stale fix or changed APRS session. Position withheld.".into());
+            return Err("The position is too old or has changed. Nothing was sent.".into());
         }
-        client
-            .beacon_position(
-                self.point.lat,
-                self.point.lon,
-                &PositionReportText::default(),
-            )
-            .await?;
-        Ok("One APRS position submitted to the TNC. RF delivery is unconfirmed.".into())
+        station.queue_position(self.fix.fix().position())?;
+        station.flush().await?;
+        Ok("The radio got your position to transmit. Nobody confirms its reception.".into())
     }
 }
 
@@ -194,48 +168,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn geometry_uses_short_dateline_path_and_true_north() -> Result<(), Failure> {
-        let origin = Point::new(0.0, 179.0)?;
-        let (distance, heading) = origin.range(Point::new(0.0, -179.0)?);
-        assert!(
-            (distance - 222.39).abs() < 0.01,
-            "wrong dateline range {distance}"
-        );
-        assert_eq!(heading, Some(90.0));
-        assert_eq!(origin.range(Point::new(1.0, 179.0)?).1, Some(0.0));
-        assert_eq!(origin.range(origin).1, None);
-        assert_eq!(origin.range(Point::new(0.0, -1.0)?).1, None);
+    fn a_range_has_kilometers_and_a_heading_of_three_digits() -> Result<(), Failure> {
+        let here = Position::new(0.0, 179.0)?;
+        for (latitude, longitude, expected) in [
+            (0.0, -179.0, "222.4 km  090 deg"),
+            (1.0, 179.0, "111.2 km  000 deg"),
+            (1.0, 178.999, "111.2 km  000 deg"),
+            (0.0, 179.0, "0.0 km  n/a"),
+            (0.0, -1.0, "20015.1 km  n/a"),
+        ] {
+            assert_eq!(
+                range(here, Position::new(latitude, longitude)?),
+                expected,
+                "{latitude}, {longitude}"
+            );
+        }
         Ok(())
     }
 
     #[test]
     fn history_evicts_the_oldest_and_preserves_the_latest() -> Result<(), Failure> {
         let mut positions = Positions::default();
+        let station = |index: usize| Ax25Address::new(&format!("W{index}"), 0);
         for index in 0..300 {
-            positions.record(
-                index.to_string(),
-                Latitude::new(32.0)?,
-                Longitude::new(-82.0)?,
-            );
+            positions.record(station(index)?, Position::new(32.0, -82.0)?);
         }
         assert_eq!(positions.stations.len(), 256);
         assert_eq!(
-            positions
-                .stations
-                .front()
-                .ok_or("no history")?
-                .source
-                .as_deref(),
-            Some("299")
+            positions.stations.front().ok_or("no history")?.source,
+            Some(station(299)?)
         );
         assert_eq!(
-            positions
-                .stations
-                .back()
-                .ok_or("no history")?
-                .source
-                .as_deref(),
-            Some("44")
+            positions.stations.back().ok_or("no history")?.source,
+            Some(station(44)?)
         );
         Ok(())
     }

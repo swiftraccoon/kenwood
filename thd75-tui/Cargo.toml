@@ -10,82 +10,29 @@ publish = false
 readme = "README.md"
 repository = "https://github.com/swiftraccoon/kenwood"
 rust-version = "1.99"
-description = "Terminal UI for the Kenwood TH-D75 transceiver"
+description = "Shows and controls a Kenwood TH-D75 on the whole screen of a terminal"
 
 [dependencies]
+aprs = { path = "../aprs" }
+aprs-station = { path = "../aprs-station" }
+ax25-codec = { path = "../ax25-codec" }
 clap = { version = "4.6.7", features = ["derive"] }
+cli-console = { path = "../cli-console", features = ["clap", "logging"] }
 crossterm = "0.29.0"
+durable-file = { path = "../durable-file" }
+kenwood-schema = { path = "../kenwood-schema" }
 kenwood-thd75 = { path = "../thd75" }
 kenwood-transport = { path = "../kenwood-transport", default-features = false }
+kiss-link = { path = "../kiss-link" }
+nmea-codec = { path = "../nmea-codec" }
 ratatui = "0.30.2"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [dev-dependencies]
+kiss-tnc = { path = "../kiss-tnc" }
+tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["test-util"] }
 
-# KNOWN DIVERGENCE FROM WORKSPACE (this block replaces, never merges with,
-# the workspace `[lints.rust]`):
-# - `unsafe_code` matches the workspace `forbid`; this binary contains no
-#   handwritten unsafe code.
-# - Everything else mirrors the workspace block.
-[lints.rust]
-elided_lifetimes_in_paths = "deny"
-let_underscore_drop = "deny"
-missing_debug_implementations = "deny"
-missing_docs = "deny"
-non_ascii_idents = "deny"
-single_use_lifetimes = "deny"
-trivial_casts = "deny"
-trivial_numeric_casts = "deny"
-unreachable_pub = "deny"
-unsafe_code = "forbid"
-unused_crate_dependencies = "deny"
-unused_import_braces = "deny"
-unused_qualifications = "deny"
-unused_results = "deny"
-
-[lints.clippy]
-all = { level = "deny", priority = -1 }
-cargo = { level = "deny", priority = -1 }
-nursery = { level = "deny", priority = -1 }
-pedantic = { level = "deny", priority = -1 }
-restriction = { level = "allow", priority = -1 }
-# Ban `#[allow]`: every suppression must be `#[expect(..., reason = "...")]`.
-# Mirrors the root `[workspace.lints.clippy]` ban; restated here because this crate's
-# `[lints]` block replaces the workspace one entirely (cargo does not merge).
-allow_attributes = "deny"
-allow_attributes_without_reason = "deny"
-# Forward-protection lints, mirroring the workspace block exactly.
-dbg_macro = "deny"
-format_push_string = "deny"
-infinite_loop = "deny"
-mem_forget = "deny"
-module_name_repetitions = "allow"
-multiple_crate_versions = "allow"
-todo = "deny"
-unimplemented = "deny"
-# Binary crate with private modules: `pub(crate)` satisfies `unreachable_pub` but
-# trips `redundant_pub_crate` (from the nursery group). The conflict is universal
-# and would ordinarily inherit from workspace, but this block replaces workspace
-# entirely so we restate it here.
-redundant_pub_crate = "allow"
-# Restriction-lint denies mirror the workspace; no divergence.
-expect_used = "deny"
-indexing_slicing = "deny"
-missing_assert_message = "deny"
-missing_const_for_fn = "deny"
-panic = "deny"
-undocumented_unsafe_blocks = "deny"
-unwrap_used = "deny"
-
-# Mirrors the workspace `[lints.rustdoc]` block; restated here because this crate's
-# `[lints]` block replaces the workspace one entirely.
-[lints.rustdoc]
-bare_urls = "deny"
-broken_intra_doc_links = "deny"
-invalid_codeblock_attributes = "deny"
-missing_crate_level_docs = "deny"
-private_intra_doc_links = "deny"
-unescaped_backticks = "deny"
+[lints]
+workspace = true

@@ -1,11 +1,14 @@
 #![doc = include_str!("../README.md")]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use clap::Parser;
-use kenwood_thd75::LinkDiagnosis;
+use cli_console::logging::{Log, Logging, environment_filter};
+use cli_console::{Exit, Stream, aprintln};
+use kenwood_thd75::{LinkDiagnosis, MemoryImage};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
@@ -16,6 +19,7 @@ mod backup;
 mod cache;
 mod editor;
 mod event;
+mod help_text;
 mod journal;
 mod position;
 mod radio_task;
@@ -23,40 +27,72 @@ mod settings_edit;
 mod terminal;
 mod ui;
 
-/// Maximum complete guidance line retained before retry refusal.
+/// Most bytes in the line that ends with Enter after Menu 650 was changed.
 const GUIDANCE_INPUT_CAPACITY: u64 = 1024;
 
-/// Terminal dashboard for the Kenwood TH-D75 transceiver.
+/// Why the program ends without a result.
+type Failure = Box<dyn std::error::Error + Send + Sync>;
+
+/// Printed below the options.
+const AFTER_HELP: &str = "\
+Press ? in the program for its pages, keys and operations.
+With RUST_LOG=debug in the environment it writes a log to a new file and
+prints the name of the file.";
+
+/// Shows and controls a Kenwood TH-D75 on the whole screen of a terminal.
 #[derive(Parser, Debug)]
-#[command(version, about)]
+#[command(version, after_help = AFTER_HELP)]
 struct Cli {
-    /// Serial path or macOS/Linux Bluetooth address. Omission prefers USB.
-    #[arg(short, long)]
+    /// Port of the radio, such as `/dev/cu.usbmodem101` or `COM5`.
+    ///
+    /// Without it the program takes the radio on USB, else the paired one.
+    /// On macOS and Linux a Bluetooth address selects one paired radio,
+    /// such as `--port 00-11-22-33-44-55`. On Windows and Linux put
+    /// `bluetooth:` before the port of a paired radio.
+    #[arg(short, long, verbatim_doc_comment)]
     port: Option<String>,
-    /// Nonzero serial CAT baud rate.
+
+    /// Speed of the USB port. Bluetooth has its own.
     #[arg(short, long, default_value = "115200")]
     baud: NonZeroU32,
-    /// Offer a retry after a diagnosed Terminal-mode connection failure.
+
+    /// Wait until you turn DV Gateway off at the radio, then connect again.
+    ///
+    /// For a radio that is in DV Gateway mode (Menu 650) on this connection.
     #[arg(long)]
     exit_terminal_mode: bool,
-    /// Browse an MCP image or SD card .d75 file without opening a radio.
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["port", "baud", "exit_terminal_mode"])]
+
+    /// Show the channels and settings in a backup, without a radio.
+    ///
+    /// The file is only read. It has the whole memory (`.bin`), or is a
+    /// `.d75` file from the microSD card of the radio.
+    #[arg(
+        long,
+        value_name = "FILE",
+        verbatim_doc_comment,
+        conflicts_with_all = ["port", "baud", "exit_terminal_mode"]
+    )]
     offline: Option<PathBuf>,
-    /// Compare the displayed snapshot with an MCP image or .d75 file in the MCP panel.
-    #[arg(long, value_name = "FILE")]
+
+    /// Show how the memory differs from this backup, on page m.
+    ///
+    /// The file is only read. It can be used with `--offline`, too.
+    #[arg(long, value_name = "FILE", verbatim_doc_comment)]
     compare: Option<PathBuf>,
 }
 
+/// How a session ended.
 #[derive(Debug)]
 enum RunOutcome {
     Quit,
     ConnectFailed(Box<radio_task::ConnectFailure>),
 }
 
-/// Independent UI, keyboard, radio and terminal cleanup outcomes.
+/// Everything that failed until the end of a session. No failure hides
+/// another one.
 #[derive(Debug, Default)]
 struct RunFailure {
-    operation: Option<Box<dyn std::error::Error + Send + Sync>>,
+    operation: Option<Failure>,
     keyboard: Option<event::KeyboardPanicked>,
     radio: Option<radio_task::WorkerCompletion>,
     join: Option<tokio::task::JoinError>,
@@ -71,80 +107,63 @@ impl RunFailure {
             && self.terminal.is_empty()
     }
 }
+/// One line for each part that failed.
 impl std::fmt::Display for RunFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut lines = Vec::new();
         if let Some(error) = &self.operation {
-            writeln!(formatter, "Dashboard failed: {error}")?;
+            lines.push(format!("The screen failed: {error}"));
         }
         if let Some(error) = &self.keyboard {
-            writeln!(formatter, "{error}")?;
+            lines.push(error.to_string());
         }
         if let Some(error) = &self.radio {
-            writeln!(formatter, "{error}")?;
+            lines.push(error.to_string());
         }
         if let Some(error) = &self.join {
-            writeln!(formatter, "Radio task failed: {error}")?;
+            lines.push(format!("The connection to the radio failed: {error}"));
         }
-        for error in &self.terminal {
-            writeln!(formatter, "{error}")?;
-        }
-        Ok(())
+        lines.extend(self.terminal.iter().map(ToString::to_string));
+        formatter.write_str(&lines.join("\n"))
     }
 }
 impl std::error::Error for RunFailure {}
 
-impl Cli {
-    /// A backup may be the log path or an alias of it.
-    const fn allows_file_logging(&self) -> bool {
-        self.offline.is_none() && self.compare.is_none()
+/// Write the events that `RUST_LOG` selects to a new file, never to the
+/// terminal, where they would destroy the screen.
+fn start_log() -> Log {
+    let log = Logging {
+        stderr: None,
+        file: environment_filter(),
     }
+    .start(env!("CARGO_PKG_NAME"));
+    log.announce(Stream::Stderr);
+    log
 }
 
-fn init_logging(cli: &Cli) {
-    if cli.allows_file_logging() && std::env::var_os("RUST_LOG").is_some() {
-        match std::fs::File::create("thd75-tui.log") {
-            Ok(file) => {
-                if let Err(error) = tracing_subscriber::fmt()
-                    .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-                    .with_writer(file)
-                    .with_ansi(false)
-                    .try_init()
-                {
-                    eprintln!("Logging unavailable: {error}");
-                }
-            }
-            Err(error) => eprintln!("Cannot create thd75-tui.log: {error}; logging disabled"),
-        }
-    }
+fn main() -> Exit {
+    cli_console::run(|cli: Cli| run(&cli))
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
-    init_logging(&cli);
+fn run(cli: &Cli) -> Result<(), Failure> {
+    let _log = start_log();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let mut retry = None;
     loop {
-        match runtime.block_on(run_app(&cli, retry.take()))? {
+        match runtime.block_on(run_app(cli, retry.take()))? {
             RunOutcome::Quit => return Ok(()),
             RunOutcome::ConnectFailed(mut failure) => {
                 if cli.exit_terminal_mode
                     && failure.diagnosis == Some(LinkDiagnosis::MmdvmMode)
                     && failure.release.is_none()
+                    && guide_terminal_mode_exit(&failure.message, &mut io::stdin().lock())?
                 {
-                    if guide_terminal_mode_exit(
-                        &failure.message,
-                        &mut io::stdin().lock(),
-                        &mut io::stdout(),
-                    )? {
-                        retry = failure.take_retry_endpoint();
-                        if retry.is_some() {
-                            continue;
-                        }
+                    retry = failure.take_retry_endpoint();
+                    if retry.is_some() {
+                        continue;
                     }
-                } else {
-                    eprintln!("{failure}");
                 }
                 return Err(failure);
             }
@@ -152,24 +171,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-/// Retry only after a complete input line; EOF and input/output failures stop guidance.
-fn guide_terminal_mode_exit(
-    message: &str,
-    input: &mut impl BufRead,
-    output: &mut impl Write,
-) -> io::Result<bool> {
-    writeln!(output, "{message}")?;
-    write!(
-        output,
-        "Set Menu 650 to Off, then press Enter to retry; EOF quits: "
-    )?;
-    output.flush()?;
+/// Ask the user to change Menu 650. Returns whether to connect again: only
+/// after a complete line, and not at the end of the input.
+fn guide_terminal_mode_exit(message: &str, input: &mut impl BufRead) -> io::Result<bool> {
+    aprintln!("{message}");
+    aprintln!("Set DV Gateway (Menu 650) to Off at the radio, then press Enter.");
+    cli_console::check().map_err(io::Error::other)?;
     let mut line = Vec::new();
     let _bytes = io::Read::take(input, GUIDANCE_INPUT_CAPACITY + 1).read_until(b'\n', &mut line)?;
     if u64::try_from(line.len()).map_err(io::Error::other)? > GUIDANCE_INPUT_CAPACITY {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "retry input exceeds 1024 bytes",
+            "the line before Enter is too long",
         ));
     }
     Ok(line.last() == Some(&b'\n'))
@@ -182,15 +195,12 @@ fn apply_ui_message(app: &mut App, message: app::Message) -> io::Result<bool> {
     }
 }
 
-async fn run_app(
-    cli: &Cli,
-    retry: Option<radio_task::Endpoint>,
-) -> Result<RunOutcome, Box<RunFailure>> {
-    let comparison = cli.compare.as_deref().map(load_input).transpose()?;
+async fn run_app(cli: &Cli, retry: Option<radio_task::Endpoint>) -> Result<RunOutcome, Failure> {
+    let comparison = cli.compare.as_ref().map(MemoryImage::open).transpose()?;
     let (events, commands) = event::EventHandler::new();
     if let Some(path) = &cli.offline {
-        let app = App::offline(path, load_input(path)?);
-        return run_dashboard(app, events, None, comparison).await;
+        let app = App::offline(path, MemoryImage::open(path)?);
+        return Ok(run_dashboard(app, events, None, comparison).await?);
     }
     let request = retry.map_or_else(
         || radio_task::ConnectionRequest::Discover {
@@ -209,7 +219,7 @@ async fn run_app(
         }
         Err(error) => {
             return Err(Box::new(RunFailure {
-                operation: Some(Box::new(error)),
+                join: Some(error),
                 ..RunFailure::default()
             }));
         }
@@ -227,23 +237,14 @@ async fn run_app(
     }
     app.connected = true;
     app.cmd_tx = Some(events.command_sender());
-    run_dashboard(app, events, Some(worker), comparison).await
-}
-
-fn load_input(path: &std::path::Path) -> Result<kenwood_thd75::MemoryImage, Box<RunFailure>> {
-    backup::load(path).map_err(|error| {
-        Box::new(RunFailure {
-            operation: Some(format!("Cannot load {}: {error}", path.display()).into()),
-            ..RunFailure::default()
-        })
-    })
+    Ok(run_dashboard(app, events, Some(worker), comparison).await?)
 }
 
 async fn run_dashboard(
     mut app: App,
     mut events: event::EventHandler,
     worker: Option<radio_task::RadioWorker>,
-    comparison: Option<kenwood_thd75::MemoryImage>,
+    comparison: Option<MemoryImage>,
 ) -> Result<RunOutcome, Box<RunFailure>> {
     if let Some(backup) = comparison {
         app.compare(backup);
@@ -272,9 +273,7 @@ async fn run_dashboard(
                 Ok::<(), io::Error>(())
             }
             .await;
-            failure.operation = result
-                .err()
-                .map(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) });
+            failure.operation = result.err().map(|error| -> Failure { Box::new(error) });
         }
         Err(errors) => failure.terminal = errors,
     }
@@ -300,8 +299,14 @@ async fn run_dashboard(
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use tempfile as _;
 
     use super::{Cli, apply_ui_message, guide_terminal_mode_exit};
+
+    #[test]
+    fn readme_commands_parse() -> Result<(), String> {
+        cli_console::testing::parse_commands::<Cli>(include_str!("../README.md")).map(drop)
+    }
 
     #[test]
     fn offline_inputs_exclude_connection_options() -> Result<(), Box<dyn std::error::Error>> {
@@ -313,14 +318,6 @@ mod tests {
             "saved.d75",
         ];
         let cli = Cli::try_parse_from(inputs)?;
-        assert!(
-            !cli.allows_file_logging(),
-            "log creation could truncate an input"
-        );
-        for option in ["--offline", "--compare"] {
-            let single = Cli::try_parse_from(["thd75-tui", option, "thd75-tui.log"])?;
-            assert!(!single.allows_file_logging(), "log enabled for {option}");
-        }
         assert!(
             cli.offline.is_some() && cli.compare.is_some(),
             "missing input"
@@ -358,31 +355,14 @@ mod tests {
             Cli::try_parse_from(["thd75-tui", "--baud", "0"]).is_err(),
             "zero baud passed CLI validation"
         );
-        let mut output = Vec::new();
+        let guide = |input: &[u8]| {
+            guide_terminal_mode_exit("Terminal mode", &mut std::io::Cursor::new(input))
+        };
+        assert!(!guide(b"")?, "EOF requested another connection");
+        assert!(guide(b"\n")?, "a complete line must allow a retry");
+        assert!(!guide(b"unfinished")?, "partial EOF line authorized retry");
         assert!(
-            !guide_terminal_mode_exit("Terminal mode", &mut std::io::Cursor::new([]), &mut output)?,
-            "EOF requested another connection"
-        );
-        assert!(guide_terminal_mode_exit(
-            "Terminal mode",
-            &mut std::io::Cursor::new(b"\n"),
-            &mut output
-        )?);
-        assert!(
-            !guide_terminal_mode_exit(
-                "Terminal mode",
-                &mut std::io::Cursor::new(b"unfinished"),
-                &mut output
-            )?,
-            "partial EOF line authorized retry"
-        );
-        assert!(
-            guide_terminal_mode_exit(
-                "Terminal mode",
-                &mut std::io::Cursor::new([b'x'; 1025]),
-                &mut output
-            )
-            .is_err(),
+            guide(&[b'x'; 1025]).is_err(),
             "oversized guidance input was retained"
         );
         Ok(())

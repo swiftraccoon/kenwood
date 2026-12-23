@@ -1,4 +1,4 @@
-//! Overlay with a fixed confirmation footer and scrollable before/after rows.
+//! Prompts, previews and results, over the whole screen.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -8,6 +8,7 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use crate::editor::{Action, Prompt, Sheet};
 
+/// Examples of the operations, and the names of all settings of a channel.
 const CHANNELS: &[&str] = &[
     "create 42 band=vhf hz=145240000 name=Home",
     "edit 42 mode=FM shift=minus offset=600000 signaling=tone tone=100",
@@ -17,8 +18,10 @@ const CHANNELS: &[&str] = &[
     "restore saved.bin 4-6    rows list.csv    compare list.csv",
     "import list.csv 2=42    correct list.csv 42=both 43=tone 44=input",
     "journals    rollback    restore-tune    accept channels    accept tune",
-    "Fields also include tx, rx-step, tx-step, fine, fine-step, reverse,",
-    "ctcss, dcs, cross, ur, rpt1, rpt2, digital and code. Use %20 for space.",
+    "",
+    "More settings: tx, rx-step, tx-step, fine, fine-step, reverse, ctcss,",
+    "dcs, cross, ur, rpt1, rpt2, digital, code. Write %20 for a space.",
+    "Esc, then ? explains the operations and lists the values of all settings.",
 ];
 
 pub(super) fn render(sheet: &Sheet, frame: &mut Frame<'_>) {
@@ -28,8 +31,8 @@ pub(super) fn render(sheet: &Sheet, frame: &mut Frame<'_>) {
         Sheet::Pending => panel(
             frame,
             area,
-            " Working ",
-            " Waiting for radio verification ",
+            " Please wait ",
+            " The radio does it now ",
             Vec::new(),
         ),
         Sheet::Input {
@@ -38,13 +41,15 @@ pub(super) fn render(sheet: &Sheet, frame: &mut Frame<'_>) {
             error,
         } => {
             let (title, examples) = match prompt {
-                Prompt::Channels => (" Channel editor ".to_owned(), CHANNELS),
+                Prompt::Channels => (" Operation ".to_owned(), CHANNELS),
                 Prompt::Frequency(band) => (
-                    format!(" Band {band} frequency in MHz "),
+                    format!(" Frequency of band {band} in MHz "),
                     &[
-                        "Enter MHz for direct VFO tuning, for example 145.245.",
-                        "Append steps for verified UP/DW, or dv-mcp for band B DV at 223 MHz.",
-                        "Press R outside this panel to review a direct-tune rollback.",
+                        "446.100 steps    step by step",
+                        "446.100          at once, only with firmware 1.03.AZM",
+                        "223.040 dv-mcp   DV on band B at 223 MHz, with 1.03.AZM, too",
+                        "",
+                        "Esc, then ? explains them.",
                     ][..],
                 ),
             };
@@ -62,7 +67,13 @@ pub(super) fn render(sheet: &Sheet, frame: &mut Frame<'_>) {
             lines.push(Line::styled(format!("> {suffix}_"), Color::LightCyan));
             lines.push(Line::default());
             lines.extend(examples.iter().copied().map(Line::from));
-            panel(frame, area, &title, " Enter preview   Esc cancel ", lines);
+            panel(
+                frame,
+                area,
+                &title,
+                " Enter shows what it does   Esc cancels ",
+                lines,
+            );
         }
         Sheet::Review {
             action,
@@ -70,16 +81,16 @@ pub(super) fn render(sheet: &Sheet, frame: &mut Frame<'_>) {
             offset,
         } => {
             let (heading, keys) = match action {
-                Some(Action::Beacon(_)) => ("Public RF position", "Y transmit once   Esc cancel"),
-                Some(_) => ("Review changes", "Y confirm   Esc cancel"),
-                None => ("Result", "Enter or Esc close"),
+                Some(Action::Beacon(_)) => ("Your position", "Y transmits it   Esc cancels"),
+                Some(_) => ("Preview", "Y does it   Esc cancels"),
+                None => ("Result", "Enter or Esc closes"),
             };
             let title = format!(
                 " {heading}   {} / {} ",
                 (offset + 1).min(lines.len()),
                 lines.len()
             );
-            let footer = format!(" {keys}   j/k rows   PgUp/PgDn ");
+            let footer = format!(" {keys}   j/k PgDn/PgUp scroll ");
             let visible = lines
                 .iter()
                 .skip(*offset)
@@ -99,7 +110,14 @@ pub(super) fn render(sheet: &Sheet, frame: &mut Frame<'_>) {
     }
 }
 
-fn panel(frame: &mut Frame<'_>, area: Rect, title: &str, footer: &str, lines: Vec<Line<'_>>) {
+/// Lines in a border, and the keys below it.
+pub(super) fn panel(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: &str,
+    footer: &str,
+    lines: Vec<Line<'_>>,
+) {
     let [body, controls] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
     let border = Block::bordered()

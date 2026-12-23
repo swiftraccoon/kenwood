@@ -1,4 +1,15 @@
-//! Retained radio task, checked reconnect identity, CAT observations and APRS cleanup.
+//! The task that has the connection to the radio.
+//!
+//! It reads the values of the radio, does what the keys ask for, and runs
+//! APRS. When the connection is lost, it searches for the same radio:
+//!
+//! - It closes the old connection first, and each candidate before it opens
+//!   the next. If one cannot be closed, the search and the program end.
+//! - By USB it tries the old port, then all other ports of a TH-D75. Over
+//!   Bluetooth it uses the same address, or the same serial port.
+//! - It sends only `ID` and `AE` until model, serial number and model code are
+//!   those of the lost radio. Then it turns auto-information on.
+//! - It never sends what ends a packet mode to a radio that it does not know.
 
 use std::fmt;
 use std::future::Future;
@@ -6,13 +17,15 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ax25_codec::Ax25Address;
 use kenwood_thd75::protocol::Response;
 use kenwood_thd75::radio::LinkState;
 use kenwood_thd75::transport::{
     EitherTransport, SerialEndpoint, SerialSelectionError, SerialTransport,
 };
 use kenwood_thd75::types::{
-    Band, DvGatewayMode, GpsRadioMode, PcOutputInterface, SerialInformation,
+    Band, DstarCallsignEntry, DstarSlot, DvGatewayMode, GpsRadioMode, PcOutputInterface,
+    SerialInformation, TncDataBand,
 };
 use kenwood_thd75::{
     CatMonitor, Error, FirmwareProfile, LinkDiagnosis, MonitorEvent, MonitorSubscription, Radio,
@@ -25,27 +38,32 @@ use crate::app::{BandState, Message, RadioState};
 use crate::editor::Action;
 use crate::event::{CommandRejection, RadioCommand};
 
-/// Interval between complete CAT observation passes.
+mod aprs_mode;
+
+/// Time from one reading of all values to the next.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
-/// Delay between unsuccessful replacement searches.
+/// Time between two searches for the lost radio.
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 
-/// MCP failure retaining the model's full progress and independent cleanup errors.
+/// Why the memory was not read, or a setting in it not written.
 #[derive(Debug, Clone)]
 pub(crate) enum McpFailure {
-    /// Reading a complete memory image failed.
+    /// The memory was not read completely.
     Read(Arc<Error>),
-    /// Schema identification failed before the write transaction.
+    /// The radio has another model or firmware. Nothing was written.
     Preflight(Arc<Error>),
-    /// Comparing or writing a page failed.
+    /// The page was not compared or not written.
     Write(Arc<kenwood_thd75::radio::programming::McpPageExchangeError>),
 }
 impl fmt::Display for McpFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Read(error) => write!(formatter, "MCP read failed: {error}"),
-            Self::Preflight(error) => write!(formatter, "MCP write preflight failed: {error}"),
-            Self::Write(error) => write!(formatter, "guarded MCP write failed: {error}"),
+            Self::Read(error) => write!(formatter, "The memory was not read: {error}"),
+            Self::Preflight(error) => write!(formatter, "Nothing was written: {error}"),
+            Self::Write(error) if error.possibly_written_pages().is_empty() => {
+                write!(formatter, "Nothing was written: {error}")
+            }
+            Self::Write(error) => write!(formatter, "The setting may be written: {error}"),
         }
     }
 }
@@ -58,7 +76,7 @@ impl std::error::Error for McpFailure {
     }
 }
 
-/// One failed radio operation, without erasing the library error classification.
+/// A command that failed.
 #[derive(Debug, Clone)]
 pub(crate) struct RadioFailure(pub(crate) Arc<Error>);
 impl fmt::Display for RadioFailure {
@@ -72,12 +90,12 @@ impl std::error::Error for RadioFailure {
     }
 }
 
-/// Backend discovery or opening refusal with its original transport diagnostics.
+/// Why no port was opened.
 #[derive(Debug)]
 pub(crate) enum OpenFailure {
-    /// The selected backend failed discovery or opening.
+    /// The search failed, or the port could not be opened.
     Transport(TransportError),
-    /// More than one distinct serial endpoint matched discovery.
+    /// The search found these ports and must not choose one.
     AmbiguousPorts(Vec<String>),
 }
 
@@ -91,7 +109,7 @@ impl From<SerialSelectionError> for OpenFailure {
 }
 
 impl OpenFailure {
-    /// Whether the backend reported an unconfirmed release that forbids another open.
+    /// Whether a connection may still be open, so that no other may be opened.
     const fn prevents_replacement(&self) -> bool {
         matches!(
             self,
@@ -108,7 +126,7 @@ impl fmt::Display for OpenFailure {
             Self::Transport(error) => error.fmt(formatter),
             Self::AmbiguousPorts(paths) => write!(
                 formatter,
-                "multiple TH-D75 ports found ({}); select --port explicitly",
+                "There are several radios: {}. Choose one with --port",
                 paths.join(", ")
             ),
         }
@@ -145,20 +163,20 @@ impl std::error::Error for ConnectionCause {
     }
 }
 
-/// Connection failure and any independent failure to close its open connection.
+/// Why no session starts.
 #[derive(Debug)]
 pub(crate) struct ConnectFailure {
     cause: ConnectionCause,
-    /// Operator-facing connection failure.
+    /// What the user reads.
     pub(crate) message: String,
-    /// Protocol probe classification, when a probe completed.
+    /// What the radio does instead, if the program asked it.
     pub(crate) diagnosis: Option<LinkDiagnosis>,
-    /// Failure to close the rejected connection.
+    /// Why the connection could not be closed afterwards.
     pub(crate) release: Option<Error>,
     retry: Option<Endpoint>,
 }
 impl ConnectFailure {
-    /// Describe a failure before an open connection exists.
+    /// No port was opened.
     pub(crate) fn generic(error: OpenFailure) -> Self {
         Self {
             message: error.to_string(),
@@ -168,7 +186,7 @@ impl ConnectFailure {
             retry: None,
         }
     }
-    /// Transfer the exact selected endpoint for a guided retry without discovery.
+    /// The port that was open, to open the same one again without a search.
     pub(crate) const fn take_retry_endpoint(&mut self) -> Option<Endpoint> {
         self.retry.take()
     }
@@ -177,7 +195,7 @@ impl fmt::Display for ConnectFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.message)?;
         if let Some(error) = &self.release {
-            write!(formatter, "; connection close failed: {error}")?;
+            write!(formatter, "\nThe connection was not closed: {error}")?;
         }
         Ok(())
     }
@@ -188,20 +206,20 @@ impl std::error::Error for ConnectFailure {
     }
 }
 
-/// Radio operation and connection-release failures observed during task completion.
+/// How the task ended.
 #[derive(Debug, Default)]
 pub(crate) struct WorkerCompletion {
-    /// Every failed operation that prevented orderly CAT restoration.
+    /// What failed at the end of APRS.
     pub(crate) operations: Vec<Error>,
-    /// Failure to close the last retained connection.
+    /// Why the connection could not be closed.
     pub(crate) release: Option<Error>,
-    /// A retained blocking/open task ended by unwinding or cancellation.
+    /// The task that opens a port panicked.
     pub(crate) task: Option<tokio::task::JoinError>,
-    /// An open failure whose backend could not confirm resource release.
+    /// A port that failed to open and may still be in use.
     pub(crate) open: Option<OpenFailure>,
 }
 impl WorkerCompletion {
-    /// Whether all required mode restoration and connection release completed.
+    /// Whether the radio takes commands again and the connection is closed.
     pub(crate) const fn is_clean(&self) -> bool {
         self.operations.is_empty()
             && self.release.is_none()
@@ -209,47 +227,48 @@ impl WorkerCompletion {
             && self.open.is_none()
     }
 }
+/// One line for each failure, then one about the connection.
 impl fmt::Display for WorkerCompletion {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         for error in &self.operations {
-            write!(formatter, "radio operation failed: {error}; ")?;
+            writeln!(formatter, "The last operation failed: {error}")?;
         }
         if let Some(error) = &self.task {
-            write!(formatter, "transport task failed: {error}; ")?;
+            writeln!(formatter, "The search for the radio failed: {error}")?;
         }
         if let Some(error) = &self.open {
-            write!(formatter, "transport open failed: {error}; ")?;
+            writeln!(formatter, "The port was not opened: {error}")?;
         }
         match &self.release {
-            Some(error) => write!(formatter, "connection close failed: {error}"),
-            None => formatter.write_str("connection closed"),
+            Some(error) => write!(formatter, "The connection was not closed: {error}"),
+            None => formatter.write_str("The connection is closed."),
         }
     }
 }
 
-/// Stop notification and retained task handle; shutdown may be cancelled and retried.
+/// The running task.
 #[derive(Debug)]
 pub(crate) struct RadioWorker {
     stop: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<WorkerCompletion>>,
 }
 impl RadioWorker {
-    /// Whether the retained task has a completion or panic ready to observe.
+    /// Whether the task has ended by itself.
     pub(crate) fn is_finished(&self) -> bool {
         self.task
             .as_ref()
             .is_none_or(tokio::task::JoinHandle::is_finished)
     }
 
-    /// Signal shutdown without dropping the retained task or its open connection.
+    /// Ask the task to end. It first finishes what the radio is doing.
     pub(crate) fn request_stop(&self) {
         let _previous = self.stop.send_replace(true);
     }
 
-    /// Finish the current operation, restore CAT from APRS, close, then join.
+    /// Wait until the task has ended APRS and closed the connection.
     ///
-    /// Completion is consumed once. A cancelled wait retains the task for retry;
-    /// calls after a completed join return an empty completion record.
+    /// Drop this future and call again to go on waiting. A call after the end
+    /// was reported returns an empty result.
     pub(crate) async fn shutdown(&mut self) -> Result<WorkerCompletion, tokio::task::JoinError> {
         self.request_stop();
         let result = match self.task.as_mut() {
@@ -266,7 +285,7 @@ impl Drop for RadioWorker {
     }
 }
 
-/// Endpoint used for replacement searches after the original connection closes.
+/// Where the radio is connected.
 #[derive(Debug, Clone)]
 pub(crate) enum Endpoint {
     Serial {
@@ -278,19 +297,19 @@ pub(crate) enum Endpoint {
     Bluetooth(kenwood_transport::bluetooth::BluetoothAddress),
 }
 
-/// Fresh discovery or a retry pinned to the endpoint that already opened.
+/// Which connection to open.
 #[derive(Debug)]
 pub(crate) enum ConnectionRequest {
-    /// Select one initial connection using the requested serial options.
+    /// The named port, or the one that a search finds.
     Discover {
         port: Option<String>,
         baud: NonZeroU32,
     },
-    /// Reopen the exact previously selected endpoint without rediscovery.
+    /// This one and no other.
     Retained(Endpoint),
 }
 impl ConnectionRequest {
-    /// Open through the selected model transport policy.
+    /// Open the connection and return its name.
     pub(crate) fn open(self) -> Result<(String, EitherTransport), OpenFailure> {
         self.open_with(discover_and_open_transport, open_retry)
     }
@@ -345,10 +364,10 @@ impl Endpoint {
     }
 }
 
-/// Open exactly one discovered serial port, or the native TH-D75 Bluetooth name.
+/// Open the named port, else the only radio on USB, else the paired radio.
 ///
-/// Serial ambiguity is rejected before opening. Native name selection rejects
-/// duplicate paired names; reconnect retains the actual opened Bluetooth address.
+/// Nothing is opened if the search finds several. On macOS the paired radio is
+/// found by the name `TH-D75`, and elsewhere by its Bluetooth serial port.
 pub(crate) fn discover_and_open_transport(
     port: Option<&str>,
     baud: NonZeroU32,
@@ -406,9 +425,8 @@ fn open_serial(path: &str, baud: NonZeroU32) -> Result<(String, EitherTransport)
         .map_err(OpenFailure::Transport)
 }
 
-/// Retain pushes from the first identity exchange, including a busy transition
-/// before the auto-information acknowledgement. Identity checks still precede
-/// every command that changes a setting.
+/// A radio with its reports from the first command on, so that a squelch that
+/// opens before auto-information is confirmed is not missed.
 struct ObservedRadio<T: Transport> {
     radio: Radio<T>,
     subscription: MonitorSubscription,
@@ -425,7 +443,7 @@ impl<T: Transport> ObservedRadio<T> {
     }
 }
 
-/// Prove CAT identity and retain the task before enabling UI keyboard input.
+/// Check model and serial number, turn auto-information on and start the task.
 pub(crate) async fn spawn_with_transport(
     path: String,
     baud: NonZeroU32,
@@ -443,7 +461,7 @@ pub(crate) async fn spawn_with_transport(
         let release = radio.disconnect().await.err();
         return Err(Box::new(ConnectFailure {
             message: format!(
-                "Could not establish CAT control: {error}. {}",
+                "The radio does not answer as a TH-D75: {error}. {}",
                 diagnosis.guidance()
             ),
             cause: ConnectionCause::Radio(error),
@@ -456,7 +474,7 @@ pub(crate) async fn spawn_with_transport(
         Ok(identity) => identity,
         Err(error) => {
             return Err(Box::new(ConnectFailure {
-                message: format!("CAT serial identity unavailable: {error}"),
+                message: format!("The serial number was not read: {error}"),
                 cause: ConnectionCause::Radio(error),
                 diagnosis: None,
                 release: radio.disconnect().await.err(),
@@ -466,7 +484,7 @@ pub(crate) async fn spawn_with_transport(
     };
     if let Err(error) = radio.set_auto_info(true).await {
         return Err(Box::new(ConnectFailure {
-            message: format!("Auto-information setup failed: {error}"),
+            message: format!("The radio did not turn auto-information on: {error}"),
             cause: ConnectionCause::Radio(error),
             diagnosis: None,
             release: radio.disconnect().await.err(),
@@ -521,7 +539,7 @@ async fn run_radio<T, F, Fut>(
     mut replace: F,
 ) -> WorkerCompletion
 where
-    T: Transport,
+    T: Transport + 'static,
     F: FnMut(
             Endpoint,
             SerialInformation,
@@ -555,9 +573,9 @@ where
         .await;
         match action {
             CatExit::Stop => break,
-            CatExit::Aprs(config) => {
+            CatExit::Aprs { band, source } => {
                 let (restored, errors) =
-                    enter_aprs_session(radio, *config, &tx, &mut commands, &mut stop).await;
+                    aprs_mode::run(radio, band, source, &tx, &mut commands, &mut stop).await;
                 radio = restored;
                 if *stop.borrow() || commands.is_closed() || tx.is_closed() {
                     completion.operations = errors;
@@ -596,7 +614,10 @@ where
 enum CatExit {
     Stop,
     Reconnect(Error),
-    Aprs(Box<kenwood_thd75::AprsClientConfig>),
+    Aprs {
+        band: TncDataBand,
+        source: Ax25Address,
+    },
 }
 
 async fn run_cat<T: Transport>(
@@ -712,10 +733,10 @@ async fn dispatch_command<T: Transport>(
     match command {
         RadioCommand::SetBluetooth(false) if interface == PcOutputInterface::Bluetooth => {
             let _send = tx.send(Message::Status(
-                "Use USB control to turn Bluetooth off.".to_owned(),
+                "Bluetooth is this connection. Turn it off by USB.".to_owned(),
             ));
         }
-        RadioCommand::EnterAprs { config } => return Some(CatExit::Aprs(config)),
+        RadioCommand::EnterAprs { band, source } => return Some(CatExit::Aprs { band, source }),
         RadioCommand::Reviewed(action) => {
             if matches!(&*action, Action::Journal(review) if review.is_local()) {
                 let result = crate::journal::execute(radio, &action)
@@ -770,12 +791,14 @@ async fn dispatch_command<T: Transport>(
         command @ (RadioCommand::ExitAprs | RadioCommand::SendAprsMessage { .. }) => {
             let _send = tx.send(Message::CommandRejected {
                 command,
-                reason: CommandRejection::WrongMode,
+                reason: CommandRejection::AprsEnded,
             });
         }
         command => match execute_cat(radio, command).await {
             Ok(()) => {
-                let _send = tx.send(Message::Status("CAT command completed".to_owned()));
+                let _send = tx.send(Message::Status(
+                    "The radio confirmed the command.".to_owned(),
+                ));
             }
             Err(error) => {
                 let _send = tx.send(Message::RadioError(RadioFailure(Arc::new(error))));
@@ -785,15 +808,15 @@ async fn dispatch_command<T: Transport>(
     None
 }
 
-/// Direct tuning requires AI off. The dashboard owns AI while connected.
-/// Keep the operation outcome separate from a later AI restoration failure.
+/// Do what was confirmed, with auto-information off, and turn it on again.
+/// Returns the result, and separately whether that last step worked.
 async fn reviewed<T: Transport>(
     radio: &mut Radio<T>,
     action: &Action,
 ) -> (Result<String, String>, Result<(), Error>) {
     if matches!(action, Action::Beacon(_)) {
         return (
-            Err("APRS session closed. Position withheld.".into()),
+            Err("APRS has ended. Your position was not sent.".into()),
             Ok(()),
         );
     }
@@ -801,7 +824,9 @@ async fn reviewed<T: Transport>(
         Ok(()) => crate::journal::execute(radio, action)
             .await
             .map_err(|error| error.to_string()),
-        Err(error) => Err(format!("Cannot pause auto-information. {error}")),
+        Err(error) => Err(format!(
+            "Auto-information stayed on, so nothing was changed. {error}"
+        )),
     };
     let restore = if reconnect_required_after_mcp(radio) {
         Err(Error::CatRecoveryRequired)
@@ -811,7 +836,15 @@ async fn reviewed<T: Transport>(
     (result, restore)
 }
 
-/// Send only observations from the current stream. A gap discards both bands.
+/// Say that the radio reported more than this program could take.
+fn lost_reports(missed: u64) -> Message {
+    Message::Status(format!(
+        "Lost reports of the radio: {missed}. The values are read again."
+    ))
+}
+
+/// Tell the screen what the radio reported. After lost reports the values of
+/// both bands count as unknown.
 fn publish_event<T: Transport>(
     monitor: &CatMonitor<'_, T>,
     event: &MonitorEvent,
@@ -835,12 +868,7 @@ fn publish_event<T: Transport>(
                 .is_ok()
         }
         MonitorEvent::Lagged { missed } => {
-            tx.send(Message::StreamReset).is_ok()
-                && tx
-                    .send(Message::Status(format!(
-                        "Missed {missed} CAT notifications. Waiting for fresh observations."
-                    )))
-                    .is_ok()
+            tx.send(Message::StreamReset).is_ok() && tx.send(lost_reports(*missed)).is_ok()
         }
         _ => true,
     }
@@ -877,12 +905,6 @@ async fn execute_cat<T: Transport>(
         RadioCommand::SetGpsSettings(settings) => radio.set_gps_settings(settings).await?,
         RadioCommand::SetStepSize { band, step } => radio.set_step_size(band, step).await?,
         RadioCommand::SetPower { band, level } => radio.set_power_level(band, level).await?,
-        RadioCommand::SetUrcall { callsign, suffix } => radio.set_urcall(callsign, suffix).await?,
-        RadioCommand::PrepareReflectorLink { name, module } => {
-            radio.prepare_reflector_link(name, module).await?;
-        }
-        RadioCommand::PrepareReflectorUnlink => radio.prepare_reflector_unlink().await?,
-        RadioCommand::SetCQ => radio.set_cq().await?,
         RadioCommand::ReadMemory
         | RadioCommand::Reviewed(_)
         | RadioCommand::ApplySetting(_)
@@ -895,7 +917,7 @@ async fn execute_cat<T: Transport>(
     Ok(())
 }
 
-/// Identify a replacement using only CAT reads before any state mutation.
+/// Whether this is the lost radio. Only `ID` and `AE` are sent.
 async fn qualify_replacement<T: Transport>(
     radio: &mut Radio<T>,
     expected: &SerialInformation,
@@ -916,7 +938,7 @@ async fn reconnect(
             return Ok(None);
         }
         let _send = tx.send(Message::Status(
-            "Searching for the same CAT serial identity".to_owned(),
+            "Searching for the radio with the same serial number.".to_owned(),
         ));
         let endpoint = endpoint.clone();
         let opened = tokio::task::spawn_blocking(move || open_replacements(endpoint)).await;
@@ -933,7 +955,6 @@ async fn reconnect(
                 }));
             }
         };
-        // Each candidate is opened only after the previous candidate is closed.
         for candidate in candidates {
             if *stop.borrow() || tx.is_closed() {
                 return Ok(None);
@@ -989,7 +1010,7 @@ async fn reconnect(
                 }
                 Ok(_) => {
                     let _send = tx.send(Message::Status(
-                        "Replacement CAT serial identity did not match".to_owned(),
+                        "Another radio answered. It is not used.".to_owned(),
                     ));
                 }
                 Err(error) => {
@@ -1051,7 +1072,8 @@ fn reconnect_required_after_mcp<T: Transport>(radio: &Radio<T>) -> bool {
     radio.cat_recovery_required() || *radio.link_state().borrow() == LinkState::Down
 }
 
-/// Preserve read failures as unavailable; a lost or ambiguous stream stops the pass.
+/// The value, or `None` if the radio refuses the command. An answer that does
+/// not come ends the reading, because the next one could be misunderstood.
 macro_rules! observation {
     ($radio:expr, $call:expr) => {
         match $call.await {
@@ -1077,7 +1099,13 @@ async fn poll_once<T: Transport>(
 ) -> Result<(RadioState, MonitorSubscription), Error> {
     let mut a = poll_band(radio, Band::A, &subscription).await?;
     let mut b = poll_band(radio, Band::B, &subscription).await?;
+    let mut dstar_callsigns = <[Option<DstarCallsignEntry>; 6]>::default();
+    for (number, entry) in (DstarSlot::MIN..).zip(&mut dstar_callsigns) {
+        let slot = DstarSlot::new(number)?;
+        *entry = observation!(radio, radio.get_dstar_callsign(slot));
+    }
     let mut state = RadioState {
+        dstar_callsigns,
         battery_level: observation!(radio, radio.get_battery_level()),
         band_mode: observation!(radio, radio.get_band_mode()),
         bluetooth: observation!(radio, radio.get_bluetooth()),
@@ -1103,9 +1131,6 @@ async fn poll_once<T: Transport>(
             radio.get_filter_width(kenwood_thd75::types::FilterMode::Am)
         ),
         aprs_callsign: observation!(radio, radio.get_aprs_callsign()).flatten(),
-        dstar_urcall: observation!(radio, radio.get_urcall()),
-        dstar_rpt1: observation!(radio, radio.get_rpt1()),
-        dstar_rpt2: observation!(radio, radio.get_rpt2()),
         dstar_slot: observation!(radio, radio.get_dstar_slot()),
         ..RadioState::default()
     };
@@ -1118,7 +1143,8 @@ async fn poll_once<T: Transport>(
     Ok((state, paused))
 }
 
-/// Each reply follows exactly this many already queued notifications.
+/// The values of a band, and how many reports of the radio were waiting when
+/// each of them was read.
 struct BandPoll {
     state: BandState,
     before_frequency: usize,
@@ -1126,9 +1152,9 @@ struct BandPoll {
     before_mode: usize,
 }
 
-/// Drain notifications routed during the poll before publishing the snapshot.
-/// Later pushes replace earlier replies. A gap invalidates only observations
-/// that preceded the last lost frame.
+/// Take over what the radio reported while its values were read. A report that
+/// is newer than a value replaces it. After lost reports the older values are
+/// unknown.
 async fn reconcile_poll<T: Transport>(
     radio: &mut Radio<T>,
     subscription: MonitorSubscription,
@@ -1154,9 +1180,7 @@ async fn reconcile_poll<T: Transport>(
                         poll.state.mode = None;
                     }
                 }
-                let _send = tx.send(Message::Status(format!(
-                    "Missed {missed} CAT notifications during polling."
-                )));
+                let _send = tx.send(lost_reports(missed));
             }
             MonitorEvent::Notification { response, .. } => {
                 index = index.saturating_add(1);
@@ -1210,6 +1234,8 @@ async fn poll_band<T: Transport>(
         power_level: observation!(radio, radio.get_power_level(band)),
         attenuator: observation!(radio, radio.get_attenuator(band)),
         step_size: observation!(radio, radio.get_step_size(band)),
+        destination: observation!(radio, radio.get_frequency_full(band))
+            .map(|channel| channel.ur_call),
         ..BandState::default()
     };
     Ok(BandPoll {
@@ -1244,103 +1270,6 @@ async fn poll_collision_sensitive_state<T: Transport>(
         None
     };
     Ok((gps, gateway))
-}
-
-async fn enter_aprs_session<T: Transport>(
-    radio: Radio<T>,
-    config: kenwood_thd75::AprsClientConfig,
-    tx: &mpsc::UnboundedSender<Message>,
-    commands: &mut mpsc::Receiver<RadioCommand>,
-    stop: &mut watch::Receiver<bool>,
-) -> (Radio<T>, Vec<Error>) {
-    let band = config.data_band();
-    let local = config.source().cloned();
-    let fix = radio.live_gps_fix();
-    let mut client = match kenwood_thd75::AprsClient::start(radio, config).await {
-        Ok(client) => client,
-        Err(failure) => {
-            let (radio, error) = *failure;
-            let _send = tx.send(Message::AprsRecoveryFailed(error.to_string()));
-            return (radio, vec![error]);
-        }
-    };
-    let _send = tx.send(Message::GpsFix(fix));
-    let _send = tx.send(Message::AprsStarted { band, local });
-    let mut errors = Vec::new();
-    if let Err(error) = run_aprs_loop(&mut client, fix, tx, commands, stop).await {
-        errors.push(error);
-    }
-    let desynced = match client.stop().await {
-        Ok(desynced) => desynced,
-        Err((client, error)) => {
-            errors.push(error);
-            let _send = tx.send(Message::AprsRecoveryFailed(
-                "KISS exit failed; connection must close".to_owned(),
-            ));
-            return ((*client).into_radio_recovery_required(), errors);
-        }
-    };
-    match desynced.restore().await {
-        Ok(radio) => {
-            let _send = tx.send(Message::AprsStopped);
-            (radio, errors)
-        }
-        Err(failure) => {
-            let (desynced, error) = *failure;
-            errors.push(error);
-            let _send = tx.send(Message::AprsRecoveryFailed(
-                "CAT restoration failed; connection must close".to_owned(),
-            ));
-            (desynced.into_radio_unproven(), errors)
-        }
-    }
-}
-async fn run_aprs_loop<T: Transport>(
-    client: &mut kenwood_thd75::AprsClient<T>,
-    fix: Option<kenwood_thd75::radio::live_gps::LiveGpsFix>,
-    tx: &mpsc::UnboundedSender<Message>,
-    commands: &mut mpsc::Receiver<RadioCommand>,
-    stop: &mut watch::Receiver<bool>,
-) -> Result<(), Error> {
-    loop {
-        if *stop.borrow() || tx.is_closed() {
-            return Ok(());
-        }
-        tokio::select! {
-            biased;
-            () = stopped(stop) => return Ok(()),
-            command = commands.recv() => match command {
-                None | Some(RadioCommand::ExitAprs) => return Ok(()),
-                Some(RadioCommand::Reviewed(action)) => {
-                    let result = match &*action {
-                        Action::Beacon(request) => request.send(client, fix).await.map_err(|error| error.to_string()),
-                        _ => Err(CommandRejection::WrongMode.to_string()),
-                    };
-                    let _send = tx.send(Message::Completed { action, result });
-                }
-                Some(RadioCommand::SendAprsMessage {addressee,text}) => match client.queue_message(&addressee,&text) {
-                    Ok(message_id) => { let _send = tx.send(Message::AprsMessageQueued {addressee,text,message_id}); }
-                    Err(error) => { let _send = tx.send(Message::RadioError(RadioFailure(Arc::new(error)))); }
-                },
-                Some(command) => { let _send = tx.send(Message::CommandRejected {command,reason:CommandRejection::WrongMode}); }
-            },
-            event = client.next_event() => {
-                // One RF packet can produce several client events. Timers can
-                // produce events without receiving a packet at all.
-                if let Some(packet) = client.take_last_rf_packet() {
-                    let _send = tx.send(Message::PacketReceived {
-                        source: packet.header.source,
-                        received: std::time::Instant::now(),
-                    });
-                }
-                match event {
-                    Ok(Some(event)) => { if tx.send(Message::AprsEvent(Box::new(event))).is_err() { return Ok(()); } }
-                    Ok(None) | Err(Error::Timeout(_)) => {},
-                    Err(error) => return Err(error),
-                }
-            },
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1486,7 +1415,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut mock = MockTransport::new();
         mock.expect(b"ID\r", b"ID TH-D75\r");
-        mock.expect(b"AE\r", b"AE C3C10368,K01\r");
+        mock.expect(b"AE\r", b"AE SYN00001,K01\r");
         mock.expect(b"AI 1\r", b"BY 0,1\rAI 1\r");
         mock.expect(b"FV\r", b"FV 1.03\r");
         mock.expect(b"TY\r", b"TY K,2\r");
@@ -1541,12 +1470,14 @@ mod tests {
         mock.expect(b"PC 0\r", b"FQ 1,0430000000\rN\r");
         mock.expect(b"RA 0\r", b"N\r");
         mock.expect(b"SF 0\r", b"N\r");
+        mock.expect(b"FO 0\r", b"N\r");
         mock.expect(b"FQ 1\r", b"BY 1,1\rFQ 1,0431500000\r");
         mock.expect(b"SQ 1\r", b"SQ 1,04\r");
         mock.expect(b"MD 1\r", b"SQ 0,03\rMD 1,2\r");
         mock.expect(b"PC 1\r", b"N\r");
         mock.expect(b"RA 1\r", b"N\r");
         mock.expect(b"SF 1\r", b"MD 0,1\rN\r");
+        mock.expect(b"FO 1\r", b"N\r");
         mock.expect(b"SM 1\r", b"SM 1,0003\r");
         let ObservedRadio {
             mut radio,
@@ -1747,7 +1678,7 @@ mod tests {
 
     fn fixture_identity() -> Result<SerialInformation, Box<dyn std::error::Error>> {
         Ok(SerialInformation::new(
-            kenwood_thd75::SerialNumber::new("C3C10368")?,
+            kenwood_thd75::SerialNumber::new("SYN00001")?,
             kenwood_thd75::ModelCode::new("K01")?,
         ))
     }
@@ -1758,7 +1689,7 @@ mod tests {
         let expected = fixture_identity()?;
         let mut mock = MockTransport::new();
         mock.expect(b"ID\r", b"ID TH-D75\r");
-        mock.expect(b"AE\r", b"AE C5310165,K01\r");
+        mock.expect(b"AE\r", b"AE SYN00002,K01\r");
         let mut radio = Radio::new(mock);
         assert!(
             !qualify_replacement(&mut radio, &expected).await?,
@@ -1772,7 +1703,7 @@ mod tests {
     async fn replacement_rejects_changed_model_code() -> Result<(), Box<dyn std::error::Error>> {
         let mut mock = MockTransport::new();
         mock.expect(b"ID\r", b"ID TH-D75\r");
-        mock.expect(b"AE\r", b"AE C3C10368,E01\r");
+        mock.expect(b"AE\r", b"AE SYN00001,E01\r");
         let mut radio = Radio::new(mock);
         assert!(
             !qualify_replacement(&mut radio, &fixture_identity()?).await?,
@@ -1859,6 +1790,7 @@ mod tests {
             b"PC 0\r",
             b"RA 0\r",
             b"SF 0\r",
+            b"FO 0\r",
         ] {
             mock.expect(command, b"N\r");
         }
@@ -1872,7 +1804,8 @@ mod tests {
                 && band.mode.is_none()
                 && band.power_level.is_none()
                 && band.attenuator.is_none()
-                && band.step_size.is_none(),
+                && band.step_size.is_none()
+                && band.destination.is_none(),
             "failed reads invented observations"
         );
         assert!(

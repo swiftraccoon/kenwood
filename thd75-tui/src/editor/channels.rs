@@ -1,116 +1,106 @@
-//! Build a complete memory preview without opening a radio.
+//! The operations on channels and groups, and what their previews show.
 
-use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read as _;
-use std::path::Path;
 
 use kenwood_thd75::MemoryImage;
 use kenwood_thd75::memory::ChannelEntry;
-use kenwood_thd75::memory::backup::ChannelOrder;
-use kenwood_thd75::memory::channel_plan::ChannelPlan;
-use kenwood_thd75::memory::repeaterbook::{Correction, CsvLine, RepeaterBook};
-use kenwood_thd75::types::{ChannelDisplayName, MemoryGroup, RegularChannel};
+use kenwood_thd75::memory::channel_plan::{ChannelFields, ChannelPlan, unescape_word};
+use kenwood_thd75::memory::repeaterbook::{CsvLine, MatchStatus, RepeaterBook};
+use kenwood_thd75::types::{
+    ChannelDisplayName, CrossToneType, DigitalSquelchType, MemoryChannelBand, MemoryGroup,
+    RegularChannel, ShiftDirection, ToneMode,
+};
 
-use super::{Action, Failure, Sheet, fields, pair, text};
+use super::{Action, Failure, Sheet};
+use crate::journal::memory_pages;
 
-fn slot(value: &str) -> Result<RegularChannel, Failure> {
-    Ok(RegularChannel::new(value.parse()?)?)
-}
-
-fn group(value: &str) -> Result<MemoryGroup, Failure> {
-    Ok(MemoryGroup::new(value.parse()?)?)
-}
-
-fn slots(input: &[&str]) -> Result<Vec<RegularChannel>, Failure> {
-    let mut seen = BTreeSet::new();
-    for token in input.iter().flat_map(|item| item.split(',')) {
-        let (first, last) = token.split_once('-').unwrap_or((token, token));
-        let (start, end) = (slot(first)?, slot(last)?);
-        if start > end {
-            return Err("Use ascending ranges such as 5-12.".into());
-        }
-        for raw in start.as_raw()..=end.as_raw() {
-            let number = RegularChannel::new(raw)?;
-            if !seen.insert(number) {
-                return Err(format!("Duplicate channel {number}").into());
-            }
-        }
-    }
-    if seen.is_empty() {
-        return Err("Select at least one channel.".into());
-    }
-    Ok(seen.into_iter().collect())
-}
-
+/// Read words such as `2=42`.
 fn pairs<T>(
     items: &[&str],
     convert: impl Fn(&str, &str) -> Result<T, Failure>,
 ) -> Result<Vec<T>, Failure> {
     if items.is_empty() {
-        return Err("Supply at least one pair.".into());
+        return Err("At least one pair is missing, such as 2=42.".into());
     }
     items
         .iter()
         .map(|item| {
-            let (left, right) = pair(item)?;
+            let (left, right) = item
+                .split_once('=')
+                .ok_or_else(|| format!("{item} is no pair such as 2=42."))?;
             convert(left, right)
         })
         .collect()
 }
 
+/// Read a list of repeaters.
 fn book(path: &str) -> Result<RepeaterBook, Failure> {
     const LIMIT: u64 = 8 * 1024 * 1024;
     let mut contents = String::new();
-    let size = File::open(text(path))?
+    let size = File::open(unescape_word(path))?
         .take(LIMIT + 1)
         .read_to_string(&mut contents)?;
     if u64::try_from(size)? > LIMIT {
-        return Err("Choose a CSV file up to 8 MiB.".into());
+        return Err("The list is larger than 8 MiB.".into());
     }
     Ok(RepeaterBook::parse(&contents)?)
 }
 
+/// Two lines for each repeater.
 fn rows(book: &RepeaterBook) -> Vec<String> {
     book.rows()
         .iter()
-        .map(|row| {
-            format!(
-                "Line {}  {}  {:?}  {} / {} Hz  {} / {}  {}",
-                row.line().get(),
-                row.call(),
-                row.location(),
-                row.output().as_hz(),
-                row.input().as_hz(),
-                row.uplink(),
-                row.downlink(),
-                if row.importable() {
-                    "FM"
-                } else {
-                    "unavailable"
-                },
-            )
+        .flat_map(|row| {
+            [
+                format!(
+                    "Line {}  {}  {}{}",
+                    row.line().get(),
+                    row.call(),
+                    row.location(),
+                    if row.importable() {
+                        ""
+                    } else {
+                        "  (cannot be imported)"
+                    },
+                ),
+                format!(
+                    "  Output {} Hz  input {} Hz  uplink {}  downlink {}",
+                    row.output().as_hz(),
+                    row.input().as_hz(),
+                    row.uplink(),
+                    row.downlink()
+                ),
+            ]
         })
         .collect()
 }
 
+/// One line for each channel and, if one repeater belongs to it, the transmit
+/// frequency and the tones of both.
 fn compare(image: &MemoryImage, book: &RepeaterBook) -> Result<Vec<String>, Failure> {
     let mut lines = Vec::new();
     for item in book.compare(image)? {
         let number = item.channel();
         let name = image.channels().name(number)?;
-        lines.push(format!("{number}  {name}  {:?}", item.status()));
+        let status = match item.status() {
+            MatchStatus::Unique => "one repeater",
+            MatchStatus::Ambiguous => "several repeaters",
+            MatchStatus::NotFm => "not FM, not compared",
+            MatchStatus::Unmatched => "not in the list",
+        };
+        lines.push(format!("{number}  {name}  {status}"));
         if let Some(row) = item.line().and_then(|line| book.row(line)) {
             let input = item
                 .input()
                 .map_or_else(|| "?".into(), |hz| hz.as_hz().to_string());
             lines.push(format!(
-                "  Current  {input} Hz  {} / {}",
+                "  Channel  input {input} Hz  uplink {}  downlink {}",
                 item.uplink(),
                 item.downlink()
             ));
             lines.push(format!(
-                "  Line {}  {} Hz  {} / {}",
+                "  Line {}  input {} Hz  uplink {}  downlink {}",
                 row.line().get(),
                 row.input().as_hz(),
                 row.uplink(),
@@ -121,36 +111,40 @@ fn compare(image: &MemoryImage, book: &RepeaterBook) -> Result<Vec<String>, Fail
     Ok(lines)
 }
 
+/// What an operation shows, or would change in `image`.
 pub(super) fn preview(image: &MemoryImage, args: &[&str]) -> Result<Sheet, Failure> {
     let plan = match args {
-        ["create", number, values @ ..] => fields::create(image, slot(number)?, values)?,
-        ["edit", number, values @ ..] => fields::bulk(image, &[slot(number)?], values)?,
+        ["create", number, values @ ..] => {
+            ChannelFields::parse(values)?.create(image, number.parse()?)?
+        }
+        ["edit", number, values @ ..] => {
+            ChannelFields::parse(values)?.edit(image, &[number.parse()?])?
+        }
         ["bulk", items @ ..] => {
             let split = items
                 .iter()
                 .position(|entry| entry.contains('='))
-                .ok_or("Supply settings after the selection.")?;
+                .ok_or("After the channels come settings, such as group=2.")?;
             let (numbers, values) = items.split_at(split);
-            fields::bulk(image, &slots(numbers)?, values)?
+            ChannelFields::parse(values)?.edit(image, &RegularChannel::parse_selection(numbers)?)?
         }
-        ["delete", numbers @ ..] => ChannelPlan::delete_many(image, &slots(numbers)?)?,
-        ["copy", from, to] => ChannelPlan::copy(image, slot(from)?, slot(to)?)?,
-        ["move", from, to] => ChannelPlan::reorder(image, &[(slot(from)?, slot(to)?)])?,
+        ["delete", numbers @ ..] => {
+            ChannelPlan::delete_many(image, &RegularChannel::parse_selection(numbers)?)?
+        }
+        ["copy", from, to] => ChannelPlan::copy(image, from.parse()?, to.parse()?)?,
+        ["move", from, to] => ChannelPlan::reorder(image, &[(from.parse()?, to.parse()?)])?,
         ["reorder", items @ ..] => ChannelPlan::reorder(
             image,
-            &pairs(items, |from, to| Ok((slot(from)?, slot(to)?)))?,
+            &pairs(items, |from, to| Ok((from.parse()?, to.parse()?)))?,
         )?,
-        ["sort", key, numbers @ ..] => {
-            let order = match *key {
-                "frequency" => ChannelOrder::Frequency,
-                "name" => ChannelOrder::Name,
-                "group" => ChannelOrder::Group,
-                _ => return Err("Sort by name, frequency or group.".into()),
-            };
-            ChannelPlan::sort(image, &slots(numbers)?, order)?
-        }
+        ["sort", order, numbers @ ..] => ChannelPlan::sort(
+            image,
+            &RegularChannel::parse_selection(numbers)?,
+            order.parse()?,
+        )?,
         ["resolve", "keep", keep, "remove", numbers @ ..] => {
-            ChannelPlan::resolve_duplicates(image, slot(keep)?, &slots(numbers)?)?
+            let remove = RegularChannel::parse_selection(numbers)?;
+            ChannelPlan::resolve_duplicates(image, keep.parse()?, &remove)?
         }
         ["groups"] => {
             let names = image.channels().group_names()?;
@@ -162,63 +156,61 @@ pub(super) fn preview(image: &MemoryImage, args: &[&str]) -> Result<Sheet, Failu
                         .iter()
                         .filter(|entry| entry.flag().group() == Some(group))
                         .count();
-                    format!("Group {group}  {name}  {count} channels")
+                    format!("Group {group}  channels {count}  {name}")
                 })
                 .collect();
             return Ok(Sheet::report(lines));
         }
         ["group", items @ ..] => {
-            let names = pairs(items, |id, name| {
-                Ok((group(id)?, ChannelDisplayName::new(&text(name))?))
+            let names = pairs(items, |group, name| {
+                Ok((
+                    group.parse()?,
+                    ChannelDisplayName::new(&unescape_word(name))?,
+                ))
             })?;
             ChannelPlan::rename_groups(image, &names)?
         }
         ["group-restore", path, groups @ ..] if !groups.is_empty() => {
-            let source = crate::backup::load(Path::new(&text(path)))?;
+            let source = MemoryImage::open(unescape_word(path))?;
             let selected = groups
                 .iter()
-                .map(|id| group(id))
+                .map(|group| group.parse())
                 .collect::<Result<Vec<_>, _>>()?;
             ChannelPlan::restore_groups(image, &source, &selected)?
         }
         ["restore", path, numbers @ ..] => {
-            let source = crate::backup::load(Path::new(&text(path)))?;
-            ChannelPlan::restore(image, &source, &slots(numbers)?)?
+            let selected = RegularChannel::parse_selection(numbers)?;
+            let source = MemoryImage::open(unescape_word(path))?;
+            ChannelPlan::restore(image, &source, &selected)?
         }
         ["rows", path] => return Ok(Sheet::report(rows(&book(path)?))),
         ["compare", path] => return Ok(Sheet::report(compare(image, &book(path)?)?)),
         ["import", path, items @ ..] => {
             let targets = pairs(items, |line, number| {
-                Ok((CsvLine::new(line.parse()?)?, slot(number)?))
+                Ok((CsvLine::new(line.parse()?)?, number.parse()?))
             })?;
             book(path)?.import(image, &targets)?
         }
         ["correct", path, items @ ..] => {
-            let targets = pairs(items, |number, field| {
-                let how = match field {
-                    "input" => Correction::Input,
-                    "tone" => Correction::Tone,
-                    "both" => Correction::Both,
-                    _ => return Err("Use input, tone or both.".into()),
-                };
-                Ok((slot(number)?, how))
+            let targets = pairs(items, |number, correction| {
+                Ok((number.parse()?, correction.parse()?))
             })?;
             book(path)?.correct(image, &targets)?
         }
-        _ => return Err("Unknown operation. Check the examples.".into()),
+        _ => return Err("This is no operation. See the examples.".into()),
     };
     describe(plan)
 }
 
+/// The preview of a change: each channel before (-) and after (+).
 fn describe(plan: ChannelPlan) -> Result<Sheet, Failure> {
     if plan.is_empty() {
-        return Err("No changes.".into());
+        return Err("This changes nothing.".into());
     }
     let mut lines = vec![format!(
-        "{} channel changes  |  {} group names  |  {} page writes",
+        "Changed channels: {}. Changed group names: {}. Before is -, after is +.",
         plan.changes().len(),
         plan.group_changes().len(),
-        plan.writes().count(),
     )];
     for change in plan.changes() {
         details(&mut lines, "-", change.before());
@@ -226,60 +218,94 @@ fn describe(plan: ChannelPlan) -> Result<Sheet, Failure> {
     }
     for change in plan.group_changes() {
         lines.push(format!(
-            "Group {}  {:?} -> {:?}",
+            "Group {}  {:?} → {:?}",
             change.group,
             change.before.as_str(),
             change.after.as_str()
         ));
     }
-    lines.push("Pages in write order".into());
-    lines.extend(plan.writes().map(|page| format!("  0x{page:04X}")));
+    lines.extend(memory_pages(plan.writes()));
     Ok(Sheet::confirm(Action::Channels(Box::new(plan)), lines))
 }
 
+const fn on_off(value: bool) -> &'static str {
+    if value { "on" } else { "off" }
+}
+
+/// The settings of a channel, in the words that the operations take.
 fn details(lines: &mut Vec<String>, sign: &str, entry: &ChannelEntry) {
     let number = entry.number();
     let Some(record) = entry.programmed() else {
         lines.push(format!("{sign} {number}  empty"));
         return;
     };
-    let flag = entry.flag();
+    let band = match entry.flag().band() {
+        Some(MemoryChannelBand::Vhf) => "vhf",
+        Some(MemoryChannelBand::Band220) => "220",
+        Some(MemoryChannelBand::Uhf) => "uhf",
+        Some(MemoryChannelBand::Band50MHz) => "50",
+        None => "?",
+    };
+    let group = entry
+        .flag()
+        .group()
+        .map_or_else(|| "?".to_owned(), |group| group.to_string());
+    let lockout = entry.flag().scan_lockout().map_or("?", on_off);
+    let shift = match record.shift {
+        ShiftDirection::Simplex => "simplex",
+        ShiftDirection::Plus => "plus",
+        ShiftDirection::Minus => "minus",
+        ShiftDirection::Minus7Point6MHz => "minus7.6",
+    };
+    let signaling = match record.tone_mode {
+        ToneMode::Off => "off",
+        ToneMode::Tone => "tone",
+        ToneMode::Ctcss => "ctcss",
+        ToneMode::Dcs => "dcs",
+        ToneMode::CrossTone => "cross",
+    };
+    let cross = match record.cross_tone.tone_type() {
+        CrossToneType::DcsOff => "d/o",
+        CrossToneType::ToneDcs => "t/d",
+        CrossToneType::DcsCtcss => "d/c",
+        CrossToneType::ToneCtcss => "t/c",
+    };
+    let digital = match record.digital_squelch {
+        DigitalSquelchType::Off => "off",
+        DigitalSquelchType::CodeSquelch => "code",
+        DigitalSquelchType::CallsignSquelch => "call",
+    };
     lines.extend([
         format!(
-            "{sign} {number}  {:?}  {} Hz  {}  {:?}",
+            "{sign} {number}  {:?}  {} Hz  {}",
             entry.name().as_str(),
             record.receive_frequency.as_hz(),
-            record.mode,
-            flag.band()
+            record.mode
         ),
+        format!("{sign}   band {band}  group {group}  lockout {lockout}"),
         format!(
-            "{sign}   Group {:?}  Lockout {:?}  Steps {} / {} Hz",
-            flag.group(),
-            flag.scan_lockout(),
-            record.receive_step.as_hz(),
-            record.transmit_step.as_hz()
-        ),
-        format!(
-            "{sign}   {} {} Hz  {:?}  Reverse {}  Fine {} {:?}",
-            if record.split { "TX" } else { "Offset" },
+            "{sign}   shift {shift}  {} {} Hz  reverse {}",
+            if record.split { "tx" } else { "offset" },
             record.transmit_offset_or_frequency.as_hz(),
-            record.shift,
-            record.reverse,
-            record.fine_tuning,
+            on_off(record.reverse)
+        ),
+        format!(
+            "{sign}   rx-step {} Hz  tx-step {} Hz  fine {}  fine-step {}",
+            record.receive_step.as_hz(),
+            record.transmit_step.as_hz(),
+            on_off(record.fine_tuning),
             record.fine_step
         ),
         format!(
-            "{sign}   {}  Tone {}  CTCSS {}  DCS D{:03}  {:?}",
-            record.tone_mode,
-            record.tone_code.as_hz(),
-            record.ctcss_code.as_hz(),
-            record.dcs_code.code_value(),
-            record.cross_tone.tone_type()
+            "{sign}   signaling {signaling}  tone {}  ctcss {}  dcs {}  cross {cross}",
+            record.tone_code, record.ctcss_code, record.dcs_code
         ),
         format!(
-            "{sign}   Digital {:?} {}  UR {:?}  RPT {:?} / {:?}",
-            record.digital_squelch,
-            record.digital_squelch_code.as_raw(),
+            "{sign}   digital {digital}  code {}",
+            record.digital_squelch_code.as_raw()
+        ),
+        format!(
+            "{sign}   ur {:?}  rpt1 {:?}  rpt2 {:?}",
             record.ur_call.as_str(),
             record.rpt1.as_str(),
             record.rpt2.as_str()

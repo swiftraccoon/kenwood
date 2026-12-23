@@ -1,3 +1,5 @@
+//! What is on the screen: the two bands, a page and the last two lines.
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
 
@@ -17,10 +19,14 @@ mod review;
 mod settings;
 mod status_bar;
 
-/// Render the full TUI frame.
+/// Draw the screen. A prompt, a preview and the help cover all of it.
 pub(crate) fn render(app: &App, frame: &mut Frame<'_>) {
     if let Some(sheet) = &app.sheet {
         review::render(sheet, frame);
+        return;
+    }
+    if let Some(offset) = app.help {
+        help::render(frame, app.offline, offset);
         return;
     }
     let chunks = Layout::default()
@@ -31,14 +37,11 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>) {
             Constraint::Length(2), // Connection and CAT health
         ])
         .split(frame.area());
-    // `Layout::split` returns exactly one `Rect` per constraint, so
-    // these destructures always match; the `else` arms only guard the
-    // impossible shape without panicking mid-render.
+    // `split` returns one area for each constraint, so the patterns match.
     let [band_area, main_area, status_area] = *chunks else {
         return;
     };
 
-    // Band row: split horizontally for Band A and Band B
     let band_row = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
@@ -52,7 +55,6 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>) {
         band::render(app, frame, right_band, Pane::BandB);
     }
 
-    // Main content row: split for list + detail
     let main_row = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
@@ -61,7 +63,6 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>) {
         return;
     };
 
-    // Main content + Detail
     match app.main_view {
         MainView::Aprs | MainView::Gps if app.show_map => map::render(app, frame, main_area),
         MainView::Dashboard => dashboard::render(app, frame, main_area),
@@ -91,13 +92,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>) {
         }
     }
 
-    // Status bar
     status_bar::render(app, frame, status_area);
-
-    // Help overlay (on top of everything)
-    if app.show_help {
-        help::render(frame, app.offline);
-    }
 }
 
 fn border_style(app: &App, pane: Pane) -> ratatui::style::Style {
@@ -212,7 +207,7 @@ mod tests {
             1
         );
         let view = screen(&app)?;
-        for text in ["Offline", "Snapshot → backup", "East", "Group 2", "Club"] {
+        for text in ["Offline", "Memory → backup", "East", "Group 2", "Club"] {
             assert!(view.contains(text), "missing {text}");
         }
         press(&mut app, KeyCode::Char('r'));
@@ -224,7 +219,7 @@ mod tests {
         live.compare(backup.clone());
         assert!(live.update(Message::McpReadComplete(backup.as_raw().to_vec())));
         assert!(
-            screen(&live)?.contains("No channel, group or menu changes"),
+            screen(&live)?.contains("Channels, groups and settings are the same."),
             "comparison stayed stale"
         );
         Ok(())
@@ -286,7 +281,7 @@ mod tests {
             assert!(unknown.contains(missing), "missing {missing:?}: {unknown}");
         }
         assert!(
-            !unknown.contains("0.000000 MHz"),
+            !unknown.contains("0.000 MHz"),
             "missing frequency was fabricated"
         );
         assert!(
@@ -304,7 +299,7 @@ mod tests {
         app.state.vox = Some(false);
         let observed = screen(&app)?;
         for value in [
-            "146.520000 MHz",
+            "146.520 MHz",
             "Idle",
             "ATT: Off",
             " S0",
@@ -326,8 +321,8 @@ mod tests {
             "unknown FM state became off: {fm}"
         );
         assert!(
-            !fm.contains("Toggle FM"),
-            "unavailable control was advertised"
+            fm.contains("Control it at the radio"),
+            "the page names no way to control it: {fm}"
         );
         Ok(())
     }

@@ -1,3 +1,5 @@
+//! What reaches the screen, and what goes from it to the radio task.
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -10,142 +12,119 @@ use tokio::sync::mpsc;
 use crate::app::Message;
 use crate::settings_edit::SettingsEdit;
 
-/// Maximum keyboard-poll delay before a stop request is observed.
+/// Longest time until the keyboard thread sees that it has to end.
 const TICK_RATE: Duration = Duration::from_millis(16);
 
-/// Maximum queued UI operations while a radio command is in progress.
+/// Most commands that wait while the radio does something.
 const COMMAND_CAPACITY: usize = 32;
 
-/// Commands sent from the app to the radio task.
+/// What the radio task can be asked to do.
 #[derive(Debug, Clone)]
 pub(crate) enum RadioCommand {
-    /// Exactly the immutable operation confirmed in the review panel.
+    /// Do what was shown in a preview and confirmed with `Y`.
     Reviewed(Box<crate::editor::Action>),
-    /// Trigger a full MCP memory read from the radio.
+    /// Read the whole memory.
     ReadMemory,
-    /// Tune the given band to a regular memory channel.
+    /// Recall a memory channel.
     TuneChannel {
-        /// The band to tune.
         band: kenwood_thd75::types::Band,
-        /// The validated regular memory channel (0–999).
         channel: kenwood_thd75::types::RegularChannel,
     },
-    /// Step frequency up by one increment on the given band.
+    /// Select the band and go one step up (`UP`).
     FreqUp(kenwood_thd75::types::Band),
-    /// Step frequency down by one increment on the given band.
+    /// Select the band and go one step down (`DW`).
     FreqDown(kenwood_thd75::types::Band),
-    /// Set the squelch level for the given band through CAT SQ.
+    /// Set the squelch level (`SQ`).
     SetSquelch {
         band: kenwood_thd75::types::Band,
         level: kenwood_thd75::types::SquelchLevel,
     },
-    /// Set the attenuator for the given band through CAT RA.
+    /// Turn the attenuator on or off (`RA`).
     SetAttenuator {
         band: kenwood_thd75::types::Band,
         enabled: bool,
     },
-    /// Set the operating mode for the given band (MD write: may return N in some modes).
+    /// Set the mode (`MD`). The radio refuses it in some of its states.
     SetOperatingMode {
         band: kenwood_thd75::types::Band,
         mode: kenwood_thd75::types::OperatingMode,
     },
-    /// Select single-band or dual-band presentation (DL write).
+    /// Show one band or both (`DL`).
     SetBandMode(kenwood_thd75::types::BandMode),
-    /// Set Bluetooth through CAT BT.
+    /// Turn Bluetooth on or off (`BT`).
     SetBluetooth(bool),
-    /// Set VOX through CAT VX.
+    /// Turn VOX on or off (`VX`).
     SetVox(bool),
-    /// Set VOX gain through CAT VG.
+    /// Set the VOX gain (`VG`).
     SetVoxGain(kenwood_thd75::types::VoxGain),
-    /// Set VOX delay through CAT VD.
+    /// Set the VOX delay (`VD`).
     SetVoxDelay(kenwood_thd75::types::VoxDelay),
-    /// Set packet data rate through CAT AS.
+    /// Set the speed of packets (`AS`).
     SetPacketDataRate(kenwood_thd75::types::PacketDataRate),
-    /// Set beacon mode through CAT PT.
+    /// Set the beacon mode (`PT`).
     SetBeaconMode(kenwood_thd75::types::BeaconMode),
-    /// Set GPS settings through CAT GP.
+    /// Set the GPS receiver and its PC output (`GP`).
     SetGpsSettings(kenwood_thd75::types::GpsSettings),
-    /// Set the step size for the given band through CAT SF.
+    /// Set the frequency step (`SF`).
     SetStepSize {
         band: kenwood_thd75::types::Band,
         step: kenwood_thd75::types::StepSize,
     },
-    /// Compare the exact retained page before writing a staged typed setting.
+    /// Compare one page of the memory, then write the changed setting in it.
     ApplySetting(Box<SettingsEdit>),
-    /// Set the transmit power level for the given band.
+    /// Set the transmit power (`PC`).
     SetPower {
-        /// The band to adjust.
         band: kenwood_thd75::types::Band,
-        /// The desired power level.
         level: kenwood_thd75::types::PowerLevel,
     },
-    /// Set D-STAR URCALL callsign via CAT (works in normal CAT mode).
-    SetUrcall {
-        /// Construction-validated radio callsign.
-        callsign: kenwood_thd75::types::DstarCallsign,
-        /// Construction-validated suffix.
-        suffix: kenwood_thd75::types::DstarSuffix,
-    },
-    /// Prepare a D-STAR reflector link by setting URCALL through CAT.
-    PrepareReflectorLink {
-        /// Reflector callsign (e.g. "REF030").
-        name: kenwood_thd75::types::ReflectorCallsign,
-        /// Reflector module letter (e.g. 'C').
-        module: kenwood_thd75::types::Module,
-    },
-    /// Prepare a D-STAR reflector unlink by setting URCALL through CAT.
-    PrepareReflectorUnlink,
-    /// Set URCALL to CQCQCQ via CAT.
-    SetCQ,
-    /// Enter APRS/KISS mode. The radio task enters KISS mode and starts
-    /// processing APRS packets instead of CAT polling.
+    /// Make the radio a KISS modem and start APRS. It takes no commands then.
     EnterAprs {
-        /// APRS client configuration (callsign, SSID, etc.).
-        ///
-        /// Boxed because `AprsClientConfig` contains vector and option
-        /// fields that make it significantly larger than other variants.
-        config: Box<kenwood_thd75::AprsClientConfig>,
+        /// The band of the packets.
+        band: kenwood_thd75::types::TncDataBand,
+        /// The callsign of the station.
+        source: ax25_codec::Ax25Address,
     },
-    /// Exit APRS/KISS mode. Returns to CAT polling.
+    /// End APRS, so that the radio takes commands again.
     ExitAprs,
-    /// Send an APRS message to a station while in APRS mode.
+    /// Transmit an APRS message, and repeat it until it is acknowledged.
     SendAprsMessage {
-        /// Destination callsign.
-        addressee: kenwood_thd75::DirectMessageAddressee,
-        /// Message text.
-        text: kenwood_thd75::MessageText,
+        addressee: aprs::DirectMessageAddressee,
+        text: aprs::MessageText,
     },
 }
 
-/// Why a validated request was rejected before its radio operation started.
+/// Why a command was not sent to the radio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommandRejection {
-    /// The bounded command queue contains its maximum pending operations.
+    /// Too many commands are waiting.
     Full,
-    /// The radio worker has stopped accepting requests.
+    /// The radio task has ended.
     Closed,
-    /// The active binary session cannot execute this CAT request.
-    WrongMode,
+    /// The radio is a KISS modem and takes no commands.
+    AprsActive,
+    /// The command is for APRS, which is not active.
+    AprsEnded,
 }
 impl std::fmt::Display for CommandRejection {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
-            Self::Full => "radio command queue is full",
-            Self::Closed => "radio worker is closed",
-            Self::WrongMode => "command is unavailable in the active radio mode",
+            Self::Full => "too many commands are waiting",
+            Self::Closed => "the connection is closed",
+            Self::AprsActive => "APRS is active, end it first",
+            Self::AprsEnded => "APRS is not active",
         })
     }
 }
 impl std::error::Error for CommandRejection {}
 
-/// Bounded synchronous submission with typed rejection feedback to the reducer.
+/// The way of commands to the radio task. It never waits.
 #[derive(Debug, Clone)]
 pub(crate) struct CommandSender {
     sender: mpsc::Sender<RadioCommand>,
     feedback: mpsc::UnboundedSender<Message>,
 }
 impl CommandSender {
-    /// Queue one request or report its original payload and rejection reason.
+    /// Send a command. If it is refused, the screen gets it back, too.
     pub(crate) fn send(&self, command: RadioCommand) -> Result<(), CommandRejection> {
         match self.sender.try_send(command) {
             Ok(()) => Ok(()),
@@ -165,7 +144,8 @@ impl CommandSender {
     }
 }
 
-/// Construct the bounded UI command queue and its typed feedback path.
+/// The way of commands to the radio task, with room for 32 of them.
+/// `feedback` gets the refused ones.
 pub(crate) fn command_channel(
     feedback: mpsc::UnboundedSender<Message>,
 ) -> (CommandSender, mpsc::Receiver<RadioCommand>) {
@@ -173,7 +153,7 @@ pub(crate) fn command_channel(
     (CommandSender { sender, feedback }, receiver)
 }
 
-/// Merges terminal key events with messages from background tasks.
+/// The messages of the keyboard and the radio task, in the order they come.
 pub(crate) struct EventHandler {
     rx: mpsc::UnboundedReceiver<Message>,
     tx: mpsc::UnboundedSender<Message>,
@@ -183,7 +163,7 @@ pub(crate) struct EventHandler {
 }
 
 impl EventHandler {
-    /// Create a new event handler with internal message and command channels.
+    /// Prepare the messages and the commands. The keyboard is not read yet.
     pub(crate) fn new() -> (Self, mpsc::Receiver<RadioCommand>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let (cmd_tx, cmd_rx) = command_channel(tx.clone());
@@ -201,12 +181,12 @@ impl EventHandler {
         )
     }
 
-    /// Start the sole keyboard reader after terminal setup and connection guidance.
+    /// Read the keyboard from now on, in one thread of its own.
     pub(crate) fn start_input(&mut self) -> std::io::Result<()> {
         if self.input_thread.is_some() || self.input_stop.load(Ordering::Acquire) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
-                "keyboard reader already started or stopped",
+                "the keyboard is read already, or no longer",
             ));
         }
         let input_tx = self.tx.clone();
@@ -221,17 +201,17 @@ impl EventHandler {
         Ok(())
     }
 
-    /// Returns a sender that background tasks can use to push messages.
+    /// A way to send messages to the screen.
     pub(crate) fn sender(&self) -> mpsc::UnboundedSender<Message> {
         self.tx.clone()
     }
 
-    /// Returns a sender the app can use to send commands to the radio task.
+    /// A way to send commands to the radio task.
     pub(crate) fn command_sender(&self) -> CommandSender {
         self.cmd_tx.clone()
     }
 
-    /// Wait for the next message from any source (terminal input or background tasks).
+    /// Wait for the next message, at most one tick.
     pub(crate) async fn next(&mut self) -> Message {
         match tokio::time::timeout(TICK_RATE, self.rx.recv()).await {
             Ok(message) => message.unwrap_or(Message::Quit),
@@ -247,7 +227,7 @@ impl EventHandler {
         }
     }
 
-    /// Stop polling and join the sole keyboard reader before another input flow.
+    /// Stop reading the keyboard, and wait for its thread.
     pub(crate) fn shutdown(&mut self) -> Result<(), KeyboardPanicked> {
         self.input_stop.store(true, Ordering::Release);
         self.rx.close();
@@ -264,12 +244,12 @@ impl Drop for EventHandler {
     }
 }
 
-/// The keyboard thread ended by unwinding rather than normal completion.
+/// The keyboard thread panicked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KeyboardPanicked;
 impl std::fmt::Display for KeyboardPanicked {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("keyboard input task panicked")
+        formatter.write_str("The keyboard thread failed.")
     }
 }
 impl std::error::Error for KeyboardPanicked {}
@@ -320,13 +300,13 @@ mod tests {
             sender.send(RadioCommand::ReadMemory)?;
         }
         assert_eq!(
-            sender.send(RadioCommand::SetCQ),
+            sender.send(RadioCommand::ExitAprs),
             Err(CommandRejection::Full)
         );
         assert!(matches!(
             feedback_rx.try_recv()?,
             Message::CommandRejected {
-                command: RadioCommand::SetCQ,
+                command: RadioCommand::ExitAprs,
                 reason: CommandRejection::Full
             }
         ));

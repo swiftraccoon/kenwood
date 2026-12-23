@@ -1,4 +1,7 @@
-//! Staged single-setting changes with exact whole-page concurrency checks.
+//! The change of one setting in the memory of the radio.
+//!
+//! The change is made in a copy first. The radio then compares the whole page
+//! of 256 bytes, so that a change made at the radio meanwhile is not lost.
 
 use std::fmt;
 
@@ -7,17 +10,15 @@ use kenwood_thd75::protocol::programming::PAGE_SIZE;
 use kenwood_thd75::radio::programming::McpPageExchange;
 use kenwood_thd75::{Error, WritableMcpPage};
 
-/// One typed settings mutation staged against an immutable image snapshot.
+/// The page with the setting before and after the change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SettingsEdit {
     exchange: McpPageExchange,
 }
 
 impl SettingsEdit {
-    /// Run a typed setter on a private candidate and retain its exact page pair.
-    ///
-    /// The input image remains unchanged on every result. A complete image
-    /// clone bounds staging allocation to the model's fixed image length.
+    /// Change a setting in a copy of `image`, which itself stays as it is.
+    /// Returns `None` if the setting has this value already.
     pub(crate) fn stage<F>(image: &MemoryImage, modify: F) -> Result<Option<Self>, EditError>
     where
         F: FnOnce(&mut SettingsWriter<'_>) -> Result<(), SettingsValueError>,
@@ -41,12 +42,14 @@ impl SettingsEdit {
         }))
     }
 
-    /// Borrow the construction-validated compare-and-exchange request.
+    /// What the radio has to compare and to write.
     pub(crate) const fn exchange(&self) -> &McpPageExchange {
         &self.exchange
     }
 
-    /// Commit a verified replacement only to the same retained expected page.
+    /// Take the change over into `image`, after the radio has it.
+    ///
+    /// Fails if this page of `image` is no longer the one from before.
     pub(crate) fn commit(&self, image: &mut MemoryImage) -> Result<(), EditError> {
         let start = usize::from(self.exchange.page().as_raw()) * PAGE_SIZE;
         if &page_bytes(image, start)? != self.exchange.expected() {
@@ -69,16 +72,16 @@ fn page_bytes(image: &MemoryImage, start: usize) -> Result<[u8; PAGE_SIZE], Edit
         .ok_or(EditError::InvalidPageSpan)
 }
 
-/// Settings staging or local snapshot commit failure.
+/// Why a setting was not changed.
 #[derive(Debug)]
 pub(crate) enum EditError {
-    /// The model rejected the typed mutation.
+    /// The memory cannot hold the value.
     Memory(MemoryError),
-    /// The resulting MCP address is outside the writable model domain.
+    /// The setting is on a page that must not be written.
     Page(Error),
-    /// A complete fixed-width page is unavailable.
+    /// The image ends before the end of the page.
     InvalidPageSpan,
-    /// A different local snapshot replaced the staged expected page.
+    /// The image was changed or read again since.
     SnapshotChanged,
 }
 
@@ -87,11 +90,9 @@ impl fmt::Display for EditError {
         match self {
             Self::Memory(error) => error.fmt(formatter),
             Self::Page(error) => error.fmt(formatter),
-            Self::InvalidPageSpan => {
-                formatter.write_str("a complete writable MCP page is unavailable")
-            }
+            Self::InvalidPageSpan => formatter.write_str("the copy of the memory is not complete"),
             Self::SnapshotChanged => {
-                formatter.write_str("the retained MCP snapshot changed before commit")
+                formatter.write_str("the copy of the memory has changed meanwhile")
             }
         }
     }

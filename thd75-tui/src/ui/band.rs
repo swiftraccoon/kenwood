@@ -1,3 +1,5 @@
+//! What bands A and B do now, at the top of every page.
+
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -8,15 +10,11 @@ use kenwood_thd75::types::SMeterReading;
 
 use crate::app::{App, BandState, Pane};
 
-/// Render a band panel (A or B) into the given area.
-///
-/// Displays frequency, mode, power, squelch, busy/RX indicator,
-/// S-meter bar, step size, and attenuator state. Returns early for non-band
-/// panes.
+/// Draw a band. Nothing is drawn for another part of the screen.
 pub(crate) fn render(app: &App, frame: &mut Frame<'_>, area: Rect, pane: Pane) {
     let (title, band) = match pane {
-        Pane::BandA => (" Band A  [f] MHz  [R] Restore ", &app.state.band_a),
-        Pane::BandB => (" Band B  [f] MHz  [R] Restore ", &app.state.band_b),
+        Pane::BandA => (" Band A  [f] MHz  [R] Undo ", &app.state.band_a),
+        Pane::BandB => (" Band B  [f] MHz  [R] Undo ", &app.state.band_b),
         _ => return,
     };
 
@@ -31,11 +29,12 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, area: Rect, pane: Pane) {
     );
 }
 
-/// Show the latest observations, marking every missing value unavailable.
+/// The values of a band. One that the radio has not told is `Unavailable`, or
+/// `?` where there is no room.
 fn band_lines(band: &BandState, width: u16) -> Vec<Line<'static>> {
     let freq = band.frequency.map_or_else(
         || "Unavailable".to_owned(),
-        |frequency| format!("{:.6} MHz", frequency.as_mhz()),
+        |frequency| frequency.to_string(),
     );
     let busy_span = match band.busy {
         Some(true) => Span::styled(" RX ", Style::default().fg(Color::Black).bg(Color::Green)),
@@ -103,7 +102,7 @@ fn band_lines(band: &BandState, width: u16) -> Vec<Line<'static>> {
     vec![freq_line, mode_line, s_meter_line, extra_line]
 }
 
-/// Render the model's S-unit label and corresponding nine-segment bar.
+/// The S meter as a bar of nine parts and as a number.
 fn s_meter_line(reading: SMeterReading) -> Line<'static> {
     let label = reading.s_unit();
     let s_unit = reading.s_unit_value();
@@ -126,7 +125,7 @@ fn s_meter_line(reading: SMeterReading) -> Line<'static> {
     ])
 }
 
-/// Map power level to a compact display label: H/M/L/EL.
+/// The transmit power as the radio shows it: H, M, L or EL.
 const fn power_label(level: kenwood_thd75::types::PowerLevel) -> &'static str {
     use kenwood_thd75::types::PowerLevel;
     match level {

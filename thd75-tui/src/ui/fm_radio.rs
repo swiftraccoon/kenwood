@@ -1,3 +1,5 @@
+//! The page about the FM radio, which the program cannot control.
+
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -6,7 +8,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 
 use crate::app::{App, Pane};
 
-/// Show FM availability and independently observed Band B values.
+/// Draw where to control the FM radio, and what band B does.
 pub(crate) fn render(app: &App, frame: &mut Frame<'_>, list_area: Rect, detail_area: Rect) {
     let block = Block::default()
         .title(" FM Radio ")
@@ -31,23 +33,23 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, list_area: Rect, detail_a
         ]),
         Line::from(""),
         Line::from(Span::styled(
-            "  Change FM radio mode on the radio.",
+            "  Control it at the radio,",
             Style::default().fg(Color::Yellow),
         )),
         Line::from(Span::styled(
-            "  FM controls are unavailable in this panel.",
-            Style::default().fg(Color::DarkGray),
+            "  or with fm in thd75-repl.",
+            Style::default().fg(Color::Yellow),
         )),
     ];
     frame.render_widget(Paragraph::new(lines).block(block), list_area);
 
     let detail_block = Block::default()
-        .title(" Band B Observations ")
+        .title(" Band B ")
         .borders(Borders::ALL)
         .border_style(super::border_style(app, Pane::Detail));
     let frequency = app.state.band_b.frequency.map_or_else(
         || "Unavailable".to_owned(),
-        |frequency| format!("{:.6} MHz", frequency.as_mhz()),
+        |frequency| frequency.to_string(),
     );
     let mode = app
         .state
@@ -66,7 +68,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, list_area: Rect, detail_a
         ]),
         Line::from(""),
         Line::from(Span::styled(
-            "  Select Band B (2) to view its controls.",
+            "  Press 2 to control it.",
             Style::default().fg(Color::DarkGray),
         )),
     ];

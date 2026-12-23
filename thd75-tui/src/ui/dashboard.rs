@@ -1,4 +1,4 @@
-//! Live observations and packet activity on the home screen.
+//! The first page: the radio, the packets of APRS and the connection.
 
 use std::fmt::Display;
 use std::time::Instant;
@@ -99,11 +99,12 @@ fn radio_lines(app: &App, now: Instant) -> Vec<Line<'static>> {
         switch("PC output", state.gps_settings.map(GpsSettings::pc_output)),
         observed(
             "Local fix",
-            app.positions.fresh().map(|fix| {
+            app.positions.fresh().map(|live| {
+                let position = live.fix().position();
                 format!(
-                    "{:.4} / {:.4}",
-                    fix.latitude_degrees(),
-                    fix.longitude_degrees()
+                    "{:.4}, {:.4}",
+                    position.latitude.degrees(),
+                    position.longitude.degrees()
                 )
             }),
         ),
@@ -141,7 +142,7 @@ fn packet_lines(app: &App, now: Instant) -> Vec<Line<'static>> {
     };
     let last = session.and_then(|activity| activity.latest.as_ref());
     let local = if active {
-        session.and_then(|activity| activity.local.as_ref())
+        session.map(|activity| &activity.local)
     } else {
         app.state
             .aprs_callsign

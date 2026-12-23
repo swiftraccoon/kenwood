@@ -1,11 +1,16 @@
 //! Scripted CAT and packet-client flows feeding the live dashboard.
 
 use super::*;
-use crate::app::{App, AprsMode};
+use crate::app::{App, AprsMessageState, AprsMode};
+use aprs::StationEntry;
+use aprs_station::AprsStation;
+use ax25_codec::Ax25Packet;
 use kenwood_thd75::types::{
     BatteryLevel, GpsSettings, SMeterReading, SquelchLevel, TncDataBand, TncMode, TncState,
 };
 use kenwood_transport::MockTransport;
+use kiss_tnc::KissFrame;
+use nmea_codec::{NmeaError, RawSentence};
 use tokio::sync::Mutex;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -35,12 +40,23 @@ fn dashboard_poll(mock: &mut MockTransport) {
         ("PC 0", "N"),
         ("RA 0", "N"),
         ("SF 0", "N"),
+        ("FO 0", "N"),
         ("FQ 1", "FQ 1,0445000000"),
         ("SQ 1", "SQ 1,04"),
         ("MD 1", "MD 1,1"),
         ("PC 1", "N"),
         ("RA 1", "N"),
         ("SF 1", "N"),
+        (
+            "FO 1",
+            "FO 1,0445000000,0005000000,0,0,1,0,0,0,0,0,0,0,0,08,08,000,0,REF030CL,0,00",
+        ),
+        ("DC 1", "DC 1,W1AW    ,D75A"),
+        ("DC 2", "DC 2,N0CALL  ,    "),
+        ("DC 3", "DC 3,,"),
+        ("DC 4", "DC 4,,"),
+        ("DC 5", "DC 5,,"),
+        ("DC 6", "N"),
         ("BL", "BY 0,1\rBY 0,1\rBY 1,0\rBL 2"),
         ("DL", "DL 0"),
         ("BT", "N"),
@@ -57,10 +73,7 @@ fn dashboard_poll(mock: &mut MockTransport) {
         ("SH 1", "N"),
         ("SH 2", "N"),
         ("CS", "CS W1AW-7"),
-        ("DC 1", "N"),
-        ("DC 2", "N"),
-        ("DC 3", "N"),
-        ("DS", "N"),
+        ("DS", "DS 2"),
     ] {
         mock.expect(
             format!("{command}\r").as_bytes(),
@@ -125,81 +138,275 @@ async fn dashboard_reads_settings_and_samples_only_one_meter_for_a_squelch_openi
 }
 
 #[tokio::test]
-async fn one_incoming_packet_counts_once_and_releases_the_aprs_session() -> TestResult {
-    const AE: &[u8] = b"AE SYN00001,K01\r";
-    // A KISS data frame carrying one W1AW position packet.
-    const POSITION: &[u8] = b"\xc0\x00\x82\xa0\x96\x60\x60\x6a\xe0\xae\x62\x82\xae\x40\x40\x61\x03\xf0!3515.00N/09745.00W>mobile\xc0";
+async fn the_dstar_page_shows_the_own_callsigns_and_the_destinations() -> TestResult {
+    use crate::app::MainView;
+    use kenwood_thd75::protocol::programming::{DSTAR_RPT_START, PAGE_SIZE, TOTAL_SIZE};
     let mut mock = MockTransport::new();
-    mock.expect(b"AE\r", AE);
-    mock.expect(b"TN 2,0\r", b"TN 2,0\r");
-    mock.expect(&[0xc0, 0x06, 0, 0xc0], POSITION);
-    mock.expect(&[0xc0, 0xff, 0xc0], &[]);
-    mock.expect(b"ID\r", b"ID TH-D75\r");
-    mock.expect(b"AE\r", AE);
-    mock.pend_when_empty();
+    dashboard_poll(&mut mock);
     let script = Script(Arc::new(Mutex::new(mock)));
-    let mut radio = Radio::new(script.clone());
-    let _serial = radio.get_serial_information().await?;
-    let (messages, mut received) = mpsc::unbounded_channel();
-    let (requests, mut commands) = mpsc::channel(1);
-    let (_stop, mut stop) = watch::channel(false);
-    let config = kenwood_thd75::AprsClientConfig::receive_only(TncDataBand::A);
-    let session = Box::pin(enter_aprs_session(
-        radio,
-        config,
-        &messages,
-        &mut commands,
-        &mut stop,
-    ));
+    let ObservedRadio {
+        mut radio,
+        subscription,
+    } = ObservedRadio::new(script.clone());
+    let (messages, _received) = mpsc::unbounded_channel();
+    let (state, _paused) = poll_once(&mut radio, None, subscription, &messages).await?;
     let mut app = App::with_cache_path("test".into(), None);
-    let mut decoded = 0;
-    let consume = async {
-        while let Some(message) = received.recv().await {
-            let done = matches!(
-                message,
-                Message::AprsStopped | Message::AprsRecoveryFailed(_)
-            );
-            if matches!(message, Message::AprsEvent(_)) {
-                decoded += 1;
-                if decoded == 2 {
-                    requests.try_send(RadioCommand::ExitAprs)?;
-                }
-            }
-            let _redraw = app.update(message);
-            if done {
-                break;
-            }
-        }
-        Ok::<(), Box<dyn std::error::Error>>(())
-    };
-    let ((radio, errors), read) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(session, consume)
-    })
-    .await?;
-    read?;
-    assert!(errors.is_empty(), "APRS session failed: {errors:?}");
-    assert_eq!(decoded, 2, "station and position events expected");
-    assert_eq!(app.aprs_mode, AprsMode::Inactive);
-    assert_eq!(
-        app.positions.stations.len(),
-        1,
-        "duplicate history for one report"
-    );
-    let activity = app.packet_activity.ok_or("no packet session")?;
-    assert_eq!(activity.received, 1);
-    assert_eq!(
-        activity.latest.ok_or("no packet source")?.0.to_string(),
-        "W1AW"
-    );
+    app.main_view = MainView::Dstar;
+    assert!(app.update(Message::RadioUpdate(state)));
+    let page = screen_of(&app, 80, 24)?;
+    for line in [
+        "   MY1              W1AW (D75A) ",
+        " > MY2              N0CALL ",
+        "   MY3              unset ",
+        "   MY6              Unavailable ",
+        "   Band A           Unavailable ",
+        "   Band B           REF030CL ",
+        "   Menu 650         Unavailable ",
+        "   Menu 651         Not read yet: m, r",
+        "   Repeater list    Not read yet: m, r",
+        "   checks the modem of Terminal Mode",
+    ] {
+        assert!(page.contains(line), "missing {line:?}: {page}");
+    }
+    let repeaters = usize::from(DSTAR_RPT_START) * PAGE_SIZE;
+    let mut memory = vec![0; TOTAL_SIZE];
+    memory
+        .get_mut(repeaters..)
+        .ok_or("no repeater list")?
+        .fill(0xFF);
+    assert!(app.update(Message::McpReadComplete(memory)));
+    let page = screen_of(&app, 80, 24)?;
+    for line in [
+        "   Menu 651         none ",
+        "   Repeater list    0 repeaters ",
+    ] {
+        assert!(page.contains(line), "missing {line:?}: {page}");
+    }
+    app.main_view = MainView::SettingsCat;
+    app.settings_cat_index = crate::app::cat_settings()
+        .iter()
+        .position(|row| *row == crate::app::SettingRow::DstarSlot)
+        .ok_or("the settings have no slot")?;
+    let settings = screen(&app)?;
+    assert!(settings.contains("MY2"), "the slot is known: {settings}");
     radio.disconnect().await?;
     script.0.lock().await.assert_complete();
     Ok(())
 }
 
-fn nmea() -> Vec<u8> {
-    let body = "GPGGA,120000.00,0100.000,S,00200.000,W,1,08,1.0,12.5,M,1.0,M,,";
-    let checksum = body.bytes().fold(0_u8, |value, byte| value ^ byte);
-    format!("${body}*{checksum:02X}\r\nID TH-D75\r").into_bytes()
+// APRS.
+
+/// The bytes of a packet between the radio and the program.
+fn wire(text: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let packet = Ax25Packet::from_text(text.as_bytes())?;
+    Ok(KissFrame::data(packet.to_bytes()).to_bytes())
+}
+
+/// KISS mode goes on, off and on again on Band A.
+fn expect_kiss_mode(mock: &mut MockTransport) {
+    mock.pend_when_empty();
+    mock.expect(b"TN\r", b"TN 0,0\r");
+    mock.expect(b"TN 2,0\r", b"TN 2,0\r");
+    mock.expect(b"\xC0\xFF\xC0", b"");
+    mock.expect(b"TN\r", b"TN 0,0\r");
+    mock.expect(b"TN 2,0\r", b"TN 2,0\r");
+}
+
+/// The end of KISS mode.
+fn expect_commands_again(mock: &mut MockTransport) {
+    mock.expect(b"\xC0\xFF\xC0", b"");
+    mock.expect(b"TN\r", b"TN 0,0\r");
+}
+
+/// What sets 1200 bits per second.
+const SPEED: &[u8] = b"\xC0\x06\x00\xC0";
+
+/// Run APRS on Band A as `N0CALL-7` with this script, and show each message in
+/// the app. After each one, `press` can give a command.
+///
+/// Returns the app, the radio and what went wrong.
+async fn aprs_session(
+    script: &Script,
+    mut press: impl FnMut(&App) -> Option<RadioCommand> + Send,
+) -> Result<(App, Radio<Script>, Vec<Error>), String> {
+    let (messages, mut received) = mpsc::unbounded_channel();
+    let (requests, mut commands) = mpsc::channel(1);
+    let (_stop, mut stop) = watch::channel(false);
+    let radio = Radio::new(script.clone());
+    let source = Ax25Address::new("N0CALL", 7).map_err(|error| error.to_string())?;
+    let session = async move {
+        let band = TncDataBand::A;
+        aprs_mode::run(radio, band, source, &messages, &mut commands, &mut stop).await
+    };
+    let mut app = App::with_cache_path("test".into(), None);
+    app.connected = true;
+    let screen = async {
+        while let Some(message) = received.recv().await {
+            let _redraw = app.update(message);
+            if let Some(command) = press(&app) {
+                requests
+                    .try_send(command)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        Ok::<(), String>(())
+    };
+    let both = async { tokio::join!(Box::pin(session), screen) };
+    let ((radio, errors), shown) = tokio::time::timeout(Duration::from_mins(1), both)
+        .await
+        .map_err(|_elapsed| "APRS did not end".to_owned())?;
+    shown?;
+    Ok((app, radio, errors))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_packet_counts_once_and_shows_its_station_and_position() -> TestResult {
+    let mut mock = MockTransport::new();
+    expect_kiss_mode(&mut mock);
+    mock.expect(SPEED, wire("W1AW>APZ001:!3515.00N/09745.00W>mobile")?);
+    expect_commands_again(&mut mock);
+    let script = Script(Arc::new(Mutex::new(mock)));
+
+    let mut end = Some(RadioCommand::ExitAprs);
+    let (app, radio, errors) = aprs_session(&script, |app| {
+        let is_heard = !app.aprs_stations.is_empty();
+        is_heard.then(|| end.take()).flatten()
+    })
+    .await?;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(app.aprs_mode, AprsMode::Inactive, "APRS has ended");
+    assert_eq!(app.status_message.as_deref(), Some("APRS has ended."));
+    let stations: Vec<_> = app
+        .aprs_stations
+        .iter()
+        .map(StationEntry::address)
+        .collect();
+    assert_eq!(stations, [&"W1AW".parse()?], "the list");
+    assert_eq!(app.positions.stations.len(), 1, "the map");
+    let activity = app.packet_activity.ok_or("no packets")?;
+    assert_eq!(activity.received, 1, "packets");
+    let (latest, _) = activity.latest.ok_or("no last packet")?;
+    assert_eq!(latest.to_string(), "W1AW", "the last one");
+
+    radio.disconnect().await?;
+    script.0.lock().await.assert_complete();
+    Ok(())
+}
+
+/// Whatever comes, APRS goes on. It also acknowledges nothing by itself.
+#[tokio::test(start_paused = true)]
+async fn aprs_goes_on_after_what_it_cannot_read() -> TestResult {
+    let damaged = b"\xC0\x00\xDB\x00\xC0".to_vec();
+    let no_packet = b"\xC0\x00short\xC0".to_vec();
+    let no_aprs = wire("W1AW-9>APZ001:!no position")?;
+    let message = wire("W1AW-3>APZ001::N0CALL-7 :Hello{7")?;
+    let mut mock = MockTransport::new();
+    expect_kiss_mode(&mut mock);
+    mock.expect(SPEED, [damaged, no_packet, no_aprs, message].concat());
+    mock.expect(
+        wire("N0CALL-7>APK005::W1AW-3   :Good day{1")?,
+        wire("W1AW-3>APZ001::N0CALL-7 :ack1")?,
+    );
+    expect_commands_again(&mut mock);
+    let script = Script(Arc::new(Mutex::new(mock)));
+
+    let mut answer = Some(RadioCommand::SendAprsMessage {
+        addressee: "W1AW-3".parse()?,
+        text: "Good day".parse()?,
+    });
+    let mut lines = Vec::new();
+    let (app, radio, errors) = aprs_session(&script, |app| {
+        if app.status_message != lines.last().cloned() {
+            lines.extend(app.status_message.clone());
+        }
+        match app.status_message.as_deref() {
+            Some("APRS message from W1AW-3 to N0CALL-7: Hello") => answer.take(),
+            Some("Message 1 delivered") => Some(RadioCommand::ExitAprs),
+            _ => None,
+        }
+    })
+    .await?;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        lines,
+        [
+            "APRS is active. a ends it.",
+            "APRS goes on, but a frame from the modem was damaged: invalid KISS escape sequence",
+            "APRS goes on, but the modem sent data that is no packet: AX.25 packet too short",
+            "APRS message from W1AW-3 to N0CALL-7: Hello",
+            "Message 1 delivered",
+            "APRS has ended.",
+        ]
+    );
+    let states: Vec<_> = app.aprs_messages.iter().map(|sent| sent.state).collect();
+    assert_eq!(states, [AprsMessageState::Delivered], "the own message");
+    let packets = app.packet_activity.ok_or("no packets")?.received;
+    assert_eq!(packets, 3, "all that are packets");
+
+    radio.disconnect().await?;
+    script.0.lock().await.assert_complete();
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_radio_that_refuses_aprs_stays_connected() -> TestResult {
+    let mut mock = MockTransport::new();
+    mock.pend_when_empty();
+    mock.expect(b"TN\r", b"TN 0,0\r");
+    mock.expect(b"TN 2,0\r", b"N\r");
+    mock.expect(b"BC\r", b"BC 0\r");
+    mock.expect(b"MD 0\r", b"MD 0,7\r");
+    let script = Script(Arc::new(Mutex::new(mock)));
+    let (app, radio, errors) = aprs_session(&script, |_app| None).await?;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(app.connected, "the connection is still there");
+    assert_eq!(app.aprs_mode, AprsMode::Inactive, "APRS");
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("APRS did not start: KISS mode needs FM, and band A is in DV or DR mode")
+    );
+    assert!(!reconnect_required_after_mcp(&radio), "it takes commands");
+    script.0.lock().await.assert_complete();
+    Ok(())
+}
+
+/// A failed connection ends APRS. The program tries once to end KISS mode, and
+/// otherwise searches for the radio.
+#[tokio::test(start_paused = true)]
+async fn a_failed_connection_ends_aprs() -> TestResult {
+    for answers in [true, false] {
+        let mut mock = MockTransport::new();
+        expect_kiss_mode(&mut mock);
+        mock.expect_eof(SPEED);
+        if answers {
+            mock.expect(b"ID\r", b"ID TH-D75\r");
+        }
+        let script = Script(Arc::new(Mutex::new(mock)));
+        let (app, radio, errors) = aprs_session(&script, |_app| None).await?;
+        assert!(
+            matches!(errors.as_slice(), [Error::Kiss(_), Error::Kiss(_)]),
+            "{errors:?}"
+        );
+        assert_eq!(app.aprs_mode, AprsMode::Inactive, "APRS");
+        let line = app.status_message.as_deref();
+        let expected = if answers {
+            "APRS has ended."
+        } else {
+            "APRS is not active, and the radio may not take commands: \
+             it did not leave KISS mode."
+        };
+        assert_eq!(line, Some(expected), "answers: {answers}");
+        assert_eq!(app.connected, answers, "the connection");
+        let is_lost = reconnect_required_after_mcp(&radio);
+        assert_eq!(is_lost, !answers, "whether the program has to search");
+        script.0.lock().await.assert_complete();
+    }
+    Ok(())
+}
+
+fn nmea() -> Result<Vec<u8>, NmeaError> {
+    let gga = RawSentence::new("GPGGA,120000.00,0100.000,S,00200.000,W,1,08,1.0,12.5,M,1.0,M,,")?;
+    Ok(format!("{gga}\r\nID TH-D75\r").into_bytes())
 }
 
 #[tokio::test]
@@ -221,7 +428,7 @@ async fn guarded_frequency_entry_restores_auto_info_on_success_and_refusal() -> 
     let request = Action::Tune(Tune::Steps(Band::A, Frequency::new(145_240_000)));
     let (tune, restore) = reviewed(&mut radio, &request).await;
     restore?;
-    assert!(tune?.contains("145.240000"), "wrong frequency");
+    assert_eq!(tune?, "Band A is on 145.240 MHz.", "wrong frequency");
     let (refusal, restore) = reviewed(&mut radio, &request).await;
     restore?;
     assert!(refusal.is_err(), "walk accepted memory mode");
@@ -236,9 +443,13 @@ fn key(app: &mut App, code: crossterm::event::KeyCode) {
 }
 
 fn screen(app: &App) -> Result<String, Box<dyn std::error::Error>> {
+    screen_of(app, 120, 34)
+}
+
+fn screen_of(app: &App, columns: u16, rows: u16) -> Result<String, Box<dyn std::error::Error>> {
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Cell;
-    let mut terminal = ratatui::Terminal::new(TestBackend::new(120, 34))?;
+    let mut terminal = ratatui::Terminal::new(TestBackend::new(columns, rows))?;
     let _frame = terminal.draw(|frame| crate::ui::render(app, frame))?;
     Ok(terminal
         .backend()
@@ -249,48 +460,19 @@ fn screen(app: &App) -> Result<String, Box<dyn std::error::Error>> {
         .collect())
 }
 
-fn beacon_script() -> Result<(Script, kenwood_thd75::AprsClientConfig), Box<dyn std::error::Error>>
-{
-    use kenwood_thd75::{
-        AprsClientConfig, AprsFrameHeader, Ax25Address, DigipeaterPath, Latitude, Longitude,
-        PositionReportText,
-    };
-    let mut mock = MockTransport::new();
-    mock.expect(b"ID\r", nmea());
-    mock.expect(b"AE\r", b"AE SYN00001,K01\r");
-    mock.expect(b"TN 2,0\r", b"TN 2,0\r");
-    mock.expect(&[0xc0, 0x06, 0, 0xc0], &[]);
-    let source = Ax25Address::new("W1AW", 1)?;
-    let config = AprsClientConfig::builder(source.clone(), TncDataBand::A)?
-        .auto_ack(false)
-        .auto_query_response(false)
-        .digipeater_path(DigipeaterPath::empty())
-        .build();
-    let header = AprsFrameHeader::new(source, config.tocall().clone(), DigipeaterPath::empty());
-    let expected = header.position_report(
-        Latitude::new(-1.0)?,
-        Longitude::new(-2.0)?,
-        config.symbol(),
-        &PositionReportText::default(),
-    );
-    mock.expect(&expected, &[]);
-    mock.expect(&[0xc0, 0xff, 0xc0], &[]);
-    mock.expect(b"ID\r", b"ID TH-D75\r");
-    mock.expect(b"AE\r", b"AE SYN00001,K01\r");
-    mock.pend_when_empty();
-    Ok((Script(Arc::new(Mutex::new(mock))), config))
-}
-
 #[tokio::test(start_paused = true)]
 async fn gps_and_map_are_passive_until_a_specific_fresh_beacon_is_confirmed() -> TestResult {
     use crate::app::{MainView, Pane};
     use crossterm::event::KeyCode;
-    use kenwood_thd75::AprsClient;
-    let (script, config) = beacon_script()?;
-    let source = config.source().ok_or("no source")?.clone();
+    let source: Ax25Address = "W1AW-1".parse()?;
+    let mut mock = MockTransport::new();
+    mock.expect(b"ID\r", nmea()?);
+    expect_kiss_mode(&mut mock);
+    mock.expect(wire("W1AW-1>APK005:!0100.00S/00200.00W>")?, b"");
+    expect_commands_again(&mut mock);
+    let script = Script(Arc::new(Mutex::new(mock)));
     let mut radio = Radio::new(script.clone());
     let _id = radio.identify().await?;
-    let _serial = radio.get_serial_information().await?;
     let fix = radio.live_gps_fix().ok_or("missing live fix")?;
     let mut app = App::with_cache_path("test".into(), None);
     let (feedback, _rx) = mpsc::unbounded_channel();
@@ -302,7 +484,7 @@ async fn gps_and_map_are_passive_until_a_specific_fresh_beacon_is_confirmed() ->
     assert!(app.update(Message::GpsFix(Some(fix))));
     let gps = screen(&app)?;
     assert!(
-        gps.contains("Satellites 8") && gps.contains("-1.000000 / -2.000000"),
+        gps.contains("Satellites 8") && gps.contains("-1.000000, -2.000000"),
         "{gps}"
     );
     key(&mut app, KeyCode::Char('z'));
@@ -312,18 +494,16 @@ async fn gps_and_map_are_passive_until_a_specific_fresh_beacon_is_confirmed() ->
         "{map}"
     );
     key(&mut app, KeyCode::Char('z'));
-    let mut client = AprsClient::start(radio, config)
-        .await
-        .map_err(|failure| failure.1)?;
+    let band = TncDataBand::A;
+    let kiss = radio.enter_kiss(band).await?;
+    let mut station = AprsStation::new(kiss, aprs_mode::station_of(source.clone()));
     app.main_view = MainView::Aprs;
-    assert!(app.update(Message::AprsStarted {
-        band: TncDataBand::A,
-        local: Some(source)
-    }));
+    let local = source.clone();
+    assert!(app.update(Message::AprsStarted { band, local }));
     key(&mut app, KeyCode::Char('b'));
     let review = screen(&app)?;
     assert!(
-        review.contains("Y transmit once") && review.contains("W1AW-1"),
+        review.contains("Y transmits it") && review.contains("W1AW-1"),
         "{review}"
     );
     key(&mut app, KeyCode::Esc);
@@ -336,25 +516,39 @@ async fn gps_and_map_are_passive_until_a_specific_fresh_beacon_is_confirmed() ->
     let Action::Beacon(request) = *action else {
         return Err("missing beacon".into());
     };
-    assert!(
-        request.send(&mut client, None).await.is_err(),
-        "different session accepted"
+    let mut other = AprsStation::new(
+        kiss_link::KissLink::new(MockTransport::new()),
+        aprs_mode::station_of("W1AW-2".parse()?),
     );
+    for (refused, what) in [
+        (request.send(&mut station, band, None).await, "no position"),
+        (
+            request.send(&mut station, TncDataBand::B, Some(fix)).await,
+            "another band",
+        ),
+        (
+            request.send(&mut other, band, Some(fix)).await,
+            "another callsign",
+        ),
+    ] {
+        let error = refused.err().map(|error| error.to_string());
+        let expected = "The position is too old or has changed. Nothing was sent.";
+        assert_eq!(error.as_deref(), Some(expected), "{what}");
+    }
     let _message = request
-        .send(&mut client, Some(fix))
+        .send(&mut station, band, Some(fix))
         .await
         .map_err(|error| error.to_string())?;
     tokio::time::advance(Duration::from_secs(10)).await;
     assert!(
-        request.send(&mut client, Some(fix)).await.is_err(),
+        request.send(&mut station, band, Some(fix)).await.is_err(),
         "stale position transmitted"
     );
     assert!(
         request.check(&app).is_err(),
         "stale request accepted for dispatch"
     );
-    let cat = client.stop().await.map_err(|failure| failure.1)?;
-    let radio = cat.restore().await.map_err(|failure| failure.1)?;
+    let radio = station.into_port().exit().await?;
     radio.disconnect().await?;
     script.0.lock().await.assert_complete();
     Ok(())

@@ -1,3 +1,5 @@
+//! The page that reads the memory and compares it with a backup.
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Style};
@@ -8,16 +10,16 @@ use crate::app::{App, McpState, Pane};
 pub(crate) fn render(app: &App, frame: &mut Frame<'_>, list_area: Rect, detail_area: Rect) {
     let block = Block::default()
         .title(if app.offline {
-            " MCP Snapshot "
+            " Memory in the file "
         } else {
-            " MCP Programming "
+            " Memory of the radio "
         })
         .borders(Borders::ALL)
         .border_style(super::border_style(app, Pane::Main));
 
     match &app.mcp {
         McpState::Idle => {
-            let text = " Press [r] to read memory from radio\n Settings changes compare the live page first";
+            let text = " It has not been read yet.\n [r] Read it, about a minute by USB";
             frame.render_widget(Paragraph::new(text).block(block), list_area);
         }
         McpState::Reading { page, total, .. } | McpState::Writing { page, total, .. } => {
@@ -39,8 +41,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, list_area: Rect, detail_a
 
             frame.render_widget(block, list_area);
 
-            // `Layout::split` returns exactly one `Rect` per
-            // constraint; the guard covers the impossible shape.
+            // `split` returns one area for each constraint.
             if let [gauge_area, _] = *inner {
                 let gauge = Gauge::default()
                     .block(Block::default().title(format!(" {label} ")))
@@ -53,22 +54,18 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, list_area: Rect, detail_a
         McpState::Loaded {
             requires_refresh, ..
         } => {
-            let status = if *requires_refresh {
-                " (refresh required before edits)"
+            let status = if app.offline {
+                "The file is only read."
+            } else if *requires_refresh {
+                "Read it again before the next change: [r]"
             } else {
-                ""
+                "[r] Read it again"
             };
-            let mut text = if app.offline {
-                " Read-only snapshot\n [c] Channels  [S] Settings".to_owned()
-            } else {
-                format!(
-                    " Memory loaded{status}\n [r] Re-read  [c] Channels\n [S] Settings with live page check"
-                )
-            };
+            let mut text = format!(" {status}\n [c] Channels  [S] Settings");
             if let Some(diff) = &app.comparison
                 && let Some(row) = diff.rows.get(diff.selected)
             {
-                text.push_str("\n\n [j/k] Snapshot → backup\n ");
+                text.push_str("\n\n [j/k] Memory → backup\n ");
                 text.push_str(row);
             }
             frame.render_widget(
@@ -79,10 +76,10 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, list_area: Rect, detail_a
     }
 
     let title = app.comparison.as_ref().map_or_else(
-        || " Backup comparison ".to_owned(),
+        || " Comparison with a backup ".to_owned(),
         |diff| {
             format!(
-                " Snapshot → backup  {}/{} ",
+                " Memory → backup  {}/{} ",
                 diff.selected.saturating_add(1),
                 diff.rows.len()
             )
@@ -100,7 +97,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, list_area: Rect, detail_a
             .highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan));
         frame.render_stateful_widget(list, detail_area, &mut state);
     } else {
-        let hint = " Start with --compare FILE to compare\n regular channels, group names and menu\n settings against a second snapshot.";
+        let hint = " Start with --compare FILE to see how\n channels, groups and settings differ\n from a backup.";
         frame.render_widget(Paragraph::new(hint).block(detail_block), detail_area);
     }
 }

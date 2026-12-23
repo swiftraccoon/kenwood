@@ -2,12 +2,15 @@
 
 use super::*;
 use crate::app::{BandState, MainView, Message, RadioState};
+use aprs::AprsData;
+use aprs_station::StationEvent;
+use ax25_codec::{Ax25Address, Ax25Packet};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use kenwood_thd75::LinkHealth;
 use kenwood_thd75::types::{
-    AprsCallsign, BeaconMode, Frequency, OperatingMode, SMeterReading, SquelchLevel, TncDataBand,
-    TncMode, TncState,
+    AprsCallsign, BeaconMode, Frequency, OperatingMode, PowerLevel, SMeterReading, SquelchLevel,
+    StepSize, TncDataBand, TncMode, TncState,
 };
-use kenwood_thd75::{Ax25Address, LinkHealth};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Cell;
@@ -39,7 +42,7 @@ fn fixture() -> Result<App, Box<dyn std::error::Error>> {
     let mut app = App::with_cache_path("usb-1".into(), None);
     let sample = RadioState {
         band_a: BandState {
-            frequency: Some(Frequency::new(145_240_000)),
+            frequency: Some(Frequency::new(144_987_500)),
             mode: Some(OperatingMode::Fm),
             squelch: Some(SquelchLevel::new(2)?),
             busy: Some(true),
@@ -78,6 +81,66 @@ fn fixture() -> Result<App, Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn the_readme_shows_the_dashboard() -> TestResult {
+    let mut app = App::with_cache_path("/dev/cu.usbmodem101".into(), None);
+    let _redraw = app.update(Message::RadioUpdate(RadioState {
+        band_a: BandState {
+            frequency: Some(Frequency::new(144_390_000)),
+            mode: Some(OperatingMode::Fm),
+            squelch: Some(SquelchLevel::new(2)?),
+            busy: Some(true),
+            s_meter: Some(SMeterReading::new(3)?),
+            power_level: Some(PowerLevel::High),
+            step_size: Some(StepSize::Hz5000),
+            attenuator: Some(false),
+            ..BandState::default()
+        },
+        band_b: BandState {
+            frequency: Some(Frequency::new(446_100_000)),
+            mode: Some(OperatingMode::Dv),
+            squelch: Some(SquelchLevel::new(2)?),
+            busy: Some(false),
+            s_meter: Some(SMeterReading::ZERO),
+            power_level: Some(PowerLevel::Low),
+            step_size: Some(StepSize::Hz12500),
+            attenuator: Some(false),
+            ..BandState::default()
+        },
+        battery_level: Some(BatteryLevel::Full),
+        gps_settings: Some(GpsSettings::new().with_enabled(true)),
+        tnc: Some(TncState {
+            mode: TncMode::Aprs,
+            data_band: TncDataBand::A,
+        }),
+        ..RadioState::default()
+    }));
+    let _redraw = app.update(Message::LinkHealth(LinkHealth {
+        exchanges: 189,
+        errors: 0,
+        timeouts: 0,
+        missed_notifications: 0,
+        last_latency: Some(Duration::from_millis(2)),
+        max_latency: Some(Duration::from_millis(38)),
+        restored: 0,
+        reconnects: 0,
+    }));
+    let screen = screen(&app, 80, 17)?;
+    let mut readme = include_str!("../../../README.md").lines();
+    assert!(
+        readme.any(|line| line == "```text"),
+        "the README shows no screen"
+    );
+    assert!(
+        screen
+            .lines()
+            .all(|row| readme.next() == Some(row.trim_end()))
+            && readme.next() == Some("```"),
+        "the README does not show this screen:\n{screen}"
+    );
+    Ok(())
+}
+
+#[test]
 fn live_dashboard_fits_eighty_columns_and_navigation_is_passive() -> TestResult {
     let mut app = fixture()?;
     let (feedback, _messages) = tokio::sync::mpsc::unbounded_channel();
@@ -97,8 +160,8 @@ fn live_dashboard_fits_eighty_columns_and_navigation_is_passive() -> TestResult 
     );
     let view = screen(&app, 80, 24)?;
     for value in [
-        "145.240000 MHz",
-        "445.000000 MHz",
+        "144.9875 MHz",
+        "445.000 MHz",
         " RX ",
         "Idle",
         "SQ2",
@@ -128,8 +191,8 @@ fn live_dashboard_fits_eighty_columns_and_navigation_is_passive() -> TestResult 
     }
     let compact = screen(&app, 60, 20)?;
     for value in [
-        "145.240000 MHz",
-        "445.000000 MHz",
+        "144.9875 MHz",
+        "445.000 MHz",
         "SQ2",
         "SQ0",
         "2/3",
@@ -145,14 +208,19 @@ fn live_dashboard_fits_eighty_columns_and_navigation_is_passive() -> TestResult 
 #[test]
 fn packet_activity_distinguishes_current_previous_and_never_started() -> TestResult {
     let mut app = fixture()?;
+    let own = Ax25Address::new("N0CALL", 9)?;
     let begin = || Message::AprsStarted {
         band: TncDataBand::B,
-        local: None,
+        local: own.clone(),
     };
-    let source = Ax25Address::new("W2AW", 1)?;
-    let packet = || Message::PacketReceived {
-        source: source.clone(),
-        received: Instant::now(),
+    // One that says nothing in the format of APRS counts, too.
+    let received = StationEvent::PacketReceived {
+        packet: Ax25Packet::from_text(b"W2AW-1>APZ001:!")?,
+        data: AprsData::from_bytes(b"!"),
+    };
+    let packet = || Message::AprsEvent {
+        event: Box::new(received.clone()),
+        sender: None,
     };
     assert!(!app.update(packet()), "unsolicited packet outside KISS");
     assert!(app.update(begin()));
@@ -165,13 +233,14 @@ fn packet_activity_distinguishes_current_previous_and_never_started() -> TestRes
         "Active · Band B",
         "Packets RX 2",
         "W2AW-1",
+        "N0CALL-9",
         "Current KISS session",
         "Battery    Unavailable",
     ] {
         assert!(active.contains(text), "missing {text} in\n{active}");
     }
     assert!(
-        !active.contains("145.240000"),
+        !active.contains("144.9875"),
         "old CAT values shown while suspended"
     );
     assert!(app.update(Message::AprsStopped));
@@ -206,14 +275,7 @@ fn disconnect_discards_live_readings_and_replacement_updates_the_endpoint() -> T
     ] {
         assert!(lost.contains(text), "missing {text} in\n{lost}");
     }
-    for stale in [
-        "2/3",
-        "145.240000",
-        "445.000000",
-        " S5",
-        "W1AW-7",
-        "CAT 189",
-    ] {
+    for stale in ["2/3", "144.9875", "445.000", " S5", "W1AW-7", "CAT 189"] {
         assert!(!lost.contains(stale), "stale {stale} in\n{lost}");
     }
     assert!(app.last_poll.is_none(), "old sample timestamp retained");

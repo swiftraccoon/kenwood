@@ -1,4 +1,4 @@
-//! Transactional terminal setup and independently reported restoration failures.
+//! Prepare the terminal for the screen, and put it back as it was.
 
 use std::fmt;
 use std::io;
@@ -9,18 +9,24 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 
-/// One terminal state transition.
+/// One step of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
+    /// Get every key at once, without showing it.
     Raw,
+    /// Use a second screen, so that the first one stays as it is.
     Alternate,
+    /// Hide the cursor.
     Hide,
+    /// Undo [`Self::Hide`].
     Show,
+    /// Undo [`Self::Alternate`].
     Leave,
+    /// Undo [`Self::Raw`].
     Cooked,
 }
 
-/// Failed transition and its original I/O error.
+/// A step that failed.
 #[derive(Debug)]
 pub(crate) struct TerminalError {
     action: Action,
@@ -28,11 +34,15 @@ pub(crate) struct TerminalError {
 }
 impl fmt::Display for TerminalError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "terminal {:?} failed: {}",
-            self.action, self.source
-        )
+        let step = match self.action {
+            Action::Raw => "read single keys",
+            Action::Alternate => "open a second screen",
+            Action::Hide => "hide the cursor",
+            Action::Show => "show the cursor again",
+            Action::Leave => "go back to the first screen",
+            Action::Cooked => "read whole lines again",
+        };
+        write!(formatter, "The terminal cannot {step}: {}", self.source)
     }
 }
 impl std::error::Error for TerminalError {
@@ -41,7 +51,7 @@ impl std::error::Error for TerminalError {
     }
 }
 
-/// Terminal transitions still requiring restoration.
+/// What has to be undone at the end. Dropping it tries that, too.
 #[derive(Debug, Default)]
 pub(crate) struct TerminalSession {
     raw: bool,
@@ -49,7 +59,7 @@ pub(crate) struct TerminalSession {
     hidden: bool,
 }
 impl TerminalSession {
-    /// Enter raw alternate-screen mode; roll back every completed transition on failure.
+    /// Prepare the terminal. If a step fails, the others are undone.
     pub(crate) fn enter(&mut self) -> Result<(), Vec<TerminalError>> {
         self.enter_with(perform)
     }
@@ -72,7 +82,8 @@ impl TerminalSession {
         }
         Ok(())
     }
-    /// Attempt cursor, screen and raw-mode restoration even if another step fails.
+    /// Put the terminal back. A step that fails does not keep the others from
+    /// being tried.
     pub(crate) fn restore(&mut self) -> Vec<TerminalError> {
         self.restore_with(perform)
     }
@@ -152,7 +163,7 @@ mod tests {
         });
         assert_eq!(actions, [Action::Show, Action::Leave, Action::Cooked]);
         assert_eq!(failures.len(), 3);
-        // Clear the injected state through the same seam before fixture destruction.
+        // Nothing may be left to undo in the real terminal.
         assert!(terminal.restore_with(|_action| Ok(())).is_empty());
     }
 }

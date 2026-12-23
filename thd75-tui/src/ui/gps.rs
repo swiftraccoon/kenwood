@@ -1,3 +1,6 @@
+//! The page with the GPS receiver of the radio.
+
+use kenwood_thd75::radio::live_gps::LiveGpsFix;
 use kenwood_thd75::types::NmeaSentence;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -73,66 +76,41 @@ fn render_status(app: &App, frame: &mut Frame<'_>, area: Rect) {
     if let Some(fix) = app.positions.fresh() {
         observations(&mut lines, fix);
     } else {
-        match gps_enabled {
-            Some(true) => {
-                lines.push(Line::from(Span::styled(
-                    "  Waiting for a current fix.",
-                    Style::default().fg(Color::DarkGray),
-                )));
-                lines.push(Line::from(Span::styled(
-                    "  Match PC output to this interface.",
-                    Style::default().fg(Color::DarkGray),
-                )));
-                lines.push(Line::from("  Select GGA or RMC on the radio."));
-            }
-            Some(false) => {
-                lines.push(Line::from(Span::styled(
-                    "  GPS is disabled.",
-                    Style::default().fg(Color::DarkGray),
-                )));
-                lines.push(Line::from(Span::styled(
-                    "  Press [g] to enable.",
-                    Style::default().fg(Color::DarkGray),
-                )));
-            }
-            None => {
-                lines.push(Line::from(Span::styled(
-                    "  GPS state is unavailable.",
-                    Style::default().fg(Color::DarkGray),
-                )));
-                lines.push(Line::from(Span::styled(
-                    "  Reconnect to refresh before changing it.",
-                    Style::default().fg(Color::DarkGray),
-                )));
-            }
-        }
+        let hints: &[&str] = match (gps_enabled, pc_output) {
+            (Some(false), _) => &["  GPS is off: press g."],
+            (Some(true), Some(false)) => &["  PC output is off: press p."],
+            (Some(true), _) => &[
+                "  Waiting for a position. Check",
+                "  Menu 981: this connection",
+                "  Menu 406: GGA or RMC",
+            ],
+            (None, _) => &["  The radio has not told its setting."],
+        };
+        lines.extend(
+            hints
+                .iter()
+                .map(|hint| Line::styled(*hint, Style::default().fg(Color::DarkGray))),
+        );
     }
-    lines.push(Line::from("  [z] Map and position history"));
-    // Key hints
+    lines.push(Line::from("  [z] Map and positions"));
     lines.push(Line::from(""));
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
         Span::styled(" [g]", Style::default().fg(Color::Yellow)),
-        Span::styled(" Toggle GPS  ", Style::default().fg(Color::White)),
+        Span::styled(" GPS on/off  ", Style::default().fg(Color::White)),
         Span::styled("[p]", Style::default().fg(Color::Yellow)),
-        Span::styled(" Toggle PC Output", Style::default().fg(Color::White)),
+        Span::styled(" PC output on/off", Style::default().fg(Color::White)),
     ]));
 
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn observations(lines: &mut Vec<Line<'_>>, fix: kenwood_thd75::radio::live_gps::LiveGpsFix) {
-    lines.push(Line::styled(
-        format!(
-            "  {:.6} / {:.6}",
-            fix.latitude_degrees(),
-            fix.longitude_degrees()
-        ),
-        Color::Green,
-    ));
-    lines.push(Line::from(format!("  Fix age {} s", fix.age().as_secs())));
-    if let Some(value) = fix.quality() {
-        lines.push(Line::from(format!("  Quality {value}")));
+fn observations(lines: &mut Vec<Line<'_>>, live: LiveGpsFix) {
+    let fix = live.fix();
+    lines.push(Line::styled(format!("  {}", fix.position()), Color::Green));
+    lines.push(Line::from(format!("  Fix age {} s", live.age().as_secs())));
+    if let Some(kind) = fix.kind() {
+        lines.push(Line::from(format!("  Fix {kind}")));
     }
     if let Some(value) = fix.satellites() {
         lines.push(Line::from(format!("  Satellites {value}")));
@@ -149,7 +127,7 @@ fn observations(lines: &mut Vec<Line<'_>>, fix: kenwood_thd75::radio::live_gps::
 }
 
 // ---------------------------------------------------------------------------
-// Right pane: GPS Settings (NMEA sentences)
+// Right pane: sentences and mode
 // ---------------------------------------------------------------------------
 
 fn render_settings(app: &App, frame: &mut Frame<'_>, area: Rect) {
@@ -164,13 +142,12 @@ fn render_settings(app: &App, frame: &mut Frame<'_>, area: Rect) {
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "  NMEA Sentences",
+        "  Sentences to the computer (Menu 406)",
         Style::default().fg(Color::Cyan),
     )));
     lines.push(Line::from(""));
 
     if let Some(sentences) = s.gps_sentences {
-        // Two-column layout for sentence flags
         lines.push(sentence_row(
             "GGA",
             sentences.contains(NmeaSentence::Gga),
@@ -191,14 +168,13 @@ fn render_settings(app: &App, frame: &mut Frame<'_>, area: Rect) {
         ));
     } else {
         lines.push(Line::from(Span::styled(
-            "  (not available)",
+            "  Unavailable",
             Style::default().fg(Color::DarkGray),
         )));
     }
 
     lines.push(Line::from(""));
 
-    // GPS mode info
     if let Some(mode) = s.gps_mode {
         lines.push(kv_line("Mode", format!("{mode}"), Color::Yellow));
     }
@@ -206,7 +182,7 @@ fn render_settings(app: &App, frame: &mut Frame<'_>, area: Rect) {
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-/// Render a two-column row of sentence enable flags.
+/// Two sentences and whether the radio sends them.
 fn sentence_row<'a>(label_a: &'a str, val_a: bool, label_b: &'a str, val_b: bool) -> Line<'a> {
     let color = |v: bool| {
         if v { Color::Green } else { Color::DarkGray }

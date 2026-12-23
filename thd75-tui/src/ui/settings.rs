@@ -1,3 +1,6 @@
+//! The two pages with settings: those that a command changes, and those in the
+//! memory.
+
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -7,8 +10,8 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use kenwood_thd75::memory::{MemoryImage, SettingsValueError};
 use kenwood_thd75::types::{
     AltitudeRainUnit, AutoPowerOff, BatterySaverInterval, DtmfPause, Language, MicSensitivity,
-    PcOutputInterface, SpeedDistanceUnit, StoredFrontPanelPfAssignment, TemperatureUnit,
-    VoiceAnnounceMode,
+    PcOutputInterface, ScanResumeMethod, SpeedDistanceUnit, StoredFrontPanelPfAssignment,
+    TemperatureUnit, VoiceAnnounceMode,
 };
 
 use crate::app::{App, Pane, SettingRow, cat_settings, mcp_settings};
@@ -45,7 +48,7 @@ fn observed_on_off(value: Option<bool>) -> String {
     value.map_or_else(|| "Unavailable".to_owned(), on_off)
 }
 
-/// Render the CAT settings list and latest observed values.
+/// Draw page `s`, with the values that the radio told last.
 pub(crate) fn render_cat(app: &App, frame: &mut Frame<'_>, list_area: Rect, detail_area: Rect) {
     let rows = cat_settings();
     render_settings_list(
@@ -55,11 +58,11 @@ pub(crate) fn render_cat(app: &App, frame: &mut Frame<'_>, list_area: Rect, deta
         detail_area,
         &rows,
         app.settings_cat_index,
-        " Settings (CAT) [Enter: toggle, +/-: adjust] ",
+        " Settings at once   [Enter] [+] [-] ",
     );
 }
 
-/// Render the MCP settings list with read-back-verified page updates.
+/// Draw page `S`, with the values from the copy of the memory.
 pub(crate) fn render_mcp(app: &App, frame: &mut Frame<'_>, list_area: Rect, detail_area: Rect) {
     let rows = mcp_settings();
     render_settings_list(
@@ -70,9 +73,9 @@ pub(crate) fn render_mcp(app: &App, frame: &mut Frame<'_>, list_area: Rect, deta
         &rows,
         app.settings_mcp_index,
         if app.offline {
-            " Settings (MCP, read-only) "
+            " Settings in the file "
         } else {
-            " Settings (MCP, verified updates) [Enter: toggle, +/-: adjust] "
+            " Settings in memory   [Enter] [+] [-] "
         },
     );
 }
@@ -100,25 +103,18 @@ fn render_settings_list(
         .border_style(super::border_style(app, Pane::Main));
 
     let detail_block = Block::default()
-        .title(if app.offline {
-            " Offline "
-        } else {
-            " Radio Info (live) "
-        })
+        .title(if app.offline { " Offline " } else { " Radio " })
         .borders(Borders::ALL)
         .border_style(super::border_style(app, Pane::Detail));
 
-    // Build list items: section headers interspersed with setting rows.
-    // Map the selected rows-slice index to its list-item index.
-    // (which is larger due to the interleaved section headers) for ListState scrolling.
-
-    // Compute the ListItem index for the currently selected row.
+    // The headings are lines of the list, too, so the selected row stands
+    // further down than its number says.
     let selected_list_idx = {
         let mut list_item_idx = 0usize;
         let mut found = None;
         for (row_idx, &row) in rows.iter().enumerate() {
             if row.section_header().is_some() {
-                list_item_idx += 1; // header item
+                list_item_idx += 1;
             }
             if row_idx == selected_index {
                 found = Some(list_item_idx);
@@ -133,7 +129,6 @@ fn render_settings_list(
         if app.confirmed_image().is_some() || rows.iter().any(|r| r.is_cat()) {
             let mut result = Vec::new();
             for (idx, &row) in rows.iter().enumerate() {
-                // Section header if this row starts a new group
                 if let Some(header) = row.section_header() {
                     result.push(ListItem::new(Line::from(vec![Span::styled(
                         format!(" {header}"),
@@ -165,11 +160,9 @@ fn render_settings_list(
             }
             result
         } else {
-            vec![ListItem::new(" No MCP data loaded. Press [m] then [r].")]
+            vec![ListItem::new(" Read the memory first: m, then r.")]
         };
 
-    // Use ListState to scroll the list so the selected item is visible.
-    // The selected item in ListState is the ListItem index, not the row slice index.
     let mut list_state = ListState::default();
     list_state.select(selected_list_idx);
 
@@ -183,17 +176,16 @@ fn render_settings_list(
     frame.render_stateful_widget(list, list_area, &mut list_state);
 
     if app.offline {
-        let text = " Read-only MCP snapshot\n\n [j/k] Select a setting\n [c] Browse channels\n [m] Compare backups";
+        let text = " The file is only read.\n\n [j/k] Next or previous setting\n [c] Channels\n [m] Comparison with a backup";
         frame.render_widget(Paragraph::new(text).block(detail_block), detail_area);
         return;
     }
 
-    // Right pane: live radio state from CAT commands (read-only display)
     let s = &app.state;
     let mut lines: Vec<Line<'_>> = Vec::new();
 
     lines.push(Line::from(Span::styled(
-        " Radio Identity",
+        " Radio",
         Style::default()
             .fg(Color::Yellow)
             .add_modifier(Modifier::BOLD),
@@ -201,20 +193,21 @@ fn render_settings_list(
     if let Some(version) = &s.firmware_version {
         lines.push(kv(" Firmware", version.as_str()));
         let profile = match kenwood_thd75::FirmwareProfile::from_identity(version) {
-            kenwood_thd75::FirmwareProfile::StandardCat => "Standard CAT",
-            kenwood_thd75::FirmwareProfile::AzimuthAutomation => "Azimuth, ABI unchecked",
-            kenwood_thd75::FirmwareProfile::Unknown => "Unknown, GM/GW blocked",
+            kenwood_thd75::FirmwareProfile::StandardCat => "Kenwood",
+            kenwood_thd75::FirmwareProfile::AzimuthAutomation => "Azimuth",
+            kenwood_thd75::FirmwareProfile::Unknown => "not known",
         };
-        lines.push(kv(" Profile", profile));
+        lines.push(kv(" Kind", profile));
     } else {
         lines.push(kv(" Firmware", "Unavailable"));
     }
-    lines.push(kv(" Type", &s.radio_type));
+    let radio_type = Some(s.radio_type.as_str()).filter(|name| !name.is_empty());
+    lines.push(kv(" Type", radio_type.unwrap_or("Unavailable")));
     lines.push(kv(" Port", &app.port_path));
     lines.push(Line::from(""));
 
     lines.push(Line::from(Span::styled(
-        " Live CAT State",
+        " Settings now",
         Style::default()
             .fg(Color::Yellow)
             .add_modifier(Modifier::BOLD),
@@ -274,20 +267,14 @@ fn render_settings_list(
     lines.push(Line::from(""));
 
     lines.push(Line::from(Span::styled(
-        " Unavailable Controls",
-        Style::default()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::ITALIC),
-    )));
-    lines.push(Line::from(Span::styled(
-        " Change recording settings on the radio.",
+        " Recording: set it at the radio.",
         Style::default().fg(Color::DarkGray),
     )));
 
     frame.render_widget(Paragraph::new(lines).block(detail_block), detail_area);
 }
 
-/// Get the display value and color for a settings row.
+/// The value of a setting and its color.
 #[expect(
     clippy::too_many_lines,
     reason = "One match arm per settings-table row: each arm formats a different radio \
@@ -296,7 +283,7 @@ fn render_settings_list(
 )]
 fn get_row_value(app: &App, row: SettingRow) -> (String, Color) {
     match row {
-        // --- RX (live CAT for squelch, MCP for filters) ---
+        // --- RX ---
         SettingRow::SquelchA => observed_span(app.state.band_a.squelch),
         SettingRow::SquelchB => observed_span(app.state.band_b.squelch),
         SettingRow::StepSizeA => observed_span(app.state.band_a.step_size),
@@ -306,26 +293,20 @@ fn get_row_value(app: &App, row: SettingRow) -> (String, Color) {
         SettingRow::FilterWidthCw => observed_span(app.state.filter_width_cw),
         SettingRow::FilterWidthAm => observed_span(app.state.filter_width_am),
         SettingRow::SsbHighCut => mcp_str(app, |s| {
-            s.settings()
-                .ssb_high_cut()
-                .map(|value| format!("{value:?}"))
+            s.settings().ssb_high_cut().map(|value| value.to_string())
         }),
         SettingRow::CwWidth => mcp_str(app, |s| {
-            s.settings().cw_width().map(|value| format!("{value:?}"))
+            s.settings().cw_width().map(|value| value.to_string())
         }),
         SettingRow::AmHighCut => mcp_str(app, |s| {
-            s.settings().am_high_cut().map(|value| format!("{value:?}"))
+            s.settings().am_high_cut().map(|value| value.to_string())
         }),
 
         // --- Scan ---
-        SettingRow::ScanResume => mcp_str(app, |s| {
-            s.settings().scan_resume().map(|value| format!("{value:?}"))
-        }),
-        SettingRow::DigitalScanResume => mcp_str(app, |s| {
-            s.settings()
-                .digital_scan_resume()
-                .map(|value| format!("{value:?}"))
-        }),
+        SettingRow::ScanResume => mcp_str(app, |s| s.settings().scan_resume().map(scan_resume)),
+        SettingRow::DigitalScanResume => {
+            mcp_str(app, |s| s.settings().digital_scan_resume().map(scan_resume))
+        }
         SettingRow::ScanRestartTime => mcp_str(app, |s| {
             s.settings()
                 .scan_restart_time()
@@ -350,7 +331,7 @@ fn get_row_value(app: &App, row: SettingRow) -> (String, Color) {
                 .map(|value| format!("Type {}", u8::from(value) + 1))
         }),
 
-        // --- VOX (gain/delay: live CAT; rest: MCP) ---
+        // --- VOX ---
         SettingRow::VoxEnabled => observed_bool(app.state.vox),
         SettingRow::VoxGain => observed_span(app.state.vox_gain),
         SettingRow::VoxDelay => observed_span(app.state.vox_delay),
@@ -365,7 +346,7 @@ fn get_row_value(app: &App, row: SettingRow) -> (String, Color) {
 
         // --- DTMF ---
         SettingRow::DtmfSpeed => mcp_str(app, |s| {
-            s.settings().dtmf_speed().map(|value| format!("{value:?}"))
+            s.settings().dtmf_speed().map(|value| value.to_string())
         }),
         SettingRow::DtmfPauseTime => mcp_str(app, |s| {
             s.settings().dtmf_pause_time().map(|value| match value {
@@ -385,7 +366,7 @@ fn get_row_value(app: &App, row: SettingRow) -> (String, Color) {
         SettingRow::RepeaterCallKey => mcp_str(app, |s| {
             s.settings()
                 .repeater_call_key()
-                .map(|value| format!("{value:?}"))
+                .map(|value| value.to_string())
         }),
 
         // --- Auxiliary ---
@@ -399,18 +380,18 @@ fn get_row_value(app: &App, row: SettingRow) -> (String, Color) {
         SettingRow::PfKey1 => mcp_str(app, |s| s.settings().pf_key1().map(format_pf_assignment)),
         SettingRow::PfKey2 => mcp_str(app, |s| s.settings().pf_key2().map(format_pf_assignment)),
 
-        // --- Lock (MCP) ---
+        // --- Lock ---
         SettingRow::KeyLock => mcp_bool(app, |s| s.settings().key_lock()),
         SettingRow::FrequencyLock => mcp_bool(app, |s| s.settings().frequency_lock()),
         SettingRow::AprsLockFrequency => mcp_bool(app, |s| s.settings().aprs_lock_frequency()),
         SettingRow::AprsLockPtt => mcp_bool(app, |s| s.settings().aprs_lock_ptt()),
         SettingRow::AprsLockKey => mcp_bool(app, |s| s.settings().aprs_lock_key()),
 
-        // --- Display (DualBand: live CAT; rest: MCP) ---
+        // --- Display ---
         SettingRow::BacklightControl => mcp_str(app, |s| {
             s.settings()
                 .backlight_control()
-                .map(|value| format!("{value:?}"))
+                .map(|value| value.to_string())
         }),
         SettingRow::BacklightTimer => mcp_str(app, |s| {
             s.settings()
@@ -487,7 +468,7 @@ fn get_row_value(app: &App, row: SettingRow) -> (String, Color) {
                 })
         }),
 
-        // --- Bluetooth (Bluetooth: live CAT; BtAutoConnect: MCP) ---
+        // --- Bluetooth ---
         SettingRow::Bluetooth => observed_bool(app.state.bluetooth),
         SettingRow::BtAutoConnect => mcp_bool(app, |s| s.settings().bt_auto_connect()),
 
@@ -535,7 +516,7 @@ fn get_row_value(app: &App, row: SettingRow) -> (String, Color) {
             })
         }),
 
-        // --- CAT Radio Controls ---
+        // --- Bands, beacon and GPS ---
         SettingRow::PowerA => observed_span(app.state.band_a.power_level),
         SettingRow::PowerB => observed_span(app.state.band_b.power_level),
         SettingRow::AttenuatorA => observed_bool(app.state.band_a.attenuator),
@@ -559,13 +540,12 @@ fn get_row_value(app: &App, row: SettingRow) -> (String, Color) {
             || ("Unavailable".into(), Color::DarkGray),
             |settings| bool_span(settings.pc_output()),
         ),
-        SettingRow::ScanResumeCat => ("Quarantined".into(), Color::Red),
         SettingRow::ActiveBand
         | SettingRow::TuningModeA
         | SettingRow::TuningModeB
         | SettingRow::PacketDataRate
-        | SettingRow::AutoInfo
-        | SettingRow::DstarSlot => unavailable(),
+        | SettingRow::AutoInfo => unavailable(),
+        SettingRow::DstarSlot => observed_span(app.state.dstar_slot),
         SettingRow::FmRadio => observed_bool(app.fm_radio_on),
         SettingRow::AprsCallsign => app
             .state
@@ -577,11 +557,21 @@ fn get_row_value(app: &App, row: SettingRow) -> (String, Color) {
     }
 }
 
+/// How a scan goes on, as Menus 130 and 131 name it.
+fn scan_resume(value: ScanResumeMethod) -> String {
+    match value {
+        ScanResumeMethod::TimeOperated => "Time",
+        ScanResumeMethod::CarrierOperated => "Carrier",
+        ScanResumeMethod::Seek => "Seek",
+    }
+    .to_owned()
+}
+
 fn format_pf_assignment(value: StoredFrontPanelPfAssignment) -> String {
     match value {
-        StoredFrontPanelPfAssignment::Official(function) => format!("{function:?}"),
+        StoredFrontPanelPfAssignment::Official(function) => function.to_string(),
         StoredFrontPanelPfAssignment::OffMenu(_) => {
-            format!("Off-menu byte 0x{:02X}", value.as_raw())
+            format!("Not in the menu: {}", value.as_raw())
         }
     }
 }
@@ -593,8 +583,8 @@ fn format_pc_interface(value: PcOutputInterface) -> String {
     }
 }
 
-/// Read a strict boolean from the MCP image. Invalid stored bytes are rendered
-/// as errors rather than being interpreted as false.
+/// A switch from the copy of the memory. A number that is neither on nor off
+/// is shown as an error.
 fn mcp_bool(
     app: &App,
     f: impl Fn(&MemoryImage) -> Result<bool, SettingsValueError>,
@@ -606,7 +596,7 @@ fn mcp_bool(
         })
 }
 
-/// Read a strict numeric value from the MCP image.
+/// A number from the copy of the memory.
 fn mcp_num(
     app: &App,
     f: impl Fn(&MemoryImage) -> Result<u8, SettingsValueError>,
@@ -618,7 +608,7 @@ fn mcp_num(
         })
 }
 
-/// Read and format a strict typed value from the MCP image.
+/// A value from the copy of the memory, in words.
 fn mcp_str(
     app: &App,
     f: impl Fn(&MemoryImage) -> Result<String, SettingsValueError>,

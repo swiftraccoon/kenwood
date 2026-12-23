@@ -1,10 +1,12 @@
-//! Drive keyboard previews against a private snapshot and a bounded command queue.
+//! Type operations and frequencies, and see what the radio would be told.
 
 use super::*;
 use crate::app::{MainView, Message, Pane};
 use crate::event::command_channel;
+use crate::help_text::HelpLine;
 use crossterm::event::{KeyEvent, KeyModifiers};
 use kenwood_thd75::memory::ChannelEntry;
+use kenwood_thd75::memory::channel_plan::ChannelKey;
 use kenwood_thd75::protocol::programming::TOTAL_SIZE;
 use kenwood_thd75::{MemoryImage, RegularChannel};
 use ratatui::Terminal;
@@ -103,7 +105,7 @@ fn frequency_entry_requires_review_and_keeps_selected_band() -> TestResult {
         type_line(&mut app, args);
         let output = screen(&app)?;
         assert!(
-            output.contains("Review changes") && output.contains("Y confirm"),
+            output.contains("Preview") && output.contains("Y does it"),
             "{output}"
         );
         key(&mut app, KeyCode::Enter);
@@ -162,13 +164,7 @@ fn channel_confirmation_updates_only_after_success_and_blocks_after_failure() ->
     let operation = ":create 42 band=vhf hz=145240000 name=Club%20West shift=minus offset=600000";
     type_line(&mut app, operation);
     let output = screen(&app)?;
-    for label in [
-        "- 42",
-        "Club West",
-        "145240000",
-        "600000",
-        "Pages in write order",
-    ] {
+    for label in ["- 42", "Club West", "145240000", "600000", "Memory pages: "] {
         assert!(output.contains(label), "missing {label} in {output}");
     }
     key(&mut app, KeyCode::Esc);
@@ -223,8 +219,8 @@ fn channel_confirmation_updates_only_after_success_and_blocks_after_failure() ->
     key(&mut app, KeyCode::Char('Y'));
     assert!(rx.try_recv().is_err(), "stale image allowed another write");
     assert!(
-        screen(&app)?.contains("Refresh memory"),
-        "missing refresh guidance"
+        screen(&app)?.contains("Read the memory again"),
+        "the screen does not say what to do"
     );
     Ok(())
 }
@@ -306,4 +302,95 @@ fn selected_csv_lines_are_previewed_without_modifying_the_source() -> TestResult
     std::fs::remove_file(path)?;
     std::fs::remove_dir(directory)?;
     result
+}
+
+/// The words that the prompt for operations shows as examples.
+fn prompt_words() -> Result<Vec<String>, Failure> {
+    let (mut app, _rx) = fixture()?;
+    key(&mut app, KeyCode::Char(':'));
+    Ok(screen(&app)?
+        .split(|character: char| !character.is_ascii_alphanumeric() && character != '-')
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The keys and words that the help explains.
+fn help_words() -> Vec<&'static str> {
+    crate::help_text::lines(false)
+        .into_iter()
+        .filter_map(|line| match line {
+            HelpLine::Keys(words, _) if !words.is_empty() => Some(words),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_prompt_and_the_help_name_every_channel_key() -> TestResult {
+    let (prompt, help) = (prompt_words()?, help_words());
+    for key in ChannelKey::ALL {
+        let key = key.as_str();
+        assert!(
+            prompt.iter().any(|word| word == key),
+            "the prompt lacks {key}"
+        );
+        assert!(help.contains(&key), "the help lacks {key}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_help_explains_the_operations_of_the_prompt() -> TestResult {
+    let operations = [
+        "create",
+        "edit",
+        "bulk",
+        "copy",
+        "move",
+        "reorder",
+        "sort",
+        "delete",
+        "resolve",
+        "restore",
+        "groups",
+        "group",
+        "group-restore",
+        "rows",
+        "compare",
+        "import",
+        "correct",
+    ];
+    let undo = ["journals", "rollback", "restore-tune", "accept"];
+    let (app, _rx) = fixture()?;
+    let (prompt, help) = (prompt_words()?, help_words());
+    for operation in operations.into_iter().chain(undo) {
+        assert!(
+            prompt.iter().any(|word| word == operation),
+            "the prompt lacks {operation}"
+        );
+        let example = help
+            .iter()
+            .find(|words| words.split(' ').next() == Some(operation))
+            .ok_or_else(|| format!("the help lacks {operation}"))?;
+        // The others read the journals of the user.
+        if operations.contains(&operation)
+            && let Err(error) = preview(&app, Prompt::Channels, example)
+        {
+            let error = error.to_string();
+            assert!(!error.contains("no operation"), "{example}: {error}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refused_word_says_on_screen_what_is_accepted() -> TestResult {
+    let (mut app, _rx) = fixture()?;
+    type_line(&mut app, ":create 42 hz=145240000 band=2m");
+    let output = screen(&app)?;
+    assert!(
+        output.contains(r#"band does not accept "2m" (use vhf, 220, uhf or 50)"#),
+        "{output}"
+    );
+    Ok(())
 }

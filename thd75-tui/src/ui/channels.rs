@@ -1,15 +1,20 @@
+//! The page with the channels in the memory.
+
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
+use kenwood_thd75::memory::backup::ChannelOrder;
 use kenwood_thd75::memory::{ChannelEntry, MemoryError};
-use kenwood_thd75::types::{ChannelTransmitValue, CrossToneType, ShiftDirection, ToneMode};
+use kenwood_thd75::types::{
+    ChannelTransmitValue, CrossToneType, ShiftDirection, StoredChannel, ToneMode,
+};
 
 use crate::app::{App, InputMode, Pane};
 
-/// Decode and order each snapshot once for both panes.
+/// Draw the list and the selected channel.
 pub(crate) fn render(app: &App, frame: &mut Frame<'_>, list_area: Rect, detail_area: Rect) {
     let matches = app.matching_channels();
     let used = matches.as_deref();
@@ -42,10 +47,13 @@ fn render_list(
         } else {
             format!(" • {}", app.search_filter)
         };
-        format!(
-            " Channels • {:?}{duplicates}{filter} ",
-            app.channel_query.order
-        )
+        let order = match app.channel_query.order {
+            ChannelOrder::Number => "number",
+            ChannelOrder::Frequency => "frequency",
+            ChannelOrder::Name => "name",
+            ChannelOrder::Group => "group",
+        };
+        format!(" Channels by {order}{duplicates}{filter} ")
     };
 
     let block = Block::default()
@@ -57,13 +65,13 @@ fn render_list(
         let used = match matches {
             Ok(used) => used,
             Err(error) => {
-                let message = format!(" Channel data error:\n {error}");
+                let message = format!(" The channels cannot be read:\n {error}");
                 frame.render_widget(Paragraph::new(message).block(block), area);
                 return;
             }
         };
         if used.is_empty() {
-            frame.render_widget(Paragraph::new(" No matching channels").block(block), area);
+            frame.render_widget(Paragraph::new(" No such channels").block(block), area);
             return;
         }
         let items = used.iter().map(|entry| {
@@ -71,7 +79,10 @@ fn render_list(
             let name = entry.name().to_string();
             let freq = entry.programmed().map_or_else(
                 || "empty".to_owned(),
-                |channel| format!("{:.6} {}", channel.receive_frequency.as_mhz(), channel.mode),
+                |channel| {
+                    let frequency = channel.receive_frequency.to_string();
+                    format!("{frequency:<13} {}", channel.mode)
+                },
             );
             ListItem::new(Line::from(vec![
                 Span::styled(format!("{i:03}  "), Style::default().fg(Color::DarkGray)),
@@ -97,17 +108,29 @@ fn render_list(
 
         frame.render_stateful_widget(list, area, &mut list_state);
     } else {
-        let msg = " No MCP data loaded.\n Press [m] then [r] to read from radio.";
+        let msg = " Read the memory first: m, then r.";
         frame.render_widget(Paragraph::new(msg).block(block), area);
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Channel detail view renders every MCP channel field (frequency, offset, \
-              shift, tone, CTCSS, DCS, etc.) inline as Ratatui spans. Splitting per-field \
-              helpers would obscure the channel memory layout that this view visualizes."
-)]
+/// The active signaling with the tones and codes that it uses. Cross tone names
+/// what is sent before what opens the squelch.
+fn signaling(channel: &StoredChannel) -> String {
+    let (tone, ctcss, dcs) = (channel.tone_code, channel.ctcss_code, channel.dcs_code);
+    match channel.tone_mode {
+        ToneMode::Off => "None".to_owned(),
+        ToneMode::Tone => format!("Tone {tone}"),
+        ToneMode::Ctcss => format!("CTCSS {ctcss}"),
+        ToneMode::Dcs => format!("DCS {dcs}"),
+        ToneMode::CrossTone => match channel.cross_tone.tone_type() {
+            CrossToneType::DcsOff => format!("Cross D/O {dcs}"),
+            CrossToneType::ToneDcs => format!("Cross T/D {tone} / {dcs}"),
+            CrossToneType::DcsCtcss => format!("Cross D/C {dcs} / {ctcss}"),
+            CrossToneType::ToneCtcss => format!("Cross T/C {tone} / {ctcss}"),
+        },
+    }
+}
+
 fn render_detail(app: &App, frame: &mut Frame<'_>, area: Rect, selected: Option<&ChannelEntry>) {
     let block = Block::default()
         .title(" Detail ")
@@ -119,42 +142,18 @@ fn render_detail(app: &App, frame: &mut Frame<'_>, area: Rect, selected: Option<
             if let Some(entry) = selected {
                 let ch_num = entry.number();
                 let Some(channel) = entry.programmed() else {
-                    frame.render_widget(Paragraph::new(" Empty channel slot").block(block), area);
+                    frame.render_widget(Paragraph::new(" Empty channel").block(block), area);
                     return;
                 };
 
-                // Tone/squelch summary string
-                let tone_info = match channel.tone_mode {
-                    ToneMode::Off => "None".to_string(),
-                    ToneMode::Tone => format!("CTCSS TX {}", channel.tone_code.as_raw()),
-                    ToneMode::Ctcss => {
-                        format!(
-                            "CTCSS {}/{}",
-                            channel.tone_code.as_raw(),
-                            channel.ctcss_code.as_raw()
-                        )
-                    }
-                    ToneMode::Dcs => format!("DCS {:03}", channel.dcs_code.code_value()),
-                    ToneMode::CrossTone => {
-                        let cross = match channel.cross_tone.tone_type() {
-                            CrossToneType::DcsOff => "D/O",
-                            CrossToneType::ToneDcs => "T/D",
-                            CrossToneType::DcsCtcss => "D/C",
-                            CrossToneType::ToneCtcss => "T/C",
-                        };
-                        format!("Cross {cross}")
-                    }
-                };
-
-                // Duplex direction string
                 let duplex_info = match channel.transmit_value() {
                     ChannelTransmitValue::SplitTransmitFrequency(frequency) => {
-                        format!("Split TX {:.6} MHz", frequency.as_mhz())
+                        format!("Split TX {frequency}")
                     }
                     ChannelTransmitValue::RepeaterOffset(offset) => match channel.shift {
                         ShiftDirection::Simplex => "Simplex".to_string(),
-                        ShiftDirection::Plus => format!("+{:.3} MHz", offset.as_mhz()),
-                        ShiftDirection::Minus => format!("-{:.3} MHz", offset.as_mhz()),
+                        ShiftDirection::Plus => format!("+{offset}"),
+                        ShiftDirection::Minus => format!("-{offset}"),
                         ShiftDirection::Minus7Point6MHz => "-7.600 MHz".to_string(),
                     },
                 };
@@ -182,7 +181,7 @@ fn render_detail(app: &App, frame: &mut Frame<'_>, area: Rect, selected: Option<
                     Line::from(vec![
                         Span::styled("  RX:      ", Style::default().fg(Color::DarkGray)),
                         Span::styled(
-                            format!("{:.6} MHz", channel.receive_frequency.as_mhz()),
+                            channel.receive_frequency.to_string(),
                             Style::default().fg(Color::Green),
                         ),
                     ]),
@@ -199,7 +198,7 @@ fn render_detail(app: &App, frame: &mut Frame<'_>, area: Rect, selected: Option<
                     ]),
                     Line::from(vec![
                         Span::styled("  Tone:    ", Style::default().fg(Color::DarkGray)),
-                        Span::styled(tone_info, Style::default().fg(Color::White)),
+                        Span::styled(signaling(channel), Style::default().fg(Color::White)),
                     ]),
                 ];
 
@@ -209,7 +208,7 @@ fn render_detail(app: &App, frame: &mut Frame<'_>, area: Rect, selected: Option<
                 } else {
                     lines.push(Line::from(vec![Span::styled(
                         format!(
-                            "  [Enter] Tune {}  [e] Edit  [:] Bulk",
+                            "  [Enter] Tune {}  [e] Edit  [:] More",
                             if app.target_band == kenwood_thd75::types::Band::B {
                                 "B"
                             } else {
@@ -222,10 +221,44 @@ fn render_detail(app: &App, frame: &mut Frame<'_>, area: Rect, selected: Option<
                 frame.render_widget(Paragraph::new(lines).block(block), area);
                 return;
             }
-            frame.render_widget(Paragraph::new("  No channel selected").block(block), area);
+            frame.render_widget(Paragraph::new(" No channel selected").block(block), area);
         }
         None => {
             frame.render_widget(Paragraph::new("").block(block), area);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kenwood_thd75::types::{CtcssCode, ToneCode};
+
+    use super::*;
+
+    #[test]
+    fn signaling_shows_the_tones_and_codes_in_use() -> Result<(), Box<dyn std::error::Error>> {
+        let mut channel = StoredChannel::from_bytes(&[0; StoredChannel::BYTE_SIZE])?;
+        channel.tone_code = ToneCode::TONE_1750HZ;
+        channel.ctcss_code = CtcssCode::TONE_100HZ;
+        for (mode, text) in [
+            (ToneMode::Off, "None"),
+            (ToneMode::Tone, "Tone 1750 Hz"),
+            (ToneMode::Ctcss, "CTCSS 100.0 Hz"),
+            (ToneMode::Dcs, "DCS D023"),
+        ] {
+            channel.tone_mode = mode;
+            assert_eq!(signaling(&channel), text, "{mode}");
+        }
+        channel.tone_mode = ToneMode::CrossTone;
+        for (cross, text) in [
+            (CrossToneType::DcsOff, "Cross D/O D023"),
+            (CrossToneType::ToneDcs, "Cross T/D 1750 Hz / D023"),
+            (CrossToneType::DcsCtcss, "Cross D/C D023 / 100.0 Hz"),
+            (CrossToneType::ToneCtcss, "Cross T/C 1750 Hz / 100.0 Hz"),
+        ] {
+            channel.cross_tone = cross.into();
+            assert_eq!(signaling(&channel), text, "{cross:?}");
+        }
+        Ok(())
     }
 }

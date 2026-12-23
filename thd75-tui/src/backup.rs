@@ -1,33 +1,22 @@
-//! Read-only, bounded MCP and SD card inputs and a snapshot comparison.
+//! Comparison of a backup with the memory of the radio.
 
-use std::io::{self, Read as _};
-use std::path::Path;
-
+use kenwood_schema::DecodedFieldValue;
 use kenwood_thd75::MemoryImage;
-use kenwood_thd75::memory::ChannelEntry;
-use kenwood_thd75::protocol::programming::TOTAL_SIZE;
-use kenwood_thd75::sdcard::config::HEADER_SIZE;
+use kenwood_thd75::memory::backup::MenuChange;
+use kenwood_thd75::memory::{ChannelEntry, MenuField};
 
-/// Read one image plus a growth-detection byte. A file named `.d75` must
-/// have a complete SD header even when truncation leaves exactly one MCP image.
-pub(crate) fn load(path: &Path) -> io::Result<MemoryImage> {
-    let mut bytes = Vec::new();
-    let limit = u64::try_from(HEADER_SIZE + TOTAL_SIZE + 1).map_err(io::Error::other)?;
-    let _size = std::fs::File::open(path)?
-        .take(limit)
-        .read_to_end(&mut bytes)?;
-    MemoryImage::from_backup_bytes(path, bytes).map_err(io::Error::other)
-}
-
-/// Rows are regenerated only when the confirmed snapshot changes.
+/// The differences between the memory and a backup.
 #[derive(Debug)]
 pub(crate) struct Comparison {
     backup: MemoryImage,
+    /// One line for each difference: the memory, then the backup.
     pub(crate) rows: Vec<String>,
+    /// The first line on the screen.
     pub(crate) selected: usize,
 }
 
 impl Comparison {
+    /// Compare `backup` with the memory, if there is a copy of it.
     pub(crate) fn new(backup: MemoryImage, current: Option<&MemoryImage>) -> Self {
         let mut comparison = Self {
             backup,
@@ -38,12 +27,14 @@ impl Comparison {
         comparison
     }
 
-    /// A decoding failure stays visible alongside successfully compared sections.
+    /// Compare again, after the copy of the memory has changed. If channels,
+    /// groups or settings cannot be compared, a line says so.
     pub(crate) fn refresh(&mut self, current: Option<&MemoryImage>) {
         self.rows.clear();
         self.selected = 0;
         let Some(current) = current else {
-            self.rows.push("Read memory to compare the snapshot".into());
+            self.rows
+                .push("Read the memory to compare it: press r.".into());
             return;
         };
         match current.channel_changes(&self.backup) {
@@ -52,12 +43,14 @@ impl Comparison {
                 let after = channel_label(change.after());
                 let number = change.before().number();
                 if before == after {
-                    format!("Ch {number}  {before} (other fields changed)")
+                    format!("Ch {number}  {before} (other settings differ)")
                 } else {
                     format!("Ch {number}  {before} → {after}")
                 }
             })),
-            Err(error) => self.rows.push(format!("Channels unavailable: {error}")),
+            Err(error) => self
+                .rows
+                .push(format!("The channels cannot be compared: {error}")),
         }
         match current.group_name_changes(&self.backup) {
             Ok(changes) => self.rows.extend(changes.iter().map(|change| {
@@ -68,27 +61,52 @@ impl Comparison {
                     change.after.as_str()
                 )
             })),
-            Err(error) => self.rows.push(format!("Groups unavailable: {error}")),
+            Err(error) => self
+                .rows
+                .push(format!("The groups cannot be compared: {error}")),
         }
         match current.menu_changes(&self.backup) {
-            Ok(changes) => self.rows.extend(changes.iter().map(|change| {
-                let field = change.field().descriptor;
-                if field.codec.encoded_len() > 8 {
-                    format!("{} changed", field.name)
-                } else {
-                    format!(
-                        "{}  {:?} → {:?}",
-                        field.name,
-                        change.before(),
-                        change.after()
-                    )
-                }
-            })),
-            Err(error) => self.rows.push(format!("Menu unavailable: {error}")),
+            Ok(changes) => self.rows.extend(changes.iter().map(menu_change)),
+            Err(error) => self
+                .rows
+                .push(format!("The settings cannot be compared: {error}")),
         }
         if self.rows.is_empty() {
-            self.rows.push("No channel, group or menu changes".into());
+            self.rows
+                .push("Channels, groups and settings are the same.".into());
         }
+    }
+}
+
+/// A setting with its value in the memory and in the backup.
+fn menu_change(change: &MenuChange) -> String {
+    let field = change.field();
+    let name = field.descriptor.name;
+    match (change.before(), change.after()) {
+        (DecodedFieldValue::Bytes(before), DecodedFieldValue::Bytes(after)) => {
+            let count = before.iter().zip(after).filter(|(a, b)| a != b).count();
+            format!("{name}  {count} of {} bytes differ", before.len())
+        }
+        (before, after) => format!(
+            "{name}  {} → {}",
+            setting_value(field, before),
+            setting_value(field, after)
+        ),
+    }
+}
+
+/// A value with its name in the menu, if it has one.
+fn setting_value(field: &MenuField, value: &DecodedFieldValue) -> String {
+    match value {
+        DecodedFieldValue::Bool(true) => "on".to_owned(),
+        DecodedFieldValue::Bool(false) => "off".to_owned(),
+        DecodedFieldValue::Text(text) => format!("{text:?}"),
+        DecodedFieldValue::Signed(number) => number.to_string(),
+        DecodedFieldValue::Unsigned(number) => field
+            .option(*number)
+            .and_then(|option| option.label)
+            .map_or_else(|| number.to_string(), |label| format!("{label} ({number})")),
+        DecodedFieldValue::Bytes(bytes) => format!("{} bytes", bytes.len()),
     }
 }
 
@@ -97,9 +115,9 @@ fn channel_label(entry: &ChannelEntry) -> String {
         || "empty".to_owned(),
         |record| {
             format!(
-                "{} {:.6} {}",
+                "{} {} {}",
                 entry.name(),
-                record.receive_frequency.as_mhz(),
+                record.receive_frequency,
                 record.mode
             )
         },

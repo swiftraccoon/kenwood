@@ -1,141 +1,182 @@
+//! The help page, over the whole screen.
+
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
-pub(crate) fn render(frame: &mut Frame<'_>, offline: bool) {
-    let area = centered_rect(80, 80, frame.area());
+use crate::help_text::{HelpLine, KEY_COLUMN, lines};
 
-    // Clear the area behind the popup
-    frame.render_widget(Clear, area);
+/// Draw the help from line `offset` on.
+pub(super) fn render(frame: &mut Frame<'_>, offline: bool, offset: usize) {
+    let area = frame.area();
+    let help = lines(offline);
+    let title = format!(" Help   {} / {} ", offset + 1, help.len());
+    let visible = help
+        .iter()
+        .skip(offset)
+        .take(usize::from(area.height))
+        .map(line)
+        .collect();
+    super::review::panel(
+        frame,
+        area,
+        &title,
+        " j/k PgDn/PgUp scroll   ? or Esc close ",
+        visible,
+    );
+}
 
-    let block = Block::default()
-        .title(" Keybindings ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan));
+fn line(line: &HelpLine) -> Line<'static> {
+    match line {
+        HelpLine::Section(name) => Line::styled(
+            format!(" {name}"),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        HelpLine::Keys(words, text) => Line::from(vec![
+            Span::styled(
+                format!(" {words:<KEY_COLUMN$} "),
+                Style::default().fg(Color::Yellow),
+            ),
+            Span::raw(text.clone()),
+        ]),
+        HelpLine::Text(text) => Line::raw(format!(" {text}")),
+        HelpLine::Blank => Line::default(),
+    }
+}
 
-    if offline {
-        let lines = vec![
-            header("Read-only snapshot"),
-            binding("c / S / m", "Channels / settings / comparison"),
-            binding("j / k", "Next / previous row"),
-            binding("g / G", "First / last channel"),
-            binding("/", "Find name, number, MHz or mode"),
-            binding("Enter / Esc", "Keep / clear search"),
-            binding("o", "Order by number, MHz, name or group"),
-            binding("x", "Toggle repeated frequency/mode pairs"),
-            binding("?", "Close help"),
-            binding("q / Ctrl-C", "Quit"),
-        ];
-        frame.render_widget(Paragraph::new(lines).block(block), area);
-        return;
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Cell;
+
+    use kenwood_thd75::MemoryImage;
+    use kenwood_thd75::protocol::programming::TOTAL_SIZE;
+
+    use crate::app::{App, Message};
+    use crate::help_text::{self, HelpLine, lines};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const COLUMNS: u16 = 80;
+
+    fn press(app: &mut App, keys: &str) {
+        for key in keys.chars() {
+            let key = KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE);
+            let _redraw = app.update(Message::Key(key));
+        }
     }
 
-    let lines = vec![
-        header("Navigation"),
-        binding("h", "Live dashboard"),
-        binding("Tab / Shift-Tab", "Cycle pane focus"),
-        binding("1-4", "Jump to pane (BandA/B/Main/Detail)"),
-        binding("c/s/S/a/d/g/m/F", "Switch view"),
-        Line::from(""),
-        header("Channel List"),
-        binding("j/k", "Navigate"),
-        binding("g / G", "First / last"),
-        binding("Enter", "Tune target band"),
-        binding("e / :", "Edit selection / channel operations and recovery"),
-        binding("/", "Find name, number, MHz or mode"),
-        binding("o / x", "Cycle order / duplicate pairs"),
-        binding("Esc", "Clear filter"),
-        Line::from(""),
-        header("Band Pane"),
-        binding("f / R", "Enter MHz / restore direct tune"),
-        binding("k/j", "Step freq up/down"),
-        binding("p", "Cycle power (H/M/L/EL)"),
-        binding("t", "Toggle attenuator"),
-        binding("[ / ]", "Squelch down/up"),
-        Line::from(""),
-        header("Settings"),
-        binding("Enter", "Toggle setting"),
-        binding("+ / -", "Adjust value"),
-        Line::from(""),
-        header("APRS"),
-        binding("a", "Toggle APRS with automatic replies off"),
-        binding("z", "Map and history from APRS or GPS"),
-        binding("j/k", "Navigate station list"),
-        binding("M", "Compose message to station"),
-        binding("b", "Review one public RF position report"),
-        Line::from(""),
-        header("GPS"),
-        binding("g", "Toggle GPS on/off (on GPS panel)"),
-        binding("p", "Toggle PC output (on GPS panel)"),
-        Line::from(""),
-        header("D-STAR"),
-        binding("d", "Show Terminal modem check instructions"),
-        binding("C", "Set CQ (URCALL = CQCQCQ)"),
-        binding("u", "Set URCALL (prompt)"),
-        binding("r", "Prepare reflector link (prompt)"),
-        binding("U", "Prepare reflector unlink"),
-        Line::from(""),
-        header("FM Radio"),
-        binding("F", "Switch to FM Radio panel"),
-        binding("f", "Show FM control availability"),
-        Line::from(""),
-        header("MCP"),
-        binding("j/k", "Browse --compare differences"),
-        binding("r", "Read memory from radio"),
-        binding("S", "Edit settings with live page comparison"),
-        Line::from(""),
-        header("Global"),
-        binding("?", "This help"),
-        binding("q / Ctrl-C", "Quit"),
-    ];
+    /// The rows of a small terminal.
+    fn screen(app: &App) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let mut terminal = Terminal::new(TestBackend::new(COLUMNS, 24))?;
+        let _frame = terminal.draw(|frame| crate::ui::render(app, frame))?;
+        let cells = terminal.backend().buffer().content();
+        Ok(cells
+            .chunks(usize::from(COLUMNS))
+            .map(|row| row.iter().map(Cell::symbol).collect())
+            .collect())
+    }
 
-    frame.render_widget(Paragraph::new(lines).block(block), area);
-}
+    #[test]
+    fn every_line_fits_between_the_borders() {
+        for offline in [false, true] {
+            for line in lines(offline) {
+                assert!(
+                    super::line(&line).width() + 2 <= usize::from(COLUMNS),
+                    "{line:?} is too long"
+                );
+            }
+        }
+    }
 
-fn header(text: &str) -> Line<'static> {
-    Line::from(Span::styled(
-        format!("  {text}"),
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    ))
-}
+    #[test]
+    fn it_opens_at_what_is_on_the_screen() -> TestResult {
+        for (keys, section) in [
+            ("", "Everywhere"),
+            ("F", "Everywhere"),
+            ("c2", help_text::BANDS),
+            ("c", help_text::CHANNELS),
+            ("s", help_text::SETTINGS),
+            ("S", help_text::SETTINGS),
+            ("a", help_text::APRS),
+            ("az", help_text::MAP),
+            ("d", help_text::DSTAR),
+            ("g", help_text::GPS),
+            ("m", help_text::MEMORY),
+        ] {
+            let mut app = App::with_cache_path("script".into(), None);
+            press(&mut app, keys);
+            press(&mut app, "?");
+            let rows = screen(&app)?;
+            let first = rows.get(1).ok_or("no first line")?;
+            assert_eq!(
+                first.trim_matches(['│', ' ']),
+                section,
+                "the help of {keys:?} begins elsewhere"
+            );
+        }
+        Ok(())
+    }
 
-fn binding(key: &str, desc: &str) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(format!("    {key:<20}"), Style::default().fg(Color::Yellow)),
-        Span::styled(desc.to_string(), Style::default().fg(Color::White)),
-    ])
-}
+    #[test]
+    fn its_end_can_be_reached_and_q_closes_only_the_help() -> TestResult {
+        let mut app = App::with_cache_path("script".into(), None);
+        press(&mut app, "?");
+        let end = KeyEvent::new(KeyCode::End, KeyModifiers::NONE);
+        let _redraw = app.update(Message::Key(end));
+        let rows = screen(&app)?;
+        let Some(HelpLine::Text(last)) = lines(false).pop() else {
+            return Err("the help ends without a text".into());
+        };
+        assert!(
+            rows.iter().any(|row| row.contains(&last)),
+            "{last:?} is not on the screen: {rows:#?}"
+        );
+        press(&mut app, "q");
+        assert_eq!(app.help, None, "the help is still open");
+        assert!(!app.should_quit, "q ended the program");
+        Ok(())
+    }
 
-fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let vertical = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(area);
-    // `Layout::split` returns exactly one `Rect` per constraint, so
-    // both destructures always match; the fallbacks only guard the
-    // impossible shape.
-    let [_, middle, _] = *vertical else {
-        return area;
-    };
+    #[test]
+    fn each_key_under_pages_opens_another_page() {
+        let mut pages = Vec::new();
+        let help = lines(false);
+        let keys = help
+            .iter()
+            .skip_while(|line| **line != HelpLine::Section("Pages"))
+            .skip(1)
+            .take_while(|line| !matches!(line, HelpLine::Section(_)));
+        for line in keys {
+            if let HelpLine::Keys(key, _) = line
+                && !key.is_empty()
+            {
+                let mut app = App::with_cache_path("script".into(), None);
+                press(&mut app, key);
+                assert!(!pages.contains(&app.main_view), "{key} opens no new page");
+                pages.push(app.main_view);
+            }
+        }
+        assert_eq!(pages.len(), 9, "the help lacks a page: {pages:?}");
+    }
 
-    let horizontal = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(middle);
-    let [_, centered, _] = *horizontal else {
-        return area;
-    };
-    centered
+    #[test]
+    fn the_keys_of_the_help_without_a_radio_need_none() -> TestResult {
+        let image = MemoryImage::from_raw(vec![0; TOTAL_SIZE])?;
+        for line in lines(true) {
+            let HelpLine::Keys(keys, _) = line else {
+                continue;
+            };
+            for key in keys.split(' ').filter(|key| key.len() == 1) {
+                let mut app = App::offline("backup.bin".as_ref(), image.clone());
+                press(&mut app, key);
+                assert_eq!(app.status_message, None, "{key} is refused");
+            }
+        }
+        Ok(())
+    }
 }

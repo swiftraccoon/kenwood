@@ -1,3 +1,5 @@
+//! The last two lines: messages, keys and the numbers of the connection.
+
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -22,7 +24,6 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, area: Rect) {
     }
     let mut spans: Vec<Span<'_>> = Vec::new();
 
-    // Connection
     if app.connected {
         spans.push(Span::styled(
             format!(" {} ", app.port_path),
@@ -35,7 +36,6 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, area: Rect) {
         ));
     }
 
-    // Firmware
     if let Some(version) = &app.state.firmware_version {
         spans.push(Span::styled(
             format!("FW:{version} "),
@@ -43,7 +43,6 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, area: Rect) {
         ));
     }
 
-    // Live toggles as compact indicators
     let s = &app.state;
     let mut flags = vec![
         observed_label("BAT", s.battery_level),
@@ -66,7 +65,6 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, area: Rect) {
         Style::default().fg(Color::DarkGray),
     ));
 
-    // Target band indicator
     let band_label = if app.target_band == kenwood_thd75::types::Band::B {
         "B"
     } else {
@@ -77,7 +75,6 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, area: Rect) {
         Style::default().fg(Color::Cyan),
     ));
 
-    // Status message
     if let Some(ref msg) = app.status_message {
         spans.push(Span::styled(
             format!("{msg} "),
@@ -85,7 +82,6 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, area: Rect) {
         ));
     }
 
-    // Help hint
     spans.push(Span::styled(
         "[h]Home [?]Help ",
         Style::default().fg(Color::DarkGray),
@@ -98,6 +94,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame<'_>, area: Rect) {
     );
 }
 
+/// The two lines on the dashboard.
 fn home_controls(app: &App, frame: &mut Frame<'_>, area: Rect) {
     let status = app.status_message.as_deref().map_or_else(
         || Line::from(" [1] Band A  [2] Band B  [Tab] Change focus"),
@@ -110,6 +107,8 @@ fn home_controls(app: &App, frame: &mut Frame<'_>, area: Rect) {
     frame.render_widget(Paragraph::new(vec![status, controls]), area);
 }
 
+/// How many commands were sent, failed and how long they took. The help
+/// explains the words.
 pub(super) fn health_text(metrics: Option<kenwood_thd75::LinkHealth>, separator: &str) -> String {
     metrics.map_or_else(
         || " CAT health unavailable".to_owned(),
