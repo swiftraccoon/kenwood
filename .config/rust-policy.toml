@@ -105,6 +105,10 @@ name = "pulsar"
 path = "pulsar"
 
 [[packages]]
+name = "recorder-core"
+path = "recorder-core"
+
+[[packages]]
 name = "sextant"
 path = "sextant"
 

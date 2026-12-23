@@ -1,0 +1,25 @@
+[package]
+name = "recorder-core"
+version = "0.1.0"
+authors = ["swiftraccoon"]
+categories = ["multimedia::audio"]
+edition = "2024"
+keywords = ["ham-radio", "recorder", "ambe", "archive"]
+license = "GPL-2.0-or-later"
+publish = false
+repository = "https://github.com/swiftraccoon/kenwood"
+rust-version = "1.99"
+description = "Recording files, archive header and reconnect delays of the pulsar and stargazer recorders"
+
+[dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+durable-file = { path = "../durable-file" }
+serde = "1.0.229"
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

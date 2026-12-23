@@ -26,6 +26,7 @@ members = [
     "dmr-rewind",
     "dmr-rewind-core",
     "pulsar",
+    "recorder-core",
     "sextant",
     "stargazer",
     "lodestar-core",
