@@ -1,83 +1,85 @@
-//! Requests between an [`super::AsyncModem`]
-//! handle and the spawned [`super::ModemLoop`] task.
+//! What the handle asks the modem task to do.
 
 use mmdvm_core::{MmdvmFrame, ModemMode};
+#[cfg(feature = "dstar")]
+use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 use crate::error::ShellError;
 
 use super::DstarConfiguration;
 
-/// Commands the consumer sends to the modem loop via
-/// [`super::AsyncModem`].
+/// Where the modem task answers a request.
+pub(crate) type Reply = oneshot::Sender<Result<(), ShellError>>;
+
+/// What an [`AsyncModem`](super::AsyncModem) asks its modem task to do.
 #[derive(Debug)]
 pub(crate) enum Request {
-    /// Configure D-STAR after confirming the selected protocol version.
+    /// Write a configuration as soon as the version of the modem fits.
     ConfigureDstar {
-        /// Validated version-specific configuration.
+        /// The configuration.
         configuration: DstarConfiguration,
-        /// Total submission, version, and ACK deadline.
+        /// The task writes nothing after it.
         deadline: tokio::time::Instant,
-        /// Resolves with the configuration ACK, NAK, or pre-write rejection.
-        reply: oneshot::Sender<Result<(), ShellError>>,
+        /// Gets the answer of the modem, or why nothing was written.
+        reply: Reply,
     },
-    /// Send a `GetVersion` request.
+    /// Ask for the version.
     GetVersion {
-        /// Reply channel: `Ok(())` once the request is framed and
-        /// written to the transport.
-        reply: oneshot::Sender<Result<(), ShellError>>,
+        /// Gets `Ok` when the question is written.
+        reply: Reply,
     },
-    /// Send a `GetStatus` request.
+    /// Ask for the status.
     GetStatus {
-        /// Reply channel: `Ok(())` once the request is framed and
-        /// written to the transport.
-        reply: oneshot::Sender<Result<(), ShellError>>,
+        /// Gets `Ok` when the question is written.
+        reply: Reply,
     },
-    /// Send a `SetMode` command.
+    /// Switch to another mode.
     SetMode {
-        /// Target mode.
+        /// The mode.
         mode: ModemMode,
-        /// Absolute deadline, including channel backpressure.
+        /// The task writes nothing after it.
         deadline: tokio::time::Instant,
-        /// Reply channel, resolved with the modem's ACK/NAK for the
-        /// mode change, not merely with the write result.
-        reply: oneshot::Sender<Result<(), ShellError>>,
+        /// Gets the answer of the modem, or why nothing was written.
+        reply: Reply,
     },
-    /// Enqueue a D-STAR header (41 bytes) in the loop's TX queue.
-    ///
-    /// Actual wire transmission is gated on the modem reporting
-    /// strictly more than 4 free D-STAR FIFO slots, matching
-    /// `MMDVMHost/Modem.cpp:1053`.
+    /// Queue a D-STAR header.
     SendDStarHeader {
-        /// The 41 header bytes.
+        /// The header with its checksum.
         bytes: [u8; 41],
-        /// Reply channel: `Ok(())` once the frame has been queued.
-        reply: oneshot::Sender<Result<(), ShellError>>,
+        /// Gets `Ok` when the frame is queued.
+        reply: Reply,
     },
-    /// Enqueue a D-STAR voice data frame (12 bytes).
+    /// Queue a D-STAR voice frame.
     SendDStarData {
-        /// 9 AMBE + 3 slow-data bytes.
+        /// 9 bytes of AMBE and 3 bytes of slow data.
         bytes: [u8; 12],
-        /// Reply channel.
-        reply: oneshot::Sender<Result<(), ShellError>>,
+        /// Gets `Ok` when the frame is queued.
+        reply: Reply,
     },
-    /// Enqueue a D-STAR end-of-transmission marker.
+    /// Queue the end of a D-STAR transmission.
     SendDStarEot {
-        /// Reply channel.
-        reply: oneshot::Sender<Result<(), ShellError>>,
+        /// Gets `Ok` when the frame is queued.
+        reply: Reply,
     },
-    /// Send a raw frame: the escape hatch for modes without a typed
-    /// command.
+    /// Send an echo, unless the radio transmits.
+    #[cfg(feature = "dstar")]
+    PlayEcho {
+        /// The header with its checksum.
+        header: [u8; 41],
+        /// Its voice. The echo ends when the task finds none.
+        voice: mpsc::Receiver<[u8; 12]>,
+    },
+    /// Write a frame that does not go through the queue.
     SendRaw {
-        /// A frame whose payload length has already been validated.
+        /// The frame.
         frame: MmdvmFrame,
-        /// Reply channel.
-        reply: oneshot::Sender<Result<(), ShellError>>,
+        /// Gets `Ok` when the frame is written.
+        reply: Reply,
     },
-    /// Trigger graceful shutdown of the loop.
+    /// Cut an echo short, send the queued frames and end the task.
     Shutdown {
-        /// Reply channel, fired when the loop acknowledges the
-        /// shutdown request.
+        /// Gets an answer when the task has read the request.
         reply: oneshot::Sender<()>,
     },
 }

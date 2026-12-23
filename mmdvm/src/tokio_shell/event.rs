@@ -1,110 +1,91 @@
-//! Events emitted by the modem loop to consumers.
+//! What a modem task reports.
 
 use mmdvm_core::{Command, ModemStatus, NakReason, VersionResponse};
 
-/// Events emitted by the modem loop to the consumer via
-/// [`super::AsyncModem::next_event`].
-/// See the [runtime example](crate#drive-and-reclaim-a-modem).
+/// What [`AsyncModem::next_event`](super::AsyncModem::next_event) returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
-    /// A firmware version response to an initial or explicit query.
+    /// The modem reported its version.
     Version(VersionResponse),
-    /// A modem status update parsed using a confirmed supported version.
+    /// The modem reported its status.
     ///
-    /// Status received before the first valid version response is rejected as
-    /// [`Self::ProtocolViolation`] and cannot grant transmission capacity.
+    /// Before the first valid version, a status is a [`Self::ProtocolViolation`],
+    /// because its layout depends on the version.
     Status(ModemStatus),
-    /// Positive acknowledgement for a sent command.
+    /// The modem carried out a command.
     Ack {
-        /// The command byte the modem ACK'd.
+        /// The command.
         command: Command,
     },
-    /// Negative acknowledgement for a sent command.
+    /// The modem refused a command.
     Nak {
-        /// The command byte the modem rejected.
+        /// The command.
         command: Command,
-        /// The reason the modem gave.
+        /// The reason that the modem gives.
         reason: NakReason,
     },
-    /// D-STAR header received from the modem (41 bytes).
+    /// A D-STAR header was received.
     DstarHeaderRx {
-        /// The 41 raw header bytes.
+        /// The header with its checksum, which is not checked.
         bytes: [u8; 41],
     },
-    /// D-STAR voice data received from the radio (9 AMBE + 3 slow
-    /// data = 12 bytes).
+    /// A D-STAR voice frame was received, 20 ms of voice.
     DstarDataRx {
-        /// The 12 raw voice-frame bytes.
+        /// 9 bytes of AMBE and 3 bytes of slow data.
         bytes: [u8; 12],
     },
-    /// D-STAR signal lost from the radio side.
+    /// The D-STAR signal was lost during a transmission.
     DstarLost,
-    /// D-STAR end-of-transmission from the radio side.
+    /// The D-STAR transmission has ended.
     DstarEot,
-    /// Firmware debug response, including text and any binary integer suffix.
-    ///
-    /// `DEBUG1` through `DEBUG5` carry zero through four appended integers;
-    /// `DEBUG_DUMP` carries diagnostic bytes. The command and payload are
-    /// retained without imposing a severity level or lossy text conversion.
+    /// The modem sent a debug message.
     Debug {
-        /// The debug response identifier.
+        /// `DEBUG1` for a text, `DEBUG2` to `DEBUG5` for a text with one to four
+        /// numbers behind it, or `DEBUG_DUMP` for bytes.
         command: Command,
-        /// Complete payload, unchanged from the wire.
+        /// The message as it arrived.
         payload: Vec<u8>,
     },
-    /// Serial passthrough data from the modem.
+    /// Bytes from the serial port of the modem.
     SerialData(Vec<u8>),
-    /// Transparent data from the modem.
+    /// Transparent data.
     TransparentData(Vec<u8>),
-    /// The modem sent a mode without a typed event
-    /// (DMR/YSF/P25/NXDN/POCSAG/FM), but the raw frame was accepted
-    /// with the payload preserved verbatim.
+    /// Any other frame, for example one of DMR or FM.
     UnhandledResponse {
-        /// The command byte.
+        /// The command of the frame.
         command: Command,
-        /// The raw payload bytes.
+        /// The payload as it arrived.
         payload: Vec<u8>,
     },
-    /// The underlying stream returned EOF.
+    /// The other end closed the stream, and the task has ended.
     TransportClosed,
-    /// The modem loop hit a fatal error and is about to exit. After
-    /// the event channel drains, [`super::AsyncModem::next_event`]
-    /// returns `None`. Distinguishes "the link died" from a clean
-    /// close.
+    /// The stream failed. The task has ended, and the stream is lost.
     Fatal {
-        /// Human-readable description of the error that killed the
-        /// loop.
+        /// The text of the error.
         message: String,
     },
-    /// Queued TX frames were discarded when the loop exited.
+    /// The task has ended while frames were in its queue. They were not sent.
     ///
-    /// The count covers frames still queued. A frame already removed for a
-    /// failed write can have made partial progress and is reported by the
-    /// terminal error rather than included in this count.
+    /// This event comes before [`Self::Fatal`] or after [`Self::TransportClosed`].
+    /// A frame whose write failed is not counted; a part of it may have arrived.
     TxDropped {
-        /// Number of frames discarded.
+        /// The number of frames.
         frames: usize,
     },
-    /// The bounded event ring overwrote events before the consumer
-    /// could receive them.
+    /// More than 256 events were not read, and the oldest are lost.
     ///
-    /// This is an explicit stream discontinuity. The modem loop never
-    /// blocks event delivery because doing so could deadlock a caller
-    /// awaiting a command reply, but a slow consumer is told exactly
-    /// how many events it missed instead of observing a silent gap.
+    /// The next event is the oldest one that is left.
     EventsDropped {
-        /// Exact number of overwritten events.
+        /// The number of lost events.
         count: u64,
     },
-    /// The modem sent a frame that violates the protocol layout for
-    /// its command byte (wrong payload length or unparseable
-    /// response). The frame was dropped; counting these lets a
-    /// consumer detect a degrading link.
+    /// A frame does not fit its command, for example a header with 40 bytes. It was
+    /// dropped, and the task goes on.
     ProtocolViolation {
-        /// The command byte of the offending frame.
+        /// The command of the frame.
         command: Command,
-        /// What was wrong with it.
+        /// What is wrong.
         detail: String,
     },
 }

@@ -1,7 +1,5 @@
-//! In-memory loopback tests for the MMDVM async shell.
-//!
-//! Uses [`tokio::io::duplex`] as a fake transport and drives a minimal
-//! simulated modem on one end, real [`AsyncModem`] on the other.
+//! An [`AsyncModem`] at one end of an in-memory stream, and a test that plays
+//! the modem at the other.
 
 use std::time::Duration;
 
@@ -10,8 +8,7 @@ use mmdvm_core::{Command, MmdvmFrame, ModemMode, NakReason};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::time::timeout;
 
-// Acknowledge workspace dev-deps so `-D unused-crate-dependencies`
-// doesn't fire across each integration binary.
+use checked_newtype as _;
 #[cfg(feature = "dstar")]
 use dstar_gateway_core as _;
 use kenwood_transport as _;
@@ -20,14 +17,12 @@ use tracing as _;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// Build a 4096-byte duplex + split so "modem side" and "client side"
-/// can be driven independently.
+/// The two ends of a stream: for the program, and for the modem.
 fn duplex_pair() -> (DuplexStream, DuplexStream) {
     tokio::io::duplex(4096)
 }
 
-/// Drain frames from a stream until a predicate returns `Some(T)` or
-/// the timeout elapses.
+/// Read frames until `predicate` returns a value or the time is over.
 async fn collect_frames_until<F, T>(
     stream: &mut DuplexStream,
     mut pred: F,
@@ -56,7 +51,6 @@ where
             }
         }
 
-        // Try decoding as many frames as possible.
         loop {
             match MmdvmFrame::from_bytes(&buf) {
                 Ok(Some((frame, consumed))) => {
@@ -69,7 +63,7 @@ where
                 }
                 Ok(None) => break,
                 Err(_) => {
-                    // Bad frame: resync one byte.
+                    // No frame begins here.
                     if buf.is_empty() {
                         break;
                     }
@@ -80,7 +74,7 @@ where
     }
 }
 
-/// Shorthand: write one frame from the modem side.
+/// Write a frame as the modem.
 async fn modem_write(stream: &mut DuplexStream, frame: &MmdvmFrame) -> TestResult {
     let bytes = frame.to_bytes();
     stream.write_all(&bytes).await?;
@@ -93,9 +87,7 @@ async fn spawn_issues_initial_version_and_status_probes() -> TestResult {
     let (client_side, mut modem_side) = duplex_pair();
     let _modem = AsyncModem::spawn(client_side);
 
-    // Advance time so interval_at/interval clocks wake up; otherwise
-    // the paused clock means nothing elapses. The initial probes are
-    // emitted before any timer fires, but we still need to yield.
+    // Lets the task run.
     tokio::time::advance(Duration::from_millis(10)).await;
 
     let (frames, _) =
@@ -124,7 +116,6 @@ async fn status_poll_fires_every_250ms() -> TestResult {
     let (client_side, mut modem_side) = duplex_pair();
     let _modem = AsyncModem::spawn(client_side);
 
-    // Let the initial handshake drain first.
     tokio::time::advance(Duration::from_millis(5)).await;
     let (initial, _) =
         collect_frames_until(&mut modem_side, |_| None::<()>, Duration::from_millis(100))
@@ -135,10 +126,6 @@ async fn status_poll_fires_every_250ms() -> TestResult {
         .filter(|f| f.command() == Command::GET_STATUS)
         .count();
 
-    // Advance in 250 ms slices and drain each time so the duplex
-    // channel doesn't back up. Under paused time, tokio fires all
-    // eligible timers during `advance`, but the channel write must
-    // make progress between advances.
     let mut periodic_status = 0usize;
     for _ in 0..6 {
         tokio::time::advance(Duration::from_millis(260)).await;
@@ -164,7 +151,7 @@ async fn send_dstar_header_writes_after_space_reported() -> TestResult {
     let (client_side, mut modem_side) = duplex_pair();
     let mut modem = AsyncModem::spawn(client_side);
 
-    // Drain the initial GetVersion + GetStatus.
+    // The first questions, for the version and the status.
     tokio::time::advance(Duration::from_millis(5)).await;
     let (initial, _) = collect_frames_until(
         &mut modem_side,
@@ -184,13 +171,9 @@ async fn send_dstar_header_writes_after_space_reported() -> TestResult {
         "expected GetVersion"
     );
 
-    // Enqueue a header BEFORE sending any status reply: the loop has
-    // no space info yet (dstar_space = 0), so the header must sit in
-    // the queue.
+    // Without a status there is no space, so the header waits.
     modem.send_dstar_header([0u8; 41]).await?;
 
-    // Advance playout tick a few times; the loop should NOT write the
-    // header yet because space is 0.
     for _ in 0..5 {
         tokio::time::advance(Duration::from_millis(11)).await;
     }
@@ -214,9 +197,7 @@ async fn send_dstar_header_writes_after_space_reported() -> TestResult {
     )
     .await?;
 
-    // Now simulate the modem reporting dstar_space=10 (v2 layout).
-    //  mode=Dstar(1), state=0, reserved=0, dstar=10, dmr1=0, dmr2=0,
-    //  ysf=0, p25=0, nxdn=0, reserved=0, fm=0, pocsag=0
+    // D-STAR, no flags, 10 free slots for D-STAR.
     let status_payload = vec![1u8, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0];
     modem_write(
         &mut modem_side,
@@ -224,7 +205,6 @@ async fn send_dstar_header_writes_after_space_reported() -> TestResult {
     )
     .await?;
 
-    // Give the loop a moment to ingest + drain.
     for _ in 0..5 {
         tokio::time::advance(Duration::from_millis(11)).await;
     }
@@ -260,7 +240,6 @@ async fn dstar_header_rx_emits_event() -> TestResult {
     let (client_side, mut modem_side) = duplex_pair();
     let mut modem = AsyncModem::spawn(client_side);
 
-    // Let startup handshake drain off the modem side.
     tokio::time::advance(Duration::from_millis(5)).await;
     let _drained = collect_frames_until(
         &mut modem_side,
@@ -275,7 +254,6 @@ async fn dstar_header_rx_emits_event() -> TestResult {
     )
     .await;
 
-    // Inject a D-STAR header from the modem.
     let header = vec![0xAAu8; 41];
     modem_write(
         &mut modem_side,
@@ -283,7 +261,6 @@ async fn dstar_header_rx_emits_event() -> TestResult {
     )
     .await?;
 
-    // Drain events until we see DstarHeaderRx or a shutdown.
     let mut seen = false;
     for _ in 0..20 {
         tokio::time::advance(Duration::from_millis(11)).await;
@@ -308,9 +285,6 @@ async fn frame_fragmented_byte_at_a_time_reassembles() -> TestResult {
     let _init =
         collect_frames_until(&mut modem_side, |_| None::<()>, Duration::from_millis(100)).await;
 
-    // Serial and Bluetooth SPP transports routinely deliver a frame
-    // in arbitrary fragments; feed a D-STAR data frame one byte at
-    // a time.
     let wire = MmdvmFrame::with_payload(Command::DSTAR_DATA, (0..12u8).collect())?.to_bytes();
     for byte in wire {
         modem_side.write_all(&[byte]).await?;
@@ -345,7 +319,7 @@ async fn two_frames_in_one_write_produce_ordered_events() -> TestResult {
     let _init =
         collect_frames_until(&mut modem_side, |_| None::<()>, Duration::from_millis(100)).await;
 
-    // USB-CDC coalesces: one read can deliver several frames.
+    // One read can return several frames.
     let mut batch = MmdvmFrame::with_payload(Command::DSTAR_DATA, vec![0x11; 12])?.to_bytes();
     batch.extend(MmdvmFrame::new(Command::DSTAR_EOT).to_bytes());
     modem_side.write_all(&batch).await?;
@@ -380,17 +354,13 @@ async fn v1_handshake_selects_v1_status_offsets() -> TestResult {
     let _init =
         collect_frames_until(&mut modem_side, |_| None::<()>, Duration::from_millis(100)).await;
 
-    // Protocol-v1 version response: [proto=1, description...].
     modem_write(
         &mut modem_side,
         &MmdvmFrame::with_payload(Command::GET_VERSION, b"\x01MMDVM 2018".to_vec())?,
     )
     .await?;
 
-    // v1 status layout: [unused, mode(1), state(2), dstar(3),
-    // dmr1(4), dmr2(5), ysf(6)]; mode Dstar, CD set, dstar=12.
-    // Misparsed as v2 this would read mode=Idle from payload[0] and
-    // reject the 7-byte payload as too short.
+    // Version 1: a reserved byte, the mode, the flags, and the space for D-STAR.
     modem_write(
         &mut modem_side,
         &MmdvmFrame::with_payload(Command::GET_STATUS, vec![0, 1, 0x40, 12, 0, 0, 0])?,
@@ -422,8 +392,8 @@ async fn v1_handshake_selects_v1_status_offsets() -> TestResult {
     assert!(saw_version, "expected the v1 Version event first");
     let status = status.ok_or("expected a Status event parsed with v1 offsets")?;
     assert_eq!(status.mode, ModemMode::Dstar);
-    assert!(status.cd(), "CD flag lives at v1 offset 2");
-    assert!(!status.tx());
+    assert!(status.flags.cd(), "CD flag lives at v1 offset 2");
+    assert!(!status.flags.tx(), "only the CD flag is set");
     assert_eq!(status.dstar_space, 12);
     Ok(())
 }
@@ -437,9 +407,8 @@ async fn ack_and_nak_decode_exact_fields() -> TestResult {
     let _init =
         collect_frames_until(&mut modem_side, |_| None::<()>, Duration::from_millis(100)).await;
 
-    // Wire layouts per firmware sendACK/sendNAK
-    // (MMDVM/SerialPort.cpp): ACK carries the command byte, NAK
-    // carries command + reason.
+    // `sendACK` and `sendNAK` in `MMDVM/SerialPort.cpp`: the command, and the
+    // reason after it.
     modem_side.write_all(&[0xE0, 4, 0x70, 0x02]).await?;
     modem_side.write_all(&[0xE0, 5, 0x7F, 0x03, 0x02]).await?;
     modem_side.flush().await?;
@@ -479,9 +448,7 @@ async fn resync_recovers_past_spurious_frame_start_in_garbage() -> TestResult {
     let _init =
         collect_frames_until(&mut modem_side, |_| None::<()>, Duration::from_millis(100)).await;
 
-    // Garbage containing a spurious 0xE0 with an invalid length (2),
-    // immediately followed by a real EOT frame in the same write.
-    // The resync must skip the phantom and decode the real frame.
+    // A start byte with the length 2, which no frame has, and then a real frame.
     let mut junk = vec![0x13u8, 0x37, 0xE0, 0x02, 0xDE];
     junk.extend(MmdvmFrame::new(Command::DSTAR_EOT).to_bytes());
     modem_side.write_all(&junk).await?;
@@ -514,11 +481,8 @@ async fn extended_length_frame_decodes_through_the_loop() -> TestResult {
     let _init =
         collect_frames_until(&mut modem_side, |_| None::<()>, Duration::from_millis(100)).await;
 
-    // Extended frame as the firmware sends for FM audio >252 B:
-    // [0xE0, 0x00, len2, cmd, payload...], total = len2 + 255.
-    // len2=45 → total 300 → 296 payload bytes. FM data is not a
-    // modeled mode, so it must surface as UnhandledResponse intact,
-    // NOT shredded by the resync path.
+    // A long frame: 0, and then the length minus 255. 45 stand for 300 bytes, of
+    // which 296 are the payload. FM has no event of its own.
     let total = 255 + 45;
     let mut wire = vec![0xE0, 0x00, 45, Command::FM_DATA.get()];
     wire.resize(total, 0x5A);
@@ -554,7 +518,6 @@ async fn set_mode_resolves_ok_on_ack() -> TestResult {
         collect_frames_until(&mut modem_side, |_| None::<()>, Duration::from_millis(100)).await;
 
     let (set_result, drive_result) = tokio::join!(modem.set_mode(ModemMode::Dstar), async {
-        // Wait for the SetMode frame on the wire, then ACK it.
         let hit = collect_frames_until(
             &mut modem_side,
             |f| (f.command() == Command::SET_MODE).then_some(()),
@@ -597,7 +560,7 @@ async fn set_mode_resolves_err_on_nak() -> TestResult {
         if hit.and_then(|(_, h)| h).is_none() {
             return Err::<(), Box<dyn std::error::Error>>("SetMode frame never seen".into());
         }
-        // NAK code 2 reports that the command is unavailable in the active mode.
+        // Reason 2: wrong mode for this command.
         modem_write(
             &mut modem_side,
             &MmdvmFrame::with_payload(Command::NAK, vec![Command::SET_MODE.get(), 2])?,
@@ -627,8 +590,6 @@ async fn set_mode_times_out_on_silent_modem() -> TestResult {
     let _init =
         collect_frames_until(&mut modem_side, |_| None::<()>, Duration::from_millis(100)).await;
 
-    // The modem never replies. set_mode must not hang; it must fail
-    // with a response timeout in bounded time.
     let result = timeout(Duration::from_secs(30), modem.set_mode(ModemMode::Dstar)).await;
     let inner = result.map_err(|_| "set_mode must not hang on a silent modem")?;
     assert!(
@@ -711,7 +672,7 @@ async fn cancelled_or_timed_out_mode_change_cannot_be_overwritten() -> TestResul
     Ok(())
 }
 
-/// Complete the startup writes, then reject the first explicit request.
+/// Takes the first questions, and then every write fails.
 #[derive(Debug)]
 struct FailThirdWrite {
     attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -849,11 +810,6 @@ async fn raw_payload_bounds_are_checked_before_submission() -> TestResult {
     Ok(())
 }
 
-/// An ACK correlated to a DIFFERENT command must not resolve a
-/// pending `set_mode`: a stray ACK (raw command, firmware quirk)
-/// would otherwise report success while the mode never changed. The
-/// wrong-command ACK is delivered, then the modem stays silent;
-/// `set_mode` must still end in `ResponseTimeout`.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn set_mode_ignores_ack_for_a_different_command() -> TestResult {
     let (client_side, mut modem_side) = duplex_pair();
@@ -875,7 +831,7 @@ async fn set_mode_ignores_ack_for_a_different_command() -> TestResult {
             if hit.and_then(|(_, h)| h).is_none() {
                 return Err::<(), Box<dyn std::error::Error>>("SetMode frame never seen".into());
             }
-            // ACK correlated to GET_STATUS, not SET_MODE.
+            // The answer to another command.
             modem_write(
                 &mut modem_side,
                 &MmdvmFrame::with_payload(Command::ACK, vec![Command::GET_STATUS.get()])?,
@@ -892,9 +848,7 @@ async fn set_mode_ignores_ack_for_a_different_command() -> TestResult {
     Ok(())
 }
 
-/// Test transport whose read side fails immediately with an I/O
-/// error; writes are swallowed. Used to drive the loop's fatal-error
-/// exit path (a `DuplexStream` can only EOF, never error).
+/// A stream whose reads fail. A `DuplexStream` can only end.
 #[derive(Debug, Default)]
 struct FailingReadTransport;
 
@@ -932,10 +886,7 @@ impl tokio::io::AsyncWrite for FailingReadTransport {
     }
 }
 
-/// Test transport whose write side never completes (kernel TX buffer
-/// full, serial flow control asserted, hung USB endpoint). Reads pend
-/// forever too, so the only way the loop can make progress is by
-/// bounding the write.
+/// A stream whose reads and writes never return.
 #[derive(Debug, Default)]
 struct WedgedWriteTransport;
 
@@ -1052,7 +1003,7 @@ async fn expired_unwritten_configuration_cannot_start_after_a_late_version() -> 
     .await?;
     let (frames, _) = collect_frames_until(&mut peer, |_| None::<()>, Duration::from_millis(20))
         .await
-        .ok_or("configuration observations")?;
+        .ok_or("no frames were read")?;
     assert!(
         frames
             .iter()
@@ -1075,9 +1026,6 @@ async fn expired_unwritten_configuration_cannot_start_after_a_late_version() -> 
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn wedged_transport_write_times_out_with_fatal_event() -> TestResult {
-    // The very first handshake write wedges. Without a write
-    // deadline the loop freezes forever (no reads, no commands, no
-    // shutdown) and the consumer waits on next_event() for eternity.
     let mut modem = AsyncModem::spawn(WedgedWriteTransport);
 
     let mut fatal_message = None;
@@ -1126,12 +1074,11 @@ async fn queued_frames_dropped_on_eof_surface_tx_dropped() -> TestResult {
     let _init =
         collect_frames_until(&mut modem_side, |_| None::<()>, Duration::from_millis(100)).await;
 
-    // No status was ever delivered, so dstar_space is 0 and these
-    // stay queued.
+    // Without a status there is no space, so these frames wait.
     modem.send_dstar_data([1u8; 12]).await?;
     modem.send_dstar_data([2u8; 12]).await?;
 
-    // EOF the transport: the loop exits with the queue non-empty.
+    // The end of the stream.
     drop(modem_side);
 
     let mut dropped = None;
@@ -1170,20 +1117,19 @@ async fn malformed_responses_emit_protocol_violation() -> TestResult {
     )
     .await?;
 
-    // Status response too short for the v2 layout (5-byte payload).
+    // A status of version 2 has 12 bytes.
     modem_write(
         &mut modem_side,
         &MmdvmFrame::with_payload(Command::GET_STATUS, vec![1, 0, 0, 4, 0])?,
     )
     .await?;
-    // D-STAR header with the wrong payload size (10 bytes, not 41).
+    // A header has 41 bytes.
     modem_write(
         &mut modem_side,
         &MmdvmFrame::with_payload(Command::DSTAR_HEADER, vec![0u8; 10])?,
     )
     .await?;
-    // ACK with an empty payload (reference always carries the
-    // ACK'd command byte).
+    // An answer names its command.
     modem_write(&mut modem_side, &MmdvmFrame::new(Command::ACK)).await?;
     modem_write(
         &mut modem_side,
@@ -1244,29 +1190,22 @@ async fn lagging_event_consumer_gets_exact_loss_without_blocking_loop() -> TestR
     let _init =
         collect_frames_until(&mut modem_side, |_| None::<()>, Duration::from_millis(100)).await;
 
-    // Flood the loop with 300 inbound EOT frames without consuming a
-    // single event, 44 more than the 256-slot event ring can hold. A loop
-    // that blocks on event delivery wedges here and can never process
-    // another command (the deadlock: consumer waits on the loop, the
-    // loop waits on the consumer).
+    // 44 more than the 256 events that are kept.
     for _ in 0..300 {
         modem_write(&mut modem_side, &MmdvmFrame::new(Command::DSTAR_EOT)).await?;
     }
     tokio::time::advance(Duration::from_millis(50)).await;
 
-    // The loop must still process commands.
     let result = timeout(Duration::from_millis(500), modem.request_status()).await;
     assert!(
         matches!(result, Ok(Ok(()))),
         "loop must stay responsive with a full event channel: {result:?}"
     );
 
-    // The gap is part of the typed event stream. It must not be
-    // relegated to a log line or silently inferred from missing EOTs.
     let loss = timeout(Duration::from_millis(500), modem.next_event()).await;
     assert!(
         matches!(loss, Ok(Some(Event::EventsDropped { count: 44 }))),
-        "receiver must report the exact overwritten count: {loss:?}"
+        "the number of the lost events: {loss:?}"
     );
     Ok(())
 }
@@ -1278,7 +1217,6 @@ async fn malformed_bytes_are_swallowed() -> TestResult {
 
     tokio::time::advance(Duration::from_millis(5)).await;
 
-    // Drain initial frames.
     let _drained = collect_frames_until(
         &mut modem_side,
         |f| {
@@ -1292,14 +1230,12 @@ async fn malformed_bytes_are_swallowed() -> TestResult {
     )
     .await;
 
-    // Write garbage bytes: invalid start byte, invalid length, etc.
+    // No start byte, and a length that no frame has.
     modem_side
         .write_all(&[0x13, 0x37, 0xDE, 0xAD, 0xBE, 0xEF])
         .await?;
-    // Then an actually-valid DstarEot frame.
     modem_write(&mut modem_side, &MmdvmFrame::new(Command::DSTAR_EOT)).await?;
 
-    // Loop should still be alive and able to emit events.
     let mut saw_eot = false;
     for _ in 0..30 {
         tokio::time::advance(Duration::from_millis(11)).await;

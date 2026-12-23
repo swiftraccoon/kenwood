@@ -2,118 +2,108 @@
 // G4KLX, Copyright (C) 2015-2026, licensed under GPL-2.0-or-later.
 // See LICENSE for full attribution.
 
-//! Tokio event loop driving a sans-io MMDVM codec over any
-//! [`AsyncRead`](tokio::io::AsyncRead)+[`AsyncWrite`](tokio::io::AsyncWrite)
-//! transport.
+//! The modem task.
 //!
-//! Lifecycle:
-//! 1. Send `GetVersion` + `GetStatus` immediately to learn the
-//!    protocol version and initial FIFO depths.
-//! 2. Enter the main `tokio::select!` (biased, in priority order):
-//!    - receive from [`Request`] channel (handle → loop)
-//!    - 250 ms periodic `GetStatus` poll (matches `MMDVMHost`'s
-//!      `m_statusTimer(1000, 0, 250)` at `Modem.cpp:245`)
-//!    - 10 ms playout tick to drain the [`TxQueue`] into the wire
-//!      when modem reports slot space (`Modem.cpp:247`)
-//!    - read inbound bytes from the transport (last, so a saturated
-//!      RX stream cannot starve the ticks)
-//! 3. Loop exits on consumer drop, `Shutdown` command, or a fatal
-//!    transport error.
+//! It asks for the version and the status, and then does what is due first in
+//! this order:
+//!
+//! 1. a request of the handle;
+//! 2. the question for the status, every 250 ms;
+//! 3. one queued frame, every 10 ms;
+//! 4. reading.
+//!
+//! Reading is last, so that a modem that sends without a pause cannot keep the
+//! task from the others. `MMDVMHost` also sends in every round.
+//!
+//! The task ends when the handle asks for it or is dropped, and when the stream
+//! is closed or fails.
 
 use std::time::Duration;
 
 use mmdvm_core::{
-    Command, MmdvmFrame, ModemMode, ModemStatus, NakReason, ProtocolVersion, VersionResponse,
+    Command, FrameReader, MmdvmFrame, ModemMode, ModemStatus, NakReason, ProtocolVersion,
+    VersionResponse,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
 
 use crate::error::ShellError;
 use crate::transport::Transport;
 
-use super::{DstarConfiguration, Event, Request, TaskCompletion, TxQueue};
+use super::{DstarConfiguration, Event, QueuedFrame, Reply, Request, TaskCompletion, TxQueue};
 
-/// Period between automatic `GetStatus` polls.
-///
-/// Mirrors `m_statusTimer(1000, 0, 250)` in `MMDVMHost/Modem.cpp:245`.
+/// How often the task asks for the status, as `m_statusTimer(1000, 0, 250)` in
+/// `MMDVMHost/Modem.cpp:245`.
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Period between TX-queue playout drains.
-///
-/// Mirrors `m_playoutTimer(1000, 0, 10)` in `MMDVMHost/Modem.cpp:247`.
+/// The time between two queued frames, as `m_playoutTimer(1000, 0, 10)` in
+/// `MMDVMHost/Modem.cpp:247`.
 const PLAYOUT_INTERVAL: Duration = Duration::from_millis(10);
 
-/// Bytes requested per transport read, enough for a maximum 510-byte frame.
+/// How many bytes are read at once. The longest frame has 510.
 const RX_READ_CHUNK: usize = 512;
 
-/// Deadline for a single transport write (frame bytes + flush).
+/// How long the write of one frame may take.
 ///
-/// On expiry the loop emits [`Event::Fatal`] and retires the stream because a
-/// partially written frame cannot safely be followed by another command.
+/// After that the stream is given up, because no frame can follow a part of
+/// another one.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long a graceful shutdown keeps trying to flush queued TX
-/// frames before force-exiting.
+/// How long the task goes on to send queued frames after it was asked to end.
 ///
-/// Checked between loop operations after shutdown is accepted. A write and
-/// flush may additionally take [`WRITE_TIMEOUT`]. Undelivered frames are
-/// reported through [`Event::TxDropped`].
+/// It looks at the time between two steps, so a write can take
+/// [`WRITE_TIMEOUT`] more. [`Event::TxDropped`] counts the frames that are
+/// left.
 const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Maximum retained RX buffer capacity, guarding against a malformed
-/// stream endlessly appending without producing frames. If the buffer
-/// exceeds this size with no decode progress the contents are dropped
-/// and the loop resyncs.
-const RX_BUFFER_HARD_CAP: usize = 8 * 1024;
-
-/// A configuration waiting for a version, or already written awaiting its reply.
+/// A configuration that waits for the version of the modem, or for its answer.
 enum PendingConfiguration {
     WaitingVersion {
         configuration: DstarConfiguration,
         deadline: Instant,
-        reply: oneshot::Sender<Result<(), ShellError>>,
+        reply: Reply,
     },
-    Written(oneshot::Sender<Result<(), ShellError>>),
+    Written(Reply),
 }
 
-/// Version information used to select the status and configuration layouts.
+/// What the version of the modem decides: the layout of its status, and which
+/// configuration fits.
 #[derive(Clone, Copy)]
 struct ConfirmedVersion {
     protocol: ProtocolVersion,
     th_d75: bool,
 }
 
-/// Main tokio task driving a single MMDVM modem.
+/// The modem task.
 pub(crate) struct ModemLoop<T: Transport> {
     transport: T,
-    rx_buffer: Vec<u8>,
+    received: FrameReader,
     command_rx: mpsc::Receiver<Request>,
     event_tx: broadcast::Sender<Event>,
     tx_queue: TxQueue,
     dstar_space: u8,
     version: Option<ConfirmedVersion>,
     shutting_down: bool,
-    /// Deadline for the shutdown TX flush, set when the `Shutdown`
-    /// command arrives; the loop force-exits once it passes.
+    /// When the task gives up the queued frames, once it was asked to end.
     flush_deadline: Option<Instant>,
-    /// Reply channel of an in-flight `SetMode` awaiting the modem's
-    /// ACK/NAK. A dropped or timed-out receiver does not remove this entry;
-    /// another mode change is refused until the previous reply arrives.
-    pending_set_mode: Option<oneshot::Sender<Result<(), ShellError>>>,
+    /// Where the answer to a written change of the mode goes. It stays here when
+    /// nobody waits any more, so that another change is refused until the modem
+    /// has answered.
+    pending_set_mode: Option<Reply>,
     pending_configuration: Option<PendingConfiguration>,
 }
 
 impl<T: Transport> ModemLoop<T> {
-    /// Build a new loop.
-    pub(crate) fn new(
+    /// Prepare the task.
+    pub(crate) const fn new(
         transport: T,
         command_rx: mpsc::Receiver<Request>,
         event_tx: broadcast::Sender<Event>,
     ) -> Self {
         Self {
             transport,
-            rx_buffer: Vec::with_capacity(RX_READ_CHUNK),
+            received: FrameReader::new(),
             command_rx,
             event_tx,
             tx_queue: TxQueue::new(),
@@ -126,18 +116,11 @@ impl<T: Transport> ModemLoop<T> {
         }
     }
 
-    /// Run the loop until it exits. Returns the owned transport so
-    /// callers can recover it after a clean shutdown.
-    ///
-    /// On error the transport is dropped along with the loop state,
-    /// since a failed transport is not useful to recover.
+    /// Run the task to its end. It returns the stream unless that failed.
     pub(crate) async fn run(mut self) -> TaskCompletion<T> {
         let result = self.run_inner().await;
 
-        // Every send_dstar_* call for these frames already reported
-        // success ("queued"), so discarding them on exit must be
-        // observable or the far end hears a silently truncated
-        // transmission.
+        // The program was told that these frames are queued.
         let undelivered = self.tx_queue.len();
         if undelivered > 0 {
             tracing::warn!(
@@ -161,10 +144,6 @@ impl<T: Transport> ModemLoop<T> {
                     error = %e,
                     "modem loop exited with error"
                 );
-                // Consumers watching next_event() cannot see the
-                // JoinHandle result, so surface the cause as a
-                // terminal event so a dead link is distinguishable
-                // from a clean close.
                 self.emit_event(Event::Fatal {
                     message: e.to_string(),
                 });
@@ -177,9 +156,6 @@ impl<T: Transport> ModemLoop<T> {
     }
 
     async fn run_inner(&mut self) -> Result<(), ShellError> {
-        // Initial handshake: send GetVersion, then GetStatus, so the
-        // consumer's first couple of events describe the hardware
-        // and its current state.
         self.write_frame(&MmdvmFrame::new(Command::GET_VERSION))
             .await?;
         self.write_frame(&MmdvmFrame::new(Command::GET_STATUS))
@@ -191,9 +167,7 @@ impl<T: Transport> ModemLoop<T> {
         let playout_tick_start = Instant::now() + PLAYOUT_INTERVAL;
         let mut status_tick = tokio::time::interval_at(status_tick_start, STATUS_POLL_INTERVAL);
         let mut playout_tick = tokio::time::interval_at(playout_tick_start, PLAYOUT_INTERVAL);
-        // Prefer "skip if we fall behind" over burst-catchup: if the
-        // runtime is slow we don't want a flood of back-to-back status
-        // polls.
+        // After a delay, ask and write once and not for every tick that was missed.
         status_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         playout_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -211,9 +185,6 @@ impl<T: Transport> ModemLoop<T> {
                     .flush_deadline
                     .is_some_and(|deadline| Instant::now() >= deadline)
                 {
-                    // The modem never granted enough space to flush.
-                    // Force-exit rather than hang the shutdown() caller
-                    // forever; run() reports the loss as TxDropped.
                     tracing::warn!(
                         target: "mmdvm::tokio_shell",
                         "shutdown flush deadline expired with frames still queued"
@@ -223,49 +194,37 @@ impl<T: Transport> ModemLoop<T> {
             }
 
             tokio::select! {
+                // The order matters: see the module.
                 biased;
 
                 maybe_cmd = self.command_rx.recv() => {
-                    tracing::trace!(target: "mmdvm::hang_hunt", "select: command_rx fired");
                     let Some(cmd) = maybe_cmd else {
                         tracing::debug!(
                             target: "mmdvm::tokio_shell",
                             "command channel closed; exiting loop"
                         );
+                        // The frames of the program are dropped, but an echo gets
+                        // its end.
+                        self.tx_queue.cut_echo();
+                        if let Some(end) = self.tx_queue.take_echo_end() {
+                            self.write_queued(end).await?;
+                        }
                         return Ok(());
                     };
                     self.apply_command(cmd).await?;
-                    tracing::trace!(target: "mmdvm::hang_hunt", "select: command handled");
                 }
 
-                // The tick branches sit ABOVE the transport read on
-                // purpose: with `biased` polling, a perpetually
-                // readable transport (misbehaving firmware streaming
-                // back-to-back bytes, or a garbage flood) would
-                // otherwise win every iteration and starve status
-                // polling and TX playout entirely. Ticks are ready at
-                // most once per interval, so RX still dominates in
-                // healthy operation. This mirrors the reference,
-                // where playout runs unconditionally on every
-                // `clock()` call regardless of RX pressure.
                 _ = status_tick.tick() => {
-                    tracing::trace!(target: "mmdvm::hang_hunt", "select: status_tick fired");
-                    // Keep polling during a shutdown flush: a status
-                    // response is the only way to learn that FIFO
-                    // space freed up, which is exactly what the flush
-                    // is waiting for.
+                    // Also at the end: only a status tells that there is space for
+                    // the frames that are left.
                     self.write_frame(&MmdvmFrame::new(Command::GET_STATUS)).await?;
-                    tracing::trace!(target: "mmdvm::hang_hunt", "select: status_tick handled");
                 }
 
                 _ = playout_tick.tick() => {
-                    tracing::trace!(target: "mmdvm::hang_hunt", "select: playout_tick fired");
                     self.drain_tx_queue().await?;
-                    tracing::trace!(target: "mmdvm::hang_hunt", "select: playout_tick handled");
                 }
 
                 read = self.transport.read(&mut read_chunk) => {
-                    tracing::trace!(target: "mmdvm::hang_hunt", "select: transport.read fired");
                     match read {
                         Ok(0) => {
                             tracing::debug!(
@@ -277,7 +236,7 @@ impl<T: Transport> ModemLoop<T> {
                         }
                         Ok(n) => {
                             if let Some(slice) = read_chunk.get(..n) {
-                                self.rx_buffer.extend_from_slice(slice);
+                                self.received.push(slice);
                             }
                             self.drain_rx();
                         }
@@ -290,13 +249,12 @@ impl<T: Transport> ModemLoop<T> {
                             return Err(ShellError::Io(e));
                         }
                     }
-                    tracing::trace!(target: "mmdvm::hang_hunt", "select: transport.read handled");
                 }
             }
         }
     }
 
-    /// Apply a command from the handle.
+    /// Carry out a request of the handle.
     async fn apply_command(&mut self, cmd: Request) -> Result<(), ShellError> {
         match cmd {
             Request::ConfigureDstar {
@@ -367,12 +325,15 @@ impl<T: Transport> ModemLoop<T> {
                     });
                 let _send_result = reply.send(result);
             }
+            #[cfg(feature = "dstar")]
+            Request::PlayEcho { header, voice } => self.tx_queue.start_echo(header, voice),
             Request::SendRaw { frame, reply } => {
                 let reply = self.write_for_request(&frame, reply).await?;
                 let _send_result = reply.send(Ok(()));
             }
             Request::Shutdown { reply } => {
                 self.shutting_down = true;
+                self.tx_queue.cut_echo();
                 self.flush_deadline = Some(Instant::now() + SHUTDOWN_FLUSH_TIMEOUT);
                 let _send_result = reply.send(());
             }
@@ -380,7 +341,8 @@ impl<T: Transport> ModemLoop<T> {
         Ok(())
     }
 
-    /// Send a waiting configuration only after a matching version is confirmed.
+    /// Write the waiting configuration if the version of the modem is known and
+    /// fits.
     async fn dispatch_configuration(&mut self) -> Result<(), ShellError> {
         let Some(pending) = self.pending_configuration.take() else {
             return Ok(());
@@ -423,7 +385,7 @@ impl<T: Transport> ModemLoop<T> {
         Ok(())
     }
 
-    /// Resolve a reply only for a configuration that reached the wire.
+    /// Give the answer of the modem to the configuration that was written.
     fn complete_configuration(&mut self, result: Result<(), ShellError>) {
         match self.pending_configuration.take() {
             Some(PendingConfiguration::Written(reply)) => {
@@ -433,68 +395,22 @@ impl<T: Transport> ModemLoop<T> {
         }
     }
 
-    /// Walk the RX buffer, decoding every complete frame currently
-    /// available.
+    /// Read all complete frames out of the received bytes.
     fn drain_rx(&mut self) {
-        loop {
-            match MmdvmFrame::from_bytes(&self.rx_buffer) {
-                Ok(Some((frame, consumed))) => {
-                    // Drop the consumed prefix. `drain` returns an
-                    // iterator that clears the range when dropped.
-                    drop(self.rx_buffer.drain(..consumed));
-                    self.dispatch_frame(frame);
-                }
-                Ok(None) => {
-                    // Need more bytes.
-                    if self.rx_buffer.len() > RX_BUFFER_HARD_CAP {
-                        tracing::warn!(
-                            target: "mmdvm::tokio_shell",
-                            len = self.rx_buffer.len(),
-                            "RX buffer exceeded hard cap without decoding a frame; resyncing"
-                        );
-                        self.rx_buffer.clear();
-                    }
-                    return;
-                }
-                Err(e) => {
-                    // Silent-death prevention: decode errors are
-                    // dropped as diagnostics, not propagated;
-                    // propagating would kill the whole session loop
-                    // on a single malformed byte. Resync to the next
-                    // frame-start candidate so we don't loop forever
-                    // on the same junk.
-                    tracing::debug!(
-                        target: "mmdvm::tokio_shell",
-                        error = %e,
-                        "decoder rejected RX bytes; resyncing"
-                    );
-                    self.resync_rx_buffer();
-                }
+        while let Some(result) = self.received.next_frame() {
+            match result {
+                Ok(frame) => self.dispatch_frame(frame),
+                // One damaged byte does not end the task.
+                Err(error) => tracing::debug!(
+                    target: "mmdvm::tokio_shell",
+                    %error,
+                    "dropped received bytes that are no frame"
+                ),
             }
         }
     }
 
-    /// Discard the malformed prefix of the RX buffer up to (but not
-    /// including) the next `0xE0` frame-start candidate after index
-    /// 0, or everything if none exists. Equivalent to the reference's
-    /// byte-at-a-time scan for `MMDVM_FRAME_START`, but linear
-    /// instead of quadratic on garbage bursts.
-    fn resync_rx_buffer(&mut self) {
-        let next_start = self
-            .rx_buffer
-            .iter()
-            .skip(1)
-            .position(|&b| b == mmdvm_core::MMDVM_FRAME_START);
-        match next_start {
-            Some(offset) => {
-                // `offset` is relative to index 1.
-                drop(self.rx_buffer.drain(..=offset));
-            }
-            None => self.rx_buffer.clear(),
-        }
-    }
-
-    /// Dispatch a decoded frame to the appropriate event variant.
+    /// Make an event of a frame, and answer the request that waits for it.
     fn dispatch_frame(&mut self, frame: MmdvmFrame) {
         match frame.command() {
             Command::GET_VERSION => self.handle_version(frame.payload()),
@@ -532,12 +448,17 @@ impl<T: Transport> ModemLoop<T> {
                     self.protocol_violation(Command::NAK, "NAK requires command and reason bytes");
                 }
             }
-            Command::DSTAR_HEADER => self.emit_dstar_header(frame.payload()),
+            Command::DSTAR_HEADER => {
+                self.tx_queue.set_receiving(true);
+                self.emit_dstar_header(frame.payload());
+            }
             Command::DSTAR_DATA => self.emit_dstar_data(frame.payload()),
             Command::DSTAR_LOST => {
+                self.tx_queue.set_receiving(false);
                 self.emit_event(Event::DstarLost);
             }
             Command::DSTAR_EOT => {
+                self.tx_queue.set_receiving(false);
                 self.emit_event(Event::DstarEot);
             }
             Command::DEBUG1
@@ -566,13 +487,13 @@ impl<T: Transport> ModemLoop<T> {
         }
     }
 
-    /// Handle a `GET_VERSION` response payload.
+    /// Take over a version. The modem is without space until its next status.
     fn handle_version(&mut self, payload: &[u8]) {
         self.dstar_space = 0;
         self.version = None;
         match VersionResponse::parse(payload) {
             Ok(v) => {
-                // Compare the original bytes before any text normalization.
+                // `parse` has removed zero bytes and spaces at the end.
                 self.version = Some(ConfirmedVersion {
                     protocol: v.protocol(),
                     th_d75: payload == b"\x01TH-D75 RTM1.00",
@@ -583,7 +504,7 @@ impl<T: Transport> ModemLoop<T> {
         }
     }
 
-    /// Handle a `GET_STATUS` response payload.
+    /// Take over a status in the layout of the version.
     fn handle_status(&mut self, payload: &[u8]) {
         let Some(version) = self.version else {
             self.protocol_violation(
@@ -608,16 +529,12 @@ impl<T: Transport> ModemLoop<T> {
                 self.dstar_space = s.dstar_space;
                 self.emit_event(Event::Status(s));
             }
-            // A status that never parses freezes dstar_space and
-            // stalls TX forever with every send reporting success, so
-            // the consumer must be able to see that happening.
+            // Without a status, queued frames are never sent.
             Err(e) => self.protocol_violation(Command::GET_STATUS, &e.to_string()),
         }
     }
 
-    /// Emit [`Event::ProtocolViolation`] for a frame whose payload
-    /// doesn't match its command's wire layout, with a matching
-    /// `warn` log.
+    /// Report a frame that does not fit its command, in the log too.
     fn protocol_violation(&self, command: Command, detail: &str) {
         tracing::warn!(
             target: "mmdvm::tokio_shell",
@@ -631,15 +548,11 @@ impl<T: Transport> ModemLoop<T> {
         });
     }
 
-    /// Deliver an event to the bounded consumer ring without ever
-    /// blocking the loop.
+    /// Give an event to the handle, without waiting for it to be read.
     ///
-    /// Blocking on a full channel would
-    /// deadlock a single-task consumer that is awaiting a command
-    /// reply while the channel is full (the consumer waits on the
-    /// loop, the loop waits on the consumer). A broadcast channel is a
-    /// fixed-size ring: it keeps the loop nonblocking and its receiver
-    /// reports the exact overwritten count as [`Event::EventsDropped`].
+    /// The program may wait for the answer to a request at that moment, and the
+    /// task has to go on to give it one. The channel keeps the newest events, and
+    /// its receiver counts the others for [`Event::EventsDropped`].
     fn emit_event(&self, event: Event) {
         if self.event_tx.send(event).is_err() {
             tracing::debug!(
@@ -649,8 +562,7 @@ impl<T: Transport> ModemLoop<T> {
         }
     }
 
-    /// Parse a D-STAR header payload and emit the corresponding
-    /// event.
+    /// Report a D-STAR header, which has 41 bytes.
     fn emit_dstar_header(&self, payload: &[u8]) {
         if let Ok(bytes) = <[u8; 41]>::try_from(payload) {
             self.emit_event(Event::DstarHeaderRx { bytes });
@@ -665,8 +577,7 @@ impl<T: Transport> ModemLoop<T> {
         }
     }
 
-    /// Parse a D-STAR voice data payload and emit the corresponding
-    /// event.
+    /// Report a D-STAR voice frame, which has 12 bytes.
     fn emit_dstar_data(&self, payload: &[u8]) {
         if let Ok(bytes) = <[u8; 12]>::try_from(payload) {
             self.emit_event(Event::DstarDataRx { bytes });
@@ -681,64 +592,57 @@ impl<T: Transport> ModemLoop<T> {
         }
     }
 
-    /// Release at most ONE queued D-STAR frame per playout tick,
-    /// mirroring the reference's pacing (`MMDVMHost/Modem.cpp:1049-1084`
-    /// writes a single frame, then restarts the playout timer). The
-    /// successful write decrements the local `dstar_space` estimate;
-    /// the real number is recalibrated on every status response.
-    /// One-frame pacing bounds how far a stale status estimate can
-    /// overshoot the modem's real FIFO.
+    /// Write one queued frame if the modem has space for it.
+    ///
+    /// One frame at a time, as in `MMDVMHost/Modem.cpp:1049-1084`: the count of
+    /// free slots is a guess until the next status corrects it.
     async fn drain_tx_queue(&mut self) -> Result<(), ShellError> {
-        if let Some(frame) = self.tx_queue.pop_if_space_allows(self.dstar_space) {
-            let wire = MmdvmFrame::with_payload(frame.command, frame.payload)?;
-            tracing::trace!(
-                target: "mmdvm::tokio_shell",
-                command = format!("0x{:02X}", frame.command),
-                mode = ?frame.mode,
-                slots = frame.slots_required,
-                dstar_space_before = self.dstar_space,
-                "draining TX queue"
-            );
-            self.write_frame(&wire).await?;
-            self.dstar_space = self.dstar_space.saturating_sub(frame.slots_required);
+        match self.tx_queue.pop_if_space_allows(self.dstar_space) {
+            Some(frame) => self.write_queued(frame).await,
+            None => Ok(()),
         }
+    }
+
+    /// Write a frame out of the queue, and count the slots that it takes.
+    async fn write_queued(&mut self, frame: QueuedFrame) -> Result<(), ShellError> {
+        let wire = MmdvmFrame::with_payload(frame.command, frame.payload)?;
+        tracing::trace!(
+            target: "mmdvm::tokio_shell",
+            command = format!("0x{:02X}", frame.command),
+            mode = ?frame.mode,
+            slots = frame.slots_required,
+            dstar_space_before = self.dstar_space,
+            "draining TX queue"
+        );
+        self.write_frame(&wire).await?;
+        self.dstar_space = self.dstar_space.saturating_sub(frame.slots_required);
         Ok(())
     }
 
-    /// Encode `frame` and push the bytes to the transport, bounded
-    /// by [`WRITE_TIMEOUT`] so a wedged write side cannot freeze the
-    /// loop indefinitely.
+    /// Write a frame within [`WRITE_TIMEOUT`].
     async fn write_frame(&mut self, frame: &MmdvmFrame) -> Result<(), std::io::Error> {
         let bytes = frame.to_bytes();
-        tracing::trace!(
-            target: "mmdvm::hang_hunt",
-            len = bytes.len(),
-            cmd = format!("0x{:02X}", frame.command()),
-            "write_frame: awaiting transport.write_all"
-        );
         let write = async {
             self.transport.write_all(&bytes).await?;
             self.transport.flush().await
         };
-        match tokio::time::timeout(WRITE_TIMEOUT, write).await {
-            Ok(result) => result?,
-            Err(_elapsed) => {
-                return Err(std::io::Error::new(
+        tokio::time::timeout(WRITE_TIMEOUT, write)
+            .await
+            .unwrap_or_else(|_elapsed| {
+                Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!("transport write timed out after {WRITE_TIMEOUT:?}"),
-                ));
-            }
-        }
-        tracing::trace!(target: "mmdvm::hang_hunt", "write_frame: flushed");
-        Ok(())
+                ))
+            })
     }
 
-    /// Preserve the caller's write error and retire the partially written stream.
+    /// Write the frame of a request. If that fails, the caller gets the error, and
+    /// the task ends with the same one.
     async fn write_for_request(
         &mut self,
         frame: &MmdvmFrame,
-        reply: oneshot::Sender<Result<(), ShellError>>,
-    ) -> Result<oneshot::Sender<Result<(), ShellError>>, ShellError> {
+        reply: Reply,
+    ) -> Result<Reply, ShellError> {
         if let Err(error) = self.write_frame(frame).await {
             let fatal = std::io::Error::new(error.kind(), error.to_string());
             let _send_result = reply.send(Err(ShellError::Io(error)));
@@ -754,6 +658,7 @@ mod tests {
         ConfigurationError, ConfigurationProfile, SignalLevel, SignalLevels, TxDelay,
     };
     use super::*;
+    use tokio::sync::oneshot;
 
     fn configuration(
         profile: ConfigurationProfile,
@@ -809,7 +714,7 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(1), peer.read(&mut byte))
                 .await
                 .is_err(),
-            "neither unconfirmed nor mismatched configuration may write even a prefix"
+            "nothing was written"
         );
         Ok(())
     }
@@ -854,13 +759,13 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(1), peer.read(&mut byte))
                 .await
                 .is_err(),
-            "layout mismatches must leave the stream untouched"
+            "nothing was written"
         );
         Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn cancelled_configuration_retains_reservation_until_its_own_reply()
+    async fn a_cancelled_configuration_blocks_the_next_one_until_its_answer()
     -> Result<(), Box<dyn std::error::Error>> {
         let (transport, mut peer) = tokio::io::duplex(128);
         let (_commands, receiver) = mpsc::channel(1);
@@ -961,7 +866,7 @@ mod tests {
                     ..
                 }
             ),
-            "status before a version is an explicit protocol violation"
+            "a status before a version is a protocol violation"
         );
         modem.handle_version(&[3]);
         assert!(

@@ -1,4 +1,4 @@
-//! Completed modem shutdown, retained events, and exact queued-frame loss.
+//! What is left when a modem task has ended.
 
 use std::fmt;
 
@@ -6,11 +6,7 @@ use crate::ShellError;
 
 use super::Event;
 
-/// Bounded observations retained when the modem task has stopped.
-///
-/// The event slice contains at most the event ring's 256 newest unread events.
-/// The dropped-frame count comes directly from the completed task and remains
-/// available even if its [`Event::TxDropped`] was consumed earlier.
+/// What was not sent and not read when a modem task ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShutdownSummary {
     pub(crate) dropped_frames: Option<usize>,
@@ -19,48 +15,53 @@ pub struct ShutdownSummary {
 }
 
 impl ShutdownSummary {
-    /// Frames still queued when the task stopped, or `None` after task interruption.
+    /// Return how many queued frames were not sent, or `None` if the task
+    /// panicked or was stopped, so that nobody knows.
     ///
-    /// A frame removed for a failed write can have reached the device partially;
-    /// it is covered by the I/O error rather than this remaining-queue count.
+    /// A frame whose write failed is not counted; a part of it may have arrived.
     #[must_use]
     pub const fn dropped_frames(&self) -> Option<usize> {
         self.dropped_frames
     }
 
-    /// Retained unread events in their original delivery order.
+    /// Return the events that were not read, the oldest first. There are at most
+    /// 256.
     #[must_use]
     pub fn events(&self) -> &[Event] {
         &self.events
     }
 
-    /// Unread events overwritten before the retained event slice.
+    /// Return how many older events are missing in [`Self::events`], because more
+    /// than 256 were not read.
     #[must_use]
     pub const fn skipped_events(&self) -> u64 {
         self.skipped_events
     }
 }
 
-/// Recovered stream and observations after a clean modem task exit.
+/// The stream of a modem task that has ended, with a [`ShutdownSummary`].
 pub struct ModemShutdown<T> {
     pub(crate) transport: T,
     pub(crate) summary: ShutdownSummary,
 }
 
 impl<T> ModemShutdown<T> {
-    /// Queued-frame loss and retained events from the completed task.
+    /// Return what was not sent and not read.
     #[must_use]
     pub const fn summary(&self) -> &ShutdownSummary {
         &self.summary
     }
 
-    /// Recover the stream after inspecting the shutdown summary.
+    /// Return the stream, without the summary.
+    ///
+    /// For a `kenwood_transport::StreamAdapter`, its method `shutdown_and_recover`
+    /// then gives back the connection.
     #[must_use]
     pub fn into_transport(self) -> T {
         self.transport
     }
 
-    /// Transfer the recovered stream and its observations without cloning events.
+    /// Return the stream and the summary.
     #[must_use]
     pub fn into_parts(self) -> (T, ShutdownSummary) {
         (self.transport, self.summary)
@@ -76,7 +77,7 @@ impl<T> fmt::Debug for ModemShutdown<T> {
     }
 }
 
-/// Failed modem task with retained observations; its stream has been dropped.
+/// Why a modem task lost its stream, with a [`ShutdownSummary`].
 #[derive(Debug, thiserror::Error)]
 #[error("MMDVM shutdown failed: {error}")]
 pub struct ShutdownFailure {
@@ -86,20 +87,20 @@ pub struct ShutdownFailure {
 }
 
 impl ShutdownFailure {
-    /// Original typed task, codec, or transport failure.
+    /// Return the error that ended the task.
     #[must_use]
     pub const fn error(&self) -> &ShellError {
         &self.error
     }
 
-    /// Queued-frame loss and retained events, including failure diagnostics.
+    /// Return what was not sent and not read.
     #[must_use]
     pub const fn summary(&self) -> &ShutdownSummary {
         &self.summary
     }
 }
 
-/// Task result before unread broadcast events are collected by the handle.
+/// How the modem task ended. The handle adds the unread events.
 pub(crate) struct TaskCompletion<T> {
     pub(crate) transport: Result<T, ShellError>,
     pub(crate) dropped_frames: usize,

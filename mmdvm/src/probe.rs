@@ -1,9 +1,32 @@
-//! Bounded identification and diagnostics on a caller-selected byte transport.
+//! Finds out which modem is at the other end of a connection.
 //!
-//! This probe reads MMDVM framing on a connection it borrows; it identifies no
-//! radio and selects no operating mode. It never opens, closes, reopens or
-//! retries: the caller owns the connection's lifetime, its cleanup after a
-//! failure or cancellation, and any retry policy.
+//! The functions write a question, read the answer and return. The connection
+//! stays open, and nothing behind the answer is read. Other frames, and bytes
+//! that are no frame, are skipped.
+//!
+//! ```
+//! use std::time::Duration;
+//!
+//! use kenwood_transport::MockTransport;
+//! use mmdvm::probe::probe_version;
+//!
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let mut port = MockTransport::new(); // plays the modem
+//! port.expect(b"\xE0\x03\x00", b"\xE0\x09\x00\x01MMDVM");
+//!
+//! let version = probe_version(&mut port, Duration::from_secs(2)).await?;
+//! assert_eq!(version.description(), "MMDVM");
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! An answer means that the other end speaks the MMDVM protocol. It does not
+//! tell whether a radio is in Terminal or in Access Point mode.
+//!
+//! When a function fails or its future is dropped, a question or a part of an
+//! answer can still be on its way. Close the connection then, or wait and read
+//! it empty.
 
 use std::time::Duration;
 
@@ -15,93 +38,78 @@ use mmdvm_core::{
 #[cfg(test)]
 mod diagnostic_tests;
 
-/// Failures from bounded MMDVM identification and status exchanges.
-/// See the [probe example](crate#identify-a-caller-selected-connection).
+/// Why a modem did not answer as expected.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProbeError {
-    /// The caller requested cancellation at a complete request boundary.
+    /// The callback of [`probe_diagnostics_until`] stopped the exchange before the
+    /// next question.
     #[error("MMDVM diagnostic probe cancelled before its next request")]
     Cancelled,
-    /// A status mode byte has no lossless typed representation.
+    /// The mode in the status is no [`ModemMode`](mmdvm_core::ModemMode).
     #[error("unknown MMDVM status mode: 0x{mode:02X}")]
     UnknownStatusMode {
-        /// Unrecognized raw mode byte.
+        /// The byte.
         mode: u8,
     },
-    /// The requested timeout is zero or cannot be represented as a deadline.
+    /// The time limit is zero, or too long for the clock.
     #[error("invalid MMDVM probe timeout: {timeout:?}")]
     InvalidTimeout {
-        /// Rejected timeout value.
+        /// The time limit.
         timeout: Duration,
     },
-    /// The shared write/read deadline expired.
+    /// The answer did not come in time.
     #[error("MMDVM probe timed out after {timeout:?}")]
     Timeout {
-        /// Total budget shared by the probe's write and read operations.
+        /// The time limit for the whole exchange.
         timeout: Duration,
     },
-    /// The underlying byte connection failed.
+    /// Reading or writing failed.
     #[error("MMDVM probe transport failed: {0}")]
     Transport(#[from] TransportError),
-    /// The endpoint closed before a complete response arrived.
+    /// The connection was closed before the answer was complete.
     #[error("MMDVM endpoint closed before a complete response")]
     UnexpectedEof,
-    /// The transport violated its initialized-byte-count contract.
+    /// The connection reports more bytes than fit into the buffer. Its
+    /// implementation of [`Transport`] is wrong.
     #[error("transport reported {reported} bytes for a {capacity}-byte probe buffer")]
     InvalidReadCount {
-        /// Count returned by the transport.
+        /// The number that it reports.
         reported: usize,
-        /// Actual capacity supplied to the transport.
+        /// The size of the buffer.
         capacity: usize,
     },
-    /// A complete frame did not satisfy the wire codec.
+    /// The version or the status is not valid.
     #[error("invalid MMDVM response frame: {0}")]
     Frame(#[from] MmdvmError),
-    /// The advertised complete frame could not be decoded in full.
+    /// A frame is shorter than its length says.
     #[error("MMDVM response did not decode as one complete frame")]
     IncompleteFrame,
 }
 
-/// Validated version reply and the outcome of its following status query.
-///
-/// A failed status exchange leaves the version already read on this connection
-/// intact.
-/// See the [probe workflow](crate#identify-a-caller-selected-connection).
+/// The version of a modem, with its status or the reason why that is missing.
 #[derive(Debug)]
 pub struct DiagnosticResponse {
-    /// Complete protocol-1 or protocol-2 version response.
+    /// The version.
     pub version: VersionResponse,
-    /// Status parsed using the version established on this same connection.
+    /// The status.
     pub status: Result<ModemStatus, ProbeError>,
 }
 
-/// Read version and status without configuring the modem.
+/// Ask for the version of a modem, and then for its status.
 ///
-/// This sends one `GET_VERSION`, then only after a complete accepted reply,
-/// one `GET_STATUS` on the same borrowed connection. One absolute deadline
-/// covers both writes and all reads. It never creates a modem runtime, starts
-/// periodic polling, configures a mode, or sends voice or network traffic.
+/// `timeout` is the limit for all of it. The status is read in the layout of
+/// the version. A mode that is not known is an error here, and does not count
+/// as [`ModemMode::Idle`](mmdvm_core::ModemMode::Idle).
 ///
-/// The version determines which status layout to parse. Unknown mode bytes
-/// are rejected instead of using the core codec's lossy `Idle` fallback.
-/// Descriptions use the original valid UTF-8, never replacement decoding;
-/// embedded control characters are rejected as described in [`probe_version`].
-/// Complete unrelated frames and noise may be consumed, but are never reused
-/// as replies to subsequent requests. Each read stops at a frame boundary.
-/// The protocol has no request correlation identifier, so a received status
-/// cannot prove that the device generated it after the status request.
-///
-/// # Cancellation safety
-///
-/// Dropping the future can leave a partial exchange; retire or explicitly
-/// recover the connection before reuse. For cancellation that stops only at
-/// complete request boundaries, use [`probe_diagnostics_until`].
+/// An answer has no number that connects it with its question. A status that
+/// the modem sends between its version and the question is taken for the
+/// answer.
 ///
 /// # Errors
 ///
-/// Returns an error if version identification fails. Status failures remain
-/// inside [`DiagnosticResponse`] alongside the accepted version reply.
+/// Returns the errors of [`probe_version`]. When only the status fails, the
+/// error is in [`DiagnosticResponse::status`].
 pub async fn probe_diagnostics<T: Transport>(
     transport: &mut T,
     timeout: Duration,
@@ -109,26 +117,17 @@ pub async fn probe_diagnostics<T: Transport>(
     probe_diagnostics_until(transport, timeout, || false).await
 }
 
-/// Read version and status, honoring cancellation at request boundaries.
+/// Like [`probe_diagnostics`], but stop when `should_cancel` returns `true`.
 ///
-/// The exchange and deadline semantics are those of [`probe_diagnostics`].
-/// `should_cancel` is called immediately before the version request and again
-/// after complete version identification, before any status request. It is
-/// not polled while either exchange is in progress: the active exchange
-/// reaches its response boundary or the original deadline first.
-/// Cancellation before status preserves the version and records
-/// [`ProbeError::Cancelled`] in [`DiagnosticResponse::status`].
-///
-/// # Cancellation safety
-///
-/// Callback cancellation never interrupts an in-progress exchange. Dropping
-/// this future directly can still leave a partial request or response; the
-/// caller must retire or explicitly recover that connection before reuse.
+/// The callback is called before each of the two questions. A question that was
+/// sent is always followed by its answer or the end of the time, so nothing is
+/// left on the connection when the callback stops the exchange.
 ///
 /// # Errors
 ///
-/// Returns an error if version identification fails. Status failures remain
-/// inside [`DiagnosticResponse`] alongside the accepted version reply.
+/// Returns the errors of [`probe_diagnostics`], and [`ProbeError::Cancelled`]
+/// when the callback stops the first question. When it stops the second one,
+/// this error is in [`DiagnosticResponse::status`].
 pub async fn probe_diagnostics_until<T: Transport>(
     transport: &mut T,
     timeout: Duration,
@@ -147,32 +146,21 @@ pub async fn probe_diagnostics_until<T: Transport>(
     Ok(DiagnosticResponse { version, status })
 }
 
-/// Send one `GET_VERSION` and accept a complete protocol-1 or protocol-2 reply.
+/// Ask for the version of a modem.
 ///
-/// One absolute deadline covers the write and every subsequent read. Other
-/// complete frames and non-frame bytes are skipped within that same budget.
-/// The response must include a nonempty version description, so a bare echo of
-/// the request is rejected. Original description bytes must be valid UTF-8.
-/// Trailing NULs and ASCII whitespace are removed together, matching the core
-/// codec's padding semantics. Any remaining control
-/// character is rejected rather than repaired or silently discarded.
-/// Reads stop at each advertised frame boundary, leaving
-/// any following bytes for the consumer that takes over this same connection.
-/// No configuration or mode-switch command is sent, and a version reply
-/// describes the MMDVM firmware without distinguishing a radio's Terminal and
-/// Access Point modes.
-///
-/// # Cancellation safety
-///
-/// Cancellation can leave a transmitted request or a partially consumed
-/// reply, so the caller must retire or explicitly recover the connection
-/// before another workflow.
+/// `timeout` is the limit for writing and reading together. Replies are skipped
+/// when their version is neither 1 nor 2, or when they have no description. A
+/// device that sends back what it gets is therefore not taken for a modem.
 ///
 /// # Errors
 ///
-/// Returns [`ProbeError`] for an invalid budget, expiration, transport/codec
-/// failure, or incomplete input. Only a complete accepted version returns
-/// success.
+/// | Error | Reason |
+/// | --- | --- |
+/// | [`ProbeError::InvalidTimeout`] | The time limit is zero, or too long for the clock. |
+/// | [`ProbeError::Timeout`] | No valid version came in time. |
+/// | [`ProbeError::Transport`], [`ProbeError::InvalidReadCount`] | Reading or writing failed. |
+/// | [`ProbeError::UnexpectedEof`] | The connection was closed. |
+/// | [`ProbeError::Frame`] | The description is no UTF-8, or has a control character within. |
 pub async fn probe_version<T: Transport>(
     transport: &mut T,
     timeout: Duration,
@@ -180,7 +168,7 @@ pub async fn probe_version<T: Transport>(
     read_version(transport, Deadline::new(timeout)?).await
 }
 
-/// Establish the protocol layout before any optional diagnostic status query.
+/// Ask for the version and wait for it.
 async fn read_version<T: Transport>(
     transport: &mut T,
     deadline: Deadline,
@@ -213,7 +201,7 @@ async fn read_version<T: Transport>(
     }
 }
 
-/// A version borrowed from this call selects the status decoder.
+/// Ask for the status and wait for it.
 async fn read_status<T: Transport>(
     transport: &mut T,
     deadline: Deadline,
@@ -245,7 +233,7 @@ async fn read_status<T: Transport>(
     }
 }
 
-/// One budget shared by all fragments, never renewed by received noise.
+/// The end of the time for the whole exchange.
 #[derive(Debug, Clone, Copy)]
 struct Deadline {
     at: tokio::time::Instant,
@@ -372,7 +360,7 @@ mod tests {
     const VERSION: &[u8] = b"\xE0\x08\x00\x01TEST";
     const BUDGET: Duration = Duration::from_secs(2);
 
-    /// Deterministic write outcomes for boundary-failure tests.
+    /// What a write does.
     #[derive(Debug, Clone, Copy)]
     enum WriteBehavior {
         Complete,
@@ -380,14 +368,15 @@ mod tests {
         Fail,
     }
 
-    /// Deterministic read failures, including a broken transport contract.
+    /// What a read does.
     #[derive(Debug, Clone, Copy)]
     enum ReadBehavior {
         InvalidCount,
         Fail,
     }
 
-    /// A transport that records every operation without opening an endpoint.
+    /// A connection that fails in a chosen way and writes down what is done with
+    /// it.
     #[derive(Debug)]
     struct FaultTransport {
         write_behavior: WriteBehavior,

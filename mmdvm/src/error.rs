@@ -1,65 +1,66 @@
-//! Shell-level error type for the tokio MMDVM shell.
+//! The error of a modem task and of its handle.
 
 use mmdvm_core::{Command, MmdvmError, ModemMode, NakReason, ProtocolVersion};
 use thiserror::Error;
 
-/// Errors surfaced by the async shell.
-/// See the [runtime example](crate#drive-and-reclaim-a-modem).
+/// Why an operation of an `AsyncModem` failed.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ShellError {
-    /// The session task has exited; the consumer handle received a
-    /// closed channel.
+    /// The modem task has ended. Its last events say why.
     #[error("MMDVM session task has exited")]
     SessionClosed,
-    /// The spawned task was cancelled or panicked before returning its stream.
+    /// The modem task panicked, or its runtime stopped it.
     #[error("MMDVM task did not complete: {0}")]
     Task(#[from] tokio::task::JoinError),
-    /// Frame construction or response decoding failed its codec contract.
+    /// The payload of a raw frame has more than 506 bytes.
     #[error(transparent)]
     Core(#[from] MmdvmError),
-    /// Transport-level I/O failure.
+    /// Reading or writing the stream failed. The modem task ends then.
     #[error("MMDVM transport I/O error: {0}")]
     Io(#[from] std::io::Error),
-    /// The host's bounded TX queue refused another frame.
+    /// 64 frames already wait to be sent, so this one was not queued.
     #[error("MMDVM host TX queue full for mode {mode}; frame not queued")]
     BufferFull {
-        /// The mode whose host queue is at capacity.
+        /// The mode of the frame.
         mode: ModemMode,
     },
-    /// A modem `NAK` response was received.
+    /// The modem refused a command.
     #[error("modem rejected command 0x{command:02X}: {reason}")]
     Nak {
-        /// The command byte that was rejected.
+        /// The command.
         command: Command,
-        /// The rejection reason the modem reported.
+        /// The reason that the modem gives.
         reason: NakReason,
     },
-    /// The modem did not answer a correlated command (`set_mode`)
-    /// with an ACK or NAK within the response deadline.
+    /// The modem did not answer a new mode or configuration within 2 seconds.
+    ///
+    /// If the command was written, the modem can still carry it out.
     #[error("modem did not acknowledge the command in time")]
     ResponseTimeout,
-    /// A previously written mode change still awaits its ACK or NAK.
+    /// The modem has not answered an earlier change of the mode yet.
     #[error("an earlier modem mode change still awaits a response")]
     ModeChangePending,
-    /// A previously written configuration still awaits its ACK or NAK.
+    /// The modem has not answered an earlier configuration yet.
     #[error("an earlier modem configuration still awaits a response")]
     ConfigurationPending,
-    /// The confirmed version differs from the explicitly selected layout.
+    /// The configuration is for the other version of the protocol. It was not
+    /// sent.
     #[error("configuration needs {expected:?}, but the modem reported {got:?}")]
     ConfigurationProtocolMismatch {
-        /// Protocol required by the configuration.
+        /// The version of the configuration.
         expected: ProtocolVersion,
-        /// Supported protocol reported by the modem.
+        /// The version that the modem reported.
         got: ProtocolVersion,
     },
-    /// The modem and the configuration disagree on the TH-D75 Terminal profile.
+    /// The configuration is for a TH-D75 and the modem is none, or the other way
+    /// round. It was not sent.
     #[error("modem description does not match the selected D-STAR configuration")]
     ConfigurationProfileMismatch,
-    /// A raw submission uses a command reserved for a correlated operation.
-    #[error("command 0x{command:02X} requires its typed modem operation")]
+    /// `SET_MODE` and `SET_CONFIG` cannot be sent as raw frames.
+    #[error("command 0x{command:02X} cannot be sent as a raw frame")]
     ReservedCommand {
-        /// The reserved command identifier.
+        /// The command.
         command: Command,
     },
 }

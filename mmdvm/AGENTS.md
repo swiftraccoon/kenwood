@@ -1,9 +1,8 @@
 # mmdvm (tokio shell)
 
-Async MMDVM modem I/O and a radio-neutral D-STAR runtime over `mmdvm-core`,
-and the clock source for the modem loop. Callers hand it an open connection;
-it never selects an endpoint, sends CAT, changes radio routing or reopens a
-connection, so entry, proof and restoration stay in each model crate.
+Runs a modem over a stream that the caller has opened, and receives and
+transmits D-STAR with it. The codec is `mmdvm-core`. This crate opens no
+connection, sends no CAT command and changes no radio; the model crates do that.
 
 ## Commands
 
@@ -14,15 +13,42 @@ cargo nextest run -p mmdvm --no-default-features --features runtime --all-target
 
 ## Rules
 
-- Every feature set builds and tests alone (none, `runtime`, `probe`, `dstar`) in `./lint.sh` and Ubuntu CI. The `use <dep> as _;` acknowledgements in `src/lib.rs` are gated per feature set, so a new dependency or feature needs one in every set that leaves it unused. Both integration tests require `runtime`.
-- `pub use mmdvm_core as core` exposes this crate's own codec; model crates import `mmdvm` canonically and never re-export it.
-- `probe` borrows `kenwood_transport::Transport` with that crate's serial feature off and starts no modem loop. Its status parse is strict: it rejects the unknown mode bytes the core decodes as `Idle`.
-- The modem loop polls status every 250 ms (`MMDVMHost/Modem.cpp:245`) and releases D-STAR TX frames only when the modem reports FIFO space. A queued frame is not a transmitted one; `Event::TxDropped` reports frames discarded at shutdown or failure.
-- Command identifiers use `mmdvm::core::Command`; raw frame payloads are validated before channel submission. Raw `SET_MODE` and `SET_CONFIG` are refused so their replies cannot resolve typed operations.
-- A failed frame write or flush retires the loop and stream. `set_mode` has one total two-second deadline; an unresolved written mode change survives caller timeout or cancellation and blocks another mode change until its ACK/NAK arrives.
-- Debug responses preserve command and binary payload. `DEBUG1` through `DEBUG5` append zero through four integers; they are not severity levels.
-- `DstarModem::initialize` takes an explicit `DstarConfiguration`, confirms its version, awaits correlated `SetConfig`, then sends `SetMode(Dstar)`. V1/V2 layouts follow the pinned public upstream. The fixed seven-byte `th_d75_terminal()` layout requires the exact protocol 1 `TH-D75 RTM1.00` reply. Generic `KenwoodTerminal` remains unsupported. Unresolved written configuration retains its reservation through timeout/cancellation.
-- `AsyncModem::shutdown` returns `ModemShutdown` or `ShutdownFailure`, each retaining its `ShutdownSummary`. Inspect dropped-frame count and retained events before extracting the recovered stream. `None` for the count means an interrupted task, never confirmed zero loss.
-- The modem-side echo policy and its cap (`MAX_ECHO_RECORDING_FRAMES`, 3,000 frames) live in `dstar`. Use `without_automatic_echo()` to prevent recording and playback when receiving or polling status.
-- `DstarModem::next_event` returning `Ok(None)` is a quiet poll interval, not EOF. Waiting for an event is cancellation-safe; TX submission, initialization and echo playback are not cancellation-atomic.
-- Only D-STAR transmission is driven here; the other formats have core codecs and no shell TX workflow.
+- Every feature set builds and tests alone (none, `runtime`, `probe`, `dstar`)
+  in `./lint.sh` and Ubuntu CI. The `use <dep> as _;` lines in `src/lib.rs` are
+  gated per feature set, so a new dependency or feature needs one in every set
+  that leaves it unused. The integration tests require `runtime`, and `echo`
+  requires `dstar`.
+- Each public type has one path: the root of the crate, `dstar` or `probe`.
+- Model crates import from `mmdvm` directly and never re-export it.
+- The documentation is built with the default features and with all of them, so
+  an item of `runtime` cannot link to one of `dstar` or `probe`.
+- `probe` borrows a `kenwood_transport::Transport`, with the serial feature of
+  that crate off, and starts no task. It refuses a status with an unknown mode,
+  which `mmdvm-core` reads as `Idle`.
+- The modem task asks for the status every 250 ms (`MMDVMHost/Modem.cpp:245`)
+  and sends a D-STAR frame only when the modem has space for it.
+- The task never waits for a reader of its events: the caller may be waiting for
+  the answer to a request at that moment.
+- `send_raw` refuses `SET_MODE` and `SET_CONFIG`, because the answers would be
+  taken for those to `set_mode` and `configure_dstar`.
+- After a failed write the task ends and the stream is lost, since no frame can
+  follow a part of another one.
+- `set_mode` and `configure_dstar` have one limit of 2 seconds for everything.
+  After a timeout or a dropped future, a written change blocks the next one
+  until the modem has answered it.
+- `DstarConfiguration::th_d75_terminal` goes only to a modem with version 1 and
+  exactly the description `TH-D75 RTM1.00`. Compare the bytes as they came; the
+  parsed description has lost its padding.
+- `ConfigurationProfile::KenwoodTerminal` stays refused as long as nobody knows
+  its layout.
+- `shutdown` returns the stream with a `ShutdownSummary`. Its `dropped_frames`
+  is `None` when the task was stopped, which never means that no frame was lost.
+- The modem transmits only what the program sends. The echo of `dstar` also
+  transmits, so it is off until a program calls `with_echo()`.
+- Once the header of an echo is sent, its end follows in any case. `TxQueue`
+  sees to that; `DstarModem` only hands the voice over. A new way to stop an
+  echo goes through `TxQueue::cut_echo`.
+- `DstarModem::next_event` returns `Ok(None)` when nothing came in time. The end
+  of the stream is an error, for every later call too.
+- Only D-STAR is transmitted here. The other modes have codecs in `mmdvm-core`
+  and nothing in this crate.

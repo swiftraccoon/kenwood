@@ -1,216 +1,219 @@
-//! D-STAR voice operation over an already-connected MMDVM stream.
+//! Receives and transmits D-STAR with a modem.
 //!
-//! [`DstarModem`] initializes D-STAR, translates received frames into typed
-//! events, decodes slow data, and maintains last-heard and echo state. The
-//! underlying [`AsyncModem`] owns periodic status polling and FIFO-based
-//! transmit pacing. Reflector networking is a separate concern.
+//! [`DstarModem::initialize`] configures the modem and switches it to D-STAR.
+//! After that, [`DstarModem::next_event`] returns what is received, and the
+//! `send_*` methods transmit. The crate `dstar-gateway` connects to reflectors.
 //!
-//! By default an exact inbound URCALL echo command records at most
-//! [`MAX_ECHO_RECORDING_FRAMES`] voice frames. A clean end-of-transmission
-//! automatically queues playback through the same modem TX path. An oversized
-//! recording is discarded entirely and reported as
-//! [`DstarEvent::EchoRecordingAborted`]; a truncated prefix is never replayed.
-//! [`DstarModemConfig::without_automatic_echo`] disables both recording
-//! and automatic playback. Explicit transmit methods remain available.
-//!
-//! Endpoint selection, protocol diagnosis, radio mode entry, and restoration
-//! belong to the caller. This module never sends CAT commands or reopens a
-//! transport. Initialization failure returns the original modem handle, and
-//! [`DstarModem::into_modem`] hands it back for explicit shutdown and recovery.
-//! Initialization requires an explicit configuration layout and a matching
-//! version response. Construct the configuration before mode entry.
+//! This function transmits a recorded call:
 //!
 //! ```rust,no_run
-//! use mmdvm::{
-//!     AsyncModem, ConfigurationProfile, DstarConfiguration, SignalLevel, SignalLevels,
-//!     Transport, TxDelay,
-//! };
-//! use mmdvm::dstar::{DstarModem, DstarModemConfig, DstarStatusReflector};
+//! use std::time::Duration;
 //!
-//! # async fn example<S: Transport + 'static>(stream: S)
-//! # -> Result<(), Box<dyn std::error::Error>> {
-//! // `stream` must already be proved to speak MMDVM by the caller.
-//! let wire_config = DstarConfiguration::new(
-//!     ConfigurationProfile::MmdvmV2, TxDelay::try_from(10)?,
-//!     SignalLevels { receive: SignalLevel::new(128), transmit: SignalLevel::new(128) },
-//! )?;
-//! let modem = AsyncModem::spawn(stream);
-//! let config = DstarModemConfig::new("N0CALL")?.with_suffix("/P")?;
-//! let mut runtime = match DstarModem::initialize(modem, config, wire_config).await {
-//!     Ok(runtime) => runtime,
-//!     Err((modem, error)) => {
-//!         let completed = modem.shutdown().await?;
-//!         println!("dropped frames: {:?}", completed.summary().dropped_frames());
-//!         let _stream = completed.into_transport();
-//!         return Err(error.into());
+//! use dstar_gateway_core::{DstarHeader, VoiceFrame};
+//! use mmdvm::Transport;
+//! use mmdvm::dstar::{DstarError, DstarModem};
+//!
+//! async fn play<S: Transport + 'static>(
+//!     modem: &mut DstarModem<S>,
+//!     header: &DstarHeader,
+//!     voice: &[VoiceFrame],
+//! ) -> Result<(), DstarError> {
+//!     modem.send_header(header).await?;
+//!     for frame in voice {
+//!         modem.send_voice(frame).await?;
+//!         tokio::time::sleep(Duration::from_millis(20)).await;
 //!     }
-//! };
-//! let reflector = DstarStatusReflector::new("REF030", 'C')?;
-//! runtime.send_status_header(Some(reflector)).await?;
-//! if let Some(event) = runtime.next_event().await? {
-//!     println!("{event:?}");
+//!     modem.send_eot().await
 //! }
-//! for station in runtime.last_heard() {
-//!     let wire: &[u8] = station.callsign.as_ref();
-//!     println!("{wire:?}: {:?}", station.age(std::time::Instant::now()));
-//! }
-//! let completed = runtime.into_modem().shutdown().await?;
-//! println!("dropped frames: {:?}", completed.summary().dropped_frames());
-//! let _stream = completed.into_transport();
-//! // The stream is free again; mode restoration belongs to the model crate.
-//! # Ok(())
-//! # }
 //! ```
+//!
+//! # Events
+//!
+//! | What arrives | Events, in this order |
+//! | --- | --- |
+//! | a header | [`VoiceStart`](DstarEvent::VoiceStart), [`StationHeard`](DstarEvent::StationHeard), and [`UrCallCommand`](DstarEvent::UrCallCommand) if the station asks for something |
+//! | a header during a transmission | [`VoiceLost`](DstarEvent::VoiceLost) for that transmission, then the events of a header |
+//! | a voice frame | [`VoiceData`](DstarEvent::VoiceData), and once [`EchoRecordingAborted`](DstarEvent::EchoRecordingAborted) if a recording gets too long |
+//! | the end | [`VoiceEnd`](DstarEvent::VoiceEnd), and [`TextMessage`](DstarEvent::TextMessage) if there was a text |
+//! | the loss of the signal | [`VoiceLost`](DstarEvent::VoiceLost) |
+//! | any of the last three without a header | [`ProtocolViolation`](DstarEvent::ProtocolViolation) |
+//! | a status | [`StatusUpdate`](DstarEvent::StatusUpdate), if it is the first or the transmitter was switched on or off |
+//! | anything else | [`ModemEvent`](DstarEvent::ModemEvent) |
+//!
+//! When the program does not read fast enough, events are lost.
+//! [`EventsDropped`](DstarEvent::EventsDropped) comes then, and
+//! [`VoiceLost`](DstarEvent::VoiceLost) if a transmission was being received.
+//!
+//! # Echo
+//!
+//! With [`DstarModemConfig::with_echo`], a station that calls `E` (seven spaces
+//! and the letter) hears its own voice: this module records the call and
+//! **transmits** it after its end. Otherwise the modem transmits only what the
+//! program sends.
+//!
+//! [`DstarModem::next_event`] and [`DstarModem::poll_status`] hand the voice
+//! over, so call one of them at least every half second. The echo ends early if
+//! you do not, and also when
+//!
+//! - the radio begins to transmit,
+//! - the program sends a header, or
+//! - [`DstarModem::into_modem`] is called, or the [`DstarModem`] is dropped.
+//!
+//! The end of the transmission is sent in each of these cases. Before the
+//! program itself ends, call [`AsyncModem::shutdown`], which waits for that.
+//!
+//! No echo begins while the program transmits, from its header to its end.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use dstar_gateway_core::{
-    Callsign, DstarHeader, Module, ReflectorCallsign, SlowDataTextCollector, SlowDataTextMessage,
-    Suffix, TypeError, UrCallAction, VoiceFrame, WireTextError,
+    Callsign, DSTAR_SYNC_BYTES, DstarHeader, FrameSequence, Module, ReflectorCallsign, SlowData,
+    SlowDataCollector, SlowDataTextMessage, Suffix, TypeError, UrCallAction, VoiceFrame,
+    WireTextError,
 };
 use mmdvm_core::{ModemMode, ModemStatus};
 
 use crate::{AsyncModem, DstarConfiguration, Event, ShellError, Transport};
 
-/// Default receive timeout for `next_event` polling (500 ms).
-///
-/// Gives the event loop a short ceiling so callers can drive other
-/// work between polls on a quiet channel.
+use echo::{Playback, Recording};
+
+mod echo;
+
+/// How long [`DstarModem::next_event`] waits if nothing else is set.
 const EVENT_POLL_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Maximum automatic echo recording length in D-STAR voice frames.
+/// How many voice frames the [echo](self#echo) records: 60 seconds.
 ///
-/// The fixed 3,000-frame resource policy permits 60 seconds at the nominal
-/// 20 ms voice cadence, retaining at most 36,000 bytes of voice payload. This
-/// is a frame-count bound, not an elapsed-time deadline. The next frame
-/// discards the entire recording and emits
+/// With one more, the recording is given up, see
 /// [`DstarEvent::EchoRecordingAborted`].
-/// Normal receive events continue; only a new header can begin another echo.
 pub const MAX_ECHO_RECORDING_FRAMES: usize = 3000;
 
-/// Whole-operation deadline for explicit status polling, including dispatch.
+/// How long [`DstarModem::poll_status`] takes at most.
 const STATUS_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Default maximum entries in the last-heard list.
+/// How many stations are kept if nothing else is set.
 const DEFAULT_MAX_LAST_HEARD: usize = 100;
 
-// ---------------------------------------------------------------------------
-// Configuration
-// ---------------------------------------------------------------------------
-
-/// Validated transmit identity and receive-history policy.
+/// The callsign that a [`DstarModem`] transmits with, and two settings.
 ///
-/// Identity fields are private and validated before modem I/O. Unlike raw
-/// receive callsigns, they cannot contain opaque bytes or require truncation.
-/// See the [initialization example](self).
+/// ```
+/// use mmdvm::dstar::DstarModemConfig;
+///
+/// let config = DstarModemConfig::new("N0CALL")?.with_suffix("/P")?;
+/// assert_eq!(config.callsign().as_bytes(), b"N0CALL  ");
+/// assert_eq!(config.suffix().as_bytes(), b"/P  ");
+/// assert!(DstarModemConfig::new("N0CALL,/P").is_err()); // a comma
+/// # Ok::<(), mmdvm::dstar::DstarConfigError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DstarModemConfig {
-    /// Validated MY callsign, space-padded when encoded on the wire.
     callsign: Callsign,
-    /// Validated MY suffix, space-padded when encoded on the wire.
-    /// Default: empty.
     suffix: Suffix,
-    /// Record and play back an exact inbound URCALL echo request.
-    automatic_echo: bool,
-    /// Maximum last-heard entries to keep. Oldest entries are evicted
-    /// when this limit is reached. Default: 100.
+    echo: bool,
+    /// How many stations [`DstarModem::last_heard`] keeps, 100 if you set nothing
+    /// else. The one that was heard the longest time ago is removed first.
     pub max_last_heard: usize,
 }
 
 impl DstarModemConfig {
-    /// Construct a transmit identity with automatic echo enabled.
+    /// Make a configuration with this callsign, without a suffix and without the
+    /// echo.
     ///
-    /// - Suffix: empty (encoded as four spaces)
-    /// - Max last-heard: 100 entries
+    /// The callsign has 1 to 8 characters of printable ASCII, but no comma. Spaces
+    /// at its end count.
     ///
     /// # Errors
     ///
-    /// Rejects blank callsigns, more than eight input bytes, non-printable
-    /// ASCII, and commas. Validation occurs before removing space padding.
+    /// | Error | Reason |
+    /// | --- | --- |
+    /// | [`DstarConfigError::TooLong`] | It has more than 8 bytes. |
+    /// | [`DstarConfigError::InvalidByte`] | It has a comma or a character outside of printable ASCII. |
+    /// | [`DstarConfigError::Identity`] | It is empty or only spaces. |
     pub fn new(callsign: &str) -> Result<Self, DstarConfigError> {
         validate_identity(callsign, IdentityField::Callsign, 8)?;
         Ok(Self {
-            callsign: Callsign::try_from_str(callsign)?,
+            callsign: callsign.parse()?,
             suffix: Suffix::EMPTY,
-            automatic_echo: true,
+            echo: false,
             max_last_heard: DEFAULT_MAX_LAST_HEARD,
         })
     }
 
-    /// Disable recording and transmission in response to inbound echo commands.
+    /// Switch the [echo](self#echo) on: the modem **transmits** what it receives in
+    /// a call to `E`.
     ///
-    /// Event dispatch and status polling still report normal voice events.
-    /// Explicit transmit methods remain available.
+    /// Without the echo, such a call is reported like any other one.
     #[must_use]
-    pub const fn without_automatic_echo(mut self) -> Self {
-        self.automatic_echo = false;
+    pub const fn with_echo(mut self) -> Self {
+        self.echo = true;
         self
     }
 
-    /// Replace the suffix while preserving validated identity.
+    /// Set the suffix behind the callsign, up to 4 characters such as `/P`.
     ///
     /// # Errors
     ///
-    /// Rejects more than four input bytes, non-printable ASCII, and commas.
+    /// Returns [`DstarConfigError::TooLong`] or [`DstarConfigError::InvalidByte`]
+    /// as [`Self::new`] does.
     pub fn with_suffix(mut self, suffix: &str) -> Result<Self, DstarConfigError> {
         validate_identity(suffix, IdentityField::Suffix, 4)?;
-        self.suffix = Suffix::try_from_str(suffix)?;
+        self.suffix = suffix.parse()?;
         Ok(self)
     }
 
-    /// Validated, space-padded transmit callsign.
+    /// Return the callsign, with spaces up to 8 bytes.
     #[must_use]
     pub const fn callsign(&self) -> Callsign {
         self.callsign
     }
 
-    /// Validated, space-padded transmit suffix.
+    /// Return the suffix, with spaces up to 4 bytes.
     #[must_use]
     pub const fn suffix(&self) -> Suffix {
         self.suffix
     }
 }
 
-/// Transmit identity field whose validation failed.
+/// The part of a [`DstarModemConfig`] that was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IdentityField {
-    /// Eight-byte MY callsign.
+    /// The callsign, up to 8 bytes.
     Callsign,
-    /// Four-byte MY suffix.
+    /// The suffix, up to 4 bytes.
     Suffix,
 }
 
-/// Invalid transmit identity; no modem I/O has occurred.
+/// Why a callsign or a suffix is refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum DstarConfigError {
-    /// Core D-STAR identity validation failed.
+    /// The callsign is empty or only spaces.
     #[error(transparent)]
     Identity(#[from] TypeError),
-    /// Input exceeds its fixed-width field before trimming.
+    /// The text is too long.
     #[error("{field:?} contains {len} bytes; at most {max} are allowed")]
     TooLong {
-        /// Identity field being validated.
+        /// The part that is wrong.
         field: IdentityField,
-        /// Supplied input length.
+        /// The length of the text in bytes.
         len: usize,
-        /// Maximum input length.
+        /// The greatest length.
         max: usize,
     },
-    /// A byte is outside printable ASCII or is a comma.
+    /// The text has a comma or a character outside of printable ASCII.
     #[error("{field:?} byte {index} is not permitted: 0x{byte:02X}")]
     InvalidByte {
-        /// Identity field being validated.
+        /// The part that is wrong.
         field: IdentityField,
-        /// Zero-based input byte offset.
+        /// The position of the byte, from 0.
         index: usize,
-        /// Rejected byte.
+        /// The byte.
         byte: u8,
     },
 }
 
-/// Validate the untrimmed fixed-width transmit boundary.
+/// Check a text before spaces are removed from its end.
 fn validate_identity(
     value: &str,
     field: IdentityField,
@@ -231,40 +234,43 @@ fn validate_identity(
     Ok(())
 }
 
-/// Failure while initializing or driving the D-STAR modem runtime.
+/// Why a [`DstarModem`] failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DstarError {
-    /// Typed framing, I/O, queue, or correlated command failure.
+    /// The modem task refused or could not do something.
     #[error(transparent)]
     Shell(#[from] ShellError),
-    /// An absolute response deadline expired.
+    /// The modem did not report its status within this time.
     #[error("D-STAR modem response timed out after {0:?}")]
     Timeout(Duration),
-    /// The receive timeout cannot be represented as a monotonic deadline.
+    /// The time that was set with [`DstarModem::set_event_timeout`] is too long for
+    /// the clock.
     #[error("invalid D-STAR event timeout: {timeout:?}")]
     InvalidEventTimeout {
-        /// Rejected polling duration.
+        /// The time.
         timeout: Duration,
     },
-    /// The modem transport or event stream closed.
+    /// The other end closed the stream, or the modem task has ended.
     #[error("D-STAR modem transport closed")]
     TransportClosed,
-    /// The modem loop reported a fatal failure.
+    /// The stream failed, and the modem task has ended.
     #[error("D-STAR modem loop failed: {message}")]
     Fatal {
-        /// Original diagnostic emitted by the modem loop.
+        /// The text of the error.
         message: String,
     },
 }
 
-/// A reflector destination that fits a D-STAR status header.
+/// The reflector that [`DstarModem::send_status_header`] names.
 ///
-/// A status header places the reflector name in the first seven RPT bytes and
-/// its module in the eighth. [`ReflectorCallsign`] alone permits eight-byte
-/// names, so this gateway-specific type validates the narrower wire invariant
-/// before any transmission begins.
-/// See the [status-header example](self).
+/// ```
+/// use mmdvm::dstar::DstarStatusReflector;
+///
+/// let reflector = DstarStatusReflector::new("REF030", 'C')?;
+/// assert_eq!(reflector.name().to_string(), "REF030");
+/// # Ok::<(), mmdvm::dstar::DstarStatusReflectorError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DstarStatusReflector {
     name: ReflectorCallsign,
@@ -272,22 +278,21 @@ pub struct DstarStatusReflector {
 }
 
 impl DstarStatusReflector {
-    /// Maximum reflector-name width in a status header.
+    /// The longest name. The module takes the last of the eight characters.
     pub const MAX_NAME_LEN: usize = 7;
 
-    /// Validate a reflector name and module for status-header transmission.
+    /// Take the name of a reflector and its module.
     ///
     /// # Errors
     ///
-    /// Returns [`DstarStatusReflectorError::InvalidValue`] when `name` is not
-    /// a recognized reflector callsign or `module` is not an uppercase ASCII
-    /// letter. Returns [`DstarStatusReflectorError::NameTooLong`] when the
-    /// validated name occupies the module byte.
+    /// Returns [`DstarStatusReflectorError::InvalidValue`] when the name is no
+    /// callsign or does not begin with `REF`, `XRF`, `XLX` or `DCS`, and when the
+    /// module is no capital letter. Returns
+    /// [`DstarStatusReflectorError::NameTooLong`] for a name with 8 characters.
     pub fn new(name: &str, module: char) -> Result<Self, DstarStatusReflectorError> {
-        let name = ReflectorCallsign::try_from_str(name)?;
-        let module = Module::try_from_char(module)?;
-        let name_len = name
-            .callsign()
+        let name: ReflectorCallsign = name.parse()?;
+        let module = Module::try_from(module)?;
+        let name_len = Callsign::from(name)
             .as_bytes()
             .iter()
             .rposition(|byte| *byte != b' ')
@@ -301,21 +306,21 @@ impl DstarStatusReflector {
         Ok(Self { name, module })
     }
 
-    /// Validated reflector callsign.
+    /// Return the name.
     #[must_use]
     pub const fn name(&self) -> &ReflectorCallsign {
         &self.name
     }
 
-    /// Validated reflector module.
+    /// Return the module.
     #[must_use]
     pub const fn module(&self) -> Module {
         self.module
     }
 
-    /// Encode the reflector name and module as one eight-byte RPT field.
+    /// Return the name, with spaces up to 7 bytes, and the module.
     #[must_use]
-    const fn to_wire_bytes(self) -> [u8; 8] {
+    fn to_wire_bytes(self) -> [u8; 8] {
         let [
             first,
             second,
@@ -325,7 +330,7 @@ impl DstarStatusReflector {
             sixth,
             seventh,
             _padding,
-        ] = *self.name.callsign().as_bytes();
+        ] = *Callsign::from(self.name).as_bytes();
         [
             first,
             second,
@@ -339,53 +344,42 @@ impl DstarStatusReflector {
     }
 }
 
-/// Why a reflector cannot be represented in a D-STAR status header.
+/// Why a reflector cannot stand in a status header.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DstarStatusReflectorError {
-    /// The reflector callsign or module is invalid.
+    /// The name or the module is wrong.
     #[error(transparent)]
     InvalidValue(#[from] TypeError),
-    /// The name consumes the eighth byte reserved for the module.
+    /// The name has no space left for the module.
     #[error("reflector name is {len} bytes; status headers allow at most {max}")]
     NameTooLong {
-        /// Supplied reflector-name length.
+        /// The length of the name in bytes.
         len: usize,
-        /// Maximum status-header reflector-name length.
+        /// The greatest length.
         max: usize,
     },
 }
 
-// ---------------------------------------------------------------------------
-// Reconnection backoff
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Last heard
-// ---------------------------------------------------------------------------
-
-/// Exact callsign bytes observed in an inbound D-STAR header.
+/// A callsign as it was received.
 ///
-/// Unlike [`DstarModemConfig`], which validates text before configuration and
-/// transmission, this receive-boundary type preserves all eight wire bytes.
-/// Use [`Self::text`] when semantic text is required and [`Self::as_bytes`]
-/// when inspecting a malformed or unidentified field.
-/// See the [receive-history example](self).
+/// After a disturbed reception it can have bytes that are no text. They are
+/// kept, and formatting shows them as escapes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ObservedDstarCallsign(Callsign);
 
 impl ObservedDstarCallsign {
-    /// Return the exact eight bytes received from the radio.
+    /// Return the eight bytes.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 8] {
         self.0.as_bytes()
     }
 
-    /// Return validated text without trailing padding.
+    /// Return the callsign without the spaces at its end.
     ///
     /// # Errors
     ///
-    /// Returns [`WireTextError`] when an observed byte is not printable ASCII.
+    /// Returns [`WireTextError`] when a byte is no printable ASCII.
     pub fn text(&self) -> Result<&str, WireTextError> {
         self.0.text()
     }
@@ -424,172 +418,169 @@ impl std::fmt::Debug for ObservedDstarCallsign {
     }
 }
 
-/// Entry in the last-heard list.
-///
-/// Tracks the most recent transmission heard from each unique callsign.
-/// Updated each time a D-STAR header is received from the radio.
-/// See the [receive-history example](self).
+/// A station that was heard, with its latest call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LastHeardEntry {
-    /// Exact origin callsign (MY field), including its fixed-width padding.
+    /// The station (MY).
     pub callsign: ObservedDstarCallsign,
-    /// Exact origin suffix (MY suffix field), including its padding.
+    /// The suffix of its callsign.
     pub suffix: Suffix,
-    /// Exact destination callsign (UR field).
+    /// Whom it called (UR).
     pub destination: ObservedDstarCallsign,
-    /// Exact repeater 1 callsign.
+    /// The first repeater (RPT1).
     pub repeater1: ObservedDstarCallsign,
-    /// Exact repeater 2 callsign.
+    /// The second repeater (RPT2).
     pub repeater2: ObservedDstarCallsign,
-    /// When this station was last heard.
+    /// When [`DstarModem`] read the header of the call.
     pub timestamp: Instant,
 }
 
 impl LastHeardEntry {
-    /// How long ago this station was heard, as of `now`.
-    ///
-    /// The caller supplies the clock reading (typically
-    /// `Instant::now()`), keeping display code testable. Saturates to
-    /// zero if `now` precedes the entry's own timestamp, so render
-    /// paths never panic on clock skew.
+    /// Return how long before `now` the station was heard, or zero if `now` is
+    /// earlier than that.
     #[must_use]
     pub fn age(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.timestamp)
     }
 }
 
-/// A D-STAR receive frame that violated the gateway stream state.
+/// A D-STAR frame that came without a header before it.
 ///
-/// These violations are non-fatal: they are surfaced as typed events so a
-/// long-running gateway can retain the exact offending data, report the
-/// discontinuity, and continue waiting for the next valid header.
+/// The beginning of the call was not received. The next header starts a new
+/// one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum DstarProtocolViolation {
-    /// Voice data arrived without a preceding active D-STAR header.
+    /// A voice frame.
     #[error("D-STAR voice data arrived without an active header")]
     VoiceDataWithoutHeader {
-        /// The complete rejected voice frame.
+        /// The frame.
         frame: VoiceFrame,
     },
-    /// End-of-transmission arrived without a preceding active header.
+    /// The end of a transmission.
     #[error("D-STAR end-of-transmission arrived without an active header")]
     EndOfTransmissionWithoutHeader,
-    /// Signal-loss arrived without a preceding active header.
+    /// The loss of the signal.
     #[error("D-STAR signal-loss arrived without an active header")]
     SignalLostWithoutHeader,
 }
 
-// ---------------------------------------------------------------------------
-// Event enum
-// ---------------------------------------------------------------------------
-
-/// An event produced by [`DstarModem::next_event`].
+/// What [`DstarModem::next_event`] returns.
 ///
-/// Each variant represents a distinct category of D-STAR gateway
-/// activity. The gateway translates raw MMDVM responses into these
-/// typed events so callers never need to parse wire data.
+/// The [module](self#events) has the order of the events.
 #[derive(Debug)]
 pub enum DstarEvent {
-    /// A voice transmission started (header received from radio).
+    /// A station begins to transmit.
     VoiceStart(DstarHeader),
-    /// A voice data frame received from the radio.
+    /// A voice frame was received, 20 ms of voice.
     VoiceData(VoiceFrame),
-    /// Voice transmission ended cleanly (EOT received).
+    /// The transmission has ended.
     VoiceEnd,
-    /// Voice transmission lost (no clean EOT, signal lost).
+    /// The transmission broke off: the signal was lost, events were lost, or
+    /// another transmission began. Its text message is lost, too.
     VoiceLost,
-    /// Automatic echo recording exceeded its fixed frame budget.
+    /// A call to the [echo](self#echo) is too long. The whole recording is dropped,
+    /// and nothing is sent back.
     ///
-    /// The complete recording was discarded, with no playback queued. Normal
-    /// voice reception continues through the current stream's boundary. This
-    /// event follows the [`Self::VoiceData`] that exceeded the budget and is
-    /// emitted only once for that recording.
+    /// The call goes on, and its other voice frames are reported.
     EchoRecordingAborted {
-        /// Maximum retained frames; see [`MAX_ECHO_RECORDING_FRAMES`].
+        /// [`MAX_ECHO_RECORDING_FRAMES`].
         frame_limit: usize,
     },
-    /// The modem's bounded event ring overwrote events before this
-    /// consumer could receive them.
+    /// The program was too slow: more than 256 events of the modem task were not
+    /// read, and the oldest are lost.
     EventsDropped {
-        /// Exact number of missing raw modem events.
+        /// The number of lost events.
         count: u64,
     },
-    /// A receive frame violated the D-STAR stream state.
+    /// A D-STAR frame came without a header before it.
     ProtocolViolation(DstarProtocolViolation),
-    /// A slow data text message was decoded from the voice stream.
+    /// The text message of the transmission that has just ended.
     TextMessage(SlowDataTextMessage),
-    /// A station was heard (added or updated in the last-heard list).
+    /// The station that begins to transmit, as it now stands first in
+    /// [`DstarModem::last_heard`].
     StationHeard(LastHeardEntry),
-    /// A URCALL command requiring caller policy was detected in the header.
+    /// The station asks the program for something: to link a reflector, to end the
+    /// link, or to say what is linked.
     ///
-    /// Unlink, information, and reflector-link requests are passed to the
-    /// caller. Exact echo requests are handled locally by this runtime and
-    /// do not emit this event; ordinary destinations do not emit it either.
+    /// A call to the echo is no such event.
     UrCallCommand(UrCallAction),
-    /// Modem status update received.
+    /// The first status of the modem, or one after which its transmitter was
+    /// switched on or off.
     StatusUpdate(ModemStatus),
-    /// A non-terminal modem event that is not translated into a higher-level
-    /// D-STAR event.
-    ///
-    /// This preserves diagnostic and not-yet-modeled data such as dropped TX
-    /// frames, malformed modem responses, transparent/serial payloads, and
-    /// future [`Event`] variants. Callers can inspect the exact event
-    /// instead of mistaking it for quiet airtime.
+    /// Any other event of the modem task, for example a debug message or a frame
+    /// that does not fit its command.
     ModemEvent(Event),
 }
 
-// ---------------------------------------------------------------------------
-// Gateway struct
-// ---------------------------------------------------------------------------
+/// The text message in the slow data of one received transmission.
+#[derive(Debug, Clone)]
+struct ReceivedText {
+    collector: SlowDataCollector,
+    /// Number of the next frame, which the modem does not send. A transmission
+    /// begins with frame 0.
+    next_sequence: FrameSequence,
+    /// The last complete message.
+    message: Option<SlowDataTextMessage>,
+}
 
-/// D-STAR voice runtime over a caller-owned MMDVM stream.
+impl ReceivedText {
+    const fn new() -> Self {
+        Self {
+            collector: SlowDataCollector::new(),
+            next_sequence: FrameSequence::ZERO,
+            message: None,
+        }
+    }
+
+    /// Read the slow data of the next frame.
+    fn push(&mut self, slow_data: [u8; 3]) {
+        if slow_data == DSTAR_SYNC_BYTES && self.next_sequence != FrameSequence::ZERO {
+            // The pattern marks frame 0, so frames are missing before it.
+            self.collector = SlowDataCollector::new();
+            self.next_sequence = FrameSequence::ZERO;
+        }
+        let sequence = self.next_sequence;
+        self.next_sequence = sequence.next();
+        for received in self.collector.push(sequence, slow_data) {
+            if let Ok(SlowData::Text(message)) = received {
+                self.message = Some(message);
+            }
+        }
+    }
+}
+
+/// A modem in D-STAR.
 ///
-/// Manages the MMDVM session, tracks voice transmissions, decodes
-/// slow data messages, and maintains a last-heard list. This is the
-/// building block for D-STAR reflector clients --- it handles the
-/// radio side of the gateway while the user provides the network side.
-///
-/// See the [module-level documentation](self) for architecture details
-/// and a full usage example.
-///
-/// Dropping this value signals its modem task to stop but does not await
-/// completion. Use [`Self::into_modem`] and [`AsyncModem::shutdown`] when the
-/// underlying stream must be recovered before another consumer takes it.
+/// [`initialize`](Self::initialize) makes one of a running [`AsyncModem`], and
+/// [`into_modem`](Self::into_modem) gives that back to end it and get the
+/// stream. When this value is dropped instead, the stream is lost.
 pub struct DstarModem<S> {
-    /// The underlying MMDVM async modem.
     modem: AsyncModem<S>,
-    /// Gateway configuration.
     config: DstarModemConfig,
-    /// Slow data decoder for the current RX stream.
-    slow_data: SlowDataTextCollector,
-    /// Frame counter for slow data decoding within a transmission.
-    slow_data_frame_index: u8,
-    /// Last-heard station list, newest first.
+    /// The text message of the transmission that is being received.
+    text: ReceivedText,
+    /// The newest station first.
     last_heard: Vec<LastHeardEntry>,
-    /// Whether a voice transmission is currently active (RX from radio).
+    /// Whether a transmission is being received.
     rx_active: bool,
-    /// The D-STAR header for the currently active RX transmission.
+    /// The header of this transmission.
     rx_header: Option<DstarHeader>,
-    /// Buffered events to emit on the next `next_event` call.
+    /// What the next calls of `next_event` return.
     pending_events: VecDeque<DstarEvent>,
-    /// Echo recording buffer (header + voice frames).
-    echo_header: Option<DstarHeader>,
-    /// Echo recorded voice frames.
-    echo_frames: Vec<VoiceFrame>,
-    /// Whether echo recording is active.
-    echo_active: bool,
-    /// Per-event poll timeout (configurable via [`Self::set_event_timeout`]).
+    /// The call that is being recorded for the echo.
+    recording: Option<Recording>,
+    /// The echo that is being sent.
+    playback: Option<Playback>,
+    /// Whether the program transmits: it has sent a header, and no end yet.
+    sending: bool,
+    /// How long `next_event` waits.
     event_timeout: Duration,
-    /// Last observed TX state from the modem's status responses. Used
-    /// to emit a `StatusUpdate` event only on rising / falling edges,
-    /// which keeps the event channel from being flooded with the modem's
-    /// periodic status stream while surfacing observed changes in
-    /// `tx()`.
-    /// `None` until the first status response arrives.
+    /// Whether the modem transmitted at its last status, `None` before the first
+    /// one.
     last_tx_active: Option<bool>,
-    /// Previous status health bits (overflow/lockout, TX and CD bits
-    /// masked out) for rising-edge warn logging.
+    /// The overflow and lockout flags of the last status. A flag is logged when it
+    /// appears, and not with every status.
     last_health_bits: Option<u8>,
 }
 
@@ -604,24 +595,21 @@ impl<S> std::fmt::Debug for DstarModem<S> {
 }
 
 impl<S: Transport + 'static> DstarModem<S> {
-    /// Initialize D-STAR on a modem whose binary protocol is already proved.
+    /// Configure the modem and switch it to D-STAR.
     ///
-    /// Confirms the selected `wire_config` version and profile, sends D-STAR-only
-    /// `SetConfig`, awaits its matching ACK, then issues
-    /// correlated `SetMode(Dstar)`. Neither CAT commands nor mode restoration
-    /// are part of this operation.
+    /// The modem gets `wire_config` only if its version fits. It must confirm the
+    /// configuration and then the mode, each within 2 seconds.
     ///
     /// # Errors
     ///
-    /// Returns the original modem handle and the typed initialization error.
-    /// The caller must shut down or otherwise recover that handle explicitly.
+    /// Returns the modem with the error, which is a [`DstarError::Shell`]. See
+    /// [`AsyncModem::configure_dstar`] and [`AsyncModem::set_mode`]. The modem task
+    /// still runs; [`AsyncModem::shutdown`] ends it.
     ///
     /// # Cancellation
     ///
-    /// Consumes the modem. Cancelling this future drops its handle; submitted
-    /// commands may already have reached the device. Await completion to get
-    /// the modem handle back on failure; cancellation rolls back no part of the
-    /// modem configuration.
+    /// When the future is dropped, the stream is lost. The modem may have got the
+    /// configuration or the mode already.
     pub async fn initialize(
         mut modem: AsyncModem<S>,
         config: DstarModemConfig,
@@ -634,26 +622,27 @@ impl<S: Transport + 'static> DstarModem<S> {
         Ok(Self {
             modem,
             config,
-            slow_data: SlowDataTextCollector::new(),
-            slow_data_frame_index: 0,
+            text: ReceivedText::new(),
             last_heard: Vec::new(),
             rx_active: false,
             rx_header: None,
             pending_events: VecDeque::new(),
-            echo_header: None,
-            echo_frames: Vec::new(),
-            echo_active: false,
+            recording: None,
+            playback: None,
+            sending: false,
             event_timeout: EVENT_POLL_TIMEOUT,
             last_tx_active: None,
             last_health_bits: None,
         })
     }
 
-    /// Return the running modem without writing, shutting down, or reopening.
+    /// Return the modem, whose task goes on.
     ///
-    /// Use [`AsyncModem::shutdown`] to stop the modem task and reclaim its
-    /// stream, then apply the caller's model-specific policy. Shutdown may
-    /// drop queued transmit frames.
+    /// [`AsyncModem::shutdown`] ends the task and returns the stream.
+    ///
+    /// An [echo](self#echo) is cut short: the task still sends the voice that it
+    /// has got, 64 frames at most, and the end. After [`AsyncModem::shutdown`], it
+    /// sends only the end.
     #[must_use]
     pub fn into_modem(self) -> AsyncModem<S> {
         self.modem
@@ -661,38 +650,33 @@ impl<S: Transport + 'static> DstarModem<S> {
 }
 
 impl<S: Transport + 'static> DstarModem<S> {
-    /// Process pending I/O and return the next event.
+    /// Wait for the next event, 500 ms at most if nothing else is
+    /// [set](Self::set_event_timeout).
     ///
-    /// Each call waits up to [`Self::set_event_timeout`] for a new MMDVM
-    /// event from the modem loop, translates it into a [`DstarEvent`],
-    /// and returns. `Ok(None)` is a quiet poll interval, not end-of-stream;
-    /// callers should do other work and poll again. Periodic status frames are
-    /// consumed without being returned when their transmitter state has not
-    /// changed.
+    /// Returns `None` when nothing was received in this time. A status without news
+    /// does not count.
+    ///
+    /// An [echo](self#echo) goes on meanwhile.
     ///
     /// # Errors
     ///
-    /// Returns terminal modem failures or a failed automatic echo response.
-    /// Returns [`DstarError::InvalidEventTimeout`] when the configured timeout
-    /// cannot be represented as a monotonic deadline.
-    /// Malformed receive frames are surfaced as nonfatal diagnostic events.
+    /// | Error | Reason |
+    /// | --- | --- |
+    /// | [`DstarError::TransportClosed`] | The other end closed the stream, or the modem task has ended. |
+    /// | [`DstarError::Fatal`] | The stream failed. |
+    /// | [`DstarError::InvalidEventTimeout`] | The time that was set is too long for the clock. |
     ///
     /// # Cancellation
     ///
-    /// Waiting for input is cancellation-safe. Processing an echo EOT may
-    /// submit transmit work before cancellation; receive state and decoded
-    /// text and the observed voice-end event are retained before that first
-    /// await, but echo playback is not cancellation-atomic and must not be
-    /// automatically retried.
+    /// No event and no voice of an echo is lost when the future is dropped.
     pub async fn next_event(&mut self) -> Result<Option<DstarEvent>, DstarError> {
-        // Drain buffered events first (e.g. UrCallCommand after VoiceStart).
+        self.feed_echo();
         if let Some(evt) = self.pending_events.pop_front() {
             return Ok(Some(evt));
         }
 
-        // Coalesced periodic status is not a quiet-airtime result. Continue
-        // draining under one absolute deadline so status cannot prematurely
-        // end a caller's drain loop or extend its requested time budget.
+        // One limit for all events that are read here. A status without news neither
+        // ends the wait nor makes it longer.
         let timeout = self.event_timeout;
         let deadline = tokio::time::Instant::now()
             .checked_add(timeout)
@@ -702,47 +686,64 @@ impl<S: Transport + 'static> DstarModem<S> {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            let raw = match tokio::time::timeout(remaining, self.modem.next_event()).await {
+            let raw = match tokio::time::timeout(remaining, self.next_raw_event()).await {
                 Ok(Some(raw)) => raw,
                 Ok(None) => {
-                    // The modem task exited and its event channel is
-                    // fully drained. The terminal event (if any) was
-                    // already consumed; this closed channel is the
-                    // only remaining signal, and a dead modem must
-                    // never read as quiet airtime.
+                    // The modem task has ended, and all its events are read.
                     return Err(DstarError::TransportClosed);
                 }
-                // Idle poll timeout: genuinely no event this cycle.
                 Err(_elapsed) => return Ok(None),
             };
-            if let Some(evt) = self.dispatch_event(raw).await? {
+            if let Some(evt) = self.dispatch_event(raw)? {
                 return Ok(Some(evt));
             }
-            // `dispatch_event` returned `Ok(None)`: an unchanged periodic
-            // status was consumed. Keep pulling from the MMDVM channel
-            // within the same deadline so status polling cannot short-circuit
-            // the caller's drain loop.
         }
     }
 
-    /// Dispatch a raw [`Event`] into a [`DstarEvent`].
-    async fn dispatch_event(&mut self, raw: Event) -> Result<Option<DstarEvent>, DstarError> {
-        // Terminal events (transport gone, loop dying) become session
-        // errors; a dead modem must never read as quiet airtime.
+    /// Wait for the next event of the modem task, and hand it the voice of an echo
+    /// meanwhile.
+    ///
+    /// Only waiting takes time here. So no event and no voice is lost when the
+    /// future is dropped.
+    async fn next_raw_event(&mut self) -> Option<Event> {
+        loop {
+            self.feed_echo();
+            let playback = self.playback.as_ref();
+            let space_for_echo = async {
+                match playback {
+                    Some(playback) => playback.wait_for_space().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                event = self.modem.next_event() => return event,
+                () = space_for_echo => {}
+            }
+        }
+    }
+
+    /// Hand the modem task as much voice of the echo as it takes.
+    fn feed_echo(&mut self) {
+        if self.playback.as_mut().is_some_and(|echo| !echo.feed()) {
+            self.playback = None;
+        }
+    }
+
+    /// Make the event for the program of one of the modem task, and queue those
+    /// that follow it.
+    fn dispatch_event(&mut self, raw: Event) -> Result<Option<DstarEvent>, DstarError> {
         if let Some(err) = terminal_event_error(&raw) {
             return Err(err);
         }
         match raw {
             Event::DstarHeaderRx { bytes } => {
                 let header = DstarHeader::decode(&bytes);
-                let preempted = self.rx_active;
+                let interrupted = self.rx_active;
                 let followup_start = self.pending_events.len();
                 self.handle_voice_start(header);
-                if preempted {
-                    // A second header ends the active stream rather than
-                    // silently replacing it. `handle_voice_start` has already
-                    // reset the old stream and queued the new stream's
-                    // secondary events; insert its VoiceStart before those.
+                if interrupted {
+                    // The queue has the events that follow the start already.
                     self.pending_events
                         .insert(followup_start, DstarEvent::VoiceStart(header));
                     Ok(Some(DstarEvent::VoiceLost))
@@ -751,13 +752,7 @@ impl<S: Transport + 'static> DstarModem<S> {
                 }
             }
             Event::DstarDataRx { bytes } => {
-                // MMDVM and reflector voice payloads share wire byte order;
-                // preserve AMBE and slow-data bytes without bit reversal.
-                let [a0, a1, a2, a3, a4, a5, a6, a7, a8, s0, s1, s2] = bytes;
-                let frame = VoiceFrame {
-                    ambe: [a0, a1, a2, a3, a4, a5, a6, a7, a8],
-                    slow_data: [s0, s1, s2],
-                };
+                let frame = VoiceFrame::from_bytes(bytes);
                 if !self.rx_active {
                     return Ok(Some(DstarEvent::ProtocolViolation(
                         DstarProtocolViolation::VoiceDataWithoutHeader { frame },
@@ -766,7 +761,7 @@ impl<S: Transport + 'static> DstarModem<S> {
                 self.handle_voice_data(frame);
                 Ok(Some(DstarEvent::VoiceData(frame)))
             }
-            Event::DstarEot if self.rx_active => self.on_eot().await,
+            Event::DstarEot if self.rx_active => Ok(Some(self.on_eot())),
             Event::DstarEot => Ok(Some(DstarEvent::ProtocolViolation(
                 DstarProtocolViolation::EndOfTransmissionWithoutHeader,
             ))),
@@ -795,9 +790,6 @@ impl<S: Transport + 'static> DstarModem<S> {
                 }
                 Ok(Some(DstarEvent::EventsDropped { count }))
             }
-            // The modem session discarded queued TX frames, so a transmission
-            // whose sends all reported success was truncated on air. A
-            // terminal event always follows this one.
             event @ Event::TxDropped { frames } => {
                 tracing::warn!(
                     target: "mmdvm::dstar",
@@ -806,9 +798,6 @@ impl<S: Transport + 'static> DstarModem<S> {
                 );
                 Ok(Some(DstarEvent::ModemEvent(event)))
             }
-            // The radio sent a frame violating the MMDVM layout for
-            // its command byte. Non-fatal, but a rising count means a
-            // degrading link (or a firmware quirk worth capturing).
             Event::ProtocolViolation { command, detail } => {
                 tracing::warn!(
                     target: "mmdvm::dstar",
@@ -821,16 +810,10 @@ impl<S: Transport + 'static> DstarModem<S> {
                     detail,
                 })))
             }
-            // Periodic status arrives at 4 Hz. Emit a `StatusUpdate` only on a
-            // TX-flag edge, so the event channel is not flooded while callers
-            // still see observed changes in the modem's TX flag.
             Event::Status(status) => {
                 let event = self.handle_status(status);
                 Ok(event)
             }
-            // Preserve everything else exactly. The raw enum is
-            // `#[non_exhaustive]`, so this also carries future modem events
-            // without converting them into an ambiguous `Ok(None)`.
             other => {
                 log_noise_event(&other);
                 Ok(Some(DstarEvent::ModemEvent(other)))
@@ -838,73 +821,56 @@ impl<S: Transport + 'static> DstarModem<S> {
         }
     }
 
-    /// Observe one periodic modem status without flooding the public event
-    /// stream, returning an event only when the transmitter changes state.
+    /// Return an event for the first status, and when the transmitter was switched
+    /// on or off.
     fn handle_status(&mut self, status: ModemStatus) -> Option<DstarEvent> {
         log_noise_event(&Event::Status(status));
 
-        // Health flags log at warn on their rising edge. This surfaces a
-        // degrading modem without repeating the warning at the 4 Hz poll rate.
-        let health_now = status.flags.bits() & !0x01 & !0x40;
+        let flags = status.flags;
+        // Without the transmitter (0x01) and the carrier (0x40).
+        let health_now = flags.bits() & !0x01 & !0x40;
         let health_prev = self.last_health_bits.unwrap_or(0);
         let rising = health_now & !health_prev;
         if rising != 0 {
             tracing::warn!(
-                adc_overflow = status.adc_overflow(),
-                rx_overflow = status.rx_overflow(),
-                tx_overflow = status.tx_overflow(),
-                dac_overflow = status.dac_overflow(),
-                lockout = status.lockout(),
+                adc_overflow = flags.adc_overflow(),
+                rx_overflow = flags.rx_overflow(),
+                tx_overflow = flags.tx_overflow(),
+                dac_overflow = flags.dac_overflow(),
+                lockout = flags.lockout(),
                 "MMDVM modem health flag raised"
             );
         }
         self.last_health_bits = Some(health_now);
 
-        let tx_now = status.tx();
+        let tx_now = flags.tx();
         let changed = self.last_tx_active != Some(tx_now);
         self.last_tx_active = Some(tx_now);
         changed.then_some(DstarEvent::StatusUpdate(status))
     }
 
-    /// Handle a received D-STAR EOT, emitting any queued text message
-    /// and driving echo playback if the record phase was active.
-    async fn on_eot(&mut self) -> Result<Option<DstarEvent>, DstarError> {
-        // Reset ALL reception state and queue the boundary and text BEFORE
-        // any await: if the caller's future is cancelled mid-echo-
-        // playback, the gateway must not be left claiming an RX that
-        // already ended (and the text message must not be lost).
-        let text_event = self.take_text_message();
-        let echo_recording = if self.echo_active {
-            self.echo_header
-                .take()
-                .map(|header| (header, std::mem::take(&mut self.echo_frames)))
-        } else {
-            None
-        };
-        self.reset_receive_state();
-        let end_event_index = self.pending_events.len();
-        self.pending_events.push_back(DstarEvent::VoiceEnd);
-        if let Some(text) = text_event {
+    /// End the transmission, and begin its echo.
+    fn on_eot(&mut self) -> DstarEvent {
+        if let Some(text) = self.text.message.take() {
             self.pending_events.push_back(DstarEvent::TextMessage(text));
         }
-        if let Some((header, frames)) = echo_recording {
-            self.play_echo(header, frames).await?;
+        let recording = self.recording.take();
+        self.reset_receive_state();
+        if let Some(recording) = recording {
+            self.play_echo(recording);
         }
-        // Preserve the normal primary-before-secondary return order. If
-        // playback failed or was cancelled, the queued boundary remains
-        // available to the next event call instead of disappearing.
-        Ok(self.pending_events.remove(end_event_index))
+        DstarEvent::VoiceEnd
     }
 
-    /// Handle a received D-STAR header (internal).
+    /// Begin a transmission, and queue the events that follow its start.
     fn handle_voice_start(&mut self, header: DstarHeader) {
         self.reset_receive_state();
+        // An echo ends when a call begins. The modem task has cut it short already,
+        // unless the program reads this header very late.
+        self.playback = None;
         self.rx_active = true;
         self.rx_header = Some(header);
 
-        // Update last-heard before command-specific handling. The
-        // VoiceStart is returned directly by `dispatch_event`; this
-        // queued StationHeard therefore follows it deterministically.
         let entry = LastHeardEntry {
             callsign: header.my_call.into(),
             suffix: header.my_suffix,
@@ -917,21 +883,12 @@ impl<S: Transport + 'static> DstarModem<S> {
         self.pending_events
             .push_back(DstarEvent::StationHeard(entry));
 
-        // Classify special commands directly from the lossless receive
-        // callsign. Opaque wire bytes remain intact in the destination
-        // variant and can never be fabricated into a command by UTF-8
-        // replacement, truncation, or padding.
-        let action = UrCallAction::classify(header.ur_call);
-        match &action {
+        let action = UrCallAction::from(header.ur_call);
+        match action {
             UrCallAction::Cq | UrCallAction::Callsign(_) => {}
             UrCallAction::Echo => {
-                if !self.config.automatic_echo {
-                    return;
-                }
-                self.echo_active = true;
-                self.echo_header = Some(header);
-                if self.echo_frames.capacity() < MAX_ECHO_RECORDING_FRAMES {
-                    self.echo_frames = Vec::with_capacity(MAX_ECHO_RECORDING_FRAMES);
+                if self.config.echo {
+                    self.recording = Some(Recording::new(header));
                 }
             }
             _ => {
@@ -941,115 +898,105 @@ impl<S: Transport + 'static> DstarModem<S> {
         }
     }
 
-    /// Handle a received D-STAR voice frame (internal).
+    /// Take over a voice frame.
     fn handle_voice_data(&mut self, frame: VoiceFrame) {
-        // Feed the slow data collector. Non-zero index so the
-        // sync-frame codepath in the collector doesn't fire.
-        let idx = (self.slow_data_frame_index % 20) + 1;
-        self.slow_data.push(frame.slow_data, idx);
-        self.slow_data_frame_index = self.slow_data_frame_index.wrapping_add(1);
+        self.text.push(frame.slow_data);
 
-        if self.echo_active {
-            if self.echo_frames.len() < MAX_ECHO_RECORDING_FRAMES {
-                self.echo_frames.push(frame);
-            } else {
-                self.echo_active = false;
-                self.echo_header = None;
-                self.echo_frames.clear();
-                self.pending_events
-                    .push_back(DstarEvent::EchoRecordingAborted {
-                        frame_limit: MAX_ECHO_RECORDING_FRAMES,
-                    });
-                tracing::warn!(
-                    frame_limit = MAX_ECHO_RECORDING_FRAMES,
-                    "D-STAR echo recording discarded after exceeding its frame limit"
-                );
-            }
+        if self
+            .recording
+            .as_mut()
+            .is_some_and(|call| !call.push(frame))
+        {
+            self.recording = None;
+            self.pending_events
+                .push_back(DstarEvent::EchoRecordingAborted {
+                    frame_limit: MAX_ECHO_RECORDING_FRAMES,
+                });
+            tracing::warn!(
+                frame_limit = MAX_ECHO_RECORDING_FRAMES,
+                "D-STAR echo recording discarded after exceeding its frame limit"
+            );
         }
     }
 
-    /// Send a D-STAR voice header to the radio for transmission.
+    /// Queue a header, the beginning of a transmission.
     ///
-    /// Enqueues the header in the mmdvm TX queue, which is drained
-    /// when the modem reports enough D-STAR FIFO space.
+    /// Returns as soon as the frame is queued. The modem gets it when it has space.
+    /// An [echo](self#echo) that is being sent ends before it.
     ///
     /// # Errors
     ///
-    /// Returns [`DstarError::Shell`] for a closed modem or a full TX queue.
+    /// Returns [`DstarError::Shell`] with
+    ///
+    /// - [`ShellError::BufferFull`] when 64 frames wait already;
+    /// - [`ShellError::SessionClosed`] when the modem task has ended.
     ///
     /// # Cancellation
     ///
-    /// Not cancellation-atomic. A queued frame may transmit even if the
-    /// caller stops awaiting its result; see [`AsyncModem::send_dstar_header`].
+    /// The frame can be sent although the future was dropped.
     pub async fn send_header(&mut self, header: &DstarHeader) -> Result<(), DstarError> {
-        let encoded = header.encode();
+        let was_sending = std::mem::replace(&mut self.sending, true);
+        let result = self.queue_header(header).await;
+        if result.is_err() {
+            self.sending = was_sending;
+        }
+        result
+    }
+
+    /// Queue a header, and drop the rest of an echo. The modem task cuts the echo
+    /// short before it takes the header.
+    async fn queue_header(&mut self, header: &DstarHeader) -> Result<(), DstarError> {
+        self.playback = None;
         self.modem
-            .send_dstar_header(encoded)
+            .send_dstar_header(header.encode())
             .await
             .map_err(DstarError::from)
     }
 
-    /// Send a D-STAR voice data frame to the radio for transmission.
-    ///
-    /// Enqueues the frame in the mmdvm TX queue. Pacing is handled
-    /// inside the mmdvm modem loop; no host-side sleep is introduced
-    /// here.
+    /// Queue a voice frame, 20 ms of a transmission.
     ///
     /// # Errors
     ///
-    /// Returns [`DstarError::Shell`] for a closed modem or a full TX queue.
+    /// As [`Self::send_header`].
     ///
     /// # Cancellation
     ///
-    /// Has the same non-atomic submission contract as [`Self::send_header`].
+    /// As [`Self::send_header`].
     pub async fn send_voice(&mut self, frame: &VoiceFrame) -> Result<(), DstarError> {
-        // The modem accepts the same AMBE and slow-data wire byte order
-        // delivered to callers on the receive path.
-        let mut data = [0u8; 12];
-        if let Some(dst) = data.get_mut(..9) {
-            dst.copy_from_slice(&frame.ambe);
-        }
-        if let Some(dst) = data.get_mut(9..12) {
-            dst.copy_from_slice(&frame.slow_data);
-        }
-        tracing::trace!(target: "mmdvm::hang_hunt", "gateway.send_voice: awaiting modem.send_dstar_data");
-        let r = self
-            .modem
-            .send_dstar_data(data)
+        self.modem
+            .send_dstar_data(frame.to_bytes())
             .await
-            .map_err(DstarError::from);
-        tracing::trace!(target: "mmdvm::hang_hunt", "gateway.send_voice: modem.send_dstar_data returned");
-        r
+            .map_err(DstarError::from)
     }
 
-    /// Send end-of-transmission to the radio.
+    /// Queue the end of a transmission.
     ///
     /// # Errors
     ///
-    /// Returns [`DstarError::Shell`] for a closed modem or a full TX queue.
+    /// As [`Self::send_header`].
     ///
     /// # Cancellation
     ///
-    /// Has the same non-atomic submission contract as [`Self::send_header`].
+    /// As [`Self::send_header`].
     pub async fn send_eot(&mut self) -> Result<(), DstarError> {
-        self.modem.send_dstar_eot().await.map_err(DstarError::from)
+        self.modem.send_dstar_eot().await?;
+        self.sending = false;
+        Ok(())
     }
 
-    /// Send a status header to the radio indicating connection state.
+    /// Queue a header that names the linked reflector, or `DIRECT` without one.
     ///
-    /// When connected to a reflector, sets RPT1/RPT2 to the reflector
-    /// name + module and UR to CQCQCQ. When disconnected, sets
-    /// RPT1/RPT2 to "DIRECT".
-    ///
-    /// The receiving modem decides how this header affects its display.
+    /// The name and the module stand in RPT1 and RPT2, and the call goes to
+    /// `CQCQCQ`. No voice and no end follow. What the radio shows is up to the
+    /// radio.
     ///
     /// # Errors
     ///
-    /// Returns [`DstarError::Shell`] if submission fails.
+    /// As [`Self::send_header`].
     ///
     /// # Cancellation
     ///
-    /// Has the same non-atomic submission contract as [`Self::send_header`].
+    /// As [`Self::send_header`].
     pub async fn send_status_header(
         &mut self,
         reflector: Option<DstarStatusReflector>,
@@ -1065,79 +1012,66 @@ impl<S: Transport + 'static> DstarModem<S> {
             my_suffix: self.config.suffix,
         };
 
-        self.send_header(&header).await
+        self.queue_header(&header).await
     }
 
-    /// Set the receive timeout for `next_event` polling.
+    /// Set how long [`Self::next_event`] waits.
     ///
-    /// Zero permits only already buffered D-STAR events to be returned.
-    /// [`Self::next_event`] returns [`DstarError::InvalidEventTimeout`] if a
-    /// monotonic deadline cannot represent this duration.
+    /// With zero it returns only events that follow an earlier one, such as the
+    /// text message after the end of a transmission.
     pub const fn set_event_timeout(&mut self, timeout: Duration) {
         self.event_timeout = timeout;
     }
 
-    /// Current receive timeout for `next_event` polling.
-    ///
-    /// Mirrors [`Self::set_event_timeout`]. Callers that temporarily
-    /// drop the timeout (e.g. during a tight event-drain loop) use
-    /// this to save and restore the prior value.
+    /// Return how long [`Self::next_event`] waits.
     #[must_use]
     pub const fn event_timeout(&self) -> Duration {
         self.event_timeout
     }
 
-    /// Get the last-heard list (newest first).
+    /// Return the stations that were heard, the latest first. Each callsign is in
+    /// the list once.
     #[must_use]
     pub fn last_heard(&self) -> &[LastHeardEntry] {
         &self.last_heard
     }
 
-    /// Poll the modem status.
+    /// Ask for the status and return the next one that arrives, within 2 seconds.
     ///
-    /// Requests an immediate `GetStatus` and returns the next status
-    /// event delivered by the modem loop. The mmdvm modem loop also
-    /// polls status periodically (every 250 ms), so callers rarely
-    /// need this. One two-second absolute deadline covers request submission,
-    /// waiting for status, and dispatch of unrelated events, including echo
-    /// playback. Continuing voice traffic cannot restart this deadline.
+    /// What arrives before it is kept for [`Self::next_event`], in the same order.
+    /// An [echo](self#echo) goes on meanwhile. The modem task asks for the status
+    /// every 250 ms by itself.
     ///
     /// # Errors
     ///
-    /// Returns an error if the status request fails or the modem loop
-    /// exits before delivering a status event. Returns [`DstarError::Timeout`]
-    /// if any part of the operation exceeds the whole-operation deadline.
+    /// - [`DstarError::Timeout`]: no status came in time.
+    /// - [`DstarError::TransportClosed`] and [`DstarError::Fatal`]: as
+    ///   [`Self::next_event`].
+    /// - [`DstarError::Shell`]: as [`AsyncModem::request_status`].
     ///
     /// # Cancellation
     ///
-    /// The status request may already be queued when cancelled. Received
-    /// voice events, including an observed EOT, are retained in the normal
-    /// event queue. Automatic echo playback follows [`Self::next_event`]'s
-    /// non-atomic TX contract: a timeout can interrupt playback after some
-    /// frames have been submitted and must not trigger automatic replay.
+    /// As [`Self::next_event`].
     pub async fn poll_status(&mut self) -> Result<ModemStatus, DstarError> {
         let deadline = tokio::time::Instant::now() + STATUS_POLL_TIMEOUT;
         tokio::time::timeout_at(deadline, async {
             self.modem.request_status().await?;
 
             loop {
-                // A ready event burst must not starve the timeout future.
+                // The timeout does not run while events are ready.
                 if tokio::time::Instant::now() >= deadline {
                     return Err(DstarError::Timeout(STATUS_POLL_TIMEOUT));
                 }
                 let evt = self
-                    .modem
-                    .next_event()
+                    .next_raw_event()
                     .await
                     .ok_or(DstarError::TransportClosed)?;
                 if let Event::Status(status) = evt {
                     return Ok(status);
                 }
-                // Preserve unrelated events and primary-before-secondary
-                // ordering while leaving older queued events first. The
-                // outer deadline also bounds asynchronous echo dispatch.
+                // Behind older events, and before those that follow this one.
                 let insertion_index = self.pending_events.len();
-                if let Some(dstar_event) = self.dispatch_event(evt).await? {
+                if let Some(dstar_event) = self.dispatch_event(evt)? {
                     self.pending_events.insert(insertion_index, dstar_event);
                 }
             }
@@ -1146,48 +1080,35 @@ impl<S: Transport + 'static> DstarModem<S> {
         .map_err(|_| DstarError::Timeout(STATUS_POLL_TIMEOUT))?
     }
 
-    /// Check if a voice transmission is currently active (RX from radio).
+    /// Return whether a transmission is being received.
     #[must_use]
     pub const fn is_receiving(&self) -> bool {
         self.rx_active
     }
 
-    /// Get the current RX header, if a voice transmission is active.
+    /// Return the header of the transmission that is being received.
     #[must_use]
     pub const fn current_header(&self) -> Option<&DstarHeader> {
         self.rx_header.as_ref()
     }
 
-    /// Get the current configuration.
+    /// Return the configuration.
     #[must_use]
     pub const fn config(&self) -> &DstarModemConfig {
         &self.config
     }
 
-    // -----------------------------------------------------------------------
-    // Internal helpers
-    // -----------------------------------------------------------------------
-
-    /// Clear every piece of state scoped to the current receive stream.
-    ///
-    /// Lost markers, event-ring discontinuities, and a preempting header all
-    /// use the same reset so slow data or echo audio can never leak into the
-    /// next transmission.
+    /// Forget the transmission that was being received, with its text and its
+    /// recording.
     fn reset_receive_state(&mut self) {
         self.rx_active = false;
         self.rx_header = None;
-        self.slow_data.reset();
-        self.slow_data_frame_index = 0;
-        self.echo_active = false;
-        self.echo_header = None;
-        self.echo_frames.clear();
+        self.text = ReceivedText::new();
+        self.recording = None;
     }
 
-    /// Update the last-heard list with a new entry.
-    ///
-    /// If the callsign already exists, the existing entry is replaced.
-    /// If the list exceeds the configured maximum, the oldest entry is
-    /// removed.
+    /// Put a station first in the list, and remove its older entry. The list keeps
+    /// its limit.
     fn update_last_heard(&mut self, entry: LastHeardEntry) {
         self.last_heard.retain(|e| e.callsign != entry.callsign);
         self.last_heard.insert(0, entry);
@@ -1196,52 +1117,40 @@ impl<S: Transport + 'static> DstarModem<S> {
         }
     }
 
-    /// Play back recorded echo frames to the radio.
+    /// Begin to send a recording back, unless the program transmits. The frames of
+    /// both would mix.
     ///
-    /// Builds a modified header (`RPT2` = callsign + G, `RPT1` = callsign
-    /// + reflector module) and transmits all recorded frames.
-    async fn play_echo(
-        &mut self,
-        orig_header: DstarHeader,
-        frames: Vec<VoiceFrame>,
-    ) -> Result<(), DstarError> {
-        if frames.is_empty() {
-            return Ok(());
+    /// The header goes to the station that called. It has the own callsign, the
+    /// RPT1 of the call, and the own callsign with `G` at its end as RPT2.
+    fn play_echo(&mut self, recording: Recording) {
+        if self.sending || recording.voice.is_empty() {
+            return;
         }
 
-        // A D-STAR gateway route uses the final RPT2 byte as the fixed
-        // gateway designator, independently of the MY callsign field.
+        // `G` stands for the gateway.
         let mut rpt2_bytes = *self.config.callsign.as_bytes();
         if let Some(b) = rpt2_bytes.get_mut(7) {
             *b = b'G';
         }
 
-        let echo_header = DstarHeader {
-            flags: orig_header.flags,
+        let header = DstarHeader {
+            flags: recording.header.flags,
             rpt2: Callsign::from_wire_bytes(rpt2_bytes),
-            rpt1: orig_header.rpt1,
-            ur_call: orig_header.my_call,
+            rpt1: recording.header.rpt1,
+            ur_call: recording.header.my_call,
             my_call: self.config.callsign,
             my_suffix: self.config.suffix,
         };
 
-        self.send_header(&echo_header).await?;
-        for frame in &frames {
-            self.send_voice(frame).await?;
-        }
-        self.send_eot().await?;
-
-        Ok(())
-    }
-
-    /// Take the decoded text message from the slow data decoder, if
-    /// complete.
-    fn take_text_message(&mut self) -> Option<SlowDataTextMessage> {
-        self.slow_data.take_message()
+        let (playback, voice) = Playback::new(recording.voice);
+        self.playback = Some(playback);
+        // The modem task ends an echo without voice, so the queue is filled first.
+        self.feed_echo();
+        self.modem.play_echo(header.encode(), voice);
     }
 }
 
-/// Complete the correlated configuration before changing the runtime mode.
+/// Configure the modem and switch it to D-STAR.
 async fn init_dstar<S: Transport + 'static>(
     modem: &mut AsyncModem<S>,
     wire_config: DstarConfiguration,
@@ -1251,13 +1160,7 @@ async fn init_dstar<S: Transport + 'static>(
     Ok(())
 }
 
-/// Map a terminal [`Event`], one that means the modem loop is
-/// exiting, to the error the gateway surfaces to its caller.
-///
-/// Returns `None` for every non-terminal event, including
-/// [`Event::TxDropped`]: the drop report always precedes the terminal
-/// event, so it is logged where it is dispatched and the session error
-/// comes from the event that follows.
+/// Return the error for an event after which the modem task has ended.
 fn terminal_event_error(event: &Event) -> Option<DstarError> {
     match event {
         Event::TransportClosed => Some(DstarError::TransportClosed),
@@ -1268,29 +1171,21 @@ fn terminal_event_error(event: &Event) -> Option<DstarError> {
     }
 }
 
-/// Log a non-fatal MMDVM event at its matching tracing level.
-///
-/// Covers status updates, initialization handshake artefacts, debug frames and
-/// unhandled responses. This helper only logs; the caller decides which event,
-/// if any, reaches the public stream.
+/// Log an event that no other code logs.
 fn log_noise_event(event: &Event) {
     match event {
         Event::Status(status) => {
-            // Buffer-slot gating happens inside mmdvm's TxQueue, so no
-            // consumer-side action is needed. Every status field is logged at
-            // trace level, including the `dstar_space` FIFO depth and the
-            // overflow, lockout and CD bits.
             tracing::trace!(
                 target: "mmdvm::dstar",
                 mode = ?status.mode,
                 flags = format!("0x{:02X}", status.flags.bits()),
-                tx = status.tx(),
-                cd = status.cd(),
-                lockout = status.lockout(),
-                adc_overflow = status.adc_overflow(),
-                rx_overflow = status.rx_overflow(),
-                tx_overflow = status.tx_overflow(),
-                dac_overflow = status.dac_overflow(),
+                tx = status.flags.tx(),
+                cd = status.flags.cd(),
+                lockout = status.flags.lockout(),
+                adc_overflow = status.flags.adc_overflow(),
+                rx_overflow = status.flags.rx_overflow(),
+                tx_overflow = status.flags.tx_overflow(),
+                dac_overflow = status.flags.dac_overflow(),
                 dstar_space = status.dstar_space,
                 "MMDVM status"
             );
@@ -1298,19 +1193,19 @@ fn log_noise_event(event: &Event) {
         Event::Ack { command } => tracing::debug!(
             target: "mmdvm::dstar",
             command = format!("0x{command:02X}"),
-            "MMDVM ACK (ignored)"
+            "MMDVM ACK"
         ),
         Event::Nak { command, reason } => tracing::debug!(
             target: "mmdvm::dstar",
             command = format!("0x{command:02X}"),
             ?reason,
-            "MMDVM NAK (ignored)"
+            "MMDVM NAK"
         ),
         Event::Version(v) => tracing::debug!(
             target: "mmdvm::dstar",
             protocol = v.protocol().get(),
             description = %v.description(),
-            "MMDVM Version (ignored)"
+            "MMDVM version"
         ),
         Event::Debug { command, payload } => tracing::trace!(
             target: "mmdvm::dstar",
@@ -1321,12 +1216,12 @@ fn log_noise_event(event: &Event) {
         Event::SerialData(data) => tracing::trace!(
             target: "mmdvm::dstar",
             len = data.len(),
-            "MMDVM serial data (ignored)"
+            "MMDVM serial data"
         ),
         Event::TransparentData(data) => tracing::trace!(
             target: "mmdvm::dstar",
             len = data.len(),
-            "MMDVM transparent data (ignored)"
+            "MMDVM transparent data"
         ),
         Event::UnhandledResponse { command, payload } => tracing::debug!(
             target: "mmdvm::dstar",
@@ -1334,8 +1229,6 @@ fn log_noise_event(event: &Event) {
             payload_len = payload.len(),
             "MMDVM unhandled response"
         ),
-        // Handled variants should never reach this helper; unknown
-        // future variants fall through silently.
         _ => tracing::trace!(
             target: "mmdvm::dstar",
             "MMDVM unrecognised event"
@@ -1343,18 +1236,16 @@ fn log_noise_event(event: &Event) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dstar_gateway_core::SlowDataBlock;
     use kenwood_transport::{MockTransport, StreamAdapter};
     use mmdvm_core::{Command, MmdvmFrame};
 
+    /// A station with the echo.
     fn test_config() -> Result<DstarModemConfig, BoxTestErr> {
-        Ok(DstarModemConfig::new("N0CALL")?)
+        Ok(DstarModemConfig::new("N0CALL")?.with_echo())
     }
 
     fn test_wire_config() -> Result<DstarConfiguration, BoxTestErr> {
@@ -1373,17 +1264,13 @@ mod tests {
 
         Ok(DstarHeader {
             flags: dstar_gateway_core::HeaderFlags::NONE,
-            rpt2: Callsign::try_from_str("DIRECT")?,
-            rpt1: Callsign::try_from_str("DIRECT")?,
+            rpt2: "DIRECT".parse()?,
+            rpt1: "DIRECT".parse()?,
             ur_call: Callsign::from_wire_bytes(ur_call),
-            my_call: Callsign::try_from_str(my_call)?,
+            my_call: my_call.parse()?,
             my_suffix: Suffix::from_wire_bytes(*b"    "),
         })
     }
-
-    // -------------------------------------------------------------------
-    // Configuration tests
-    // -------------------------------------------------------------------
 
     #[test]
     fn config_defaults() -> Result<(), BoxTestErr> {
@@ -1421,7 +1308,7 @@ mod tests {
     }
 
     #[test]
-    fn config_rejects_blank_or_opaque_transmit_identity() -> Result<(), BoxTestErr> {
+    fn a_callsign_that_is_blank_or_no_text_is_refused() -> Result<(), BoxTestErr> {
         for callsign in ["", "        ", "W1,AW", "W1\rAW", "W1\u{7f}AW", "é"] {
             assert!(
                 DstarModemConfig::new(callsign).is_err(),
@@ -1484,42 +1371,14 @@ mod tests {
         ));
     }
 
-    // -------------------------------------------------------------------
-    // Voice frame tests
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn voice_frame_construction() {
-        let frame = VoiceFrame {
-            ambe: [1, 2, 3, 4, 5, 6, 7, 8, 9],
-            slow_data: [0xA, 0xB, 0xC],
-        };
-        assert_eq!(frame.ambe[0], 1);
-        assert_eq!(frame.slow_data[2], 0xC);
-    }
-
-    #[test]
-    fn voice_frame_equality() {
-        let a = VoiceFrame {
-            ambe: [0; 9],
-            slow_data: [0; 3],
-        };
-        let b = a;
-        assert_eq!(a, b);
-    }
-
-    // -------------------------------------------------------------------
-    // Last heard tests
-    // -------------------------------------------------------------------
-
     #[test]
     fn last_heard_entry_debug() -> Result<(), Box<dyn std::error::Error>> {
         let entry = LastHeardEntry {
-            callsign: Callsign::try_from_str("W1AW")?.into(),
+            callsign: "W1AW".parse::<Callsign>()?.into(),
             suffix: Suffix::EMPTY,
-            destination: Callsign::try_from_str("CQCQCQ")?.into(),
-            repeater1: Callsign::try_from_str("DIRECT")?.into(),
-            repeater2: Callsign::try_from_str("DIRECT")?.into(),
+            destination: "CQCQCQ".parse::<Callsign>()?.into(),
+            repeater1: "DIRECT".parse::<Callsign>()?.into(),
+            repeater2: "DIRECT".parse::<Callsign>()?.into(),
             timestamp: Instant::now(),
         };
         let debug = format!("{entry:?}");
@@ -1532,25 +1391,20 @@ mod tests {
     {
         let t0 = Instant::now();
         let entry = LastHeardEntry {
-            callsign: Callsign::try_from_str("W1AW")?.into(),
+            callsign: "W1AW".parse::<Callsign>()?.into(),
             suffix: Suffix::EMPTY,
-            destination: Callsign::try_from_str("CQCQCQ")?.into(),
-            repeater1: Callsign::try_from_str("DIRECT")?.into(),
-            repeater2: Callsign::try_from_str("DIRECT")?.into(),
+            destination: "CQCQCQ".parse::<Callsign>()?.into(),
+            repeater1: "DIRECT".parse::<Callsign>()?.into(),
+            repeater2: "DIRECT".parse::<Callsign>()?.into(),
             timestamp: t0,
         };
         assert_eq!(
             entry.age(t0 + Duration::from_secs(30)),
             Duration::from_secs(30)
         );
-        // Clock skew between capture and render must not panic.
         assert_eq!(entry.age(t0), Duration::ZERO);
         Ok(())
     }
-
-    // -------------------------------------------------------------------
-    // Event enum tests
-    // -------------------------------------------------------------------
 
     #[test]
     fn event_debug_formatting() {
@@ -1568,10 +1422,6 @@ mod tests {
         assert!(debug.contains("Hello D-STAR"), "debug should mention text");
     }
 
-    // -------------------------------------------------------------------
-    // Terminal-event mapping tests
-    // -------------------------------------------------------------------
-
     #[test]
     fn fatal_event_maps_to_transport_error() -> Result<(), Box<dyn std::error::Error>> {
         let event = Event::Fatal {
@@ -1582,7 +1432,6 @@ mod tests {
             matches!(err, DstarError::Fatal { .. }),
             "expected a fatal modem error, got {err:?}"
         );
-        // The original loop diagnostic remains available through the error.
         let mut source: Option<&dyn std::error::Error> = Some(&err);
         let mut found = false;
         while let Some(e) = source {
@@ -1610,32 +1459,24 @@ mod tests {
         Ok(())
     }
 
-    /// Build a fully-started gateway over a scripted [`MockTransport`].
+    /// A modem in D-STAR whose connection plays a script.
     ///
-    /// The whole read script must be pre-queued (the gateway owns the
-    /// transport once started): the D-STAR init ACKs are delivered
-    /// with wire-latency delays so they arrive after the writes they
-    /// answer, and `extra_reads` are appended for the test body.
+    /// `extra_reads` come after the answers to the configuration and the mode, each
+    /// with its delay in milliseconds.
     async fn started_gateway(
         extra_reads: &[(&[u8], u64)],
     ) -> Result<DstarModem<StreamAdapter<MockTransport>>, BoxTestErr> {
         let mut mock = MockTransport::new();
-        // All writes accepted without wire assertions; the read
-        // script below is the sequencing mechanism. (Responses are
-        // pre-queued rather than attached to expectations because the
-        // ACKs must be interleavable with the MMDVM pump's reads.)
         mock.expect_any_write();
-        // The pump reads continuously, so pend instead of erroring when
-        // the script runs dry.
+        // The modem task reads all the time.
         mock.pend_when_empty();
         let mut version = vec![0_u8; 20];
         *version.first_mut().ok_or("version header byte")? = 2;
         version.extend_from_slice(b"TEST");
         let version = MmdvmFrame::with_payload(Command::GET_VERSION, version)?.to_bytes();
         mock.queue_read_delayed(&version, Duration::ZERO);
-        // ACK for SetConfig (0x02), then for SetMode (0x03). The
-        // SetMode ACK is delayed so it lands after set_mode's write
-        // (its reply is correlated, not scanned from the event log).
+        // The answers to the configuration (0x02) and to the mode (0x03). An answer
+        // counts only after its question was written.
         mock.queue_read_delayed(&[0xE0, 4, 0x70, 0x02], Duration::from_millis(20));
         mock.queue_read_delayed(&[0xE0, 4, 0x70, 0x03], Duration::from_millis(150));
         for (data, delay) in extra_reads {
@@ -1648,7 +1489,7 @@ mod tests {
             .map_err(|(_, error)| error)?;
         assert!(
             matches!(runtime.modem.next_event().await, Some(Event::Version(_))),
-            "startup version remains observable after correlated configuration"
+            "the version is an event, too"
         );
         assert!(
             matches!(
@@ -1657,14 +1498,14 @@ mod tests {
                     command: Command::SET_CONFIG,
                 })
             ),
-            "configuration ACK remains observable after its correlated reply"
+            "the answer to the configuration is an event, too"
         );
         Ok(runtime)
     }
 
     type BoxTestErr = Box<dyn std::error::Error + Send + Sync>;
 
-    /// Strict startup transcript, with no periodic status tick needed.
+    /// A connection that expects the start of a modem, up to its configuration.
     fn initialization_transport(config_response: &[u8]) -> Result<MockTransport, BoxTestErr> {
         let mut mock = MockTransport::new();
         mock.pend_when_empty();
@@ -1685,8 +1526,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn initialization_pins_wire_order_and_recovers_the_same_stream() -> Result<(), BoxTestErr>
-    {
+    async fn initialization_configures_then_sets_the_mode() -> Result<(), BoxTestErr> {
         let mut mock = initialization_transport(&[0xE0, 4, 0x70, 0x02])?;
         mock.expect(&[0xE0, 4, 0x03, 1], &[0xE0, 4, 0x70, 0x03]);
         let modem = AsyncModem::spawn(StreamAdapter::new(mock));
@@ -1737,8 +1577,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn set_mode_nak_preserves_typed_rejection_and_stream_ownership() -> Result<(), BoxTestErr>
-    {
+    async fn set_mode_nak_returns_the_modem_with_the_reason() -> Result<(), BoxTestErr> {
         let mut mock = initialization_transport(&[0xE0, 4, 0x70, 0x02])?;
         mock.expect(&[0xE0, 4, 0x03, 1], &[0xE0, 5, 0x7F, 0x03, 4]);
         let modem = AsyncModem::spawn(StreamAdapter::new(mock));
@@ -1818,28 +1657,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disabled_echo_keeps_voice_events_without_recording_or_playback()
-    -> Result<(), BoxTestErr> {
-        let mut runtime = started_gateway(&[]).await?;
-        runtime.config = test_config()?.without_automatic_echo();
-        runtime.handle_voice_start(test_header("W1AW", *b"       E")?);
-        runtime.handle_voice_data(VoiceFrame {
-            ambe: [0x55; 9],
-            slow_data: [0x11; 3],
-        });
-        assert!(runtime.is_receiving(), "the echo stream is still received");
-        assert!(!runtime.echo_active, "echo cannot start recording");
-        assert!(runtime.echo_frames.is_empty(), "no frames may be replayed");
-        assert!(
-            matches!(runtime.on_eot().await?, Some(DstarEvent::VoiceEnd)),
-            "ordinary voice end"
-        );
-        let _shutdown = runtime.into_modem().shutdown().await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn cancelled_echo_submission_has_already_reset_receive_state() -> Result<(), BoxTestErr> {
+    async fn the_end_of_a_call_leaves_nothing_of_it() -> Result<(), BoxTestErr> {
         let mut runtime = started_gateway(&[]).await?;
         runtime.handle_voice_start(test_header("W1AW", *b"       E")?);
         runtime.pending_events.clear();
@@ -1847,25 +1665,31 @@ mod tests {
             ambe: [0x55; 9],
             slow_data: [0x11; 3],
         });
-        assert!(runtime.echo_active);
-        tokio::select! {
-            biased;
-            result = runtime.on_eot() => {
-                return Err(format!("echo unexpectedly completed without scheduling its modem: {result:?}").into());
-            }
-            () = std::future::ready(()) => {}
-        }
-        assert!(!runtime.is_receiving());
-        assert!(runtime.current_header().is_none());
-        assert!(!runtime.echo_active);
-        assert!(runtime.echo_header.is_none());
-        assert_eq!(runtime.echo_frames, Vec::<VoiceFrame>::new());
-        assert_eq!(runtime.slow_data_frame_index, 0);
-        assert!(matches!(
-            runtime.pending_events.front(),
-            Some(DstarEvent::VoiceEnd)
-        ));
+        assert_eq!(recorded(&runtime), Some(1), "the call is recorded");
+        assert!(
+            matches!(runtime.on_eot(), DstarEvent::VoiceEnd),
+            "the event of the end"
+        );
+        assert!(!runtime.is_receiving(), "the call is over");
+        assert_eq!(runtime.current_header(), None, "and its header is gone");
+        assert_eq!(recorded(&runtime), None, "the recording is on its way");
+        assert_eq!(
+            runtime.text.next_sequence,
+            FrameSequence::ZERO,
+            "the next stream begins with frame 0"
+        );
+        assert!(
+            runtime.pending_events.is_empty(),
+            "nothing else follows: {:?}",
+            runtime.pending_events
+        );
         Ok(())
+    }
+
+    /// How many voice frames of the present call are recorded, `None` without a
+    /// recording.
+    fn recorded<S>(modem: &DstarModem<S>) -> Option<usize> {
+        modem.recording.as_ref().map(|call| call.voice.len())
     }
 
     #[tokio::test(start_paused = true)]
@@ -1881,16 +1705,14 @@ mod tests {
         for _ in 0..MAX_ECHO_RECORDING_FRAMES {
             runtime.handle_voice_data(frame);
         }
-        assert!(runtime.echo_active);
-        assert_eq!(runtime.echo_frames.len(), MAX_ECHO_RECORDING_FRAMES);
+        assert_eq!(
+            recorded(&runtime),
+            Some(MAX_ECHO_RECORDING_FRAMES),
+            "a call of this length is recorded"
+        );
 
         runtime.handle_voice_data(frame);
-        assert!(!runtime.echo_active, "overflow must disable this recording");
-        assert!(runtime.echo_header.is_none());
-        assert!(
-            runtime.echo_frames.is_empty(),
-            "no prefix may remain playable"
-        );
+        assert_eq!(recorded(&runtime), None, "no prefix may remain playable");
         assert!(
             runtime.is_receiving(),
             "recording policy must not discard RX"
@@ -1903,12 +1725,12 @@ mod tests {
         for _ in 0..MAX_ECHO_RECORDING_FRAMES {
             runtime.handle_voice_data(frame);
         }
-        assert_eq!(runtime.echo_frames, Vec::<VoiceFrame>::new());
+        assert_eq!(recorded(&runtime), None, "the call is not recorded again");
         assert_eq!(runtime.pending_events.len(), 1, "abort is emitted once");
-        assert!(matches!(
-            runtime.on_eot().await?,
-            Some(DstarEvent::VoiceEnd)
-        ));
+        assert!(
+            matches!(runtime.on_eot(), DstarEvent::VoiceEnd),
+            "the call ends as any other"
+        );
 
         let adapter = runtime.into_modem().shutdown().await?.into_transport();
         let recovered = adapter.shutdown_and_recover().await?;
@@ -1939,34 +1761,25 @@ mod tests {
             0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x11, 0x11, 0x11,
         ];
         assert!(matches!(
-            runtime.dispatch_event(Event::DstarDataRx { bytes }).await?,
+            runtime.dispatch_event(Event::DstarDataRx { bytes })?,
             Some(DstarEvent::VoiceData(actual)) if actual == frame
         ));
         assert!(matches!(
             runtime.next_event().await?,
             Some(DstarEvent::EchoRecordingAborted { .. })
         ));
-        assert!(matches!(
-            runtime.on_eot().await?,
-            Some(DstarEvent::VoiceEnd)
-        ));
+        assert!(
+            matches!(runtime.on_eot(), DstarEvent::VoiceEnd),
+            "the call that was too long ends"
+        );
         runtime.handle_voice_start(test_header("W1AW", *b"       E")?);
         runtime.pending_events.clear();
         runtime.handle_voice_data(frame);
-        assert!(runtime.echo_active);
-        assert_eq!(runtime.echo_frames, vec![frame]);
-        assert!(matches!(
-            runtime.on_eot().await?,
-            Some(DstarEvent::VoiceEnd)
-        ));
-        assert!(
-            runtime.pending_events.is_empty(),
-            "successful EOT is not duplicated"
-        );
+        assert_eq!(recorded(&runtime), Some(1), "the next call is recorded");
         Ok(())
     }
 
-    /// A scripted connection whose write side wedges after a fixed allowance.
+    /// A connection whose writes no longer return after the first `remaining` ones.
     struct LimitedWrites {
         inner: MockTransport,
         remaining: usize,
@@ -2015,7 +1828,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn poll_status_deadline_includes_echo_dispatch_and_retains_voice_end()
+    async fn poll_status_deadline_includes_the_echo_and_keeps_the_voice_end()
     -> Result<(), BoxTestErr> {
         let mut mock = initialization_transport(&[0xE0, 4, 0x70, 0x02])?;
         mock.expect(&[0xE0, 4, 0x03, 1], &[0xE0, 4, 0x70, 0x03, 0xE0, 3, 0x13]);
@@ -2034,44 +1847,26 @@ mod tests {
             slow_data: [0x11; 3],
         });
         let started = tokio::time::Instant::now();
-        {
-            let poll = runtime.poll_status();
-            tokio::pin!(poll);
-            // Queue GetStatus, then let the modem finish the request without
-            // advancing the caller past the queued ACK and EOT yet.
-            tokio::select! {
-                biased;
-                result = &mut poll => return Err(format!("request unexpectedly completed: {result:?}").into()),
-                () = std::future::ready(()) => {}
-            }
-            tokio::task::yield_now().await;
-            // The requested write completed, but the next periodic status
-            // write wedges the modem loop before it can process echo TX.
-            let before_dispatch = Duration::from_millis(250);
-            tokio::time::advance(before_dispatch).await;
-            // Consume ACK and EOT. Echo submission now awaits its own reply.
-            tokio::select! {
-                biased;
-                result = &mut poll => return Err(format!("echo dispatch unexpectedly completed: {result:?}").into()),
-                () = std::future::ready(()) => {}
-            }
-            let remaining = STATUS_POLL_TIMEOUT
-                .checked_sub(before_dispatch)
-                .ok_or("dispatch must begin before the status deadline")?;
-            tokio::time::advance(remaining).await;
-            let result = poll.await;
-            assert!(matches!(
-                result,
-                Err(DstarError::Timeout(STATUS_POLL_TIMEOUT))
-            ));
-        }
-        assert_eq!(started.elapsed(), STATUS_POLL_TIMEOUT);
-        assert!(!runtime.is_receiving());
+        // The question for the status is written. The next one of the modem task never
+        // returns, so the echo waits.
+        let result = runtime.poll_status().await;
+        assert!(
+            matches!(result, Err(DstarError::Timeout(STATUS_POLL_TIMEOUT))),
+            "no status came: {result:?}"
+        );
+        assert_eq!(
+            started.elapsed(),
+            STATUS_POLL_TIMEOUT,
+            "the echo makes the wait no longer"
+        );
+        assert!(!runtime.is_receiving(), "the call has ended");
         assert!(
             runtime
                 .pending_events
                 .iter()
-                .any(|event| matches!(event, DstarEvent::VoiceEnd))
+                .any(|event| matches!(event, DstarEvent::VoiceEnd)),
+            "and its end is kept: {:?}",
+            runtime.pending_events
         );
         Ok(())
     }
@@ -2097,19 +1892,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn config_zero_last_heard_limit_retains_no_entries() -> Result<(), BoxTestErr> {
+    async fn a_limit_of_zero_keeps_no_station() -> Result<(), BoxTestErr> {
         tokio::task::LocalSet::new()
             .run_until(async {
-                use dstar_gateway_core::{Callsign, Suffix};
+                use dstar_gateway_core::Suffix;
 
                 let mut gateway = started_gateway(&[]).await?;
                 gateway.config.max_last_heard = 0;
                 gateway.handle_voice_start(DstarHeader {
                     flags: dstar_gateway_core::HeaderFlags::NONE,
-                    rpt2: Callsign::try_from_str("DIRECT")?,
-                    rpt1: Callsign::try_from_str("DIRECT")?,
-                    ur_call: Callsign::try_from_str("CQCQCQ")?,
-                    my_call: Callsign::try_from_str("W1AW")?,
+                    rpt2: "DIRECT".parse()?,
+                    rpt1: "DIRECT".parse()?,
+                    ur_call: "CQCQCQ".parse()?,
+                    my_call: "W1AW".parse()?,
                     my_suffix: Suffix::from_wire_bytes(*b"    "),
                 });
 
@@ -2140,11 +1935,9 @@ mod tests {
                 let mut gateway = started_gateway(&[]).await?;
                 let header = test_header("W1AW", *b"CQCQCQ  ")?;
 
-                let primary = gateway
-                    .dispatch_event(Event::DstarHeaderRx {
-                        bytes: header.encode(),
-                    })
-                    .await?;
+                let primary = gateway.dispatch_event(Event::DstarHeaderRx {
+                    bytes: header.encode(),
+                })?;
                 assert!(matches!(primary, Some(DstarEvent::VoiceStart(got)) if got == header));
 
                 let followup = gateway.pending_events.pop_front();
@@ -2163,7 +1956,7 @@ mod tests {
                         .first()
                         .unwrap_or_else(|| unreachable!("one station was just recorded"))
                         .callsign,
-                    Callsign::try_from_str("W1AW")?.into()
+                    "W1AW".parse::<Callsign>()?.into()
                 );
                 Ok(())
             })
@@ -2171,7 +1964,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn station_heard_preserves_opaque_identity_fields() -> Result<(), BoxTestErr> {
+    async fn station_heard_keeps_bytes_that_are_no_text() -> Result<(), BoxTestErr> {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let mut gateway = started_gateway(&[]).await?;
@@ -2201,53 +1994,71 @@ mod tests {
             .await
     }
 
+    /// Receive frames with this slow data and return the text that follows the
+    /// end of the transmission.
+    async fn received_text(
+        slow_data: impl IntoIterator<Item = [u8; 3]>,
+    ) -> Result<Option<SlowDataTextMessage>, BoxTestErr> {
+        let mut gateway = started_gateway(&[]).await?;
+        gateway.handle_voice_start(test_header("W1AW", *b"CQCQCQ  ")?);
+        gateway.pending_events.clear();
+        for slow_data in slow_data {
+            gateway.handle_voice_data(VoiceFrame {
+                slow_data,
+                ..VoiceFrame::silence()
+            });
+        }
+        assert!(
+            matches!(gateway.on_eot(), DstarEvent::VoiceEnd),
+            "the end comes before the text"
+        );
+        Ok(gateway.pending_events.pop_front().and_then(|event| {
+            if let DstarEvent::TextMessage(message) = event {
+                Some(message)
+            } else {
+                None
+            }
+        }))
+    }
+
     #[tokio::test]
     async fn text_event_preserves_invalid_slow_data_bytes() -> Result<(), BoxTestErr> {
         tokio::task::LocalSet::new()
             .run_until(async {
-                let mut gateway = started_gateway(&[]).await?;
-                gateway.rx_active = true;
-
-                let invalid_message = [
-                    b'A', 0xFF, b'C', b'D', b'E', b'F', b'G', b'H', b'I', b'J', b'K', b'L', b'M',
-                    b'N', b'O', b'P', b'Q', b'R', b'S', b'T',
-                ];
-                let blocks = [
-                    [0x40, b'A', 0xFF, b'C', b'D', b'E'],
-                    [0x41, b'F', b'G', b'H', b'I', b'J'],
-                    [0x42, b'K', b'L', b'M', b'N', b'O'],
-                    [0x43, b'P', b'Q', b'R', b'S', b'T'],
-                ];
-                let mut frame_index = 1;
-                for [kind, first, second, third, fourth, fifth] in blocks {
-                    gateway.slow_data.push(
-                        dstar_gateway_core::scramble([kind, first, second]),
-                        frame_index,
-                    );
-                    frame_index += 1;
-                    gateway.slow_data.push(
-                        dstar_gateway_core::scramble([third, fourth, fifth]),
-                        frame_index,
-                    );
-                    frame_index += 1;
-                }
-
-                assert!(matches!(
-                    gateway.on_eot().await?,
-                    Some(DstarEvent::VoiceEnd)
-                ));
-                let Some(DstarEvent::TextMessage(message)) = gateway.pending_events.pop_front()
-                else {
-                    unreachable!("a complete text message must follow voice end");
-                };
-                assert_eq!(message.as_bytes(), &invalid_message);
+                let sent = SlowDataTextMessage::from_wire_bytes(*b"A\xFFCDEFGHIJKLMNOPQRST");
+                let fragments = sent.blocks().into_iter().flat_map(SlowDataBlock::fragments);
+                let message = received_text(std::iter::once(DSTAR_SYNC_BYTES).chain(fragments))
+                    .await?
+                    .ok_or("a complete text message must follow the voice end")?;
+                assert_eq!(message, sent, "the bytes as received");
                 assert_eq!(
                     message.text(),
                     Err(WireTextError {
                         index: 1,
                         byte: 0xFF,
-                    })
+                    }),
+                    "no replacement character hides the byte"
                 );
+                Ok(())
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn frames_are_numbered_from_the_synchronization_pattern() -> Result<(), BoxTestErr> {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let sent: SlowDataTextMessage = "a short message".parse()?;
+                for frames_before in 0..=21 {
+                    let filler = std::iter::repeat_n([0x16, 0x29, 0xF5], frames_before);
+                    let fragments = sent.blocks().into_iter().flat_map(SlowDataBlock::fragments);
+                    let frames = filler.chain([DSTAR_SYNC_BYTES]).chain(fragments);
+                    assert_eq!(
+                        received_text(frames).await?,
+                        Some(sent),
+                        "{frames_before} frames before the pattern"
+                    );
+                }
                 Ok(())
             })
             .await
@@ -2258,7 +2069,7 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let mut gateway = started_gateway(&[]).await?;
-                let header = test_header("W1AW", *b"REF001 A")?;
+                let header = test_header("W1AW", *b"REF001AL")?;
 
                 gateway.handle_voice_start(header);
                 assert!(matches!(
@@ -2268,10 +2079,10 @@ mod tests {
                 let Some(DstarEvent::UrCallCommand(UrCallAction::Link { reflector, module })) =
                     gateway.pending_events.pop_front()
                 else {
-                    unreachable!("valid reflector link must produce a typed command event");
+                    unreachable!("a link must be an event of its own");
                 };
-                assert_eq!(reflector, ReflectorCallsign::try_from_str("REF001")?);
-                assert_eq!(module, Module::A);
+                assert_eq!(reflector, "REF001".parse()?, "reflector");
+                assert_eq!(module, Module::A, "module");
                 assert!(gateway.pending_events.is_empty());
                 Ok(())
             })
@@ -2279,11 +2090,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn opaque_urcall_never_becomes_a_gateway_command() -> Result<(), BoxTestErr> {
+    async fn a_urcall_that_is_no_text_is_no_command() -> Result<(), BoxTestErr> {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let mut gateway = started_gateway(&[]).await?;
-                let opaque = [b'R', b'E', b'F', 0xff, b'0', b'1', b' ', b'A'];
+                let opaque = [b'R', b'E', b'F', 0xff, b'0', b'1', b'A', b'L'];
                 let header = test_header("W1AW", opaque)?;
 
                 gateway.handle_voice_start(header);
@@ -2292,7 +2103,7 @@ mod tests {
                     Some(DstarEvent::StationHeard(_))
                 ));
                 assert!(gateway.pending_events.is_empty());
-                assert!(!gateway.echo_active);
+                assert_eq!(recorded(&gateway), None, "it is no call to the echo");
                 assert_eq!(
                     gateway
                         .current_header()
@@ -2307,31 +2118,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn second_header_explicitly_preempts_active_stream() -> Result<(), BoxTestErr> {
+    async fn a_second_header_ends_the_transmission_before_it() -> Result<(), BoxTestErr> {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let mut gateway = started_gateway(&[]).await?;
                 let first = test_header("W1AW", *b"       E")?;
-                let second = test_header("K1ABC", *b"CQCQCQ  ")?;
+                let second = test_header("N0CALL", *b"CQCQCQ  ")?;
 
-                let first_event = gateway
-                    .dispatch_event(Event::DstarHeaderRx {
-                        bytes: first.encode(),
-                    })
-                    .await?;
+                let first_event = gateway.dispatch_event(Event::DstarHeaderRx {
+                    bytes: first.encode(),
+                })?;
                 assert!(matches!(first_event, Some(DstarEvent::VoiceStart(_))));
-                assert!(gateway.echo_active);
-                gateway.echo_frames.push(VoiceFrame {
+                gateway.handle_voice_data(VoiceFrame {
                     ambe: [0x11; 9],
                     slow_data: [0x22; 3],
                 });
+                assert_eq!(recorded(&gateway), Some(1), "the first call is recorded");
                 gateway.pending_events.clear();
 
-                let boundary = gateway
-                    .dispatch_event(Event::DstarHeaderRx {
-                        bytes: second.encode(),
-                    })
-                    .await?;
+                let boundary = gateway.dispatch_event(Event::DstarHeaderRx {
+                    bytes: second.encode(),
+                })?;
                 assert!(matches!(boundary, Some(DstarEvent::VoiceLost)));
                 assert!(matches!(
                     gateway.pending_events.pop_front(),
@@ -2339,14 +2146,16 @@ mod tests {
                 ));
                 assert!(matches!(
                     gateway.pending_events.pop_front(),
-                    Some(DstarEvent::StationHeard(entry)) if entry.callsign.text() == Ok("K1ABC")
+                    Some(DstarEvent::StationHeard(entry)) if entry.callsign.text() == Ok("N0CALL")
                 ));
                 assert!(gateway.pending_events.is_empty());
                 assert_eq!(gateway.current_header(), Some(&second));
-                assert!(!gateway.echo_active);
-                assert!(gateway.echo_header.is_none());
-                assert_eq!(gateway.echo_frames, Vec::<VoiceFrame>::new());
-                assert_eq!(gateway.slow_data_frame_index, 0);
+                assert_eq!(recorded(&gateway), None, "the recording is dropped");
+                assert_eq!(
+                    gateway.text.next_sequence,
+                    FrameSequence::ZERO,
+                    "the next frame is the first of a stream"
+                );
                 Ok(())
             })
             .await
@@ -2358,40 +2167,41 @@ mod tests {
             .run_until(async {
                 let mut gateway = started_gateway(&[]).await?;
                 let header = test_header("W1AW", *b"       E")?;
-                let _start = gateway
-                    .dispatch_event(Event::DstarHeaderRx {
-                        bytes: header.encode(),
-                    })
-                    .await?;
+                let _start = gateway.dispatch_event(Event::DstarHeaderRx {
+                    bytes: header.encode(),
+                })?;
                 gateway.pending_events.clear();
-                let _data = gateway
-                    .dispatch_event(Event::DstarDataRx { bytes: [0x55; 12] })
-                    .await?;
-                assert!(gateway.echo_active);
-                assert_eq!(gateway.echo_frames.len(), 1);
-                assert_eq!(gateway.slow_data_frame_index, 1);
+                let _data = gateway.dispatch_event(Event::DstarDataRx { bytes: [0x55; 12] })?;
+                assert_eq!(recorded(&gateway), Some(1), "the call is recorded");
+                assert_eq!(
+                    gateway.text.next_sequence,
+                    FrameSequence::ZERO.next(),
+                    "one frame came"
+                );
 
-                let lost = gateway.dispatch_event(Event::DstarLost).await?;
+                let lost = gateway.dispatch_event(Event::DstarLost)?;
                 assert!(matches!(lost, Some(DstarEvent::VoiceLost)));
                 assert!(!gateway.is_receiving());
                 assert!(gateway.current_header().is_none());
-                assert!(!gateway.echo_active);
-                assert!(gateway.echo_header.is_none());
-                assert_eq!(gateway.echo_frames, Vec::<VoiceFrame>::new());
-                assert_eq!(gateway.slow_data_frame_index, 0);
+                assert_eq!(recorded(&gateway), None, "the recording is dropped");
+                assert_eq!(
+                    gateway.text.next_sequence,
+                    FrameSequence::ZERO,
+                    "the next frame is the first of a stream"
+                );
                 Ok(())
             })
             .await
     }
 
     #[tokio::test]
-    async fn orphan_data_and_eot_surface_nonfatal_typed_violations() -> Result<(), BoxTestErr> {
+    async fn voice_end_and_loss_without_a_header_are_reported() -> Result<(), BoxTestErr> {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let mut gateway = started_gateway(&[]).await?;
                 let bytes = [0xA5; 12];
 
-                let data = gateway.dispatch_event(Event::DstarDataRx { bytes }).await?;
+                let data = gateway.dispatch_event(Event::DstarDataRx { bytes })?;
                 assert!(matches!(
                     data,
                     Some(DstarEvent::ProtocolViolation(
@@ -2399,9 +2209,13 @@ mod tests {
                     )) if frame.ambe == [0xA5; 9] && frame.slow_data == [0xA5; 3]
                 ));
                 assert!(!gateway.is_receiving());
-                assert_eq!(gateway.slow_data_frame_index, 0);
+                assert_eq!(
+                    gateway.text.next_sequence,
+                    FrameSequence::ZERO,
+                    "a frame without a header does not count"
+                );
 
-                let eot = gateway.dispatch_event(Event::DstarEot).await?;
+                let eot = gateway.dispatch_event(Event::DstarEot)?;
                 assert!(matches!(
                     eot,
                     Some(DstarEvent::ProtocolViolation(
@@ -2410,7 +2224,7 @@ mod tests {
                 ));
                 assert!(!gateway.is_receiving());
 
-                let lost = gateway.dispatch_event(Event::DstarLost).await?;
+                let lost = gateway.dispatch_event(Event::DstarLost)?;
                 assert!(matches!(
                     lost,
                     Some(DstarEvent::ProtocolViolation(
@@ -2424,25 +2238,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn untranslated_modem_events_are_preserved_exactly() -> Result<(), BoxTestErr> {
+    async fn other_modem_events_are_passed_on_as_they_are() -> Result<(), BoxTestErr> {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let mut gateway = started_gateway(&[]).await?;
 
-                let dropped = gateway
-                    .dispatch_event(Event::TxDropped { frames: 7 })
-                    .await?;
+                let dropped = gateway.dispatch_event(Event::TxDropped { frames: 7 })?;
                 assert!(matches!(
                     dropped,
                     Some(DstarEvent::ModemEvent(Event::TxDropped { frames: 7 }))
                 ));
 
-                let violation = gateway
-                    .dispatch_event(Event::ProtocolViolation {
-                        command: Command::P25_LDU,
-                        detail: "expected 12 payload bytes, got 11".to_owned(),
-                    })
-                    .await?;
+                let violation = gateway.dispatch_event(Event::ProtocolViolation {
+                    command: Command::P25_LDU,
+                    detail: "expected 12 payload bytes, got 11".to_owned(),
+                })?;
                 assert!(matches!(
                     violation,
                     Some(DstarEvent::ModemEvent(Event::ProtocolViolation {
@@ -2452,12 +2262,10 @@ mod tests {
                 ));
 
                 let payload = vec![0x00, 0x7F, 0x80, 0xFF];
-                let unhandled = gateway
-                    .dispatch_event(Event::UnhandledResponse {
-                        command: Command::DMR_LOST1,
-                        payload: payload.clone(),
-                    })
-                    .await?;
+                let unhandled = gateway.dispatch_event(Event::UnhandledResponse {
+                    command: Command::DMR_LOST1,
+                    payload: payload.clone(),
+                })?;
                 assert!(matches!(
                     unhandled,
                     Some(DstarEvent::ModemEvent(Event::UnhandledResponse {
@@ -2476,19 +2284,14 @@ mod tests {
             .run_until(async {
                 let mut gateway = started_gateway(&[]).await?;
                 let header = test_header("W1AW", *b"       E")?;
-                let _start = gateway
-                    .dispatch_event(Event::DstarHeaderRx {
-                        bytes: header.encode(),
-                    })
-                    .await?;
+                let _start = gateway.dispatch_event(Event::DstarHeaderRx {
+                    bytes: header.encode(),
+                })?;
                 gateway.pending_events.clear();
-                let _data = gateway
-                    .dispatch_event(Event::DstarDataRx { bytes: [0x33; 12] })
-                    .await?;
+                let _data = gateway.dispatch_event(Event::DstarDataRx { bytes: [0x33; 12] })?;
+                assert_eq!(recorded(&gateway), Some(1), "the call is recorded");
 
-                let loss = gateway
-                    .dispatch_event(Event::EventsDropped { count: 17 })
-                    .await?;
+                let loss = gateway.dispatch_event(Event::EventsDropped { count: 17 })?;
                 assert!(matches!(
                     loss,
                     Some(DstarEvent::EventsDropped { count: 17 })
@@ -2499,23 +2302,22 @@ mod tests {
                 ));
                 assert!(!gateway.is_receiving());
                 assert!(gateway.current_header().is_none());
-                assert!(!gateway.echo_active);
-                assert_eq!(gateway.echo_frames, Vec::<VoiceFrame>::new());
-                assert_eq!(gateway.slow_data_frame_index, 0);
+                assert_eq!(recorded(&gateway), None, "the recording is dropped");
+                assert_eq!(
+                    gateway.text.next_sequence,
+                    FrameSequence::ZERO,
+                    "the next frame is the first of a stream"
+                );
                 Ok(())
             })
             .await
     }
 
     #[tokio::test]
-    async fn dead_modem_is_error_not_quiet_airtime() -> Result<(), BoxTestErr> {
+    async fn every_call_after_the_end_of_the_stream_is_an_error() -> Result<(), BoxTestErr> {
         tokio::task::LocalSet::new()
             .run_until(async {
-                // The transport EOFs shortly after startup (an empty
-                // delayed read delivers Ok(0)): the modem loop exits.
-                // The FIRST next_event surfaces the terminal event as
-                // an error; every LATER call must also error, since a dead
-                // modem must never read as an idle timeout forever.
+                // A read of zero bytes is the end of the stream.
                 let mut gateway = started_gateway(&[(&[], 300)]).await?;
                 gateway.set_event_timeout(Duration::from_millis(200));
 
@@ -2526,13 +2328,12 @@ mod tests {
                         break;
                     }
                 }
-                assert!(saw_error, "modem death must surface as an error");
+                assert!(saw_error, "the end of the stream is an error");
 
-                // And it must KEEP erroring; the channel is closed.
                 let after = gateway.next_event().await;
                 assert!(
                     after.is_err(),
-                    "a dead modem must not read as quiet airtime: {after:?}"
+                    "the next call returns an error, too: {after:?}"
                 );
                 Ok(())
             })
@@ -2543,9 +2344,7 @@ mod tests {
     async fn poll_status_queues_voice_events_instead_of_discarding() -> Result<(), BoxTestErr> {
         tokio::task::LocalSet::new()
             .run_until(async {
-                // A D-STAR header arrives while poll_status is
-                // waiting for its status frame: the header must be
-                // queued for next_event(), not thrown away.
+                // The header arrives before the status.
                 let header_frame = {
                     let mut f = vec![0xE0u8, 44, 0x10];
                     f.extend_from_slice(&[0x20u8; 41]);
@@ -2556,7 +2355,6 @@ mod tests {
                     started_gateway(&[(header_frame.as_slice(), 300), (status_frame, 350)]).await?;
                 gateway.set_event_timeout(Duration::from_millis(200));
 
-                // Wait past the queued reads, then poll.
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 let status = gateway.poll_status().await?;
                 assert_eq!(status.dstar_space, 10);
@@ -2576,7 +2374,7 @@ mod tests {
                     observed
                         .iter()
                         .any(|event| matches!(event, DstarEvent::VoiceStart(_))),
-                    "the header drained during poll_status must surface: {observed:?}"
+                    "poll_status keeps the header for next_event: {observed:?}"
                 );
                 Ok(())
             })
@@ -2588,7 +2386,7 @@ mod tests {
         assert!(terminal_event_error(&Event::DstarEot).is_none());
         assert!(
             terminal_event_error(&Event::TxDropped { frames: 3 }).is_none(),
-            "TxDropped is reported, not terminal; the terminal event follows it"
+            "lost frames do not end the task"
         );
         assert!(
             terminal_event_error(&Event::ProtocolViolation {
@@ -2599,11 +2397,10 @@ mod tests {
         );
         assert!(
             terminal_event_error(&Event::EventsDropped { count: 9 }).is_none(),
-            "event-ring lag is an explicit discontinuity, not a dead modem"
+            "lost events do not end the task"
         );
     }
 
-    // Shell errors retain their typed source without model-level translation.
     #[test]
     fn shell_error_preserves_session_closed() {
         let err = DstarError::from(ShellError::SessionClosed);

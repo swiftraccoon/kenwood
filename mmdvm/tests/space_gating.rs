@@ -1,10 +1,4 @@
-//! End-to-end TX queue space-gating tests.
-//!
-//! Unit tests on [`TxQueue`](mmdvm::tokio_shell::TxQueue) itself live
-//! inline in `src/tokio_shell/tx_queue.rs`. These integration tests
-//! drive the full [`AsyncModem`] loop through a fake modem transport
-//! and verify the behavior a consumer would actually observe: queued
-//! frames release only when the modem reports enough FIFO space.
+//! Queued frames go out only when the modem has space for them.
 
 use std::time::Duration;
 
@@ -13,8 +7,7 @@ use mmdvm_core::{Command, MmdvmFrame};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::time::timeout;
 
-// Acknowledge workspace dev-deps so `-D unused-crate-dependencies`
-// doesn't fire across each integration binary.
+use checked_newtype as _;
 #[cfg(feature = "dstar")]
 use dstar_gateway_core as _;
 use kenwood_transport as _;
@@ -23,7 +16,8 @@ use tracing as _;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// Build a duplex pair with a valid protocol-2 version response queued.
+/// The two ends of a stream. The answer to the question for the version,
+/// version 2, is written already.
 async fn duplex_pair() -> Result<(DuplexStream, DuplexStream), Box<dyn std::error::Error>> {
     let (client, mut peer) = tokio::io::duplex(4096);
     let mut payload = vec![0_u8; 20];
@@ -37,7 +31,7 @@ async fn duplex_pair() -> Result<(DuplexStream, DuplexStream), Box<dyn std::erro
     Ok((client, peer))
 }
 
-/// Drain every complete MMDVM frame the client has written so far.
+/// Read all complete frames that the program has written so far.
 async fn drain_frames(stream: &mut DuplexStream, deadline: Duration) -> Vec<MmdvmFrame> {
     let mut buf = Vec::with_capacity(4096);
     let mut out = Vec::new();
@@ -83,10 +77,9 @@ async fn modem_write(stream: &mut DuplexStream, frame: &MmdvmFrame) -> TestResul
     Ok(())
 }
 
-/// v2 status payload with the given `dstar_space`.
+/// A status of version 2 with this number of free slots for D-STAR.
 fn status_v2(dstar_space: u8) -> Vec<u8> {
-    //  mode=Dstar(1), state=0, reserved=0, dstar=N, dmr1=0, dmr2=0,
-    //  ysf=0, p25=0, nxdn=0, reserved=0, fm=0, pocsag=0
+    // D-STAR, no flags, and no space for the other modes.
     vec![1, 0, 0, dstar_space, 0, 0, 0, 0, 0, 0, 0, 0]
 }
 
@@ -96,10 +89,8 @@ async fn zero_space_means_no_header_drained() -> TestResult {
     let mut modem = AsyncModem::spawn(client_side);
 
     tokio::time::advance(Duration::from_millis(5)).await;
-    // Drain the initial handshake.
     let _init = drain_frames(&mut modem_side, Duration::from_millis(100)).await;
 
-    // Report zero space: the loop must not emit our header.
     modem_write(
         &mut modem_side,
         &MmdvmFrame::with_payload(Command::GET_STATUS, status_v2(0))?,
@@ -108,7 +99,6 @@ async fn zero_space_means_no_header_drained() -> TestResult {
 
     modem.send_dstar_header([1u8; 41]).await?;
 
-    // Advance a full second of playout + status ticks.
     tokio::time::advance(Duration::from_millis(1000)).await;
     let frames = drain_frames(&mut modem_side, Duration::from_millis(100)).await;
 
@@ -128,9 +118,7 @@ async fn header_needs_five_slots() -> TestResult {
     tokio::time::advance(Duration::from_millis(5)).await;
     let _init = drain_frames(&mut modem_side, Duration::from_millis(100)).await;
 
-    // Report exactly 4: the reference requires MORE than the header's
-    // 4-slot cost (Modem.cpp:1053 `m_dstarSpace > 4U`), so nothing
-    // may drain yet.
+    // `m_dstarSpace > 4U` in `MMDVMHost/Modem.cpp:1053`: 4 are not enough.
     modem_write(
         &mut modem_side,
         &MmdvmFrame::with_payload(Command::GET_STATUS, status_v2(4))?,
@@ -146,8 +134,6 @@ async fn header_needs_five_slots() -> TestResult {
         frames.iter().map(MmdvmFrame::command).collect::<Vec<_>>()
     );
 
-    // Now bump space to 5; the header should drain on the next playout
-    // tick.
     modem_write(
         &mut modem_side,
         &MmdvmFrame::with_payload(Command::GET_STATUS, status_v2(5))?,
@@ -163,15 +149,7 @@ async fn header_needs_five_slots() -> TestResult {
     Ok(())
 }
 
-/// The local space ledger must deplete between status polls.
-///
-/// The modem reports FIFO space only in status replies; between polls
-/// the loop must debit its local `dstar_space` for every frame it
-/// drains (`MMDVMHost`'s `Modem.cpp` keeps the same local ledger).
-/// Without the debit, a burst queued between polls would all drain at
-/// the last-reported space and overrun the modem's TX FIFO. Every
-/// other test in this file refreshes status before its expectation,
-/// so this is the only test that fails if the debit disappears.
+/// Every written frame counts against the space until the next status.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn local_space_depletes_between_status_polls() -> TestResult {
     let (client_side, mut modem_side) = duplex_pair().await?;
@@ -180,16 +158,14 @@ async fn local_space_depletes_between_status_polls() -> TestResult {
     tokio::time::advance(Duration::from_millis(5)).await;
     let _init = drain_frames(&mut modem_side, Duration::from_millis(100)).await;
 
-    // One status report: 3 slots. The fake modem then stays silent,
-    // so the loop has only its local ledger to go on.
+    // The only status for now.
     modem_write(
         &mut modem_side,
         &MmdvmFrame::with_payload(Command::GET_STATUS, status_v2(3))?,
     )
     .await?;
 
-    // Queue three data frames. Data drains only while space exceeds
-    // one slot, so exactly two may go out (3 → 2 → 1, hold at 1).
+    // Two frames go out, and one slot stays free.
     modem.send_dstar_data([1u8; 12]).await?;
     modem.send_dstar_data([2u8; 12]).await?;
     modem.send_dstar_data([3u8; 12]).await?;
@@ -207,8 +183,7 @@ async fn local_space_depletes_between_status_polls() -> TestResult {
         frames.iter().map(MmdvmFrame::command).collect::<Vec<_>>()
     );
 
-    // A fresh status report replenishes the ledger, so the held frame
-    // drains on the next playout tick.
+    // With the next status, the third one goes out.
     modem_write(
         &mut modem_side,
         &MmdvmFrame::with_payload(Command::GET_STATUS, status_v2(3))?,
@@ -235,7 +210,7 @@ async fn data_needs_two_slots() -> TestResult {
     tokio::time::advance(Duration::from_millis(5)).await;
     let _init = drain_frames(&mut modem_side, Duration::from_millis(100)).await;
 
-    // 1 slot: below the strict `> 1` data gate (Modem.cpp:1054).
+    // `m_dstarSpace > 1U` in `MMDVMHost/Modem.cpp:1054`: 1 is not enough.
     modem_write(
         &mut modem_side,
         &MmdvmFrame::with_payload(Command::GET_STATUS, status_v2(1))?,
@@ -251,7 +226,6 @@ async fn data_needs_two_slots() -> TestResult {
         frames.iter().map(MmdvmFrame::command).collect::<Vec<_>>()
     );
 
-    // 2 slots satisfy the strict gate.
     modem_write(
         &mut modem_side,
         &MmdvmFrame::with_payload(Command::GET_STATUS, status_v2(2))?,
@@ -313,13 +287,11 @@ async fn playout_paces_one_frame_per_tick() -> TestResult {
     tokio::time::advance(Duration::from_millis(5)).await;
     let _init = drain_frames(&mut modem_side, Duration::from_millis(100)).await;
 
-    // Plenty of space, then queue three data frames back-to-back.
     modem_write(
         &mut modem_side,
         &MmdvmFrame::with_payload(Command::GET_STATUS, status_v2(20))?,
     )
     .await?;
-    // Let the loop ingest the status, then clear the wire.
     tokio::time::advance(Duration::from_millis(11)).await;
     let _cleared = drain_frames(&mut modem_side, Duration::from_millis(2)).await;
 
@@ -327,8 +299,7 @@ async fn playout_paces_one_frame_per_tick() -> TestResult {
     modem.send_dstar_data([2u8; 12]).await?;
     modem.send_dstar_data([3u8; 12]).await?;
 
-    // One playout tick must release exactly one frame, mirroring the
-    // reference's one-write-per-playout pacing (Modem.cpp:1049-1084).
+    // As in `MMDVMHost/Modem.cpp:1049-1084`.
     tokio::time::advance(Duration::from_millis(10)).await;
     let first = drain_frames(&mut modem_side, Duration::from_millis(2)).await;
     let first_data = first
@@ -340,7 +311,6 @@ async fn playout_paces_one_frame_per_tick() -> TestResult {
         "exactly one data frame per playout tick, got {first_data}: {first:?}"
     );
 
-    // The next tick releases the next frame.
     tokio::time::advance(Duration::from_millis(10)).await;
     let second = drain_frames(&mut modem_side, Duration::from_millis(2)).await;
     let second_data = second
@@ -359,7 +329,6 @@ async fn queue_cap_returns_buffer_full() -> TestResult {
     tokio::time::advance(Duration::from_millis(5)).await;
     let _init = drain_frames(&mut modem_side, Duration::from_millis(100)).await;
 
-    // Space stays 0, so nothing drains and the queue fills.
     for i in 0..64 {
         modem
             .send_dstar_data([0u8; 12])
@@ -382,9 +351,7 @@ async fn queue_blocked_then_replenished_drains_in_order() -> TestResult {
     tokio::time::advance(Duration::from_millis(5)).await;
     let _init = drain_frames(&mut modem_side, Duration::from_millis(100)).await;
 
-    // 2 free slots: enough for data (needs >1) but the HEAD of the
-    // queue is a header (needs >4), so nothing may drain: FIFO
-    // order must not be bypassed.
+    // Enough space for voice, but the header is first.
     modem_write(
         &mut modem_side,
         &MmdvmFrame::with_payload(Command::GET_STATUS, status_v2(2))?,
@@ -404,8 +371,6 @@ async fn queue_blocked_then_replenished_drains_in_order() -> TestResult {
         "a blocked head must hold the whole queue: {blocked:?}"
     );
 
-    // Fresh status grants plenty of space mid-transmission, so the
-    // queue must now release in FIFO order across playout ticks.
     modem_write(
         &mut modem_side,
         &MmdvmFrame::with_payload(Command::GET_STATUS, status_v2(10))?,
@@ -440,9 +405,7 @@ async fn shutdown_with_stuck_queue_returns_within_flush_deadline() -> TestResult
     tokio::time::advance(Duration::from_millis(5)).await;
     let _init = drain_frames(&mut modem_side, Duration::from_millis(100)).await;
 
-    // No space ever granted, so the frame can never drain. A shutdown
-    // must still complete once the flush deadline expires instead of
-    // hanging forever (the modem may be unplugged or wedged).
+    // The modem never has space for it.
     modem.send_dstar_data([7u8; 12]).await?;
 
     let result = timeout(Duration::from_secs(30), modem.shutdown()).await;
@@ -452,7 +415,7 @@ async fn shutdown_with_stuck_queue_returns_within_flush_deadline() -> TestResult
     assert_eq!(
         completed.summary().dropped_frames(),
         Some(1),
-        "consuming shutdown must report the frame discarded after its FIFO drain deadline"
+        "the frame that was not sent"
     );
     assert!(
         completed
@@ -460,7 +423,7 @@ async fn shutdown_with_stuck_queue_returns_within_flush_deadline() -> TestResult
             .events()
             .iter()
             .any(|event| matches!(event, mmdvm::Event::TxDropped { frames: 1 })),
-        "the unread loss event remains available alongside the authoritative count"
+        "the event that was not read"
     );
     drop(completed.into_transport());
     Ok(())
@@ -474,16 +437,13 @@ async fn shutdown_flush_drains_when_modem_grants_space() -> TestResult {
     tokio::time::advance(Duration::from_millis(5)).await;
     let _init = drain_frames(&mut modem_side, Duration::from_millis(100)).await;
 
-    // Queue a frame the modem has no space for yet.
+    // The modem has no space for it yet.
     modem.send_dstar_data([9u8; 12]).await?;
 
-    // Start the shutdown concurrently; the loop enters its flush
-    // phase with the frame still queued.
     let shutdown_task = tokio::spawn(modem.shutdown());
     tokio::time::advance(Duration::from_millis(50)).await;
 
-    // Status polling must CONTINUE during the flush (it is the only
-    // way to learn that space freed up). Answer the poll with space.
+    // The task still asks for the status, or it would never learn of the space.
     let polls = {
         let mut buf = Vec::new();
         let mut scratch = [0u8; 512];
@@ -517,8 +477,6 @@ async fn shutdown_flush_drains_when_modem_grants_space() -> TestResult {
         "status polling must continue during the shutdown flush: {polls:?}"
     );
 
-    // Grant space: the queued frame must now drain and shutdown
-    // must complete well before the flush deadline.
     modem_write(
         &mut modem_side,
         &MmdvmFrame::with_payload(Command::GET_STATUS, status_v2(10))?,
@@ -553,10 +511,8 @@ async fn shutdown_after_loop_exit_still_recovers_transport() -> TestResult {
     tokio::time::advance(Duration::from_millis(5)).await;
 
     modem.send_dstar_data([0x55; 12]).await?;
-    // EOF the transport; the loop exits cleanly on its own carrying
-    // the recovered transport in its JoinHandle.
+    // The end of the stream, and of the task.
     drop(modem_side);
-    // Drain events until the loop's exit is visible.
     let mut observed_drop = false;
     while let Ok(Some(event)) = timeout(Duration::from_millis(200), modem.next_event()).await {
         observed_drop |= matches!(event, mmdvm::Event::TxDropped { frames: 1 });
@@ -566,8 +522,6 @@ async fn shutdown_after_loop_exit_still_recovers_transport() -> TestResult {
         "the ordinary event path reports the discarded queued frame"
     );
 
-    // shutdown() after the fact must still hand the transport back
-    // rather than failing with SessionClosed and dropping it.
     let completed = timeout(Duration::from_secs(5), modem.shutdown())
         .await
         .map_err(|_| "shutdown after loop exit must not hang")?
@@ -593,7 +547,6 @@ async fn fifo_order_preserved_end_to_end() -> TestResult {
     tokio::time::advance(Duration::from_millis(5)).await;
     let _init = drain_frames(&mut modem_side, Duration::from_millis(100)).await;
 
-    // Report plenty of space.
     modem_write(
         &mut modem_side,
         &MmdvmFrame::with_payload(Command::GET_STATUS, status_v2(20))?,
@@ -608,8 +561,7 @@ async fn fifo_order_preserved_end_to_end() -> TestResult {
     tokio::time::advance(Duration::from_millis(200)).await;
     let frames = drain_frames(&mut modem_side, Duration::from_millis(200)).await;
 
-    // Collect only the D-STAR-related commands (filter out the GetStatus
-    // pokes that fire on the 250 ms timer).
+    // Without the questions for the status.
     let seq: Vec<Command> = frames
         .iter()
         .filter_map(|f| match f.command() {

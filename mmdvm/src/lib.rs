@@ -16,14 +16,16 @@ pub use transport::Transport;
 #[cfg(all(test, not(any(feature = "dstar", feature = "probe"))))]
 use kenwood_transport as _;
 
+#[cfg(not(feature = "runtime"))]
+use checked_newtype as _;
 #[cfg(not(any(feature = "runtime", feature = "probe")))]
 use tracing as _;
 
 #[cfg(feature = "dstar")]
 pub mod dstar;
-pub mod error;
+mod error;
 #[cfg(feature = "probe")]
 pub mod probe;
 #[cfg(feature = "runtime")]
-pub mod tokio_shell;
-pub mod transport;
+mod tokio_shell;
+mod transport;

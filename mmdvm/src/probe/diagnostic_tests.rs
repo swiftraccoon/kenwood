@@ -1,4 +1,4 @@
-//! Diagnostic exchanges must remain bounded and carry no configuration traffic.
+//! Version and status together: the limit for the time, and what is sent.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -20,7 +20,8 @@ const VERSION: &[u8] = b"\xE0\x08\x00\x01TEST";
 const STATUS: &[u8] = b"\xE0\x0A\x01\x01\x01\x40\x07\x03\x04\x05";
 const BUDGET: Duration = Duration::from_secs(2);
 
-/// Status write outcomes independent of the successful version exchange.
+/// What the write of the status question does. The one for the version
+/// succeeds.
 #[derive(Debug, Clone, Copy)]
 enum StatusWrite {
     Complete,
@@ -28,7 +29,7 @@ enum StatusWrite {
     Pending,
 }
 
-/// Record every control operation while modelling bounded write latency.
+/// A connection whose writes take a while. It writes down what is done with it.
 #[derive(Debug)]
 struct TimedTransport {
     inner: MockTransport,
@@ -105,8 +106,8 @@ async fn version_then_status_sends_only_two_queries() -> TestResult {
     let status = report.status?;
     assert_eq!(status.mode, ModemMode::Dstar);
     assert_eq!(status.dstar_space, 7);
-    assert!(status.cd());
-    assert!(!status.tx());
+    assert!(status.flags.cd(), "carrier detected");
+    assert!(!status.flags.tx(), "not transmitting");
     assert_eq!(transport.writes(), [VERSION_REQUEST, STATUS_REQUEST]);
     transport.assert_complete();
     Ok(())
@@ -130,7 +131,7 @@ async fn protocol_two_status_uses_the_identified_layout() -> TestResult {
     assert_eq!(status.dstar_space, 7);
     assert_eq!(status.fm_space, 9);
     assert_eq!(status.pocsag_space, 10);
-    assert!(status.cd());
+    assert!(status.flags.cd(), "carrier detected");
     transport.assert_complete();
     Ok(())
 }
@@ -146,7 +147,7 @@ async fn failed_version_never_sends_status() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn failed_status_preserves_complete_version_evidence() -> TestResult {
+async fn a_failed_status_leaves_the_version() -> TestResult {
     let mut transport = MockTransport::new();
     transport.expect(VERSION_REQUEST, VERSION);
     transport.expect_hang(STATUS_REQUEST);
@@ -215,7 +216,7 @@ async fn cancelled_before_version_sends_nothing() {
 }
 
 #[tokio::test]
-async fn cancelled_after_version_retains_evidence_without_status_write() -> TestResult {
+async fn a_stop_after_the_version_sends_no_second_question() -> TestResult {
     let mut transport = MockTransport::new();
     transport.expect(VERSION_REQUEST, VERSION);
     let calls = Cell::new(0);
@@ -232,7 +233,7 @@ async fn cancelled_after_version_retains_evidence_without_status_write() -> Test
 }
 
 #[tokio::test]
-async fn version_does_not_retain_earlier_unsolicited_status_for_later_query() -> TestResult {
+async fn a_status_before_the_version_is_not_kept() -> TestResult {
     let mut transport = MockTransport::new();
     transport.expect_reads(VERSION_REQUEST, [STATUS.to_vec(), VERSION.to_vec()]);
     transport.expect_eof(STATUS_REQUEST);
@@ -365,7 +366,7 @@ async fn extended_status_is_decoded_without_consuming_next_frame() -> TestResult
     Ok(())
 }
 
-/// Build either supported description layout without transforming its bytes.
+/// A version reply with this description.
 fn version_wire(protocol: u8, description: &[u8]) -> Result<Vec<u8>, MmdvmError> {
     let mut payload = vec![protocol];
     if protocol == 2 {
@@ -388,7 +389,7 @@ async fn invalid_utf8_is_rejected_in_both_version_description_layouts() -> TestR
                     result,
                     Err(ProbeError::Frame(MmdvmError::InvalidVersionText { .. }))
                 ),
-                "invalid UTF-8 must not become repaired evidence: {result:?}"
+                "a description that is no UTF-8 is an error: {result:?}"
             );
             assert_eq!(transport.writes(), [VERSION_REQUEST]);
             transport.assert_complete();
@@ -416,7 +417,7 @@ async fn interior_controls_are_rejected_in_both_version_description_layouts() ->
                         byte_offset: 4,
                     })) if actual == character
                 ),
-                "interior controls must not become description evidence: {result:?}"
+                "a control character within the description is an error: {result:?}"
             );
             transport.assert_complete();
         }
@@ -425,7 +426,7 @@ async fn interior_controls_are_rejected_in_both_version_description_layouts() ->
 }
 
 #[tokio::test]
-async fn valid_unicode_and_trailing_padding_remain_lossless() -> TestResult {
+async fn unicode_is_kept_and_padding_is_removed() -> TestResult {
     for protocol in [1, 2] {
         for description in ["Récepteur 日本語", "Literal replacement character �"] {
             let padded = format!("{description} \t\r\n\0\0");
@@ -441,7 +442,7 @@ async fn valid_unicode_and_trailing_padding_remain_lossless() -> TestResult {
 }
 
 #[tokio::test]
-async fn rejected_description_never_admits_the_status_query() -> TestResult {
+async fn a_refused_description_ends_the_exchange() -> TestResult {
     for protocol in [1, 2] {
         let mut transport = MockTransport::new();
         transport.expect(VERSION_REQUEST, &version_wire(protocol, b"TEST\xFF")?);
@@ -456,9 +457,10 @@ async fn rejected_description_never_admits_the_status_query() -> TestResult {
     Ok(())
 }
 
-/// Finite input whose reads never yield `Pending`, even as real time advances.
+/// A connection with bytes for every read, although time passes.
 ///
-/// The finite stop makes a missing clock check fail with EOF, not hang forever.
+/// The bytes end some time, so a function without a limit fails and does not
+/// hang.
 #[derive(Debug)]
 struct ReadyNoiseTransport {
     version: VecDeque<u8>,
@@ -501,8 +503,7 @@ impl Transport for ReadyNoiseTransport {
             if self.remaining_noise_reads == 0 {
                 return Poll::Ready(Ok(0));
             }
-            // Deliberately synchronous: timeout futures must not rely on a Pending
-            // return to notice that immediately available input exhausted the budget.
+            // Never pending: the limit has to hold also when bytes are always there.
             std::thread::sleep(Duration::from_millis(10));
             self.remaining_noise_reads -= 1;
             self.noise_reads += 1;

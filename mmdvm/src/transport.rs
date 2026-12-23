@@ -1,23 +1,15 @@
-//! Transport abstraction for the MMDVM async shell.
-//!
-//! Consumers provide any type that implements both [`AsyncRead`] and
-//! [`AsyncWrite`]. The shell takes ownership and drives it from the
-//! internal modem loop. A `tokio::io::DuplexStream` supplies an in-memory
-//! stream; `kenwood_transport::StreamAdapter` adapts an already-open transport.
+//! The stream over which a modem is reached.
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
-/// Async bidirectional byte stream for talking to an MMDVM modem.
+/// An open stream to a modem, in both directions.
 ///
-/// Blanket-implemented for any type that is both [`AsyncRead`] +
-/// [`AsyncWrite`] + [`Send`] + [`Unpin`]. See [`mmdvm_core`] for the
-/// wire-format specifics the bytes on this stream must follow.
-/// Implementers provide the inherited Tokio read, write and flush contracts.
-/// This marker is object-safe and remains open to downstream stream types;
-/// shared access through `Sync` is not required.
-/// See the [runtime example](crate#drive-and-reclaim-a-modem).
+/// Every type that is [`AsyncRead`], [`AsyncWrite`], [`Send`] and [`Unpin`] has
+/// this trait, for example a serial port of `tokio-serial`, a TCP connection or
+/// [`tokio::io::DuplexStream`]. `kenwood_transport::StreamAdapter` makes such a
+/// stream of a connection of that crate.
 ///
-/// [`mmdvm_core`]: crate::core
+/// The modem must already speak the MMDVM protocol on the stream.
 pub trait Transport: AsyncRead + AsyncWrite + Send + Unpin {}
 
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Transport for T {}

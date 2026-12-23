@@ -1,188 +1,114 @@
-//! Versioned D-STAR-only configuration for MMDVM and TH-D75 Terminal mode.
+//! The configuration of a modem for D-STAR.
 //!
-//! The public layouts follow `MMDVMHost/Modem.cpp:setConfig1` and `setConfig2` at
-//! commit `be804801ac33f5b5d93278a2ad1507db0c269023`. They select simplex,
-//! non-inverted D-STAR operation, start in Idle, disable other modes, use
-//! neutral DC offsets, and leave reserved bytes zero. Callers supply their
-//! measured receive level, transmit level, and key-up delay. The TH-D75
-//! Terminal profile has a separate, fixed seven-byte payload.
+//! The two public layouts follow `setConfig1` and `setConfig2` in
+//! `MMDVMHost/Modem.cpp`, commit `be804801ac33f5b5d93278a2ad1507db0c269023`.
 
-use std::fmt;
-
+use checked_newtype::{checked_integer_traits, forward_formats, full_range_integer_traits};
 use mmdvm_core::ProtocolVersion;
 
-/// Configuration dialect selected before opening or changing a radio endpoint.
+/// The layout of a [`DstarConfiguration`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConfigurationProfile {
-    /// Public MMDVM protocol version 1, with a 23-byte configuration payload.
+    /// Version 1 of the protocol, with 23 bytes.
     MmdvmV1,
-    /// Public MMDVM protocol version 2, with a 37-byte configuration payload.
+    /// Version 2 of the protocol, with 37 bytes.
     MmdvmV2,
-    /// Unspecified Kenwood Terminal model.
+    /// A Kenwood radio in Terminal mode whose layout is not known.
     ///
-    /// [`DstarConfiguration::new`] rejects this profile before any I/O.
-    /// For the TH-D75 use [`DstarConfiguration::th_d75_terminal`].
+    /// [`DstarConfiguration::new`] refuses it. The TH-D75 has
+    /// [`DstarConfiguration::th_d75_terminal`].
     KenwoodTerminal,
 }
 
-/// Key-up delay encoded in ten-millisecond units, from zero through 500 ms.
+/// How long a modem waits before it sends data, once its transmitter is on:
+/// steps of 10 ms, up to 500 ms.
 ///
-/// The maximum is the check in `MMDVM/SerialPort.cpp:setConfig` at commit
-/// `57e692ad8ca380891b56a0988478ca76817e9f64`. The same limit is applied as
-/// host policy when producing the version 1 layout.
+/// With version 2 the modem refuses more (`setConfig` in
+/// `MMDVM/SerialPort.cpp`, commit `57e692ad8ca380891b56a0988478ca76817e9f64`).
+/// This type has the same limit for version 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TxDelay(u8);
 
 impl TxDelay {
-    /// Construct a delay from its ten-millisecond wire units.
+    /// Make a delay of 0 to 50 steps of 10 ms.
     ///
-    /// Returns `None` above 50 units. A value of zero requests no key-up delay.
-    #[must_use]
-    pub const fn new(units: u8) -> Option<Self> {
-        if units <= 50 { Some(Self(units)) } else { None }
+    /// # Errors
+    ///
+    /// Returns [`ConfigurationError::InvalidTxDelay`] for more than 50.
+    pub const fn new(units: u8) -> Result<Self, ConfigurationError> {
+        if units <= 50 {
+            Ok(Self(units))
+        } else {
+            Err(ConfigurationError::InvalidTxDelay { units })
+        }
     }
 
-    /// Ten-millisecond wire units.
+    /// Return the number of steps of 10 ms.
     #[must_use]
     pub const fn get(self) -> u8 {
         self.0
     }
 }
 
-impl From<TxDelay> for u8 {
-    fn from(value: TxDelay) -> Self {
-        value.0
-    }
-}
+checked_integer_traits!(TxDelay, u8, get, ConfigurationError);
+forward_formats!(TxDelay, get: Display);
 
-impl TryFrom<u8> for TxDelay {
-    type Error = ConfigurationError;
-
-    fn try_from(units: u8) -> Result<Self, Self::Error> {
-        Self::new(units).ok_or(ConfigurationError::InvalidTxDelay { units })
-    }
-}
-
-impl fmt::Display for TxDelay {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::Binary for TxDelay {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Binary::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::Octal for TxDelay {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Octal::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::LowerHex for TxDelay {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::LowerHex::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::UpperHex for TxDelay {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::UpperHex::fmt(&self.0, formatter)
-    }
-}
-
-/// An eight-bit receive or transmit level in the MMDVM configuration scale.
+/// The level of a signal in a modem, from 0 to 255.
 ///
-/// All 256 wire values are representable; zero is the minimum and 255 is the
-/// maximum. A value is a device setting rather than a PCM sample or percentage.
+/// The scale is that of the modem. It is no percentage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SignalLevel(u8);
 
 impl SignalLevel {
-    /// Construct a level from its complete eight-bit wire representation.
+    /// Make a level.
     #[must_use]
     pub const fn new(value: u8) -> Self {
         Self(value)
     }
 
-    /// Original eight-bit wire value.
+    /// Return the level.
     #[must_use]
     pub const fn get(self) -> u8 {
         self.0
     }
 }
 
-impl From<u8> for SignalLevel {
-    fn from(value: u8) -> Self {
-        Self(value)
-    }
-}
+full_range_integer_traits!(SignalLevel, u8, get);
+forward_formats!(SignalLevel, get: Display);
 
-impl From<SignalLevel> for u8 {
-    fn from(value: SignalLevel) -> Self {
-        value.0
-    }
-}
-
-impl fmt::Display for SignalLevel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::Binary for SignalLevel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Binary::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::Octal for SignalLevel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Octal::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::LowerHex for SignalLevel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::LowerHex::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::UpperHex for SignalLevel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::UpperHex::fmt(&self.0, formatter)
-    }
-}
-
-/// Named receive and transmit device levels for D-STAR configuration.
+/// The levels of the received and the transmitted signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SignalLevels {
-    /// Receive input level in the device's eight-bit configuration scale.
+    /// The level of the received signal.
     pub receive: SignalLevel,
-    /// D-STAR transmit output level in that scale.
+    /// The level of the transmitted D-STAR signal.
     pub transmit: SignalLevel,
 }
 
-/// Validated D-STAR-only configuration in an explicitly selected protocol layout.
+/// The payload of `SET_CONFIG`, with which a modem works in D-STAR.
 ///
-/// Construct this value before radio mode entry. Then pass it to
-/// [`super::AsyncModem::configure_dstar`], which requires a matching confirmed
-/// version and waits for the configuration ACK or NAK.
+/// | Made by | For | Bytes |
+/// | --- | --- | --- |
+/// | [`new`](Self::new) with [`MmdvmV1`](ConfigurationProfile::MmdvmV1) | version 1 of the protocol | 23 |
+/// | [`new`](Self::new) with [`MmdvmV2`](ConfigurationProfile::MmdvmV2) | version 2 of the protocol | 37 |
+/// | [`th_d75_terminal`](Self::th_d75_terminal) | a TH-D75 in Reflector Terminal mode | 7 |
+///
+/// [`AsyncModem::configure_dstar`](super::AsyncModem::configure_dstar) sends
+/// it, but only to a modem that it fits.
 ///
 /// ```
 /// use mmdvm::{ConfigurationProfile, DstarConfiguration, SignalLevel, SignalLevels, TxDelay};
 ///
-/// # fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// let configuration = DstarConfiguration::new(
 ///     ConfigurationProfile::MmdvmV2,
-///     TxDelay::try_from(10)?,
-///     SignalLevels { receive: SignalLevel::new(128), transmit: SignalLevel::new(128) },
+///     TxDelay::new(10)?, // 100 ms
+///     SignalLevels {
+///         receive: SignalLevel::new(128),
+///         transmit: SignalLevel::new(128),
+///     },
 /// )?;
-/// assert_eq!(configuration.protocol(), mmdvm::core::ProtocolVersion::V2);
-/// # Ok(())
-/// # }
+/// assert_eq!(configuration.protocol(), mmdvm_core::ProtocolVersion::V2);
+/// # Ok::<(), mmdvm::ConfigurationError>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DstarConfiguration(Layout);
@@ -195,24 +121,25 @@ enum Layout {
 }
 
 impl DstarConfiguration {
-    /// Fixed D-STAR configuration for the TH-D75 Terminal endpoint.
+    /// Make the configuration of a TH-D75: `00 01 00 00 80 80 00`.
     ///
-    /// Requires the exact protocol 1 `GET_VERSION` payload
-    /// `01 54 48 2D 44 37 35 20 52 54 4D 31 2E 30 30` (description
-    /// `TH-D75 RTM1.00`). The seven-byte `SET_CONFIG` payload selects
-    /// D-STAR in its second byte. No user-supplied levels or delay apply.
-    /// The caller must establish Terminal mode before opening the modem.
+    /// It is sent only to a modem that reports version 1 of the protocol and
+    /// exactly the description `TH-D75 RTM1.00`.
     #[must_use]
     pub const fn th_d75_terminal() -> Self {
         Self(Layout::ThD75Terminal)
     }
 
-    /// Encode a verified public layout with caller-supplied signal settings.
+    /// Make the configuration of a modem with one of the two public layouts.
+    ///
+    /// It selects simplex, D-STAR as the only mode, no inverted signal, neutral
+    /// offsets and [`ModemMode::Idle`](mmdvm_core::ModemMode::Idle) for the start.
+    /// The levels of the other modes and the reserved bytes are 0.
     ///
     /// # Errors
     ///
     /// Returns [`ConfigurationError::UnsupportedProfile`] for
-    /// [`ConfigurationProfile::KenwoodTerminal`]. No I/O occurs.
+    /// [`ConfigurationProfile::KenwoodTerminal`].
     pub const fn new(
         profile: ConfigurationProfile,
         tx_delay: TxDelay,
@@ -249,7 +176,7 @@ impl DstarConfiguration {
         }
     }
 
-    /// Protocol version required before sending this configuration.
+    /// Return the version of the protocol that the modem must speak.
     #[must_use]
     pub const fn protocol(self) -> ProtocolVersion {
         match self.0 {
@@ -271,20 +198,20 @@ impl DstarConfiguration {
     }
 }
 
-/// Configuration rejected before any transport write.
+/// Why a configuration cannot be made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConfigurationError {
-    /// No verified configuration layout exists for the selected profile.
+    /// The layout of the modem is not known.
     #[error("no supported D-STAR configuration layout for {profile:?}")]
     UnsupportedProfile {
-        /// Rejected configuration dialect.
+        /// The profile.
         profile: ConfigurationProfile,
     },
-    /// Key-up delay exceeds the supported 500 ms maximum.
+    /// The delay is longer than 500 ms.
     #[error("TX delay {units} exceeds 50 ten-millisecond units")]
     InvalidTxDelay {
-        /// Rejected ten-millisecond wire units.
+        /// The delay in steps of 10 ms.
         units: u8,
     },
 }
@@ -308,7 +235,7 @@ mod tests {
             &[
                 0x80, 1, 10, 0, 17, 0, 0, 0, 128, 239, 0, 0, 0, 128, 128, 0, 0, 0, 0, 0, 0, 0, 0,
             ],
-            "version 1 must retain all 23 documented payload fields"
+            "all 23 bytes of version 1"
         );
         assert_eq!(
             v2.payload(),
@@ -316,7 +243,7 @@ mod tests {
                 0x80, 1, 0, 10, 0, 128, 128, 17, 0, 239, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0,
             ],
-            "version 2 must retain its reserved mode byte and all 37 payload fields"
+            "all 37 bytes of version 2, with the reserved byte for modes"
         );
         assert!(
             matches!(
@@ -325,11 +252,14 @@ mod tests {
                     profile: ConfigurationProfile::KenwoodTerminal,
                 })
             ),
-            "an unverified radio-specific profile cannot yield configuration bytes"
+            "a profile without a known layout has no configuration"
         );
         assert!(
-            TxDelay::new(51).is_none(),
-            "out-of-range delay fails before I/O"
+            matches!(
+                TxDelay::new(51),
+                Err(ConfigurationError::InvalidTxDelay { units: 51 })
+            ),
+            "510 ms are more than a modem accepts"
         );
         Ok(())
     }

@@ -1,50 +1,63 @@
-//! User-facing handle for an async MMDVM modem running in a spawned
-//! task.
+//! The handle of a modem task.
 
 use std::fmt;
+use std::time::Duration;
 
 use mmdvm_core::{Command, MmdvmFrame, ModemMode};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout_at};
 
 use crate::error::ShellError;
 use crate::transport::Transport;
 
 use super::{
-    DstarConfiguration, Event, ModemLoop, ModemShutdown, Request, ShutdownFailure, ShutdownSummary,
-    TaskCompletion,
+    DstarConfiguration, Event, ModemLoop, ModemShutdown, Reply, Request, ShutdownFailure,
+    ShutdownSummary, TaskCompletion,
 };
 
-/// Capacity of the command channel between handle and modem task.
-///
-/// At most 32 requests wait for the modem task; further submissions await
-/// channel capacity. Each raw request already carries a bounded core frame.
+/// How many requests wait for the modem task before a further one waits in its
+/// method.
 const COMMAND_CHANNEL_CAPACITY: usize = 32;
 
-/// Capacity of the event ring from modem task to handle.
-///
-/// At most 256 events remain available to a receiver; overwritten events are
-/// reported by [`Event::EventsDropped`].
+/// How many unread events are kept. A newer one takes the place of the oldest.
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
-/// How long [`AsyncModem::set_mode`] waits for the modem's ACK/NAK
-/// before failing with [`ShellError::ResponseTimeout`].
-///
-/// This host policy covers channel submission and waiting for the reply.
-const SET_MODE_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long [`AsyncModem::set_mode`] and [`AsyncModem::configure_dstar`] take
+/// at most, with the wait for the modem task.
+const CHANGE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Async handle to an MMDVM modem running in a spawned tokio task.
+/// A modem that a tokio task takes care of.
 ///
-/// The handle is generic over the transport type `T` so that
-/// [`AsyncModem::shutdown`] can recover the original transport for
-/// reuse (e.g. to send post-MMDVM CAT commands on the same serial
-/// port).
+/// The task
 ///
-/// Dropping the handle closes the command channel, which causes the
-/// spawned loop to exit on its next iteration. For a graceful
-/// shutdown that attempts to drain the pending TX queue and recovers the
-/// transport after a clean exit, call [`AsyncModem::shutdown`].
-/// See the [runtime example](crate#drive-and-reclaim-a-modem).
+/// - asks for the version at the start, and for the status every 250 ms;
+/// - writes the queued D-STAR frames, at most one every 10 ms, and only while
+///   the modem reports space for it;
+/// - makes an [`Event`] of each frame that arrives.
+///
+/// It never waits for the program to read the events: the 256 newest ones are
+/// kept.
+///
+/// [`shutdown`](Self::shutdown) ends the task and returns the stream. When the
+/// handle is dropped instead, the task ends without sending the queued frames
+/// and drops the stream.
+///
+/// ```no_run
+/// use mmdvm::{AsyncModem, Event, ShellError, Transport};
+/// use mmdvm_core::ModemMode;
+///
+/// async fn switch_on<S: Transport + 'static>(stream: S) -> Result<(), ShellError> {
+///     let mut modem = AsyncModem::spawn(stream);
+///     modem.set_mode(ModemMode::Dstar).await?;
+///     while let Some(event) = modem.next_event().await {
+///         if let Event::Status(status) = event {
+///             println!("{} free slots", status.dstar_space);
+///         }
+///     }
+///     Ok(())
+/// }
+/// ```
 pub struct AsyncModem<T> {
     command_tx: mpsc::Sender<Request>,
     event_rx: broadcast::Receiver<Event>,
@@ -61,73 +74,50 @@ impl<T> fmt::Debug for AsyncModem<T> {
 }
 
 impl<T: Transport + 'static> AsyncModem<T> {
-    /// Configure a D-STAR layout and await its matching ACK.
+    /// Send a configuration for D-STAR, and wait until the modem confirms it.
     ///
-    /// One two-second deadline covers submission, the startup version response,
-    /// and the configuration reply. The selected version and profile must match that
-    /// response before any configuration bytes are written. An unwritten
-    /// request is discarded after cancellation or timeout. Once written, its
-    /// reservation survives cancellation and blocks another configuration until
-    /// the matching ACK/NAK arrives or the stream is retired.
+    /// The task compares the configuration with the version that the modem has
+    /// reported, and waits for the version if necessary. All of this takes at most
+    /// 2 seconds.
     ///
     /// # Errors
     ///
-    /// Returns [`ShellError::ConfigurationProtocolMismatch`] before writing for
-    /// a different confirmed version or [`ShellError::ConfigurationProfileMismatch`]
-    /// if only one of the modem and configuration selects the TH-D75 layout.
-    /// Returns [`ShellError::ConfigurationPending`] for
-    /// an unresolved configuration, [`ShellError::ResponseTimeout`] at the total
-    /// deadline, or the typed NAK, I/O, or closed-session error.
+    /// | Error | Reason |
+    /// | --- | --- |
+    /// | [`ShellError::ConfigurationProtocolMismatch`] | The modem speaks the other version of the protocol. Nothing was sent. |
+    /// | [`ShellError::ConfigurationProfileMismatch`] | Only the configuration or only the modem is that of a TH-D75. Nothing was sent. |
+    /// | [`ShellError::ConfigurationPending`] | The modem has not answered an earlier configuration yet. |
+    /// | [`ShellError::ResponseTimeout`] | No version or no answer came in time. |
+    /// | [`ShellError::Nak`] | The modem refused the configuration. |
+    /// | [`ShellError::Io`] | The stream failed. The task has ended. |
+    /// | [`ShellError::SessionClosed`] | The task had ended before. |
+    ///
+    /// # Cancellation
+    ///
+    /// When the future is dropped or the time is over, a configuration that is not
+    /// written yet never will be. One that is written can still take effect. Until
+    /// the modem has answered it, another one is refused.
     pub async fn configure_dstar(
         &mut self,
         configuration: DstarConfiguration,
     ) -> Result<(), ShellError> {
-        let (tx, rx) = oneshot::channel();
-        let deadline = tokio::time::Instant::now() + SET_MODE_RESPONSE_TIMEOUT;
-        tokio::time::timeout_at(
+        self.request_change(|deadline, reply| Request::ConfigureDstar {
+            configuration,
             deadline,
-            self.command_tx.send(Request::ConfigureDstar {
-                configuration,
-                deadline,
-                reply: tx,
-            }),
-        )
+            reply,
+        })
         .await
-        .map_err(|_| ShellError::ResponseTimeout)?
-        .map_err(|_| ShellError::SessionClosed)?;
-        match tokio::time::timeout_at(deadline, rx).await {
-            Ok(reply) => reply.map_err(|_| ShellError::SessionClosed)?,
-            Err(_elapsed) => Err(ShellError::ResponseTimeout),
-        }
     }
 
-    /// Spawn the modem loop on the current Tokio runtime and return
-    /// a handle for controlling it.
+    /// Start the task for the modem at the other end of `transport`.
     ///
-    /// The `transport` must be an already-connected duplex byte
-    /// stream (serial port, Bluetooth SPP, test duplex). The shell
-    /// takes ownership. A clean shutdown returns the stream; a failed task
-    /// drops it. Initial version and status requests are sent asynchronously.
-    /// The runtime must have its time driver enabled for polling and deadlines.
+    /// The modem must already speak the MMDVM protocol. The task first asks it for
+    /// its version and its status.
     ///
     /// # Panics
     ///
-    /// Panics outside an active Tokio runtime.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// use mmdvm::AsyncModem;
-    /// use tokio::io::duplex;
-    ///
-    /// # async fn demo() {
-    /// let (client, _modem_side) = duplex(4096);
-    /// let mut modem = AsyncModem::spawn(client);
-    /// while let Some(event) = modem.next_event().await {
-    ///     println!("{event:?}");
-    /// }
-    /// # }
-    /// ```
+    /// Panics outside of a tokio runtime. The runtime needs its time driver, which
+    /// `#[tokio::main]` switches on.
     #[must_use]
     pub fn spawn(transport: T) -> Self {
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
@@ -143,19 +133,17 @@ impl<T: Transport + 'static> AsyncModem<T> {
         }
     }
 
-    /// Pull the next event from the modem loop.
+    /// Wait for the next event.
     ///
-    /// Returns `None` once the task has exited and the event channel
-    /// has been fully drained.
+    /// Returns `None` when the task has ended and all events are read.
     ///
-    /// Consume events promptly: the modem loop never blocks on a slow
-    /// consumer. If the bounded event ring wraps, the next call returns
-    /// [`Event::EventsDropped`] with the exact number of overwritten
-    /// events before delivery resumes at the oldest retained event.
+    /// When more than 256 events were not read, the oldest are lost. This method
+    /// then returns [`Event::EventsDropped`] with their number, and after it the
+    /// oldest event that is left.
     ///
-    /// # Cancellation safety
+    /// # Cancellation
     ///
-    /// Cancel-safe: backed by `tokio::sync::broadcast::Receiver::recv`.
+    /// No event is lost when the future is dropped.
     pub async fn next_event(&mut self) -> Option<Event> {
         match self.event_rx.recv().await {
             Ok(event) => Some(event),
@@ -164,217 +152,185 @@ impl<T: Transport + 'static> AsyncModem<T> {
         }
     }
 
-    /// Enqueue a D-STAR header for transmission.
+    /// Queue a D-STAR header, the beginning of a transmission.
     ///
-    /// The frame is placed in the loop's TX queue and drained only
-    /// when the modem reports enough D-STAR FIFO space.
+    /// Returns as soon as the frame is in the queue. The task writes it when the
+    /// modem reports more than 4 free slots.
+    ///
+    /// # Errors
+    ///
+    /// - [`ShellError::BufferFull`]: 64 frames wait already.
+    /// - [`ShellError::SessionClosed`]: the task has ended.
     ///
     /// # Cancellation
     ///
-    /// Not cancellation-atomic: if this future is dropped (e.g. by a
-    /// `timeout`) after the command was queued but before the reply
-    /// arrived, the frame may still be transmitted. This applies to
-    /// all `send_*` and `set_mode` calls on this handle.
-    ///
-    /// # Errors
-    ///
-    /// - [`ShellError::BufferFull`] if the TX queue is at capacity.
-    /// - [`ShellError::SessionClosed`] if the loop has exited.
+    /// The frame can be sent although the future was dropped. The same holds for
+    /// all methods that send something.
     pub async fn send_dstar_header(&mut self, bytes: [u8; 41]) -> Result<(), ShellError> {
-        let (tx, rx) = oneshot::channel();
-        self.command_tx
-            .send(Request::SendDStarHeader { bytes, reply: tx })
+        self.request(|reply| Request::SendDStarHeader { bytes, reply })
             .await
-            .map_err(|_| ShellError::SessionClosed)?;
-        rx.await.map_err(|_| ShellError::SessionClosed)?
     }
 
-    /// Enqueue a D-STAR voice data frame for transmission.
+    /// Queue a D-STAR voice frame: 9 bytes of AMBE and 3 bytes of slow data.
     ///
-    /// See [`AsyncModem::send_dstar_header`] for cancellation
-    /// semantics.
+    /// A frame is 20 ms of voice. The task writes it when the modem reports more
+    /// than 1 free slot.
     ///
     /// # Errors
     ///
-    /// - [`ShellError::BufferFull`] if the TX queue is at capacity.
-    /// - [`ShellError::SessionClosed`] if the loop has exited.
+    /// As [`Self::send_dstar_header`].
     pub async fn send_dstar_data(&mut self, bytes: [u8; 12]) -> Result<(), ShellError> {
-        // Trace channel backpressure separately from the queue result.
-        let (tx, rx) = oneshot::channel();
-        tracing::trace!(
-            target: "mmdvm::hang_hunt",
-            cmd_cap = self.command_tx.capacity(),
-            "send_dstar_data: awaiting command_tx.send"
-        );
-        self.command_tx
-            .send(Request::SendDStarData { bytes, reply: tx })
+        self.request(|reply| Request::SendDStarData { bytes, reply })
             .await
-            .map_err(|_| ShellError::SessionClosed)?;
-        tracing::trace!(
-            target: "mmdvm::hang_hunt",
-            "send_dstar_data: command queued, awaiting reply"
-        );
-        let r = rx.await.map_err(|_| ShellError::SessionClosed)?;
-        tracing::trace!(
-            target: "mmdvm::hang_hunt",
-            "send_dstar_data: reply received"
-        );
-        r
     }
 
-    /// Enqueue a D-STAR end-of-transmission marker.
+    /// Queue the end of a D-STAR transmission.
     ///
-    /// See [`AsyncModem::send_dstar_header`] for cancellation
-    /// semantics.
+    /// The task writes it when the modem reports more than 1 free slot.
     ///
     /// # Errors
     ///
-    /// - [`ShellError::BufferFull`] if the TX queue is at capacity.
-    /// - [`ShellError::SessionClosed`] if the loop has exited.
+    /// As [`Self::send_dstar_header`].
     pub async fn send_dstar_eot(&mut self) -> Result<(), ShellError> {
-        let (tx, rx) = oneshot::channel();
-        self.command_tx
-            .send(Request::SendDStarEot { reply: tx })
-            .await
-            .map_err(|_| ShellError::SessionClosed)?;
-        rx.await.map_err(|_| ShellError::SessionClosed)?
+        self.request(|reply| Request::SendDStarEot { reply }).await
     }
 
-    /// Set the modem's operating mode.
+    /// Send an echo, unless the radio transmits.
     ///
-    /// Resolves only after the modem acknowledges the requested command.
-    /// An `Ok(())` means its ACK was received. The corresponding
-    /// [`Event::Ack`]/[`Event::Nak`] is still emitted on the event
-    /// stream as well. One two-second deadline covers channel submission and
-    /// response waiting. Cancellation or timeout can leave an already-written
-    /// change in effect. Until its reply arrives, another mode change is
-    /// rejected; a caller can also shut down and retire the stream.
-    ///
-    /// # Errors
-    ///
-    /// - [`ShellError::Nak`] if the modem rejected the mode change.
-    /// - [`ShellError::ResponseTimeout`] if the modem did not answer
-    ///   within the total two-second deadline.
-    /// - [`ShellError::ModeChangePending`] if an earlier change is unresolved.
-    /// - [`ShellError::SessionClosed`] if the loop has exited.
-    /// - [`ShellError::Io`] if writing to the transport fails.
-    pub async fn set_mode(&mut self, mode: ModemMode) -> Result<(), ShellError> {
-        let (tx, rx) = oneshot::channel();
-        let deadline = tokio::time::Instant::now() + SET_MODE_RESPONSE_TIMEOUT;
-        tokio::time::timeout_at(
-            deadline,
-            self.command_tx.send(Request::SetMode {
-                mode,
-                deadline,
-                reply: tx,
-            }),
-        )
-        .await
-        .map_err(|_| ShellError::ResponseTimeout)?
-        .map_err(|_| ShellError::SessionClosed)?;
-        match tokio::time::timeout_at(deadline, rx).await {
-            Ok(reply) => reply.map_err(|_| ShellError::SessionClosed)?,
-            Err(_elapsed) => Err(ShellError::ResponseTimeout),
+    /// The task takes a frame out of `voice` whenever the modem has space for it
+    /// and no other frame waits. It ends the echo when it finds none, and drops
+    /// `voice` then. A new transmission of the radio, a header of the program and
+    /// [`Self::shutdown`] cut the echo short. If its header has been sent, its end
+    /// is sent in each of these cases.
+    #[cfg(feature = "dstar")]
+    pub(crate) fn play_echo(&self, header: [u8; 41], voice: mpsc::Receiver<[u8; 12]>) {
+        let request = Request::PlayEcho { header, voice };
+        if let Err(error) = self.command_tx.try_send(request) {
+            tracing::warn!(
+                target: "mmdvm::tokio_shell",
+                %error,
+                "the modem task takes no echo"
+            );
         }
     }
 
-    /// Trigger a `GetVersion` request. The response arrives as
-    /// [`Event::Version`].
-    /// Request completion means written and flushed, not that a response was
-    /// received. Cancellation after submission can leave the request in flight.
+    /// Switch the modem to a mode, and wait until it confirms that.
+    ///
+    /// This takes at most 2 seconds. The answer also arrives as [`Event::Ack`] or
+    /// [`Event::Nak`].
     ///
     /// # Errors
     ///
-    /// - [`ShellError::SessionClosed`] if the loop has exited.
-    /// - [`ShellError::Io`] if writing to the transport fails.
+    /// | Error | Reason |
+    /// | --- | --- |
+    /// | [`ShellError::ModeChangePending`] | The modem has not answered an earlier change yet. |
+    /// | [`ShellError::ResponseTimeout`] | No answer came in time. |
+    /// | [`ShellError::Nak`] | The modem refused the mode. |
+    /// | [`ShellError::Io`] | The stream failed. The task has ended. |
+    /// | [`ShellError::SessionClosed`] | The task had ended before. |
+    ///
+    /// # Cancellation
+    ///
+    /// When the future is dropped or the time is over, a change that is written can
+    /// still take effect. Until the modem has answered it, another one is refused.
+    pub async fn set_mode(&mut self, mode: ModemMode) -> Result<(), ShellError> {
+        self.request_change(|deadline, reply| Request::SetMode {
+            mode,
+            deadline,
+            reply,
+        })
+        .await
+    }
+
+    /// Ask for the version again. The answer is an [`Event::Version`].
+    ///
+    /// Returns when the question is written. After the answer, queued frames wait
+    /// for the next status.
+    ///
+    /// # Errors
+    ///
+    /// - [`ShellError::Io`]: the stream failed, and the task has ended.
+    /// - [`ShellError::SessionClosed`]: the task had ended before.
     pub async fn request_version(&mut self) -> Result<(), ShellError> {
-        let (tx, rx) = oneshot::channel();
-        self.command_tx
-            .send(Request::GetVersion { reply: tx })
-            .await
-            .map_err(|_| ShellError::SessionClosed)?;
-        rx.await.map_err(|_| ShellError::SessionClosed)?
+        self.request(|reply| Request::GetVersion { reply }).await
     }
 
-    /// Trigger an immediate `GetStatus` request. The response
-    /// arrives as [`Event::Status`]. The loop also polls status
-    /// every 250 ms on its own, so this is only needed for explicit
-    /// "check now" flows.
-    /// Request completion means written and flushed. Cancellation after
-    /// submission can leave the request in flight.
+    /// Ask for the status now, and not only within the next 250 ms. The answer is
+    /// an [`Event::Status`].
+    ///
+    /// Returns when the question is written.
     ///
     /// # Errors
     ///
-    /// - [`ShellError::SessionClosed`] if the loop has exited.
-    /// - [`ShellError::Io`] if writing to the transport fails.
+    /// As [`Self::request_version`].
     pub async fn request_status(&mut self) -> Result<(), ShellError> {
-        let (tx, rx) = oneshot::channel();
-        self.command_tx
-            .send(Request::GetStatus { reply: tx })
-            .await
-            .map_err(|_| ShellError::SessionClosed)?;
-        rx.await.map_err(|_| ShellError::SessionClosed)?
+        self.request(|reply| Request::GetStatus { reply }).await
     }
 
-    /// Write and flush a bounded payload with a typed command identifier.
+    /// Write any other command with its payload.
     ///
-    /// This bypasses D-STAR FIFO gating. Use the typed D-STAR submission
-    /// methods for voice traffic. `SET_MODE` and `SET_CONFIG` are reserved for
-    /// [`Self::set_mode`] and [`Self::configure_dstar`] so their ACKs cannot
-    /// resolve another operation. Payload validation precedes
-    /// channel submission. See [`Self::send_dstar_header`] for cancellation.
+    /// The frame does not wait in the queue, and it is written even if the modem
+    /// has no space for it. For D-STAR, use the `send_dstar_*` methods.
     ///
     /// # Errors
     ///
-    /// - [`ShellError::SessionClosed`] if the loop has exited.
-    /// - [`ShellError::Io`] if writing to the transport fails.
-    /// - [`ShellError::Core`] if the codec rejects the frame (e.g.
-    ///   oversized payload).
-    /// - [`ShellError::ReservedCommand`] for `SET_MODE` or `SET_CONFIG`.
+    /// | Error | Reason |
+    /// | --- | --- |
+    /// | [`ShellError::Core`] | The payload has more than 506 bytes. |
+    /// | [`ShellError::ReservedCommand`] | The command is `SET_MODE` or `SET_CONFIG`; use [`Self::set_mode`] or [`Self::configure_dstar`]. |
+    /// | [`ShellError::Io`] | The stream failed. The task has ended. |
+    /// | [`ShellError::SessionClosed`] | The task had ended before. |
     pub async fn send_raw(&mut self, command: Command, payload: Vec<u8>) -> Result<(), ShellError> {
         if matches!(command, Command::SET_MODE | Command::SET_CONFIG) {
             return Err(ShellError::ReservedCommand { command });
         }
         let frame = MmdvmFrame::with_payload(command, payload)?;
-        let (tx, rx) = oneshot::channel();
-        self.command_tx
-            .send(Request::SendRaw { frame, reply: tx })
+        self.request(|reply| Request::SendRaw { frame, reply })
             .await
-            .map_err(|_| ShellError::SessionClosed)?;
-        rx.await.map_err(|_| ShellError::SessionClosed)?
     }
 
-    /// Attempt to drain the TX queue, stop the task and reclaim its stream.
+    /// Give a request to the modem task and wait for its answer.
+    async fn request(&self, request: impl FnOnce(Reply) -> Request) -> Result<(), ShellError> {
+        let (reply, answer) = oneshot::channel();
+        self.command_tx
+            .send(request(reply))
+            .await
+            .map_err(|_| ShellError::SessionClosed)?;
+        answer.await.map_err(|_| ShellError::SessionClosed)?
+    }
+
+    /// Like [`Self::request`], for what the modem itself answers. The task gets the
+    /// deadline too, and writes nothing after it.
+    async fn request_change(
+        &self,
+        request: impl FnOnce(Instant, Reply) -> Request,
+    ) -> Result<(), ShellError> {
+        let deadline = Instant::now() + CHANGE_TIMEOUT;
+        timeout_at(deadline, self.request(|reply| request(deadline, reply)))
+            .await
+            .map_err(|_| ShellError::ResponseTimeout)?
+    }
+
+    /// End the task and return its stream.
     ///
-    /// Consumes the handle. After `shutdown` returns, the task has
-    /// fully wound down and ownership of the transport is handed back
-    /// to the caller so it can be reused (e.g. to switch back to CAT
-    /// mode on a serial port). If the modem never grants FIFO space
-    /// for queued frames, the flush deadline expires, the remaining
-    /// frames are counted in [`ShutdownSummary::dropped_frames`] and also
-    /// reported as [`Event::TxDropped`]. Unread events are retained in the
-    /// bounded completion summary. The
-    /// two-second drain deadline starts when the loop accepts shutdown; it is
-    /// checked between operations. A write and flush can take up to five
-    /// seconds, including one already in progress before shutdown is accepted.
+    /// The task goes on for up to 2 seconds to send the queued frames. A write that
+    /// hangs can take 5 seconds more. The modem gets no command, so it stays in its
+    /// mode.
     ///
-    /// # Cancellation
-    ///
-    /// Dropping this future detaches the task and loses recovery of its stream.
-    /// Already submitted commands and queued frames may still take effect.
-    ///
-    /// Works even if the loop already exited on its own (EOF or
-    /// transport error): the transport recovered by the task is
-    /// handed back whenever the loop terminated cleanly.
+    /// [`ModemShutdown::summary`] has the number of frames that were not sent and
+    /// the events that were not read. When the modem closed the stream before, this
+    /// method still returns it.
     ///
     /// # Errors
     ///
-    /// - [`ShellError::Io`] / [`ShellError::Core`] if the loop exited
-    ///   with that error (the transport is not recoverable).
-    /// - [`ShellError::Task`] if the task panicked or was aborted before it
-    ///   could hand the transport back. Its dropped-frame count is unknown.
+    /// Returns [`ShutdownFailure`], also with a summary, when the stream is lost:
     ///
-    /// Every failure retains its observations in [`ShutdownFailure::summary`].
+    /// - [`ShellError::Io`]: it failed, now or before.
+    /// - [`ShellError::Task`]: the task panicked, or its runtime stopped it.
+    ///
+    /// # Cancellation
+    ///
+    /// When the future is dropped, the task still ends, but the stream is lost.
     pub async fn shutdown(mut self) -> Result<ModemShutdown<T>, ShutdownFailure> {
         let (tx, rx) = oneshot::channel();
         if self
@@ -383,9 +339,7 @@ impl<T: Transport + 'static> AsyncModem<T> {
             .await
             .is_ok()
         {
-            // Ignore a dropped reply: the loop may already be on
-            // its way out, which is fine; we only need it to
-            // terminate.
+            // Without an answer, the task has ended by itself, which is fine too.
             if rx.await.is_err() {
                 tracing::debug!(
                     target: "mmdvm::tokio_shell",
@@ -394,8 +348,8 @@ impl<T: Transport + 'static> AsyncModem<T> {
             }
         }
 
-        // Broadcast delivery never waits for a receiver. Joining first bounds
-        // the following drain to the final retained ring, even on a busy link.
+        // The task never waits for a reader of its events. After it has ended, no more
+        // of them come.
         let (transport, dropped_frames) = match self.join_handle.await {
             Ok(completion) => (completion.transport, Some(completion.dropped_frames)),
             Err(error) => (Err(ShellError::Task(error)), None),
@@ -409,8 +363,7 @@ impl<T: Transport + 'static> AsyncModem<T> {
             match self.event_rx.try_recv() {
                 Ok(event) => summary.events.push(event),
                 Err(broadcast::error::TryRecvError::Lagged(count)) => {
-                    // The sender has stopped, so at most one lag notification
-                    // precedes the static retained suffix.
+                    // Once at most, because no more events come.
                     summary.skipped_events = count;
                 }
                 Err(
