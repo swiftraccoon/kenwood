@@ -1,9 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Settings popup: operator identity and behaviour toggles, anchored
-//! under the header gear. Audio devices are duplicated here from the
-//! debug page deliberately: device choice is an operator concern too.
+//! The settings: the callsign, what the program does by itself, the clock and
+//! the audio devices.
 
 use eframe::egui;
 
@@ -11,9 +10,10 @@ use crate::app::App;
 use crate::settings::{RxAudioMode, TimeMode};
 use crate::theme;
 use crate::ui::Overlay;
-use crate::ui::debug::tools::device_combo;
+use crate::ui::debug::tools::device_pickers;
 
-/// Render the popup while the settings overlay is open. Esc closes.
+/// Draws the settings while they are open. Each change is saved at once, the
+/// callsign when the cursor leaves its field. Esc closes them.
 pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
     if app.overlay != Overlay::Settings {
         return;
@@ -63,31 +63,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
             });
             ui.separator();
             ui.label(theme::section_label("audio devices"));
-            let inputs = app.audio_state.inputs.clone();
-            let outputs = app.audio_state.outputs.clone();
-            let mut devices_changed = false;
-            device_combo(
-                ui,
-                "set_in",
-                "in",
-                &mut app.input_device,
-                &inputs,
-                &mut devices_changed,
-            );
-            device_combo(
-                ui,
-                "set_out",
-                "out",
-                &mut app.output_device,
-                &outputs,
-                &mut devices_changed,
-            );
-            if devices_changed {
-                app.apply_audio_devices();
-            }
-            if ui.small_button("Refresh device list").clicked() {
-                app.refresh_devices();
-            }
+            device_pickers(app, ui);
             ui.add_space(4.0);
             if ui.button("Done").clicked() {
                 app.overlay = Overlay::None;
@@ -101,8 +77,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-/// Behaviour toggles: reconnect, heard-list persistence, RX
-/// enhancement. Returns `true` when any setting changed.
+/// The settings that are on or off. Returns whether one was changed.
 fn behaviour_section(app: &mut App, ui: &mut egui::Ui) -> bool {
     let mut save = false;
     ui.label(theme::section_label("behaviour"));

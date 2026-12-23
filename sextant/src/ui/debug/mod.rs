@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Debug page, the engineering surface: event log and tools.
+//! The debug page.
 
 use eframe::egui;
 
@@ -10,7 +10,7 @@ use crate::app::App;
 pub(crate) mod log;
 pub(crate) mod tools;
 
-/// Render the debug page: tools on the right, log filling the rest.
+/// Draws the page: the event log, and the tools on the right.
 pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     egui::Panel::right("debug_tools")
         .resizable(true)

@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! TX strip: TRANSMIT toggle, mic meter, slow-data message, GPS
-//! beacon. The always-visible bottom edge of the operator page.
+//! The strip at the bottom: transmit, level, text and position.
 
 use eframe::egui;
 
@@ -11,7 +10,7 @@ use crate::session::ConnStatus;
 use crate::theme;
 use crate::ui::Overlay;
 
-/// Render the strip contents (the caller supplies the inset panel).
+/// Draws the strip, and the form of the position while it is open.
 pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         transmit_button(app, ui);
@@ -22,8 +21,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         );
         ui.add_space(8.0);
         ui.label(theme::section_label("mic"));
-        // Meter takes the flexible middle; reserve the right side for
-        // the MSG field and beacon toggle.
+        // For the text and the button of the position on the right.
         let reserved = 340.0;
         let meter_width = (ui.available_width() - reserved).max(60.0);
         ui.scope(|ui| {
@@ -36,7 +34,8 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     beacon_popup(app, ui);
 }
 
-/// The primary TRANSMIT toggle: red fill while outgoing audio is active.
+/// The button that begins and ends a transmission. It is red while audio is
+/// sent, and needs a link.
 fn transmit_button(app: &mut App, ui: &mut egui::Ui) {
     let connected = matches!(app.status, ConnStatus::Connected { .. });
     let (label, fill) = if app.active_tx {
@@ -56,12 +55,12 @@ fn transmit_button(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-/// The ≤20-byte printable-ASCII slow-data message field.
+/// The text to transmit.
 fn msg_field(app: &mut App, ui: &mut egui::Ui) {
     ui.label(theme::section_label("msg"));
     let resp = ui.add(
         egui::TextEdit::singleline(&mut app.tx_slow_text)
-            .hint_text("slow-data text")
+            .hint_text("at most 20 characters")
             .desired_width(160.0)
             .font(egui::TextStyle::Monospace),
     );
@@ -70,7 +69,8 @@ fn msg_field(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-/// Beacon on/off indicator; opens the beacon form popup.
+/// The button that opens the form of the position. It tells whether the
+/// position is sent.
 fn beacon_toggle(app: &mut App, ui: &mut egui::Ui) {
     let label = if app.tx_gps.enabled {
         "⌖ BEACON ON"
@@ -98,7 +98,7 @@ fn beacon_toggle(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-/// The GPS-beacon entry form, floated above the strip while open.
+/// The form of the position to transmit.
 fn beacon_popup(app: &mut App, ui: &egui::Ui) {
     if app.overlay != Overlay::Beacon {
         return;

@@ -1,33 +1,33 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Hero display: the deck's main instrument. One of four states:
-//! not-linked invitation, dimmed listening, amber receiving, red
-//! outgoing audio.
+//! The large display: who is heard now.
+
+use std::fmt::Write as _;
 
 use eframe::egui;
 
-use crate::app::{App, render_slow_data_text};
+use crate::app::App;
 use crate::session::ConnStatus;
 use crate::theme;
 use crate::ui::Overlay;
 use crate::ui::format::elapsed_mmss;
 
-/// Local outgoing audio takes display precedence over an incoming stream.
+/// What the large display shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HeroState {
-    /// No session: invite the operator to pick a reflector.
+enum HeroState {
+    /// There is no link.
     NotLinked,
-    /// Linked and idle.
+    /// There is a link, and nobody is heard.
     Listening,
-    /// An RX voice stream is playing.
+    /// Somebody is heard.
     Receiving,
-    /// Local microphone capture or outgoing file audio is active.
+    /// Audio of the microphone or of a file is sent.
     Transmitting,
 }
 
-/// Derive the hero state from session flags.
-pub(crate) const fn derive_state(connected: bool, active_tx: bool, rx_active: bool) -> HeroState {
+/// What to show. The own transmission goes before a received one.
+const fn derive_state(connected: bool, active_tx: bool, rx_active: bool) -> HeroState {
     if !connected {
         HeroState::NotLinked
     } else if active_tx {
@@ -39,7 +39,7 @@ pub(crate) const fn derive_state(connected: bool, active_tx: bool, rx_active: bo
     }
 }
 
-/// Render the hero for the current app state.
+/// Draws the display.
 pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     let connected = matches!(app.status, ConnStatus::Connected { .. });
     let state = derive_state(connected, app.active_tx, app.rx_active_since.is_some());
@@ -54,7 +54,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
-/// The 44 px monospace callsign, the loudest element in the app.
+/// A callsign in the largest letters of the window.
 fn big_callsign(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
     ui.label(
         egui::RichText::new(text)
@@ -63,7 +63,8 @@ fn big_callsign(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
     );
 }
 
-/// Invitation state: directory button + one-click favorite chips.
+/// Without a link: a button for the reflectors, and one for each of the first
+/// four favorites.
 fn not_linked(app: &mut App, ui: &mut egui::Ui) {
     ui.label(theme::section_label("not linked"));
     ui.add_space(8.0);
@@ -89,36 +90,32 @@ fn not_linked(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-/// Dimmed idle state with a slow breathing pulse on the placeholder.
+/// While nobody is heard: a line that slowly gets brighter and darker, and the
+/// last station.
 fn listening(app: &App, ui: &mut egui::Ui) {
     ui.label(theme::section_label("listening"));
-    // 6-second sine breathe between 25% and 55% brightness.
+    // Every six seconds.
     let t = ui.input(|i| i.time);
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "sine phase is in 0..=1, well within f32 range"
+        reason = "a brightness from 0 to 1 needs no more precision than f32 has"
     )]
     let phase = (t * std::f64::consts::TAU / 6.0).sin().mul_add(0.5, 0.5) as f32;
     let alpha = phase.mul_add(0.30, 0.25);
     big_callsign(ui, "──", theme::TEXT_TERTIARY.gamma_multiply(alpha + 0.4));
     if let Some(station) = app.heard.recent().first() {
-        let line = station.last_heard.map_or_else(
-            || format!("last: {}", station.callsign),
-            |ts| {
-                let ago = crate::ui::format::relative_time(crate::ui::format::secs_since(ts));
-                format!("last: {} · {ago} ago", station.callsign)
-            },
-        );
+        let ago =
+            crate::ui::format::relative_time(crate::ui::format::secs_since(station.last_heard));
         ui.label(
-            egui::RichText::new(line)
+            egui::RichText::new(format!("last: {} · {ago} ago", station.callsign))
                 .text_style(egui::TextStyle::Small)
                 .color(theme::TEXT_TERTIARY),
         );
     }
 }
 
-/// Live RX: amber callsign (click → QRZ), routing, slow-data, GPS
-/// with distance/bearing, elapsed, loss stats, live audio level.
+/// While somebody is heard: callsign, header, text, position, time, lost frames
+/// and level.
 fn receiving(app: &App, ui: &mut egui::Ui) {
     ui.label(theme::section_label("now receiving"));
     let callsign = app.current_rx_callsign.as_deref().unwrap_or("unknown");
@@ -138,8 +135,7 @@ fn receiving(app: &App, ui: &mut egui::Ui) {
     }
     route_line(app, ui);
     if let Some(message) = &app.last_slow_data {
-        let text = render_slow_data_text(message);
-        ui.label(egui::RichText::new(format!("“{text}”")).color(theme::TEXT_SECONDARY));
+        ui.label(egui::RichText::new(format!("“{message}”")).color(theme::TEXT_SECONDARY));
     }
     position_line(app, ui);
     ui.add_space(6.0);
@@ -166,7 +162,6 @@ fn receiving(app: &App, ui: &mut egui::Ui) {
             .color(theme::TEXT_TERTIARY),
         );
     }
-    // Decoded sample peak before device playback.
     ui.add_space(4.0);
     ui.scope(|ui| {
         ui.set_max_width(200.0);
@@ -174,7 +169,7 @@ fn receiving(app: &App, ui: &mut egui::Ui) {
     });
 }
 
-/// Routing line from the stream header: suffix, destination, path.
+/// The other fields of the header: suffix, destination and repeaters.
 fn route_line(app: &App, ui: &mut egui::Ui) {
     let Some(route) = &app.rx_route else {
         return;
@@ -199,20 +194,24 @@ fn route_line(app: &App, ui: &mut egui::Ui) {
     );
 }
 
-/// Speaker position, with distance + bearing from the operator's own
-/// beacon coordinates when those are set.
+/// The position, with distance and direction from that of the beacon form if
+/// the form is valid.
 fn position_line(app: &App, ui: &mut egui::Ui) {
     let Some(position) = app.last_gps else {
         return;
     };
-    let (lat, lon) = (position.latitude(), position.longitude());
-    let mut line = format!("⌖ {lat:.4}°  {lon:.4}°");
+    let mut line = format!(
+        "⌖ {:.4}°  {:.4}°",
+        position.latitude.degrees(),
+        position.longitude.degrees()
+    );
     if let Some(me) = app.parse_tx_gps() {
-        let from = me.position();
-        let km = crate::geo::haversine_km(from, position);
-        let bearing = crate::geo::initial_bearing_deg(from, position);
-        let _w =
-            std::fmt::Write::write_fmt(&mut line, format_args!("  ·  {km:.0} km @ {bearing:.0}°"));
+        let from = me.position;
+        let km = from.distance_km(position);
+        let _written = write!(line, "  ·  {km:.0} km");
+        if let Some(bearing) = from.bearing_degrees(position) {
+            let _written = write!(line, " @ {bearing:.0}°");
+        }
     }
     ui.label(
         egui::RichText::new(line)
@@ -221,7 +220,7 @@ fn position_line(app: &App, ui: &mut egui::Ui) {
     );
 }
 
-/// Transmitting: the local callsign in primary on a red-tinted panel.
+/// While audio is sent: the own callsign and the time.
 fn transmitting(app: &App, ui: &mut egui::Ui) {
     ui.label(
         egui::RichText::new("● TX ACTIVE")
@@ -246,14 +245,20 @@ mod tests {
     use super::{HeroState, derive_state};
 
     #[test]
-    fn state_precedence() {
-        assert_eq!(derive_state(false, false, false), HeroState::NotLinked);
-        // Disconnected wins even over stale flags.
-        assert_eq!(derive_state(false, true, true), HeroState::NotLinked);
-        assert_eq!(derive_state(true, false, false), HeroState::Listening);
-        assert_eq!(derive_state(true, false, true), HeroState::Receiving);
-        assert_eq!(derive_state(true, true, false), HeroState::Transmitting);
-        // On-air beats receiving.
-        assert_eq!(derive_state(true, true, true), HeroState::Transmitting);
+    fn the_link_goes_first_and_the_own_transmission_second() {
+        for (connected, sending, receiving, shown) in [
+            (false, false, false, HeroState::NotLinked),
+            (false, true, true, HeroState::NotLinked),
+            (true, false, false, HeroState::Listening),
+            (true, false, true, HeroState::Receiving),
+            (true, true, false, HeroState::Transmitting),
+            (true, true, true, HeroState::Transmitting),
+        ] {
+            assert_eq!(
+                derive_state(connected, sending, receiving),
+                shown,
+                "linked: {connected}, sending: {sending}, receiving: {receiving}"
+            );
+        }
     }
 }

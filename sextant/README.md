@@ -1,157 +1,136 @@
 # sextant
 
-Desktop GUI client for D-STAR reflectors using DExtra, DPlus or DCS over UDP.
-It decodes received AMBE voice and encodes microphone or WAV input. Connection,
-meter and TX indicators describe the application's UDP and audio state; RF
-transmission or reception requires independent observation.
+A window to listen and to talk on D-STAR reflectors. Sextant uses the microphone
+and the speaker of your computer and needs no radio. It runs on macOS, Linux and
+Windows.
 
-## Operation
+## Listen to a reflector
 
-```text
+```sh
 cargo run -p sextant
 ```
 
-The Operator page contains the received callsign, slow-data text, position,
-elapsed time, received-frame counters and heard-station list. The Debug page
-contains the event log, audio controls, WAV controls and a two-second silence
-transmission. Settings contains operator identity, reconnect behavior, optional
-heard-history persistence, audio-device selection and RX enhancement.
+1. Click `W1TEST` at the top right, enter your callsign and click `Done`.
+2. Click `POLARIS C` at the top left. The list of the reflectors opens.
+3. Choose the module of the reflector in the field `REFLECTOR`, A to E.
+4. Click `↻` to load the REF reflectors, and type a part of the name into the
+   search field, such as `030`.
+5. Click `REF030`. Sextant links to it, and the dot at the top turns green.
 
-1. Set your operator callsign in Settings. Routing identities contain one through
-   seven printable ASCII bytes. Form input is trimmed and ASCII letters are
-   uppercased; saved reflector identities cannot contain `|`.
-2. Open the reflector directory and choose a target, or enter its host, nonzero
-   UDP port, protocol, callsign and modules manually. DNS names, IPv4 literals
-   and IPv6 literals are accepted; IPv6 may be bracketed. DCS targets require
-   an uppercase `DCS` prefix.
-3. Click TRANSMIT or hold Space to send microphone audio. Release Space or click
-   TX ACTIVE to stop. Space is suppressed while an editable field has focus;
-   releasing it still stops a transmission started before focus changed.
-4. Use Disconnect to cancel connection setup or retire an established session.
+Whoever talks appears in large amber letters, with the text and the position
+that the station sends. A click on the callsign opens its page at QRZ.com. The
+stations that were heard before stand on the right. `Unlink` ends the link.
 
-The default target is the bundled local POLARIS entry. To exercise a local
-reflector, start `cargo run -p dstar-gateway-server --bin polaris` in another
-terminal. Receiving your outgoing audio requires a second client on the same
-reflector module.
+REF reflectors accept only callsigns that are registered for D-STAR:
+<https://regist.dstargateway.org>. On Linux the build needs the headers of ALSA
+(`libasound2-dev` or `alsa-lib-devel`).
 
-Amber indicates received activity or navigation accents; red indicates active
-outgoing audio; green indicates connection state or audio level. TX ACTIVE is
-updated by the worker after its start request enters the session queue. Header,
-voice and EOT send failures appear in the error strip and event log.
+## Try it without the Internet
 
-## Directory and connection setup
+The workspace has a reflector for tests, which runs on your computer. Start it,
+start Sextant in a second terminal, and click `POLARIS` in the list with module
+C. Then let another station send 1.2 seconds of silence:
 
-Directory sources are the bundled POLARIS target and the DPlus authentication
-server's host list. DPlus-directory rows take precedence when a
-callsign/protocol pair appears in both sources. Manual targets, favorites and
-recents use checked addresses, ports, routing identities and modules. A recent
-target is the submitted connection snapshot, even if its editable form changes
-while connecting. At most 128 favorites and eight recents are retained.
+```sh
+cargo run -p dstar-gateway-server --bin polaris
+cargo run -p sextant
+cargo run -p dstar-gateway --example send_voice -- N0CALL XRF000 127.0.0.1:30001 C --transmit
+```
 
-A connection has one ten-second total budget for DNS resolution, optional DPlus
-authentication and UDP handshake. DNS selects the first resolved address; the
-local UDP socket uses that address's IP family. DPlus authentication failure
-falls back to an empty host list before attempting the UDP link. A rejected link
-is reported independently of that authentication result.
+Sextant shows `N0CALL` that long. A reflector does not send your own voice back
+to you, but [stargazer](../stargazer/README.md) can record it from the module.
 
-Only one directory fetch is retained at a time. Disconnect cancels it and any
-pending connect or silence operation. Optional reconnect uses delays of zero,
-three, ten and then twenty seconds; explicit Disconnect clears that schedule.
+## Talk
 
-On the first load of settings from before the trusted-source address migration,
-Sextant resets the current reflector target, favorites and recents. Unrelated
-form settings remain. The persisted epoch marker preserves subsequent manually
-entered targets; plaintext XLX registry caches are never loaded.
+Click `TRANSMIT`, or hold the space bar while no text field has the cursor. A
+second click ends the transmission, and so does releasing the space bar. The bar
+beside `MIC` shows how loud you are. Every repeater that is linked to the module
+sends your voice on the air.
 
-## Audio and files
+`MSG` is a text of up to 20 characters that goes with each transmission.
+`⌖ BEACON` opens a form for your position: latitude and longitude in degrees,
+negative in the south and west, a symbol of the primary APRS table, such as `-`
+for a house, and a comment of up to 43 characters. If the form is filled in,
+Sextant also shows how far away a received station is.
 
-Device input and output run on one dedicated thread. Named selections require
-the named device; unavailable names are reported rather than substituted. The
-supported device configuration is one through eight channels at 8 through
-192 kHz using `f32`, signed 16-bit or unsigned 16-bit samples. RX enhancement
-defaults to raw decoder output and can be toggled during a stream.
+## Reflectors that are not in the list
 
-Local playback and file transmission accept 16-bit integer PCM WAV files,
-one through eight channels, at 8 through 192 kHz, no larger than 64 MiB or five
-minutes. Channels are averaged to mono. Files decode incrementally through a
-bounded sinc-resampling buffer; malformed headers, unsupported formats and
-sample errors are reported. File transmission emits at most one 160-sample
-codec frame every 20 ms and resumes after a stall without a catch-up burst. Its
-short final frame is zero-padded, then two zero-input frames release the
-encoder's 40 ms lookahead before EOT.
+`Manual…` below the list takes the name of any reflector, its host name or IP
+address, its port and its protocol; `Connect` links to it:
 
-The Debug page shows remaining file audio and separate Stop playback and Stop
-transmission controls. Stopping local playback cancels decoding; samples already
-in the one-second speaker ring drain as the device consumes them. Recording
-captures received 8 kHz mono PCM in exclusively created WAV files under the
-application configuration directory's `recordings` subdirectory. Stop recording
-and application exit explicitly finalize and sync the recording; write,
-finalization and sync failures remain visible.
+| Name | Protocol | Port |
+| --- | --- | --- |
+| `REF…` | DPlus | 20001 |
+| `XRF…`, `XLX…` | DExtra | 30001 |
+| `DCS…` | DCS | 30051 |
 
-Microphone and speaker rings each retain one second of samples at their device
-rate. Overflow reports the rejected sample count. The ordinary audio queue
-retains 256 operations and the session queue retains 32. A rejected operation is
-reported; a retained EOT is retried before another outgoing stream can start.
-Stop, playback-stop, recording-stop, Disconnect and shutdown have independent
-control storage, so ordinary queue capacity cannot discard them.
+The last eight links stand above the list, and a click on one makes it again
+with the same module. `☆` keeps a reflector at the top as a favorite, with the
+module that is chosen at that moment.
 
-### macOS microphone authorization
+Sextant does not load the public list of XLX reflectors: anyone can enter an
+address there, and it comes without encryption.
 
-Create a bundle from the selected build profile:
+## Record received audio, play and send files
 
-```text
-cargo run -p sextant -- --bundle
-# For an optimized executable:
+The tools are on the page `DEBUG`, beside a log of what happened:
+
+- `● Record RX to WAV` saves what you hear from now on, until you stop it or
+  close the window.
+- `Play locally` and `Transmit` take the path of a WAV file with 16-bit samples,
+  1 to 8 channels and 8 to 192 kHz, of at most five minutes and 64 MiB.
+- `TX silence 2s` sends two seconds of silence, to test the link.
+
+## Allow the microphone on macOS
+
+macOS asks once whether a program may use the microphone, and gives it silence
+if you refuse. For a program in a terminal it asks about the terminal. Sextant
+gets an entry of its own as an application:
+
+```sh
 cargo run --release -p sextant -- --bundle
 open target/Sextant.app
 ```
 
-An optional path after `--bundle` selects another destination. The Rust command
-copies the running executable and writes `Contents/Info.plist`, including
-`NSMicrophoneUsageDescription`. Each file is synced and replaced individually;
-success confirms both files. The command neither signs the enclosing bundle nor
-grants microphone authorization.
+The switch is in System Settings > Privacy & Security > Microphone; see
+[Apple's page](https://support.apple.com/en-us/102071). If the microphone was
+silent or very quiet, the log file says so after the transmission.
 
-Check System Settings > Privacy & Security > Microphone for the application's
-authorization. Silent or low-level input also warrants checking the selected
-device, mute and gain. See Apple's [media authorization documentation](https://developer.apple.com/documentation/bundleresources/requesting-authorization-for-media-capture-on-macos)
-and [microphone privacy settings](https://support.apple.com/en-us/102071).
+## Settings
 
-## Slow data and persistence
+The gear at the top right opens them. Each change is saved at once.
 
-Outgoing text contains at most 20 printable ASCII bytes. Manual beacons use
-checked coordinates, a primary-table APRS symbol and a printable ASCII comment
-of at most 43 bytes. Both the D-STAR header and DPRS source use the identity
-captured by the established connection.
+| Setting | Meaning | At first |
+| --- | --- | --- |
+| Reconnect automatically if dropped | Makes a lost link again: at once, then after 3, 10 and always 20 seconds | off |
+| Remember heard stations across launches | Saves the list of the last 100 stations | off |
+| Enhance RX audio | Passes received voices through a model that improves their sound; they begin 20 ms later | off |
+| Clock | Times in local time or UTC | local |
+| Audio devices | The microphone and the speaker | those of the system |
 
-Received GPS assembly retains at most 256 bytes including its terminator and
-requires adjacent slow-data fragment pairs. Invalid lengths, byte values,
-sequence gaps, oversized sentences and parse failures produce diagnostics.
-DPRS verifies its CRC. The NMEA receive policy accepts checksumless sentences;
-when a checksum is present it must match exactly. RMC requires active status;
-GGA requires positive fix quality. Geographic fields require valid minute
-values, matching hemispheres and checked latitude/longitude ranges.
+The settings, the stations and the recordings are in the directory `sextant`
+below `~/Library/Application Support` on macOS, `~/.config` on Linux and
+`%APPDATA%` on Windows. If Sextant cannot use the settings file, it starts with
+the defaults, says why and renames the file to `settings.toml.unused-1`, or to
+the next free number.
 
-Settings and heard history each have a 1 MiB encoded read/write limit. Settings
-preserves partial editable strings with lossless quote, backslash and control
-escaping. Saved targets are validated on restoration; invalid or duplicate rows
-are skipped with a log diagnostic. History retains at most 100 stations, UTC
-timestamps and checked restored positions. Its tab-separated message field
-replaces tabs and line breaks with spaces.
+Each run also has a log file, whose path it prints. It names stations and IP
+addresses, and Sextant never deletes an old one. The option `--help` tells how
+to log more, and what the exit codes mean.
 
-Saving writes an exclusive temporary file, syncs it and renames it over the
-snapshot. Unix success also syncs its containing directory; other platforms
-report file sync plus rename. A directory-sync failure is reported after the
-replacement has occurred. Errors appear in the GUI and logs.
+## Limits
 
-GUI observations are bounded and current status is coalesced. Excess events or
-audio diagnostics produce a loss count. On window exit, `main` requests session
-shutdown, joins the audio worker after recording finalization, then observes the
-session task's completion before destroying the runtime. Device-backend calls
-and filesystem sync can delay that explicit cleanup.
+- Sextant needs a microphone and a speaker. Without one of them there is no
+  sound, but the window works.
+- An attempt to link can take 35 seconds, and only closing the window ends it
+  earlier. The same holds for the attempts to make a lost link again, which go
+  on until one succeeds.
+- What the window calls `TX ACTIVE` is the audio that goes to the reflector.
+  Whether a repeater sends it on the air is not known here.
 
 ## License
 
-`GPL-2.0-or-later OR GPL-3.0-or-later`; see the workspace `LICENSE`. Embedded font
-licenses are [Inter](assets/LICENSE-Inter.txt) and
+`GPL-2.0-or-later OR GPL-3.0-or-later`; see the
+[LICENSE](../LICENSE) of the workspace. The fonts have their own licenses:
+[Inter](assets/LICENSE-Inter.txt) and
 [JetBrains Mono](assets/OFL-JetBrainsMono.txt).

@@ -1,26 +1,25 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Connect sheet: the overlay for choosing / connecting to a
-//! reflector. Favorites first, then recents, then the searchable
-//! directory; the raw host form lives under a collapsed "Manual…".
+//! The connect sheet: the reflectors to choose from, and a form for others.
 
+use dstar_gateway_core::hosts::HostEntry;
+use dstar_gateway_core::types::ProtocolKind;
 use eframe::egui;
 
 use crate::app::App;
-use crate::hosts::ReflectorHost;
 use crate::theme;
 use crate::ui::{Overlay, module_picker};
 
-/// Cap on directory rows rendered; narrow with search instead.
+/// How many reflectors of the directory are shown. A search finds the others.
 const MAX_ROWS: usize = 200;
 
-/// Render the sheet when open. Esc or the close button dismisses it.
+/// Draws the sheet while it is open. Esc closes it.
 pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
     let Overlay::ConnectSheet { focus_search } = app.overlay else {
         return;
     };
-    // Dimmed backdrop that swallows clicks behind the sheet.
+    // A dark area that takes the clicks beside the sheet.
     let screen = ctx.content_rect();
     let _area = egui::Area::new(egui::Id::unique("sheet_backdrop"))
         .order(egui::Order::Middle)
@@ -47,8 +46,7 @@ pub(crate) fn show(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-/// The sheet body: search, modules, favorites, recents, directory,
-/// manual form.
+/// Draws the contents of the sheet.
 fn sheet_contents(app: &mut App, ui: &mut egui::Ui, focus_search: bool) {
     ui.horizontal(|ui| {
         ui.heading("Reflectors");
@@ -58,7 +56,7 @@ fn sheet_contents(app: &mut App, ui: &mut egui::Ui, focus_search: bool) {
             }
             if ui
                 .small_button("↻")
-                .on_hover_text("Refresh DPlus auth directory")
+                .on_hover_text("Load the REF reflectors from the DPlus login server")
                 .clicked()
             {
                 app.refresh_directory();
@@ -102,8 +100,8 @@ fn sheet_contents(app: &mut App, ui: &mut egui::Ui, focus_search: bool) {
     manual_section(app, ui);
 }
 
-/// Favorites then recents, as rows above the directory. Skipped when
-/// a search query is active (the query addresses the directory).
+/// The favorites and the recent links. A search does not look at them, so it
+/// hides them.
 fn saved_rows(app: &mut App, ui: &mut egui::Ui) {
     if !app.directory_query.trim().is_empty() {
         return;
@@ -123,7 +121,7 @@ fn saved_rows(app: &mut App, ui: &mut egui::Ui) {
     ui.label(theme::section_label("directory"));
 }
 
-/// One favorite/recent row: click connects immediately.
+/// A favorite or a recent link. A click links to it.
 fn saved_row(app: &mut App, ui: &mut egui::Ui, saved: &crate::settings::SavedHost, starred: bool) {
     ui.horizontal(|ui| {
         if starred {
@@ -132,8 +130,8 @@ fn saved_row(app: &mut App, ui: &mut egui::Ui, saved: &crate::settings::SavedHos
         let label = format!(
             "{}  ·  {}  ·  {}",
             saved.callsign(),
-            saved.protocol_name(),
-            saved.host()
+            saved.protocol(),
+            saved.endpoint().address
         );
         if ui.selectable_label(false, label).clicked() {
             app.apply_saved_host(saved);
@@ -143,20 +141,19 @@ fn saved_row(app: &mut App, ui: &mut egui::Ui, saved: &crate::settings::SavedHos
     });
 }
 
-/// Directory rows matching the query, star toggles inline, click
-/// fills the form and connects.
+/// The reflectors that the search finds, those with a star first. A click links
+/// to one.
 fn directory_rows(app: &mut App, ui: &mut egui::Ui) {
-    let mut matches: Vec<ReflectorHost> = app
+    let mut matches: Vec<HostEntry> = app
         .directory
         .search(&app.directory_query)
-        .into_iter()
         .take(MAX_ROWS)
         .cloned()
         .collect();
-    matches.sort_by_key(|h| !app.is_favorite(h));
-    for host in &matches {
+    matches.sort_by_key(|entry| !app.is_favorite(entry));
+    for entry in &matches {
         ui.horizontal(|ui| {
-            let starred = app.is_favorite(host);
+            let starred = app.is_favorite(entry);
             let star = if starred { "★" } else { "☆" };
             let star_color = if starred {
                 theme::LIVE
@@ -168,20 +165,14 @@ fn directory_rows(app: &mut App, ui: &mut egui::Ui) {
                 .on_hover_text("Pin to favorites")
                 .clicked()
             {
-                app.toggle_favorite(host);
+                app.toggle_favorite(entry);
             }
             let label = format!(
-                "{}  ·  {:?}  ·  {}  ·  {}",
-                host.callsign,
-                host.protocol,
-                host.host,
-                host.source.label()
+                "{}  ·  {}  ·  {}  ·  {}",
+                entry.name, entry.protocol, entry.endpoint.address, entry.source
             );
             if ui.selectable_label(false, label).clicked() {
-                app.reflector_callsign.clone_from(&host.callsign);
-                app.reflector_host.clone_from(&host.host);
-                app.reflector_port = host.port.to_string();
-                app.protocol = host.protocol;
+                app.apply_entry(entry);
                 app.try_connect();
                 app.overlay = Overlay::None;
             }
@@ -189,8 +180,7 @@ fn directory_rows(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-/// Collapsed manual entry: the raw host form for unlisted
-/// reflectors, plus its own Connect button.
+/// The form for a reflector that is not in the directory.
 fn manual_section(app: &mut App, ui: &mut egui::Ui) {
     let _header = egui::CollapsingHeader::new("Manual…")
         .default_open(false)
@@ -219,14 +209,13 @@ fn manual_section(app: &mut App, ui: &mut egui::Ui) {
         });
 }
 
-/// Protocol combo (`DExtra` / `DPlus` / DCS).
-fn protocol_picker(ui: &mut egui::Ui, value: &mut dstar_gateway_core::types::ProtocolKind) {
-    use dstar_gateway_core::types::ProtocolKind;
+/// A list to choose the protocol from.
+fn protocol_picker(ui: &mut egui::Ui, value: &mut ProtocolKind) {
     egui::ComboBox::from_id_salt("sheet_protocol")
-        .selected_text(format!("{value:?}"))
+        .selected_text(value.name())
         .show_ui(ui, |ui| {
-            let _u = ui.selectable_value(value, ProtocolKind::DExtra, "DExtra");
-            let _u = ui.selectable_value(value, ProtocolKind::DPlus, "DPlus");
-            let _u = ui.selectable_value(value, ProtocolKind::Dcs, "DCS");
+            for protocol in ProtocolKind::ALL {
+                let _unused = ui.selectable_value(value, protocol, protocol.name());
+            }
         });
 }

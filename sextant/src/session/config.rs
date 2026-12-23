@@ -1,193 +1,114 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Checked form-to-operation configuration, before resolution or socket I/O.
+//! What the operator wants to link to.
 
-use std::error::Error;
-use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::num::NonZeroU16;
+use dstar_gateway::tokio_shell::LinkTarget;
+use dstar_gateway_core::header::RelayRouting;
+use dstar_gateway_core::hosts::HostEndpoint;
+use dstar_gateway_core::session::client::ClientProtocol;
+use dstar_gateway_core::types::{ProtocolKind, RoutingCallsign, TypeError};
 
-use dstar_gateway_core::hosts::HostAddress;
-use dstar_gateway_core::types::{DcsReflector, Module, ProtocolKind, RoutingCallsign, TypeError};
+use super::ConnStatus;
 
-/// A checked host and nonzero UDP port; construction performs no resolution.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Endpoint {
-    host: HostAddress,
-    port: NonZeroU16,
-}
-
-impl Endpoint {
-    pub(crate) const fn new(host: HostAddress, port: NonZeroU16) -> Self {
-        Self { host, port }
-    }
-
-    pub(super) async fn resolve(&self) -> Result<SocketAddr, super::ConnectFailure> {
-        if let Some(ip) = self.host.ip() {
-            return Ok(SocketAddr::new(ip, self.port.get()));
-        }
-        let name = self
-            .host
-            .dns_name()
-            .ok_or(super::ConnectFailure::NoAddress)?;
-        tokio::net::lookup_host((name, self.port.get()))
-            .await
-            .map_err(super::ConnectFailure::Resolve)?
-            .next()
-            .ok_or(super::ConnectFailure::NoAddress)
-    }
-}
-
-impl fmt::Display for Endpoint {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.host.ip() {
-            Some(ip) => SocketAddr::new(ip, self.port.get()).fmt(f),
-            None => write!(f, "{}:{}", self.host, self.port),
-        }
-    }
-}
-
-/// An unspecified local address in the resolved peer's IP family.
-pub(super) const fn local_bind_address(peer: SocketAddr) -> SocketAddr {
-    let ip = match peer.ip() {
-        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-    };
-    SocketAddr::new(ip, 0)
-}
-
-/// Named, checked routing identity shared by all supported protocols.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ConnectionIdentity {
-    pub(crate) operator: RoutingCallsign,
-    pub(crate) local_module: Module,
-    pub(crate) reflector: RoutingCallsign,
-    pub(crate) reflector_module: Module,
-}
-
-/// The selected protocol retains every identity it requires for construction.
-#[derive(Debug, Clone, Copy)]
-pub(super) enum ConnectionProtocol {
-    DExtra,
-    DPlus,
-    Dcs(DcsReflector),
-}
-
-/// Immutable connection intent, accepted only after complete form validation.
+/// A link that passed every check of the connection form.
 #[derive(Debug, Clone)]
 pub(crate) struct ConnectConfig {
-    pub(super) protocol: ConnectionProtocol,
-    pub(super) callsign: RoutingCallsign,
-    pub(super) local_module: Module,
-    pub(super) reflector_callsign: RoutingCallsign,
-    pub(super) reflector_module: Module,
-    pub(super) endpoint: Endpoint,
+    pub(super) target: LinkTarget,
+    pub(super) reflector: RoutingCallsign,
     pub(super) reconnect_on_drop: bool,
 }
 
 impl ConnectConfig {
+    /// # Errors
+    ///
+    /// [`TypeError::InvalidDcsReflector`] if DCS is to reach a reflector whose
+    /// name does not begin with `DCS`.
     pub(crate) fn new(
         protocol: ProtocolKind,
-        identity: ConnectionIdentity,
-        endpoint: Endpoint,
+        routing: RelayRouting,
+        endpoint: HostEndpoint,
         reconnect_on_drop: bool,
-    ) -> Result<Self, ConfigError> {
-        let protocol = match protocol {
-            ProtocolKind::DExtra => ConnectionProtocol::DExtra,
-            ProtocolKind::DPlus => ConnectionProtocol::DPlus,
-            ProtocolKind::Dcs => ConnectionProtocol::Dcs(
-                DcsReflector::try_from_routing(identity.reflector)
-                    .map_err(ConfigError::Reflector)?,
-            ),
-            other => return Err(ConfigError::UnsupportedProtocol(other)),
-        };
+    ) -> Result<Self, TypeError> {
         Ok(Self {
-            protocol,
-            callsign: identity.operator,
-            local_module: identity.local_module,
-            reflector_callsign: identity.reflector,
-            reflector_module: identity.reflector_module,
-            endpoint,
+            target: LinkTarget {
+                protocol: ClientProtocol::for_reflector(protocol, routing.reflector)?,
+                endpoint,
+                callsign: routing.operator,
+                local_module: routing.local_module,
+                reflector_module: routing.reflector_module,
+            },
+            reflector: routing.reflector,
             reconnect_on_drop,
         })
     }
 
+    /// Callsign of the operator.
     pub(crate) const fn callsign(&self) -> RoutingCallsign {
-        self.callsign
+        self.target.callsign
     }
-}
 
-/// Protocol selection or DCS routing identity rejected before any I/O.
-#[derive(Debug)]
-pub(crate) enum ConfigError {
-    UnsupportedProtocol(ProtocolKind),
-    Reflector(TypeError),
-}
+    /// Routing of the headers that the operator sends over the link.
+    pub(super) const fn routing(&self) -> RelayRouting {
+        self.target.routing(self.reflector)
+    }
 
-impl fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnsupportedProtocol(protocol) => {
-                write!(f, "unsupported reflector protocol {protocol:?}")
-            }
-            Self::Reflector(error) => write!(f, "DCS reflector identity: {error}"),
+    /// Status while the link comes about.
+    pub(super) fn connecting(&self) -> ConnStatus {
+        ConnStatus::Connecting {
+            peer: self.target.endpoint.clone(),
         }
     }
-}
 
-impl Error for ConfigError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Reflector(error) => Some(error),
-            Self::UnsupportedProtocol(_) => None,
+    /// Status while the link is up.
+    pub(super) fn connected(&self) -> ConnStatus {
+        ConnStatus::Connected {
+            reflector: self.reflector.to_string(),
+            module: self.target.reflector_module.as_char(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectConfig, ConnectionIdentity, Endpoint, local_bind_address};
-    use dstar_gateway_core::hosts::HostAddress;
-    use dstar_gateway_core::types::{Module, ProtocolKind, RoutingCallsign};
+    use dstar_gateway_core::types::Module;
+
+    use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    #[tokio::test]
-    async fn endpoints_resolve_names_and_preserve_ip_family() -> TestResult {
-        let port = std::num::NonZeroU16::new(30001).ok_or("nonzero port")?;
-        for host in ["127.0.0.1", "[::1]", "localhost"] {
-            let endpoint = Endpoint::new(HostAddress::new(host)?, port);
-            let resolved = endpoint.resolve().await?;
-            assert!(
-                resolved.ip().is_loopback(),
-                "loopback endpoint changed address: {resolved}"
-            );
-            assert_eq!(resolved.port(), 30001, "resolution changed port");
-            assert_eq!(
-                local_bind_address(resolved).is_ipv6(),
-                resolved.is_ipv6(),
-                "IPv6 peer used IPv4 bind"
-            );
-        }
-        Ok(())
+    fn config(protocol: ProtocolKind) -> Result<ConnectConfig, Box<dyn std::error::Error>> {
+        Ok(ConnectConfig::new(
+            protocol,
+            RelayRouting {
+                operator: "W1AW".parse()?,
+                local_module: Module::A,
+                reflector: "POLARIS".parse()?,
+                reflector_module: Module::B,
+            },
+            "127.0.0.1:30051".parse()?,
+            false,
+        )?)
     }
 
     #[test]
-    fn dcs_identity_is_checked_before_connection() -> TestResult {
-        let identity = ConnectionIdentity {
-            operator: RoutingCallsign::new("W1AW")?,
-            local_module: Module::A,
-            reflector: RoutingCallsign::new("POLARIS")?,
-            reflector_module: Module::B,
-        };
-        let endpoint = Endpoint::new(
-            HostAddress::new("127.0.0.1")?,
-            std::num::NonZeroU16::new(30051).ok_or("nonzero port")?,
-        );
+    fn dcs_needs_the_name_of_a_dcs_reflector() {
         assert!(
-            ConnectConfig::new(ProtocolKind::Dcs, identity, endpoint, false).is_err(),
-            "arbitrary reflector identity became DCS configuration"
+            config(ProtocolKind::Dcs).is_err(),
+            "POLARIS is no DCS reflector"
+        );
+    }
+
+    #[test]
+    fn headers_carry_the_names_and_modules_of_the_form() -> TestResult {
+        let config = config(ProtocolKind::DExtra)?;
+        let routing = config.routing();
+        assert_eq!(routing.operator, config.callsign(), "operator");
+        assert_eq!(routing.reflector.to_string(), "POLARIS", "reflector");
+        assert_eq!(
+            (routing.local_module, routing.reflector_module),
+            (Module::A, Module::B),
+            "modules"
         );
         Ok(())
     }

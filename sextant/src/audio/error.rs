@@ -1,22 +1,34 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Typed failures carried from audio operations to the presentation boundary.
+//! What can go wrong with audio devices, files and transmissions, in the words
+//! that the window shows.
 
 use std::error::Error;
 use std::fmt;
 use std::io;
 
+use aprs::dprs::DprsSourceError;
+
 use super::wav::WavError;
 
-/// Audio-device direction named by an operation or failure.
+/// Whether a device records or plays.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Direction {
     Input,
     Output,
 }
 
-/// A device, format or stream-construction failure.
+impl fmt::Display for Direction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Input => "input",
+            Self::Output => "output",
+        })
+    }
+}
+
+/// Why an audio device cannot be used.
 #[derive(Debug)]
 pub(crate) enum DeviceError {
     Missing(Direction),
@@ -34,24 +46,31 @@ pub(crate) enum DeviceError {
 impl fmt::Display for DeviceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Missing(direction) => write!(f, "no {direction:?} audio device; select a device"),
+            Self::Missing(direction) => write!(
+                f,
+                "there is no {direction} device; Sextant needs one for input and one for output"
+            ),
             Self::NamedMissing { direction, name } => write!(
                 f,
-                "selected {direction:?} device {name} is unavailable; select another device"
+                "the {direction} device {name} is not there; select another one"
             ),
-            Self::Enumerate(error) => write!(f, "enumerate audio devices: {error}"),
-            Self::Name(error) => write!(f, "read audio device name: {error}"),
-            Self::Configuration(error) => write!(f, "read audio configuration: {error}"),
-            Self::Format(direction, format) => {
-                write!(f, "unsupported {direction:?} format {format:?}")
+            Self::Enumerate(error) => write!(f, "the audio devices cannot be listed: {error}"),
+            Self::Name(error) => write!(f, "an audio device does not tell its name: {error}"),
+            Self::Configuration(error) => {
+                write!(f, "an audio device does not tell its formats: {error}")
             }
+            Self::Format(direction, format) => write!(
+                f,
+                "the {direction} device has only samples such as {format}; f32, i16 and u16 work"
+            ),
             Self::Geometry { channels, rate } => write!(
                 f,
-                "unsupported audio configuration: {channels} channels at {rate} Hz"
+                "an audio device has {channels} channels at {rate} Hz; \
+                 1 to 8 channels at 8000 to 192000 Hz work"
             ),
-            Self::Build(error) => write!(f, "build audio stream: {error}"),
-            Self::Play(error) => write!(f, "start audio stream: {error}"),
-            Self::Resampler(error) => write!(f, "build audio resampler: {error}"),
+            Self::Build(error) => write!(f, "an audio device cannot be opened: {error}"),
+            Self::Play(error) => write!(f, "an audio device cannot be started: {error}"),
+            Self::Resampler(error) => write!(f, "the sample rate cannot be converted: {error}"),
         }
     }
 }
@@ -73,82 +92,79 @@ impl Error for DeviceError {
     }
 }
 
-/// An audio operation rejected or completed with a concrete failure.
+/// Why something with audio did not work.
 #[derive(Debug)]
 pub(crate) enum AudioError {
-    /// The bounded worker queue cannot accept another operation.
+    /// 256 commands wait for the audio thread.
     QueueFull,
-    /// The worker has exited or shutdown has been requested.
+    /// The audio thread has ended or is about to.
     WorkerStopped,
-    /// A transmission requires an established reflector connection.
+    /// There is no link to transmit on.
     NotConnected,
-    /// A preceding stream termination is still waiting for the session queue.
+    /// The session has not taken the end of the last transmission yet.
     TxEnding,
-    /// The bounded session queue cannot accept a new transmission or frame.
+    /// 32 commands wait for the session.
     SessionBusy,
-    /// A file/device operation requires an open output device.
-    NoOutput,
-    /// A live transmission already occupies the outgoing stream.
+    /// No audio device is open.
+    NoDevice,
+    /// The microphone or a file is being sent.
     AlreadyTransmitting,
-    /// A decoded live audio block could not enter the speaker buffer.
+    /// This many samples did not fit into the speaker buffer.
     SpeakerOverflow(usize),
-    /// Hardware capture samples exceeded the bounded microphone ring.
+    /// This many samples did not fit into the microphone buffer.
     CaptureOverflow(u64),
-    /// The device backend reported a running-stream failure.
+    /// A device failed while it was in use.
     Stream(cpal::Error),
-    /// More errors arrived than the bounded presentation queue could retain.
+    /// This many errors came before the window took them, and were dropped.
     DiagnosticOverflow(u64),
-    /// A file could not be opened or decoded.
+    /// A WAV file cannot be played or sent.
     Wav(WavError),
-    /// A live input chunk could not be resampled.
+    /// The samples of the microphone or of the decoder cannot be resampled.
     Resample(rubato::ResampleError),
-    /// Captured samples violate the encoder's finite unit-scale contract.
+    /// The encoder does not take a sample of the microphone or of a file.
     Pcm(mbelib_rs::PcmError),
-    /// A device stream could not be configured.
+    /// A device cannot be opened.
     Device(DeviceError),
-    /// A recording sample or WAV finalization failed.
+    /// A sample or the end of a recording was not written.
     Recording(hound::Error),
-    /// Preparing or syncing a recording file failed.
+    /// The file of a recording was not created or synced.
     Io(io::Error),
-    /// The platform has no application configuration directory.
+    /// The account has no configuration directory, which holds the recordings.
     NoConfigurationDirectory,
-    /// A transmitted DPRS source or report could not be encoded.
-    Gps(dstar_gateway_core::dprs::DprsError),
+    /// The callsign cannot be the source of a D-PRS sentence.
+    Gps(DprsSourceError),
 }
 
 impl fmt::Display for AudioError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::QueueFull => f.write_str("audio queue full; retry the operation"),
-            Self::WorkerStopped => f.write_str("audio worker stopped; restart the application"),
-            Self::NotConnected => {
-                f.write_str("reflector disconnected; connect before transmitting")
-            }
-            Self::TxEnding => f.write_str("transmission is ending; wait before starting another"),
-            Self::SessionBusy => f.write_str("session queue full; outgoing transmission stopped"),
-            Self::NoOutput => f.write_str("no output device; select an audio device"),
-            Self::AlreadyTransmitting => f.write_str("transmission already active; stop it first"),
+            Self::QueueFull => f.write_str("the audio is busy; try again"),
+            Self::WorkerStopped => f.write_str("the audio has stopped; start Sextant again"),
+            Self::NotConnected => f.write_str("not linked; link before you transmit"),
+            Self::TxEnding => f.write_str("the last transmission is still ending; try again"),
+            Self::SessionBusy => f.write_str("the link does not keep up; nothing more is sent"),
+            Self::NoDevice => f.write_str("no audio device is open; select one in the settings"),
+            Self::AlreadyTransmitting => f.write_str("already transmitting; end that first"),
             Self::SpeakerOverflow(samples) => {
                 write!(f, "speaker buffer full; {samples} samples lost")
             }
             Self::CaptureOverflow(samples) => {
                 write!(f, "microphone buffer full; {samples} samples lost")
             }
-            Self::Stream(error) => write!(f, "audio device stream failed: {error}"),
-            Self::DiagnosticOverflow(count) => write!(
-                f,
-                "{count} earlier audio failures exceeded the diagnostic queue"
-            ),
-            Self::Wav(error) => error.fmt(f),
-            Self::Resample(error) => write!(f, "resample live audio: {error}"),
-            Self::Pcm(error) => write!(f, "captured audio rejected: {error}"),
-            Self::Device(error) => error.fmt(f),
-            Self::Recording(error) => write!(f, "recording failed: {error}"),
-            Self::Io(error) => write!(f, "recording file operation failed: {error}"),
-            Self::NoConfigurationDirectory => {
-                f.write_str("configuration directory unavailable; recording cannot start")
+            Self::Stream(error) => write!(f, "an audio device failed: {error}"),
+            Self::DiagnosticOverflow(count) => {
+                write!(f, "{count} earlier audio errors are not shown")
             }
-            Self::Gps(error) => write!(f, "GPS beacon rejected: {error}"),
+            Self::Wav(error) => error.fmt(f),
+            Self::Resample(error) => write!(f, "the sample rate cannot be converted: {error}"),
+            Self::Pcm(error) => write!(f, "the audio cannot be sent: {error}"),
+            Self::Device(error) => error.fmt(f),
+            Self::Recording(error) => write!(f, "the recording failed: {error}"),
+            Self::Io(error) => write!(f, "the file of the recording failed: {error}"),
+            Self::NoConfigurationDirectory => {
+                f.write_str("cannot record: there is no configuration directory")
+            }
+            Self::Gps(error) => write!(f, "the beacon is not sent: {error}"),
         }
     }
 }

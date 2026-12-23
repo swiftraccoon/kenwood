@@ -1,79 +1,76 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Instrument design system: colour tokens, typography, and the app
-//! `Style`.
+//! The look of the window: its colors, its fonts and its spacing.
 //!
-//! [`LIVE`] amber marks received activity and navigation accents, [`TX`] red
-//! marks active outgoing audio, and [`OK`] green marks connection state and meters.
+//! Three colors have a meaning. [`LIVE`], amber, marks what is received, and
+//! the page and the favorites that are chosen. [`TX`], red, marks audio that is
+//! sent. [`OK`], green, marks a link and the level meters.
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke,
     TextStyle, Vec2,
 };
 
-/// Window base fill.
+/// Background of the window.
 pub(crate) const BG_WINDOW: Color32 = Color32::from_rgb(0x13, 0x14, 0x17);
-/// Inset surfaces (TX strip, text-edit backgrounds).
+/// Background of the strip at the bottom and of text fields.
 pub(crate) const BG_INSET: Color32 = Color32::from_rgb(0x10, 0x11, 0x14);
-/// Buttons and interactive fills.
+/// Background of buttons.
 pub(crate) const BG_CONTROL: Color32 = Color32::from_rgb(0x23, 0x25, 0x29);
-/// Hover brightening of [`BG_CONTROL`].
+/// Background of a button under the pointer.
 pub(crate) const BG_CONTROL_HOVER: Color32 = Color32::from_rgb(0x2A, 0x2C, 0x31);
-/// 1 px separators.
+/// Lines between parts of the window.
 pub(crate) const HAIRLINE: Color32 = Color32::from_rgb(0x26, 0x27, 0x2C);
-/// Control outlines (slightly brighter than [`HAIRLINE`]).
+/// Outlines of buttons and popups.
 pub(crate) const BORDER: Color32 = Color32::from_rgb(0x2F, 0x31, 0x37);
-/// Headings and callsigns at rest.
+/// Headings, and callsigns that are not received now.
 pub(crate) const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xE8, 0xE8, 0xEA);
-/// Labels and metadata.
+/// Labels and details.
 pub(crate) const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x9A, 0x9B, 0xA3);
-/// Hints and timestamps.
+/// Hints and times.
 pub(crate) const TEXT_TERTIARY: Color32 = Color32::from_rgb(0x63, 0x66, 0x6E);
-/// Received-activity amber: RX callsign, page-toggle accent and favorites.
+/// Amber: the station that is received, the page and the favorites that are
+/// chosen.
 pub(crate) const LIVE: Color32 = Color32::from_rgb(0xFF, 0xB3, 0x40);
-/// Healthy-link green: status dot, mic/RX meters.
+/// Green: the dot of a link, the level meters.
 pub(crate) const OK: Color32 = Color32::from_rgb(0x34, 0xC7, 0x59);
-/// Outgoing-audio red: active TRANSMIT fill and hero tint.
+/// Red: audio is sent.
 pub(crate) const TX: Color32 = Color32::from_rgb(0xFF, 0x45, 0x3A);
-/// Error red: log errors and the error strip.
+/// Light red: errors in the log and in the error strip.
 pub(crate) const ERR: Color32 = Color32::from_rgb(0xFF, 0x5F, 0x57);
-/// Error strip background: [`ERR`] at alpha 0x22. A function rather than a
-/// const because egui's unmultiplied constructor is not `const`.
+/// Background of the error strip: [`ERR`], mostly transparent.
 pub(crate) fn err_strip_bg() -> Color32 {
     Color32::from_rgba_unmultiplied(ERR.r(), ERR.g(), ERR.b(), 0x22)
 }
-/// Event blue: log event lines.
+/// Blue: events in the log, and links.
 pub(crate) const INFO: Color32 = Color32::from_rgb(0x64, 0xA7, 0xFF);
 
-/// Medium-weight proportional family (section headings, buttons).
+/// Inter in medium weight, for headings.
 pub(crate) fn family_medium() -> FontFamily {
     FontFamily::Name("inter-medium".into())
 }
 
-/// Medium-weight monospace family (hero callsign, header identity).
+/// `JetBrains Mono` in medium weight, for the large callsign and the header.
 pub(crate) fn family_mono_medium() -> FontFamily {
     FontFamily::Name("mono-medium".into())
 }
 
-/// Apply the Instrument fonts + style to the whole app. Call once at
-/// startup from `App::new`.
+/// Sets the fonts and the style of the program.
 pub(crate) fn apply(ctx: &egui::Context) {
     ctx.set_fonts(font_definitions());
     ctx.set_global_style(style());
 }
 
-/// Small uppercase section label ("NOW RECEIVING", "HEARD").
-/// egui has no letter-spacing; uppercase + small + tertiary carries
-/// the label style instead.
+/// The label of a part of the window, in small capitals: "HEARD".
 pub(crate) fn section_label(text: &str) -> egui::RichText {
     egui::RichText::new(text.to_uppercase())
         .text_style(TextStyle::Small)
         .color(TEXT_TERTIARY)
 }
 
-/// Thin horizontal level meter: a [`HAIRLINE`] track with a `color`
-/// fill for `fraction` (clamped to `0.0..=1.0`) of its width.
+/// A thin bar that is filled with `color` up to `fraction` of its width, from
+/// 0 to 1.
 pub(crate) fn level_meter(ui: &mut egui::Ui, fraction: f32, color: Color32) {
     let desired = Vec2::new(ui.available_width().max(40.0), 4.0);
     let (rect, _response) = ui.allocate_exact_size(desired, egui::Sense::hover());
@@ -84,11 +81,10 @@ pub(crate) fn level_meter(ui: &mut egui::Ui, fraction: f32, color: Color32) {
     let _fill = painter.rect_filled(fill, CornerRadius::same(2), color);
 }
 
-/// Font stack: `Inter` for UI text, `JetBrains Mono` for data, with
-/// the egui defaults retained as glyph fallback (emoji / symbols).
+/// `Inter` for text and `JetBrains Mono` for data. What they lack, such as
+/// symbols, comes from the fonts of egui.
 fn font_definitions() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
-    // Fallback stacks BEFORE we prepend our faces.
     let prop_fallback = fonts
         .families
         .get(&FontFamily::Proportional)
@@ -140,8 +136,7 @@ fn font_definitions() -> FontDefinitions {
     fonts
 }
 
-/// The Instrument `Style`: dark visuals mapped to the palette tokens,
-/// 4 pt spacing grid, radius-8 controls, hairline strokes.
+/// The dark style of egui with the colors, sizes and spacing of this program.
 fn style() -> egui::Style {
     let mut style = egui::Style {
         visuals: egui::Visuals::dark(),
@@ -206,8 +201,6 @@ fn style() -> egui::Style {
         TextStyle::Monospace,
         FontId::new(12.0, FontFamily::Monospace),
     );
-    // Named style for the hero callsign, the loudest element in the
-    // app; the theme owns its size so panels can't drift.
     let _prev = style.text_styles.insert(
         TextStyle::Name("hero".into()),
         FontId::new(44.0, family_mono_medium()),
@@ -215,8 +208,7 @@ fn style() -> egui::Style {
     style
 }
 
-/// The named text style for the hero callsign registered by
-/// [`style`].
+/// The text style of the large callsign.
 pub(crate) fn hero_text_style() -> TextStyle {
     TextStyle::Name("hero".into())
 }
@@ -228,25 +220,22 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn font_definitions_register_all_four_faces() {
+    fn the_program_brings_its_four_fonts() {
         let fonts = font_definitions();
         for name in ["inter", "inter-medium", "jbmono", "jbmono-medium"] {
-            assert!(
-                fonts.font_data.contains_key(name),
-                "face {name} must be registered"
-            );
+            assert!(fonts.font_data.contains_key(name), "{name} is missing");
         }
     }
 
     #[test]
-    fn instrument_faces_lead_every_family() -> TestResult {
+    fn each_family_begins_with_a_font_of_the_program() -> TestResult {
         let fonts = font_definitions();
         let first = |family: &FontFamily| -> Result<String, String> {
             fonts
                 .families
                 .get(family)
                 .and_then(|list| list.first().cloned())
-                .ok_or_else(|| format!("family {family:?} missing"))
+                .ok_or_else(|| format!("{family:?} is missing"))
         };
         assert_eq!(first(&FontFamily::Proportional)?, "inter");
         assert_eq!(first(&FontFamily::Monospace)?, "jbmono");
@@ -256,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn style_maps_panel_fill_to_window_token() {
+    fn the_style_has_the_colors_of_the_program() {
         let style = style();
         assert_eq!(style.visuals.panel_fill, BG_WINDOW);
         assert_eq!(style.visuals.extreme_bg_color, BG_INSET);

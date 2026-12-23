@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Incremental file playback with bounded decoding and resampling buffers.
+//! Reads WAV files step by step, for the speaker and for transmissions.
 
 use std::collections::VecDeque;
 use std::error::Error;
@@ -12,18 +12,19 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Duration;
 
+use mbelib_rs::sample_to_f32;
 use rubato::Resampler as _;
 
 use super::Resampler;
 
-/// Maximum file size accepted by this application's playback paths.
+/// The largest file: 64 MiB.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
-/// Maximum playback duration accepted by this application, in seconds.
+/// The longest file, in seconds.
 const MAX_DURATION_SECONDS: u64 = 300;
-/// Mono input samples decoded in one bounded refill.
+/// Samples of a channel that are read and resampled at once.
 const INPUT_CHUNK: usize = 1024;
 
-/// Remaining and total decoded file audio, measured at its output sample rate.
+/// How far a file is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileProgress {
     remaining: Duration,
@@ -31,9 +32,11 @@ pub(crate) struct FileProgress {
 }
 
 impl FileProgress {
+    /// Time to its end.
     pub(crate) const fn remaining(self) -> Duration {
         self.remaining
     }
+    /// Its length.
     pub(crate) const fn total(self) -> Duration {
         self.total
     }
@@ -45,35 +48,45 @@ fn sample_duration(samples: u64, rate: NonZeroU32) -> Duration {
         + Duration::from_nanos((samples % rate) * 1_000_000_000 / rate)
 }
 
-/// File decoding or resampling failure, retained until presentation.
+/// Why a WAV file cannot be played or transmitted.
 #[derive(Debug)]
 pub(crate) enum WavError {
-    /// Opening or inspecting the input failed.
+    /// It cannot be opened.
     Io(io::Error),
-    /// The file exceeds the application's byte or duration limit.
+    /// It has more than 64 MiB or five minutes.
     Limit,
-    /// Only 16-bit integer PCM, 1..=8 channels and 8..=192 kHz are supported.
+    /// It has another format than 16-bit integers in 1 to 8 channels at 8000
+    /// to 192000 Hz.
     Format(hound::WavSpec),
-    /// The interleaved data ends inside a channel frame.
+    /// It ends before the last channel of a sample.
     PartialFrame,
-    /// The WAV decoder rejected a header or sample.
+    /// Its header or a sample cannot be read.
     Decode(hound::Error),
-    /// The sinc resampler could not be constructed.
+    /// There is no resampler for its rate.
     Resampler(rubato::ResamplerConstructionError),
-    /// The sinc resampler rejected an input chunk.
+    /// Its samples cannot be resampled.
     Resample(rubato::ResampleError),
 }
 
 impl fmt::Display for WavError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => write!(f, "read WAV: {error}"),
-            Self::Limit => f.write_str("WAV exceeds 64 MiB or five minutes"),
-            Self::Format(spec) => write!(f, "unsupported WAV format: {spec:?}"),
-            Self::PartialFrame => f.write_str("WAV ends inside an interleaved channel frame"),
-            Self::Decode(error) => write!(f, "decode WAV: {error}"),
-            Self::Resampler(error) => write!(f, "construct WAV resampler: {error}"),
-            Self::Resample(error) => write!(f, "resample WAV: {error}"),
+            Self::Io(error) => write!(f, "the WAV file cannot be read: {error}"),
+            Self::Limit => f.write_str("the WAV file has more than 64 MiB or five minutes"),
+            Self::Format(hound::WavSpec {
+                channels,
+                sample_rate,
+                bits_per_sample,
+                sample_format,
+            }) => write!(
+                f,
+                "the WAV file has {bits_per_sample}-bit {sample_format:?} samples, {channels} \
+                 channels and {sample_rate} Hz; 16-bit Int, 1 to 8 and 8000 to 192000 work"
+            ),
+            Self::PartialFrame => f.write_str("the WAV file ends between two channels"),
+            Self::Decode(error) => write!(f, "the WAV file cannot be decoded: {error}"),
+            Self::Resampler(error) => write!(f, "the sample rate cannot be converted: {error}"),
+            Self::Resample(error) => write!(f, "the sample rate cannot be converted: {error}"),
         }
     }
 }
@@ -90,10 +103,12 @@ impl Error for WavError {
     }
 }
 
-/// A bounded input decoder and one resampler chunk of pending mono output.
+/// An open WAV file, whose samples come out at another rate and in one channel,
+/// the mean of all.
 ///
-/// Output has `floor(input_frames * output_rate / input_rate)` samples.
-/// Sinc startup delay is removed and the final filter tail is zero-padded.
+/// The output has `input samples * output_rate / input rate` samples, rounded
+/// down. The delay of the resampler is taken off at the beginning, and zeros
+/// follow the file so that its end comes out.
 pub(super) struct WavStream<R: Read = BufReader<File>> {
     samples: hound::WavIntoSamples<R, i16>,
     channels: u16,
@@ -107,7 +122,12 @@ pub(super) struct WavStream<R: Read = BufReader<File>> {
 }
 
 impl WavStream {
-    /// Open a supported file without loading its sample payload.
+    /// Opens a file and checks its header. Its samples are read later.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be read, is too large or has a format that does not
+    /// work.
     pub(super) fn open(path: &Path, output_rate: u32) -> Result<Self, WavError> {
         let file = File::open(path).map_err(WavError::Io)?;
         if file.metadata().map_err(WavError::Io)?.len() > MAX_FILE_BYTES {
@@ -162,6 +182,7 @@ impl<R: Read> WavStream<R> {
         })
     }
 
+    /// How far the output is.
     pub(super) fn progress(&self) -> FileProgress {
         FileProgress {
             remaining: sample_duration(self.output_remaining, self.output_rate),
@@ -169,11 +190,12 @@ impl<R: Read> WavStream<R> {
         }
     }
 
-    /// Decode at most one requested 20 ms output frame per call.
+    /// The next `count` samples, at most 3840, which are 20 ms at the highest
+    /// rate. The last ones are fewer, and then the result is empty.
     ///
-    /// `count` is bounded by the supported maximum rate's 20 ms frame.
-    /// Returns a short final frame, then an empty vector. Dropping this value
-    /// cancels playback without decoding the remainder of the file.
+    /// # Errors
+    ///
+    /// The file cannot be read further.
     pub(super) fn next_samples(&mut self, count: usize) -> Result<Vec<f32>, WavError> {
         let count = count.min(192_000 / 50);
         let mut output = Vec::with_capacity(count);
@@ -188,7 +210,7 @@ impl<R: Read> WavStream<R> {
         Ok(output)
     }
 
-    /// Decode at most 1024 complete input frames and retain one output chunk.
+    /// Reads and resamples the next [`INPUT_CHUNK`] samples of the file.
     fn refill(&mut self) -> Result<(), WavError> {
         let mut input = [0.0; INPUT_CHUNK];
         for sample in &mut input {
@@ -198,7 +220,7 @@ impl<R: Read> WavStream<R> {
             let mut sum = 0.0;
             for _ in 0..self.channels {
                 let value = self.samples.next().ok_or(WavError::PartialFrame)?;
-                sum += f32::from(value.map_err(WavError::Decode)?) / 32_768.0;
+                sum += sample_to_f32(value.map_err(WavError::Decode)?);
             }
             *sample = sum / f32::from(self.channels);
             self.input_remaining -= 1;
@@ -240,45 +262,38 @@ mod tests {
     }
 
     #[test]
-    fn bounded_stream_preserves_duration_channels_and_final_tail() -> TestResult {
+    fn a_file_comes_out_in_its_full_length_and_in_one_channel() -> TestResult {
         let source: Vec<i16> = (0..48_000).flat_map(|_| [8192, 16_384]).collect();
         let bytes = pcm(&source, 2, 48_000)?;
         let mut stream = WavStream::from_reader(hound::WavReader::new(Cursor::new(bytes))?, 8000)?;
         let mut output = Vec::new();
         loop {
             let frame = stream.next_samples(160)?;
-            assert!(frame.len() <= 160, "one call exceeded one codec frame");
-            assert!(
-                stream.pending.len() < 1024,
-                "decoder buffered the complete file"
-            );
+            assert!(frame.len() <= 160, "no more than was asked for");
+            assert!(stream.pending.len() < 1024, "the file is read step by step");
             if frame.is_empty() {
                 break;
             }
             output.extend(frame);
         }
-        assert_eq!(
-            output.len(),
-            8000,
-            "resampling changed the logical duration"
-        );
-        let body = output.get(160..7840).ok_or("missing steady-state output")?;
+        assert_eq!(output.len(), 8000, "one second at 8 kHz");
+        let body = output.get(160..7840).ok_or("too short")?;
         assert!(
             body.iter().all(|sample| (*sample - 0.375).abs() < 0.002),
-            "stereo fold changed gain"
+            "mean of both channels"
         );
         Ok(())
     }
 
     #[test]
-    fn malformed_samples_and_unsupported_formats_are_errors() -> TestResult {
+    fn a_file_that_is_cut_off_or_has_another_format_is_an_error() -> TestResult {
         let mut truncated = pcm(&[1; 320], 1, 8000)?;
         truncated.truncate(truncated.len() - 2);
         let mut stream =
             WavStream::from_reader(hound::WavReader::new(Cursor::new(truncated))?, 8000)?;
         assert!(
             matches!(stream.next_samples(160), Err(WavError::Decode(_))),
-            "truncation was discarded"
+            "the last sample is missing"
         );
         let bytes = pcm(&[1; 320], 1, 4000)?;
         assert!(
@@ -286,37 +301,31 @@ mod tests {
                 WavStream::from_reader(hound::WavReader::new(Cursor::new(bytes))?, 8000),
                 Err(WavError::Format(_))
             ),
-            "unsupported rate was accepted"
+            "4000 samples per second"
         );
         Ok(())
     }
 
     #[test]
-    fn cancellation_leaves_unread_samples_and_empty_files_finish() -> TestResult {
+    fn progress_counts_down_while_a_file_is_read_step_by_step() -> TestResult {
         let bytes = pcm(&[1; 8000], 1, 8000)?;
         let mut stream = WavStream::from_reader(hound::WavReader::new(Cursor::new(bytes))?, 8000)?;
         assert_eq!(
             stream.progress().remaining(),
             std::time::Duration::from_secs(1),
-            "initial progress changed duration"
+            "at the beginning"
         );
-        assert_eq!(stream.next_samples(160)?.len(), 160, "first frame missing");
+        assert_eq!(stream.next_samples(160)?.len(), 160, "the first frame");
         assert_eq!(
             stream.progress().remaining(),
             std::time::Duration::from_millis(980),
-            "progress did not advance by one frame"
+            "after one frame"
         );
-        assert_eq!(
-            stream.input_remaining, 6976,
-            "playback eagerly consumed the file"
-        );
+        assert_eq!(stream.input_remaining, 6976, "samples not read yet");
         drop(stream);
         let empty = pcm(&[], 1, 8000)?;
         let mut stream = WavStream::from_reader(hound::WavReader::new(Cursor::new(empty))?, 8000)?;
-        assert!(
-            stream.next_samples(160)?.is_empty(),
-            "empty WAV produced padding"
-        );
+        assert!(stream.next_samples(160)?.is_empty(), "an empty file");
         Ok(())
     }
 }

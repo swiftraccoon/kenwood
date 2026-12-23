@@ -1,32 +1,25 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Sextant: desktop D-STAR reflector client.
+//! The program `sextant`: a window to listen and to talk on D-STAR reflectors.
 //!
-//! Cross-platform egui app that lets the user connect to a D-STAR
-//! reflector (`DExtra` / `DPlus` / `DCS`), receive voice from other clients
-//! through the default speaker, and transmit via the default mic,
-//! all with no radio in the loop. The primary use case is exercising
-//! the local POLARIS test reflector end-to-end during development.
+//! The window runs on the main thread. The link to a reflector is a task of
+//! tokio ([`session`]), and the audio devices have a thread of their own
+//! ([`audio`]). Received audio goes straight from one to the other, so the
+//! window does not delay it.
 //!
-//! ## Why "sextant"
-//!
-//! A sextant measures your position by angle-to-Polaris. Once you have
-//! the POLARIS reflector running, `sextant` is the instrument you use
-//! to talk to it.
+//! A sextant measures the height of the pole star, Polaris. POLARIS is the
+//! reflector of this workspace that runs on the own computer.
 
 #![windows_subsystem = "windows"]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 
-use std::env;
 use std::path::PathBuf;
 
-use tracing_appender::non_blocking::WorkerGuard;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::Layer as _;
-use tracing_subscriber::Registry;
-use tracing_subscriber::fmt;
-use tracing_subscriber::layer::SubscriberExt as _;
-use tracing_subscriber::util::SubscriberInitExt as _;
+use clap::Parser;
+use cli_console::logging::{Log, Logging, environment_filter};
+use cli_console::{Exit, Stream, aprintln};
+use time::UtcOffset;
 
 mod app;
 mod audio;
@@ -40,36 +33,76 @@ mod settings;
 mod theme;
 mod ui;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // MUST be the first statement: the local UTC offset can only be
-    // read soundly while the process is single-threaded (Unix env
-    // rules); logging and the tokio runtime both spawn threads.
-    let local_offset = time::UtcOffset::current_local_offset().ok();
-    if bundle::run_if_requested(env::args_os().skip(1))? {
-        return Ok(());
-    }
+/// What `--help` says before the options.
+const LONG_ABOUT: &str = "\
+Listens and talks on D-STAR reflectors, without a radio
 
-    let _log_guard = init_logging();
+Without an option, Sextant opens its window. It uses the microphone and the
+speaker of this computer. A click on your callsign in the header opens the
+settings, and a click on the name of the reflector the list of reflectors. A
+click on one of them links to it.
 
-    // Build a multi-thread tokio runtime so the session task and any
-    // future IO can run concurrently. Keeping the runtime owned by
-    // `main` means it lives for the full lifetime of the app.
+The settings, the list of the stations that were heard and the recordings are in
+the directory sextant below ~/Library/Application Support on macOS, below
+$XDG_CONFIG_HOME or ~/.config on Linux and below %APPDATA% on Windows.
+
+Each run writes its events to a new log file and prints its path on stderr. A
+filter in the environment variable RUST_LOG, such as sextant=trace,warn, selects
+other events and prints them on stderr, too.
+
+The exit code is 0 after the window was closed, 1 after a failure and 2 for a
+wrong command line.";
+
+/// The arguments of the program.
+#[derive(Debug, Parser)]
+#[command(version, about, long_about = LONG_ABOUT)]
+struct Arguments {
+    /// Create an application for macOS instead of opening the window
+    ///
+    /// The application has a copy of this program and the reason why it needs
+    /// the microphone, which macOS shows when it asks you. Without a path it is
+    /// target/Sextant.app in the source tree. If it is there already, only its
+    /// program and its Info.plist are replaced. It is not signed.
+    #[arg(
+        long,
+        value_name = "DESTINATION.app",
+        num_args = 0..=1,
+        default_missing_value = bundle::DESTINATION,
+        verbatim_doc_comment
+    )]
+    bundle: Option<PathBuf>,
+}
+
+fn main() -> Exit {
+    // On Unix this reads the environment, so it comes before the first thread.
+    let local_offset = UtcOffset::current_local_offset().ok();
+    cli_console::run(|arguments: Arguments| match arguments.bundle {
+        Some(destination) => {
+            bundle::create(&destination)?;
+            aprintln!("Created {}", destination.display());
+            Ok(())
+        }
+        None => run(local_offset),
+    })
+}
+
+/// Opens the window and runs until it is closed.
+///
+/// Afterwards it waits for the audio thread, which saves a recording, and for
+/// the session, which ends the link. What failed up to then, and was not shown
+/// in the window, is the error.
+fn run(local_offset: Option<UtcOffset>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let _log = start_log();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
 
-    // Channels between the GUI thread and the async session task.
-    // `cmd` flows GUI -> session (connect, disconnect, start/stop TX).
-    // `evt` flows session -> GUI with coalesced status and counted overflow.
-    // Incoming audio uses the worker's separate bounded command path.
     let (session_control, cmd_rx, terminal) = session::SessionHandle::channel();
     let cmd_tx = session_control.clone();
     let evt_rx = session::SessionEvents::default();
     let evt_tx = evt_rx.clone();
     let final_session_events = evt_rx.clone();
 
-    // The session routes incoming frames directly to the audio worker,
-    // independently of the GUI's 50 ms repaint cadence.
     let (audio, audio_status_rx, audio_worker) = audio::AudioHandle::start(cmd_tx.audio_sender())?;
     let final_audio_status = audio_status_rx.clone();
     let audio_for_session = audio.clone();
@@ -97,26 +130,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )))
         }),
     )
-    .map_err(|e| format!("eframe error: {e}"));
+    .map_err(|error| format!("window: {error}"));
     session_control.shutdown();
     let mut failures = Vec::new();
     if let Err(error) = gui_result {
         failures.push(error);
     }
     if audio_worker.shutdown().is_err() {
-        failures.push("audio worker panicked during shutdown".to_owned());
+        failures.push("the audio thread panicked".to_owned());
     }
     if let Err(error) = runtime.block_on(session_handle) {
-        failures.push(format!("session task failed: {error}"));
+        failures.push(format!("the session failed: {error}"));
     }
     for status in final_audio_status.drain() {
         if let audio::AudioStatus::Error(error) = status {
-            failures.push(format!("audio completion: {error}"));
+            failures.push(format!("audio: {error}"));
         }
     }
     while let Ok(event) = final_session_events.try_recv() {
         if let session::SessionEvent::Error(error) = event {
-            failures.push(format!("session completion: {error}"));
+            failures.push(format!("link: {error}"));
         }
     }
     if failures.is_empty() {
@@ -126,94 +159,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-/// Set up tracing: always-on file sink (`~/Library/Logs/sextant/` on
-/// macOS, XDG state dir on Linux, `%LOCALAPPDATA%\sextant\logs` on
-/// Windows), per-session filename at UTC second granularity.  stderr
-/// mirror when `RUST_LOG` is set.
+/// Creates the log file of this run and prints its path.
 ///
-/// Default level = `debug` on the file sink so post-mortem debugging
-/// of "my TX died at 1.29s" or "RX sounded glitched" has enough
-/// context to diagnose from the log alone.  Override with `RUST_LOG`
-/// (e.g. `RUST_LOG=sextant=trace,dstar_gateway=trace`).
-fn init_logging() -> Option<WorkerGuard> {
-    const DEFAULT_FILTER: &str = "sextant=debug,dstar_gateway=debug,dstar_gateway_core=info,warn";
+/// It tells why a transmission ended or why received audio had gaps. A filter
+/// in `RUST_LOG` replaces that of the file, and prints the events on stderr,
+/// too.
+fn start_log() -> Log {
+    const FILTER: &str = "sextant=debug,dstar_gateway=debug,dstar_gateway_core=info,warn";
 
-    // Resolve the log directory and prepare a per-session filename.
-    let dir = log_directory();
-    let mut file_layer = None;
-    let mut worker_guard = None;
-    if let Some(dir) = dir.as_ref()
-        && std::fs::create_dir_all(dir).is_ok()
-    {
-        let suffix = time::OffsetDateTime::now_utc()
-            .format(time::macros::format_description!(
-                "[year]-[month]-[day]-[hour][minute][second]"
-            ))
-            .unwrap_or_else(|_| "session".into());
-        let path = dir.join(format!("sextant.log.{suffix}"));
-        match std::fs::File::create(&path) {
-            Ok(file) => {
-                let (writer, guard) = tracing_appender::non_blocking(file);
-                let filter = env::var("RUST_LOG").unwrap_or_else(|_| DEFAULT_FILTER.into());
-                file_layer = Some(
-                    fmt::layer()
-                        .with_writer(writer)
-                        .with_ansi(false)
-                        .with_target(true)
-                        .with_filter(EnvFilter::new(filter)),
-                );
-                worker_guard = Some(guard);
-                eprintln!("sextant: logging to {}", path.display());
-            }
-            Err(e) => {
-                eprintln!("sextant: could not create log file {}: {e}", path.display());
-            }
-        }
+    let requested = environment_filter();
+    let log = Logging {
+        stderr: requested.clone(),
+        file: Some(requested.unwrap_or_else(|| FILTER.to_owned())),
     }
-
-    // stderr is opt-in via RUST_LOG.
-    let stderr_layer = env::var("RUST_LOG").ok().map(|spec| {
-        fmt::layer()
-            .with_writer(std::io::stderr)
-            .with_target(true)
-            .with_filter(EnvFilter::new(spec))
-    });
-
-    Registry::default()
-        .with(file_layer)
-        .with(stderr_layer)
-        .init();
-
-    worker_guard
+    .start(env!("CARGO_PKG_NAME"));
+    log.announce(Stream::Stderr);
+    log
 }
 
-fn log_directory() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut path = dirs_next::home_dir()?;
-        path.push("Library");
-        path.push("Logs");
-        path.push("sextant");
-        Some(path)
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let mut path = dirs_next::data_local_dir()?;
-        path.push("sextant");
-        path.push("logs");
-        Some(path)
-    }
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    {
-        if let Some(xdg) = env::var_os("XDG_STATE_HOME") {
-            let mut path = PathBuf::from(xdg);
-            path.push("sextant");
-            return Some(path);
-        }
-        let mut path = dirs_next::home_dir()?;
-        path.push(".local");
-        path.push("state");
-        path.push("sextant");
-        Some(path)
+#[cfg(test)]
+mod tests {
+    use tempfile as _;
+
+    use super::Arguments;
+
+    #[test]
+    fn readme_commands_parse() -> Result<(), String> {
+        cli_console::testing::parse_commands::<Arguments>(include_str!("../README.md")).map(drop)
     }
 }

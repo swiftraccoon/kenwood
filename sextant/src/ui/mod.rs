@@ -1,22 +1,21 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-// egui's immediate-mode API returns `Response` / `InnerResponse` from
-// nearly every widget method. Idiomatic egui code doesn't use those
-// return values for simple layouts. Scoping the expectation to this
-// module tree (it cascades to the per-panel submodules) keeps the
-// escape hatch narrow.
 #![expect(
     unused_results,
-    reason = "egui widget methods return Response; not using the layout-chaining return value is idiomatic for immediate-mode GUI code"
+    reason = "nearly every function of egui that draws something returns a `Response`, which is needed only for buttons and fields"
 )]
 
-//! egui front-end panels.
+//! What the window looks like.
 //!
-//! `App::ui` composes the dashboard from these per-panel `show`
-//! functions. Each panel is pure presentation: it reads `App` state
-//! and calls `App` action methods: no async, no I/O.
+//! Each function draws a part of the window from the state in [`App`], and
+//! calls a method of it when the user clicks something. None of them waits for
+//! a file or the network.
+//!
+//! There are two pages, [`operator`] and [`debug`], below the same header and
+//! error strip. At most one [`Overlay`] is open above them.
 
+use dstar_gateway_core::types::Module;
 use eframe::egui;
 
 use crate::app::App;
@@ -27,44 +26,40 @@ pub(crate) mod format;
 pub(crate) mod operator;
 pub(crate) mod settings_popup;
 
-/// Which page the header toggle has selected.
+/// The page that the window shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Page {
-    /// Clean operator face: hero display, heard list, TX strip.
+    /// Who is heard, and the button to transmit.
     #[default]
     Operator,
-    /// Engineering surface: event log and tools.
+    /// The event log, audio and WAV files.
     Debug,
 }
 
-/// Which overlay is showing, if any. At most one overlay is open at
-/// a time; opening another replaces it.
+/// What is open above the page. Opening one closes the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Overlay {
-    /// No overlay.
     #[default]
     None,
-    /// The connect sheet. `focus_search` requests a one-shot focus
-    /// of the search field on the next frame.
+    /// The reflectors to choose from.
     ConnectSheet {
-        /// One-shot autofocus request for the search field.
+        /// Put the cursor into the search field, once.
         focus_search: bool,
     },
-    /// The settings popup.
+    /// The settings.
     Settings,
-    /// The GPS-beacon entry form, floated above the TX strip.
+    /// The form of the position to transmit.
     Beacon,
 }
 
-/// 8 px status dot.
-pub(crate) fn link_dot(ui: &mut egui::Ui, color: egui::Color32) {
+/// The dot that tells whether there is a link.
+fn link_dot(ui: &mut egui::Ui, color: egui::Color32) {
     let (rect, _resp) = ui.allocate_exact_size(egui::Vec2::splat(8.0), egui::Sense::hover());
     let _shape = ui.painter().circle_filled(rect.center(), 3.5, color);
 }
 
-/// Persistent header: reflector identity (opens the connect sheet),
-/// link health, the OPERATOR | DEBUG page toggle, and the settings
-/// gear. Never hidden by either page.
+/// Draws the header: the reflector and the state of the link on the left, and
+/// the pages, the callsign and the settings on the right.
 pub(crate) fn header(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         let connected = matches!(app.status, ConnStatus::Connected { .. });
@@ -107,11 +102,10 @@ pub(crate) fn header(app: &mut App, ui: &mut egui::Ui) {
             .link_last_heard_secs
             .map_or_else(String::new, |s| format!(" · heard {s:.0}s ago"));
         ui.label(
-            egui::RichText::new(format!("{}{heard}", fmt_status(&app.status)).to_uppercase())
+            egui::RichText::new(format!("{}{heard}", app.status).to_uppercase())
                 .text_style(egui::TextStyle::Small)
                 .color(crate::theme::TEXT_SECONDARY),
         );
-        // Mirror outgoing-audio state beside connection status.
         if app.active_tx {
             ui.label(
                 egui::RichText::new("● TX ACTIVE")
@@ -138,9 +132,8 @@ pub(crate) fn header(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
-/// The operator's own callsign, always visible in the header. A
-/// stale value here silently poisons `DPlus` auth, so it must never
-/// hide behind the gear alone. Click opens settings.
+/// The own callsign, which a click opens in the settings. It is always there,
+/// since reflectors and the login server get to know it.
 fn mycall_indicator(app: &mut App, ui: &mut egui::Ui) {
     let mycall = app.callsign.trim().to_uppercase();
     let (text, color) = if mycall.is_empty() {
@@ -163,8 +156,7 @@ fn mycall_indicator(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-/// One side of the OPERATOR | DEBUG toggle: amber-underlined when
-/// selected, tertiary otherwise.
+/// The button of a page. That of the present page has an amber line.
 fn page_toggle(app: &mut App, ui: &mut egui::Ui, page: Page, label: &str) {
     let selected = app.page == page;
     let color = if selected {
@@ -188,8 +180,7 @@ fn page_toggle(app: &mut App, ui: &mut egui::Ui, page: Page, label: &str) {
     }
 }
 
-/// Slim dismissable error banner under the header, shown on BOTH
-/// pages so an error can't hide behind the page toggle.
+/// Draws the last error below the header, until the user closes it.
 pub(crate) fn error_strip(app: &mut App, ui: &mut egui::Ui) {
     let Some(err) = app.last_error.clone() else {
         return;
@@ -209,25 +200,13 @@ pub(crate) fn error_strip(app: &mut App, ui: &mut egui::Ui) {
         });
 }
 
-/// Module-letter combo box (A–E).
-pub(crate) fn module_picker(ui: &mut egui::Ui, id: &str, value: &mut char) {
+/// A list to choose a module from, A to E.
+pub(crate) fn module_picker(ui: &mut egui::Ui, id: &str, value: &mut Module) {
     egui::ComboBox::from_id_salt(id)
-        .selected_text(String::from(*value))
+        .selected_text(value.to_string())
         .show_ui(ui, |ui| {
-            for ch in ['A', 'B', 'C', 'D', 'E'] {
-                let _unused = ui.selectable_value(value, ch, String::from(ch));
+            for module in [Module::A, Module::B, Module::C, Module::D, Module::E] {
+                let _unused = ui.selectable_value(value, module, module.to_string());
             }
         });
-}
-
-/// Human-readable connection status line.
-pub(crate) fn fmt_status(s: &ConnStatus) -> String {
-    match s {
-        ConnStatus::Disconnected => "disconnected".into(),
-        ConnStatus::Connecting { peer } => format!("connecting to {peer}"),
-        ConnStatus::Connected { reflector, module } => {
-            format!("connected: {reflector} / {module}")
-        }
-        ConnStatus::Disconnecting => "disconnecting…".into(),
-    }
 }

@@ -1,20 +1,25 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Bounded worker commands, coalesced status and independent terminal control.
+//! What the audio thread and the other threads share beside the queue of
+//! commands: reports for the window, requests to stop, and the end of the
+//! thread.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+
+use dstar_gateway_core::types::RoutingCallsign;
 
 use super::AudioStatus;
 use super::error::AudioError;
 
-/// Maximum retained failures between GUI drains; excess failures are counted.
+/// How many errors wait for the window.
 const ERROR_CAPACITY: usize = 32;
 
-/// A bounded status snapshot shared by the audio thread and GUI.
+/// The reports that wait for the window: the newest of each kind, and up to 32
+/// errors. If more errors come, the oldest are dropped and counted.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AudioMailbox(Arc<Mutex<MailboxState>>);
 
@@ -26,12 +31,9 @@ struct MailboxState {
 }
 
 impl AudioMailbox {
-    /// Replace a preceding observation of the same kind, or retain a failure.
+    /// Adds an error, or replaces the last report of the same kind.
     pub(super) fn send(&self, status: AudioStatus) {
-        let mut state = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let AudioStatus::Error(error) = status {
             if state.errors.len() == ERROR_CAPACITY {
                 let _oldest = state.errors.pop_front();
@@ -52,12 +54,10 @@ impl AudioMailbox {
         }
     }
 
-    /// Take the latest observations and retained failures, including loss count.
+    /// Takes everything: the reports, how many errors were dropped, and the
+    /// other errors.
     pub(crate) fn drain(&self) -> Vec<AudioStatus> {
-        let mut state = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let mut output = std::mem::take(&mut state.latest);
         let lost = std::mem::take(&mut state.lost_errors);
         if lost > 0 {
@@ -68,23 +68,34 @@ impl AudioMailbox {
     }
 }
 
-/// Stop and shutdown requests have dedicated storage outside the command queue.
+/// The requests to stop something, which need no place in the queue of
+/// commands, and the callsign of the link.
 #[derive(Debug, Default)]
 pub(super) struct AudioControl {
+    /// The thread has to end, or has ended.
     pub(super) shutdown: AtomicBool,
-    pub(super) identity: Mutex<Option<dstar_gateway_core::types::RoutingCallsign>>,
+    identity: Mutex<Option<RoutingCallsign>>,
+    /// Counts the requests to end a transmission.
     pub(super) stop_generation: AtomicU64,
+    /// Counts the requests to end a recording.
     pub(super) recording_generation: AtomicU64,
+    /// Counts the requests to end a playback.
     pub(super) playback_generation: AtomicU64,
 }
 
 impl AudioControl {
+    /// The station that may transmit, or `None` without a link.
+    pub(super) fn identity(&self) -> MutexGuard<'_, Option<RoutingCallsign>> {
+        self.identity.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Asks the thread to end the transmission.
     pub(super) fn stop(&self) {
         let _previous = self.stop_generation.fetch_add(1, Ordering::AcqRel);
     }
 }
 
-/// Unique responsibility for requesting cleanup and joining the audio thread.
+/// The audio thread. Whoever has it must end it with [`Self::shutdown`].
 #[derive(Debug)]
 pub(crate) struct AudioWorkerOwner {
     pub(super) control: Arc<AudioControl>,
@@ -92,10 +103,14 @@ pub(crate) struct AudioWorkerOwner {
 }
 
 impl AudioWorkerOwner {
-    /// Request termination, finalize recording and join the worker explicitly.
+    /// Ends the thread and waits until its recording is saved and its devices
+    /// are closed. A device or a disk that hangs keeps it waiting without a
+    /// limit, so call it after the window has closed, and never from an
+    /// asynchronous task.
     ///
-    /// Device backends and file sync may delay completion. This method must run
-    /// after the GUI exits, never on a destructor or the asynchronous runtime.
+    /// # Errors
+    ///
+    /// The thread has panicked.
     pub(crate) fn shutdown(self) -> std::thread::Result<()> {
         self.control.shutdown.store(true, Ordering::Release);
         self.worker.join()
@@ -109,8 +124,7 @@ mod tests {
     use crate::audio::error::AudioError;
 
     #[test]
-    fn explicit_shutdown_observes_worker_completion_before_returning()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn shutdown_waits_for_the_end_of_the_thread() -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -127,33 +141,30 @@ mod tests {
         });
         let owner = super::AudioWorkerOwner { control, worker };
         owner.shutdown().map_err(|_| "audio test worker panicked")?;
-        assert!(
-            finished.load(Ordering::Acquire),
-            "shutdown returned before worker completion"
-        );
+        assert!(finished.load(Ordering::Acquire), "the thread has ended");
         Ok(())
     }
 
     #[test]
-    fn status_coalesces_and_diagnostic_overflow_is_counted() {
+    fn the_newest_report_and_the_newest_errors_wait_and_the_others_are_counted() {
         let mailbox = AudioMailbox::default();
         for _ in 0..1000 {
             mailbox.send(AudioStatus::Recording(true));
             mailbox.send(AudioStatus::Error(AudioError::QueueFull));
         }
-        let observations = mailbox.drain();
+        let reports = mailbox.drain();
         assert_eq!(
-            observations.len(),
+            reports.len(),
             ERROR_CAPACITY + 2,
-            "status storage was unbounded"
+            "one report, the errors, and the number of those that were dropped"
         );
         assert!(
-            observations.iter().any(|item| matches!(
+            reports.iter().any(|item| matches!(
                 item,
                 AudioStatus::Error(AudioError::DiagnosticOverflow(968))
             )),
-            "overflow count was hidden"
+            "{reports:?}"
         );
-        assert!(mailbox.drain().is_empty(), "drain repeated observations");
+        assert!(mailbox.drain().is_empty(), "each report comes once");
     }
 }

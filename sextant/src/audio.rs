@@ -1,29 +1,24 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Audio I/O: mic capture / speaker playback / AMBE codec plumbing.
+//! The audio thread: microphone, speaker, WAV files and the voice codec.
 //!
-//! Runs device setup, sample processing and stream teardown on a dedicated
-//! `std::thread`, separate from the tokio session tasks. The thread opens
-//! the default input and output devices, selects a supported native
-//! configuration, sets up lock-free ring buffers for
-//! each direction, and processes audio in its main loop:
+//! It opens an input and an output device, takes [`AudioCommand`]s and reports
+//! with [`AudioStatus`]. Then it repeats this every 5 ms:
 //!
-//! - RX: pull incoming [`VoiceFrame`]s from the command channel,
-//!   decode to 160-sample PCM, route through the two-tail
-//!   raw/enhanced selector ([`RxTailRouter`]; the operator's
-//!   "Enhance RX audio" toggle picks which tail feeds playback),
-//!   sinc-resample to HW rate, push to the speaker ringbuffer which
-//!   the cpal output callback drains.
-//! - TX: while PTT is active, drain 20 ms of HW-rate mic samples,
-//!   sinc-resample to 8 kHz, feed through [`AmbeEncoder`], wrap the
-//!   resulting 9-byte AMBE in a [`VoiceFrame`], and push into the
-//!   session command channel via [`SessionCommand::TxFrame`].
+//! - Received frames are decoded, enhanced if the operator wants that
+//!   ([`RxTailRouter`]), faded at both ends of a transmission, and resampled
+//!   for the speaker. A recording takes them before the resampling.
+//! - During a transmission, 20 ms of the microphone or of a file are resampled
+//!   to 8 kHz, encoded, and sent to the session together with a part of the
+//!   slow data.
+//! - A WAV file is played on this computer.
 //!
-//! Sample-rate conversion uses `rubato`'s windowed-sinc resampler,
-//! which bandlimits as it resamples; no separate anti-alias filter
-//! is needed. The input / output devices and the recording /
-//! playback paths are all driven from here.
+//! The devices call back on threads of their own. A buffer of one second lies
+//! between them and this thread for each direction.
+//!
+//! `rubato` limits the bandwidth while it resamples, so no other filter is
+//! needed against aliasing.
 
 use std::cmp::Reverse;
 use std::collections::VecDeque;
@@ -32,14 +27,18 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
+use aprs::PositionReport;
+use aprs::dprs::{DprsSource, DprsSourceError};
 use cpal::SampleFormat;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use dstar_gateway_core::dprs::DprsSource;
-use dstar_gateway_core::slowdata::{SlowDataTextMessage, scramble};
+use dstar_gateway_core::slowdata::{self, SlowDataBlock, SlowDataTextMessage};
 use dstar_gateway_core::types::{FrameSequence, RoutingCallsign};
-use dstar_gateway_core::voice::{DSTAR_NULL_SLOW_DATA_BYTES, DSTAR_SYNC_BYTES, VoiceFrame};
+use dstar_gateway_core::voice::VoiceFrame;
+use durable_file::Access;
 use mbelib_rs::enhance_live::{LiveWaveEnhancer, LiveWaveStream};
-use mbelib_rs::{AmbeDecoder, AmbeEncoder, PcmError, PcmFrame, PcmSamples};
+use mbelib_rs::{
+    AmbeDecoder, AmbeEncoder, PcmError, PcmFrame, StreamFade, sample_to_f32, sample_to_i16,
+};
 use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use rubato::audioadapter::Adapter as _;
@@ -49,51 +48,44 @@ use rubato::{
     WindowFunction,
 };
 use tokio::sync::mpsc as tokio_mpsc;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 use crate::audio::control::AudioControl;
 pub(crate) use crate::audio::control::{AudioMailbox, AudioWorkerOwner};
 use crate::audio::error::{AudioError, DeviceError, Direction};
 pub(crate) use crate::audio::wav::FileProgress;
 use crate::audio::wav::WavStream;
-use crate::geo::TxPosition;
+use crate::geo;
 use crate::session::SessionCommand;
 
 mod control;
 mod error;
 mod wav;
 
-/// AMBE native sample rate.
+/// Samples per second of the codec.
 const AMBE_SAMPLE_RATE: u32 = 8000;
-/// Samples per AMBE frame (20 ms at 8 kHz).
-const AMBE_FRAME_SAMPLES: usize = 160;
+/// Samples of a codec frame: 20 ms.
+const AMBE_FRAME_SAMPLES: usize = mbelib_rs::PCM_FRAME_SAMPLES;
 
-/// Frames of resampled RX audio accumulated before the first push to
-/// the speaker ring buffer (~60 ms). The headroom rides through the
-/// stream, absorbing network jitter that would otherwise underrun.
+/// The audio of one codec frame.
+type Frame = [i16; AMBE_FRAME_SAMPLES];
+
+/// Frames of a transmission that are collected before the first of them is
+/// played: 60 ms. This reserve bridges packets that come late.
 const RX_PRIME_FRAMES: usize = 3;
 
-/// Effective priming depth when the enhanced source is selected at
-/// stream start. The live enhancer releases nothing until it has
-/// seen 512 input samples (≈3.2 frames), so that fill already rides
-/// inside the [`LiveWaveStream`] as jitter headroom; adding one
-/// primed frame on top puts the first speaker push on the same
-/// clock as raw mode (3.2 internal + 1 prime ≈ raw's
-/// [`RX_PRIME_FRAMES`] + the first post-prime frame). Raw mode keeps
-/// [`RX_PRIME_FRAMES`] untouched.
+/// The same for a transmission that is enhanced from its start. The
+/// [`LiveWaveStream`] returns every frame three frames late, so the sound
+/// begins one frame later than without enhancement.
 const RX_PRIME_FRAMES_ENHANCED: usize = 1;
 
-/// Samples of raised-cosine ramp at 8 kHz (10 ms) applied to each
-/// stream's first frame (fade-in) and final frame (fade-out).
-const RX_FADE_SAMPLES: usize = 80;
+/// Samples of the blend between raw and enhanced audio: 10 ms.
+const CROSSFADE_SAMPLES: usize = 80;
 
-/// Handle the GUI (and session task) holds; forwards user intent
-/// and RX frames to the audio worker thread.
+/// The way to the audio thread for the window and the session.
 ///
-/// Cloneable so the session task can route RX voice frames directly
-/// to the worker, bypassing the egui redraw cadence, which would
-/// otherwise add ~50 ms of jitter to every frame and cause the 50 fps
-/// audio to arrive in bursts that underflow the speaker ring buffer.
+/// The session hands over received frames itself. The window would pass them on
+/// only when it is drawn, every 50 ms, which is too late for some of them.
 #[derive(Debug, Clone)]
 pub(crate) struct AudioHandle {
     cmd_tx: std_mpsc::SyncSender<QueuedAudioCommand>,
@@ -101,6 +93,8 @@ pub(crate) struct AudioHandle {
     status: AudioMailbox,
 }
 
+/// A command, and how many requests to stop there had been when it was given.
+/// A start is dropped if a request to stop came after it.
 #[derive(Debug)]
 struct QueuedAudioCommand {
     generation: u64,
@@ -109,197 +103,100 @@ struct QueuedAudioCommand {
     command: AudioCommand,
 }
 
-/// Commands emitted by the GUI and consumed by the audio worker.
+/// What the audio thread can be asked to do.
 #[derive(Debug)]
 pub(crate) enum AudioCommand {
-    /// Begin mic capture; the worker also wires a `StartTx` through the
-    /// session command channel so the session task emits the header
-    /// before the first voice frame arrives.
+    /// Transmit the microphone.
     StartTx,
-    /// Stop mic capture and tell the session task to emit EOT.
+    /// End the transmission.
     StopTx,
-    /// A new RX voice stream is starting. The audio worker resets the
-    /// [`AmbeDecoder`] (one decoder per voice stream) so stale
-    /// synthesiser state from the prior stream doesn't leak into the
-    /// first frames of the new one.
+    /// A station begins to transmit. Its frames get a decoder of their own.
     RxStart,
-    /// One voice frame arrived from the reflector: decode + play.
+    /// Play a received frame.
     RxFrame(VoiceFrame),
-    /// A voice frame was lost upstream (UDP sequence gap);
-    /// synthesize one concealment frame so the hole plays as a
-    /// parameter-repeat instead of a 20 ms silence gap.
+    /// Fill in a frame that did not come. Without that there would be a pause
+    /// of 20 ms.
     RxLost,
-    /// The RX stream ended (EOT, inactivity, or link loss): fade
-    /// out and flush the held-back tail frame, then reset playback
-    /// state for the next stream.
+    /// The station has ended: play what is held back, and fade out.
     RxEnd,
-    /// Toggle the learned RX enhancement. `true` routes decoded RX
-    /// audio through the causal live waveform enhancer; `false`
-    /// plays the raw decoder output. Mid-stream flips splice at a
-    /// 160-sample frame boundary with a crossfade. When the enhancer
-    /// model failed to parse at worker start the toggle warns and
-    /// audio stays raw.
+    /// Play received audio enhanced (`true`) or as the decoder returns it.
+    /// During a transmission the change is blended in.
     SetRxEnhance(bool),
-    /// Set the operator's slow-data text and/or GPS beacon. Either
-    /// field may be `None`. Takes effect on the next TX frame.
+    /// Send this text and this position with every transmission, from the next
+    /// frame on.
     SetSlowData {
-        /// Validated fixed-width slow-data text message.
+        /// The text, if there is one.
         text: Option<SlowDataTextMessage>,
-        /// Manual GPS position to beacon.
-        gps: Option<TxPosition>,
+        /// The position, if there is one.
+        gps: Option<PositionReport>,
     },
-    /// Re-enumerate audio devices; the worker replies via
-    /// `AudioStatus::DeviceList`.
+    /// List the devices. The answer is an [`AudioStatus::DeviceList`].
     EnumerateDevices,
-    /// Rebuild audio I/O on the named devices (`None` = host default).
+    /// Use other devices. This ends a transmission and a playback.
     SelectDevices {
-        /// Input device name.
+        /// Name of the input device, or `None` for the default of the system.
         input: Option<String>,
-        /// Output device name.
+        /// Name of the output device, or `None` for the default of the system.
         output: Option<String>,
     },
-    /// Start recording received audio to a WAV file.
+    /// Record received audio in a new WAV file.
     StartRecording,
-    /// Stop the active recording.
+    /// End the recording.
     StopRecording,
-    /// Play a WAV file to the speakers locally (not transmitted).
+    /// Play a WAV file on this computer.
     PlayFile {
-        /// Path to a WAV file.
+        /// The file.
         path: std::path::PathBuf,
     },
-    /// Cancel local file decoding; already buffered speaker samples drain.
+    /// End the playback. What the speaker buffer has, up to a second, is still
+    /// played.
     StopPlayback,
-    /// Transmit a WAV file as an outgoing voice stream.
+    /// Transmit a WAV file.
     TransmitFile {
-        /// Path to a WAV file.
+        /// The file.
         path: std::path::PathBuf,
     },
 }
 
-/// Status pushed from the audio worker to the GUI. Drained every
-/// frame by `App::drain_audio_status`.
+/// What the audio thread tells the window.
 #[derive(Debug)]
 pub(crate) enum AudioStatus {
-    /// Enumerated device names (input list, output list).
+    /// The devices that there are.
     DeviceList {
-        /// Input device names.
+        /// Names of the input devices.
         inputs: Vec<String>,
-        /// Output device names.
+        /// Names of the output devices.
         outputs: Vec<String>,
     },
-    /// Live peak levels in `0.0..=1.0` (TX mic, RX decoded).
+    /// The highest levels since the last report, from 0 to 1.
     Levels {
-        /// TX mic peak this tick.
+        /// Level of the audio that is sent.
         tx_peak: f32,
-        /// RX decoded-audio peak this tick.
+        /// Level of the received audio.
         rx_peak: f32,
     },
-    /// Recording started (`true`) or stopped (`false`).
+    /// Whether a recording is under way.
     Recording(bool),
-    /// Outgoing audio capture or file transmission is active.
+    /// Whether a transmission is under way, from the microphone or from a file.
     Transmitting(bool),
-    /// Current local file decoding progress, or its completion/cancellation.
+    /// How far the playback of a file is, or `None` after its end.
     Playback(Option<FileProgress>),
-    /// Current outgoing file decoding progress, or its completion/cancellation.
+    /// How far the transmission of a file is, or `None` after its end.
     FileTx(Option<FileProgress>),
-    /// An operation failed; its original cause remains inspectable.
+    /// Something failed.
     Error(AudioError),
 }
 
-/// Direction of a raised-cosine amplitude ramp.
-#[derive(Debug, Clone, Copy)]
-enum FadeDirection {
-    /// Ramp the first `RX_FADE_SAMPLES` from 0 → 1.
-    In,
-    /// Ramp the last `RX_FADE_SAMPLES` from 1 → 0.
-    Out,
-}
-
-/// Apply a 10 ms raised-cosine ramp in place to one 8 kHz frame.
-fn apply_fade(pcm: &mut [i16; AMBE_FRAME_SAMPLES], direction: FadeDirection) {
+/// Blends the beginning of `frame` with `prev`, the same moment from the other
+/// source. The first sample is all `prev`; after [`CROSSFADE_SAMPLES`] samples
+/// all is `frame`.
+fn crossfade_frame(frame: &mut Frame, prev: &Frame) {
     #[expect(
         clippy::cast_precision_loss,
-        reason = "RX_FADE_SAMPLES is 80, exact in f32"
+        reason = "CROSSFADE_SAMPLES is 80, exact in f32"
     )]
-    let ramp_len = RX_FADE_SAMPLES as f32;
-    for i in 0..RX_FADE_SAMPLES {
-        #[expect(clippy::cast_precision_loss, reason = "i < 80, exact in f32")]
-        let rising = 0.5 * (1.0 - (std::f32::consts::PI * i as f32 / ramp_len).cos());
-        let (idx, gain) = match direction {
-            FadeDirection::In => (i, rising),
-            FadeDirection::Out => (AMBE_FRAME_SAMPLES - RX_FADE_SAMPLES + i, 1.0 - rising),
-        };
-        if let Some(s) = pcm.get_mut(idx) {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "gain ≤ 1.0 keeps the product inside i16 range"
-            )]
-            {
-                *s = (f32::from(*s) * gain) as i16;
-            }
-        }
-    }
-}
-
-/// One-frame holdback for RX playback.
-///
-/// The most recent decoded frame waits here and is released only
-/// when its successor arrives, so end-of-stream can fade the final
-/// frame's tail before it reaches the speaker. Costs one frame
-/// (20 ms) of RX latency.
-#[derive(Debug, Default)]
-struct RxPlayback {
-    /// Held-back most recent frame (8 kHz, pre-resample).
-    hold: Option<[i16; AMBE_FRAME_SAMPLES]>,
-    /// Frames released from holdback so far this stream.
-    emitted: usize,
-}
-
-impl RxPlayback {
-    /// Reset for a new stream, discarding any unflushed holdback
-    /// (the previous stream ended without EOT; its tail is stale).
-    fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    /// Feed one decoded/concealed frame; returns the previous frame,
-    /// now due for emission. The stream's first frame is faded in.
-    fn push(&mut self, mut pcm: [i16; AMBE_FRAME_SAMPLES]) -> Option<[i16; AMBE_FRAME_SAMPLES]> {
-        if self.hold.is_none() && self.emitted == 0 {
-            apply_fade(&mut pcm, FadeDirection::In);
-        }
-        let due = self.hold.replace(pcm);
-        if due.is_some() {
-            self.emitted = self.emitted.saturating_add(1);
-        }
-        due
-    }
-
-    /// End of stream: returns the held final frame with its tail
-    /// faded out, or `None` when nothing is held.
-    fn finish(&mut self) -> Option<[i16; AMBE_FRAME_SAMPLES]> {
-        let mut last = self.hold.take()?;
-        apply_fade(&mut last, FadeDirection::Out);
-        self.emitted = self.emitted.saturating_add(1);
-        Some(last)
-    }
-}
-
-/// Splice `frame` onto the other source's timeline: blend the first
-/// [`RX_FADE_SAMPLES`] samples from the previous source's aligned
-/// candidate `prev` into `frame`, with the raised-cosine ramp
-/// [`apply_fade`] uses. Sample 0 is entirely `prev` (continuous with
-/// the last frame the previous source served); samples past the ramp
-/// are entirely `frame` (full blend-in). Both frames cover the same
-/// output-timeline positions (the router's tails are aligned), so
-/// this is a source blend, not a time blend.
-fn crossfade_frame(frame: &mut [i16; AMBE_FRAME_SAMPLES], prev: &[i16; AMBE_FRAME_SAMPLES]) {
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "RX_FADE_SAMPLES is 80, exact in f32"
-    )]
-    let ramp_len = RX_FADE_SAMPLES as f32;
-    for i in 0..RX_FADE_SAMPLES {
+    let ramp_len = CROSSFADE_SAMPLES as f32;
+    for i in 0..CROSSFADE_SAMPLES {
         #[expect(clippy::cast_precision_loss, reason = "i < 80, exact in f32")]
         let rising = 0.5 * (1.0 - (std::f32::consts::PI * i as f32 / ramp_len).cos());
         let (Some(slot), Some(&p)) = (frame.get_mut(i), prev.get(i)) else {
@@ -315,127 +212,75 @@ fn crossfade_frame(frame: &mut [i16; AMBE_FRAME_SAMPLES], prev: &[i16; AMBE_FRAM
     }
 }
 
-/// Decoder-domain `i16` → unit-scale `f32`, the live enhancer's
-/// input domain (matching its own conversion).
-fn rx_sample_to_f32(s: i16) -> f32 {
-    f32::from(s) / 32_768.0
-}
-
-/// Unit-scale `f32` → decoder-domain `i16`, matching the live
-/// enhancer's own output conversion (clamped, so full-scale output
-/// never wraps).
-fn rx_sample_to_i16(v: f32) -> i16 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "clamped to i16 range before the cast"
-    )]
-    let s = (v * 32_768.0).clamp(-32_767.0, 32_767.0) as i16;
-    s
-}
-
-/// Streaming enhancement engine the RX router feeds, abstracted
-/// from [`LiveWaveStream`] so the router's alignment logic is
-/// unit-testable without the embedded model weights.
+/// Enhancement of one RX stream. The tests of the router use a stand-in for
+/// the [`LiveWaveStream`].
 trait EnhanceStream {
-    /// Feed unit-scale samples; returns every enhanced sample that
-    /// has become final, in order.
-    fn push_samples(&mut self, samples: PcmSamples<'_>) -> Vec<f32>;
-    /// End of stream: drain the residual lookahead so total output
-    /// length equals total input length.
-    fn finish(&mut self) -> Vec<f32>;
+    /// Takes the next frame and returns an earlier one, enhanced, once there is
+    /// one.
+    fn push(&mut self, frame: &Frame) -> Option<Frame>;
+    /// Ends the stream and returns the frames that are still in it.
+    fn finish(self) -> Vec<Frame>;
 }
 
 impl EnhanceStream for LiveWaveStream {
-    fn push_samples(&mut self, samples: PcmSamples<'_>) -> Vec<f32> {
-        self.push_samples_f32(samples)
+    fn push(&mut self, frame: &Frame) -> Option<Frame> {
+        Self::push(self, frame)
     }
 
-    fn finish(&mut self) -> Vec<f32> {
-        self.finish_f32()
+    fn finish(self) -> Vec<Frame> {
+        Self::finish(self)
     }
 }
 
-/// Which tail of the RX router served a frame.
+/// Where a frame came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RxSource {
-    /// The raw decoder-output tail.
+    /// From the decoder.
     Raw,
-    /// The live-enhanced tail.
+    /// From the enhancer.
     Enhanced,
 }
 
-/// Pop exactly one 160-sample frame off the front of `tail`, or pop
-/// nothing and return `None` when fewer samples are buffered.
-fn take_frame(tail: &mut VecDeque<i16>) -> Option<[i16; AMBE_FRAME_SAMPLES]> {
-    if tail.len() < AMBE_FRAME_SAMPLES {
-        return None;
-    }
-    let mut frame = [0_i16; AMBE_FRAME_SAMPLES];
-    for slot in &mut frame {
-        *slot = tail.pop_front()?;
-    }
-    Some(frame)
-}
-
-/// Aligned two-tail RX router: raw decoder output and its
-/// live-enhanced counterpart, kept on the same output timeline.
+/// The frames of a received transmission that were not played, raw and
+/// enhanced. The operator can change between the two at any time.
 ///
-/// Every decoded (or concealed) frame is appended to the raw tail
-/// and, while a live stream is installed, pushed through the
-/// enhancer, whose ready samples land in the enhanced tail. Both
-/// tails start at the same origin and are consumed in lockstep:
-/// serving one 160-sample frame from the selected tail discards the
-/// matching 160 positions from the other, so flipping the selection
-/// never repeats or skips audio. The enhanced tail runs shorter than
-/// the raw tail by the enhancer's lookahead (< 56 ms plus a one-time
-/// 512-sample release floor); that in-flight fill is jitter headroom
-/// the playout path accounts for via [`RX_PRIME_FRAMES_ENHANCED`].
+/// A new frame joins the raw queue and goes through the enhancer, which returns
+/// an earlier one for the enhanced queue. Both queues begin with the same
+/// moment: whoever takes a frame from one drops its counterpart from the other,
+/// so a change repeats and skips nothing. The first frame after a change is
+/// blended with its counterpart ([`crossfade_frame`]).
 ///
-/// The first frame served after a source flip is crossfaded with the
-/// other tail's aligned candidate ([`crossfade_frame`]) so mid-over
-/// toggles splice cleanly at a frame boundary.
-///
-/// Generic over [`EnhanceStream`] so tests can inject deterministic
-/// enhanced samples; production installs a [`LiveWaveStream`].
+/// The enhanced queue is shorter by the frames inside the enhancer, for which
+/// [`RX_PRIME_FRAMES_ENHANCED`] allows.
 struct RxTailRouter<S> {
-    /// Unconsumed raw decoder output; its front is the consume point.
-    raw: VecDeque<i16>,
-    /// Unconsumed enhanced output, same origin as `raw`.
-    enhanced: VecDeque<i16>,
-    /// Enhanced-timeline positions consumed ahead of production
-    /// (grace frames served from raw while a freshly installed
-    /// stream was still short of the consume point). Newly produced
-    /// enhanced samples repay this debt (discarded, having already
-    /// played as raw) before landing in the tail.
+    /// The raw queue.
+    raw: VecDeque<Frame>,
+    /// The enhanced queue.
+    enhanced: VecDeque<Frame>,
+    /// How many frames were played raw before the enhancer returned them. It
+    /// is still to return their counterparts, which are dropped.
     enhanced_debt: usize,
-    /// Live enhancement session, `Some` while enhancement is active
-    /// on the current stream.
+    /// The enhancer of this transmission, while it is switched on.
     stream: Option<S>,
-    /// Serve from the enhanced tail when it can supply a full frame.
-    /// Stays `true` after [`Self::finish_stream`] so the flushed
-    /// enhanced tail, not raw, drains through end-of-stream.
+    /// Whether frames are taken from the enhanced queue. After
+    /// [`Self::finish_stream`] this stays, so the end is played enhanced, too.
     enhance_selected: bool,
-    /// Source of the most recently served frame; a change triggers
-    /// the crossfade splice.
+    /// Where the last frame came from.
     last_source: Option<RxSource>,
-    /// Crossfade partner captured when the enhanced source was
-    /// dropped mid-stream (toggle off): the enhanced candidate for
-    /// the next raw frame's positions.
-    xfade_prev: Option<[i16; AMBE_FRAME_SAMPLES]>,
-    /// One raw frame may be served in place of a not-yet-ready
-    /// enhanced frame right after a mid-stream toggle-on; cleared
-    /// once spent so the router then holds (the playout reserve
-    /// keeps the speaker fed) instead of drifting the timelines
-    /// permanently apart.
+    /// The enhanced counterpart of the next raw frame, kept for the blend when
+    /// the enhancer was switched off.
+    xfade_prev: Option<Frame>,
+    /// Whether one raw frame may stand in for an enhanced one that is not
+    /// ready, right after the enhancer was switched on. After that frame the
+    /// router waits, and the reserve in the speaker buffer bridges the wait.
     grace_available: bool,
-    /// True once any frame has been served this stream; arms the
-    /// mid-stream grace on toggle-on. A stream-start selection needs
-    /// no grace: the priming compensation covers the enhancer fill.
+    /// Whether a frame of this transmission was played. A transmission that is
+    /// enhanced from its start needs no raw frame to stand in.
     served_any: bool,
 }
 
 impl<S: EnhanceStream> RxTailRouter<S> {
-    /// An idle router (no stream in progress, raw passthrough).
+    /// Without a transmission: frames come out as they go in.
     const fn new() -> Self {
         Self {
             raw: VecDeque::new(),
@@ -450,8 +295,7 @@ impl<S: EnhanceStream> RxTailRouter<S> {
         }
     }
 
-    /// Reset for a new RX stream. `stream` is `Some` when enhancement
-    /// is selected from stream start (and the model parsed).
+    /// Begin a transmission, with `stream` if it is to be enhanced.
     fn start_stream(&mut self, stream: Option<S>) {
         self.raw.clear();
         self.enhanced.clear();
@@ -464,111 +308,69 @@ impl<S: EnhanceStream> RxTailRouter<S> {
         self.served_any = false;
     }
 
-    /// One decoded (or concealed) frame arrives: append it to the
-    /// raw tail and, while enhancement is active, feed its f32 form
-    /// through the live stream, landing the returned ready samples
-    /// in the enhanced tail.
-    fn push_frame(&mut self, pcm: &[i16; AMBE_FRAME_SAMPLES]) {
-        self.raw.extend(pcm.iter().copied());
-        if let Some(stream) = self.stream.as_mut() {
-            let frame = PcmFrame::from(*pcm);
-            let ready = stream.push_samples(frame.as_pcm_samples());
-            self.append_enhanced(&ready);
+    /// Add a frame of the decoder.
+    fn push_frame(&mut self, frame: &Frame) {
+        self.raw.push_back(*frame);
+        let ready = self.stream.as_mut().and_then(|stream| stream.push(frame));
+        self.enhanced.extend(ready);
+        self.repay_debt();
+    }
+
+    /// Drop the enhanced frames that were played raw.
+    fn repay_debt(&mut self) {
+        while self.enhanced_debt > 0 && self.enhanced.pop_front().is_some() {
+            self.enhanced_debt -= 1;
         }
     }
 
-    /// Land freshly produced enhanced samples: repay the grace debt
-    /// first (those positions already played as raw), then append.
-    fn append_enhanced(&mut self, samples: &[f32]) {
-        for &s in samples {
-            if self.enhanced_debt > 0 {
-                self.enhanced_debt -= 1;
-            } else {
-                self.enhanced.push_back(rx_sample_to_i16(s));
-            }
-        }
-    }
-
-    /// Toggle ON mid-stream (or while idle): install a fresh stream,
-    /// primed with the entire unconsumed raw backlog so the enhanced
-    /// tail's origin matches the raw tail's current front. With a
-    /// backlog at least the enhancer's lookahead deep, the enhanced
-    /// tail reaches the consume point immediately; with a shallow
-    /// one (the raw path drains its tail every arrival), the switch
-    /// completes after the one-frame grace plus a short hold that
-    /// the playout reserve covers.
-    fn enhance_on(&mut self, mut stream: S) -> Result<(), PcmError> {
-        let backlog: Vec<f32> = self.raw.iter().map(|&s| rx_sample_to_f32(s)).collect();
-        let checked = PcmSamples::new(&backlog)?;
+    /// Switch the enhancer on, also during a transmission. It gets every frame
+    /// of the raw queue, so that both queues begin with the same moment.
+    ///
+    /// The change is immediate if the raw queue is longer than the delay of the
+    /// enhancer. Otherwise it comes after one raw frame and a short wait.
+    fn enhance_on(&mut self, mut stream: S) {
         self.enhanced.clear();
         self.enhanced_debt = 0;
         self.xfade_prev = None;
-        let ready = stream.push_samples(checked);
+        let ready = self.raw.iter().filter_map(|frame| stream.push(frame));
+        self.enhanced.extend(ready);
         self.stream = Some(stream);
         self.enhance_selected = true;
-        self.append_enhanced(&ready);
         self.grace_available = self.served_any;
-        Ok(())
     }
 
-    /// Toggle OFF mid-stream: switch the selection back to the
-    /// (always populated) raw tail and drop the stream. When the
-    /// enhanced source was actually being served, its in-flight
-    /// lookahead is flushed first so the next raw frame has an
-    /// aligned enhanced candidate to crossfade from.
+    /// Switch the enhancer off, also during a transmission. If the last frame
+    /// was an enhanced one, the next one is kept for the blend.
     fn enhance_off(&mut self) {
-        let stream = self.stream.take();
-        if self.last_source == Some(RxSource::Enhanced)
-            && let Some(mut stream) = stream
-        {
-            let tail = stream.finish();
-            self.append_enhanced(&tail);
-            self.xfade_prev = take_frame(&mut self.enhanced);
+        if self.last_source == Some(RxSource::Enhanced) {
+            self.finish_stream();
+            self.xfade_prev = self.enhanced.pop_front();
         }
+        self.stream = None;
         self.enhance_selected = false;
         self.enhanced.clear();
         self.enhanced_debt = 0;
         self.grace_available = false;
     }
 
-    /// End of the RX stream: flush the live stream's residual
-    /// lookahead into the enhanced tail so both tails cover every
-    /// input sample (total output length equals total input length),
-    /// ready to drain fully.
+    /// Take the last frames out of the enhancer. Both queues then have every
+    /// frame of the transmission that was not played.
     fn finish_stream(&mut self) {
-        if let Some(mut stream) = self.stream.take() {
-            let tail = stream.finish();
-            self.append_enhanced(&tail);
+        if let Some(stream) = self.stream.take() {
+            self.enhanced.extend(stream.finish());
+            self.repay_debt();
         }
     }
 
-    /// Serve the next 160-sample frame from the selected tail,
-    /// consuming the matching positions from the other tail, or
-    /// `None` when the selected source cannot supply a full frame
-    /// yet. The first frame after a source flip is crossfaded with
-    /// the other tail's aligned candidate.
-    fn next_frame(&mut self) -> Option<[i16; AMBE_FRAME_SAMPLES]> {
+    /// Take the next frame to play, or `None` if it is not ready.
+    fn next_frame(&mut self) -> Option<Frame> {
         let source = self.pick_source()?;
         let (mut frame, partner) = match source {
-            RxSource::Enhanced => {
-                let frame = take_frame(&mut self.enhanced)?;
-                // The raw tail always covers at least the enhanced
-                // tail's positions (the stream cannot out-produce
-                // its input), so this both discards the consumed
-                // positions and captures the aligned raw candidate.
-                (frame, take_frame(&mut self.raw))
-            }
+            RxSource::Enhanced => (self.enhanced.pop_front()?, self.raw.pop_front()),
             RxSource::Raw => {
-                let frame = take_frame(&mut self.raw)?;
+                let frame = self.raw.pop_front()?;
                 if self.stream.is_some() {
-                    // Consume the enhanced timeline in lockstep: pop
-                    // what exists, book the shortfall as debt to be
-                    // repaid (discarded) once the stream produces it.
-                    let have = self.enhanced.len().min(AMBE_FRAME_SAMPLES);
-                    for _ in 0..have {
-                        let _popped = self.enhanced.pop_front();
-                    }
-                    self.enhanced_debt += AMBE_FRAME_SAMPLES - have;
+                    self.enhanced_debt += 1;
                 }
                 (frame, self.xfade_prev.take())
             }
@@ -583,96 +385,80 @@ impl<S: EnhanceStream> RxTailRouter<S> {
         Some(frame)
     }
 
-    /// Decide which tail serves the next frame, or `None` to hold.
+    /// Where the next frame comes from, or `None` to wait.
     fn pick_source(&mut self) -> Option<RxSource> {
         if self.enhance_selected {
-            if self.enhanced.len() >= AMBE_FRAME_SAMPLES {
+            if !self.enhanced.is_empty() {
                 return Some(RxSource::Enhanced);
             }
-            // A freshly toggled-on stream still short of the consume
-            // point: serve one raw frame rather than stall the
-            // holdback, then hold until the stream catches up; the
-            // playout reserve keeps the speaker fed meanwhile.
-            if self.grace_available && self.raw.len() >= AMBE_FRAME_SAMPLES {
+            if self.grace_available && !self.raw.is_empty() {
                 self.grace_available = false;
                 return Some(RxSource::Raw);
             }
             return None;
         }
-        (self.raw.len() >= AMBE_FRAME_SAMPLES).then_some(RxSource::Raw)
+        (!self.raw.is_empty()).then_some(RxSource::Raw)
     }
 }
 
-/// Cyclic slow-data fragment scheduler for the TX path.
-///
-/// Holds the scrambled 3-byte fragments for the operator's current
-/// text message and/or GPS beacon. `pump_tx` pulls one fragment per
-/// non-sync superframe slot, cycling so the message + position repeat
-/// for the duration of the transmission, the cadence a receiving
-/// station expects.
+/// The slow data of a transmission: the operator's text and position, repeated
+/// until it ends.
 #[derive(Debug, Default)]
 struct TxSlowData {
-    /// Scrambled fragments; empty means "send null filler".
-    fragments: Vec<[u8; 3]>,
-    /// Next index into `fragments`.
-    cursor: usize,
+    /// Blocks of the text and the position. Empty sends filler.
+    blocks: Vec<SlowDataBlock>,
+    /// Index of the block that follows the one in progress.
+    next_block: usize,
+    /// Second half of the block in progress.
+    second_half: Option<[u8; 3]>,
 }
 
 impl TxSlowData {
-    /// Rebuild the fragment sequence from the operator's current text
-    /// and position. `my_call` names the DPRS sentence's station.
+    /// Send this text and position from the next block on.
+    ///
+    /// # Errors
+    ///
+    /// Sends filler when `my_call` cannot be the source of a D-PRS sentence.
     fn set(
         &mut self,
         text: Option<SlowDataTextMessage>,
-        gps: Option<&TxPosition>,
+        gps: Option<&PositionReport>,
         my_call: &str,
-    ) -> Result<(), dstar_gateway_core::dprs::DprsError> {
-        self.fragments.clear();
-        self.cursor = 0;
-        let mut fragments = Vec::new();
+    ) -> Result<(), DprsSourceError> {
+        self.blocks.clear();
+        self.next_block = 0;
+        let mut blocks = Vec::new();
         if let Some(message) = text {
-            fragments.extend(message.encode());
+            blocks.extend(message.blocks());
         }
-        if let Some(pos) = gps {
-            fragments.extend(encode_gps_fragments(pos, my_call)?);
+        if let Some(report) = gps {
+            let source = DprsSource::from_dstar_callsign(my_call)?;
+            blocks.extend(geo::dprs_line(source, report).blocks());
         }
-        self.fragments = fragments;
+        self.blocks = blocks;
         Ok(())
     }
 
-    /// Next fragment for a non-sync frame, or `None` when nothing is
-    /// scheduled (caller then sends the null-filler pattern).
-    fn next_fragment(&mut self) -> Option<[u8; 3]> {
-        let frag = self.fragments.get(self.cursor).copied()?;
-        self.cursor = (self.cursor + 1) % self.fragments.len();
-        Some(frag)
+    /// Slow data for the frame with this number.
+    fn fragment(&mut self, sequence: FrameSequence) -> [u8; 3] {
+        let second_half = self.second_half.take();
+        let fragment = if sequence == FrameSequence::ZERO {
+            None
+        } else if sequence.get().is_multiple_of(2) {
+            second_half
+        } else {
+            self.begin_block()
+        };
+        fragment.unwrap_or_else(|| slowdata::filler(sequence))
     }
-}
 
-/// Fragment a DPRS sentence for `pos` into scrambled `0x3X` slow-data
-/// blocks: type byte + 1..=5 payload bytes per 6-byte block, sent
-/// as two 3-byte halves. Returns a checked source-identity failure.
-fn encode_gps_fragments(
-    pos: &TxPosition,
-    my_call: &str,
-) -> Result<Vec<[u8; 3]>, dstar_gateway_core::dprs::DprsError> {
-    let source = DprsSource::new(my_call.trim())?;
-    let sentence = pos.report(source).to_sentence();
-
-    let mut out = Vec::new();
-    for chunk in sentence.as_bytes().chunks(5) {
-        let mut block = [0u8; 6];
-        block[0] = 0x30 | u8::try_from(chunk.len()).unwrap_or(5);
-        for (slot, &b) in block.iter_mut().skip(1).zip(chunk) {
-            *slot = b;
-        }
-        for half in block.chunks(3) {
-            let mut frag = [0u8; 3];
-            frag.copy_from_slice(half);
-            out.push(scramble(frag));
-        }
+    /// The first half of the next block, whose second half is kept.
+    fn begin_block(&mut self) -> Option<[u8; 3]> {
+        let [first, second] = self.blocks.get(self.next_block)?.fragments();
+        self.next_block = (self.next_block + 1) % self.blocks.len();
+        self.second_half = Some(second);
+        Some(first)
     }
-    Ok(out)
 }
 
 impl AudioHandle {
@@ -690,30 +476,30 @@ impl AudioHandle {
         )
     }
 
-    /// Retire transmission directly when its session closes, independent of GUI.
+    /// The station that may transmit.
+    #[cfg(test)]
+    pub(crate) fn identity(&self) -> Option<RoutingCallsign> {
+        *self.control.identity()
+    }
+
+    /// Set the callsign that may transmit over the link, or `None` when there is
+    /// no link, which ends a transmission.
     pub(crate) fn set_connected(&self, identity: Option<RoutingCallsign>) {
-        *self
-            .control
-            .identity
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = identity;
+        *self.control.identity() = identity;
         if identity.is_none() {
             self.control.stop();
             self.status.send(AudioStatus::Transmitting(false));
         }
     }
 
-    /// Spawn the audio worker thread.
-    ///
-    /// `session_tx` is used to push `StartTx` / `TxFrame` / `EndTx`
-    /// commands at the session task; those are distinct from the
-    /// `AudioCommand`s the GUI sends to the worker itself.
+    /// Start the audio thread. It sends what the operator says to the session
+    /// through `session_tx`. The caller has to end the thread with the returned
+    /// [`AudioWorkerOwner`].
     ///
     /// # Errors
     ///
-    /// Returns the OS error if the worker thread cannot be spawned
-    /// (resource exhaustion). The audio subsystem is mandatory, so the
-    /// caller (`main`) treats this as fatal.
+    /// The system cannot start a thread. A missing audio device is reported
+    /// with an [`AudioStatus::Error`] instead.
     pub(crate) fn start(
         session_tx: tokio_mpsc::Sender<SessionCommand>,
     ) -> Result<(Self, AudioMailbox, AudioWorkerOwner), std::io::Error> {
@@ -736,8 +522,9 @@ impl AudioHandle {
         ))
     }
 
-    /// Queue a bounded operation, reporting rejection through the status mailbox.
-    /// Stop requests use independent storage and cannot be rejected by capacity.
+    /// Give a command to the thread. If 256 commands wait or the thread has
+    /// ended, the window gets an [`AudioStatus::Error`]. The commands that stop
+    /// something need no place among the 256.
     pub(crate) fn send(&self, cmd: AudioCommand) {
         if self.control.shutdown.load(Ordering::Acquire) {
             self.status
@@ -784,9 +571,7 @@ fn run_audio_worker(
     status_tx: AudioMailbox,
     control: Arc<AudioControl>,
 ) {
-    // Init failure is not fatal: the worker keeps running with
-    // no device so the operator can pick a working one from the audio
-    // panel. The error is still surfaced to the GUI.
+    // Without a device the thread goes on, so that the operator can select one.
     let audio = match AudioIo::init(&status_tx) {
         Ok(a) => {
             info!(
@@ -799,39 +584,22 @@ fn run_audio_worker(
             Some(a)
         }
         Err(e) => {
-            error!(error = %e, "audio init failed; TX/RX disabled until a device is selected");
+            error!(error = %e, "nothing can be heard or sent until a device is selected");
             status_tx.send(AudioStatus::Error(AudioError::Device(e)));
             None
         }
     };
 
-    // Parse the live RX-enhancement model once: cheap, and the
-    // enhancer is stateless between streams (each stream gets its own
-    // `LiveWaveStream`). Failure is non-fatal: the toggle warns and
-    // RX audio stays raw.
-    let rx_enhancer = match LiveWaveEnhancer::new() {
-        Ok(e) => Some(e),
-        Err(e) => {
-            warn!(
-                error = %e,
-                "live RX enhancer unavailable; \"Enhance RX audio\" will keep audio raw"
-            );
-            None
-        }
-    };
-
-    let mut worker = AudioWorker::new(audio, rx_enhancer, cmd_rx, session_tx, status_tx, control);
-    // Enumerate devices once at startup so the GUI's pickers populate
-    // without waiting for an explicit EnumerateDevices command.
+    let mut worker = AudioWorker::new(audio, cmd_rx, session_tx, status_tx, control);
     worker.refresh_device_list();
     worker.run();
     info!("audio worker shutting down");
 }
 
+/// What the audio thread works with.
 struct AudioWorker {
-    /// `None` when no audio device is open (init failed, or a device
-    /// switch is mid-flight). TX/RX silently no-op until a device
-    /// is (re)selected.
+    /// The open devices, or `None` until one can be opened. Received audio is
+    /// dropped then, and the microphone cannot be sent.
     audio: Option<AudioIo>,
     encoder: AmbeEncoder,
     decoder: AmbeDecoder,
@@ -841,81 +609,74 @@ struct AudioWorker {
     resampled_out: Vec<f32>,
     cmd_rx: std_mpsc::Receiver<QueuedAudioCommand>,
     session_tx: tokio_mpsc::Sender<SessionCommand>,
-    /// Channel for pushing device lists, level meters, and recording
-    /// state to the GUI.
     status_tx: AudioMailbox,
     control: Arc<AudioControl>,
+    /// The last requests to stop that were carried out.
     stop_generation: u64,
     recording_generation: u64,
     playback_generation: u64,
-    /// The next queue slot belongs to EOT; no new stream starts before it.
+    /// The end of the last transmission, while the queue of the session has no
+    /// room for it. No other transmission begins before it is sent.
     pending_end: Option<SessionCommand>,
-    /// Mic peak statistics reset on `StartTx` and logged on `StopTx`.
-    /// Silence alone cannot distinguish mute, device choice or authorization.
+    /// How loud the microphone was during this transmission.
     tx_stats: TxStats,
-    /// Frame index inside the current 21-frame superframe, cycled
-    /// `0 → 20 → 0 → ...` across the TX stream. Used to pick the
-    /// slow-data payload: sync pattern at frame 0, scrambled null
-    /// filler otherwise. Reset on `StartTx` so the first voice frame
-    /// after the header carries the sync pattern.
+    /// Number of the next frame, which decides on its slow data. A transmission
+    /// begins with frame 0.
     tx_superframe_idx: FrameSequence,
-    /// Operator's TX slow-data schedule (text + GPS beacon).
+    /// The text and the position, ready to be sent.
     tx_slow_data: TxSlowData,
     tx_text: Option<SlowDataTextMessage>,
-    tx_gps: Option<TxPosition>,
-    /// Operator callsign captured on `StartTx`, used for the DPRS
-    /// sentence in `tx_slow_data`.
+    tx_gps: Option<PositionReport>,
+    /// Callsign of the last transmission, the source of the D-PRS sentence in
+    /// `tx_slow_data`. Empty before the first one.
     tx_my_call: String,
-    /// Rolling TX mic peak (`0.0..=1.0`) since the last level push.
+    /// Highest levels since the last [`AudioStatus::Levels`], from 0 to 1.
     tx_peak: f32,
-    /// Rolling RX decoded-audio peak since the last level push.
     rx_peak: f32,
-    /// `run`-loop ticks since the last `AudioStatus::Levels` push.
+    /// Turns of the loop since then.
     level_tick: u8,
-    /// Active WAV recording writer, `Some` while recording RX audio.
+    /// The recording that is under way.
     recorder: Option<Recording>,
-    /// Incremental 8 kHz mono decoder for the outgoing file, if active.
+    /// The file that is being transmitted, at 8 kHz.
     tx_file: Option<WavStream>,
-    /// Zero-input frames emitted after EOF to release the encoder's lookahead.
+    /// Frames of zeros that were sent after it, for the delay of the encoder.
     tx_file_tail_frames: u8,
-    /// Incremental local playback decoder at the selected output rate.
+    /// The file that is being played, at the rate of the output device.
     playback_file: Option<WavStream>,
-    /// Earliest time another outgoing 20 ms frame may be encoded.
+    /// Lets a frame to the session every 20 ms.
     tx_pacer: FramePacer,
-    /// Earliest time another local playback frame may enter the speaker ring.
+    /// Lets a frame of `playback_file` to the speaker every 20 ms.
     playback_pacer: FramePacer,
-    /// RX one-frame holdback + fade bookkeeping.
-    rx_playback: RxPlayback,
-    /// Two-tail raw/enhanced RX router feeding the holdback.
+    /// Fades each received transmission in and out, and holds back a frame for
+    /// that.
+    rx_fade: StreamFade,
+    /// Chooses between raw and enhanced audio before the fades.
     rx_router: RxTailRouter<LiveWaveStream>,
-    /// Parsed live-enhancement model, built once at worker start.
-    /// `None` when the embedded weights failed to parse; the
-    /// enhancement toggle then warns and audio stays raw.
+    /// The enhancer, whose weights are read when it is first needed.
     rx_enhancer: Option<LiveWaveEnhancer>,
-    /// Operator's "Enhance RX audio" toggle, mirrored from the GUI.
+    /// Whether the operator wants received audio enhanced.
     rx_enhance_enabled: bool,
-    /// Resampled PCM accumulated during stream-start priming.
+    /// The resampled beginning of a transmission, until the reserve is
+    /// complete.
     rx_prime: Vec<f32>,
-    /// Frames accumulated into `rx_prime` so far this stream.
+    /// Frames in `rx_prime`.
     rx_prime_frames: usize,
-    /// Effective priming depth for the current stream:
-    /// [`RX_PRIME_FRAMES_ENHANCED`] when the enhanced source was
-    /// selected at stream start, [`RX_PRIME_FRAMES`] otherwise (raw
-    /// timing is untouched).
+    /// Frames that make the reserve complete: [`RX_PRIME_FRAMES`] or
+    /// [`RX_PRIME_FRAMES_ENHANCED`].
     rx_prime_target: usize,
-    /// True once priming has flushed; frames then push straight
-    /// through to the speaker.
+    /// Whether the reserve was played. Frames then go straight to the speaker.
     rx_primed: bool,
 }
 
+/// How loud the microphone was during a transmission.
 #[derive(Debug, Default)]
 struct TxStats {
     frames: u32,
     peak_max: f32,
     peak_sum: f64,
-    /// Count of frames below the application's 0.005 linear peak threshold.
+    /// Frames with a peak below 0.005, which is -46 dBFS.
     silent_frames: u32,
-    /// True iff the first-frame peak has been reported.
+    /// Whether the level of the first frame was logged.
     logged_first: bool,
 }
 
@@ -951,11 +712,11 @@ impl TxStats {
 }
 
 struct FirstFrameInfo {
-    /// Peak of the first frame; `NaN` if not the first.
+    /// Peak of the first frame, or NaN for a later one.
     peak: f32,
 }
 
-/// A 20 ms source cadence that never bursts to catch up after a stall.
+/// Lets a frame pass every 20 ms. After a delay the lost time is not made up.
 #[derive(Debug)]
 struct FramePacer {
     next: Instant,
@@ -978,7 +739,6 @@ impl FramePacer {
 impl AudioWorker {
     fn new(
         audio: Option<AudioIo>,
-        rx_enhancer: Option<LiveWaveEnhancer>,
         cmd_rx: std_mpsc::Receiver<QueuedAudioCommand>,
         session_tx: tokio_mpsc::Sender<SessionCommand>,
         status_tx: AudioMailbox,
@@ -1015,9 +775,9 @@ impl AudioWorker {
             playback_file: None,
             tx_pacer: FramePacer::new(Instant::now()),
             playback_pacer: FramePacer::new(Instant::now()),
-            rx_playback: RxPlayback::default(),
+            rx_fade: StreamFade::new(),
             rx_router: RxTailRouter::new(),
-            rx_enhancer,
+            rx_enhancer: None,
             rx_enhance_enabled: false,
             rx_prime: Vec::with_capacity(65_536),
             rx_prime_frames: 0,
@@ -1034,7 +794,7 @@ impl AudioWorker {
             let generation = self.control.stop_generation.load(Ordering::Acquire);
             if generation != self.stop_generation {
                 self.stop_generation = generation;
-                self.stop_tx_capture();
+                self.end_transmission();
             }
             let recording_generation = self.control.recording_generation.load(Ordering::Acquire);
             if recording_generation != self.recording_generation {
@@ -1086,7 +846,7 @@ impl AudioWorker {
                     self.report_audio_error(AudioError::CaptureOverflow(lost));
                 }
             }
-            // Push level meters to the GUI ~every 50 ms (10 ticks).
+            // The window is drawn every 50 ms, which is ten turns.
             self.level_tick += 1;
             if self.level_tick >= 10 {
                 self.level_tick = 0;
@@ -1097,12 +857,10 @@ impl AudioWorker {
                 self.tx_peak = 0.0;
                 self.rx_peak = 0.0;
             }
-            // ~5 ms tick keeps CPU low while the 20 ms TX cadence
-            // stays responsive. Output-path jitter is absorbed by
-            // the speaker ringbuf (~1 s of headroom at HW rate).
+            // Often enough for a frame every 20 ms.
             std::thread::sleep(Duration::from_millis(5));
         }
-        self.stop_tx_capture();
+        self.end_transmission();
         self.stop_playback();
         self.finish_rx_stream();
         self.stop_recording();
@@ -1139,24 +897,15 @@ impl AudioWorker {
             AudioCommand::PlayFile { path } => self.play_file(&path),
             AudioCommand::StopPlayback => self.stop_playback(),
             AudioCommand::TransmitFile { path } => self.transmit_file(&path),
-            AudioCommand::StopTx => self.stop_tx_capture(),
+            AudioCommand::StopTx => self.end_transmission(),
             AudioCommand::RxStart => {
                 tracing::info!("RX stream starting; decoder + playback reset");
                 self.decoder = AmbeDecoder::new();
-                self.rx_playback.reset();
+                self.rx_fade = StreamFade::new();
                 self.rx_prime.clear();
                 self.rx_prime_frames = 0;
                 self.rx_primed = false;
-                let stream = if self.rx_enhance_enabled {
-                    self.rx_enhancer.as_ref().map(LiveWaveEnhancer::stream)
-                } else {
-                    None
-                };
-                // Enhanced-from-start streams carry ~3.2 frames of
-                // jitter headroom inside the enhancer (its 512-sample
-                // release floor), so the downstream prime shrinks to
-                // keep both modes' first speaker push on the same
-                // clock.
+                let stream = self.rx_enhance_enabled.then(|| self.begin_rx_enhancement());
                 self.rx_prime_target = if stream.is_some() {
                     RX_PRIME_FRAMES_ENHANCED
                 } else {
@@ -1171,7 +920,6 @@ impl AudioWorker {
                     ambe = format_args!("{:02x?}", frame.ambe),
                     "RX frame received by audio worker"
                 );
-                // Decode the 9-byte AMBE into 160 i16 samples @ 8 kHz.
                 let pcm_i16 = self.decoder.decode_frame(&frame.ambe);
                 self.handle_rx_pcm(&pcm_i16);
             }
@@ -1182,13 +930,11 @@ impl AudioWorker {
         }
     }
 
-    /// Use the connection's checked identity for both header and DPRS source.
+    /// Make the slow data for the callsign of the link, which the header has as
+    /// well. `false` without a link, or if there is a position to send that
+    /// cannot come from this callsign; both are reported.
     fn prepare_tx_identity(&mut self) -> bool {
-        let identity = *self
-            .control
-            .identity
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let identity = *self.control.identity();
         let Some(identity) = identity else {
             self.report_audio_error(AudioError::NotConnected);
             return false;
@@ -1204,114 +950,111 @@ impl AudioWorker {
         true
     }
 
-    /// Admit capture only after its header command can enter the session queue.
+    /// Whether no transmission is under way. Reports the one that is.
+    fn is_ready_to_transmit(&self) -> bool {
+        let error = if self.pending_end.is_some() {
+            AudioError::TxEnding
+        } else if self.tx_active {
+            AudioError::AlreadyTransmitting
+        } else {
+            return true;
+        };
+        self.report_audio_error(error);
+        false
+    }
+
+    /// Opens a stream in the session and starts the encoder. `false` if the
+    /// queue of the session is full, which it reports.
+    fn begin_transmission(&mut self) -> bool {
+        if self.session_tx.try_send(SessionCommand::StartTx).is_err() {
+            self.report_audio_error(AudioError::SessionBusy);
+            return false;
+        }
+        self.tx_active = true;
+        self.tx_pacer = FramePacer::new(Instant::now());
+        self.tx_superframe_idx = FrameSequence::ZERO;
+        self.encoder = AmbeEncoder::new_with_lookahead();
+        self.status_tx.send(AudioStatus::Transmitting(true));
+        true
+    }
+
+    /// Begin to transmit the microphone, if a device is open and no other
+    /// transmission is under way.
     fn start_tx_capture(&mut self) {
-        if self.tx_active || self.pending_end.is_some() {
-            self.report_audio_error(if self.pending_end.is_some() {
-                AudioError::TxEnding
-            } else {
-                AudioError::AlreadyTransmitting
-            });
+        if !self.is_ready_to_transmit() {
             return;
         }
         if self.audio.is_none() {
-            self.report_audio_error(AudioError::Device(DeviceError::Missing(Direction::Input)));
+            self.report_audio_error(AudioError::NoDevice);
             return;
         }
-        if self.session_tx.try_send(SessionCommand::StartTx).is_err() {
-            self.report_audio_error(AudioError::SessionBusy);
+        if !self.begin_transmission() {
             return;
         }
         if let Some(audio) = self.audio.as_mut() {
             audio.drain_mic();
         }
-        self.tx_active = true;
-        self.tx_pacer = FramePacer::new(Instant::now());
         self.tx_stats.reset();
-        self.tx_superframe_idx = FrameSequence::ZERO;
-        self.encoder = AmbeEncoder::new_with_lookahead();
-        self.status_tx.send(AudioStatus::Transmitting(true));
         tracing::info!(callsign = %self.tx_my_call, "TX capture active");
     }
 
-    /// Flip the RX-enhancement toggle, reconfiguring the router
-    /// mid-stream when one is in flight. A repeat of the current
-    /// state is a no-op.
+    /// Switch the enhancer on or off, also during a transmission.
     fn set_rx_enhance(&mut self, enable: bool) {
         if enable == self.rx_enhance_enabled {
             return;
         }
         self.rx_enhance_enabled = enable;
         if enable {
-            let Some(enhancer) = self.rx_enhancer.as_ref() else {
-                warn!(
-                    "RX enhancement unavailable (model failed to parse at startup); \
-                     audio stays raw"
-                );
-                return;
-            };
-            if let Err(error) = self.rx_router.enhance_on(enhancer.stream()) {
-                error!(%error, "RX enhancement rejected PCM; audio stays raw");
-                self.rx_enhance_enabled = false;
-                return;
-            }
+            let stream = self.begin_rx_enhancement();
+            self.rx_router.enhance_on(stream);
         } else {
             self.rx_router.enhance_off();
         }
         tracing::info!(enabled = enable, "RX enhancement toggled");
-        // A toggle-off releases the raw backlog that had been riding
-        // inside the enhancer's lookahead; serve it immediately so
-        // the speaker reserve refills without waiting for the next
-        // arrival.
+        // The raw frames that waited for the enhancer are ready now.
         self.drain_rx_router();
     }
 
-    /// Route one decoded (or concealed) 8 kHz frame through the
-    /// two-tail router, then serve whatever the selected tail has
-    /// ready into the holdback → emit path.
+    /// Begin the enhancement of a stream.
+    fn begin_rx_enhancement(&mut self) -> LiveWaveStream {
+        self.rx_enhancer
+            .get_or_insert_with(LiveWaveEnhancer::new)
+            .stream()
+    }
+
+    /// Take a frame of the decoder, and play what is ready.
     fn handle_rx_pcm(&mut self, pcm_i16: &[i16; AMBE_FRAME_SAMPLES]) {
         self.rx_router.push_frame(pcm_i16);
         self.drain_rx_router();
     }
 
-    /// Serve every frame the router has ready through the existing
-    /// holdback → emit path (fades, recorder tee, resampler, and
-    /// priming all unchanged).
+    /// Play every frame that is ready.
     fn drain_rx_router(&mut self) {
         while let Some(frame) = self.rx_router.next_frame() {
-            if let Some(due) = self.rx_playback.push(frame) {
+            if let Some(due) = self.rx_fade.push(frame) {
                 self.emit_rx_frame(&due);
             }
         }
     }
 
-    /// Stream end: flush the enhancer's residual lookahead and drain
-    /// both router tails fully (total played samples are identical
-    /// in raw and enhanced modes), then flush the faded holdback
-    /// tail and any un-flushed priming buffer (streams shorter than
-    /// the priming depth), then reset.
+    /// End a received transmission: play every frame that the enhancer, the
+    /// fade and the reserve still hold. Raw or enhanced, it is as long as what
+    /// was received.
     fn finish_rx_stream(&mut self) {
         self.rx_router.finish_stream();
         self.drain_rx_router();
-        if let Some(last) = self.rx_playback.finish() {
+        if let Some(last) = self.rx_fade.finish() {
             self.emit_rx_frame(&last);
         }
         self.flush_rx_prime();
-        self.rx_playback.reset();
         self.rx_prime_frames = 0;
         self.rx_primed = false;
-        // Frames arriving before the next RxStart fall back to raw
-        // passthrough (the pre-enhancement behavior for orphan
-        // frames); RxStart re-installs a stream if the toggle is on.
         self.rx_router.start_stream(None);
         self.rx_prime_target = RX_PRIME_FRAMES;
     }
 
-    /// Emit one frame down the RX output path: recorder tee, level
-    /// meter, resample, then prime-or-push to the speaker.
+    /// Record a frame, measure its level, and play it.
     fn emit_rx_frame(&mut self, pcm_i16: &[i16; AMBE_FRAME_SAMPLES]) {
-        // While recording, tee the decoded 8 kHz PCM straight
-        // to the WAV (the codec's native rate, no resampling).
         if let Some(writer) = self.recorder.as_mut() {
             let mut failure = None;
             for &s in pcm_i16 {
@@ -1325,17 +1068,14 @@ impl AudioWorker {
                 self.stop_recording();
             }
         }
-        // Convert to f32 for resampling.
         self.resampled_in.clear();
         self.resampled_in
-            .extend(pcm_i16.iter().map(|&s| f32::from(s) / 32768.0));
-        // Track the RX peak for the level meter.
+            .extend(pcm_i16.iter().copied().map(sample_to_f32));
         let rx_pk = self
             .resampled_in
             .iter()
             .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
         self.rx_peak = self.rx_peak.max(rx_pk);
-        // Resample to HW output rate.
         if let Some(audio) = self.audio.as_mut() {
             match audio.rx_resampler.process(&self.resampled_in) {
                 Ok(samples) => self.resampled_out = samples,
@@ -1353,11 +1093,6 @@ impl AudioWorker {
                 self.report_speaker_loss(lost);
             }
         } else {
-            // Accumulate the stream's first frames so playback opens
-            // with jitter headroom instead of racing the network.
-            // The depth is per stream: shallower when the enhanced
-            // source was selected at stream start, because the
-            // enhancer's release floor already holds ~3.2 frames.
             self.rx_prime.extend_from_slice(&self.resampled_out);
             self.rx_prime_frames = self.rx_prime_frames.saturating_add(1);
             if self.rx_prime_frames >= self.rx_prime_target {
@@ -1366,8 +1101,7 @@ impl AudioWorker {
         }
     }
 
-    /// Push the accumulated priming buffer to the speaker and switch
-    /// to pass-through.
+    /// Play the reserve. The next frames go straight to the speaker.
     fn flush_rx_prime(&mut self) {
         if !self.rx_prime.is_empty()
             && let Some(audio) = self.audio.as_mut()
@@ -1388,14 +1122,12 @@ impl AudioWorker {
         }
     }
 
-    /// Rebuild audio I/O on the named devices, surfacing any failure
-    /// to the GUI. Tears the old streams down first.
+    /// Close the devices and open others. After a failure none is open.
     fn select_devices(&mut self, input: Option<&str>, output: Option<&str>) {
-        self.stop_tx_capture();
+        self.end_transmission();
         self.stop_playback();
         self.finish_rx_stream();
-        // Some hosts allow only one stream per device; drop the old
-        // `AudioIo` before opening the new one.
+        // Some systems open a device only once.
         self.audio = None;
         match AudioIo::init_with(input, output, &self.status_tx) {
             Ok(io) => self.audio = Some(io),
@@ -1405,7 +1137,7 @@ impl AudioWorker {
         }
     }
 
-    /// Open a WAV recording, surfacing any failure to the GUI.
+    /// Begin a recording, unless one is under way.
     fn start_recording(&mut self) {
         if self.recorder.is_some() {
             return;
@@ -1421,7 +1153,7 @@ impl AudioWorker {
         }
     }
 
-    /// Finalize and close the active recording, if any.
+    /// End the recording: write the length into its header, and sync the file.
     fn stop_recording(&mut self) {
         if let Some(recording) = self.recorder.take() {
             if let Err(e) = recording.writer.finalize() {
@@ -1434,14 +1166,25 @@ impl AudioWorker {
         }
     }
 
-    /// Stop transmission, retain its EOT and report captured sample levels.
-    fn stop_tx_capture(&mut self) {
+    /// End the transmission of the microphone or of a file.
+    fn end_transmission(&mut self) {
         if !self.tx_active {
             return;
         }
         self.tx_active = false;
-        self.tx_file = None;
         self.tx_file_tail_frames = 0;
+        if self.tx_file.take().is_none() {
+            self.log_microphone_level();
+        }
+        self.status_tx.send(AudioStatus::Transmitting(false));
+        self.status_tx.send(AudioStatus::FileTx(None));
+        self.pending_end = Some(SessionCommand::EndTx);
+        self.flush_end();
+        tracing::info!("TX path disabled; mic capture stopped");
+    }
+
+    /// Log how loud the microphone was, and what to check if it was not.
+    fn log_microphone_level(&self) {
         let stats = &self.tx_stats;
         let mean = stats.mean_peak();
         let silence_ratio = if stats.frames == 0 {
@@ -1450,13 +1193,14 @@ impl AudioWorker {
             f64::from(stats.silent_frames) / f64::from(stats.frames)
         };
         let diagnosis = if stats.peak_max < 0.001 {
-            "Input peak remained below -60 dBFS; check input device, mute, gain and microphone authorization."
+            "silent, never above -60 dBFS: check the device, mute, gain and the permission of the \
+             program to use it"
         } else if stats.peak_max < 0.02 {
-            "Input peak remained below -34 dBFS; check input device, mute and gain."
+            "very low, never above -34 dBFS: check the device, mute and gain"
         } else if silence_ratio > 0.7 {
-            "More than 70% of frames were below the 0.005 peak threshold; check input level while speaking."
+            "below -46 dBFS in more than 70% of the frames: check the gain while you speak"
         } else {
-            "Input produced samples above the 0.005 peak threshold."
+            "loud enough"
         };
         tracing::info!(
             frames = stats.frames,
@@ -1464,16 +1208,12 @@ impl AudioWorker {
             peak_mean = format_args!("{mean:.4}"),
             silent_frames = stats.silent_frames,
             silence_ratio = format_args!("{:.1}%", silence_ratio * 100.0),
-            "TX mic-level summary: {diagnosis}"
+            "level of the microphone during the transmission: {diagnosis}"
         );
-        self.status_tx.send(AudioStatus::Transmitting(false));
-        self.status_tx.send(AudioStatus::FileTx(None));
-        self.pending_end = Some(SessionCommand::EndTx);
-        self.flush_end();
-        tracing::info!("TX path disabled; mic capture stopped");
     }
 
-    /// Retry the retained EOT before admitting another stream or frame.
+    /// Send the end of the last transmission, if it was not sent yet. If the
+    /// queue of the session is full, the next turn of the loop tries again.
     fn flush_end(&mut self) {
         let Some(command) = self.pending_end.take() else {
             return;
@@ -1487,10 +1227,10 @@ impl AudioWorker {
         }
     }
 
-    /// Play a WAV file to the speakers locally (not transmitted).
+    /// Play a WAV file on this computer. It takes the place of another one.
     fn play_file(&mut self, path: &std::path::Path) {
         let Some(audio) = self.audio.as_ref() else {
-            self.report_audio_error(AudioError::NoOutput);
+            self.report_audio_error(AudioError::NoDevice);
             return;
         };
         match WavStream::open(path, audio.output_rate) {
@@ -1509,7 +1249,8 @@ impl AudioWorker {
         self.status_tx.send(AudioStatus::Playback(None));
     }
 
-    /// Decode one local playback frame only when the speaker can retain it.
+    /// Play the next 20 ms of a file, if it is time and the speaker buffer has
+    /// room.
     fn pump_playback(&mut self) {
         let (Some(audio), Some(file)) = (self.audio.as_mut(), self.playback_file.as_mut()) else {
             return;
@@ -1533,8 +1274,7 @@ impl AudioWorker {
         }
     }
 
-    /// Present a file/device processing failure without replacing its cause
-    /// at the decoding or resampling boundary.
+    /// Log a failure, and show it in the window.
     fn report_audio_error(&self, failure: AudioError) {
         error!(error = %failure, "audio operation failed");
         self.status_tx.send(AudioStatus::Error(failure));
@@ -1546,15 +1286,9 @@ impl AudioWorker {
         }
     }
 
-    /// Begin transmitting a WAV file as an outgoing voice stream.
-    /// Refused while a live-mic TX is already active.
+    /// Begin to transmit a WAV file, if no other transmission is under way.
     fn transmit_file(&mut self, path: &std::path::Path) {
-        if self.tx_active || self.pending_end.is_some() {
-            self.report_audio_error(if self.pending_end.is_some() {
-                AudioError::TxEnding
-            } else {
-                AudioError::AlreadyTransmitting
-            });
+        if !self.is_ready_to_transmit() {
             return;
         }
         let file = match WavStream::open(path, AMBE_SAMPLE_RATE) {
@@ -1564,30 +1298,25 @@ impl AudioWorker {
                 return;
             }
         };
-        if self.session_tx.try_send(SessionCommand::StartTx).is_err() {
-            self.report_audio_error(AudioError::SessionBusy);
+        if !self.begin_transmission() {
             return;
         }
-        self.tx_superframe_idx = FrameSequence::ZERO;
-        self.encoder = AmbeEncoder::new_with_lookahead();
         self.status_tx
             .send(AudioStatus::FileTx(Some(file.progress())));
         self.tx_file = Some(file);
         self.tx_file_tail_frames = 0;
-        self.tx_pacer = FramePacer::new(Instant::now());
-        self.tx_active = true;
-        self.status_tx.send(AudioStatus::Transmitting(true));
     }
 
-    /// Pull the next 160-sample frame from a transmit-from-file, or
-    /// `None` when the file is exhausted (which ends the stream).
+    /// The next frame of the file that is transmitted; the last one may be
+    /// shorter. Two frames of zeros follow, because the encoder returns its
+    /// audio 40 ms late. Then the transmission ends and the result is `None`.
     fn next_file_frame(&mut self) -> Option<Vec<f32>> {
         let file = self.tx_file.as_mut()?;
         let chunk = match file.next_samples(AMBE_FRAME_SAMPLES) {
             Ok(samples) => samples,
             Err(error) => {
                 self.report_audio_error(AudioError::Wav(error));
-                self.stop_tx_capture();
+                self.end_transmission();
                 return None;
             }
         };
@@ -1598,14 +1327,14 @@ impl AudioWorker {
                 self.tx_file_tail_frames += 1;
                 return Some(vec![0.0; AMBE_FRAME_SAMPLES]);
             }
-            self.stop_tx_capture();
+            self.end_transmission();
             return None;
         }
         Some(chunk)
     }
 
-    /// Pull one 20-ms mic frame, resampled to the 8 kHz codec rate, or
-    /// `None` when the mic ringbuf hasn't a full frame ready yet.
+    /// The next 20 ms of the microphone at 8 kHz, or `None` if it has not
+    /// delivered them yet.
     fn next_mic_frame(&mut self) -> Option<Vec<f32>> {
         let audio = self.audio.as_mut()?;
         let hw_per_frame = hw_samples_per_frame(audio.input_rate);
@@ -1613,7 +1342,6 @@ impl AudioWorker {
         if !audio.pop_mic(hw_per_frame, &mut self.mic_scratch) {
             return None;
         }
-        // Raw device-rate peak for the input-level summary.
         let mic_peak = self
             .mic_scratch
             .iter()
@@ -1629,17 +1357,16 @@ impl AudioWorker {
             Ok(samples) => Some(samples),
             Err(error) => {
                 self.report_audio_error(AudioError::Resample(error));
-                self.stop_tx_capture();
+                self.end_transmission();
                 None
             }
         }
     }
 
-    /// Source 20-ms voice frames (mic or file), encode each, attach
-    /// the slow-data fragment, and forward to the session task.
+    /// Send the next frame of the microphone or the file, if it is time.
     fn pump_tx(&mut self, now: Instant) {
         if !self.tx_active {
-            // Avoid letting the mic ringbuf bloat while not transmitting.
+            // A transmission begins with what is said after its start.
             if let Some(audio) = self.audio.as_mut() {
                 audio.drain_mic();
             }
@@ -1658,7 +1385,8 @@ impl AudioWorker {
                 return;
             };
 
-            // Pad / truncate to exactly one codec frame.
+            // The last frame of a file is shorter, and the number of samples
+            // that a resampler returns varies a little.
             if codec_frame.len() < AMBE_FRAME_SAMPLES {
                 codec_frame.resize(AMBE_FRAME_SAMPLES, 0.0);
             } else if codec_frame.len() > AMBE_FRAME_SAMPLES {
@@ -1671,21 +1399,12 @@ impl AudioWorker {
                 Ok(frame) => frame,
                 Err(error) => {
                     self.report_audio_error(AudioError::Pcm(error));
-                    self.stop_tx_capture();
+                    self.end_transmission();
                     return;
                 }
             };
             let ambe = self.encoder.encode_frame(&checked);
-            // Slow-data superframe pattern: sync at frame 0, then the
-            // operator's scheduled slow-data fragment (text / GPS) at
-            // frames 1-20, or the scrambled null filler otherwise.
-            let slow_data = if self.tx_superframe_idx == FrameSequence::ZERO {
-                DSTAR_SYNC_BYTES
-            } else {
-                self.tx_slow_data
-                    .next_fragment()
-                    .unwrap_or(DSTAR_NULL_SLOW_DATA_BYTES)
-            };
+            let slow_data = self.tx_slow_data.fragment(self.tx_superframe_idx);
             self.tx_superframe_idx = self.tx_superframe_idx.next();
             let frame = VoiceFrame { ambe, slow_data };
             if self
@@ -1694,15 +1413,15 @@ impl AudioWorker {
                 .is_err()
             {
                 self.report_audio_error(AudioError::SessionBusy);
-                self.stop_tx_capture();
+                self.end_transmission();
             }
         }
     }
 }
 
-/// Owns the cpal streams and ringbufs. One input (mic) + one output
-/// (speaker). Mono samples on both ends; stereo HW is folded to
-/// mono in the callbacks.
+/// The open devices, each with a buffer of one second. The buffers have one
+/// channel: the callbacks of the devices mix the microphone to it, and play it
+/// on all channels.
 struct AudioIo {
     _input_stream: cpal::Stream,
     _output_stream: cpal::Stream,
@@ -1712,15 +1431,16 @@ struct AudioIo {
     input_channels: u16,
     output_rate: u32,
     output_channels: u16,
-    /// HW-rate mic frame → 8 kHz codec rate.
+    /// From the rate of the microphone to 8 kHz.
     tx_resampler: Resampler,
-    /// 8 kHz codec rate → HW-rate speaker.
+    /// From 8 kHz to the rate of the speaker.
     rx_resampler: Resampler,
-    /// Mono capture samples rejected by the bounded ring since the last tick.
+    /// Samples of the microphone that found its buffer full.
     capture_lost: Arc<std::sync::atomic::AtomicU64>,
 }
 
-/// Reject nonfinite capture and clip finite resampler overshoot to unit scale.
+/// Makes a frame for the encoder. The resampler can go a little beyond the
+/// range of -1 to 1, which is cut off; infinity and NaN are errors.
 fn captured_pcm_frame(samples: &[f32]) -> Result<PcmFrame, PcmError> {
     let mut frame: [f32; AMBE_FRAME_SAMPLES] =
         samples.try_into().map_err(|_| PcmError::Length {
@@ -1739,30 +1459,30 @@ fn captured_pcm_frame(samples: &[f32]) -> Result<PcmFrame, PcmError> {
     PcmFrame::new(frame)
 }
 
-/// A recording writer and independent handle for explicit post-finalize sync.
+/// A recording that is under way.
 struct Recording {
     writer: hound::WavWriter<std::io::BufWriter<std::fs::File>>,
+    /// The same file, to sync it after the writer has closed.
     file: std::fs::File,
 }
 
-/// Open an exclusively created 8 kHz mono 16-bit WAV recording writer in
-/// `<config dir>/sextant/recordings/`.
+/// Creates the file of a recording in the directory `recordings` beside the
+/// settings: one channel, 8000 samples per second, 16 bits. Its name has the
+/// time in Unix seconds, the process ID and a number.
 fn open_recording_writer() -> Result<Recording, AudioError> {
     static NEXT_RECORDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut dir = dirs_next::config_dir().ok_or(AudioError::NoConfigurationDirectory)?;
     dir.push("sextant");
     dir.push("recordings");
-    std::fs::create_dir_all(&dir).map_err(AudioError::Io)?;
+    durable_file::create_directories(&dir, Access::Standard)
+        .map_err(|error| AudioError::Io(error.into()))?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let ticket = NEXT_RECORDING.fetch_add(1, Ordering::Relaxed);
     let path = dir.join(format!("rx-{stamp}-{}-{ticket}.wav", std::process::id()));
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(AudioError::Io)?;
+    let file = durable_file::create_empty(path, Access::Standard)
+        .map_err(|error| AudioError::Io(error.into()))?;
     let sync_file = file.try_clone().map_err(AudioError::Io)?;
     let spec = hound::WavSpec {
         channels: 1,
@@ -1778,53 +1498,53 @@ fn open_recording_writer() -> Result<Recording, AudioError> {
     })
 }
 
-/// Readable input and output device names from one host enumeration.
+/// Names of the devices.
 struct DeviceNames {
     inputs: Vec<String>,
     outputs: Vec<String>,
 }
 
-/// Enumerate names or retain the original enumeration/name failure.
+/// Lists the devices of the system.
 fn enumerate_devices() -> Result<DeviceNames, DeviceError> {
     let host = cpal::default_host();
-    let inputs = host
-        .input_devices()
-        .map_err(DeviceError::Enumerate)?
-        .map(|device| {
-            device
-                .description()
-                .map(|description| description.name().to_owned())
-                .map_err(DeviceError::Name)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let outputs = host
-        .output_devices()
-        .map_err(DeviceError::Enumerate)?
-        .map(|device| {
-            device
-                .description()
-                .map(|description| description.name().to_owned())
-                .map_err(DeviceError::Name)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(DeviceNames { inputs, outputs })
+    let names = |direction| -> Result<Vec<String>, DeviceError> {
+        named_devices(&host, direction)?
+            .map(|device| device.map(|(name, _device)| name))
+            .collect()
+    };
+    Ok(DeviceNames {
+        inputs: names(Direction::Input)?,
+        outputs: names(Direction::Output)?,
+    })
 }
 
-/// Select the exact requested device, or the default when no name is supplied.
+/// The devices for one direction with their names.
+fn named_devices(
+    host: &cpal::Host,
+    direction: Direction,
+) -> Result<impl Iterator<Item = Result<(String, cpal::Device), DeviceError>>, DeviceError> {
+    let devices = match direction {
+        Direction::Input => host.input_devices(),
+        Direction::Output => host.output_devices(),
+    }
+    .map_err(DeviceError::Enumerate)?;
+    Ok(devices.map(|device| {
+        let description = device.description().map_err(DeviceError::Name)?;
+        Ok((description.name().to_owned(), device))
+    }))
+}
+
+/// The device with this name, or the default one of the system without a name.
+/// A device that is not there is an error; no other one takes its place.
 fn pick_device(
     host: &cpal::Host,
     name: Option<&str>,
     direction: Direction,
 ) -> Result<cpal::Device, DeviceError> {
     if let Some(want) = name {
-        let devices = if matches!(direction, Direction::Input) {
-            host.input_devices()
-        } else {
-            host.output_devices()
-        }
-        .map_err(DeviceError::Enumerate)?;
-        for device in devices {
-            if device.description().map_err(DeviceError::Name)?.name() == want {
+        for device in named_devices(host, direction)? {
+            let (name, device) = device?;
+            if name == want {
                 return Ok(device);
             }
         }
@@ -1833,16 +1553,16 @@ fn pick_device(
             name: want.to_owned(),
         });
     }
-    let device = if matches!(direction, Direction::Input) {
-        host.default_input_device()
-    } else {
-        host.default_output_device()
-    };
-    device.ok_or(DeviceError::Missing(direction))
+    match direction {
+        Direction::Input => host.default_input_device(),
+        Direction::Output => host.default_output_device(),
+    }
+    .ok_or(DeviceError::Missing(direction))
 }
 
-/// Retain the backend default when its format is supported; otherwise select
-/// an advertised F32, I16 or U16 configuration within the audio pipeline bounds.
+/// The format to open a device with. It is the default one if its samples have
+/// the type `f32`, `i16` or `u16`, or else the closest one that has such
+/// samples in 1 to 8 channels at 8000 to 192000 Hz.
 fn stream_configuration(
     device: &cpal::Device,
     direction: Direction,
@@ -1873,8 +1593,9 @@ fn stream_configuration(
     selected.ok_or_else(|| DeviceError::Format(direction, default.sample_format()))
 }
 
-/// Prefer F32, then I16 and U16, retaining the default channel count and rate
-/// where the advertised range permits them.
+/// The best of the formats that a device offers in place of `default`: `f32`
+/// before `i16` and `u16`, then the same number of channels, then the closest
+/// rate.
 fn select_supported_configuration(
     default: &cpal::SupportedStreamConfig,
     alternatives: impl IntoIterator<Item = cpal::SupportedStreamConfigRange>,
@@ -1917,8 +1638,8 @@ impl AudioIo {
         Self::init_with(None, None, status)
     }
 
-    /// Open the named input / output devices, falling back to the host
-    /// default when a name is `None`. Unavailable named devices are errors.
+    /// Open the devices with these names, or the default ones of the system,
+    /// and start them.
     fn init_with(
         input_name: Option<&str>,
         output_name: Option<&str>,
@@ -1941,8 +1662,7 @@ impl AudioIo {
             }
         }
 
-        // ~1 s of buffer at HW rate: plenty of headroom for GC /
-        // scheduler hiccups without burning memory.
+        // One second for each.
         let mic_cap = input_rate as usize;
         let speaker_cap = output_rate as usize;
         let (mic_prod, mic_rx) = HeapRb::<f32>::new(mic_cap).split();
@@ -1968,9 +1688,6 @@ impl AudioIo {
         input_stream.play().map_err(DeviceError::Play)?;
         output_stream.play().map_err(DeviceError::Play)?;
 
-        // Per-direction sinc resamplers. The TX resampler consumes one
-        // 20 ms HW-rate mic frame; the RX resampler consumes one 160-
-        // sample (8 kHz) decoded voice frame.
         let tx_resampler = Resampler::new(
             input_rate,
             AMBE_SAMPLE_RATE,
@@ -2013,13 +1730,13 @@ impl AudioIo {
         while self.mic_rx.try_pop().is_some() {}
     }
 
-    /// Return the number of samples rejected by the bounded speaker ring.
+    /// Play samples. Returns how many of them found the buffer full.
     fn push_speaker(&mut self, samples: &[f32]) -> usize {
         push_speaker_samples(&mut self.speaker_tx, samples)
     }
 }
 
-/// Admit the retained prefix and return the exact rejected suffix length.
+/// Fills the buffer. Returns how many samples at the end did not fit.
 fn push_speaker_samples(speaker: &mut ringbuf::HeapProd<f32>, samples: &[f32]) -> usize {
     for (index, &sample) in samples.iter().enumerate() {
         if speaker.try_push(sample).is_err() {
@@ -2029,20 +1746,14 @@ fn push_speaker_samples(speaker: &mut ringbuf::HeapProd<f32>, samples: &[f32]) -
     0
 }
 
-/// Sinc resampler for one mono direction, using fixed input chunks.
-///
-/// `rubato::Async` consumes a fixed input chunk and bandlimits with its
-/// own windowed-sinc filter, so it resamples and anti-aliases in
-/// one step. Both directions resample fixed-size
-/// frames (160 samples at 8 kHz on RX, one HW-rate frame on TX),
-/// selected by `FixedAsync::Input`.
+/// Converts one channel from one sample rate to another, in steps of the same
+/// number of samples.
 struct Resampler {
     inner: Async<f32>,
 }
 
 impl Resampler {
-    /// Build a resampler from `in_rate` to `out_rate` for fixed input
-    /// chunks of `chunk` samples. Returns rubato's construction failure.
+    /// From `in_rate` to `out_rate`, with `chunk` samples in each step.
     fn new(
         in_rate: u32,
         out_rate: u32,
@@ -2060,9 +1771,11 @@ impl Resampler {
         Ok(Self { inner })
     }
 
-    /// Resample one fixed-size chunk. `input.len()` must equal the
-    /// `chunk` the resampler was built with. Returns the original processing
-    /// failure or an output-channel mismatch if the mono contract is broken.
+    /// Converts one step.
+    ///
+    /// # Errors
+    ///
+    /// `input` does not have the number of samples that [`Self::new`] got.
     fn process(&mut self, input: &[f32]) -> Result<Vec<f32>, rubato::ResampleError> {
         let buffer = SequentialSlice::new(input, 1, input.len()).map_err(|_| {
             rubato::ResampleError::InsufficientInputBufferSize {
@@ -2081,221 +1794,259 @@ impl Resampler {
     }
 }
 
-/// HW samples per 20 ms at the given rate.
+/// Samples of 20 ms at this rate.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "rate is a u32 audio sample rate (typically 8000..=192000); multiplied \
-              by 0.020 and rounded the result is a small non-negative integer that \
-              fits a usize on every platform we target."
+    reason = "a fiftieth of a u32 is not negative and fits into a usize"
 )]
 fn hw_samples_per_frame(rate: u32) -> usize {
     (f64::from(rate) * 0.020).round() as usize
+}
+
+/// A sample as sound devices take and deliver it.
+trait DeviceSample: cpal::SizedSample {
+    /// The sample in unit scale.
+    fn to_unit(self) -> f32;
+    /// The sample for a value in unit scale.
+    fn from_unit(value: f32) -> Self;
+}
+
+impl DeviceSample for f32 {
+    fn to_unit(self) -> f32 {
+        self
+    }
+
+    fn from_unit(value: f32) -> Self {
+        value
+    }
+}
+
+impl DeviceSample for i16 {
+    fn to_unit(self) -> f32 {
+        sample_to_f32(self)
+    }
+
+    fn from_unit(value: f32) -> Self {
+        sample_to_i16(value)
+    }
+}
+
+/// Unsigned samples have their zero at 32768: the sign bit is inverted.
+impl DeviceSample for u16 {
+    fn to_unit(self) -> f32 {
+        sample_to_f32((self ^ 0x8000).cast_signed())
+    }
+
+    fn from_unit(value: f32) -> Self {
+        sample_to_i16(value).cast_unsigned() ^ 0x8000
+    }
 }
 
 fn build_input_stream(
     device: &cpal::Device,
     cfg: &cpal::SupportedStreamConfig,
     channels: u16,
+    mic_prod: ringbuf::HeapProd<f32>,
+    status: AudioMailbox,
+    capture_lost: Arc<std::sync::atomic::AtomicU64>,
+) -> Result<cpal::Stream, DeviceError> {
+    let build = match cfg.sample_format() {
+        SampleFormat::F32 => input_stream::<f32>,
+        SampleFormat::I16 => input_stream::<i16>,
+        SampleFormat::U16 => input_stream::<u16>,
+        other => return Err(DeviceError::Format(Direction::Input, other)),
+    };
+    build(
+        device,
+        cfg.config(),
+        channels,
+        mic_prod,
+        status,
+        capture_lost,
+    )
+}
+
+fn input_stream<S: DeviceSample>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    channels: u16,
     mut mic_prod: ringbuf::HeapProd<f32>,
     status: AudioMailbox,
     capture_lost: Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<cpal::Stream, DeviceError> {
-    let err_fn = move |error| status.send(AudioStatus::Error(AudioError::Stream(error)));
-    let stream_cfg = cfg.config();
-    match cfg.sample_format() {
-        SampleFormat::F32 => device
-            .build_input_stream(
-                stream_cfg,
-                move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    write_mono(data, channels, &mut mic_prod, &capture_lost);
-                },
-                err_fn,
-                None,
-            )
-            .map_err(DeviceError::Build),
-        SampleFormat::I16 => device
-            .build_input_stream(
-                stream_cfg,
-                move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                    for chunk in data.chunks(channels as usize) {
-                        let sum: f32 = chunk.iter().map(|&s| f32::from(s) / 32768.0).sum();
-                        #[expect(
-                            clippy::cast_precision_loss,
-                            reason = "chunk.len() is a small channel count (typically \
-                                      1..=8); f32 represents it exactly. Division to \
-                                      average channels is audio-averaging where f32 \
-                                      precision is the standard."
-                        )]
-                        let avg = sum / chunk.len() as f32;
-                        if mic_prod.try_push(avg).is_err() {
-                            let _previous = capture_lost.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                },
-                err_fn,
-                None,
-            )
-            .map_err(DeviceError::Build),
-        SampleFormat::U16 => device
-            .build_input_stream(
-                stream_cfg,
-                move |data: &[u16], _: &cpal::InputCallbackInfo| {
-                    for chunk in data.chunks(channels as usize) {
-                        let sum: f32 = chunk
-                            .iter()
-                            .map(|&s| (f32::from(s) - 32768.0) / 32768.0)
-                            .sum();
-                        #[expect(
-                            clippy::cast_precision_loss,
-                            reason = "chunk.len() is a small channel count (typically \
-                                      1..=8); f32 represents it exactly. Division to \
-                                      average channels is audio-averaging where f32 \
-                                      precision is the standard."
-                        )]
-                        let avg = sum / chunk.len() as f32;
-                        if mic_prod.try_push(avg).is_err() {
-                            let _previous = capture_lost.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                },
-                err_fn,
-                None,
-            )
-            .map_err(DeviceError::Build),
-        other => Err(DeviceError::Format(Direction::Input, other)),
-    }
+    device
+        .build_input_stream(
+            config,
+            move |data: &[S], _: &cpal::InputCallbackInfo| {
+                write_mono(data, channels, &mut mic_prod, &capture_lost);
+            },
+            move |error| status.send(AudioStatus::Error(AudioError::Stream(error))),
+            None,
+        )
+        .map_err(DeviceError::Build)
 }
 
 fn build_output_stream(
     device: &cpal::Device,
     cfg: &cpal::SupportedStreamConfig,
     channels: u16,
+    speaker_cons: ringbuf::HeapCons<f32>,
+    status: AudioMailbox,
+) -> Result<cpal::Stream, DeviceError> {
+    let build = match cfg.sample_format() {
+        SampleFormat::F32 => output_stream::<f32>,
+        SampleFormat::I16 => output_stream::<i16>,
+        SampleFormat::U16 => output_stream::<u16>,
+        other => return Err(DeviceError::Format(Direction::Output, other)),
+    };
+    build(device, cfg.config(), channels, speaker_cons, status)
+}
+
+fn output_stream<S: DeviceSample>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    channels: u16,
     mut speaker_cons: ringbuf::HeapCons<f32>,
     status: AudioMailbox,
 ) -> Result<cpal::Stream, DeviceError> {
-    let err_fn = move |error| status.send(AudioStatus::Error(AudioError::Stream(error)));
-    let stream_cfg = cfg.config();
-    match cfg.sample_format() {
-        SampleFormat::F32 => device
-            .build_output_stream(
-                stream_cfg,
-                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    fill_stereo_from_mono_f32(data, channels, &mut speaker_cons);
-                },
-                err_fn,
-                None,
-            )
-            .map_err(DeviceError::Build),
-        SampleFormat::I16 => device
-            .build_output_stream(
-                stream_cfg,
-                move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                    for chunk in data.chunks_mut(channels as usize) {
-                        let s = speaker_cons.try_pop().unwrap_or(0.0);
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "s is clamped to -1.0..=1.0 then multiplied by \
-                                      32767.0, yielding -32767.0..=32767.0, all \
-                                      representable in i16 with no truncation."
-                        )]
-                        let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
-                        for slot in chunk.iter_mut() {
-                            *slot = v;
-                        }
-                    }
-                },
-                err_fn,
-                None,
-            )
-            .map_err(DeviceError::Build),
-        SampleFormat::U16 => device
-            .build_output_stream(
-                stream_cfg,
-                move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
-                    for chunk in data.chunks_mut(channels as usize) {
-                        let s = speaker_cons.try_pop().unwrap_or(0.0);
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            clippy::cast_sign_loss,
-                            reason = "s is clamped to -1.0..=1.0, so (s + 1.0) is \
-                                      0.0..=2.0, times 32767.5 is 0.0..=65535.0, \
-                                      non-negative and fits in u16 with no truncation."
-                        )]
-                        let v = ((s.clamp(-1.0, 1.0) + 1.0) * 32767.5) as u16;
-                        for slot in chunk.iter_mut() {
-                            *slot = v;
-                        }
-                    }
-                },
-                err_fn,
-                None,
-            )
-            .map_err(DeviceError::Build),
-        other => Err(DeviceError::Format(Direction::Output, other)),
-    }
+    device
+        .build_output_stream(
+            config,
+            move |data: &mut [S], _: &cpal::OutputCallbackInfo| {
+                fill_from_mono(data, channels, &mut speaker_cons);
+            },
+            move |error| status.send(AudioStatus::Error(AudioError::Stream(error))),
+            None,
+        )
+        .map_err(DeviceError::Build)
 }
 
-fn write_mono(
-    data: &[f32],
+/// Queues the mean of the channels of each captured frame; `lost` counts the
+/// frames that found the queue full.
+fn write_mono<S: DeviceSample>(
+    data: &[S],
     channels: u16,
     mic_prod: &mut ringbuf::HeapProd<f32>,
     lost: &std::sync::atomic::AtomicU64,
 ) {
-    for chunk in data.chunks(channels as usize) {
-        let sum: f32 = chunk.iter().sum();
+    for frame in data.chunks(usize::from(channels)) {
+        let sum: f32 = frame.iter().copied().map(S::to_unit).sum();
         #[expect(
             clippy::cast_precision_loss,
-            reason = "chunk.len() is a small channel count (typically 1..=8); f32 \
-                      represents it exactly. Division to average channels is \
-                      audio-averaging where f32 precision is the standard."
+            reason = "a frame has at most eight samples, which f32 represents exactly"
         )]
-        let avg = sum / chunk.len() as f32;
-        if mic_prod.try_push(avg).is_err() {
+        let mean = sum / frame.len() as f32;
+        if mic_prod.try_push(mean).is_err() {
             let _previous = lost.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
-fn fill_stereo_from_mono_f32(
-    data: &mut [f32],
+/// Plays one queued sample on all channels of each frame, and silence when the
+/// queue is empty.
+fn fill_from_mono<S: DeviceSample>(
+    data: &mut [S],
     channels: u16,
     speaker_cons: &mut ringbuf::HeapCons<f32>,
 ) {
-    for chunk in data.chunks_mut(channels as usize) {
-        let s = speaker_cons.try_pop().unwrap_or(0.0);
-        for slot in chunk.iter_mut() {
-            *slot = s;
-        }
+    for frame in data.chunks_mut(usize::from(channels)) {
+        frame.fill(S::from_unit(speaker_cons.try_pop().unwrap_or(0.0)));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioMailbox, AudioWorker, FramePacer, PcmSamples, Resampler, SampleFormat,
-        captured_pcm_frame, select_supported_configuration,
+        AudioError, AudioMailbox, AudioStatus, AudioWorker, DprsSource, FramePacer, FrameSequence,
+        Resampler, SampleFormat, SessionCommand, SlowDataTextMessage, TxSlowData,
+        captured_pcm_frame, geo, select_supported_configuration, slowdata,
     };
+    use dstar_gateway_core::slowdata::{SlowData, SlowDataCollector};
+    use mbelib_rs::sample_to_f32;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    /// Format of the files that need no resampling.
+    const WAV: hound::WavSpec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 8000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+
     #[test]
-    fn paced_file_transmission_releases_encoder_lookahead_before_eot() -> TestResult {
+    fn a_file_starts_one_transmission_at_a_time() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("voice.wav");
+        let mut file = hound::WavWriter::create(&path, WAV)?;
+        for _ in 0..800 {
+            file.write_sample(8192_i16)?;
+        }
+        file.finalize()?;
+        let (mut worker, mut session, status) = worker();
+        let refusal = || {
+            let last = status.drain().pop();
+            match last {
+                Some(AudioStatus::Error(error)) => Ok(error),
+                other => Err(format!("no refusal: {other:?}")),
+            }
+        };
+
+        worker.transmit_file(&directory.path().join("missing.wav"));
+        assert!(matches!(refusal()?, AudioError::Wav(_)), "missing file");
+        assert!(session.try_recv().is_err(), "a missing file is not sent");
+
+        worker.transmit_file(&path);
+        let reports = status.drain();
+        assert!(
+            matches!(
+                reports.as_slice(),
+                [
+                    AudioStatus::Transmitting(true),
+                    AudioStatus::FileTx(Some(_))
+                ]
+            ),
+            "{reports:?}"
+        );
+        worker.transmit_file(&path);
+        assert!(
+            matches!(refusal()?, AudioError::AlreadyTransmitting),
+            "second file"
+        );
+        worker.end_transmission();
+        let _stopped = status.drain();
+        worker.transmit_file(&path);
+        assert!(
+            matches!(refusal()?, AudioError::TxEnding),
+            "the end of the first file still waits for room in the session"
+        );
+        assert!(
+            matches!(session.try_recv()?, SessionCommand::StartTx),
+            "the session got one start"
+        );
+        assert!(session.try_recv().is_err(), "the session got nothing else");
+
+        worker.flush_end();
+        worker.transmit_file(&path);
+        assert!(
+            matches!(refusal()?, AudioError::SessionBusy),
+            "the session has no room for another start"
+        );
+        assert!(!worker.tx_active, "a refused file is not sent");
+        assert!(worker.tx_file.is_none(), "a refused file is closed");
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_is_sent_to_its_last_sample() -> TestResult {
         static NEXT_FILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let ticket = NEXT_FILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
             "sextant-file-tail-{}-{ticket}.wav",
             std::process::id()
         ));
-        let mut writer = hound::WavWriter::create(
-            &path,
-            hound::WavSpec {
-                channels: 1,
-                sample_rate: 8000,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            },
-        )?;
+        let mut writer = hound::WavWriter::create(&path, WAV)?;
         for _ in 0..160 {
             writer.write_sample(8192_i16)?;
         }
@@ -2313,11 +2064,11 @@ mod tests {
             worker.pump_tx(start + std::time::Duration::from_millis(tick * 20));
             while let Ok(command) = receiver.try_recv() {
                 match command {
-                    crate::session::SessionCommand::TxFrame(frame) => {
-                        assert!(!ended, "voice followed EOT");
+                    SessionCommand::TxFrame(frame) => {
+                        assert!(!ended, "voice after the end of the stream");
                         frames.push(frame.ambe);
                     }
-                    crate::session::SessionCommand::EndTx => ended = true,
+                    SessionCommand::EndTx => ended = true,
                     _ => return Err("unexpected file-transmit command".into()),
                 }
             }
@@ -2330,17 +2081,46 @@ mod tests {
             reference.encode_frame(&silence),
             reference.encode_frame(&silence),
         ];
-        assert_eq!(
-            frames, expected,
-            "file completion lost the codec's buffered input"
-        );
-        assert!(ended, "completed file omitted EOT");
+        assert_eq!(frames, expected, "the file, and the delay of the encoder");
+        assert!(ended, "end of the stream");
         std::fs::remove_file(path)?;
         Ok(())
     }
 
     #[test]
-    fn bounded_audio_rings_report_exact_capture_and_playback_loss() -> TestResult {
+    fn device_samples_have_one_scale_in_every_format() {
+        for sample in i16::MIN..=i16::MAX {
+            let unsigned = u16::from_ne_bytes(sample.wrapping_add(i16::MIN).to_ne_bytes());
+            let value = super::DeviceSample::to_unit(sample);
+            assert!(
+                (super::DeviceSample::to_unit(unsigned) - value).abs() == 0.0,
+                "{unsigned} and {sample} are the same level"
+            );
+            let played: i16 = super::DeviceSample::from_unit(value);
+            assert_eq!(played, sample.max(-i16::MAX), "{sample} is played as it is");
+            let played: u16 = super::DeviceSample::from_unit(value);
+            assert_eq!(played, unsigned.max(1), "{unsigned} is played as it is");
+        }
+    }
+
+    #[test]
+    fn an_empty_queue_plays_silence_on_all_channels() -> TestResult {
+        use ringbuf::traits::{Producer as _, Split as _};
+
+        let (mut speaker, mut output) = ringbuf::HeapRb::<f32>::new(1).split();
+        speaker.try_push(-0.5).map_err(|_| "the queue is full")?;
+        let mut played = [0_u16; 4];
+        super::fill_from_mono(&mut played, 2, &mut output);
+        assert_eq!(
+            played,
+            [0x4000, 0x4000, 0x8000, 0x8000],
+            "one sample, then silence"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn samples_that_find_a_buffer_full_are_counted() -> TestResult {
         use ringbuf::traits::{Consumer as _, Split as _};
 
         let (mut microphone, mut input) = ringbuf::HeapRb::<f32>::new(1).split();
@@ -2354,71 +2134,46 @@ mod tests {
         assert_eq!(
             lost.load(std::sync::atomic::Ordering::Relaxed),
             2,
-            "capture overflow was hidden"
+            "lost samples of the microphone"
         );
-        let sample = input.try_pop().ok_or("retained capture sample missing")?;
+        let sample = input.try_pop().ok_or("the first sample is missing")?;
         assert!(
             (sample - 0.5).abs() < f32::EPSILON,
-            "stereo fold changed the retained sample"
+            "mean of both channels: {sample}"
         );
         let (mut speaker, mut output) = ringbuf::HeapRb::<f32>::new(1).split();
         assert_eq!(
             super::push_speaker_samples(&mut speaker, &[0.25, 0.5, 0.75]),
             2,
-            "speaker overflow count changed"
+            "lost samples of the speaker"
         );
-        assert!(
-            output.try_pop().is_some(),
-            "speaker discarded the retained prefix"
-        );
+        assert!(output.try_pop().is_some(), "the first sample is played");
         Ok(())
     }
 
     #[test]
-    fn beacon_source_uses_connection_identity_and_retirement_clears_it() -> TestResult {
+    fn a_transmission_has_the_callsign_of_the_link() -> TestResult {
         let (mut worker, _session, _status) = worker();
-        let identity = dstar_gateway_core::types::RoutingCallsign::new("W1AW")?;
-        *worker
-            .control
-            .identity
-            .lock()
-            .map_err(|_| "identity lock poisoned")? = Some(identity);
+        *worker.control.identity() = Some("W1AW".parse()?);
         worker.tx_my_call = "OTHER".to_owned();
-        worker.tx_gps = Some(crate::geo::TxPosition::new(35.5, -82.5, '>', "test")?);
-        assert!(
-            worker.prepare_tx_identity(),
-            "checked connection identity was rejected"
-        );
-        assert_eq!(
-            worker.tx_my_call, "W1AW",
-            "beacon retained an unrelated form identity"
-        );
-        assert!(
-            !worker.tx_slow_data.fragments.is_empty(),
-            "valid beacon was silently discarded"
-        );
-        *worker
-            .control
-            .identity
-            .lock()
-            .map_err(|_| "identity lock poisoned")? = None;
-        assert!(
-            !worker.prepare_tx_identity(),
-            "retired identity authorized transmission"
-        );
+        worker.tx_gps = geo::position_report(40.5, -60.25, '>', "test");
+        assert!(worker.prepare_tx_identity(), "with a link");
+        assert_eq!(worker.tx_my_call, "W1AW", "callsign");
+        assert!(!worker.tx_slow_data.blocks.is_empty(), "the position");
+        *worker.control.identity() = None;
+        assert!(!worker.prepare_tx_identity(), "without a link");
         Ok(())
     }
 
     fn worker() -> (
         AudioWorker,
-        tokio::sync::mpsc::Receiver<crate::session::SessionCommand>,
+        tokio::sync::mpsc::Receiver<SessionCommand>,
         AudioMailbox,
     ) {
         let (_commands, receiver) = std::sync::mpsc::sync_channel(1);
         let (session, session_receiver) = tokio::sync::mpsc::channel(1);
         let status = AudioMailbox::default();
         let worker = AudioWorker::new(
-            None,
             None,
             receiver,
             session,
@@ -2429,38 +2184,30 @@ mod tests {
     }
 
     #[test]
-    fn end_transmission_is_retained_until_session_capacity_returns() -> TestResult {
-        use crate::session::SessionCommand;
-
+    fn the_end_of_a_transmission_waits_for_room_in_the_session() -> TestResult {
         let (mut worker, mut session, _status) = worker();
         worker.session_tx.try_send(SessionCommand::TxSilence)?;
         worker.tx_active = true;
-        worker.stop_tx_capture();
-        assert!(!worker.tx_active, "capture continued after stop");
-        assert!(worker.pending_end.is_some(), "full queue discarded EOT");
+        worker.end_transmission();
+        assert!(!worker.tx_active, "no more frames");
+        assert!(worker.pending_end.is_some(), "the queue is full");
         worker.flush_end();
-        assert!(
-            worker.pending_end.is_some(),
-            "retry discarded EOT while still full"
-        );
+        assert!(worker.pending_end.is_some(), "the queue is still full");
         assert!(
             matches!(session.try_recv()?, SessionCommand::TxSilence),
-            "queued operation changed"
+            "the command that filled the queue"
         );
         worker.flush_end();
         assert!(
             matches!(session.try_recv()?, SessionCommand::EndTx),
-            "EOT was never delivered"
+            "the end is sent"
         );
-        assert!(
-            worker.pending_end.is_none(),
-            "completed EOT remained pending"
-        );
+        assert!(worker.pending_end.is_none(), "it is sent once");
         Ok(())
     }
 
     #[test]
-    fn stop_requests_bypass_capacity_and_invalidate_queued_starts() -> TestResult {
+    fn a_stop_needs_no_place_in_the_queue_and_cancels_what_waits_there() -> TestResult {
         use super::{AudioCommand, AudioHandle};
 
         let (commands, receiver) = std::sync::mpsc::sync_channel(1);
@@ -2478,7 +2225,7 @@ mod tests {
             control
                 .stop_generation
                 .load(std::sync::atomic::Ordering::Acquire),
-            "queued start survived stop"
+            "the start of the transmission is out of date"
         );
         handle.send(AudioCommand::StartRecording);
         handle.send(AudioCommand::StopRecording);
@@ -2488,7 +2235,7 @@ mod tests {
             control
                 .recording_generation
                 .load(std::sync::atomic::Ordering::Acquire),
-            "queued recording survived stop"
+            "the start of the recording is out of date"
         );
         handle.send(AudioCommand::PlayFile {
             path: "unused.wav".into(),
@@ -2500,13 +2247,13 @@ mod tests {
             control
                 .playback_generation
                 .load(std::sync::atomic::Ordering::Acquire),
-            "queued playback survived stop"
+            "the start of the playback is out of date"
         );
         Ok(())
     }
 
     #[test]
-    fn shutdown_finalizes_recording_before_worker_completion() -> TestResult {
+    fn a_recording_is_complete_when_the_thread_has_ended() -> TestResult {
         static NEXT_TEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let ticket = NEXT_TEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
@@ -2517,15 +2264,7 @@ mod tests {
             .write(true)
             .create_new(true)
             .open(&path)?;
-        let mut writer = hound::WavWriter::new(
-            std::io::BufWriter::new(file.try_clone()?),
-            hound::WavSpec {
-                channels: 1,
-                sample_rate: 8000,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            },
-        )?;
+        let mut writer = hound::WavWriter::new(std::io::BufWriter::new(file.try_clone()?), WAV)?;
         for _ in 0..160 {
             writer.write_sample(123_i16)?;
         }
@@ -2536,45 +2275,42 @@ mod tests {
             .shutdown
             .store(true, std::sync::atomic::Ordering::Release);
         worker.run();
-        assert!(
-            worker.recorder.is_none(),
-            "recording cleanup was deferred to Drop"
-        );
+        assert!(worker.recorder.is_none(), "the recording is closed");
         assert!(
             status
                 .drain()
                 .iter()
-                .any(|item| matches!(item, super::AudioStatus::Recording(false))),
-            "recording completion was not reported"
+                .any(|item| matches!(item, AudioStatus::Recording(false))),
+            "the window learns of it"
         );
         let reader = hound::WavReader::open(&path)?;
-        assert_eq!(reader.duration(), 160, "recording header was not finalized");
+        assert_eq!(reader.duration(), 160, "length in the header");
         drop(reader);
         std::fs::remove_file(path)?;
         Ok(())
     }
 
     #[test]
-    fn file_frame_clock_waits_twenty_ms_and_never_catches_up_in_a_burst() {
+    fn a_pacer_lets_a_frame_pass_every_20_ms_and_makes_up_for_nothing() {
         let start = std::time::Instant::now();
         let mut pacer = FramePacer::new(start);
-        assert!(pacer.take(start), "first frame was delayed");
-        assert!(!pacer.take(start), "two frames shared one timestamp");
+        assert!(pacer.take(start), "the first frame, at once");
+        assert!(!pacer.take(start), "a second one at the same time");
         assert!(
             !pacer.take(start + std::time::Duration::from_millis(19)),
-            "frame was sent early"
+            "after 19 ms"
         );
         assert!(
             pacer.take(start + std::time::Duration::from_millis(20)),
-            "second frame was delayed"
+            "after 20 ms"
         );
-        let stalled = start + std::time::Duration::from_secs(10);
-        assert!(pacer.take(stalled), "a stalled source did not resume");
-        assert!(!pacer.take(stalled), "a stalled source burst to catch up");
+        let later = start + std::time::Duration::from_secs(10);
+        assert!(pacer.take(later), "after a pause");
+        assert!(!pacer.take(later), "one frame for the whole pause");
     }
 
     #[test]
-    fn supported_formats_remain_available_when_backend_prefers_i32() -> TestResult {
+    fn a_device_that_prefers_an_unknown_format_is_opened_with_another_one() -> TestResult {
         let default = cpal::SupportedStreamConfig::new(
             2,
             48_000,
@@ -2598,7 +2334,7 @@ mod tests {
                 range(2, 44_100, 48_000, SampleFormat::U16),
             ],
         )
-        .ok_or("the supported I16 configuration was lost")?;
+        .ok_or("no format")?;
         assert_eq!(selected.sample_format(), SampleFormat::I16);
         assert_eq!(selected.channels(), 2);
         assert_eq!(selected.sample_rate(), 48_000);
@@ -2612,13 +2348,13 @@ mod tests {
                 ],
             )
             .is_none(),
-            "unsupported formats and geometry must not reach stream construction"
+            "nine channels, too low a rate and an unknown format"
         );
         Ok(())
     }
 
     #[test]
-    fn short_resampler_input_preserves_the_next_valid_output() -> TestResult {
+    fn a_refused_step_leaves_the_resampler_as_it_was() -> TestResult {
         let mut resampler = Resampler::new(48_000, 8_000, 960)?;
         let invalid = resampler.process(&[0.25; 959]);
         assert!(
@@ -2626,7 +2362,7 @@ mod tests {
                 invalid,
                 Err(rubato::ResampleError::InsufficientInputBufferSize { .. })
             ),
-            "short input was accepted: {invalid:?}"
+            "one sample is missing: {invalid:?}"
         );
         let mut fresh = Resampler::new(48_000, 8_000, 960)?;
         assert_eq!(
@@ -2636,24 +2372,20 @@ mod tests {
         Ok(())
     }
 
-    /// rubato's sinc resampler must not alias: a 6500 Hz tone
-    /// resampled 48 kHz → 8 kHz must not produce 1500 Hz content
-    /// (6500 folds to 8000 − 6500 = 1500 without an anti-alias
-    /// filter). rubato's windowed-sinc kernel bandlimits before
-    /// downsampling. The test bounds the 1500 Hz alias amplitude.
+    /// At 8 kHz, a tone of 6500 Hz would come out as one of 1500 Hz if nothing
+    /// removed it before.
     #[test]
     fn resampler_does_not_alias_6500hz_tone() -> TestResult {
         let chunk = 960_usize; // one 20 ms frame at 48 kHz
         let mut rs = Resampler::new(48_000, 8_000, chunk)?;
 
-        // 10 chunks of a 6500 Hz tone at 48 kHz, peak amplitude 0.5.
         let mut down: Vec<f32> = Vec::new();
         for c in 0..10_usize {
             let mut frame = Vec::with_capacity(chunk);
             for i in 0..chunk {
                 #[expect(
                     clippy::cast_precision_loss,
-                    reason = "test: sample index bounded by 9600, exact in f32."
+                    reason = "at most 9600, which f32 represents exactly"
                 )]
                 let t = (c * chunk + i) as f32 / 48_000.0;
                 frame.push(0.5 * (t * 2.0 * std::f32::consts::PI * 6500.0).sin());
@@ -2661,13 +2393,13 @@ mod tests {
             down.extend(rs.process(&frame)?);
         }
 
-        // Single-bin DFT at 1500 Hz (the would-be alias frequency).
+        // How much of 1500 Hz there is.
         let mut re = 0.0_f32;
         let mut im = 0.0_f32;
         for (i, &s) in down.iter().enumerate() {
             #[expect(
                 clippy::cast_precision_loss,
-                reason = "test: i bounded by down.len() (~1600), exact in f32."
+                reason = "at most about 1600, which f32 represents exactly"
             )]
             let t = i as f32 / 8_000.0;
             let phase = 2.0 * std::f32::consts::PI * 1500.0 * t;
@@ -2678,23 +2410,18 @@ mod tests {
         }
         #[expect(
             clippy::cast_precision_loss,
-            reason = "test: down.len() small, exact in f32."
+            reason = "about 1600, which f32 represents exactly"
         )]
         let n_down = down.len().max(1) as f32;
         let alias_mag = re.hypot(im) / n_down;
-        assert!(
-            alias_mag < 0.05,
-            "1500 Hz alias amplitude {alias_mag:.4} exceeds 0.05: the \
-             resampler is leaking high-frequency content into the speech \
-             band."
-        );
+        assert!(alias_mag < 0.05, "amplitude at 1500 Hz: {alias_mag:.4}");
         Ok(())
     }
 
-    /// A synthesized harmonic signal passes 48 kHz/8 kHz resampling,
-    /// AMBE encoding and decoding; output energy is checked after warmup.
+    /// The way of a voice from one microphone through both resamplers and the
+    /// codec to another speaker.
     #[test]
-    fn codec_pipeline_preserves_bounded_nonzero_energy() -> TestResult {
+    fn a_voice_is_loud_enough_at_the_other_end() -> TestResult {
         use super::{AMBE_FRAME_SAMPLES, AMBE_SAMPLE_RATE};
         use mbelib_rs::{AmbeDecoder, AmbeEncoder};
 
@@ -2703,15 +2430,15 @@ mod tests {
         let mut tx_rs = Resampler::new(hw_rate, AMBE_SAMPLE_RATE, frame_hw)?;
         let mut rx_rs = Resampler::new(AMBE_SAMPLE_RATE, hw_rate, AMBE_FRAME_SAMPLES)?;
 
-        // 1. ~2 s of voice-like signal at 48 kHz: F0 ≈ 130 Hz with
-        //    vibrato + 8 decaying harmonics and a syllabic envelope.
+        // Two seconds that sound like a voice: 130 Hz with vibrato and eight
+        // harmonics, louder and softer like syllables.
         let n_frames = 100_usize;
         let total_hw = n_frames * frame_hw;
         let mut hw_input = Vec::with_capacity(total_hw);
         for i in 0..total_hw {
             #[expect(
                 clippy::cast_precision_loss,
-                reason = "test: i bounded by 96000, exact in f32."
+                reason = "at most 96000, which f32 represents exactly"
             )]
             let t = i as f32 / hw_rate as f32;
             let f0 = 25.0_f32.mul_add((t * 2.0 * std::f32::consts::PI * 5.0).sin(), 130.0);
@@ -2720,10 +2447,7 @@ mod tests {
                 .iter()
                 .enumerate()
             {
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "test: k bounded by 8, exact in f32."
-                )]
+                #[expect(clippy::cast_precision_loss, reason = "at most 8")]
                 let kf = (k + 1) as f32;
                 s += amp * (t * 2.0 * std::f32::consts::PI * f0 * kf).sin();
             }
@@ -2731,14 +2455,12 @@ mod tests {
             hw_input.push(0.4 * env * s);
         }
 
-        // 2. TX: resample 48 → 8 kHz, AMBE-encode.
         let mut enc = AmbeEncoder::new_with_lookahead();
         let mut wire: Vec<[u8; 9]> = Vec::with_capacity(n_frames);
         for f in 0..n_frames {
             let start = f * frame_hw;
             let chunk = hw_input.get(start..start + frame_hw).unwrap_or(&[]);
             let mut resampled = tx_rs.process(chunk)?;
-            // Pad / truncate to exactly one codec frame.
             if resampled.len() < AMBE_FRAME_SAMPLES {
                 resampled.resize(AMBE_FRAME_SAMPLES, 0.0);
             } else if resampled.len() > AMBE_FRAME_SAMPLES {
@@ -2747,308 +2469,241 @@ mod tests {
             wire.push(enc.encode_frame(&captured_pcm_frame(&resampled)?));
         }
 
-        // 3. RX: AMBE-decode, resample 8 → 48 kHz.
         let mut dec = AmbeDecoder::new();
         let mut hw_output: Vec<f32> = Vec::with_capacity(total_hw);
         for ambe in &wire {
             let pcm = dec.decode_frame(ambe);
-            let norm: Vec<f32> = pcm.iter().map(|&s| f32::from(s) / 32768.0).collect();
+            let norm = pcm.map(sample_to_f32);
             hw_output.extend(rx_rs.process(&norm)?);
         }
 
-        // 4. Skip warmup: encoder, decoder, and both resamplers take
-        //    a few frames to converge.
+        // Codec and resamplers are silent for the first frames. The codec
+        // changes the phases, so only the loudness can be compared.
         let warmup = 8 * frame_hw;
         let body = hw_output.get(warmup..).unwrap_or(&[]);
-        assert!(!body.is_empty(), "no decoded output past warmup");
-
-        // 5. RMS / peak. The parametric codec doesn't preserve phase,
-        //    but loudness should land within ~6 dB of the input.
+        assert!(!body.is_empty(), "there is audio after the start");
         let sum_sq: f32 = body.iter().map(|&v| v * v).sum();
         #[expect(
             clippy::cast_precision_loss,
-            reason = "test: body.len() bounded by ~96000, exact in f32 mantissa."
+            reason = "at most 96000, which f32 represents exactly"
         )]
         let rms = (sum_sq / body.len() as f32).sqrt();
         let peak = body.iter().map(|&v| v.abs()).fold(0.0_f32, f32::max);
-        assert!(
-            rms > 0.02,
-            "decoded RMS {rms:.4} below 0.02: pipeline producing near-silent output."
-        );
-        assert!(
-            peak > 0.05,
-            "decoded peak {peak:.4} below 0.05: pipeline producing near-silent output."
-        );
+        assert!(rms > 0.02, "RMS level {rms:.4}");
+        assert!(peak > 0.05, "peak level {peak:.4}");
         Ok(())
     }
 
-    #[test]
-    fn tx_slow_data_text_roundtrips_through_collector() -> TestResult {
-        use dstar_gateway_core::slowdata::{SlowDataTextCollector, SlowDataTextMessage};
-
-        let mut sched = super::TxSlowData::default();
-        let message = SlowDataTextMessage::try_from_text("CQ TEST")?;
-        sched.set(Some(message), None, "W1AW")?;
-        // `encode_text_message` yields exactly 8 fragments; pull them
-        // and feed the RX collector at seq 1..=8.
-        let mut collector = SlowDataTextCollector::new();
-        for seq in 1u8..=8 {
-            let Some(frag) = sched.next_fragment() else {
-                break;
-            };
-            collector.push(frag, seq);
+    /// What a receiver reads from frames of a transmission.
+    fn read_frames(
+        collector: &mut SlowDataCollector,
+        slow_data: &mut TxSlowData,
+        sequence: &mut FrameSequence,
+        frames: usize,
+    ) -> Vec<SlowData> {
+        let mut received = Vec::new();
+        for _ in 0..frames {
+            received.extend(collector.push(*sequence, slow_data.fragment(*sequence)));
+            *sequence = sequence.next();
         }
-        let msg = collector.take_message();
-        assert!(
-            matches!(&msg, Some(m) if m.as_bytes().starts_with(b"CQ TEST")),
-            "TX-scheduled text must decode back through the RX collector, got {msg:?}"
-        );
-        Ok(())
+        received.into_iter().filter_map(Result::ok).collect()
     }
 
     #[test]
-    fn tx_slow_data_empty_yields_no_fragments() -> TestResult {
-        let mut sched = super::TxSlowData::default();
-        sched.set(None, None, "W1AW")?;
-        assert!(sched.next_fragment().is_none());
-        Ok(())
-    }
+    fn text_and_position_repeat_until_the_transmission_ends() -> TestResult {
+        let text: SlowDataTextMessage = "CQ TEST".parse()?;
+        let report = geo::position_report(40.5, -60.25, '>', "test").ok_or("a report")?;
+        let line = geo::dprs_line(DprsSource::new("W1AW")?, &report);
+        let mut slow_data = TxSlowData::default();
+        slow_data.set(Some(text), Some(&report), "W1AW")?;
 
-    /// Fade-in silences the very first sample and leaves everything
-    /// past the ramp untouched.
-    #[test]
-    fn fade_in_silences_frame_start() -> TestResult {
-        use super::{AMBE_FRAME_SAMPLES, FadeDirection, RX_FADE_SAMPLES, apply_fade};
-        let mut pcm = [10_000_i16; AMBE_FRAME_SAMPLES];
-        apply_fade(&mut pcm, FadeDirection::In);
-        assert_eq!(pcm.first().copied(), Some(0), "first sample must be 0");
-        let past_ramp = pcm.get(RX_FADE_SAMPLES..).ok_or("ramp within frame")?;
-        assert!(
-            past_ramp.iter().all(|&s| s == 10_000),
-            "samples past the ramp must be untouched"
-        );
-        Ok(())
-    }
-
-    /// Fade-out takes the final sample to (near) zero and leaves the
-    /// frame's start untouched.
-    #[test]
-    fn fade_out_silences_frame_end() -> TestResult {
-        use super::{AMBE_FRAME_SAMPLES, FadeDirection, RX_FADE_SAMPLES, apply_fade};
-        let mut pcm = [100_i16; AMBE_FRAME_SAMPLES];
-        apply_fade(&mut pcm, FadeDirection::Out);
-        let last = pcm.last().copied().ok_or("non-empty frame")?;
-        assert!(last.abs() <= 1, "final sample must be ~0, got {last}");
-        let before_ramp = pcm
-            .get(..AMBE_FRAME_SAMPLES - RX_FADE_SAMPLES)
-            .ok_or("ramp within frame")?;
-        assert!(
-            before_ramp.iter().all(|&s| s == 100),
-            "samples before the ramp must be untouched"
-        );
-        Ok(())
-    }
-
-    /// The holdback delays every frame by exactly one slot and
-    /// fades the stream's first frame in.
-    #[test]
-    fn holdback_delays_by_one_frame() -> TestResult {
-        use super::{AMBE_FRAME_SAMPLES, RxPlayback};
-        let mut rx = RxPlayback::default();
-        assert!(
-            rx.push([100; AMBE_FRAME_SAMPLES]).is_none(),
-            "first frame is held"
-        );
-        let due = rx
-            .push([200; AMBE_FRAME_SAMPLES])
-            .ok_or("second push releases the first frame")?;
-        assert_eq!(
-            due.first().copied(),
-            Some(0),
-            "released first frame is faded in"
+        let mut sequence = FrameSequence::ZERO;
+        let round = 2 * (text.blocks().len() + line.blocks().len());
+        let received = read_frames(
+            &mut SlowDataCollector::new(),
+            &mut slow_data,
+            &mut sequence,
+            // Two rounds, and room for the synchronization frames in them.
+            2 * round + round / 10 + 1,
         );
         assert_eq!(
-            due.last().copied(),
-            Some(100),
-            "released frame is the first one pushed"
+            received,
+            [
+                SlowData::Text(text),
+                SlowData::Gps(line.clone()),
+                SlowData::Text(text),
+                SlowData::Gps(line),
+            ],
+            "both are read twice"
         );
         Ok(())
     }
 
-    /// Finish releases the held tail faded out; a second finish has
-    /// nothing left.
     #[test]
-    fn finish_fades_out_the_held_tail() -> TestResult {
-        use super::{AMBE_FRAME_SAMPLES, RxPlayback};
-        let mut rx = RxPlayback::default();
-        let _held = rx.push([100; AMBE_FRAME_SAMPLES]);
-        let last = rx.finish().ok_or("held frame flushed on finish")?;
-        let tail = last.last().copied().ok_or("non-empty frame")?;
-        assert!(tail.abs() <= 1, "tail must be faded to ~0, got {tail}");
-        assert!(rx.finish().is_none(), "nothing left after finish");
+    fn new_slow_data_starts_behind_the_block_in_progress() -> TestResult {
+        let old: SlowDataTextMessage = "the old text".parse()?;
+        let new: SlowDataTextMessage = "the new text".parse()?;
+        for frames_before in 1..=21 {
+            let mut collector = SlowDataCollector::new();
+            let mut slow_data = TxSlowData::default();
+            let mut sequence = FrameSequence::ZERO;
+            slow_data.set(Some(old), None, "W1AW")?;
+            let _old = read_frames(&mut collector, &mut slow_data, &mut sequence, frames_before);
+            slow_data.set(Some(new), None, "W1AW")?;
+            let received = read_frames(&mut collector, &mut slow_data, &mut sequence, 20);
+            assert!(
+                received.contains(&SlowData::Text(new)),
+                "changed after {frames_before} frames: {received:?}"
+            );
+        }
+
+        let ([old_block, ..], [new_block, ..]) = (old.blocks(), new.blocks());
+        let mut slow_data = TxSlowData::default();
+        slow_data.set(Some(old), None, "W1AW")?;
+        let mut sequence = FrameSequence::ZERO.next();
+        let begun = slow_data.fragment(sequence);
+        slow_data.set(Some(new), None, "W1AW")?;
+        let rest = [(); 3].map(|()| {
+            sequence = sequence.next();
+            slow_data.fragment(sequence)
+        });
+        let [old_first, old_second] = old_block.fragments();
+        let [new_first, new_second] = new_block.fragments();
+        assert_eq!(
+            (begun, rest),
+            (old_first, [old_second, new_first, new_second]),
+            "the block in progress is sent to its end"
+        );
         Ok(())
     }
 
-    // --- two-tail RX router -------------------------------------
+    #[test]
+    fn a_transmission_without_slow_data_sends_filler() -> TestResult {
+        let mut slow_data = TxSlowData::default();
+        slow_data.set(None, None, "W1AW")?;
+        let mut sequence = FrameSequence::ZERO;
+        for _ in 0..21 {
+            assert_eq!(
+                slow_data.fragment(sequence),
+                slowdata::filler(sequence),
+                "frame {}",
+                sequence.get()
+            );
+            sequence = sequence.next();
+        }
+        Ok(())
+    }
 
-    use super::{AMBE_FRAME_SAMPLES, RX_FADE_SAMPLES, RxTailRouter, crossfade_frame};
+    use super::{CROSSFADE_SAMPLES, Frame, RxTailRouter, crossfade_frame};
 
-    /// Deterministic stand-in for the live enhancer: releases
-    /// nothing until `floor` input samples have arrived, then emits
-    /// the input negated, lagging `lag` samples behind the newest
-    /// input; `finish` drains the remainder. Negation marks a sample
-    /// as having passed through "enhancement" so tests can tell the
-    /// tails apart while keeping perfect timeline alignment.
+    /// Stands in for the enhancer. It returns each frame `delay` frames late and
+    /// with the opposite sign, which tells a test where a frame came from.
     struct FakeStream {
-        /// Samples that must arrive before anything is released.
-        floor: usize,
-        /// Samples the output lags behind the input.
-        lag: usize,
-        /// Every input sample seen so far.
-        seen: Vec<f32>,
-        /// Samples already released.
-        emitted: usize,
+        delay: usize,
+        /// Frames that were not returned yet.
+        held: std::collections::VecDeque<Frame>,
     }
 
     impl FakeStream {
-        const fn new(floor: usize, lag: usize) -> Self {
+        const fn new(delay: usize) -> Self {
             Self {
-                floor,
-                lag,
-                seen: Vec::new(),
-                emitted: 0,
+                delay,
+                held: std::collections::VecDeque::new(),
             }
-        }
-
-        /// Release (negated) samples `emitted..through`.
-        fn release(&mut self, through: usize) -> Vec<f32> {
-            let out = self
-                .seen
-                .get(self.emitted..through)
-                .map(|s| s.iter().map(|&v| -v).collect())
-                .unwrap_or_default();
-            self.emitted = self.emitted.max(through);
-            out
         }
     }
 
     impl super::EnhanceStream for FakeStream {
-        fn push_samples(&mut self, samples: PcmSamples<'_>) -> Vec<f32> {
-            self.seen.extend_from_slice(samples.as_slice());
-            if self.seen.len() < self.floor {
-                return Vec::new();
-            }
-            let through = self.seen.len().saturating_sub(self.lag);
-            self.release(through)
+        fn push(&mut self, frame: &Frame) -> Option<Frame> {
+            self.held.push_back(frame.map(|sample| -sample));
+            (self.held.len() > self.delay)
+                .then(|| self.held.pop_front())
+                .flatten()
         }
 
-        fn finish(&mut self) -> Vec<f32> {
-            let through = self.seen.len();
-            self.release(through)
+        fn finish(self) -> Vec<Frame> {
+            self.held.into()
         }
     }
 
-    /// A 160-sample frame with every sample set to `v`.
-    const fn frame_of(v: i16) -> [i16; AMBE_FRAME_SAMPLES] {
-        [v; AMBE_FRAME_SAMPLES]
+    /// A frame whose samples are all `v`.
+    const fn frame_of(v: i16) -> Frame {
+        [v; super::AMBE_FRAME_SAMPLES]
     }
 
-    /// The crossfade splice opens entirely on the previous source
-    /// (boundary continuity) and lands entirely on the new source
-    /// past the ramp (full blend-in), monotone in between.
     #[test]
-    fn crossfade_starts_on_prev_and_fully_blends_in() -> TestResult {
+    fn a_blend_begins_with_the_old_source_and_ends_with_the_new_one() -> TestResult {
         let mut frame = frame_of(-1000);
         let prev = frame_of(1000);
         crossfade_frame(&mut frame, &prev);
         assert_eq!(
             frame.first().copied(),
             Some(1000),
-            "sample 0 is entirely the previous source"
+            "the first sample is all from the old source"
         );
-        let past_ramp = frame.get(RX_FADE_SAMPLES..).ok_or("ramp within frame")?;
+        let past_ramp = frame.get(CROSSFADE_SAMPLES..).ok_or("ramp within frame")?;
         assert!(
             past_ramp.iter().all(|&s| s == -1000),
-            "samples past the ramp are entirely the new source"
+            "after the blend all is from the new source"
         );
         let mid = frame
-            .get(RX_FADE_SAMPLES / 2)
+            .get(CROSSFADE_SAMPLES / 2)
             .copied()
             .ok_or("mid sample")?;
-        assert!(
-            mid.abs() <= 1,
-            "ramp midpoint is an even ±1000 blend, got {mid}"
-        );
-        let ramp = frame.get(..RX_FADE_SAMPLES).ok_or("ramp slice")?;
+        assert!(mid.abs() <= 1, "half of each source in the middle: {mid}");
+        let ramp = frame.get(..CROSSFADE_SAMPLES).ok_or("ramp slice")?;
         assert!(
             ramp.windows(2).all(|w| w.first() >= w.last()),
-            "ramp moves monotonically from the previous source to the new one"
+            "no step back"
         );
         Ok(())
     }
 
-    /// With no stream installed the router is a straight passthrough:
-    /// every arrival is served immediately and unchanged.
     #[test]
-    fn router_raw_mode_passes_frames_through_unchanged() -> TestResult {
+    fn without_the_enhancer_frames_come_out_as_they_went_in() -> TestResult {
         let mut router: RxTailRouter<FakeStream> = RxTailRouter::new();
         router.start_stream(None);
         for v in [1000_i16, 2000, 3000] {
             router.push_frame(&frame_of(v));
-            let served = router.next_frame().ok_or("raw frame ready on arrival")?;
-            assert!(
-                served.iter().all(|&s| s == v),
-                "raw passthrough must not alter samples"
-            );
-            assert!(router.next_frame().is_none(), "tail drains to empty");
+            let served = router.next_frame().ok_or("the frame is ready")?;
+            assert!(served.iter().all(|&s| s == v), "frame {v}");
+            assert!(router.next_frame().is_none(), "one frame for each");
         }
-        assert!(router.raw.is_empty(), "raw tail empty after each drain");
+        assert!(router.raw.is_empty(), "nothing is left");
         Ok(())
     }
 
-    /// Enhanced-from-start: the router holds while the stream sits
-    /// below its release floor (that fill is the priming
-    /// compensation's headroom), then serves the enhanced form of
-    /// frame 1 (un-blended, since a stream's first served frame is
-    /// no source flip), with the raw tail consumed in lockstep.
     #[test]
-    fn router_enhanced_from_start_holds_then_serves_aligned_enhanced() -> TestResult {
+    fn enhanced_from_its_start_a_transmission_waits_for_the_enhancer() -> TestResult {
         let mut router = RxTailRouter::new();
-        router.start_stream(Some(FakeStream::new(512, 447)));
+        router.start_stream(Some(FakeStream::new(3)));
         for (i, v) in [1000_i16, 2000, 3000].into_iter().enumerate() {
             router.push_frame(&frame_of(v));
             assert!(
                 router.next_frame().is_none(),
-                "arrival {i}: enhancer below its release floor; router holds"
+                "frame {i}: the enhancer has returned nothing"
             );
         }
         router.push_frame(&frame_of(4000));
-        let first = router
-            .next_frame()
-            .ok_or("floor met, enhanced frame ready")?;
+        let first = router.next_frame().ok_or("enhanced frame ready")?;
         assert!(
             first.iter().all(|&s| s == -1000),
-            "served frame is enhanced frame 1, with no crossfade applied"
+            "the first frame, enhanced and without a blend"
         );
         assert_eq!(
             router.raw.len(),
-            3 * AMBE_FRAME_SAMPLES,
-            "raw consumed in lockstep; three frames ride as enhancer fill"
+            3,
+            "the raw frames that the enhancer still has"
         );
         assert!(
             router.next_frame().is_none(),
-            "next frame's samples are still inside the lookahead"
+            "the enhancer still has the next frame"
         );
         Ok(())
     }
 
-    /// Mid-stream toggle-on with a backlog at least the lookahead
-    /// deep: priming the fresh stream with the entire unconsumed raw
-    /// tail brings the enhanced tail to the consume point
-    /// immediately, and the first enhanced frame is crossfaded from
-    /// the aligned raw candidate.
     #[test]
-    fn router_toggle_on_with_backlog_primes_and_crossfades_immediately() -> TestResult {
+    fn with_enough_raw_frames_the_change_to_the_enhancer_is_immediate() -> TestResult {
         let mut router: RxTailRouter<FakeStream> = RxTailRouter::new();
         router.start_stream(None);
         for v in [1000_i16, 2000] {
@@ -3056,178 +2711,151 @@ mod tests {
             let served = router.next_frame().ok_or("raw serve")?;
             assert!(served.iter().all(|&s| s == v));
         }
-        // Queue four frames without draining: the backlog a toggle
-        // can inherit when arrivals outpace consumption.
         for v in [3000_i16, 4000, 5000, 6000] {
             router.push_frame(&frame_of(v));
         }
-        router.enhance_on(FakeStream::new(512, 447))?;
-        let spliced = router.next_frame().ok_or("enhanced ready immediately")?;
+        router.enhance_on(FakeStream::new(3));
+        let spliced = router.next_frame().ok_or("an enhanced frame")?;
         assert_eq!(
             spliced.first().copied(),
             Some(3000),
-            "splice opens fully on the previous (raw) source"
+            "the blend begins with raw frame 3"
         );
-        let past_ramp = spliced.get(RX_FADE_SAMPLES..).ok_or("ramp within frame")?;
+        let past_ramp = spliced
+            .get(CROSSFADE_SAMPLES..)
+            .ok_or("ramp within frame")?;
         assert!(
             past_ramp.iter().all(|&s| s == -3000),
-            "past the ramp the frame is fully enhanced frame 3: aligned, no skip"
+            "it ends with the same frame, enhanced"
         );
-        assert_eq!(
-            router.raw.len(),
-            3 * AMBE_FRAME_SAMPLES,
-            "raw consumed in lockstep with the enhanced serve"
-        );
+        assert_eq!(router.raw.len(), 3, "raw frame 3 is used up");
         Ok(())
     }
 
-    /// Mid-stream toggle-on with an empty backlog (raw steady state
-    /// drains its tail every arrival): one grace frame is served
-    /// from raw, the router then holds while the stream's output
-    /// repays the grace debt, and the switch completes at the next
-    /// unplayed position: crossfaded, no repeat, no skip.
     #[test]
-    fn router_toggle_on_empty_backlog_serves_one_grace_frame_then_holds() -> TestResult {
+    fn without_raw_frames_the_change_comes_after_one_of_them_and_a_wait() -> TestResult {
         let mut router: RxTailRouter<FakeStream> = RxTailRouter::new();
         router.start_stream(None);
         for v in [1000_i16, 2000] {
             router.push_frame(&frame_of(v));
             let _served = router.next_frame().ok_or("raw serve")?;
         }
-        router.enhance_on(FakeStream::new(320, 200))?;
-        assert!(
-            router.next_frame().is_none(),
-            "no backlog, nothing to serve"
-        );
+        router.enhance_on(FakeStream::new(2));
+        assert!(router.next_frame().is_none(), "all frames were played");
         router.push_frame(&frame_of(3000));
-        let grace = router.next_frame().ok_or("grace frame")?;
+        let grace = router.next_frame().ok_or("a raw frame")?;
         assert!(
             grace.iter().all(|&s| s == 3000),
-            "grace frame is raw and unblended (raw → raw is not a source flip)"
+            "raw frame 3 without a blend"
         );
-        assert!(
-            router.next_frame().is_none(),
-            "grace spent; router holds while the stream catches up"
-        );
+        assert!(router.next_frame().is_none(), "only one raw frame");
         router.push_frame(&frame_of(4000));
         assert!(
             router.next_frame().is_none(),
-            "stream output repays the grace debt first, still holding"
+            "the enhancer has returned nothing"
         );
         router.push_frame(&frame_of(5000));
         assert!(
             router.next_frame().is_none(),
-            "enhanced tail still short of one frame"
+            "enhanced frame 3 is dropped, since it was played raw"
         );
         router.push_frame(&frame_of(6000));
-        let spliced = router.next_frame().ok_or("catch-up frame")?;
+        let spliced = router.next_frame().ok_or("an enhanced frame")?;
         assert_eq!(
             spliced.first().copied(),
             Some(4000),
-            "splice opens on the raw candidate for frame 4"
+            "the blend begins with raw frame 4"
         );
-        let past_ramp = spliced.get(RX_FADE_SAMPLES..).ok_or("ramp within frame")?;
+        let past_ramp = spliced
+            .get(CROSSFADE_SAMPLES..)
+            .ok_or("ramp within frame")?;
         assert!(
             past_ramp.iter().all(|&s| s == -4000),
-            "catch-up frame is enhanced frame 4: position continuity after grace"
+            "it ends with the same frame, enhanced"
         );
         Ok(())
     }
 
-    /// Toggle OFF mid-stream: the raw tail takes over at the next
-    /// unplayed position; the first raw frame is crossfaded from the
-    /// enhanced candidate harvested out of the dropped stream's
-    /// in-flight lookahead, and later frames are pure raw.
     #[test]
-    fn router_toggle_off_crossfades_back_to_raw_without_skips() -> TestResult {
+    fn the_change_back_to_raw_is_immediate() -> TestResult {
         let mut router = RxTailRouter::new();
-        router.start_stream(Some(FakeStream::new(320, 200)));
+        router.start_stream(Some(FakeStream::new(2)));
         for v in [1000_i16, 2000] {
             router.push_frame(&frame_of(v));
-            assert!(router.next_frame().is_none(), "stream filling");
+            assert!(router.next_frame().is_none(), "the enhancer has it");
         }
         router.push_frame(&frame_of(3000));
         let first = router.next_frame().ok_or("enhanced frame 1")?;
-        assert!(first.iter().all(|&s| s == -1000), "serving enhanced");
+        assert!(first.iter().all(|&s| s == -1000), "enhanced frame 1");
         router.enhance_off();
-        let spliced = router.next_frame().ok_or("raw resumes immediately")?;
+        let spliced = router.next_frame().ok_or("raw frame 2")?;
         assert_eq!(
             spliced.first().copied(),
             Some(-2000),
-            "splice opens on the previous (enhanced) source's frame 2"
+            "the blend begins with enhanced frame 2"
         );
-        let past_ramp = spliced.get(RX_FADE_SAMPLES..).ok_or("ramp within frame")?;
+        let past_ramp = spliced
+            .get(CROSSFADE_SAMPLES..)
+            .ok_or("ramp within frame")?;
         assert!(
             past_ramp.iter().all(|&s| s == 2000),
-            "past the ramp the frame is fully raw frame 2, no skip"
+            "it ends with the same frame, raw"
         );
         let next = router.next_frame().ok_or("raw frame 3")?;
         assert!(
             next.iter().all(|&s| s == 3000),
-            "subsequent frames are pure raw (no further blending)"
+            "raw frame 3 without a blend"
         );
         Ok(())
     }
 
-    /// The equal-total-length invariant across `RxEnd`: raw mode,
-    /// enhanced-from-start, and a mid-stream toggle all play exactly
-    /// the samples that arrived: no more, no less.
+    /// Nothing was played, so nobody hears a pause.
     #[test]
-    fn router_rx_end_totals_match_across_modes() -> TestResult {
-        fn drain(router: &mut RxTailRouter<FakeStream>) -> usize {
-            let mut total = 0_usize;
-            while let Some(frame) = router.next_frame() {
-                total += frame.len();
-            }
-            total
-        }
-
-        let n_frames = 5_i16;
-        let expected = 5 * AMBE_FRAME_SAMPLES;
-
-        let mut raw_router: RxTailRouter<FakeStream> = RxTailRouter::new();
-        raw_router.start_stream(None);
-        let mut raw_total = 0_usize;
-        for v in 0..n_frames {
-            raw_router.push_frame(&frame_of(v * 1000));
-            raw_total += drain(&mut raw_router);
-        }
-        raw_router.finish_stream();
-        raw_total += drain(&mut raw_router);
-        assert_eq!(raw_total, expected, "raw mode plays every arrived sample");
-
-        let mut enh_router = RxTailRouter::new();
-        enh_router.start_stream(Some(FakeStream::new(512, 447)));
-        let mut enh_total = 0_usize;
-        for v in 0..n_frames {
-            enh_router.push_frame(&frame_of(v * 1000));
-            enh_total += drain(&mut enh_router);
-        }
-        enh_router.finish_stream();
-        enh_total += drain(&mut enh_router);
-        assert_eq!(
-            enh_total, expected,
-            "enhanced mode flushes the lookahead at RxEnd; totals match raw"
-        );
-
-        let mut mixed: RxTailRouter<FakeStream> = RxTailRouter::new();
-        mixed.start_stream(None);
-        let mut mixed_total = 0_usize;
-        for v in 0..2_i16 {
-            mixed.push_frame(&frame_of(v * 1000));
-            mixed_total += drain(&mut mixed);
-        }
-        mixed.enhance_on(FakeStream::new(320, 200))?;
-        for v in 2..n_frames {
-            mixed.push_frame(&frame_of(v * 1000));
-            mixed_total += drain(&mut mixed);
-        }
-        mixed.finish_stream();
-        mixed_total += drain(&mut mixed);
-        assert_eq!(
-            mixed_total, expected,
-            "a mid-stream toggle (grace path) preserves the total"
-        );
+    fn before_the_first_frame_the_router_waits_for_the_enhancer() -> TestResult {
+        let mut router = RxTailRouter::new();
+        router.start_stream(None);
+        router.push_frame(&frame_of(1000));
+        router.enhance_on(FakeStream::new(1));
+        assert_eq!(router.next_frame(), None, "the enhancer has the frame");
+        router.push_frame(&frame_of(2000));
+        let first = router.next_frame().ok_or("an enhanced frame")?;
+        assert_eq!(first, frame_of(-1000), "the first frame, enhanced");
         Ok(())
+    }
+
+    /// Whenever the enhancer is switched on, also just before the end.
+    #[test]
+    fn every_frame_is_played_once_and_in_order() {
+        const FRAMES: i16 = 6;
+        let play = |router: &mut RxTailRouter<FakeStream>, switch_on: i16| {
+            let mut played = Vec::new();
+            for number in 1..=FRAMES {
+                if number == switch_on {
+                    router.enhance_on(FakeStream::new(3));
+                }
+                router.push_frame(&frame_of(number));
+                played.extend(std::iter::from_fn(|| router.next_frame()));
+            }
+            router.finish_stream();
+            played.extend(std::iter::from_fn(|| router.next_frame()));
+            // The last sample of a frame comes after a blend.
+            let last_samples = played.iter().filter_map(|frame| frame.last());
+            last_samples.map(|last| last.abs()).collect::<Vec<_>>()
+        };
+        let expected: Vec<i16> = (1..=FRAMES).collect();
+
+        let mut router = RxTailRouter::new();
+        router.start_stream(Some(FakeStream::new(3)));
+        assert_eq!(play(&mut router, 0), expected, "enhanced from the start");
+        for switch_on in 1..=FRAMES {
+            router.start_stream(None);
+            assert_eq!(
+                play(&mut router, switch_on),
+                expected,
+                "switched on before frame {switch_on}"
+            );
+        }
+        router.start_stream(None);
+        assert_eq!(play(&mut router, 0), expected, "never enhanced");
     }
 }

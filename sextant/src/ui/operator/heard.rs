@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Heard list: two-line rows, newest first, active speaker pinned
-//! with an amber "now" dot. Clicking a row copies the callsign.
+//! The list of the stations that were heard, the newest first.
 
 use eframe::egui;
 
@@ -10,7 +9,7 @@ use crate::app::App;
 use crate::theme;
 use crate::ui::format::fmt_datetime;
 
-/// Render the heard list (the operator page's only scroll region).
+/// Draws the list.
 pub(crate) fn show(app: &App, ui: &mut egui::Ui) {
     ui.label(theme::section_label("heard"));
     egui::ScrollArea::vertical()
@@ -36,7 +35,8 @@ pub(crate) fn show(app: &App, ui: &mut egui::Ui) {
         });
 }
 
-/// One two-line station row.
+/// A station: its callsign and time, and below them its text, its position and
+/// the number of its transmissions. A click copies the callsign.
 fn row(
     ui: &mut egui::Ui,
     station: &crate::heard::HeardStation,
@@ -56,15 +56,10 @@ fn row(
                     .color(name_color),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Wall-clock stamp in the operator's chosen display
-                // offset, matching the event log's timezone. Legacy
-                // entries without one read as "unknown".
                 let when = if is_live {
                     "● now".to_owned()
                 } else {
-                    station
-                        .last_heard
-                        .map_or_else(|| "unknown".to_owned(), |ts| fmt_datetime(ts, offset))
+                    fmt_datetime(station.last_heard, offset)
                 };
                 let when_color = if is_live {
                     theme::LIVE
@@ -86,8 +81,8 @@ fn row(
     if let Some(position) = station.last_gps {
         detail.push(format!(
             "⌖ {:.4}° {:.4}°",
-            position.latitude(),
-            position.longitude()
+            position.latitude.degrees(),
+            position.longitude.degrees()
         ));
     }
     detail.push(format!("{}×", station.stream_count));

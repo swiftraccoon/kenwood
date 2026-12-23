@@ -1,56 +1,57 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Heard-station list: per-callsign history of received traffic.
+//! The list of the stations that were heard, and its file.
 //!
-//! Timestamps are UTC wall clock (not `Instant`) so they survive
-//! restarts and render as real dates. The persisted file carries the
-//! timestamp, last message, and last position alongside the counters.
+//! The file `heard.tsv` stands beside the settings. It is read and saved only
+//! if the settings say so. Its times are in UTC.
 
 use std::cmp::Reverse;
+use std::error::Error;
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::str::FromStr;
 
+use nmea_codec::Position;
 use time::OffsetDateTime;
 
-use crate::geo::GpsPosition;
-use crate::persistence::{SaveOutcome, SnapshotError, read_snapshot, save_snapshot};
+use crate::persistence::{FileError, read_file, save_file};
 
-/// Maximum stations retained; oldest-heard evicted past this.
+/// How many stations the list keeps.
 const MAX_STATIONS: usize = 100;
 
-/// One station observed on the reflector.
+/// A station that was heard.
 #[derive(Debug, Clone)]
 pub(crate) struct HeardStation {
-    /// Source callsign (display form).
+    /// Its callsign, without spaces at the end.
     pub(crate) callsign: String,
-    /// When this station was last observed (UTC). `None` only for
-    /// entries restored from a legacy heard-file without timestamps.
-    pub(crate) last_heard: Option<OffsetDateTime>,
-    /// Number of voice streams observed from this station.
+    /// When its last transmission began, in UTC.
+    pub(crate) last_heard: OffsetDateTime,
+    /// How many transmissions of it were heard.
     pub(crate) stream_count: u32,
-    /// Most recent slow-data text message, if any.
+    /// Its last text.
     pub(crate) last_message: Option<String>,
-    /// Most recent decoded position (latitude, longitude), if any.
-    pub(crate) last_gps: Option<GpsPosition>,
+    /// Its last position.
+    pub(crate) last_gps: Option<Position>,
 }
 
-/// Recency-ordered heard-station list, bounded to `MAX_STATIONS`.
+/// The last 100 stations that were heard.
 #[derive(Debug, Default)]
 pub(crate) struct HeardList {
     stations: Vec<HeardStation>,
 }
 
 impl HeardList {
-    /// Record a voice stream from `callsign` at `now`.
+    /// Counts a transmission that begins `now`. A new station takes the place
+    /// of the one that was silent for the longest time, if the list is full.
     pub(crate) fn record_stream(&mut self, callsign: &str, now: OffsetDateTime) {
         if let Some(s) = self.stations.iter_mut().find(|s| s.callsign == callsign) {
-            s.last_heard = Some(now);
+            s.last_heard = now;
             s.stream_count = s.stream_count.saturating_add(1);
         } else {
             self.stations.push(HeardStation {
                 callsign: callsign.to_owned(),
-                last_heard: Some(now),
+                last_heard: now,
                 stream_count: 1,
                 last_message: None,
                 last_gps: None,
@@ -59,30 +60,29 @@ impl HeardList {
         self.evict_oldest();
     }
 
-    /// Attach a slow-data message to the named station.
+    /// Sets the last text of a station in the list.
     pub(crate) fn record_message(&mut self, callsign: &str, message: String) {
         if let Some(s) = self.stations.iter_mut().find(|s| s.callsign == callsign) {
             s.last_message = Some(message);
         }
     }
 
-    /// Attach a decoded position to the named station.
-    pub(crate) fn record_gps(&mut self, callsign: &str, position: GpsPosition) {
+    /// Sets the last position of a station in the list.
+    pub(crate) fn record_gps(&mut self, callsign: &str, position: Position) {
         if let Some(s) = self.stations.iter_mut().find(|s| s.callsign == callsign) {
             s.last_gps = Some(position);
         }
     }
 
-    /// Stations ordered most-recently-heard first; legacy entries
-    /// without a timestamp sort last.
+    /// The stations, the last one that was heard first.
     pub(crate) fn recent(&self) -> Vec<&HeardStation> {
         let mut out: Vec<&HeardStation> = self.stations.iter().collect();
         out.sort_by_key(|station| Reverse(station.last_heard));
         out
     }
 
-    /// Drop the oldest-heard station(s) past the cap (timestamp-less
-    /// legacy entries count as oldest).
+    /// Removes the stations that were silent for the longest time, until
+    /// [`MAX_STATIONS`] are left.
     fn evict_oldest(&mut self) {
         while self.stations.len() > MAX_STATIONS {
             let Some((idx, _)) = self
@@ -97,17 +97,17 @@ impl HeardList {
         }
     }
 
-    /// Persisted-file path: `<config dir>/sextant/heard.tsv`.
+    /// The file, if the account has a configuration directory.
     fn path() -> Option<PathBuf> {
         let mut dir = dirs_next::config_dir()?;
         dir.push("sextant");
         Some(dir.join("heard.tsv"))
     }
 
-    /// Serialize one station per line:
-    /// `callsign<TAB>count<TAB>unix_secs<TAB>lat<TAB>lon<TAB>message`.
-    /// Empty fields are written as empty strings; the message is
-    /// sanitized so it can never contain a tab or newline.
+    /// The text of the file, one line for each station: callsign, number of
+    /// transmissions, last time in Unix seconds, latitude, longitude and text,
+    /// with tabs between them. What is not known is empty. A tab or line end in
+    /// the text becomes a space.
     fn serialize(&self) -> String {
         let mut body = String::new();
         for s in &self.stations {
@@ -115,16 +115,14 @@ impl HeardList {
             body.push('\t');
             body.push_str(&s.stream_count.to_string());
             body.push('\t');
-            if let Some(ts) = s.last_heard {
-                body.push_str(&ts.unix_timestamp().to_string());
-            }
+            body.push_str(&s.last_heard.unix_timestamp().to_string());
             body.push('\t');
             if let Some(position) = s.last_gps {
                 let _w = write!(
                     body,
                     "{:.6}\t{:.6}",
-                    position.latitude(),
-                    position.longitude()
+                    position.latitude.degrees(),
+                    position.longitude.degrees()
                 );
             } else {
                 body.push('\t');
@@ -144,59 +142,56 @@ impl HeardList {
         body
     }
 
-    /// Parse the persisted format. Also accepts the legacy two-field
-    /// `callsign<TAB>count` lines (no timestamp / message / position).
+    /// Reads the text of the file. Lines of another form are skipped.
     fn deserialize(raw: &str) -> Self {
-        let mut list = Self::default();
-        for line in raw.lines() {
-            let mut parts = line.split('\t');
-            let (Some(callsign), Some(count)) = (parts.next(), parts.next()) else {
-                continue;
-            };
-            if callsign.is_empty() {
-                continue;
-            }
-            let last_heard = parts
-                .next()
-                .and_then(|f| f.parse::<i64>().ok())
-                .and_then(|secs| OffsetDateTime::from_unix_timestamp(secs).ok());
-            let lat = parts.next().and_then(|f| f.parse::<f64>().ok());
-            let lon = parts.next().and_then(|f| f.parse::<f64>().ok());
-            let last_message = parts
-                .next()
-                .filter(|m| !m.is_empty())
-                .map(ToOwned::to_owned);
-            list.stations.push(HeardStation {
-                callsign: callsign.to_owned(),
-                last_heard,
-                stream_count: count.parse().unwrap_or(0),
-                last_message,
-                last_gps: lat
-                    .zip(lon)
-                    .and_then(|(lat, lon)| GpsPosition::new(lat, lon)),
-            });
-            list.evict_oldest();
-        }
+        let mut list = Self {
+            stations: raw.lines().filter_map(|line| line.parse().ok()).collect(),
+        };
+        list.evict_oldest();
         list
     }
 
-    /// Load persisted stations. Falls back to empty on any error.
+    /// Reads the file. The list is empty if that fails.
     pub(crate) fn load() -> Self {
         let Some(path) = Self::path() else {
             return Self::default();
         };
-        let Ok(raw) = read_snapshot(&path) else {
+        let Ok(raw) = read_file(&path) else {
             return Self::default();
         };
         Self::deserialize(&raw)
     }
 
-    /// Publish the station snapshot atomically and return its durability boundary.
-    pub(crate) fn save(&self) -> Result<Option<SaveOutcome>, SnapshotError> {
-        let Some(path) = Self::path() else {
-            return Ok(None);
+    /// Replaces the file.
+    pub(crate) fn save(&self) -> Result<(), FileError> {
+        let path = Self::path().ok_or(FileError::NoConfigurationDirectory)?;
+        save_file(&path, &self.serialize())
+    }
+}
+
+/// Reads a line of the file.
+impl FromStr for HeardStation {
+    type Err = Box<dyn Error>;
+
+    fn from_str(line: &str) -> Result<Self, Box<dyn Error>> {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [callsign, count, seconds, latitude, longitude, message] = *fields.as_slice() else {
+            return Err("a station has six fields".into());
         };
-        save_snapshot(&path, self.serialize().as_bytes()).map(Some)
+        if callsign.is_empty() {
+            return Err("a station has a callsign".into());
+        }
+        let last_gps = match (latitude, longitude) {
+            ("", "") => None,
+            (latitude, longitude) => Some(Position::new(latitude.parse()?, longitude.parse()?)?),
+        };
+        Ok(Self {
+            callsign: callsign.to_owned(),
+            last_heard: OffsetDateTime::from_unix_timestamp(seconds.parse()?)?,
+            stream_count: count.parse()?,
+            last_message: (!message.is_empty()).then(|| message.to_owned()),
+            last_gps,
+        })
     }
 }
 
@@ -204,14 +199,14 @@ impl HeardList {
 mod tests {
     use super::*;
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type TestResult = Result<(), Box<dyn Error>>;
 
-    fn ts(secs: i64) -> Result<OffsetDateTime, Box<dyn std::error::Error>> {
+    fn ts(secs: i64) -> Result<OffsetDateTime, Box<dyn Error>> {
         Ok(OffsetDateTime::from_unix_timestamp(secs)?)
     }
 
     #[test]
-    fn record_stream_creates_then_increments() -> TestResult {
+    fn each_transmission_of_a_station_is_counted() -> TestResult {
         let mut list = HeardList::default();
         let t0 = ts(1_800_000_000)?;
         list.record_stream("W1AW", t0);
@@ -220,23 +215,23 @@ mod tests {
         let first = recent.first().ok_or("no station recorded")?;
         assert_eq!(first.callsign, "W1AW");
         assert_eq!(first.stream_count, 2);
-        assert_eq!(first.last_heard, Some(t0));
+        assert_eq!(first.last_heard, t0, "time");
         Ok(())
     }
 
     #[test]
-    fn recent_orders_by_last_heard_desc() -> TestResult {
+    fn the_last_station_comes_first() -> TestResult {
         let mut list = HeardList::default();
         list.record_stream("OLD", ts(1_800_000_000)?);
         list.record_stream("NEW", ts(1_800_000_001)?);
         let recent = list.recent();
         let first = recent.first().ok_or("empty")?;
-        assert_eq!(first.callsign, "NEW", "most recent station sorts first");
+        assert_eq!(first.callsign, "NEW", "the last station");
         Ok(())
     }
 
     #[test]
-    fn record_message_attaches_to_station() -> TestResult {
+    fn a_station_has_its_last_text() -> TestResult {
         let mut list = HeardList::default();
         list.record_stream("W1AW", ts(1_800_000_000)?);
         list.record_message("W1AW", "CQ".into());
@@ -247,69 +242,69 @@ mod tests {
     }
 
     #[test]
-    fn persistence_roundtrips_timestamp_message_and_position() -> TestResult {
+    fn the_file_keeps_everything() -> TestResult {
         let mut list = HeardList::default();
         let t0 = ts(1_800_000_000)?;
         list.record_stream("W1AW", t0);
         list.record_stream("W1AW", t0);
-        list.record_message("W1AW", "73 de CT".into());
-        list.record_gps(
-            "W1AW",
-            GpsPosition::new(41.714_775, -72.727_260).ok_or("position")?,
-        );
-        list.record_stream("K4XYZ", ts(1_800_000_100)?);
+        list.record_message("W1AW", "CQ TEST".into());
+        let sent_from = Position::new(40.500_125, -60.250_250)?;
+        list.record_gps("W1AW", sent_from);
+        list.record_stream("N0CALL", ts(1_800_000_100)?);
 
         let restored = HeardList::deserialize(&list.serialize());
         let recent = restored.recent();
-        assert_eq!(recent.len(), 2, "both stations restored");
+        assert_eq!(recent.len(), 2, "both stations");
         let w1aw = recent
             .iter()
             .find(|s| s.callsign == "W1AW")
-            .ok_or("W1AW restored")?;
-        assert_eq!(w1aw.stream_count, 2, "count survives");
-        assert_eq!(w1aw.last_heard, Some(t0), "timestamp survives");
-        assert_eq!(
-            w1aw.last_message.as_deref(),
-            Some("73 de CT"),
-            "message survives"
-        );
-        let position = w1aw.last_gps.ok_or("position survives")?;
-        let (lat, lon) = (position.latitude(), position.longitude());
-        assert!((lat - 41.714_775).abs() < 1e-5, "lat survives, got {lat}");
-        assert!((lon - -72.727_260).abs() < 1e-5, "lon survives, got {lon}");
+            .ok_or("W1AW is missing")?;
+        assert_eq!(w1aw.stream_count, 2, "transmissions");
+        assert_eq!(w1aw.last_heard, t0, "time");
+        assert_eq!(w1aw.last_message.as_deref(), Some("CQ TEST"), "text");
+        assert_eq!(w1aw.last_gps, Some(sent_from), "position");
         Ok(())
     }
 
     #[test]
-    fn legacy_two_field_lines_still_parse() -> TestResult {
-        let restored = HeardList::deserialize("W1AW\t3\nK4XYZ\t1\n");
-        let recent = restored.recent();
-        assert_eq!(recent.len(), 2, "legacy entries restored");
-        let w1aw = recent
-            .iter()
-            .find(|s| s.callsign == "W1AW")
-            .ok_or("W1AW restored")?;
-        assert_eq!(w1aw.stream_count, 3);
-        assert_eq!(
-            w1aw.last_heard, None,
-            "legacy entries carry no timestamp instead of a fake one"
-        );
+    fn lines_of_another_form_are_skipped() {
+        for line in [
+            "W1AW\t3",
+            "W1AW\t3\t\t\t\t",
+            "W1AW\tmany\t1800000000\t\t\t",
+            "\t3\t1800000000\t\t\t",
+            "W1AW\t3\t1800000000\t40.5\t\t",
+            "W1AW\t3\t1800000000\t91.0\t0.0\t",
+            "W1AW\t3\t1800000000\t\t\tCQ\textra",
+        ] {
+            let list = HeardList::deserialize(&format!("{line}\nN0CALL\t1\t1800000000\t\t\t\n"));
+            let callsigns: Vec<&str> = list.recent().iter().map(|s| s.callsign.as_str()).collect();
+            assert_eq!(callsigns, ["N0CALL"], "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_with_too_many_stations_keeps_the_latest() -> TestResult {
+        let raw: String = (0..=MAX_STATIONS)
+            .map(|n| format!("N{n}\t1\t{}\t\t\t\n", 1_800_000_000 + n))
+            .fold(String::new(), |text, line| text + &line);
+        let list = HeardList::deserialize(&raw);
+        let recent = list.recent();
+        assert_eq!(recent.len(), MAX_STATIONS, "stations");
+        let oldest = recent.last().ok_or("empty")?;
+        assert_eq!(oldest.callsign, "N1", "the oldest one that is left");
         Ok(())
     }
 
     #[test]
-    fn message_with_tab_is_sanitized_not_corrupting() -> TestResult {
+    fn tabs_and_line_ends_of_a_text_are_saved_as_spaces() -> TestResult {
         let mut list = HeardList::default();
         list.record_stream("W1AW", ts(1_800_000_000)?);
         list.record_message("W1AW", "a\tb\nc".into());
         let restored = HeardList::deserialize(&list.serialize());
         let recent = restored.recent();
-        let first = recent.first().ok_or("restored")?;
-        assert_eq!(
-            first.last_message.as_deref(),
-            Some("a b c"),
-            "tabs/newlines flattened, line structure intact"
-        );
+        let first = recent.first().ok_or("the station is missing")?;
+        assert_eq!(first.last_message.as_deref(), Some("a b c"), "text");
         Ok(())
     }
 }

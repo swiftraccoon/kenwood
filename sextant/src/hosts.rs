@@ -1,262 +1,154 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Reflector directory: the searchable list of reflectors offered in
-//! the connection panel.
-//!
-//! Sources are the bundled POLARIS test reflector and the `DPlus` auth
-//! `HostList`, fetched at startup or merged opportunistically after a
-//! `DPlus` connect. Entries are deduplicated by `(callsign, protocol)`;
-//! the authoritative auth entry wins a collision.
+//! The reflectors that the connect sheet offers: POLARIS on this computer, and
+//! those that the `DPlus` login server lists.
 
+use std::net::Ipv4Addr;
+
+use dstar_gateway::auth::{AuthClient, AuthError};
+use dstar_gateway_core::hosts::{HostDirectory, HostEndpoint, HostEntry, HostName, HostSource};
 use dstar_gateway_core::types::{ProtocolKind, RoutingCallsign};
 
-/// Where a directory entry came from. Decides dedup precedence and
-/// is shown in the picker so a surprising address is explainable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HostSource {
-    /// Compiled-in (the POLARIS test reflector).
-    Bundled,
-    /// The `DPlus` auth server's host list, authoritative for `REF`.
-    DPlusAuth,
-}
-
-impl HostSource {
-    /// Short provenance tag for the directory picker row.
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Bundled => "bundled",
-            Self::DPlusAuth => "dstargateway",
-        }
+/// The reflector `polaris` of `dstar-gateway-server` on this computer.
+pub(crate) fn polaris() -> HostEntry {
+    let Ok(name) = HostName::new("POLARIS") else {
+        unreachable!("letters make a valid host name");
+    };
+    let protocol = ProtocolKind::DExtra;
+    HostEntry {
+        name,
+        protocol,
+        endpoint: HostEndpoint {
+            address: std::net::IpAddr::V4(Ipv4Addr::LOCALHOST).into(),
+            port: protocol.default_port(),
+        },
+        source: HostSource::Local,
     }
 }
 
-/// One reflector the connection panel can pre-fill.
-#[derive(Debug, Clone)]
-pub(crate) struct ReflectorHost {
-    /// Reflector callsign.
-    pub(crate) callsign: String,
-    /// Host name or IP.
-    pub(crate) host: String,
-    /// UDP port.
-    pub(crate) port: u16,
-    /// Protocol family.
-    pub(crate) protocol: ProtocolKind,
-    /// Which directory source provided this entry.
-    pub(crate) source: HostSource,
-}
+/// The answer of the `DPlus` login server.
+pub(crate) type DirectoryUpdate = Result<HostDirectory, AuthError>;
 
-/// The bundled host list: just the local POLARIS test reflector,
-/// which is in no public registry and so must ship with the app.
-pub(crate) fn bundled() -> Vec<ReflectorHost> {
-    vec![ReflectorHost {
-        callsign: "POLARIS".into(),
-        host: "127.0.0.1".into(),
-        port: 30001,
-        protocol: ProtocolKind::DExtra,
-        source: HostSource::Bundled,
-    }]
-}
-
-/// Result of a background `DPlus` directory fetch, delivered to the GUI over
-/// the directory channel.
-#[derive(Debug)]
-pub(crate) enum DirectoryUpdate {
-    /// A `DPlus` auth-server fetch succeeded, carrying the authoritative REF
-    /// host list.
-    AuthLoaded {
-        /// REF reflectors from the auth server.
-        hosts: Vec<ReflectorHost>,
-    },
-    /// The auth fetch failed; carries the error text for the status line.
-    AuthFailed(dstar_gateway::auth::AuthError),
-}
-
-/// Fetch the authoritative REF host list from the `DPlus` auth
-/// server (the same TCP exchange every `DPlus` dongle performs at
-/// startup). Runs on the tokio runtime; the caller forwards the
-/// returned [`DirectoryUpdate`] to the GUI. Failures are reported
-/// but harmless: the bundled directory remains available.
+/// Logs in at the `DPlus` login server and returns the reflectors it lists.
+///
+/// # Errors
+///
+/// The server does not answer, or its answer cannot be read.
 pub(crate) async fn fetch_auth_directory(callsign: RoutingCallsign) -> DirectoryUpdate {
-    match dstar_gateway::auth::AuthClient::new()
-        .authenticate(callsign.callsign())
-        .await
-    {
-        Ok(host_list) => {
-            let hosts = host_list
-                .hosts()
-                .iter()
-                .map(|h| ReflectorHost {
-                    callsign: h.callsign.as_str().to_owned(),
-                    host: h.address.to_string(),
-                    port: 20001,
-                    protocol: ProtocolKind::DPlus,
-                    source: HostSource::DPlusAuth,
-                })
-                .collect();
-            DirectoryUpdate::AuthLoaded { hosts }
-        }
-        Err(e) => DirectoryUpdate::AuthFailed(e),
-    }
+    AuthClient::new().authenticate(callsign.into()).await
 }
 
-/// The merged, deduplicated reflector directory.
+/// The reflectors, and the line below them that tells where they come from.
 pub(crate) struct ReflectorDirectory {
-    /// Reflectors merged from the `DPlus` auth host list.
-    merged: Vec<ReflectorHost>,
-    /// Combined, deduplicated view, rebuilt whenever `merged` changes,
-    /// so a per-frame `search` is a cheap filter.
-    hosts: Vec<ReflectorHost>,
-    /// Human-readable provenance line for the connection panel.
+    hosts: HostDirectory,
     status: String,
 }
 
 impl ReflectorDirectory {
-    /// A directory with no fetched entries: just the bundled POLARIS
-    /// reflector. Legacy generated directory caches are deliberately not read.
-    pub(crate) fn bundled_only() -> Self {
-        let hosts = bundled();
+    /// The directory before the login server has answered.
+    pub(crate) fn bundled() -> Self {
         Self {
-            merged: Vec::new(),
-            status: format!("reflector list: {} bundled", hosts.len()),
-            hosts,
+            hosts: std::iter::once(polaris()).collect(),
+            status: "↻ loads the REF reflectors from the DPlus login server".to_owned(),
         }
     }
 
-    /// Replace the entries from the `DPlus` auth `HostList` with a fresh
-    /// snapshot. Entries absent from a later response must not linger.
-    pub(crate) fn replace_auth_hosts(&mut self, hosts: Vec<ReflectorHost>) {
-        self.merged = hosts;
-        self.rebuild();
+    /// Takes a new answer of the login server in place of the last one. A
+    /// reflector that is missing in the new answer disappears.
+    pub(crate) fn replace_auth_hosts(&mut self, hosts: HostDirectory) {
+        self.hosts = hosts;
+        self.hosts.insert(polaris());
         self.status = format!(
-            "reflector list: {} reflectors · bundled + dstargateway",
+            "{} reflectors: POLARIS on this computer, and those of the DPlus login server",
             self.hosts.len()
         );
     }
 
-    /// Rebuild the combined view: auth-merged, then bundled, deduplicated by
-    /// `(callsign, protocol)`, where the authoritative auth entry wins.
-    fn rebuild(&mut self) {
-        let mut all = self.merged.clone();
-        all.extend(bundled());
-        dedup_hosts(&mut all);
-        self.hosts = all;
-    }
-
-    /// Reflectors whose callsign contains `query` (case-insensitive).
-    /// An empty query returns the whole directory.
-    pub(crate) fn search(&self, query: &str) -> Vec<&ReflectorHost> {
-        let q = query.trim().to_ascii_uppercase();
+    /// Entries whose name contains `query`, in upper or lower case. An empty
+    /// query finds all of them.
+    pub(crate) fn search(&self, query: &str) -> impl Iterator<Item = &HostEntry> {
+        let query = query.trim().to_ascii_uppercase();
         self.hosts
             .iter()
-            .filter(|h| q.is_empty() || h.callsign.to_ascii_uppercase().contains(&q))
-            .collect()
+            .filter(move |entry| entry.name.as_str().contains(&query))
     }
 
-    /// The provenance line for display.
+    /// The line below the reflectors.
     pub(crate) fn status(&self) -> &str {
         &self.status
     }
 
-    /// Overwrite the provenance line while an auth fetch is active or after it
-    /// fails.
+    /// Shows another line, while a request runs or after it failed.
     pub(crate) fn set_status(&mut self, status: String) {
         self.status = status;
     }
 }
 
-/// Remove later duplicates sharing an `(uppercased callsign, protocol)`
-/// key; the first occurrence wins.
-fn dedup_hosts(hosts: &mut Vec<ReflectorHost>) {
-    let mut seen = std::collections::HashSet::new();
-    hosts.retain(|h| seen.insert((h.callsign.to_ascii_uppercase(), format!("{:?}", h.protocol))));
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{HostSource, ReflectorDirectory, ReflectorHost, bundled};
-    use dstar_gateway_core::types::ProtocolKind;
+    use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    fn host(callsign: &str, protocol: ProtocolKind, port: u16, addr: &str) -> ReflectorHost {
-        ReflectorHost {
-            callsign: callsign.to_owned(),
-            host: addr.to_owned(),
-            port,
-            protocol,
-            source: HostSource::DPlusAuth,
-        }
+    /// An answer of the login server with these names and addresses.
+    fn answer(rows: &[(&str, &str)]) -> Result<HostDirectory, Box<dyn std::error::Error>> {
+        rows.iter()
+            .map(|(name, address)| {
+                Ok(HostEntry {
+                    name: name.parse()?,
+                    protocol: ProtocolKind::DPlus,
+                    endpoint: HostEndpoint::from_parts(address, "20001")?,
+                    source: HostSource::DPlusAuth,
+                })
+            })
+            .collect()
+    }
+
+    fn found(directory: &ReflectorDirectory, query: &str) -> Vec<String> {
+        directory
+            .search(query)
+            .map(|entry| format!("{} {}", entry.name, entry.endpoint))
+            .collect()
     }
 
     #[test]
-    fn bundled_list_is_non_empty_and_polaris_first() {
-        let hosts = bundled();
-        assert!(!hosts.is_empty());
-        let Some(first) = hosts.first() else {
-            return;
-        };
-        assert_eq!(first.callsign, "POLARIS");
-    }
+    fn a_new_answer_replaces_the_last_one_and_keeps_polaris() -> TestResult {
+        let mut directory = ReflectorDirectory::bundled();
+        let polaris = "POLARIS 127.0.0.1:30001";
+        assert_eq!(found(&directory, ""), [polaris], "before a login");
 
-    #[test]
-    fn replace_auth_keeps_bundled_and_adds_fetched() {
-        let mut dir = ReflectorDirectory::bundled_only();
-        dir.replace_auth_hosts(vec![host("REF030", ProtocolKind::DPlus, 20001, "1.2.3.4")]);
-        assert!(
-            dir.search("POLARIS")
-                .iter()
-                .any(|h| h.callsign == "POLARIS")
+        directory.replace_auth_hosts(answer(&[
+            ("REF030", "192.0.2.30"),
+            ("REF888", "192.0.2.88"),
+        ])?);
+        directory.replace_auth_hosts(answer(&[("REF030", "192.0.2.31")])?);
+        assert_eq!(
+            found(&directory, ""),
+            [polaris, "REF030 192.0.2.31:20001"],
+            "REF888 is gone and REF030 has its new address"
         );
-        assert!(dir.search("REF030").iter().any(|h| h.callsign == "REF030"));
-    }
-
-    #[test]
-    fn auth_refresh_replaces_changed_and_removed_entries() -> TestResult {
-        let mut dir = ReflectorDirectory::bundled_only();
-        dir.replace_auth_hosts(vec![
-            host("REF030", ProtocolKind::DPlus, 20001, "old.example"),
-            host("REF888", ProtocolKind::DPlus, 20001, "removed.example"),
-        ]);
-        dir.replace_auth_hosts(vec![host(
-            "REF030",
-            ProtocolKind::DPlus,
-            20001,
-            "fresh.example",
-        )]);
-
-        assert!(dir.search("REF888").is_empty(), "removed auth row lingered");
-        let refreshed = dir.search("REF030");
-        let first = refreshed.first().ok_or("refreshed auth row missing")?;
-        assert_eq!(first.host, "fresh.example");
         Ok(())
     }
 
     #[test]
-    fn dedup_prefers_auth_over_bundled() -> TestResult {
-        let mut dir = ReflectorDirectory::bundled_only();
-        dir.replace_auth_hosts(vec![host(
-            "POLARIS",
-            ProtocolKind::DExtra,
-            30001,
-            "dstargateway",
-        )]);
-        let hits = dir.search("POLARIS");
-        assert_eq!(hits.len(), 1, "deduped to one entry, got {hits:?}");
-        let first = hits.first().ok_or("one POLARIS hit")?;
-        assert_eq!(first.host, "dstargateway", "the auth entry wins the tie");
+    fn a_search_finds_a_part_of_the_name_in_either_case() -> TestResult {
+        let mut directory = ReflectorDirectory::bundled();
+        directory.replace_auth_hosts(answer(&[
+            ("REF030", "192.0.2.30"),
+            ("XLX030", "192.0.2.31"),
+            ("REF001", "192.0.2.1"),
+        ])?);
+        for (query, names) in [
+            (
+                "030",
+                vec!["REF030 192.0.2.30:20001", "XLX030 192.0.2.31:20001"],
+            ),
+            (" ref030 ", vec!["REF030 192.0.2.30:20001"]),
+            ("DCS", vec![]),
+        ] {
+            assert_eq!(found(&directory, query), names, "{query:?}");
+        }
         Ok(())
-    }
-
-    #[test]
-    fn search_matches_callsign_substring_case_insensitively() {
-        let mut dir = ReflectorDirectory::bundled_only();
-        dir.replace_auth_hosts(vec![
-            host("REF030", ProtocolKind::DPlus, 20001, "1.1.1.1"),
-            host("XRF030", ProtocolKind::DExtra, 30001, "1.1.1.1"),
-            host("DCS001", ProtocolKind::Dcs, 30051, "2.2.2.2"),
-        ]);
-        assert_eq!(dir.search("030").len(), 2, "two reflectors numbered 030");
-        assert_eq!(dir.search("ref030").len(), 1, "case-insensitive match");
     }
 }

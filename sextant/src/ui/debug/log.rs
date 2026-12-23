@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Event log: timestamped, level-coloured, filterable, copyable.
+//! The event log.
 
 use std::fmt::Write as _;
 
@@ -10,7 +10,7 @@ use eframe::egui;
 use crate::app::{App, LogFilter, LogLevel};
 use crate::theme;
 
-/// Render the log header (filter chips + copy) and the scroll body.
+/// Draws the buttons that choose or copy lines, and the lines.
 pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.label(theme::section_label("event log"));
@@ -33,7 +33,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
                 let body = app
                     .log
                     .iter()
-                    .filter(|l| app.log_filter.admits(l.level))
+                    .filter(|l| app.log_filter.shows(l.level))
                     .fold(String::new(), |mut acc, l| {
                         let _line = writeln!(acc, "{} {}", l.stamp, l.text);
                         acc
@@ -46,7 +46,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
         .auto_shrink([false, false])
         .stick_to_bottom(true)
         .show(ui, |ui| {
-            for line in app.log.iter().filter(|l| app.log_filter.admits(l.level)) {
+            for line in app.log.iter().filter(|l| app.log_filter.shows(l.level)) {
                 let colour = match line.level {
                     LogLevel::Info => theme::TEXT_SECONDARY,
                     LogLevel::Event => theme::INFO,

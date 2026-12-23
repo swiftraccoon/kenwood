@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Bounded presentation events and terminal requests independent of voice load.
+//! The channels between the window and the session. A request to stop does not
+//! wait behind voice, and a window that is hidden does not stop the session.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -10,22 +11,26 @@ use tokio::sync::{mpsc, watch};
 
 use super::{SessionCommand, SessionEvent};
 
-/// Ordinary session commands plus a dedicated disconnect/shutdown register.
+/// The window's side: a queue of commands, and requests to stop that need no
+/// place in it.
 #[derive(Debug, Clone)]
 pub(crate) struct SessionHandle {
     commands: mpsc::Sender<SessionCommand>,
     control: watch::Sender<ControlState>,
 }
 
-/// A terminal request generation; shutdown remains set once requested.
+/// The requests to stop.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ControlState {
+    /// Counts the requests to end the link. A new number is a new request.
     pub(super) generation: u64,
+    /// Whether the session has to end as well.
     pub(super) shutdown: bool,
 }
 
 impl SessionHandle {
-    /// Create the bounded operation channel and its independent terminal path.
+    /// Returns the window's side, and the session's side of the commands and of
+    /// the requests to stop. 32 commands can wait.
     pub(crate) fn channel() -> (
         Self,
         mpsc::Receiver<SessionCommand>,
@@ -36,6 +41,11 @@ impl SessionHandle {
         (Self { commands, control }, receiver, terminal)
     }
 
+    /// Puts a command into the queue.
+    ///
+    /// # Errors
+    ///
+    /// The queue is full, or the session has ended.
     pub(crate) fn try_send(
         &self,
         command: SessionCommand,
@@ -43,17 +53,19 @@ impl SessionHandle {
         self.commands.try_send(command)
     }
 
+    /// The same queue, for the frames of the audio thread.
     pub(crate) fn audio_sender(&self) -> mpsc::Sender<SessionCommand> {
         self.commands.clone()
     }
 
-    /// Supersede queued operations and cancel any in-progress connection.
+    /// Ends the link or the attempts to link. Commands that wait and a request
+    /// for the directory are dropped.
     pub(crate) fn disconnect(&self) {
         self.control
             .send_modify(|state| state.generation = state.generation.wrapping_add(1));
     }
 
-    /// Request disconnect and completion; capacity cannot reject this request.
+    /// Ends the link and then the session.
     pub(crate) fn shutdown(&self) {
         self.control.send_modify(|state| {
             state.generation = state.generation.wrapping_add(1);
@@ -62,21 +74,26 @@ impl SessionHandle {
     }
 }
 
-/// Maximum retained application events; audio frames use their own queue.
+/// How many events wait for the window. Received audio does not come this way.
 const EVENT_CAPACITY: usize = 1024;
 
-/// Bounded GUI observations with coalesced current status and explicit loss.
+/// The events that wait for the window. Both sides have a copy of this handle.
+///
+/// A new status, new counters and a new link age replace the ones before. If
+/// too many other events wait, the oldest are dropped and counted.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SessionEvents(Arc<Mutex<EventState>>);
 
 #[derive(Debug, Default)]
 struct EventState {
     events: VecDeque<SessionEvent>,
+    /// Events that were dropped since the window last looked.
     lost: u64,
 }
 
 impl SessionEvents {
-    /// Retain an event without allowing a paused GUI to block session control.
+    /// Adds an event. The returned future is ready: nothing waits for the
+    /// window.
     pub(super) fn send(
         &self,
         event: SessionEvent,
@@ -112,7 +129,8 @@ impl SessionEvents {
         std::future::ready(Ok(()))
     }
 
-    /// Take one retained event; overflow is reported before the remaining data.
+    /// Takes the oldest event. If events were dropped, an error that says how
+    /// many comes first.
     pub(crate) fn try_recv(&self) -> Result<SessionEvent, mpsc::error::TryRecvError> {
         let mut state = self
             .0
@@ -121,7 +139,7 @@ impl SessionEvents {
         let lost = std::mem::take(&mut state.lost);
         if lost > 0 {
             return Ok(SessionEvent::Error(format!(
-                "GUI event queue exceeded capacity; {lost} observations lost"
+                "{lost} events are missing here, because too many came at once"
             )));
         }
         state
@@ -139,28 +157,24 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn terminal_requests_survive_a_full_command_queue() -> TestResult {
+    fn requests_to_stop_need_no_place_in_the_queue() -> TestResult {
         let (handle, _receiver, terminal) = SessionHandle::channel();
         for _ in 0..32 {
             handle.try_send(SessionCommand::EndTx)?;
         }
         assert!(
             handle.try_send(SessionCommand::EndTx).is_err(),
-            "queue did not fill"
+            "the queue is full"
         );
         handle.disconnect();
-        assert_eq!(
-            terminal.borrow().generation,
-            1,
-            "disconnect was lost behind audio"
-        );
+        assert_eq!(terminal.borrow().generation, 1, "end of the link");
         handle.shutdown();
-        assert!(terminal.borrow().shutdown, "shutdown was lost behind audio");
+        assert!(terminal.borrow().shutdown, "end of the session");
         Ok(())
     }
 
     #[tokio::test]
-    async fn events_remain_bounded_and_preserve_current_status() -> TestResult {
+    async fn the_oldest_events_are_dropped_and_counted_but_not_the_status() -> TestResult {
         let events = SessionEvents::default();
         events
             .send(SessionEvent::Status(ConnStatus::Disconnecting))
@@ -170,20 +184,20 @@ mod tests {
         }
         assert!(
             matches!(events.try_recv()?, SessionEvent::Error(message) if message.contains("977")),
-            "overflow was hidden"
+            "number of dropped events"
         );
         assert!(
             matches!(
                 events.try_recv()?,
                 SessionEvent::Status(ConnStatus::Disconnecting)
             ),
-            "current status was evicted"
+            "the status is still there"
         );
         let mut count = 1;
         while events.try_recv().is_ok() {
             count += 1;
         }
-        assert_eq!(count, EVENT_CAPACITY, "event storage was unbounded");
+        assert_eq!(count, EVENT_CAPACITY, "events that waited");
         Ok(())
     }
 }

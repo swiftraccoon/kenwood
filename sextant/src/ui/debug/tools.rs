@@ -1,14 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Debug tools column: stream stats, TX test tools, audio devices.
+//! The tools of the debug page: counted frames, tests, WAV files and audio
+//! devices.
 
 use eframe::egui;
 
 use crate::app::App;
 use crate::theme;
 
-/// Render the tools column.
+/// Draws the tools.
 pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     stream_section(app, ui);
     ui.separator();
@@ -17,7 +18,7 @@ pub(crate) fn show(app: &mut App, ui: &mut egui::Ui) {
     audio_section(app, ui);
 }
 
-/// Live stream/link counters in monospace.
+/// The frames of the last transmission, and the age of the last packet.
 fn stream_section(app: &App, ui: &mut egui::Ui) {
     ui.label(theme::section_label("stream"));
     let stats = app.last_rx_stats.map_or_else(
@@ -34,7 +35,7 @@ fn stream_section(app: &App, ui: &mut egui::Ui) {
     );
 }
 
-/// TX silence test + WAV play/transmit.
+/// The transmission of silence, and WAV files.
 fn tx_tools_section(app: &mut App, ui: &mut egui::Ui) {
     ui.label(theme::section_label("tx tools"));
     let connected = matches!(app.status, crate::session::ConnStatus::Connected { .. });
@@ -82,34 +83,10 @@ fn tx_tools_section(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-/// Device pickers, RX meter, record toggle.
+/// The devices, the level of received audio, and the recording of it.
 fn audio_section(app: &mut App, ui: &mut egui::Ui) {
     ui.label(theme::section_label("audio"));
-    let inputs = app.audio_state.inputs.clone();
-    let outputs = app.audio_state.outputs.clone();
-    let mut devices_changed = false;
-    device_combo(
-        ui,
-        "dbg_in",
-        "in",
-        &mut app.input_device,
-        &inputs,
-        &mut devices_changed,
-    );
-    device_combo(
-        ui,
-        "dbg_out",
-        "out",
-        &mut app.output_device,
-        &outputs,
-        &mut devices_changed,
-    );
-    if devices_changed {
-        app.apply_audio_devices();
-    }
-    if ui.small_button("Refresh device list").clicked() {
-        app.refresh_devices();
-    }
+    device_pickers(app, ui);
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.label(theme::section_label("rx"));
@@ -125,15 +102,25 @@ fn audio_section(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-/// One labelled device combo ("Default" when empty).
-pub(crate) fn device_combo(
-    ui: &mut egui::Ui,
-    id: &str,
-    label: &str,
-    selected: &mut String,
-    devices: &[String],
-    changed: &mut bool,
-) {
+/// The lists to choose the microphone and the speaker from, and a button that
+/// looks for devices again.
+pub(crate) fn device_pickers(app: &mut App, ui: &mut egui::Ui) {
+    let inputs = &app.audio_state.inputs;
+    let input_changed = device_combo(ui, "in", &mut app.input_device, inputs);
+    let outputs = &app.audio_state.outputs;
+    let output_changed = device_combo(ui, "out", &mut app.output_device, outputs);
+    if input_changed || output_changed {
+        app.apply_audio_devices();
+    }
+    if ui.small_button("Refresh device list").clicked() {
+        app.refresh_devices();
+    }
+}
+
+/// A list to choose a device from. An empty name is the default device of the
+/// system. Returns whether another one was chosen.
+fn device_combo(ui: &mut egui::Ui, label: &str, selected: &mut String, devices: &[String]) -> bool {
+    let mut changed = false;
     ui.horizontal(|ui| {
         ui.label(theme::section_label(label));
         let display = if selected.is_empty() {
@@ -141,7 +128,7 @@ pub(crate) fn device_combo(
         } else {
             selected.as_str()
         };
-        egui::ComboBox::from_id_salt(id)
+        egui::ComboBox::from_id_salt(label)
             .selected_text(display)
             .width(200.0)
             .show_ui(ui, |ui| {
@@ -150,14 +137,15 @@ pub(crate) fn device_combo(
                     .clicked()
                 {
                     selected.clear();
-                    *changed = true;
+                    changed = true;
                 }
                 for dev in devices {
                     if ui.selectable_label(selected == dev, dev).clicked() {
                         selected.clone_from(dev);
-                        *changed = true;
+                        changed = true;
                     }
                 }
             });
     });
+    changed
 }

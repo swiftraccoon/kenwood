@@ -1,36 +1,70 @@
 # sextant
 
-Desktop egui D-STAR reflector client. No radio hardware.
+A window (egui) to listen and to talk on D-STAR reflectors, without a radio.
 
-`sextant` is a bin-only package: never pass `--lib` to a scoped
-`cargo doc -p sextant`, it fails with no library to document. The full gate's
-`--lib --bins` selection is a workspace-level invocation, not a per-crate one.
+The package has only a program. `cargo doc -p sextant --lib` fails, because
+there is no library to document.
 
-## Rules
+## Threads and stops
 
-- The audio worker runs on a dedicated `std::thread`; device setup, sample processing and stream teardown stay separate from the tokio session tasks.
-- Resampling is `rubato`'s windowed sinc, which bandlimits as it resamples: there is no separate anti-alias filter to add.
-- All colors come from `theme.rs` constants; never inline `Color32::from_rgb` in a panel. `LIVE` amber marks received activity and navigation accents, `TX` red marks active outgoing audio, and `OK` green marks connection state and meters. UI state describes the local UDP/audio path; it cannot establish RF transmission.
-- Stop, recording-stop, playback-stop and session termination use their independent control registers. Never route terminal requests through a bounded ordinary-command queue.
-- Keep unique worker/task completion handles in `main`; join cleanup after the GUI exits and before destroying the runtime. Backend device operations and file sync have no portable cancellation deadline.
-- WAV playback accepts only bounded 16-bit integer PCM with validated channel/rate geometry. Preserve sample errors, 20 ms file cadence and counted ring/diagnostic overflow.
-- At most one `Overlay` is open at a time; model overlay visibility as that enum, never as per-overlay bools (`struct_excessive_bools` counts every bool in `App`).
-- Heard history uses UTC wall-clock timestamps, not `Instant`, so the persisted file survives restarts. The debug event log stamps in the operator's `TimeMode`, which defaults to Local.
-- Connect handshakes and TX stream-ID generation delegate to `dstar_gateway::tokio_shell` (`drive_connecting`, `fresh_stream_id`); do not hand-roll either.
+- The audio devices, the codec and the WAV files belong to the audio thread, a
+  `std::thread`. The link belongs to a task of tokio. Keep the two apart.
+- Requests to stop a transmission, a recording, a playback, the link or the
+  program go through the counters of `audio::AudioControl` and
+  `session::SessionHandle`. Never send them through a queue, which can be full.
+- `main` waits for the audio thread and for the session after the window has
+  closed and before the runtime ends. Closing a device or syncing a file can
+  take any time, so wait for them nowhere else.
+- The process tests use only arguments that end before the window opens.
 
-## UI lint gotchas
+## Audio
 
-- `#[expect(dead_code)]` for "consumed by a later task" items is per-target: an item used only by `#[cfg(test)]` tests leaves the expect unfulfilled in the test target while still needed in the bin target. Give the item a real bin-target consumer instead, or defer adding it.
-- `clippy::format_collect`: build multi-line strings with `fold` plus `writeln!`, not `.map(format!).collect()`.
+- `rubato` limits the bandwidth while it resamples. Do not add a filter against
+  aliasing.
+- A WAV file to play or to send has 16-bit integers, 1 to 8 channels, 8 to 192
+  kHz, at most 64 MiB and five minutes. A sample that cannot be read is an
+  error, never silence.
+- A file goes out in steps of 20 ms. After a delay the lost time is not made up.
+- Samples and messages that find a buffer full are counted and reported.
 
-## Reflector directory gotcha
+## Window
 
-- Do not fetch the XLX self-registration registry: its server exposes only unauthenticated plaintext HTTP, and its generated addresses must not be trusted for connections. `hosts.rs` never reads `reflectors.tsv`, the operator-local cache of those rows; that file is untracked and is not expected in the tree.
-- Pre-hardening settings may contain addresses copied from that cache. `reflector_address_epoch` gates a one-time migration that resets the current target and clears host-bearing favorites and recents while preserving unrelated settings. Do not remove or bypass that marker.
-- Directory sources are the bundled POLARIS entry and the DPlus auth `HostList`, plus manual host entry. DPlus auth entries have dedup precedence and the picker shows per-row provenance.
-- `hosts.rs` merges provenance-tagged runtime directory rows; it has no host-file sources. File-based host ingestion belongs in core `HostFile`. A single directory future stays in the session loop and is cancelled with that session's terminal request.
+- All colors are constants of `theme.rs`; never write `Color32::from_rgb`
+  anywhere else. `LIVE` (amber) is for what is received and for the page and
+  the favorites that are chosen, `TX` (red) for audio that is sent, `OK` (green)
+  for the link and the level meters.
+- The window tells the state of the link and of the audio. Never let it say that
+  something was sent on the air.
+- At most one `Overlay` is open. Keep it an enum: Clippy counts every `bool` in
+  `App` (`struct_excessive_bools`).
+- The times of heard stations are in UTC and no `Instant`, since the file is
+  read after a restart. The event log uses the clock that the user chose
+  (`TimeMode`), local time at first.
+- Build a text of several lines with `fold` and `writeln!`; Clippy refuses
+  `.map(format!).collect()` (`format_collect`).
+- `#[expect(dead_code)]` on an item that only a test uses fails in the build of
+  the tests. Use the item in the program, or add it later.
+- Messages, the log file and the exit code come from `cli-console`, and
+  `main.rs` denies the print lints.
+
+## Reflectors
+
+- `dstar_gateway::tokio_shell` links to reflectors (`Connector`) and chooses the
+  ID of a transmission (`fresh_stream_id`). Do neither here.
+- The directory has POLARIS from `hosts.rs` and the answer of the DPlus login
+  server. `dstar_gateway_core::hosts` checks and merges the entries, and the
+  list shows where each one comes from. The user enters all others.
+- Never load the XLX registry. Anyone can register an address there, and its
+  server has only plain HTTP.
+- `reflector_address_epoch` in the settings file says that its addresses are
+  built in, entered by the user or given by the DPlus login server. A file
+  without the present value is not used: the program starts with its defaults,
+  says so and renames the file. Never read settings without this check. Change
+  the value when one of the sources is no longer trusted.
+- At most one request to the login server is under way. A request to stop the
+  link drops it, too.
 
 ## License
 
-Dual-licensed GPL-2.0-or-later OR GPL-3.0-or-later because it depends on
-`mbelib-rs` with the `encoder` feature (OP25 ports are GPL-3.0+).
+`GPL-2.0-or-later OR GPL-3.0-or-later`, because `mbelib-rs` with the feature
+`encoder` has code from OP25 under GPL-3.0-or-later.
