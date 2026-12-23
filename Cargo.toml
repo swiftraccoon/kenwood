@@ -23,6 +23,7 @@ members = [
     "tmd750-repl",
     "mmdvm",
     "mmdvm-core",
+    "nmea-codec",
     "dmr-rewind",
     "dmr-rewind-core",
     "pulsar",

@@ -1,0 +1,21 @@
+[package]
+name = "nmea-codec"
+version = "0.1.0"
+authors = ["swiftraccoon"]
+categories = ["parser-implementations", "science::geo"]
+edition = "2024"
+keywords = ["nmea", "gps", "ham-radio", "aprs", "amateur-radio"]
+license = "GPL-2.0-or-later"
+publish = false
+repository = "https://github.com/swiftraccoon/kenwood"
+rust-version = "1.99"
+description = "NMEA 0183 sentences of GPS receivers and Kenwood radios"
+
+[dependencies]
+thiserror = "2.0.21"
+
+[dev-dependencies]
+proptest = "1.12.0"
+
+[lints]
+workspace = true
