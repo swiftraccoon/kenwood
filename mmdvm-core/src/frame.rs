@@ -2,32 +2,49 @@
 // G4KLX, Copyright (C) 2015-2026, licensed under GPL-2.0-or-later.
 // See LICENSE for full attribution.
 
-//! Incremental MMDVM framing in the short and extended wire forms.
-//!
-//! A short frame is `[0xE0, total_length, command, payload...]`. An extended
-//! frame is `[0xE0, 0, total_length_minus_255, command, payload...]`.
-//! `MMDVMHost/Modem.cpp` uses the extended form in `writeFMData` and decodes
-//! both forms in `getResponse`.
-//! See the [frame example](crate#encode-and-decode-a-frame).
+//! Frames in their two forms. `MMDVMHost/Modem.cpp` sends the long one in
+//! `writeFMData` and reads both in `getResponse`.
 
 use crate::command::{Command, MMDVM_FRAME_START};
 use crate::error::MmdvmError;
 
-/// Bytes in a short frame header: start, length and command.
+/// The length of the shortest frame, which has no payload, in bytes.
 pub const MIN_FRAME_LEN: u8 = 3;
 
-/// Payload bytes representable in the short wire form.
+/// The longest payload of a frame in the short form, in bytes.
 pub const MAX_SHORT_PAYLOAD_LEN: usize = 252;
 
-/// Payload bytes representable in the extended wire form: `510 - 4`.
+/// The longest payload of any frame, in bytes.
 pub const MAX_PAYLOAD_LEN: usize = 506;
 
-/// A command identifier and an owned payload of at most 506 bytes.
+/// A command with its payload of up to 506 bytes.
 ///
-/// Construction bounds the payload so every frame can be encoded. Known and
-/// unrecognized command identifiers use the same framing; command-specific
-/// payload validation belongs to its parser or modem operation.
-/// See the [frame example](crate#encode-and-decode-a-frame).
+/// A frame has one of two forms:
+///
+/// | Byte | Short, up to 252 bytes of payload | Extended, up to 506 |
+/// | --- | --- | --- |
+/// | 0 | `0xE0` | `0xE0` |
+/// | 1 | length of the frame, 3 to 255 | 0 |
+/// | 2 | command | length of the frame less 255 |
+/// | 3 | payload | command |
+/// | 4 | | payload |
+///
+/// Any payload is accepted for any command.
+///
+/// ```
+/// use mmdvm_core::{Command, MmdvmFrame};
+///
+/// let voice = MmdvmFrame::with_payload(Command::DSTAR_DATA, vec![0xAA; 12])?;
+/// assert_eq!(voice.to_bytes()[..3], [0xE0, 15, 0x11]);
+///
+/// let long = MmdvmFrame::with_payload(Command::FM_DATA, vec![0x55; 300])?;
+/// assert_eq!(long.to_bytes()[..4], [0xE0, 0, 49, 0x65]);
+///
+/// let (read, length) = MmdvmFrame::from_bytes(&long.to_bytes())?
+///     .ok_or("incomplete")?;
+/// assert_eq!((read, length), (long, 304));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MmdvmFrame {
     command: Command,
@@ -35,7 +52,7 @@ pub struct MmdvmFrame {
 }
 
 impl MmdvmFrame {
-    /// Construct an empty command or response frame.
+    /// Create a frame without a payload.
     #[must_use]
     pub const fn new(command: Command) -> Self {
         Self {
@@ -44,12 +61,12 @@ impl MmdvmFrame {
         }
     }
 
-    /// Construct a frame, retaining the supplied payload allocation.
+    /// Create a frame with a payload.
     ///
     /// # Errors
     ///
-    /// Returns [`MmdvmError::PayloadTooLarge`] when the payload exceeds
-    /// [`MAX_PAYLOAD_LEN`] bytes. No frame is produced on rejection.
+    /// Returns [`MmdvmError::PayloadTooLarge`] for more than
+    /// [`MAX_PAYLOAD_LEN`] bytes.
     pub fn with_payload(command: Command, payload: Vec<u8>) -> Result<Self, MmdvmError> {
         if payload.len() > MAX_PAYLOAD_LEN {
             return Err(MmdvmError::PayloadTooLarge { len: payload.len() });
@@ -57,30 +74,27 @@ impl MmdvmFrame {
         Ok(Self { command, payload })
     }
 
-    /// Return the command or response identifier.
+    /// Return the command.
     #[must_use]
     pub const fn command(&self) -> Command {
         self.command
     }
 
-    /// Borrow the complete payload.
+    /// Return the payload.
     #[must_use]
     pub fn payload(&self) -> &[u8] {
         &self.payload
     }
 
-    /// Consume the frame and transfer its payload allocation.
+    /// Return the payload without a copy.
     #[must_use]
     pub fn into_payload(self) -> Vec<u8> {
         self.payload
     }
 
-    /// Encode this frame using the shortest representable wire form.
+    /// Encode the frame, in the short form if the payload fits into it.
     ///
-    /// Payloads through 252 bytes use a three-byte header. Larger payloads
-    /// use a four-byte header; the total frame occupies at most 510 bytes.
-    /// Decoding an extended frame with a shorter payload and re-encoding it
-    /// preserves the command and payload while choosing the short header.
+    /// A frame that was read in the extended form can therefore become shorter.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut wire = Vec::with_capacity(self.payload.len() + 4);
@@ -96,19 +110,16 @@ impl MmdvmFrame {
         wire
     }
 
-    /// Decode one frame at the beginning of a borrowed byte buffer.
+    /// Decode the frame at the beginning of `data`.
     ///
-    /// Returns `Ok(None)` for every incomplete prefix, including an empty
-    /// buffer. A complete frame returns its owned command/payload and the
-    /// number of consumed bytes; subsequent bytes remain with the caller.
-    /// Both wire forms are accepted, including extended total lengths
-    /// `255..=510`. A complete frame allocates only its payload copy.
+    /// Returns the frame and its length in bytes; what follows belongs to the
+    /// next frame. Returns `None` while `data` has only a part of the frame, or
+    /// nothing: read more bytes and call this again with all of them.
     ///
     /// # Errors
     ///
     /// Returns [`MmdvmError::InvalidStartByte`] when the first byte is not
-    /// `0xE0`, or [`MmdvmError::InvalidLength`] for short length bytes 1 or 2.
-    /// A zero length byte starts an extended header and requires a third byte.
+    /// `0xE0`, or [`MmdvmError::InvalidLength`] when the length is 1 or 2.
     pub fn from_bytes(data: &[u8]) -> Result<Option<(Self, usize)>, MmdvmError> {
         let Some(&first) = data.first() else {
             return Ok(None);

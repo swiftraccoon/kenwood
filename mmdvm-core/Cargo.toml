@@ -12,6 +12,7 @@ rust-version = "1.99"
 description = "Sans-io Rust codec for the MMDVM ham radio digital voice modem protocol"
 
 [dependencies]
+checked-newtype = { path = "../checked-newtype" }
 thiserror = "2.0.21"
 
 [dev-dependencies]

@@ -1,74 +1,68 @@
-//! Error types for the MMDVM codec.
-//!
-//! All fallible codec operations return `Result<_, MmdvmError>`.
-//! Variants carry raw bytes / lengths so callers can pattern-match
-//! without parsing error strings.
+//! The error of all operations of the crate.
 
 use thiserror::Error;
 
-/// Errors produced by the MMDVM codec.
-///
-/// See the [framing](crate#encode-and-decode-a-frame) and
-/// [response](crate#parse-version-and-status-responses) examples.
+/// Why bytes are no frame or no reply, or why a frame cannot be made.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum MmdvmError {
     /// The first byte is not `0xE0`.
     #[error("invalid start byte: 0x{got:02X} (expected 0xE0)")]
     InvalidStartByte {
-        /// The byte found at position 0.
+        /// The first byte.
         got: u8,
     },
-    /// The length field is 1 or 2: shorter than any frame can be,
-    /// and not the extended-form marker (0).
+    /// The length of a frame is 1 or 2, but the shortest frame has 3 bytes.
     #[error("invalid length field: {len} (minimum 3)")]
     InvalidLength {
-        /// The raw length byte.
+        /// The length in the frame.
         len: u8,
     },
-    /// Payload exceeds the 506 bytes representable by an extended frame.
+    /// A payload is longer than [`MAX_PAYLOAD_LEN`](crate::MAX_PAYLOAD_LEN).
     #[error("MMDVM payload too large: {len} bytes (maximum 506)")]
     PayloadTooLarge {
-        /// Requested payload length in bytes.
+        /// Length of the payload in bytes.
         len: usize,
     },
-    /// Status response was too short to parse.
+    /// A status is too short.
     #[error("status response too short: {len} bytes (need at least {min})")]
     InvalidStatusLength {
-        /// Number of bytes actually seen.
+        /// Length of the payload in bytes.
         len: usize,
-        /// Minimum required.
+        /// The shortest length for this version of the protocol.
         min: usize,
     },
-    /// Version response lacks its protocol byte or complete fixed header.
+    /// A version reply is empty or ends before the description.
     #[error("unexpected version response payload")]
     InvalidVersionResponse,
-    /// A version byte names a protocol this codec does not implement.
+    /// The version of the protocol is neither 1 nor 2.
     #[error("unsupported MMDVM protocol version: {protocol}")]
     UnsupportedProtocolVersion {
-        /// Unrecognized protocol version byte.
+        /// The version in the reply.
         protocol: u8,
     },
-    /// Firmware description bytes are not valid UTF-8.
+    /// The description of a modem is not UTF-8.
     #[error("invalid UTF-8 in version description at byte {valid_up_to}")]
     InvalidVersionText {
-        /// Valid prefix length within the description bytes.
+        /// How many bytes of the description are valid before the error.
         valid_up_to: usize,
-        /// Invalid sequence length, or none for an incomplete sequence.
+        /// Length of the invalid bytes, or `None` if the description ends within
+        /// a character.
         error_len: Option<usize>,
     },
-    /// A description contains a control character before its trailing padding.
+    /// The description of a modem has a control character, and not only at its
+    /// end.
     #[error("control character {character:?} in version description at byte {byte_offset}")]
     VersionDescriptionControl {
-        /// UTF-8 byte offset within the description.
+        /// Position of the character in the description, in bytes.
         byte_offset: usize,
-        /// Rejected control character.
+        /// The character.
         character: char,
     },
-    /// A strict mode conversion received an unrecognized mode byte.
+    /// A byte is no [`ModemMode`](crate::ModemMode).
     #[error("unknown MMDVM modem mode: 0x{mode:02X}")]
     InvalidModemMode {
-        /// Unrecognized mode byte.
+        /// The byte.
         mode: u8,
     },
 }

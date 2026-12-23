@@ -1,8 +1,11 @@
 //! Framing vectors and incremental decoding properties.
 
+use checked_newtype as _;
 use thiserror as _;
 
-use mmdvm_core::{Command, MAX_PAYLOAD_LEN, MMDVM_FRAME_START, MmdvmError, MmdvmFrame};
+use mmdvm_core::{
+    Command, FrameReader, MAX_PAYLOAD_LEN, MMDVM_FRAME_START, MmdvmError, MmdvmFrame,
+};
 use proptest::prelude::*;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -57,8 +60,77 @@ fn malformed_start_and_short_lengths_are_rejected() -> TestResult {
     Ok(())
 }
 
+/// All frames that the reader has now, and how many errors came between them.
+fn drain(reader: &mut FrameReader) -> (Vec<MmdvmFrame>, usize) {
+    let results: Vec<_> = std::iter::from_fn(|| reader.next_frame()).collect();
+    let all = results.len();
+    let frames: Vec<_> = results.into_iter().filter_map(Result::ok).collect();
+    let errors = all - frames.len();
+    (frames, errors)
+}
+
+#[test]
+fn a_start_byte_with_an_impossible_length_costs_no_frame() {
+    // A frame has at least 3 bytes, so the length 2 begins none. The byte behind
+    // it begins a real frame.
+    let mut reader = FrameReader::new();
+    reader.push(&[0x13, 0x37, 0xE0, 2, 0xE0, 3, 0x13]);
+    let (frames, errors) = drain(&mut reader);
+    assert_eq!(
+        frames,
+        [MmdvmFrame::new(Command::DSTAR_EOT)],
+        "the frame behind the damage"
+    );
+    assert_eq!(errors, 2, "once for the noise, once for the length");
+}
+
+#[test]
+fn the_rest_of_a_frame_can_come_later() {
+    let mut reader = FrameReader::new();
+    for byte in [0xE0, 4, 0x70] {
+        reader.push(&[byte]);
+        assert!(reader.next_frame().is_none(), "no frame after {byte:#04x}");
+    }
+    reader.push(&[0x02, 0xE0]);
+    let (frames, errors) = drain(&mut reader);
+    assert_eq!((frames.len(), errors), (1, 0), "{frames:?}");
+}
+
 proptest! {
-    /// Every encodable command and payload preserves its semantic contents.
+    /// However the stream is cut, each frame comes out whole and in order, and
+    /// noise in front of it does not cost it.
+    #[test]
+    fn prop_reader_finds_every_frame(
+        parts in proptest::collection::vec(
+            (
+                proptest::collection::vec(0_u8..MMDVM_FRAME_START, 0..4),
+                any::<u8>(),
+                proptest::collection::vec(any::<u8>(), 0..=MAX_PAYLOAD_LEN),
+            ),
+            0..6,
+        ),
+        size in 1_usize..700,
+    ) {
+        let mut stream = Vec::new();
+        let mut sent = Vec::new();
+        for (noise, command, payload) in parts {
+            let frame = MmdvmFrame::with_payload(Command::from(command), payload)
+                .map_err(to_test_error)?;
+            stream.extend(noise);
+            stream.extend(frame.to_bytes());
+            sent.push(frame);
+        }
+        let mut reader = FrameReader::new();
+        let mut found = Vec::new();
+        for piece in stream.chunks(size) {
+            reader.push(piece);
+            found.extend(drain(&mut reader).0);
+        }
+        prop_assert_eq!(found, sent);
+        prop_assert_eq!(reader, FrameReader::new(), "nothing is left");
+    }
+
+    /// A frame that is written and read again is the same.
     #[test]
     fn prop_roundtrip_any_command_payload(
         command in any::<u8>(),
@@ -74,7 +146,8 @@ proptest! {
         prop_assert_eq!(parsed, frame);
     }
 
-    /// Arbitrary input can only produce a bounded frame, an error or an incomplete result.
+    /// Any bytes give an error, `None`, or a frame that lies within them and has
+    /// at most 506 bytes of payload.
     #[test]
     fn prop_decode_arbitrary_bytes_never_panics(
         data in proptest::collection::vec(any::<u8>(), 0..600),
@@ -85,7 +158,7 @@ proptest! {
         }
     }
 
-    /// Every strict prefix requests more bytes in both wire forms.
+    /// A part of a frame gives `None`, in both forms.
     #[test]
     fn prop_partial_frames_request_more_bytes(
         command in any::<u8>(),

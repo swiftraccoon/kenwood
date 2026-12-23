@@ -2,56 +2,52 @@
 // G4KLX, Copyright (C) 2015-2026, licensed under GPL-2.0-or-later.
 // See LICENSE for full attribution.
 
-//! Modem hardware family, inferred from the `GetVersion` description.
-//!
-//! Mirrors `enum class HW_TYPE` in `MMDVMHost/Defines.h:54-67` and
-//! the memcmp-based detection in `MMDVMHost/Modem.cpp:1997-2020`.
+//! The kind of a modem: `HW_TYPE` in `MMDVMHost/Defines.h:54-67`, found as in
+//! `MMDVMHost/Modem.cpp:1997-2020`.
 
 use std::fmt;
 
-/// Hardware type enum matching `HW_TYPE` in `MMDVMHost`.
+/// The kind of a modem, by the text with which its description begins.
 ///
-/// Classification uses reported description prefixes. See the
-/// [version example](crate#parse-version-and-status-responses).
+/// `MMDVMHost` tells the same kinds apart. Formatting gives the text without
+/// the blank or hyphen at its end.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HwType {
-    /// The `MMDVM ` description prefix.
+    /// `MMDVM` and a blank.
     Mmdvm,
-    /// The `DVMEGA` description prefix.
+    /// `DVMEGA`.
     DvMega,
-    /// The `ZUMspot` description prefix.
+    /// `ZUMspot`.
     MmdvmZumSpot,
-    /// The `MMDVM_HS_Hat` description prefix.
+    /// `MMDVM_HS_Hat`.
     MmdvmHsHat,
-    /// The `MMDVM_HS_Dual_Hat` description prefix.
+    /// `MMDVM_HS_Dual_Hat`.
     MmdvmHsDualHat,
-    /// The `Nano_hotSPOT` description prefix.
+    /// `Nano_hotSPOT`.
     NanoHotspot,
-    /// The `Nano_DV` description prefix.
+    /// `Nano_DV`.
     NanoDv,
-    /// The `D2RG_MMDVM_HS` description prefix.
+    /// `D2RG_MMDVM_HS`.
     D2rgMmdvmHs,
-    /// The `MMDVM_HS-` description prefix.
+    /// `MMDVM_HS-`.
     MmdvmHs,
-    /// The `OpenGD77_HS` description prefix.
+    /// `OpenGD77_HS`.
     OpenGd77Hs,
-    /// The `SkyBridge` description prefix.
+    /// `SkyBridge`.
     SkyBridge,
-    /// Unknown hardware (description didn't match any known prefix).
+    /// Any other text.
     Unknown,
 }
 
 impl HwType {
-    /// Guess the hardware type from a `GetVersion` description string.
+    /// Find the kind of a modem in its
+    /// [description](crate::VersionResponse::description).
     ///
-    /// The description is matched against the same set of prefixes that
-    /// `MMDVMHost/Modem.cpp:1997-2020` uses. Other descriptions return
-    /// [`HwType::Unknown`].
+    /// Upper and lower case count.
     #[must_use]
     pub fn from_description(desc: &str) -> Self {
-        // Order mirrors the reference implementation so ambiguous
-        // descriptions resolve to the same variant.
+        // The order is that of `MMDVMHost`.
         if desc.starts_with("MMDVM ") {
             return Self::Mmdvm;
         }
@@ -127,11 +123,7 @@ mod tests {
 
     #[test]
     fn mmdvm_hs_dual_hat_before_mmdvm_hs_hat_alternative() {
-        // Both prefixes start with "MMDVM_HS_" but diverge at the
-        // next character ("Hat" vs "Dual_Hat"), so the single-hat
-        // check (which runs first, mirroring the reference order)
-        // can never shadow the dual-hat match. This test pins that
-        // both resolve to their own variant.
+        // Both begin with "MMDVM_HS_", and the shorter one is tried first.
         assert_eq!(
             HwType::from_description("MMDVM_HS_Hat v2"),
             HwType::MmdvmHsHat

@@ -18,6 +18,7 @@ pub use frame::{MAX_PAYLOAD_LEN, MAX_SHORT_PAYLOAD_LEN, MIN_FRAME_LEN, MmdvmFram
 pub use hw_type::HwType;
 pub use mode::ModemMode;
 pub use nak::NakReason;
+pub use reader::FrameReader;
 pub use status::{ModemStatus, StatusFlags};
 pub use version::{ProtocolVersion, VersionResponse};
 
@@ -28,5 +29,6 @@ mod frame;
 mod hw_type;
 mod mode;
 mod nak;
+mod reader;
 mod status;
 mod version;

@@ -2,33 +2,29 @@
 // G4KLX, Copyright (C) 2015-2026, licensed under GPL-2.0-or-later.
 // See LICENSE for full attribution.
 
-//! Supported version responses with checked text and complete fixed headers.
-//!
-//! `MMDVMHost/Modem.cpp` reads version-1 text at payload offset 1 and
-//! version-2 text at offset 20. The latter follows two capability bytes,
-//! a CPU-type byte and a sixteen-byte device identifier.
-//! See the [version example](crate#parse-version-and-status-responses).
+//! The version reply, with the offsets that `MMDVMHost/Modem.cpp` uses.
 
 use std::fmt;
 
 use crate::capabilities::Capabilities;
 use crate::error::MmdvmError;
 
-/// A protocol version supported by the response parsers.
+/// The version of the protocol that a modem speaks.
 ///
-/// Conversion from a wire byte rejects unsupported versions. See the
-/// [version example](crate#parse-version-and-status-responses).
+/// It selects the layout of the version reply and of the status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ProtocolVersion {
-    /// Version 1: description follows the protocol byte.
+    /// Version 1. [`ModemStatus::parse_v1`](crate::ModemStatus::parse_v1) reads
+    /// the status.
     V1,
-    /// Version 2: description follows the twenty-byte fixed header.
+    /// Version 2. [`ModemStatus::parse_v2`](crate::ModemStatus::parse_v2) reads
+    /// the status.
     V2,
 }
 
 impl ProtocolVersion {
-    /// Return the protocol's wire byte, either 1 or 2.
+    /// Return 1 or 2.
     #[must_use]
     pub const fn get(self) -> u8 {
         match self {
@@ -38,6 +34,11 @@ impl ProtocolVersion {
     }
 }
 
+/// Reads the first byte of a version reply.
+///
+/// # Errors
+///
+/// Returns [`MmdvmError::UnsupportedProtocolVersion`] unless it is 1 or 2.
 impl TryFrom<u8> for ProtocolVersion {
     type Error = MmdvmError;
 
@@ -62,13 +63,30 @@ impl fmt::Display for ProtocolVersion {
     }
 }
 
-/// A supported version response with validated, owned firmware text.
+/// What a modem answers to
+/// [`Command::GET_VERSION`](crate::Command::GET_VERSION).
 ///
-/// Protocol-1 responses carry no capability bytes; protocol-2 responses carry
-/// exactly two, including any unrecognized bits. An empty description is
-/// representable; a caller using it to identify a modem supplies its own
-/// identity requirements. See the
-/// [version example](crate#parse-version-and-status-responses).
+/// | Byte of the payload | Version 1 | Version 2 |
+/// | --- | --- | --- |
+/// | 0 | 1 | 2 |
+/// | 1 and 2 | description, up to the end | [`Capabilities`] |
+/// | 3 | | type of the processor |
+/// | 4 to 19 | | ID of the device |
+/// | from 20 | | description, up to the end |
+///
+/// ```
+/// use mmdvm_core::VersionResponse;
+///
+/// let mut payload = vec![2, 0x41, 0x01, 0];
+/// payload.extend([0; 16]);
+/// payload.extend(b"MMDVM 20240101\0");
+///
+/// let version = VersionResponse::parse(&payload)?;
+/// assert_eq!(version.description(), "MMDVM 20240101");
+/// let modes = version.capabilities().ok_or("version 1")?;
+/// assert!(modes.has_dstar() && modes.has_fm() && modes.has_pocsag());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VersionResponse {
     protocol: ProtocolVersion,
@@ -77,19 +95,20 @@ pub struct VersionResponse {
 }
 
 impl VersionResponse {
-    /// Parse a complete version-response payload.
+    /// Read the payload of a version reply.
     ///
-    /// Version 1 requires its protocol byte; version 2 requires all twenty
-    /// fixed-header bytes. Description bytes must be UTF-8. Trailing NULs and
-    /// ASCII whitespace are removed together; controls within the remaining
-    /// description are rejected. The caller retains the original wire bytes.
+    /// NULs and ASCII whitespace at the end of the description are removed. The
+    /// description can be empty; whether that is enough to know the modem is up
+    /// to the caller.
     ///
     /// # Errors
     ///
-    /// Returns [`MmdvmError::InvalidVersionResponse`] for an incomplete header,
-    /// [`MmdvmError::UnsupportedProtocolVersion`] for another protocol byte,
-    /// [`MmdvmError::InvalidVersionText`] for invalid UTF-8, or
-    /// [`MmdvmError::VersionDescriptionControl`] for embedded control characters.
+    /// | Error | Reason |
+    /// | --- | --- |
+    /// | [`MmdvmError::InvalidVersionResponse`] | no byte, or fewer than 20 with version 2 |
+    /// | [`MmdvmError::UnsupportedProtocolVersion`] | neither version 1 nor 2 |
+    /// | [`MmdvmError::InvalidVersionText`] | the description is not UTF-8 |
+    /// | [`MmdvmError::VersionDescriptionControl`] | a control character within the description |
     pub fn parse(payload: &[u8]) -> Result<Self, MmdvmError> {
         let protocol = ProtocolVersion::try_from(
             payload
@@ -137,36 +156,32 @@ impl VersionResponse {
         })
     }
 
-    /// Return the supported protocol that selects the status layout.
+    /// Return the version of the protocol.
     #[must_use]
     pub const fn protocol(&self) -> ProtocolVersion {
         self.protocol
     }
 
-    /// Borrow the validated description after trailing-padding removal.
+    /// Return the description, the name and version of the firmware.
     #[must_use]
     pub fn description(&self) -> &str {
         &self.description
     }
 
-    /// Return the two wire capability bytes on protocol 2, or none on protocol 1.
+    /// Return the modes that the modem offers, or `None` with version 1, which
+    /// does not send them.
+    ///
+    /// `MMDVMHost` assumes D-STAR, DMR, YSF, P25, NXDN and POCSAG then, but not
+    /// FM.
     #[must_use]
     pub const fn capabilities(&self) -> Option<Capabilities> {
         self.capabilities
     }
 
-    /// Consume this response and transfer its description allocation.
+    /// Return the description without a copy.
     #[must_use]
     pub fn into_description(self) -> String {
         self.description
-    }
-}
-
-impl TryFrom<&[u8]> for VersionResponse {
-    type Error = MmdvmError;
-
-    fn try_from(payload: &[u8]) -> Result<Self, Self::Error> {
-        Self::parse(payload)
     }
 }
 

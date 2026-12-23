@@ -2,55 +2,51 @@
 // G4KLX, Copyright (C) 2015-2026, licensed under GPL-2.0-or-later.
 // See LICENSE for full attribution.
 
-//! NAK response reason codes.
-//!
-//! A negative acknowledgement is `[0xE0, 5, 0x7F, command, reason]`.
-//! Names follow `MMDVM/SerialPort.cpp` `processMessage` and
-//! `MMDVM/DStarTX.cpp` `writeHeader`/`writeData`. Firmware state and command
-//! context can share one reason byte.
-//! See the [NAK example](crate#inspect-negative-acknowledgements).
+//! Why a modem refuses a command: the codes of `processMessage` in
+//! `MMDVM/SerialPort.cpp`, and of `writeHeader` and `writeData` in
+//! `MMDVM/DStarTX.cpp`.
 
 use std::fmt;
 
-/// NAK response reason code.
+/// Why a modem refused a command: the second byte in the payload of
+/// [`Command::NAK`](crate::Command::NAK), after the command.
 ///
-/// Unrecognized bytes retain their value. Code 5 identifies either a queue
-/// capacity refusal or a state refusal; it alone does not identify retry
-/// policy.
-/// See the [NAK example](crate#inspect-negative-acknowledgements).
+/// What a code means depends on the firmware and on the command. These are the
+/// meanings in the firmware of the MMDVM project.
+///
+/// ```
+/// use mmdvm_core::NakReason;
+///
+/// let payload = [0x11, 5]; // refuses `Command::DSTAR_DATA`
+/// let reason = NakReason::from(payload[1]);
+/// assert_eq!(reason, NakReason::QueueOrStateRejected);
+/// assert_eq!(NakReason::from(9), NakReason::Unknown { code: 9 });
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NakReason {
-    /// The command byte is not recognised.
+    /// 1: the modem does not know the command.
     InvalidCommand,
-    /// The requested mode is disabled or the active state refuses the command.
+    /// 2: the mode is switched off, or the modem refuses the command in its
+    /// present state.
     CommandUnavailable,
-    /// The command payload contains incorrect data.
+    /// 4: the payload is wrong.
     DataIncorrect,
-    /// A TX queue lacks space or the current state refuses the command.
+    /// 5: the transmit buffer is full, or the modem refuses the command in its
+    /// present state.
+    ///
+    /// Only the first of the two passes by itself, so this code alone does not
+    /// tell whether to send the command again.
     QueueOrStateRejected,
-    /// Unknown NAK reason byte; the raw code is preserved.
+    /// Any other code.
     Unknown {
-        /// Raw byte as received from the modem.
+        /// The code.
         code: u8,
     },
 }
 
 impl NakReason {
-    /// Parse a raw reason byte. Never fails: unknown codes are
-    /// captured as [`NakReason::Unknown`].
-    #[must_use]
-    pub const fn from_byte(b: u8) -> Self {
-        match b {
-            1 => Self::InvalidCommand,
-            2 => Self::CommandUnavailable,
-            4 => Self::DataIncorrect,
-            5 => Self::QueueOrStateRejected,
-            _ => Self::Unknown { code: b },
-        }
-    }
-
-    /// Return the preserved reason byte.
+    /// Return the code.
     #[must_use]
     pub const fn as_byte(self) -> u8 {
         match self {
@@ -64,8 +60,14 @@ impl NakReason {
 }
 
 impl From<u8> for NakReason {
-    fn from(byte: u8) -> Self {
-        Self::from_byte(byte)
+    fn from(code: u8) -> Self {
+        match code {
+            1 => Self::InvalidCommand,
+            2 => Self::CommandUnavailable,
+            4 => Self::DataIncorrect,
+            5 => Self::QueueOrStateRejected,
+            _ => Self::Unknown { code },
+        }
     }
 }
 
@@ -96,21 +98,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn known_reasons() {
-        assert_eq!(NakReason::from_byte(1), NakReason::InvalidCommand);
-        assert_eq!(NakReason::from_byte(2), NakReason::CommandUnavailable);
-        assert_eq!(NakReason::from_byte(3), NakReason::Unknown { code: 3 });
-        assert_eq!(NakReason::from_byte(4), NakReason::DataIncorrect);
-        assert_eq!(NakReason::from_byte(5), NakReason::QueueOrStateRejected);
+    fn four_codes_have_a_name() {
+        assert_eq!(NakReason::from(1), NakReason::InvalidCommand, "code 1");
+        assert_eq!(NakReason::from(2), NakReason::CommandUnavailable, "code 2");
+        assert_eq!(NakReason::from(4), NakReason::DataIncorrect, "code 4");
+        assert_eq!(
+            NakReason::from(5),
+            NakReason::QueueOrStateRejected,
+            "code 5"
+        );
+        for code in (0..=u8::MAX).filter(|code| ![1, 2, 4, 5].contains(code)) {
+            assert_eq!(
+                NakReason::from(code),
+                NakReason::Unknown { code },
+                "code {code}"
+            );
+        }
     }
 
     #[test]
-    fn unknown_preserves_code() {
-        assert_eq!(NakReason::from_byte(0), NakReason::Unknown { code: 0 });
-        assert_eq!(
-            NakReason::from_byte(0xFF),
-            NakReason::Unknown { code: 0xFF }
-        );
-        assert_eq!(NakReason::from_byte(6), NakReason::Unknown { code: 6 });
+    fn a_reason_gives_back_its_code() {
+        for code in 0..=u8::MAX {
+            assert_eq!(u8::from(NakReason::from(code)), code, "code {code}");
+        }
     }
 }

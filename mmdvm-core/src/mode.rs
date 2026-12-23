@@ -2,11 +2,8 @@
 // G4KLX, Copyright (C) 2015-2026, licensed under GPL-2.0-or-later.
 // See LICENSE for full attribution.
 
-//! MMDVM modem operating mode.
-//!
-//! The ordinary protocol modes follow `MMDVM/Globals.h` and the corresponding
-//! `MODE_*` constants in `MMDVMHost/Defines.h`. Host application-state
-//! sentinels are separate from modem wire modes.
+//! The mode of a modem: `MODE_*` in `MMDVMHost/Defines.h` and the states in
+//! `MMDVM/Globals.h`.
 
 use std::fmt;
 
@@ -15,26 +12,32 @@ use crate::command::{
 };
 use crate::error::MmdvmError;
 
-/// Modem operating mode (see `MODE_*` byte constants).
+/// The mode in which a modem works.
 ///
-/// Decoding is lenient: unknown bytes are mapped to `ModemMode::Idle`
-/// by [`ModemMode::from_byte`]. [`TryFrom<u8>`](Self::try_from) performs strict
-/// conversion.
-/// See the [status example](crate#parse-version-and-status-responses).
+/// The states of a modem that is being calibrated and the states that exist
+/// only within `MMDVMHost` are no modes here. There are two ways to read a byte
+/// that can be one of them:
+///
+/// ```
+/// use mmdvm_core::ModemMode;
+///
+/// assert_eq!(ModemMode::from_byte(0xFF), ModemMode::Idle);
+/// assert!(ModemMode::try_from(0xFF).is_err());
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModemMode {
-    /// No mode active.
+    /// No mode.
     Idle,
-    /// D-STAR digital voice.
+    /// D-STAR.
     Dstar,
-    /// DMR Tier II digital voice.
+    /// DMR Tier II.
     Dmr,
     /// Yaesu System Fusion (C4FM).
     Ysf,
     /// APCO Project 25.
     P25,
-    /// NXDN digital voice.
+    /// NXDN.
     Nxdn,
     /// POCSAG paging.
     Pocsag,
@@ -43,7 +46,7 @@ pub enum ModemMode {
 }
 
 impl ModemMode {
-    /// Wire byte for this mode.
+    /// Return the byte of the mode.
     #[must_use]
     pub const fn as_byte(self) -> u8 {
         match self {
@@ -58,10 +61,8 @@ impl ModemMode {
         }
     }
 
-    /// Parse a wire byte into a mode.
-    ///
-    /// Unknown bytes map to [`ModemMode::Idle`]. Use [`Self::try_from`] when an
-    /// unrecognized wire value must be rejected rather than interpreted as idle.
+    /// Read a byte. One that is no mode becomes [`ModemMode::Idle`];
+    /// [`Self::try_from`] refuses it.
     #[must_use]
     pub const fn from_byte(b: u8) -> Self {
         match b {
@@ -72,12 +73,16 @@ impl ModemMode {
             MODE_NXDN => Self::Nxdn,
             MODE_POCSAG => Self::Pocsag,
             MODE_FM => Self::Fm,
-            // MODE_IDLE and all other bytes collapse to Idle.
             _ => Self::Idle,
         }
     }
 }
 
+/// Reads a byte.
+///
+/// # Errors
+///
+/// Returns [`MmdvmError::InvalidModemMode`] for a byte that is no mode.
 impl TryFrom<u8> for ModemMode {
     type Error = MmdvmError;
 
@@ -157,7 +162,7 @@ mod tests {
     fn unknown_byte_maps_to_idle() {
         assert_eq!(ModemMode::from_byte(0xFF), ModemMode::Idle);
         assert_eq!(ModemMode::from_byte(200), ModemMode::Idle);
-        // Byte value 7 is unused (between POCSAG=6 and FM=10).
+        // 7 lies between POCSAG and FM.
         assert_eq!(ModemMode::from_byte(7), ModemMode::Idle);
     }
 
