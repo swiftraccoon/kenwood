@@ -1,9 +1,4 @@
-//! AX.25 frame encode/decode.
-//!
-//! This module hosts the [`Ax25Packet`] frame type, the byte-level
-//! [`Ax25Packet::from_bytes`]/[`Ax25Packet::to_bytes`] codec, and the
-//! FCS helper [`ax25_fcs`].
-//! All APIs are `no_std`-compatible.
+//! The frame and its bytes.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -14,18 +9,27 @@ use crate::error::Ax25Error;
 use crate::path::{DigipeaterPath, MAX_DIGIPEATERS};
 use crate::pid::Ax25Pid;
 
-/// Compute the AX.25 Frame Check Sequence (CRC-16-CCITT, polynomial
-/// `0x1021`, initial value `0xFFFF`, reflected, `xorout = 0xFFFF`) over
-/// a byte slice.
+/// The longest information field, in bytes, that stations exchange without an
+/// agreement: the default of N1 in AX.25 2.2.
 ///
-/// KISS frames do not carry the FCS (the TNC computes and strips it),
-/// but this function is provided for callers working with raw AX.25
-/// over a transport that does expect the FCS (e.g. a software modem,
-/// SDR, or packet capture tool). The byte order on the wire is
-/// little-endian: emit `(crc & 0xFF)` then `(crc >> 8)`.
-/// See the [FCS example](crate#frame-check-sequence).
+/// The packets of APRS keep to it. [`Ax25Packet`] reads and writes longer
+/// fields too.
+pub const MAX_INFORMATION_LEN: usize = 256;
+
+/// Compute the frame check sequence (FCS), the checksum of a frame on the air:
+/// CRC-16 with polynomial `0x1021`, reflected, initial value and final XOR
+/// `0xFFFF`.
+///
+/// It follows the information, low byte first. A KISS modem adds and checks it
+/// itself; a software modem needs this function. A D-PRS sentence of D-STAR has
+/// the same checksum.
+///
+/// ```
+/// let fcs = ax25_codec::frame_check_sequence(b"123456789");
+/// assert_eq!(fcs.to_le_bytes(), [0x6e, 0x90]);
+/// ```
 #[must_use]
-pub fn ax25_fcs(bytes: &[u8]) -> u16 {
+pub fn frame_check_sequence(bytes: &[u8]) -> u16 {
     let mut crc: u16 = 0xFFFF;
     for &b in bytes {
         let mut b = b;
@@ -41,34 +45,30 @@ pub fn ax25_fcs(bytes: &[u8]) -> u16 {
     !crc
 }
 
-/// Named source, destination, repeater path, and command/response fields.
-///
-/// Each field can change independently while preserving a packet's structural
-/// validity. See the [packet example](crate#encoding-and-decoding-a-packet).
+/// Who sent a frame, to whom, by which digipeaters, and whether it is a
+/// command.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Ax25Header {
-    /// Source station address.
+    /// The station that sent the frame.
     pub source: Ax25Address,
-    /// Destination address (often an APRS "tocall" like `APxxxx`).
+    /// The station that it is for. In APRS this is often the name of the
+    /// program that made the packet, such as `APRS` or `APxxxx`.
     pub destination: Ax25Address,
-    /// Digipeater path (0..=[`MAX_DIGIPEATERS`] entries).
+    /// The digipeaters that shall repeat the frame or have repeated it.
     pub digipeaters: DigipeaterPath,
-    /// AX.25 v2.2 Command/Response classification:
-    /// - `(dest_c=1, src_c=0)` → `Command` (APRS convention)
-    /// - `(dest_c=0, src_c=1)` → `Response`
-    /// - both equal → the corresponding lossless pre-v2.0 variant
+    /// Command or response. APRS packets are commands.
     pub command_response: CommandResponse,
 }
 
-/// An AX.25 modulo-8 frame with validated control, PID, and payload fields.
+/// A frame: its header, its kind, and for some kinds a protocol identifier and
+/// information.
 ///
-/// Construction checks the relationships between those fields. Header values
-/// remain independently mutable. See the
-/// [packet example](crate#encoding-and-decoding-a-packet) and
-/// [frame validation example](crate#frame-validation).
+/// [`Self::from_bytes`] reads one, [`Self::ui`] makes an APRS packet, and
+/// [`Self::new`] makes every other frame.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Ax25Packet {
-    /// Source, destination, repeater path, and command/response classification.
+    /// The addresses. They can be changed at any time, for example by a
+    /// digipeater.
     pub header: Ax25Header,
     control: Ax25Control,
     protocol: Option<Ax25Pid>,
@@ -76,21 +76,35 @@ pub struct Ax25Packet {
 }
 
 impl Ax25Packet {
-    /// Construct a packet from typed AX.25 fields.
+    /// Make a frame of any kind. The kind decides what stands behind the control
+    /// field:
     ///
-    /// This is the general constructor for modulo-8 I, S, and U frames. It
-    /// rejects structural combinations that AX.25 cannot put on the wire:
-    /// only I and UI frames carry a PID; S frames never carry information;
-    /// and only UI, FRMR, XID, and TEST U frames carry information.
-    /// Unknown U-frame modifiers preserve trailing bytes losslessly because
-    /// a future assignment may define an information field.
+    /// | Frame | Protocol identifier | Information |
+    /// |---|---|---|
+    /// | I, UI | needed | allowed |
+    /// | FRMR, XID, TEST, [`UnnumberedKind::Other`] | none | allowed |
+    /// | every other | none | none |
+    ///
+    /// ```
+    /// use ax25_codec::{Ax25Control, Ax25Header, Ax25Packet, CommandResponse};
+    ///
+    /// let header = Ax25Header {
+    ///     source: "N0CALL".parse()?,
+    ///     destination: "W1AW".parse()?,
+    ///     digipeaters: "".parse()?,
+    ///     command_response: CommandResponse::Command,
+    /// };
+    /// let connect = Ax25Packet::new(header, Ax25Control::from(0x3f), None, vec![])?;
+    /// assert_eq!(connect.to_string(), "N0CALL>W1AW <SABM P/F>");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     ///
     /// # Errors
     ///
     /// Returns [`Ax25Error::MissingProtocolIdentifier`],
-    /// [`Ax25Error::UnexpectedProtocolIdentifier`], or
-    /// [`Ax25Error::UnexpectedInformationField`] when the fields do not
-    /// match the control-field type.
+    /// [`Ax25Error::UnexpectedProtocolIdentifier`] or
+    /// [`Ax25Error::UnexpectedInformationField`] for a frame that breaks the
+    /// table.
     pub fn new(
         header: Ax25Header,
         control: Ax25Control,
@@ -106,116 +120,106 @@ impl Ax25Packet {
         })
     }
 
-    /// Construct an Unnumbered Information frame.
-    ///
-    /// UI is the connectionless frame used by APRS. Unlike the general
-    /// constructor, this common valid shape is infallible.
-    /// See the [packet example](crate#encoding-and-decoding-a-packet).
+    /// Make an unnumbered information (UI) frame with [`Ax25Pid::NoLayer3`] and
+    /// a clear poll bit: the frame of an APRS packet.
     #[must_use]
-    pub const fn unnumbered_information(
-        header: Ax25Header,
-        poll_final: PollFinal,
-        protocol: Ax25Pid,
-        information: Vec<u8>,
-    ) -> Self {
+    pub const fn ui(header: Ax25Header, information: Vec<u8>) -> Self {
         Self {
             header,
             control: Ax25Control::Unnumbered {
                 kind: UnnumberedKind::UnnumberedInformation,
-                pf: poll_final,
+                pf: PollFinal::Clear,
             },
-            protocol: Some(protocol),
+            protocol: Some(Ax25Pid::NoLayer3),
             information,
         }
     }
 
-    /// Return the typed modulo-8 control field.
+    /// Return the control field.
     #[must_use]
     pub const fn control(&self) -> Ax25Control {
         self.control
     }
 
-    /// Return the encoded control byte.
+    /// Return the control field as its byte.
     #[must_use]
     pub const fn control_byte(&self) -> u8 {
         self.control.as_byte()
     }
 
-    /// Return the protocol identifier carried by an I or UI frame.
-    ///
-    /// Supervisory and non-UI unnumbered frames have no PID field.
+    /// Return the protocol identifier, which only I and UI frames have.
     #[must_use]
     pub const fn protocol_identifier(&self) -> Option<Ax25Pid> {
         self.protocol
     }
 
-    /// Return the information bytes.
-    ///
-    /// Frames without an information field return an empty slice. Use
-    /// [`Self::has_information_field`] when the distinction between an absent
-    /// field and a present zero-length field matters.
+    /// Return the information. It is empty for a frame that has none;
+    /// [`Self::has_information_field`] tells that from an empty field.
     #[must_use]
     pub fn information(&self) -> &[u8] {
         &self.information
     }
 
-    /// Return mutable information bytes when this frame type permits them.
+    /// Return the information, to change it, if this kind of frame can have
+    /// some.
     pub fn information_mut(&mut self) -> Option<&mut Vec<u8>> {
         self.has_information_field()
             .then_some(&mut self.information)
     }
 
-    /// Return whether this frame type has an information field.
+    /// Return whether this kind of frame can have information.
     #[must_use]
     pub const fn has_information_field(&self) -> bool {
         control_allows_information(self.control)
     }
 
-    /// `true` if this is a UI frame (APRS standard).
+    /// Return whether this is a UI frame with [`Ax25Pid::NoLayer3`], with the
+    /// poll bit set or clear.
+    ///
+    /// All APRS packets are such frames. Only such a frame has a
+    /// [text form](Self::to_text).
     #[must_use]
-    pub const fn is_ui(&self) -> bool {
-        self.control.is_ui()
+    pub const fn is_ui_without_layer_3(&self) -> bool {
+        self.control.is_ui() && matches!(self.protocol, Some(Ax25Pid::NoLayer3))
     }
 
-    /// Decode one AX.25 frame from bytes without flags or FCS.
+    /// Read a frame without its flags, bit stuffing and checksum, as a KISS
+    /// modem gives it.
     ///
-    /// Handles modulo-8 I, S, and U frames. Only I and UI frames carry a PID.
-    /// Information is accepted for I, UI, FRMR, XID, TEST, and unknown U-frame
-    /// modifiers. A complete escaped PID consumes its `0xff` prefix and
-    /// extension octet before the information field.
-    ///
-    /// Callsigns are normalized to uppercase. Reserved SSID bits are ignored
-    /// on input and set to one by [`Self::to_bytes`]. Every callsign octet and
-    /// the destination SSID octet must have a clear address-extension bit.
-    ///
-    /// The decoder allocates owned callsigns, the bounded repeater path, and
-    /// a copy of the information bytes. It imposes no information-length limit;
-    /// callers cap input length before decoding when a resource limit is needed.
-    /// See the [packet example](crate#encoding-and-decoding-a-packet).
+    /// Lowercase letters in a callsign become uppercase, and the two reserved
+    /// bits of an SSID byte are ignored. The information may have any length:
+    /// limit the length of `data` if you do not trust its source.
     ///
     /// # Errors
     ///
-    /// Returns [`Ax25Error::PacketTooShort`] for fewer than 15 bytes,
-    /// [`Ax25Error::InvalidAddressExtension`] for a premature extension bit,
-    /// [`Ax25Error::InvalidCallsignByte`] for invalid or embedded-padding
-    /// characters, and [`Ax25Error::InvalidCallsign`] for an empty callsign.
-    /// A truncated repeater address returns [`Ax25Error::InvalidAddressLength`];
-    /// more than eight repeaters return [`Ax25Error::TooManyDigipeaters`].
-    /// Missing control or PID octets return [`Ax25Error::MissingControlFields`],
-    /// [`Ax25Error::MissingProtocolIdentifier`], or
-    /// [`Ax25Error::MissingProtocolIdentifierExtension`]. Forbidden trailing
-    /// information returns [`Ax25Error::UnexpectedInformationField`].
+    /// | Error | The frame |
+    /// |---|---|
+    /// | [`Ax25Error::PacketTooShort`] | has fewer than 15 bytes |
+    /// | [`Ax25Error::InvalidAddressExtension`] | ends its addresses within a callsign or behind the destination |
+    /// | [`Ax25Error::InvalidCallsignByte`], [`Ax25Error::InvalidCallsign`] | has a wrong character in a callsign, or an empty callsign |
+    /// | [`Ax25Error::InvalidAddressLength`] | ends within the address of a digipeater |
+    /// | [`Ax25Error::TooManyDigipeaters`] | has more than [`MAX_DIGIPEATERS`] |
+    /// | [`Ax25Error::MissingControlFields`] | ends behind its addresses |
+    /// | [`Ax25Error::MissingProtocolIdentifier`], [`Ax25Error::MissingProtocolIdentifierExtension`] | ends in front of its protocol identifier or within it |
+    /// | [`Ax25Error::UnexpectedInformationField`] | has information that its kind cannot have |
     pub fn from_bytes(data: &[u8]) -> Result<Self, Ax25Error> {
         decode_packet(data)
     }
 
-    /// Encode this frame without flags or FCS into a new byte vector.
+    /// Write the frame without flags, bit stuffing and checksum, as a KISS modem
+    /// takes it.
     ///
-    /// Output starts with the destination address and ends with information
-    /// bytes. Each address occupies seven octets; the control occupies one;
-    /// a PID, when present, occupies one or two. Reserved SSID bits are set
-    /// to one. The final address alone carries the extension bit.
-    /// See the [packet example](crate#encoding-and-decoding-a-packet).
+    /// | Bytes | Content |
+    /// |---|---|
+    /// | 7 | destination: six characters filled up with spaces, each shifted left by one bit, and the SSID byte |
+    /// | 7 | source |
+    /// | 7 each | digipeaters |
+    /// | 1 | control field |
+    /// | 0 to 2 | protocol identifier |
+    /// | the rest | information |
+    ///
+    /// The SSID byte has the C or H bit in bit 7, two reserved bits that are
+    /// set, the SSID in bits 4 to 1, and bit 0 set in the last address alone.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let (dest_c, src_c) = match self.header.command_response {
@@ -305,17 +309,8 @@ const fn validate_frame_fields(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Internal decode / encode
-// ---------------------------------------------------------------------------
-
-/// Decode a single AX.25 address slot from a 7-byte slice. Returns the
-/// validated [`Ax25Address`] plus the raw wire bit 7 (interpretation
-/// depends on slot; caller decides).
-///
-/// Normalizes ASCII letters to uppercase and permits trailing space padding.
-/// Callsign extension bits and embedded padding are rejected per AX.25 v2.2
-/// §3.12 and §3.12.2.
+/// Read the seven bytes of an address. The second value is bit 7 of the SSID
+/// byte: the C bit of an end of the connection, the H bit of a digipeater.
 fn decode_address(bytes: [u8; 7]) -> Result<(Ax25Address, bool), Ax25Error> {
     let mut callsign = String::with_capacity(6);
     let mut in_pad = false;
@@ -329,7 +324,6 @@ fn decode_address(bytes: [u8; 7]) -> Result<(Ax25Address, bool), Ax25Error> {
             continue;
         }
         if in_pad {
-            // Non-space byte after padding starts: malformed per §3.12.2.
             return Err(Ax25Error::InvalidCallsignByte(ch));
         }
         if !ch.is_ascii_alphanumeric() {
@@ -338,18 +332,17 @@ fn decode_address(bytes: [u8; 7]) -> Result<(Ax25Address, bool), Ax25Error> {
         callsign.push(ch.to_ascii_uppercase() as char);
     }
     let ssid_byte = *bytes.get(6).ok_or(Ax25Error::PacketTooShort)?;
-    let ssid_raw = (ssid_byte >> 1) & 0x0F;
-    let bit7 = ssid_byte & 0x80 != 0;
-    let callsign = Callsign::try_from(callsign)?;
-    let ssid = Ssid::new(ssid_raw)?;
-    Ok((Ax25Address::from_parts(callsign, ssid), bit7))
+    let address = Ax25Address {
+        callsign: Callsign::try_from(callsign)?,
+        ssid: Ssid::new((ssid_byte >> 1) & 0x0F)?,
+    };
+    Ok((address, ssid_byte & 0x80 != 0))
 }
 
-/// Encode a single AX.25 address slot into 7 bytes. `bit7` is written
-/// to wire bit 7 (interpretation depends on slot; caller decides).
-/// `is_last` sets the address-extension bit on the final address.
+/// Write an address with `bit7` in its SSID byte, as [`decode_address`] reads
+/// it. `is_last` sets the bit that ends the addresses.
 fn encode_address(addr: &Ax25Address, bit7: bool, is_last: bool) -> [u8; 7] {
-    let mut bytes = [0x40u8; 7]; // space << 1 = 0x40, right-pads to 6 chars
+    let mut bytes = [0x40u8; 7]; // a space, shifted left by one bit
     for (slot, &ch) in bytes
         .iter_mut()
         .take(6)
@@ -368,10 +361,9 @@ fn encode_address(addr: &Ax25Address, bit7: bool, is_last: bool) -> [u8; 7] {
     bytes
 }
 
-/// Decode the address sequence, control field, PID, and information.
+/// Read a frame for [`Ax25Packet::from_bytes`].
 fn decode_packet(data: &[u8]) -> Result<Ax25Packet, Ax25Error> {
-    // Minimum: dest(7) + src(7) + control(1) = 15. I and UI frames are
-    // checked for their required PID after the control field is classified.
+    // Two addresses of seven bytes and the control byte.
     if data.len() < 15 {
         return Err(Ax25Error::PacketTooShort);
     }
@@ -399,15 +391,11 @@ fn decode_packet(data: &[u8]) -> Result<Ax25Packet, Ax25Error> {
         (true, true) => CommandResponse::LegacyBothSet,
     };
 
-    // Find end of address field via the address-extension bit on the
-    // last byte of each 7-byte address.
     let mut addr_end = 14;
     let mut digipeaters = DigipeaterPath::empty();
 
     let source_ext_byte = *data.get(13).ok_or(Ax25Error::PacketTooShort)?;
     if source_ext_byte & 0x01 == 0 {
-        // More addresses follow (digipeaters). MAX_DIGIPEATERS cap
-        // prevents unbounded allocation from a malformed frame.
         loop {
             if digipeaters.len() >= MAX_DIGIPEATERS {
                 return Err(Ax25Error::TooManyDigipeaters);
@@ -430,8 +418,7 @@ fn decode_packet(data: &[u8]) -> Result<Ax25Packet, Ax25Error> {
         }
     }
 
-    let control =
-        Ax25Control::from_byte(*data.get(addr_end).ok_or(Ax25Error::MissingControlFields)?);
+    let control = Ax25Control::from(*data.get(addr_end).ok_or(Ax25Error::MissingControlFields)?);
     let (protocol, information_start) = if control_requires_protocol(control) {
         let first_pid_octet =
             *data
@@ -445,7 +432,7 @@ fn decode_packet(data: &[u8]) -> Result<Ax25Packet, Ax25Error> {
                 .ok_or(Ax25Error::MissingProtocolIdentifierExtension)?;
             Ax25Pid::escaped(extension)
         } else {
-            Ax25Pid::from_byte(first_pid_octet)?
+            Ax25Pid::try_from(first_pid_octet)?
         };
         let information_start = addr_end + 1 + protocol.wire_len();
         (Some(protocol), information_start)
@@ -467,10 +454,6 @@ fn decode_packet(data: &[u8]) -> Result<Ax25Packet, Ax25Error> {
     )
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use alloc::boxed::Box;
@@ -487,25 +470,16 @@ mod tests {
         TestCaseError::fail(alloc::format!("{e:?}"))
     }
 
-    fn make_ui_packet(
-        source: Ax25Address,
-        destination: Ax25Address,
+    fn make_header(
         digipeaters: DigipeaterPath,
-        command_or_response: CommandResponse,
-        poll_final: bool,
-        information: Vec<u8>,
-    ) -> Ax25Packet {
-        Ax25Packet::unnumbered_information(
-            Ax25Header {
-                source,
-                destination,
-                digipeaters,
-                command_response: command_or_response,
-            },
-            PollFinal::from(poll_final),
-            Ax25Pid::NoLayer3,
-            information,
-        )
+        command_response: CommandResponse,
+    ) -> Result<Ax25Header, Ax25Error> {
+        Ok(Ax25Header {
+            source: Ax25Address::new("N0CALL", 7)?,
+            destination: Ax25Address::new("APRS", 0)?,
+            digipeaters,
+            command_response,
+        })
     }
 
     fn make_test_ax25_bytes() -> Vec<u8> {
@@ -556,7 +530,7 @@ mod tests {
             frame.push(ch << 1);
         }
         frame.push(0x60);
-        for &ch in b"W6DJY " {
+        for &ch in b"W1AW  " {
             frame.push(ch << 1);
         }
         frame.push(0x60 | (9 << 1));
@@ -573,7 +547,10 @@ mod tests {
         frame.extend_from_slice(b"=test data");
 
         let packet = Ax25Packet::from_bytes(&frame)?;
-        assert_eq!(packet.header.source.callsign, "W6DJY");
+        assert_eq!(
+            packet.header.source.callsign, "W1AW",
+            "callsign of the source"
+        );
         assert_eq!(packet.header.source.ssid, 9);
         assert_eq!(packet.header.digipeaters.len(), 2);
         let digi0 = packet.header.digipeaters.first().ok_or("missing digi 0")?;
@@ -701,7 +678,7 @@ mod tests {
     fn constructor_rejects_pid_and_information_mismatches() -> TestResult {
         let source = Ax25Address::new("N0CALL", 7)?;
         let destination = Ax25Address::new("APRS", 0)?;
-        let rr = Ax25Control::from_byte(0x01);
+        let rr = Ax25Control::from(0x01);
 
         assert_eq!(
             Ax25Packet::new(
@@ -745,7 +722,7 @@ mod tests {
         // AX.25 v2.2 §3.5: only I, UI, FRMR, XID, and TEST may carry
         // information. Of those, only I and UI also require a PID (§3.4).
         for control_byte in [0x00, 0x03, 0x87, 0xAF, 0xE3] {
-            let control = Ax25Control::from_byte(control_byte);
+            let control = Ax25Control::from(control_byte);
             let protocol = control_requires_protocol(control).then_some(Ax25Pid::NoLayer3);
             let mut packet = Ax25Packet::new(
                 Ax25Header {
@@ -781,7 +758,7 @@ mod tests {
             0x01, 0x05, 0x09, 0x0D, // RR, RNR, REJ, SREJ
             0x2F, 0x6F, 0x43, 0x0F, 0x63, // SABM, SABME, DISC, DM, UA
         ] {
-            let control = Ax25Control::from_byte(control_byte);
+            let control = Ax25Control::from(control_byte);
             let packet = Ax25Packet::new(
                 Ax25Header {
                     source: source.clone(),
@@ -843,7 +820,7 @@ mod tests {
                         digipeaters: DigipeaterPath::empty(),
                         command_response: CommandResponse::LegacyBothClear,
                     },
-                    Ax25Control::from_byte(control_byte),
+                    Ax25Control::from(control_byte),
                     None,
                     Vec::new(),
                 ),
@@ -881,15 +858,12 @@ mod tests {
 
     #[test]
     fn ax25_roundtrip() -> TestResult {
-        let original = make_ui_packet(
-            Ax25Address::new("N0CALL", 7)?,
-            Ax25Address::new("APRS", 0)?,
-            DigipeaterPath::new(vec![
-                RouteEntry::new("WIDE1", 1)?,
-                RouteEntry::new("WIDE2", 1)?,
-            ])?,
-            CommandResponse::Command,
-            false,
+        let path = DigipeaterPath::new(vec![
+            RouteEntry::new("WIDE1", 1)?,
+            RouteEntry::new("WIDE2", 1)?,
+        ])?;
+        let original = Ax25Packet::ui(
+            make_header(path, CommandResponse::Command)?,
             b"!4903.50N/07201.75W-Test 73".to_vec(),
         );
 
@@ -922,16 +896,16 @@ mod tests {
 
     #[test]
     fn premature_callsign_extension_bits_are_rejected_in_every_address() -> TestResult {
-        let canonical = [
+        let valid = [
             0x82, 0xA0, 0xA4, 0xA6, 0x40, 0x40, 0xE0, 0x9C, 0x60, 0x86, 0x82, 0x98, 0x98, 0x6E,
             0xAE, 0x92, 0x88, 0x8A, 0x62, 0x40, 0x63, 0x03, 0xF0,
         ];
-        let packet = Ax25Packet::from_bytes(&canonical)?;
+        let packet = Ax25Packet::from_bytes(&valid)?;
         assert_eq!(packet.header.digipeaters.len(), 1);
         for address_start in [0, 7, 14] {
             for character in 0..6 {
                 let index = address_start + character;
-                let mut wire = canonical;
+                let mut wire = valid;
                 *wire.get_mut(index).ok_or("callsign octet")? |= 0x01;
                 assert_eq!(
                     Ax25Packet::from_bytes(&wire),
@@ -956,9 +930,9 @@ mod tests {
     }
 
     #[test]
-    fn lowercase_and_reserved_bits_normalize_to_canonical_output() -> TestResult {
-        let canonical = make_test_ax25_bytes();
-        let mut wire = canonical.clone();
+    fn lowercase_letters_and_cleared_reserved_bits_are_read_and_not_written() -> TestResult {
+        let written = make_test_ax25_bytes();
+        let mut wire = written.clone();
         for (octet, character) in wire
             .get_mut(7..13)
             .ok_or("source callsign")?
@@ -972,7 +946,7 @@ mod tests {
         }
         let packet = Ax25Packet::from_bytes(&wire)?;
         assert_eq!(packet.header.source.callsign.as_str(), "N0CALL");
-        assert_eq!(packet.to_bytes(), canonical);
+        assert_eq!(packet.to_bytes(), written);
         Ok(())
     }
 
@@ -1019,27 +993,13 @@ mod tests {
     /// at bits 4-1, and the extension bit at bit 0 of the final address.
     #[test]
     fn build_matches_hand_derived_wire_bytes() -> TestResult {
-        let destination = Ax25Address::from_parts(
-            Callsign::new("APRS").map_err(|_| "dest callsign")?,
-            Ssid::new(0).map_err(|_| "dest ssid")?,
-        );
-        let source = Ax25Address::from_parts(
-            Callsign::new("N0CALL").map_err(|_| "src callsign")?,
-            Ssid::new(7).map_err(|_| "src ssid")?,
-        );
-        let digi = RouteEntry {
-            address: Ax25Address::from_parts(
-                Callsign::new("WIDE1").map_err(|_| "digi callsign")?,
-                Ssid::new(1).map_err(|_| "digi ssid")?,
-            ),
-            has_repeated: true,
-        };
-        let packet = make_ui_packet(
-            source,
-            destination,
-            DigipeaterPath::new(vec![digi])?,
-            CommandResponse::Command,
-            false,
+        let packet = Ax25Packet::ui(
+            Ax25Header {
+                source: Ax25Address::new("N0CALL", 7)?,
+                destination: Ax25Address::new("APRS", 0)?,
+                digipeaters: DigipeaterPath::new(vec![RouteEntry::new("WIDE1", 1)?.marked_used()])?,
+                command_response: CommandResponse::Command,
+            },
             b"hello".to_vec(),
         );
         let wire = packet.to_bytes();
@@ -1064,115 +1024,84 @@ mod tests {
         Ok(())
     }
 
-    /// Canonical wire bytes retain all address, control, PID, and payload
-    /// fields through decode and encode.
     #[test]
-    fn canonical_wire_bytes_survive_parse_then_build() -> TestResult {
-        let canonical: [u8; 28] = [
+    fn a_frame_is_written_as_it_was_read() -> TestResult {
+        let frame: [u8; 28] = [
             0x82, 0xA0, 0xA4, 0xA6, 0x40, 0x40, 0xE0, 0x9C, 0x60, 0x86, 0x82, 0x98, 0x98, 0x6E,
             0xAE, 0x92, 0x88, 0x8A, 0x62, 0x40, 0xE3, 0x03, 0xF0, b'h', b'e', b'l', b'l', b'o',
         ];
-        let packet = Ax25Packet::from_bytes(&canonical)?;
-        let rebuilt = packet.to_bytes();
+        let packet = Ax25Packet::from_bytes(&frame)?;
+        assert_eq!(packet.to_bytes(), frame);
+        Ok(())
+    }
+
+    #[test]
+    fn frame_check_sequence_known_value() {
+        assert_eq!(frame_check_sequence(b"123456789"), 0x906E, "check value");
+    }
+
+    #[test]
+    fn frame_check_sequence_empty_matches_init_xor() {
+        assert_eq!(frame_check_sequence(&[]), 0x0000, "no bytes");
+    }
+
+    #[test]
+    fn ui_makes_the_frame_of_an_aprs_packet() -> TestResult {
+        let header = make_header(DigipeaterPath::empty(), CommandResponse::Command)?;
+        let packet = Ax25Packet::ui(header.clone(), b"!test".to_vec());
+        assert_eq!(packet.control_byte(), 0x03, "UI with a clear poll bit");
         assert_eq!(
-            rebuilt.as_slice(),
-            canonical.as_slice(),
-            "parse→build must be the identity on canonical wire bytes"
+            packet.protocol_identifier(),
+            Some(Ax25Pid::NoLayer3),
+            "protocol"
         );
+        assert_eq!(packet.header, header, "header");
+        assert_eq!(packet.information(), b"!test", "information");
         Ok(())
     }
 
     #[test]
-    fn ax25_fcs_known_value() {
-        assert_eq!(ax25_fcs(b"123456789"), 0x906E);
+    fn only_ui_frames_without_layer_3_are_such_frames() -> TestResult {
+        for (control, protocol, expected) in [
+            (0x03, Some(Ax25Pid::NoLayer3), true),
+            (0x13, Some(Ax25Pid::NoLayer3), true),
+            (0x03, Some(Ax25Pid::Ip), false),
+            (0xC6, Some(Ax25Pid::NoLayer3), false),
+            (0x3F, None, false),
+        ] {
+            let packet = Ax25Packet::new(
+                make_header(DigipeaterPath::empty(), CommandResponse::Command)?,
+                Ax25Control::from(control),
+                protocol,
+                Vec::new(),
+            )?;
+            assert_eq!(packet.is_ui_without_layer_3(), expected, "{packet}");
+        }
+        Ok(())
     }
 
     #[test]
-    fn ax25_fcs_empty_matches_init_xor() {
-        assert_eq!(ax25_fcs(&[]), 0x0000);
-    }
-
-    #[test]
-    fn ax25_packet_typed_accessors() -> TestResult {
-        let packet = make_ui_packet(
-            Ax25Address::new("N0CALL", 7)?,
-            Ax25Address::new("APRS", 0)?,
-            DigipeaterPath::empty(),
+    fn every_command_response_form_roundtrips() -> TestResult {
+        for form in [
             CommandResponse::Command,
-            false,
-            b"!test".to_vec(),
-        );
-        assert!(packet.is_ui());
-        assert_eq!(packet.protocol_identifier(), Some(Ax25Pid::NoLayer3));
-        Ok(())
-    }
-
-    #[test]
-    fn ax25_command_roundtrip_preserves_classification() -> TestResult {
-        let original = make_ui_packet(
-            Ax25Address::new("N0CALL", 7)?,
-            Ax25Address::new("APRS", 0)?,
-            DigipeaterPath::empty(),
-            CommandResponse::Command,
-            false,
-            b"!".to_vec(),
-        );
-        let bytes = original.to_bytes();
-        let parsed = Ax25Packet::from_bytes(&bytes)?;
-        assert_eq!(parsed.header.command_response, CommandResponse::Command);
-        Ok(())
-    }
-
-    #[test]
-    fn ax25_response_roundtrip_preserves_classification() -> TestResult {
-        let original = make_ui_packet(
-            Ax25Address::new("N0CALL", 7)?,
-            Ax25Address::new("APRS", 0)?,
-            DigipeaterPath::empty(),
             CommandResponse::Response,
-            false,
-            b"!".to_vec(),
-        );
-        let bytes = original.to_bytes();
-        let parsed = Ax25Packet::from_bytes(&bytes)?;
-        assert_eq!(parsed.header.command_response, CommandResponse::Response);
-        Ok(())
-    }
-
-    #[test]
-    fn ax25_legacy_c_bit_forms_roundtrip_losslessly() -> TestResult {
-        for legacy in [
             CommandResponse::LegacyBothClear,
             CommandResponse::LegacyBothSet,
         ] {
-            let original = make_ui_packet(
-                Ax25Address::new("N0CALL", 7)?,
-                Ax25Address::new("APRS", 0)?,
-                DigipeaterPath::empty(),
-                legacy,
-                false,
-                b"!".to_vec(),
-            );
+            let original =
+                Ax25Packet::ui(make_header(DigipeaterPath::empty(), form)?, b"!".to_vec());
             let bytes = original.to_bytes();
             let parsed = Ax25Packet::from_bytes(&bytes)?;
-            assert_eq!(parsed.header.command_response, legacy);
-            assert_eq!(parsed.to_bytes(), bytes);
+            assert_eq!(parsed.header.command_response, form, "decoded form");
+            assert_eq!(parsed.to_bytes(), bytes, "{form:?} encoded again");
         }
         Ok(())
     }
 
     #[test]
     fn ax25_repeated_digi_roundtrip_preserves_h_bit() -> TestResult {
-        let mut digi = RouteEntry::new("WIDE1", 1)?;
-        digi.has_repeated = true;
-        let original = make_ui_packet(
-            Ax25Address::new("N0CALL", 7)?,
-            Ax25Address::new("APRS", 0)?,
-            DigipeaterPath::new(vec![digi])?,
-            CommandResponse::Command,
-            false,
-            b"!".to_vec(),
-        );
+        let path = DigipeaterPath::new(vec![RouteEntry::new("WIDE1", 1)?.marked_used()])?;
+        let original = Ax25Packet::ui(make_header(path, CommandResponse::Command)?, b"!".to_vec());
         let bytes = original.to_bytes();
         let parsed = Ax25Packet::from_bytes(&bytes)?;
         assert_eq!(parsed.header.digipeaters.len(), 1);
@@ -1222,29 +1151,6 @@ mod tests {
         );
     }
 
-    // ---- Display ----
-
-    #[test]
-    fn endpoint_address_display_omits_asterisk() -> TestResult {
-        // Endpoints have no H-bit semantic, so never render `*`.
-        let addr = Ax25Address::new("APRS", 0)?;
-        assert_eq!(alloc::format!("{addr}"), "APRS");
-        let addr = Ax25Address::new("N0CALL", 7)?;
-        assert_eq!(alloc::format!("{addr}"), "N0CALL-7");
-        Ok(())
-    }
-
-    #[test]
-    fn route_entry_display_appends_asterisk_when_repeated() -> TestResult {
-        let entry = RouteEntry::new("WIDE1", 1)?;
-        assert_eq!(alloc::format!("{entry}"), "WIDE1-1");
-        let used = entry.marked_used();
-        assert_eq!(alloc::format!("{used}"), "WIDE1-1*");
-        Ok(())
-    }
-
-    // ---- Proptest ----
-
     fn arb_callsign() -> impl Strategy<Value = Callsign> {
         "[A-Z0-9]{1,6}".prop_filter_map("Callsign::new", |s| Callsign::new(&s).ok())
     }
@@ -1254,7 +1160,7 @@ mod tests {
     }
 
     fn arb_address() -> impl Strategy<Value = Ax25Address> {
-        (arb_callsign(), arb_ssid()).prop_map(|(c, s)| Ax25Address::from_parts(c, s))
+        (arb_callsign(), arb_ssid()).prop_map(|(callsign, ssid)| Ax25Address { callsign, ssid })
     }
 
     fn arb_route_entry() -> impl Strategy<Value = RouteEntry> {
@@ -1276,7 +1182,7 @@ mod tests {
     fn arb_pid() -> impl Strategy<Value = Ax25Pid> {
         prop_oneof![
             any::<u8>().prop_filter_map("complete one-octet PID", |byte| {
-                Ax25Pid::from_byte(byte).ok()
+                Ax25Pid::try_from(byte).ok()
             }),
             any::<u8>().prop_map(Ax25Pid::escaped),
         ]
@@ -1298,7 +1204,7 @@ mod tests {
             .prop_filter_map(
                 "valid frame fields",
                 |(source, destination, digipeaters, command_or_response, byte, pid, info)| {
-                    let control = Ax25Control::from_byte(byte);
+                    let control = Ax25Control::from(byte);
                     let protocol = control_requires_protocol(control).then_some(pid);
                     let information = if control_allows_information(control) {
                         info
@@ -1328,6 +1234,13 @@ mod tests {
             let bytes = p.to_bytes();
             let parsed = Ax25Packet::from_bytes(&bytes).map_err(to_test_err)?;
             prop_assert_eq!(parsed, p);
+        }
+
+        /// Every packet displays as one line without control characters.
+        #[test]
+        fn ax25_packet_displays_on_one_line(p in arb_packet()) {
+            let line = alloc::format!("{p}");
+            prop_assert!(!line.chars().any(char::is_control), "{line:?}");
         }
 
         /// Arbitrary input produces a decoded packet or a structured error.

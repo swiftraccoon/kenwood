@@ -9,9 +9,10 @@ pub use control::{
     UnknownUnnumberedKind, UnnumberedKind,
 };
 pub use error::Ax25Error;
-pub use frame::{Ax25Header, Ax25Packet, ax25_fcs};
-pub use path::{DigipeaterPath, MAX_DIGIPEATERS};
+pub use frame::{Ax25Header, Ax25Packet, MAX_INFORMATION_LEN, frame_check_sequence};
+pub use path::{DigipeaterPath, DigipeaterPathError, MAX_DIGIPEATERS};
 pub use pid::{Ax25Pid, UnknownPid};
+pub use text::{PacketText, PacketTextError};
 
 mod address;
 mod control;
@@ -19,3 +20,4 @@ mod error;
 mod frame;
 mod path;
 mod pid;
+mod text;

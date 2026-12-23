@@ -1,24 +1,30 @@
 # ax25-codec
 
-`#![no_std]` plus `alloc`, sans-io, zero async or I/O. Leaf crate: no workspace
-path dependencies. The layering rule lives in the root `AGENTS.md` section
-`Workspace boundaries`.
+`#![no_std]` with `alloc`, no I/O, no clock. Leaf crate: no workspace path
+dependencies. The layering rule is in the root `AGENTS.md` section `Workspace
+boundaries`.
 
 ## Rules
 
-- The H-bit lives on `RouteEntry`, never on `Ax25Address`. An address carries no path bits.
-- `DigipeaterPath` is the validated newtype `aprs` consumes in public signatures; add entries through `try_push` / `try_insert` rather than building a bare list.
-- UI frames are fully supported for APRS. I and S frame control decoding is present, but the connected-mode state machine is out of scope: do not grow one here.
-- Third-party wire-format cross-check material is kept out of the repository. Never cite it from committed content; keep such notes in `CLAUDE.local.md` per the root `AGENTS.md` section `Reference hierarchy`.
+- The mark that a digipeater has repeated a packet is on `RouteEntry`, never on
+  `Ax25Address`.
+- `DigipeaterPath` is the type that `aprs` takes in public signatures. Add
+  entries with `try_push` and `try_insert`, not in a list of your own.
+- The text form of a packet has one reader, `PacketText::parse`, and one writer,
+  the `Display` of `Ax25Header`. Networks with other names than AX.25 addresses
+  (APRS-IS) check the names that `PacketText` gives them.
+- The crate reads the control fields of connected mode. Do not add the state
+  machine of a connection.
+- Material of third parties for checking the wire format stays out of the
+  repository. Never cite it from committed content; keep such notes in
+  `CLAUDE.local.md` as the root `AGENTS.md` section `Reference hierarchy` says.
 
-## no_std test code
+## Tests
 
-Test modules sit inside `#![no_std]`, so the workspace conventions in the root
-`AGENTS.md` section `Test code` need core and
-alloc paths instead of `std::`:
+The test modules are inside of `#![no_std]`, so the conventions of the root
+`AGENTS.md` section `Test code` need `core` and `alloc` paths:
 
 - `type TestResult = Result<(), Box<dyn core::error::Error>>;`
-- `fn to_test_err<E: core::fmt::Debug>(e: E) -> TestCaseError { TestCaseError::fail(alloc::format!("{e:?}")) }`
-- `use alloc::boxed::Box;` and `use alloc::vec;` explicitly; there is no prelude for them.
-
-Copy the existing helper in `src/frame.rs` rather than reaching for `std::`.
+- `use alloc::boxed::Box;` and `use alloc::vec;`, because there is no prelude
+  for them.
+- For proptest, copy `to_test_err` from the tests in `src/frame.rs`.

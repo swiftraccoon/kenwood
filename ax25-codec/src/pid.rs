@@ -1,25 +1,18 @@
-//! AX.25 PID (Protocol Identifier) field classification.
+//! The protocol identifier (PID): what the information of a frame is.
 
 use crate::error::Ax25Error;
 
-/// An unassigned one-octet AX.25 protocol identifier.
+/// A protocol identifier of one byte that has no name in [`Ax25Pid`].
 ///
-/// Values with named [`Ax25Pid`] variants and the `0xFF` escape prefix cannot
-/// be represented here. Obtain this value by matching the [`Ax25Pid::Other`]
-/// result of [`Ax25Pid::from_byte`].
-/// See the [PID example](crate#control-fields-and-protocol-identifiers).
+/// Only `Ax25Pid::try_from` makes one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UnknownPid(u8);
 
 impl UnknownPid {
-    /// Return the unassigned PID octet.
+    /// Return the byte.
     #[must_use]
     pub const fn as_byte(self) -> u8 {
         self.0
-    }
-
-    const fn from_parsed(value: u8) -> Self {
-        Self(value)
     }
 }
 
@@ -29,70 +22,67 @@ impl From<UnknownPid> for u8 {
     }
 }
 
-/// AX.25 PID (Protocol Identifier) field.
+/// The protocol of the information in an I or UI frame (AX.25 v2.2 §3.4, figure
+/// 3.2).
 ///
-/// Per AX.25 v2.2 §3.4 Figure 3.2. Only a small subset is observed on APRS
-/// (`0xF0` = no layer 3). Most identifiers occupy one octet; `0xFF` is an
-/// escape prefix and requires a second protocol octet, represented by
-/// [`Self::Escape`].
-/// See the
-/// [control and PID examples](crate#control-fields-and-protocol-identifiers).
+/// APRS packets have [`Self::NoLayer3`], `0xF0`. An identifier is one byte, but
+/// `0xFF` needs a second one behind it: [`Self::Escape`].
+///
+/// ```
+/// use ax25_codec::Ax25Pid;
+///
+/// assert_eq!(Ax25Pid::try_from(0xf0), Ok(Ax25Pid::NoLayer3));
+/// assert!(Ax25Pid::try_from(0xff).is_err());
+/// assert_eq!(Ax25Pid::escaped(0x12).wire_len(), 2);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Ax25Pid {
-    /// ISO 8208 / X.25 PLP (layer 3).
+    /// ISO 8208, the packet layer of X.25.
     Iso8208,
     /// Compressed TCP/IP packet (Van Jacobson, RFC 1144).
     CompressedTcpIp,
     /// Uncompressed TCP/IP packet (Van Jacobson, RFC 1144).
     UncompressedTcpIp,
-    /// Segmentation fragment (AX.25 §4.3.2.10).
+    /// A fragment of a longer packet, divided by AX.25.
     SegmentationFragment,
     /// TEXNET datagram protocol.
     TexNet,
     /// Link Quality Protocol.
     LinkQuality,
-    /// Appletalk.
+    /// `AppleTalk`.
     Appletalk,
-    /// Appletalk ARP.
+    /// Address resolution of `AppleTalk`.
     AppletalkArp,
-    /// Internet protocol (RFC 791).
+    /// Internet Protocol (RFC 791).
     Ip,
     /// Address Resolution Protocol.
     Arp,
     /// `FlexNet`.
     FlexNet,
-    /// `NET/ROM` protocol.
+    /// `NET/ROM`.
     NetRom,
-    /// No layer-3 protocol (the APRS case, `0xF0`).
+    /// No layer 3 protocol, `0xF0`: APRS packets and plain text.
     NoLayer3,
-    /// Escaped two-octet protocol identifier.
+    /// The byte `0xFF` with a second byte that names the protocol.
     Escape {
-        /// Required octet following the `0xFF` escape prefix.
+        /// The second byte.
         extension: u8,
     },
-    /// Any unassigned one-octet identifier the library does not classify.
+    /// Any other byte.
     Other(UnknownPid),
 }
 
+/// Reads an identifier of one byte.
+///
+/// # Errors
+///
+/// Returns [`Ax25Error::MissingProtocolIdentifierExtension`] for `0xFF`, which
+/// needs a second byte: use [`Ax25Pid::escaped`].
 impl TryFrom<u8> for Ax25Pid {
     type Error = Ax25Error;
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::from_byte(value)
-    }
-}
-
-impl Ax25Pid {
-    /// Parse a complete one-octet PID field.
-    ///
-    /// The `0xFF` escape prefix is not a complete PID by itself; construct it
-    /// with [`Self::escaped`] once its required extension octet is available.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Ax25Error::MissingProtocolIdentifierExtension`] for `0xFF`.
-    pub const fn from_byte(b: u8) -> Result<Self, Ax25Error> {
-        match b {
+        match value {
             0x01 => Ok(Self::Iso8208),
             0x06 => Ok(Self::CompressedTcpIp),
             0x07 => Ok(Self::UncompressedTcpIp),
@@ -107,20 +97,19 @@ impl Ax25Pid {
             0xCF => Ok(Self::NetRom),
             0xF0 => Ok(Self::NoLayer3),
             0xFF => Err(Ax25Error::MissingProtocolIdentifierExtension),
-            other => Ok(Self::Other(UnknownPid::from_parsed(other))),
+            other => Ok(Self::Other(UnknownPid(other))),
         }
     }
+}
 
-    /// Construct a complete escaped PID from its required extension octet.
+impl Ax25Pid {
+    /// Make the identifier `0xFF` with the second byte `extension`.
     #[must_use]
     pub const fn escaped(extension: u8) -> Self {
         Self::Escape { extension }
     }
 
-    /// Return the first PID octet.
-    ///
-    /// For [`Self::Escape`], this returns the `0xFF` prefix; use
-    /// [`Self::extension_byte`] for the required second octet.
+    /// Return the first byte, which is `0xFF` for [`Self::Escape`].
     #[must_use]
     pub const fn as_byte(self) -> u8 {
         match self {
@@ -142,7 +131,7 @@ impl Ax25Pid {
         }
     }
 
-    /// Return the required second PID octet for an escaped identifier.
+    /// Return the second byte, which only [`Self::Escape`] has.
     #[must_use]
     pub const fn extension_byte(self) -> Option<u8> {
         match self {
@@ -151,7 +140,7 @@ impl Ax25Pid {
         }
     }
 
-    /// Return the encoded PID field length in octets.
+    /// Return the length in bytes, 1 or 2.
     #[must_use]
     pub const fn wire_len(self) -> usize {
         if self.extension_byte().is_some() {

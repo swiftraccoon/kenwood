@@ -1,178 +1,111 @@
 # ax25-codec
 
-AX.25 modulo-8 frame encoding and decoding for Rust 1.99 and later.
-The crate uses `no_std` plus `alloc` and performs no I/O or clock reads.
+Reads and writes AX.25 frames, the packets of amateur packet radio and APRS, as
+bytes and as text. `no_std` with `alloc`; no I/O and no clock.
 
-## Scope
+## Quick start
 
-`Ax25Packet` represents Information, Supervisory, and Unnumbered frames with a
-one-octet control field. `Ax25Header` names the destination, source, repeater
-path, and command/response classification. `Callsign`, `Ssid`, and
-`Ax25SequenceNumber` validate their domains at construction; `DigipeaterPath`
-limits paths to eight entries. `Ax25Pid` represents assigned, unassigned, and
-escaped two-octet identifiers.
-
-The byte codec accepts and emits address, control, PID, and information fields.
-Flags, FCS validation, bit stuffing, and modulo-128 control fields belong to the
-caller. KISS framing is provided by
-[`kiss-tnc`](https://github.com/swiftraccoon/kenwood/tree/main/kiss-tnc), and APRS
-information parsing by
-[`aprs`](https://github.com/swiftraccoon/kenwood/tree/main/aprs).
-
-## Encoding and decoding a packet
-
-Use named header fields to distinguish source and destination, then construct
-the frame family. UI frames carry both a PID and an information field.
+Read a packet that a modem received, and print it:
 
 ```rust
-use ax25_codec::{
-    Ax25Error, Ax25Header, Ax25Packet, Ax25Pid, CommandResponse, DigipeaterPath,
-    PollFinal,
-};
+use ax25_codec::Ax25Packet;
 
-let header = Ax25Header {
-    destination: "APRS".parse()?,
-    source: "N0CALL-7".parse()?,
-    digipeaters: DigipeaterPath::empty(),
-    command_response: CommandResponse::Command,
-};
-let packet = Ax25Packet::unnumbered_information(
-    header,
-    PollFinal::Clear,
-    Ax25Pid::NoLayer3,
-    b"hello".to_vec(),
-);
-let bytes = packet.to_bytes();
-assert_eq!(Ax25Packet::from_bytes(&bytes)?, packet);
-# Ok::<(), Ax25Error>(())
+let bytes = b"\x82\xa0\xa4\xa6\x40\x40\xe0\x9c\x60\x86\x82\x98\x98\x6f\x03\xf0hello";
+let packet = Ax25Packet::from_bytes(bytes)?;
+assert_eq!(packet.header.source, "N0CALL-7".parse()?);
+assert_eq!(packet.information(), b"hello");
+assert_eq!(packet.to_string(), "N0CALL-7>APRS:hello");
+# Ok::<(), ax25_codec::Ax25Error>(())
 ```
 
-`from_bytes` owns copies of callsigns and information bytes. Callers that process
-untrusted input impose an input-length limit before decoding; the codec bounds
-the repeater count but imposes no information-length limit.
+Make a packet to send:
 
-The decoder accepts lowercase wire callsigns and normalizes them to uppercase.
-It ignores reserved SSID bits; encoding sets those bits to one. Address-extension
-bits must occur only at the final address octet. Both legacy equal-C-bit forms
-retain their distinct `CommandResponse` variants through encoding and decoding.
+```rust
+use ax25_codec::{Ax25Header, Ax25Packet, CommandResponse};
+
+let header = Ax25Header {
+    source: "N0CALL-7".parse()?,
+    destination: "APRS".parse()?,
+    digipeaters: "WIDE1-1,WIDE2-1".parse()?,
+    command_response: CommandResponse::Command,
+};
+let bytes = Ax25Packet::ui(header, b"hello".to_vec()).to_bytes();
+assert_eq!(bytes.len(), 35);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+[`kiss-tnc`](https://github.com/swiftraccoon/kenwood/tree/main/kiss-tnc) takes
+the bytes to and from a modem.
+[`aprs`](https://github.com/swiftraccoon/kenwood/tree/main/aprs) reads and makes
+the information of APRS packets.
+
+## What to use
+
+| To | Use |
+|---|---|
+| read or write the bytes of a frame | `Ax25Packet::from_bytes`, `to_bytes` |
+| make the frame of an APRS packet | `Ax25Packet::ui` |
+| make any other frame | `Ax25Packet::new` |
+| read or write a packet as text | `Ax25Packet::from_text`, `to_text` |
+| show a packet to a person | `Display` of `Ax25Packet` |
+| divide the text of a packet from APRS-IS | `PacketText` |
+| compute the checksum of a frame | `frame_check_sequence` |
+
+## Packets as text
+
+Packet monitors, APRS-IS and some radios write a packet as text. An asterisk
+marks the last digipeater that has repeated it. This crate reads that and marks
+each of them:
+
+```rust
+use ax25_codec::Ax25Packet;
+
+let packet = Ax25Packet::from_text(b"N0CALL-7>APRS,W1AW-1,WIDE1*,WIDE2-1:on\r")?;
+let used = packet.header.digipeaters.iter().filter(|entry| entry.has_repeated);
+assert_eq!(used.count(), 2);
+assert_eq!(packet.to_string(), "N0CALL-7>APRS,W1AW-1*,WIDE1*,WIDE2-1:on<0x0d>");
+# Ok::<(), ax25_codec::PacketTextError>(())
+```
+
+`Display` shows a byte that is not printable as `<0x0d>`, so a received packet
+cannot control a terminal. `to_text` writes the bytes as they are.
+
+Names such as `N0CALL-TS` or `qAC` on APRS-IS are not AX.25 addresses.
+`PacketText` divides such a line and leaves its names to you.
 
 ## Addresses and paths
 
-`Callsign::new` and `TryFrom` reject lowercase letters; the explicit
-`new_case_insensitive` constructor accepts and uppercases them. Textual
-`Ax25Address` parsing accepts canonical uppercase callsigns and nonzero SSID
-suffixes without leading zeros. SSID zero is displayed without a suffix.
-
 ```rust
-# extern crate alloc;
-use alloc::string::String;
-use alloc::vec;
-use ax25_codec::{Ax25Address, Ax25Error, Callsign, DigipeaterPath, RouteEntry, Ssid};
+use ax25_codec::{Ax25Address, DigipeaterPath};
 
-let callsign = Callsign::try_from(String::from("N0CALL"))?;
-let address = Ax25Address::from_parts(callsign, Ssid::try_from(7)?);
-assert_eq!(address, "N0CALL-7".parse()?);
-assert!("N0CALL-07".parse::<Ax25Address>().is_err());
+let station: Ax25Address = "N0CALL-7".parse()?;
+assert_eq!(station.callsign, "N0CALL");
+assert_eq!(station.ssid, 7);
 
-let mut path = DigipeaterPath::try_from(vec![RouteEntry::new("WIDE1", 1)?])?;
-path.try_insert(1, RouteEntry::new("WIDE2", 1)?.marked_used())?;
-assert_eq!(path.iter().count(), 2);
-assert!(path.get(1).is_some_and(|entry| entry.has_repeated));
-# Ok::<(), Ax25Error>(())
+let path: DigipeaterPath = "WIDE1-1,WIDE2-1".parse()?;
+assert_eq!(path.len(), 2);
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Path insertion and append return `Ax25Error::TooManyDigipeaters` at capacity
-without changing the path. `marked_used` consumes an entry and retains its
-callsign allocation; clone first when the original entry is needed.
+- A callsign has one to six letters and digits, an SSID is 0 to 15, and a path
+  has at most eight digipeaters.
+- Text has uppercase letters and no SSID 0: `n0call`, `N0CALL-0` and `N0CALL-07`
+  are errors. `Ax25Address::new("n0call", 7)` accepts lowercase letters.
 
-## Control fields and protocol identifiers
+## Limits
 
-Typed control fields keep sequence numbers and poll/final state separate.
-An escaped PID contains both the `0xff` prefix and its required extension.
+- A frame here is what a KISS modem gives: no flags, no bit stuffing and no
+  checksum.
+- Control fields have one byte (modulo 8). The two bytes of modulo 128 are not
+  supported.
+- The crate names the frames of connected mode and does not run a connection.
+- `Ax25Packet::from_bytes` takes information of any length. Limit the length of
+  input that you do not trust.
+- The API is experimental and changes without notice.
 
-```rust
-use ax25_codec::{Ax25Control, Ax25Error, Ax25Pid, Ax25SequenceNumber, PollFinal};
+The format is that of the
+[AX.25 v2.2 specification](https://www.ax25.net/AX25.2.2-Jul%2098-2.pdf) of
+July 1998.
 
-let control = Ax25Control::Information {
-    ns: Ax25SequenceNumber::try_from(3)?,
-    nr: Ax25SequenceNumber::try_from(6)?,
-    pf: PollFinal::Set,
-};
-assert_eq!(u8::from(control), 0xd6);
-assert_eq!(Ax25Control::from(0xd6), control);
-
-let pid = Ax25Pid::escaped(0xcc);
-assert_eq!(pid.as_byte(), 0xff);
-assert_eq!(pid.extension_byte(), Some(0xcc));
-assert_eq!(pid.wire_len(), 2);
-assert_eq!(
-    Ax25Pid::try_from(0xff),
-    Err(Ax25Error::MissingProtocolIdentifierExtension),
-);
-# Ok::<(), Ax25Error>(())
-```
-
-`UnknownUnnumberedKind` validates an unassigned U-frame modifier with its
-poll/final bit cleared. `UnknownPid` is obtained by matching `Ax25Pid::Other`;
-its byte is preserved. These variants retain unassigned wire values without
-assigning them a protocol meaning.
-
-## Frame validation
-
-`Ax25Packet::new` rejects control/PID/information combinations that cannot be
-encoded for the selected frame family. I and UI require a PID. Supervisory
-frames forbid information; UI, FRMR, XID, TEST, and unknown U-frame modifiers
-permit it. Other known U-frame kinds forbid it.
-
-```rust
-# extern crate alloc;
-use alloc::vec::Vec;
-use ax25_codec::{
-    Ax25Control, Ax25Error, Ax25Header, Ax25Packet, Ax25Pid, CommandResponse,
-    DigipeaterPath,
-};
-
-let header = Ax25Header {
-    destination: "APRS".parse()?,
-    source: "N0CALL-7".parse()?,
-    digipeaters: DigipeaterPath::empty(),
-    command_response: CommandResponse::Response,
-};
-let result = Ax25Packet::new(
-    header,
-    Ax25Control::from(0x01),
-    Some(Ax25Pid::NoLayer3),
-    Vec::new(),
-);
-assert!(matches!(
-    result,
-    Err(Ax25Error::UnexpectedProtocolIdentifier { control: 0x01 }),
-));
-# Ok::<(), Ax25Error>(())
-```
-
-## Frame check sequence
-
-`ax25_fcs` computes the reflected CRC-16 with polynomial `0x1021`, initial
-value `0xffff`, and final XOR `0xffff`. The resulting FCS is transmitted
-least-significant octet first.
-
-```rust
-use ax25_codec::ax25_fcs;
-
-let fcs = ax25_fcs(b"123456789");
-assert_eq!(fcs, 0x906e);
-assert_eq!(fcs.to_le_bytes(), [0x6e, 0x90]);
-```
-
-## Status
-
-The public API is experimental and may change before release.
-
-## Reference
-
-AX.25 v2.2 specification, July 1998:
-<https://www.ax25.net/AX25.2.2-Jul%2098-2.pdf>.
-
-Part of the [kenwood](https://github.com/swiftraccoon/kenwood) workspace.
+Part of the [kenwood workspace](https://github.com/swiftraccoon/kenwood).
 License: GPL-2.0-or-later.
