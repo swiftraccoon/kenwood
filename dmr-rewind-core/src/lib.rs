@@ -8,178 +8,55 @@
 
 #![doc = include_str!("../README.md")]
 
-use std::fmt;
-use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not};
-
+use checked_newtype::{checked_integer_traits, forward_formats};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub use wire::{
-    ControlOctet, FeatureId, PollFlags, PollKind, PollState, RemoteId, ServiceCode, ServiceOptions,
-    TransportSequence, WireDmrId,
+    ControlOctet, FeatureId, PacketFlags, PollFlags, PollKind, PollState, RemoteId, ServiceCode,
+    ServiceOptions, TransportSequence, WireDmrId,
 };
 
 mod codec;
 mod wire;
 
-/// REWIND protocol signature.
+/// The first eight bytes of every datagram.
 pub const SIGNATURE: [u8; 8] = *b"REWIND01";
-/// Encoded envelope size before the payload.
+/// Length of the envelope before the payload, in bytes.
 pub const HEADER_LEN: usize = 18;
-/// Default UDP port for the self-service Open DMR Terminal service.
+/// UDP port of a master server for the service Open DMR Terminal.
 pub const DEFAULT_OPEN_TERMINAL_PORT: u16 = 54_006;
-/// Maximum UDP payload accepted by this codec, in bytes.
+/// Longest datagram that the codec reads or writes, in bytes.
 ///
-/// This uses the IPv4 limit with a minimum-length IP header; it is also the
-/// codec's conservative limit for IPv6 datagrams.
+/// It is the longest IPv4 packet (65,535 bytes, [RFC 791]) without the shortest
+/// IP header (20) and the UDP header (8, [RFC 768]). The limit is the same for
+/// IPv6.
+///
+/// [RFC 791]: https://www.rfc-editor.org/rfc/rfc791.html#section-3.1
+/// [RFC 768]: https://www.rfc-editor.org/rfc/rfc768.html
 pub const MAX_DATAGRAM_LEN: usize = 65_507;
-/// Maximum payload accepted by this codec.
+/// Longest payload in bytes: [`MAX_DATAGRAM_LEN`] without the envelope.
 pub const MAX_PAYLOAD_LEN: usize = MAX_DATAGRAM_LEN - HEADER_LEN;
-/// Size of a SHA-256 authentication response.
+/// Length of the digest that answers a challenge, in bytes.
 pub const AUTHENTICATION_LEN: usize = 32;
-/// Size of a DMR header or terminator full-link-control payload.
+/// Length of a [`FullLinkControl`], in bytes.
 pub const FULL_LINK_CONTROL_LEN: usize = 12;
-/// Size of one REWIND DMR audio payload.
+/// Length of the voice in one packet, in bytes: three AMBE+2 frames of 9 bytes,
+/// which are 60 ms.
 pub const DMR_AUDIO_LEN: usize = 27;
-/// Size of a REWIND super-header payload.
+/// Length of a [`SuperHeader`], in bytes.
 pub const SUPER_HEADER_LEN: usize = 32;
-/// Service identifier for a self-service Open DMR Terminal.
-pub const SERVICE_OPEN_TERMINAL: ServiceCode = ServiceCode::OPEN_TERMINAL;
 
-/// Packet-envelope flags, including unknown future bits.
-///
-/// Standard bitwise operators combine or mask flags without discarding unknown
-/// bits. See the [packet workflow](crate#construct-and-round-trip-a-packet).
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub struct PacketFlags(u16);
-
-impl PacketFlags {
-    /// No flags.
-    pub const NONE: Self = Self(0);
-    /// Primary real-time sequence space.
-    pub const REAL_TIME_1: Self = Self(1);
-    /// Secondary real-time sequence space.
-    pub const REAL_TIME_2: Self = Self(2);
-    /// Buffered-delivery marker.
-    pub const BUFFERING: Self = Self(4);
-
-    /// Preserve raw wire bits.
-    #[must_use]
-    pub const fn from_bits(bits: u16) -> Self {
-        Self(bits)
-    }
-
-    /// Return raw wire bits.
-    #[must_use]
-    pub const fn bits(self) -> u16 {
-        self.0
-    }
-
-    /// Test whether every bit in `other` is set.
-    #[must_use]
-    pub const fn contains(self, other: Self) -> bool {
-        self.0 & other.0 == other.0
-    }
-}
-
-impl From<u16> for PacketFlags {
-    fn from(bits: u16) -> Self {
-        Self::from_bits(bits)
-    }
-}
-
-impl From<PacketFlags> for u16 {
-    fn from(flags: PacketFlags) -> Self {
-        flags.bits()
-    }
-}
-
-impl BitOr for PacketFlags {
-    type Output = Self;
-
-    fn bitor(self, rhs: Self) -> Self {
-        Self(self.0 | rhs.0)
-    }
-}
-
-impl BitOrAssign for PacketFlags {
-    fn bitor_assign(&mut self, rhs: Self) {
-        self.0 |= rhs.0;
-    }
-}
-
-impl BitAnd for PacketFlags {
-    type Output = Self;
-
-    fn bitand(self, rhs: Self) -> Self {
-        Self(self.0 & rhs.0)
-    }
-}
-
-impl BitAndAssign for PacketFlags {
-    fn bitand_assign(&mut self, rhs: Self) {
-        self.0 &= rhs.0;
-    }
-}
-
-impl BitXor for PacketFlags {
-    type Output = Self;
-
-    fn bitxor(self, rhs: Self) -> Self {
-        Self(self.0 ^ rhs.0)
-    }
-}
-
-impl BitXorAssign for PacketFlags {
-    fn bitxor_assign(&mut self, rhs: Self) {
-        self.0 ^= rhs.0;
-    }
-}
-
-impl Not for PacketFlags {
-    type Output = Self;
-
-    fn not(self) -> Self {
-        Self(!self.0)
-    }
-}
-
-impl fmt::Binary for PacketFlags {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Binary::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::Octal for PacketFlags {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Octal::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::LowerHex for PacketFlags {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::LowerHex::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::UpperHex for PacketFlags {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::UpperHex::fmt(&self.0, formatter)
-    }
-}
-
-/// A wire session code other than the named private and group voice codes.
-///
-/// See the [wire value example](crate#validated-wire-values).
+/// A session code without a name in [`SessionType`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct UnknownSessionType(u32);
 
 impl UnknownSessionType {
-    /// Preserve an unrecognized session code.
+    /// Accept any code that has no name.
     ///
     /// # Errors
     ///
-    /// Returns [`CodecError::KnownSessionType`] for the named codes 5 and 7.
+    /// Returns [`CodecError::KnownSessionType`] for 5 and 7.
     pub const fn new(raw: u32) -> Result<Self, CodecError> {
         if matches!(raw, 5 | 7) {
             Err(CodecError::KnownSessionType { raw })
@@ -188,47 +65,40 @@ impl UnknownSessionType {
         }
     }
 
-    /// Return the exact unrecognized code.
+    /// Return the code.
     #[must_use]
     pub const fn get(self) -> u32 {
         self.0
     }
 }
 
-impl TryFrom<u32> for UnknownSessionType {
-    type Error = CodecError;
+checked_integer_traits!(UnknownSessionType, u32, get, CodecError);
 
-    /// Validate through [`Self::new`], returning its named-code error.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error documented by [`Self::new`].
-    fn try_from(raw: u32) -> Result<Self, Self::Error> {
-        Self::new(raw)
-    }
-}
-
-impl From<UnknownSessionType> for u32 {
-    fn from(value: UnknownSessionType) -> Self {
-        value.get()
-    }
-}
-
-/// DMR session type carried by subscriptions and super-headers.
+/// Kind of a call, in a [`Subscription`] and in a [`SuperHeader`].
 ///
-/// See the [wire value example](crate#validated-wire-values).
+/// Four bytes on the wire. Every code has exactly one value here, so reading
+/// and writing it returns the same code:
+///
+/// ```
+/// use dmr_rewind_core::SessionType;
+///
+/// assert_eq!(SessionType::from_raw(7), SessionType::GroupVoice);
+/// let other = SessionType::from_raw(0x1234);
+/// assert!(matches!(other, SessionType::Unknown(_)));
+/// assert_eq!(other.as_raw(), 0x1234);
+/// ```
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SessionType {
-    /// Private voice, wire value 5.
+    /// Private voice call, code 5.
     PrivateVoice,
-    /// Group voice, wire value 7.
+    /// Voice call to a talkgroup, code 7.
     GroupVoice,
-    /// A future or unsupported wire value.
+    /// Any other code.
     Unknown(UnknownSessionType),
 }
 
 impl SessionType {
-    /// Decode a raw wire value without losing unknown values.
+    /// Name a code; one without a name becomes [`Self::Unknown`].
     #[must_use]
     pub const fn from_raw(raw: u32) -> Self {
         match raw {
@@ -238,7 +108,7 @@ impl SessionType {
         }
     }
 
-    /// Encode this session type.
+    /// Return the code.
     #[must_use]
     pub const fn as_raw(self) -> u32 {
         match self {
@@ -261,18 +131,17 @@ impl From<SessionType> for u32 {
     }
 }
 
-/// An unrecognized six-bit full-link-control opcode.
-///
-/// See the [wire value example](crate#validated-wire-values).
+/// A six-bit opcode without a name in [`FullLinkControlType`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct UnknownFullLinkControlType(u8);
 
 impl UnknownFullLinkControlType {
-    /// Validate an opcode other than group voice (0) or private voice (3).
+    /// Accept an opcode from 1 to 63 other than 3.
     ///
     /// # Errors
     ///
-    /// Returns [`CodecError::InvalidFlco`] for 0, 3 or values above 63.
+    /// Returns [`CodecError::InvalidFlco`] for 0 (group voice), 3 (private
+    /// voice) and values above 63.
     pub const fn new(flco: u8) -> Result<Self, CodecError> {
         if flco > 0x3f || matches!(flco, 0 | 3) {
             Err(CodecError::InvalidFlco { flco })
@@ -281,50 +150,30 @@ impl UnknownFullLinkControlType {
         }
     }
 
-    /// Return the six-bit opcode.
+    /// Return the opcode.
     #[must_use]
     pub const fn get(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for UnknownFullLinkControlType {
-    type Error = CodecError;
+checked_integer_traits!(UnknownFullLinkControlType, u8, get, CodecError);
 
-    /// Validate through [`Self::new`], returning its opcode error.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error documented by [`Self::new`].
-    fn try_from(flco: u8) -> Result<Self, Self::Error> {
-        Self::new(flco)
-    }
-}
-
-impl From<UnknownFullLinkControlType> for u8 {
-    fn from(value: UnknownFullLinkControlType) -> Self {
-        value.get()
-    }
-}
-
-/// Classification derived from the low six FLCO bits of full link control.
-///
-/// See the [link-control example](crate#full-link-control).
+/// Kind of a call, from the opcode (FLCO) of its [`FullLinkControl`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum FullLinkControlType {
-    /// Group voice, FLCO value 0.
+    /// Group voice, opcode 0.
     Group,
-    /// Private voice, FLCO value 3.
+    /// Private voice, opcode 3.
     Private,
-    /// An unknown FLCO value, preserved exactly.
+    /// Any other opcode.
     Unknown(UnknownFullLinkControlType),
 }
 
 impl FullLinkControlType {
-    /// Classify a DMR control octet by its low six FLCO bits.
+    /// Name the opcode in the low six bits of a control octet.
     ///
-    /// Bit 7 is the protection flag and bit 6 is reserved. Callers that need
-    /// those bits must retain the original [`FullLinkControl::flco`] field.
+    /// The upper two bits are ignored; [`ControlOctet`] says what they are.
     #[must_use]
     pub const fn from_flco(flco: u8) -> Self {
         match flco & 0x3f {
@@ -334,7 +183,7 @@ impl FullLinkControlType {
         }
     }
 
-    /// Return the six-bit opcode, excluding protection and reserved flags.
+    /// Return the opcode, 0 to 63.
     #[must_use]
     pub const fn as_flco(self) -> u8 {
         match self {
@@ -351,21 +200,19 @@ impl From<FullLinkControlType> for u8 {
     }
 }
 
-/// A DMR identifier that fits the full-link-control wire's 24-bit field.
+/// A DMR ID of 24 bits, as a [`FullLinkControl`] has it.
 ///
-/// Zero is preserved as a wire value. This does not validate assignment of an
-/// identifier to a subscriber. See the
-/// [link-control example](crate#full-link-control).
-/// Decimal display and binary, octal and hexadecimal formatting support wire
-/// inspection, including standard width, padding and prefix options.
+/// Every value up to [`Self::MAX`] is accepted, zero included, whether or not
+/// it is assigned to a station or a talkgroup. The IDs in other packets have 32
+/// bits, see [`WireDmrId`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DmrId(u32);
 
 impl DmrId {
-    /// Largest identifier representable by full link control.
+    /// The largest ID, 16,777,215.
     pub const MAX: Self = Self(0x00ff_ffff);
 
-    /// Validate a full-link-control identifier.
+    /// Accept an ID that fits 24 bits.
     ///
     /// # Errors
     ///
@@ -378,88 +225,48 @@ impl DmrId {
         }
     }
 
-    /// Return the identifier as an unsigned integer.
+    /// Return the ID.
     #[must_use]
     pub const fn get(self) -> u32 {
         self.0
     }
 }
 
-impl TryFrom<u32> for DmrId {
-    type Error = CodecError;
+checked_integer_traits!(DmrId, u32, get, CodecError);
+forward_formats!(DmrId, get: Display);
 
-    /// Validate through [`Self::new`], returning its range error.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error documented by [`Self::new`].
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<DmrId> for u32 {
-    fn from(value: DmrId) -> Self {
-        value.get()
-    }
-}
-
-impl fmt::Display for DmrId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-impl fmt::Binary for DmrId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Binary::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::Octal for DmrId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Octal::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::LowerHex for DmrId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::LowerHex::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::UpperHex for DmrId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::UpperHex::fmt(&self.0, formatter)
-    }
-}
-
-/// Twelve-byte DMR full link control carried by voice headers and terminators.
+/// Who calls whom, in twelve bytes of a voice header or a terminator.
 ///
-/// Identifier fields validate their 24-bit width at construction; other fields
-/// preserve their full wire bytes. See the
-/// [link-control example](crate#full-link-control).
+/// The two DMR IDs are big-endian, unlike the other numbers of the protocol.
+///
+/// ```
+/// use dmr_rewind_core::{FullLinkControl, FullLinkControlType};
+///
+/// let bytes = [0, 0, 0, 0x00, 0x00, 0x5b, 0x2f, 0x52, 0x32, 0, 0, 0];
+/// let control = FullLinkControl::from_bytes(bytes);
+/// assert_eq!(control.call_type(), FullLinkControlType::Group);
+/// assert_eq!(control.destination_id.get(), 91);
+/// assert_eq!(control.source_id.get(), 3_101_234);
+/// assert_eq!(control.to_bytes(), bytes);
+/// ```
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct FullLinkControl {
-    /// Raw control octet from byte 0.
-    ///
-    /// Bit 7 is the protection flag, bit 6 is reserved, and the low six bits
-    /// are the Full Link Control Opcode (FLCO). The complete octet is retained.
+    /// Byte 0: opcode (FLCO) and two flags.
     pub flco: ControlOctet,
-    /// Feature-set identifier from byte 1.
+    /// Byte 1: feature set.
     pub feature_id: FeatureId,
-    /// Service-options byte from byte 2.
+    /// Byte 2: service options.
     pub service_options: ServiceOptions,
-    /// Big-endian 24-bit destination DMR ID from bytes 3 through 5.
+    /// Bytes 3 to 5: DMR ID of the called station or talkgroup, big-endian.
     pub destination_id: DmrId,
-    /// Big-endian 24-bit source DMR ID from bytes 6 through 8.
+    /// Bytes 6 to 8: DMR ID of the calling station, big-endian.
     pub source_id: DmrId,
-    /// Uninterpreted bytes 9 through 11.
+    /// Bytes 9 to 11, kept as they are.
     pub tail: [u8; 3],
 }
 
 impl FullLinkControl {
-    /// Decode an exact twelve-byte full-link-control payload.
+    /// Read the twelve bytes. Every content is accepted.
     #[must_use]
     pub const fn from_bytes(bytes: [u8; FULL_LINK_CONTROL_LEN]) -> Self {
         let [
@@ -492,13 +299,13 @@ impl FullLinkControl {
         }
     }
 
-    /// Classify the low six FLCO bits while preserving the raw octet in `flco`.
+    /// Name the opcode in [`Self::flco`].
     #[must_use]
     pub const fn call_type(self) -> FullLinkControlType {
         self.flco.call_type()
     }
 
-    /// Encode this value as an exact twelve-byte full-link-control payload.
+    /// Write the twelve bytes.
     #[must_use]
     pub const fn to_bytes(self) -> [u8; FULL_LINK_CONTROL_LEN] {
         let [_, destination_1, destination_2, destination_3] =
@@ -535,19 +342,19 @@ impl From<FullLinkControl> for [u8; FULL_LINK_CONTROL_LEN] {
     }
 }
 
-/// An unmodeled DMR data subtype within the four-bit REWIND data family.
+/// Subtype of a DMR data packet: 0 to 15 without 1 and 2.
 ///
-/// Voice-header and terminator codes have named [`PacketType`] variants.
-/// See the [wire value example](crate#validated-wire-values).
+/// The packets with subtype 1 and 2 have a name in [`PacketType`]:
+/// `DmrVoiceHeader` and `DmrTerminator`.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DmrDataSubtype(u8);
 
 impl DmrDataSubtype {
-    /// Validate a data subtype in `0..=15`, excluding named codes 1 and 2.
+    /// Accept a subtype from 0 to 15 other than 1 and 2.
     ///
     /// # Errors
     ///
-    /// Returns [`CodecError::InvalidDataSubtype`] outside this domain.
+    /// Returns [`CodecError::InvalidDataSubtype`] for any other value.
     pub const fn new(subtype: u8) -> Result<Self, CodecError> {
         if subtype > 15 || matches!(subtype, 1 | 2) {
             Err(CodecError::InvalidDataSubtype { subtype })
@@ -556,41 +363,23 @@ impl DmrDataSubtype {
         }
     }
 
-    /// Return the four-bit subtype.
+    /// Return the subtype.
     #[must_use]
     pub const fn get(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for DmrDataSubtype {
-    type Error = CodecError;
+checked_integer_traits!(DmrDataSubtype, u8, get, CodecError);
 
-    /// Validate through [`Self::new`], returning its data-subtype error.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error documented by [`Self::new`].
-    fn try_from(subtype: u8) -> Result<Self, Self::Error> {
-        Self::new(subtype)
-    }
-}
-
-impl From<DmrDataSubtype> for u8 {
-    fn from(value: DmrDataSubtype) -> Self {
-        value.get()
-    }
-}
-
-/// A DMR audio subtype in `0..=6`.
+/// Subtype of a DMR audio packet, 0 to 6.
 ///
-/// Subtype 7 is the separately modeled embedded-data packet. See the
-/// [wire value example](crate#validated-wire-values).
+/// The packet with subtype 7 is [`PacketType::DmrEmbeddedData`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DmrAudioSubtype(u8);
 
 impl DmrAudioSubtype {
-    /// Validate a DMR audio subtype.
+    /// Accept a subtype from 0 to 6.
     ///
     /// # Errors
     ///
@@ -603,45 +392,26 @@ impl DmrAudioSubtype {
         }
     }
 
-    /// Return the audio subtype.
+    /// Return the subtype.
     #[must_use]
     pub const fn get(self) -> u8 {
         self.0
     }
 }
 
-impl TryFrom<u8> for DmrAudioSubtype {
-    type Error = CodecError;
+checked_integer_traits!(DmrAudioSubtype, u8, get, CodecError);
 
-    /// Validate through [`Self::new`], returning its audio-subtype error.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error documented by [`Self::new`].
-    fn try_from(subtype: u8) -> Result<Self, Self::Error> {
-        Self::new(subtype)
-    }
-}
-
-impl From<DmrAudioSubtype> for u8 {
-    fn from(value: DmrAudioSubtype) -> Self {
-        value.get()
-    }
-}
-
-/// A packet code that has no named or modeled-family interpretation.
-///
-/// See the [wire value example](crate#validated-wire-values).
+/// A packet code without a name in [`PacketType`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct UnknownPacketType(u16);
 
 impl UnknownPacketType {
-    /// Validate an unrecognized packet code.
+    /// Accept a code that has no name.
     ///
     /// # Errors
     ///
     /// Returns [`CodecError::KnownPacketType`] when [`PacketType::from_raw`]
-    /// classifies the code as a named packet or modeled family member.
+    /// has a name for the code.
     pub const fn new(raw: u16) -> Result<Self, CodecError> {
         if matches!(PacketType::from_raw(raw), PacketType::Unknown(_)) {
             Ok(Self(raw))
@@ -650,46 +420,40 @@ impl UnknownPacketType {
         }
     }
 
-    /// Return the exact unrecognized packet code.
+    /// Return the code.
     #[must_use]
     pub const fn get(self) -> u16 {
         self.0
     }
 }
 
-impl TryFrom<u16> for UnknownPacketType {
-    type Error = CodecError;
+checked_integer_traits!(UnknownPacketType, u16, get, CodecError);
 
-    /// Validate through [`Self::new`], returning its known-code error.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error documented by [`Self::new`].
-    fn try_from(raw: u16) -> Result<Self, Self::Error> {
-        Self::new(raw)
-    }
-}
-
-impl From<UnknownPacketType> for u16 {
-    fn from(value: UnknownPacketType) -> Self {
-        value.get()
-    }
-}
-
-/// Known REWIND packet types plus lossless unknown values.
+/// What a packet is, from the type code of its envelope.
 ///
-/// See the [wire value example](crate#validated-wire-values).
+/// [`Payload`] has the content. Every code has exactly one value here, so
+/// reading and writing it returns the same code:
+///
+/// ```
+/// use dmr_rewind_core::{DmrAudioSubtype, PacketType};
+///
+/// let voice = PacketType::DmrAudio(DmrAudioSubtype::new(4)?);
+/// assert_eq!(PacketType::from_raw(0x0924), voice);
+/// assert_eq!(voice.as_raw(), 0x0924);
+/// assert_eq!(PacketType::from_raw(0xbeef).as_raw(), 0xbeef);
+/// # Ok::<(), dmr_rewind_core::CodecError>(())
+/// ```
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PacketType {
-    /// Keepalive/version exchange (`0x0000`).
+    /// Keepalive, with or without version data (`0x0000`).
     KeepAlive,
-    /// Graceful close (`0x0001`).
+    /// End of the session (`0x0001`).
     Close,
-    /// Authentication challenge (`0x0002`).
+    /// Challenge of the server (`0x0002`).
     Challenge,
-    /// Authentication digest (`0x0003`).
+    /// Digest that answers a challenge (`0x0003`).
     Authentication,
-    /// Server redirection (`0x0008`).
+    /// Redirection to another server (`0x0008`).
     Redirection,
     /// Text report (`0x0100`).
     Report,
@@ -713,48 +477,48 @@ pub enum PacketType {
     MediaData,
     /// Application configuration (`0x0900`).
     Configuration,
-    /// Add subscription (`0x0901`).
+    /// Request for the calls of a target, or its confirmation (`0x0901`).
     Subscription,
-    /// Cancel subscription (`0x0902`).
+    /// End of a subscription, or its confirmation (`0x0902`).
     Cancelling,
-    /// Session-state poll (`0x0903`).
+    /// Poll of the state of a session (`0x0903`).
     SessionPoll,
-    /// DMR voice header with full link control (`0x0911`).
+    /// Voice header with full link control (`0x0911`).
     DmrVoiceHeader,
-    /// DMR terminator, empty or with full link control (`0x0912`).
+    /// Terminator of the voice, empty or with full link control (`0x0912`).
     DmrTerminator,
-    /// Other DMR data subtype (`0x0910..=0x091f`).
+    /// Other DMR data: `0x0910` plus the subtype, up to `0x091f`.
     DmrData(DmrDataSubtype),
-    /// DMR audio subtype (`0x0920..=0x0926`).
+    /// Voice: `0x0920` plus the subtype, up to `0x0926`.
     DmrAudio(DmrAudioSubtype),
-    /// DMR embedded data (`0x0927`).
+    /// Embedded data of the voice (`0x0927`).
     DmrEmbeddedData,
-    /// Call metadata super-header (`0x0928`).
+    /// Super-header, the two sides of a call (`0x0928`).
     SuperHeader,
     /// Application failure (`0x0929`).
     Failure,
-    /// Open-terminal idle state (`0x0a00`).
+    /// Idle state of a terminal (`0x0a00`).
     TerminalIdle,
-    /// Open-terminal attachment (`0x0a02`).
+    /// Attachment of a terminal (`0x0a02`).
     TerminalAttach,
-    /// Open-terminal detachment (`0x0a03`).
+    /// Detachment of a terminal (`0x0a03`).
     TerminalDetach,
-    /// Open-terminal wakeup (`0x0a04`).
+    /// Wakeup of a terminal (`0x0a04`).
     TerminalWakeup,
-    /// Open-terminal text message (`0x0a10`).
+    /// Text message (`0x0a10`).
     MessageText,
-    /// Open-terminal message status (`0x0a11`).
+    /// Status of a text message (`0x0a11`).
     MessageStatus,
-    /// Open-terminal location report (`0x0a20`).
+    /// Location report (`0x0a20`).
     LocationReport,
-    /// Open-terminal location request (`0x0a21`).
+    /// Location request (`0x0a21`).
     LocationRequest,
-    /// A future packet not known by this codec.
+    /// Any other code.
     Unknown(UnknownPacketType),
 }
 
 impl PacketType {
-    /// Decode a raw packet type.
+    /// Name a type code; one without a name becomes [`Self::Unknown`].
     #[must_use]
     pub const fn from_raw(raw: u16) -> Self {
         match raw {
@@ -802,7 +566,7 @@ impl PacketType {
         }
     }
 
-    /// Encode this packet type.
+    /// Return the type code.
     #[must_use]
     pub const fn as_raw(self) -> u16 {
         match self {
@@ -857,48 +621,48 @@ impl From<PacketType> for u16 {
     }
 }
 
-/// Parsed packet envelope.
-///
-/// [`Packet::header`] returns this independent copy. It cannot replace a
-/// packet's envelope. See the
-/// [packet workflow](crate#construct-and-round-trip-a-packet).
+/// The envelope of a packet, as [`Packet::header`] returns it.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Header {
-    /// Packet type.
+    /// What the packet is.
     pub packet_type: PacketType,
-    /// Wire flags.
+    /// Flags of the packet.
     pub flags: PacketFlags,
-    /// Sequence number.
+    /// Sequence number of the packet.
     pub sequence: TransportSequence,
-    /// Declared payload length.
+    /// Length of the payload, in bytes.
     pub payload_len: u16,
 }
 
-/// Ten uninterpreted callsign bytes, preserved exactly.
+/// The ten bytes of a call sign in a [`SuperHeader`].
 ///
-/// Parsing does not validate text encoding or padding. See the
-/// [metadata example](crate#call-metadata).
+/// Every content and padding is accepted and kept.
+///
+/// ```
+/// use dmr_rewind_core::Callsign;
+///
+/// let call = Callsign::from_bytes(*b"W1AW  \0\0\0\0");
+/// assert_eq!(call.to_trimmed_lossy(), "W1AW");
+/// ```
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Callsign([u8; 10]);
 
 impl Callsign {
-    /// Construct from the exact wire bytes.
+    /// Take the bytes as received.
     #[must_use]
     pub const fn from_bytes(raw: [u8; 10]) -> Self {
         Self(raw)
     }
 
-    /// Return the exact wire bytes.
+    /// Return the bytes as received.
     #[must_use]
     pub const fn to_bytes(self) -> [u8; 10] {
         self.0
     }
 
-    /// Return text before the first NUL, trimming trailing Unicode whitespace.
+    /// Return the text before the first NUL, without whitespace at its end.
     ///
-    /// Invalid UTF-8 is replaced with the Unicode replacement character.
-    /// The stored bytes are unchanged. See the
-    /// [metadata example](crate#call-metadata).
+    /// Bytes that are not UTF-8 become the replacement character U+FFFD.
     #[must_use]
     pub fn to_trimmed_lossy(self) -> String {
         let end = self
@@ -929,128 +693,126 @@ impl AsRef<[u8; 10]> for Callsign {
     }
 }
 
-/// Variable-length keepalive/version data.
+/// How a program names itself in a keepalive.
 ///
-/// See the [authentication example](crate#authentication).
+/// The description takes at most [`MAX_PAYLOAD_LEN`] less five bytes.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct VersionData {
-    /// Raw remote-application identifier, encoded in four little-endian bytes.
+    /// Bytes 0 to 3: the number of the program or of its user.
     pub remote_id: RemoteId,
-    /// Application service identifier.
+    /// Byte 4: the service that the program asks for.
     pub service: ServiceCode,
-    /// Opaque software description bytes.
+    /// The bytes after these: name and version of the program.
     pub description: Vec<u8>,
 }
 
-/// Subscription or cancellation data.
-///
-/// See the [packet workflow](crate#construct-and-round-trip-a-packet).
+/// The calls that a program asks for or no longer wants, in eight bytes.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Subscription {
-    /// Group/private session type.
+    /// Bytes 0 to 3: group or private calls.
     pub session_type: SessionType,
-    /// Destination DMR ID.
+    /// Bytes 4 to 7: DMR ID of the called station or talkgroup.
     pub target: WireDmrId,
 }
 
-/// Four-word session-poll data.
+/// A poll of the state of a session: four numbers of 32 bits.
 ///
-/// Each word preserves its entire 32-bit wire field. See the
-/// [session-poll example](crate#session-polls).
+/// The codec keeps the numbers and gives them no meaning.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct SessionPoll {
-    /// Poll tree/type selector.
+    /// Bytes 0 to 3: what is polled.
     pub kind: PollKind,
-    /// Poll flags.
+    /// Bytes 4 to 7: flags.
     pub flags: PollFlags,
-    /// DMR ID being polled.
+    /// Bytes 8 to 11: the DMR ID that is polled.
     pub number: WireDmrId,
-    /// Session state.
+    /// Bytes 12 to 15: state of the session.
     pub state: PollState,
 }
 
-/// Parsed call metadata.
-///
-/// Identifiers preserve their full 32-bit protocol fields. See the
-/// [metadata example](crate#call-metadata).
+/// The two sides of a call with their call signs, in 32 bytes.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct SuperHeader {
-    /// Group/private session type.
+    /// Bytes 0 to 3: group or private call.
     pub session_type: SessionType,
-    /// Source DMR ID, or zero.
+    /// Bytes 4 to 7: DMR ID of the calling station, or zero.
     pub source_id: WireDmrId,
-    /// Destination DMR ID, or zero.
+    /// Bytes 8 to 11: DMR ID of the called station or talkgroup, or zero.
     pub target_id: WireDmrId,
-    /// Source callsign bytes.
+    /// Bytes 12 to 21: call sign of the calling station.
     pub source_call: Callsign,
-    /// Destination callsign bytes.
+    /// Bytes 22 to 31: call sign of the called station or talkgroup.
     pub target_call: Callsign,
 }
 
-/// Typed packet payload.
+/// Content of a packet.
 ///
-/// [`Packet::new`] checks agreement with the packet type and bounds variable
-/// lengths before retaining this value. See the
-/// [packet workflow](crate#construct-and-round-trip-a-packet),
-/// [link-control example](crate#full-link-control),
-/// [media example](crate#media-payloads), and
-/// [metadata example](crate#call-metadata).
+/// Each variant belongs to the [`PacketType`] of the same name, `Busy` to
+/// `BusyNotice` and `Opaque` to every type that has no variant here.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Payload {
-    /// Optional keepalive/version data; `None` is the acknowledgement form.
+    /// How the sender names itself, or `None` in an empty confirmation.
     KeepAlive(Option<VersionData>),
-    /// Empty graceful-close payload.
+    /// End of the session, without content.
     Close,
-    /// Opaque server challenge bytes.
+    /// The bytes that [`authentication_digest`] needs.
     Challenge(Vec<u8>),
-    /// SHA-256 authentication digest.
+    /// The result of [`authentication_digest`].
     Authentication([u8; AUTHENTICATION_LEN]),
-    /// Opaque redirection data.
+    /// The bytes of a redirection.
     Redirection(Vec<u8>),
-    /// Opaque text report bytes.
+    /// The bytes of a text report.
     Report(Vec<u8>),
-    /// Opaque busy-notice bytes.
+    /// The bytes of a notice that the server is busy.
     Busy(Vec<u8>),
-    /// Optional subscription data; `None` is an acknowledgement.
+    /// The wanted calls, or `None` in an empty confirmation.
     Subscription(Option<Subscription>),
-    /// Optional cancellation data; `None` is an acknowledgement or cancel-all.
+    /// The calls no longer wanted, or `None`, which confirms a request or ends
+    /// all subscriptions.
     Cancelling(Option<Subscription>),
-    /// Session-poll words.
+    /// Poll of the state of a session.
     SessionPoll(SessionPoll),
-    /// Parsed DMR voice-header full link control.
+    /// Who calls whom.
     DmrVoiceHeader(FullLinkControl),
-    /// DMR terminator, optionally carrying full link control.
-    ///
-    /// Both the empty form and the 12-byte form occur in deployed
-    /// implementations.
+    /// Who called whom, or `None` in an empty terminator. Both occur in practice.
     DmrTerminator(Option<FullLinkControl>),
-    /// Exact 27-byte DMR audio burst.
+    /// Three AMBE+2 frames of 9 bytes, together 60 ms of voice.
     DmrAudio([u8; DMR_AUDIO_LEN]),
-    /// Uninterpreted DMR embedded-data bytes, bounded by the packet limit.
+    /// The embedded data of the voice, of any length.
     DmrEmbeddedData(Vec<u8>),
-    /// Parsed super-header metadata.
+    /// Who calls whom, with call signs.
     SuperHeader(SuperHeader),
-    /// Opaque application failure data.
+    /// The bytes of an application failure.
     Failure(Vec<u8>),
-    /// Opaque payload for packet types without a modeled structure.
+    /// The bytes of any other packet.
     Opaque(Vec<u8>),
 }
 
-/// One complete REWIND datagram.
+/// One datagram: an envelope of 18 bytes and the content.
 ///
-/// Construction fixes the envelope length and checks payload/type agreement.
-/// Borrowed accessors preserve those relationships; consuming accessors
-/// transfer the existing payload without cloning it. See the
-/// [packet workflow](crate#construct-and-round-trip-a-packet).
+/// | Offset | Bytes | Field |
+/// | --- | --- | --- |
+/// | 0 | 8 | [`SIGNATURE`] |
+/// | 8 | 2 | [`PacketType`] |
+/// | 10 | 2 | [`PacketFlags`] |
+/// | 12 | 4 | [`TransportSequence`] |
+/// | 16 | 2 | length of the payload |
+/// | 18 | n | [`Payload`] |
 ///
-/// Packet fields cannot be changed to bypass validation.
+/// Numbers are little-endian, apart from the DMR IDs of a [`FullLinkControl`].
 ///
-/// ```compile_fail
+/// ```
 /// use dmr_rewind_core::{Packet, PacketFlags, PacketType, Payload};
-/// let mut packet = Packet::new(
-///     PacketType::Close, PacketFlags::NONE, 0.into(), Payload::Close,
+///
+/// let packet = Packet::new(
+///     PacketType::Close,
+///     PacketFlags::NONE,
+///     3.into(),
+///     Payload::Close,
 /// )?;
-/// packet.header.payload_len = 1;
+/// let datagram = packet.to_bytes();
+/// assert_eq!(datagram, b"REWIND01\x01\0\0\0\x03\0\0\0\0\0");
+/// assert_eq!(Packet::from_bytes(&datagram)?, packet);
 /// # Ok::<(), dmr_rewind_core::CodecError>(())
 /// ```
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -1060,15 +822,13 @@ pub struct Packet {
 }
 
 impl Packet {
-    /// Construct a packet and derive its declared payload length.
+    /// Make a packet of its parts.
     ///
     /// # Errors
     ///
-    /// Returns [`CodecError::PayloadTypeMismatch`] when the payload variant
-    /// cannot represent `packet_type`, or [`CodecError::PayloadTooLong`] above
-    /// [`MAX_PAYLOAD_LEN`]. Validation borrows the owned input and allocates no
-    /// temporary payload. See the
-    /// [packet workflow](crate#construct-and-round-trip-a-packet).
+    /// Returns [`CodecError::PayloadTypeMismatch`] when `payload` belongs to
+    /// another packet type, and [`CodecError::PayloadTooLong`] above
+    /// [`MAX_PAYLOAD_LEN`].
     pub fn new(
         packet_type: PacketType,
         flags: PacketFlags,
@@ -1092,58 +852,47 @@ impl Packet {
         })
     }
 
-    /// Decode one complete datagram, rejecting malformed envelopes and bodies.
+    /// Read one complete datagram.
     ///
     /// # Errors
     ///
-    /// Returns [`CodecError::DatagramTooShort`] below [`HEADER_LEN`],
-    /// [`CodecError::DatagramTooLong`] above [`MAX_DATAGRAM_LEN`],
-    /// [`CodecError::InvalidSignature`] for a different signature,
-    /// [`CodecError::TruncatedPayload`] or [`CodecError::TrailingBytes`] when
-    /// the declared payload length differs, or
-    /// [`CodecError::InvalidPayloadLength`] for a modeled body's wrong size.
-    /// See the [packet workflow](crate#construct-and-round-trip-a-packet).
+    /// | Error | When |
+    /// | --- | --- |
+    /// | [`CodecError::DatagramTooShort`] | below [`HEADER_LEN`] |
+    /// | [`CodecError::DatagramTooLong`] | above [`MAX_DATAGRAM_LEN`] |
+    /// | [`CodecError::InvalidSignature`] | the first bytes are not [`SIGNATURE`] |
+    /// | [`CodecError::TruncatedPayload`] | the payload is shorter than declared |
+    /// | [`CodecError::TrailingBytes`] | the payload is longer than declared |
+    /// | [`CodecError::InvalidPayloadLength`] | the packet type needs another length |
     pub fn from_bytes(datagram: &[u8]) -> Result<Self, CodecError> {
         codec::decode(datagram)
     }
 
-    /// Encode the complete datagram into one newly allocated byte vector.
-    ///
-    /// The validated packet determines its exact output length. The payload is
-    /// copied directly into that output, without an intermediate encoding.
-    /// See the [packet workflow](crate#construct-and-round-trip-a-packet).
+    /// Write the datagram.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         codec::encode(self)
     }
 
-    /// Return a copy of the envelope; changes to it leave this packet intact.
-    ///
-    /// See the [packet workflow](crate#construct-and-round-trip-a-packet).
+    /// Return a copy of the envelope.
     #[must_use]
     pub const fn header(&self) -> Header {
         self.header
     }
 
-    /// Borrow the interpreted payload without copying its owned storage.
-    ///
-    /// See the [metadata example](crate#call-metadata).
+    /// Return the content.
     #[must_use]
     pub const fn payload(&self) -> &Payload {
         &self.payload
     }
 
-    /// Consume the packet, transferring its envelope and payload without cloning.
-    ///
-    /// See the [metadata example](crate#call-metadata).
+    /// Take the packet apart, without a copy of the payload.
     #[must_use]
     pub fn into_parts(self) -> (Header, Payload) {
         (self.header, self.payload)
     }
 
-    /// Consume the packet and transfer its payload without cloning.
-    ///
-    /// See the [metadata example](crate#call-metadata).
+    /// Take the content out, without a copy of it.
     #[must_use]
     pub fn into_payload(self) -> Payload {
         self.payload
@@ -1153,121 +902,115 @@ impl Packet {
 impl TryFrom<&[u8]> for Packet {
     type Error = CodecError;
 
-    /// Parse a datagram using [`Self::from_bytes`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the envelope and body errors documented by [`Self::from_bytes`].
+    /// The same as [`Self::from_bytes`].
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
         Self::from_bytes(bytes)
     }
 }
 
-/// Codec or packet-construction failure.
-///
-/// Errors preserve rejected codes, lengths or fields without including
-/// password bytes. See the [validation example](crate#rejected-input).
+/// Why a datagram, a packet or a value was refused.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum CodecError {
-    /// Datagram is shorter than the fixed header.
+    /// The datagram is shorter than the envelope.
     #[error("datagram has {actual} bytes; at least {minimum} required")]
     DatagramTooShort {
-        /// Observed length.
+        /// Length of the datagram.
         actual: usize,
-        /// Required length.
+        /// Length that is needed.
         minimum: usize,
     },
-    /// Datagram exceeds the codec's configured byte limit.
+    /// The datagram is longer than [`MAX_DATAGRAM_LEN`].
     #[error("datagram has {actual} bytes; maximum is {maximum}")]
     DatagramTooLong {
-        /// Observed length.
+        /// Length of the datagram.
         actual: usize,
-        /// Maximum length.
+        /// The limit.
         maximum: usize,
     },
-    /// Signature is not `REWIND01`.
+    /// The first eight bytes are not [`SIGNATURE`].
     #[error("invalid REWIND signature")]
     InvalidSignature,
-    /// Payload ends before its declared length.
+    /// The datagram ends before the declared end of the payload.
     #[error("payload declares {declared} bytes but only {actual} are present")]
     TruncatedPayload {
-        /// Declared payload length.
+        /// Length in the envelope.
         declared: usize,
-        /// Available payload length.
+        /// Length of the bytes after the envelope.
         actual: usize,
     },
-    /// Bytes follow the declared payload.
+    /// The datagram goes on after the declared end of the payload.
     #[error("{trailing} trailing bytes follow the declared payload")]
     TrailingBytes {
-        /// Undeclared byte count.
+        /// Number of bytes that are too many.
         trailing: usize,
     },
-    /// A fixed-size typed payload has the wrong size.
+    /// The packet type needs a payload of another length.
     #[error("{packet_type:?} payload has {actual} bytes; expected {expected}")]
     InvalidPayloadLength {
-        /// Packet type being decoded.
+        /// Type of the packet.
         packet_type: PacketType,
-        /// Human-readable expected length.
+        /// Accepted lengths as text, for example `0 or 12`.
         expected: &'static str,
-        /// Observed length.
+        /// Length of the payload.
         actual: usize,
     },
-    /// Header type and typed payload do not agree.
+    /// The payload belongs to another packet type.
     #[error("payload variant does not match packet type {packet_type:?}")]
     PayloadTypeMismatch {
-        /// Header packet type.
+        /// Type that was asked for.
         packet_type: PacketType,
     },
-    /// A data subtype is outside `0..=15` or uses named codes 1 or 2.
+    /// A data subtype is above 15, or is 1 or 2.
     #[error("DMR data subtype {subtype} is outside 0..=15 or uses a named packet code")]
     InvalidDataSubtype {
         /// Rejected subtype.
         subtype: u8,
     },
-    /// An audio subtype exceeds 6.
+    /// An audio subtype is above 6.
     #[error("DMR audio subtype {subtype} exceeds 6")]
     InvalidAudioSubtype {
         /// Rejected subtype.
         subtype: u8,
     },
-    /// A named packet code was supplied as an unknown code.
+    /// A packet code has a name in [`PacketType`].
     #[error("packet code 0x{raw:04x} has a named interpretation")]
     KnownPacketType {
-        /// Rejected packet code.
+        /// Rejected code.
         raw: u16,
     },
-    /// A named session code was supplied as an unknown code.
+    /// A session code has a name in [`SessionType`].
     #[error("session code {raw} has a named interpretation")]
     KnownSessionType {
-        /// Rejected session code.
+        /// Rejected code.
         raw: u32,
     },
-    /// An unknown FLCO exceeds six bits or uses the named codes 0 or 3.
+    /// An opcode is above 63, or has a name in [`FullLinkControlType`].
     #[error("unknown FLCO {flco} exceeds six bits or uses a named voice code")]
     InvalidFlco {
         /// Rejected opcode.
         flco: u8,
     },
-    /// Encoded payload cannot fit this protocol.
+    /// The payload is longer than [`MAX_PAYLOAD_LEN`].
     #[error("payload has {actual} bytes; maximum is {maximum}")]
     PayloadTooLong {
-        /// Attempted length.
+        /// Length of the payload.
         actual: usize,
-        /// Maximum length.
+        /// The limit.
         maximum: usize,
     },
-    /// A DMR identifier exceeds its unsigned 24-bit wire representation.
+    /// An ID is above [`DmrId::MAX`].
     #[error("DMR ID value {value} exceeds maximum {}", DmrId::MAX.get())]
     DmrIdOutOfRange {
-        /// Attempted value.
+        /// Rejected ID.
         value: u32,
     },
 }
 
-/// Compute `SHA-256(challenge || password)`.
+/// Return the answer to a challenge: the SHA-256 of the challenge followed by
+/// the password.
 ///
-/// Both inputs are exact bytes with no terminator or text conversion. See the
-/// [authentication example](crate#authentication).
+/// It is the content of a [`Payload::Authentication`]. Both inputs are used as
+/// they are, without a terminating zero.
 #[must_use]
 pub fn authentication_digest(challenge: &[u8], password: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();

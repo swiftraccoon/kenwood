@@ -1,10 +1,10 @@
-//! Lossless domains for independently named REWIND wire words.
+//! Numbers and flags of the wire format, each with a type of its own.
 
-use std::fmt;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not};
 
-// These domains accept every value of their wire width. The shared expansion
-// keeps standard extraction and numeric formatting identical across widths.
+use checked_newtype::{forward_formats, full_range_integer_traits};
+
+// Every value of the wire width is valid in these types.
 macro_rules! wire_value {
     ($(#[$meta:meta])* $name:ident, $raw:ty) => {
         $(#[$meta])*
@@ -12,92 +12,75 @@ macro_rules! wire_value {
         pub struct $name($raw);
 
         impl $name {
-            /// Preserve the complete wire value, including unknown values and zero.
+            /// Take the number as it is on the wire. Every value is accepted.
             #[must_use]
             pub const fn new(value: $raw) -> Self { Self(value) }
 
-            /// Return the complete wire value.
+            /// Return the number.
             #[must_use]
             pub const fn get(self) -> $raw { self.0 }
         }
 
-        impl From<$raw> for $name {
-            fn from(value: $raw) -> Self { Self::new(value) }
-        }
-
-        impl From<$name> for $raw {
-            fn from(value: $name) -> Self { value.get() }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::Display::fmt(&self.0, f) }
-        }
-
-        impl fmt::Binary for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::Binary::fmt(&self.0, f) }
-        }
-
-        impl fmt::Octal for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::Octal::fmt(&self.0, f) }
-        }
-
-        impl fmt::LowerHex for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::LowerHex::fmt(&self.0, f) }
-        }
-
-        impl fmt::UpperHex for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::UpperHex::fmt(&self.0, f) }
-        }
+        full_range_integer_traits!($name, $raw, get);
+        forward_formats!($name, get: Display);
     };
 }
 
 wire_value!(
-    /// A remote application's four-byte identifier, distinct from a DMR subscriber ID.
+    /// The number with which a program names itself in [`VersionData`].
+    ///
+    /// On the service Open DMR Terminal it is the DMR ID of the user.
+    ///
+    /// [`VersionData`]: crate::VersionData
     RemoteId, u32
 );
 wire_value!(
-    /// A full-width DMR identity in a REWIND subscription, poll or super-header.
+    /// A DMR ID in a subscription, a poll or a super-header.
     ///
-    /// All 32 bits, including zero, are valid wire data. This domain deliberately
-    /// differs from the 24-bit full-link-control [`crate::DmrId`] and a shell's
-    /// operator-facing subscriber allocation rules.
+    /// It has 32 bits there, and every value is accepted. The ID in a full link
+    /// control has 24 bits, see [`DmrId`].
+    ///
+    /// [`DmrId`]: crate::DmrId
     WireDmrId, u32
 );
 wire_value!(
-    /// A wrapping REWIND transport sequence word.
+    /// The sequence number of a packet.
     ///
-    /// Numeric formatting exposes its bits; chronological comparisons must use
-    /// the protocol's wrapping sequence rules.
+    /// Zero follows `u32::MAX`, so a smaller number can belong to a later packet.
     TransportSequence, u32
 );
 wire_value!(
-    /// An application service octet, preserving unrecognized service codes.
+    /// The service that a program asks a server for.
     ServiceCode, u8
 );
 wire_value!(
-    /// A session-poll tree/type selector, preserving unmodeled selectors.
+    /// What a [`SessionPoll`](crate::SessionPoll) asks about.
     PollKind, u32
 );
 wire_value!(
-    /// A session-poll state word, preserving unmodeled states.
+    /// The state in a [`SessionPoll`](crate::SessionPoll).
     PollState, u32
 );
 wire_value!(
-    /// A full-link-control feature-set octet, preserving unmodeled feature codes.
+    /// The feature set of a [`FullLinkControl`](crate::FullLinkControl).
     FeatureId, u8
 );
 wire_value!(
-    /// A complete full-link-control octet: six opcode bits and both upper flags.
+    /// The first byte of a [`FullLinkControl`](crate::FullLinkControl).
+    ///
+    /// Bits 0 to 5 are the opcode (FLCO), bit 6 is reserved, and bit 7 is the
+    /// protection flag.
     ControlOctet, u8
 );
 
 impl ServiceCode {
-    /// Self-service Open DMR Terminal, wire service `0x21`.
+    /// Open DMR Terminal, service `0x21`: a user logs in with a DMR ID and the
+    /// Hotspot Security password of that ID.
     pub const OPEN_TERMINAL: Self = Self(0x21);
 }
 
 impl ControlOctet {
-    /// Classify the low six opcode bits while retaining the complete octet.
+    /// Name the opcode.
     #[must_use]
     pub const fn call_type(self) -> crate::FullLinkControlType {
         crate::FullLinkControlType::from_flco(self.0)
@@ -106,28 +89,29 @@ impl ControlOctet {
 
 macro_rules! wire_flags {
     ($(#[$meta:meta])* $name:ident, $raw:ty) => {
-        wire_value!($(#[$meta])* $name, $raw);
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+        pub struct $name($raw);
 
         impl $name {
-            /// No flags are set.
+            /// No flag is set.
             pub const NONE: Self = Self(0);
 
-            /// Preserve every flag bit, including unmodeled bits.
+            /// Take the bits as they are on the wire. Bits without a name are kept.
             #[must_use]
             pub const fn from_bits(bits: $raw) -> Self { Self(bits) }
 
-            /// Return every flag bit.
+            /// Return the bits.
             #[must_use]
             pub const fn bits(self) -> $raw { self.0 }
 
-            /// Whether all bits in `other` are set.
+            /// Whether all bits of `other` are set.
             #[must_use]
             pub const fn contains(self, other: Self) -> bool { self.0 & other.0 == other.0 }
         }
 
-        impl Default for $name {
-            fn default() -> Self { Self::NONE }
-        }
+        full_range_integer_traits!($name, $raw, bits);
+        forward_formats!($name, bits: Display);
 
         impl BitOr for $name {
             type Output = Self;
@@ -164,10 +148,31 @@ macro_rules! wire_flags {
 }
 
 wire_flags!(
-    /// Session-poll flags, preserving every bit in their 32-bit wire word.
+    /// The flags of a packet, combined with `|`, `&`, `^` and `!`.
+    ///
+    /// ```
+    /// use dmr_rewind_core::PacketFlags;
+    ///
+    /// let flags = PacketFlags::from_bits(0x8001);
+    /// assert!(flags.contains(PacketFlags::REAL_TIME_1));
+    /// assert_eq!((flags | PacketFlags::BUFFERING).bits(), 0x8005);
+    /// ```
+    PacketFlags, u16
+);
+wire_flags!(
+    /// The flags of a [`SessionPoll`](crate::SessionPoll).
     PollFlags, u32
 );
 wire_flags!(
-    /// Full-link-control service options, preserving every bit in their wire octet.
+    /// The service options of a [`FullLinkControl`](crate::FullLinkControl).
     ServiceOptions, u8
 );
+
+impl PacketFlags {
+    /// The sequence number counts in the first real-time sequence.
+    pub const REAL_TIME_1: Self = Self(1);
+    /// The sequence number counts in the second real-time sequence.
+    pub const REAL_TIME_2: Self = Self(2);
+    /// The packet was buffered.
+    pub const BUFFERING: Self = Self(4);
+}

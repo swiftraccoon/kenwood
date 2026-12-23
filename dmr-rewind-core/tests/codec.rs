@@ -3,13 +3,14 @@
 
 //! Protocol golden vectors, round trips, and malformed-input tests.
 
+use checked_newtype as _;
 use dmr_rewind_core::{
     AUTHENTICATION_LEN, Callsign, CodecError, ControlOctet, DEFAULT_OPEN_TERMINAL_PORT,
     DMR_AUDIO_LEN, DmrAudioSubtype, DmrDataSubtype, DmrId, FULL_LINK_CONTROL_LEN, FeatureId,
     FullLinkControl, FullLinkControlType, HEADER_LEN, MAX_DATAGRAM_LEN, MAX_PAYLOAD_LEN, Packet,
-    PacketFlags, PacketType, Payload, PollFlags, PollKind, PollState, RemoteId,
-    SERVICE_OPEN_TERMINAL, SIGNATURE, SUPER_HEADER_LEN, ServiceOptions, SessionPoll, SessionType,
-    Subscription, SuperHeader, TransportSequence, UnknownFullLinkControlType, UnknownPacketType,
+    PacketFlags, PacketType, Payload, PollFlags, PollKind, PollState, RemoteId, SIGNATURE,
+    SUPER_HEADER_LEN, ServiceCode, ServiceOptions, SessionPoll, SessionType, Subscription,
+    SuperHeader, TransportSequence, UnknownFullLinkControlType, UnknownPacketType,
     UnknownSessionType, VersionData, WireDmrId, authentication_digest,
 };
 use sha2 as _;
@@ -75,7 +76,7 @@ fn public_constants_match_the_wire_services() {
         "Open Terminal must use its self-service port"
     );
     assert_eq!(
-        SERVICE_OPEN_TERMINAL.get(),
+        ServiceCode::OPEN_TERMINAL.get(),
         0x21,
         "Open Terminal service byte must match Rewind.h"
     );
@@ -197,7 +198,7 @@ fn open_terminal_keepalive_matches_golden_vector() -> Result<(), Box<dyn std::er
         TransportSequence::new(0x0102_0304),
         Payload::KeepAlive(Some(VersionData {
             remote_id: RemoteId::new(1_234_567),
-            service: SERVICE_OPEN_TERMINAL,
+            service: ServiceCode::OPEN_TERMINAL,
             description: b"pulsar/1".to_vec(),
         })),
     )?;
@@ -444,7 +445,7 @@ fn rewind_control_payloads_round_trip() -> Result<(), Box<dyn std::error::Error>
             TransportSequence::new(2),
             Payload::KeepAlive(Some(VersionData {
                 remote_id: RemoteId::new(42),
-                service: SERVICE_OPEN_TERMINAL,
+                service: ServiceCode::OPEN_TERMINAL,
                 description: vec![0, 0xff, b'R'],
             })),
         )?,
@@ -950,7 +951,7 @@ fn version_description_limit_includes_its_fixed_prefix() -> Result<(), Box<dyn s
         TransportSequence::new(17),
         Payload::KeepAlive(Some(VersionData {
             remote_id: RemoteId::new(u32::MAX),
-            service: SERVICE_OPEN_TERMINAL,
+            service: ServiceCode::OPEN_TERMINAL,
             description,
         })),
     )?;
@@ -985,7 +986,7 @@ fn version_description_limit_includes_its_fixed_prefix() -> Result<(), Box<dyn s
             TransportSequence::new(18),
             Payload::KeepAlive(Some(VersionData {
                 remote_id: RemoteId::new(0),
-                service: SERVICE_OPEN_TERMINAL,
+                service: ServiceCode::OPEN_TERMINAL,
                 description: vec![0; MAX_PAYLOAD_LEN - 4],
             })),
         ),
