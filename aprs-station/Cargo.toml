@@ -1,0 +1,30 @@
+[package]
+name = "aprs-station"
+version = "0.1.0"
+authors = ["swiftraccoon"]
+categories = ["asynchronous"]
+edition = "2024"
+keywords = ["aprs", "igate", "digipeater", "ham-radio", "amateur-radio"]
+license = "GPL-2.0-or-later"
+publish = false
+readme = "README.md"
+repository = "https://github.com/swiftraccoon/kenwood"
+rust-version = "1.99"
+description = "An APRS station with messages, positions, digipeater and gateway for any packet modem"
+
+[dependencies]
+aprs = { path = "../aprs" }
+aprs-is = { path = "../aprs-is" }
+ax25-codec = { path = "../ax25-codec" }
+kiss-link = { path = "../kiss-link" }
+nmea-codec = { path = "../nmea-codec" }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["time"] }
+
+[dev-dependencies]
+kenwood-transport = { path = "../kenwood-transport" }
+kiss-tnc = { path = "../kiss-tnc" }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

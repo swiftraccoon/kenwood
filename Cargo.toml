@@ -15,6 +15,7 @@ members = [
     "thd75-listen",
     "aprs",
     "aprs-is",
+    "aprs-station",
     "ax25-codec",
     "checked-newtype",
     "kiss-link",

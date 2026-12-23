@@ -65,6 +65,10 @@ name = "aprs-is"
 path = "aprs-is"
 
 [[packages]]
+name = "aprs-station"
+path = "aprs-station"
+
+[[packages]]
 name = "ax25-codec"
 path = "ax25-codec"
 
