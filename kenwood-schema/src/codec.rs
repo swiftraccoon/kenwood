@@ -1,4 +1,4 @@
-//! Scalar storage codecs with explicit read and text interpretation policies.
+//! The formats of single fields.
 
 use std::fmt;
 
@@ -7,286 +7,218 @@ use crate::MaskedByte;
 #[cfg(test)]
 mod tests;
 
-/// Byte order for a multi-byte integer.
-///
-/// See the
-/// [crate-level decoding example](crate#decode-with-an-explicit-policy).
+/// The order of the bytes of a number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Endian {
-    /// Least-significant byte first.
+    /// The lowest byte comes first.
     Little,
-    /// Most-significant byte first.
+    /// The highest byte comes first.
     Big,
 }
 
-/// Encoding of the semantic bytes in a fixed-width string.
-///
-/// See the [`TextPolicy`] example for decoding and re-encoding fixed text.
+/// Which characters a text can have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StringEncoding {
-    /// UTF-8 text, with padding handled separately.
+    /// All characters, stored as UTF-8.
     Utf8,
-    /// Printable ASCII only (`0x20..=0x7E`).
+    /// The printable characters of ASCII, `0x20` to `0x7E`.
     ///
-    /// Model-dependent extended encodings require a separately established
-    /// contract; this codec never guesses a code page or replaces invalid text.
+    /// Any other byte or character is an error. It is not replaced by a similar
+    /// one.
     MemoryMap,
 }
 
-/// Candidate storage representation and writable range of one scalar field.
+/// The format of a field, and which numbers may be written to it.
 ///
-/// [`FieldCodec::new`] checks lengths, masks, integer widths and ranges before
-/// producing an executable codec. [`FieldCodec::spec`] returns a copy for
-/// inspection; changing that copy leaves the validated codec unchanged.
-///
-/// See the [`FieldCodec`] example for rejected and accepted metadata.
+/// This is a plain description that can be wrong. [`FieldCodec::new`] checks
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecSpec {
-    /// One unsigned byte.
+    /// A number in one byte.
     Byte {
-        /// Smallest writable value.
+        /// Smallest number that may be written.
         min: u8,
-        /// Largest writable value.
+        /// Largest number that may be written.
         max: u8,
     },
-    /// One boolean byte, encoded canonically as zero or one.
+    /// A boolean in one byte. It is written as 0 or 1.
     Bool,
-    /// One boolean bit in a byte shared with other fields.
+    /// A boolean in one bit. The other bits of the byte belong to other fields.
     BitBool {
-        /// Exactly one owned bit.
+        /// The bit, as a mask with one bit set.
         mask: u8,
     },
-    /// Contiguous owned bits containing an unsigned value.
+    /// A number in neighboring bits of a byte. The other bits belong to other
+    /// fields.
     BitField {
-        /// Nonzero contiguous mask of owned bits.
+        /// The bits, as a mask without gaps.
         mask: u8,
-        /// Position of the least-significant owned bit.
+        /// Position of the lowest bit of the mask, from 0 to 7.
         shift: u8,
-        /// Smallest writable value after shifting.
+        /// Smallest number that may be written, not shifted into the mask.
         min: u8,
-        /// Largest writable value after shifting.
+        /// Largest number that may be written, not shifted into the mask.
         max: u8,
     },
-    /// A fixed-width string interpreted using an explicit [`TextPolicy`].
+    /// A text in a field of fixed length. [`TextPolicy`] says where it ends.
     FixedString {
-        /// Positive byte width, including trailing padding.
+        /// Length of the field in bytes with its padding, at least 1.
         len: usize,
-        /// Encoding of the semantic text before padding.
+        /// Which characters it can have.
         encoding: StringEncoding,
-        /// Byte used to fill unused storage.
+        /// The byte that fills the rest of the field.
         padding: u8,
     },
-    /// An unsigned integer occupying one to eight bytes.
+    /// A number without a sign, in 1 to 8 bytes.
     Unsigned {
-        /// Encoded width in bytes.
+        /// Length in bytes.
         width: u8,
-        /// Byte order.
+        /// Order of the bytes.
         endian: Endian,
-        /// Smallest writable value.
+        /// Smallest number that may be written.
         min: u64,
-        /// Largest writable value.
+        /// Largest number that may be written.
         max: u64,
     },
-    /// A two's-complement signed integer occupying one to eight bytes.
+    /// A number with a sign, in 1 to 8 bytes as two's complement.
     Signed {
-        /// Encoded width in bytes.
+        /// Length in bytes.
         width: u8,
-        /// Byte order.
+        /// Order of the bytes.
         endian: Endian,
-        /// Smallest writable value.
+        /// Smallest number that may be written.
         min: i64,
-        /// Largest writable value.
+        /// Largest number that may be written.
         max: i64,
     },
-    /// An exact-length uninterpreted byte sequence.
+    /// Bytes without a meaning.
     Bytes {
-        /// Positive byte count.
+        /// Length in bytes, at least 1.
         len: usize,
     },
 }
 
-/// Validated storage representation and writable range of one scalar field.
+/// Reads and writes the bytes of a field.
 ///
-/// Construction rejects invalid lengths, masks, integer widths and ranges.
-/// Positive text and byte lengths have no model-specific size limit; callers
-/// bound [`Self::encoded_len`] for their address space and allocation budget.
-/// Models own absolute addresses, memory geometry, finite domains and write
-/// policy. Encoded [`MaskedByte`] offsets are relative to this field's start.
-///
-/// # Examples
+/// It does not know the address of the field: [`decode`](Self::decode) takes
+/// the bytes of the field, and [`encode`](Self::encode) counts from its first
+/// byte.
 ///
 /// ```
-/// use kenwood_schema::{CodecError, CodecSpec, FieldCodec};
+/// use kenwood_schema::{
+///     BooleanDecoding, CodecSpec, DecodeOptions, DecodedFieldValue, Endian, FieldCodec,
+///     TextPolicy, ValueDomain,
+/// };
 ///
-/// assert_eq!(
-///     FieldCodec::new(CodecSpec::Bytes { len: 0 }),
-///     Err(CodecError::InvalidEncodedLength { len: 0 }),
-/// );
-/// let codec = FieldCodec::new(CodecSpec::Byte { min: 1, max: 7 })?;
-/// let mut candidate = codec.spec();
-/// if let CodecSpec::Byte { max, .. } = &mut candidate {
-///     *max = 0;
-/// }
-/// assert!(FieldCodec::new(candidate).is_err());
-/// assert_eq!(codec.spec(), CodecSpec::Byte { min: 1, max: 7 });
-/// # Ok::<(), CodecError>(())
-/// ```
+/// let spec = CodecSpec::Unsigned { width: 2, endian: Endian::Little, min: 0, max: 100 };
+/// let counter = FieldCodec::new(spec)?;
+/// let mut options = DecodeOptions {
+///     domain: ValueDomain::Stored,
+///     boolean: BooleanDecoding::Canonical,
+///     text: TextPolicy::ExactPadding,
+/// };
+/// assert_eq!(counter.decode(&[200, 0], options)?, DecodedFieldValue::Unsigned(200));
 ///
-/// Private fields prevent constructing a codec without validation.
-///
-/// ```compile_fail
-/// use kenwood_schema::{CodecSpec, FieldCodec};
-/// let codec = FieldCodec { spec: CodecSpec::Bytes { len: 0 } };
+/// options.domain = ValueDomain::Writable;
+/// assert!(counter.decode(&[200, 0], options).is_err()); // more than `max`
+/// # Ok::<(), kenwood_schema::CodecError>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FieldCodec {
     spec: CodecSpec,
 }
 
-/// Numeric domain to enforce when encoding or decoding a validated codec.
-///
-/// The [decoding example](crate#decode-with-an-explicit-policy) reads a stored
-/// value outside its writable range.
+/// Which numbers [`FieldCodec`] accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueDomain {
-    /// Accept every value representable by the codec's storage width or mask.
+    /// Every number that fits into the field. Use it to read what a radio has
+    /// stored, which can be outside the range.
     Stored,
-    /// Also require the codec's declared numeric range.
+    /// Only the numbers from `min` to `max` of the [`CodecSpec`].
     Writable,
 }
 
-/// Interpretation of a stored full-byte boolean.
-///
-/// See the [decoding policy table](crate#decode-with-an-explicit-policy).
+/// Which bytes [`FieldCodec::decode`] accepts for [`CodecSpec::Bool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BooleanDecoding {
-    /// Reject any stored byte other than zero or one.
+    /// 0 is `false` and 1 is `true`. Any other byte is an error.
     Canonical,
-    /// Decode zero as false and every nonzero byte as true.
-    ///
-    /// This interpretation is intentionally lossy. Encoding the decoded true
-    /// value produces one, not the original nonzero byte.
+    /// 0 is `false` and every other byte is `true`. Writing the result stores 1,
+    /// whatever the byte was.
     NonZero,
 }
 
-/// Semantic boundary of a fixed-width padded string.
-///
-/// # Examples
-///
-/// A NUL followed by semantic data is malformed under exact padding. The
-/// first-terminator policy deliberately ignores that suffix, so decoding and
-/// re-encoding need not preserve the original stored bytes.
+/// Where a text ends, for [`CodecSpec::FixedString`].
 ///
 /// ```
 /// use kenwood_schema::{
-///     BooleanDecoding, CodecError, DecodeOptions, DecodedFieldValue,
-///     CodecSpec, FieldCodec,
+///     BooleanDecoding, CodecSpec, DecodeOptions, DecodedFieldValue, FieldCodec,
 ///     StringEncoding, TextPolicy, ValueDomain,
 /// };
 ///
-/// let codec = FieldCodec::new(CodecSpec::FixedString {
-///     len: 4, encoding: StringEncoding::MemoryMap, padding: 0,
+/// let name = FieldCodec::new(CodecSpec::FixedString {
+///     len: 6,
+///     encoding: StringEncoding::MemoryMap,
+///     padding: 0,
 /// })?;
-/// let stored = b"A\0B\0";
-/// let exact = DecodeOptions {
-///     domain: ValueDomain::Stored,
-///     boolean: BooleanDecoding::Canonical,
-///     text: TextPolicy::ExactPadding,
+/// let read = |stored: &[u8], text| {
+///     let boolean = BooleanDecoding::Canonical;
+///     name.decode(stored, DecodeOptions { domain: ValueDomain::Stored, boolean, text })
 /// };
-/// assert_eq!(
-///     codec.decode(stored, exact),
-///     Err(CodecError::FixedStringDataAfterNul {
-///         terminator_offset: 1, offset: 2, value: b'B',
-///     }),
-/// );
-/// let decoded = codec.decode(stored, DecodeOptions {
-///     text: TextPolicy::FirstTerminator, ..exact
-/// })?;
-/// assert_eq!(decoded, DecodedFieldValue::Text("A".to_owned()));
-/// let encoded = codec.encode(
-///     decoded.as_field_value(), ValueDomain::Stored,
-///     TextPolicy::FirstTerminator,
-/// )?;
-/// let rewritten: Vec<_> = encoded.into_iter()
-///     .map(|byte| byte.apply(0)).collect();
-/// assert_eq!(rewritten, b"A\0\0\0");
-/// assert_ne!(rewritten, stored);
-/// # Ok::<(), CodecError>(())
+///
+/// let text = DecodedFieldValue::Text("W1AW".to_owned());
+/// assert_eq!(read(b"W1AW\0\0", TextPolicy::ExactPadding)?, text);
+/// assert!(read(b"W1AW\0A", TextPolicy::ExactPadding).is_err());
+/// assert_eq!(read(b"W1AW\0A", TextPolicy::FirstTerminator)?, text);
+/// # Ok::<(), kenwood_schema::CodecError>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextPolicy {
-    /// Require exact round trips for accepted semantic text.
+    /// The text ends before the padding at the end of the field.
     ///
-    /// With NUL padding, decoding rejects non-NUL data after the first NUL;
-    /// encoding rejects embedded NULs. With other padding, decoding strips
-    /// only trailing padding and encoding rejects a trailing padding byte.
-    /// Interior non-NUL padding bytes remain semantic text.
+    /// If the padding is NUL, only NUL may follow the first NUL. With another
+    /// padding, the same byte inside the text belongs to the text.
+    ///
+    /// [`FieldCodec::encode`] refuses a text that would not be read back the same:
+    /// one that contains NUL if the padding is NUL, and one that ends with any
+    /// other padding.
     ExactPadding,
-    /// Stop decoding at the first NUL or declared padding byte.
+    /// The text ends at the first byte that is NUL or the padding. What follows is
+    /// ignored, and is lost when the text is written back.
     ///
-    /// Remaining stored bytes are ignored. Encoding rejects every embedded
-    /// NUL or padding byte, so accepted input text is not shortened on decode.
+    /// [`FieldCodec::encode`] refuses a text that contains NUL or the padding.
     FirstTerminator,
 }
 
-/// Independent policies for decoding one exact field-sized byte slice.
-///
-/// See the [`TextPolicy`] example and the
-/// [crate-level decoding example](crate#decode-with-an-explicit-policy).
+/// How [`FieldCodec::decode`] reads a field. Each part concerns only fields of
+/// its kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodeOptions {
-    /// Whether numeric values must also satisfy the writable range.
+    /// Which numbers are accepted.
     pub domain: ValueDomain,
-    /// Interpretation of full-byte booleans; bit booleans are always masked.
+    /// Which bytes are accepted for a boolean of one byte.
     pub boolean: BooleanDecoding,
-    /// Semantic boundary of padded strings.
+    /// Where a text ends.
     pub text: TextPolicy,
 }
 
-/// A scalar representation accepted or produced by a field codec.
-///
-/// Compare [`FieldValue::kind`] with [`FieldCodec::value_kind`] to inspect a
-/// type mismatch without parsing an error message.
-///
-/// # Examples
-///
-/// A numeric value cannot substitute for a boolean, even when it is one.
-///
-/// ```
-/// use kenwood_schema::{
-///     CodecError, FieldCodec, FieldValue, TextPolicy, ValueDomain, ValueKind,
-/// };
-///
-/// let codec = FieldCodec::BOOL;
-/// let value = FieldValue::Unsigned(1);
-/// assert_eq!(codec.value_kind(), ValueKind::Boolean);
-/// assert_eq!(value.kind(), ValueKind::Unsigned);
-/// assert_eq!(
-///     codec.encode(value, ValueDomain::Writable, TextPolicy::ExactPadding),
-///     Err(CodecError::TypeMismatch {
-///         expected: ValueKind::Boolean,
-///         actual: ValueKind::Unsigned,
-///     }),
-/// );
-/// ```
+/// The kind of a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueKind {
-    /// An unsigned integer.
+    /// A number without a sign.
     Unsigned,
-    /// A signed integer.
+    /// A number with a sign.
     Signed,
-    /// A boolean value.
+    /// `true` or `false`.
     Boolean,
-    /// Semantic text without storage padding.
+    /// A text.
     Text,
-    /// An uninterpreted byte sequence.
+    /// Bytes without a meaning.
     Bytes,
 }
 
 impl ValueKind {
-    /// Stable lowercase name used when presenting this kind to a person.
-    ///
-    /// Typed comparisons use the enum directly, as in the [`Self`] example.
+    /// Return the name in lower case, such as `unsigned`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -305,28 +237,24 @@ impl fmt::Display for ValueKind {
     }
 }
 
-/// Borrowed caller-supplied scalar value.
-///
-/// See the [encoding example](crate#encode-a-field) for accepted input and
-/// the [`ValueKind`] example for a type mismatch.
+/// A value to write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldValue<'a> {
-    /// Unsigned byte, masked field, or multi-byte integer.
+    /// For [`CodecSpec::Byte`], [`CodecSpec::BitField`] and
+    /// [`CodecSpec::Unsigned`].
     Unsigned(u64),
-    /// Signed multi-byte integer.
+    /// For [`CodecSpec::Signed`].
     Signed(i64),
-    /// Boolean byte or bit.
+    /// For [`CodecSpec::Bool`] and [`CodecSpec::BitBool`].
     Bool(bool),
-    /// Semantic text without storage padding.
+    /// For [`CodecSpec::FixedString`], without padding.
     Text(&'a str),
-    /// Exact raw bytes.
+    /// For [`CodecSpec::Bytes`], in the full length of the field.
     Bytes(&'a [u8]),
 }
 
 impl FieldValue<'_> {
-    /// Scalar representation carried by this value.
-    ///
-    /// See the [`ValueKind`] example for checking a codec's expected kind.
+    /// Return the kind of the value.
     #[must_use]
     pub const fn kind(self) -> ValueKind {
         match self {
@@ -339,28 +267,23 @@ impl FieldValue<'_> {
     }
 }
 
-/// Owned value decoded from a field-sized byte slice.
-///
-/// See the [decoding example](crate#decode-with-an-explicit-policy) for owned
-/// output and the [`TextPolicy`] example for borrowing it for re-encoding.
+/// A value that was read. The variants are those of [`FieldValue`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodedFieldValue {
-    /// Unsigned byte, masked field, or multi-byte integer.
+    /// A number without a sign.
     Unsigned(u64),
-    /// Signed multi-byte integer.
+    /// A number with a sign.
     Signed(i64),
-    /// Boolean byte or bit.
+    /// `true` or `false`.
     Bool(bool),
-    /// Decoded semantic text.
+    /// A text, without padding.
     Text(String),
-    /// Uninterpreted raw bytes.
+    /// Bytes without a meaning.
     Bytes(Vec<u8>),
 }
 
 impl DecodedFieldValue {
-    /// Borrow this value for validation or encoding without copying its data.
-    ///
-    /// See the [`TextPolicy`] example for re-encoding a decoded value.
+    /// Return the same value for writing, without copying a text or bytes.
     #[must_use]
     pub const fn as_field_value(&self) -> FieldValue<'_> {
         match self {
@@ -372,191 +295,182 @@ impl DecodedFieldValue {
         }
     }
 
-    /// Scalar representation carried by this decoded value.
-    ///
-    /// Kinds match those of [`Self::as_field_value`], as in the [`ValueKind`]
-    /// example.
+    /// Return the kind of the value.
     #[must_use]
     pub const fn kind(&self) -> ValueKind {
         self.as_field_value().kind()
     }
 }
 
-/// Field-relative failure in scalar metadata, representation, or validation.
+/// Why a [`CodecSpec`] was refused, or a value could not be read or written.
 ///
-/// The [`TextPolicy`] and [`ValueKind`] examples demonstrate text and type
-/// failures with structured diagnostics.
+/// Positions count from the first byte of the field or of the text.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CodecError {
-    /// A value's variant does not match its codec.
+    /// The value has another kind than the field.
     #[error("expected {expected}, received {actual}")]
     TypeMismatch {
-        /// Codec's expected kind.
+        /// Kind of the field.
         expected: ValueKind,
-        /// Supplied value kind.
+        /// Kind of the value.
         actual: ValueKind,
     },
-    /// An unsigned value is outside the selected domain.
+    /// The number is not accepted.
     #[error("unsigned value {value} is outside {min}..={max}")]
     UnsignedOutOfRange {
-        /// Supplied or decoded value.
+        /// Rejected number.
         value: u64,
-        /// Smallest accepted value.
+        /// Smallest accepted number.
         min: u64,
-        /// Largest accepted value.
+        /// Largest accepted number.
         max: u64,
     },
-    /// A signed value is outside the selected domain.
+    /// The number is not accepted.
     #[error("signed value {value} is outside {min}..={max}")]
     SignedOutOfRange {
-        /// Supplied or decoded value.
+        /// Rejected number.
         value: i64,
-        /// Smallest accepted value.
+        /// Smallest accepted number.
         min: i64,
-        /// Largest accepted value.
+        /// Largest accepted number.
         max: i64,
     },
-    /// Unsigned codec metadata declares an inverted range.
+    /// In the description, `min` is larger than `max`.
     #[error("unsigned range {min}..={max} is inverted")]
     InvalidUnsignedRange {
-        /// Declared minimum.
+        /// Rejected `min`.
         min: u64,
-        /// Declared maximum.
+        /// Rejected `max`.
         max: u64,
     },
-    /// Signed codec metadata declares an inverted range.
+    /// In the description, `min` is larger than `max`.
     #[error("signed range {min}..={max} is inverted")]
     InvalidSignedRange {
-        /// Declared minimum.
+        /// Rejected `min`.
         min: i64,
-        /// Declared maximum.
+        /// Rejected `max`.
         max: i64,
     },
-    /// Integer storage width is outside one to eight bytes.
+    /// In the description, the length of a number is not 1 to 8 bytes.
     #[error("integer width {width} is outside 1..=8 bytes")]
     InvalidIntegerWidth {
-        /// Invalid width.
+        /// Rejected length.
         width: u8,
     },
-    /// The declared integer domain cannot fit in its storage width.
+    /// In the description, `min` or `max` does not fit into the length.
     #[error("integer domain exceeds its {width}-byte storage width")]
     DomainExceedsWidth {
-        /// Declared width.
+        /// Length of the number in bytes.
         width: u8,
     },
-    /// Mask, shift, or numeric range does not describe a usable bit field.
+    /// In the description of a bit field, the mask is empty or has a gap, `shift`
+    /// is not the position of its lowest bit, `min` is larger than `max`, or `max`
+    /// does not fit. In that of a boolean, the mask does not have exactly one bit.
     #[error("invalid bit field with mask 0x{mask:02X} and shift {shift}")]
     InvalidBitField {
-        /// Declared mask.
+        /// The mask.
         mask: u8,
-        /// Declared shift, or zero for a bit boolean.
+        /// The shift, 0 for a boolean.
         shift: u8,
     },
-    /// Raw-byte or text storage has zero length.
+    /// In the description, the length of a text or of bytes is 0.
     #[error("encoded length {len} must be positive")]
     InvalidEncodedLength {
-        /// Invalid length.
+        /// Rejected length.
         len: usize,
     },
-    /// The exact supplied field slice or raw byte value has a different length.
+    /// There are more or fewer bytes than the field has.
     #[error("byte length is {actual}, expected exactly {expected}")]
     ByteLength {
-        /// Supplied byte count.
+        /// Number of bytes given.
         actual: usize,
-        /// Required byte count.
+        /// Length of the field.
         expected: usize,
     },
-    /// A stored boolean is not zero or one under canonical decoding.
+    /// The byte of a boolean is neither 0 nor 1.
     #[error("boolean byte {value} is not canonical zero or one")]
     NonCanonicalBoolean {
-        /// Invalid stored byte.
+        /// The byte.
         value: u8,
     },
-    /// Semantic text exceeds the fixed storage width.
+    /// The text is longer than the field.
     #[error("text is {actual} bytes, exceeding the maximum {max}")]
     TextTooLong {
-        /// UTF-8 byte count, not character count.
+        /// Length of the text in bytes, not in characters.
         actual: usize,
-        /// Maximum encoded bytes.
+        /// Length of the field in bytes.
         max: usize,
     },
-    /// Semantic text contains a NUL that its exact-padding decoder would strip.
+    /// The text contains NUL, which is the padding.
     #[error("text contains a NUL terminator at byte {offset}")]
     TextContainsNul {
-        /// Byte offset within semantic text.
+        /// Position of the first NUL.
         offset: usize,
     },
-    /// Semantic text ends in the declared non-NUL padding byte.
+    /// The text ends with the padding.
     #[error("text ends with padding 0x{padding:02X} at byte {offset}")]
     TextEndsWithPadding {
-        /// Byte offset within semantic text.
+        /// Position of the last byte.
         offset: usize,
-        /// Declared padding byte.
+        /// The padding.
         padding: u8,
     },
-    /// Semantic text contains a byte that first-terminator decoding would strip.
+    /// The text contains NUL or the padding, where [`TextPolicy::FirstTerminator`]
+    /// would end it.
     #[error("text byte 0x{value:02X} at {offset} is NUL or padding 0x{padding:02X}")]
     TextTerminator {
-        /// Byte offset within semantic text.
+        /// Position of the first such byte.
         offset: usize,
-        /// Encountered terminator byte.
+        /// The byte.
         value: u8,
-        /// Declared padding byte.
+        /// The padding.
         padding: u8,
     },
-    /// Exact NUL padding contains a later non-NUL byte.
+    /// Something else than NUL follows the first NUL of a stored text.
     #[error("byte {offset} is 0x{value:02X} after the NUL terminator at {terminator_offset}")]
     FixedStringDataAfterNul {
-        /// Offset of the first NUL.
+        /// Position of the first NUL.
         terminator_offset: usize,
-        /// Offset of the first later non-NUL byte.
+        /// Position of the first other byte after it.
         offset: usize,
-        /// Unexpected stored byte.
+        /// That byte.
         value: u8,
     },
-    /// Semantic memory-map text contains a non-printable-ASCII byte.
+    /// The text contains a byte that is not printable ASCII.
     #[error("text byte 0x{value:02X} at {offset} is outside printable ASCII 0x20..=0x7E")]
     InvalidMemoryMapTextByte {
-        /// Byte offset within semantic text.
+        /// Position of the first such byte.
         offset: usize,
-        /// Invalid byte.
+        /// The byte.
         value: u8,
     },
-    /// Semantic text is not complete, valid UTF-8.
+    /// The stored text is not UTF-8.
     #[error("invalid UTF-8 at byte {valid_up_to} (invalid sequence length {error_len:?})")]
     InvalidUtf8 {
-        /// Number of valid bytes preceding the invalid sequence.
+        /// Number of bytes before the mistake.
         valid_up_to: usize,
-        /// Invalid sequence length, absent for an incomplete final sequence.
+        /// Number of wrong bytes, or `None` if the last character is incomplete.
         error_len: Option<usize>,
     },
 }
 
 impl FieldCodec {
-    /// A full-byte boolean with canonical zero-or-one encoding.
-    ///
-    /// [`DecodeOptions::boolean`] selects its stored-byte interpretation.
-    /// See the [`ValueKind`] example.
+    /// Reads and writes [`CodecSpec::Bool`].
     pub const BOOL: Self = Self {
         spec: CodecSpec::Bool,
     };
 
-    /// Construct a codec by validating its scalar storage metadata.
+    /// Check a description.
     ///
-    /// Ranges must be ordered and fit the declared storage width or mask.
-    /// Positive text and byte lengths are accepted without an allocation or
-    /// model-size limit. See the [`Self`] example for runtime rejection.
+    /// There is no limit for the length of a text or of bytes. See
+    /// [`encode`](Self::encode) if the description comes from a file.
     ///
     /// # Errors
     ///
-    /// Returns [`CodecError::InvalidUnsignedRange`] or
-    /// [`CodecError::InvalidSignedRange`] for inverted ranges,
-    /// [`CodecError::InvalidIntegerWidth`] for widths outside `1..=8`,
-    /// [`CodecError::DomainExceedsWidth`] for unrepresentable integer domains,
-    /// [`CodecError::InvalidBitField`] for boolean masks without exactly one
-    /// bit, noncontiguous or misaligned field masks, invalid shifts or
-    /// unrepresentable bit domains, and
-    /// [`CodecError::InvalidEncodedLength`] for zero text or byte lengths.
+    /// Returns [`CodecError::InvalidUnsignedRange`],
+    /// [`CodecError::InvalidSignedRange`], [`CodecError::InvalidIntegerWidth`],
+    /// [`CodecError::DomainExceedsWidth`], [`CodecError::InvalidBitField`] or
+    /// [`CodecError::InvalidEncodedLength`].
     pub const fn new(spec: CodecSpec) -> Result<Self, CodecError> {
         match validate_spec(spec) {
             Ok(()) => Ok(Self { spec }),
@@ -564,21 +478,35 @@ impl FieldCodec {
         }
     }
 
-    /// Return a copy of the validated metadata for inspection.
+    /// Create the codec of a constant, where a wrong description does not compile.
     ///
-    /// Changing the returned candidate leaves this codec unchanged. Construct
-    /// another codec with [`Self::new`] to validate modified metadata, as in
-    /// the [`Self`] example.
+    /// ```
+    /// use kenwood_schema::{CodecSpec, FieldCodec};
+    ///
+    /// const LEVEL: FieldCodec = FieldCodec::constant(CodecSpec::Byte { min: 0, max: 9 });
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`new`](Self::new) refuses the description. Use that one for a
+    /// description that is only known when the program runs.
+    #[must_use]
+    pub const fn constant(spec: CodecSpec) -> Self {
+        assert!(
+            validate_spec(spec).is_ok(),
+            "the description of the field is wrong"
+        );
+        Self { spec }
+    }
+
+    /// Return the description.
     #[must_use]
     pub const fn spec(self) -> CodecSpec {
         self.spec
     }
 
-    /// Positive number of storage bytes occupied by this field.
-    ///
-    /// Bit-level fields occupy one shared byte. Callers check this length
-    /// against their address space and allocation budget before using it.
-    /// See the [planning example](crate#encode-resolve-merge-and-apply).
+    /// Return the length of the field in bytes, at least 1. A field of single bits
+    /// has one byte.
     #[must_use]
     pub const fn encoded_len(self) -> usize {
         match self.spec {
@@ -591,9 +519,7 @@ impl FieldCodec {
         }
     }
 
-    /// Scalar representation of the value accepted by this codec.
-    ///
-    /// See the [`ValueKind`] example for detecting a type mismatch.
+    /// Return the kind of value that the field has.
     #[must_use]
     pub const fn value_kind(self) -> ValueKind {
         match self.spec {
@@ -607,20 +533,18 @@ impl FieldCodec {
         }
     }
 
-    /// Decode exactly one field-sized byte slice using explicit policies.
-    ///
-    /// This method neither searches an image nor ignores trailing bytes beyond
-    /// the field span. Stored numeric values may exceed the writable range;
-    /// exact length and text validity are always enforced.
-    /// Text and raw-byte results allocate owned copies. Construction
-    /// imposes no length cap, so check a runtime-supplied length against an
-    /// application budget before calling this method.
-    /// See the [decoding example](crate#decode-with-an-explicit-policy) and
-    /// the [`TextPolicy`] example.
+    /// Read the value from `bytes`, which must be the bytes of this field and
+    /// nothing else.
     ///
     /// # Errors
     ///
-    /// Returns exact-length, selected-domain, boolean, or text errors.
+    /// | Error | For |
+    /// | --- | --- |
+    /// | [`CodecError::ByteLength`] | all fields |
+    /// | [`CodecError::UnsignedOutOfRange`], [`CodecError::SignedOutOfRange`] | numbers, with [`ValueDomain::Writable`] |
+    /// | [`CodecError::NonCanonicalBoolean`] | [`CodecSpec::Bool`], with [`BooleanDecoding::Canonical`] |
+    /// | [`CodecError::FixedStringDataAfterNul`] | texts with the padding NUL, with [`TextPolicy::ExactPadding`] |
+    /// | [`CodecError::InvalidMemoryMapTextByte`], [`CodecError::InvalidUtf8`] | texts |
     pub fn decode(
         self,
         bytes: &[u8],
@@ -692,33 +616,33 @@ impl FieldCodec {
         })
     }
 
-    /// Encode a value into ordered field-relative masked bytes.
+    /// Return the bytes that store `value`, in ascending order.
     ///
-    /// Numeric values must fit the storage representation in either domain.
-    /// Writable encoding additionally enforces the declared numeric range.
-    /// Booleans always encode canonically, and unowned bits are always zero.
-    /// Every validation completes before any result is returned.
-    /// See the [encoding example](crate#encode-a-field).
+    /// There is one [`MaskedByte`] for each byte of the field, also for padding.
+    /// Their offsets count from the first byte of the field:
+    /// [`with_offset`](MaskedByte::with_offset) moves them to an address. For
+    /// [`CodecSpec::BitBool`] and [`CodecSpec::BitField`], the mask leaves out the
+    /// bits of other fields.
     ///
-    /// # Allocation
-    ///
-    /// The result contains one [`MaskedByte`] per storage byte, including
-    /// string padding. [`Self::new`] accepts any positive text or raw-byte
-    /// length, without an image-size or allocation limit. Callers must cap
-    /// runtime-supplied [`Self::encoded_len`] before encoding. These are ordinary
-    /// vector allocations; allocator exhaustion aborts the process rather than
-    /// returning a [`CodecError`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if the output length exceeds the representable capacity of a
-    /// [`Vec<MaskedByte>`], including its limit of [`isize::MAX`] allocated
-    /// bytes. Positive metadata lengths can exceed this limit even when the
-    /// semantic text is empty.
+    /// `domain` only concerns numbers, and `text` only texts.
     ///
     /// # Errors
     ///
-    /// Returns type, domain, exact-byte-length, or text errors.
+    /// | Error | For |
+    /// | --- | --- |
+    /// | [`CodecError::TypeMismatch`] | a value of another kind |
+    /// | [`CodecError::UnsignedOutOfRange`], [`CodecError::SignedOutOfRange`] | numbers that `domain` does not accept |
+    /// | [`CodecError::ByteLength`] | [`FieldValue::Bytes`] of another length than the field |
+    /// | [`CodecError::TextTooLong`], [`CodecError::InvalidMemoryMapTextByte`] | texts |
+    /// | [`CodecError::TextContainsNul`], [`CodecError::TextEndsWithPadding`] | texts, with [`TextPolicy::ExactPadding`] |
+    /// | [`CodecError::TextTerminator`] | texts, with [`TextPolicy::FirstTerminator`] |
+    ///
+    /// # Panics
+    ///
+    /// Panics if the field of a text is longer than a vector can be. If there is
+    /// not enough memory, the program is aborted. Before you use a description from
+    /// a file, check its [`encoded_len`](Self::encoded_len): even an empty text
+    /// takes this many [`MaskedByte`]s.
     pub fn encode(
         self,
         value: FieldValue<'_>,
@@ -809,20 +733,14 @@ impl FieldCodec {
 impl TryFrom<CodecSpec> for FieldCodec {
     type Error = CodecError;
 
-    /// Construct a codec by validating candidate metadata.
-    ///
-    /// # Errors
-    ///
-    /// Returns the metadata errors documented by [`FieldCodec::new`].
+    /// Check a description, like [`FieldCodec::new`].
     fn try_from(spec: CodecSpec) -> Result<Self, Self::Error> {
         Self::new(spec)
     }
 }
 
 impl From<FieldCodec> for CodecSpec {
-    /// Return an independent copy of the codec's validated metadata.
-    ///
-    /// See [`FieldCodec::spec`] for modifying a copy and constructing a codec.
+    /// Return the description, like [`FieldCodec::spec`].
     fn from(codec: FieldCodec) -> Self {
         codec.spec()
     }

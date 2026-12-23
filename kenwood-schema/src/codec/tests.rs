@@ -152,15 +152,12 @@ fn bit_metadata_rejects_gaps_misalignment_and_unrepresentable_domains() {
 
 #[test]
 fn const_construction_preserves_storage_bounds_and_rejects_invalid_domains() -> TestResult {
-    const SIGNED: FieldCodec = match FieldCodec::new(CodecSpec::Signed {
+    const SIGNED: FieldCodec = FieldCodec::constant(CodecSpec::Signed {
         width: 8,
         endian: Endian::Big,
         min: i64::MIN,
         max: i64::MAX,
-    }) {
-        Ok(codec) => codec,
-        Err(_) => unreachable!(),
-    };
+    });
     const SPEC: CodecSpec = SIGNED.spec();
     const INVALID: Result<FieldCodec, CodecError> = FieldCodec::new(CodecSpec::Unsigned {
         width: 1,

@@ -10,7 +10,7 @@ publish = false
 readme = "README.md"
 repository = "https://github.com/swiftraccoon/kenwood"
 rust-version = "1.99"
-description = "Model-neutral field codecs and atomic masked-byte planning"
+description = "Model-neutral field codecs, atomic masked-byte planning and tone tables"
 
 [dependencies]
 thiserror = "2.0.21"

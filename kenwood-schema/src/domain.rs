@@ -1,61 +1,47 @@
-//! Finite writable domains, independent of generated catalog representation.
+//! Lists of the numbers that a field allows.
 
 use std::borrow::Borrow;
 
 use crate::{FieldValue, ValueKind};
 
-/// A value does not belong to a finite writable domain.
-///
-/// The [`validate_choices`] example rejects values excluded by either domain.
+/// Why [`validate_choices`] refused a value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ChoiceError {
-    /// Finite numeric choices require an unsigned value.
+    /// There is a list, but the value is not an unsigned number.
     #[error("finite choices require unsigned input, received {actual}")]
     TypeMismatch {
-        /// Kind of the rejected value.
+        /// Kind of the value.
         actual: ValueKind,
     },
-    /// At least one nonempty domain excludes the value.
+    /// The number is missing in a list.
     #[error("raw value {value} is not an allowed choice")]
     DisallowedValue {
-        /// Rejected unsigned value.
+        /// Rejected number.
         value: u64,
     },
 }
 
-/// Validate the intersection of optional enum and explicit-choice domains.
+/// Check a number against two lists of allowed numbers.
 ///
-/// An empty domain imposes no restriction. If both are empty, any value kind
-/// passes this check; its storage codec must still validate it. Otherwise an
-/// unsigned value must belong to every nonempty domain. Input order and
-/// duplicate entries do not change membership. Both domains are consumed at
-/// most once; explicit choices may yield owned values or borrowed values. No
-/// allocation is required.
-///
-/// # Examples
-///
-/// A value accepted by only one domain is still rejected. Codec range checks
-/// remain separate from these finite catalog constraints.
+/// An empty list allows every value. If both have entries, the number must be
+/// in both. The order of a list does not matter, and each list is read once at
+/// most. This does not check whether the number fits into its field: that does
+/// [`FieldCodec::encode`](crate::FieldCodec::encode).
 ///
 /// ```
-/// use kenwood_schema::{ChoiceError, FieldValue, validate_choices};
+/// use kenwood_schema::{FieldValue, validate_choices};
 ///
-/// let enumerated = [1, 3];
-/// let allowed = [3, 7];
-/// validate_choices(FieldValue::Unsigned(3), enumerated, allowed)?;
-/// for value in [1, 7] {
-///     assert_eq!(
-///         validate_choices(FieldValue::Unsigned(value), enumerated, allowed),
-///         Err(ChoiceError::DisallowedValue { value }),
-///     );
-/// }
-/// # Ok::<(), ChoiceError>(())
+/// let known = [0, 1, 2, 3];
+/// let offered = [1, 3];
+/// assert!(validate_choices(FieldValue::Unsigned(3), known, offered).is_ok());
+/// assert!(validate_choices(FieldValue::Unsigned(2), known, offered).is_err());
 /// ```
 ///
 /// # Errors
 ///
-/// Returns [`ChoiceError::TypeMismatch`] for a non-unsigned constrained value,
-/// or [`ChoiceError::DisallowedValue`] when an applicable domain excludes it.
+/// Returns [`ChoiceError::DisallowedValue`] if the number is missing in a list,
+/// and [`ChoiceError::TypeMismatch`] for a value that is not an unsigned
+/// number.
 pub fn validate_choices(
     value: FieldValue<'_>,
     enum_values: impl IntoIterator<Item = u64>,
