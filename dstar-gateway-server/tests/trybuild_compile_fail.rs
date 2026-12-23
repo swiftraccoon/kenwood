@@ -1,21 +1,11 @@
-//! Compile-fail test runner for the server crate.
+//! The settings of a reflector need a callsign: without one they do not
+//! compile.
 //!
-//! Each file in `tests/compile_fail/` is a standalone Rust program
-//! that **must** fail to compile. `trybuild` compares the actual
-//! `rustc` output against a `.stderr` file captured alongside the
-//! source. The test suite fails if any file compiles successfully
-//! (a typestate has regressed).
-//!
-//! This runner only covers the server crate's own public API,
-//! specifically `ReflectorConfig`'s typed-builder required-field
-//! enforcement. The core's runtime tests check server handshake and
-//! stream transitions.
+//! Each program in `tests/compile_fail/` leaves a setting out, and the error of
+//! the compiler stands beside it in a `.stderr` file.
 
-// Integration tests are separate compilation units. Acknowledge
-// workspace deps that this runner does not reference directly so the
-// strict `unused_crate_dependencies` lint stays quiet: only
-// `trybuild` is actually touched below, everything else is needed
-// by the compile_fail targets that trybuild compiles separately.
+use checked_newtype as _;
+use cli_console as _;
 use dstar_gateway_core as _;
 use dstar_gateway_server as _;
 use thiserror as _;
@@ -24,7 +14,7 @@ use tracing as _;
 use tracing_subscriber as _;
 
 #[test]
-fn compile_fail_reflector_typestate() {
+fn settings_without_a_callsign_do_not_compile() {
     let t = trybuild::TestCases::new();
     t.compile_fail("tests/compile_fail/*.rs");
 }

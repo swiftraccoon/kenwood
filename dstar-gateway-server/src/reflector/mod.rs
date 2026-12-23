@@ -1,22 +1,16 @@
-//! Top-level reflector types: config, authorizer, stream cache, and
-//! the [`Reflector`] front-end that owns all enabled endpoints.
+//! A reflector, its settings, and the decision about who may link.
 
 pub use authorizer::{
     AccessPolicy, AllowAllAuthorizer, ClientAuthorizer, DenyAllAuthorizer, LinkAttempt,
-    ReadOnlyAuthorizer, RejectReason,
+    ReadOnlyAuthorizer,
 };
-pub use config::{
-    ConfigDuration, ConfigError, ReflectorConfig, ReflectorConfigBuilder, STANDARD_DCS_PORT,
-    STANDARD_DEXTRA_PORT, STANDARD_DPLUS_PORT,
-};
-pub use reflector::{ProtocolSockets, Reflector, ShutdownHandle};
-pub use stream_cache::{StreamCache, StreamSource};
+pub use config::{ConfigDuration, ConfigError, ReflectorConfig, ReflectorConfigBuilder};
+pub use reflector::{Reflector, ShutdownHandle};
 
-pub mod authorizer;
-pub mod config;
+mod authorizer;
+mod config;
 #[expect(
     clippy::module_inception,
-    reason = "reflector::Reflector is the canonical naming; module_inception is too aggressive here"
+    reason = "the module is named after the type that it contains"
 )]
-pub mod reflector;
-pub mod stream_cache;
+mod reflector;

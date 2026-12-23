@@ -1,112 +1,77 @@
-//! `ClientAuthorizer` trait for incoming client authorization.
-//!
-//! The reflector delegates the accept/reject decision for every new
-//! client link to a pluggable [`ClientAuthorizer`]. Implementors can
-//! consult bans, quotas, whitelists, or any other policy before
-//! letting a client into the fan-out pool.
-//!
-//! The default [`AllowAllAuthorizer`] accepts every request with
-//! read-write access and is intended for tests and local bring-up.
+//! Who may link to a reflector, and who may talk there.
 
 use std::net::SocketAddr;
 
-use dstar_gateway_core::session::server::ClientRejectedReason;
+use dstar_gateway_core::RejectReason;
 use dstar_gateway_core::types::{Callsign, Module, ProtocolKind};
 
-/// Decision boundary for accepting / rejecting a new client link.
+/// Decides who may link to a reflector, and who may talk there.
 ///
-/// The reflector calls [`Self::authorize`] once per inbound LINK
-/// attempt. Returning `Ok(AccessPolicy)` admits the client with the
-/// given access; returning `Err(RejectReason)` rejects the link and
-/// causes the reflector to send the protocol-appropriate NAK.
-/// Implementations run synchronously inside one endpoint transaction and must
-/// perform bounded, nonblocking work. Load external policy data before serving.
+/// This one lets everybody listen and one station talk:
+///
+/// ```
+/// use dstar_gateway_core::{Callsign, RejectReason};
+/// use dstar_gateway_server::{AccessPolicy, ClientAuthorizer, LinkAttempt};
+///
+/// struct OneTalker(Callsign);
+///
+/// impl ClientAuthorizer for OneTalker {
+///     fn authorize(&self, request: &LinkAttempt) -> Result<AccessPolicy, RejectReason> {
+///         Ok(if request.callsign == self.0 {
+///             AccessPolicy::ReadWrite
+///         } else {
+///             AccessPolicy::ReadOnly
+///         })
+///     }
+/// }
+/// ```
 pub trait ClientAuthorizer: Send + Sync + 'static {
-    /// Called when a new client attempts to link.
+    /// Returns what a station that asks for a link may do.
+    ///
+    /// The reflector asks for every request for one of its modules, also when a
+    /// station repeats its own, and before it checks its limits: a station that
+    /// is accepted here can still be refused because the module is full.
+    ///
+    /// Nobody of the same protocol is served until the call returns, so it must
+    /// not wait for a file or for another server. Load lists before the start.
     ///
     /// # Errors
     ///
-    /// Returns a [`RejectReason`] describing why the link was
-    /// refused. The reflector converts that reason into the correct
-    /// wire-level NAK for the client's protocol.
+    /// Why the station may not link. The reason goes to the log and into
+    /// [`ServerEvent::ClientRejected`]. The station gets the refusal of its
+    /// protocol, which has no room for a reason.
+    ///
+    /// [`ServerEvent::ClientRejected`]: dstar_gateway_core::ServerEvent::ClientRejected
     fn authorize(&self, request: &LinkAttempt) -> Result<AccessPolicy, RejectReason>;
 }
 
-/// One link attempt observed by the reflector.
-///
-/// Carries the structured inputs an authorizer typically needs
-/// (protocol, callsign, peer address, and requested module) without
-/// leaking any wire-level details.
+/// A request for a link, for a [`ClientAuthorizer`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LinkAttempt {
-    /// Protocol the link came in on.
+    /// Protocol of the station.
     pub protocol: ProtocolKind,
-    /// Linking client's callsign.
+    /// Callsign that the station gives, without its module. Nothing proves that
+    /// it is its own.
     pub callsign: Callsign,
-    /// Client's source address.
+    /// Address of the station.
     pub peer: SocketAddr,
-    /// Module the client wants to link to.
+    /// Module of the reflector. A `DPlus` request names none and is for the
+    /// [default](crate::ReflectorConfig::default_module).
     pub module: Module,
 }
 
-/// Access policy granted to an accepted client.
-///
-/// The reflector uses this value to gate whether inbound voice from
-/// the client is forwarded to other members of the module.
+/// What a linked station may do.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AccessPolicy {
-    /// Full RX + TX.
+    /// Listen and talk.
     ReadWrite,
-    /// Listen-only: client receives streams but transmissions are dropped.
+    /// Listen. Its voice is dropped, and it does not learn that.
     ReadOnly,
 }
 
-/// Why a link attempt was rejected.
-///
-/// This enum is intentionally kept protocol-agnostic; the reflector's
-/// per-protocol endpoints translate each variant into the correct
-/// wire-level NAK (or silent drop, for protocols without one).
-#[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum RejectReason {
-    /// Reflector at capacity.
-    Busy,
-    /// Callsign or IP banlisted.
-    Banned {
-        /// Human-readable reason.
-        reason: String,
-    },
-    /// Module is not configured on this reflector.
-    UnknownModule,
-    /// Per-module max client count exceeded.
-    MaxClients,
-    /// Custom rejection.
-    Custom {
-        /// Numeric code (internal, NOT a protocol code).
-        code: u8,
-        /// Human-readable message.
-        message: String,
-    },
-}
-
-impl From<RejectReason> for ClientRejectedReason {
-    fn from(reason: RejectReason) -> Self {
-        match reason {
-            RejectReason::Busy => Self::Busy,
-            RejectReason::Banned { reason } => Self::Banned { reason },
-            RejectReason::UnknownModule => Self::UnknownModule,
-            RejectReason::MaxClients => Self::MaxClients,
-            RejectReason::Custom { code, message } => Self::Custom { code, message },
-        }
-    }
-}
-
-/// Authorizer that accepts every link with [`AccessPolicy::ReadWrite`].
-///
-/// Intended for tests and local bring-up. Production deployments
-/// should plug in a policy-aware authorizer.
+/// Lets every station link and talk.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AllowAllAuthorizer;
 
@@ -116,30 +81,19 @@ impl ClientAuthorizer for AllowAllAuthorizer {
     }
 }
 
-/// Authorizer that rejects every link with [`RejectReason::Banned`].
-///
-/// Intended for tests and negative-path bring-up. Verifies the
-/// shell honors an authorizer rejection (no handle created, NAK on
-/// the wire, [`ClientRejected`] event emitted).
-///
-/// [`ClientRejected`]: dstar_gateway_core::ServerEvent::ClientRejected
+/// Refuses every station with [`RejectReason::Banned`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DenyAllAuthorizer;
 
 impl ClientAuthorizer for DenyAllAuthorizer {
     fn authorize(&self, _request: &LinkAttempt) -> Result<AccessPolicy, RejectReason> {
         Err(RejectReason::Banned {
-            reason: "deny-all authorizer".to_string(),
+            reason: "the reflector takes no links".to_owned(),
         })
     }
 }
 
-/// Authorizer that accepts every link with [`AccessPolicy::ReadOnly`].
-///
-/// Intended for tests that need to exercise the read-only voice
-/// drop path on the shell. Production deployments should NOT use
-/// this: it provides no capacity check, no banlist, and no per-peer
-/// policy.
+/// Lets every station link and listen, but not talk.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ReadOnlyAuthorizer;
 
@@ -151,11 +105,8 @@ impl ClientAuthorizer for ReadOnlyAuthorizer {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AccessPolicy, AllowAllAuthorizer, Callsign, ClientAuthorizer, LinkAttempt, Module,
-        ProtocolKind,
-    };
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
 
     const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30001);
 
@@ -169,22 +120,22 @@ mod tests {
     }
 
     #[test]
-    fn allow_all_accepts_dextra_request() {
-        let auth = AllowAllAuthorizer;
-        let decision = auth.authorize(&sample_request());
-        assert!(matches!(decision, Ok(AccessPolicy::ReadWrite)));
-    }
-
-    #[test]
-    fn access_policy_variants_distinct() {
-        assert_ne!(AccessPolicy::ReadWrite, AccessPolicy::ReadOnly);
-    }
-
-    #[test]
-    fn link_attempt_preserves_fields() {
-        let req = sample_request();
-        assert_eq!(req.protocol, ProtocolKind::DExtra);
-        assert_eq!(req.callsign, Callsign::from_wire_bytes(*b"W1AW    "));
-        assert_eq!(req.module, Module::C);
+    fn the_simple_authorizers_decide_as_their_names_say() {
+        let request = sample_request();
+        assert_eq!(
+            AllowAllAuthorizer.authorize(&request),
+            Ok(AccessPolicy::ReadWrite),
+            "everybody may talk"
+        );
+        assert_eq!(
+            ReadOnlyAuthorizer.authorize(&request),
+            Ok(AccessPolicy::ReadOnly),
+            "everybody may listen"
+        );
+        let refused = DenyAllAuthorizer.authorize(&request);
+        assert!(
+            matches!(refused, Err(RejectReason::Banned { .. })),
+            "{refused:?}"
+        );
     }
 }

@@ -1,121 +1,122 @@
 # dstar-gateway-server
 
-Multi-client D-STAR reflector with `DExtra`, `DPlus`, and `DCS` UDP endpoints.
-The crate uses the injected-time `ServerSessionCore` from `dstar-gateway-core`;
-this Tokio layer owns sockets, clocks, authorization, client limits, and forwarding.
-It is unpublished and experimental. Protocol behavior follows the public upstreams
-listed in the [protocol references](https://github.com/swiftraccoon/kenwood/blob/main/dstar-gateway/REFERENCES.md).
+A D-STAR reflector: stations link to one of its modules and hear each other. It
+takes links by `DExtra`, `DPlus` and `DCS`. The program `polaris` is a reflector
+for tests; with the library, which runs on tokio, a program builds its own.
 
-## Configuration and shutdown
+## Start a reflector
 
-The builder requires a validated seven-byte routing callsign, a nonempty module
-set, and a base socket address. All three protocols are enabled by default.
-Disable protocols explicitly for a single-endpoint service. With several enabled
-protocols, a fixed base address uses their standard ports unless overridden with
-`protocol_bind`; port zero requests a separate ephemeral port for each endpoint.
-
-```rust,no_run
-use std::collections::HashSet;
-use dstar_gateway_core::types::{Module, ProtocolKind, RoutingCallsign};
-use dstar_gateway_server::{AllowAllAuthorizer, Reflector, ReflectorConfig};
-
-# async fn serve() -> Result<(), Box<dyn std::error::Error>> {
-let config = ReflectorConfig::builder()
-    .callsign(RoutingCallsign::new("REF999")?)
-    .module_set(HashSet::from([Module::C]))
-    .bind("127.0.0.1:30001".parse()?)
-    .disable(ProtocolKind::DPlus)
-    .disable(ProtocolKind::Dcs)
-    .build()?;
-let reflector = Reflector::new(config, AllowAllAuthorizer);
-let shutdown = reflector.shutdown_handle();
-let run = reflector.run();
-tokio::pin!(run);
-tokio::select! {
-    result = &mut run => result?,
-    signal = tokio::signal::ctrl_c() => {
-        shutdown.shutdown();
-        let completion = run.await;
-        signal?;
-        completion?;
-    }
-}
-# Ok(()) }
+```bash
+cargo run -p dstar-gateway-server --bin polaris
 ```
 
-`AllowAllAuthorizer` accepts every link with read-write access. Supply a
-`ClientAuthorizer` for a configured access policy. Its synchronous callback must
-perform bounded, nonblocking work. Load external policy before starting service.
-An endpoint defaults to 250 clients total and 50 per module; setting either
-limit to zero rejects the corresponding new clients. `DExtra` and `DCS` take
-the initial module from LINK; `DPlus` uses the lowest configured module.
-A linked client must unlink before changing its station identity or module.
+It takes `DExtra` links on UDP port 30001, also from the network, and lets
+everybody talk. Link to its module A from another terminal:
 
-`run` consumes the reflector. It binds every socket before spawning endpoint
-tasks. A task failure requests shutdown and every task is joined before the
-returned `ShellError::Endpoints` exposes their typed failures. A shutdown signal
-requests completion; awaiting `run` confirms it. Dropping the future requests
-task abort without joining task destruction. Already enqueued UDP datagrams
-remain outside the server's control.
+```bash
+cargo run -p dstar-gateway --example connect -- N0CALL XRF000 127.0.0.1:30001 A
+```
 
-## Forwarding and bounds
+This prints `linked to XRF000 A at 127.0.0.1:30001`, and then for one minute
+what happens there. Ctrl-C ends the reflector. These variables change it:
 
-Each endpoint selects one source per module using protocol, UDP peer, and stream
-ID together. Headers from other sources wait until that stream ends or its cache
-expires. This selection governs both raw forwarding and cross-protocol input.
-The stream cache retains headers in memory. `DExtra`/`DPlus` retransmit a header
-after the first 20 data frames, then every 21 frames. `DCS` carries its header
-in each voice/end packet and sends no separate header rebroadcast. Stalled caches expire after two
-seconds by default; silent clients expire after 30 seconds. Maintenance runs no
-faster than every 100 ms, including when the configured poll interval is zero.
+| Variable | Without it | Sets |
+|---|---|---|
+| `POLARIS_BIND` | `0.0.0.0:30001` | address and UDP port; `127.0.0.1:30001` takes links from this computer only |
+| `POLARIS_CALLSIGN` | `POLARIS` | its callsign, up to seven characters |
+| `POLARIS_MODULES` | `ABCD` | its modules, one letter for each |
+| `RUST_LOG` | `debug` for the reflector, `info` for the rest | what goes to the log, on stderr |
 
-Every recipient has one voice-frame budget shared by raw and transcoded
-forwarding. The default refill and initial burst are 60 frames per second,
-above D-STAR's 50-frame/s cadence. Budget exhaustion drops that recipient's
-frame. A UDP enqueue has a two-second deadline; success resets the recipient's
-failure streak, and five consecutive failures evict it. Delivery to other
-recipients continues after a send failure. Cancellation during a recipient pass
-can leave a prefix sent. UDP enqueue success does not confirm remote reception.
+The exit code is 0 after Ctrl-C and 1 after a failure, such as a wrong setting.
 
-Cross-protocol forwarding is disabled by default. Enabling it uses a bounded
-256-event broadcast channel. Lag drops old events; a target requires a stream
-start before forwarding its frames. `DCS` embeds the cached header in every
-packet; converting a separate header to `DCS` updates the cache without emitting
-an extra packet. Receive
-sequence bytes outside the legal transmit domain remain raw observations and
-are omitted from transcoding. Valid final sequence values are preserved with
-the target's end bit.
+## In a program of your own
 
-## Custom drivers and observations
+```toml
+[dependencies]
+dstar-gateway-core = { git = "https://github.com/swiftraccoon/kenwood" }
+dstar-gateway-server = { git = "https://github.com/swiftraccoon/kenwood" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+```
 
-`ProtocolEndpoint::<P>::from_config` constructs a checked custom-driver endpoint
-whose marker selects the protocol. `handle_inbound` accepts complete datagrams
-and an injected `Instant`, and returns `EndpointOutcome` datagrams and server
-events. Client records and mutation plumbing are private. Concurrent state
-operations are serialized; cancellation can retain completed protocol progress,
-while client membership and its index always change together.
+This reflector speaks all three protocols and stops at Ctrl-C:
 
-The endpoint's `run` method drives one pre-bound socket and rejects a second
-concurrent UDP driver with `ShellError::AlreadyRunning`. A caller retaining the
-endpoint can resume it after cancelling that driver, accounting for partially
-sent datagrams. `Reflector::run` instead owns and discards its endpoints when
-finished. Its built-in service emits tracing logs; caller-visible protocol
-events are returned by the custom-driver `handle_inbound` API.
+```rust,no_run
+use dstar_gateway_core::Module;
+use dstar_gateway_server::{AllowAllAuthorizer, Reflector, ReflectorConfig};
 
-## Executables and examples
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = ReflectorConfig::builder()
+        .callsign("XRF000".parse()?)
+        .modules([Module::A, Module::B])
+        .bind("0.0.0.0:30001".parse()?)
+        .cross_protocol_forwarding(true)
+        .build()?;
+    let reflector = Reflector::new(config, AllowAllAuthorizer);
+    let shutdown = reflector.shutdown_handle();
+    let mut running = tokio::spawn(reflector.run());
+    tokio::select! {
+        ended = &mut running => return Ok(ended??), // it has failed
+        signal = tokio::signal::ctrl_c() => signal?,
+    }
+    shutdown.shutdown();
+    Ok(running.await??)
+}
+```
 
-`cargo run -p dstar-gateway-server --bin polaris` starts a local `DExtra` service.
-It defaults to `0.0.0.0:30001`, routing identity `POLARIS`, modules `ABCD`, and
-`AllowAllAuthorizer`. `POLARIS_BIND`, `POLARIS_CALLSIGN`, and `POLARIS_MODULES`
-override those values. Ctrl-C requests shutdown and waits for the endpoint.
+- With several protocols, each takes its standard port at the address:
+  `DExtra` 30001, `DPlus` 20001, `DCS` 30051. `ReflectorConfig::bind_addr_for`
+  has the rules.
+- `disable` turns a protocol off.
+- Without `cross_protocol_forwarding`, a station hears only those that speak its
+  own protocol.
 
-Run an example with `cargo run -p dstar-gateway-server --example <name>`:
+## Who may link, and who may talk
 
-- `ref_reflector`: a `DExtra` service on modules A through D.
-- `02_authorized_reflector`: a completely parsed banlist before listening.
-- `03_listen_only_dongles`: an illustrative read-only policy for a callsign prefix.
-- `04_observability`: JSON tracing with a runtime filter.
+A `ClientAuthorizer` decides about every request for a link: the station may
+talk, may only listen, or is refused. Nothing proves that the callsign in a
+request is the station's own. The example `access_list` reads the stations from
+a file:
 
-Examples bind sockets when executed. Scoped tests use loopback peers, protocol
-vectors, injected time, and compile-fail fixtures; no radio or external reflector
-is needed. Full-tree validation follows the workspace contributor instructions.
+```bash
+printf 'ban W1AW\nlisten N0CALL\n' > access.txt
+cargo run -p dstar-gateway-server --example access_list -- 127.0.0.1:30001 access.txt
+```
+
+## What the stations hear
+
+- A module carries one transmission at a time. The station that starts first has
+  the module until it ends, or until it has been silent for two seconds.
+- `DExtra` and `DCS` stations choose the module. `DPlus` stations cannot; they
+  get the first one.
+- A station has to unlink before it changes its module or its callsign.
+
+## Log
+
+A `Reflector` logs refusals, removed stations and failures with `tracing`. The
+example `json_log` writes them as JSON.
+
+A program that needs every link and every transmission, or has its packets from
+elsewhere, uses a `ProtocolEndpoint` for each protocol: it takes a datagram and
+returns the answers, the events and who gets the voice.
+
+## Limits
+
+Each of these is a setting of `ReflectorConfig`:
+
+| Limit | Default |
+|---|---|
+| stations for each protocol | 250 |
+| stations on a module, for each protocol | 50 |
+| voice packets per second to a station | 60; a transmission has 50 |
+| silence after which a station is removed | 30 s |
+| silence after which a transmission is over | 2 s |
+
+- A station to which five packets in a row cannot be sent is removed.
+- The packets follow `ircDDBGateway` and `xlxd`.
+  [REFERENCES](https://github.com/swiftraccoon/kenwood/blob/main/dstar-gateway/REFERENCES.md)
+  names the revisions and lines.
+- The API is experimental and changes without notice.
+
+Part of the [kenwood workspace](https://github.com/swiftraccoon/kenwood).
+License: GPL-2.0-or-later.

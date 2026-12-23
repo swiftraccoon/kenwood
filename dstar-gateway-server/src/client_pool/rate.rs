@@ -1,55 +1,30 @@
-//! Finite positive frame-rate policy for recipient token buckets.
+//! A number of packets per second.
 
-use std::cmp::Ordering;
-use std::fmt;
-use std::hash::{Hash, Hasher};
+use checked_newtype::{checked_value_traits, finite_float_traits, forward_formats};
 
-/// Largest rate whose one-second burst does not exceed a u32 frame count.
+/// The largest rate: `u32::MAX`, so that `u32` can count the packets of a
+/// second.
 const MAXIMUM_RATE: f64 = 4_294_967_295.0;
 
-/// A finite positive rate in frames per second.
-///
-/// The local upper bound is `u32::MAX` frames/s, matching the token bucket's
-/// maximum representable integer burst capacity. This is a resource-policy
-/// bound, independent of D-STAR's 50-frame/s voice cadence.
+/// Packets per second, above 0 and at most `u32::MAX`. A stream has 50 frames
+/// in a second.
 ///
 /// ```
 /// use dstar_gateway_server::FrameRate;
-/// let rate = FrameRate::new(60.0)?;
-/// assert_eq!(format!("{rate:e}"), "6e1");
-/// assert!(FrameRate::new(f64::NAN).is_err());
+///
+/// assert_eq!(FrameRate::new(62.5)?.get(), 62.5);
+/// assert!(FrameRate::new(0.0).is_err());
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameRate(f64);
 
-impl Eq for FrameRate {}
-
-impl Ord for FrameRate {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0.total_cmp(&other.0)
-    }
-}
-
-impl PartialOrd for FrameRate {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Hash for FrameRate {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.to_bits().hash(state);
-    }
-}
-
 impl FrameRate {
-    /// Validate a finite rate within (0, `u32::MAX`] frames per second.
+    /// Takes a rate.
     ///
     /// # Errors
     ///
-    /// Returns [`FrameRateError`] for NaN/infinity, zero/negative values, or
-    /// rates above the one-second burst-capacity limit.
+    /// A rate that is not above 0, is above `u32::MAX`, or is no number.
     pub const fn new(frames_per_second: f64) -> Result<Self, FrameRateError> {
         if !frames_per_second.is_finite()
             || frames_per_second <= 0.0
@@ -62,54 +37,26 @@ impl FrameRate {
         Ok(Self(frames_per_second))
     }
 
-    /// Validated frames per second.
+    /// The packets per second.
     #[must_use]
     pub const fn get(self) -> f64 {
         self.0
     }
 }
 
-impl TryFrom<f64> for FrameRate {
-    type Error = FrameRateError;
+checked_value_traits!(FrameRate, f64, get, FrameRateError);
+finite_float_traits!(FrameRate, get);
+forward_formats!(FrameRate, get: Display, LowerExp, UpperExp);
 
-    fn try_from(value: f64) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<FrameRate> for f64 {
-    fn from(value: FrameRate) -> Self {
-        value.get()
-    }
-}
-
-impl fmt::Display for FrameRate {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::LowerExp for FrameRate {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::LowerExp::fmt(&self.0, formatter)
-    }
-}
-
-impl fmt::UpperExp for FrameRate {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::UpperExp::fmt(&self.0, formatter)
-    }
-}
-
-/// A requested recipient rate outside its finite positive capacity domain.
+/// A number that is no [`FrameRate`].
 #[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
-#[error("frame rate must be finite and within (0, {MAXIMUM_RATE}], got {value}")]
+#[error("a rate has to be above 0 and at most {MAXIMUM_RATE}, not {value}")]
 pub struct FrameRateError {
     value: f64,
 }
 
 impl FrameRateError {
-    /// Original invalid frames-per-second value.
+    /// The number.
     #[must_use]
     pub const fn value(self) -> f64 {
         self.value
@@ -121,7 +68,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nonfinite_nonpositive_and_unrepresentable_bursts_are_rejected() {
+    fn a_rate_is_a_number_above_0_and_at_most_the_largest() {
         for value in [
             f64::NAN,
             f64::INFINITY,

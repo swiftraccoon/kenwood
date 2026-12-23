@@ -1,7 +1,7 @@
-error[E0599]: no method named `build` found for struct `ReflectorConfigBuilder<Missing, Provided, Provided>` in the current scope
-  --> tests/compile_fail/reflector_config_missing_callsign.rs:20:27
+error[E0599]: no method named `build` found for struct `ReflectorConfigBuilder<dstar_gateway_core::session::client::builder::Missing, BTreeSet<dstar_gateway_core::types::module::Module>, std::net::SocketAddr>` in the current scope
+  --> tests/compile_fail/reflector_config_missing_callsign.rs:12:27
    |
-20 |     let _config = builder.build();
-   |                           ^^^^^ method not found in `ReflectorConfigBuilder<Missing, Provided, Provided>`
+12 |     let _config = builder.build();
+   |                           ^^^^^ method not found in `ReflectorConfigBuilder<dstar_gateway_core::session::client::builder::Missing, BTreeSet<dstar_gateway_core::types::module::Module>, std::net::SocketAddr>`
    |
-   = note: the method was found for `ReflectorConfigBuilder<Provided, Provided, Provided>`
+   = note: the method was found for `ReflectorConfigBuilder<dstar_gateway_core::types::routing_callsign::RoutingCallsign, BTreeSet<dstar_gateway_core::types::module::Module>, std::net::SocketAddr>`

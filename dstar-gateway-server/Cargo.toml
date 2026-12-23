@@ -10,16 +10,14 @@ publish = false
 readme = "README.md"
 repository = "https://github.com/swiftraccoon/kenwood"
 rust-version = "1.99"
-description = "Multi-client D-STAR reflector server (DPlus, DExtra, DCS)"
+description = "D-STAR reflector for DExtra, DPlus and DCS stations, with a program for tests"
 
 [dependencies]
+checked-newtype = { path = "../checked-newtype" }
+cli-console = { path = "../cli-console", features = ["logging"] }
 dstar-gateway-core = { path = "../dstar-gateway-core" }
 thiserror = "2.0.21"
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", default-features = false, features = [
-    "env-filter",
-    "fmt",
-] }
 
 [dependencies.tokio]
 features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"]

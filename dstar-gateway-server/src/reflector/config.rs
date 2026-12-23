@@ -1,318 +1,69 @@
-//! `ReflectorConfig`: multi-client reflector configuration.
-//!
-//! The configuration uses a typestate builder (mirroring
-//! `SessionBuilder` in `dstar-gateway-core`) so required fields
-//! (`callsign`, `modules`, `bind`) are enforced at compile time. All
-//! other fields carry sensible defaults documented on each builder
-//! method.
+//! The settings of a reflector.
 
-use std::collections::{HashMap, HashSet};
-use std::marker::PhantomData;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use dstar_gateway_core::Missing;
 use dstar_gateway_core::types::{Module, ProtocolKind, RoutingCallsign};
 
 use crate::client_pool::{DEFAULT_TX_BUDGET_REFILL_PER_SEC, FrameRate};
 
-/// Standard `DExtra` reflector UDP port (`xlxd/src/main.h`, `DEXTRA_PORT`).
-pub const STANDARD_DEXTRA_PORT: u16 = 30001;
-
-/// Standard `DPlus` reflector UDP port (`xlxd/src/main.h`, `DPLUS_PORT`).
-pub const STANDARD_DPLUS_PORT: u16 = 20001;
-
-/// Standard `DCS` reflector UDP port (`xlxd/src/main.h`, `DCS_PORT`).
-pub const STANDARD_DCS_PORT: u16 = 30051;
-
-/// The standard reflector UDP port for a protocol, if known.
-///
-/// Returns `None` for protocol kinds this crate has no standard
-/// port assignment for (`ProtocolKind` is `#[non_exhaustive]`).
-const fn standard_port(protocol: ProtocolKind) -> Option<u16> {
-    match protocol {
-        ProtocolKind::DExtra => Some(STANDARD_DEXTRA_PORT),
-        ProtocolKind::DPlus => Some(STANDARD_DPLUS_PORT),
-        ProtocolKind::Dcs => Some(STANDARD_DCS_PORT),
-        _ => None,
-    }
-}
-
-/// Marker indicating a required `ReflectorConfigBuilder` field has NOT been set.
-#[derive(Debug)]
-pub struct Missing;
-
-/// Marker indicating a required `ReflectorConfigBuilder` field HAS been set.
-#[derive(Debug)]
-pub struct Provided;
-
-/// Errors produced by [`ReflectorConfigBuilder::build`].
+/// Why [`ReflectorConfigBuilder::build`] refuses the settings.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum ConfigError {
-    /// `modules` was set but contained zero entries.
-    #[error("reflector module set must contain at least one module")]
+    /// The reflector has no module.
+    #[error("the reflector needs at least one module")]
     EmptyModules,
-    /// Every supported protocol was disabled.
-    #[error("reflector must enable at least one protocol")]
+    /// Every protocol is disabled.
+    #[error("the reflector needs at least one protocol")]
     EmptyProtocols,
-    /// A configured duration cannot be added to the current monotonic clock.
-    #[error("{0} exceeds the monotonic clock range")]
+    /// The clock cannot represent the end of this time.
+    #[error("{0} is too long")]
     DurationOverflow(ConfigDuration),
 }
 
-/// Configuration duration whose deadline exceeds the monotonic clock range.
+/// One of the times in a [`ReflectorConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConfigDuration {
-    /// Keepalive maintenance interval.
+    /// [`ReflectorConfig::keepalive_interval`].
     KeepaliveInterval,
-    /// Silent-client eviction interval.
+    /// [`ReflectorConfig::keepalive_inactivity_timeout`].
     KeepaliveInactivity,
-    /// Stalled-stream eviction interval.
+    /// [`ReflectorConfig::voice_inactivity_timeout`].
     VoiceInactivity,
 }
 
 impl std::fmt::Display for ConfigDuration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::KeepaliveInterval => "keepalive interval",
-            Self::KeepaliveInactivity => "keepalive inactivity timeout",
-            Self::VoiceInactivity => "voice inactivity timeout",
+            Self::KeepaliveInterval => "the time between two keepalives",
+            Self::KeepaliveInactivity => "the time after which a silent client is removed",
+            Self::VoiceInactivity => "the time after which a silent stream is over",
         })
     }
 }
 
-/// Complete configuration for a multi-client reflector.
+/// The settings of a [`Reflector`](crate::Reflector).
 ///
-/// Construct via [`Self::builder`]; the typestate builder enforces
-/// that `callsign`, `modules`, and `bind` are set before `build` is
-/// callable. All other fields carry defaults documented on
-/// [`ReflectorConfigBuilder`].
-#[non_exhaustive]
+/// [`Self::builder`] makes them. It needs a callsign, the modules and an
+/// address; the methods of [`ReflectorConfigBuilder`] name the defaults of the
+/// others.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReflectorConfig {
-    /// Reflector's own callsign (e.g. `REF030`).
-    pub(crate) callsign: RoutingCallsign,
-    /// Modules this reflector exposes.
-    pub(crate) modules: HashSet<Module>,
-    /// UDP bind address.
-    ///
-    /// This is the *base* address: the address each endpoint
-    /// actually binds is resolved per protocol by
-    /// [`Self::bind_addr_for`], which honors per-protocol overrides
-    /// from [`ReflectorConfigBuilder::protocol_bind`] and falls back
-    /// to the standard reflector ports when several protocols would
-    /// otherwise contend for one fixed port.
-    pub(crate) bind: SocketAddr,
-    /// Explicit per-protocol bind overrides.
-    ///
-    /// Populated by [`ReflectorConfigBuilder::protocol_bind`]; an
-    /// entry here wins over every other resolution rule in
-    /// [`Self::bind_addr_for`].
-    pub(crate) protocol_binds: HashMap<ProtocolKind, SocketAddr>,
-    /// Maximum clients allowed per module.
-    ///
-    /// A LINK attempt that would push a module's membership past
-    /// this count is rejected with the protocol's reject reply
-    /// (`DExtra`/`DCS` NAK, `DPlus` BUSY) and a `ClientRejected`
-    /// event.
-    pub(crate) max_clients_per_module: usize,
-    /// Maximum clients allowed across all modules.
-    ///
-    /// A LINK attempt from a new address while the endpoint's pool
-    /// already holds this many clients is rejected with the
-    /// protocol's reject reply and a `ClientRejected` event.
-    pub(crate) max_total_clients: usize,
-    /// Which protocol endpoints are enabled.
-    ///
-    /// Default: all three (`DPlus`, `DExtra`, `DCS`). Use
-    /// [`ReflectorConfigBuilder::disable`] to remove one from the
-    /// set before building.
-    pub(crate) enabled_protocols: HashSet<ProtocolKind>,
-    /// Interval between keepalive polls sent to each client.
-    ///
-    /// Each endpoint's maintenance sweep sends every linked client
-    /// one protocol-appropriate keepalive per elapsed interval
-    /// (`DExtra`: 9-byte reflector-callsign poll; `DPlus`: 3-byte
-    /// poll; `DCS`: 22-byte per-client keepalive, matching the forms
-    /// xlxd sends).
-    pub(crate) keepalive_interval: Duration,
-    /// Inactivity window after which a silent client is evicted.
-    ///
-    /// Measured against the last datagram received from the peer;
-    /// eviction removes the pool entry and emits a `ClientEvicted`
-    /// event.
-    pub(crate) keepalive_inactivity_timeout: Duration,
-    /// Inactivity window after which a stalled voice stream's cache
-    /// entry is dropped.
-    ///
-    /// Frees the module's one-stream header cache when a talker
-    /// disappears without sending an end-of-transmission frame, so
-    /// the next stream on the module can be tracked.
-    pub(crate) voice_inactivity_timeout: Duration,
-    /// Whether voice from one protocol should be forwarded to clients on another protocol.
-    pub(crate) cross_protocol_forwarding: bool,
-    /// Per-client TX rate limit, in voice frames per second.
-    ///
-    /// Defaults to 60 frames/s, above the 50-frame/s D-STAR cadence.
-    /// Traffic exceeding the available burst and refill budget is dropped.
-    ///
-    /// Applied to every new client's fan-out token bucket: refill
-    /// runs at this rate and the burst capacity is one second of
-    /// traffic at this rate.
-    pub(crate) tx_rate_limit_frames_per_sec: FrameRate,
+    callsign: RoutingCallsign,
+    modules: BTreeSet<Module>,
+    /// Lowest of the modules.
+    default_module: Module,
+    bind: SocketAddr,
+    options: Options,
 }
 
-impl ReflectorConfig {
-    /// Validated seven-byte reflector routing identity.
-    #[must_use]
-    pub const fn callsign(&self) -> RoutingCallsign {
-        self.callsign
-    }
-
-    /// Nonempty set of served modules.
-    #[must_use]
-    pub const fn modules(&self) -> &HashSet<Module> {
-        &self.modules
-    }
-
-    /// Base socket address before per-protocol resolution.
-    #[must_use]
-    pub const fn bind(&self) -> SocketAddr {
-        self.bind
-    }
-
-    /// Maximum clients per module; zero rejects every new member.
-    #[must_use]
-    pub const fn max_clients_per_module(&self) -> usize {
-        self.max_clients_per_module
-    }
-
-    /// Maximum clients per endpoint; zero rejects every new client.
-    #[must_use]
-    pub const fn max_total_clients(&self) -> usize {
-        self.max_total_clients
-    }
-
-    /// Recipient voice-frame refill rate and one-second burst policy.
-    #[must_use]
-    pub const fn tx_rate_limit_frames_per_sec(&self) -> FrameRate {
-        self.tx_rate_limit_frames_per_sec
-    }
-
-    /// Whether voice is relayed between protocol endpoints.
-    #[must_use]
-    pub const fn cross_protocol_forwarding(&self) -> bool {
-        self.cross_protocol_forwarding
-    }
-
-    /// Configured poll interval; the maintenance timer runs no faster than 100 ms.
-    #[must_use]
-    pub const fn keepalive_interval(&self) -> Duration {
-        self.keepalive_interval
-    }
-
-    /// Silent-client eviction interval.
-    #[must_use]
-    pub const fn keepalive_inactivity_timeout(&self) -> Duration {
-        self.keepalive_inactivity_timeout
-    }
-
-    /// Stalled-stream eviction interval.
-    #[must_use]
-    pub const fn voice_inactivity_timeout(&self) -> Duration {
-        self.voice_inactivity_timeout
-    }
-
-    /// Check whether a specific protocol endpoint is enabled.
-    #[must_use]
-    pub fn is_enabled(&self, protocol: ProtocolKind) -> bool {
-        self.enabled_protocols.contains(&protocol)
-    }
-
-    /// Resolve the UDP address the given protocol's endpoint binds.
-    ///
-    /// Resolution rules, in order:
-    ///
-    /// 1. An explicit per-protocol override set via
-    ///    [`ReflectorConfigBuilder::protocol_bind`] is used verbatim.
-    /// 2. If [`Self::bind`] has port `0`, every protocol gets
-    ///    `(bind.ip(), 0)`: each endpoint binds its own ephemeral
-    ///    port.
-    /// 3. If exactly ONE protocol is enabled, [`Self::bind`] is used
-    ///    verbatim: a single-protocol reflector serves on exactly
-    ///    the address it was configured with.
-    /// 4. Otherwise (several protocols contending for one fixed
-    ///    port), each protocol gets `(bind.ip(), standard port)`,
-    ///    where the standard D-STAR reflector ports are `DExtra` =
-    ///    30001, `DPlus` = 20001, `DCS` = 30051 (`xlxd/src/main.h`:
-    ///    `DEXTRA_PORT` / `DPLUS_PORT` / `DCS_PORT`). Without this
-    ///    rule the library-default config (all three protocols
-    ///    enabled) could never start on a fixed port: the second
-    ///    bind would fail with `AddrInUse`.
-    #[must_use]
-    pub fn bind_addr_for(&self, protocol: ProtocolKind) -> SocketAddr {
-        if let Some(addr) = self.protocol_binds.get(&protocol) {
-            return *addr;
-        }
-        if self.bind.port() == 0 {
-            return SocketAddr::new(self.bind.ip(), 0);
-        }
-        if self.enabled_protocols.len() == 1 {
-            return self.bind;
-        }
-        standard_port(protocol).map_or(self.bind, |port| SocketAddr::new(self.bind.ip(), port))
-    }
-
-    /// Start building a [`ReflectorConfig`].
-    ///
-    /// The returned builder is a typestate: [`ReflectorConfigBuilder::build`]
-    /// only compiles when `.callsign()`, `.module_set()`, and
-    /// `.bind()` have all been called. Skipping any of the three is
-    /// a compile error: the type parameters flip from [`Missing`]
-    /// to [`Provided`] as each setter is invoked.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use std::collections::HashSet;
-    /// use dstar_gateway_core::types::{RoutingCallsign, Module};
-    /// use dstar_gateway_server::ReflectorConfig;
-    ///
-    /// let mut modules = HashSet::new();
-    /// let _ = modules.insert(Module::try_from_char('C')?);
-    ///
-    /// let config = ReflectorConfig::builder()
-    ///     .callsign(RoutingCallsign::new("REF999")?)
-    ///     .module_set(modules)
-    ///     .bind("0.0.0.0:30001".parse()?)
-    ///     .disable(dstar_gateway_core::types::ProtocolKind::DPlus)
-    ///     .disable(dstar_gateway_core::types::ProtocolKind::Dcs)
-    ///     .build()?;
-    /// assert!(config.is_enabled(dstar_gateway_core::types::ProtocolKind::DExtra));
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    #[must_use]
-    pub fn builder() -> ReflectorConfigBuilder<Missing, Missing, Missing> {
-        ReflectorConfigBuilder::empty()
-    }
-}
-
-/// Typestate builder for [`ReflectorConfig`].
-///
-/// Parameters:
-///
-/// - `Cs`: `Missing` or `Provided`, tracks whether the callsign has been set.
-/// - `Ms`: tracks whether the module set has been provided.
-/// - `Bn`: tracks whether the bind address has been set.
-///
-/// [`Self::build`] is only implemented when all three markers are
-/// [`Provided`]; forgetting any required field turns `.build()` into
-/// a compile error.
-#[derive(Debug)]
-pub struct ReflectorConfigBuilder<Cs, Ms, Bn> {
-    callsign: Option<RoutingCallsign>,
-    modules: Option<HashSet<Module>>,
-    bind: Option<SocketAddr>,
+/// The settings that have a default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Options {
+    /// Addresses that count instead of `bind`.
     protocol_binds: HashMap<ProtocolKind, SocketAddr>,
     max_clients_per_module: usize,
     max_total_clients: usize,
@@ -322,231 +73,333 @@ pub struct ReflectorConfigBuilder<Cs, Ms, Bn> {
     voice_inactivity_timeout: Duration,
     cross_protocol_forwarding: bool,
     tx_rate_limit_frames_per_sec: FrameRate,
-    _cs: PhantomData<Cs>,
-    _ms: PhantomData<Ms>,
-    _bn: PhantomData<Bn>,
 }
 
-impl ReflectorConfigBuilder<Missing, Missing, Missing> {
-    /// Create an empty builder with default optional values.
-    ///
-    /// All three protocols are enabled by default; call
-    /// [`ReflectorConfigBuilder::disable`] to remove one.
-    fn empty() -> Self {
-        let mut enabled = HashSet::new();
-        let _a = enabled.insert(ProtocolKind::DPlus);
-        let _b = enabled.insert(ProtocolKind::DExtra);
-        let _c = enabled.insert(ProtocolKind::Dcs);
+impl Default for Options {
+    fn default() -> Self {
         Self {
-            callsign: None,
-            modules: None,
-            bind: None,
             protocol_binds: HashMap::new(),
             max_clients_per_module: 50,
             max_total_clients: 250,
-            enabled_protocols: enabled,
+            enabled_protocols: HashSet::from(ProtocolKind::ALL),
             keepalive_interval: Duration::from_secs(1),
             keepalive_inactivity_timeout: Duration::from_secs(30),
             voice_inactivity_timeout: Duration::from_secs(2),
             cross_protocol_forwarding: false,
             tx_rate_limit_frames_per_sec: DEFAULT_TX_BUDGET_REFILL_PER_SEC,
-            _cs: PhantomData,
-            _ms: PhantomData,
-            _bn: PhantomData,
         }
     }
+}
+
+impl ReflectorConfig {
+    /// Callsign of the reflector.
+    #[must_use]
+    pub const fn callsign(&self) -> RoutingCallsign {
+        self.callsign
+    }
+
+    /// Modules of the reflector, at least one.
+    #[must_use]
+    pub const fn modules(&self) -> &BTreeSet<Module> {
+        &self.modules
+    }
+
+    /// Module of the `DPlus` clients, whose requests name none: the first of
+    /// [`Self::modules`].
+    #[must_use]
+    pub const fn default_module(&self) -> Module {
+        self.default_module
+    }
+
+    /// Address from which [`Self::bind_addr_for`] makes that of each protocol.
+    #[must_use]
+    pub const fn bind(&self) -> SocketAddr {
+        self.bind
+    }
+
+    /// How many clients of one protocol a module takes. 0 refuses everybody.
+    ///
+    /// Further stations are refused with
+    /// [`RejectReason::MaxClients`](dstar_gateway_core::RejectReason::MaxClients).
+    #[must_use]
+    pub const fn max_clients_per_module(&self) -> usize {
+        self.options.max_clients_per_module
+    }
+
+    /// How many clients of one protocol the reflector takes. 0 refuses
+    /// everybody.
+    ///
+    /// Further stations are refused with
+    /// [`RejectReason::Busy`](dstar_gateway_core::RejectReason::Busy).
+    #[must_use]
+    pub const fn max_total_clients(&self) -> usize {
+        self.options.max_total_clients
+    }
+
+    /// Voice packets per second that a client gets at most.
+    ///
+    /// The packets of one second can go out at once. Further ones are dropped.
+    #[must_use]
+    pub const fn tx_rate_limit_frames_per_sec(&self) -> FrameRate {
+        self.options.tx_rate_limit_frames_per_sec
+    }
+
+    /// Whether stations hear those that speak another protocol.
+    #[must_use]
+    pub const fn cross_protocol_forwarding(&self) -> bool {
+        self.options.cross_protocol_forwarding
+    }
+
+    /// Time between two keepalives for a client.
+    #[must_use]
+    pub const fn keepalive_interval(&self) -> Duration {
+        self.options.keepalive_interval
+    }
+
+    /// Time without a packet after which a client is removed.
+    #[must_use]
+    pub const fn keepalive_inactivity_timeout(&self) -> Duration {
+        self.options.keepalive_inactivity_timeout
+    }
+
+    /// Time without a frame after which a stream is over, so that another
+    /// station can have its module.
+    #[must_use]
+    pub const fn voice_inactivity_timeout(&self) -> Duration {
+        self.options.voice_inactivity_timeout
+    }
+
+    /// Whether stations can link with `protocol`.
+    #[must_use]
+    pub fn is_enabled(&self, protocol: ProtocolKind) -> bool {
+        self.options.enabled_protocols.contains(&protocol)
+    }
+
+    /// UDP address for the clients of `protocol`.
+    ///
+    /// The first of these rules that fits counts:
+    ///
+    /// 1. The protocol has an address of its own, from
+    ///    [`ReflectorConfigBuilder::protocol_bind`]: that one.
+    /// 2. [`Self::bind`] has port 0: the same address. The operating system
+    ///    chooses a free port for each protocol.
+    /// 3. One protocol is enabled: [`Self::bind`].
+    /// 4. Several are enabled: the IP address of [`Self::bind`] with
+    ///    [`ProtocolKind::default_port`], because two protocols cannot share a
+    ///    port.
+    #[must_use]
+    pub fn bind_addr_for(&self, protocol: ProtocolKind) -> SocketAddr {
+        if let Some(addr) = self.options.protocol_binds.get(&protocol) {
+            return *addr;
+        }
+        if self.bind.port() == 0 {
+            return SocketAddr::new(self.bind.ip(), 0);
+        }
+        if self.options.enabled_protocols.len() == 1 {
+            return self.bind;
+        }
+        SocketAddr::new(self.bind.ip(), protocol.default_port().get())
+    }
+
+    /// Starts with the defaults.
+    ///
+    /// ```
+    /// use dstar_gateway_core::{Module, ProtocolKind};
+    /// use dstar_gateway_server::ReflectorConfig;
+    ///
+    /// let config = ReflectorConfig::builder()
+    ///     .callsign("XRF000".parse()?)
+    ///     .modules([Module::C, Module::D])
+    ///     .bind("0.0.0.0:30001".parse()?)
+    ///     .disable(ProtocolKind::Dcs)
+    ///     .build()?;
+    /// let dplus = config.bind_addr_for(ProtocolKind::DPlus);
+    /// assert_eq!(dplus, "0.0.0.0:20001".parse()?);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn builder() -> ReflectorConfigBuilder<Missing, Missing, Missing> {
+        ReflectorConfigBuilder {
+            callsign: Missing,
+            modules: Missing,
+            bind: Missing,
+            options: Options::default(),
+        }
+    }
+}
+
+/// Collects the settings of a [`ReflectorConfig`].
+///
+/// `Cs`, `Ms` and `Bn` are the types of the callsign, the modules and the
+/// address, [`Missing`] until each is set. [`Self::build`] exists when none is
+/// missing, so a program that forgets one does not compile.
+#[derive(Debug)]
+pub struct ReflectorConfigBuilder<Cs, Ms, Bn> {
+    callsign: Cs,
+    modules: Ms,
+    bind: Bn,
+    options: Options,
 }
 
 impl<Cs, Ms, Bn> ReflectorConfigBuilder<Cs, Ms, Bn> {
-    /// Set the reflector callsign.
+    /// Sets the callsign of the reflector.
     #[must_use]
-    pub fn callsign(self, callsign: RoutingCallsign) -> ReflectorConfigBuilder<Provided, Ms, Bn> {
+    pub fn callsign(
+        self,
+        callsign: RoutingCallsign,
+    ) -> ReflectorConfigBuilder<RoutingCallsign, Ms, Bn> {
         ReflectorConfigBuilder {
-            callsign: Some(callsign),
+            callsign,
             modules: self.modules,
             bind: self.bind,
-            protocol_binds: self.protocol_binds,
-            max_clients_per_module: self.max_clients_per_module,
-            max_total_clients: self.max_total_clients,
-            enabled_protocols: self.enabled_protocols,
-            keepalive_interval: self.keepalive_interval,
-            keepalive_inactivity_timeout: self.keepalive_inactivity_timeout,
-            voice_inactivity_timeout: self.voice_inactivity_timeout,
-            cross_protocol_forwarding: self.cross_protocol_forwarding,
-            tx_rate_limit_frames_per_sec: self.tx_rate_limit_frames_per_sec,
-            _cs: PhantomData,
-            _ms: PhantomData,
-            _bn: PhantomData,
+            options: self.options,
         }
     }
 
-    /// Set the module set (`HashSet<Module>`; pass one or more module letters).
+    /// Sets the modules of the reflector.
     #[must_use]
-    pub fn module_set(self, modules: HashSet<Module>) -> ReflectorConfigBuilder<Cs, Provided, Bn> {
+    pub fn modules(
+        self,
+        modules: impl IntoIterator<Item = Module>,
+    ) -> ReflectorConfigBuilder<Cs, BTreeSet<Module>, Bn> {
         ReflectorConfigBuilder {
             callsign: self.callsign,
-            modules: Some(modules),
+            modules: modules.into_iter().collect(),
             bind: self.bind,
-            protocol_binds: self.protocol_binds,
-            max_clients_per_module: self.max_clients_per_module,
-            max_total_clients: self.max_total_clients,
-            enabled_protocols: self.enabled_protocols,
-            keepalive_interval: self.keepalive_interval,
-            keepalive_inactivity_timeout: self.keepalive_inactivity_timeout,
-            voice_inactivity_timeout: self.voice_inactivity_timeout,
-            cross_protocol_forwarding: self.cross_protocol_forwarding,
-            tx_rate_limit_frames_per_sec: self.tx_rate_limit_frames_per_sec,
-            _cs: PhantomData,
-            _ms: PhantomData,
-            _bn: PhantomData,
+            options: self.options,
         }
     }
 
-    /// Set the UDP bind address.
-    ///
-    /// This is the base address; the address each protocol endpoint
-    /// actually binds is resolved by
-    /// [`ReflectorConfig::bind_addr_for`]. Use
-    /// [`Self::protocol_bind`] to pin a specific protocol to a
-    /// specific address.
+    /// Sets the UDP address. With several protocols, each takes its standard
+    /// port at it; [`ReflectorConfig::bind_addr_for`] has the rules.
     #[must_use]
-    pub fn bind(self, bind: SocketAddr) -> ReflectorConfigBuilder<Cs, Ms, Provided> {
+    pub fn bind(self, bind: SocketAddr) -> ReflectorConfigBuilder<Cs, Ms, SocketAddr> {
         ReflectorConfigBuilder {
             callsign: self.callsign,
             modules: self.modules,
-            bind: Some(bind),
-            protocol_binds: self.protocol_binds,
-            max_clients_per_module: self.max_clients_per_module,
-            max_total_clients: self.max_total_clients,
-            enabled_protocols: self.enabled_protocols,
-            keepalive_interval: self.keepalive_interval,
-            keepalive_inactivity_timeout: self.keepalive_inactivity_timeout,
-            voice_inactivity_timeout: self.voice_inactivity_timeout,
-            cross_protocol_forwarding: self.cross_protocol_forwarding,
-            tx_rate_limit_frames_per_sec: self.tx_rate_limit_frames_per_sec,
-            _cs: PhantomData,
-            _ms: PhantomData,
-            _bn: PhantomData,
+            bind,
+            options: self.options,
         }
     }
 
-    /// Pin one protocol's endpoint to an explicit bind address.
-    ///
-    /// The override is used verbatim by
-    /// [`ReflectorConfig::bind_addr_for`]: it wins over the base
-    /// [`Self::bind`] address, the ephemeral-port rule, and the
-    /// standard-port fallback. Calling this again for the same
-    /// protocol replaces the previous override.
+    /// Sets the UDP address for the clients of `protocol`, whatever
+    /// [`Self::bind`] says.
     #[must_use]
     pub fn protocol_bind(mut self, protocol: ProtocolKind, bind: SocketAddr) -> Self {
-        let _prev = self.protocol_binds.insert(protocol, bind);
+        let _prev = self.options.protocol_binds.insert(protocol, bind);
         self
     }
 
-    /// Override the maximum clients per module (default `50`).
+    /// Sets how many clients of one protocol a module takes; 50 by default.
     #[must_use]
     pub const fn max_clients_per_module(mut self, value: usize) -> Self {
-        self.max_clients_per_module = value;
+        self.options.max_clients_per_module = value;
         self
     }
 
-    /// Override the maximum total clients (default `250`).
+    /// Sets how many clients of one protocol the reflector takes; 250 by
+    /// default.
     #[must_use]
     pub const fn max_total_clients(mut self, value: usize) -> Self {
-        self.max_total_clients = value;
+        self.options.max_total_clients = value;
         self
     }
 
-    /// Add a protocol to the enabled set.
+    /// Lets stations link with `protocol`, as they can with every protocol by
+    /// default.
     #[must_use]
     pub fn enable(mut self, protocol: ProtocolKind) -> Self {
-        let _inserted = self.enabled_protocols.insert(protocol);
+        let _inserted = self.options.enabled_protocols.insert(protocol);
         self
     }
 
-    /// Remove a protocol from the enabled set.
+    /// Turns a protocol off.
     #[must_use]
     pub fn disable(mut self, protocol: ProtocolKind) -> Self {
-        let _removed = self.enabled_protocols.remove(&protocol);
+        let _removed = self.options.enabled_protocols.remove(&protocol);
         self
     }
 
-    /// Override the keepalive poll interval (default `1s`).
+    /// Sets the time between two keepalives for a client; 1 s by default.
     #[must_use]
     pub const fn keepalive_interval(mut self, value: Duration) -> Self {
-        self.keepalive_interval = value;
+        self.options.keepalive_interval = value;
         self
     }
 
-    /// Override the keepalive inactivity timeout (default `30s`).
+    /// Sets the time without a packet after which a client is removed; 30 s by
+    /// default.
     #[must_use]
     pub const fn keepalive_inactivity_timeout(mut self, value: Duration) -> Self {
-        self.keepalive_inactivity_timeout = value;
+        self.options.keepalive_inactivity_timeout = value;
         self
     }
 
-    /// Override the voice inactivity timeout (default `2s`).
+    /// Sets the time without a frame after which a stream is over; 2 s by
+    /// default.
     #[must_use]
     pub const fn voice_inactivity_timeout(mut self, value: Duration) -> Self {
-        self.voice_inactivity_timeout = value;
+        self.options.voice_inactivity_timeout = value;
         self
     }
 
-    /// Enable or disable cross-protocol forwarding (default `false`).
+    /// Sets whether stations hear those that speak another protocol. By default
+    /// they do not.
+    ///
+    /// The packets are written anew for each protocol. A frame with a number
+    /// above 20 has no place in another protocol and is left out. A protocol
+    /// that falls 256 packets behind loses the oldest of them.
     #[must_use]
     pub const fn cross_protocol_forwarding(mut self, value: bool) -> Self {
-        self.cross_protocol_forwarding = value;
+        self.options.cross_protocol_forwarding = value;
         self
     }
 
-    /// Override the per-client TX rate limit in frames per second
-    /// (default `60.0`).
-    ///
-    /// The default provides 60 frames/s against a nominal 50-frame/s stream.
-    /// Every recipient shares this budget across same-protocol and transcoded voice.
+    /// Sets how many voice packets per second a client gets at most, from all
+    /// protocols together; 60 by default. A stream has up to 53, counting its
+    /// repeated headers.
     #[must_use]
     pub const fn tx_rate_limit_frames_per_sec(mut self, value: FrameRate) -> Self {
-        self.tx_rate_limit_frames_per_sec = value;
+        self.options.tx_rate_limit_frames_per_sec = value;
         self
     }
 }
 
-impl ReflectorConfigBuilder<Provided, Provided, Provided> {
-    /// Finalize the configuration.
+impl ReflectorConfigBuilder<RoutingCallsign, BTreeSet<Module>, SocketAddr> {
+    /// Checks the settings.
+    ///
+    /// A time of zero is allowed. It has the effect of 100 ms, because an
+    /// endpoint does not look at the times more often than that.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::EmptyModules`] if the supplied module
-    /// set was empty, [`ConfigError::EmptyProtocols`] if every protocol was
-    /// disabled, or [`ConfigError::DurationOverflow`] when a duration cannot
-    /// form a monotonic deadline. Zero durations are accepted: maintenance
-    /// runs no faster than 100 ms, and zero inactivity evicts on the next sweep.
+    /// - [`ConfigError::EmptyModules`] without a module.
+    /// - [`ConfigError::EmptyProtocols`] if every protocol is disabled.
+    /// - [`ConfigError::DurationOverflow`] if a time is too long for the clock.
     pub fn build(self) -> Result<ReflectorConfig, ConfigError> {
-        let Some(callsign) = self.callsign else {
-            unreachable!("Provided marker guarantees callsign is Some");
-        };
-        let Some(modules) = self.modules else {
-            unreachable!("Provided marker guarantees modules is Some");
-        };
-        let Some(bind) = self.bind else {
-            unreachable!("Provided marker guarantees bind is Some");
-        };
-        if modules.is_empty() {
-            return Err(ConfigError::EmptyModules);
-        }
-        if self.enabled_protocols.is_empty() {
+        let Self {
+            callsign,
+            modules,
+            bind,
+            options,
+        } = self;
+        let default_module = *modules.first().ok_or(ConfigError::EmptyModules)?;
+        if options.enabled_protocols.is_empty() {
             return Err(ConfigError::EmptyProtocols);
         }
         let now = Instant::now();
         for (field, duration) in [
-            (ConfigDuration::KeepaliveInterval, self.keepalive_interval),
+            (
+                ConfigDuration::KeepaliveInterval,
+                options.keepalive_interval,
+            ),
             (
                 ConfigDuration::KeepaliveInactivity,
-                self.keepalive_inactivity_timeout,
+                options.keepalive_inactivity_timeout,
             ),
             (
                 ConfigDuration::VoiceInactivity,
-                self.voice_inactivity_timeout,
+                options.voice_inactivity_timeout,
             ),
         ] {
             if now.checked_add(duration).is_none() {
@@ -556,16 +409,9 @@ impl ReflectorConfigBuilder<Provided, Provided, Provided> {
         Ok(ReflectorConfig {
             callsign,
             modules,
+            default_module,
             bind,
-            protocol_binds: self.protocol_binds,
-            max_clients_per_module: self.max_clients_per_module,
-            max_total_clients: self.max_total_clients,
-            enabled_protocols: self.enabled_protocols,
-            keepalive_interval: self.keepalive_interval,
-            keepalive_inactivity_timeout: self.keepalive_inactivity_timeout,
-            voice_inactivity_timeout: self.voice_inactivity_timeout,
-            cross_protocol_forwarding: self.cross_protocol_forwarding,
-            tx_rate_limit_frames_per_sec: self.tx_rate_limit_frames_per_sec,
+            options,
         })
     }
 }
@@ -573,20 +419,12 @@ impl ReflectorConfigBuilder<Provided, Provided, Provided> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConfigError, Duration, HashSet, Module, ProtocolKind, ReflectorConfig, RoutingCallsign,
+        ConfigError, Duration, FrameRate, Module, ProtocolKind, ReflectorConfig, RoutingCallsign,
         SocketAddr,
     };
     use std::net::{IpAddr, Ipv4Addr};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    fn module_set(modules: &[Module]) -> HashSet<Module> {
-        let mut set = HashSet::new();
-        for &m in modules {
-            let _ = set.insert(m);
-        }
-        set
-    }
 
     const BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30001);
     const REFLECTOR: RoutingCallsign = match RoutingCallsign::from_padded_bytes(*b"REF030 ") {
@@ -595,43 +433,57 @@ mod tests {
     };
 
     #[test]
-    fn happy_path_builds_with_defaults() -> TestResult {
+    fn every_setting_has_the_documented_default() -> TestResult {
         let config = ReflectorConfig::builder()
             .callsign(REFLECTOR)
-            .module_set(module_set(&[Module::A, Module::B, Module::C]))
+            .modules([Module::C, Module::A, Module::B])
             .bind(BIND)
             .build()?;
-        assert_eq!(config.callsign(), REFLECTOR);
-        assert_eq!(config.modules.len(), 3);
-        assert_eq!(config.bind, BIND);
-        // Defaults
-        assert_eq!(config.max_clients_per_module, 50);
-        assert_eq!(config.max_total_clients, 250);
-        assert!(config.is_enabled(ProtocolKind::DPlus));
-        assert!(config.is_enabled(ProtocolKind::DExtra));
-        assert!(config.is_enabled(ProtocolKind::Dcs));
-        assert_eq!(config.keepalive_interval, Duration::from_secs(1));
-        assert_eq!(config.keepalive_inactivity_timeout, Duration::from_secs(30));
-        assert_eq!(config.voice_inactivity_timeout, Duration::from_secs(2));
-        assert!(!config.cross_protocol_forwarding);
+        assert_eq!(config.callsign(), REFLECTOR, "callsign");
+        assert_eq!(config.modules().len(), 3, "modules");
+        assert_eq!(config.default_module(), Module::A, "lowest module");
+        assert_eq!(config.bind(), BIND, "address");
+        assert_eq!(config.max_clients_per_module(), 50, "clients per module");
+        assert_eq!(config.max_total_clients(), 250, "clients");
+        for protocol in ProtocolKind::ALL {
+            assert!(config.is_enabled(protocol), "{protocol}");
+        }
+        assert_eq!(
+            [
+                config.keepalive_interval(),
+                config.keepalive_inactivity_timeout(),
+                config.voice_inactivity_timeout(),
+            ],
+            [1, 30, 2].map(Duration::from_secs),
+            "keepalives, silent clients, silent streams"
+        );
+        assert!(!config.cross_protocol_forwarding(), "other protocols");
+        assert_eq!(
+            config.tx_rate_limit_frames_per_sec(),
+            super::DEFAULT_TX_BUDGET_REFILL_PER_SEC,
+            "frames per second"
+        );
         Ok(())
     }
 
     #[test]
-    fn empty_module_set_is_rejected() {
+    fn a_reflector_without_modules_is_rejected() {
         let result = ReflectorConfig::builder()
             .callsign(REFLECTOR)
-            .module_set(HashSet::new())
+            .modules([])
             .bind(BIND)
             .build();
-        assert!(matches!(result, Err(ConfigError::EmptyModules)));
+        assert!(
+            matches!(result, Err(ConfigError::EmptyModules)),
+            "{result:?}"
+        );
     }
 
     #[test]
-    fn overrides_replace_defaults() -> TestResult {
+    fn every_setting_can_be_changed() -> TestResult {
         let config = ReflectorConfig::builder()
             .callsign(REFLECTOR)
-            .module_set(module_set(&[Module::C]))
+            .modules([Module::C])
             .bind(BIND)
             .max_clients_per_module(10)
             .max_total_clients(40)
@@ -641,78 +493,76 @@ mod tests {
             .keepalive_inactivity_timeout(Duration::from_secs(10))
             .voice_inactivity_timeout(Duration::from_millis(1500))
             .cross_protocol_forwarding(true)
+            .tx_rate_limit_frames_per_sec(FrameRate::new(75.0)?)
             .build()?;
-        assert_eq!(config.max_clients_per_module, 10);
-        assert_eq!(config.max_total_clients, 40);
-        assert!(!config.is_enabled(ProtocolKind::DPlus));
-        assert!(config.is_enabled(ProtocolKind::DExtra));
-        assert!(!config.is_enabled(ProtocolKind::Dcs));
-        assert_eq!(config.keepalive_interval, Duration::from_millis(500));
-        assert_eq!(config.keepalive_inactivity_timeout, Duration::from_secs(10));
-        assert_eq!(config.voice_inactivity_timeout, Duration::from_millis(1500));
-        assert!(config.cross_protocol_forwarding);
+        assert_eq!(config.max_clients_per_module(), 10, "clients per module");
+        assert_eq!(config.max_total_clients(), 40, "clients");
+        for protocol in ProtocolKind::ALL {
+            assert_eq!(
+                config.is_enabled(protocol),
+                protocol == ProtocolKind::DExtra,
+                "{protocol}"
+            );
+        }
+        assert_eq!(
+            [
+                config.keepalive_interval(),
+                config.keepalive_inactivity_timeout(),
+                config.voice_inactivity_timeout(),
+            ],
+            [500, 10_000, 1500].map(Duration::from_millis),
+            "keepalives, silent clients, silent streams"
+        );
+        assert!(config.cross_protocol_forwarding(), "other protocols");
+        assert_eq!(
+            config.tx_rate_limit_frames_per_sec(),
+            FrameRate::new(75.0)?,
+            "frames per second"
+        );
         Ok(())
     }
 
     #[test]
-    fn cross_protocol_forwarding_defaults_false() -> TestResult {
-        let config = ReflectorConfig::builder()
-            .callsign(REFLECTOR)
-            .module_set(module_set(&[Module::C]))
-            .bind(BIND)
-            .build()?;
-        assert!(!config.cross_protocol_forwarding);
-        Ok(())
-    }
-
-    // ─── bind_addr_for resolution rules ───────────────────────────
-
-    #[test]
-    fn bind_addr_rule1_explicit_protocol_override_wins_verbatim() -> TestResult {
+    fn a_protocol_with_an_address_of_its_own_uses_it() -> TestResult {
         let dcs_override = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)), 40999);
         let config = ReflectorConfig::builder()
             .callsign(REFLECTOR)
-            .module_set(module_set(&[Module::C]))
+            .modules([Module::C])
             .bind(BIND)
             .protocol_bind(ProtocolKind::Dcs, dcs_override)
             .build()?;
         assert_eq!(
             config.bind_addr_for(ProtocolKind::Dcs),
             dcs_override,
-            "explicit override is used verbatim"
+            "its own address"
         );
-        // Protocols without an override still resolve through the
-        // remaining rules (all three enabled + fixed port → rule 4).
         assert_eq!(
             config.bind_addr_for(ProtocolKind::DExtra),
-            SocketAddr::new(BIND.ip(), super::STANDARD_DEXTRA_PORT)
+            SocketAddr::new(BIND.ip(), 30001),
+            "the others follow the other rules"
         );
         Ok(())
     }
 
     #[test]
-    fn bind_addr_rule2_ephemeral_base_port_stays_ephemeral() -> TestResult {
+    fn with_port_0_every_protocol_gets_a_free_port() -> TestResult {
         let ephemeral = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
         let config = ReflectorConfig::builder()
             .callsign(REFLECTOR)
-            .module_set(module_set(&[Module::C]))
+            .modules([Module::C])
             .bind(ephemeral)
             .build()?;
         for protocol in [ProtocolKind::DExtra, ProtocolKind::DPlus, ProtocolKind::Dcs] {
-            assert_eq!(
-                config.bind_addr_for(protocol),
-                ephemeral,
-                "port 0 base keeps every protocol on an ephemeral port"
-            );
+            assert_eq!(config.bind_addr_for(protocol), ephemeral, "{protocol}");
         }
         Ok(())
     }
 
     #[test]
-    fn bind_addr_rule3_single_enabled_protocol_uses_bind_verbatim() -> TestResult {
+    fn a_single_protocol_uses_the_address_as_it_is() -> TestResult {
         let config = ReflectorConfig::builder()
             .callsign(REFLECTOR)
-            .module_set(module_set(&[Module::C]))
+            .modules([Module::C])
             .bind(BIND)
             .disable(ProtocolKind::DPlus)
             .disable(ProtocolKind::Dcs)
@@ -720,38 +570,37 @@ mod tests {
         assert_eq!(
             config.bind_addr_for(ProtocolKind::DExtra),
             BIND,
-            "a single-protocol reflector serves on exactly the configured address"
+            "the only protocol"
         );
         Ok(())
     }
 
     #[test]
-    fn bind_addr_rule4_multi_protocol_fixed_port_uses_standard_ports() -> TestResult {
+    fn several_protocols_use_their_standard_ports() -> TestResult {
         let config = ReflectorConfig::builder()
             .callsign(REFLECTOR)
-            .module_set(module_set(&[Module::C]))
+            .modules([Module::C])
             .bind(BIND)
             .build()?;
-        assert_eq!(
-            config.bind_addr_for(ProtocolKind::DExtra),
-            SocketAddr::new(BIND.ip(), 30001)
-        );
-        assert_eq!(
-            config.bind_addr_for(ProtocolKind::DPlus),
-            SocketAddr::new(BIND.ip(), 20001)
-        );
-        assert_eq!(
-            config.bind_addr_for(ProtocolKind::Dcs),
-            SocketAddr::new(BIND.ip(), 30051)
-        );
+        for (protocol, port) in [
+            (ProtocolKind::DExtra, 30001),
+            (ProtocolKind::DPlus, 20001),
+            (ProtocolKind::Dcs, 30051),
+        ] {
+            assert_eq!(
+                config.bind_addr_for(protocol),
+                SocketAddr::new(BIND.ip(), port),
+                "{protocol}"
+            );
+        }
         Ok(())
     }
 
     #[test]
-    fn disabled_protocols_and_unrepresentable_deadlines_are_rejected() {
+    fn a_reflector_without_protocols_or_with_endless_times_is_rejected() {
         let result = ReflectorConfig::builder()
             .callsign(REFLECTOR)
-            .module_set(HashSet::from([Module::C]))
+            .modules([Module::C])
             .bind(BIND)
             .disable(ProtocolKind::DExtra)
             .disable(ProtocolKind::DPlus)
@@ -763,7 +612,7 @@ mod tests {
         );
         let result = ReflectorConfig::builder()
             .callsign(REFLECTOR)
-            .module_set(HashSet::from([Module::C]))
+            .modules([Module::C])
             .bind(BIND)
             .keepalive_interval(Duration::MAX)
             .build();

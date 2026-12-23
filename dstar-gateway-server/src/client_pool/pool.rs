@@ -1,10 +1,10 @@
-//! Atomic primary-map and module-index transactions for one endpoint.
+//! The clients of an endpoint by address and by module.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::time::Instant;
 
-use dstar_gateway_core::session::client::Protocol;
+use dstar_gateway_core::session::server::ServerStateKind;
 use dstar_gateway_core::types::{Callsign, Module};
 use tokio::sync::Mutex;
 
@@ -12,42 +12,53 @@ use crate::reflector::AccessPolicy;
 
 use super::ClientHandle;
 
-/// Consecutive send failures at which a client is scheduled for eviction.
+/// Failed sends in a row after which a client is removed.
 pub(crate) const DEFAULT_UNHEALTHY_THRESHOLD: u32 = 5;
 
+/// What follows from a failed send. `failure_count` counts those in a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum UnhealthyOutcome {
     StillHealthy { failure_count: u32 },
     ShouldEvict { failure_count: u32 },
 }
 
-/// Owned client observation copied under one registry lock.
+/// A client of an endpoint, as it was when
+/// [`ProtocolEndpoint::clients_snapshot`](crate::ProtocolEndpoint::clients_snapshot)
+/// was called.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClientSnapshot {
-    /// UDP address fixed for this protocol session.
+    /// Address of the station.
     pub peer: SocketAddr,
-    /// Latest accepted monotonic receive observation, including read-only drops.
+    /// When the last packet of the station arrived. A damaged one does not
+    /// count.
     pub last_heard: Instant,
-    /// Linked reflector module; `None` during an incomplete handshake.
+    /// Module of the reflector. `None` for a `DPlus` station between its two
+    /// link packets.
     pub module: Option<Module>,
-    /// Complete wire callsign reported by the client, when known.
+    /// Callsign of the station. `None` as long as `module` is.
     pub client_callsign: Option<Callsign>,
-    /// Client-side module reported during LINK, when known.
+    /// Module of the station, or that of the reflector for `DPlus`, whose
+    /// requests name none. `None` as long as `module` is.
     pub client_module: Option<Module>,
-    /// Current accepted voice access policy.
+    /// What the station may do. [`AccessPolicy::ReadOnly`] as long as `module`
+    /// is `None`.
     pub access: AccessPolicy,
-    /// Consecutive unsuccessful sends since the latest successful UDP enqueue.
+    /// How many sends of [`ProtocolEndpoint::run`] to the station have failed in
+    /// a row. The fifth removes the station.
+    ///
+    /// [`ProtocolEndpoint::run`]: crate::ProtocolEndpoint::run
     pub send_failure_count: u32,
 }
 
+/// `by_module` always has the clients of `clients` that have a module.
 #[derive(Debug)]
-struct PoolState<P> {
-    clients: HashMap<SocketAddr, ClientHandle<P>>,
+struct PoolState {
+    clients: HashMap<SocketAddr, ClientHandle>,
     by_module: HashMap<Module, HashSet<SocketAddr>>,
 }
 
-impl<P> PoolState<P> {
-    /// Remove one known prior membership and empty index buckets.
+impl PoolState {
+    /// Takes a client out of its module.
     fn remove_membership(&mut self, peer: &SocketAddr, module: Option<Module>) {
         if let Some(module) = module
             && let Some(members) = self.by_module.get_mut(&module)
@@ -66,23 +77,16 @@ impl<P> PoolState<P> {
     }
 }
 
-/// Endpoint-owned registry; every mutation has one await before its transaction.
+/// The clients of an endpoint.
 ///
-/// Cancelling before lock acquisition changes nothing. Primary state and its
-/// index are updated synchronously under that same lock, without an intervening
-/// suspension point. Only the endpoint can mutate a stored client.
+/// Every method waits for the lock once and then does all its changes. A future
+/// that is dropped has therefore changed nothing.
 #[derive(Debug)]
-pub(crate) struct ClientPool<P> {
-    state: Mutex<PoolState<P>>,
+pub(crate) struct ClientPool {
+    state: Mutex<PoolState>,
 }
 
-impl<P: Protocol> Default for ClientPool<P> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<P: Protocol> ClientPool<P> {
+impl ClientPool {
     pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(PoolState {
@@ -92,9 +96,9 @@ impl<P: Protocol> ClientPool<P> {
         }
     }
 
-    /// Insert by the handle's actual peer, returning any replaced client.
+    /// Adds a client at its own address and returns the one that it replaces.
     #[cfg(test)]
-    pub(crate) async fn insert(&self, handle: ClientHandle<P>) -> Option<ClientHandle<P>> {
+    pub(crate) async fn insert(&self, handle: ClientHandle) -> Option<ClientHandle> {
         let peer = handle.peer();
         let module = handle.module;
         let mut state = self.state.lock().await;
@@ -104,7 +108,7 @@ impl<P: Protocol> ClientPool<P> {
         previous
     }
 
-    pub(crate) async fn remove(&self, peer: &SocketAddr) -> Option<ClientHandle<P>> {
+    pub(crate) async fn remove(&self, peer: &SocketAddr) -> Option<ClientHandle> {
         let mut state = self.state.lock().await;
         let handle = state.clients.remove(peer)?;
         state.remove_membership(peer, handle.module);
@@ -148,7 +152,7 @@ impl<P: Protocol> ClientPool<P> {
         }
     }
 
-    /// A successful datagram ends the consecutive-failure streak.
+    /// Begins to count failed sends anew.
     pub(crate) async fn record_send_success(&self, peer: &SocketAddr) {
         if let Some(handle) = self.state.lock().await.clients.get_mut(peer) {
             handle.send_failure_count = 0;
@@ -206,16 +210,20 @@ impl<P: Protocol> ClientPool<P> {
             .collect()
     }
 
-    /// Creation, protocol progress, and index updates share one suspension-free transaction.
-    pub(crate) async fn get_or_try_update<F, C, R, E>(
+    /// Runs `operation` on the client at `peer`, which `create` makes if there is
+    /// none.
+    ///
+    /// Afterwards the client is in the module that it then has. A client whose
+    /// session has ended is removed.
+    pub(crate) async fn get_or_update<F, C, R>(
         &self,
         peer: SocketAddr,
         create: C,
         operation: F,
-    ) -> Result<R, E>
+    ) -> R
     where
-        C: FnOnce() -> ClientHandle<P>,
-        F: FnOnce(&mut ClientHandle<P>) -> Result<R, E>,
+        C: FnOnce() -> ClientHandle,
+        F: FnOnce(&mut ClientHandle) -> R,
     {
         let mut state = self.state.lock().await;
         let created = !state.clients.contains_key(&peer);
@@ -223,9 +231,8 @@ impl<P: Protocol> ClientPool<P> {
         let previous = handle.module;
         let result = operation(handle);
         let current = handle.module;
-        let closed = handle.session.state_kind()
-            == dstar_gateway_core::session::server::ServerStateKind::Closed;
-        if closed || (created && result.is_err()) {
+        let closed = handle.session.state_kind() == ServerStateKind::Closed;
+        if closed {
             let _removed = state.clients.remove(&peer);
             state.remove_membership(&peer, previous);
         } else if created || previous != current {
@@ -241,35 +248,23 @@ impl<P: Protocol> ClientPool<P> {
         self.state.lock().await
     }
 
-    /// Synchronous endpoint work commits its membership/index together.
+    /// State of a client's session.
     #[cfg(test)]
-    pub(crate) async fn with_handle_mut<F, R>(&self, peer: &SocketAddr, operation: F) -> Option<R>
-    where
-        F: FnOnce(&mut ClientHandle<P>) -> R,
-    {
-        let mut state = self.state.lock().await;
-        let handle = state.clients.get_mut(peer)?;
-        let previous = handle.module;
-        let result = operation(handle);
-        let current = handle.module;
-        if handle.session.state_kind()
-            == dstar_gateway_core::session::server::ServerStateKind::Closed
-        {
-            let _removed = state.clients.remove(peer);
-            state.remove_membership(peer, previous);
-        } else if previous != current {
-            state.remove_membership(peer, previous);
-            state.add_membership(*peer, current);
-        }
-        drop(state);
-        Some(result)
+    pub(crate) async fn session_state(&self, peer: &SocketAddr) -> Option<ServerStateKind> {
+        self.state
+            .lock()
+            .await
+            .clients
+            .get(peer)
+            .map(|handle| handle.session.state_kind())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dstar_gateway_core::session::client::DExtra;
+    use dstar_gateway_core::codec::Packet;
+    use dstar_gateway_core::types::{ProtocolKind, RepeaterIdentity};
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
     use std::time::Duration;
@@ -277,34 +272,42 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
     const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30001);
 
-    fn linked_handle(module: Module) -> Result<ClientHandle<DExtra>, dstar_gateway_core::Error> {
+    fn linked_handle(module: Module) -> Result<ClientHandle, dstar_gateway_core::TypeError> {
         let now = Instant::now();
-        let mut handle = ClientHandle::new(PEER, module, AccessPolicy::ReadWrite, now);
-        let mut link = *b"W1AW    BC\0";
-        link[9] = module.as_byte();
-        handle.session.handle_input(now, &link)?;
+        let mut handle = ClientHandle::new(
+            ProtocolKind::DExtra,
+            PEER,
+            module,
+            AccessPolicy::ReadWrite,
+            now,
+        );
+        let link = Packet::Link {
+            station: RepeaterIdentity {
+                callsign: "W1AW".parse()?,
+                module: Module::B,
+            },
+            reflector_module: module,
+        };
+        handle.session.handle_packet(now, link);
         handle.module = Some(module);
         Ok(handle)
     }
 
-    async fn assert_consistent(pool: &ClientPool<DExtra>) {
+    async fn assert_consistent(pool: &ClientPool) {
         let state = pool.state.lock().await;
         let mut expected: HashMap<Module, HashSet<SocketAddr>> = HashMap::new();
         for (peer, handle) in &state.clients {
-            assert_eq!(*peer, handle.peer(), "map key must be the actual core peer");
+            assert_eq!(*peer, handle.peer(), "address of the session");
             if let Some(module) = handle.module {
                 let _inserted = expected.entry(module).or_default().insert(*peer);
             }
         }
-        assert_eq!(
-            state.by_module, expected,
-            "index must describe this exact primary-map version"
-        );
+        assert_eq!(state.by_module, expected, "clients by module");
         drop(state);
     }
 
     #[tokio::test]
-    async fn replacement_removes_prior_membership_and_remove_clears_the_index() -> TestResult {
+    async fn a_client_is_only_in_its_present_module() -> TestResult {
         let pool = ClientPool::new();
         assert!(pool.insert(linked_handle(Module::C)?).await.is_none());
         assert!(pool.insert(linked_handle(Module::D)?).await.is_some());
@@ -326,7 +329,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_waiting_insert_preserves_both_maps() -> TestResult {
+    async fn a_change_that_is_cancelled_has_no_effect() -> TestResult {
         let pool = ClientPool::new();
         drop(pool.insert(linked_handle(Module::C)?).await);
         let guard = pool.state.lock().await;
@@ -335,10 +338,7 @@ mod tests {
             pool.insert(linked_handle(Module::D)?),
         )
         .await;
-        assert!(
-            result.is_err(),
-            "the held transaction lock must block replacement"
-        );
+        assert!(result.is_err(), "the change has to wait for the lock");
         drop(guard);
         assert_eq!(pool.module_of(&PEER).await, Some(Module::C));
         assert_eq!(pool.members_of_module(Module::C).await, [PEER]);
@@ -351,7 +351,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_replacements_never_publish_a_stale_index() -> TestResult {
+    async fn changes_of_many_tasks_leave_no_wrong_module() -> TestResult {
         let pool = Arc::new(ClientPool::new());
         let mut writers = Vec::new();
         for index in 0..64 {
@@ -375,7 +375,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn successful_send_resets_the_consecutive_failure_budget() -> TestResult {
+    async fn a_send_that_works_begins_the_count_anew() -> TestResult {
         let pool = ClientPool::new();
         drop(pool.insert(linked_handle(Module::C)?).await);
         for expected in 1..DEFAULT_UNHEALTHY_THRESHOLD {
@@ -390,38 +390,6 @@ mod tests {
         assert_eq!(
             pool.mark_unhealthy(&PEER).await,
             UnhealthyOutcome::StillHealthy { failure_count: 1 }
-        );
-        assert_consistent(&pool).await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn failed_initial_protocol_update_leaves_no_client_or_membership() -> TestResult {
-        let pool = ClientPool::new();
-        let candidate = linked_handle(Module::C)?;
-        let result = pool
-            .get_or_try_update(
-                PEER,
-                || candidate,
-                |handle| {
-                    handle.module = Some(Module::D);
-                    Err::<(), _>("injected protocol failure")
-                },
-            )
-            .await;
-        assert!(result.is_err());
-        assert_eq!(
-            pool.len().await,
-            0,
-            "a rejected first input cannot retain client capacity"
-        );
-        assert_eq!(
-            pool.members_of_module(Module::C).await,
-            Vec::<SocketAddr>::new()
-        );
-        assert_eq!(
-            pool.members_of_module(Module::D).await,
-            Vec::<SocketAddr>::new()
         );
         assert_consistent(&pool).await;
         Ok(())

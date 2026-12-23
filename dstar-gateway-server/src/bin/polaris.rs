@@ -1,95 +1,91 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! POLARIS: local D-STAR test reflector.
-//!
-//! Named after the navigational star that sits fixed while everything
-//! else rotates around it: a single bind-point other clients can orient
-//! toward. Binds a `DExtra` endpoint on `0.0.0.0:30001` by default,
-//! installs [`AllowAllAuthorizer`], and runs until Ctrl-C.
-//!
-//! Run:
+//! A `DExtra` reflector for tests. Everybody may link and talk.
 //!
 //! ```text
 //! cargo run -p dstar-gateway-server --bin polaris
 //! ```
 //!
-//! Environment overrides:
-//!
-//! - `POLARIS_BIND`: bind address (default `0.0.0.0:30001`)
-//! - `POLARIS_CALLSIGN`: reflector callsign (default `POLARIS`)
-//! - `POLARIS_MODULES`: enabled module letters concatenated (default `ABCD`)
-//! - `RUST_LOG`: tracing filter (unset falls back to [`DEFAULT_FILTER`]:
-//!   `debug` for this crate and `dstar-gateway`, `info` for everything else)
-//!
-//! Enables only `DExtra`; `DPlus` and `Dcs` are disabled because a
-//! local test reflector is simpler to exercise over the lightweight
-//! `DExtra` handshake (no TCP auth step).
+//! It runs until Ctrl-C. The README of `dstar-gateway-server` lists the
+//! variables of the environment that change its settings.
 
-use std::collections::HashSet;
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 use std::env;
 
-use dstar_gateway_core::types::{Module, ProtocolKind, RoutingCallsign};
-use dstar_gateway_server::{AllowAllAuthorizer, Reflector, ReflectorConfig, ShellError};
-use tracing_subscriber::EnvFilter;
+use cli_console::logging::Logging;
+use cli_console::{Exit, finish};
+use dstar_gateway_core::types::{Module, ProtocolKind};
+use dstar_gateway_server::{AllowAllAuthorizer, Reflector, ReflectorConfig, ReflectorError};
 
-// Workspace deps used elsewhere in the lib but not by this binary.
+// Dependencies that this program does not use.
+use checked_newtype as _;
+#[cfg(test)]
+use tracing_subscriber as _;
 #[cfg(test)]
 use trybuild as _;
 
-/// Default tracing filter if `RUST_LOG` is not set. Aimed at
-/// post-mortem debugging: `debug` for the workspace crates, `info` for
-/// everything else. Override via `RUST_LOG=…` to crank up noise
-/// during a specific diagnosis.
+/// What goes to the log without `RUST_LOG`: the levels from `debug` on for the
+/// D-STAR crates, and from `info` on for others.
 const DEFAULT_FILTER: &str = "dstar_gateway=debug,dstar_gateway_server=debug,polaris=debug,info";
 
-/// Signal registration and reflector shutdown failures, preserving both causes.
+/// What went wrong while the reflector ran.
 #[derive(Debug, thiserror::Error)]
 enum RunError {
     #[error("reflector failed: {0}")]
-    Reflector(#[from] ShellError),
+    Reflector(#[source] ReflectorError),
     #[error("Ctrl-C handler failed: {0}")]
     Signal(#[source] std::io::Error),
     #[error("Ctrl-C handler failed ({signal}); reflector shutdown failed ({reflector})")]
     SignalAndReflector {
         signal: std::io::Error,
-        reflector: ShellError,
+        reflector: ReflectorError,
     },
 }
 
-fn environment_value(name: &str, fallback: &str) -> Result<String, env::VarError> {
+fn environment_value(name: &str, fallback: &str) -> Result<String, String> {
     match env::var(name) {
         Ok(value) => Ok(value),
         Err(env::VarError::NotPresent) => Ok(fallback.to_owned()),
-        Err(error) => Err(error),
+        Err(error) => Err(format!("{name}: {error}")),
     }
 }
 
+fn main() -> Exit {
+    finish(run())
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER)),
-        )
-        .init();
+async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let _log = Logging::on_stderr(DEFAULT_FILTER).start("polaris");
 
     let bind_str = environment_value("POLARIS_BIND", "0.0.0.0:30001")?;
     let callsign_str = environment_value("POLARIS_CALLSIGN", "POLARIS")?;
     let modules_str = environment_value("POLARIS_MODULES", "ABCD")?;
 
-    let mut modules = HashSet::new();
-    for ch in modules_str.chars() {
-        let _ = modules.insert(Module::try_from_char(ch)?);
-    }
+    let modules: Vec<Module> = modules_str
+        .chars()
+        .map(Module::try_from)
+        .collect::<Result<_, _>>()
+        .map_err(|error| format!("POLARIS_MODULES: {error}"))?;
+    let callsign = callsign_str
+        .parse()
+        .map_err(|error| format!("POLARIS_CALLSIGN: {error}"))?;
+    let bind = bind_str
+        .parse()
+        .map_err(|error| format!("POLARIS_BIND: {error}"))?;
 
     let config = ReflectorConfig::builder()
-        .callsign(RoutingCallsign::new(&callsign_str)?)
-        .module_set(modules)
-        .bind(bind_str.parse()?)
+        .callsign(callsign)
+        .modules(modules)
+        .bind(bind)
         .disable(ProtocolKind::DPlus)
         .disable(ProtocolKind::Dcs)
         .max_clients_per_module(50)
-        .build()?;
+        .build()
+        // The other settings are fixed and fit.
+        .map_err(|error| format!("POLARIS_MODULES: {error}"))?;
 
     tracing::info!(
         callsign = %callsign_str,

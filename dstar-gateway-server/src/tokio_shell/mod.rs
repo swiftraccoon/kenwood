@@ -1,13 +1,10 @@
-//! Tokio-facing shell: the per-protocol RX endpoint and fan-out glue.
-//!
-//! [`ProtocolEndpoint::handle_inbound`] is the sans-io entry point
-//! used by unit tests; [`ProtocolEndpoint::run`] owns the real
-//! `UdpSocket` pump and drives bounded recipient forwarding.
-//! Cross-protocol re-encoding lives in [`transcode`].
+//! The endpoint of a protocol, and how it forwards voice.
 
-pub use endpoint::{EndpointOutcome, ProtocolEndpoint, ShellError, VoiceRoute};
-pub use transcode::{CrossProtocolEvent, TranscodeError, VoiceEvent, transcode_voice};
+pub use endpoint::{EndpointOutcome, ProtocolEndpoint, ReflectorError, VoiceRoute};
+pub(crate) use transcode::CrossProtocolEvent;
 
-pub mod endpoint;
+mod endpoint;
 mod fanout;
-pub mod transcode;
+mod streams;
+mod transcode;
+mod wire;
