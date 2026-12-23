@@ -1,9 +1,9 @@
-//! Transport discovery and connection.
+//! Finds and opens the port of the radio: USB first, then Bluetooth.
 //!
-//! Initial discovery prefers USB, then Bluetooth. Reopening a session must
-//! retain its selected physical identity instead of repeating discovery.
-//! macOS Bluetooth uses the process-isolated native RFCOMM transport;
-//! Linux accepts exact RFCOMM addresses. Linux and Windows support serial SPP.
+//! macOS opens Bluetooth in a helper process and takes the address of a paired
+//! radio. Linux takes an address, too. Linux and Windows take a serial port
+//! that the system made for a paired radio. The search runs once: later
+//! connections of a session go to the same radio.
 
 use std::num::NonZeroU32;
 
@@ -41,7 +41,7 @@ impl std::fmt::Display for OpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InterfaceRequiresPort => {
-                f.write_str("--port-interface requires a concrete --port path")
+                f.write_str("--port-interface needs --port with the name of a port")
             }
             Self::InterfaceConflict {
                 path,
@@ -49,34 +49,33 @@ impl std::fmt::Display for OpenError {
                 enumerated,
             } => write!(
                 f,
-                "--port-interface {explicit} conflicts with the enumerated {enumerated} endpoint {path}"
+                "--port-interface {explicit} is wrong: {path} is a {enumerated} port"
             ),
             #[cfg(any(target_os = "macos", test))]
             Self::InvalidBluetoothSelector { selector } => write!(
                 f,
-                "macOS native Bluetooth cannot preserve the physical identity of selector {selector:?}. \
-                 Pass an exact paired Bluetooth address, for example \
-                 --port 00-11-22-33-44-55 --port-interface bluetooth"
+                "{selector:?} does not say which Bluetooth device to open. \
+                 Use the address of the paired radio, for example --port 00-11-22-33-44-55"
             ),
             #[cfg(any(target_os = "macos", test))]
             Self::UnpairedBluetooth { address, options } => write!(
                 f,
-                "Bluetooth address {address} is not in the paired-device inventory. {options}"
+                "{address} is not the address of a paired Bluetooth device. {options}"
             ),
             #[cfg(target_os = "macos")]
             Self::InventoryChanged => {
-                f.write_str("paired Bluetooth selection changed during resolution")
+                f.write_str("the paired Bluetooth devices changed meanwhile. Try again")
             }
             #[cfg(target_os = "macos")]
             Self::Bluetooth(error) => write!(
                 f,
                 "Bluetooth connection failed: {error}. \
-                Check pairing and whether another application holds the connection"
+                Is the radio paired, and does no other program use it?"
             ),
             #[cfg(not(target_os = "macos"))]
-            Self::NoRadio => {
-                f.write_str("no TH-D75 found on USB or Bluetooth; use --port to specify")
-            }
+            Self::NoRadio => f.write_str(
+                "no TH-D75 found on USB or Bluetooth. Connect it, or name its port with --port",
+            ),
         }
     }
 }
@@ -97,34 +96,27 @@ impl std::error::Error for OpenError {
     }
 }
 
-/// Provenance of the physical endpoint used for Menu 985 routing.
+/// Whether a port is USB or Bluetooth, as Menu 985 distinguishes them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EndpointInterface {
-    /// Auto-discovery or an explicit CLI value proved the interface.
+    /// The search, the name of the port or `--port-interface` says it.
     Known(PcOutputInterface),
-    /// An explicit serial path such as a Windows `COM` port did not carry
-    /// enough metadata to distinguish USB from Bluetooth.
+    /// The name of the port says nothing, as `COM5` on Windows.
     UnspecifiedExplicitPort,
 }
 
-/// One opened radio transport together with the physical PC interface it
-/// represents in the TH-D75 menu model.
+/// An open connection to a radio.
 pub(crate) struct OpenedTransport {
-    /// Operator-facing endpoint label.
+    /// The port, as the messages name it.
     pub(crate) label: String,
-    /// Open byte transport.
+    /// The connection.
     pub(crate) transport: EitherTransport,
-    /// Menu 985 value required to route DV Gateway to this endpoint.
+    /// Whether it is USB or Bluetooth.
     pub(crate) endpoint_interface: EndpointInterface,
 }
 
-/// Discover and open a transport to the radio.
-///
-/// Priority order:
-/// 1. Explicit `--port` if provided
-/// 2. USB CDC-ACM auto-discovery
-/// 3. Native Bluetooth (macOS: `IOBluetooth` RFCOMM)
-/// 4. Serial BT SPP ports (Linux/Windows only; skipped on macOS)
+/// Open `port`, or the only port that belongs to a TH-D75: a USB port, or else
+/// a Bluetooth connection. `auto` means the same as no port.
 pub(crate) fn discover_and_open(
     port: Option<&str>,
     baud: NonZeroU32,
@@ -133,14 +125,12 @@ pub(crate) fn discover_and_open(
     if explicit_interface.is_some() && port.is_none_or(|path| path == "auto") {
         return Err(OpenError::InterfaceRequiresPort.into());
     }
-    // Explicit port.
     if let Some(path) = port
         && path != "auto"
     {
         return open_explicit(path, baud, explicit_interface);
     }
 
-    // Auto-discover: USB first.
     let usb_ports = SerialTransport::discover_usb()?;
     if let Some(port) = SerialEndpoint::unique(usb_ports, PcOutputInterface::Usb)? {
         let transport = port.open(baud)?;
@@ -150,12 +140,10 @@ pub(crate) fn discover_and_open(
             endpoint_interface: EndpointInterface::Known(PcOutputInterface::Usb),
         });
     }
-
-    // Bluetooth.
     open_bluetooth(baud)
 }
 
-/// Open an explicitly specified port.
+/// Open the port of `--port`.
 fn open_explicit(
     path: &str,
     baud: NonZeroU32,
@@ -174,8 +162,6 @@ fn open_explicit(
         });
     }
 
-    // On macOS, explicit Bluetooth selection must resolve to one exact paired
-    // address before native IOBluetooth opens RFCOMM.
     #[cfg(target_os = "macos")]
     if endpoint_interface == EndpointInterface::Known(PcOutputInterface::Bluetooth) {
         return open_explicit_bluetooth(path);
@@ -227,8 +213,8 @@ fn reconcile_interface(
     }
 }
 
-/// Infer only from enumerator-backed identity or an unambiguous platform path.
-/// A generic explicit path stays unknown instead of silently becoming USB.
+/// What the name of a port says by itself, or the list of ports of the system
+/// about it.
 fn infer_explicit_serial_interface(path: &str) -> EndpointInterface {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if path.parse::<BluetoothAddress>().is_ok() {
@@ -257,12 +243,10 @@ fn infer_explicit_serial_interface(path: &str) -> EndpointInterface {
     EndpointInterface::UnspecifiedExplicitPort
 }
 
-/// Open one explicitly selected macOS Bluetooth device by exact address.
+/// Open the paired Bluetooth device with an address.
 ///
-/// A `/dev/cu.*` Bluetooth node is not an identity that native `IOBluetooth`
-/// can preserve: opening the default display name could silently select a
-/// different paired radio. Resolve the caller's address against the bounded
-/// paired-device inventory, then hand that exact record to the native helper.
+/// A name or a `/dev/cu.*` port is refused: two radios can have the same name,
+/// and the connection could go to the other one.
 #[cfg(target_os = "macos")]
 fn open_explicit_bluetooth(selector: &str) -> super::AppResult<OpenedTransport> {
     if selector.parse::<BluetoothAddress>().is_err() {
@@ -296,8 +280,7 @@ fn open_explicit_bluetooth(selector: &str) -> super::AppResult<OpenedTransport> 
     })
 }
 
-/// Resolve only a syntactically exact Bluetooth address to one paired record.
-/// Display names and serial-device paths are diagnostics, never selectors.
+/// The place of an address in the list of paired devices.
 #[cfg(any(target_os = "macos", test))]
 fn resolve_exact_paired_device_index(
     selector: &str,
@@ -318,7 +301,7 @@ fn resolve_exact_paired_device_index(
 #[cfg(any(target_os = "macos", test))]
 fn paired_bluetooth_options(devices: &[(&str, &str)]) -> String {
     if devices.is_empty() {
-        return "No paired Bluetooth devices were reported by macOS.".to_owned();
+        return "No Bluetooth device is paired.".to_owned();
     }
     let choices: Vec<_> = devices
         .iter()
@@ -327,12 +310,10 @@ fn paired_bluetooth_options(devices: &[(&str, &str)]) -> String {
     format!("Paired devices: {}.", choices.join(", "))
 }
 
-/// Open a Bluetooth connection using native `IOBluetooth` RFCOMM.
+/// Open the paired Bluetooth device with the name `TH-D75`.
 ///
-/// `_baud` is ignored: the native macOS RFCOMM path negotiates its own
-/// line parameters. The model owns retry policy. The transport never tears down
-/// an already-connected Bluetooth baseband as a cleanup strategy; an SPP
-/// channel owned by another process simply makes this open fail.
+/// Bluetooth has no use for the serial speed. The connection of another program
+/// is not touched; this one fails then.
 #[cfg(target_os = "macos")]
 fn open_bluetooth(_baud: NonZeroU32) -> super::AppResult<OpenedTransport> {
     let bt = kenwood_thd75::BluetoothTransport::open(None).map_err(OpenError::Bluetooth)?;
@@ -343,9 +324,8 @@ fn open_bluetooth(_baud: NonZeroU32) -> super::AppResult<OpenedTransport> {
     })
 }
 
-/// Open a Bluetooth connection via serial BT SPP port discovery.
-///
-/// Refuse multiple serial candidates before opening a port.
+/// Open the only serial port of a paired radio. Several are an error, and none
+/// is opened then.
 #[cfg(not(target_os = "macos"))]
 fn open_bluetooth(baud: NonZeroU32) -> super::AppResult<OpenedTransport> {
     let bt_ports = SerialTransport::discover_bluetooth()?;
@@ -397,9 +377,9 @@ mod tests {
         for selector in ["TH-D75 Shack", "/dev/cu.TH-D75-Shack"] {
             let result = resolve_exact_paired_device_index(selector, PAIRED_DEVICES);
             assert!(
-                matches!(result, Err(ref error) if error.to_string().contains("exact paired Bluetooth address")
+                matches!(result, Err(ref error) if error.to_string().contains("address of the paired radio")
                     && error.to_string().contains("00-11-22-33-44-55")),
-                "non-address selector did not receive exact-address guidance: {result:?}"
+                "a name was not answered with how to give an address: {result:?}"
             );
         }
     }
@@ -412,10 +392,9 @@ mod tests {
             .ok_or("a macOS Bluetooth serial node was silently redirected")?
             .to_string();
         assert!(
-            error.contains("cannot preserve the physical identity")
-                && error.contains("--port 00-11-22-33-44-55")
-                && error.contains("--port-interface bluetooth"),
-            "serial-node rejection lost exact-address instructions: {error}"
+            error.contains("does not say which Bluetooth device")
+                && error.contains("--port 00-11-22-33-44-55"),
+            "the refusal of a serial port does not name the address: {error}"
         );
         Ok(())
     }
@@ -424,7 +403,7 @@ mod tests {
     fn unpaired_exact_bluetooth_address_lists_available_identities() {
         let result = resolve_exact_paired_device_index("12-34-56-78-9A-BC", PAIRED_DEVICES);
         assert!(
-            matches!(result, Err(ref error) if error.to_string().contains("is not in the paired-device inventory")
+            matches!(result, Err(ref error) if error.to_string().contains("is not the address of a paired Bluetooth device")
                 && error.to_string().contains("TH-D75 Shack")
                 && error.to_string().contains("AA-BB-CC-DD-EE-FF")),
             "unpaired exact address did not list actionable paired identities: {result:?}"
@@ -448,8 +427,10 @@ mod tests {
             return Err("a known Bluetooth path accepted a USB override".into());
         };
         assert!(
-            error.to_string().contains("conflicts"),
-            "conflicting override error lost its reason: {error}"
+            error
+                .to_string()
+                .contains("/dev/rfcomm0 is a Bluetooth port"),
+            "the error does not say what the port is: {error}"
         );
         Ok(())
     }

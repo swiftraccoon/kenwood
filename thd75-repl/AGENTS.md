@@ -1,50 +1,115 @@
 # thd75-repl
 
-Line-oriented CAT control and APRS KISS commands. Read the root `AGENTS.md`
-and `RUST_STANDARDS.md` before changing this crate.
+## Commands and help
 
-## Commands
+- The help is the reference of the commands. A new command at the prompt gets a
+  line in the list of its mode in `src/help_text.rs` and a text in `topic`, with
+  lines of at most 69 characters. Tests compare the lists with the texts and
+  with the program.
+- `kenwood-thd75` parses the words of the channel editor: `ChannelFields` the
+  `key=value` settings, `RegularChannel::parse_selection` the lists of channels.
+  A new key goes there, then into `help fields`; a test compares that text with
+  `ChannelKey::ALL`.
+- A band that is left out can mean band A. A wrong band, switch or number is
+  refused before anything is read or written.
+- `Cli::validate` checks what the option parser cannot, before anything is
+  opened. A mistake that it finds ends the program with exit code 2.
+- `urcall` only shows the destination of each band: no CAT command sets it.
+  `DC` stores own callsigns (Menu 610), never a destination or a repeater.
+- `lock` sends nothing: no command for the key lock is known, and `LC` sets the
+  light of the display.
+- The package has no library. The README is the front page of the program in the
+  published documentation. Tests parse the commands in its fenced blocks and run
+  its first two sessions with the scripted radios `status` and `session`.
 
-```bash
-cargo run -p thd75-repl -- --port 00-11-22-33-44-55 --port-interface bluetooth
-cargo nextest run -p thd75-repl --features testing --all-targets
-cargo test -p thd75-repl --features testing --doc
-```
+## Output
 
-- Name `--features testing` explicitly for mock integration tests. Never use `--all-features` here; preserve the explicitly selected hardware-free configuration.
-- Every Cargo invocation uses the pinned workspace toolchain PATH.
-- The library includes its README as rustdoc; examples must be pure or explicitly `no_run` when they require a connection.
+- Every message is printed with `aprintln!` of `cli-console` in `Layout::Ascii`:
+  lines of at most 80 printable ASCII characters, with everything else escaped.
+  `last` uses `replay`.
+- `src/main.rs` denies the print lints, and `tests/static_rules.rs` refuses a
+  direct write to a standard stream.
+- A line has one fact, as a sentence or as `Label: value`. An error begins with
+  `Error: `, a warning with `Warning: `. States and units are words. There is no
+  color and no moving cursor.
+- Text about the radio stays in this program; `src/output.rs` holds the messages
+  about checked values. A new message there needs a sample in `src/check.rs`.
+- `check` tests eight rules on these samples and names six others that need
+  tests of their own. Never call it a certificate of accessibility, or a test of
+  everything that can be printed.
+- `src/verbosity.rs` is asked where a recurring detail is printed. Errors and
+  questions are printed in any case.
+- `--log-level` and `--trace` are the options of `cli-console`. A log can lack
+  events, so nothing may rely on it.
 
-## Connection and mode boundaries
+## Sessions
 
-- Initial discovery may select an endpoint. Reconnect uses the retained `Radio`; never repeat discovery during a mode transition.
-- `--diagnose` sends only ID, FV, AE, BT and TN reads. Never run the exit preamble or a binary probe in this path.
-- Require USB control for `bt off` and `bt pairing`. Pairing leaves passkey decisions to the operator.
-- CAT startup observes AE serial/model identity before dispatch. Preserve that checked identity through mode ownership and require it again before recovered CAT use or cached streaming restoration.
-- Native macOS Bluetooth accepts an exact paired address, never a display name or a `cu.*` path as physical identity.
-- `--port-interface {usb|bluetooth}` requires a concrete `--port`; reject conflicting enumerator metadata before opening.
-- `dstar start` checks a proved persistent TH-D75 Terminal connection only. Validate callsign and reject reflector requests before discovery. Skip packet recovery for batch checks, disable automatic echo, poll status, then stop and reclaim the same connection. Never activate Terminal mode, change CAT routing or transmit in this check.
-- MMDVM diagnosis proves binary framing. Keep CAT dispatch blocked on that connection. `--exit-terminal-mode` prompts for Menu 650 Off, closes on input failure/EOF, and reconnects only the retained connection before checking identity and firmware.
-- `--set-gateway-off` operates on the CAT-capable interface. Prove the model and exact supported firmware before a schema-bound MCP operation. Complete a started bounded exchange after interruption; preserve operation, signal and close failures.
-- `connect_with_tnc_exit` first tries exact CAT identity. Its recovery preamble selects TNC Off and Band A; it must not run while merely inspecting an already CAT-capable gateway-control interface.
-- The two mode exits differ: APRS stop restores CAT; closing a binary-only MMDVM connection preserves the radio's persistent setting.
+- The command loop calls `cli_console::check` before each command, and the
+  monitors after each event. A session whose output failed closes the connection
+  and ends with exit code 1.
+- `quit` and the end of the input do the same: they leave APRS mode and close
+  the connection. When an operation and the cleanup after it both fail, report
+  both. `Goodbye.` is not printed after a failed close.
+- The first signal that a radio operation took decides the exit code, whatever
+  the operation returned.
+- Ask with `confirm::tx_confirm` before a command that transmits, and before
+  `aprs start`: its monitor acknowledges messages by itself and can relay
+  packets. In a script the question is a refusal that reads nothing, so the next
+  line stays a command. Keep a refusal, the end of the input and a failure
+  apart.
 
-## Output and command contracts
+## Connection and modes
 
-- User messages use `aprintln!`; `last` uses `replay_output`. No ordinary stdout path may bypass escaping, physical line bounds, synchronized history and first-error retention.
-- Runtime presentation and history have one private mutex. Expose deliberate operations, never writable globals or mutable storage handles.
-- `render_message` bounds physical lines to 80 printable ASCII bytes, preserves LF as logical line boundaries and escapes other controls/non-ASCII. Tracing diagnostics are a separate opt-in stream.
-- Verbose gating occurs at the call site. Errors and confirmation prompts remain visible when recurring monitor detail is disabled.
-- Confirm before transmitting, including APRS startup's automatic acknowledgements/query replies and optional digipeating. A required noninteractive prompt must refuse without reading the next queued command. Preserve refusal, EOF and I/O outcomes.
-- Omitted bands may default to A. Invalid supplied band, boolean and numeric values reject before any read or mutation.
-- A CAT routing-destination update is a local radio result, never confirmation that a remote reflector linked or unlinked.
-- `check` reports eight evaluated line rules on named samples and six rules needing separate tests. No external accessibility certification or complete formatter-input coverage is implied.
-- Quit and EOF share explicit APRS exit and connection close. Retain simultaneous operation/cleanup errors; do not print Goodbye after a failed close.
-- Log files use exclusive creation and bounded collision suffixes. Tracing is best effort, not a durable capture journal.
-- The `lock` command stays informational: no verified CAT key-lock operation is available and `LC` controls an unrelated backlight setting.
+- Only the start of a session may look for a port. Later connections go to the
+  same `Radio`; never search again when a mode begins or ends.
+- A session reads the serial number (`AE`) before its first command. Keep it
+  with the `Radio` through every mode, and compare it again before commands go
+  on after a repair and before auto-information is set back.
+- `--diagnose` sends only `ID`, `FV`, `AE`, `BT` and `TN`. Never add what ends a
+  packet mode, or a question to a D-STAR modem.
+- `Radio::connect_with_tnc_exit` and `prepare_cat_or_retain_for_diagnosis` ask
+  for the model first. Without an answer they end KISS mode, so never use them
+  only to look at a radio.
+- On macOS `--port` takes the address of a paired radio for Bluetooth, never its
+  name or a `/dev/cu.*` path: these do not say which radio it is.
+- `--port-interface` needs `--port` with the name of a port. Refuse it, before
+  anything is opened, when the name or the system says otherwise.
+- `bt off` and `bt pairing` need USB. The user compares the passkey and answers
+  at the radio and at the computer, never the program.
+- In APRS mode the program is a station of `aprs-station`, and the radio is its
+  modem. A frame, a packet or a line of a server that cannot be read is printed,
+  and never ends `monitor` or `igate`. The packets name `APK005` as the program,
+  the name of the TH-D75.
+- `aprs stop` brings the commands back. Closing the connection to a D-STAR modem
+  leaves Menu 650 as it is.
+- A radio that answers as a D-STAR modem gets no CAT command on that connection.
+- `dstar start` checks a modem that is there already. It checks the callsign and
+  refuses a reflector before it looks for a radio, never tries to end a packet
+  mode, leaves the echo off, asks for the status, stops the modem and
+  keeps the connection. Never let it turn on DV Gateway mode, change Menu 985 or
+  transmit.
+- `--exit-terminal-mode` waits until the user has set Menu 650 to Off. It closes
+  the connection when the input ends or fails. Otherwise it opens the same port
+  again, and checks model and firmware before the first command.
+- `--set-gateway-off` works on the connection that takes commands. It checks
+  model and firmware before programming mode, and finishes a write that has
+  begun when a signal arrives. Report the signal, a failed write and a failed
+  close together.
 
-## Protocol limits
+## Programming mode
 
-- After `0M PROGRAM` acknowledges, only binary page read, page write, ACK and exit framing belong on the connection.
-- If an MCP session cannot prove its exit boundary, send no further radio command; retain the model's recovery-required result.
-- The raw `0G`/`0E`/`9R`/`9E`/`2V` APIs remain quarantined. Do not restore them without independently checked entry, length, direction and exit framing.
+- Once `0M PROGRAM` is acknowledged, only reads and writes of pages, `ACK` and
+  the exit go to the connection.
+- When it is not certain that the radio has left programming mode, send nothing
+  more, and keep the result that asks for a power cycle.
+- The service commands `0G`, `0E`, `9R`, `9E` and `2V` stay out. Add one only
+  after its entry, lengths, direction and exit were checked independently.
+
+## Tests
+
+- Tests with a scripted radio need the feature `testing`, by name:
+  `cargo nextest run -p thd75-repl --features testing --all-targets`. Never use
+  `--all-features` here: no test may reach a radio.
+- The scripts in `scripts/aprs-validation` control a radio, and most of them
+  transmit on 144.390 MHz as soon as they start. No test runs them, so read them
+  after a change of a command or message that they use.

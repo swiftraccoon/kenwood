@@ -1,13 +1,13 @@
-//! Channel previews, verified MCP writes and explicit reversal.
+//! Tests of `channel`: previews, writes with their journal, and undoing them.
 
 use super::*;
 use crate::programming_script::{AE, Script, begin, exit, identify, read, write, write_command};
 
-use kenwood_thd75::WritableMcpPage;
-use kenwood_thd75::protocol::programming::{ACK, PAGE_SIZE, TOTAL_SIZE};
+use kenwood_thd75::protocol::programming::{ACK, PAGE_SIZE, TOTAL_SIZE, build_read_command};
 use kenwood_thd75::types::{
     ChannelDisplayName, Frequency, MemoryChannelBand, MemoryGroup, StoredChannel,
 };
+use kenwood_thd75::{McpPage, WritableMcpPage};
 use kenwood_transport::MockTransport;
 
 fn blank() -> AppResult<MemoryImage> {
@@ -24,7 +24,7 @@ fn creation() -> AppResult<(Editor, MemoryImage, MemoryImage)> {
     let mut record = StoredChannel::from_bytes(&[0; StoredChannel::BYTE_SIZE])?;
     record.receive_frequency = Frequency::new(145_000_000);
     let entry = ChannelEntry::new_programmed(
-        number("0")?,
+        RegularChannel::new(0)?,
         ChannelDisplayName::new("LOCAL")?,
         record,
         MemoryChannelBand::Vhf,
@@ -73,6 +73,69 @@ async fn snapshot_requires_the_retained_identity_before_reading_or_creating_a_fi
         "identity mismatch left the connection usable"
     );
     script.complete().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn snapshot_refuses_an_existing_file_before_contacting_the_radio() -> AppResult<()> {
+    let path = std::env::temp_dir().join(format!("thd75-taken-{}.bin", std::process::id()));
+    std::fs::write(&path, b"an earlier backup")?;
+    let (script, mut radio) = Script::radio(MockTransport::new());
+    let result = Editor::default().snapshot(&mut radio, &path).await;
+    let kept = std::fs::read(&path)?;
+    std::fs::remove_file(&path)?;
+    let error = result.err().ok_or("an existing file was accepted")?;
+    let reason = error
+        .downcast_ref::<durable_file::Error>()
+        .map(durable_file::Error::kind);
+    assert_eq!(
+        reason,
+        Some(std::io::ErrorKind::AlreadyExists),
+        "the file is the reason, not the radio: {error}"
+    );
+    assert_eq!(kept, b"an earlier backup", "the existing file changed");
+    script.complete().await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_has_the_whole_image_and_is_for_its_user_alone() -> AppResult<()> {
+    let mut raw = vec![0; TOTAL_SIZE];
+    let mut mock = MockTransport::new();
+    identify(&mut mock, AE);
+    mock.expect(b"0M PROGRAM\r", b"0M\r");
+    for (number, bytes) in (0_u16..).zip(raw.chunks_mut(PAGE_SIZE)) {
+        bytes.fill(u8::try_from(number % 251)?);
+        let request = build_read_command(McpPage::new(number)?);
+        let (_command, address) = request.split_first().ok_or("an empty request")?;
+        mock.expect(&request, [b"W", address, &*bytes].concat());
+        mock.expect(&[ACK], &[ACK]);
+    }
+    exit(&mut mock);
+    let directory = std::env::temp_dir().join(format!("thd75-snapshot-{}", std::process::id()));
+    std::fs::create_dir(&directory)?;
+    let path = directory.join("backup.bin");
+    let (script, mut radio) = Script::radio(mock);
+    let mut editor = Editor::default();
+    editor.snapshot(&mut radio, &path).await?;
+    script.complete().await;
+
+    let saved = std::fs::read(&path)?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(&path)?.permissions().mode() & 0o777
+    };
+    std::fs::remove_file(&path)?;
+    // This fails when another file is in the directory.
+    std::fs::remove_dir(&directory)?;
+    #[cfg(unix)]
+    assert_eq!(mode, 0o600, "others can use the backup");
+    assert!(saved == raw, "the backup differs from the radio");
+    assert!(
+        editor.current()?.as_raw() == raw,
+        "the loaded image differs from the radio"
+    );
     Ok(())
 }
 
@@ -179,7 +242,7 @@ fn typed_edits_preserve_other_settings_and_require_an_unoccupied_destination() -
     };
 
     let mut image = blank()?;
-    let slot = number("999")?;
+    let slot = RegularChannel::new(999)?;
     let create = [
         "create",
         "999",
@@ -231,7 +294,7 @@ fn typed_edits_preserve_other_settings_and_require_an_unoccupied_destination() -
     assert_eq!(record.cross_tone.tone_type(), CrossToneType::DcsCtcss);
     assert_eq!(record.tone_code.as_raw(), 8);
     assert_eq!(record.ctcss_code.as_raw(), 12);
-    assert_eq!(record.dcs_code.code_value(), 23);
+    assert_eq!(record.dcs_code.code(), 23);
     assert_eq!(record.digital_squelch, DigitalSquelchType::CodeSquelch);
     assert_eq!(record.digital_squelch_code.as_raw(), 42);
     assert_eq!(record.rpt1.as_str(), "W1AW   B");
@@ -249,7 +312,7 @@ fn typed_edits_preserve_other_settings_and_require_an_unoccupied_destination() -
     delete.apply_to_image(&mut image)?;
     assert!(!image.channels().is_used(slot)?, "deletion failed");
     assert_eq!(
-        image.channels().get(number("2")?)?.programmed(),
+        image.channels().get(RegularChannel::new(2)?)?.programmed(),
         Some(&expected)
     );
     Ok(())
@@ -304,16 +367,11 @@ fn batch_import_and_selective_corrections_preserve_the_other_fields() -> AppResu
         repeater::import(&image, &book, &["2=5"]).is_err(),
         "occupied slot"
     );
-    let five = number("5")?;
-    let seven = number("7")?;
-    for slot in [five, seven] {
-        let plan = fields::edit(
-            &image,
-            slot,
-            &["shift=simplex", "offset=0", "signaling=off"],
-        )?;
-        plan.apply_to_image(&mut image)?;
-    }
+    let five = RegularChannel::new(5)?;
+    let seven = RegularChannel::new(7)?;
+    ChannelFields::parse(["shift=simplex", "offset=0", "signaling=off"])?
+        .edit(&image, &[five, seven])?
+        .apply_to_image(&mut image)?;
     let plan = repeater::correct(&image, &book, &["5=input", "7=tone"])?;
     plan.apply_to_image(&mut image)?;
     let first = image.channels().get(five)?;
@@ -357,19 +415,21 @@ fn management_commands_preview_only_the_explicit_slot_selection() -> AppResult<(
     let mut image = creation()?.2;
     apply_preview(&mut image, &["move", "0", "7"])?;
     assert!(
-        !image.channels().is_used(number("0")?)?,
+        !image.channels().is_used(RegularChannel::new(0)?)?,
         "move vacates the source"
     );
     apply_preview(&mut image, &["copy", "7", "8"])?;
     apply_preview(&mut image, &["copy", "7", "11"])?;
     apply_preview(&mut image, &["edit", "7", "name=ZULU"])?;
     apply_preview(&mut image, &["reorder", "7=8", "8=11", "11=7"])?;
-    assert_eq!(image.channels().name(number("8")?)?.as_str(), "ZULU");
+    let [seven, eight, eleven] = [7, 8, 11].map(RegularChannel::new);
+    let (seven, eight, eleven) = (seven?, eight?, eleven?);
+    assert_eq!(image.channels().name(eight)?.as_str(), "ZULU");
     apply_preview(&mut image, &["sort", "name", "7-8,11"])?;
-    assert_eq!(image.channels().name(number("11")?)?.as_str(), "ZULU");
+    assert_eq!(image.channels().name(eleven)?.as_str(), "ZULU");
     apply_preview(&mut image, &["bulk", "7-8", "11", "group=29", "lockout=on"])?;
-    for slot in ["7", "8", "11"] {
-        let flag = image.channels().flag(number(slot)?)?;
+    for slot in [seven, eight, eleven] {
+        let flag = image.channels().flag(slot)?;
         assert_eq!(flag.group(), Some(MemoryGroup::new(29)?));
         assert_eq!(flag.scan_lockout(), Some(true));
     }
@@ -379,9 +439,9 @@ fn management_commands_preview_only_the_explicit_slot_selection() -> AppResult<(
     );
     apply_preview(&mut image, &["resolve", "keep", "8", "remove", "7"])?;
     assert_eq!(image.channels().count()?, 2);
-    assert!(image.channels().is_used(number("8")?)?, "keeper retained");
+    assert!(image.channels().is_used(eight)?, "keeper retained");
     assert!(
-        image.channels().is_used(number("11")?)?,
+        image.channels().is_used(eleven)?,
         "unselected duplicate retained"
     );
     apply_preview(&mut image, &["delete", "8,11"])?;
@@ -485,5 +545,26 @@ fn archive_name_uses_a_new_utc_stamped_raw_file_in_the_requested_directory() -> 
         backup::archive_path(&path).is_err(),
         "missing directory accepted"
     );
+    Ok(())
+}
+
+#[test]
+fn the_destinations_in_the_help_can_be_stored() -> AppResult<()> {
+    let image = creation()?.2;
+    let help = crate::help_text::topic("urcall").ok_or("urcall has no help")?;
+    let mut stored = Vec::new();
+    for line in help.lines() {
+        let Some(example) = line.strip_prefix("channel edit 42 ") else {
+            continue;
+        };
+        let field = example.split(' ').next().ok_or("no field")?;
+        let plan = preview(&image, &["edit", "0", field])?.ok_or("no change")?;
+        let [change] = plan.changes() else {
+            return Err("an example changes one channel".into());
+        };
+        let record = change.after().programmed().ok_or("an empty channel")?;
+        stored.push(record.ur_call.as_str().to_owned());
+    }
+    assert_eq!(stored, ["CQCQCQ", "REF030CL", "       U"]);
     Ok(())
 }

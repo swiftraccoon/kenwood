@@ -1,7 +1,4 @@
-# CAT mode smoke test.
-# Order matters: the mock scenario programs exchanges in sequence
-# (startup ID/FV/AE, then BC, then IO), so band and ifout run before
-# the repeated id.
+# The scenario `simple` expects the commands in this order.
 band
 ifout
 id

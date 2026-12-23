@@ -1,131 +1,89 @@
-//! Offline backup comparison, channel search and selective restore preview.
+//! The command `backup`: what is in backups and what differs between them.
 
-use std::fs::File;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+use cli_console::aprintln;
 use kenwood_schema::DecodedFieldValue;
 use kenwood_thd75::memory::backup::{ChannelOrder, ChannelQuery, MenuChange, MenuRestore};
 use kenwood_thd75::memory::{ChannelEntry, MenuField, menu_field};
-use kenwood_thd75::protocol::programming::TOTAL_SIZE;
-use kenwood_thd75::sdcard::config::HEADER_SIZE;
 use kenwood_thd75::types::{ChannelDisplayName, ChannelMode, Frequency, MemoryGroup};
 use kenwood_thd75::{MemoryImage, RegularChannel};
-use thd75_repl::{aprintln, output};
 
-use crate::AppResult;
+use crate::{AppResult, output};
 
 mod history;
 pub(super) use history::{archive_path, history};
 
 #[derive(Debug, clap::Subcommand)]
 pub(super) enum Command {
-    /// List local backups oldest first and summarize consecutive image changes.
+    /// List the backups of a directory and what changed between them.
     History {
-        /// Directory of .bin or .d75 files or subdirectories containing memory.bin.
+        /// Where the .bin and .d75 files are, or directories with memory.bin.
         directory: PathBuf,
-        /// Show this regular channel in every snapshot.
-        #[arg(long, value_parser = crate::channel::number)]
+        /// Show this channel in each backup, 0 to 999.
+        #[arg(long)]
         channel: Option<RegularChannel>,
     },
-    /// Preview one channel operation offline. See the REPL's `help channel`.
+    /// Show what a channel command would change; see `help channel`.
     Plan {
-        /// Current raw MCP or .d75 image.
+        /// The backup, a .bin or .d75 file.
         image: PathBuf,
-        /// Operation and arguments, for example edit 42 group=2.
+        /// The command without `channel`, such as `edit 42 group=2`.
         #[arg(required = true)]
         operation: Vec<String>,
     },
-    /// Compare menu values, group names and regular channels.
+    /// Show what differs between two backups.
     Diff {
-        /// Original raw MCP or .d75 file.
+        /// The older backup, a .bin or .d75 file.
         before: PathBuf,
-        /// Replacement raw MCP or .d75 file.
+        /// The newer backup.
         after: PathBuf,
     },
-    /// Preview selected settings from a backup. Leaves both files unchanged.
+    /// Show what it would change to go back to single menu settings.
     Preview {
-        /// Image with the current settings.
+        /// Backup with the settings as they are now.
         current: PathBuf,
-        /// Image supplying the desired values.
+        /// Backup with the settings to go back to.
         backup: PathBuf,
-        /// Catalog names such as radio.Beep or radio.BeepVolume.
+        /// Settings by their names in `backup diff`, such as radio.Beep.
         #[arg(required = true, value_parser = setting)]
         fields: Vec<&'static MenuField>,
     },
-    /// Find populated regular channels matching every supplied filter.
+    /// List the channels that match all options.
     Channels {
-        /// Raw MCP or .d75 file.
+        /// The backup, a .bin or .d75 file.
         image: PathBuf,
-        /// Match part of a display name, ignoring ASCII case.
+        /// Part of the name; capital letters do not matter.
         #[arg(long, value_parser = ChannelDisplayName::new)]
         name: Option<ChannelDisplayName>,
-        /// Exact memory group from 0 through 29.
-        #[arg(long, value_parser = memory_group)]
+        /// Group, 0 to 29.
+        #[arg(long)]
         group: Option<MemoryGroup>,
-        /// Stored mode, such as FM, DV, AM or NFM.
-        #[arg(long, value_parser = channel_mode)]
+        /// Mode, such as FM, DV, AM or NFM.
+        #[arg(long)]
         mode: Option<ChannelMode>,
-        /// Exact receive frequency in hertz.
+        /// Receive frequency in hertz.
         #[arg(long = "hz", value_parser = receive_frequency)]
         frequency: Option<Frequency>,
-        /// Keep matches sharing receive frequency and mode with another match.
+        /// Only channels with the frequency and mode of another.
         #[arg(long)]
         duplicates: bool,
-        /// Ascending order, breaking ties by channel number.
-        #[arg(long, value_enum, default_value_t = Order::Number)]
-        sort: Order,
+        /// By number, frequency, name or group.
+        #[arg(long, value_name = "ORDER", default_value = "number")]
+        sort: ChannelOrder,
     },
-}
-
-#[derive(Clone, Copy, Debug, clap::ValueEnum)]
-pub(super) enum Order {
-    Number,
-    Frequency,
-    Name,
-    Group,
-}
-
-impl From<Order> for ChannelOrder {
-    fn from(order: Order) -> Self {
-        match order {
-            Order::Number => Self::Number,
-            Order::Frequency => Self::Frequency,
-            Order::Name => Self::Name,
-            Order::Group => Self::Group,
-        }
-    }
 }
 
 fn setting(name: &str) -> Result<&'static MenuField, String> {
     menu_field(name).ok_or_else(|| format!("unknown menu setting {name:?}"))
 }
 
-pub(super) fn memory_group(text: &str) -> AppResult<MemoryGroup> {
-    Ok(MemoryGroup::new(text.parse()?)?)
-}
-
-pub(super) fn channel_mode(text: &str) -> Result<ChannelMode, &'static str> {
-    ChannelMode::ALL
-        .into_iter()
-        .find(|mode| mode.to_string().eq_ignore_ascii_case(text))
-        .ok_or("unknown stored channel mode")
-}
-
-pub(super) fn receive_frequency(text: &str) -> AppResult<Frequency> {
+fn receive_frequency(text: &str) -> AppResult<Frequency> {
     let value: u32 = text.parse()?;
     if matches!(value, 0 | u32::MAX) {
-        return Err("an empty channel marker cannot select a receive frequency".into());
+        return Err("this number marks an empty channel".into());
     }
     Ok(Frequency::new(value))
-}
-
-pub(super) fn load(path: &Path) -> AppResult<MemoryImage> {
-    let mut bytes = Vec::new();
-    let _read = File::open(path)?
-        .take(u64::try_from(HEADER_SIZE + TOTAL_SIZE + 1)?)
-        .read_to_end(&mut bytes)?;
-    Ok(MemoryImage::from_backup_bytes(path, bytes)?)
 }
 
 impl Command {
@@ -134,18 +92,20 @@ impl Command {
             Self::History { directory, channel } => history(directory, *channel),
             Self::Plan { image, operation } => {
                 let args = operation.iter().map(String::as_str).collect::<Vec<_>>();
-                let _preview = crate::channel::preview(&load(image)?, &args)?;
+                let _preview = crate::channel::preview(&MemoryImage::open(image)?, &args)?;
                 Ok(())
             }
-            Self::Diff { before, after } => compare(&load(before)?, &load(after)?),
+            Self::Diff { before, after } => {
+                compare(&MemoryImage::open(before)?, &MemoryImage::open(after)?)
+            }
             Self::Preview {
                 current,
                 backup,
                 fields,
             } => {
-                let snapshot = load(current)?.menu_snapshot(fields)?;
-                let plan = MenuRestore::plan(&snapshot, &load(backup)?, fields)?;
-                aprintln!("Restore preview. No radio or file changes.");
+                let snapshot = MemoryImage::open(current)?.menu_snapshot(fields)?;
+                let plan = MenuRestore::plan(&snapshot, &MemoryImage::open(backup)?, fields)?;
+                aprintln!("Nothing is written. This would change:");
                 menu_changes(plan.changes());
                 aprintln!(
                     "Selected changes: {}. Pages affected: {}.",
@@ -169,9 +129,9 @@ impl Command {
                     mode: *mode,
                     frequency: *frequency,
                     duplicates_only: *duplicates,
-                    order: (*sort).into(),
+                    order: *sort,
                 };
-                let entries = load(image)?.channels().search(&query)?;
+                let entries = MemoryImage::open(image)?.channels().search(&query)?;
                 for entry in &entries {
                     aprintln!("Channel {}: {}", entry.number(), channel_summary(entry));
                 }
@@ -187,7 +147,7 @@ fn compare(before: &MemoryImage, after: &MemoryImage) -> AppResult<()> {
     for change in before.page_changes(after) {
         changed += 1;
         aprintln!(
-            "Page {}. First difference at {:#x}. Changed bytes: {}.",
+            "Memory page {:04X}. First difference at {:#x}. Changed bytes: {}.",
             change.page().as_raw(),
             change.first_offset(),
             change.changed_bytes()
@@ -231,6 +191,7 @@ fn compare(before: &MemoryImage, after: &MemoryImage) -> AppResult<()> {
     Ok(())
 }
 
+/// Name, frequency, mode, group and lockout of a channel, or `empty`.
 pub(super) fn channel_summary(entry: &ChannelEntry) -> String {
     let Some(record) = entry.programmed() else {
         return "empty".to_owned();

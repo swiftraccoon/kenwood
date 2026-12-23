@@ -1,19 +1,21 @@
-//! Local, time-ordered backup review. Keep only the preceding decoded image.
+//! The backups of a directory, the oldest first, and what changed from each to
+//! the next.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use cli_console::aprintln;
 use kenwood_thd75::{MemoryImage, RegularChannel};
-use thd75_repl::aprintln;
 use time::OffsetDateTime;
 use time::macros::format_description;
 
-use super::{AppResult, channel_summary, load};
+use super::{AppResult, channel_summary};
 
+/// The name of a new backup in `directory`, made from the current time.
 pub(crate) fn archive_path(directory: &Path) -> AppResult<PathBuf> {
     if !directory.is_dir() {
-        return Err("Choose an existing backup directory.".into());
+        return Err("The directory for the backup does not exist.".into());
     }
     let stamp = OffsetDateTime::now_utc().format(format_description!(
         "[year][month][day]-[hour][minute][second]-[subsecond digits:9]"
@@ -21,6 +23,8 @@ pub(crate) fn archive_path(directory: &Path) -> AppResult<PathBuf> {
     Ok(directory.join(format!("TH-D75-{stamp}Z.bin")))
 }
 
+/// The files `*.bin` and `*.d75` of a directory and the file `memory.bin` of
+/// each of its subdirectories, by the time of their last change.
 fn snapshots(directory: &Path) -> AppResult<Vec<(SystemTime, PathBuf)>> {
     let mut files = Vec::new();
     for item in fs::read_dir(directory)? {
@@ -50,12 +54,14 @@ fn snapshots(directory: &Path) -> AppResult<Vec<(SystemTime, PathBuf)>> {
 }
 
 fn inspect(path: &Path) -> AppResult<(MemoryImage, usize)> {
-    let image = load(path)?;
+    let image = MemoryImage::open(path)?;
     let count = image.channels().all()?.len();
     let _labels = image.channels().group_names()?;
     Ok((image, count))
 }
 
+/// Print the backups of `directory`, with `channel` in each of them. One that
+/// cannot be read is skipped.
 pub(crate) fn history(directory: &Path, channel: Option<RegularChannel>) -> AppResult<()> {
     let mut previous: Option<MemoryImage> = None;
     let mut valid = 0;

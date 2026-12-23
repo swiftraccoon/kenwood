@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use kenwood_transport::{MockTransport, TransportError};
+use nmea_codec::RawSentence;
 
 use super::*;
 
@@ -133,22 +134,15 @@ struct UsbScript(MockTransport);
 
 #[tokio::test]
 async fn gps_fix_combines_measured_sentences_before_the_settings_reply() -> TestResult {
-    let mut wire = String::new();
-    for body in [
-        "GPGGA,120000,0100.000,S,00200.000,W,1,08,1.0,12.5,M,1.0,M,,",
-        "GNRMC,120000,A,0100.000,S,00200.000,W,3.5,180,010126,,,A",
-    ] {
-        use std::fmt::Write as _;
-        let checksum = body.bytes().fold(0, |a, b| a ^ b);
-        write!(wire, "${body}*{checksum:02X}\r\n")?;
-    }
+    let gga = RawSentence::new("GPGGA,120000,0100.000,S,00200.000,W,1,08,1.0,12.5,M,1.0,M,,")?;
+    let rmc = RawSentence::new("GNRMC,120000,A,0100.000,S,00200.000,W,3.5,180,010126,,,A")?;
     let mut mock = MockTransport::new();
-    mock.expect(b"GP\r", format!("{wire}GP 1,1\r").into_bytes());
+    mock.expect(b"GP\r", format!("{gga}\r\n{rmc}\r\nGP 1,1\r").into_bytes());
     let mut radio = Radio::new(UsbScript(mock));
     let report = gps_fix(&mut radio).await?;
     assert_eq!(
         report,
-        "Latitude -1.00000, longitude -2.00000 degrees\nQuality 1, satellites 8\nAltitude 12.5 meters, speed 3.5 knots, course 180.0 degrees true"
+        "Latitude -1.00000, longitude -2.00000 degrees\nFix autonomous, satellites 8\nAltitude 12.5 meters, speed 3.5 knots, course 180.0 degrees true"
     );
     radio.disconnect().await?;
     Ok(())
@@ -158,18 +152,11 @@ async fn gps_fix_combines_measured_sentences_before_the_settings_reply() -> Test
 async fn gps_fix_preserves_disabled_output_and_distinguishes_void_reports() -> TestResult {
     let mut mock = MockTransport::new();
     mock.expect(b"GP\r", b"GP 1,0\r");
-    let body = "GPRMC,120000,V,,,,,,,010126,,,N";
-    let checksum = body.bytes().fold(0, |a, b| a ^ b);
-    mock.expect(
-        b"GP\r",
-        format!("${body}*{checksum:02X}\r\nGP 1,1\r").into_bytes(),
-    );
+    let void = RawSentence::new("GPRMC,120000,V,,,,,,,010126,,,N")?;
+    mock.expect(b"GP\r", format!("{void}\r\nGP 1,1\r").into_bytes());
     let mut radio = Radio::new(UsbScript(mock));
     assert_eq!(gps_fix(&mut radio).await?, "GPS: on, PC output: off");
-    assert_eq!(
-        gps_fix(&mut radio).await?,
-        "GPS reports received. No position fix."
-    );
+    assert_eq!(gps_fix(&mut radio).await?, "The GPS has no position yet.");
     radio.disconnect().await?;
     Ok(())
 }

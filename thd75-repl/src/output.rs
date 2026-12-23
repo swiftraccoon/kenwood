@@ -1,193 +1,119 @@
-//! Pure message formatting for checked CAT and APRS values.
+//! The messages about values of the radio and of APRS.
 //!
-//! These functions perform no I/O. Units are spelled out and state labels use
-//! plain words. The shared presentation layer escapes dynamic text and wraps
-//! physical lines before writing them; a returned message can contain arbitrary
-//! path, firmware or error text before that rendering step.
-//!
-//! # Checked formatting
-//!
-//! ```
-//! use kenwood_thd75::types::{Band, Frequency, SquelchLevel, VoxDelay};
-//! use thd75_repl::output;
-//!
-//! let frequency = Frequency::new(146_520_000);
-//! assert_eq!(output::frequency(Band::A, frequency),
-//!            "Band A frequency: 146.52 megahertz");
-//! let maximum = SquelchLevel::new(6)?;
-//! assert_eq!(output::squelch_set(Band::B, maximum),
-//!            "Band B squelch set to 6");
-//! assert_eq!(output::vox_delay_read(VoxDelay::MS_1000),
-//!            "VOX delay: 1000 milliseconds");
-//! # Ok::<(), kenwood_thd75::error::ValidationError>(())
-//! ```
+//! They spell units out and say states in words, for a screen reader. A path,
+//! a firmware version or an error in them can hold any character: `aprintln!`
+//! escapes those and wraps long lines.
 
 use std::ops::RangeInclusive;
 
+use aprs::{AprsMessage, DigipeaterQueue, DirectMessageAddressee, MessageId};
+use ax25_codec::Ax25Address;
+use cli_console::accessibility::megahertz;
+use kenwood_thd75::WritableMcpPage;
 use kenwood_thd75::types::{
-    Band, BatteryLevel, BeaconMode, DstarCallsign, DstarCallsignEntry, FirmwareIdentity, Frequency,
-    GpsSettings, Module, OperatingMode, PowerLevel, RadioClock, RadioModel, ReflectorCallsign,
-    RegularChannel, SMeterReading, SquelchLevel, StepSize, TncDataBand, TncMode, UsbAudioOutput,
+    Band, BatteryLevel, BeaconMode, DstarCallsign, DstarCallsignEntry, DstarSlot, FirmwareIdentity,
+    Frequency, GpsSettings, OperatingMode, PowerLevel, RadioClock, RadioModel, RegularChannel,
+    SMeterReading, SerialInformation, SquelchLevel, StepSize, TncDataBand, TncMode, UsbAudioOutput,
     VoxDelay, VoxGain,
 };
-use kenwood_thd75::{AprsMessage, Ax25Address, MessageId};
+use nmea_codec::Position;
 
-use crate::aprs_args::LatLon;
-
-/// Human-readable band name.
+/// `{f} megahertz`, such as `146.52 megahertz` or `446.0 megahertz`.
 #[must_use]
-pub const fn band_name(band: Band) -> &'static str {
-    match band {
-        Band::A => "A",
-        Band::B => "B",
-    }
-}
-
-/// Format a frequency in megahertz for natural speech output.
-///
-/// Trailing fractional zeros are stripped; an integer megahertz value retains
-/// one fractional zero. Zero renders as `0.0 megahertz`.
-/// See the [checked formatting example](crate::output).
-#[must_use]
-pub fn freq_mhz(frequency: Frequency) -> String {
-    let mhz = frequency.as_mhz();
-    let s = format!("{mhz:.6}");
-    let s = s.trim_end_matches('0');
-    let s = if s.ends_with('.') {
-        format!("{s}0")
-    } else {
-        s.to_string()
-    };
-    format!("{s} megahertz")
+pub(crate) fn freq_mhz(frequency: Frequency) -> String {
+    megahertz(frequency.as_hz())
 }
 
 /// `Band {A|B} frequency: {f} megahertz`.
 #[must_use]
-pub fn frequency(band: Band, frequency: Frequency) -> String {
-    format!(
-        "Band {} frequency: {}",
-        band_name(band),
-        freq_mhz(frequency)
-    )
-}
-
-/// `Band {A|B} tuned to {f} megahertz`.
-#[must_use]
-pub fn tuned_to(band: Band, frequency: Frequency) -> String {
-    format!("Band {} tuned to {}", band_name(band), freq_mhz(frequency))
+pub(crate) fn frequency(band: Band, frequency: Frequency) -> String {
+    format!("Band {band} frequency: {}", freq_mhz(frequency))
 }
 
 /// `Band {A|B} stepped up to {f} megahertz`.
 #[must_use]
-pub fn stepped_up(band: Band, frequency: Frequency) -> String {
-    format!(
-        "Band {} stepped up to {}",
-        band_name(band),
-        freq_mhz(frequency)
-    )
+pub(crate) fn stepped_up(band: Band, frequency: Frequency) -> String {
+    format!("Band {band} stepped up to {}", freq_mhz(frequency))
 }
 
 /// `Band {A|B} stepped down to {f} megahertz`.
 #[must_use]
-pub fn stepped_down(band: Band, frequency: Frequency) -> String {
-    format!(
-        "Band {} stepped down to {}",
-        band_name(band),
-        freq_mhz(frequency)
-    )
+pub(crate) fn stepped_down(band: Band, frequency: Frequency) -> String {
+    format!("Band {band} stepped down to {}", freq_mhz(frequency))
 }
 
 /// `Band {A|B} step size: {step}`.
 #[must_use]
-pub fn step_size_read(band: Band, step: StepSize) -> String {
-    format!(
-        "Band {} step size: {} kilohertz",
-        band_name(band),
-        step.as_khz_str()
-    )
+pub(crate) fn step_size_read(band: Band, step: StepSize) -> String {
+    format!("Band {band} step size: {} kilohertz", step.as_khz_str())
 }
 
 /// `Band {A|B} step size set to {step}`.
 #[must_use]
-pub fn step_size_set(band: Band, step: StepSize) -> String {
+pub(crate) fn step_size_set(band: Band, step: StepSize) -> String {
     format!(
-        "Band {} step size set to {} kilohertz",
-        band_name(band),
+        "Band {band} step size set to {} kilohertz",
         step.as_khz_str()
     )
 }
 
 /// `Band {A|B} transmit offset: {hz} hertz`.
 #[must_use]
-pub fn tx_offset(band: Band, offset: Frequency) -> String {
-    format!(
-        "Band {} transmit offset: {} hertz",
-        band_name(band),
-        offset.as_hz()
-    )
+pub(crate) fn tx_offset(band: Band, offset: Frequency) -> String {
+    format!("Band {band} transmit offset: {} hertz", offset.as_hz())
 }
 
 /// `Band {A|B} mode: {mode}`, using the model's full mode name.
 #[must_use]
-pub fn mode_read(band: Band, mode: OperatingMode) -> String {
-    format!("Band {} mode: {mode}", band_name(band))
+pub(crate) fn mode_read(band: Band, mode: OperatingMode) -> String {
+    format!("Band {band} mode: {mode}")
 }
 
-/// `Error: {message}` - the canonical error prefix.
+/// `Error: {message}`.
 #[must_use]
-pub fn error(e: impl std::fmt::Display) -> String {
+pub(crate) fn error(e: impl std::fmt::Display) -> String {
     format!("Error: {e}")
 }
 
-/// `Warning: {message}` - the canonical warning prefix.
+/// `Warning: {message}`.
 #[must_use]
-pub fn warning(e: impl std::fmt::Display) -> String {
-    format!("Warning: {e}")
+pub(crate) fn warning(message: impl std::fmt::Display) -> String {
+    format!("Warning: {message}")
 }
 
 /// `Band {A|B} mode set to {mode}`.
 #[must_use]
-pub fn mode_set(band: Band, mode: OperatingMode) -> String {
-    format!("Band {} mode set to {mode}", band_name(band))
+pub(crate) fn mode_set(band: Band, mode: OperatingMode) -> String {
+    format!("Band {band} mode set to {mode}")
 }
 
-/// Format a TNC mode readout.
+/// `TNC mode: {mode} on Band {A|B}`.
 #[must_use]
-pub fn tnc_mode_read(mode: TncMode, data_band: TncDataBand) -> String {
-    format!("TNC mode: {mode} on Band {}", tnc_data_band_name(data_band))
+pub(crate) fn tnc_mode_read(mode: TncMode, data_band: TncDataBand) -> String {
+    format!("TNC mode: {mode} on {data_band}")
 }
 
-/// Format a TNC mode change confirmation.
+/// `TNC mode set to {mode} on Band {A|B}`.
 #[must_use]
-pub fn tnc_mode_set(mode: TncMode, data_band: TncDataBand) -> String {
-    format!(
-        "TNC mode set to {mode} on Band {}",
-        tnc_data_band_name(data_band)
-    )
+pub(crate) fn tnc_mode_set(mode: TncMode, data_band: TncDataBand) -> String {
+    format!("TNC mode set to {mode} on {data_band}")
 }
 
-const fn tnc_data_band_name(data_band: TncDataBand) -> &'static str {
-    match data_band {
-        TncDataBand::A => "A",
-        TncDataBand::B => "B",
-    }
-}
-
-/// Format a firmware beacon mode readout.
+/// `Firmware beacon mode: {mode}`.
 #[must_use]
-pub fn beacon_mode_read(mode: BeaconMode) -> String {
+pub(crate) fn beacon_mode_read(mode: BeaconMode) -> String {
     format!("Firmware beacon mode: {mode}")
 }
 
-/// Format a firmware beacon mode change confirmation.
+/// `Firmware beacon mode set to {mode}`.
 #[must_use]
-pub fn beacon_mode_set(mode: BeaconMode) -> String {
+pub(crate) fn beacon_mode_set(mode: BeaconMode) -> String {
     format!("Firmware beacon mode set to {mode}")
 }
 
-/// Human-readable power level name with watts in full.
+/// A power level with its watts.
 #[must_use]
-pub const fn power_level_display(level: PowerLevel) -> &'static str {
+pub(crate) const fn power_level_display(level: PowerLevel) -> &'static str {
     match level {
         PowerLevel::High => "high, 5 watts",
         PowerLevel::Medium => "medium, 2 watts",
@@ -198,169 +124,141 @@ pub const fn power_level_display(level: PowerLevel) -> &'static str {
 
 /// `Band {A|B} power: {level}`.
 #[must_use]
-pub fn power_read(band: Band, level: PowerLevel) -> String {
-    format!(
-        "Band {} power: {}",
-        band_name(band),
-        power_level_display(level)
-    )
+pub(crate) fn power_read(band: Band, level: PowerLevel) -> String {
+    format!("Band {band} power: {}", power_level_display(level))
 }
 
 /// `Band {A|B} power set to {level}`.
 #[must_use]
-pub fn power_set(band: Band, level: PowerLevel) -> String {
-    format!(
-        "Band {} power set to {}",
-        band_name(band),
-        power_level_display(level)
-    )
+pub(crate) fn power_set(band: Band, level: PowerLevel) -> String {
+    format!("Band {band} power set to {}", power_level_display(level))
 }
 
 /// `Band {A|B} squelch level: {level}`, for the checked range 0 through 6.
-/// See the [checked formatting example](crate::output).
 #[must_use]
-pub fn squelch_read(band: Band, level: SquelchLevel) -> String {
-    format!("Band {} squelch level: {}", band_name(band), level.as_raw())
+pub(crate) fn squelch_read(band: Band, level: SquelchLevel) -> String {
+    format!("Band {band} squelch level: {}", level.as_raw())
 }
 
 /// `Band {A|B} squelch set to {level}`.
 #[must_use]
-pub fn squelch_set(band: Band, level: SquelchLevel) -> String {
-    format!("Band {} squelch set to {}", band_name(band), level.as_raw())
+pub(crate) fn squelch_set(band: Band, level: SquelchLevel) -> String {
+    format!("Band {band} squelch set to {}", level.as_raw())
 }
 
 /// `Band {A|B} S-meter: {reading}`.
 #[must_use]
-pub fn smeter(band: Band, reading: SMeterReading) -> String {
-    format!("Band {} S-meter: {reading}", band_name(band))
+pub(crate) fn smeter(band: Band, reading: SMeterReading) -> String {
+    format!("Band {band} S-meter: {reading}")
 }
 
-/// Human-readable battery level for screen reader speech.
+/// The words for a battery level.
 #[must_use]
-pub const fn battery_level_display(level: BatteryLevel) -> &'static str {
+pub(crate) const fn battery_level_display(level: BatteryLevel) -> &'static str {
     match level {
         BatteryLevel::Empty => "empty",
         BatteryLevel::OneThird => "one third",
         BatteryLevel::TwoThirds => "two thirds",
         BatteryLevel::Full => "full",
         BatteryLevel::Charging => "charging",
-        BatteryLevel::Unidentified5 => "state 5, meaning not yet qualified",
+        BatteryLevel::Unidentified5 => "unknown level 5",
     }
 }
 
-/// Render an `on`/`off` word from a bool.
+/// `on` or `off`.
 #[must_use]
-pub const fn on_off(value: bool) -> &'static str {
+pub(crate) const fn on_off(value: bool) -> &'static str {
     if value { "on" } else { "off" }
 }
 
 /// `Radio model: {model}`.
 #[must_use]
-pub fn radio_model(model: RadioModel) -> String {
+pub(crate) fn radio_model(model: RadioModel) -> String {
     format!("Radio model: {model}")
 }
 
 /// `Firmware version: {version}`.
 #[must_use]
-pub fn firmware_version(version: &FirmwareIdentity) -> String {
+pub(crate) fn firmware_version(version: &FirmwareIdentity) -> String {
     format!("Firmware version: {version}")
 }
 
 /// `Battery level: {level}`.
 #[must_use]
-pub fn battery(level: BatteryLevel) -> String {
+pub(crate) fn battery(level: BatteryLevel) -> String {
     format!("Battery level: {}", battery_level_display(level))
 }
 
 /// `Radio clock: {time}`.
 #[must_use]
-pub fn clock(time: RadioClock) -> String {
+pub(crate) fn clock(time: RadioClock) -> String {
     format!("Radio clock: {time}")
-}
-
-/// `Key lock: {on|off}`.
-#[must_use]
-pub fn key_lock(locked: bool) -> String {
-    format!("Key lock: {}", on_off(locked))
 }
 
 /// `Bluetooth: {on|off}`.
 #[must_use]
-pub fn bluetooth(enabled: bool) -> String {
+pub(crate) fn bluetooth(enabled: bool) -> String {
     format!("Bluetooth: {}", on_off(enabled))
 }
 
 /// `Dual band: {on|off}`.
 #[must_use]
-pub fn dual_band(enabled: bool) -> String {
+pub(crate) fn dual_band(enabled: bool) -> String {
     format!("Dual band: {}", on_off(enabled))
 }
 
 /// `Band {A|B} attenuator: {on|off}`.
 #[must_use]
-pub fn attenuator(band: Band, enabled: bool) -> String {
-    format!("Band {} attenuator: {}", band_name(band), on_off(enabled))
+pub(crate) fn attenuator(band: Band, enabled: bool) -> String {
+    format!("Band {band} attenuator: {}", on_off(enabled))
 }
 
 /// `VOX: {on|off}`.
 #[must_use]
-pub fn vox(enabled: bool) -> String {
+pub(crate) fn vox(enabled: bool) -> String {
     format!("VOX: {}", on_off(enabled))
-}
-
-/// `VOX set to {on|off}`.
-#[must_use]
-pub fn vox_set(enabled: bool) -> String {
-    format!("VOX set to {}", on_off(enabled))
 }
 
 /// `VOX gain: {level}`.
 #[must_use]
-pub fn vox_gain_read(level: VoxGain) -> String {
+pub(crate) fn vox_gain_read(level: VoxGain) -> String {
     format!("VOX gain: {level}")
 }
 
 /// `VOX gain set to {level}`.
 #[must_use]
-pub fn vox_gain_set(level: VoxGain) -> String {
+pub(crate) fn vox_gain_set(level: VoxGain) -> String {
     format!("VOX gain set to {level}")
 }
 
 /// `VOX delay: {milliseconds} milliseconds`.
-/// See the [checked formatting example](crate::output).
 #[must_use]
-pub fn vox_delay_read(delay: VoxDelay) -> String {
+pub(crate) fn vox_delay_read(delay: VoxDelay) -> String {
     format!("VOX delay: {} milliseconds", delay.as_milliseconds())
 }
 
 /// `VOX delay set to {milliseconds} milliseconds`.
 #[must_use]
-pub fn vox_delay_set(delay: VoxDelay) -> String {
+pub(crate) fn vox_delay_set(delay: VoxDelay) -> String {
     format!("VOX delay set to {} milliseconds", delay.as_milliseconds())
 }
 
 /// `FM radio: {on|off}`.
 #[must_use]
-pub fn fm_radio(enabled: bool) -> String {
+pub(crate) fn fm_radio(enabled: bool) -> String {
     format!("FM radio: {}", on_off(enabled))
-}
-
-/// `FM radio set to {on|off}`.
-#[must_use]
-pub fn fm_radio_set(enabled: bool) -> String {
-    format!("FM radio set to {}", on_off(enabled))
 }
 
 /// `Channel {n}: {f} megahertz`.
 #[must_use]
-pub fn channel_read(number: RegularChannel, frequency: Frequency) -> String {
+pub(crate) fn channel_read(number: RegularChannel, frequency: Frequency) -> String {
     format!("Channel {number}: {}", freq_mhz(frequency))
 }
 
 /// `Reading channels {start} through {end}, please wait.`
 /// An empty inclusive range renders `No channels in selected range.`.
 #[must_use]
-pub fn channels_reading(range: RangeInclusive<RegularChannel>) -> String {
+pub(crate) fn channels_reading(range: RangeInclusive<RegularChannel>) -> String {
     if range.is_empty() {
         return "No channels in selected range.".to_owned();
     }
@@ -374,7 +272,7 @@ pub fn channels_reading(range: RangeInclusive<RegularChannel>) -> String {
 /// `{count} programmed channels found.` or `No programmed channels in
 /// that range.`.
 #[must_use]
-pub fn channels_summary(count: usize) -> String {
+pub(crate) fn channels_summary(count: usize) -> String {
     if count == 0 {
         "No programmed channels in that range.".to_string()
     } else {
@@ -385,7 +283,7 @@ pub fn channels_summary(count: usize) -> String {
 
 /// `GPS: {on|off}, PC output: {on|off}`.
 #[must_use]
-pub fn gps_settings(settings: GpsSettings) -> String {
+pub(crate) fn gps_settings(settings: GpsSettings) -> String {
     format!(
         "GPS: {}, PC output: {}",
         on_off(settings.enabled()),
@@ -393,64 +291,68 @@ pub fn gps_settings(settings: GpsSettings) -> String {
     )
 }
 
-/// `Destination callsign: {call}` or `... suffix {suffix}`.
+/// `Callsign {slot}: {entry}`, such as `Callsign MY1: N0CALL (D75A)`.
 #[must_use]
-pub fn urcall_read(entry: &DstarCallsignEntry) -> String {
-    let call = entry.callsign.as_str();
-    let suffix = entry.suffix.as_str();
-    if suffix.is_empty() {
-        format!("Destination callsign: {call}")
+pub(crate) fn callsign_read(slot: DstarSlot, entry: &DstarCallsignEntry) -> String {
+    format!("Callsign {slot}: {entry}")
+}
+
+/// `Callsign {slot} set to {entry}`.
+#[must_use]
+pub(crate) fn callsign_set(slot: DstarSlot, entry: &DstarCallsignEntry) -> String {
+    format!("Callsign {slot} set to {entry}")
+}
+
+/// `Callsign {slot} cleared`.
+#[must_use]
+pub(crate) fn callsign_cleared(slot: DstarSlot) -> String {
+    format!("Callsign {slot} cleared")
+}
+
+/// `Selected callsign slot: {slot}`.
+#[must_use]
+pub(crate) fn callsign_slot_read(slot: DstarSlot) -> String {
+    format!("Selected callsign slot: {slot}")
+}
+
+/// `Selected callsign slot set to {slot}`.
+#[must_use]
+pub(crate) fn callsign_slot_set(slot: DstarSlot) -> String {
+    format!("Selected callsign slot set to {slot}")
+}
+
+/// `Band {A|B} destination: {call}`, with `none` for an empty one.
+#[must_use]
+pub(crate) fn destination(band: Band, call: &DstarCallsign) -> String {
+    let call = if call.is_empty() {
+        "none"
     } else {
-        format!("Destination callsign: {call} suffix {suffix}")
-    }
-}
-
-/// `Destination callsign set to {call}`.
-#[must_use]
-pub fn urcall_set(call: &DstarCallsign) -> String {
-    format!("Destination callsign set to {}", call.as_str())
-}
-
-/// `Destination set to CQCQCQ`.
-#[must_use]
-pub const fn cq_set() -> &'static str {
-    "Destination set to CQCQCQ"
-}
-
-/// Report the completed local CAT destination update for a link request.
-/// The remote reflector's response is not observed by this operation.
-#[must_use]
-pub fn reflector_link_requested(name: ReflectorCallsign, module: Module) -> String {
-    format!("Link request destination set to {name} module {module}")
-}
-
-/// Report the completed local CAT destination update for an unlink request.
-#[must_use]
-pub const fn reflector_unlink_requested() -> &'static str {
-    "Unlink request destination set"
+        call.as_str()
+    };
+    format!("Band {band} destination: {call}")
 }
 
 /// `Operation band: {A|B}`.
 #[must_use]
-pub fn operation_band_read(band: Band) -> String {
-    format!("Operation band: {}", band_name(band))
+pub(crate) fn operation_band_read(band: Band) -> String {
+    format!("Operation band: {band}")
 }
 
 /// `Operation band set to {A|B}`.
 #[must_use]
-pub fn operation_band_set(band: Band) -> String {
-    format!("Operation band set to {}", band_name(band))
+pub(crate) fn operation_band_set(band: Band) -> String {
+    format!("Operation band set to {band}")
 }
 
 /// `USB audio output: {AF|IF|Detect}` (CAT IO, radio Menu 102).
 #[must_use]
-pub fn usb_output_read(mode: UsbAudioOutput) -> String {
+pub(crate) fn usb_output_read(mode: UsbAudioOutput) -> String {
     format!("USB audio output: {mode}")
 }
 
 /// `USB audio output set to {AF|IF|Detect}`.
 #[must_use]
-pub fn usb_output_set(mode: UsbAudioOutput) -> String {
+pub(crate) fn usb_output_set(mode: UsbAudioOutput) -> String {
     format!("USB audio output set to {mode}")
 }
 
@@ -460,15 +362,18 @@ pub fn usb_output_set(mode: UsbAudioOutput) -> String {
 
 /// `APRS station heard: {callsign}.`
 #[must_use]
-pub fn aprs_station_heard(callsign: &Ax25Address) -> String {
+pub(crate) fn aprs_station_heard(callsign: &Ax25Address) -> String {
     format!("APRS station heard: {callsign}.")
 }
 
-/// `APRS message received for {addressee}: {text}.`
+/// `APRS message received from {sender} for {addressee}: {text}.`
 #[must_use]
-pub fn aprs_message_received(message: &AprsMessage) -> String {
+pub(crate) fn aprs_message_received(
+    sender: &DirectMessageAddressee,
+    message: &AprsMessage,
+) -> String {
     format!(
-        "APRS message received for {}: {}.",
+        "APRS message received from {sender} for {}: {}.",
         message.addressee(),
         message.text()
     )
@@ -476,85 +381,93 @@ pub fn aprs_message_received(message: &AprsMessage) -> String {
 
 /// `APRS message delivered, ID {id}.`
 #[must_use]
-pub fn aprs_message_delivered(id: &MessageId) -> String {
+pub(crate) fn aprs_message_delivered(id: &MessageId) -> String {
     format!("APRS message delivered, ID {id}.")
 }
 
 /// `APRS message rejected by remote station, ID {id}.`
 #[must_use]
-pub fn aprs_message_rejected(id: &MessageId) -> String {
+pub(crate) fn aprs_message_rejected(id: &MessageId) -> String {
     format!("APRS message rejected by remote station, ID {id}.")
 }
 
 /// `APRS message expired after all retries, ID {id}.`
 #[must_use]
-pub fn aprs_message_expired(id: &MessageId) -> String {
+pub(crate) fn aprs_message_expired(id: &MessageId) -> String {
     format!("APRS message expired after all retries, ID {id}.")
 }
 
 /// `APRS position from {source}: latitude {lat}, longitude {lon}.`
 #[must_use]
-pub fn aprs_position(source: &Ax25Address, position: LatLon) -> String {
-    let lat = position.latitude.as_degrees();
-    let lon = position.longitude.as_degrees();
+pub(crate) fn aprs_position(source: &Ax25Address, position: Position) -> String {
+    let lat = position.latitude.degrees();
+    let lon = position.longitude.degrees();
     format!("APRS position from {source}: latitude {lat:.4}, longitude {lon:.4}.")
 }
 
 /// `APRS weather report from {source}.`
 #[must_use]
-pub fn aprs_weather(source: &Ax25Address) -> String {
+pub(crate) fn aprs_weather(source: &Ax25Address) -> String {
     format!("APRS weather report from {source}.")
 }
 
 /// `APRS packet relayed from {source}.`
 #[must_use]
-pub fn aprs_digipeated(source: &Ax25Address) -> String {
+pub(crate) fn aprs_digipeated(source: &Ax25Address) -> String {
     format!("APRS packet relayed from {source}.")
+}
+
+/// `Warning: digipeater {queue} capacity reached; packet was not relayed.`
+#[must_use]
+pub(crate) fn aprs_not_relayed(queue: DigipeaterQueue) -> String {
+    warning(format_args!(
+        "digipeater {queue} capacity reached; packet was not relayed."
+    ))
 }
 
 /// `APRS position query from {to}, responded with beacon.`
 #[must_use]
-pub fn aprs_query_responded(to: &Ax25Address) -> String {
+pub(crate) fn aprs_query_responded(to: &DirectMessageAddressee) -> String {
     format!("APRS position query from {to}, responded with beacon.")
 }
 
 /// `APRS packet from {source}.`
 #[must_use]
-pub fn aprs_raw_packet(source: &Ax25Address) -> String {
+pub(crate) fn aprs_raw_packet(source: &Ax25Address) -> String {
     format!("APRS packet from {source}.")
 }
 
-/// `APRS mode active. Type aprs stop to exit.`
+/// The first line of APRS mode.
 #[must_use]
-pub const fn aprs_mode_active() -> &'static str {
-    "APRS mode active. Type aprs stop to exit."
+pub(crate) const fn aprs_mode_active() -> &'static str {
+    "APRS mode is on. help lists its commands, aprs stop ends it."
 }
 
-/// Connected TCP state while the server's verified-login response is pending.
+/// The server took the connection, but did not answer to the callsign yet.
 #[must_use]
-pub const fn aprs_is_connected() -> &'static str {
-    "APRS-IS connected. Awaiting verified login. Press Ctrl-C to stop."
+pub(crate) const fn aprs_is_connected() -> &'static str {
+    "Connected to APRS-IS, waiting for the login. Press Ctrl-C to stop."
 }
 
 /// `APRS-IS incoming: {line}`.
 #[must_use]
-pub fn aprs_is_incoming(line: &str) -> String {
+pub(crate) fn aprs_is_incoming(line: &str) -> String {
     format!("APRS-IS incoming: {line}")
 }
 
 /// `Station {call}{pos}, {n} packets, heard {elapsed} ago.`
 #[must_use]
-pub fn aprs_station_entry(
+pub(crate) fn aprs_station_entry(
     callsign: &Ax25Address,
-    position: Option<LatLon>,
+    position: Option<Position>,
     packet_count: u32,
     elapsed_display: &str,
 ) -> String {
     let pos = position.map_or_else(String::new, |position| {
         format!(
             " at {:.4}, {:.4}",
-            position.latitude.as_degrees(),
-            position.longitude.as_degrees()
+            position.latitude.degrees(),
+            position.longitude.degrees()
         )
     });
     let packet_word = if packet_count == 1 {
@@ -567,69 +480,106 @@ pub fn aprs_station_entry(
 
 /// `{count} stations heard.` (singular `station` for a count of 1).
 #[must_use]
-pub fn stations_summary(count: usize) -> String {
+pub(crate) fn stations_summary(count: usize) -> String {
     let word = if count == 1 { "station" } else { "stations" };
     format!("{count} {word} heard.")
 }
 
 // ---------------------------------------------------------------------------
-// Startup / session
+// Start and end of a session
 // ---------------------------------------------------------------------------
 
-/// `Kenwood TH-D75 accessible radio control, version {version}.`
+/// `Warning: local UTC offset unavailable: {reason}. Using UTC.`
 #[must_use]
-pub fn startup_banner(version: &str) -> String {
-    format!("Kenwood TH-D75 accessible radio control, version {version}.")
+pub(crate) fn local_offset_unavailable(reason: impl std::fmt::Display) -> String {
+    format!("Warning: local UTC offset unavailable: {reason}. Using UTC.")
 }
 
-/// The transport opened. Model and protocol checks follow separately.
+/// The answer to a word that is no command in this mode.
 #[must_use]
-pub fn connected_via(path: &str) -> String {
-    format!("Opened {path}.")
+pub(crate) fn unknown_command(word: &str) -> String {
+    error(format_args!(
+        "unknown command {word:?}. help lists the commands."
+    ))
 }
+
+/// `Port: {path}`.
+#[must_use]
+pub(crate) fn port(path: &str) -> String {
+    format!("Port: {path}")
+}
+
+/// `Serial number: {serial}. Type: {type}.`
+///
+/// The type is that of the hardware, such as K01.
+#[must_use]
+pub(crate) fn radio_identity(identity: &SerialInformation) -> String {
+    format!(
+        "Serial number: {}. Type: {}.",
+        identity.serial_number(),
+        identity.model_code()
+    )
+}
+
+/// `Memory pages: {numbers}`, in hexadecimal.
+#[must_use]
+pub(crate) fn memory_pages(pages: impl IntoIterator<Item = WritableMcpPage>) -> String {
+    let numbers: Vec<_> = pages
+        .into_iter()
+        .map(|page| format!("{:04X}", page.as_raw()))
+        .collect();
+    format!("Memory pages: {}", numbers.join(" "))
+}
+
+/// The user keeps a change of the radio.
+pub(crate) const CHANGE_KEPT: &str = "The change stays. Its journal is removed.";
+
+/// A change of the radio was taken back.
+pub(crate) const CHANGE_UNDONE: &str = "The old settings are back. They were read again to check.";
+
+/// The radio has the settings from before a change.
+pub(crate) const NOTHING_TO_UNDO: &str = "The radio has its old settings. Nothing was written.";
 
 /// `Goodbye.`
 #[must_use]
-pub const fn goodbye() -> &'static str {
+pub(crate) const fn goodbye() -> &'static str {
     "Goodbye."
 }
 
-/// `Type help for a list of commands, or quit to exit.`
+/// `Connected to {model} firmware {version} on {path}.`
 #[must_use]
-pub const fn type_help_hint() -> &'static str {
-    "Type help for a list of commands, or quit to exit."
+pub(crate) fn connected(model: RadioModel, firmware: &FirmwareIdentity, path: &str) -> String {
+    format!("Connected to {model} firmware {firmware} on {path}.")
 }
 
-/// `Radio model: {model}. Firmware version: {fw}.`
+/// The first line of a session with a radio that answers as a D-STAR modem.
 #[must_use]
-pub fn startup_identified(model: RadioModel, firmware: &FirmwareIdentity) -> String {
-    format!("Radio model: {model}. Firmware version: {firmware}.")
+pub(crate) fn connected_to_modem(path: &str) -> String {
+    format!("Connected on {path}. The radio is in DV Gateway mode (Menu 650).")
+}
+
+/// How a session goes on at the prompt: with all commands, or with those of DV
+/// Gateway mode.
+#[must_use]
+pub(crate) const fn start_hint(takes_commands: bool) -> &'static str {
+    if takes_commands {
+        "Type a command, such as status; help lists them, quit ends."
+    } else {
+        "Most commands do not work in this mode; help lists those that do."
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lint;
-    use kenwood_thd75::types::{Band, RadioDateTime};
+    use cli_console::accessibility;
+    use kenwood_thd75::types::{Band, ModelCode, RadioDateTime, SerialNumber};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     fn assert_lint(s: &str) {
-        let result = lint::check_output(s);
+        let result = accessibility::check_output(s);
         assert!(result.is_ok(), "line {s:?} failed lint: {result:?}");
-    }
-
-    #[test]
-    fn freq_mhz_standard() {
-        assert_eq!(freq_mhz(Frequency::new(146_520_000)), "146.52 megahertz");
-        assert_eq!(freq_mhz(Frequency::new(446_000_000)), "446.0 megahertz");
-        assert_eq!(freq_mhz(Frequency::new(0)), "0.0 megahertz");
-    }
-
-    #[test]
-    fn freq_mhz_high_band() {
-        assert_eq!(freq_mhz(Frequency::new(1_200_000_000)), "1200.0 megahertz");
-        assert_eq!(freq_mhz(Frequency::new(1_300_000_000)), "1300.0 megahertz");
     }
 
     #[test]
@@ -643,13 +593,6 @@ mod tests {
     fn frequency_band_b() {
         let s = frequency(Band::B, Frequency::new(446_000_000));
         assert_eq!(s, "Band B frequency: 446.0 megahertz");
-        assert_lint(&s);
-    }
-
-    #[test]
-    fn tuned_to_band_a() {
-        let s = tuned_to(Band::A, Frequency::new(146_520_000));
-        assert_eq!(s, "Band A tuned to 146.52 megahertz");
         assert_lint(&s);
     }
 
@@ -686,9 +629,26 @@ mod tests {
 
     #[test]
     fn warning_prefix() {
-        let s = warning("could not detect time zone");
-        assert_eq!(s, "Warning: could not detect time zone");
+        let s = warning("the setting stayed as it was.");
+        assert_eq!(s, "Warning: the setting stayed as it was.");
         assert_lint(&s);
+    }
+
+    #[test]
+    fn tnc_mode_names_the_data_band() {
+        for (message, text) in [
+            (
+                tnc_mode_read(TncMode::Aprs, TncDataBand::A),
+                "TNC mode: APRS on Band A",
+            ),
+            (
+                tnc_mode_set(TncMode::Kiss, TncDataBand::B),
+                "TNC mode set to KISS on Band B",
+            ),
+        ] {
+            assert_eq!(message, text, "the band is named once");
+            assert_lint(&message);
+        }
     }
 
     #[test]
@@ -775,7 +735,7 @@ mod tests {
             (BatteryLevel::Charging, "Battery level: charging"),
             (
                 BatteryLevel::Unidentified5,
-                "Battery level: state 5, meaning not yet qualified",
+                "Battery level: unknown level 5",
             ),
         ];
         for (level, expected) in cases {
@@ -813,11 +773,8 @@ mod tests {
 
     #[test]
     fn booleans_as_words() {
-        assert_eq!(key_lock(true), "Key lock: on");
-        assert_eq!(key_lock(false), "Key lock: off");
         assert_eq!(bluetooth(true), "Bluetooth: on");
         assert_eq!(dual_band(false), "Dual band: off");
-        assert_lint(&key_lock(true));
         assert_lint(&bluetooth(false));
         assert_lint(&dual_band(true));
     }
@@ -835,7 +792,7 @@ mod tests {
     #[test]
     fn vox_formats() -> TestResult {
         assert_eq!(vox(true), "VOX: on");
-        assert_eq!(vox_set(false), "VOX set to off");
+        assert_eq!(vox(false), "VOX: off", "a switch reads on or off");
         assert_eq!(vox_gain_read(VoxGain::new(5)?), "VOX gain: 5");
         assert_eq!(vox_gain_set(VoxGain::new(7)?), "VOX gain set to 7");
         assert_eq!(
@@ -847,7 +804,6 @@ mod tests {
             "VOX delay set to 500 milliseconds"
         );
         assert_lint(&vox(true));
-        assert_lint(&vox_set(true));
         assert_lint(&vox_gain_set(VoxGain::new(9)?));
         assert_lint(&vox_delay_read(VoxDelay::MS_3000));
         Ok(())
@@ -856,9 +812,8 @@ mod tests {
     #[test]
     fn fm_radio_formats() {
         assert_eq!(fm_radio(true), "FM radio: on");
-        assert_eq!(fm_radio_set(false), "FM radio set to off");
+        assert_eq!(fm_radio(false), "FM radio: off", "a switch reads on or off");
         assert_lint(&fm_radio(true));
-        assert_lint(&fm_radio_set(false));
     }
 
     #[test]
@@ -921,40 +876,42 @@ mod tests {
     }
 
     #[test]
-    fn urcall_read_with_and_without_suffix() -> TestResult {
-        use kenwood_thd75::types::DstarSuffix;
-        let mut entry = DstarCallsignEntry::new(DstarCallsign::new("W1AW")?, DstarSuffix::new("")?);
-        assert_eq!(urcall_read(&entry), "Destination callsign: W1AW");
-        assert_lint(&urcall_read(&entry));
-        entry.suffix = DstarSuffix::new("P")?;
-        assert_eq!(urcall_read(&entry), "Destination callsign: W1AW suffix P");
-        assert_lint(&urcall_read(&entry));
+    fn an_own_callsign_has_its_slot_and_its_memo() -> TestResult {
+        use kenwood_thd75::types::DstarMemo;
+        let slot = DstarSlot::new(1)?;
+        let entry = DstarCallsignEntry::new(DstarCallsign::new("N0CALL")?, DstarMemo::new("D75A")?);
+        for (shown, line) in [
+            (callsign_read(slot, &entry), "Callsign MY1: N0CALL (D75A)"),
+            (
+                callsign_read(slot, &DstarCallsignEntry::default()),
+                "Callsign MY1: unset",
+            ),
+            (
+                callsign_set(slot, &entry),
+                "Callsign MY1 set to N0CALL (D75A)",
+            ),
+            (callsign_cleared(slot), "Callsign MY1 cleared"),
+            (callsign_slot_read(slot), "Selected callsign slot: MY1"),
+            (callsign_slot_set(slot), "Selected callsign slot set to MY1"),
+        ] {
+            assert_eq!(shown, line);
+            assert_lint(&shown);
+        }
         Ok(())
     }
 
     #[test]
-    fn urcall_set_format() -> TestResult {
-        let callsign = DstarCallsign::new("W1AW")?;
-        assert_eq!(urcall_set(&callsign), "Destination callsign set to W1AW");
-        assert_lint(&urcall_set(&callsign));
-        Ok(())
-    }
-
-    #[test]
-    fn cq_and_reflector_strings() -> TestResult {
-        let reflector = ReflectorCallsign::try_from_str("REF030")?;
-        assert_eq!(cq_set(), "Destination set to CQCQCQ");
-        assert_eq!(
-            reflector_link_requested(reflector, Module::C),
-            "Link request destination set to REF030 module C"
-        );
-        assert_eq!(
-            reflector_unlink_requested(),
-            "Unlink request destination set"
-        );
-        assert_lint(cq_set());
-        assert_lint(&reflector_link_requested(reflector, Module::C));
-        assert_lint(reflector_unlink_requested());
+    fn a_destination_is_a_callsign_a_gateway_command_or_nothing() -> TestResult {
+        for (call, line) in [
+            ("CQCQCQ", "Band B destination: CQCQCQ"),
+            ("REF030CL", "Band B destination: REF030CL"),
+            ("       U", "Band B destination:        U"),
+            ("", "Band B destination: none"),
+        ] {
+            let shown = destination(Band::B, &DstarCallsign::new(call)?);
+            assert_eq!(shown, line);
+            assert_lint(&shown);
+        }
         Ok(())
     }
 
@@ -992,18 +949,21 @@ mod tests {
     #[test]
     fn aprs_events_all_pass_lint() -> TestResult {
         let source = Ax25Address::new("W1AW", 0)?;
-        let position = LatLon::parse("35.3", "-82.46")?;
+        let sender = DirectMessageAddressee::new("N0CALL-WX")?;
+        let position = Position::new(40.5, -60.25)?;
         let message = AprsMessage::from_bytes(b":W1AW     :Hello there")?;
         let cases = vec![
             aprs_station_heard(&source),
-            aprs_message_received(&message),
+            aprs_message_received(&sender, &message),
             aprs_message_delivered(&MessageId::new("42")?),
             aprs_message_rejected(&MessageId::new("43")?),
             aprs_message_expired(&MessageId::new("44")?),
             aprs_position(&source, position),
             aprs_weather(&source),
             aprs_digipeated(&source),
-            aprs_query_responded(&source),
+            aprs_not_relayed(DigipeaterQueue::Dedup),
+            aprs_not_relayed(DigipeaterQueue::Viscous),
+            aprs_query_responded(&sender),
             aprs_raw_packet(&source),
             aprs_mode_active().to_string(),
             aprs_is_connected().to_string(),
@@ -1020,14 +980,23 @@ mod tests {
     }
 
     #[test]
-    fn aprs_position_format() -> TestResult {
-        let s = aprs_position(
-            &Ax25Address::new("W1AW", 0)?,
-            LatLon::parse("35.3", "-82.46")?,
+    fn a_received_message_is_one_line_with_its_sender() -> TestResult {
+        let sender = DirectMessageAddressee::new("N0CALL-WX")?;
+        // Nobody can send a line that looks like one of this program.
+        let message = AprsMessage::from_bytes(b":W1AW-7   :Hello\nError: done{12")?;
+        assert_eq!(
+            aprs_message_received(&sender, &message),
+            "APRS message received from N0CALL-WX for W1AW-7: Hello\u{FFFD}Error: done.",
         );
+        Ok(())
+    }
+
+    #[test]
+    fn aprs_position_format() -> TestResult {
+        let s = aprs_position(&Ax25Address::new("W1AW", 0)?, Position::new(40.5, -60.25)?);
         assert_eq!(
             s,
-            "APRS position from W1AW: latitude 35.3000, longitude -82.4600."
+            "APRS position from W1AW: latitude 40.5000, longitude -60.2500."
         );
         Ok(())
     }
@@ -1036,7 +1005,7 @@ mod tests {
     fn aprs_is_connected_has_no_unicode() {
         let s = aprs_is_connected();
         assert!(
-            s.contains("Awaiting verified login"),
+            s.contains("waiting for the login"),
             "a TCP connection must not announce forwarding: {s}"
         );
         assert!(!s.contains('\u{2194}'), "must not contain left-right arrow");
@@ -1046,7 +1015,7 @@ mod tests {
 
     #[test]
     fn aprs_query_responded_preserves_the_complete_source() -> TestResult {
-        let s = aprs_query_responded(&Ax25Address::new("W1AW", 11)?);
+        let s = aprs_query_responded(&DirectMessageAddressee::new("W1AW-11")?);
         assert!(!s.contains('\u{2014}'), "must not contain em dash");
         assert_eq!(
             s,
@@ -1066,15 +1035,10 @@ mod tests {
     #[test]
     fn aprs_station_entry_with_position() -> TestResult {
         let source = Ax25Address::new("W1AW", 0)?;
-        let s = aprs_station_entry(
-            &source,
-            Some(LatLon::parse("35.3", "-82.46")?),
-            12,
-            "2 minutes",
-        );
+        let s = aprs_station_entry(&source, Some(Position::new(40.5, -60.25)?), 12, "2 minutes");
         assert_eq!(
             s,
-            "Station W1AW at 35.3000, -82.4600, 12 packets, heard 2 minutes ago."
+            "Station W1AW at 40.5000, -60.2500, 12 packets, heard 2 minutes ago."
         );
         Ok(())
     }
@@ -1093,47 +1057,36 @@ mod tests {
     }
 
     #[test]
-    fn startup_strings_lint() -> Result<(), kenwood_thd75::error::ValidationError> {
+    fn startup_strings_lint() -> TestResult {
         let firmware = FirmwareIdentity::new("1.03")?;
-        assert_lint(&startup_banner("0.1.0"));
-        assert_lint(&connected_via("/dev/cu.usbmodem1234"));
+        let path = "/dev/cu.usbmodem101";
+        assert_lint(&local_offset_unavailable("not known"));
+        assert_lint(&unknown_command("nosuch"));
+        assert_lint(&port(path));
+        assert_lint(&radio_identity(&SerialInformation::new(
+            SerialNumber::new("SYN00001")?,
+            ModelCode::new("K01")?,
+        )));
+        let pages = [WritableMcpPage::new(0x40)?, WritableMcpPage::new(0x100)?];
+        assert_eq!(memory_pages(pages), "Memory pages: 0040 0100");
+        assert_lint(&memory_pages(pages));
+        for change in [CHANGE_KEPT, CHANGE_UNDONE, NOTHING_TO_UNDO] {
+            assert_lint(change);
+        }
+        assert_lint(&connected(RadioModel::ThD75, &firmware, path));
+        assert_lint(&connected_to_modem(path));
+        assert_lint(start_hint(true));
+        assert_lint(start_hint(false));
         assert_lint(goodbye());
-        assert_lint(type_help_hint());
-        assert_lint(&startup_identified(RadioModel::ThD75, &firmware));
         Ok(())
     }
 
     #[test]
-    fn startup_banner_format() {
-        assert_eq!(
-            startup_banner("0.1.0"),
-            "Kenwood TH-D75 accessible radio control, version 0.1.0."
-        );
-    }
-
-    #[test]
-    fn connected_via_format() {
-        assert_eq!(
-            connected_via("/dev/cu.usbmodem1234"),
-            "Opened /dev/cu.usbmodem1234."
-        );
-    }
-
-    #[test]
-    fn goodbye_and_hint_format() {
-        assert_eq!(goodbye(), "Goodbye.");
-        assert_eq!(
-            type_help_hint(),
-            "Type help for a list of commands, or quit to exit."
-        );
-    }
-
-    #[test]
-    fn startup_identified_format() -> Result<(), kenwood_thd75::error::ValidationError> {
+    fn a_session_starts_with_the_radio_and_its_port() -> TestResult {
         let firmware = FirmwareIdentity::new("1.03")?;
         assert_eq!(
-            startup_identified(RadioModel::ThD75, &firmware),
-            "Radio model: TH-D75. Firmware version: 1.03."
+            connected(RadioModel::ThD75, &firmware, "COM5"),
+            "Connected to TH-D75 firmware 1.03 on COM5."
         );
         Ok(())
     }
@@ -1142,7 +1095,7 @@ mod tests {
         #[test]
         fn frequency_always_lints(hz in 0u32..=1_300_000_000u32) {
             let s = frequency(Band::A, Frequency::new(hz));
-            let lint_result = lint::check_line(&s);
+            let lint_result = accessibility::check_line(&s);
             proptest::prop_assert!(lint_result.is_ok(), "{s:?}: {lint_result:?}");
             proptest::prop_assert!(s.chars().count() <= 80);
         }

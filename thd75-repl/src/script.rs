@@ -1,53 +1,37 @@
-//! Ordered commands read from a UTF-8 script or standard input.
+//! The commands of `--script`: one in each line of a UTF-8 text.
 //!
-//! ## Format
-//!
-//! - `#` at line start: comment, skipped
-//! - Blank lines: skipped
-//! - Leading and trailing whitespace on each command line is trimmed
-//! - Everything else: sent through the same dispatcher as interactive
-//!   input
-//! - `exit` or `quit` ends the script and exits the REPL
+//! Empty lines and lines that start with `#` are left out, and white space
+//! around a command. The commands are the same as at the prompt; `quit` ends
+//! the script.
 
 use std::io::BufRead;
 use std::path::Path;
 
-/// Parsed lines from a script file, with comments and blanks removed.
+/// The commands of a script, in their order.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Script {
+pub(crate) struct Script {
     commands: Vec<String>,
 }
 
 impl Script {
-    /// Nonempty trimmed command lines in source order, without comments.
+    /// The commands.
     #[must_use]
-    pub fn commands(&self) -> &[String] {
+    pub(crate) fn commands(&self) -> &[String] {
         &self.commands
     }
 
-    /// Transfer the parsed commands to their sequential executor.
+    /// The commands, for the caller to keep.
     #[must_use]
-    pub fn into_commands(self) -> Vec<String> {
+    pub(crate) fn into_commands(self) -> Vec<String> {
         self.commands
     }
 
-    /// Parse a script from any reader.
-    ///
-    /// Returns a [`Script`] containing every non-blank, non-comment
-    /// line from `reader`, with leading and trailing whitespace
-    /// stripped. Order is preserved.
+    /// Read a script to its end.
     ///
     /// # Errors
     ///
-    /// Propagates any I/O error from reading the underlying reader.
-    ///
-    /// ```
-    /// use thd75_repl::script::Script;
-    /// let script = Script::from_reader(&b"# inspect\nid\nbattery\n"[..])?;
-    /// assert_eq!(script.commands(), ["id", "battery"]);
-    /// # Ok::<(), std::io::Error>(())
-    /// ```
-    pub fn from_reader<R: BufRead>(reader: R) -> std::io::Result<Self> {
+    /// The error of the reader, also when the text is not UTF-8.
+    pub(crate) fn from_reader<R: BufRead>(reader: R) -> std::io::Result<Self> {
         let mut commands = Vec::new();
         for line in reader.lines() {
             let line = line?;
@@ -60,14 +44,12 @@ impl Script {
         Ok(Self { commands })
     }
 
-    /// Parse a script from a file path.
-    ///
-    /// Pass `-` to read from standard input instead of a regular file.
+    /// Read the script at `path`, or from standard input for `-`.
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if the file cannot be opened or read.
-    pub fn from_path(path: &Path) -> std::io::Result<Self> {
+    /// The file cannot be opened or read.
+    pub(crate) fn from_path(path: &Path) -> std::io::Result<Self> {
         if path.as_os_str() == "-" {
             let stdin = std::io::stdin();
             let reader = stdin.lock();

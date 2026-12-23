@@ -1,0 +1,21 @@
+# Own callsigns and destinations of D-STAR.
+callsign 1
+callsign 3
+callsign 1 W1AW ID75
+callsign 2 W1AW
+callsign 6 NONE
+# These are refused, and nothing is sent.
+callsign
+callsign 7
+callsign 1 none ID75
+callsign 1 W1AW ID 75
+callsign 1 W1AW ID75A
+callsign 1 W1AW1W1AW
+callsign 1 W1,AW
+slot
+slot 2
+slot 7
+urcall W1AW
+# Band A has no channel record at the moment.
+urcall
+quit

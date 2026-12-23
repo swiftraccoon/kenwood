@@ -1,52 +1,53 @@
-//! Transmit confirmation with explicit refusal, EOF and I/O outcomes.
+//! The question before a transmission.
 //!
-//! Confirmation policy is process-wide. Noninteractive sessions refuse a
-//! required prompt without consuming a queued script command.
+//! In a script or behind a pipe nobody can answer, so the program refuses
+//! there. The next line of the script stays the next command.
 
 use std::error::Error;
 use std::fmt;
 use std::io::{self, BufRead, Read as _};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-/// Result of a completed transmit-confirmation decision.
+use cli_console::aprintln;
+
+/// The answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Confirmation {
-    /// Confirmation is disabled or the response is y/yes.
+pub(crate) enum Confirmation {
+    /// `y` or `yes`, or the program does not have to ask.
     Approved,
-    /// The response declined transmission.
+    /// Anything else.
     Declined,
-    /// Input ended before any response.
+    /// The input ended.
     EndOfInput,
-    /// Required confirmation cannot be answered in a script.
+    /// Nobody can answer, because the commands come from a script.
     ScriptRefused,
 }
 
 impl Confirmation {
-    /// Whether the caller may start the requested transmission.
+    /// Whether the transmission may start.
     #[must_use]
-    pub const fn is_approved(self) -> bool {
+    pub(crate) const fn is_approved(self) -> bool {
         matches!(self, Self::Approved)
     }
 }
 
-/// Confirmation failure before a decision was made.
+/// Why there is no answer. Nothing may be transmitted then.
 #[derive(Debug)]
-#[non_exhaustive]
-pub enum ConfirmationError {
-    /// The response could not be read.
+pub(crate) enum ConfirmationError {
+    /// The answer could not be read.
     Input(io::Error),
-    /// The prompt could not be written or flushed.
-    Output(io::Error),
-    /// A response exceeded 64 UTF-8 bytes including its line terminator.
+    /// The question could not be printed.
+    Output(cli_console::OutputError),
+    /// The answer has more than 64 bytes with its line end.
     ResponseTooLong,
 }
 
 impl fmt::Display for ConfirmationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Input(error) => write!(f, "reading transmit confirmation: {error}"),
-            Self::Output(error) => write!(f, "writing transmit confirmation: {error}"),
-            Self::ResponseTooLong => f.write_str("transmit confirmation exceeds 64 bytes"),
+            Self::Input(error) => write!(f, "the answer could not be read: {error}"),
+            Self::Output(error) => write!(f, "the question could not be printed: {error}"),
+            Self::ResponseTooLong => f.write_str("the answer is longer than 64 bytes"),
         }
     }
 }
@@ -54,7 +55,8 @@ impl fmt::Display for ConfirmationError {
 impl Error for ConfirmationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Input(error) | Self::Output(error) => Some(error),
+            Self::Input(error) => Some(error),
+            Self::Output(error) => Some(error),
             Self::ResponseTooLong => None,
         }
     }
@@ -83,35 +85,31 @@ fn configuration() -> MutexGuard<'static, Configuration> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Read whether transmit confirmation is required.
+/// Whether the program asks before a transmission.
 #[must_use]
-pub fn is_required() -> bool {
+pub(crate) fn is_required() -> bool {
     configuration().required
 }
 
-/// Enable or disable transmit confirmation.
-pub fn set_required(required: bool) {
+/// Ask before a transmission, or not.
+pub(crate) fn set_required(required: bool) {
     configuration().required = required;
 }
 
-/// Select noninteractive policy without exposing mutable configuration storage.
-pub fn set_script_mode(enabled: bool) {
+/// The commands come from a script, so nobody can answer.
+pub(crate) fn set_script_mode(enabled: bool) {
     configuration().script = enabled;
 }
 
-/// Prompt before transmission and return its exact decision.
+/// Ask whether to transmit, if the program has to ask.
 ///
-/// Disabled confirmation approves immediately. A required script prompt returns
-/// `Confirmation::ScriptRefused` without reading stdin. Interactive EOF, negative answers and
-/// successful answers remain distinct. Prompt/status messages use shared
-/// escaped stdout/history output. Responses over 64 bytes are drained through
-/// their line ending and rejected.
+/// A script gets `Confirmation::ScriptRefused`, and nothing is read. An answer
+/// with more than 64 bytes is read to the end of its line and is an error.
 ///
 /// # Errors
 ///
-/// Returns Input for read/drain failures, Output for prompt write/flush failure,
-/// or `ConfirmationError::ResponseTooLong`. No transmission is performed.
-pub fn tx_confirm() -> Result<Confirmation, ConfirmationError> {
+/// The question could not be printed, or the answer not be read.
+pub(crate) fn tx_confirm() -> Result<Confirmation, ConfirmationError> {
     let (required, script) = {
         let config = configuration();
         (config.required, config.script)
@@ -120,17 +118,15 @@ pub fn tx_confirm() -> Result<Confirmation, ConfirmationError> {
         return Ok(Confirmation::Approved);
     }
     if script {
-        crate::aprintln!("Error: transmit commands require --yes in script mode.");
+        aprintln!("Error: transmit commands require --yes in script mode.");
         return Ok(Confirmation::ScriptRefused);
     }
-    crate::aprintln!("Confirm transmit? Type yes or y to proceed; anything else cancels.");
-    if let Some(error) = crate::take_output_error() {
-        return Err(ConfirmationError::Output(error));
-    }
+    aprintln!("Confirm transmit? Type yes or y to proceed; anything else cancels.");
+    cli_console::check().map_err(ConfirmationError::Output)?;
     let result = read_answer(&mut io::stdin().lock())?;
     match result {
-        Confirmation::Declined => crate::aprintln!("Transmission cancelled."),
-        Confirmation::EndOfInput => crate::aprintln!("Input ended; transmission cancelled."),
+        Confirmation::Declined => aprintln!("Transmission cancelled."),
+        Confirmation::EndOfInput => aprintln!("Input ended; transmission cancelled."),
         Confirmation::Approved | Confirmation::ScriptRefused => {}
     }
     Ok(result)

@@ -1,28 +1,35 @@
-//! Operating profiles. Only the immediately preceding profile review can
-//! authorize replacing a file, applying a live preview or resolving a journal.
+//! The command `profile`: settings of the radio that are kept in a file.
+//!
+//! A command that replaces a file, writes to the radio or ends a change holds
+//! only for what the command just before it showed.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+use cli_console::aprintln;
 use kenwood_thd75::memory::profiles::{
     OperatingProfile, ProfileChange, ProfileError, ProfileField, ProfilePlan, ProfileRollback,
     ProfileSlot, ProfileStore, ProfileValue,
 };
 use kenwood_thd75::recovery::RecoveryOutcome;
-use kenwood_thd75::{Radio, WritableMcpPage};
+use kenwood_thd75::{MemoryImage, Radio, WritableMcpPage};
 use kenwood_transport::Transport;
-use thd75_repl::aprintln;
 
-use crate::{AppResult, ProcessSignalRouter, backup, finish_output};
+use crate::{AppResult, ProcessSignalRouter, output};
 
 #[cfg(test)]
 mod tests;
 
+/// The last line of a comparison.
+const NO_CHANGE_TO_APPLY: &str = "There is no change to apply.";
+
 #[derive(Default)]
 pub(super) struct Editor {
     review: Option<Review>,
+    /// The directory of a scripted radio, in place of that of the user.
     isolated: Option<PathBuf>,
 }
 
+/// What the last command showed.
 enum Review {
     File(OperatingProfile),
     Live(OperatingProfile, ProfilePlan),
@@ -56,14 +63,14 @@ impl Editor {
         args: &[&str],
         signals: &ProcessSignalRouter,
     ) -> AppResult<()> {
-        finish_output(Ok(()))?;
+        cli_console::check()?;
         let guard = signals.begin_critical()?;
         let result = self.execute(radio, args).await;
         guard.finish_programming(radio, result)
     }
 
     async fn execute(&mut self, radio: &mut Radio<impl Transport>, args: &[&str]) -> AppResult<()> {
-        // Invalid arguments, failed reads and write attempts consume prior reviews.
+        // Every command forgets what the last one showed, also one that fails.
         let prior = self.review.take();
         let store = self.store()?;
         self.review = match args {
@@ -79,7 +86,7 @@ impl Editor {
                 let slot = name.parse()?;
                 let original = match prior {
                     Some(Review::File(profile)) if profile.slot() == slot => profile,
-                    _ => return Err("Use profile inspect on this slot before replacing it.".into()),
+                    _ => return Err(format!("Use profile inspect {slot} first.").into()),
                 };
                 if store.load(slot)? != original {
                     return Err(ProfileError::SlotChanged.into());
@@ -104,13 +111,10 @@ impl Editor {
                 let plan = profile.preview(radio).await?;
                 display(&plan);
                 if preview && !plan.is_empty() {
-                    aprintln!(
-                        "Use profile apply {} to write or profile discard to cancel.",
-                        profile.slot()
-                    );
+                    aprintln!("profile apply {} writes this.", profile.slot());
                     Some(Review::Live(profile, plan))
                 } else {
-                    aprintln!("No profile write staged.");
+                    aprintln!("{NO_CHANGE_TO_APPLY}");
                     None
                 }
             }
@@ -124,21 +128,17 @@ impl Editor {
                 };
                 if *action == "accept" {
                     store.accept(&pending)?;
-                    aprintln!("Current settings kept. Profile journal removed.");
+                    aprintln!("{}", output::CHANGE_KEPT);
                 } else {
                     match store.rollback(radio, &pending).await? {
-                        RecoveryOutcome::Restored => {
-                            aprintln!("Original profile settings restored and verified.");
-                        }
-                        RecoveryOutcome::Unchanged => {
-                            aprintln!("Original settings verified. No changes needed.");
-                        }
+                        RecoveryOutcome::Restored => aprintln!("{}", output::CHANGE_UNDONE),
+                        RecoveryOutcome::Unchanged => aprintln!("{}", output::NOTHING_TO_UNDO),
                     }
                 }
                 None
             }
             ["discard"] => {
-                aprintln!("Profile review cleared. Saved files unchanged.");
+                aprintln!("The preview is forgotten. The saved profiles stay.");
                 None
             }
             _ => local(&store, args)?,
@@ -154,19 +154,25 @@ async fn apply(
     slot: ProfileSlot,
 ) -> AppResult<()> {
     let Some(Review::Live(profile, plan)) = prior else {
-        return Err("Use profile preview on this slot before applying it.".into());
+        return Err(format!("Use profile preview {slot} first.").into());
     };
     if profile.slot() != slot || store.load(slot)? != profile {
-        return Err("The profile differs from the preview. Preview this slot again.".into());
+        return Err(
+            format!("This is not what the preview showed. Use profile preview {slot}.").into(),
+        );
     }
     let pages = plan.apply_journaled(radio, store).await.inspect_err(|_| {
-        aprintln!("Check profile journal before another change.");
+        aprintln!("profile journal shows what was changed.");
     })?;
-    aprintln!("Applied {slot}. Verified pages: {}.", pages.len());
-    aprintln!("Use profile journal before profile rollback or profile accept.");
+    aprintln!(
+        "Applied {slot}. Memory pages written and read back: {}.",
+        pages.len()
+    );
+    aprintln!("Next is profile journal, then profile rollback or profile accept.");
     Ok(())
 }
 
+/// Run a command that needs no radio.
 pub(super) fn offline(args: &[&str]) -> AppResult<()> {
     let _review = local(&ProfileStore::for_user()?, args)?;
     Ok(())
@@ -206,8 +212,8 @@ fn local(store: &ProfileStore, args: &[&str]) -> AppResult<Option<Review>> {
         }
         ["diff", name, path] => {
             let profile = store.load(name.parse()?)?;
-            display(&profile.plan(&backup::load(Path::new(path))?)?);
-            aprintln!("Backup comparison only. No profile write staged.");
+            display(&profile.plan(&MemoryImage::open(path)?)?);
+            aprintln!("{NO_CHANGE_TO_APPLY}");
         }
         ["compare", left, right] => {
             compare(&store.load(left.parse()?)?, &store.load(right.parse()?)?);
@@ -247,7 +253,7 @@ fn capture(slot: ProfileSlot, file: &str, fields: &[&str]) -> AppResult<Operatin
     let fields = selection(fields)?;
     Ok(OperatingProfile::capture(
         slot,
-        &backup::load(Path::new(file))?,
+        &MemoryImage::open(file)?,
         &fields,
     )?)
 }
@@ -255,7 +261,10 @@ fn capture(slot: ProfileSlot, file: &str, fields: &[&str]) -> AppResult<Operatin
 fn require_empty(store: &ProfileStore, slot: ProfileSlot) -> AppResult<()> {
     match store.load(slot) {
         Err(ProfileError::Missing(_)) => Ok(()),
-        Ok(_) => Err(format!("Use profile inspect {slot} then profile replace {slot}.").into()),
+        Ok(_) => Err(format!(
+            "{slot} is saved already. Use profile inspect {slot}, then profile replace {slot}."
+        )
+        .into()),
         Err(error) => Err(error.into()),
     }
 }
@@ -307,11 +316,7 @@ fn compare(left: &OperatingProfile, right: &OperatingProfile) {
 
 fn display(plan: &ProfilePlan) {
     if let Some(identity) = plan.identity() {
-        aprintln!(
-            "Radio {} model {}.",
-            identity.serial_number(),
-            identity.model_code()
-        );
+        aprintln!("{}", output::radio_identity(identity));
     }
     aprintln!("Changes to match {}.", plan.slot());
     changes(plan.changes(), plan.pages());
@@ -328,27 +333,18 @@ fn changes(changes: &[ProfileChange], pages: &[WritableMcpPage]) {
     }
     aprintln!("Changed settings: {}.", changes.len());
     if !pages.is_empty() {
-        let numbers = pages
-            .iter()
-            .map(|page| format!("{:04X}", page.as_raw()))
-            .collect::<Vec<_>>()
-            .join(" ");
-        aprintln!("Guarded pages: {numbers}.");
+        aprintln!("{}", output::memory_pages(pages.iter().copied()));
     }
 }
 
 fn journal(pending: &ProfileRollback) {
-    let identity = pending.identity();
-    aprintln!(
-        "Pending {} change on radio {} model {}.",
-        pending.slot(),
-        identity.serial_number(),
-        identity.model_code()
-    );
+    aprintln!("Profile: {}", pending.slot());
+    aprintln!("{}", output::radio_identity(pending.identity()));
     changes(pending.changes(), pending.pages());
     if pending.ready() {
-        aprintln!("Use profile rollback to restore or profile accept to keep current settings.");
+        aprintln!("profile rollback undoes the change, profile accept keeps it.");
     } else {
-        aprintln!("Comparison incomplete. Check a backup before profile accept.");
+        aprintln!("The change ended before its first write.");
+        aprintln!("Check the radio, then enter profile accept.");
     }
 }

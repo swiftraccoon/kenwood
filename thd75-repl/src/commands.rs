@@ -1,36 +1,32 @@
-//! REPL command implementations.
+//! The commands at the prompt that need only the commands of the radio (CAT).
 //!
-//! Each command function takes a `&mut Radio<impl Transport>` and an
-//! argument slice, performs the operation, and prints the result to
-//! stdout. All output is plain text, one self-contained line per
-//! datum, designed for screen-reader accessibility.
-//!
-//! Messages follow the local output rules in `thd75_repl::lint`. The shared
-//! emitter escapes dynamic controls/non-ASCII and wraps physical lines at
-//! 80 bytes. Mutation replies describe the local CAT result; setting a routing
-//! destination is not a reflector acknowledgement. These software rules carry
-//! no accessibility certification or hardware-compatibility claim.
+//! Each function takes the words after the name of the command, sends what is
+//! necessary and prints one line for each fact, or a line that starts with
+//! `Error: `. A wrong word is refused before anything is sent.
 
-use crate::journal::Journal;
+use cli_console::aprintln;
 use kenwood_thd75::Radio;
 use kenwood_thd75::recovery::RecoveryKind;
 use kenwood_thd75::types::{
-    Band, BandMode, DstarCallsign, DstarSuffix, Frequency, GpsSettings, Module, OperatingMode,
-    ReflectorCallsign, RegularChannel, UsbAudioOutput,
+    Band, BandMode, DstarCallsign, DstarCallsignEntry, DstarMemo, DstarSlot, Frequency,
+    GpsSettings, OperatingMode, RegularChannel, TncControlMode, TncDataBand, TncMode,
+    UsbAudioOutput,
 };
 use kenwood_transport::Transport;
-use thd75_repl::aprintln;
-use thd75_repl::confirm::{Confirmation, ConfirmationError};
+
+use crate::confirm::{self, Confirmation, ConfirmationError};
+use crate::journal::Journal;
+use crate::output;
 
 #[cfg(test)]
 mod tests;
 
-/// Return refusal as a decision and retain confirmation I/O failures for cleanup.
+/// Ask the user, unless the program does not have to, whether to transmit.
 pub(crate) fn confirm_transmit() -> Result<bool, ConfirmationError> {
-    thd75_repl::confirm::tx_confirm().map(Confirmation::is_approved)
+    confirm::tx_confirm().map(Confirmation::is_approved)
 }
 
-/// Parse a supplied A/B or 0/1 band; omission alone selects A.
+/// Read a band. Without a word it is band A; a wrong word is refused.
 fn parse_band(s: Option<&&str>) -> Option<Band> {
     match s.map(|s| s.to_lowercase()).as_deref() {
         None | Some("a" | "0") => Some(Band::A),
@@ -42,15 +38,7 @@ fn parse_band(s: Option<&&str>) -> Option<Band> {
     }
 }
 
-/// Human-readable band name.
-const fn band_name(band: Band) -> &'static str {
-    match band {
-        Band::A => "A",
-        Band::B => "B",
-    }
-}
-
-/// Format a duration for screen reader speech.
+/// A time in one whole unit, such as `5 minutes`.
 pub(crate) fn fmt_elapsed(elapsed: std::time::Duration) -> String {
     let secs = elapsed.as_secs();
     if secs < 60 {
@@ -67,7 +55,7 @@ pub(crate) fn fmt_elapsed(elapsed: std::time::Duration) -> String {
     }
 }
 
-/// Parse a boolean argument (on/off/true/false/1/0).
+/// Read `on` or `off`, or a word that means the same.
 fn parse_bool(s: &str) -> Option<bool> {
     match s.to_lowercase().as_str() {
         "on" | "true" | "1" | "yes" => Some(true),
@@ -80,27 +68,27 @@ fn parse_bool(s: &str) -> Option<bool> {
 // Info
 // ---------------------------------------------------------------------------
 
-/// Print the radio model identification (ID command).
+/// Run `id`.
 pub(crate) async fn identify<T: Transport>(radio: &mut Radio<T>) {
     match radio.identify().await {
-        Ok(info) => aprintln!("{}", thd75_repl::output::radio_model(info.model)),
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+        Ok(info) => aprintln!("{}", output::radio_model(info.model)),
+        Err(e) => aprintln!("{}", output::error(e)),
     }
 }
 
-/// Print the battery charge level (BL command).
+/// Run `battery`.
 pub(crate) async fn battery<T: Transport>(radio: &mut Radio<T>) {
     match radio.get_battery_level().await {
-        Ok(level) => aprintln!("{}", thd75_repl::output::battery(level)),
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+        Ok(level) => aprintln!("{}", output::battery(level)),
+        Err(e) => aprintln!("{}", output::error(e)),
     }
 }
 
-/// Print the radio's real-time clock (RT command).
+/// Run `clock`.
 pub(crate) async fn clock<T: Transport>(radio: &mut Radio<T>) {
     match radio.get_real_time_clock().await {
-        Ok(time) => aprintln!("{}", thd75_repl::output::clock(time)),
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+        Ok(time) => aprintln!("{}", output::clock(time)),
+        Err(e) => aprintln!("{}", output::error(e)),
     }
 }
 
@@ -108,49 +96,46 @@ pub(crate) async fn clock<T: Transport>(radio: &mut Radio<T>) {
 // Frequency / Mode / Squelch / Power
 // ---------------------------------------------------------------------------
 
-/// Read the current frequency on a band. Args: `[a|b]`, default A.
+/// Run `freq [a|b]`.
 pub(crate) async fn frequency<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     let Some(band) = parse_band(args.first()) else {
         return;
     };
     match radio.get_frequency(band).await {
-        Ok(frequency) => aprintln!("{}", thd75_repl::output::frequency(band, frequency)),
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+        Ok(frequency) => aprintln!("{}", output::frequency(band, frequency)),
+        Err(e) => aprintln!("{}", output::error(e)),
     }
 }
 
-/// Read or set the CAT-safe TNC protocol mode. Args: `[off|aprs] [a|b]`.
+/// Run `tnc [off|aprs|kiss] [a|b]`.
 ///
-/// With no arguments, reads the current mode and selected TNC data band. Use
-/// `aprs start` for an owned KISS session. APRS mode hands packet operation to
-/// the radio's own firmware. Packet speed is a separate radio setting.
+/// `kiss` gives the packets to a program on the other interface. For KISS mode
+/// on this one there is `aprs start`.
 pub(crate) async fn tnc_mode<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     let Some(&mode_arg) = args.first() else {
         match radio.get_tnc_mode().await {
-            Ok(state) => aprintln!(
-                "{}",
-                thd75_repl::output::tnc_mode_read(state.mode, state.data_band)
-            ),
-            Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+            Ok(state) => aprintln!("{}", output::tnc_mode_read(state.mode, state.data_band)),
+            Err(e) => aprintln!("{}", output::error(e)),
         }
         return;
     };
     if args.len() > 2 {
         aprintln!(
             "{}",
-            thd75_repl::output::error("usage: tnc [off or aprs] [a or b]")
+            output::error("usage: tnc [off, aprs or kiss] [a or b]")
         );
         return;
     }
     let mode = match mode_arg.to_lowercase().as_str() {
-        "off" => kenwood_thd75::types::TncControlMode::Off,
-        "aprs" => kenwood_thd75::types::TncControlMode::Aprs,
+        "off" => Some(TncControlMode::Off),
+        "aprs" => Some(TncControlMode::Aprs),
+        "kiss" => None,
         other => {
             aprintln!(
                 "{}",
-                thd75_repl::output::error(format_args!("unknown TNC mode: {other}"))
+                output::error(format_args!("unknown TNC mode: {other}"))
             );
-            aprintln!("Valid modes: off, aprs. Use 'aprs start' for KISS.");
+            aprintln!("Valid modes: off, aprs, kiss. For APRS by this program use aprs start.");
             return;
         }
     };
@@ -158,44 +143,48 @@ pub(crate) async fn tnc_mode<T: Transport>(radio: &mut Radio<T>, args: &[&str]) 
         None => match radio.get_tnc_mode().await {
             Ok(state) => state.data_band,
             Err(e) => {
-                aprintln!("{}", thd75_repl::output::error(e));
+                aprintln!("{}", output::error(e));
                 return;
             }
         },
-        Some(value) if value.eq_ignore_ascii_case("a") => kenwood_thd75::types::TncDataBand::A,
-        Some(value) if value.eq_ignore_ascii_case("b") => kenwood_thd75::types::TncDataBand::B,
+        Some(value) if value.eq_ignore_ascii_case("a") => TncDataBand::A,
+        Some(value) if value.eq_ignore_ascii_case("b") => TncDataBand::B,
         Some(other) => {
             aprintln!(
                 "{}",
-                thd75_repl::output::error(format_args!(
-                    "unknown TNC data band {other}. Use a or b."
-                ))
+                output::error(format_args!("unknown TNC data band {other}. Use a or b."))
             );
             return;
         }
     };
-    match radio.set_tnc_mode(mode, data_band).await {
-        Ok(()) => aprintln!(
-            "{}",
-            thd75_repl::output::tnc_mode_set(mode.into(), data_band)
-        ),
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+    let changed = match mode {
+        Some(mode) => radio.set_tnc_mode(mode, data_band).await,
+        None => radio.start_kiss_on_other_port(data_band).await,
+    };
+    match changed {
+        Ok(()) => {
+            let mode = mode.map_or(TncMode::Kiss, TncMode::from);
+            aprintln!("{}", output::tnc_mode_set(mode, data_band));
+            if mode == TncMode::Kiss {
+                aprintln!("The program on the interface of Menu 983 has the packets now.");
+            }
+        }
+        Err(e) => aprintln!("{}", output::error(e)),
     }
 }
 
-/// Read or set the firmware beacon mode. Args: `[manual|ptt|auto|smart]`.
+/// Run `beaconmode [manual|ptt|auto|smart]`.
 ///
-/// Auto, smart, and PTT make the radio transmit BY ITSELF while its
-/// TNC is in APRS mode, so those settings go through the transmit
-/// confirmation gate.
+/// With all but `manual` the radio transmits by itself in its APRS mode, so the
+/// program asks first.
 pub(crate) async fn beacon_mode<T: Transport>(
     radio: &mut Radio<T>,
     args: &[&str],
 ) -> Result<(), ConfirmationError> {
     let Some(&arg) = args.first() else {
         match radio.get_beacon_mode().await {
-            Ok(mode) => aprintln!("{}", thd75_repl::output::beacon_mode_read(mode)),
-            Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+            Ok(mode) => aprintln!("{}", output::beacon_mode_read(mode)),
+            Err(e) => aprintln!("{}", output::error(e)),
         }
         return Ok(());
     };
@@ -207,7 +196,7 @@ pub(crate) async fn beacon_mode<T: Transport>(
         other => {
             aprintln!(
                 "{}",
-                thd75_repl::output::error(format_args!("unknown beacon mode: {other}"))
+                output::error(format_args!("unknown beacon mode: {other}"))
             );
             aprintln!("Valid modes: manual, ptt, auto, smart");
             return Ok(());
@@ -223,14 +212,13 @@ pub(crate) async fn beacon_mode<T: Transport>(
         return Ok(());
     }
     match radio.set_beacon_mode(mode).await {
-        Ok(()) => aprintln!("{}", thd75_repl::output::beacon_mode_set(mode)),
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+        Ok(()) => aprintln!("{}", output::beacon_mode_set(mode)),
+        Err(e) => aprintln!("{}", output::error(e)),
     }
     Ok(())
 }
 
-/// Read or set the squelch level. Args: `[a|b] [level]`.
-/// With one arg, reads. With two, sets a checked level from 0 through 6.
+/// Run `squelch [a|b] [level]`.
 pub(crate) async fn squelch<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     let Some(band) = parse_band(args.first()) else {
         return;
@@ -243,31 +231,31 @@ pub(crate) async fn squelch<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
         };
         match kenwood_thd75::types::SquelchLevel::try_from(level) {
             Ok(sq) => match radio.set_squelch(band, sq).await {
-                Ok(()) => aprintln!("{}", thd75_repl::output::squelch_set(band, sq)),
-                Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+                Ok(()) => aprintln!("{}", output::squelch_set(band, sq)),
+                Err(e) => aprintln!("{}", output::error(e)),
             },
             Err(e) => aprintln!(
                 "{}",
-                thd75_repl::output::error(format_args!("invalid squelch level: {e}"))
+                output::error(format_args!("invalid squelch level: {e}"))
             ),
         }
         return;
     }
 
     match radio.get_squelch(band).await {
-        Ok(sq) => aprintln!("{}", thd75_repl::output::squelch_read(band, sq)),
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+        Ok(sq) => aprintln!("{}", output::squelch_read(band, sq)),
+        Err(e) => aprintln!("{}", output::error(e)),
     }
 }
 
-/// Read the signal strength meter on a band. Args: `[a|b]`.
+/// Run `meter [a|b]`.
 pub(crate) async fn smeter<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     let Some(band) = parse_band(args.first()) else {
         return;
     };
     match radio.get_smeter(band).await {
-        Ok(reading) => aprintln!("{}", thd75_repl::output::smeter(band, reading)),
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+        Ok(reading) => aprintln!("{}", output::smeter(band, reading)),
+        Err(e) => aprintln!("{}", output::error(e)),
     }
 }
 
@@ -275,17 +263,15 @@ pub(crate) async fn smeter<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
 // Lock / Bluetooth / Attenuator
 // ---------------------------------------------------------------------------
 
-/// Report that key lock has no verified CAT operation.
-pub(crate) fn lock<T: Transport>(_radio: &mut Radio<T>, _args: &[&str]) {
+/// Run `lock`, which says that there is no such command in the radio.
+pub(crate) fn lock() {
     aprintln!(
         "{}",
-        thd75_repl::output::error(
-            "Key lock has no verified CAT operation; LC controls the LCD backlight"
-        )
+        output::error("no command can show or set the key lock. Use the radio itself.")
     );
 }
 
-/// Read or set Bluetooth power, or request the guarded PC pairing menu.
+/// Run `bt [on|off|pairing]`. Over Bluetooth `off` and `pairing` are refused.
 pub(crate) async fn bluetooth<T: Transport>(
     radio: &mut Radio<T>,
     args: &[&str],
@@ -297,19 +283,19 @@ pub(crate) async fn bluetooth<T: Transport>(
         && arg.eq_ignore_ascii_case("pairing")
     {
         if !usb {
-            aprintln!("Use a USB control port for pairing.");
+            aprintln!("Error: bt pairing needs a USB connection.");
             return Ok(());
         }
         #[cfg(target_os = "macos")]
         return monitor_pairing(radio).await;
         #[cfg(not(target_os = "macos"))]
         {
-            aprintln!("Use Menu 934 on the radio. Screen verification requires macOS.");
+            aprintln!("Error: bt pairing needs macOS. Choose Menu 934 at the radio.");
             return Ok(());
         }
     }
     if args.len() > 1 {
-        aprintln!("Use bt, bt on, bt off, or bt pairing.");
+        aprintln!("Usage: bt [on, off or pairing]");
         return Ok(());
     }
     if let Some(token) = args.first() {
@@ -318,45 +304,39 @@ pub(crate) async fn bluetooth<T: Transport>(
             return Ok(());
         };
         if !val && !usb {
-            aprintln!("Use a USB control port to turn Bluetooth off.");
+            aprintln!("Error: bt off needs a USB connection.");
             return Ok(());
         }
         match radio.set_bluetooth(val).await {
-            Ok(()) => aprintln!("{}", thd75_repl::output::bluetooth(val)),
-            Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+            Ok(()) => aprintln!("{}", output::bluetooth(val)),
+            Err(e) => aprintln!("{}", output::error(e)),
         }
     } else {
         match radio.get_bluetooth().await {
-            Ok(enabled) => aprintln!("{}", thd75_repl::output::bluetooth(enabled)),
-            Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+            Ok(enabled) => aprintln!("{}", output::bluetooth(enabled)),
+            Err(e) => aprintln!("{}", output::error(e)),
         }
     }
     Ok(())
 }
 
+/// Open Menu 934 and say what the display shows, until it is back at the first
+/// page of the menu or 90 seconds are over.
 #[cfg(target_os = "macos")]
 async fn monitor_pairing<T: Transport>(radio: &mut Radio<T>) -> crate::AppResult<()> {
     use kenwood_thd75::radio::pairing::PairingDisplay;
     if radio.cached_firmware_profile() != Some(kenwood_thd75::FirmwareProfile::AzimuthAutomation) {
-        aprintln!("Use Menu 934 on the radio. Guarded pairing requires 1.03.AZM.");
+        aprintln!("Error: bt pairing needs firmware 1.03.AZM. Choose Menu 934 at the radio.");
         return Ok(());
     }
     if !radio.get_bluetooth().await? {
-        aprintln!("Bluetooth is off. Enable Menu 930 before pairing.");
+        aprintln!("Error: Bluetooth is off. Turn it on with bt on.");
         return Ok(());
     }
     let mut session = radio.qualify_automation().await?;
-    aprintln!(
-        "Verified automation ABI {}.",
-        session
-            .capabilities()
-            .verified_automation()
-            .ok_or("No automation ABI")?
-            .version()
-    );
     let mut window = session.enter_bluetooth_pairing_mode().await?;
     aprintln!(
-        "Pairing mode has {} seconds left. Confirm the passkey manually.",
+        "Pairing has {} seconds left. Compare the passkey and confirm it yourself.",
         window.initial_countdown().remaining().as_secs()
     );
     let start = tokio::time::Instant::now();
@@ -373,25 +353,25 @@ async fn monitor_pairing<T: Transport>(radio: &mut Radio<T>) -> crate::AppResult
                 aprintln!("Pairing has {} seconds left.", time.remaining().as_secs());
             }
             PairingDisplay::Completed => {
-                aprintln!("Pairing screen reports completion. Return to the original Menu.");
+                aprintln!("The radio says that it is paired. Go back to the first menu page.");
             }
             PairingDisplay::Expired => {
-                aprintln!("Pairing window expired. Return to the original Menu.");
+                aprintln!("The time for pairing is over. Go back to the first menu page.");
             }
             PairingDisplay::CheckRadio => {
-                aprintln!("Check the radio. Confirm only a matching passkey.");
+                aprintln!("Look at the radio. Confirm only a passkey that matches.");
             }
             PairingDisplay::Restored => {
-                aprintln!("Original Menu restored.");
+                aprintln!("The display shows the first menu page again.");
                 return Ok(());
             }
         }
     }
-    aprintln!("Original Menu not verified. Check the radio.");
+    aprintln!("The display does not show the first menu page. Look at the radio.");
     Ok(())
 }
 
-/// Read or set the attenuator on a band. Args: `[a|b] [on|off]`.
+/// Run `att [a|b] [on|off]`.
 pub(crate) async fn attenuator<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     let Some(band) = parse_band(args.first()) else {
         return;
@@ -403,15 +383,15 @@ pub(crate) async fn attenuator<T: Transport>(radio: &mut Radio<T>, args: &[&str]
             return;
         };
         match radio.set_attenuator(band, val).await {
-            Ok(()) => aprintln!("{}", thd75_repl::output::attenuator(band, val)),
-            Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+            Ok(()) => aprintln!("{}", output::attenuator(band, val)),
+            Err(e) => aprintln!("{}", output::error(e)),
         }
         return;
     }
 
     match radio.get_attenuator(band).await {
-        Ok(on) => aprintln!("{}", thd75_repl::output::attenuator(band, on)),
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+        Ok(on) => aprintln!("{}", output::attenuator(band, on)),
+        Err(e) => aprintln!("{}", output::error(e)),
     }
 }
 
@@ -419,7 +399,7 @@ pub(crate) async fn attenuator<T: Transport>(radio: &mut Radio<T>, args: &[&str]
 // Frequency stepping
 // ---------------------------------------------------------------------------
 
-/// Step frequency up by one increment, then read back. Args: `[a|b]`.
+/// Run `up [a|b]`. It makes the band the operation band.
 pub(crate) async fn step_up<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     let Some(band) = parse_band(args.first()) else {
         return;
@@ -430,12 +410,12 @@ pub(crate) async fn step_up<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     }
     .await;
     match result {
-        Ok(frequency) => aprintln!("{}", thd75_repl::output::stepped_up(band, frequency)),
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+        Ok(frequency) => aprintln!("{}", output::stepped_up(band, frequency)),
+        Err(e) => aprintln!("{}", output::error(e)),
     }
 }
 
-/// Step frequency down by one increment and read back. Args: `[a|b]`.
+/// Run `down [a|b]`. It makes the band the operation band.
 pub(crate) async fn step_down<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     let Some(band) = parse_band(args.first()) else {
         return;
@@ -446,8 +426,8 @@ pub(crate) async fn step_down<T: Transport>(radio: &mut Radio<T>, args: &[&str])
     }
     .await;
     match result {
-        Ok(frequency) => aprintln!("{}", thd75_repl::output::stepped_down(band, frequency)),
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+        Ok(frequency) => aprintln!("{}", output::stepped_down(band, frequency)),
+        Err(e) => aprintln!("{}", output::error(e)),
     }
 }
 
@@ -455,12 +435,15 @@ pub(crate) async fn step_down<T: Transport>(radio: &mut Radio<T>, args: &[&str])
 // Tuning
 // ---------------------------------------------------------------------------
 
+/// How `tune` changes the frequency at once.
 enum DirectMethod {
+    /// `direct`: with a command of the radio.
     Cat,
+    /// `dv-mcp`: with a page of its memory as well.
     DvMcp,
 }
 
-/// Step by default. Journal a direct change before the first setting write.
+/// Run `tune`: by steps, at once, or with the journal of a change at once.
 pub(crate) async fn tune<T: Transport>(radio: &mut Radio<T>, args: &[&str], journal: &mut Journal) {
     let kind = RecoveryKind::DirectTune;
     let (freq_str, method) = match args {
@@ -469,10 +452,10 @@ pub(crate) async fn tune<T: Transport>(radio: &mut Radio<T>, args: &[&str], jour
                 "restore" => journal.restore(kind, radio).await,
                 "accept" => journal.accept(kind),
                 "journal" => journal.review(kind),
-                _ => Err("Use tune journal, tune restore or tune accept.".into()),
+                _ => Err("tune needs a band and a frequency. See help tune.".into()),
             };
             if let Err(error) = result {
-                aprintln!("{}", thd75_repl::output::error(error));
+                aprintln!("{}", output::error(error));
             }
             return;
         }
@@ -486,9 +469,8 @@ pub(crate) async fn tune<T: Transport>(radio: &mut Radio<T>, args: &[&str], jour
             (*frequency, Some(DirectMethod::DvMcp))
         }
         _ => {
-            aprintln!(
-                "Use tune <a or b> <megahertz> [direct], tune b <megahertz> dv-mcp or tune restore."
-            );
+            aprintln!("Usage: tune <a or b> <megahertz> [direct or dv-mcp]");
+            aprintln!("dv-mcp works on band b only. help tune tells more.");
             return;
         }
     };
@@ -499,7 +481,7 @@ pub(crate) async fn tune<T: Transport>(radio: &mut Radio<T>, args: &[&str], jour
     let target = match Frequency::from_mhz_str(freq_str) {
         Ok(target) => target,
         Err(e) => {
-            aprintln!("{}", thd75_repl::output::error(e));
+            aprintln!("{}", output::error(e));
             return;
         }
     };
@@ -508,7 +490,7 @@ pub(crate) async fn tune<T: Transport>(radio: &mut Radio<T>, args: &[&str], jour
         let file = match journal.file(kind) {
             Ok(file) => file,
             Err(error) => {
-                aprintln!("{}", thd75_repl::output::error(error));
+                aprintln!("{}", output::error(error));
                 return;
             }
         };
@@ -520,20 +502,17 @@ pub(crate) async fn tune<T: Transport>(radio: &mut Radio<T>, args: &[&str], jour
             Ok(receipt) if receipt.original().receive_frequency == receipt.target() => {
                 aprintln!(
                     "Already tuned to {} on band {band}.",
-                    thd75_repl::output::freq_mhz(target)
+                    output::freq_mhz(target)
                 );
             }
             Ok(_) => {
-                aprintln!(
-                    "Tuned band {band} to {}.",
-                    thd75_repl::output::freq_mhz(target)
-                );
+                aprintln!("Tuned band {band} to {}.", output::freq_mhz(target));
                 if let Err(error) = journal.review(kind) {
-                    aprintln!("{}", thd75_repl::output::error(error));
+                    aprintln!("{}", output::error(error));
                 }
             }
             Err(error) => {
-                aprintln!("{}", thd75_repl::output::error(error));
+                aprintln!("{}", output::error(error));
                 if file.path().exists() {
                     aprintln!("Use tune journal to review the pending change.");
                 }
@@ -543,12 +522,8 @@ pub(crate) async fn tune<T: Transport>(radio: &mut Radio<T>, args: &[&str], jour
     }
 
     match radio.step_tune(band, target).await {
-        Ok(landed) => aprintln!(
-            "Tuned band {} to {}.",
-            band_name(band),
-            thd75_repl::output::freq_mhz(landed)
-        ),
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+        Ok(landed) => aprintln!("Tuned band {band} to {}.", output::freq_mhz(landed)),
+        Err(e) => aprintln!("{}", output::error(e)),
     }
 }
 
@@ -556,7 +531,7 @@ pub(crate) async fn tune<T: Transport>(radio: &mut Radio<T>, args: &[&str], jour
 // Channels
 // ---------------------------------------------------------------------------
 
-/// Read a single memory channel by number. Args: `<number>`.
+/// Run `ch <number>`.
 pub(crate) async fn channel<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     let Some(ch_str) = args.first() else {
         aprintln!("Usage: ch <channel number>");
@@ -565,14 +540,14 @@ pub(crate) async fn channel<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     let Ok(raw_channel) = ch_str.parse::<u16>() else {
         aprintln!(
             "{}",
-            thd75_repl::output::error(format_args!("invalid channel number: {ch_str}"))
+            output::error(format_args!("invalid channel number: {ch_str}"))
         );
         return;
     };
     let Ok(channel) = RegularChannel::new(raw_channel) else {
         aprintln!(
             "{}",
-            thd75_repl::output::error(format_args!(
+            output::error(format_args!(
                 "channel number must be {} through {}: {ch_str}",
                 RegularChannel::MIN,
                 RegularChannel::MAX
@@ -584,23 +559,22 @@ pub(crate) async fn channel<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     match radio.get_regular_channel_record(channel).await {
         Ok(ch) => aprintln!(
             "{}",
-            thd75_repl::output::channel_read(channel, ch.channel.receive_frequency,)
+            output::channel_read(channel, ch.channel.receive_frequency,)
         ),
         Err(e) => aprintln!(
             "{}",
-            thd75_repl::output::error(format_args!("reading channel {channel}: {e}"))
+            output::error(format_args!("reading channel {channel}: {e}"))
         ),
     }
 }
 
-/// List programmed memory channels in a range. Args: `[start] [end]`.
-/// Default range is 0 through 19.
+/// Run `channels [first] [end]`. The end is not part of the range.
 pub(crate) async fn channels<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     let start = if let Some(value) = args.first() {
         let Ok(start) = value.parse::<u16>() else {
             aprintln!(
                 "{}",
-                thd75_repl::output::error(format_args!("invalid start channel number: {value}"))
+                output::error(format_args!("invalid start channel number: {value}"))
             );
             return;
         };
@@ -611,7 +585,7 @@ pub(crate) async fn channels<T: Transport>(radio: &mut Radio<T>, args: &[&str]) 
     let Ok(first) = RegularChannel::new(start) else {
         aprintln!(
             "{}",
-            thd75_repl::output::error(format_args!(
+            output::error(format_args!(
                 "start channel must be {} through {}: {start}",
                 RegularChannel::MIN,
                 RegularChannel::MAX
@@ -625,7 +599,7 @@ pub(crate) async fn channels<T: Transport>(radio: &mut Radio<T>, args: &[&str]) 
         let Ok(end) = value.parse::<u16>() else {
             aprintln!(
                 "{}",
-                thd75_repl::output::error(format_args!("invalid end channel number: {value}"))
+                output::error(format_args!("invalid end channel number: {value}"))
             );
             return;
         };
@@ -636,7 +610,7 @@ pub(crate) async fn channels<T: Transport>(radio: &mut Radio<T>, args: &[&str]) 
     if end <= start {
         aprintln!(
             "{}",
-            thd75_repl::output::error(format_args!(
+            output::error(format_args!(
                 "end channel must be greater than start channel"
             ))
         );
@@ -645,7 +619,7 @@ pub(crate) async fn channels<T: Transport>(radio: &mut Radio<T>, args: &[&str]) 
     if end > exclusive_limit {
         aprintln!(
             "{}",
-            thd75_repl::output::error(format_args!(
+            output::error(format_args!(
                 "exclusive end channel must be 1 through {exclusive_limit}: {end}"
             ))
         );
@@ -655,31 +629,25 @@ pub(crate) async fn channels<T: Transport>(radio: &mut Radio<T>, args: &[&str]) 
     let last_channel = RegularChannel::new(end - 1)
         .unwrap_or_else(|_| unreachable!("validated exclusive channel range"));
 
-    aprintln!(
-        "{}",
-        thd75_repl::output::channels_reading(first..=last_channel)
-    );
+    aprintln!("{}", output::channels_reading(first..=last_channel));
     match radio
         .read_regular_channel_records(RegularChannel::range_inclusive(first, last_channel))
         .await
     {
         Ok(channel_entries) => {
             if channel_entries.is_empty() {
-                aprintln!("{}", thd75_repl::output::channels_summary(0));
+                aprintln!("{}", output::channels_summary(0));
             } else {
                 for (num, ch) in &channel_entries {
                     aprintln!(
                         "{}",
-                        thd75_repl::output::channel_read(*num, ch.channel.receive_frequency)
+                        output::channel_read(*num, ch.channel.receive_frequency)
                     );
                 }
-                aprintln!(
-                    "{}",
-                    thd75_repl::output::channels_summary(channel_entries.len())
-                );
+                aprintln!("{}", output::channels_summary(channel_entries.len()));
             }
         }
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+        Err(e) => aprintln!("{}", output::error(e)),
     }
 }
 
@@ -687,8 +655,7 @@ pub(crate) async fn channels<T: Transport>(radio: &mut Radio<T>, args: &[&str]) 
 // VFO
 // ---------------------------------------------------------------------------
 
-/// Read the full VFO (variable frequency oscillator) state. Args: `[a|b]`.
-/// Reports frequency, step size, transmit offset, and operating mode.
+/// Run `vfo [a|b]`.
 pub(crate) async fn vfo<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     let Some(band) = parse_band(args.first()) else {
         return;
@@ -696,27 +663,18 @@ pub(crate) async fn vfo<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
 
     match radio.get_frequency_full(band).await {
         Ok(ch) => {
-            aprintln!(
-                "{}",
-                thd75_repl::output::frequency(band, ch.receive_frequency)
-            );
-            aprintln!(
-                "{}",
-                thd75_repl::output::step_size_read(band, ch.receive_step)
-            );
+            aprintln!("{}", output::frequency(band, ch.receive_frequency));
+            aprintln!("{}", output::step_size_read(band, ch.receive_step));
             if ch.transmit_offset_or_frequency.as_hz() != 0 {
                 aprintln!(
                     "{}",
-                    thd75_repl::output::tx_offset(band, ch.transmit_offset_or_frequency)
+                    output::tx_offset(band, ch.transmit_offset_or_frequency)
                 );
             }
-            aprintln!("{}", thd75_repl::output::mode_read(band, ch.mode.into()));
+            aprintln!("{}", output::mode_read(band, ch.mode.into()));
         }
         Err(e) => {
-            aprintln!(
-                "{}",
-                thd75_repl::output::error(format_args!("reading VFO: {e}"))
-            );
+            aprintln!("{}", output::error(format_args!("reading VFO: {e}")));
         }
     }
 }
@@ -725,8 +683,7 @@ pub(crate) async fn vfo<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
 // Mode set
 // ---------------------------------------------------------------------------
 
-/// Read or set the operating mode on a band. Args: `[a|b] [mode_name]`.
-/// Valid modes: fm, nfm, am, dv, lsb, usb, cw, dr, wfm.
+/// Run `mode [a|b] [mode]`.
 pub(crate) async fn set_operating_mode<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     if args.len() < 2 {
         // Read mode.
@@ -734,8 +691,8 @@ pub(crate) async fn set_operating_mode<T: Transport>(radio: &mut Radio<T>, args:
             return;
         };
         match radio.get_operating_mode(band).await {
-            Ok(m) => aprintln!("{}", thd75_repl::output::mode_read(band, m)),
-            Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+            Ok(m) => aprintln!("{}", output::mode_read(band, m)),
+            Err(e) => aprintln!("{}", output::error(e)),
         }
         return;
     }
@@ -757,18 +714,15 @@ pub(crate) async fn set_operating_mode<T: Transport>(radio: &mut Radio<T>, args:
         "dr" => OperatingMode::Dr,
         "wfm" => OperatingMode::Wfm,
         other => {
-            aprintln!(
-                "{}",
-                thd75_repl::output::error(format_args!("unknown mode: {other}"))
-            );
+            aprintln!("{}", output::error(format_args!("unknown mode: {other}")));
             aprintln!("Valid modes: fm, nfm, am, dv, lsb, usb, cw, dr, wfm");
             return;
         }
     };
 
     match radio.set_operating_mode(band, mode).await {
-        Ok(()) => aprintln!("{}", thd75_repl::output::mode_set(band, mode)),
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+        Ok(()) => aprintln!("{}", output::mode_set(band, mode)),
+        Err(e) => aprintln!("{}", output::error(e)),
     }
 }
 
@@ -776,16 +730,15 @@ pub(crate) async fn set_operating_mode<T: Transport>(radio: &mut Radio<T>, args:
 // Power set
 // ---------------------------------------------------------------------------
 
-/// Read or set the transmit power level. Args: `[a|b] [level]`.
-/// Valid levels: high (5W), medium (2W), low (0.5W), extra-low (50mW).
+/// Run `power [a|b] [level]`.
 pub(crate) async fn set_power<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     if args.len() < 2 {
         let Some(band) = parse_band(args.first()) else {
             return;
         };
         match radio.get_power_level(band).await {
-            Ok(level) => aprintln!("{}", thd75_repl::output::power_read(band, level)),
-            Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+            Ok(level) => aprintln!("{}", output::power_read(band, level)),
+            Err(e) => aprintln!("{}", output::error(e)),
         }
         return;
     }
@@ -804,7 +757,7 @@ pub(crate) async fn set_power<T: Transport>(radio: &mut Radio<T>, args: &[&str])
         other => {
             aprintln!(
                 "{}",
-                thd75_repl::output::error(format_args!("unknown power level: {other}"))
+                output::error(format_args!("unknown power level: {other}"))
             );
             aprintln!("Valid levels: high, medium, low, extra-low");
             return;
@@ -812,8 +765,8 @@ pub(crate) async fn set_power<T: Transport>(radio: &mut Radio<T>, args: &[&str])
     };
 
     match radio.set_power_level(band, level).await {
-        Ok(()) => aprintln!("{}", thd75_repl::output::power_set(band, level)),
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+        Ok(()) => aprintln!("{}", output::power_set(band, level)),
+        Err(e) => aprintln!("{}", output::error(e)),
     }
 }
 
@@ -821,8 +774,7 @@ pub(crate) async fn set_power<T: Transport>(radio: &mut Radio<T>, args: &[&str])
 // VOX
 // ---------------------------------------------------------------------------
 
-/// Read or set voice-operated transmit (VOX) settings.
-/// Args: `[on|off]`, `gain [0-9]`, or `delay [0-6]`.
+/// Run `vox [on|off]`, `vox gain [0-9]` or `vox delay [0-6]`.
 pub(crate) async fn vox<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     match args.first().map(|s| s.to_lowercase()).as_deref() {
         Some("gain") => {
@@ -833,18 +785,15 @@ pub(crate) async fn vox<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
                 };
                 match kenwood_thd75::types::VoxGain::try_from(g) {
                     Ok(gain) => match radio.set_vox_gain(gain).await {
-                        Ok(()) => aprintln!("{}", thd75_repl::output::vox_gain_set(gain)),
-                        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+                        Ok(()) => aprintln!("{}", output::vox_gain_set(gain)),
+                        Err(e) => aprintln!("{}", output::error(e)),
                     },
-                    Err(e) => aprintln!(
-                        "{}",
-                        thd75_repl::output::error(format_args!("invalid VOX gain: {e}"))
-                    ),
+                    Err(e) => aprintln!("{}", output::error(format_args!("invalid VOX gain: {e}"))),
                 }
             } else {
                 match radio.get_vox_gain().await {
-                    Ok(gain) => aprintln!("{}", thd75_repl::output::vox_gain_read(gain)),
-                    Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+                    Ok(gain) => aprintln!("{}", output::vox_gain_read(gain)),
+                    Err(e) => aprintln!("{}", output::error(e)),
                 }
             }
         }
@@ -856,36 +805,35 @@ pub(crate) async fn vox<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
                 };
                 match kenwood_thd75::types::VoxDelay::try_from(d) {
                     Ok(delay) => match radio.set_vox_delay(delay).await {
-                        Ok(()) => aprintln!("{}", thd75_repl::output::vox_delay_set(delay)),
-                        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+                        Ok(()) => aprintln!("{}", output::vox_delay_set(delay)),
+                        Err(e) => aprintln!("{}", output::error(e)),
                     },
-                    Err(e) => aprintln!(
-                        "{}",
-                        thd75_repl::output::error(format_args!("invalid VOX delay: {e}"))
-                    ),
+                    Err(e) => {
+                        aprintln!("{}", output::error(format_args!("invalid VOX delay: {e}")));
+                    }
                 }
             } else {
                 match radio.get_vox_delay().await {
                     Ok(delay) => {
-                        aprintln!("{}", thd75_repl::output::vox_delay_read(delay));
+                        aprintln!("{}", output::vox_delay_read(delay));
                     }
-                    Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+                    Err(e) => aprintln!("{}", output::error(e)),
                 }
             }
         }
         Some(s) => {
             if let Some(val) = parse_bool(s) {
                 match radio.set_vox(val).await {
-                    Ok(()) => aprintln!("{}", thd75_repl::output::vox(val)),
-                    Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+                    Ok(()) => aprintln!("{}", output::vox(val)),
+                    Err(e) => aprintln!("{}", output::error(e)),
                 }
             } else {
                 aprintln!("Usage: vox on|off, vox gain 0-9, vox delay 0-6");
             }
         }
         None => match radio.get_vox().await {
-            Ok(on) => aprintln!("{}", thd75_repl::output::vox(on)),
-            Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+            Ok(on) => aprintln!("{}", output::vox(on)),
+            Err(e) => aprintln!("{}", output::error(e)),
         },
     }
 }
@@ -894,7 +842,7 @@ pub(crate) async fn vox<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
 // Dual band
 // ---------------------------------------------------------------------------
 
-/// Read or set dual-band display mode. Args: `[on|off]`.
+/// Run `dualband [on|off]`.
 pub(crate) async fn dual_band<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     if let Some(token) = args.first() {
         let Some(val) = parse_bool(token) else {
@@ -907,16 +855,13 @@ pub(crate) async fn dual_band<T: Transport>(radio: &mut Radio<T>, args: &[&str])
             BandMode::Single
         };
         match radio.set_band_mode(mode).await {
-            Ok(()) => aprintln!("{}", thd75_repl::output::dual_band(val)),
-            Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+            Ok(()) => aprintln!("{}", output::dual_band(val)),
+            Err(e) => aprintln!("{}", output::error(e)),
         }
     } else {
         match radio.get_band_mode().await {
-            Ok(mode) => aprintln!(
-                "{}",
-                thd75_repl::output::dual_band(matches!(mode, BandMode::Dual))
-            ),
-            Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+            Ok(mode) => aprintln!("{}", output::dual_band(matches!(mode, BandMode::Dual))),
+            Err(e) => aprintln!("{}", output::error(e)),
         }
     }
 }
@@ -925,10 +870,10 @@ pub(crate) async fn dual_band<T: Transport>(radio: &mut Radio<T>, args: &[&str])
 // FM broadcast radio
 // ---------------------------------------------------------------------------
 
-/// Read the FM broadcast radio receiver state.
+/// Run `fm [on|off]`.
 ///
-/// A supplied `on`/`off` argument updates Menu 700 through verified MCP
-/// read-modify-write and reconnects to CAT before returning.
+/// A change is written to the memory of the radio, and the connection breaks
+/// off and comes back.
 pub(crate) async fn fm_radio<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     if let Some(token) = args.first() {
         let Some(val) = parse_bool(token) else {
@@ -936,13 +881,13 @@ pub(crate) async fn fm_radio<T: Transport>(radio: &mut Radio<T>, args: &[&str]) 
             return;
         };
         match radio.set_fm_radio_via_mcp(val).await {
-            Ok(()) => aprintln!("{}", thd75_repl::output::fm_radio(val)),
-            Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+            Ok(()) => aprintln!("{}", output::fm_radio(val)),
+            Err(e) => aprintln!("{}", output::error(e)),
         }
     } else {
         match radio.get_fm_radio().await {
-            Ok(on) => aprintln!("{}", thd75_repl::output::fm_radio(on)),
-            Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+            Ok(on) => aprintln!("{}", output::fm_radio(on)),
+            Err(e) => aprintln!("{}", output::error(e)),
         }
     }
 }
@@ -951,8 +896,7 @@ pub(crate) async fn fm_radio<T: Transport>(radio: &mut Radio<T>, args: &[&str]) 
 // Step size
 // ---------------------------------------------------------------------------
 
-/// Read or set the frequency step size. Args: `[a|b] [index]`.
-/// Index 0-11 maps to 5, 6.25, 8.33, 9, 10, 12.5, 15, 20, 25, 30, 50, 100 kHz.
+/// Run `step [a|b] [index]`.
 pub(crate) async fn step_size<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     let Some(band) = parse_band(args.first()) else {
         return;
@@ -965,18 +909,15 @@ pub(crate) async fn step_size<T: Transport>(radio: &mut Radio<T>, args: &[&str])
         };
         match kenwood_thd75::types::StepSize::try_from(idx) {
             Ok(step) => match radio.set_step_size(band, step).await {
-                Ok(()) => aprintln!("{}", thd75_repl::output::step_size_set(band, step)),
-                Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+                Ok(()) => aprintln!("{}", output::step_size_set(band, step)),
+                Err(e) => aprintln!("{}", output::error(e)),
             },
-            Err(e) => aprintln!(
-                "{}",
-                thd75_repl::output::error(format_args!("invalid step index: {e}"))
-            ),
+            Err(e) => aprintln!("{}", output::error(format_args!("invalid step index: {e}"))),
         }
     } else {
         match radio.get_step_size(band).await {
-            Ok(step) => aprintln!("{}", thd75_repl::output::step_size_read(band, step)),
-            Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+            Ok(step) => aprintln!("{}", output::step_size_read(band, step)),
+            Err(e) => aprintln!("{}", output::error(e)),
         }
     }
 }
@@ -985,7 +926,7 @@ pub(crate) async fn step_size<T: Transport>(radio: &mut Radio<T>, args: &[&str])
 // Recall channel
 // ---------------------------------------------------------------------------
 
-/// Recall a memory channel on a band. Args: `<a|b> <channel_number>`.
+/// Run `recall <a|b> <number>`.
 pub(crate) async fn recall<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     if args.len() < 2 {
         aprintln!("Usage: recall <a or b> <channel number>");
@@ -1012,7 +953,7 @@ pub(crate) async fn recall<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     };
 
     match radio.tune_channel(band, channel).await {
-        Ok(()) => aprintln!("Band {} recalled channel {channel}", band_name(band)),
+        Ok(()) => aprintln!("Band {band} recalled channel {channel}"),
         Err(e) => aprintln!("Error: {e}"),
     }
 }
@@ -1021,12 +962,12 @@ pub(crate) async fn recall<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
 // GPS settings
 // ---------------------------------------------------------------------------
 
-/// Read the latest measured fix or set the GPS receiver and PC output.
+/// Run `gps fix` or `gps <on|off> <on|off>`.
 pub(crate) async fn gps<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     if args == ["fix"] {
         match gps_fix(radio).await {
             Ok(report) => aprintln!("{report}"),
-            Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+            Err(e) => aprintln!("{}", output::error(e)),
         }
         return;
     }
@@ -1051,17 +992,18 @@ pub(crate) async fn gps<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
         .with_enabled(gps_on)
         .with_pc_output(pc_on);
     match radio.set_gps_settings(settings).await {
-        Ok(()) => aprintln!("{}", thd75_repl::output::gps_settings(settings)),
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+        Ok(()) => aprintln!("{}", output::gps_settings(settings)),
+        Err(e) => aprintln!("{}", output::error(e)),
     }
 }
 
-/// Check GP and listen for up to two seconds without changing output routing.
+/// Wait up to two seconds for a position on this connection, and describe it or
+/// say why there is none.
 async fn gps_fix<T: Transport>(radio: &mut Radio<T>) -> Result<String, kenwood_thd75::Error> {
     let reports = radio.gps_report_count();
     let settings = radio.get_gps_settings().await?;
     if !settings.enabled() || !settings.pc_output() {
-        return Ok(thd75_repl::output::gps_settings(settings));
+        return Ok(output::gps_settings(settings));
     }
     if radio.gps_report_count() == reports {
         let mut monitor = radio.monitor();
@@ -1073,23 +1015,26 @@ async fn gps_fix<T: Transport>(radio: &mut Radio<T>) -> Result<String, kenwood_t
             let _event = event?;
         }
     }
-    let Some(fix) = radio.live_gps_fix() else {
+    let Some(live) = radio.live_gps_fix() else {
         return Ok(if radio.gps_report_count() == reports {
-            "No GPS reports. Check the PC output interface and GGA or RMC selection.".into()
+            "No GPS data came over this connection. See help gps.".into()
         } else {
-            "GPS reports received. No position fix.".into()
+            "The GPS has no position yet.".into()
         });
     };
     let quantity = |value: Option<f64>, unit: &str| {
         value.map_or_else(|| "unknown".to_owned(), |v| format!("{v:.1} {unit}"))
     };
-    let count = |value: Option<u8>| value.map_or_else(|| "unknown".to_owned(), |v| v.to_string());
+    let fix = live.fix();
+    let position = fix.position();
     Ok(format!(
-        "Latitude {:.5}, longitude {:.5} degrees\nQuality {}, satellites {}\nAltitude {}, speed {}, course {}",
-        fix.latitude_degrees(),
-        fix.longitude_degrees(),
-        count(fix.quality()),
-        count(fix.satellites()),
+        "Latitude {:.5}, longitude {:.5} degrees\nFix {}, satellites {}\nAltitude {}, speed {}, course {}",
+        position.latitude.degrees(),
+        position.longitude.degrees(),
+        fix.kind()
+            .map_or_else(|| "unknown".to_owned(), |kind| kind.to_string()),
+        fix.satellites()
+            .map_or_else(|| "unknown".to_owned(), |count| count.to_string()),
         quantity(fix.altitude_meters(), "meters"),
         quantity(fix.speed_knots(), "knots"),
         quantity(fix.course_degrees(), "degrees true")
@@ -1100,103 +1045,98 @@ async fn gps_fix<T: Transport>(radio: &mut Radio<T>) -> Result<String, kenwood_t
 // D-STAR commands
 // ---------------------------------------------------------------------------
 
-/// Read or set the D-STAR destination callsign (URCALL / "your call" field).
-/// With no args, reads the current destination. With args, sets it.
-pub(crate) async fn urcall<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
-    if args.is_empty() {
-        match radio.get_urcall().await {
-            Ok(entry) => {
-                aprintln!("{}", thd75_repl::output::urcall_read(&entry));
-            }
-            Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
-        }
-        return;
-    }
-
-    let Some(&callsign) = args.first() else {
+/// Run `callsign <1-6> [callsign [memo] | none]`.
+///
+/// A callsign and a memo keep their case and are one word each.
+pub(crate) async fn callsign<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
+    let usage = "callsign takes a slot 1 through 6, then optionally CALL [MEMO] or none";
+    let is_none = |word: &str| word.eq_ignore_ascii_case("none");
+    let Some((slot, values)) = args
+        .split_first()
+        .and_then(|(slot, values)| Some((parse_slot(slot)?, values)))
+    else {
+        aprintln!("{}", output::error(usage));
         return;
     };
-    let suffix = args.get(1).copied().unwrap_or("");
-    let callsign = match DstarCallsign::new(callsign) {
-        Ok(callsign) => callsign,
-        Err(e) => {
-            aprintln!("{}", thd75_repl::output::error(e));
-            return;
-        }
-    };
-    let suffix = match DstarSuffix::new(suffix) {
-        Ok(suffix) => suffix,
-        Err(e) => {
-            aprintln!("{}", thd75_repl::output::error(e));
-            return;
-        }
-    };
-    let success = thd75_repl::output::urcall_set(&callsign);
-    match radio.set_urcall(callsign, suffix).await {
-        Ok(()) => aprintln!("{success}"),
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
-    }
-}
-
-/// Set the D-STAR destination to CQCQCQ (general call to all stations).
-pub(crate) async fn cq<T: Transport>(radio: &mut Radio<T>) -> Result<(), ConfirmationError> {
-    if !confirm_transmit()? {
-        return Ok(());
-    }
-    match radio.set_cq().await {
-        Ok(()) => aprintln!("{}", thd75_repl::output::cq_set()),
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
-    }
-    Ok(())
-}
-
-/// Set the radio's reflector-link request destination. Args: `<name> <module>`.
-/// Example: `reflector REF030 C` selects the request for REF030 module C.
-pub(crate) async fn reflector<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
-    if args.len() < 2 {
-        aprintln!("Usage: reflector <name> <module>");
-        aprintln!("Example: reflector REF030 C");
-        return;
-    }
-
-    let (Some(&name), Some(&module_arg)) = (args.first(), args.get(1)) else {
-        return;
-    };
-    let name_typed = match ReflectorCallsign::try_from_str(name) {
-        Ok(name) => name,
-        Err(e) => {
-            aprintln!("{}", thd75_repl::output::error(e));
-            return;
-        }
-    };
-    let mut module_chars = module_arg.chars();
-    let module = if let (Some(module), None) = (module_chars.next(), module_chars.next()) {
-        match Module::try_from_char(module) {
-            Ok(module) => module,
-            Err(e) => {
-                aprintln!("{}", thd75_repl::output::error(e));
+    let result = match values {
+        [] => radio
+            .get_dstar_callsign(slot)
+            .await
+            .map(|entry| output::callsign_read(slot, &entry)),
+        [word] if is_none(word) => radio
+            .clear_dstar_callsign(slot)
+            .await
+            .map(|()| output::callsign_cleared(slot)),
+        [callsign, memo @ ..] if memo.len() <= 1 && !is_none(callsign) => {
+            let memo = memo.first().copied().unwrap_or_default();
+            let (Ok(callsign), Ok(memo)) = (DstarCallsign::new(callsign), DstarMemo::new(memo))
+            else {
+                aprintln!(
+                    "{}",
+                    output::error(
+                        "a callsign has up to 8 and a memo up to 4 ASCII characters, no comma"
+                    )
+                );
                 return;
-            }
+            };
+            let entry = DstarCallsignEntry::new(callsign, memo);
+            radio
+                .set_dstar_callsign(slot, &entry)
+                .await
+                .map(|()| output::callsign_set(slot, &entry))
         }
-    } else {
+        _ => {
+            aprintln!("{}", output::error(usage));
+            return;
+        }
+    };
+    match result {
+        Ok(message) => aprintln!("{message}"),
+        Err(error) => aprintln!("{}", output::error(error)),
+    }
+}
+
+/// Run `slot [1-6]`.
+pub(crate) async fn callsign_slot<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
+    let result = match args {
+        [] => radio.get_dstar_slot().await.map(output::callsign_slot_read),
+        [slot] if let Some(slot) = parse_slot(slot) => radio
+            .set_dstar_slot(slot)
+            .await
+            .map(|()| output::callsign_slot_set(slot)),
+        _ => {
+            aprintln!(
+                "{}",
+                output::error("slot takes no argument or one slot 1 through 6")
+            );
+            return;
+        }
+    };
+    match result {
+        Ok(message) => aprintln!("{message}"),
+        Err(error) => aprintln!("{}", output::error(error)),
+    }
+}
+
+fn parse_slot(text: &str) -> Option<DstarSlot> {
+    DstarSlot::new(text.parse().ok()?).ok()
+}
+
+/// Run `urcall`. The destination is part of the channel record of a band
+/// (`FO`), and no command sets it.
+pub(crate) async fn urcall<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
+    if !args.is_empty() {
         aprintln!(
             "{}",
-            thd75_repl::output::error("reflector module must be exactly one uppercase letter")
+            output::error("urcall only shows the destination. See help urcall.")
         );
         return;
-    };
-    let success = thd75_repl::output::reflector_link_requested(name_typed, module);
-    match radio.prepare_reflector_link(name_typed, module).await {
-        Ok(()) => aprintln!("{success}"),
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
     }
-}
-
-/// Set the radio's reflector-unlink request destination.
-pub(crate) async fn unreflector<T: Transport>(radio: &mut Radio<T>) {
-    match radio.prepare_reflector_unlink().await {
-        Ok(()) => aprintln!("{}", thd75_repl::output::reflector_unlink_requested()),
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+    for band in [Band::A, Band::B] {
+        match radio.get_frequency_full(band).await {
+            Ok(record) => aprintln!("{}", output::destination(band, &record.ur_call)),
+            Err(error) => aprintln!("{}", output::error(format_args!("Band {band}: {error}"))),
+        }
     }
 }
 
@@ -1204,17 +1144,12 @@ pub(crate) async fn unreflector<T: Transport>(radio: &mut Radio<T>) {
 // Operation band
 // ---------------------------------------------------------------------------
 
-/// Read or set the operation band. Args: `[a|b]`.
-///
-/// The operation band is the band the radio's own controls act on
-/// (BC command). With no argument, reads. Parsing is strict: a setter
-/// must not guess, so anything other than `a` or `b` prints an error
-/// without defaulting a supplied invalid token.
+/// Run `band [a|b]`.
 pub(crate) async fn band<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     let Some(arg) = args.first() else {
         match radio.get_band().await {
-            Ok(b) => aprintln!("{}", thd75_repl::output::operation_band_read(b)),
-            Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+            Ok(b) => aprintln!("{}", output::operation_band_read(b)),
+            Err(e) => aprintln!("{}", output::error(e)),
         }
         return;
     };
@@ -1224,29 +1159,23 @@ pub(crate) async fn band<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
         other => {
             aprintln!(
                 "{}",
-                thd75_repl::output::error(format_args!("unknown band {other:?}. Use a or b."))
+                output::error(format_args!("unknown band {other:?}. Use a or b."))
             );
             return;
         }
     };
     match radio.set_band(target).await {
-        Ok(()) => aprintln!("{}", thd75_repl::output::operation_band_set(target)),
-        Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+        Ok(()) => aprintln!("{}", output::operation_band_set(target)),
+        Err(e) => aprintln!("{}", output::error(e)),
     }
 }
 
-/// Read or set the USB audio output source (IO command, radio Menu 102).
-/// Args: `[af|if|detect]`.
-///
-/// `if` and `detect` stream the Band B IF or detection signal to a
-/// connected computer instead of received audio. The radio accepts
-/// them only in Single Band mode on Band B; on refusal a hint with
-/// the required steps is printed after the error.
+/// Run `ifout [af|if|detect]`. After a refusal it says what the radio needs.
 pub(crate) async fn ifout<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
     let Some(arg) = args.first() else {
         match radio.get_usb_audio_output().await {
-            Ok(mode) => aprintln!("{}", thd75_repl::output::usb_output_read(mode)),
-            Err(e) => aprintln!("{}", thd75_repl::output::error(e)),
+            Ok(mode) => aprintln!("{}", output::usb_output_read(mode)),
+            Err(e) => aprintln!("{}", output::error(e)),
         }
         return;
     };
@@ -1257,7 +1186,7 @@ pub(crate) async fn ifout<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
         other => {
             aprintln!(
                 "{}",
-                thd75_repl::output::error(format_args!(
+                output::error(format_args!(
                     "unknown output {other:?}. Use af, if, or detect."
                 ))
             );
@@ -1265,9 +1194,9 @@ pub(crate) async fn ifout<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
         }
     };
     match radio.set_usb_audio_output(target).await {
-        Ok(()) => aprintln!("{}", thd75_repl::output::usb_output_set(target)),
+        Ok(()) => aprintln!("{}", output::usb_output_set(target)),
         Err(e) => {
-            aprintln!("{}", thd75_repl::output::error(e));
+            aprintln!("{}", output::error(e));
             if !matches!(target, UsbAudioOutput::Audio) {
                 aprintln!("IF and Detect require Single Band mode on Band B.");
                 aprintln!("Type band b, then dualband off, and try again.");
@@ -1280,96 +1209,82 @@ pub(crate) async fn ifout<T: Transport>(radio: &mut Radio<T>, args: &[&str]) {
 // Status dump
 // ---------------------------------------------------------------------------
 
-/// Dump a full snapshot of the radio's current state in a single
-/// labelled block.
+/// Run `status`.
 ///
-/// Covers the most common readouts blind operators ask for at the
-/// start of a session: model, firmware, battery, clock, key lock,
-/// dual-band, bluetooth, VOX, and for each band the frequency, mode,
-/// transmit power, squelch, attenuator, and signal meter. Each read
-/// is independent: a failing call prints a `"not available"` line
-/// and the dump continues with the next field instead of aborting.
-///
-/// The S-meter value is a single parsed CAT observation. Invalid responses
-/// and transport failures produce `"not available"`, like the other fields.
+/// A value that cannot be read is `not available`, and the others follow.
 #[expect(
     clippy::cognitive_complexity,
-    reason = "The snapshot reports each independent field and continues after a failed read."
+    reason = "a list of independent values, each with its own way to fail"
 )]
 pub(crate) async fn status<T: Transport>(radio: &mut Radio<T>) {
     aprintln!("Reading radio status, please wait.");
 
     if let Ok(info) = radio.identify().await {
-        aprintln!("{}", thd75_repl::output::radio_model(info.model));
+        aprintln!("{}", output::radio_model(info.model));
     } else {
         aprintln!("Radio model: not available");
     }
     if let Ok(fw) = radio.get_firmware_version().await {
-        aprintln!("{}", thd75_repl::output::firmware_version(&fw));
+        aprintln!("{}", output::firmware_version(&fw));
     } else {
         aprintln!("Firmware version: not available");
     }
     if let Ok(level) = radio.get_battery_level().await {
-        aprintln!("{}", thd75_repl::output::battery(level));
+        aprintln!("{}", output::battery(level));
     } else {
         aprintln!("Battery level: not available");
     }
     if let Ok(time) = radio.get_real_time_clock().await {
-        aprintln!("{}", thd75_repl::output::clock(time));
+        aprintln!("{}", output::clock(time));
     } else {
         aprintln!("Radio clock: not available");
     }
-    aprintln!("Key lock: not available (no verified CAT operation)");
     if let Ok(mode) = radio.get_band_mode().await {
-        aprintln!(
-            "{}",
-            thd75_repl::output::dual_band(matches!(mode, BandMode::Dual))
-        );
+        aprintln!("{}", output::dual_band(matches!(mode, BandMode::Dual)));
     } else {
         aprintln!("Dual band: not available");
     }
     if let Ok(enabled) = radio.get_bluetooth().await {
-        aprintln!("{}", thd75_repl::output::bluetooth(enabled));
+        aprintln!("{}", output::bluetooth(enabled));
     } else {
         aprintln!("Bluetooth: not available");
     }
     if let Ok(on) = radio.get_vox().await {
-        aprintln!("{}", thd75_repl::output::vox(on));
+        aprintln!("{}", output::vox(on));
     } else {
         aprintln!("VOX: not available");
     }
 
     for band in [Band::A, Band::B] {
-        let name = band_name(band);
         if let Ok(frequency) = radio.get_frequency(band).await {
-            aprintln!("{}", thd75_repl::output::frequency(band, frequency));
+            aprintln!("{}", output::frequency(band, frequency));
         } else {
-            aprintln!("Band {name} frequency: not available");
+            aprintln!("Band {band} frequency: not available");
         }
         if let Ok(m) = radio.get_operating_mode(band).await {
-            aprintln!("{}", thd75_repl::output::mode_read(band, m));
+            aprintln!("{}", output::mode_read(band, m));
         } else {
-            aprintln!("Band {name} mode: not available");
+            aprintln!("Band {band} mode: not available");
         }
         if let Ok(level) = radio.get_power_level(band).await {
-            aprintln!("{}", thd75_repl::output::power_read(band, level));
+            aprintln!("{}", output::power_read(band, level));
         } else {
-            aprintln!("Band {name} power: not available");
+            aprintln!("Band {band} power: not available");
         }
         if let Ok(sq) = radio.get_squelch(band).await {
-            aprintln!("{}", thd75_repl::output::squelch_read(band, sq));
+            aprintln!("{}", output::squelch_read(band, sq));
         } else {
-            aprintln!("Band {name} squelch level: not available");
+            aprintln!("Band {band} squelch level: not available");
         }
         if let Ok(on) = radio.get_attenuator(band).await {
-            aprintln!("{}", thd75_repl::output::attenuator(band, on));
+            aprintln!("{}", output::attenuator(band, on));
         } else {
-            aprintln!("Band {name} attenuator: not available");
+            aprintln!("Band {band} attenuator: not available");
         }
         if let Ok(reading) = radio.get_smeter(band).await {
-            aprintln!("{}", thd75_repl::output::smeter(band, reading));
+            aprintln!("{}", output::smeter(band, reading));
         } else {
-            aprintln!("Band {name} S-meter: not available");
+            aprintln!("Band {band} S-meter: not available");
         }
     }
 

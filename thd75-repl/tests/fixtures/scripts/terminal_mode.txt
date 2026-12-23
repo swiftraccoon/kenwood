@@ -1,5 +1,3 @@
-# Radio answers MMDVM binary rather than CAT.
-# A CAT command must be intercepted by the terminal-mode guard with
-# guidance, not sent to the radio (which would block for the timeout).
+# The radio answers as a modem, so this command must not be sent.
 mode b
 quit

@@ -1,0 +1,7 @@
+tnc
+tnc aprs b
+tnc kiss
+tnc off a
+tnc kiss a
+tnc mmdvm
+quit

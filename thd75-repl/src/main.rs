@@ -1,76 +1,68 @@
-//! Accessible command-line REPL for the Kenwood TH-D75 transceiver.
-//!
-//! Designed for screen-reader compatibility: all output is plain text,
-//! one self-contained line at a time. No box-drawing, no cursor
-//! repositioning or terminal escape sequences. Dynamic text uses visible
-//! escapes and bounded physical lines through the shared output path.
-//!
-//! Also works as a scripting interface: pipe commands via stdin.
-//!
-//! # Modes
-//!
-//! The REPL has three transport states:
-//!
-//! - **CAT mode** (default): Direct radio control via CAT commands.
-//! - **APRS mode**: Entered via `aprs start`. The radio switches to KISS
-//!   TNC mode and APRS events (stations heard, messages) are announced
-//!   as they arrive. Exit with `aprs stop`.
-//! - **MMDVM ready**: A proved binary connection has no CAT access.
-//!   `dstar start` checks the TH-D75 Terminal modem and reclaims the
-//!   connection after two bounded status polls with automatic echo disabled.
-
-// proptest is a dev-dependency used by the library's unit tests; the bin
-// target's test build links dev-deps too. Acknowledge it so
-// `unused_crate_dependencies` stays silent for this compilation unit.
-#[cfg(test)]
-use proptest as _;
+#![doc = include_str!("../README.md")]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 
 use std::future::Future;
-use std::io::{IsTerminal as _, Write as _};
+use std::io::IsTerminal as _;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::Ordering;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use thd75_repl::aprintln;
-
-use aprs_is::{IgateMessaging, LoginState};
+use clap::error::ErrorKind;
 use clap::{Parser, ValueEnum};
+use cli_console::logging::LogOptions;
+use cli_console::{
+    Exit, Layout, Settings, Signal, Stream, UtcOffset, aprintln, configure, explain, finish,
+};
 use dstar_gateway_core::RoutingCallsign;
 use kenwood_thd75::LinkDiagnosis;
-use kenwood_thd75::memory::{
-    MCP_D75_SCHEMA_FIRMWARE, MCP_D75_SCHEMA_FIRMWARE_IDENTITIES, is_supported_mcp_d75_schema_target,
-};
 use kenwood_thd75::radio::programming::DetachedMcpPageUpdate;
 use kenwood_thd75::transport::EitherTransport;
-use kenwood_thd75::types::{DvGatewayMode, FirmwareIdentity, PcOutputInterface, RadioModel};
-use kenwood_thd75::{
-    AprsClient, AprsClientConfig, AprsEvent, AprsReportTimestamp, Ax25Address, DigipeaterAliases,
-    DigipeaterConfig, DirectMessageAddressee, IGateRfLocality, IGateToRfConfig, MessageText,
-    ObjectReport, PositionReport, ReportState, StatusText,
-};
+use kenwood_thd75::types::{DvGatewayMode, FirmwareIdentity, PcOutputInterface};
 use kenwood_thd75::{DstarGateway, FirmwareProfile, PersistentMmdvm, Radio};
 use mmdvm::core::{ModemMode, ModemStatus};
 use mmdvm::dstar::DstarModemConfig;
 
+use crate::script::Script;
+
+mod aprs_args;
+mod aprs_mode;
 mod backup;
 mod cat_monitor;
 mod channel;
+mod check;
 mod commands;
+mod confirm;
+mod help_text;
 mod journal;
+#[cfg(feature = "testing")]
+mod mock_scenarios;
+mod output;
 #[cfg(test)]
 mod process_tests;
 mod profile;
 #[cfg(test)]
 mod programming_script;
+mod script;
 mod transport;
+mod verbosity;
 
-static PROCESS_SIGNAL_EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+/// Lines that `last` can repeat unless `--history-lines` says otherwise.
+const HISTORY_LINES: usize = 30;
 
-/// Physical interface represented by an otherwise ambiguous explicit port.
+/// First signal that a radio operation took. The exit code names it, whatever
+/// the operation returned.
+static ROUTED_SIGNAL: Mutex<Option<Signal>> = Mutex::new(None);
+
+fn routed_signal() -> MutexGuard<'static, Option<Signal>> {
+    ROUTED_SIGNAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the serial port of `--port` leads to.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum PortInterface {
-    /// USB CDC control port.
+    /// The USB port of the radio.
     Usb,
-    /// Bluetooth SPP control port.
+    /// The paired radio.
     Bluetooth,
 }
 
@@ -83,394 +75,199 @@ impl From<PortInterface> for PcOutputInterface {
     }
 }
 
-/// Log verbosity level for the opt-in file sink.
-///
-/// The default is [`Self::Off`]: no file is created and no tracing
-/// output is written. File logging is enabled only when the user
-/// explicitly passes `--log-level` or `--trace`; this prevents the
-/// log files from accumulating on every normal session.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
-enum LogLevel {
-    /// No file logging (default).
-    Off,
-    /// Only errors.
-    Error,
-    /// Warnings and errors.
-    Warn,
-    /// Informational messages and state transitions.
-    Info,
-    /// Debug events (connect flow, keepalives, stream boundaries).
-    Debug,
-    /// Trace events (every packet, every slow-data frame).
-    Trace,
-}
-
-impl LogLevel {
-    /// Render the level as the string accepted by `EnvFilter::new`,
-    /// or `None` for [`Self::Off`] (in which case no file sink is
-    /// attached at all).
-    const fn as_filter(self) -> Option<&'static str> {
-        match self {
-            Self::Off => None,
-            Self::Error => Some("error"),
-            Self::Warn => Some("warn"),
-            Self::Info => Some("info"),
-            Self::Debug => Some("debug"),
-            Self::Trace => Some("trace"),
-        }
-    }
-}
-
-/// Offline commands that run before radio discovery and script loading.
+/// Commands that work on files and open no radio.
 #[derive(clap::Subcommand, Debug)]
 enum Subcommand {
-    /// Compare backups, preview settings or find regular channels offline.
+    /// Compare backups, find channels, or try a channel command on a backup.
     #[command(subcommand)]
     Backup(backup::Command),
 
-    /// Manage local operating profiles before radio discovery.
+    /// Show, compare and import the profiles of display and sound settings
     ///
-    /// Use list, fields, inspect NAME, import NAME IMAGE [FIELD...],
-    /// diff NAME IMAGE, compare NAME NAME, or journal.
-    /// Select home, mobile, travel or emergency.
+    /// Actions: fields, list, journal,
+    /// inspect NAME, compare NAME NAME,
+    /// import NAME BACKUP [SETTING...] and diff NAME BACKUP.
+    ///
+    /// NAME is home, mobile, travel or emergency. import needs a profile that
+    /// is empty and, without SETTING, takes all 16 settings.
+    /// `help profile` tells what else works with a radio.
+    #[command(verbatim_doc_comment)]
     Profile {
-        /// Offline operation and arguments, for example import home saved.d75.
-        #[arg(required = true)]
+        /// Action with its values, such as `import travel saved.d75 beep`.
+        #[arg(required = true, value_name = "ACTION")]
         operation: Vec<String>,
     },
 
-    /// Run the accessibility output self-check and print a report.
+    /// Test samples of the output against rules for screen readers.
     ///
-    /// Evaluates eight line rules on named sample strings and identifies six
-    /// rules requiring other tests. Zero means those evaluated samples passed.
-    /// Opens no radio connection.
+    /// Exit code 0 says that every sample follows the eight tested rules.
     Check,
 }
 
-/// Accessible REPL for the Kenwood TH-D75 transceiver.
+/// Controls a Kenwood TH-D75 from a terminal, in lines for a screen reader.
 ///
-/// Screen-reader friendly: plain text output, one line at a time.
-/// Also scriptable: pipe commands via stdin.
+/// The program connects to the radio and asks for commands until `quit`.
 #[derive(Parser, Debug)]
-#[command(version, about, color = clap::ColorChoice::Never)]
+#[command(
+    version,
+    override_usage = "thd75-repl [OPTIONS] [COMMAND]...",
+    disable_help_subcommand = true,
+    subcommand_help_heading = "Commands for files, without a radio"
+)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "clap derive maps each `bool` flag to a discrete CLI switch (`--timestamps`, \
-              `--local-time`, `--quiet`, etc.). Grouping them into a bitflags \
-              enum would break the derive macro's parser generation and the --help documentation \
-              format users expect."
+    reason = "each `bool` is an option of the command line"
 )]
 struct Cli {
-    /// Optional subcommand. Defaults to interactive REPL if omitted.
     #[command(subcommand)]
     command_mode: Option<Subcommand>,
 
-    /// Serial port path (default: auto-discover USB, then Bluetooth).
-    #[arg(short, long)]
+    /// Port of the radio, such as `/dev/cu.usbmodem101` or `COM5`.
+    ///
+    /// Without it the program takes the radio on USB, else the paired one.
+    /// On macOS and Linux a Bluetooth address selects one paired radio,
+    /// such as `--port 00-11-22-33-44-55`. On Windows name the port of a
+    /// paired radio and add `--port-interface bluetooth`.
+    #[arg(short, long, verbatim_doc_comment)]
     port: Option<String>,
 
-    /// Physical interface used by `--port` when its path is ambiguous.
+    /// What the port is, if its name does not tell.
     ///
-    /// Auto-discovered endpoints and recognizable USB/Bluetooth paths do not
-    /// need this. Windows `COM` ports and custom symlinks must specify it
-    /// before selecting a transport preset for that endpoint.
-    #[arg(long, value_enum, requires = "port")]
+    /// Say it for a `COM` port and for a link to a port.
+    #[arg(long, value_enum, requires = "port", value_name = "INTERFACE")]
     port_interface: Option<PortInterface>,
 
-    /// Inspect CAT identity, firmware, Bluetooth and TNC, then close without recovery.
+    /// Show model, firmware, Bluetooth and TNC of the radio, then end.
+    ///
+    /// Nothing is changed, and the first error ends it.
     #[arg(long, conflicts_with_all = ["script", "command", "exit_terminal_mode", "set_gateway_off"])]
     diagnose: bool,
 
-    /// Baud rate for serial connection.
+    /// Speed of the USB port. Bluetooth has its own.
     #[arg(short, long, default_value = "115200")]
     baud: NonZeroU32,
 
-    /// Prepend timestamps to all output lines (e.g. `[14:32:07]`).
+    /// Put the time of day in UTC before every line, such as `[14:32:07]`.
     #[arg(short, long)]
     timestamps: bool,
 
-    /// Display timestamps in local time instead of UTC.
+    /// Put the local time before every line.
     ///
-    /// The offset is detected at startup by running `date +%z`. If
-    /// detection fails, a warning is printed and UTC is used. Implies
-    /// `--timestamps`.
-    #[arg(long)]
+    /// Its offset from UTC is read once, at the start. If the system does
+    /// not know it, the program prints a warning and shows UTC.
+    #[arg(long, verbatim_doc_comment)]
     local_time: bool,
 
-    /// Override the UTC offset used for timestamps, e.g. `+05:30`,
-    /// `-08:00`, or `+0530`. Implies `--timestamps`.
-    #[arg(long, value_parser = parse_utc_offset)]
-    utc_offset: Option<time::UtcOffset>,
-
-    /// Enable file logging at the given level (default: no file).
+    /// Put the time at this offset from UTC before every line.
     ///
-    /// File location (one fresh file per session, suffix is the UTC
-    /// session start time at second granularity):
-    /// - macOS: `~/Library/Logs/thd75-repl/thd75-repl.log.<YYYY-MM-DD-HHMMSS>`
-    /// - Linux: `~/.local/state/thd75-repl/thd75-repl.log.<YYYY-MM-DD-HHMMSS>`
-    /// - Windows: `%LOCALAPPDATA%\thd75-repl\logs\thd75-repl.log.<YYYY-MM-DD-HHMMSS>`
-    ///
-    /// Logging reserves an exclusive new file; same-second collisions receive
-    /// numbered suffixes. Old files accumulate until removed. The asynchronous
-    /// sink is best effort and can discard records under sustained load.
-    #[arg(long, value_enum, default_value_t = LogLevel::Off)]
-    log_level: LogLevel,
+    /// Such as `+05:30`, `-08:00` or `+0530`.
+    #[arg(long, allow_hyphen_values = true, value_name = "OFFSET")]
+    utc_offset: Option<UtcOffset>,
 
-    /// Shorthand for `--log-level=trace`. Creates the log file and
-    /// selects the most detailed tracing filter.
-    #[arg(long)]
-    trace: bool,
+    #[command(flatten)]
+    log: LogOptions,
 
-    /// Read commands from a script file (use `-` for stdin) and exit.
+    /// Run the commands of a file, one in each line, then end.
     ///
-    /// One command per line. `#` at line start is a comment. Blank
-    /// lines are skipped. `exit`/`quit` ends the script. Errors from
-    /// individual commands are printed and the script continues.
-    #[arg(long)]
+    /// `-` is the standard input. Empty lines and lines that start with `#`
+    /// are skipped. It goes on after a wrong command and after one that the
+    /// radio refuses, and ends at `quit` or with the file.
+    #[arg(long, value_name = "FILE", verbatim_doc_comment)]
     script: Option<std::path::PathBuf>,
 
-    /// Use a programmed mock radio instead of real hardware.
-    ///
-    /// Only available when compiled with the `testing` cargo feature.
-    /// Used by integration tests to drive the REPL loop without a
-    /// physical radio attached. Scenario names are defined in
-    /// `thd75_repl::mock_scenarios::build`.
+    /// Use a scripted radio, for the tests of this program.
     #[cfg(feature = "testing")]
-    #[arg(long)]
+    #[arg(long, value_name = "SCENARIO")]
     mock_radio: Option<String>,
 
-    /// Maximum number of output lines retained by the `last` history
-    /// buffer (default: 30). Older lines are evicted first. Setting
-    /// this to 0 disables history recording entirely.
-    #[arg(long, default_value_t = thd75_repl::HISTORY_CAPACITY_DEFAULT)]
+    /// Number of the latest lines that `last` can repeat; 0 for none.
+    #[arg(long, default_value_t = HISTORY_LINES, value_name = "LINES")]
     history_lines: usize,
 
-    /// Skip transmit confirmation prompts.
+    /// Transmit without asking first.
     ///
-    /// By default every transmit command (`cq`, `beacon`, `position`,
-    /// `msg`, and CAT routing requests) prompts before changing transmit intent. Pass
-    /// `--yes` to disable the prompt globally; required when running
-    /// a script in automation and also useful for interactive sessions
-    /// where the operator does not want to be asked every time.
-    #[arg(long)]
+    /// A script needs it for each command that asks: nobody can answer
+    /// there. `help confirm` names them.
+    #[arg(long, verbatim_doc_comment)]
     yes: bool,
 
-    /// If the radio is found in Reflector Terminal Mode, guide an exit
-    /// (prompt for the Menu 650 change) and reconnect the retained connection.
+    /// Wait until you turn DV Gateway off at the radio, then connect again.
+    ///
+    /// For a radio that is in DV Gateway mode (Menu 650) on this connection.
     #[arg(long)]
     exit_terminal_mode: bool,
 
-    /// Clear the DV Gateway (Menu 650) flag via a memory write, then
-    /// exit. Works over whichever port keeps CAT alive: when the
-    /// radio is in Reflector Terminal Mode bound to Bluetooth (Menu
-    /// 985), connect over USB so the programming handshake is routed.
-    /// The radio reboots into normal control; no menu keypresses are
-    /// needed on the radio.
-    #[arg(long)]
+    /// Turn DV Gateway (Menu 650) off, then end.
+    ///
+    /// It needs the connection that takes commands: USB while the radio is
+    /// a modem over Bluetooth (Menu 985), and the other way round. The
+    /// setting is written to the memory of the radio, which starts again.
+    #[arg(long, verbatim_doc_comment)]
     set_gateway_off: bool,
 
-    /// Command to run after startup (for example, "status").
+    /// One command, such as `status` or `tune b 446.100`
     ///
-    /// If provided, the command is executed immediately after connecting.
-    /// The REPL continues normally after the command completes.
-    #[arg(trailing_var_arg = true)]
+    /// `help` lists them. Options come before the command. After it the
+    /// prompt asks for the next one.
+    #[arg(trailing_var_arg = true, verbatim_doc_comment)]
     command: Vec<String>,
 }
 
-/// Determine the on-disk directory where per-session log files
-/// should be written. Returns `None` if no suitable directory can
-/// be derived from the environment (extremely rare: only if
-/// `home_dir()` is unset on Unix or `data_local_dir()` is unset on
-/// Windows).
-///
-/// Locations follow platform convention:
-/// - macOS: `$HOME/Library/Logs/thd75-repl`
-/// - Linux: `$XDG_STATE_HOME/thd75-repl` (falls back to
-///   `$HOME/.local/state/thd75-repl`)
-/// - Windows: `%LOCALAPPDATA%\thd75-repl\logs`
-fn log_directory() -> Option<std::path::PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut path = dirs_next::home_dir()?;
-        path.push("Library");
-        path.push("Logs");
-        path.push("thd75-repl");
-        Some(path)
+impl Cli {
+    /// Command to run after startup, as one line.
+    fn startup_command(&self) -> Option<String> {
+        (!self.command.is_empty()).then(|| self.command.join(" "))
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        let mut path = dirs_next::data_local_dir()?;
-        path.push("thd75-repl");
-        path.push("logs");
-        Some(path)
+    /// The words after `help`, when that is all that the program has to do.
+    fn help_words(&self) -> Option<Vec<&str>> {
+        let mut words = self.command.iter().flat_map(|part| part.split_whitespace());
+        let help = matches!(words.next(), Some(word) if is_help(word));
+        (help && self.script.is_none()).then(|| words.collect())
     }
 
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    {
-        // Linux / BSD: prefer $XDG_STATE_HOME, else $HOME/.local/state.
-        if let Some(xdg) = std::env::var_os("XDG_STATE_HOME") {
-            let mut path = std::path::PathBuf::from(xdg);
-            path.push("thd75-repl");
-            return Some(path);
-        }
-        let mut path = dirs_next::home_dir()?;
-        path.push(".local");
-        path.push("state");
-        path.push("thd75-repl");
-        Some(path)
-    }
-}
-
-/// Guard returned by [`init_logging`] that must be kept alive for the
-/// whole process lifetime. Dropping it terminates the background
-/// flush thread for the non-blocking file sink, which would cause
-/// late log lines to be silently discarded, so `main` stores it in
-/// a local variable whose scope spans the entire runtime.
-struct LoggingGuard {
-    /// Keeps the non-blocking file sink's flush thread alive until
-    /// the program exits. The inner `WorkerGuard` is intentionally
-    /// unused apart from its `Drop` impl.
-    _file_worker: Option<tracing_appender::non_blocking::WorkerGuard>,
-}
-
-/// Configure the global tracing subscriber, returning a
-/// [`LoggingGuard`] that must be kept alive for the full process
-/// lifetime.
-///
-/// **Default behaviour: no logging at all.** Neither a file sink nor
-/// a stderr sink is attached. The interactive REPL terminal only
-/// shows shared message output and no log file accumulates
-/// on disk. This keeps normal sessions cheap and quiet.
-///
-/// Opt-in logging is controlled by CLI flags:
-/// - `--log-level=X` creates a fresh per-session file at level X
-/// - `--trace` is shorthand for `--log-level=trace`
-///
-/// For power users who want live log output on stderr, `RUST_LOG` is
-/// still honoured. Setting e.g. `RUST_LOG=dstar_gateway=debug` routes
-/// matching events to stderr at the requested level. `RUST_LOG` does
-/// NOT enable the file sink on its own: file logging is file-flag
-/// controlled, stderr logging is env-var controlled, and the two are
-/// independent.
-fn init_logging(cli: &Cli) -> LoggingGuard {
-    use tracing_subscriber::Layer as _;
-    use tracing_subscriber::fmt;
-    use tracing_subscriber::layer::SubscriberExt as _;
-    use tracing_subscriber::util::SubscriberInitExt as _;
-    use tracing_subscriber::{EnvFilter, Registry};
-
-    // Resolve the effective file level. `--trace` overrides
-    // `--log-level` (shorthand for the most verbose setting).
-    let file_level = if cli.trace {
-        LogLevel::Trace
-    } else {
-        cli.log_level
-    };
-
-    // stderr layer is opt-in via `RUST_LOG` only. Default is silent.
-    let stderr_layer = std::env::var("RUST_LOG").ok().map(|spec| {
-        fmt::layer()
-            .with_writer(std::io::stderr)
-            .with_ansi(false)
-            .with_filter(EnvFilter::new(spec))
-    });
-
-    // File layer is opt-in via `--log-level` / `--trace`. Default is
-    // no file created at all. When enabled, a fresh per-session file
-    // is written to the platform-appropriate log directory. The
-    // Filename collisions use exclusive creation and numbered suffixes.
-    let mut file_layer_opt = None;
-    let mut worker_guard = None;
-    let mut announced_path = None;
-    if let Some(level_str) = file_level.as_filter() {
-        if let Some(dir) = log_directory() {
-            if let Err(e) = std::fs::create_dir_all(&dir) {
-                aprintln!(
-                    "Warning: could not create log directory {}: {e}. \
-                     File logging disabled.",
-                    dir.display()
-                );
-            } else {
-                let session_suffix = time::OffsetDateTime::now_utc()
-                    .format(time::macros::format_description!(
-                        "[year]-[month]-[day]-[hour][minute][second]"
-                    ))
-                    .unwrap_or_else(|_| "session".to_string());
-                match reserve_log_file(&dir, &session_suffix) {
-                    Ok((path, file)) => {
-                        let (writer, guard) = tracing_appender::non_blocking(file);
-                        let layer = fmt::layer()
-                            .with_writer(writer)
-                            .with_ansi(false)
-                            .with_filter(EnvFilter::new(level_str));
-                        file_layer_opt = Some(layer);
-                        worker_guard = Some(guard);
-                        announced_path = Some(path);
-                    }
-                    Err(e) => {
-                        aprintln!(
-                            "Warning: could not create log file {}: {e}. \
-                             File logging disabled.",
-                            dir.display()
-                        );
-                    }
-                }
-            }
-        } else {
-            aprintln!(
-                "Warning: could not determine a log directory for this \
-                 platform. File logging disabled."
-            );
-        }
-    }
-
-    Registry::default()
-        .with(stderr_layer)
-        .with(file_layer_opt)
-        .init();
-
-    if let Some(path) = announced_path {
-        // Per-session file: a fresh log file was just created for
-        // this invocation. Print the concrete filename so users can
-        // copy-paste it into bug reports.
-        aprintln!(
-            "Logging at {} to {}.",
-            file_level.as_filter().unwrap_or("off"),
-            path.display(),
+    /// Check what the option parser cannot, before anything is opened.
+    fn validate(&self) -> Result<(), clap::Error> {
+        let offline = matches!(
+            self.command_mode,
+            Some(Subcommand::Backup(_) | Subcommand::Profile { .. })
         );
-    }
-
-    LoggingGuard {
-        _file_worker: worker_guard,
-    }
-}
-
-fn reserve_log_file(
-    directory: &std::path::Path,
-    session_suffix: &str,
-) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
-    for collision in 0..1024 {
-        let name = if collision == 0 {
-            format!("thd75-repl.log.{session_suffix}")
-        } else {
-            format!("thd75-repl.log.{session_suffix}.{collision}")
-        };
-        let path = directory.join(name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
+        if offline
+            && (self.script.is_some()
+                || self.diagnose
+                || self.exit_terminal_mode
+                || self.set_gateway_off)
         {
-            Ok(file) => return Ok((path, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
+            return Err(clap::Error::raw(
+                ErrorKind::ArgumentConflict,
+                "backup and profile work on files. Use them without --script, --diagnose, \
+                 --exit-terminal-mode and --set-gateway-off.",
+            ));
         }
+        if let Some(command) = self.startup_command() {
+            let _terminal = self
+                .preflight(&command)
+                .map_err(|error| clap::Error::raw(ErrorKind::ValueValidation, error))?;
+        }
+        Ok(())
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "all 1024 per-second session log names are in use",
-    ))
+
+    /// Check a D-STAR command before the radio is opened, and return whether
+    /// the command needs a persistent binary connection.
+    fn preflight(&self, command: &str) -> Result<bool, DstarStartError> {
+        let parts: Vec<_> = command.split_whitespace().collect();
+        if !parts
+            .first()
+            .is_some_and(|word| word.eq_ignore_ascii_case("dstar"))
+        {
+            return Ok(false);
+        }
+        let _config = parse_dstar_command(&parts)?;
+        if self.exit_terminal_mode || self.set_gateway_off {
+            return Err(DstarStartError::ConflictingExit);
+        }
+        Ok(true)
+    }
 }
 
 /// Open a serial or native Bluetooth connection
@@ -492,232 +289,137 @@ fn open_real_transport(
     Ok((opened, rt))
 }
 
-/// Parse a UTC offset string like `+05:30`, `-08:00`, `+0530`, or
-/// `+5`. Returns a checked fixed offset, positive for east of UTC.
-///
-/// Accepted forms:
-/// - `+HH:MM`, `-HH:MM`
-/// - `+HHMM`, `-HHMM`
-/// - `+H`, `-H` (hours only, no minutes)
-/// - Leading sign is optional for positive offsets.
-fn parse_utc_offset(s: &str) -> Result<time::UtcOffset, OffsetError> {
-    if s.is_empty() {
-        return Err(OffsetError::Syntax);
-    }
-    // Reject non-ASCII up front: the slicing below is byte-indexed,
-    // and a multi-byte character straddling a slice boundary would
-    // panic instead of reaching the graceful invalid-offset error.
-    if !s.is_ascii() {
-        return Err(OffsetError::Syntax);
-    }
-    let bytes = s.as_bytes();
-    let (sign, rest) = match bytes.first() {
-        Some(b'+') => (1i32, s.get(1..).unwrap_or("")),
-        Some(b'-') => (-1i32, s.get(1..).unwrap_or("")),
-        _ => (1i32, s),
+fn main() -> Exit {
+    // Help and usage errors follow the layout, too.
+    configure(Settings {
+        layout: Layout::Ascii,
+        ..Settings::default()
+    });
+    let cli: Cli = match cli_console::parse() {
+        Ok(cli) => cli,
+        Err(exit) => return exit,
     };
-    if rest.is_empty() {
-        return Err(OffsetError::Syntax);
+    configure_process(&cli);
+    if let Err(error) = cli.validate() {
+        return explain(&error);
     }
-    let (h_str, m_str) = if let Some((h, m)) = rest.split_once(':') {
-        (h, m)
-    } else if rest.len() >= 3 {
-        let split = rest.len() - 2;
-        (
-            rest.get(..split).unwrap_or_default(),
-            rest.get(split..).unwrap_or_default(),
-        )
-    } else {
-        (rest, "0")
+    let exit = finish(run(&cli));
+    let signal = *routed_signal();
+    signal.map_or(exit, Exit::Signal)
+}
+
+/// Apply the options for messages and transmit confirmation to this process.
+fn configure_process(cli: &Cli) {
+    let mut unknown_offset = None;
+    let timestamps = match cli.utc_offset {
+        None if cli.local_time => Some(local_offset().unwrap_or_else(|error| {
+            unknown_offset = Some(error);
+            UtcOffset::UTC
+        })),
+        None if cli.timestamps => Some(UtcOffset::UTC),
+        offset => offset,
     };
-    let h: i32 = h_str.parse().map_err(OffsetError::Number)?;
-    let m: i32 = m_str.parse().map_err(OffsetError::Number)?;
-    if !(0..=14).contains(&h) {
-        return Err(OffsetError::Hours(h));
+    configure(Settings {
+        layout: Layout::Ascii,
+        timestamps,
+        history: cli.history_lines,
+    });
+    if let Some(error) = unknown_offset {
+        aprintln!("{}", output::local_offset_unavailable(error));
     }
-    if !(0..=59).contains(&m) {
-        return Err(OffsetError::Minutes(m));
-    }
-    time::UtcOffset::from_whole_seconds(sign * (h * 3600 + m * 60)).map_err(OffsetError::Range)
-}
-
-#[derive(Debug)]
-enum OffsetError {
-    Syntax,
-    Number(std::num::ParseIntError),
-    Hours(i32),
-    Minutes(i32),
-    Range(time::error::ComponentRange),
-}
-
-impl std::fmt::Display for OffsetError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Syntax => f.write_str("use a signed UTC offset such as +05:30 or -0800"),
-            Self::Number(error) => write!(f, "invalid UTC offset number: {error}"),
-            Self::Hours(value) => write!(f, "UTC offset hours {value} are outside 0 through 14"),
-            Self::Minutes(value) => {
-                write!(f, "UTC offset minutes {value} are outside 0 through 59")
-            }
-            Self::Range(error) => std::fmt::Display::fmt(error, f),
-        }
-    }
-}
-
-impl std::error::Error for OffsetError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Number(error) => Some(error),
-            Self::Range(error) => Some(error),
-            Self::Syntax | Self::Hours(_) | Self::Minutes(_) => None,
-        }
-    }
-}
-
-fn main() -> std::process::ExitCode {
-    let result = run_main();
-    let signal_exit_code = PROCESS_SIGNAL_EXIT_CODE.load(Ordering::Acquire);
-    match result {
-        Ok(()) if signal_exit_code == 0 => std::process::ExitCode::SUCCESS,
-        Ok(()) => std::process::ExitCode::from(u8::try_from(signal_exit_code).unwrap_or(1)),
-        Err(e) => {
-            let mut stderr = std::io::stderr().lock();
-            let display = e.to_string();
-            let display = display.strip_prefix("error: ").unwrap_or(&display);
-            for line in thd75_repl::render_message(&format!("Error: {display}"), None) {
-                if writeln!(stderr, "{line}").is_err() {
-                    break;
-                }
-            }
-            if signal_exit_code == 0 {
-                std::process::ExitCode::FAILURE
-            } else {
-                std::process::ExitCode::from(u8::try_from(signal_exit_code).unwrap_or(1))
-            }
-        }
-    }
-}
-
-/// Apply process-global output and confirmation options before startup output.
-fn configure_process_options(cli: &Cli) -> bool {
-    thd75_repl::set_history_capacity(cli.history_lines);
-
     if cli.yes {
-        thd75_repl::confirm::set_required(false);
+        confirm::set_required(false);
     }
-    // Script mode also covers piped stdin: a confirmation prompt cannot be
-    // answered there without consuming the next queued command.
-    let in_script_mode = cli.script.is_some();
-    if in_script_mode || !std::io::stdin().is_terminal() {
-        thd75_repl::confirm::set_script_mode(true);
+    // A prompt cannot be answered from a script or a pipe without taking the
+    // next command for the answer.
+    if cli.script.is_some() || !std::io::stdin().is_terminal() {
+        confirm::set_script_mode(true);
     }
-
-    let mut local_offset_error = None;
-    let timestamp_mode = if cli.local_time || cli.utc_offset.is_some() {
-        let offset = cli.utc_offset.unwrap_or_else(|| {
-            time::UtcOffset::current_local_offset().unwrap_or_else(|error| {
-                local_offset_error = Some(error);
-                time::UtcOffset::UTC
-            })
-        });
-        thd75_repl::TimestampMode::Offset(offset)
-    } else if cli.timestamps {
-        thd75_repl::TimestampMode::Utc
-    } else {
-        thd75_repl::TimestampMode::Disabled
-    };
-    thd75_repl::set_timestamp_mode(timestamp_mode);
-    if let Some(error) = local_offset_error {
-        aprintln!("Warning: local UTC offset unavailable: {error}. Using UTC.");
-    }
-
-    in_script_mode
 }
 
-fn run_offline(cli: &Cli, command: &Subcommand) -> AppResult<()> {
+/// Offset of the local time from UTC at this moment.
+fn local_offset() -> AppResult<UtcOffset> {
+    let offset = time::UtcOffset::current_local_offset()?;
+    Ok(UtcOffset::from_minutes(offset.whole_minutes())?)
+}
+
+fn run_offline(command: &Subcommand) -> AppResult<()> {
     match command {
-        Subcommand::Backup(_) | Subcommand::Profile { .. }
-            if cli.script.is_some()
-                || cli.diagnose
-                || cli.exit_terminal_mode
-                || cli.set_gateway_off =>
-        {
-            Err("Use backup or profile separately from scripts and radio operations.".into())
-        }
         Subcommand::Backup(action) => action.run(),
         Subcommand::Profile { operation } => {
             let args = operation.iter().map(String::as_str).collect::<Vec<_>>();
             profile::offline(&args)
         }
         Subcommand::Check => {
-            if thd75_repl::check::run() == 0 {
+            if check::run() {
                 Ok(())
             } else {
-                Err("sample output failed the evaluated accessibility rules".into())
+                Err("some samples break a rule for screen readers".into())
             }
         }
     }
 }
 
-fn run_main() -> AppResult<()> {
-    let cli = match Cli::try_parse() {
-        Ok(cli) => cli,
-        Err(error) if error.exit_code() == 0 => {
-            thd75_repl::emit_output(error.to_string().trim_end_matches('\n'));
-            return finish_output(Ok(()));
+/// Read the commands of a script, or say which file cannot be read.
+fn load_script(path: &std::path::Path) -> Result<Script, String> {
+    Script::from_path(path)
+        .map_err(|error| format!("Cannot read script {}: {error}", path.display()))
+}
+
+/// Whether a word asks for help.
+fn is_help(word: &str) -> bool {
+    word.eq_ignore_ascii_case("help") || word == "?"
+}
+
+/// Answer `help` with these words after it. Without a word it lists `commands`.
+fn help(words: &[&str], commands: &str) -> AppResult<()> {
+    match words {
+        [] => aprintln!("{commands}"),
+        [word, ..] if word.eq_ignore_ascii_case("all") => {
+            for text in help_text::topics() {
+                aprintln!("{text}");
+                aprintln!();
+            }
         }
-        Err(error) => return Err(error.into()),
-    };
+        [word, ..] => {
+            let text = help_text::topic(word)
+                .ok_or_else(|| format!("no help about {word:?}. help lists the commands."))?;
+            aprintln!("{text}");
+        }
+    }
+    Ok(())
+}
 
-    let in_script_mode = configure_process_options(&cli);
-
+fn run(cli: &Cli) -> AppResult<()> {
     if let Some(command) = &cli.command_mode {
-        return finish_output(run_offline(&cli, command));
+        return run_offline(command);
+    }
+    if let Some(words) = cli.help_words() {
+        return help(&words, help_text::CAT_COMMANDS);
     }
 
-    let initial_command = (!cli.command.is_empty()).then(|| cli.command.join(" "));
-    let script = cli
-        .script
-        .as_deref()
-        .map(thd75_repl::script::Script::from_path)
-        .transpose()?;
+    let initial_command = cli.startup_command();
+    let script = cli.script.as_deref().map(load_script).transpose()?;
     let mut terminal_check = false;
     for command in initial_command
         .iter()
-        .chain(script.iter().flat_map(thd75_repl::script::Script::commands))
+        .chain(script.iter().flat_map(Script::commands))
     {
-        terminal_check |= preflight_startup_command(command)?;
-    }
-    if terminal_check && (cli.exit_terminal_mode || cli.set_gateway_off) {
-        return Err(DstarStartError::ConflictingExit.into());
+        terminal_check |= cli.preflight(command)?;
     }
 
-    // Configure logging before anything else so the file captures
-    // the full startup sequence. The guard returned here must live
-    // until the program exits; dropping it would terminate the
-    // background flush thread and silently drop late log lines.
-    let _logging_guard = init_logging(&cli);
+    // The log starts before the connection, so that it has all of its steps.
+    let log = cli.log.start(env!("CARGO_PKG_NAME"));
+    log.announce(Stream::Stdout);
 
-    aprintln!(
-        "{}",
-        thd75_repl::output::startup_banner(env!("CARGO_PKG_VERSION"))
-    );
-
-    // Create the Tokio runtime before transport discovery because the serial
-    // path registers a mio descriptor while it opens. Native macOS Bluetooth
-    // is isolated in a helper process whose main thread owns IOBluetooth and
-    // its CFRunLoop, so the host runtime has no thread-affinity requirement.
-    //
-    // When compiled with the `testing` feature and `--mock-radio
-    // <scenario>` is passed, short-circuit the real transport
-    // discovery entirely and construct a programmed `MockTransport`
-    // instead.
+    // A serial port registers itself with the runtime while it opens, so the
+    // runtime comes first. Bluetooth on macOS has a process of its own.
     #[cfg(feature = "testing")]
     let (opened, rt) = if let Some(ref scenario) = cli.mock_radio {
-        let mock = thd75_repl::mock_scenarios::build(scenario).ok_or_else(|| {
+        let mock = mock_scenarios::build(scenario).ok_or_else(|| {
             format!(
-                "Unknown mock scenario: {scenario}. Known: simple, empty, startup, \
-                 mmdvm, mmdvm_takeover, dstar, dstar_foreign, diagnose, monitor, battery, aprs."
+                "Unknown mock scenario: {scenario}. Known: {}.",
+                mock_scenarios::NAMES.join(", ")
             )
         })?;
         let rt = tokio::runtime::Runtime::new()?;
@@ -748,41 +450,34 @@ fn run_main() -> AppResult<()> {
         transport,
         endpoint_interface,
     } = opened;
-    tracing::debug!(?endpoint_interface, "selected physical interface");
-
-    aprintln!("{}", thd75_repl::output::connected_via(&label));
+    tracing::debug!(label, ?endpoint_interface, "opened the port");
 
     if cli.diagnose {
-        return finish_output(rt.block_on(diagnose(transport, endpoint_interface)));
+        aprintln!("{}", output::port(&label));
+        return rt.block_on(diagnose(transport, endpoint_interface));
     }
-
-    // `--set-gateway-off`: clear the DV Gateway flag and exit, without
-    // entering the interactive loop. Runs over whatever port answered
-    // (use USB when Bluetooth is busy in terminal mode).
     if cli.set_gateway_off {
+        aprintln!("{}", output::port(&label));
         let local = tokio::task::LocalSet::new();
-        return finish_output(local.block_on(&rt, run_set_gateway_off(transport)));
+        return local.block_on(&rt, run_set_gateway_off(transport));
     }
 
-    // Keep the REPL's existing local owner scope. The MMDVM pump itself is
-    // runtime-spawned, and Bluetooth's CFRunLoop lives entirely in the private
-    // transport helper.
     let local = tokio::task::LocalSet::new();
-    let result = local.block_on(
+    local.block_on(
         &rt,
         run_repl(
             transport,
             ReplOptions {
+                label,
                 endpoint_interface,
                 initial_command,
                 script,
-                script_mode: in_script_mode,
+                script_mode: cli.script.is_some(),
                 terminal_check,
                 exit_terminal_mode: cli.exit_terminal_mode,
             },
         ),
-    );
-    finish_output(result)
+    )
 }
 
 async fn diagnose<T: kenwood_transport::Transport>(
@@ -795,43 +490,45 @@ async fn diagnose<T: kenwood_transport::Transport>(
     let closed = radio.disconnect().await.map_err(Into::into);
     let report = finish_with_cleanup(result, closed)?;
     let profile = FirmwareCapabilities::from_identity(&report.firmware).profile();
-    let name = match profile {
-        FirmwareProfile::StandardCat => "Standard CAT",
-        FirmwareProfile::AzimuthAutomation => "Azimuth, automation ABI unchecked",
-        FirmwareProfile::Unknown => "Unknown",
+    let firmware = match profile {
+        FirmwareProfile::StandardCat => "Kenwood",
+        FirmwareProfile::AzimuthAutomation => "Azimuth",
+        FirmwareProfile::Unknown => "not known to this program",
     };
     match interface {
         transport::EndpointInterface::Known(value) => aprintln!("Interface: {value}"),
         transport::EndpointInterface::UnspecifiedExplicitPort => {
-            aprintln!("Interface: unspecified serial");
+            aprintln!("Interface: unknown, --port-interface can tell it");
         }
     }
     aprintln!("Model: {}", report.model);
-    aprintln!("Firmware: {} ({name})", report.firmware);
+    aprintln!("Type: {}", report.identity.model_code());
+    aprintln!("Firmware: {} ({firmware})", report.firmware);
+    let availability = |supported| {
+        if supported {
+            "available"
+        } else {
+            "not available"
+        }
+    };
     aprintln!(
-        "Serial identity: verified. Model code: {}",
-        report.identity.model_code()
+        "Command GM: {}",
+        availability(profile.supports_bare_gps_mode())
     );
-    let availability = |supported| if supported { "available" } else { "blocked" };
     aprintln!(
-        "Stock GM: {}. Stock GW: {}.",
-        availability(profile.supports_bare_gps_mode()),
+        "Command GW: {}",
         availability(profile.supports_bare_gateway())
     );
+    aprintln!("{}", output::bluetooth(report.bluetooth_enabled));
     aprintln!(
         "{}",
-        thd75_repl::output::bluetooth(report.bluetooth_enabled)
+        output::tnc_mode_read(report.tnc.mode, report.tnc.data_band)
     );
-    aprintln!(
-        "TNC: {}. Data on {}.",
-        report.tnc.mode,
-        report.tnc.data_band
-    );
-    aprintln!("CAT inspection completed. Port closed.");
+    aprintln!("Port closed. Nothing was changed.");
     Ok(())
 }
 
-/// Read one line with rustyline without blocking the async radio tasks.
+/// Read one line while the signal tasks go on.
 async fn read_line_async(
     mut editor: rustyline::DefaultEditor,
     prompt: &'static str,
@@ -849,9 +546,7 @@ async fn read_line_async(
     .await
 }
 
-/// Read one line from the user via rustyline. EOF and Ctrl-C request shutdown;
-/// other input failures retain their typed cause. Run this blocking function through
-/// [`read_line_async`].
+/// Read one line. `None` is the end of the input or Ctrl-C.
 fn read_line_blocking(
     rl: &mut rustyline::DefaultEditor,
     prompt: &str,
@@ -867,6 +562,7 @@ fn read_line_blocking(
 
 type AppResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Two errors: that of an operation, and that of what had to follow it.
 #[derive(Debug)]
 struct CleanupFailure {
     operation: Box<dyn std::error::Error + Send + Sync>,
@@ -877,7 +573,7 @@ impl std::fmt::Display for CleanupFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{}; cleanup also failed: {}",
+            "{}; then another error followed: {}",
             self.operation, self.cleanup
         )
     }
@@ -897,109 +593,69 @@ fn finish_with_cleanup<T>(operation: AppResult<T>, cleanup: AppResult<()>) -> Ap
     }
 }
 
-fn finish_output(operation: AppResult<()>) -> AppResult<()> {
-    let output = thd75_repl::take_output_error().map_or(Ok(()), |error| Err(error.into()));
-    finish_with_cleanup(operation, output)
-}
-
-/// Close the selected connection, retaining both mode-exit and close failures.
+/// Leave APRS mode if it is on, and close the connection.
 async fn shutdown_state(state: ReplState) -> AppResult<()> {
     match state {
         ReplState::Cat(radio) | ReplState::Mmdvm(radio) => {
             radio.disconnect().await.map_err(Into::into)
         }
-        ReplState::Aprs(client) => match client.stop().await {
-            Ok(desynced) => desynced
-                .into_radio_unproven()
-                .disconnect()
-                .await
-                .map_err(Into::into),
-            Err((client, error)) => {
-                let cleanup = (*client).into_radio_recovery_required().disconnect().await;
-                finish_with_cleanup(Err(error.into()), cleanup.map_err(Into::into))
-            }
-        },
+        ReplState::Aprs(station) => aprs_mode::shut_down(*station).await,
     }
 }
 
-/// The three transport-ownership states of the REPL.
+/// What the connection carries.
 enum ReplState {
-    /// Normal CAT control: radio is directly accessible. Boxed to
-    /// keep this variant's size near its siblings'
-    /// (`clippy::large_enum_variant`).
+    /// The commands of the radio (CAT).
     Cat(Box<Radio<EitherTransport>>),
-    /// Complete MMDVM version framing has been proved on the link. CAT
-    /// commands remain blocked; the menu's persistent gateway mode is unknown.
+    /// The D-STAR modem of the radio (MMDVM), which takes no commands. Its
+    /// answer does not tell which mode Menu 650 selects.
     Mmdvm(Box<Radio<EitherTransport>>),
-    /// APRS/KISS mode: radio consumed by `AprsClient`.
-    Aprs(Box<AprsClient<EitherTransport>>),
+    /// The packets of APRS (KISS).
+    Aprs(Box<aprs_mode::Station>),
 }
 
-/// Catchable signals routed to the active radio operation during cleanup.
-#[derive(Copy, Clone, Debug)]
-enum ProcessSignal {
-    Interrupt,
-    Terminate,
-    Hangup,
-}
-
-impl ProcessSignal {
-    const fn description(self) -> &'static str {
-        match self {
-            Self::Interrupt => "interrupt",
-            Self::Terminate => "termination",
-            Self::Hangup => "hangup",
-        }
-    }
-
-    const fn exit_code(self) -> i32 {
-        match self {
-            Self::Interrupt => 130,
-            Self::Terminate => 143,
-            Self::Hangup => 129,
-        }
-    }
-}
-
-/// Process-lifetime signal owner with scoped routes for MCP and CAT monitoring.
+/// Gives a signal to the operation that must not be cut off by it, such as a
+/// write to the memory of the radio.
 ///
-/// Tokio retains ownership of an OS signal after the first listener is
-/// installed. Keeping these listeners alive for the whole REPL prevents a
-/// successful terminal-mode transition from leaving SIGTERM or SIGHUP
-/// swallowed by a dropped temporary listener.
+/// Without one, SIGTERM and SIGHUP end the program. Tokio catches a signal for
+/// good once there was a listener, so the listeners live as long as the
+/// session.
 #[derive(Debug)]
 struct ProcessSignalRouter {
     critical_slot: CriticalSignalSlot,
     interrupt_installed: std::sync::atomic::AtomicBool,
 }
 
-type CriticalSignalSlot = std::sync::Arc<std::sync::Mutex<Option<SignalRoute>>>;
+type CriticalSignalSlot = std::sync::Arc<Mutex<Option<SignalRoute>>>;
 
-/// Monitor interrupts return to the prompt. A separate channel keeps a
-/// concurrent termination or hangup available through setting restoration.
+/// Where a signal goes while an operation runs.
 #[derive(Debug)]
 struct SignalRoute {
-    sender: tokio::sync::mpsc::Sender<ProcessSignal>,
+    sender: tokio::sync::mpsc::Sender<Signal>,
+    /// For `monitor`: Ctrl-C goes here and ends only the listening. The other
+    /// signals still arrive while the settings of the radio are put back.
     monitor_stop: Option<tokio::sync::mpsc::Sender<()>>,
 }
 
+/// Why an operation cannot go on, or not begin.
 #[derive(Debug)]
 enum SignalError {
     LockPoisoned,
     OperationActive,
     Install(std::io::Error),
     RouterStopped,
-    Received(ProcessSignal),
+    /// The program was asked to end.
+    Received(Signal),
 }
 
 impl std::fmt::Display for SignalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::LockPoisoned => f.write_str("process signal router lock is poisoned"),
-            Self::OperationActive => f.write_str("another critical radio operation is active"),
-            Self::Install(error) => write!(f, "could not install interrupt listener: {error}"),
-            Self::RouterStopped => f.write_str("process signal router stopped"),
-            Self::Received(signal) => write!(f, "{} signal received", signal.description()),
+            Self::LockPoisoned => f.write_str("the list of running operations is damaged"),
+            Self::OperationActive => f.write_str("another operation is still running"),
+            Self::Install(error) => write!(f, "listening for Ctrl-C failed: {error}"),
+            Self::RouterStopped => f.write_str("the listener for signals ended"),
+            Self::Received(signal) => write!(f, "{signal} signal received"),
         }
     }
 }
@@ -1018,7 +674,7 @@ impl std::error::Error for SignalError {
 
 impl ProcessSignalRouter {
     fn install() -> std::io::Result<Self> {
-        let critical_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let critical_slot = std::sync::Arc::new(Mutex::new(None));
         install_process_signal_task(critical_slot.clone())?;
         Ok(Self {
             critical_slot,
@@ -1026,16 +682,16 @@ impl ProcessSignalRouter {
         })
     }
 
+    /// A router that listens to no signal of the test process.
     #[cfg(test)]
     fn disconnected_for_test() -> Self {
         Self {
-            critical_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            // Unit tests inject their interruption futures directly; no OS
-            // signal task should be installed into the shared test process.
+            critical_slot: std::sync::Arc::new(Mutex::new(None)),
             interrupt_installed: std::sync::atomic::AtomicBool::new(true),
         }
     }
 
+    /// Hold back signals until the guard is finished.
     fn begin_critical(&self) -> Result<CriticalSignalGuard, SignalError> {
         self.begin_operation(None)
     }
@@ -1082,16 +738,20 @@ impl ProcessSignalRouter {
     }
 }
 
+/// Receives the signals while one operation runs.
 #[derive(Debug)]
 struct CriticalSignalGuard {
-    receiver: tokio::sync::mpsc::Receiver<ProcessSignal>,
+    receiver: tokio::sync::mpsc::Receiver<Signal>,
     critical_slot: CriticalSignalSlot,
     armed: bool,
 }
 
 impl CriticalSignalGuard {
-    /// Keep the command, signal and output errors. An uncertain binary exit
-    /// ends the session before another command can reach the radio.
+    /// End a command that may have used the programming mode of the radio.
+    ///
+    /// Its error is printed, and the session goes on. The session ends when the
+    /// radio may still be in programming mode, after a signal, and when nothing
+    /// can be printed.
     fn finish_programming(
         self,
         radio: &Radio<impl kenwood_transport::Transport>,
@@ -1099,27 +759,25 @@ impl CriticalSignalGuard {
     ) -> AppResult<()> {
         let signal = self.finish().map_err(Into::into);
         if radio.cat_recovery_required() {
-            aprintln!("Warning: Radio state requires recovery. Ending the session.");
-            let result = result.and(Err("Inspect the radio before reconnecting.".into()));
-            return finish_output(finish_with_cleanup(result, signal));
+            aprintln!("Warning: The radio may still be in programming mode. The session ends.");
+            let result = result.and(Err("look at the radio before you connect again".into()));
+            return finish_with_cleanup(result, signal);
         }
         if signal.is_err() {
-            return finish_output(finish_with_cleanup(result, signal));
+            return finish_with_cleanup(result, signal);
         }
         if let Err(error) = result {
-            aprintln!("{}", thd75_repl::output::error(error));
+            aprintln!("{}", output::error(error));
         }
-        finish_output(Ok(()))
+        Ok(cli_console::check()?)
     }
 
-    async fn recv(&mut self) -> Result<ProcessSignal, SignalError> {
+    async fn recv(&mut self) -> Result<Signal, SignalError> {
         self.receiver.recv().await.ok_or(SignalError::RouterStopped)
     }
 
-    /// Atomically unregister this critical operation, then check for a signal
-    /// that raced with its final successful poll. Clearing the slot while
-    /// holding the same mutex used by the router ensures a later TERM/HUP
-    /// takes the normal process-exit path instead of entering a dead receiver.
+    /// Let signals end the program again. One that came meanwhile, also at the
+    /// very end, is the error.
     fn finish(mut self) -> Result<(), SignalError> {
         self.unregister()?;
         self.armed = false;
@@ -1151,13 +809,13 @@ impl Drop for CriticalSignalGuard {
     }
 }
 
-fn route_process_signal(signal: ProcessSignal, critical_slot: &CriticalSignalSlot) {
+fn route_process_signal(signal: Signal, critical_slot: &CriticalSignalSlot) {
     let delivered = critical_slot
         .lock()
         .ok()
         .and_then(|slot| {
             slot.as_ref().map(|route| {
-                if matches!(signal, ProcessSignal::Interrupt)
+                if signal == Signal::Interrupt
                     && let Some(stop) = &route.monitor_stop
                 {
                     let _stopped = stop.try_send(());
@@ -1168,12 +826,7 @@ fn route_process_signal(signal: ProcessSignal, critical_slot: &CriticalSignalSlo
                     Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_))
                 );
                 if delivered {
-                    let _previous = PROCESS_SIGNAL_EXIT_CODE.compare_exchange(
-                        0,
-                        signal.exit_code(),
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
+                    let _first = *routed_signal().get_or_insert(signal);
                 }
                 delivered
             })
@@ -1183,8 +836,8 @@ fn route_process_signal(signal: ProcessSignal, critical_slot: &CriticalSignalSlo
         return;
     }
 
-    if !matches!(signal, ProcessSignal::Interrupt) {
-        std::process::exit(signal.exit_code());
+    if signal != Signal::Interrupt {
+        std::process::exit(Exit::Signal(signal).code().into());
     }
 }
 
@@ -1197,8 +850,8 @@ fn install_process_signal_task(critical_slot: CriticalSignalSlot) -> std::io::Re
     drop(tokio::spawn(async move {
         loop {
             let observed = tokio::select! {
-                _ = terminate.recv() => ProcessSignal::Terminate,
-                _ = hangup.recv() => ProcessSignal::Hangup,
+                _ = terminate.recv() => Signal::Terminate,
+                _ = hangup.recv() => Signal::Hangup,
             };
             route_process_signal(observed, &critical_slot);
         }
@@ -1216,9 +869,9 @@ fn install_process_signal_task(critical_slot: CriticalSignalSlot) -> std::io::Re
     drop(tokio::spawn(async move {
         loop {
             let observed = tokio::select! {
-                _ = ctrl_close.recv() => ProcessSignal::Terminate,
-                _ = ctrl_logoff.recv() => ProcessSignal::Hangup,
-                _ = ctrl_shutdown.recv() => ProcessSignal::Terminate,
+                _ = ctrl_close.recv() => Signal::Terminate,
+                _ = ctrl_logoff.recv() => Signal::Hangup,
+                _ = ctrl_shutdown.recv() => Signal::Terminate,
             };
             route_process_signal(observed, &critical_slot);
         }
@@ -1239,7 +892,7 @@ fn install_process_interrupt_task(critical_slot: CriticalSignalSlot) -> std::io:
     drop(tokio::spawn(async move {
         loop {
             let _received = interrupt.recv().await;
-            route_process_signal(ProcessSignal::Interrupt, &critical_slot);
+            route_process_signal(Signal::Interrupt, &critical_slot);
         }
     }));
     Ok(())
@@ -1257,7 +910,7 @@ fn install_process_interrupt_task(critical_slot: CriticalSignalSlot) -> std::io:
                 _ = ctrl_c.recv() => {}
                 _ = ctrl_break.recv() => {}
             }
-            route_process_signal(ProcessSignal::Interrupt, &critical_slot);
+            route_process_signal(Signal::Interrupt, &critical_slot);
         }
     }));
     Ok(())
@@ -1271,33 +924,35 @@ fn install_process_interrupt_task(critical_slot: CriticalSignalSlot) -> std::io:
                 tracing::error!(%error, "process interrupt listener stopped");
                 return;
             }
-            route_process_signal(ProcessSignal::Interrupt, &critical_slot);
+            route_process_signal(Signal::Interrupt, &critical_slot);
         }
     }));
     Ok(())
 }
 
-/// Main REPL loop options for CAT, MMDVM-ready and APRS states.
-/// Each state owns the radio transport exclusively.
+/// What a session starts with.
 #[derive(Debug)]
 struct ReplOptions {
+    /// Path or address of the radio, for messages.
+    label: String,
     endpoint_interface: transport::EndpointInterface,
     initial_command: Option<String>,
-    script: Option<thd75_repl::script::Script>,
+    script: Option<Script>,
     script_mode: bool,
     terminal_check: bool,
     exit_terminal_mode: bool,
 }
 
+/// Find out what the radio answers, then run commands until the end.
 #[expect(
     clippy::cognitive_complexity,
     clippy::too_many_lines,
-    reason = "The dispatch loop retains exclusive ownership through CAT/APRS transitions \
-              and handles command input, recovery and explicit shutdown in the same state match."
+    reason = "each command can move the connection to another mode, so one loop holds it"
 )]
 async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult<()> {
     let mut editors = editors(&transport);
     let ReplOptions {
+        label,
         endpoint_interface,
         initial_command,
         script,
@@ -1308,8 +963,8 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
 
     let mut radio = Radio::new(transport);
 
-    // Route signals during CAT monitoring and MCP transitions. Outside
-    // these operations, TERM and HUP retain their process-exit behavior.
+    // While the radio is monitored or in programming mode, a signal reaches
+    // that operation. At other times SIGTERM and SIGHUP end the program.
     let process_signals = match ProcessSignalRouter::install() {
         Ok(signals) => signals,
         Err(error) => {
@@ -1320,13 +975,12 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
         }
     };
 
-    // Preserve an already-ready CAT link with a read-only identity proof. If
-    // the bounded packet-mode fallback still cannot prove CAT, retain this
-    // exact transport owner long enough to distinguish persistent MMDVM from
-    // an unresponsive link.
+    // Ask for the model first, which changes nothing. Only when that fails,
+    // leave a packet mode. A radio that takes no commands even then may still
+    // answer as a D-STAR modem, which is asked below on the same connection.
     let cat_ready = if terminal_check {
-        // A scripted modem check must never run the packet-mode exit
-        // preamble. A responding CAT endpoint is the wrong interface.
+        // `dstar start` needs the modem, so nothing is sent to leave it. A
+        // radio that takes commands here is on the wrong connection.
         if radio.identify().await.is_ok() {
             return finish_with_cleanup(
                 Err(DstarStartError::RequiresTerminal.into()),
@@ -1338,7 +992,7 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
         match radio.prepare_cat_or_retain_for_diagnosis().await {
             Ok(()) => true,
             Err(error) => {
-                tracing::debug!(%error, "CAT preparation failed; checking for a persistent binary owner");
+                tracing::debug!(%error, "the radio takes no commands; asking for a modem");
                 false
             }
         }
@@ -1349,12 +1003,12 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
             Ok(info) => match radio.get_firmware_version().await {
                 Ok(firmware) => Some((info, firmware)),
                 Err(error) => {
-                    tracing::debug!(%error, "firmware qualification failed after CAT preparation; checking for binary takeover");
+                    tracing::debug!(%error, "no answer about the firmware; asking for a modem");
                     None
                 }
             },
             Err(error) => {
-                tracing::debug!(%error, "CAT identity disappeared after preparation; checking for binary takeover");
+                tracing::debug!(%error, "no second answer about the model; asking for a modem");
                 None
             }
         }
@@ -1369,65 +1023,35 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
                 radio.disconnect().await.map_err(Into::into),
             );
         }
-        aprintln!(
-            "{}",
-            thd75_repl::output::startup_identified(info.model, &firmware,)
-        );
-        aprintln!("{}", thd75_repl::output::type_help_hint());
+        aprintln!("{}", output::connected(info.model, &firmware, &label));
         ReplState::Cat(Box::new(radio))
     } else {
         match radio.probe_silent_link().await {
-            LinkDiagnosis::ReconnectRequired => {
-                return finish_with_cleanup(
-                    Err(StartupDiagnosis(LinkDiagnosis::ReconnectRequired).into()),
-                    radio.disconnect().await.map_err(Into::into),
-                );
-            }
             LinkDiagnosis::MmdvmMode if exit_terminal_mode => {
-                // CAT is offline on this link, so neither model nor
-                // firmware can be qualified before an offset-based MCP
-                // write. Keep this path read-only and guide the operator.
-                // Fully automated exit remains available through
-                // `--set-gateway-off` on the other, CAT-capable interface,
-                // where ID/FV are proved before touching flash.
-                aprintln!(
-                    "This gateway link cannot prove the radio model and firmware required \
-                         for a safe automated memory write."
-                );
                 let RestoredCat {
                     radio,
                     identity,
                     firmware,
                 } = guide_exit_terminal_mode(radio).await?;
-                aprintln!(
-                    "{}",
-                    thd75_repl::output::startup_identified(identity.model, &firmware,)
-                );
-                aprintln!("{}", thd75_repl::output::type_help_hint());
+                aprintln!("{}", output::connected(identity.model, &firmware, &label));
                 ReplState::Cat(Box::new(radio))
             }
             LinkDiagnosis::MmdvmMode => {
-                // Store the binary-proved owner in its dedicated state so
-                // CAT dispatch is unreachable. MMDVM framing proves the
-                // DV Gateway wire protocol, but cannot distinguish
-                // Reflector Terminal from Access Point mode.
-                aprintln!("Radio is in DV Gateway/MMDVM mode.");
-                aprintln!("CAT commands like freq, mode, and status do not work in this mode.");
-                aprintln!("Use dstar start MYCALL to check the TH-D75 Terminal modem.");
-                aprintln!("Set Menu No. 650 to Off, then restart or use --exit-terminal-mode.");
+                aprintln!("{}", output::connected_to_modem(&label));
                 ReplState::Mmdvm(Box::new(radio))
             }
-            LinkDiagnosis::Unresponsive => {
+            diagnosis @ (LinkDiagnosis::ReconnectRequired | LinkDiagnosis::Unresponsive) => {
                 return finish_with_cleanup(
-                    Err(StartupDiagnosis(LinkDiagnosis::Unresponsive).into()),
+                    Err(StartupFailure { label, diagnosis }.into()),
                     radio.disconnect().await.map_err(Into::into),
                 );
             }
         }
     };
+    if !in_script_mode {
+        aprintln!("{}", output::start_hint(matches!(state, ReplState::Cat(_))));
+    }
 
-    // Rustyline performs a blocking terminal read. Move the editor through
-    // `spawn_blocking` so the async runtime remains free to drive radio tasks.
     let mut rl = Some(match rustyline::DefaultEditor::new() {
         Ok(editor) => editor,
         Err(error) => return finish_with_cleanup(Err(error.into()), shutdown_state(state).await),
@@ -1441,16 +1065,18 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
     }
 
     loop {
+        // Nobody can follow a session whose output fails, so it ends here.
+        if let Err(error) = cli_console::check() {
+            return finish_with_cleanup(Err(error.into()), shutdown_state(state).await);
+        }
+
         let prompt = match &state {
             ReplState::Cat(_) | ReplState::Mmdvm(_) => "d75> ",
             ReplState::Aprs(_) => "aprs> ",
         };
 
-        // Command source priority: initial command, then script queue,
-        // then interactive input. When in script mode and the queue
-        // drains, return None so the main loop exits cleanly instead
-        // of falling into the rustyline prompt. The explicit if-ladder keeps
-        // that priority visible.
+        // First the command of the command line, then the script. A session
+        // without a script goes on at the prompt.
         let line = if let Some(cmd) = pending_command.take() {
             aprintln!("{prompt}{cmd}");
             Some(cmd)
@@ -1460,7 +1086,7 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
         } else if in_script_mode {
             None
         } else {
-            let editor = rl.take().ok_or("interactive editor ownership was lost")?;
+            let editor = rl.take().ok_or("the line editor was lost")?;
             let (editor, line) = match read_line_async(editor, prompt).await {
                 Ok(result) => result,
                 Err(error) => {
@@ -1477,7 +1103,7 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
         };
         let Some(line) = line else {
             shutdown_state(state).await?;
-            aprintln!("{}", thd75_repl::output::goodbye());
+            aprintln!("{}", output::goodbye());
             return Ok(());
         };
 
@@ -1496,56 +1122,35 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
 
         let cmd = first_word.to_lowercase();
 
-        // Global commands available in any mode.
+        // These commands work in every mode.
         match cmd.as_str() {
-            "help" | "?" => {
-                if let Some(sub) = parts.get(1) {
-                    if *sub == "all" {
-                        for cmd in thd75_repl::help_text::ALL_COMMANDS {
-                            if let Some(text) = thd75_repl::help_text::for_command(cmd) {
-                                aprintln!("{text}");
-                                aprintln!();
-                            }
-                        }
-                    } else if let Some(text) = thd75_repl::help_text::for_command(sub) {
-                        aprintln!("{text}");
-                    } else {
-                        aprintln!(
-                            "{}",
-                            thd75_repl::output::error(format_args!(
-                                "help for {sub:?} not found. Type help for a list of commands."
-                            ))
-                        );
-                    }
-                } else {
-                    let text = match &state {
-                        ReplState::Cat(_) => thd75_repl::help_text::CAT_MODE_HELP,
-                        ReplState::Mmdvm(_) => thd75_repl::help_text::MMDVM_MODE_HELP,
-                        ReplState::Aprs(_) => thd75_repl::help_text::APRS_MODE_HELP,
-                    };
-                    aprintln!("{text}");
+            word if is_help(word) => {
+                let commands = match &state {
+                    ReplState::Cat(_) => help_text::CAT_COMMANDS,
+                    ReplState::Mmdvm(_) => help_text::MMDVM_COMMANDS,
+                    ReplState::Aprs(_) => help_text::APRS_COMMANDS,
+                };
+                if let Err(error) = help(parts.get(1..).unwrap_or(&[]), commands) {
+                    aprintln!("{}", output::error(error));
                 }
                 continue;
             }
             "quit" | "exit" | "q" => {
                 shutdown_state(state).await?;
-                aprintln!("{}", thd75_repl::output::goodbye());
+                aprintln!("{}", output::goodbye());
                 return Ok(());
             }
             "last" | "repeat" => {
                 let count = if let Some(arg) = parts.get(1) {
                     if *arg == "all" {
-                        // Everything the buffer holds. `last_lines`
-                        // clamps to the stored line count, so this
-                        // respects whatever `--history-lines` set
-                        // rather than assuming the default capacity.
+                        // The replay ends with what the history holds.
                         usize::MAX
                     } else if let Ok(n) = arg.parse::<usize>() {
                         n
                     } else {
                         aprintln!(
                             "{}",
-                            thd75_repl::output::error(format_args!(
+                            output::error(format_args!(
                                 "invalid count {arg:?}. Use a number or \"all\"."
                             ))
                         );
@@ -1554,11 +1159,8 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
                 } else {
                     1
                 };
-                let lines = thd75_repl::last_lines(count);
-                if lines.is_empty() {
-                    aprintln!("No previous output available.");
-                } else {
-                    thd75_repl::replay_output(&lines);
+                if cli_console::replay(count) == 0 {
+                    aprintln!("There are no lines to repeat.");
                 }
                 continue;
             }
@@ -1569,20 +1171,20 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
                     Some(other) => {
                         aprintln!(
                             "{}",
-                            thd75_repl::output::error(format_args!(
+                            output::error(format_args!(
                                 "unknown verbose argument {other:?}. Use on or off."
                             ))
                         );
                         continue;
                     }
-                    None => !thd75_repl::is_verbose(),
+                    None => !verbosity::is_verbose(),
                 };
-                thd75_repl::set_verbose(new_value);
+                verbosity::set_verbose(new_value);
                 aprintln!("Verbose output: {}", if new_value { "on" } else { "off" });
                 continue;
             }
             "quiet" => {
-                thd75_repl::set_verbose(false);
+                verbosity::set_verbose(false);
                 aprintln!("Verbose output: off");
                 continue;
             }
@@ -1593,15 +1195,15 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
                     Some(other) => {
                         aprintln!(
                             "{}",
-                            thd75_repl::output::error(format_args!(
+                            output::error(format_args!(
                                 "unknown confirm argument {other:?}. Use on or off."
                             ))
                         );
                         continue;
                     }
-                    None => !thd75_repl::confirm::is_required(),
+                    None => !confirm::is_required(),
                 };
-                thd75_repl::confirm::set_required(new_value);
+                confirm::set_required(new_value);
                 aprintln!(
                     "Transmit confirmation: {}",
                     if new_value { "on" } else { "off" }
@@ -1609,10 +1211,9 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
                 continue;
             }
             "check" => {
-                // Hardware-free accessibility self-check, also
-                // available as the `check` CLI subcommand. The exit
-                // code is meaningless mid-session, so discard it.
-                let _ = thd75_repl::check::run();
+                // The report is the answer here. Only the `check` subcommand
+                // turns the result into an exit code.
+                let _passed = check::run();
                 continue;
             }
             "dstar" => {
@@ -1634,18 +1235,19 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
             _ => {}
         }
 
-        // An MMDVM-ready owner has positive binary framing proof, not CAT
-        // ownership. Keep ordinary radio and APRS commands away from it.
+        // Other commands would only wait for an answer that never comes.
         if matches!(&state, ReplState::Mmdvm(_)) {
-            aprintln!("{}", LinkDiagnosis::MmdvmMode.guidance());
-            aprintln!("Restart with --exit-terminal-mode to return to CAT control.");
+            aprintln!(
+                "{}",
+                output::error(format_args!("{cmd} does not work in DV Gateway mode."))
+            );
+            aprintln!("Set Menu 650 to Off at the radio, then start the program again.");
             continue;
         }
 
-        // Mode-specific dispatch.
         state = match state {
             ReplState::Cat(mut radio) => {
-                if let Err(error) = dispatch_cat(
+                match dispatch_cat(
                     &mut radio,
                     &cmd,
                     &parts,
@@ -1655,39 +1257,39 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
                 )
                 .await
                 {
-                    return finish_with_cleanup(
-                        Err(error),
-                        shutdown_state(ReplState::Cat(radio)).await,
-                    );
+                    Ok(true) => {}
+                    Ok(false) => aprintln!("{}", output::unknown_command(&cmd)),
+                    Err(error) => {
+                        return finish_with_cleanup(
+                            Err(error),
+                            shutdown_state(ReplState::Cat(radio)).await,
+                        );
+                    }
                 }
 
-                // Ordinary CAT failures are rendered by their handlers. Check
-                // the model's frame state before the next command and recover
-                // any ambiguous boundary.
+                // The command has reported its failure. An answer that is
+                // still on its way would be taken for that of the next one.
                 if radio.cat_recovery_required() {
-                    aprintln!("CAT response boundary is ambiguous; recovering the radio link.");
+                    aprintln!("The radio did not finish an answer. Repairing the connection.");
                     if let Err(error) = radio.recover_cat().await {
                         aprintln!(
                             "{}",
-                            thd75_repl::output::error(format_args!("CAT recovery failed: {error}"))
+                            output::error(format_args!("repairing the connection failed: {error}"))
                         );
                         let cleanup = radio.disconnect().await.map_err(Into::into);
                         return finish_with_cleanup(Err(error.into()), cleanup);
                     }
-                    aprintln!("CAT link recovered.");
+                    aprintln!("The connection works again.");
                 }
 
-                // Check for mode transitions.
                 if cmd == "aprs" && parts.get(1).is_some_and(|s| *s == "start") {
-                    match enter_aprs(*radio, parts.get(2..).unwrap_or(&[])).await {
+                    match aprs_mode::start(*radio, parts.get(2..).unwrap_or(&[])).await {
                         Ok(next_state) => next_state,
                         Err(failure) => {
                             let (radio_back, error) = *failure;
                             aprintln!(
                                 "{}",
-                                thd75_repl::output::error(format_args!(
-                                    "entering APRS mode: {error}"
-                                ))
+                                output::error(format_args!("entering APRS mode: {error}"))
                             );
                             match radio_back {
                                 Some(radio) => ReplState::Cat(Box::new(radio)),
@@ -1702,50 +1304,15 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
 
             ReplState::Mmdvm(radio) => ReplState::Mmdvm(radio),
 
-            ReplState::Aprs(mut client) => {
+            ReplState::Aprs(mut station) => {
                 if cmd == "aprs" && parts.get(1).is_some_and(|s| *s == "stop") {
-                    match client.stop().await {
-                        Ok(desynced) => match desynced.restore().await {
-                            Ok(radio) => {
-                                aprintln!("APRS mode stopped. Returned to CAT mode.");
-                                ReplState::Cat(Box::new(radio))
-                            }
-                            Err(failure) => {
-                                let (desynced, error) = *failure;
-                                aprintln!(
-                                    "{}",
-                                    thd75_repl::output::error(format_args!(
-                                        "KISS exit succeeded, but CAT restoration failed: \
-                                             {error}"
-                                    ))
-                                );
-                                let cleanup = desynced
-                                    .into_radio_unproven()
-                                    .disconnect()
-                                    .await
-                                    .map_err(Into::into);
-                                return finish_with_cleanup(Err(error.into()), cleanup);
-                            }
-                        },
-                        Err((client, e)) => {
-                            aprintln!(
-                                "{}",
-                                thd75_repl::output::error(format_args!("stopping APRS: {e}"))
-                            );
-                            let cleanup = (*client)
-                                .into_radio_recovery_required()
-                                .disconnect()
-                                .await
-                                .map_err(Into::into);
-                            return finish_with_cleanup(Err(e.into()), cleanup);
-                        }
-                    }
+                    ReplState::Cat(Box::new(aprs_mode::stop(*station).await?))
                 } else {
-                    if let Err(error) = dispatch_aprs(&mut client, &cmd, &parts).await {
-                        let cleanup = shutdown_state(ReplState::Aprs(client)).await;
+                    if let Err(error) = aprs_mode::run(&mut station, &cmd, &parts).await {
+                        let cleanup = shutdown_state(ReplState::Aprs(station)).await;
                         return finish_with_cleanup(Err(error), cleanup);
                     }
-                    ReplState::Aprs(client)
+                    ReplState::Aprs(station)
                 }
             }
         };
@@ -1756,6 +1323,7 @@ async fn run_repl(transport: EitherTransport, options: ReplOptions) -> AppResult
 // CAT mode dispatch
 // ---------------------------------------------------------------------------
 
+/// What `tune`, `channel` and `profile` keep from one command to the next.
 #[derive(Default)]
 struct Editors {
     tuning: journal::Journal,
@@ -1763,6 +1331,8 @@ struct Editors {
     profiles: profile::Editor,
 }
 
+/// The editors of a session. With a scripted radio they do not use the files of
+/// the user.
 fn editors(transport: &EitherTransport) -> Editors {
     #[cfg(feature = "testing")]
     if matches!(transport, EitherTransport::Mock(_)) {
@@ -1777,12 +1347,12 @@ fn editors(transport: &EitherTransport) -> Editors {
     Editors::default()
 }
 
-/// Dispatch a command in CAT mode to the appropriate handler function.
+/// Run a command of the radio, or return `false` if there is no such command.
+///
+/// An error ends the session. What only fails for the command is printed.
 #[expect(
     clippy::cognitive_complexity,
-    reason = "Command dispatch table for every CAT-mode REPL command. The flat `match` over \
-              string aliases is the idiomatic shape for a dispatcher; any refactor would move \
-              the dispatch into a per-command map without reducing real complexity."
+    reason = "a table of all commands, with one line for most of them"
 )]
 async fn dispatch_cat(
     radio: &mut Radio<EitherTransport>,
@@ -1791,7 +1361,7 @@ async fn dispatch_cat(
     interface: transport::EndpointInterface,
     signals: &ProcessSignalRouter,
     editors: &mut Editors,
-) -> AppResult<()> {
+) -> AppResult<bool> {
     let Editors {
         tuning,
         channels,
@@ -1807,7 +1377,7 @@ async fn dispatch_cat(
         "tnc" => commands::tnc_mode(radio, args).await,
         "beaconmode" => commands::beacon_mode(radio, args).await?,
         "battery" | "bat" => commands::battery(radio).await,
-        "lock" => commands::lock(radio, args),
+        "lock" => commands::lock(),
         "dualband" | "dual" => commands::dual_band(radio, args).await,
         "bluetooth" | "bt" => commands::bluetooth(radio, args, interface).await?,
         "vox" => commands::vox(radio, args).await,
@@ -1829,7 +1399,7 @@ async fn dispatch_cat(
             let guard = signals.begin_critical()?;
             commands::tune(radio, args, tuning).await;
             let completed = if radio.cat_recovery_required() {
-                Err("Check the radio and the saved mode before reconnecting.".into())
+                Err("look at the radio before you connect again. See help recovery".into())
             } else {
                 Ok(())
             };
@@ -1843,848 +1413,75 @@ async fn dispatch_cat(
         "vfo" => commands::vfo(radio, args).await,
         "clock" | "time" => commands::clock(radio).await,
         "gps" => commands::gps(radio, args).await,
+        "callsign" => commands::callsign(radio, args).await,
+        "slot" => commands::callsign_slot(radio, args).await,
         "urcall" | "ur" => commands::urcall(radio, args).await,
-        "cq" => commands::cq(radio).await?,
-        "reflector" | "ref" => commands::reflector(radio, args).await,
-        "unreflector" | "unref" | "unlink" => commands::unreflector(radio).await,
         "status" => commands::status(radio).await,
         "band" => commands::band(radio, args).await,
         "ifout" | "usbout" => commands::ifout(radio, args).await,
         "aprs" => {
-            if parts.get(1).is_some_and(|s| *s == "start") {
-                // Handled by caller after dispatch.
-            } else {
-                aprintln!("Usage: aprs start <callsign> <a or b> [ssid] [digi]");
-                aprintln!("Enters APRS KISS mode. Type aprs stop to exit.");
-                aprintln!("The required band selects the TNC data band, not packet speed.");
-                aprintln!("Add digi to enable the WIDE1-1 fill-in digipeater.");
+            // The caller starts APRS mode, because it takes the radio.
+            if parts.get(1).is_none_or(|word| *word != "start") {
+                aprintln!("Usage: {}", aprs_args::StartArgs::USAGE);
+                aprintln!("help aprs tells more.");
             }
         }
-        other => aprintln!("Unknown command: {other}. Type help for a list of commands."),
+        _ => return Ok(false),
     }
-    Ok(())
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
-// APRS mode
+// End of DV Gateway mode
 // ---------------------------------------------------------------------------
 
-/// Select APRS KISS mode, retaining CAT when transmit confirmation is declined.
+/// Wait until the user has set Menu 650 to Off, then open the same port again
+/// and read model, firmware and serial number.
 ///
-/// Input-validation errors return the untouched radio. Once KISS entry is
-/// attempted, this function proves CAT synchronization before returning a
-/// radio; if that proof fails, it disconnects and returns no owner.
-/// Confirmation I/O failures close the connection and retain any close failure.
-async fn enter_aprs(
-    radio: Radio<EitherTransport>,
-    args: &[&str],
-) -> Result<
-    ReplState,
-    Box<(
-        Option<Radio<EitherTransport>>,
-        Box<dyn std::error::Error + Send + Sync>,
-    )>,
-> {
-    let parsed = match thd75_repl::aprs_args::StartArgs::parse(args) {
-        Ok(p) => p,
-        Err(e) => return Err(Box::new((Some(radio), e.into()))),
-    };
-    match commands::confirm_transmit() {
-        Ok(true) => {}
-        Ok(false) => return Ok(ReplState::Cat(Box::new(radio))),
-        Err(error) => {
-            let operation: Box<dyn std::error::Error + Send + Sync> = error.into();
-            let failure = match radio.disconnect().await {
-                Ok(()) => operation,
-                Err(error) => Box::new(CleanupFailure {
-                    operation,
-                    cleanup: error.into(),
-                }),
-            };
-            return Err(Box::new((None, failure)));
-        }
-    }
-    let data_band = parsed.data_band();
-    let digipeater = parsed.digipeater();
-    let address = parsed.into_address();
-    aprintln!("Leaving normal radio control. Entering APRS mode as {address}.");
-    let builder = match AprsClientConfig::builder(address.clone(), data_band) {
-        Ok(builder) => builder,
-        Err(error) => return Err(Box::new((Some(radio), error.into()))),
-    };
-    let config = if digipeater {
-        let wide1 = match Ax25Address::new("WIDE1", 1) {
-            Ok(alias) => alias,
-            Err(e) => {
-                return Err(Box::new((Some(radio), e.into())));
-            }
-        };
-        let digi_cfg = DigipeaterConfig::new(
-            address,
-            DigipeaterAliases {
-                uidigipeat: vec![wide1],
-                uiflood: None,
-                uitrace: None,
-            },
-        );
-        builder.digipeater(digi_cfg).build()
-    } else {
-        builder.build()
-    };
-
-    match AprsClient::start(radio, config).await {
-        Ok(client) => {
-            aprintln!("{}", thd75_repl::output::aprs_mode_active());
-            if digipeater {
-                aprintln!("Digipeater enabled: WIDE1-1 fill-in.");
-            }
-            print_aprs_command_list();
-            Ok(ReplState::Aprs(Box::new(client)))
-        }
-        Err(failure) => {
-            let (radio, error) = *failure;
-            Err(Box::new(
-                recover_cat_after_failed_mode_entry(radio, error.into()).await,
-            ))
-        }
-    }
-}
-
-/// Prove CAT synchronization after a mode-entry attempt returned its owner.
-///
-/// A failed proof consumes the still-untrusted connection by disconnecting it,
-/// so callers cannot accidentally resume ordinary CAT commands on that stream.
-async fn recover_cat_after_failed_mode_entry(
-    mut radio: Radio<EitherTransport>,
-    entry_error: Box<dyn std::error::Error + Send + Sync>,
-) -> (
-    Option<Radio<EitherTransport>>,
-    Box<dyn std::error::Error + Send + Sync>,
-) {
-    match radio.restore_cat_after_mode_exit().await {
-        Ok(()) => (Some(radio), entry_error),
-        Err(recovery_error) => {
-            let recovery: Box<dyn std::error::Error + Send + Sync> = Box::new(CleanupFailure {
-                operation: entry_error,
-                cleanup: recovery_error.into(),
-            });
-            let failure = match radio.disconnect().await {
-                Ok(()) => recovery,
-                Err(error) => Box::new(CleanupFailure {
-                    operation: recovery,
-                    cleanup: error.into(),
-                }),
-            };
-            (None, failure)
-        }
-    }
-}
-
-/// Print the APRS-mode command list, wrapped across two lines so each
-/// stays within the accessibility line-length limit (80 characters).
-/// Shared by the mode-entry banner and the unrecognized-command hint.
-fn print_aprs_command_list() {
-    aprintln!("Commands: monitor, msg, position, compressed, mice, object,");
-    aprintln!("status, motion, beacon, stations, igate, aprs stop");
-}
-
-/// Dispatch a command in APRS mode.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Command dispatch for APRS mode covering listen, monitor, msg, position, beacon, \
-              stations, igate, and the aprs-stop transition. Each arm is a small handler; the \
-              sum is long but the structure is a flat dispatch table, so splitting helpers would \
-              only fragment a single command table across files."
-)]
-async fn dispatch_aprs(
-    client: &mut AprsClient<EitherTransport>,
-    cmd: &str,
-    parts: &[&str],
-) -> AppResult<()> {
-    match cmd {
-        "listen" | "poll" => match client.next_event().await {
-            Ok(Some(event)) => print_aprs_event(&event),
-            Ok(None) => aprintln!("No APRS activity."),
-            Err(e) => return Err(e.into()),
-        },
-        "monitor" if parts.len() != 1 => aprintln!("Usage: monitor"),
-        "monitor" => {
-            aprintln!("Monitoring APRS. Press Ctrl-C to stop.");
-            run_aprs_monitor(client).await?;
-        }
-        "msg" | "message" => {
-            if parts.len() < 3 {
-                aprintln!("Usage: msg <callsign> <message text>");
-                return Ok(());
-            }
-            let Some(&addressee) = parts.get(1) else {
-                return Ok(());
-            };
-            let text = parts.get(2..).unwrap_or(&[]).join(" ");
-            let addressee = match DirectMessageAddressee::new(addressee) {
-                Ok(addressee) => addressee,
-                Err(error) => {
-                    aprintln!("Error: invalid message addressee: {error}.");
-                    return Ok(());
-                }
-            };
-            let text = match MessageText::new(&text) {
-                Ok(text) => text,
-                Err(error) => {
-                    aprintln!("Error: invalid message text: {error}.");
-                    return Ok(());
-                }
-            };
-            if !commands::confirm_transmit()? {
-                return Ok(());
-            }
-            match client.queue_message(&addressee, &text) {
-                Ok(msg_id) => aprintln!("Message queued to {addressee}: {text} (ID: {msg_id})"),
-                Err(e) => aprintln!(
-                    "{}",
-                    thd75_repl::output::error(format_args!("sending message: {e}"))
-                ),
-            }
-        }
-        "beacon" => {
-            if !commands::confirm_transmit()? {
-                return Ok(());
-            }
-            let text = match StatusText::new("REPL beacon") {
-                Ok(text) => text,
-                Err(error) => {
-                    aprintln!("Error: built-in beacon text is invalid: {error}.");
-                    return Ok(());
-                }
-            };
-            match client.send_status(&text).await {
-                Ok(()) => aprintln!("Status beacon sent."),
-                Err(e) => return Err(e.into()),
-            }
-        }
-        "position" | "pos" => {
-            let args =
-                match thd75_repl::aprs_args::PositionArgs::parse(parts.get(1..).unwrap_or(&[])) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        aprintln!("Error: {e}");
-                        return Ok(());
-                    }
-                };
-            if !commands::confirm_transmit()? {
-                return Ok(());
-            }
-            let (latitude, longitude, comment) =
-                (args.pos.latitude, args.pos.longitude, args.comment);
-            match client.beacon_position(latitude, longitude, &comment).await {
-                Ok(()) => aprintln!(
-                    "Position beacon sent: {:.4}, {:.4}{}.",
-                    latitude.as_degrees(),
-                    longitude.as_degrees(),
-                    if comment.as_str().is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({comment})")
-                    }
-                ),
-                Err(e) => return Err(e.into()),
-            }
-        }
-        "compressed" => {
-            let args = match thd75_repl::aprs_args::CompressedPositionArgs::parse(
-                parts.get(1..).unwrap_or(&[]),
-            ) {
-                Ok(a) => a,
-                Err(e) => {
-                    aprintln!("Error: {e}");
-                    return Ok(());
-                }
-            };
-            if !commands::confirm_transmit()? {
-                return Ok(());
-            }
-            match client
-                .beacon_position_compressed(args.pos.latitude, args.pos.longitude, &args.comment)
-                .await
-            {
-                Ok(()) => aprintln!(
-                    "Compressed position beacon sent: {:.4}, {:.4}.",
-                    args.pos.latitude.as_degrees(),
-                    args.pos.longitude.as_degrees()
-                ),
-                Err(e) => return Err(e.into()),
-            }
-        }
-        "mice" => {
-            let args = match thd75_repl::aprs_args::MiceArgs::parse(parts.get(1..).unwrap_or(&[])) {
-                Ok(a) => a,
-                Err(e) => {
-                    aprintln!("Error: {e}");
-                    return Ok(());
-                }
-            };
-            if !commands::confirm_transmit()? {
-                return Ok(());
-            }
-            match client
-                .beacon_position_mice(
-                    args.pos.latitude,
-                    args.pos.longitude,
-                    args.speed,
-                    args.course,
-                    &args.status_text,
-                )
-                .await
-            {
-                Ok(()) => aprintln!(
-                    "Mic-E beacon sent: {:.4}, {:.4}, {} knots, course {}.",
-                    args.pos.latitude.as_degrees(),
-                    args.pos.longitude.as_degrees(),
-                    args.speed.as_knots(),
-                    args.course.as_degrees()
-                ),
-                Err(e) => return Err(e.into()),
-            }
-        }
-        "object" => {
-            let args = match thd75_repl::aprs_args::ObjectArgs::parse(parts.get(1..).unwrap_or(&[]))
-            {
-                Ok(a) => a,
-                Err(e) => {
-                    aprintln!("Error: {e}");
-                    return Ok(());
-                }
-            };
-            let now_utc = time::OffsetDateTime::now_utc();
-            let timestamp = match AprsReportTimestamp::day_hour_minute_utc(
-                now_utc.day(),
-                now_utc.hour(),
-                now_utc.minute(),
-            ) {
-                Ok(timestamp) => timestamp,
-                Err(error) => {
-                    aprintln!("Error: current UTC time cannot be encoded for APRS: {error}");
-                    return Ok(());
-                }
-            };
-            if !commands::confirm_transmit()? {
-                return Ok(());
-            }
-            let report = ObjectReport::new(
-                args.name,
-                ReportState::Live,
-                timestamp,
-                PositionReport::new(
-                    args.pos.latitude,
-                    args.pos.longitude,
-                    client.config().symbol(),
-                    args.comment,
-                ),
-            );
-            match client.send_object(&report).await {
-                Ok(()) => aprintln!(
-                    "Object {} sent at {:.4}, {:.4}.",
-                    report.name(),
-                    args.pos.latitude.as_degrees(),
-                    args.pos.longitude.as_degrees()
-                ),
-                Err(e) => return Err(e.into()),
-            }
-        }
-        "status" => {
-            if parts.len() < 2 {
-                aprintln!("Usage: status <text>");
-                aprintln!("Example: status QRV on 144.390");
-                return Ok(());
-            }
-            let text = parts.get(1..).unwrap_or(&[]).join(" ");
-            let text = match StatusText::new(&text) {
-                Ok(text) => text,
-                Err(error) => {
-                    aprintln!("Error: invalid status text: {error}.");
-                    return Ok(());
-                }
-            };
-            if !commands::confirm_transmit()? {
-                return Ok(());
-            }
-            match client.send_status(&text).await {
-                Ok(()) => aprintln!("Status sent: {text}"),
-                Err(e) => return Err(e.into()),
-            }
-        }
-        "motion" => {
-            let args = match thd75_repl::aprs_args::MotionArgs::parse(parts.get(1..).unwrap_or(&[]))
-            {
-                Ok(a) => a,
-                Err(e) => {
-                    aprintln!("Error: {e}");
-                    return Ok(());
-                }
-            };
-            if !commands::confirm_transmit()? {
-                return Ok(());
-            }
-            match client
-                .update_motion(
-                    args.speed,
-                    args.heading,
-                    args.pos.latitude,
-                    args.pos.longitude,
-                )
-                .await
-            {
-                Ok(true) => aprintln!("Motion updated. SmartBeaconing transmitted a beacon."),
-                Ok(false) => aprintln!("Motion updated. No beacon due yet."),
-                Err(e) => return Err(e.into()),
-            }
-        }
-        "stations" | "heard" => {
-            let stations = client.stations().recent();
-            if stations.is_empty() {
-                aprintln!("No stations heard yet.");
-            } else {
-                for entry in stations.iter().take(20) {
-                    let elapsed = commands::fmt_elapsed(entry.last_heard().elapsed());
-                    let position = entry.position().map(|p| thd75_repl::aprs_args::LatLon {
-                        latitude: p.latitude(),
-                        longitude: p.longitude(),
-                    });
-                    aprintln!(
-                        "{}",
-                        thd75_repl::output::aprs_station_entry(
-                            entry.address(),
-                            position,
-                            entry.packet_count(),
-                            &elapsed,
-                        )
-                    );
-                }
-                aprintln!("{}", thd75_repl::output::stations_summary(stations.len()));
-            }
-        }
-        "igate" => {
-            if parts.len() < 6 {
-                aprintln!(
-                    "Usage: igate <filter> <max-repeated-hops> <receiver-rf-minutes> \
-                     <sender-rf-minutes> <receiver-internet-minutes>"
-                );
-                aprintln!("Connects to APRS-IS and bridges RF to internet.");
-                aprintln!("Example: igate r/35.30/-82.46/100 2 60 30 30");
-                aprintln!("Receive stations within 100km of the given lat/lon.");
-                aprintln!("Press Ctrl-C to disconnect.");
-                return Ok(());
-            }
-            let policy_args = parts.get(parts.len().saturating_sub(4)..).unwrap_or(&[]);
-            let policy = match parse_igate_policy(policy_args) {
-                Ok(policy) => policy,
-                Err(error) => {
-                    aprintln!("Invalid IGate policy: {error}");
-                    return Ok(());
-                }
-            };
-            let filter_end = parts.len().saturating_sub(4);
-            let filter = parts.get(1..filter_end).unwrap_or(&[]).join(" ");
-            // Starting the bridge authorizes an open-ended sequence of
-            // Internet-to-RF transmissions, so require the same explicit RF
-            // confirmation as every other transmitting REPL command.
-            if !commands::confirm_transmit()? {
-                return Ok(());
-            }
-            client.configure_igate_to_rf(policy);
-            run_igate(client, &filter).await?;
-        }
-        _ => {
-            aprintln!("APRS command not recognized: {cmd}.");
-            print_aprs_command_list();
-        }
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IgateArgument {
-    RepeatedHops,
-    ReceiverRfMinutes,
-    SenderRfMinutes,
-    ReceiverInternetMinutes,
-}
-
-impl std::fmt::Display for IgateArgument {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::RepeatedHops => "maximum repeated hops",
-            Self::ReceiverRfMinutes => "receiver RF minutes",
-            Self::SenderRfMinutes => "sender RF minutes",
-            Self::ReceiverInternetMinutes => "receiver Internet minutes",
-        })
-    }
-}
-
-#[derive(Debug)]
-enum IgatePolicyError {
-    Missing(IgateArgument),
-    Number {
-        argument: IgateArgument,
-        source: std::num::ParseIntError,
-    },
-    Overflow(IgateArgument),
-    Validation(kenwood_thd75::error::ValidationError),
-}
-
-impl std::fmt::Display for IgatePolicyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Missing(argument) => write!(f, "missing {argument}"),
-            Self::Number { argument, source } => write!(f, "invalid {argument}: {source}"),
-            Self::Overflow(argument) => write!(f, "{argument} exceeds the representable seconds"),
-            Self::Validation(error) => error.fmt(f),
-        }
-    }
-}
-
-impl std::error::Error for IgatePolicyError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Number { source, .. } => Some(source),
-            Self::Validation(error) => Some(error),
-            Self::Missing(_) | Self::Overflow(_) => None,
-        }
-    }
-}
-
-fn parse_igate_policy(args: &[&str]) -> Result<IGateToRfConfig, IgatePolicyError> {
-    let hops = args
-        .first()
-        .ok_or(IgatePolicyError::Missing(IgateArgument::RepeatedHops))?
-        .parse::<u8>()
-        .map_err(|source| IgatePolicyError::Number {
-            argument: IgateArgument::RepeatedHops,
-            source,
-        })?;
-    let minutes =
-        |index: usize, argument: IgateArgument| -> Result<std::time::Duration, IgatePolicyError> {
-            let minutes = args
-                .get(index)
-                .ok_or(IgatePolicyError::Missing(argument))?
-                .parse::<u64>()
-                .map_err(|source| IgatePolicyError::Number { argument, source })?;
-            let seconds = minutes
-                .checked_mul(60)
-                .ok_or(IgatePolicyError::Overflow(argument))?;
-            Ok(std::time::Duration::from_secs(seconds))
-        };
-    IGateToRfConfig::new(
-        IGateRfLocality::new(hops).map_err(IgatePolicyError::Validation)?,
-        minutes(1, IgateArgument::ReceiverRfMinutes)?,
-        minutes(2, IgateArgument::SenderRfMinutes)?,
-        minutes(3, IgateArgument::ReceiverInternetMinutes)?,
-    )
-    .map_err(IgatePolicyError::Validation)
-}
-
-/// APRS-IS login callsign (`CALL` or `CALL-SSID`) for the client's
-/// station identity, or `None` when APRS was started receive-only.
-fn igate_login_call(client: &AprsClient<EitherTransport>) -> Option<String> {
-    let station = client.config().source()?;
-    let callsign = station.callsign.as_str();
-    let ssid = station.ssid.get();
-    Some(if ssid > 0 {
-        format!("{callsign}-{ssid}")
-    } else {
-        callsign.to_owned()
-    })
-}
-
-/// Run the `IGate` bridge: APRS-IS ↔ RF.
-///
-/// Connects to the default APRS-IS server, forwards received RF packets
-/// to IS, and gates appropriate IS packets back to RF. Runs until the
-/// user presses Ctrl-C or the connection is lost.
-async fn run_igate(client: &mut AprsClient<EitherTransport>, filter: &str) -> AppResult<()> {
-    use kenwood_thd75::{AprsIsClient, AprsIsEvent};
-
-    let Some(login_call) = igate_login_call(client) else {
-        return Err(IgateFailure::NoStationIdentity.into());
-    };
-
-    aprintln!("Connecting to APRS-IS as {login_call}.");
-    let is_config = igate_configuration(&login_call, filter)?;
-    let mut is_client = AprsIsClient::connect(is_config).await?;
-    let mut observed_login = LoginState::Pending;
-
-    aprintln!("{}", thd75_repl::output::aprs_is_connected());
-
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
-
-    let operation: AppResult<()> = loop {
-        tokio::select! {
-            signal = &mut ctrl_c => {
-                aprintln!("IGate stopping.");
-                break signal.map_err(Into::into);
-            }
-            // Poll APRS-IS for incoming packets.
-            is_result = is_client.next_event() => {
-                match is_result {
-                    Ok(AprsIsEvent::Packet(pkt)) => {
-                        // `pkt.line` is the lossy UTF-8 view intended only for
-                        // display. Gating uses `pkt.raw` so validation and
-                        // third-party wrapping operate on the exact wire bytes.
-                        aprintln!("{}", thd75_repl::output::aprs_is_incoming(&pkt.line()));
-                        // Gate to RF if appropriate. The helper checks
-                        // whether the packet should be forwarded per
-                        // IGate rules (station heard on RF recently, etc).
-                        if let Err(error) = client.gate_from_is(pkt.raw(), std::time::Instant::now()).await {
-                            break Err(error.into());
-                        }
-                    }
-                    Ok(AprsIsEvent::Comment(line)) => {
-                        tracing::debug!("APRS-IS comment: {line}");
-                    }
-                    Ok(AprsIsEvent::LoggedIn { server }) => {
-                        observed_login = is_client.login_state();
-                        match server {
-                            Some(s) => aprintln!("APRS-IS login {observed_login} (server {s})."),
-                            None => aprintln!("APRS-IS login {observed_login}."),
-                        }
-                    }
-                    Ok(AprsIsEvent::LoginRejected { reason }) => {
-                        break Err(IgateFailure::LoginRejected { reason }.into());
-                    }
-                    Ok(AprsIsEvent::Disconnected) => {
-                        break Err(IgateFailure::Disconnected.into());
-                    }
-                    Err(e) => {
-                        break Err(e.into());
-                    }
-                }
-            }
-            // Poll RF for incoming packets.
-            rf_result = client.next_event() => {
-                match rf_result {
-                    Ok(maybe_event) => {
-                        if let Some(event) = &maybe_event {
-                            print_aprs_event(event);
-                        }
-                        // Gate EVERY packet heard on RF to APRS-IS, not only
-                        // the ones that surface as `RawPacket`. Typed events
-                        // (PositionReceived, StationHeard, WeatherReceived,
-                        // ...) carry the same underlying frame, which
-                        // `take_last_rf_packet` exposes for this cycle; it is
-                        // `Some` only when this cycle actually received a
-                        // frame off the air.
-                        if let Some(pkt) = client.take_last_rf_packet()
-                            && observed_login == LoginState::Verified
-                            && is_client.login_state() == LoginState::Verified
-                            && let Err(error) = upload_rf_packet(client, &mut is_client, &pkt).await {
-                            break Err(error);
-                        }
-                    }
-                    Err(e) => {
-                        break Err(e.into());
-                    }
-                }
-            }
-        }
-
-        // Send keepalive if interval elapsed.
-        if let Err(e) = is_client.maybe_send_keepalive().await {
-            break Err(e.into());
-        }
-    };
-    finish_with_cleanup(operation, is_client.shutdown().await.map_err(Into::into))
-}
-
-#[derive(Debug)]
-enum IgateFailure {
-    NoStationIdentity,
-    LoginRejected { reason: aprs_is::LoginRejection },
-    Disconnected,
-}
-
-impl std::fmt::Display for IgateFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoStationIdentity => f.write_str("the IGate requires a station identity"),
-            Self::LoginRejected { reason } => write!(f, "APRS-IS login rejected: {reason}"),
-            Self::Disconnected => f.write_str("APRS-IS disconnected"),
-        }
-    }
-}
-
-impl std::error::Error for IgateFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::LoginRejected { reason } => Some(reason),
-            Self::NoStationIdentity | Self::Disconnected => None,
-        }
-    }
-}
-
-fn igate_configuration(
-    login: &str,
-    filter: &str,
-) -> Result<kenwood_thd75::AprsIsConfig, kenwood_thd75::AprsIsError> {
-    kenwood_thd75::AprsIsConfig::new(login)?
-        .with_software("kenwood-thd75", env!("CARGO_PKG_VERSION"))?
-        .with_raw_filter(filter)
-}
-
-async fn upload_rf_packet(
-    client: &AprsClient<EitherTransport>,
-    network: &mut kenwood_thd75::AprsIsClient,
-    packet: &kenwood_thd75::Ax25Packet,
-) -> AppResult<()> {
-    match client.format_packet_for_aprs_is(packet, IgateMessaging::Bidirectional) {
-        Ok(line) => network.send_uplink_line(&line).await?,
-        Err(kenwood_thd75::IGateFormatError::GatingRefused(reason)) => {
-            tracing::debug!(%reason, "RF packet is not eligible for APRS-IS");
-        }
-        Err(error) => return Err(error.into()),
-    }
-    Ok(())
-}
-
-/// Continuous APRS monitoring loop. Polls for events and prints them.
-/// Exits on Ctrl-C.
-async fn run_aprs_monitor(client: &mut AprsClient<EitherTransport>) -> AppResult<()> {
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
-
-    loop {
-        tokio::select! {
-            signal = &mut ctrl_c => {
-                signal?;
-                aprintln!("Monitor stopped. Type monitor to resume, or help for commands.");
-                break;
-            }
-            result = client.next_event() => {
-                match result {
-                    Ok(Some(event)) => print_aprs_event(&event),
-                    Ok(None) => {}
-                    Err(e) => {
-                        return Err(e.into());
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Format and print an APRS event as screen-reader-friendly text.
-fn print_aprs_event(event: &AprsEvent) {
-    match event {
-        AprsEvent::StationHeard(entry) => {
-            aprintln!(
-                "{}",
-                thd75_repl::output::aprs_station_heard(entry.address())
-            );
-        }
-        AprsEvent::MessageReceived(msg) => {
-            aprintln!("{}", thd75_repl::output::aprs_message_received(msg));
-        }
-        AprsEvent::MessageDelivered(id) => {
-            aprintln!("{}", thd75_repl::output::aprs_message_delivered(id));
-        }
-        AprsEvent::MessageRejected(id) => {
-            aprintln!("{}", thd75_repl::output::aprs_message_rejected(id));
-        }
-        AprsEvent::MessageExpired(id) => {
-            aprintln!("{}", thd75_repl::output::aprs_message_expired(id));
-        }
-        AprsEvent::PositionReceived { source, position } => {
-            aprintln!(
-                "{}",
-                thd75_repl::output::aprs_position(
-                    source,
-                    thd75_repl::aprs_args::LatLon {
-                        latitude: position.latitude(),
-                        longitude: position.longitude(),
-                    }
-                )
-            );
-        }
-        AprsEvent::WeatherReceived { source, .. } => {
-            aprintln!("{}", thd75_repl::output::aprs_weather(source));
-        }
-        AprsEvent::PacketDigipeated { source } => {
-            if !thd75_repl::is_verbose() {
-                return;
-            }
-            aprintln!("{}", thd75_repl::output::aprs_digipeated(source));
-        }
-        AprsEvent::DigipeaterCapacityExceeded { queue } => {
-            aprintln!("Warning: digipeater {queue} capacity reached; packet was not relayed.");
-        }
-        AprsEvent::QueryResponded { to } => {
-            if !thd75_repl::is_verbose() {
-                return;
-            }
-            aprintln!("{}", thd75_repl::output::aprs_query_responded(to));
-        }
-        AprsEvent::RawPacket(pkt) => {
-            if !thd75_repl::is_verbose() {
-                return;
-            }
-            aprintln!(
-                "{}",
-                thd75_repl::output::aprs_raw_packet(&pkt.header.source)
-            );
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Persistent binary-mode exit
-// ---------------------------------------------------------------------------
-
-/// Guide the operator out of Reflector Terminal Mode and reconnect.
-///
-/// Prints the link guidance, waits for the operator to switch Menu 650
-/// off, then reopens the retained transport and re-proves CAT identity/firmware.
-/// EOF, input failure or failed reconnect stops this operation without discovery.
+/// At the end of the input and after a failure it closes the connection.
 async fn guide_exit_terminal_mode<T: kenwood_transport::Transport>(
     radio: Radio<T>,
 ) -> AppResult<RestoredCat<T>> {
-    aprintln!("{}", LinkDiagnosis::MmdvmMode.guidance());
-    aprintln!("Set Menu 650 to Off on the radio, then press Enter.");
-    let input = thd75_repl::take_output_error()
-        .map_or_else(|| read_guidance_response(&mut std::io::stdin().lock()), Err);
-    finish_terminal_exit(radio, input).await
+    aprintln!("The radio is in DV Gateway mode and takes no commands here.");
+    aprintln!("Set DV Gateway (Menu 650) to Off at the radio, then press Enter.");
+    let response = match cli_console::check() {
+        Ok(()) => read_guidance_response(&mut std::io::stdin().lock()).map_err(Into::into),
+        Err(error) => Err(error.into()),
+    };
+    finish_terminal_exit(radio, response).await
 }
 
-/// Reopened connection and the identity read from that connection.
+/// A radio that takes commands again, and what it said about itself.
 struct RestoredCat<T: kenwood_transport::Transport> {
     radio: Radio<T>,
     identity: kenwood_thd75::radio::RadioInfo,
     firmware: FirmwareIdentity,
 }
 
+/// The port is open, but no session can start on it.
 #[derive(Debug)]
-struct StartupDiagnosis(LinkDiagnosis);
+struct StartupFailure {
+    label: String,
+    diagnosis: LinkDiagnosis,
+}
 
-impl std::fmt::Display for StartupDiagnosis {
+impl std::fmt::Display for StartupFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0.guidance())
+        write!(f, "{}: {}", self.label, self.diagnosis.guidance())
     }
 }
 
-impl std::error::Error for StartupDiagnosis {}
+impl std::error::Error for StartupFailure {}
 
-/// Reconnect the retained connection only after a complete input response.
+/// Open the port again, if the user has answered.
 async fn finish_terminal_exit<T: kenwood_transport::Transport>(
     mut radio: Radio<T>,
-    response: std::io::Result<()>,
+    response: AppResult<()>,
 ) -> AppResult<RestoredCat<T>> {
     if let Err(error) = response {
-        return finish_with_cleanup(
-            Err(error.into()),
-            radio.disconnect().await.map_err(Into::into),
-        );
+        return finish_with_cleanup(Err(error), radio.disconnect().await.map_err(Into::into));
     }
-    aprintln!("Reconnecting to the selected radio.");
+    aprintln!("Connecting again.");
     let reconnect: AppResult<_> = async {
         radio.reconnect().await?;
         let identity = radio.identify().await?;
@@ -2699,7 +1496,6 @@ async fn finish_terminal_exit<T: kenwood_transport::Transport>(
             return finish_with_cleanup(Err(error), radio.disconnect().await.map_err(Into::into));
         }
     };
-    aprintln!("Radio restored to CAT control mode.");
     Ok(RestoredCat {
         radio,
         identity,
@@ -2707,42 +1503,31 @@ async fn finish_terminal_exit<T: kenwood_transport::Transport>(
     })
 }
 
+/// Wait for the Enter key: any line of up to 64 bytes.
 fn read_guidance_response(reader: &mut impl std::io::BufRead) -> std::io::Result<()> {
     let mut line = String::new();
     let mut bounded = std::io::Read::take(reader, 65);
     if std::io::BufRead::read_line(&mut bounded, &mut line)? == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
-            "input ended before the radio-mode change; no reconnect was attempted",
+            "the input ended before the Enter key; the connection was closed",
         ));
     }
     if line.len() > 64 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "radio-mode response exceeds 64 bytes; no reconnect was attempted",
+            "the answer has more than 64 bytes; the connection was closed",
         ));
     }
     Ok(())
 }
 
-/// Clear the DV Gateway flag over the connected port, then return.
+/// Do what `--set-gateway-off` asks: write Off to Menu 650, unless it is off.
 ///
-/// Connects a [`Radio`], writes the gateway-mode byte to `Off`, and
-/// reports the outcome. Used by `--set-gateway-off` to leave Reflector
-/// Terminal Mode with no radio keypresses: run it over USB while the
-/// radio's terminal mode is bound to Bluetooth (Menu 985), where the
-/// programming handshake is still routed. The radio reboots into
-/// normal control after the write, so the link is expected to drop.
-///
-/// # Errors
-///
-/// Retains typed identity, firmware, MCP and connection-close failures. A
-/// handshake timeout leaves the cause unverified; it is not a routing proof.
+/// After the write the radio starts again, and this connection ends.
 async fn run_set_gateway_off<T: kenwood_transport::Transport>(transport: T) -> AppResult<()> {
-    // This path is selected specifically because CAT is already alive
-    // on the gateway's unused interface. Do not use `connect_with_tnc_exit`
-    // here: its recovery preamble writes TN 0,0 and would change the
-    // very state we need to inspect before the MCP write.
+    // Not `Radio::connect_with_tnc_exit`: when the radio does not answer at
+    // once, that turns the TNC off.
     let mut radio = Radio::new(transport);
     let target = match inspect_gateway_target(&mut radio).await {
         Ok(target) => target,
@@ -2752,20 +1537,17 @@ async fn run_set_gateway_off<T: kenwood_transport::Transport>(transport: T) -> A
         }
     };
     let GatewayTarget { firmware, mode } = target;
+    aprintln!("Radio: TH-D75, firmware {firmware}.");
     if let Some(gateway) = mode {
-        aprintln!("Verified TH-D75 firmware {firmware}; Menu 650 is {gateway}.");
+        aprintln!("DV Gateway (Menu 650): {gateway}.");
         if gateway == DvGatewayMode::Off {
             radio.disconnect().await?;
-            aprintln!("DV Gateway is already off; no memory write or reboot was needed.");
+            aprintln!("Nothing was written.");
             return Ok(());
         }
-    } else {
-        aprintln!(
-            "Verified TH-D75 firmware {firmware}; checking Menu 650 through its verified MCP byte."
-        );
     }
 
-    aprintln!("Clearing Menu 650 via its firmware-verified MCP byte.");
+    aprintln!("Setting DV Gateway to Off in the memory of the radio.");
     let process_signals = match ProcessSignalRouter::install() {
         Ok(signals) => signals,
         Err(error) => {
@@ -2815,13 +1597,15 @@ struct GatewayTarget {
     mode: Option<DvGatewayMode>,
 }
 
-/// Read only the firmware-supported CAT queries before MCP entry.
+/// Check the radio, and read Menu 650 if its firmware has a command for it.
 async fn inspect_gateway_target<T: kenwood_transport::Transport>(
     radio: &mut Radio<T>,
 ) -> AppResult<GatewayTarget> {
-    let identity = radio.identify().await?;
-    let firmware = radio.get_firmware_version().await?;
-    validate_gateway_mcp_target(identity.model, &firmware)?;
+    radio.verify_mcp_schema_target().await?;
+    let firmware = match radio.cached_firmware_version() {
+        Some(firmware) => firmware.clone(),
+        None => radio.get_firmware_version().await?,
+    };
     let _serial = radio.get_serial_information().await?;
     let mode = if FirmwareProfile::from_identity(&firmware).supports_bare_gateway() {
         Some(radio.read_gateway().await?)
@@ -2838,14 +1622,11 @@ async fn finish_gateway_clear<T: kenwood_transport::Transport>(
     match update {
         DetachedMcpPageUpdate::UnchangedCatReady => {
             radio.disconnect().await?;
-            aprintln!("DV Gateway is already off; no memory write or reboot was needed.");
+            aprintln!("DV Gateway was off already. Nothing was written.");
         }
         DetachedMcpPageUpdate::ChangedRadioRebooting => {
             radio.disconnect().await?;
-            aprintln!(
-                "DV Gateway flag clear was read-back verified. The radio is rebooting into normal \
-                 control mode; reconnect for CAT or APRS once it finishes."
-            );
+            aprintln!("DV Gateway is off now. The radio starts again.");
         }
     }
     Ok(())
@@ -2879,15 +1660,14 @@ impl std::fmt::Display for GatewayClearFailure {
         if let Some(signal) = &self.interruption {
             write!(f, "{signal}; ")?;
         }
-        write!(f, "Menu 650 update failed: {}.", self.operation)?;
+        write!(f, "setting Menu 650 to Off failed: {}.", self.operation)?;
         if let Some(error) = &self.close_error {
-            write!(f, " Connection close also failed: {error}.")?;
+            write!(f, " Closing the connection failed, too: {error}.")?;
         }
         if self.requires_recovery {
-            f.write_str(" The binary boundary requires recovery; send no further commands before a full radio power cycle.")
-        } else {
-            f.write_str(" Reconnect through the CAT-capable interface before another operation.")
+            f.write_str(" The radio may still wait in programming mode: turn it off and on.")?;
         }
+        Ok(())
     }
 }
 
@@ -2897,30 +1677,25 @@ impl std::error::Error for GatewayClearFailure {
     }
 }
 
-/// Completed MCP result or an interruption together with its completed result.
-///
-/// An interruption keeps the bounded model operation alive until it returns;
-/// callers retain both the signal and the operation's partial-progress error.
+/// Result of a write that a signal does not stop halfway: with a signal, the
+/// write still ran to its end.
 #[derive(Debug)]
 enum InterruptibleMcpOperation {
     Completed(Result<DetachedMcpPageUpdate, kenwood_thd75::Error>),
     Interrupted {
-        signal: Result<ProcessSignal, SignalError>,
+        signal: Result<Signal, SignalError>,
         completion: Result<DetachedMcpPageUpdate, kenwood_thd75::Error>,
     },
 }
 
-/// Clear Menu 650 while avoiding a write and detached reboot when its byte is
-/// already zero.
+/// Write Off to Menu 650, unless it is off, and notice a signal meanwhile.
 async fn clear_gateway_mode_with_interrupt<T: kenwood_transport::Transport, I>(
     radio: &mut Radio<T>,
     interrupt: I,
 ) -> InterruptibleMcpOperation
 where
-    I: Future<Output = Result<ProcessSignal, SignalError>>,
+    I: Future<Output = Result<Signal, SignalError>>,
 {
-    // The schema target was proved by this flow's own identity reads; the
-    // library owns the registry-pinned Menu 650 offset.
     let operation = radio.disable_dv_gateway_detached_unverified();
     tokio::pin!(operation);
     tokio::pin!(interrupt);
@@ -2928,49 +1703,14 @@ where
         biased;
         result = &mut operation => InterruptibleMcpOperation::Completed(result),
         signal = &mut interrupt => {
-            // Latch the signal but do not drop a binary exchange at an
-            // arbitrary byte boundary. The bounded library operation owns
-            // cleanup and its exact result remains authoritative.
+            // Stopping here would leave the radio in programming mode.
             let completion = operation.await;
             InterruptibleMcpOperation::Interrupted { signal, completion }
         },
     }
 }
 
-fn validate_gateway_mcp_target(
-    model: RadioModel,
-    firmware: &FirmwareIdentity,
-) -> Result<(), GatewayTargetError> {
-    if is_supported_mcp_d75_schema_target(model, firmware) {
-        return Ok(());
-    }
-    Err(GatewayTargetError {
-        model,
-        firmware: firmware.clone(),
-    })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct GatewayTargetError {
-    model: RadioModel,
-    firmware: FirmwareIdentity,
-}
-
-impl std::fmt::Display for GatewayTargetError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "refusing the Menu 650 update for {} firmware {}: the MCP schema supports \
-            vendor firmware {MCP_D75_SCHEMA_FIRMWARE}; accepted exact CAT FV identities are \
-            {MCP_D75_SCHEMA_FIRMWARE_IDENTITIES:?}",
-            self.model, self.firmware
-        )
-    }
-}
-
-impl std::error::Error for GatewayTargetError {}
-
-/// Validate all D-STAR startup input before any radio operation can occur.
+/// Read the callsign of `dstar start`, without a radio.
 fn parse_dstar_start(args: &[&str]) -> Result<DstarModemConfig, DstarStartError> {
     let Some(raw_callsign) = args.first() else {
         return Err(DstarStartError::Usage);
@@ -2979,7 +1719,6 @@ fn parse_dstar_start(args: &[&str]) -> Result<DstarModemConfig, DstarStartError>
         return Err(DstarStartError::Usage);
     }
 
-    // Validate the station identity even though the check sends no voice.
     let callsign = raw_callsign.to_ascii_uppercase();
     let modem_config = DstarModemConfig::new(&callsign).map_err(DstarStartError::Identity)?;
     let _routing =
@@ -2987,28 +1726,15 @@ fn parse_dstar_start(args: &[&str]) -> Result<DstarModemConfig, DstarStartError>
     if args.len() == 2 {
         return Err(DstarStartError::ReflectorUnsupported);
     }
-    Ok(modem_config.without_automatic_echo())
+    Ok(modem_config)
 }
 
-/// Use the same grammar for interactive input and startup validation.
+/// Read a `dstar` command, at the prompt or before the radio is opened.
 fn parse_dstar_command(parts: &[&str]) -> Result<DstarModemConfig, DstarStartError> {
     match parts {
         [_, action, args @ ..] if action.eq_ignore_ascii_case("start") => parse_dstar_start(args),
         _ => Err(DstarStartError::Usage),
     }
-}
-
-/// Return whether this command needs a persistent binary connection.
-fn preflight_startup_command(command: &str) -> Result<bool, DstarStartError> {
-    let parts: Vec<_> = command.split_whitespace().collect();
-    if parts
-        .first()
-        .is_some_and(|word| word.eq_ignore_ascii_case("dstar"))
-    {
-        let _config = parse_dstar_command(&parts)?;
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 #[derive(Debug)]
@@ -3025,17 +1751,20 @@ impl std::fmt::Display for DstarStartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Usage => f.write_str("usage: dstar start <callsign>"),
-            Self::Identity(error) => write!(f, "invalid station callsign: {error}"),
-            Self::Routing(error) => write!(f, "invalid routing identity: {error}"),
+            Self::Identity(error) => write!(f, "invalid callsign: {error}"),
+            Self::Routing(error) => write!(f, "invalid callsign: {error}"),
             Self::ReflectorUnsupported => f.write_str(
-                "reflector links are unsupported. Use dstar start <callsign> for a modem check.",
+                "dstar start cannot link a reflector; it only checks the modem. \
+                 Enter it without the reflector",
             ),
-            Self::RequiresTerminal => {
-                f.write_str("dstar start requires an existing TH-D75 Terminal connection.")
-            }
-            Self::ConflictingExit => {
-                f.write_str("run the modem check separately from a gateway exit.")
-            }
+            Self::RequiresTerminal => f.write_str(
+                "dstar start needs a radio that is in DV Gateway mode on this connection. \
+                 See help dstar",
+            ),
+            Self::ConflictingExit => f.write_str(
+                "dstar start needs DV Gateway mode, which --exit-terminal-mode and \
+                 --set-gateway-off end",
+            ),
         }
     }
 }
@@ -3053,8 +1782,9 @@ impl std::error::Error for DstarStartError {
     }
 }
 
-/// The startup `GET_STATUS` reply can still be queued when `SET_MODE` completes.
-/// Consume one status before checking the next reported mode.
+/// Ask for the status until it can only be newer than the change of the mode.
+///
+/// The first answer may still be one from before it.
 async fn confirm_dstar_mode(
     gateway: &mut DstarGateway<EitherTransport, PersistentMmdvm>,
 ) -> AppResult<ModemStatus> {
@@ -3062,7 +1792,7 @@ async fn confirm_dstar_mode(
     let status = gateway.poll_status().await?;
     if status.mode != ModemMode::Dstar {
         return Err(format!(
-            "modem reported {} and did not confirm D-STAR mode",
+            "the modem is in mode {} and not in mode D-STAR",
             status.mode
         )
         .into());
@@ -3070,10 +1800,9 @@ async fn confirm_dstar_mode(
     Ok(status)
 }
 
-/// Run one bounded modem check, then retain the binary connection on success.
+/// Check the modem and stop it again. After a failure the connection is closed.
 ///
-/// Signals are reported after the pending operation and shutdown complete.
-/// Any failure closes a recovered radio before returning to the caller.
+/// A signal ends the program only when the modem has stopped.
 async fn check_dstar_modem(
     radio: Radio<EitherTransport>,
     config: DstarModemConfig,
@@ -3100,10 +1829,8 @@ async fn check_dstar_modem(
                     let (radio, summary) = completed.into_parts();
                     let stopped = match summary.dropped_frames() {
                         Some(0) => Ok(()),
-                        Some(count) => {
-                            Err(format!("modem dropped {count} frames at shutdown").into())
-                        }
-                        None => Err("modem shutdown could not verify the frame count".into()),
+                        Some(count) => Err(format!("the modem lost {count} frames").into()),
+                        None => Err("the modem did not say whether it lost frames".into()),
                     };
                     (Some(radio), finish_with_cleanup(status, stopped))
                 }
@@ -3114,14 +1841,14 @@ async fn check_dstar_modem(
     let result = finish_with_cleanup(operation, critical.finish().map_err(Into::into));
     match result {
         Ok(status) => {
-            let radio = radio.ok_or("modem shutdown lost the connection")?;
+            let radio = radio.ok_or("the connection was lost at the end")?;
             aprintln!(
-                "TH-D75 modem check complete. Mode {}, transmit {}, D-STAR slots {}.",
+                "The D-STAR modem works. Mode: {}. Transmitting: {}. Free slots: {}.",
                 status.mode,
-                if status.tx() { "active" } else { "idle" },
+                if status.flags.tx() { "yes" } else { "no" },
                 status.dstar_space
             );
-            aprintln!("Modem stopped. The binary connection remains open.");
+            aprintln!("The check is over. The radio stays in DV Gateway mode.");
             Ok(radio)
         }
         Err(error) => {
@@ -3135,91 +1862,15 @@ async fn check_dstar_modem(
 }
 
 #[cfg(test)]
-mod offset_tests {
-    use super::parse_utc_offset;
-
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    #[test]
-    fn parses_plus_hhmm_colon() -> TestResult {
-        assert_eq!(
-            parse_utc_offset("+05:30")?.whole_seconds(),
-            5 * 3600 + 30 * 60
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn parses_minus_hhmm_colon() -> TestResult {
-        assert_eq!(parse_utc_offset("-08:00")?.whole_seconds(), -8 * 3600);
-        Ok(())
-    }
-
-    #[test]
-    fn parses_plus_hhmm_no_colon() -> TestResult {
-        assert_eq!(
-            parse_utc_offset("+0530")?.whole_seconds(),
-            5 * 3600 + 30 * 60
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn parses_plus_h() -> TestResult {
-        assert_eq!(parse_utc_offset("+5")?.whole_seconds(), 5 * 3600);
-        Ok(())
-    }
-
-    #[test]
-    fn parses_no_sign_positive() -> TestResult {
-        assert_eq!(parse_utc_offset("03:00")?.whole_seconds(), 3 * 3600);
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_out_of_range_hours() {
-        assert!(parse_utc_offset("+15:00").is_err());
-    }
-
-    #[test]
-    fn rejects_out_of_range_minutes() {
-        assert!(parse_utc_offset("+02:60").is_err());
-    }
-
-    #[test]
-    fn rejects_empty() {
-        assert!(parse_utc_offset("").is_err());
-    }
-
-    #[test]
-    fn parses_zero_offset() -> TestResult {
-        assert_eq!(parse_utc_offset("+00:00")?.whole_seconds(), 0);
-        assert_eq!(parse_utc_offset("-00:00")?.whole_seconds(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_non_ascii_without_panicking() {
-        // A multi-byte character where the HHMM split lands mid-char
-        // must be a plain error, never a byte-slice panic.
-        assert!(parse_utc_offset("\u{e9}5").is_err());
-        assert!(parse_utc_offset("+\u{e9}\u{e9}").is_err());
-    }
-}
-
-#[cfg(test)]
 mod dstar_start_tests {
     use super::parse_dstar_start;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn startup_validates_the_modem_identity_and_disables_automatic_echo() -> TestResult {
+    fn startup_validates_the_modem_identity_and_leaves_the_echo_off() -> TestResult {
         let config = parse_dstar_start(&["n0call"])?;
-        assert_eq!(
-            config,
-            super::DstarModemConfig::new("N0CALL")?.without_automatic_echo()
-        );
+        assert_eq!(config, super::DstarModemConfig::new("N0CALL")?);
         for reflector in ["ref030c", "b:ref030c"] {
             assert!(
                 matches!(
@@ -3286,9 +1937,8 @@ mod dstar_start_tests {
 #[cfg(test)]
 mod gateway_off_tests {
     use super::{
-        InterruptibleMcpOperation, PROCESS_SIGNAL_EXIT_CODE, ProcessSignal, ProcessSignalRouter,
-        clear_gateway_mode_with_interrupt, route_process_signal, run_set_gateway_off,
-        validate_gateway_mcp_target,
+        InterruptibleMcpOperation, ProcessSignalRouter, Signal, clear_gateway_mode_with_interrupt,
+        route_process_signal, routed_signal, run_set_gateway_off,
     };
 
     /// Wire pins for Menu 650 scripts below. Production offsets
@@ -3297,12 +1947,10 @@ mod gateway_off_tests {
     const GATEWAY_MODE_PAGE: u16 = 0x1C;
     /// Byte index of the gateway mode value within its page.
     const GATEWAY_MODE_BYTE: usize = 0xA0;
-    use kenwood_thd75::memory::MCP_D75_SCHEMA_FIRMWARE_IDENTITIES;
+    use kenwood_thd75::Radio;
     use kenwood_thd75::protocol::programming;
     use kenwood_thd75::transport::EitherTransport;
-    use kenwood_thd75::{FirmwareIdentity, Radio, RadioModel};
     use kenwood_transport::MockTransport;
-    use std::sync::atomic::Ordering;
 
     type TestResult = super::AppResult<()>;
     static SIGNAL_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -3346,53 +1994,57 @@ mod gateway_off_tests {
     #[tokio::test]
     async fn monitor_interrupt_returns_to_prompt_but_termination_requests_exit() -> TestResult {
         let _test_lock = SIGNAL_TEST_LOCK.lock().await;
-        PROCESS_SIGNAL_EXIT_CODE.store(0, Ordering::Release);
+        *routed_signal() = None;
         let signals = ProcessSignalRouter::disconnected_for_test();
         let (stop, mut interruptions) = tokio::sync::mpsc::channel(1);
         let guard = signals.begin_operation(Some(stop))?;
-        route_process_signal(ProcessSignal::Interrupt, &signals.critical_slot);
+        route_process_signal(Signal::Interrupt, &signals.critical_slot);
         assert_eq!(interruptions.try_recv(), Ok(()));
-        assert_eq!(PROCESS_SIGNAL_EXIT_CODE.load(Ordering::Acquire), 0);
-        route_process_signal(ProcessSignal::Terminate, &signals.critical_slot);
+        assert_eq!(*routed_signal(), None, "an interrupted monitor goes on");
+        route_process_signal(Signal::Terminate, &signals.critical_slot);
         let finished = guard.finish();
-        let exit_code = PROCESS_SIGNAL_EXIT_CODE.swap(0, Ordering::AcqRel);
+        let routed = routed_signal().take();
         assert!(
             matches!(
                 finished,
-                Err(super::SignalError::Received(ProcessSignal::Terminate))
+                Err(super::SignalError::Received(Signal::Terminate))
             ),
             "{finished:?}"
         );
-        assert_eq!(exit_code, 143);
+        assert_eq!(routed, Some(Signal::Terminate), "the exit code names it");
         Ok(())
     }
 
     #[tokio::test]
     async fn critical_signal_guard_detects_a_signal_racing_with_finish() -> TestResult {
         let _test_lock = SIGNAL_TEST_LOCK.lock().await;
-        PROCESS_SIGNAL_EXIT_CODE.store(0, Ordering::Release);
+        *routed_signal() = None;
         let signals = ProcessSignalRouter::disconnected_for_test();
         let guard = signals.begin_critical()?;
-        route_process_signal(ProcessSignal::Interrupt, &signals.critical_slot);
+        route_process_signal(Signal::Interrupt, &signals.critical_slot);
         let finish_error = guard
             .finish()
             .err()
             .ok_or("queued critical signal was lost during guard finish")?;
-        let exit_code = PROCESS_SIGNAL_EXIT_CODE.swap(0, Ordering::AcqRel);
-        assert!(finish_error.to_string().contains("interrupt signal"));
-        assert_eq!(exit_code, 130);
+        let routed = routed_signal().take();
+        assert_eq!(
+            finish_error.to_string(),
+            "interrupt signal received",
+            "the failure names the signal"
+        );
+        assert_eq!(routed, Some(Signal::Interrupt), "the exit code names it");
         Ok(())
     }
 
     #[tokio::test]
     async fn repeated_critical_signals_coalesce_and_retain_the_first_exit_status() -> TestResult {
         let _test_lock = SIGNAL_TEST_LOCK.lock().await;
-        PROCESS_SIGNAL_EXIT_CODE.store(0, Ordering::Release);
+        *routed_signal() = None;
         let signals = ProcessSignalRouter::disconnected_for_test();
         let guard = signals.begin_critical()?;
-        route_process_signal(ProcessSignal::Interrupt, &signals.critical_slot);
+        route_process_signal(Signal::Interrupt, &signals.critical_slot);
         for _ in 0..1024 {
-            route_process_signal(ProcessSignal::Terminate, &signals.critical_slot);
+            route_process_signal(Signal::Terminate, &signals.critical_slot);
         }
         assert_eq!(
             guard.receiver.len(),
@@ -3400,39 +2052,16 @@ mod gateway_off_tests {
             "repeated signals must use bounded storage"
         );
         let finish = guard.finish();
-        let exit_code = PROCESS_SIGNAL_EXIT_CODE.swap(0, Ordering::AcqRel);
+        let routed = routed_signal().take();
         assert!(
-            matches!(
-                finish,
-                Err(super::SignalError::Received(ProcessSignal::Interrupt))
-            ),
+            matches!(finish, Err(super::SignalError::Received(Signal::Interrupt))),
             "{finish:?}"
         );
         assert_eq!(
-            exit_code, 130,
+            routed,
+            Some(Signal::Interrupt),
             "later signals must not overwrite the first one"
         );
-        Ok(())
-    }
-
-    #[test]
-    fn gateway_target_uses_exact_central_firmware_identities() -> TestResult {
-        for firmware in MCP_D75_SCHEMA_FIRMWARE_IDENTITIES {
-            let firmware = FirmwareIdentity::new(firmware)?;
-            validate_gateway_mcp_target(RadioModel::ThD75, &firmware)?;
-        }
-        for firmware in ["1.03.001", "1.04", "1.03.0"] {
-            let identity = FirmwareIdentity::new(firmware)?;
-            let error = validate_gateway_mcp_target(RadioModel::ThD75, &identity)
-                .err()
-                .ok_or("unsupported gateway firmware unexpectedly accepted")?;
-            assert!(
-                error.to_string().contains("1.03")
-                    && error.to_string().contains("1.03.000")
-                    && error.to_string().contains(firmware),
-                "gateway refusal lost accepted or actual identity: {error}"
-            );
-        }
         Ok(())
     }
 
@@ -3525,7 +2154,7 @@ mod gateway_off_tests {
         let observed = writes.lock().map_err(|_| "write record lock poisoned")?;
         assert!(
             observed.contains(&write_command),
-            "the verified page write was skipped"
+            "the page was not written"
         );
         assert_eq!(
             observed.last().map(Vec::as_slice),
@@ -3551,8 +2180,7 @@ mod gateway_off_tests {
         mock.expect(&read_command, page_response(GATEWAY_MODE_PAGE, &original));
         mock.expect(&[programming::ACK], &[programming::ACK]);
 
-        // An unchanged page takes the normal MCP exit/reconnect path. There
-        // is deliberately no page write and no GW exchange in this script.
+        // The script has no page write and no GW, so either would fail.
         mock.expect(&[programming::EXIT], &[programming::ACK]);
         mock.expect_reopen(Ok(()));
         mock.expect(b"ID\x0D", b"ID TH-D75\x0D");
@@ -3595,6 +2223,8 @@ mod gateway_off_tests {
     #[tokio::test]
     async fn interrupted_gateway_write_reports_ambiguous_partial_progress() -> TestResult {
         let mut mock = MockTransport::new();
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"FV\r", b"FV 1.03\r");
         mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
 
         let mut original = [0x5A; programming::PAGE_SIZE];
@@ -3604,8 +2234,7 @@ mod gateway_off_tests {
         mock.expect(&read_command, page_response(GATEWAY_MODE_PAGE, &original));
         mock.expect(&[programming::ACK], &[programming::ACK]);
 
-        // Let the write ACK complete, then hang its verification read so
-        // termination lands after the Menu 650 byte may have changed.
+        // The page is written, and the interrupt comes while it is read back.
         let mut modified = original;
         modified[GATEWAY_MODE_BYTE] = 0;
         let write_command = programming::build_write_command(
@@ -3618,10 +2247,10 @@ mod gateway_off_tests {
         let mut radio = Radio::new(EitherTransport::Mock(mock));
         let interrupt = async {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            Ok(ProcessSignal::Interrupt)
+            Ok(Signal::Interrupt)
         };
         let InterruptibleMcpOperation::Interrupted {
-            signal: Ok(ProcessSignal::Interrupt),
+            signal: Ok(Signal::Interrupt),
             completion: Err(error),
         } = clear_gateway_mode_with_interrupt(&mut radio, interrupt).await
         else {
@@ -3640,6 +2269,8 @@ mod gateway_off_tests {
     #[tokio::test]
     async fn interrupted_gateway_read_with_unproved_boundary_requires_recovery() -> TestResult {
         let mut mock = MockTransport::new();
+        mock.expect(b"ID\r", b"ID TH-D75\r");
+        mock.expect(b"FV\r", b"FV 1.03\r");
         mock.expect(programming::ENTER_PROGRAMMING, programming::ENTER_RESPONSE);
 
         let read_command =
@@ -3649,10 +2280,10 @@ mod gateway_off_tests {
         let mut radio = Radio::new(EitherTransport::Mock(mock));
         let interrupt = async {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            Ok(ProcessSignal::Interrupt)
+            Ok(Signal::Interrupt)
         };
         let InterruptibleMcpOperation::Interrupted {
-            signal: Ok(ProcessSignal::Interrupt),
+            signal: Ok(Signal::Interrupt),
             completion: Err(error),
         } = clear_gateway_mode_with_interrupt(&mut radio, interrupt).await
         else {

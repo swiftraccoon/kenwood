@@ -1,26 +1,31 @@
-//! Checked APRS command arguments parsed before radio mode changes.
+//! The arguments of the APRS commands, checked before anything is sent.
 //!
-//! Parsers accept token slices from the REPL's whitespace grammar. Text tokens
-//! are joined with one space; quoted or embedded whitespace is not preserved.
-//! Errors identify the argument and retain numeric or domain-validation causes.
+//! A command comes as its words. The last words are a text; it has one space
+//! between them, whatever stood there. An error names the argument.
 
 use std::error::Error;
 use std::fmt;
+use std::num::ParseIntError;
+use std::str::FromStr;
+use std::time::Duration;
 
-use kenwood_thd75::types::TncDataBand;
-use kenwood_thd75::{
-    Ax25Address, CompressedPositionText, Course, Heading, Latitude, Longitude, MiceSpeed,
-    MiceStatusText, ObjectName, PositionReportText, Speed,
+use aprs::{
+    CompressedPositionText, Course, Heading, MiceSpeed, MiceStatusText, ObjectName,
+    PositionReportText, Speed,
 };
+use aprs_station::IGateRules;
+use ax25_codec::{Ax25Address, Callsign, Ssid};
+use kenwood_thd75::types::TncDataBand;
+use nmea_codec::{Latitude, Longitude, Position};
 
-/// Command argument whose token failed parsing or domain validation.
+/// The argument that an error is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Argument {
+pub(crate) enum Argument {
     /// Latitude in decimal degrees.
     Latitude,
     /// Longitude in decimal degrees.
     Longitude,
-    /// Ground speed in the command's documented units.
+    /// Speed, in the unit of the command.
     Speed,
     /// Course or heading in degrees.
     Course,
@@ -28,13 +33,13 @@ pub enum Argument {
     Text,
     /// APRS object name.
     ObjectName,
-    /// AX.25 station address.
+    /// Callsign of the station.
     Address,
-    /// AX.25 secondary station identifier.
+    /// The number after the callsign, 0 to 15.
     Ssid,
-    /// TNC data-band selector.
+    /// Band of the packets.
     DataBand,
-    /// Optional command keyword.
+    /// The word `digi`.
     Keyword,
 }
 
@@ -55,31 +60,30 @@ impl fmt::Display for Argument {
     }
 }
 
-/// Argument syntax or validated-domain failure.
+/// Why the arguments of a command were refused.
 #[derive(Debug)]
-#[non_exhaustive]
-pub enum ArgumentError {
-    /// Required tokens are missing or extra tokens follow the grammar.
+pub(crate) enum ArgumentError {
+    /// Words are missing, or there are too many.
     Usage {
-        /// Accepted command grammar.
+        /// How to write the command.
         usage: &'static str,
     },
-    /// A numeric parser or checked domain rejected an argument.
+    /// A number or a text that is not allowed there.
     Invalid {
-        /// Argument with invalid input.
+        /// Which argument.
         argument: Argument,
-        /// Supplied token or joined text.
+        /// What was entered.
         value: String,
-        /// Original numeric or domain-validation error.
+        /// What is wrong with it.
         source: Box<dyn Error + Send + Sync>,
     },
-    /// A selector or keyword is outside its accepted vocabulary.
+    /// A word that is not one of the allowed ones.
     Token {
-        /// Argument with invalid input.
+        /// Which argument.
         argument: Argument,
-        /// Supplied token.
+        /// What was entered.
         value: String,
-        /// Accepted vocabulary.
+        /// The allowed words.
         expected: &'static str,
     },
 }
@@ -137,257 +141,219 @@ impl Error for ArgumentError {
     }
 }
 
-/// A checked geographic coordinate pair in decimal degrees.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LatLon {
-    /// Latitude, positive north.
-    pub latitude: Latitude,
-    /// Longitude, positive east.
-    pub longitude: Longitude,
+/// Read a number and make the value of an argument of it.
+fn number<N, V, E>(
+    argument: Argument,
+    token: &str,
+    value: impl FnOnce(N) -> Result<V, E>,
+) -> Result<V, ArgumentError>
+where
+    N: FromStr<Err: Error + Send + Sync + 'static>,
+    E: Error + Send + Sync + 'static,
+{
+    let number = token
+        .parse()
+        .map_err(|error| ArgumentError::invalid(argument, token, error))?;
+    value(number).map_err(|error| ArgumentError::invalid(argument, token, error))
 }
 
-impl LatLon {
-    /// Parse finite decimal degrees within latitude ±90 and longitude ±180.
-    ///
-    /// # Errors
-    ///
-    /// Returns an argument-specific numeric or range failure.
-    ///
-    /// ```
-    /// use thd75_repl::aprs_args::LatLon;
-    /// let position = LatLon::parse("35.30", "-82.46")?;
-    /// assert_eq!(position.latitude.as_degrees(), 35.30);
-    /// # Ok::<(), thd75_repl::aprs_args::ArgumentError>(())
-    /// ```
-    pub fn parse(lat: &str, lon: &str) -> Result<Self, ArgumentError> {
-        let lat_degrees = lat
-            .parse::<f64>()
-            .map_err(|error| ArgumentError::invalid(Argument::Latitude, lat, error))?;
-        let lon_degrees = lon
-            .parse::<f64>()
-            .map_err(|error| ArgumentError::invalid(Argument::Longitude, lon, error))?;
-        Ok(Self {
-            latitude: Latitude::new(lat_degrees)
-                .map_err(|error| ArgumentError::invalid(Argument::Latitude, lat, error))?,
-            longitude: Longitude::new(lon_degrees)
-                .map_err(|error| ArgumentError::invalid(Argument::Longitude, lon, error))?,
-        })
-    }
+/// Join the last tokens with spaces, and make the text of a report of them.
+fn text<V, E>(tokens: &[&str], value: impl FnOnce(&str) -> Result<V, E>) -> Result<V, ArgumentError>
+where
+    E: Error + Send + Sync + 'static,
+{
+    let text = tokens.join(" ");
+    value(&text).map_err(|error| ArgumentError::invalid(Argument::Text, &text, error))
 }
 
-/// Checked uncompressed-position beacon arguments.
+/// Read a latitude from -90 to 90 and a longitude from -180 to 180 degrees.
+///
+/// # Errors
+///
+/// One of them is not a number or outside its range.
+pub(crate) fn parse_position(latitude: &str, longitude: &str) -> Result<Position, ArgumentError> {
+    Ok(Position {
+        latitude: number(Argument::Latitude, latitude, Latitude::new)?,
+        longitude: number(Argument::Longitude, longitude, Longitude::new)?,
+    })
+}
+
+/// The arguments of `position`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PositionArgs {
-    /// Beacon position.
-    pub pos: LatLon,
-    /// Position-report text, possibly empty.
-    pub comment: PositionReportText,
+pub(crate) struct PositionArgs {
+    /// Where the station is.
+    pub(crate) position: Position,
+    /// The text, which can be empty.
+    pub(crate) comment: PositionReportText,
 }
 
 impl PositionArgs {
-    /// Parse latitude, longitude and optional space-joined text.
+    /// Read latitude, longitude and the text.
     ///
     /// # Errors
     ///
-    /// Returns usage, coordinate or position-text validation errors.
-    /// See the [coordinate example](LatLon::parse).
-    pub fn parse(args: &[&str]) -> Result<Self, ArgumentError> {
+    /// Words are missing, or one of the values is not allowed.
+    pub(crate) fn parse(args: &[&str]) -> Result<Self, ArgumentError> {
         let [lat, lon, comment @ ..] = args else {
             return Err(ArgumentError::Usage {
                 usage: "position <latitude> <longitude> [comment]",
             });
         };
-        let text = comment.join(" ");
         Ok(Self {
-            pos: LatLon::parse(lat, lon)?,
-            comment: PositionReportText::new(&text)
-                .map_err(|error| ArgumentError::invalid(Argument::Text, &text, error))?,
+            position: parse_position(lat, lon)?,
+            comment: text(comment, PositionReportText::new)?,
         })
     }
 }
 
-/// Checked compressed-position beacon arguments.
+/// The arguments of `compressed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompressedPositionArgs {
-    /// Beacon position.
-    pub pos: LatLon,
-    /// Text after the compressed position's fixed csT bytes.
-    pub comment: CompressedPositionText,
+pub(crate) struct CompressedPositionArgs {
+    /// Where the station is.
+    pub(crate) position: Position,
+    /// The text, which can be empty.
+    pub(crate) comment: CompressedPositionText,
 }
 
 impl CompressedPositionArgs {
-    /// Parse latitude, longitude and optional space-joined compressed text.
+    /// Read latitude, longitude and the text.
     ///
     /// # Errors
     ///
-    /// Returns usage, coordinate or compressed-text validation errors.
-    /// See the [coordinate example](LatLon::parse).
-    pub fn parse(args: &[&str]) -> Result<Self, ArgumentError> {
+    /// Words are missing, or one of the values is not allowed.
+    pub(crate) fn parse(args: &[&str]) -> Result<Self, ArgumentError> {
         let [lat, lon, comment @ ..] = args else {
             return Err(ArgumentError::Usage {
                 usage: "compressed <latitude> <longitude> [comment]",
             });
         };
-        let text = comment.join(" ");
         Ok(Self {
-            pos: LatLon::parse(lat, lon)?,
-            comment: CompressedPositionText::new(&text)
-                .map_err(|error| ArgumentError::invalid(Argument::Text, &text, error))?,
+            position: parse_position(lat, lon)?,
+            comment: text(comment, CompressedPositionText::new)?,
         })
     }
 }
 
-/// Checked Mic-E beacon arguments.
+/// The arguments of `mice`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MiceArgs {
-    /// Beacon position.
-    pub pos: LatLon,
-    /// Speed in knots, 0 through 799.
-    pub speed: MiceSpeed,
-    /// Course in degrees; zero means unknown.
-    pub course: Course,
-    /// Mic-E status text, possibly empty.
-    pub status_text: MiceStatusText,
+pub(crate) struct MiceArgs {
+    /// Where the station is.
+    pub(crate) position: Position,
+    /// Speed in whole knots.
+    pub(crate) speed: MiceSpeed,
+    /// Course in whole degrees; 0 means unknown.
+    pub(crate) course: Course,
+    /// The text, which can be empty.
+    pub(crate) status_text: MiceStatusText,
 }
 
 impl MiceArgs {
-    /// Parse latitude, longitude, whole knots, whole degrees and optional text.
+    /// Read latitude, longitude, speed, course and the text.
     ///
     /// # Errors
     ///
-    /// Returns usage or typed coordinate, numeric, speed, course or text errors.
-    /// See the [coordinate example](LatLon::parse).
-    pub fn parse(args: &[&str]) -> Result<Self, ArgumentError> {
+    /// Words are missing, or one of the values is not allowed.
+    pub(crate) fn parse(args: &[&str]) -> Result<Self, ArgumentError> {
         let [lat, lon, speed, course, comment @ ..] = args else {
             return Err(ArgumentError::Usage {
                 usage: "mice <latitude> <longitude> <knots> <degrees> [comment]",
             });
         };
-        let knots = speed
-            .parse::<u16>()
-            .map_err(|error| ArgumentError::invalid(Argument::Speed, speed, error))?;
-        let degrees = course
-            .parse::<u16>()
-            .map_err(|error| ArgumentError::invalid(Argument::Course, course, error))?;
-        let text = comment.join(" ");
         Ok(Self {
-            pos: LatLon::parse(lat, lon)?,
-            speed: MiceSpeed::new(knots)
-                .map_err(|error| ArgumentError::invalid(Argument::Speed, speed, error))?,
-            course: Course::new(degrees)
-                .map_err(|error| ArgumentError::invalid(Argument::Course, course, error))?,
-            status_text: MiceStatusText::new(&text)
-                .map_err(|error| ArgumentError::invalid(Argument::Text, &text, error))?,
+            position: parse_position(lat, lon)?,
+            speed: number(Argument::Speed, speed, MiceSpeed::new)?,
+            course: number(Argument::Course, course, Course::new)?,
+            status_text: text(comment, MiceStatusText::new)?,
         })
     }
 }
 
-/// Checked `SmartBeaconing` motion arguments.
+/// The arguments of `motion`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MotionArgs {
-    /// Current position.
-    pub pos: LatLon,
-    /// Ground speed in kilometers per hour.
-    pub speed: Speed,
-    /// Heading in degrees.
-    pub heading: Heading,
+pub(crate) struct MotionArgs {
+    /// Where the station is.
+    pub(crate) position: Position,
+    /// Its speed.
+    pub(crate) speed: Speed,
+    /// Its direction in degrees.
+    pub(crate) heading: Heading,
 }
 
 impl MotionArgs {
-    /// Parse latitude, longitude, kilometers per hour and heading.
+    /// Read latitude, longitude, speed in kilometers per hour and direction.
     ///
     /// # Errors
     ///
-    /// Returns usage or typed coordinate, numeric, speed or heading errors.
-    /// See the [coordinate example](LatLon::parse).
-    pub fn parse(args: &[&str]) -> Result<Self, ArgumentError> {
+    /// Words are missing, or one of the values is not allowed.
+    pub(crate) fn parse(args: &[&str]) -> Result<Self, ArgumentError> {
         let [lat, lon, speed, course] = args else {
             return Err(ArgumentError::Usage {
                 usage: "motion <latitude> <longitude> <kilometers per hour> <degrees>",
             });
         };
-        let kmh = speed
-            .parse::<f64>()
-            .map_err(|error| ArgumentError::invalid(Argument::Speed, speed, error))?;
-        let degrees = course
-            .parse::<f64>()
-            .map_err(|error| ArgumentError::invalid(Argument::Course, course, error))?;
         Ok(Self {
-            pos: LatLon::parse(lat, lon)?,
-            speed: Speed::from_kmh(kmh)
-                .map_err(|error| ArgumentError::invalid(Argument::Speed, speed, error))?,
-            heading: Heading::new(degrees)
-                .map_err(|error| ArgumentError::invalid(Argument::Course, course, error))?,
+            position: parse_position(lat, lon)?,
+            speed: number(Argument::Speed, speed, Speed::from_kmh)?,
+            heading: number(Argument::Course, course, Heading::new)?,
         })
     }
 }
 
-/// Checked APRS object-report arguments.
+/// The arguments of `object`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ObjectArgs {
-    /// Validated object name.
-    pub name: ObjectName,
-    /// Object position.
-    pub pos: LatLon,
-    /// Position-report text, possibly empty.
-    pub comment: PositionReportText,
+pub(crate) struct ObjectArgs {
+    /// Name of the object.
+    pub(crate) name: ObjectName,
+    /// Where the object is.
+    pub(crate) position: Position,
+    /// The text, which can be empty.
+    pub(crate) comment: PositionReportText,
 }
 
 impl ObjectArgs {
-    /// Parse an object name, latitude, longitude and optional text.
+    /// Read the name, latitude, longitude and the text.
     ///
     /// # Errors
     ///
-    /// Returns usage or typed name, coordinate or position-text errors.
-    /// See the [coordinate example](LatLon::parse).
-    pub fn parse(args: &[&str]) -> Result<Self, ArgumentError> {
+    /// Words are missing, or one of the values is not allowed.
+    pub(crate) fn parse(args: &[&str]) -> Result<Self, ArgumentError> {
         let [name, lat, lon, comment @ ..] = args else {
             return Err(ArgumentError::Usage {
                 usage: "object <name> <latitude> <longitude> [comment]",
             });
         };
-        let text = comment.join(" ");
         Ok(Self {
             name: ObjectName::new(name)
                 .map_err(|error| ArgumentError::invalid(Argument::ObjectName, name, error))?,
-            pos: LatLon::parse(lat, lon)?,
-            comment: PositionReportText::new(&text)
-                .map_err(|error| ArgumentError::invalid(Argument::Text, &text, error))?,
+            position: parse_position(lat, lon)?,
+            comment: text(comment, PositionReportText::new)?,
         })
     }
 }
 
-/// Validated station identity and KISS routing for APRS startup.
+/// The arguments of `aprs start`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartArgs {
+pub(crate) struct StartArgs {
     address: Ax25Address,
     data_band: TncDataBand,
     digi: bool,
 }
 
 impl StartArgs {
-    /// Parse a base callsign, mandatory A/B band, optional SSID and digi keyword.
+    /// How to write the command.
+    pub(crate) const USAGE: &str = "aprs start <callsign> <a or b> [0 through 15] [digi]";
+
+    /// Read the callsign, the band, the SSID and the word `digi`.
     ///
-    /// ASCII callsign letters are uppercased before AX.25 validation. The SSID
-    /// defaults to zero; a callsign containing a separate SSID suffix is rejected.
+    /// The callsign becomes capital letters and has no SSID itself. Without an
+    /// SSID it is 0.
     ///
     /// # Errors
     ///
-    /// Returns usage, unknown-token, integer or checked address errors before
-    /// any radio mode change.
-    ///
-    /// ```
-    /// use thd75_repl::aprs_args::StartArgs;
-    /// let start = StartArgs::parse(&["w1aw", "b", "7", "digi"])?;
-    /// assert_eq!(start.address().to_string(), "W1AW-7");
-    /// assert!(start.digipeater());
-    /// # Ok::<(), thd75_repl::aprs_args::ArgumentError>(())
-    /// ```
-    pub fn parse(args: &[&str]) -> Result<Self, ArgumentError> {
+    /// Words are missing, or one of the values is not allowed.
+    pub(crate) fn parse(args: &[&str]) -> Result<Self, ArgumentError> {
         let [callsign, band, rest @ ..] = args else {
-            return Err(ArgumentError::Usage {
-                usage: "aprs start <callsign> <a or b> [ssid] [digi]",
-            });
+            return Err(ArgumentError::Usage { usage: Self::USAGE });
         };
         let data_band = if band.eq_ignore_ascii_case("a") {
             TncDataBand::A
@@ -397,74 +363,196 @@ impl StartArgs {
             return Err(ArgumentError::token(Argument::DataBand, band, "a or b"));
         };
         let (ssid, digi) = match rest {
-            [] => (0, false),
-            [keyword] if keyword.eq_ignore_ascii_case("digi") => (0, true),
-            [ssid] => (parse_ssid(ssid)?, false),
-            [ssid, keyword] if keyword.eq_ignore_ascii_case("digi") => (parse_ssid(ssid)?, true),
+            [] => (None, false),
+            [keyword] if keyword.eq_ignore_ascii_case("digi") => (None, true),
+            [ssid] => (Some(ssid), false),
+            [ssid, keyword] if keyword.eq_ignore_ascii_case("digi") => (Some(ssid), true),
             [_, keyword] => {
                 return Err(ArgumentError::token(Argument::Keyword, keyword, "digi"));
             }
             _ => {
-                return Err(ArgumentError::Usage {
-                    usage: "aprs start <callsign> <a or b> [ssid] [digi]",
-                });
+                return Err(ArgumentError::Usage { usage: Self::USAGE });
             }
         };
-        let address = Ax25Address::new(&callsign.to_ascii_uppercase(), ssid)
+        let ssid = match ssid {
+            Some(ssid) => number(Argument::Ssid, ssid, Ssid::new)?,
+            None => Ssid::ZERO,
+        };
+        let callsign = Callsign::new_case_insensitive(callsign)
             .map_err(|error| ArgumentError::invalid(Argument::Address, callsign, error))?;
         Ok(Self {
-            address,
+            address: Ax25Address { callsign, ssid },
             data_band,
             digi,
         })
     }
 
-    /// Complete checked AX.25 station address.
+    /// The band of the packets.
     #[must_use]
-    pub const fn address(&self) -> &Ax25Address {
-        &self.address
-    }
-
-    /// TNC data band for the one KISS transition.
-    #[must_use]
-    pub const fn data_band(&self) -> TncDataBand {
+    pub(crate) const fn data_band(&self) -> TncDataBand {
         self.data_band
     }
 
-    /// Whether WIDE1-1 fill-in digipeating was requested.
+    /// Whether packets with the path `WIDE1-1` are relayed.
     #[must_use]
-    pub const fn digipeater(&self) -> bool {
+    pub(crate) const fn digipeater(&self) -> bool {
         self.digi
     }
 
-    /// Transfer the checked station address to its client configuration.
+    /// The station.
     #[must_use]
-    pub fn into_address(self) -> Ax25Address {
+    pub(crate) fn into_address(self) -> Ax25Address {
         self.address
     }
 }
 
-fn parse_ssid(value: &str) -> Result<u8, ArgumentError> {
-    value
-        .parse::<u8>()
-        .map_err(|error| ArgumentError::invalid(Argument::Ssid, value, error))
+/// One of the four numbers of `igate`, by the name that the help gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IGateNumber {
+    /// Relays between the receiver of a message and this station.
+    Hops,
+    /// Minutes since the receiver was heard on the radio.
+    Heard,
+    /// Minutes for which the sender was not heard on the radio.
+    Sender,
+    /// Minutes for which the receiver was not heard from the Internet.
+    Internet,
+}
+
+impl fmt::Display for IGateNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Hops => "hops",
+            Self::Heard => "heard",
+            Self::Sender => "sender",
+            Self::Internet => "internet",
+        })
+    }
+}
+
+/// Why a number of `igate` was refused.
+#[derive(Debug)]
+pub(crate) enum IGateNumberError {
+    /// It is no whole number.
+    NoNumber {
+        /// Which number.
+        number: IGateNumber,
+        /// What is wrong with it.
+        source: ParseIntError,
+    },
+    /// The time is too long to count in seconds.
+    TooLong(IGateNumber),
+    /// A packet has no room for so many relays.
+    TooManyHops(u8),
+}
+
+impl fmt::Display for IGateNumberError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoNumber { number, source } => write!(f, "{number} is no number: {source}"),
+            Self::TooLong(number) => write!(f, "{number} is too long"),
+            Self::TooManyHops(hops) => write!(f, "hops is {hops}, and {MAX_HOPS} is the most"),
+        }
+    }
+}
+
+impl Error for IGateNumberError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::NoNumber { source, .. } => Some(source),
+            Self::TooLong(_) | Self::TooManyHops(_) => None,
+        }
+    }
+}
+
+/// The most relays that the path of a packet names.
+const MAX_HOPS: u8 = 8;
+
+/// Read the four numbers of `igate`: relays, and three times in minutes.
+///
+/// [`IGate::new`](aprs_station::IGate::new) checks how long the times may be.
+///
+/// # Errors
+///
+/// One of them is no number or too large.
+pub(crate) fn igate_rules(numbers: &[&str; 4]) -> Result<IGateRules, IGateNumberError> {
+    let [hops, heard, sender, internet] = *numbers;
+    let max_digipeaters = hops.parse().map_err(|source| IGateNumberError::NoNumber {
+        number: IGateNumber::Hops,
+        source,
+    })?;
+    if max_digipeaters > MAX_HOPS {
+        return Err(IGateNumberError::TooManyHops(max_digipeaters));
+    }
+    let minutes = |number, text: &str| {
+        let minutes: u64 = text
+            .parse()
+            .map_err(|source| IGateNumberError::NoNumber { number, source })?;
+        minutes
+            .checked_mul(60)
+            .map(Duration::from_secs)
+            .ok_or(IGateNumberError::TooLong(number))
+    };
+    Ok(IGateRules {
+        max_digipeaters,
+        receiver_heard_within: minutes(IGateNumber::Heard, heard)?,
+        sender_not_heard_for: minutes(IGateNumber::Sender, sender)?,
+        receiver_not_online_for: minutes(IGateNumber::Internet, internet)?,
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use ax25_codec::Ax25Error;
+
     use super::*;
 
     type TestResult = Result<(), Box<dyn Error>>;
 
     #[test]
+    fn the_numbers_of_a_gateway_have_their_names_and_limits() -> TestResult {
+        let rules = igate_rules(&["2", "60", "30", "15"])?;
+        let expected = IGateRules {
+            max_digipeaters: 2,
+            receiver_heard_within: Duration::from_mins(60),
+            sender_not_heard_for: Duration::from_mins(30),
+            receiver_not_online_for: Duration::from_mins(15),
+        };
+        assert_eq!(rules, expected, "in the order of the help");
+        assert!(igate_rules(&["8", "60", "30", "15"]).is_ok(), "most hops");
+        for (numbers, message) in [
+            (
+                ["2", "sixty", "30", "15"],
+                "heard is no number: invalid digit found in string",
+            ),
+            (
+                ["-1", "60", "30", "15"],
+                "hops is no number: invalid digit found in string",
+            ),
+            (["9", "60", "30", "15"], "hops is 9, and 8 is the most"),
+            (
+                ["2", "60", "18446744073709551615", "15"],
+                "sender is too long",
+            ),
+        ] {
+            let refused = igate_rules(&numbers).map_err(|error| error.to_string());
+            assert_eq!(refused, Err(message.to_owned()), "{numbers:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn coordinates_reject_nonfinite_and_outside_values_before_rounding() -> TestResult {
-        let position = LatLon::parse("35.30", "-82.46")?;
-        assert_eq!(position.latitude, Latitude::new(35.30)?);
+        assert_eq!(
+            parse_position("35.25", "-97.75")?,
+            Position::new(35.25, -97.75)?,
+            "decimal degrees"
+        );
         for latitude in ["NaN", "inf", "91", "-90.000000001", "north"] {
-            assert!(LatLon::parse(latitude, "0").is_err(), "{latitude}");
+            assert!(parse_position(latitude, "0").is_err(), "{latitude}");
         }
         for longitude in ["NaN", "-inf", "-181", "180.000000001", "east"] {
-            assert!(LatLon::parse("0", longitude).is_err(), "{longitude}");
+            assert!(parse_position("0", longitude).is_err(), "{longitude}");
         }
         Ok(())
     }
@@ -472,12 +560,17 @@ mod tests {
     #[test]
     fn startup_rejects_invalid_identity_band_ssid_and_extra_tokens() -> TestResult {
         let start = StartArgs::parse(&["w1aw", "B", "7", "DIGI"])?;
-        assert_eq!(start.address(), &Ax25Address::new("W1AW", 7)?);
         assert_eq!(start.data_band(), TncDataBand::B);
         assert!(start.digipeater());
         assert_eq!(
-            StartArgs::parse(&["W1AW", "a"])?.address(),
-            &Ax25Address::new("W1AW", 0)?
+            start.into_address(),
+            Ax25Address::new("W1AW", 7)?,
+            "the callsign is stored in capitals"
+        );
+        assert_eq!(
+            StartArgs::parse(&["W1AW", "a"])?.into_address(),
+            Ax25Address::new("W1AW", 0)?,
+            "the SSID is 0 unless it is given"
         );
         for invalid in ["", "TOOLONG", "W1-AW", "W1AW-7", "W1AW\n", "é"] {
             assert!(StartArgs::parse(&[invalid, "a"]).is_err(), "{invalid:?}");
@@ -498,51 +591,91 @@ mod tests {
 
     #[test]
     fn parse_error_retains_numeric_and_domain_causes() {
-        let numeric = LatLon::parse("north", "0");
+        let numeric = parse_position("north", "0");
         assert!(
             matches!(numeric, Err(ArgumentError::Invalid {
             argument: Argument::Latitude, ref source, ..
         }) if source.downcast_ref::<std::num::ParseFloatError>().is_some()),
             "{numeric:?}"
         );
+        let ssid = StartArgs::parse(&["W1AW", "a", "16"]);
+        assert!(
+            matches!(ssid, Err(ArgumentError::Invalid {
+            argument: Argument::Ssid, ref source, ..
+        }) if source.downcast_ref() == Some(&Ax25Error::InvalidSsid(16))),
+            "{ssid:?}"
+        );
         let domain = StartArgs::parse(&["W1-AW", "a"]);
         assert!(
             matches!(domain, Err(ArgumentError::Invalid {
             argument: Argument::Address, ref source, ..
-        }) if source.downcast_ref::<kenwood_thd75::Ax25Error>().is_some()),
+        }) if source.downcast_ref::<Ax25Error>().is_some()),
             "{domain:?}"
         );
     }
 
     #[test]
     fn beacon_text_motion_and_object_domains_are_checked() -> TestResult {
-        let position = PositionArgs::parse(&["35.30", "-82.46", "two", "words"])?;
-        assert_eq!(position.comment.as_str(), "two words");
-        assert!(PositionArgs::parse(&["35.30"]).is_err());
-        let maximum = "c".repeat(CompressedPositionText::MAX_LEN);
+        let position = PositionArgs::parse(&["35.25", "-97.75", "two", "words"])?;
         assert_eq!(
-            CompressedPositionArgs::parse(&["35.30", "-82.46", &maximum])?
-                .comment
-                .as_str(),
-            maximum
+            position.comment.as_str(),
+            "two words",
+            "the words become one comment"
         );
         assert!(
-            CompressedPositionArgs::parse(&["35.30", "-82.46", &format!("{maximum}c")]).is_err()
+            PositionArgs::parse(&["35.25"]).is_err(),
+            "the longitude is missing"
         );
-        let mice = MiceArgs::parse(&["35.30", "-82.46", "25", "90", ",ordinary", "status"])?;
-        assert_eq!(mice.speed.as_knots(), 25);
-        assert_eq!(mice.status_text.as_str(), ",ordinary status");
-        assert!(MiceArgs::parse(&["35.30", "-82.46", "800", "90"]).is_err());
-        assert!(MiceArgs::parse(&["35.30", "-82.46", "25", "361"]).is_err());
-        assert!(MiceArgs::parse(&["35.30", "-82.46", "25", "90", "`telemetry"]).is_err());
-        let motion = MotionArgs::parse(&["35.30", "-82.46", "55.5", "180"])?;
-        assert_eq!(motion.speed, Speed::from_kmh(55.5)?);
-        assert!(MotionArgs::parse(&["35.30", "-82.46", "-5", "180"]).is_err());
-        assert!(MotionArgs::parse(&["35.30", "-82.46", "55", "NaN"]).is_err());
-        let object = ObjectArgs::parse(&["CAMP", "35.31", "-82.45"])?;
-        assert_eq!(object.name.as_str(), "CAMP");
+        let maximum = "c".repeat(CompressedPositionText::MAX_LEN);
+        assert_eq!(
+            CompressedPositionArgs::parse(&["35.25", "-97.75", &maximum])?
+                .comment
+                .as_str(),
+            maximum,
+            "the longest comment"
+        );
+        assert!(
+            CompressedPositionArgs::parse(&["35.25", "-97.75", &format!("{maximum}c")]).is_err(),
+            "one byte more does not fit"
+        );
+        let mice = MiceArgs::parse(&["35.25", "-97.75", "25", "90", ",ordinary", "status"])?;
+        assert_eq!(mice.speed.as_knots(), 25, "speed in knots");
+        assert_eq!(mice.course.as_degrees(), 90, "course in degrees");
+        assert_eq!(
+            mice.status_text.as_str(),
+            ",ordinary status",
+            "the words become one text"
+        );
+        assert!(
+            MiceArgs::parse(&["35.25", "-97.75", "800", "90"]).is_err(),
+            "the speed ends at 799 knots"
+        );
+        assert!(
+            MiceArgs::parse(&["35.25", "-97.75", "25", "361"]).is_err(),
+            "a course ends at 360 degrees"
+        );
+        assert!(
+            MiceArgs::parse(&["35.25", "-97.75", "25", "90", "`telemetry"]).is_err(),
+            "the text would be read as telemetry"
+        );
+        let motion = MotionArgs::parse(&["35.25", "-97.75", "55.5", "180"])?;
+        assert_eq!(motion.speed, Speed::from_kmh(55.5)?, "speed in km/h");
+        assert_eq!(motion.heading, Heading::new(180.0)?, "heading in degrees");
+        assert!(
+            MotionArgs::parse(&["35.25", "-97.75", "-5", "180"]).is_err(),
+            "a speed is not negative"
+        );
+        assert!(
+            MotionArgs::parse(&["35.25", "-97.75", "55", "NaN"]).is_err(),
+            "a heading is a number"
+        );
+        let object = ObjectArgs::parse(&["CAMP", "35.26", "-97.74"])?;
+        assert_eq!(object.name.as_str(), "CAMP", "name of the object");
         for name in ["TENCHARSXX", "CAMPé", "CAMP\n"] {
-            assert!(ObjectArgs::parse(&[name, "35.31", "-82.45"]).is_err());
+            assert!(
+                ObjectArgs::parse(&[name, "35.26", "-97.74"]).is_err(),
+                "{name:?}"
+            );
         }
         Ok(())
     }

@@ -1,11 +1,12 @@
-//! Local `RepeaterBook` row selection and comparisons against a loaded image.
+//! Lists of repeaters from `RepeaterBook`: show one, compare it with the loaded
+//! backup, and take channels or corrections from it.
 
 use std::path::Path;
 
-use kenwood_thd75::memory::repeaterbook::{Correction, CsvLine, MatchStatus, RepeaterBook};
-use thd75_repl::{aprintln, output};
+use cli_console::aprintln;
+use kenwood_thd75::memory::repeaterbook::{CsvLine, MatchStatus, RepeaterBook};
 
-use super::{AppResult, ChannelPlan, MemoryImage, number};
+use super::{AppResult, ChannelPlan, MemoryImage, output};
 
 pub(super) fn load(path: &Path) -> AppResult<RepeaterBook> {
     Ok(RepeaterBook::parse(&std::fs::read_to_string(path)?)?)
@@ -96,7 +97,7 @@ pub(super) fn import(
         let (line, slot) = pair
             .split_once('=')
             .ok_or("Use line=channel for each import.")?;
-        selected.push((CsvLine::new(line.parse()?)?, number(slot)?));
+        selected.push((CsvLine::new(line.parse()?)?, slot.parse()?));
     }
     Ok(book.import(image, &selected)?)
 }
@@ -108,16 +109,10 @@ pub(super) fn correct(
 ) -> AppResult<ChannelPlan> {
     let mut selected = Vec::with_capacity(pairs.len());
     for pair in pairs {
-        let (slot, fields) = pair
+        let (slot, correction) = pair
             .split_once('=')
             .ok_or("Use channel=input, channel=tone or channel=both.")?;
-        let correction = match fields {
-            "input" => Correction::Input,
-            "tone" => Correction::Tone,
-            "both" => Correction::Both,
-            _ => return Err("Select input, tone or both for each correction.".into()),
-        };
-        selected.push((number(slot)?, correction));
+        selected.push((slot.parse()?, correction.parse()?));
     }
     Ok(book.correct(image, &selected)?)
 }

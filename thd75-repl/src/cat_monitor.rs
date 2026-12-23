@@ -1,22 +1,23 @@
-//! Live band events and local CAT link statistics.
+//! The commands `monitor` and `health`.
 
 use std::num::NonZeroU32;
 use std::time::Duration;
 
+use cli_console::aprintln;
 use kenwood_thd75::protocol::Response;
 use kenwood_thd75::radio::LinkState;
 use kenwood_thd75::{CatMonitor, MonitorEvent, Radio};
 use kenwood_transport::Transport;
-use thd75_repl::{aprintln, output};
 use tokio::time::Instant;
 
-use crate::{AppResult, ProcessSignalRouter, SignalError, finish_output, finish_with_cleanup};
+use crate::verbosity::is_verbose;
+use crate::{AppResult, ProcessSignalRouter, SignalError, finish_with_cleanup, output};
 
-/// Print the current counters without sending a radio command.
+/// Print the counts of this session. Sends nothing to the radio.
 fn health(radio: &Radio<impl Transport>) {
     let observed = *radio.link_state().borrow();
     let state = match observed {
-        LinkState::Unverified => "unverified",
+        LinkState::Unverified => "not known yet",
         LinkState::Up => "up",
         LinkState::Down => "down",
     };
@@ -40,9 +41,12 @@ fn health(radio: &Radio<impl Transport>) {
     aprintln!("Missed CAT notifications: {}", metrics.missed_notifications);
 }
 
+/// What is watched.
 #[derive(Clone, Copy)]
 enum Watch {
+    /// The changes that the radio reports.
     Events,
+    /// The battery, at this interval.
     Battery(Duration),
 }
 
@@ -51,6 +55,7 @@ fn seconds(value: &str) -> Option<Duration> {
     Some(Duration::from_secs(u64::from(seconds.get())))
 }
 
+/// Run `health`.
 pub(super) async fn diagnostics(
     radio: &mut Radio<impl Transport>,
     args: &[&str],
@@ -71,6 +76,7 @@ pub(super) async fn diagnostics(
     Ok(())
 }
 
+/// Run `monitor`.
 pub(super) async fn run(
     radio: &mut Radio<impl Transport>,
     args: &[&str],
@@ -85,7 +91,7 @@ pub(super) async fn run(
         }
     };
     watch(radio, signals, Watch::Events, duration).await?;
-    aprintln!("CAT monitor stopped. Previous auto-information setting retained.");
+    aprintln!("CAT monitor stopped. Auto-information is as it was before.");
     Ok(())
 }
 
@@ -134,19 +140,19 @@ async fn battery_watch(
     let mut last = None;
     let reconnects = radio.link_health().reconnects;
     aprintln!("Watching battery and CAT statistics. Press Ctrl-C to stop.");
-    aprintln!("A lost link allows one identity-checked reconnect during this watch.");
-    finish_output(Ok(()))?;
+    aprintln!("When the connection is lost, it connects to this radio once more.");
+    cli_console::check()?;
     let result = loop {
         let tick = tokio::select! {
             biased;
             result = &mut stop => break result,
             tick = timer.tick() => tick,
         };
-        // A late wake can deliver an earlier tick after the cutoff.
+        // After a late wake a tick can be older than the end.
         if deadline.is_some_and(|end| tick >= end || Instant::now() >= end) {
             break Ok(());
         }
-        // Finish the exchange before observing a deadline or interrupt.
+        // Wait for the whole answer, also when the end or Ctrl-C comes meanwhile.
         let can_reconnect = reconnects < u64::MAX && radio.link_health().reconnects == reconnects;
         let sample = if can_reconnect {
             radio.get_battery_level_reconnecting().await
@@ -160,8 +166,7 @@ async fn battery_watch(
                     "{}",
                     output::error(format_args!("Battery read failed: {error}"))
                 );
-                // Stop the session before the command loop's generic CAT
-                // recovery can start a second or ambiguous reconnect.
+                // End the session here, or the command loop would connect again.
                 if radio.cat_recovery_required() {
                     break Err(error.into());
                 }
@@ -169,15 +174,15 @@ async fn battery_watch(
             }
         };
         if can_reconnect && radio.link_health().reconnects > reconnects {
-            aprintln!("Radio identity verified. Battery watch resumed.");
-            finish_output(Ok(()))?;
+            aprintln!("Connected to the same radio again.");
+            cli_console::check()?;
         }
         samples = samples.saturating_add(1);
         last = Some(level);
-        if thd75_repl::is_verbose() {
+        if is_verbose() {
             aprintln!("Battery sample {samples}: {level}");
             health(radio);
-            finish_output(Ok(()))?;
+            cli_console::check()?;
         }
     };
     aprintln!("Battery watch stopped. Completed samples: {samples}.");
@@ -185,7 +190,7 @@ async fn battery_watch(
         aprintln!("Last battery level: {level}");
     }
     health(radio);
-    finish_output(result)
+    result
 }
 
 async fn stop_at(
@@ -208,12 +213,12 @@ async fn monitor(
 ) -> AppResult<()> {
     let enabled = radio.get_auto_info().await?;
     aprintln!("Monitoring CAT updates. Press Ctrl-C to return to the prompt.");
-    finish_output(Ok(()))?;
+    cli_console::check()?;
     let operation = listen(radio.monitor(), enabled, stop).await;
     if enabled {
         return operation;
     }
-    // Even a missing acknowledgement can follow a successful setting change.
+    // The setting can have changed although the answer did not come.
     let cleanup = radio
         .disable_auto_info_after_monitor()
         .await
@@ -246,23 +251,22 @@ async fn listen(
             MonitorEvent::Notification {
                 response,
                 change: Some(_),
-            } if thd75_repl::is_verbose() => {
+            } if is_verbose() => {
                 announce(&response);
             }
             _ => {}
         }
-        finish_output(Ok(()))?;
-        // Only idle reception can be cancelled. Complete any meter exchange
-        // before checking for an interrupt or elapsed listening time.
+        cli_console::check()?;
+        // Only waiting can be interrupted: read the meter to the end first.
         monitor.sample_pending().await?;
     }
 }
 
 fn announce(response: &Response) {
     match *response {
-        Response::Busy { band, busy: true } => aprintln!("Band {}: busy", output::band_name(band)),
+        Response::Busy { band, busy: true } => aprintln!("Band {band}: busy"),
         Response::Busy { band, busy: false } => {
-            aprintln!("Band {}: idle. S-meter: S0", output::band_name(band));
+            aprintln!("Band {band}: idle. S-meter: S0");
         }
         Response::Frequency { band, frequency } => {
             aprintln!("{}", output::frequency(band, frequency));

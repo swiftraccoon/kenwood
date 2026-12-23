@@ -1,35 +1,10 @@
-//! Batch selections share the single-channel preview and guarded apply path.
+//! Changes of several channels at once, and of the names of the groups.
 
-use std::collections::BTreeSet;
-use std::path::Path;
-
-use kenwood_thd75::memory::backup::ChannelOrder;
+use cli_console::aprintln;
+use kenwood_thd75::memory::channel_plan::unescape_word;
 use kenwood_thd75::types::{ChannelDisplayName, MemoryGroup};
-use thd75_repl::aprintln;
 
-use super::{AppResult, ChannelPlan, MemoryImage, RegularChannel, backup, fields, number, show};
-
-fn selection(values: &[&str]) -> AppResult<Vec<RegularChannel>> {
-    let mut selected = BTreeSet::new();
-    for text in values.iter().flat_map(|value| value.split(',')) {
-        let (start, end) = text.split_once('-').unwrap_or((text, text));
-        let first = number(start)?;
-        let last = number(end)?;
-        if first > last {
-            return Err("Use ascending channel ranges such as 20-25.".into());
-        }
-        for raw in first.as_raw()..=last.as_raw() {
-            let slot = RegularChannel::new(raw)?;
-            if !selected.insert(slot) {
-                return Err(format!("Channel {slot} appears twice in the selection.").into());
-            }
-        }
-    }
-    if selected.is_empty() {
-        return Err("Select one or more regular channels.".into());
-    }
-    Ok(selected.into_iter().collect())
-}
+use super::{AppResult, ChannelFields, ChannelPlan, MemoryImage, RegularChannel, show};
 
 fn moves(values: &[&str]) -> AppResult<Vec<(RegularChannel, RegularChannel)>> {
     values
@@ -38,7 +13,7 @@ fn moves(values: &[&str]) -> AppResult<Vec<(RegularChannel, RegularChannel)>> {
             let (source, destination) = pair
                 .split_once('=')
                 .ok_or("Supply moves as source=destination.")?;
-            Ok((number(source)?, number(destination)?))
+            Ok((source.parse()?, destination.parse()?))
         })
         .collect()
 }
@@ -51,8 +26,8 @@ fn labels(values: &[&str]) -> AppResult<Vec<(MemoryGroup, ChannelDisplayName)>> 
                 .split_once('=')
                 .ok_or("Supply labels as group=name. Use group= to clear a name.")?;
             Ok((
-                backup::memory_group(group)?,
-                ChannelDisplayName::new(&fields::text(name))?,
+                group.parse()?,
+                ChannelDisplayName::new(&unescape_word(name))?,
             ))
         })
         .collect()
@@ -91,36 +66,35 @@ fn duplicates(image: &MemoryImage) -> AppResult<()> {
 pub(super) fn plan(image: &MemoryImage, args: &[&str]) -> AppResult<Option<ChannelPlan>> {
     let plan = match args {
         ["move", source, destination] => {
-            ChannelPlan::reorder(image, &[(number(source)?, number(destination)?)])?
+            ChannelPlan::reorder(image, &[(source.parse()?, destination.parse()?)])?
         }
         ["reorder", pairs @ ..] if !pairs.is_empty() => {
             ChannelPlan::reorder(image, &moves(pairs)?)?
         }
-        ["sort", key, slots @ ..] => {
-            let order = match *key {
-                "name" => ChannelOrder::Name,
-                "frequency" => ChannelOrder::Frequency,
-                "group" => ChannelOrder::Group,
-                _ => return Err("Sort by name, frequency or group.".into()),
-            };
-            ChannelPlan::sort(image, &selection(slots)?, order)?
-        }
-        ["bulk", fields_and_slots @ ..] => {
-            let split = fields_and_slots
+        ["sort", order, slots @ ..] => ChannelPlan::sort(
+            image,
+            &RegularChannel::parse_selection(slots)?,
+            order.parse()?,
+        )?,
+        ["bulk", slots_and_values @ ..] => {
+            let split = slots_and_values
                 .iter()
                 .position(|word| word.contains('='))
                 .ok_or("Supply channel numbers followed by key=value settings.")?;
-            let (slots, values) = fields_and_slots.split_at(split);
-            fields::edit_many(image, &selection(slots)?, values)?
+            let (slots, values) = slots_and_values.split_at(split);
+            ChannelFields::parse(values)?.edit(image, &RegularChannel::parse_selection(slots)?)?
         }
-        ["delete", slots @ ..] => ChannelPlan::delete_many(image, &selection(slots)?)?,
+        ["delete", slots @ ..] => {
+            ChannelPlan::delete_many(image, &RegularChannel::parse_selection(slots)?)?
+        }
         ["duplicates"] => {
             duplicates(image)?;
             return Ok(None);
         }
         ["resolve", "keep", keeper, "remove", slots @ ..] => {
-            let keep = number(keeper)?;
-            let plan = ChannelPlan::resolve_duplicates(image, keep, &selection(slots)?)?;
+            let keep = keeper.parse()?;
+            let remove = RegularChannel::parse_selection(slots)?;
+            let plan = ChannelPlan::resolve_duplicates(image, keep, &remove)?;
             show(&image.channels().get(keep)?, "keep");
             plan
         }
@@ -134,9 +108,9 @@ pub(super) fn plan(image: &MemoryImage, args: &[&str]) -> AppResult<Option<Chann
         ["group-restore", path, values @ ..] if !values.is_empty() => {
             let selected = values
                 .iter()
-                .map(|value| backup::memory_group(value))
-                .collect::<AppResult<Vec<_>>>()?;
-            ChannelPlan::restore_groups(image, &backup::load(Path::new(path))?, &selected)?
+                .map(|group| group.parse())
+                .collect::<Result<Vec<_>, _>>()?;
+            ChannelPlan::restore_groups(image, &MemoryImage::open(path)?, &selected)?
         }
         _ => return Err("Invalid channel operation. See help channel.".into()),
     };

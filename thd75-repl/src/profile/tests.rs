@@ -1,4 +1,4 @@
-//! Exact MCP exchanges and profile review lifetimes.
+//! Tests of `profile`: previews, writes with their journal, and undoing them.
 
 use super::*;
 use crate::programming_script::{AE, Script, begin, exit, identify, write};
@@ -261,8 +261,8 @@ async fn a_diff_bad_command_wrong_slot_or_replaced_file_cannot_authorize_apply()
     let writes = script.writes().await;
     let result = editor.execute(&mut radio, &["apply", "home"]).await;
     assert!(
-        result.is_err_and(|e| e.to_string().contains("differs from the preview")),
-        "stale slot was not rejected at the prompt"
+        result.is_err_and(|e| e.to_string().contains("not what the preview showed")),
+        "a profile that changed since its preview was applied"
     );
     assert!(store.pending()?.is_none(), "journal staged on changed slot");
     assert_eq!(script.writes().await, writes);

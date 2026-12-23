@@ -118,7 +118,7 @@ phase4igate() { # IGate RF<->IS, time-boxed to 10 minutes.
   lon="${APRS_LON:?set APRS_LON in decimal degrees}"
   preamble
   say "aprs start $call a 7"
-  say "igate r/$lat/$lon/50"
+  say "igate r/$lat/$lon/50 2 60 30 30"
   sleep 600
   interrupt_repl
   say "aprs stop"

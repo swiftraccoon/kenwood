@@ -1,13 +1,12 @@
-//! Hardware-free input, explicit close and log-file collision contracts.
+//! Tests of the command loop and of `--exit-terminal-mode`.
 
-use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 
 use kenwood_transport::{MockTransport, Transport, TransportError};
 
 use super::{
-    AppResult, CleanupFailure, IgateArgument, IgatePolicyError, Radio, finish_terminal_exit,
-    parse_igate_policy, read_guidance_response, reserve_log_file,
+    AppResult, CleanupFailure, Cli, EitherTransport, ProcessSignalRouter, Radio, dispatch_cat,
+    editors, finish_terminal_exit, help_text, read_guidance_response, transport::EndpointInterface,
 };
 
 #[derive(Debug)]
@@ -140,7 +139,7 @@ async fn closed_terminal_guidance_input_closes_without_reopen_or_radio_writes() 
         events: events.clone(),
         close_fails: false,
     });
-    let response = read_guidance_response(&mut &b""[..]);
+    let response = read_guidance_response(&mut &b""[..]).map_err(Into::into);
     let result = finish_terminal_exit(radio, response).await;
     let error = result
         .err()
@@ -165,7 +164,8 @@ async fn terminal_input_and_connection_close_failures_are_both_retained() -> App
         events: events.clone(),
         close_fails: true,
     });
-    let result = finish_terminal_exit(radio, read_guidance_response(&mut &b""[..])).await;
+    let response = read_guidance_response(&mut &b""[..]).map_err(Into::into);
+    let result = finish_terminal_exit(radio, response).await;
     let error = result.err().ok_or("two failures unexpectedly succeeded")?;
     let combined = error
         .downcast_ref::<CleanupFailure>()
@@ -202,79 +202,47 @@ fn terminal_guidance_response_is_bounded_and_preserves_input_errors() -> AppResu
     Ok(())
 }
 
-#[test]
-fn session_log_collisions_never_truncate_an_existing_file() -> AppResult<()> {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
-    let directory =
-        std::env::temp_dir().join(format!("kenwood-repl-log-{}-{nonce}", std::process::id()));
-    std::fs::create_dir(&directory)?;
-    let (first_path, mut first) = reserve_log_file(&directory, "same-second")?;
-    first.write_all(b"first session")?;
-    drop(first);
-    let (second_path, mut second) = reserve_log_file(&directory, "same-second")?;
-    second.write_all(b"second session")?;
-    drop(second);
-    assert_ne!(
-        first_path, second_path,
-        "each invocation must reserve a distinct file"
-    );
-    assert_eq!(std::fs::read(&first_path)?, b"first session");
-    assert_eq!(std::fs::read(&second_path)?, b"second session");
-    std::fs::remove_file(first_path)?;
-    std::fs::remove_file(second_path)?;
-    std::fs::remove_dir(directory)?;
+#[tokio::test]
+async fn every_listed_command_exists() -> AppResult<()> {
+    let signals = ProcessSignalRouter::disconnected_for_test();
+    let elsewhere = [
+        "help", "last", "verbose", "confirm", "dstar", "check", "quit",
+    ];
+    let mut words = vec!["nosuch"];
+    for line in help_text::CAT_COMMANDS.lines() {
+        let command = line.split_once(": ").map(|(command, _)| command);
+        // A heading can have a colon, too.
+        if let Some(command) = command.filter(|_| !line.starts_with("--")) {
+            words.extend(command.split(' ').next());
+        }
+    }
+    let mut unknown = Vec::new();
+    for word in words {
+        if elsewhere.contains(&word) {
+            continue;
+        }
+        // This radio refuses everything that is sent.
+        let transport = EitherTransport::Mock(MockTransport::new());
+        let mut editors = editors(&transport);
+        let mut radio = Radio::new(transport);
+        let known = dispatch_cat(
+            &mut radio,
+            word,
+            &[word],
+            EndpointInterface::UnspecifiedExplicitPort,
+            &signals,
+            &mut editors,
+        )
+        .await;
+        if matches!(known, Ok(false)) {
+            unknown.push(word);
+        }
+    }
+    assert_eq!(unknown, ["nosuch"], "listed, but no command");
     Ok(())
 }
 
 #[test]
-fn igate_policy_retains_named_limits_and_rejects_conversion_overflow() -> AppResult<()> {
-    let policy = parse_igate_policy(&["2", "60", "30", "15"])?;
-    assert_eq!(policy.receiver_locality().maximum_repeated_hops(), 2);
-    assert_eq!(policy.receiver_rf_max_age().as_secs(), 3600);
-    assert_eq!(policy.sender_rf_quiet_period().as_secs(), 1800);
-    assert_eq!(policy.receiver_internet_quiet_period().as_secs(), 900);
-    let overflow = parse_igate_policy(&["2", "60", "18446744073709551615", "15"]);
-    assert!(
-        matches!(
-            overflow,
-            Err(IgatePolicyError::Overflow(IgateArgument::SenderRfMinutes))
-        ),
-        "minute conversion must reject overflow: {overflow:?}"
-    );
-    let invalid_number = parse_igate_policy(&["2", "60", "bad", "15"]);
-    assert!(
-        matches!(
-            invalid_number,
-            Err(IgatePolicyError::Number {
-                argument: IgateArgument::SenderRfMinutes,
-                ..
-            })
-        ),
-        "{invalid_number:?}"
-    );
-    assert!(
-        matches!(
-            parse_igate_policy(&["2", "61", "30", "15"]),
-            Err(IgatePolicyError::Validation(_))
-        ),
-        "receiver recency must retain the model's bound"
-    );
-    Ok(())
-}
-
-#[test]
-fn igate_login_rejection_retains_the_typed_server_reason() -> AppResult<()> {
-    let failure = super::IgateFailure::LoginRejected {
-        reason: aprs_is::LoginRejection::Unverified {
-            response: "# logresp W1AW unverified".to_owned(),
-        },
-    };
-    let source = std::error::Error::source(&failure).ok_or("login rejection source was erased")?;
-    let reason = source
-        .downcast_ref::<aprs_is::LoginRejection>()
-        .ok_or("login rejection source changed type")?;
-    assert_eq!(reason.response(), "# logresp W1AW unverified");
-    Ok(())
+fn readme_commands_parse() -> Result<(), String> {
+    cli_console::testing::parse_commands::<Cli>(include_str!("../README.md")).map(drop)
 }

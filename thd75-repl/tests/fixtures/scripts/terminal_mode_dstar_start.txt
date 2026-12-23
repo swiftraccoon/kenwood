@@ -1,4 +1,3 @@
-# The modem check releases the persistent binary connection back to the REPL.
-dstar start KQ4NIT
-# The CAT guard must still intercept this command.
+dstar start N0CALL
+# After the check the radio still takes no commands.
 mode b

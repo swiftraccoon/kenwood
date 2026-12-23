@@ -1,17 +1,22 @@
-//! Keep the reviewed journal bytes across commands, including the first
-//! review after a restart. A replaced file always requires a fresh review.
+//! The journals of `channel` and `tune`: show, undo or accept a change.
+//!
+//! Undo and accept hold only for the journal that was shown last. If the file
+//! was replaced since, it must be shown again.
 
-use crate::AppResult;
+use cli_console::aprintln;
 use kenwood_thd75::Radio;
 use kenwood_thd75::recovery::{
     RecoveryError, RecoveryJournal, RecoveryKind, RecoveryOutcome, RecoverySummary,
 };
 use kenwood_transport::Transport;
-use thd75_repl::{aprintln, output};
+
+use crate::{AppResult, output};
 
 #[derive(Default)]
 pub(super) struct Journal {
+    /// The change that was shown last.
     pub(super) reviewed: Option<RecoverySummary>,
+    /// The file of a scripted radio, in place of the files of the user.
     isolated: Option<RecoveryJournal>,
 }
 
@@ -42,18 +47,14 @@ impl Journal {
         let file = self.file(kind)?;
         self.reviewed = None;
         let Some(summary) = file.summary()? else {
-            aprintln!("No pending recovery journal.");
+            aprintln!("There is no change to undo or accept.");
             return Ok(());
         };
         if summary.kind != kind {
             return Err(RecoveryError::WrongKind.into());
         }
-        aprintln!("Recovery file {}", file.path().display());
-        aprintln!(
-            "Radio {} model {}.",
-            summary.identity.serial_number(),
-            summary.identity.model_code()
-        );
+        aprintln!("Journal: {}", file.path().display());
+        aprintln!("{}", output::radio_identity(&summary.identity));
         if let Some((band, original, target)) = summary.tune {
             aprintln!(
                 "Band {band} from {} to {}.",
@@ -62,25 +63,18 @@ impl Journal {
             );
         }
         if !summary.pages.is_empty() {
-            aprintln!(
-                "Guarded pages {}",
-                summary
-                    .pages
-                    .iter()
-                    .map(|page| format!("{:04X}", page.as_raw()))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            );
+            aprintln!("{}", output::memory_pages(summary.pages.iter().copied()));
         }
         match kind {
             RecoveryKind::Channels if !summary.ready => {
-                aprintln!("Comparison incomplete. Check the backup before channel accept.");
+                aprintln!("The change ended before its first write.");
+                aprintln!("Check the radio, then enter channel accept.");
             }
-            RecoveryKind::Channels => aprintln!(
-                "Use channel rollback to restore or channel accept to keep current settings."
-            ),
+            RecoveryKind::Channels => {
+                aprintln!("channel rollback undoes the change, channel accept keeps it.");
+            }
             RecoveryKind::DirectTune => {
-                aprintln!("Use tune restore to undo or tune accept to keep current settings.");
+                aprintln!("tune restore undoes the change, tune accept keeps it.");
             }
         }
         self.reviewed = Some(summary);
@@ -110,7 +104,7 @@ impl Journal {
         let (file, summary) = self.selected(kind)?;
         file.discard_if(summary)?;
         self.reviewed = None;
-        aprintln!("Recovery journal removed. Current settings kept.");
+        aprintln!("{}", output::CHANGE_KEPT);
         Ok(())
     }
 
@@ -121,12 +115,8 @@ impl Journal {
     ) -> AppResult<()> {
         let (file, summary) = self.selected(kind)?;
         match file.recover_if(radio, summary).await? {
-            RecoveryOutcome::Restored => {
-                aprintln!("Rollback verified. Original settings restored.");
-            }
-            RecoveryOutcome::Unchanged => {
-                aprintln!("Original settings verified. No changes needed.");
-            }
+            RecoveryOutcome::Restored => aprintln!("{}", output::CHANGE_UNDONE),
+            RecoveryOutcome::Unchanged => aprintln!("{}", output::NOTHING_TO_UNDO),
         }
         self.reviewed = None;
         Ok(())

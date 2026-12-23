@@ -1,12 +1,19 @@
-# APRS transmit surface: drives every TX command through the REPL
-# against the `aprs` mock scenario. Requires --yes (script-mode TX gate).
+# Every command of APRS mode, with the scenario `aprs`. It needs --yes.
 aprs start N0CALL a 7
 monitor 1
-position 35.30 -82.46 Portable
-compressed 35.30 -82.46 Portable
-mice 35.30 -82.46 25 90 Portable
-object TESTOBJ 35.31 -82.45 Field day
+position 35.30
+position 40.50 -60.25 Portable
+compressed 40.50 -60.25 Portable
+mice 40.50 -60.25 25 90 Portable
+object TESTOBJ 40.51 -60.24 Field day
 status QRV testing
-motion 35.30 -82.46 80 90
+beacon
+motion 40.50 -60.25 80 90
+msg W1AW Hello there
+stations
+igate
+# The third number is wrong, so nothing is connected.
+igate r/40.50/-60.25/100 2 sixty 30 30
+nosuch
 aprs stop
 quit

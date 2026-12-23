@@ -1,31 +1,32 @@
-//! Accessibility output self-check.
+//! The command `check`: samples of the messages against the rules for screen
+//! readers.
 //!
-//! The `check` subcommand runs without connecting to a radio. It
-//! exercises the named sample generators below, runs the eight line-level
-//! rules on their output and identifies rules requiring separate tests.
-//!
-//! A blind ham can run `thd75-repl check` and read the report via
-//! their screen reader to inspect these sample checks.
+//! It tests the eight rules that a line can break. The six others are about
+//! commands and source, and it only names them.
 
+use std::collections::BTreeMap;
+
+use aprs::{AprsMessage, DigipeaterQueue, DirectMessageAddressee, MessageId};
+use ax25_codec::Ax25Address;
+use cli_console::accessibility::{self, Rule};
+use cli_console::{Layout, aprintln};
+use kenwood_thd75::WritableMcpPage;
 use kenwood_thd75::types::{
-    Band, BatteryLevel, BeaconMode, DstarCallsign, DstarCallsignEntry, DstarSuffix,
-    FirmwareIdentity, Frequency, GpsSettings, Module, OperatingMode, PowerLevel, RadioClock,
-    RadioDateTime, RadioModel, ReflectorCallsign, RegularChannel, SMeterReading, SquelchLevel,
-    StepSize, TncDataBand, TncMode, UsbAudioOutput, VoxDelay, VoxGain,
+    Band, BatteryLevel, BeaconMode, DstarCallsign, DstarCallsignEntry, DstarMemo, DstarSlot,
+    FirmwareIdentity, Frequency, GpsSettings, ModelCode, OperatingMode, PowerLevel, RadioClock,
+    RadioDateTime, RadioModel, RegularChannel, SMeterReading, SerialInformation, SerialNumber,
+    SquelchLevel, StepSize, TncDataBand, TncMode, UsbAudioOutput, VoxDelay, VoxGain,
 };
-use kenwood_thd75::{AprsMessage, Ax25Address, MessageId};
+use nmea_codec::Position;
 
-use crate::aprs_args::LatLon;
-use crate::{help_text, lint, output};
+use crate::{help_text, output};
 
-/// One entry in the coverage table: a human-readable source name and
-/// a generator that produces the representative outputs for that
-/// source.
+/// Makes the samples of one source.
 type Generator = fn() -> Vec<String>;
 
+/// The sources of the samples, by the names that the report prints.
 const COVERAGE: &[(&str, Generator)] = &[
     ("output::frequency", gen_frequency),
-    ("output::tuned_to", gen_tuned_to),
     ("output::stepped_up", gen_stepped_up),
     ("output::stepped_down", gen_stepped_down),
     ("output::mode_read", gen_mode_read),
@@ -41,7 +42,6 @@ const COVERAGE: &[(&str, Generator)] = &[
     ("output::radio_model", gen_radio_model),
     ("output::firmware_version", gen_firmware_version),
     ("output::clock", gen_clock),
-    ("output::key_lock", gen_key_lock),
     ("output::bluetooth", gen_bluetooth),
     ("output::dual_band", gen_dual_band),
     ("output::attenuator", gen_attenuator),
@@ -53,17 +53,17 @@ const COVERAGE: &[(&str, Generator)] = &[
     ("output::tx_offset", gen_tx_offset),
     ("output::step_size", gen_step_size),
     ("output::gps_settings", gen_gps_settings),
-    ("output::urcall_read", gen_urcall_read),
-    ("output::urcall_set", gen_urcall_set),
-    ("output::reflector_link_requested", gen_reflector_requested),
+    ("output::callsign", gen_callsign),
+    ("output::destination", gen_destination),
     ("output::operation_band", gen_operation_band),
     ("output::usb_output", gen_usb_output),
     ("output::error", gen_error),
     ("output::warning", gen_warning),
     ("output::aprs_events", gen_aprs_events),
     ("output::startup", gen_startup),
-    ("help_text::for_command", gen_help_text),
-    ("help_text::mode_help", gen_mode_help),
+    ("output::changes", gen_changes),
+    ("help_text::topics", gen_help_topics),
+    ("help_text::lists", gen_help_lists),
 ];
 
 fn sample<T, E: std::fmt::Display>(value: Result<T, E>) -> T {
@@ -81,13 +81,6 @@ fn gen_frequency() -> Vec<String> {
         }
     }
     v
-}
-
-fn gen_tuned_to() -> Vec<String> {
-    vec![
-        output::tuned_to(Band::A, Frequency::new(146_520_000)),
-        output::tuned_to(Band::B, Frequency::new(446_000_000)),
-    ]
 }
 
 fn gen_stepped_up() -> Vec<String> {
@@ -220,10 +213,6 @@ fn gen_clock() -> Vec<String> {
     ]
 }
 
-fn gen_key_lock() -> Vec<String> {
-    vec![output::key_lock(true), output::key_lock(false)]
-}
-
 fn gen_bluetooth() -> Vec<String> {
     vec![output::bluetooth(true), output::bluetooth(false)]
 }
@@ -243,7 +232,6 @@ fn gen_vox() -> Vec<String> {
     vec![
         output::vox(true),
         output::vox(false),
-        output::vox_set(true),
         output::vox_gain_read(sample(VoxGain::new(5))),
         output::vox_gain_set(sample(VoxGain::new(7))),
         output::vox_delay_read(VoxDelay::MS_1000),
@@ -252,11 +240,7 @@ fn gen_vox() -> Vec<String> {
 }
 
 fn gen_fm_radio() -> Vec<String> {
-    vec![
-        output::fm_radio(true),
-        output::fm_radio(false),
-        output::fm_radio_set(true),
-    ]
+    vec![output::fm_radio(true), output::fm_radio(false)]
 }
 
 fn gen_channel_read() -> Vec<String> {
@@ -309,31 +293,27 @@ fn gen_gps_settings() -> Vec<String> {
     ]
 }
 
-fn gen_urcall_read() -> Vec<String> {
+fn gen_callsign() -> Vec<String> {
+    let slot = sample(DstarSlot::new(DstarSlot::MAX));
+    let entry = DstarCallsignEntry::new(
+        sample(DstarCallsign::new("N0CALL A")),
+        sample(DstarMemo::new("D75A")),
+    );
     vec![
-        output::urcall_read(&DstarCallsignEntry::new(
-            sample(DstarCallsign::new("W1AW")),
-            sample(DstarSuffix::new("")),
-        )),
-        output::urcall_read(&DstarCallsignEntry::new(
-            sample(DstarCallsign::new("W1AW")),
-            sample(DstarSuffix::new("P")),
-        )),
+        output::callsign_read(slot, &entry),
+        output::callsign_read(slot, &DstarCallsignEntry::default()),
+        output::callsign_set(slot, &entry),
+        output::callsign_cleared(slot),
+        output::callsign_slot_read(slot),
+        output::callsign_slot_set(slot),
     ]
 }
 
-fn gen_urcall_set() -> Vec<String> {
-    vec![output::urcall_set(&sample(DstarCallsign::new("W1AW")))]
-}
-
-fn gen_reflector_requested() -> Vec<String> {
-    vec![
-        output::reflector_link_requested(
-            sample(ReflectorCallsign::try_from_str("REF030")),
-            Module::C,
-        ),
-        output::reflector_unlink_requested().to_string(),
-    ]
+fn gen_destination() -> Vec<String> {
+    ["CQCQCQ", "REF030CL", "       U", ""]
+        .iter()
+        .map(|call| output::destination(Band::A, &sample(DstarCallsign::new(call))))
+        .collect()
 }
 
 fn gen_operation_band() -> Vec<String> {
@@ -364,23 +344,26 @@ fn gen_error() -> Vec<String> {
 }
 
 fn gen_warning() -> Vec<String> {
-    vec![output::warning("could not detect local time zone")]
+    vec![output::warning("a frame from the modem was damaged.")]
 }
 
 fn gen_aprs_events() -> Vec<String> {
     let source = sample(Ax25Address::new("W1AW", 0));
-    let position = sample(LatLon::parse("35.3", "-82.46"));
+    let sender = sample(DirectMessageAddressee::new("N0CALL-WX"));
+    let position = sample(Position::new(40.5, -60.25));
     let message = sample(AprsMessage::from_bytes(b":W1AW     :hi"));
     vec![
         output::aprs_station_heard(&source),
-        output::aprs_message_received(&message),
+        output::aprs_message_received(&sender, &message),
         output::aprs_message_delivered(&sample(MessageId::new("1"))),
         output::aprs_message_rejected(&sample(MessageId::new("2"))),
         output::aprs_message_expired(&sample(MessageId::new("3"))),
         output::aprs_position(&source, position),
         output::aprs_weather(&source),
         output::aprs_digipeated(&source),
-        output::aprs_query_responded(&source),
+        output::aprs_not_relayed(DigipeaterQueue::Dedup),
+        output::aprs_not_relayed(DigipeaterQueue::Viscous),
+        output::aprs_query_responded(&sender),
         output::aprs_raw_packet(&source),
         output::aprs_mode_active().to_string(),
         output::aprs_is_connected().to_string(),
@@ -394,64 +377,70 @@ fn gen_aprs_events() -> Vec<String> {
 
 fn gen_startup() -> Vec<String> {
     let firmware = checked_standard_firmware();
+    let path = "/dev/cu.usbmodem101";
     vec![
-        output::startup_banner("0.1.0"),
-        output::connected_via("/dev/cu.usbmodem1234"),
-        output::startup_identified(RadioModel::ThD75, &firmware),
-        output::type_help_hint().to_string(),
+        output::local_offset_unavailable("the system does not know it"),
+        output::port(path),
+        output::connected(RadioModel::ThD75, &firmware, path),
+        output::connected_to_modem(path),
+        output::start_hint(true).to_string(),
+        output::start_hint(false).to_string(),
+        output::unknown_command("nosuch"),
         output::goodbye().to_string(),
     ]
 }
 
-fn gen_mode_help() -> Vec<String> {
-    let mut v = Vec::new();
-    for blob in [
-        help_text::CAT_MODE_HELP,
-        help_text::MMDVM_MODE_HELP,
-        help_text::APRS_MODE_HELP,
-    ] {
-        for line in blob.lines() {
-            v.push(line.to_string());
-        }
-    }
-    v
+fn gen_changes() -> Vec<String> {
+    let radio = SerialInformation::new(
+        sample(SerialNumber::new("SYN00001")),
+        sample(ModelCode::new("K01")),
+    );
+    let pages = [0x0040, 0x0100].map(|page| sample(WritableMcpPage::new(page)));
+    vec![
+        output::radio_identity(&radio),
+        output::memory_pages(pages),
+        output::CHANGE_KEPT.to_string(),
+        output::CHANGE_UNDONE.to_string(),
+        output::NOTHING_TO_UNDO.to_string(),
+    ]
 }
 
-fn gen_help_text() -> Vec<String> {
-    let mut v = Vec::new();
-    for cmd in help_text::ALL_COMMANDS {
-        if let Some(text) = help_text::for_command(cmd) {
-            for line in text.lines() {
-                v.push(line.to_string());
-            }
-        }
-    }
-    v
+fn gen_help_lists() -> Vec<String> {
+    [
+        help_text::CAT_COMMANDS,
+        help_text::MMDVM_COMMANDS,
+        help_text::APRS_COMMANDS,
+    ]
+    .iter()
+    .flat_map(|list| Layout::Ascii.render(list, None))
+    .collect()
 }
 
-/// Run the output check, print the report, return the exit code.
-///
-/// Returns zero when the eight evaluated line rules pass, one on a violation.
-/// The six command/source rules are reported as unevaluated. This command
-/// checks the named samples, not every possible formatter input.
+fn gen_help_topics() -> Vec<String> {
+    help_text::topics()
+        .flat_map(|text| Layout::Ascii.render(&text, None))
+        .collect()
+}
+
+/// Test the samples, print the report and say whether all of them follow the
+/// eight rules for a line.
 #[must_use]
-pub fn run() -> i32 {
-    crate::aprintln!(
+pub(crate) fn run() -> bool {
+    aprintln!(
         "Accessibility output check, thd75-repl version {}.",
         env!("CARGO_PKG_VERSION")
     );
-    crate::aprintln!("Scope: eight local line rules on named samples.");
+    aprintln!("Scope: eight local line rules on named samples.");
 
     // Collect per-rule counts and violations.
-    let mut rule_violations: std::collections::BTreeMap<lint::Rule, Vec<(String, String)>> =
-        std::collections::BTreeMap::new();
+    let mut rule_violations: BTreeMap<Rule, Vec<(String, String)>> = BTreeMap::new();
     let mut total_strings: usize = 0;
 
     for (source, generator) in COVERAGE {
         let outputs = generator();
         total_strings += outputs.len();
         for s in &outputs {
-            if let Err(violations) = lint::check_output(s) {
+            if let Err(violations) = accessibility::check_output(s) {
                 for v in violations.into_violations() {
                     rule_violations
                         .entry(v.rule)
@@ -463,25 +452,25 @@ pub fn run() -> i32 {
     }
 
     let all_rules = [
-        lint::Rule::AsciiOnly,
-        lint::Rule::LineLength,
-        lint::Rule::NoAnsi,
-        lint::Rule::ErrorPrefix,
-        lint::Rule::WarningPrefix,
-        lint::Rule::ConfirmOnSet,
-        lint::Rule::ListCountSummary,
-        lint::Rule::LabelColonValue,
-        lint::Rule::BooleanWords,
-        lint::Rule::NoNakedPrint,
-        lint::Rule::NoCursorMoves,
-        lint::Rule::UnitsSpelledOut,
-        lint::Rule::NoAdHocTimestamps,
-        lint::Rule::StdoutStderrSeparation,
+        Rule::AsciiOnly,
+        Rule::LineLength,
+        Rule::NoAnsi,
+        Rule::ErrorPrefix,
+        Rule::WarningPrefix,
+        Rule::ConfirmOnSet,
+        Rule::ListCountSummary,
+        Rule::LabelColonValue,
+        Rule::BooleanWords,
+        Rule::NoNakedPrint,
+        Rule::NoCursorMoves,
+        Rule::UnitsSpelledOut,
+        Rule::NoAdHocTimestamps,
+        Rule::StdoutStderrSeparation,
     ];
     let mut failed = 0usize;
     for rule in all_rules {
         if !rule.is_line_level() {
-            crate::aprintln!(
+            aprintln!(
                 "Rule {} {}: not evaluated; separate tests required.",
                 rule.id(),
                 rule.description()
@@ -490,17 +479,17 @@ pub fn run() -> i32 {
         }
         if let Some(vs) = rule_violations.get(&rule) {
             failed += 1;
-            crate::aprintln!(
+            aprintln!(
                 "Rule {} {}: FAILED, {} violations, {total_strings} samples.",
                 rule.id(),
                 rule.description(),
                 vs.len()
             );
             for (source, message) in vs.iter().take(5) {
-                crate::aprintln!("Source: {source}. {message}");
+                aprintln!("Source: {source}. {message}");
             }
         } else {
-            crate::aprintln!(
+            aprintln!(
                 "Rule {} {}: passed, {total_strings} samples.",
                 rule.id(),
                 rule.description()
@@ -509,19 +498,18 @@ pub fn run() -> i32 {
     }
 
     if failed == 0 {
-        crate::aprintln!("8 line rules passed; 6 rules require separate tests.");
-        crate::aprintln!(
+        aprintln!("8 line rules passed; 6 rules require separate tests.");
+        aprintln!(
             "Samples checked: {total_strings} from {} sources.",
             COVERAGE.len()
         );
-        0
     } else {
-        crate::aprintln!(
+        aprintln!(
             "{failed} of 8 line rules failed; {total_strings} samples from {} sources.",
             COVERAGE.len()
         );
-        1
     }
+    failed == 0
 }
 
 #[cfg(test)]
@@ -529,11 +517,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn run_exits_zero_on_clean_build() {
-        // This test calls `run()` which prints to stdout as a side
-        // effect. We only check the return code, not the output.
-        let code = run();
-        assert_eq!(code, 0, "check command reported violations");
+    fn every_sample_follows_the_line_rules() {
+        // The report goes to the output of the test.
+        assert!(run(), "check command reported violations");
     }
 
     #[test]
