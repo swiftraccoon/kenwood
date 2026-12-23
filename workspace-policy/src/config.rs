@@ -43,10 +43,58 @@ impl fmt::Display for LintGroup {
     }
 }
 
+/// Cargo's arguments for the features of one run, such as
+/// `--no-default-features --features dstar`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FeatureSet(Vec<String>);
+
+impl FeatureSet {
+    fn parse(value: &Value) -> PolicyResult<Self> {
+        let text = value.as_str().ok_or("a feature set must be a string")?;
+        let arguments: Vec<_> = text.split(' ').collect();
+        let known = matches!(
+            arguments.as_slice(),
+            ["--all-features" | "--no-default-features"]
+                | ["--features", _]
+                | ["--no-default-features", "--features", _]
+        );
+        let set = Self(arguments.into_iter().map(str::to_owned).collect());
+        if !known
+            || set
+                .names()
+                .any(|name| name.is_empty() || name.starts_with('-'))
+        {
+            return Err(format!("unknown feature set {text:?}").into());
+        }
+        Ok(set)
+    }
+
+    pub(crate) fn arguments(&self) -> &[String] {
+        &self.0
+    }
+
+    /// The features it names itself.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.0
+            .iter()
+            .skip_while(|argument| *argument != "--features")
+            .skip(1)
+            .flat_map(|names| names.split(','))
+    }
+}
+
+impl fmt::Display for FeatureSet {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0.join(" "))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Package {
     pub(crate) name: String,
     pub(crate) path: PathBuf,
+    /// The feature sets to check besides the default one.
+    pub(crate) features: Vec<FeatureSet>,
 }
 
 #[derive(Debug)]
@@ -61,14 +109,44 @@ pub(crate) struct Deviation {
 pub(crate) struct Policy {
     pub(crate) packages: Vec<Package>,
     pub(crate) fuzz: BTreeSet<PathBuf>,
+    /// Files and directories whose text a program made.
+    pub(crate) generated: Vec<PathBuf>,
     pub(crate) deviations: Vec<Deviation>,
 }
 
+/// Text and contents of a TOML file. Each error names the file.
+pub(crate) fn read(path: &Path) -> PolicyResult<(String, Table)> {
+    let source =
+        fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let table = source
+        .parse::<Table>()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok((source, table))
+}
+
 impl Policy {
+    /// The packages with these names, or all of them if there is no name.
+    pub(crate) fn select(&self, names: &[String]) -> PolicyResult<Vec<&Package>> {
+        if names.is_empty() {
+            return Ok(self.packages.iter().collect());
+        }
+        names
+            .iter()
+            .map(|name| {
+                self.packages
+                    .iter()
+                    .find(|package| package.name == *name)
+                    .ok_or_else(|| format!("no package {name} in the workspace").into())
+            })
+            .collect()
+    }
+
     pub(crate) fn read(root: &Path) -> PolicyResult<Self> {
-        let source = fs::read_to_string(root.join(".config/rust-policy.toml"))?;
-        let document = source.parse::<Table>()?;
-        keys(&document, &["version", "packages", "fuzz", "deviations"])?;
+        let (_source, document) = read(&root.join(".config/rust-policy.toml"))?;
+        keys(
+            &document,
+            &["version", "generated", "packages", "fuzz", "deviations"],
+        )?;
         if document.get("version").and_then(Value::as_integer) != Some(1) {
             return Err("rust policy needs version = 1".into());
         }
@@ -88,6 +166,10 @@ impl Policy {
                 return Err("duplicate fuzz manifest in rust policy".into());
             }
         }
+        let generated = records(&document, "generated")?
+            .iter()
+            .map(|path| relative_path(path.as_str().ok_or("generated path must be a string")?))
+            .collect::<PolicyResult<Vec<_>>>()?;
         let deviations = records(&document, "deviations")?
             .iter()
             .map(parse_deviation)
@@ -95,6 +177,7 @@ impl Policy {
         Ok(Self {
             packages,
             fuzz,
+            generated,
             deviations,
         })
     }
@@ -102,10 +185,19 @@ impl Policy {
 
 fn parse_package(value: &Value) -> PolicyResult<Package> {
     let record = value.as_table().ok_or("package record must be a table")?;
-    keys(record, &["name", "path"])?;
+    keys(record, &["name", "path", "features"])?;
+    let mut features = Vec::new();
+    for value in records(record, "features")? {
+        let set = FeatureSet::parse(value)?;
+        if features.contains(&set) {
+            return Err(format!("duplicate feature set {set}").into());
+        }
+        features.push(set);
+    }
     Ok(Package {
         name: string(record, "name")?.to_owned(),
         path: relative_path(string(record, "path")?)?,
+        features,
     })
 }
 
@@ -173,6 +265,6 @@ fn records<'a>(record: &'a Table, key: &str) -> PolicyResult<&'a [Value]> {
     match record.get(key) {
         None => Ok(&[]),
         Some(Value::Array(values)) => Ok(values),
-        Some(_) => Err(format!("{key} must be an array of tables").into()),
+        Some(_) => Err(format!("{key} must be an array").into()),
     }
 }

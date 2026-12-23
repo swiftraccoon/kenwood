@@ -1,16 +1,15 @@
 //! Exact workspace membership, package names and standalone fuzz coverage.
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 
-use toml::{Table, Value};
+use toml::Value;
 
-use crate::config::{self, Policy};
+use crate::config::{self, FeatureSet, Policy};
 use crate::{PolicyResult, lints};
 
 pub(crate) fn check(root: &Path, policy: &Policy) -> PolicyResult<()> {
-    let document = fs::read_to_string(root.join("Cargo.toml"))?.parse::<Table>()?;
+    let (_source, document) = config::read(&root.join("Cargo.toml"))?;
     let workspace = document
         .get("workspace")
         .and_then(Value::as_table)
@@ -59,8 +58,7 @@ pub(crate) fn check(root: &Path, policy: &Policy) -> PolicyResult<()> {
 }
 
 fn check_package(root: &Path, package: &config::Package) -> PolicyResult<()> {
-    let manifest =
-        fs::read_to_string(root.join(&package.path).join("Cargo.toml"))?.parse::<Table>()?;
+    let (_source, manifest) = config::read(&root.join(&package.path).join("Cargo.toml"))?;
     let metadata = manifest
         .get("package")
         .and_then(Value::as_table)
@@ -71,6 +69,12 @@ fn check_package(root: &Path, package: &config::Package) -> PolicyResult<()> {
             package.path.display()
         )
         .into());
+    }
+    let defined = manifest.get("features").and_then(Value::as_table);
+    for name in package.features.iter().flat_map(FeatureSet::names) {
+        if !defined.is_some_and(|features| features.contains_key(name)) {
+            return Err(format!("{} has no feature {name}", package.name).into());
+        }
     }
     Ok(())
 }
@@ -90,7 +94,7 @@ fn check_fuzz(root: &Path, policy: &Policy) -> PolicyResult<()> {
         .into());
     }
     for path in &found {
-        let manifest = fs::read_to_string(root.join(path))?.parse::<Table>()?;
+        let (_source, manifest) = config::read(&root.join(path))?;
         if !manifest.get("workspace").is_some_and(Value::is_table) {
             return Err(format!("{} needs its standalone workspace table", path.display()).into());
         }

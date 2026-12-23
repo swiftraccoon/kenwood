@@ -10,9 +10,11 @@ publish = false
 readme = "README.md"
 repository = "https://github.com/swiftraccoon/kenwood"
 rust-version = "1.99"
-description = "Checks Rust standards inventories and isolated workspace CI coverage"
+description = "Checks the packages, the lint settings and the documents of this workspace"
 
 [dependencies]
+clap = { version = "4.6.7", features = ["derive"] }
+cli-console = { path = "../cli-console", features = ["clap"] }
 toml = "1.1.8"
 
 [lints]

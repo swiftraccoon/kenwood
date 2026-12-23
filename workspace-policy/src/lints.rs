@@ -1,7 +1,6 @@
 //! Exact comparisons of inherited and restated Cargo lint policy.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
 use toml::{Table, Value};
@@ -28,8 +27,7 @@ pub(crate) fn check(root: &Path, defaults: &Table, policy: &Policy) -> PolicyRes
     }
     let mut used = BTreeSet::new();
     for package in &policy.packages {
-        let source = fs::read_to_string(root.join(&package.path).join("Cargo.toml"))?;
-        let manifest = source.parse::<Table>()?;
+        let (source, manifest) = config::read(&root.join(&package.path).join("Cargo.toml"))?;
         let lints = manifest
             .get("lints")
             .and_then(Value::as_table)
@@ -53,14 +51,15 @@ pub(crate) fn check(root: &Path, defaults: &Table, policy: &Policy) -> PolicyRes
     reject_unused(&deviations, &used)
 }
 
-/// Standalone workspaces restate the root policy and inherit it without exceptions.
+/// Standalone workspaces restate the root policy and inherit it without
+/// exceptions.
 fn check_fuzz(
     root: &Path,
     expected: &BTreeMap<LintKey, String>,
     policy: &Policy,
 ) -> PolicyResult<()> {
     for path in &policy.fuzz {
-        let manifest = fs::read_to_string(root.join(path))?.parse::<Table>()?;
+        let (_source, manifest) = config::read(&root.join(path))?;
         let defaults = manifest
             .get("workspace")
             .and_then(|workspace| workspace.get("lints"))

@@ -1,4 +1,11 @@
 version = 1
+generated = [
+  "mcp-d75-extract/tests/fixtures",
+  "thd75/data/mcp_d75_menu_schema.json",
+  "thd75/src/memory/menu_fields.rs",
+  "tmd750/data/mcp_d750_menu_schema.json",
+  "tmd750/src/memory/menu_fields.rs",
+]
 
 [[packages]]
 name = "checked-newtype"
@@ -11,6 +18,7 @@ path = "durable-file"
 [[packages]]
 name = "cli-console"
 path = "cli-console"
+features = ["--all-features"]
 
 [[packages]]
 name = "kenwood-schema"
@@ -19,6 +27,11 @@ path = "kenwood-schema"
 [[packages]]
 name = "kenwood-transport"
 path = "kenwood-transport"
+features = [
+  "--no-default-features",
+  "--no-default-features --features native-bluetooth",
+  "--all-features",
+]
 
 [[packages]]
 name = "kenwood-card"
@@ -27,6 +40,7 @@ path = "kenwood-card"
 [[packages]]
 name = "kenwood-thd75"
 path = "thd75"
+features = ["--no-default-features", "--no-default-features --features dstar"]
 
 [[packages]]
 name = "thd75-tui"
@@ -35,10 +49,12 @@ path = "thd75-tui"
 [[packages]]
 name = "thd75-repl"
 path = "thd75-repl"
+features = ["--features testing"]
 
 [[packages]]
 name = "dstar-gateway"
 path = "dstar-gateway"
+features = ["--all-features"]
 
 [[packages]]
 name = "dstar-gateway-core"
@@ -87,6 +103,7 @@ path = "nmea-codec"
 [[packages]]
 name = "mbelib-rs"
 path = "mbelib-rs"
+features = ["--features encoder", "--features kenwood-tables", "--all-features"]
 
 [[packages]]
 name = "mcp-d75-extract"
@@ -103,6 +120,7 @@ path = "tmd750-repl"
 [[packages]]
 name = "tmd750-fw"
 path = "tmd750-fw"
+features = ["--features testing"]
 
 [[packages]]
 name = "tmd750-fw-cli"
@@ -111,10 +129,12 @@ path = "tmd750-fw-cli"
 [[packages]]
 name = "tmd750-emu"
 path = "tmd750-emu"
+features = ["--features unicorn"]
 
 [[packages]]
 name = "tmd750-emu-cli"
 path = "tmd750-emu-cli"
+features = ["--features unicorn"]
 
 [[packages]]
 name = "tmd750-panel"
@@ -123,6 +143,11 @@ path = "tmd750-panel"
 [[packages]]
 name = "mmdvm"
 path = "mmdvm"
+features = [
+  "--no-default-features",
+  "--no-default-features --features probe",
+  "--no-default-features --features dstar",
+]
 
 [[packages]]
 name = "mmdvm-core"
@@ -159,10 +184,14 @@ path = "lodestar-core"
 [[packages]]
 name = "azimuth-core"
 path = "azimuth-core"
+features = ["--features bindgen-cli"]
 
 [[packages]]
 name = "workspace-policy"
 path = "workspace-policy"
+
+[[fuzz]]
+manifest = "aprs/fuzz/Cargo.toml"
 
 [[fuzz]]
 manifest = "dstar-gateway-core/fuzz/Cargo.toml"

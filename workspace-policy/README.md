@@ -1,45 +1,83 @@
 # workspace-policy
 
-Checks Rust workspace membership and lint requirements against
-`.config/rust-policy.toml`.
+Checks the rules of this workspace that Cargo, Clippy and rustfmt do not check.
+The rules' data stands in `.config/rust-policy.toml`.
 
 ```sh
-cargo run -p workspace-policy -- check
-cargo run -p workspace-policy -- ci
+cargo run -p workspace-policy -- prose       # line width, long documents, links
+cargo run -p workspace-policy -- wrap aprs   # break lines that are too wide
+cargo run -p workspace-policy -- check       # package list and lint tables
+cargo run -p workspace-policy -- ci mmdvm    # check, then lint and test a package
 ```
 
-All commands accept `--root <directory>` after the command. The default root is
-the current directory. Paths in the policy file are relative to that root and
-contain only ASCII letters, numbers, underscores, hyphens, dots and slashes;
-absolute paths and parent traversal are rejected.
+`prose` and `wrap` take files and folders, `ci` and `features` take packages;
+without any they work on the whole workspace. `--root DIRECTORY` names a
+workspace other than the current directory. A command that finds something
+prints it, one finding a line. The exit code is 0 after success, 1 after a
+finding or another failure and 2 for a wrong command line. `lint.sh` runs
+`check` and `prose`.
 
-`check` requires an exact inventory of root workspace members and standalone
-fuzz manifests. Each fuzz workspace must restate the complete root Rust, Clippy
-and rustdoc lint tables without changes, and its package must inherit them.
-It compares each workspace member's effective Rust, Clippy and rustdoc
-lint tables with the workspace tables. Every difference needs one documented
-exception, including a missing lint. Exceptions with no matching difference fail
-the check. Every manifest that restates lint tables requires the
-`KNOWN DIVERGENCE FROM WORKSPACE` comment.
+## `prose` and `wrap`
 
-The root policy must forbid `unsafe_code` and deny Clippy's `all`, `pedantic`,
-`nursery` and `cargo` groups. Every member must retain those four Clippy groups
-at `deny` or `forbid`; a documented exception cannot weaken or omit them.
-Stronger settings still require an exact documented difference. Native-code
-exceptions to member `unsafe_code` remain subject to the same explicit policy
-and separate source allowlist checks.
+`prose` reads every text file that Git tracks or would add:
 
-`ci` performs the checks, then runs
-`cargo clippy --all-targets -- -D warnings` and `cargo test` sequentially in
-each package directory. It stops and returns failure on the first failed
-command. Cargo is selected from the `CARGO` environment variable when present,
-or from `PATH`. CI retains separate platform and feature-specific checks.
+| Rule | Files |
+| --- | --- |
+| A line has at most 80 columns. | Markdown, and comments with a line of their own in Rust, without their indentation |
+| A document has at most 500 lines. | Markdown |
+| No em dash (U+2014). | all |
+| A link to a file or a heading of the repository leads there. | Markdown |
 
-The policy file uses `version = 1`, `[[packages]]` records with
-`name` and `path`, `[[fuzz]]` records with `manifest`, and
-`[[deviations]]` records with `package`, `group`, `lint`, `level` and `reason`.
-An exception's level is the effective lint setting, or `omitted`. Lint priority
-is checked together with its level; nonzero priority is written as
-`<level>:<priority>`. No exception changes a manifest's lint settings.
+`wrap` fills the paragraphs that have a line wider than that. It changes only
+where lines end. Both leave alone what cannot be broken: tables, headings, code,
+link definitions, HTML, hard line breaks, a single long word or link, and text
+that somebody laid out by hand, with columns or a deeper indentation.
+
+## `check`
+
+- The packages and fuzz workspaces of the policy file are those of the root
+  manifest and the folders.
+- The workspace forbids `unsafe_code` and denies Clippy's `all`, `pedantic`,
+  `nursery` and `cargo`. Every package keeps these four groups at `deny` or
+  `forbid`; no exception can weaken them.
+- Each difference between the lints of a package and those of the workspace, a
+  missing lint included, needs one entry in the policy file. An entry without a
+  difference fails.
+- A manifest that restates lint tables has the comment
+  `KNOWN DIVERGENCE FROM WORKSPACE`.
+- A fuzz workspace restates the lint tables of the root unchanged, and its
+  package inherits them.
+
+- A package has the features that its feature sets name.
+
+## `ci` and `features`
+
+`ci` runs `check`, then `cargo clippy --all-targets -- -D warnings` and
+`cargo test` in the folder of each package: with its default features, then with
+each feature set of the policy file. It stops at the first failure. The variable
+`CARGO` can name another Cargo.
+
+`features` prints these sets, one a line, as arguments for Cargo:
+
+```text
+-p mmdvm --no-default-features --features probe
+```
+
+## The policy file
+
+`version = 1`, then:
+
+| Entry | Fields |
+| --- | --- |
+| `generated` | files and folders that a program made; `prose` and `wrap` skip them |
+| `[[packages]]` | `name`, `path`, `features` |
+| `[[fuzz]]` | `manifest` |
+| `[[deviations]]` | `package`, `group`, `lint`, `level`, `reason` |
+
+Paths are relative to the root, in ASCII letters, digits, `_`, `-`, `.` and `/`.
+`features` lists the feature sets that are checked besides the default one, each
+as Cargo takes it: `--all-features`, `--no-default-features`, `--features a,b`
+or the last two together. A deviation's `level` is the lint's setting,
+`<level>:<priority>` when it has a priority, or `omitted`.
 
 GPL-2.0-or-later.

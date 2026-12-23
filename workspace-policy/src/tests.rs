@@ -2,9 +2,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use clap::Parser as _;
 use toml::{Table, Value};
 
-use crate::{PolicyResult, config, verify};
+use crate::{Arguments, Operation, PolicyResult, commands, config, verify};
 
 const ROOT_MANIFEST: &str = r#"
 [workspace]
@@ -444,6 +445,138 @@ fn standalone_fuzz_lints_require_exact_policy_and_inheritance() -> PolicyResult<
     let _previous = fuzz.remove("lints");
     fixture.write("alpha/fuzz/Cargo.toml", &toml::to_string(&fuzz)?)?;
     rejects(fixture.check(), "needs inherited lint tables")
+}
+
+#[test]
+fn arguments_name_the_root_and_the_files() -> PolicyResult<()> {
+    let line = "workspace-policy wrap aprs --root project README.md";
+    let arguments = Arguments::try_parse_from(line.split(' '))?;
+    assert_eq!(arguments.root, PathBuf::from("project"));
+    let Operation::Wrap { paths } = arguments.operation else {
+        return Err("the command is `wrap`".into());
+    };
+    assert_eq!(paths, [PathBuf::from("aprs"), PathBuf::from("README.md")]);
+    Ok(())
+}
+
+#[test]
+fn generated_files_are_named_by_portable_paths() -> PolicyResult<()> {
+    let fixture = Fixture::new()?;
+    let generated = |paths: &str| POLICY.replace("fuzz = []", &format!("generated = {paths}"));
+    fixture.write(
+        ".config/rust-policy.toml",
+        &generated(r#"["alpha/src/made.rs", "alpha/fixtures"]"#),
+    )?;
+    fixture.check()?;
+    assert_eq!(
+        config::Policy::read(&fixture.root)?.generated,
+        [
+            PathBuf::from("alpha/src/made.rs"),
+            PathBuf::from("alpha/fixtures")
+        ],
+        "the paths stand as they are written"
+    );
+    for (paths, diagnostic) in [
+        (r#"["../outside"]"#, "portable relative path"),
+        ("[1]", "must be a string"),
+        (r#""alpha""#, "must be an array"),
+    ] {
+        fixture.write(".config/rust-policy.toml", &generated(paths))?;
+        rejects(config::Policy::read(&fixture.root).map(|_| ()), diagnostic)?;
+    }
+    Ok(())
+}
+
+/// The policy of the fixture with these feature sets for its package.
+fn with_features(sets: &str) -> String {
+    format!("{POLICY}features = {sets}\n")
+}
+
+#[test]
+fn each_feature_set_is_linted_and_tested_after_the_default_one() -> PolicyResult<()> {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "alpha/Cargo.toml",
+        &format!("{MEMBER_MANIFEST}\n[features]\none = []\ntwo = []\n"),
+    )?;
+    fixture.write(
+        ".config/rust-policy.toml",
+        &with_features(
+            r#"["--no-default-features", "--no-default-features --features one,two", "--all-features"]"#,
+        ),
+    )?;
+    fixture.check()?;
+    let policy = config::Policy::read(&fixture.root)?;
+    let packages = policy.select(&["alpha".to_owned()])?;
+    let run: Vec<_> = packages
+        .into_iter()
+        .flat_map(commands)
+        .map(|command| command.join(" "))
+        .collect();
+    assert_eq!(
+        run,
+        [
+            "clippy --all-targets -- -D warnings",
+            "test",
+            "clippy --all-targets --no-default-features -- -D warnings",
+            "test --no-default-features",
+            "clippy --all-targets --no-default-features --features one,two -- -D warnings",
+            "test --no-default-features --features one,two",
+            "clippy --all-targets --all-features -- -D warnings",
+            "test --all-features",
+        ],
+        "all sets in their order"
+    );
+    rejects(
+        policy.select(&["beta".to_owned()]).map(|_| ()),
+        "no package beta in the workspace",
+    )
+}
+
+#[test]
+fn a_feature_set_has_the_words_of_cargo_and_defined_features() -> PolicyResult<()> {
+    let fixture = Fixture::new()?;
+    for (sets, diagnostic) in [
+        (r#"["--workspace"]"#, r#"unknown feature set "--workspace""#),
+        (r#"["--features"]"#, "unknown feature set"),
+        (r#"["--features --all-features"]"#, "unknown feature set"),
+        (r#"["--features one,"]"#, "unknown feature set"),
+        (
+            r#"["--all-features --features one"]"#,
+            "unknown feature set",
+        ),
+        (r#"[""]"#, "unknown feature set"),
+        ("[1]", "must be a string"),
+        (
+            r#"["--all-features", "--all-features"]"#,
+            "duplicate feature set --all-features",
+        ),
+    ] {
+        fixture.write(".config/rust-policy.toml", &with_features(sets))?;
+        rejects(config::Policy::read(&fixture.root).map(|_| ()), diagnostic)?;
+    }
+    fixture.write(
+        ".config/rust-policy.toml",
+        &with_features(r#"["--features one"]"#),
+    )?;
+    rejects(fixture.check(), "alpha has no feature one")
+}
+
+#[test]
+fn an_unreadable_file_is_named() -> PolicyResult<()> {
+    let fixture = Fixture::new()?;
+    fixture.check()?;
+    let manifest = fixture.root.join("alpha").join("Cargo.toml");
+    let name = manifest.display().to_string();
+    fixture.write("alpha/Cargo.toml", "[package")?;
+    rejects(fixture.check(), &name)?;
+    fs::remove_file(&manifest)?;
+    rejects(fixture.check(), &name)
+}
+
+#[test]
+fn readme_commands_parse() -> Result<(), String> {
+    cli_console::testing::parse_commands::<Arguments>(include_str!("../README.md")).map(drop)
 }
 
 #[test]
