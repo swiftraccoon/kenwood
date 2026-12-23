@@ -1,91 +1,92 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Checked public diagnostic-stage inputs.
+//! The checked inputs of the encoder's steps.
 
 use std::fmt;
 
 use realfft::num_complex::Complex;
 
-/// Nonredundant bins of a 256-point real FFT.
+/// Bins of a [`Spectrum`]: 0 Hz to 4 kHz in steps of 31.25 Hz.
 pub const SPECTRUM_BINS: usize = 129;
-/// Samples in the encoder's pitch-estimation history.
+/// Samples of a [`PitchHistory`], about 38 ms.
 pub const PITCH_HISTORY_SAMPLES: usize = 301;
-/// Candidate pitch periods, from 21 through 122 samples in half-sample steps.
+/// The pitch periods that the encoder tries: 21 to 122 samples in steps of a
+/// half.
 pub const PITCH_ERROR_CANDIDATES: usize = 203;
 
-/// A diagnostic field rejected before a stage changes caller-visible state.
+/// What a [`StageError`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StageField {
-    /// Complex spectrum component or total spectral power.
+    /// A bin of a [`Spectrum`], or its total power.
     Spectrum,
-    /// Pitch-history sample.
+    /// A sample of a [`PitchHistory`].
     PitchHistory,
-    /// Fundamental in FFT-bin units.
+    /// A [`FundamentalBin`].
     FundamentalBin,
-    /// Candidate pitch period in samples.
+    /// A pitch period in samples.
     PitchPeriod,
-    /// Confidence or complementary detectability error.
+    /// A [`PitchMetric`].
     PitchMetric,
-    /// Voiced-band count or padding.
+    /// The voicing of the bands.
     Voicing,
-    /// Harmonic count or magnitudes.
+    /// The amplitudes of the harmonics.
     Magnitudes,
-    /// Previous-frame reconstructed log magnitudes.
+    /// The amplitudes of the frame before.
     PreviousMagnitudes,
-    /// Previous reconstructed log gain.
+    /// The gain of the frame before.
     PreviousGain,
-    /// A codeword byte that must represent one bit.
+    /// A bit of [`CodewordBits`].
     CodewordBit,
 }
 
-/// Invalid diagnostic-stage input or unrepresentable arithmetic result.
+/// Why a step of the encoder refuses its input or has no result.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StageError {
-    /// A floating value was outside the field's documented finite range.
+    /// A number is outside its range, infinite or not a number.
     Value {
-        /// Field being checked.
+        /// What it belongs to.
         field: StageField,
-        /// Zero-based component index, or zero for a scalar.
+        /// Its place in the array, from zero; zero for a single value.
         index: usize,
-        /// Rejected value.
+        /// The number.
         value: f32,
     },
-    /// A count exceeded its backing array.
+    /// More entries are in use than the array has.
     Count {
-        /// Field being checked.
+        /// What the array holds.
         field: StageField,
-        /// Rejected active count.
+        /// The entries in use.
         actual: usize,
-        /// Largest count accepted by the backing array.
+        /// The entries that the array has.
         maximum: usize,
     },
-    /// An inactive array element was nonzero.
+    /// An entry that is not in use is not zero.
     Padding {
-        /// Field being checked.
+        /// What the array holds.
         field: StageField,
-        /// First nonzero inactive entry.
+        /// The place of the first such entry, from zero.
         index: usize,
     },
-    /// Finite input values produced an unrepresentable stage intermediate/result.
+    /// Valid inputs led to a number that is too large for an `f32`.
     ArithmeticRange {
-        /// Numerical stage or field.
+        /// What the number belongs to.
         field: StageField,
     },
-    /// A codeword contained a byte other than zero or one.
+    /// A bit is neither 0 nor 1.
     Bit {
-        /// First invalid bit position.
+        /// The place of the first such bit, from zero.
         index: usize,
-        /// Rejected byte.
+        /// Its value.
         value: u8,
     },
-    /// Voicing and spectral active counts described different band layouts.
+    /// The number of bands does not fit the number of harmonics.
     BandCount {
-        /// Active spectral harmonics.
+        /// The harmonics.
         harmonics: usize,
-        /// Bands required by that harmonic layout.
+        /// The bands that they need.
         expected: usize,
-        /// Supplied voiced-band count.
+        /// The bands that were given.
         actual: usize,
     },
 }
@@ -127,20 +128,20 @@ impl fmt::Display for StageError {
 
 impl std::error::Error for StageError {}
 
-/// Fixed 129-bin spectrum with finite components and finite summed squared norm.
+/// The spectrum of a frame; every bin and the total power are finite.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spectrum(pub(crate) [Complex<f32>; SPECTRUM_BINS]);
 
 impl Spectrum {
-    /// A zero spectrum, useful for initial diagnostic state.
+    /// The spectrum of silence.
     pub const ZERO: Self = Self([Complex::new(0.0, 0.0); SPECTRUM_BINS]);
 
-    /// Validate every complex component and total power without allocating.
+    /// Checks every bin and the total power.
     ///
     /// # Errors
     ///
-    /// Returns [`StageError::Value`] for nonfinite components, or
-    /// [`StageError::ArithmeticRange`] when summed squared norm is nonfinite.
+    /// Returns [`StageError::Value`] for a bin that is infinite or not a number,
+    /// and [`StageError::ArithmeticRange`] if the total power is infinite.
     pub fn new(bins: [Complex<f32>; SPECTRUM_BINS]) -> Result<Self, StageError> {
         for (index, bin) in bins.iter().enumerate() {
             for value in [bin.re, bin.im] {
@@ -162,41 +163,25 @@ impl Spectrum {
         Ok(Self(bins))
     }
 
-    /// Borrow the exact half-spectrum bins.
+    /// The bins, from 0 Hz to 4 kHz.
     #[must_use]
     pub const fn bins(&self) -> &[Complex<f32>; SPECTRUM_BINS] {
         &self.0
     }
 }
 
-impl TryFrom<[Complex<f32>; SPECTRUM_BINS]> for Spectrum {
-    type Error = StageError;
-    fn try_from(value: [Complex<f32>; SPECTRUM_BINS]) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<Spectrum> for [Complex<f32>; SPECTRUM_BINS] {
-    fn from(value: Spectrum) -> Self {
-        value.0
-    }
-}
-impl AsRef<[Complex<f32>]> for Spectrum {
-    fn as_ref(&self) -> &[Complex<f32>] {
-        &self.0
-    }
-}
-
-/// Borrowed finite pitch-history samples; processing can reject numerical overflow.
+/// The filtered sound in which the encoder looks for the pitch; every sample is
+/// finite.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PitchHistory<'a>(pub(crate) &'a [f32; PITCH_HISTORY_SAMPLES]);
 
 impl<'a> PitchHistory<'a> {
-    /// Check a complete fixed-length history without copying or allocating.
+    /// Checks every sample.
     ///
     /// # Errors
     ///
-    /// Returns [`StageError::Value`] for the first nonfinite sample.
+    /// Returns [`StageError::Value`] for the first sample that is infinite or not
+    /// a number.
     pub fn new(samples: &'a [f32; PITCH_HISTORY_SAMPLES]) -> Result<Self, StageError> {
         for (index, &value) in samples.iter().enumerate() {
             if !value.is_finite() {
@@ -209,30 +194,24 @@ impl<'a> PitchHistory<'a> {
         }
         Ok(Self(samples))
     }
-    /// Borrow all pitch-history samples.
+    /// The samples, oldest first.
     #[must_use]
     pub const fn samples(self) -> &'a [f32; PITCH_HISTORY_SAMPLES] {
         self.0
     }
 }
 
-impl<'a> TryFrom<&'a [f32; PITCH_HISTORY_SAMPLES]> for PitchHistory<'a> {
-    type Error = StageError;
-    fn try_from(value: &'a [f32; PITCH_HISTORY_SAMPLES]) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-/// Finite fundamental frequency above DC and at or below bin 128 (Nyquist).
+/// A pitch in bins of a [`Spectrum`]: above 0 and up to 128 (4 kHz).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FundamentalBin(f32);
 
 impl FundamentalBin {
-    /// Validate a frequency in `(0,128]` FFT bins.
+    /// Checks a pitch; for a period of `n` samples it is `256 / n`.
     ///
     /// # Errors
     ///
-    /// Returns [`StageError::Value`] for nonfinite/out-of-range input.
+    /// Returns [`StageError::Value`] for a value that is not above 0 and at most
+    /// 128.
     pub const fn new(value: f32) -> Result<Self, StageError> {
         if !value.is_finite() || value <= 0.0 || value > 128.0 {
             Err(StageError::Value {
@@ -244,36 +223,24 @@ impl FundamentalBin {
             Ok(Self(value))
         }
     }
-    /// Return the frequency in FFT-bin units.
+    /// The pitch in bins.
     #[must_use]
     pub const fn get(self) -> f32 {
         self.0
     }
 }
 
-impl TryFrom<f32> for FundamentalBin {
-    type Error = StageError;
-    fn try_from(value: f32) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-impl From<FundamentalBin> for f32 {
-    fn from(value: FundamentalBin) -> Self {
-        value.get()
-    }
-}
-
-/// Finite pitch confidence/detectability metric in `[0,1]`.
+/// How well a pitch fits, from 0 to 1. As a confidence 1 is best; as an error,
+/// which is `1 - confidence`, 0 is.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PitchMetric(f32);
 
 impl PitchMetric {
-    pub(crate) const HALF: Self = Self(0.5);
-    /// Validate an inclusive unit interval.
+    /// Checks a value.
     ///
     /// # Errors
     ///
-    /// Returns [`StageError::Value`] for a nonfinite or out-of-range value.
+    /// Returns [`StageError::Value`] for a value that is not from 0 to 1.
     pub const fn new(value: f32) -> Result<Self, StageError> {
         if !value.is_finite() || value < 0.0 || value > 1.0 {
             Err(StageError::Value {
@@ -285,35 +252,26 @@ impl PitchMetric {
             Ok(Self(value))
         }
     }
-    /// Return the metric value.
+    /// The value.
     #[must_use]
     pub const fn get(self) -> f32 {
         self.0
     }
 }
 
-impl TryFrom<f32> for PitchMetric {
-    type Error = StageError;
-    fn try_from(value: f32) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-impl From<PitchMetric> for f32 {
-    fn from(value: PitchMetric) -> Self {
-        value.get()
-    }
-}
-
-/// Validated detectability scores for every half-sample pitch candidate.
+/// The error of every pitch period that the encoder tries, from 0 (the sound
+/// repeats after this period) to 1. Made by [`compute_e_p`].
+///
+/// [`compute_e_p`]: crate::stages::compute_e_p
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PitchErrors(pub(crate) [f32; PITCH_ERROR_CANDIDATES]);
 
 impl PitchErrors {
-    /// Validate all 203 detectability scores in `[0,1]`.
+    /// Checks every error.
     ///
     /// # Errors
     ///
-    /// Returns [`StageError::Value`] with the first invalid candidate index.
+    /// Returns [`StageError::Value`] for the first one that is not from 0 to 1.
     pub fn new(values: [f32; PITCH_ERROR_CANDIDATES]) -> Result<Self, StageError> {
         for (index, &value) in values.iter().enumerate() {
             if PitchMetric::new(value).is_err() {
@@ -326,35 +284,23 @@ impl PitchErrors {
         }
         Ok(Self(values))
     }
-    /// Borrow all candidate scores.
+    /// The errors; entry `n` belongs to a period of `21 + n / 2` samples.
     #[must_use]
     pub const fn scores(&self) -> &[f32; PITCH_ERROR_CANDIDATES] {
         &self.0
     }
 }
 
-impl TryFrom<[f32; PITCH_ERROR_CANDIDATES]> for PitchErrors {
-    type Error = StageError;
-    fn try_from(value: [f32; PITCH_ERROR_CANDIDATES]) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-impl From<PitchErrors> for [f32; PITCH_ERROR_CANDIDATES] {
-    fn from(value: PitchErrors) -> Self {
-        value.0
-    }
-}
-
-/// FEC codeword array whose 72 bytes each represent one bit.
+/// The 72 bits of a frame with its error correction, one byte (0 or 1) each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodewordBits([u8; 72]);
 
 impl CodewordBits {
-    /// Validate zero/one bit representation without changing bit order.
+    /// Checks that every byte is 0 or 1.
     ///
     /// # Errors
     ///
-    /// Returns [`StageError::Bit`] for the first byte greater than one.
+    /// Returns [`StageError::Bit`] for the first one that is not.
     pub fn new(values: [u8; 72]) -> Result<Self, StageError> {
         for (index, &value) in values.iter().enumerate() {
             if value > 1 {
@@ -363,36 +309,25 @@ impl CodewordBits {
         }
         Ok(Self(values))
     }
-    /// Borrow the 72 codeword bits.
+    /// The bits: C0 at 0 to 23, C1 at 24 to 46, C2 at 47 to 57, C3 at 58 to 71.
     #[must_use]
     pub const fn bits(&self) -> &[u8; 72] {
         &self.0
     }
 }
 
-impl TryFrom<[u8; 72]> for CodewordBits {
-    type Error = StageError;
-    fn try_from(value: [u8; 72]) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-impl From<CodewordBits> for [u8; 72] {
-    fn from(value: CodewordBits) -> Self {
-        value.0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        EncoderBuffers, FftPlan, PcmFrame, PitchEstimate, PitchTracker, SpectralAmplitudes,
-        VuvDecisions, VuvState, analyze_frame, compute_e_p, detect_vuv_and_sa, validation,
+    use crate::PcmFrame;
+    use crate::stages::{
+        EncoderBuffers, FftPlan, PitchEstimate, PitchTracker, PrevFrameState, SpectralAmplitudes,
+        VuvDecisions, VuvState, analyze_frame, compute_e_p, detect_vuv_and_sa, quantize,
     };
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
-    fn diagnostic_scalar_and_array_domains_reject_invalid_construction() -> TestResult {
+    fn values_outside_their_range_are_refused() -> TestResult {
         for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert!(PitchMetric::new(value).is_err());
             assert!(FundamentalBin::new(value).is_err());
@@ -444,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn active_counts_padding_and_predictor_state_are_checked() -> TestResult {
+    fn counts_and_unused_entries_are_checked() -> TestResult {
         assert!(matches!(
             VuvDecisions::new([false; 12], 13),
             Err(StageError::Count { .. })
@@ -470,22 +405,22 @@ mod tests {
             Err(StageError::Value { .. })
         ));
         assert!(matches!(
-            validation::PrevFrameState::new([0.0; 57], 57, 0.0),
+            PrevFrameState::new([0.0; 57], 57, 0.0),
             Err(StageError::Count { .. })
         ));
         assert!(matches!(
-            validation::PrevFrameState::new([f32::NAN; 57], 1, 0.0),
+            PrevFrameState::new([f32::NAN; 57], 1, 0.0),
             Err(StageError::Value { .. })
         ));
         assert!(matches!(
-            validation::PrevFrameState::new([0.0; 57], 1, f32::INFINITY),
+            PrevFrameState::new([0.0; 57], 1, f32::INFINITY),
             Err(StageError::Value { .. })
         ));
         let pitch = PitchEstimate::new(80.0, PitchMetric::new(0.5)?)?;
         let bands = VuvDecisions::new([false; 12], 1)?;
         let amplitudes = SpectralAmplitudes::new([0.0; 56], 6)?;
         assert!(matches!(
-            validation::quantize(pitch, bands, &amplitudes, &validation::PrevFrameState::ZERO),
+            quantize(pitch, bands, &amplitudes, &PrevFrameState::ZERO),
             Err(StageError::BandCount {
                 expected: 2,
                 actual: 1,
@@ -496,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn checked_stages_form_an_executable_pipeline_and_reject_numeric_overflow() -> TestResult {
+    fn the_stages_fit_together_and_an_error_changes_nothing() -> TestResult {
         let mut buffers = EncoderBuffers::new();
         let mut plan = FftPlan::new();
         let spectrum = analyze_frame(&PcmFrame::new([0.0; 160])?, &mut buffers, &mut plan);
@@ -512,12 +447,7 @@ mod tests {
             &mut VuvState::new(),
             PitchMetric::new(1.0 - pitch.confidence())?,
         )?;
-        let quantized = validation::quantize(
-            pitch,
-            voicing,
-            &amplitudes,
-            &validation::PrevFrameState::ZERO,
-        )?;
+        let quantized = quantize(pitch, voicing, &amplitudes, &PrevFrameState::ZERO)?;
         assert!(quantized.data_bits().iter().all(|&bit| bit <= 1));
         assert!(quantized.previous_state().harmonics() <= 56);
         let mut unchanged = tracker;

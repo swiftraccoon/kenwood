@@ -1,35 +1,40 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//
-// A/B: single-frame PitchTracker::estimate vs DP estimate_with_lookahead.
-// Feeds both against a PCM fixture + OP25 trace, reports pitch match.
+
+//! Compares both ways to find the pitch with that of OP25:
+//! `PitchTracker::estimate`, which knows no later frames, and
+//! `PitchTracker::estimate_with_lookahead`, which waits for two.
+//!
+//! ```text
+//! cargo run -p mbelib-rs --features encoder --example validate_dp_vs_op25 -- \
+//!     sound.s16 op25.trace
+//! ```
+//!
+//! `sound.s16` is mono at 8 kHz, signed 16-bit little-endian. The example
+//! `validate_quantize_vs_op25` describes the trace.
 
 #![expect(
     clippy::print_stdout,
     clippy::cast_precision_loss,
-    missing_docs,
-    reason = "Single-frame vs DP pitch-tracker A/B harness: a diagnostic CLI that \
-              prints its comparison table to stdout; the percentage math casts \
-              frame counts to f64 for display only."
+    reason = "a program that prints numbers of frames and what part of all they are"
 )]
 
-// Dev-dependencies pulled in by sibling tests/examples. Acknowledge them here so
-// `unused_crate_dependencies` stays silent for this compilation unit.
+// Dev-dependencies pulled in by sibling tests/examples. Acknowledge them here
+// so `unused_crate_dependencies` stays silent for this compilation unit.
 use proptest as _;
 use wide as _;
 
-use mbelib_rs::{
-    EncoderBuffers, FftPlan, PcmFrame, PitchErrors, PitchTracker, analyze_frame, compute_e_p,
+use mbelib_rs::stages::{
+    EncoderBuffers, FftPlan, PitchErrors, PitchTracker, analyze_frame, compute_e_p,
 };
+use mbelib_rs::{PcmFrame, sample_to_f32};
 use realfft as _;
 use std::io::{BufRead, BufReader, Read};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let pcm_path = std::env::args()
-        .nth(1)
-        .ok_or("usage: validate_dp <pcm> <trace>")?;
-    let trace_path = std::env::args()
-        .nth(2)
-        .ok_or("usage: validate_dp <pcm> <trace>")?;
+    let mut arguments = std::env::args().skip(1);
+    let (Some(pcm_path), Some(trace_path)) = (arguments.next(), arguments.next()) else {
+        return Err("usage: validate_dp_vs_op25 <pcm_file> <op25_trace_file>".into());
+    };
 
     let pcm: Vec<f32> = {
         let mut f = std::fs::File::open(&pcm_path)?;
@@ -38,11 +43,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         buf.as_chunks::<2>()
             .0
             .iter()
-            .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0)
+            .map(|b| sample_to_f32(i16::from_le_bytes(*b)))
             .collect()
     };
 
-    // Parse OP25 trace for ref_pitch per frame.
     let op25_pitch: Vec<f32> = {
         let f = std::fs::File::open(&trace_path)?;
         let r = BufReader::new(f);
@@ -77,30 +81,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _spectrum = analyze_frame(&PcmFrame::new(samples)?, &mut bufs, &mut plan);
         let e_p = compute_e_p(bufs.pitch_est_buf())?;
 
-        // Single-frame on same buf.
         let s_est = single.estimate(bufs.pitch_est_buf())?;
         single_periods.push(s_est.period_samples());
 
-        // DP: buffer 3 e_p arrays.
+        // The other way needs the errors of three frames.
         ring.push(e_p);
         if let [r0, r1, r2] = ring.as_slice() {
             let est = dp.estimate_with_lookahead(r0, r1, r2);
             dp_periods.push(est.period_samples());
             let _oldest = ring.remove(0);
         } else {
-            dp_periods.push(0.0); // warmup
+            dp_periods.push(0.0);
         }
     }
 
-    // Compute match rates.
     let within = |diffs: &[f32]| diffs.iter().filter(|&&d| d.abs() < 5.0).count();
     let single_diffs: Vec<f32> = single_periods
         .iter()
         .zip(&op25_pitch)
         .map(|(a, b)| a - b)
         .collect();
-    // DP is delayed by 2 frames: DP[i] = pitch for frame i-2. So compare
-    // dp_periods[2..] to op25_pitch[..len-2].
+    // It gives the pitch of a frame two frames later.
     let dp_diffs: Vec<f32> = dp_periods
         .iter()
         .skip(2)

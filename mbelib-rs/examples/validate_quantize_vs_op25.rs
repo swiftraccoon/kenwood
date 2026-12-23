@@ -1,55 +1,59 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//
-// Strict-validation harness for the encoder's `quantize` stage.
-//
-// Feeds OP25's reference `encode_ambe` intermediate values into our
-// Rust `quantize()` function and reports how the emitted `b[0..8]`
-// compares with OP25's for every frame. Any divergence helps pinpoint
-// which codebook search / DCT / interpolation step in our pipeline
-// differs from the reference, without any confounding from stages
-// 1–4 (PCM → spectral analysis), which use different algorithms.
-//
-// Usage:
-//   validate_quantize_vs_op25 <op25_trace_file>
-//
-// Produces the OP25 trace with the `ambe_encode_dump` harness built
-// against OP25: `ambe_encode_dump <in.s16> <out.ambe> <trace>`
-//
-// The trace must include `prev_log2Ml` / `prev_L` lines (added via
-// `#define private public` access to `ambe_encoder::prev_mp`).
+
+//! Gives `quantize` what OP25 found in a sound and compares the parameters `b0`
+//! to `b8` with those of OP25. A difference can only come from this step. `b8`
+//! is no measure: OP25 sends the lower three bits of its number, and this crate
+//! the upper three, which mbelib reads.
+//!
+//! ```text
+//! cargo run -p mbelib-rs --features encoder --example validate_quantize_vs_op25 -- \
+//!     op25.trace
+//! ```
+//!
+//! # The trace
+//!
+//! All examples that compare with OP25 read the same trace. Write a program
+//! that calls `ambe_encoder` of OP25 for every 160 samples and then prints
+//! these lines. Other lines are skipped.
+//!
+//! | Line | Meaning |
+//! |---|---|
+//! | `FRAME 0` | Starts a frame. |
+//! | `ref_pitch = 10240  num_harms = 18` | From `imbe_param`: the pitch period in steps of 1/256 sample and the number of harmonics. |
+//! | `sa[] = 1172 587 391 …` | From `imbe_param`: the amplitude of each harmonic. |
+//! | `v_uv_dsn[] = 1 1 0 …` | From `imbe_param`: 1 for each harmonic that is voiced, 0 for noise. |
+//! | `b0..b8 = 45 8 30 …` | The parameters, of `b8` the three bits that are sent. |
+//! | `prev_L = 18` | From the private member `prev_mp`: the number of harmonics that the encoder keeps for the next frame. |
+//! | `prev_log2Ml = 0 3.1 2.9 …` | From `prev_mp`: the logarithms of their amplitudes, after a first number that has no meaning. |
 
 #![expect(
     clippy::print_stdout,
     clippy::print_stderr,
     clippy::cast_precision_loss,
     clippy::uninlined_format_args,
-    clippy::too_many_lines,
-    missing_docs,
-    reason = "Stages 5-8 quantize A/B harness (OP25 trace -> Rust-port match rates): a \
-              diagnostic CLI that prints its comparison tables to stdout/stderr; the \
-              summary math casts frame counts to f64 for percentage display only. Docs \
-              are skipped since the tool is an internal validation harness."
+    reason = "a program that prints numbers of frames and what part of all they are"
 )]
 
-// Dev-dependencies pulled in by sibling tests/examples. Acknowledge them here so
-// `unused_crate_dependencies` stays silent for this compilation unit.
+// Dev-dependencies pulled in by sibling tests/examples. Acknowledge them here
+// so `unused_crate_dependencies` stays silent for this compilation unit.
 use proptest as _;
 use realfft as _;
 use wide as _;
 
-use mbelib_rs::validation::{PrevFrameState, quantize};
-use mbelib_rs::{MAX_BANDS, MAX_HARMONICS, PitchEstimate, SpectralAmplitudes, VuvDecisions};
+use mbelib_rs::stages::{
+    MAX_BANDS, MAX_HARMONICS, PitchEstimate, PitchMetric, PrevFrameState, SpectralAmplitudes,
+    StageError, VuvDecisions, quantize,
+};
 use std::io::{BufRead, BufReader};
 
-/// One parsed frame from the OP25 reference trace.
+/// The values of a frame in the trace.
 #[derive(Debug, Clone)]
 struct Op25Frame {
     ref_pitch_q88: u16,
     num_harms: usize,
     sa: Vec<i32>,
     v_uv_dsn: Vec<bool>,
-    b: [i32; 9],
-    /// Post-encode state: log2Ml array that OP25 carries into the NEXT frame.
+    b: [usize; 9],
     prev_log2_ml: [f32; 57],
     prev_l: usize,
 }
@@ -78,7 +82,6 @@ fn parse_trace(path: &str) -> Result<Vec<Op25Frame>, std::io::Error> {
             if let Some(rest) = trimmed.strip_prefix("ref_pitch = ") {
                 let parts: Vec<&str> = rest.split_whitespace().collect();
                 f.ref_pitch_q88 = parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
-                // "ref_pitch = N  num_harms = M"
                 for (i, w) in parts.iter().enumerate() {
                     if *w == "num_harms" {
                         f.num_harms = parts.get(i + 2).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -95,7 +98,7 @@ fn parse_trace(path: &str) -> Result<Vec<Op25Frame>, std::io::Error> {
                     .map(|s| s.parse::<i32>().unwrap_or(0) != 0)
                     .collect();
             } else if let Some(rest) = trimmed.strip_prefix("b0..b8 = ") {
-                let parts: Vec<i32> = rest
+                let parts: Vec<usize> = rest
                     .split_whitespace()
                     .take(9)
                     .filter_map(|s| s.parse().ok())
@@ -123,26 +126,18 @@ fn parse_trace(path: &str) -> Result<Vec<Op25Frame>, std::io::Error> {
     Ok(frames)
 }
 
-/// Build a [`PitchEstimate`] from OP25's `ref_pitch` (Q8.8 period).
-fn pitch_from_op25(
-    ref_pitch_q88: u16,
-    confidence: f32,
-) -> Result<PitchEstimate, mbelib_rs::StageError> {
+fn pitch_from_op25(ref_pitch_q88: u16, confidence: f32) -> Result<PitchEstimate, StageError> {
     let period = f32::from(ref_pitch_q88) / 256.0;
-    PitchEstimate::new(period, mbelib_rs::PitchMetric::new(confidence)?)
+    PitchEstimate::new(period, PitchMetric::new(confidence)?)
 }
 
-/// Convert OP25's per-harmonic `v_uv_dsn` to this crate's per-band `VuvDecisions`.
-///
-/// IMBE groups harmonics into bands of 3: `band = (l + 2) / 3` for
-/// l=1..=36, then single-harmonic bands. OP25's `v_uv_dsn` is already
-/// expanded to per-harmonic (each group of 3 shares a value). This
-/// reverses that: `v_uv_dsn[band * 3]` becomes the band's voiced flag.
+/// The voicing of the bands. The trace has it for each harmonic, and the three
+/// harmonics of a band are equal.
 fn vuv_from_op25(
     v_uv_dsn: &[bool],
     num_harms: usize,
     num_bands: usize,
-) -> Result<VuvDecisions, mbelib_rs::StageError> {
+) -> Result<VuvDecisions, StageError> {
     let mut voiced = [false; MAX_BANDS];
     for (b_idx, slot) in voiced.iter_mut().enumerate().take(num_bands.min(MAX_BANDS)) {
         let harm_in_band = b_idx * 3;
@@ -154,28 +149,11 @@ fn vuv_from_op25(
     VuvDecisions::new(voiced, num_bands)
 }
 
-/// Build [`SpectralAmplitudes`] from OP25's int16-scaled `sa[]`.
-///
-/// `quantize` multiplies each magnitude by `SA_SCALE = 32768.0`
-/// before `log2` to match OP25's lsa scale, so this divides by 32768
-/// to reverse the scaling and end up with the same value OP25 uses.
-fn amps_from_op25(
-    sa: &[i32],
-    num_harms: usize,
-) -> Result<SpectralAmplitudes, mbelib_rs::StageError> {
+/// The amplitudes, which have the same scale as in this crate: 16-bit samples.
+fn amps_from_op25(sa: &[i32], num_harms: usize) -> Result<SpectralAmplitudes, StageError> {
     let mut magnitudes = [0.0_f32; MAX_HARMONICS];
     for (slot, &v) in magnitudes.iter_mut().zip(sa.iter().take(num_harms)) {
-        // Pass OP25's sa verbatim as the "raw" magnitude. Our quantize
-        // then multiplies by SA_SCALE=32768 then `log2`, but OP25 is
-        // already at the int16 scale (log2 ready), so divide first so
-        // the round-trip through `sa * SA_SCALE` lands at OP25's value.
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "OP25 sa values are int16-scaled (~0..32767); i32-to-f32 cast is \
-                      exact within int16 range where real values land."
-        )]
-        let f = v as f32 / 32768.0;
-        *slot = f;
+        *slot = v as f32;
     }
     SpectralAmplitudes::new(magnitudes, num_harms)
 }
@@ -197,69 +175,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut b_total = 0_usize;
     let mut b_pos_matches = [0_usize; 9];
 
-    // Previous-frame state: for frame 0, zero prev. For frame N, use
-    // frame N-1's post-encode dump, even when N-1 was a skipped
-    // silence-ish frame.
+    // Also a frame without harmonics, which is not compared, counts as the one
+    // before.
     let mut prev_frame: Option<&Op25Frame> = None;
     for (i, f) in frames.iter().enumerate() {
-        // This trace format supplies log magnitudes/count but no reconstructed gain.
+        // The trace has no gain, and `quantize` only passes it on.
         let prev = match prev_frame {
             None => PrevFrameState::ZERO,
             Some(pf) => PrevFrameState::new(pf.prev_log2_ml, pf.prev_l, 0.0)?,
         };
         prev_frame = Some(f);
         if f.num_harms == 0 {
-            continue; // silence-ish frame in OP25; skip
+            continue;
         }
         let pitch = pitch_from_op25(f.ref_pitch_q88, 0.5)?;
         let amps = amps_from_op25(&f.sa, f.num_harms)?;
-        // OP25 picks num_bands based on the pitch-dependent band
-        // layout; we approximate by using our own VUV bands count.
-        // Using num_harms/3 rounded up matches IMBE's grouping.
         let num_bands = f.num_harms.div_ceil(3).min(MAX_BANDS);
         let vuv = vuv_from_op25(&f.v_uv_dsn, f.num_harms, num_bands)?;
 
         let outcome = quantize(pitch, vuv, &amps, &prev)?;
-        // Extract our b[0..8] from the returned ambe_d.
-        let a = outcome.data_bits();
-        let bit = |k: usize| i32::from(a.get(k).copied().unwrap_or(0));
-        let our_b0 = (bit(0) << 6)
-            | (bit(1) << 5)
-            | (bit(2) << 4)
-            | (bit(3) << 3)
-            | (bit(4) << 2)
-            | (bit(5) << 1)
-            | bit(48);
-        let our_b1 = (bit(38) << 3) | (bit(39) << 2) | (bit(40) << 1) | bit(41);
-        let our_b2 = (bit(6) << 5)
-            | (bit(7) << 4)
-            | (bit(8) << 3)
-            | (bit(9) << 2)
-            | (bit(42) << 1)
-            | bit(43);
-        let our_b3 = (bit(10) << 8)
-            | (bit(11) << 7)
-            | (bit(12) << 6)
-            | (bit(13) << 5)
-            | (bit(14) << 4)
-            | (bit(15) << 3)
-            | (bit(16) << 2)
-            | (bit(44) << 1)
-            | bit(45);
-        let our_b4 = (bit(17) << 6)
-            | (bit(18) << 5)
-            | (bit(19) << 4)
-            | (bit(20) << 3)
-            | (bit(21) << 2)
-            | (bit(46) << 1)
-            | bit(47);
-        let our_b5 = (bit(22) << 3) | (bit(23) << 2) | (bit(25) << 1) | bit(26);
-        let our_b6 = (bit(27) << 3) | (bit(28) << 2) | (bit(29) << 1) | bit(30);
-        let our_b7 = (bit(31) << 3) | (bit(32) << 2) | (bit(33) << 1) | bit(34);
-        let our_b8 = (bit(35) << 3) | (bit(36) << 2) | (bit(37) << 1);
-        let ours = [
-            our_b0, our_b1, our_b2, our_b3, our_b4, our_b5, our_b6, our_b7, our_b8,
-        ];
+        let mut ours = outcome.parameters();
+        // The trace holds the three bits of b8 that are sent.
+        ours[8] /= 2;
 
         b_total += 1;
         if ours == f.b {

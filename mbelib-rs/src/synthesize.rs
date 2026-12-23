@@ -3,82 +3,45 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Speech synthesis from decoded AMBE parameters.
+//! Makes the sound of a frame from its parameters.
 //!
-//! Converts decoded harmonic speech model parameters back into a PCM
-//! audio waveform. There are three contributions to the output:
+//! - A voiced harmonic is a cosine wave. That of the frame before fades out
+//!   while that of this frame fades in. If the pitch hardly changes, the first
+//!   seven harmonics are one wave instead whose frequency and amplitude move
+//!   (algorithms 134 to 138 of JMBE).
+//! - All unvoiced harmonics together are filtered noise
+//!   ([`crate::unvoiced_fft`]).
 //!
-//! 1. **Voiced bands** (per-band): a windowed cosine oscillator,
-//!    cross-faded between previous and current frames using the `Ws`
-//!    synthesis window. For low harmonics with stable pitch, JMBE
-//!    phase/amplitude interpolation (algorithms #134-138) replaces the
-//!    windowed-oscillator approach for smoother attack and reduced
-//!    "buzziness."
-//!
-//! 2. **Unvoiced bands** (one FFT pass per frame): JMBE algorithms
-//!    #117-126 use a 256-point FFT to scale white noise per harmonic
-//!    band according to the band's magnitude, then WOLA-combine with
-//!    the previous frame's stored output. Implemented in
-//!    [`crate::unvoiced_fft`].
-//!
-//! 3. **Soft clipping** at frame end keeps the float-domain output in
-//!    range so the float→i16 conversion path doesn't produce
-//!    wrap-around artifacts.
-//!
-//! Base port from szechyjs/mbelib `mbe_synthesizeSpeechf` (originally
-//! ISC). Restructuring for FFT-based unvoiced + JMBE phase/amplitude
-//! interpolation adapted from arancormonk/mbelib-neo
-//! (`mbe_synthesizeSpeechf` in `mbelib.c`, GPL-2.0-or-later).
+//! A port of `mbe_synthesizeSpeechf` in szechyjs/mbelib (ISC license), with the
+//! parts from JMBE as in arancormonk/mbelib-neo (`mbelib.c`, GPL-2.0-or-later).
 
 use crate::math::CosOscillator;
 use crate::params::MbeParams;
 use crate::tables;
 use crate::unvoiced_fft;
 
-/// Number of PCM samples per AMBE frame (20 ms at 8000 Hz).
+/// Samples in a frame, 20 ms at 8 kHz.
 pub(crate) const FRAME_SAMPLES: usize = 160;
 
-/// Soft-clipping threshold in float domain.
-///
-/// Matches mbelib-neo's `MBE_AUDIO_SOFT_CLIP_FLOAT`: 95% of i16 max
-/// divided by the float→i16 gain factor of 7. Keeps the synthesized
-/// signal within bounds the float→i16 path can convert without
-/// wrap-around.
+/// The largest sample, 95 % of the full scale, since samples are multiplied by
+/// 7 later. `MBE_AUDIO_SOFT_CLIP_FLOAT` in mbelib-neo.
 const SOFT_CLIP_FLOAT: f32 = (0.95 * 32_767.0) / 7.0;
 
-/// JMBE Algorithm #140 noise-to-radians scaler: `2π / 53125`.
-///
-/// Maps an LCG noise sample (in `[0, 53125)`) into the range `[0, 2π)`,
-/// which is then offset by `-π` to give phase jitter in `[-π, +π)`.
+/// Makes an angle from 0 to 2π of a value of the noise generator (algorithm
+/// 140).
 const NOISE_PHASE_SCALE: f32 = std::f32::consts::TAU / 53_125.0;
 
-/// JMBE pitch-stability threshold for choosing the interpolation path.
-///
-/// When `|cw0 - pw0| < STABLE_PITCH_FRAC * cw0`, low harmonics use the
-/// phase/amplitude interpolation path (algorithms #134-138) instead of
-/// the windowed-oscillator approach.
+/// The pitch hardly changes if it moves by less than this share.
 const STABLE_PITCH_FRAC: f32 = 0.1;
 
-/// JMBE harmonic count above which the windowed-oscillator approach is
-/// always used (interpolation only applies to bands l < 8).
+/// From this harmonic on, two waves are always faded.
 const INTERPOLATION_MAX_BAND: usize = 8;
 
-/// Synthesizes one frame of PCM audio from decoded model parameters.
+/// Fills `pcm` with the sound of the frame `cur` after `prev_enh`, both with
+/// their sharpened spectrum.
 ///
-/// Generates 160 samples (20 ms at 8 kHz) using a hybrid approach:
-/// per-band voiced contributions plus a single FFT-based unvoiced pass.
-///
-/// # Arguments
-///
-/// * `pcm` - Output buffer, filled with 160 float PCM samples.
-/// * `cur` - Current frame's enhanced parameters. Modified in-place:
-///   `psi_l`, `phi_l`, `previous_uw`, `noise_seed`, `noise_overlap`
-///   are updated for next-frame state.
-/// * `prev_enh` - Previous frame's enhanced parameters. Modified
-///   in-place: `ml` and `vl` are extended when the current frame has
-///   more bands; `psi_l` is wrapped to `[0, 2π)`.
-/// * `tuning` - Synthesis tuning; [`crate::SynthesisTuning::PARITY`]
-///   is mbelib/JMBE parity.
+/// `cur` gets the phases and the noise that the next frame needs. The frame
+/// with fewer harmonics gets silent ones.
 pub(crate) fn synthesize_speech(
     pcm: &mut [f32; FRAME_SAMPLES],
     cur: &mut MbeParams,
@@ -90,23 +53,14 @@ pub(crate) fn synthesize_speech(
     let cw0 = cur.w0;
     let pw0 = prev_enh.w0;
 
-    // Algorithm #117: generate one shared 256-sample noise buffer for
-    // both the phase-jitter computation (algorithm #140) and the FFT-
-    // based unvoiced synthesis below.
     let noise_buffer = unvoiced_fft::make_noise_buffer(cur);
 
-    // Band extension (eq 128-129): pad the shorter frame with zero
-    // magnitudes so per-band synthesis can iterate to max(L_prev, L_cur).
     let maxl = extend_bands(cur, prev_enh);
 
-    // Count unvoiced bands (algorithm #140 uses this in the phase
-    // jitter formula).
     let num_uv: usize = (1..=cur.l)
         .filter(|&l| !cur.vl.get(l).copied().unwrap_or(true))
         .count();
 
-    // Update PSI (smooth phase) and PHI (jittered phase). Uses noise
-    // buffer for jitter to match JMBE's algorithm #140.
     update_phases(
         cur,
         prev_enh,
@@ -117,12 +71,10 @@ pub(crate) fn synthesize_speech(
         tuning.phase_jitter,
     );
 
-    // Per-band voiced synthesis. Unvoiced contributions are skipped
-    // here; they are handled by the single FFT call after this loop.
     for l in 1..=maxl {
         #[expect(
             clippy::cast_precision_loss,
-            reason = "l is at most 56; no precision loss in f32"
+            reason = "a number up to 56 is exact in f32"
         )]
         let l_f32 = l as f32;
         let cw0l = cw0 * l_f32;
@@ -132,7 +84,7 @@ pub(crate) fn synthesize_speech(
         let prev_voiced = prev_enh.vl.get(l).copied().unwrap_or(true);
 
         if !cur_voiced && !prev_voiced {
-            continue; // FFT path handles all unvoiced bands.
+            continue;
         }
 
         let prev_ml = prev_enh.ml.get(l).copied().unwrap_or(0.0);
@@ -140,10 +92,6 @@ pub(crate) fn synthesize_speech(
         let prev_phi = prev_enh.phi_l.get(l).copied().unwrap_or(0.0);
         let cur_phi = cur.phi_l.get(l).copied().unwrap_or(0.0);
 
-        // For low harmonics with stable pitch, use phase/amplitude
-        // interpolation (algorithms #134-138). This produces smoother
-        // attack and reduced "buzziness" compared to the windowed
-        // oscillator approach.
         let stable_pitch = (cw0 - pw0).abs() < (STABLE_PITCH_FRAC * cw0);
         let use_interpolation =
             l < INTERPOLATION_MAX_BAND && cur_voiced && prev_voiced && stable_pitch;
@@ -157,26 +105,19 @@ pub(crate) fn synthesize_speech(
         } else if prev_voiced {
             synth_voiced_only_prev(pcm, prev_ml, prev_phi, pw0l);
         } else {
-            // cur_voiced only
             synth_voiced_only_cur(pcm, cur_ml, cur_phi, cw0l);
         }
     }
 
-    // Algorithms #117-126: FFT-based unvoiced synthesis, single pass
-    // for all unvoiced bands across the previous→current transition.
     unvoiced_fft::synthesize_unvoiced(pcm, cur, prev_enh, &noise_buffer, tuning.unvoiced_gain);
 
-    // Soft clipping to keep float output within the float→i16 range.
     for sample in pcm.iter_mut() {
         *sample = sample.clamp(-SOFT_CLIP_FLOAT, SOFT_CLIP_FLOAT);
     }
 }
 
-/// Extends the shorter band array with zero-magnitude voiced bands.
-///
-/// When the current and previous frames have different harmonic counts,
-/// the shorter one is padded so the cross-fade can operate across all
-/// bands (equations 128-129 from the AMBE spec).
+/// Gives the frame with fewer harmonics silent ones, so that both have the same
+/// number (equations 128 and 129). Returns the number.
 fn extend_bands(cur: &mut MbeParams, prev_enh: &mut MbeParams) -> usize {
     if cur.l > prev_enh.l {
         for l in (prev_enh.l + 1)..=cur.l {
@@ -201,16 +142,11 @@ fn extend_bands(cur: &mut MbeParams, prev_enh: &mut MbeParams) -> usize {
     }
 }
 
-/// Updates PSI (smooth predicted phase) and PHI (jittered phase).
+/// Computes the phases at the end of the frame.
 ///
-/// Per JMBE algorithm #140, the phase jitter for bands above `L/4`
-/// uses the shared noise buffer (sample `l`) mapped into `[-π, +π)`
-/// rather than a separate PRNG, for consistent acoustic randomness
-/// between phase calculation and unvoiced FFT synthesis.
-///
-/// PSI is wrapped to `[0, 2π)` on the previous frame before advancing,
-/// matching JMBE's parity convention to keep the phase from growing
-/// unboundedly.
+/// `psi_l` moves on by the mean of the two pitches. `phi_l` is the same for the
+/// first quarter of the harmonics. For the others a random angle is added, less
+/// of it the more harmonics are voiced (algorithm 140).
 fn update_phases(
     cur: &mut MbeParams,
     prev_enh: &mut MbeParams,
@@ -223,7 +159,7 @@ fn update_phases(
     let two_pi = std::f32::consts::TAU;
 
     for l in 1..=56 {
-        // Wrap previous PSI to [0, 2π) before advancing.
+        // Between 0 and 2π, so that the number does not grow with every frame.
         let prev_psi_raw = prev_enh.psi_l.get(l).copied().unwrap_or(0.0);
         let mut prev_psi = prev_psi_raw % two_pi;
         if prev_psi < 0.0 {
@@ -235,7 +171,7 @@ fn update_phases(
 
         #[expect(
             clippy::cast_precision_loss,
-            reason = "l and FRAME_SAMPLES are at most 160; product fits in f32"
+            reason = "a number up to 160 is exact in f32"
         )]
         let half_phase = (pw0 + cw0) * (l as f32 * FRAME_SAMPLES as f32 / 2.0);
         let psi = prev_psi + half_phase;
@@ -243,8 +179,6 @@ fn update_phases(
             *slot = psi;
         }
 
-        // Algorithm #140: phase jitter from noise sample, scaled to
-        // [-π, +π) and proportional to the unvoiced fraction.
         let phi = if l <= cur.l / 4 {
             psi
         } else if cur.l > 0 {
@@ -252,7 +186,7 @@ fn update_phases(
             let pl = noise.mul_add(NOISE_PHASE_SCALE, -std::f32::consts::PI);
             #[expect(
                 clippy::cast_precision_loss,
-                reason = "num_uv and cur.l are at most 56; no precision loss"
+                reason = "a number up to 56 is exact in f32"
             )]
             let scale = (num_uv as f32 / cur.l as f32) * phase_jitter;
             scale.mul_add(pl, psi)
@@ -265,23 +199,14 @@ fn update_phases(
     }
 }
 
-/// Helper: phase value of the current-frame oscillator at sample n=0.
-///
-/// The current-frame phase argument is `cw0l * (n - FRAME_SAMPLES) + cur_phi`,
-/// which equals `(cur_phi - FRAME_SAMPLES*cw0l) + n*cw0l`. The
-/// recurrence-based oscillator only needs the constant part as `phi_0`.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "FRAME_SAMPLES is 160; no precision loss in f32"
-)]
+/// The phase at the start of the frame, of a wave that has `cur_phi` at its
+/// end.
+#[expect(clippy::cast_precision_loss, reason = "160 is exact in f32")]
 fn current_oscillator_phi_0(cw0l: f32, cur_phi: f32) -> f32 {
     (FRAME_SAMPLES as f32).mul_add(-cw0l, cur_phi)
 }
 
-/// Voiced overlap: both prev and cur frames are voiced for this band.
-///
-/// Sums two windowed cosine oscillators using `Ws` cross-fade. This is
-/// the most common path during normal speech.
+/// A harmonic that is voiced in both frames: one wave fades out, the other in.
 fn synth_voiced_overlap(
     pcm: &mut [f32; FRAME_SAMPLES],
     prev_ml: f32,
@@ -305,11 +230,7 @@ fn synth_voiced_overlap(
     }
 }
 
-/// Voiced contribution from previous frame only (current is unvoiced).
-///
-/// The current-frame unvoiced contribution is added separately by the
-/// FFT path. This emits only the previous voiced oscillator with the
-/// ramp-down window.
+/// A harmonic that was voiced only in the frame before: its wave fades out.
 fn synth_voiced_only_prev(pcm: &mut [f32; FRAME_SAMPLES], prev_ml: f32, prev_phi: f32, pw0l: f32) {
     let mut prev_osc = CosOscillator::new(prev_phi, pw0l);
     for n in 0..FRAME_SAMPLES {
@@ -321,7 +242,7 @@ fn synth_voiced_only_prev(pcm: &mut [f32; FRAME_SAMPLES], prev_ml: f32, prev_phi
     }
 }
 
-/// Voiced contribution from current frame only (previous was unvoiced).
+/// A harmonic that is voiced only in this frame: its wave fades in.
 fn synth_voiced_only_cur(pcm: &mut [f32; FRAME_SAMPLES], cur_ml: f32, cur_phi: f32, cw0l: f32) {
     let mut cur_osc = CosOscillator::new(current_oscillator_phi_0(cw0l, cur_phi), cw0l);
     for n in 0..FRAME_SAMPLES {
@@ -333,13 +254,13 @@ fn synth_voiced_only_cur(pcm: &mut [f32; FRAME_SAMPLES], cur_ml: f32, cur_phi: f
     }
 }
 
-/// Voiced phase/amplitude interpolation (JMBE algorithms #134-138).
-///
-/// For low harmonics (l < 8) with stable pitch, this produces smoother
-/// transitions than the windowed-oscillator approach. The phase is
-/// computed via quadratic frequency interpolation, and the amplitude
-/// is linearly interpolated across the frame.
-#[expect(clippy::too_many_arguments, reason = "tightly-coupled JMBE algorithm")]
+/// A harmonic that is voiced in both frames, with nearly the same pitch: a
+/// single wave (algorithms 134 to 138). Its frequency and its amplitude move
+/// evenly from one frame to the next.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the values of both frames, for the innermost loop"
+)]
 fn synth_interpolated(
     pcm: &mut [f32; FRAME_SAMPLES],
     l_f32: f32,
@@ -351,18 +272,15 @@ fn synth_interpolated(
     prev_phi: f32,
     cur_phi: f32,
 ) {
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "FRAME_SAMPLES is 160; no precision loss in f32"
-    )]
+    #[expect(clippy::cast_precision_loss, reason = "160 is exact in f32")]
     let n_f = FRAME_SAMPLES as f32;
     let two_pi = std::f32::consts::TAU;
     let pi = std::f32::consts::PI;
 
-    // Algorithm #137: phase deviation at frame boundary.
+    // 137: how far the phase at the end is from the one that the pitch gives.
     let deltaphil = (pw0 + cw0).mul_add(-(l_f32 * n_f / 2.0), cur_phi - prev_phi);
 
-    // Algorithm #138: phase deviation rate, wrapped to [-π, π].
+    // 138: the same for each sample, the short way round.
     let wrapped = two_pi.mul_add(-((deltaphil + pi) / two_pi).floor(), deltaphil);
     let deltawl = wrapped / n_f;
 
@@ -373,14 +291,14 @@ fn synth_interpolated(
     for n in 0..FRAME_SAMPLES {
         #[expect(
             clippy::cast_precision_loss,
-            reason = "n is at most 159; no precision loss"
+            reason = "a number below 160 is exact in f32"
         )]
         let n_f32 = n as f32;
-        // Algorithm #136: quadratic phase interpolation.
+        // 136.
         let theta = dw_quadratic_coeff.mul_add(n_f32 * n_f32, lin_coeff.mul_add(n_f32, prev_phi));
-        // Algorithm #135: linear amplitude interpolation.
+        // 135.
         let aln = amp_step.mul_add(n_f32, prev_ml);
-        // Algorithm #134: synthesize sample (JMBE multiplies by 2.0).
+        // 134.
         if let Some(sample) = pcm.get_mut(n) {
             let harmonic_sample = 2.0 * aln * theta.cos();
             *sample += harmonic_sample;
@@ -393,8 +311,7 @@ mod tests {
     use super::*;
     use crate::params::MbeParams;
 
-    /// Fill `ml[1..=p.l]` / `vl[1..=p.l]` (and `phi_l[1..=p.l]` when
-    /// given) on a fixture without per-slot indexing.
+    /// Sets the amplitude, the voicing and the phase of all harmonics.
     fn fill_harmonics(p: &mut MbeParams, ml: f32, voiced: fn(usize) -> bool, phi: Option<f32>) {
         let l = p.l;
         for slot in p.ml.iter_mut().skip(1).take(l) {
@@ -410,7 +327,6 @@ mod tests {
         }
     }
 
-    /// Silence parameters (all-zero magnitudes) should produce silence.
     #[test]
     fn silence_params_produce_silence() {
         let mut pcm = [0.0_f32; FRAME_SAMPLES];
@@ -421,7 +337,7 @@ mod tests {
         cur.w0 = 0.04;
         prev.l = 12;
         prev.w0 = 0.04;
-        cur.noise_seed = 100.0; // skip cold-start
+        cur.noise_seed = 100.0;
 
         synthesize_speech(
             &mut pcm,
@@ -438,7 +354,6 @@ mod tests {
         }
     }
 
-    /// Same input parameters always produce bit-identical output.
     #[test]
     fn deterministic_output() {
         let make_params = || {
@@ -477,7 +392,6 @@ mod tests {
         }
     }
 
-    /// A single voiced band produces an oscillating waveform.
     #[test]
     fn single_voiced_band_produces_cosine() {
         let mut pcm = [0.0_f32; FRAME_SAMPLES];
@@ -510,7 +424,6 @@ mod tests {
         assert!(has_pos && has_neg);
     }
 
-    /// All-unvoiced bands produce non-trivial output via the FFT path.
     #[test]
     fn unvoiced_band_produces_noise() {
         let mut pcm = [0.0_f32; FRAME_SAMPLES];
@@ -526,14 +439,14 @@ mod tests {
         prev.w0 = 0.03;
         fill_harmonics(&mut prev, 1.0, |_| false, None);
 
-        // Run two frames so WOLA has previous-frame data to combine.
+        // The noise fades in during the first frame.
         synthesize_speech(
             &mut pcm,
             &mut cur,
             &mut prev,
             &crate::SynthesisTuning::PARITY,
         );
-        prev.copy_from(&cur);
+        prev.clone_from(&cur);
         synthesize_speech(
             &mut pcm,
             &mut cur,
@@ -545,7 +458,6 @@ mod tests {
         assert!(energy > 0.001, "unvoiced output energy: {energy}");
     }
 
-    /// Phase advance: PSI gets non-zero values after synthesis when w0 > 0.
     #[test]
     fn phase_updated_during_synthesis() {
         let mut pcm = [0.0_f32; FRAME_SAMPLES];
@@ -571,7 +483,6 @@ mod tests {
         assert!(psi_after != 0.0, "PSI should advance: got {psi_after}");
     }
 
-    /// Band extension: when cur.l > prev.l, prev is extended with zeros.
     #[test]
     fn band_extension_cur_longer() {
         let mut pcm = [0.0_f32; FRAME_SAMPLES];
@@ -600,13 +511,10 @@ mod tests {
         }
     }
 
-    /// Soft clipping caps the output at `SOFT_CLIP_FLOAT`.
     #[test]
     fn soft_clipping_bounds_output() {
         let mut pcm = [0.0_f32; FRAME_SAMPLES];
 
-        // Drive the synthesis hard: all bands voiced, very loud
-        // magnitudes, phases aligned for maximum amplitude.
         let mut cur = MbeParams::new();
         cur.l = 50;
         cur.w0 = 0.02;

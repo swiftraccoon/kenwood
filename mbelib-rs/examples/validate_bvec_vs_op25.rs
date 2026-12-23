@@ -1,91 +1,44 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//
-// Per-field `b0..b8` diff of our encoder vs OP25's `ambe_encode_dump`
-// trace. Reverse-derives each b_N from our `ambe_d[0..49]` using the
-// D-STAR bit layout documented in `src/encode/quantize.rs` (mbelib
-// AmbePlus convention). Matches what OP25's `ambe_encode_dump` does:
-// it also reverse-derives b[0..8] from its own 72-bit interleaved
-// output via `decode_dstar`, rather than exposing the quantizer's
-// internal values directly.
-//
-// Bit layout reference: `mbelib/ambe3600x2400_const.h` and the
-// TIA-102.BABA-1 § Annex tables for widths. The field positions
-// themselves (which `ambe_d[]` index each bit lives at) are the
-// mbelib/DSD D-STAR convention, documented in-repo at
-// `src/encode/quantize.rs:64-81`.
-//
-// Usage:
-//   validate_bvec_vs_op25 <pcm_file> <op25_trace_file>
+
+//! Compares the parameters `b0` to `b8` of each frame with those that OP25 has
+//! for the same sound.
+//!
+//! ```text
+//! cargo run -p mbelib-rs --features encoder --example validate_bvec_vs_op25 -- \
+//!     [--dp] sound.s16 op25.trace
+//! ```
+//!
+//! With `--dp`, the pitch comes from `PitchTracker::estimate_with_lookahead`,
+//! which looks two frames ahead as OP25 does. `sound.s16` is mono at 8 kHz,
+//! signed 16-bit little-endian. The example `validate_quantize_vs_op25`
+//! describes the trace.
 
 #![expect(
     clippy::print_stdout,
     clippy::uninlined_format_args,
-    clippy::missing_docs_in_private_items,
     clippy::cast_precision_loss,
-    missing_docs,
-    reason = "Debugging example binary that parses OP25 trace files and compares b-vector \
-              quantization to the Rust port. Uses stdout for diagnostics and casts frame \
-              counts to f64 for percentage display; docs are skipped since the tool is \
-              internal validation harness, not library code."
+    reason = "a program that prints numbers of frames and what part of all they are"
 )]
 
-// Dev-dependencies pulled in by sibling tests/examples. Acknowledge them here so
-// `unused_crate_dependencies` stays silent for this compilation unit.
+// Dev-dependencies pulled in by sibling tests/examples. Acknowledge them here
+// so `unused_crate_dependencies` stays silent for this compilation unit.
 use proptest as _;
 use wide as _;
 
-use mbelib_rs::{
-    AmbeEncoder, EncoderBuffers, FftPlan, analyze_frame, compute_e_p, detect_vuv_and_sa,
-    validation::{PrevFrameState, quantize},
+use mbelib_rs::stages::{
+    EncoderBuffers, FftPlan, FundamentalBin, PitchErrors, PitchMetric, PitchTracker,
+    PrevFrameState, Spectrum, VuvState, analyze_frame, compute_e_p, detect_vuv_and_sa, quantize,
 };
-use mbelib_rs::{FundamentalBin, PcmFrame, PitchErrors, PitchMetric, Spectrum};
+use mbelib_rs::{PcmFrame, sample_to_f32};
 use realfft as _;
 use std::io::{BufRead, BufReader, Read};
 
-/// D-STAR `ambe_d` bit positions for each `b_N` field, MSB-first.
-/// Verbatim from `src/encode/quantize.rs` layout table.
-#[rustfmt::skip]
-const B_POS: [&[usize]; 9] = [
-    &[0, 1, 2, 3, 4, 5, 48],                  // b0: 7 bits
-    &[38, 39, 40, 41],                         // b1: 4 bits
-    &[6, 7, 8, 9, 42, 43],                     // b2: 6 bits
-    &[10, 11, 12, 13, 14, 15, 16, 44, 45],    // b3: 9 bits
-    &[17, 18, 19, 20, 21, 46, 47],             // b4: 7 bits
-    &[22, 23, 25, 26],                         // b5: 4 bits (skips 24)
-    &[27, 28, 29, 30],                         // b6: 4 bits
-    &[31, 32, 33, 34],                         // b7: 4 bits
-    &[35, 36, 37],                             // b8: 3 bits (LSB forced 0 on wire)
-];
-
-/// Reassemble the 9-int `b_vec` from a 49-bit `ambe_d` slice by
-/// reading each field's positions MSB-first. Mirror of the bit
-/// scatter in `src/encode/quantize.rs:write_bit` + the field layout
-/// documented there. b8 is returned as the 3-bit value (not shifted
-/// to the 4-bit half-rate form); the shift is applied at decode time.
-fn reassemble_b_vec(ambe_d: &[u8]) -> [u16; 9] {
-    let mut b = [0_u16; 9];
-    for (slot, positions) in b.iter_mut().zip(B_POS.iter()) {
-        let mut v = 0_u16;
-        for &p in *positions {
-            // B_POS entries are compile-time constants < 49; a zero
-            // fallback on a short ambe_d shows up as a b-vec mismatch
-            // in the comparison output.
-            v = (v << 1) | u16::from(ambe_d.get(p).copied().unwrap_or(0) & 1);
-        }
-        *slot = v;
-    }
-    b
-}
-
 #[derive(Debug, Clone, Default)]
 struct Op25Frame {
-    b: [i32; 9],
+    b: [usize; 9],
 }
 
-/// Per-frame analysis snapshot used by `--dp` mode. The 2-frame
-/// lookahead pipeline needs to buffer each frame's `E(p)` array and
-/// the FFT output it was derived from: pitch is committed for frame
-/// N-2 only after frame N's analysis has produced `E(p)_N`.
+/// With `--dp`, a frame that waits for the two after it.
 struct DpSlot {
     e_p: PitchErrors,
     fft_out: Spectrum,
@@ -106,7 +59,7 @@ fn parse_trace(path: &str) -> Result<Vec<Op25Frame>, std::io::Error> {
         } else if let Some(f) = cur.as_mut()
             && let Some(rest) = trimmed.strip_prefix("b0..b8 = ")
         {
-            let parts: Vec<i32> = rest
+            let parts: Vec<usize> = rest
                 .split_whitespace()
                 .take(9)
                 .filter_map(|s| s.parse().ok())
@@ -130,18 +83,13 @@ fn load_pcm(path: &str) -> Result<Vec<f32>, std::io::Error> {
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0)
+        .map(|b| sample_to_f32(i16::from_le_bytes(*b)))
         .collect())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "A/B harness with inline option parsing + pipeline + summary output; \
-              splitting adds indirection without clarifying what each section does."
-)]
+#[expect(clippy::too_many_lines, reason = "one step after the other")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    // Parse args: [--dp] <pcm> <trace>
     let mut use_dp = false;
     let mut positional = Vec::new();
     for a in args.iter().skip(1) {
@@ -156,40 +104,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "usage: {} [--dp] <pcm_file> <op25_trace_file>",
             args.first().map_or("validate", String::as_str)
         );
-        eprintln!("  --dp: use 2-frame lookahead DP pitch tracker (mirrors OP25 pitch_est)");
+        eprintln!("  --dp: find the pitch with a look-ahead of two frames, as OP25 does");
         std::process::exit(2);
     };
     let pcm = load_pcm(pcm_path)?;
     let op25 = parse_trace(trace_path)?;
     eprintln!(
-        "PCM: {} samples ({:.2}s), OP25 trace: {} frames, pitch path: {}",
+        "PCM: {} samples ({:.2}s), OP25 trace: {} frames, pitch: {}",
         pcm.len(),
         pcm.len() as f64 / 8000.0,
         op25.len(),
         if use_dp {
-            "DP (lookahead)"
+            "with look-ahead"
         } else {
-            "single-frame"
+            "without look-ahead"
         }
     );
 
-    // We drive the whole encoder pipeline (analyze → pitch →
-    // detect_vuv_and_sa → quantize) here rather than calling
-    // `AmbeEncoder::encode_frame`, because we want the pre-ECC
-    // `ambe_d` not the scrambled/interleaved wire bytes.
+    // The steps of `AmbeEncoder::encode_frame` one by one: it gives no
+    // parameters, and silence where the pitch is uncertain.
     let mut bufs = EncoderBuffers::new();
     let mut plan = FftPlan::new();
-    let mut tracker_state = mbelib_rs::PitchTracker::new();
-    let mut vuv_state = mbelib_rs::VuvState::new();
+    let mut tracker_state = PitchTracker::new();
+    let mut vuv_state = VuvState::new();
     let mut prev = PrevFrameState::ZERO;
-    // Ignore AmbeEncoder here: it would short-circuit to silence on
-    // low-confidence pitch, which hides the b_vec values for silence.
-    // Construct-and-drop (kept as a smoke test that `::new()` doesn't panic).
-    drop(AmbeEncoder::new());
 
-    // DP mode buffers: 3 e_p arrays + 3 FFT snapshots for the
-    // pipeline; emission is delayed by 2 frames so frame N-2 commits
-    // when frame N arrives.
     let mut dp_slots: Vec<DpSlot> = Vec::with_capacity(2);
 
     let mut total = 0_usize;
@@ -206,7 +145,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let fft_out = analyze_frame(&PcmFrame::new(samples)?, &mut bufs, &mut plan);
         let e_p_current = compute_e_p(bufs.pitch_est_buf())?;
 
-        // Pick pitch path + FFT to quantize against.
+        // The pitch and the spectrum of the frame to encode, and its number.
         let (pitch, target_fft, emit_idx) = if use_dp {
             let slot = DpSlot {
                 e_p: e_p_current,
@@ -224,7 +163,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let oldest = dp_slots.remove(0);
             let target = oldest.fft_out;
             dp_slots.push(slot);
-            // Frame N-2 corresponds to trace index frame_idx - 2.
             (p, target, frame_idx - 2)
         } else {
             let p = tracker_state.estimate(bufs.pitch_est_buf())?;
@@ -237,7 +175,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let outcome = quantize(pitch, vuv, &amps, &prev)?;
         prev = outcome.previous_state();
-        let ours = reassemble_b_vec(&outcome.data_bits());
+        let mut ours = outcome.parameters();
+        // The trace holds the three bits of b8 that are sent.
+        ours[8] /= 2;
         let op25_idx = emit_idx;
 
         let Some(op25_f) = op25.get(op25_idx) else {
@@ -252,8 +192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .zip(per_field_match.iter_mut())
             .zip(first_mismatch_by_field.iter_mut())
         {
-            let our_as_i32 = i32::from(our_v);
-            if op25_v == our_as_i32 {
+            if op25_v == our_v {
                 *count += 1;
             } else {
                 frame_ok = false;

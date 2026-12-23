@@ -1,22 +1,21 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Synthesis tuning seam: the default configuration is bit-exact with
-//! the untuned decoder (mbelib/JMBE parity), and each knob actually
-//! reaches its synthesis stage.
+//! The default settings change no sample, and each other setting changes the
+//! sound.
 
-use mbelib_rs::{AmbeDecoder, SynthesisTuning, TuningError, TuningSpec};
+use mbelib_rs::{AmbeDecoder, EnvelopePostfilter, SynthesisTuning, TuningError, TuningSpec};
 
-// Compilation-unit dep acknowledgements (unused_crate_dependencies):
+// Dev-dependencies pulled in by sibling tests. Acknowledge them here so
+// `unused_crate_dependencies` stays silent for this compilation unit.
 use proptest as _;
 use realfft as _;
 use wide as _;
 
-/// Eight consecutive frames sampled from a real REF030 transmission
-/// straddling a voiced/unvoiced transition (mixed-voicing frames are
-/// required for the unvoiced-gain and phase-jitter knobs to have any
-/// effect), plus the D-STAR silence constant.
-const REAL_FRAMES: [[u8; 9]; 9] = [
+/// Eight frames of speech from a radio and the frame for silence. The first two
+/// have voiced and unvoiced harmonics; only such frames have the jitter of the
+/// phases.
+const FRAMES: [[u8; 9]; 9] = [
     [0xF8, 0x98, 0x96, 0x1A, 0x62, 0x7B, 0xC0, 0x3C, 0x90],
     [0xF8, 0x5C, 0x1F, 0xE5, 0x7B, 0x81, 0xF1, 0xB0, 0x85],
     [0xDD, 0xBD, 0x55, 0xFD, 0x7F, 0x33, 0x72, 0x87, 0x8B],
@@ -28,26 +27,18 @@ const REAL_FRAMES: [[u8; 9]; 9] = [
     [0x9E, 0x8D, 0x32, 0x88, 0x26, 0x1A, 0x3F, 0x61, 0xE8],
 ];
 
-fn decode_all(dec: &mut AmbeDecoder) -> Vec<i16> {
-    // Two passes so the mixed/unvoiced silence frame sits mid-stream:
-    // phase-jitter effects only manifest in voiced frames that FOLLOW
-    // a frame with unvoiced bands.
-    let mut out = Vec::new();
-    for frame in REAL_FRAMES.iter().chain(REAL_FRAMES.iter()) {
-        out.extend_from_slice(&dec.decode_frame(frame));
-    }
-    out
+/// Decodes the frames twice in a row, so that speech also follows on silence.
+fn decode_all(mut decoder: AmbeDecoder) -> Vec<i16> {
+    let frames = FRAMES.iter().chain(&FRAMES);
+    frames
+        .flat_map(|frame| decoder.decode_frame(frame))
+        .collect()
 }
 
 #[test]
 fn default_tuning_is_bit_exact_with_untuned_decoder() {
-    let mut plain = AmbeDecoder::new();
-    let mut tuned = AmbeDecoder::with_tuning(SynthesisTuning::default());
-    assert_eq!(
-        decode_all(&mut plain),
-        decode_all(&mut tuned),
-        "SynthesisTuning::default() must reproduce parity output exactly"
-    );
+    let tuned = AmbeDecoder::with_tuning(SynthesisTuning::default());
+    assert_eq!(decode_all(AmbeDecoder::new()), decode_all(tuned));
 }
 
 #[test]
@@ -55,75 +46,52 @@ fn parity_constant_is_the_default() {
     assert_eq!(SynthesisTuning::PARITY, SynthesisTuning::default());
     assert_eq!(
         SynthesisTuning::default().envelope_postfilter(),
-        mbelib_rs::EnvelopePostfilter::Reference,
-        "optional tables must not change the default decoder algorithm"
+        EnvelopePostfilter::Reference,
+        "also when the tables of the TH-D75 are compiled in"
     );
 }
 
 #[test]
-fn unvoiced_gain_reaches_the_excitation() -> Result<(), Box<dyn std::error::Error>> {
-    let mut plain = AmbeDecoder::new();
-    let mut tuned = AmbeDecoder::with_tuning(SynthesisTuning::new(TuningSpec {
-        unvoiced_gain: 0.5,
-        ..TuningSpec::default()
-    })?);
-    assert_ne!(
-        decode_all(&mut plain),
-        decode_all(&mut tuned),
-        "halving unvoiced_gain must change synthesized PCM"
-    );
-    Ok(())
-}
-
-#[test]
-fn enhancement_knobs_reach_the_spectral_weighting() -> Result<(), Box<dyn std::error::Error>> {
-    let plain = {
-        let mut d = AmbeDecoder::new();
-        decode_all(&mut d)
-    };
-    for tuning in [
+fn each_setting_changes_the_sound_and_equal_ones_do_not() -> Result<(), TuningError> {
+    let plain = decode_all(AmbeDecoder::new());
+    let settings = TuningSpec::default();
+    for spec in [
         TuningSpec {
             enhance_alpha: 1.5,
-            ..TuningSpec::default()
+            ..settings
         },
         TuningSpec {
             enhance_exponent: 0.4,
-            ..TuningSpec::default()
+            ..settings
+        },
+        TuningSpec {
+            enhance_clamp_lo: 0.9,
+            ..settings
         },
         TuningSpec {
             enhance_clamp_hi: 2.0,
-            ..TuningSpec::default()
+            ..settings
+        },
+        TuningSpec {
+            unvoiced_gain: 0.5,
+            ..settings
         },
         TuningSpec {
             phase_jitter: 0.0,
-            ..TuningSpec::default()
+            ..settings
         },
     ] {
-        let mut d = AmbeDecoder::with_tuning(SynthesisTuning::new(tuning)?);
-        assert_ne!(
-            plain,
-            decode_all(&mut d),
-            "tuning {tuning:?} must change synthesized PCM"
-        );
+        let tuning = SynthesisTuning::new(spec)?;
+        let sound = decode_all(AmbeDecoder::with_tuning(tuning));
+        assert_ne!(sound, plain, "{spec:?}");
+        let again = decode_all(AmbeDecoder::with_tuning(tuning));
+        assert_eq!(sound, again, "{spec:?}");
     }
     Ok(())
 }
 
 #[test]
-fn tuned_decoding_stays_deterministic() -> Result<(), Box<dyn std::error::Error>> {
-    let tuning = SynthesisTuning::new(TuningSpec {
-        enhance_alpha: 1.1,
-        unvoiced_gain: 0.8,
-        ..TuningSpec::default()
-    })?;
-    let mut a = AmbeDecoder::with_tuning(tuning);
-    let mut b = AmbeDecoder::with_tuning(tuning);
-    assert_eq!(decode_all(&mut a), decode_all(&mut b));
-    Ok(())
-}
-
-#[test]
-fn every_tuning_coefficient_and_relationship_is_checked() {
+fn settings_that_make_no_sense_are_refused() {
     for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01] {
         for spec in [
             TuningSpec {
@@ -168,12 +136,13 @@ fn every_tuning_coefficient_and_relationship_is_checked() {
 }
 
 #[test]
-fn decoder_history_resets_restore_parity_coefficients_and_preserve_algorithm()
--> Result<(), Box<dyn std::error::Error>> {
+fn a_cleared_history_brings_the_default_numbers_back_and_keeps_the_algorithm()
+-> Result<(), TuningError> {
+    let tone = [0xD2, 0x4B, 0x28, 0xB2, 0x57, 0x44, 0xE4, 0x08, 0x1C];
     for algorithm in [
-        mbelib_rs::EnvelopePostfilter::Reference,
+        EnvelopePostfilter::Reference,
         #[cfg(feature = "kenwood-tables")]
-        mbelib_rs::EnvelopePostfilter::Kenwood,
+        EnvelopePostfilter::Kenwood,
     ] {
         let tuning = SynthesisTuning::new(TuningSpec {
             unvoiced_gain: 0.5,
@@ -181,25 +150,26 @@ fn decoder_history_resets_restore_parity_coefficients_and_preserve_algorithm()
             ..TuningSpec::default()
         })?
         .with_envelope_postfilter(algorithm);
-        let reset_tuning = SynthesisTuning::PARITY.with_envelope_postfilter(algorithm);
+        let after = SynthesisTuning::PARITY.with_envelope_postfilter(algorithm);
+
         let mut decoder = AmbeDecoder::with_tuning(tuning);
         assert_eq!(decoder.tuning(), tuning);
-        for frame in REAL_FRAMES {
-            let _pcm = decoder.decode_frame(&frame);
+        for frame in &FRAMES {
+            let _sound = decoder.decode_frame(frame);
         }
         for _ in 0..4 {
-            let _pcm = decoder.conceal_frame();
+            let _sound = decoder.conceal_frame();
         }
-        assert_eq!(decoder.tuning(), reset_tuning);
+        assert_eq!(decoder.tuning(), after, "after four lost frames");
 
-        let mut tone_decoder = AmbeDecoder::with_tuning(tuning);
-        let _tone =
-            tone_decoder.decode_frame(&[0xD2, 0x4B, 0x28, 0xB2, 0x57, 0x44, 0xE4, 0x08, 0x1C]);
-        assert_eq!(tone_decoder.tuning(), reset_tuning);
-        let mut fresh = AmbeDecoder::with_tuning(reset_tuning);
+        let mut decoder = AmbeDecoder::with_tuning(tuning);
+        let _sine = decoder.decode_frame(&tone);
+        assert_eq!(decoder.tuning(), after, "after a tone");
+        let mut fresh = AmbeDecoder::with_tuning(after);
         assert_eq!(
-            tone_decoder.decode_frame(&REAL_FRAMES[0]),
-            fresh.decode_frame(&REAL_FRAMES[0])
+            decoder.decode_frame(&FRAMES[0]),
+            fresh.decode_frame(&FRAMES[0]),
+            "after a tone"
         );
     }
     Ok(())

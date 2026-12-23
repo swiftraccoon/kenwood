@@ -1,12 +1,19 @@
-//! 24×27-cell block interleaver permutation, int16 values.
-//!
-//! Formula: `val[k] = 24 * (k % 27) + ((k // 27) || 24)`.
-//! Used to interleave 24 slow-data bits with 72 AMBE bits across
-//! 27 consecutive 20-ms voice slots (the D-STAR DV frame pattern).
+//! The order of the bits of a radio header.
 
-/// Kenwood's per-slot permutation table
-/// Extracted from TH-D75 AMBE DSP firmware at DSP VA 0x1183A95A.
-pub const BLOCK_INTERLEAVER: [i16; 650] = [
+/// The order of the 660 bits of a radio header, without the first entry and the
+/// last nine.
+///
+/// The bits are written into a table of 24 rows column by column and read row
+/// by row. The bit in a row and a column has the number `row + 24 * column`;
+/// the rows 0 to 11 have 28 columns, the others 27. The missing first entry is
+/// 0.
+///
+/// A radio header of D-STAR has 660 bits: its 41 bytes and two bits more, each
+/// doubled by the error correction.
+///
+/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01) at DSP VA
+/// 0x1183A95A.
+pub const HEADER_INTERLEAVER: [i16; 650] = [
     24, 48, 72, 96, 120, 144, 168, 192, 216, 240, 264, 288, 312, 336, 360, 384, 408, 432, 456, 480,
     504, 528, 552, 576, 600, 624, 648, 1, 25, 49, 73, 97, 121, 145, 169, 193, 217, 241, 265, 289,
     313, 337, 361, 385, 409, 433, 457, 481, 505, 529, 553, 577, 601, 625, 649, 2, 26, 50, 74, 98,

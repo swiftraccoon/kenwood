@@ -1,56 +1,38 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: 2010 mbelib authors (upstream table values)
-//
-// AMBE 3600x2400 codec tables (D-STAR voice).
-//
-// Values transcribed from `mbelib/ambe3600x2400_const.h` (szechyjs'
-// mbelib, originally ISC-licensed, relicensed to GPL-2.0-or-later via
-// mbelib-neo per its LICENSE/NOTICE). The C file stores them under the
-// `AmbePlus` prefix; this file strips that prefix and renames each
-// table to SCREAMING_SNAKE_CASE Rust convention:
-//
-//   AmbePlusLtable -> L_TABLE   (126 entries, 7-bit b0 index)
-//   AmbePlusVuv    -> VUV_TABLE (16x8, 4-bit b1 index)
-//   AmbePlusLmprbl -> LMPRBL_TABLE (57x4, L -> Ji[1..=4] block lengths)
-//   AmbePlusDg     -> DG_TABLE  (64 entries, 6-bit b2 gain delta)
-//   AmbePlusPRBA24 -> PRBA24_TABLE (512x3, 9-bit b3 PRBA low-band)
-//   AmbePlusPRBA58 -> PRBA58_TABLE (128x4, 7-bit b4 PRBA high-band)
-//   AmbePlusHOCb5  -> HOC_B5_TABLE (16x4, 4-bit b5 higher-order coeffs)
-//   AmbePlusHOCb6  -> HOC_B6_TABLE (16x4, 4-bit b6 higher-order coeffs)
-//   AmbePlusHOCb7  -> HOC_B7_TABLE (16x4, 4-bit b7 higher-order coeffs)
-//   AmbePlusHOCb8  -> HOC_B8_TABLE (16x4, 4-bit b8 higher-order coeffs)
-//
-// Unlike our prior (incorrect) 2450/AMBE+2 tables, these are the real
-// D-STAR codec parameter quantization codebooks.
 
-// Codec tables are verbatim copies of the mbelib reference values.
-// Clippy's style lints ("long literal lacking separators", "float has
-// excessive precision") flag thousands of entries here. Silencing
-// them at module scope both keeps the upstream values byte-for-byte
-// identical to the C source and avoids a review burden every time
-// upstream changes. NOT the place to start applying style fixups.
+//! The tables of the codec, AMBE 3600x2400.
+//!
+//! The codebooks are copies from `mbelib/ambe3600x2400_const.h`. Its license
+//! was ISC first; mbelib-neo has it under GPL-2.0-or-later, as its files
+//! LICENSE and NOTICE say. Their numbers stay as they are written there. The
+//! names there:
+//!
+//! | Here | In mbelib | Entries | Index |
+//! |---|---|---|---|
+//! | [`L_TABLE`] | `AmbePlusLtable` | 126 | `b0`, 7 bits |
+//! | [`VUV_TABLE`] | `AmbePlusVuv` | 16 of 8 | `b1`, 4 bits |
+//! | [`LMPRBL_TABLE`] | `AmbePlusLmprbl` | 57 of 4 | number of harmonics |
+//! | [`DG_TABLE`] | `AmbePlusDg` | 64 | `b2`, 6 bits |
+//! | [`PRBA24_TABLE`] | `AmbePlusPRBA24` | 512 of 3 | `b3`, 9 bits |
+//! | [`PRBA58_TABLE`] | `AmbePlusPRBA58` | 128 of 4 | `b4`, 7 bits |
+//! | [`HOC_B5_TABLE`] | `AmbePlusHOCb5` | 16 of 4 | `b5`, 4 bits |
+//! | [`HOC_B6_TABLE`] | `AmbePlusHOCb6` | 16 of 4 | `b6`, 4 bits |
+//! | [`HOC_B7_TABLE`] | `AmbePlusHOCb7` | 16 of 4 | `b7`, 4 bits |
+//! | [`HOC_B8_TABLE`] | `AmbePlusHOCb8` | 16 of 4 | `b8`, 4 bits |
+
 #![expect(
     clippy::unreadable_literal,
     clippy::excessive_precision,
-    reason = "verbatim port of mbelib 2400 codebook values: clippy's style lints \
-              (unreadable literals, excessive f32 precision) flag thousands of entries in \
-              these codec tables. Silencing at module scope keeps values byte-for-byte \
-              identical to the C source and avoids reformatting upstream data."
+    reason = "the numbers are written as in mbelib"
 )]
 
-/// D-STAR fundamental frequency table (`cycles/sample`).
+/// The pitch for each index `b0`, in cycles per sample.
 ///
-/// Computed from the mbelib 2400 formula:
-///
-/// ```text
-/// f0 = 2^(-4.311767578125 - 2.1336e-2 * (b0 + 0.5))
-/// ```
-///
-/// Indexed by the 7-bit b0 value (0..=125 voice, 124..=125 silence,
-/// 126..=127 tone). Values for 120..=123 (erasure) are unused but
-/// filled with the silence value so out-of-range lookups return
-/// something sane instead of zero.
+/// mbelib calculates it as `2^(-4.311767578125 - 2.1336e-2 * (b0 + 0.5))`. The
+/// indices 120 to 123 mark a lost frame, 124 and 125 silence. 126 and 127 mark
+/// a tone and have no entry.
 #[rustfmt::skip]
 pub(crate) static W0_TABLE: [f32; 126] = [
     4.99824151e-02, 4.92486648e-02, 4.85256861e-02, 4.78133209e-02, 4.71114133e-02,
@@ -81,7 +63,7 @@ pub(crate) static W0_TABLE: [f32; 126] = [
     7.86991856e-03,
 ];
 
-/// D-STAR codec table: `AmbePlusLtable` in the mbelib reference.
+/// The number of harmonics for each index `b0`.
 #[rustfmt::skip]
 pub(crate) static L_TABLE: [f32; 126] = [
     9.0, 9.0, 9.0, 9.0, 9.0, 9.0,
@@ -107,7 +89,19 @@ pub(crate) static L_TABLE: [f32; 126] = [
     56.0, 56.0, 56.0, 56.0, 56.0, 56.0 // last line is padded
 ];
 
-/// D-STAR codec table: `AmbePlusVuv` in the mbelib reference.
+/// Fundamental frequency, in cycles per sample, and number of harmonics for a
+/// pitch index `b0`. Both are zero for the indices that the tables lack.
+pub(crate) fn pitch(b0: usize) -> (f32, usize) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the entries of L_TABLE are whole numbers from 9 to 56"
+    )]
+    let harmonics = L_TABLE.get(b0).copied().unwrap_or(0.0) as usize;
+    (W0_TABLE.get(b0).copied().unwrap_or(0.0), harmonics)
+}
+
+/// Which of eight bands of 500 Hz are voiced (1), for each index `b1`.
 #[rustfmt::skip]
 pub(crate) static VUV_TABLE: [[i32; 8]; 16] = [
     [0, 0, 0, 0, 0, 0, 0, 0],
@@ -128,7 +122,7 @@ pub(crate) static VUV_TABLE: [[i32; 8]; 16] = [
     [1, 1, 1, 1, 1, 1, 1, 1]
 ];
 
-/// D-STAR codec table: `AmbePlusLmprbl` in the mbelib reference.
+/// The lengths of the four blocks for each number of harmonics.
 #[rustfmt::skip]
 pub(crate) static LMPRBL_TABLE: [[i32; 4]; 57] = [
     [0, 0, 0, 0,],
@@ -190,7 +184,7 @@ pub(crate) static LMPRBL_TABLE: [[i32; 4]; 57] = [
     [11, 13, 15, 17]
 ];
 
-/// D-STAR codec table: `AmbePlusDg` in the mbelib reference.
+/// The gain for each index `b2`, before half of the last one is added.
 #[rustfmt::skip]
 pub(crate) static DG_TABLE: [f32; 64] = [
     0.000000, 0.118200, 0.215088, 0.421167, 0.590088, 0.749075, 0.879395, 0.996388,
@@ -203,7 +197,7 @@ pub(crate) static DG_TABLE: [f32; 64] = [
     4.650635, 4.760785, 4.851074, 4.972361, 5.071777, 5.226203, 5.352783, 5.352783
 ];
 
-/// D-STAR codec table: `AmbePlusPRBA24` in the mbelib reference.
+/// The coefficients 2 to 4 of the whole spectrum, for each index `b3`.
 #[rustfmt::skip]
 pub(crate) static PRBA24_TABLE: [[f32; 3]; 512] = [
     [-1.250000, -0.312500, -0.625000],
@@ -720,7 +714,7 @@ pub(crate) static PRBA24_TABLE: [[f32; 3]; 512] = [
     [1.312500, 0.687500, 0.625000]
 ];
 
-/// D-STAR codec table: `AmbePlusPRBA58` in the mbelib reference.
+/// The coefficients 5 to 8 of the whole spectrum, for each index `b4`.
 #[rustfmt::skip]
 pub(crate) static PRBA58_TABLE: [[f32; 4]; 128] = [
     [-0.460938, -0.265625, -0.281250, -0.062500],
@@ -853,7 +847,7 @@ pub(crate) static PRBA58_TABLE: [[f32; 4]; 128] = [
     [0.226563, 0.242188, 0.007813, 0.148438]
 ];
 
-/// D-STAR codec table: `AmbePlusHOCb5` in the mbelib reference.
+/// The coefficients 3 to 6 of the first block, for each index `b5`.
 #[rustfmt::skip]
 pub(crate) static HOC_B5_TABLE: [[f32; 4]; 16] = [
     [-0.617188, -0.015625, 0.015625, -0.023438],
@@ -874,7 +868,7 @@ pub(crate) static HOC_B5_TABLE: [[f32; 4]; 16] = [
     [0.460938, 0.015625, -0.015625, 0.007813]
 ];
 
-/// D-STAR codec table: `AmbePlusHOCb6` in the mbelib reference.
+/// The coefficients 3 to 6 of the second block, for each index `b6`.
 #[rustfmt::skip]
 pub(crate) static HOC_B6_TABLE: [[f32; 4]; 16] = [
     [-0.429688, -0.046875, 0.039063, 0.000000],
@@ -895,7 +889,7 @@ pub(crate) static HOC_B6_TABLE: [[f32; 4]; 16] = [
     [0.421875, 0.054688, -0.039063, 0.000000]
 ];
 
-/// D-STAR codec table: `AmbePlusHOCb7` in the mbelib reference.
+/// The coefficients 3 to 6 of the third block, for each index `b7`.
 #[rustfmt::skip]
 pub(crate) static HOC_B7_TABLE: [[f32; 4]; 16] = [
     [-0.382813, -0.101563, 0.007813, 0.015625],
@@ -916,7 +910,7 @@ pub(crate) static HOC_B7_TABLE: [[f32; 4]; 16] = [
     [0.445313, 0.054688, -0.007813, 0.000000]
 ];
 
-/// D-STAR codec table: `AmbePlusHOCb8` in the mbelib reference.
+/// The coefficients 3 to 6 of the fourth block, for each index `b8`.
 #[rustfmt::skip]
 pub(crate) static HOC_B8_TABLE: [[f32; 4]; 16] = [
     [-0.453125, 0.179688, 0.078125, -0.015625],
@@ -937,30 +931,25 @@ pub(crate) static HOC_B8_TABLE: [[f32; 4]; 16] = [
     [0.421875, -0.039063, -0.046875, -0.007813]
 ];
 
-// ---- Synthesis window ----
-
-/// Speech synthesis window (8 kHz version, 321 samples).
-///
-/// Applied during overlap-add synthesis. The window is zero-padded at
-/// both ends (56 zeros each), ramps linearly from 0 to 1 over 49
-/// samples, holds at 1 for 111 samples, then ramps back down over 49.
-/// Index 0 corresponds to the start of the overlap region.
+/// How loud the wave of a frame is, from its first sample on: it fades in
+/// during the frame (entries 0 to 159) and out during the next one (160 to
+/// 319).
 #[rustfmt::skip]
 pub(crate) static WS: [f32; 321] = [
-    // 56 leading zeros (indices 0-55)
+    // 0 to 55
     0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
     0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
     0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
     0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
     0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
     0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-    // ramp up: 49 values (indices 56-104)
+    // 56 to 104
     0.02, 0.04, 0.06, 0.08, 0.1, 0.12, 0.14, 0.16, 0.18,
     0.2, 0.22, 0.24, 0.26, 0.28, 0.3, 0.32, 0.34, 0.36, 0.38,
     0.4, 0.42, 0.44, 0.46, 0.48, 0.5, 0.52, 0.54, 0.56, 0.58,
     0.6, 0.62, 0.64, 0.66, 0.68, 0.7, 0.72, 0.74, 0.76, 0.78,
     0.8, 0.82, 0.84, 0.86, 0.88, 0.9, 0.92, 0.94, 0.96, 0.98,
-    // 111 ones (indices 105-215)
+    // 105 to 215
     1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
     1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
     1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
@@ -973,13 +962,13 @@ pub(crate) static WS: [f32; 321] = [
     1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
     1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
     1.0,
-    // ramp down: 49 values (indices 216-264)
+    // 216 to 264
     0.98, 0.96, 0.94, 0.92, 0.9, 0.88, 0.86, 0.84, 0.82, 0.8,
     0.78, 0.76, 0.74, 0.72, 0.7, 0.68, 0.66, 0.64, 0.62, 0.6,
     0.58, 0.56, 0.54, 0.52, 0.5, 0.48, 0.46, 0.44, 0.42, 0.4,
     0.38, 0.36, 0.34, 0.32, 0.3, 0.28, 0.26, 0.24, 0.22, 0.2,
     0.18, 0.16, 0.14, 0.12, 0.1, 0.08, 0.06, 0.04, 0.02,
-    // 56 trailing zeros (indices 265-320)
+    // 265 to 320
     0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
     0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
     0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
@@ -988,24 +977,16 @@ pub(crate) static WS: [f32; 321] = [
     0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
 ];
 
-// ---- ECC tables (Golay 23,12) ----
-
-/// Golay (23,12) generator polynomial coefficients.
-///
-/// 12 entries, one per data bit position. Used to compute the
-/// 11-bit Golay parity during encoding and to build syndrome
-/// lookup during decoding.
+/// The eleven check bits that belong to each data bit of a Golay(23,12)
+/// codeword, the highest data bit first.
 #[rustfmt::skip]
 pub(crate) static GOLAY_GENERATOR: [i32; 12] = [
     0x63a, 0x31d, 0x7b4, 0x3da, 0x1ed, 0x6cc,
     0x366, 0x1b3, 0x6e3, 0x54b, 0x49f, 0x475,
 ];
 
-/// Golay (23,12) syndrome lookup table (2048 entries).
-///
-/// Indexed by the 11-bit syndrome value. Returns a 12-bit error
-/// pattern that, when XOR-ed with the received 12 data bits,
-/// corrects up to 3-bit errors in the (23,12) Golay code.
+/// Which data bits are wrong, for each difference between the received check
+/// bits and those that belong to the received data bits.
 #[rustfmt::skip]
 pub(crate) static GOLAY_MATRIX: [i32; 2048] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 72,

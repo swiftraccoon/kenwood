@@ -1,24 +1,20 @@
-//! Kenwood TH-D75 AMBE DSP: inline Q-format codebooks.
+//! Constants in the functions of the TH-D75's AMBE module.
 //!
-//! Each `FN_XXXXXXXX` const is the sequence of MVK immediates loaded
-//! by the DSP function at the corresponding VA. These are quantizer
-//! codebook entries in Q-format (Q15 → [-1, +1], Q3.13 → [-4, +4], etc.)
-//! depending on the function's use.
+//! `FN_xxxxxxxx` has the 16-bit constants that the function at the address
+//! `xxxxxxxx` loads into its registers, in the order of the instructions
+//! (`MVK`). Many repeat, so they can be lengths, places or addresses as well as
+//! numbers of the codec. Which is which is not known.
 //!
-//! Extracted from disassembly of sec-1 (DSP L2 SRAM at 0x11800000).
-//! Each constant includes the original PC address as a comment so the
-//! load sequence can be cross-referenced back to the disassembly.
+//! Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01).
 
-/// Codebook from DSP function at 0x11800000
-/// (51 values).
+/// The constants of the function at DSP VA 0x11800000.
 pub const FN_11800000: [i16; 51] = [
     -3146, 12, 252, 1729, 84, 16, 2236, 1713, 3608, 24, 72, 252, 1736, 23, 4, 1719, 1, 5412, 1720,
     1720, 1720, 1720, 1729, 2, 5372, 2, -21846, 6, 4958, 2, 5372, 1719, 3607, 1, 0, 1, 5372, 1,
     5372, 5404, -32768, 1, 1, 3, 5, 4, 5412, 20371, 1718, 84, -6640,
 ];
 
-/// Codebook from DSP function at 0x11801E54
-/// (223 values).
+/// The constants of the function at DSP VA 0x11801E54.
 pub const FN_11801E54: [i16; 223] = [
     1718, 1721, 1717, 3269, 3269, 3268, 1717, 3269, 3269, 3268, 3269, 1717, 3269, 3269, 1, 3268,
     1717, 1, 3269, 3268, 3269, 3269, 1, 3268, 1718, 21, 3268, 2404, 8, 0, 1, 3268, 5402, 3640,
@@ -36,16 +32,14 @@ pub const FN_11801E54: [i16; 223] = [
     3262, 3263, 2,
 ];
 
-/// Codebook from DSP function at 0x118039AC
-/// (42 values).
+/// The constants of the function at DSP VA 0x118039AC.
 pub const FN_118039AC: [i16; 42] = [
     2384, 3, 2828, 2828, 2828, 3266, 2111, -24459, 3452, 698, 2384, 2706, 60, 701, 3266, 3266,
     3272, 3272, 699, 2396, 3141, 2384, 4, 2828, 2706, 698, 2828, 698, 0, 2396, 2, 3021, 2586, 1,
     2646, 2828, 2, 2384, 2396, 2828, 3081, 698,
 ];
 
-/// Codebook from DSP function at 0x11804A90
-/// (138 values).
+/// The constants of the function at DSP VA 0x11804A90.
 pub const FN_11804A90: [i16; 138] = [
     1, -8192, 8192, -8192, 3434, 1, 392, 392, 407, 412, 400, 20371, 412, 745, 410, 6, 15, 423, 410,
     423, 15, 400, 423, 764, 764, 1, 400, 400, 423, 764, 44, 1, 400, 423, 400, 423, 752, 410, 423,
@@ -56,8 +50,7 @@ pub const FN_11804A90: [i16; 138] = [
     744, 753, 20, 753, 20, 753, 20, 744, 44, 444, 400, 412, 744, 400, 423, 420, 407,
 ];
 
-/// Codebook from DSP function at 0x11805B48
-/// (97 values).
+/// The constants of the function at DSP VA 0x11805B48.
 pub const FN_11805B48: [i16; 97] = [
     2, 117, 116, -29120, 2092, 2731, 1, 42, 2640, 800, 2648, 116, 464, 2632, 0, 1, -25536, 117,
     2072, 2648, 0, 64, 2632, 255, 464, 21, 2, 82, 78, 3016, 3900, 1, 10, 8, 24, 2640, 4, 104, 116,
@@ -66,22 +59,19 @@ pub const FN_11805B48: [i16; 97] = [
     1000, 1524, 2, 12, 196, 12, -11480, 444, 172, 256, 148, 708, 180, 256, 6, 17240, 40, 596,
 ];
 
-/// Codebook from DSP function at 0x11808228
-/// (29 values).
+/// The constants of the function at DSP VA 0x11808228.
 pub const FN_11808228: [i16; 29] = [
     17336, 0, 19, 236, 216, 220, 12, 388, 400, 24, 412, -25179, 17664, 8, 10, 284, 17240, 128, 198,
     -32639, 12, 10, 980, 308, 332, 24, -10936, 12, 356,
 ];
 
-/// Codebook from DSP function at 0x118092A4
-/// (32 values).
+/// The constants of the function at DSP VA 0x118092A4.
 pub const FN_118092A4: [i16; 32] = [
     5372, -24024, 5390, 1000, -21846, 30288, 5372, 5372, 1, 5401, 1, 5372, 5372, 1, 5401, 1, 1,
     5372, 1716, 2, 5372, 1, 1716, 5372, 5402, 2, 5372, 5408, 2, 5410, 4800, 5408,
 ];
 
-/// Codebook from DSP function at 0x118099A8
-/// (168 values).
+/// The constants of the function at DSP VA 0x118099A8.
 pub const FN_118099A8: [i16; 168] = [
     1928, 206, 5572, 5572, 211, 5598, 5616, 5590, 5640, 5648, 44, 3000, 5640, 5648, 5616, 5632, 1,
     11, 14422, 24, 5594, 3000, 6000, 5392, 6000, 6000, 5392, 3000, -3000, 1000, 5372, 5394, 1, 1,
@@ -95,16 +85,14 @@ pub const FN_118099A8: [i16; 168] = [
     390, 1, 766, 390, 1, 766, 407, 21, 407, 410, 410,
 ];
 
-/// Codebook from DSP function at 0x1180B57C
-/// (54 values).
+/// The constants of the function at DSP VA 0x1180B57C.
 pub const FN_1180B57C: [i16; 54] = [
     100, 58, 46, 58, -48, -48, 1, 1, 120, -10992, 1, 16, 8, 10, 32, 32, 1, 328, 92, 23004, 376,
     376, 376, 4, 4, 16288, 8, 330, 200, 10, 348, 255, 328, 6, 288, -24396, 280, 276, 268, 260, 244,
     236, 220, 212, 196, 188, 172, 164, 140, -20864, -14116, -14532, 256, -14738,
 ];
 
-/// Codebook from DSP function at 0x1180DA08
-/// (95 values).
+/// The constants of the function at DSP VA 0x1180DA08.
 pub const FN_1180DA08: [i16; 95] = [
     330, 2, 5372, -32738, 5372, 54, 255, 10486, -3146, 1, 34, 4, 16, 12, 1, -1, 13107, 255, 49, 2,
     0, 54, 524, 1348, 536, 536, 1336, 540, 1336, 552, 564, 780, 780, 1744, 568, 784, 1744, 12, 786,
@@ -113,8 +101,7 @@ pub const FN_1180DA08: [i16; 95] = [
     -19656, 1, -19644, -19642, 1119, 164, 1119, -19664, 162, -128, -26668, 1, 8, -1, 12, 48,
 ];
 
-/// Codebook from DSP function at 0x1180F6C4
-/// (72 values).
+/// The constants of the function at DSP VA 0x1180F6C4.
 pub const FN_1180F6C4: [i16; 72] = [
     0, 24, -26668, 1, 1, 3, 20544, 1, 1, 4, 7, -26668, -26668, 1, 3266, 60, -21460, 2706, 194, 6,
     3261, 3261, 3141, 2707, -10776, 3261, 2706, 6, 703, 2706, 194, 3261, 20180, 3261, 3141, -10776,
@@ -122,8 +109,7 @@ pub const FN_1180F6C4: [i16; 72] = [
     102, 3261, 3261, 2707, 3141, 2706, 2, 3261, 92, 255, 50, 104, 15, 8005, 328, 330, 328, 336,
 ];
 
-/// Codebook from DSP function at 0x11810528
-/// (75 values).
+/// The constants of the function at DSP VA 0x11810528.
 pub const FN_11810528: [i16; 75] = [
     518, 668, 656, 2, 656, 512, 512, 824, 824, 12, 496, 0, 516, 3300, 516, 1, 856, 836, 868, 518,
     2, 518, 703, 704, 2766, 3198, 2646, 704, 5, 64, 4, 1, 3280, 20, -32766, 3078, 704, 2586, 1,
@@ -131,16 +117,14 @@ pub const FN_11810528: [i16; 75] = [
     1596, 8, 2, 16426, -3239, 50, 255, 1, 2, -11968, 50, 17, -25040, 50, 1, 17,
 ];
 
-/// Codebook from DSP function at 0x11814D78
-/// (48 values).
+/// The constants of the function at DSP VA 0x11814D78.
 pub const FN_11814D78: [i16; 48] = [
     1728, 32, 24, 5408, 1, 1712, 40, 39, 3000, 1, 5395, 25, 5372, 5410, 60, 5392, -22184, -23644,
     82, 1708, 5402, 700, 2236, 1740, 1732, 1984, 2320, 1992, 2468, 2524, 2452, 2532, 2436, 2484,
     2404, 2508, 2516, 2444, 2460, 2500, 5, 2428, 2492, 2540, 2476, 3269, 5412, 3636,
 ];
 
-/// Codebook from DSP function at 0x11815D10
-/// (66 values).
+/// The constants of the function at DSP VA 0x11815D10.
 pub const FN_11815D10: [i16; 66] = [
     255, 41, 2, 2, 41, 40, 112, 1, 2, 220, 948, 376, 956, 1008, 14128, 64, 0, 284, 980, 308, 6, 6,
     1, 6, 20, 0, 0, 0, 0, 1, 840, 1, 4, 17408, 17440, 17472, 17504, 0, 4, 1, 2047, 0, 2046, 1, 162,
@@ -148,8 +132,7 @@ pub const FN_11815D10: [i16; 66] = [
     417,
 ];
 
-/// Codebook from DSP function at 0x1181B2E0
-/// (35 values).
+/// The constants of the function at DSP VA 0x1181B2E0.
 pub const FN_1181B2E0: [i16; 35] = [
     1, 28, 8, 4, -22608, 528, 0, 1336, 536, 544, 3, 552, 568, 584, 2, 780, 1744, 1776, 787, 786,
     4096, 4096, -19280, 32096, -17424, 4, 36, 76, 1, 70, 1, 83, 1, 102, 1,

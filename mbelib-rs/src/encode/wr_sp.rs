@@ -2,30 +2,21 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Spectral-response window used by the integrated V/UV + SA stage.
+//! The spectrum of a pure wave behind the window
+//! [`crate::encode::window::WR_HALF`], from `wr_sp[]` in OP25's
+//! `imbe_vocoder/tbls.cc`.
 //!
-//! 321 f32 samples, symmetric around index 160 where the peak value
-//! is `28165/32768 ≈ 0.859`. The table is effectively a tapered
-//! Hamming-like window evaluated at 64 points per FFT bin across a
-//! ±2.5-bin span. During voicing decision / spectral amplitude
-//! extraction, each bin `b` within a harmonic's analysis window
-//! contributes `fft[b] · WR_SP[160 + round((b − harm_center) · 64)]`
-//! to the sinusoidal fit.
-//!
-//! Source: `wr_sp[]` in OP25's `imbe_vocoder/tbls.cc`, Q1.15 fixed-
-//! point integers divided by 32768. Port preserves the full 321-entry
-//! layout so that the OP25 V/UV detector's indexing math translates
-//! 1:1 into f32 offsets.
+//! Voicing and amplitudes are found by comparing the bins around a harmonic
+//! with it (see [`crate::encode::vuv`]).
 
-/// Spectral window peak is at index 160 (0-based): the harmonic
-/// center. Offsets into this table correspond to FFT-bin-fractional
-/// offsets from the harmonic center, scaled by 64 samples per bin.
+/// Index of the wave itself.
 pub(crate) const WR_SP_CENTER: usize = 160;
 
-/// Raw length of the spectral-window table.
+/// Entries of [`WR_SP`].
 pub(crate) const WR_SP_LEN: usize = 321;
 
-/// Tapered spectral window coefficients (Q1.15 rescaled to f32).
+/// The strength in a bin, by its distance from the wave: 64 entries for each
+/// bin, up to 2.5 bins to both sides.
 #[rustfmt::skip]
 pub(crate) const WR_SP: [f32; WR_SP_LEN] = [
     16.0 / 32768.0, 43.0 / 32768.0, 71.0 / 32768.0, 102.0 / 32768.0, 135.0 / 32768.0,
@@ -101,9 +92,6 @@ mod tests {
 
     #[test]
     fn wr_sp_is_symmetric_around_center() {
-        // Walk outward from the center in both directions: the
-        // reversed prefix iterator yields WR_SP[CENTER - i] while the
-        // skipped iterator yields WR_SP[CENTER + i].
         let outward_left = WR_SP.iter().take(WR_SP_CENTER + 1).rev();
         let outward_right = WR_SP.iter().skip(WR_SP_CENTER);
         for (i, (left, right)) in outward_left

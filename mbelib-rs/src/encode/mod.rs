@@ -1,35 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! AMBE 3600×2400 D-STAR encoder (feature-gated).
+//! AMBE 3600×2400 encoder.
 //!
-//! Scope: D-STAR only. This experimental encoder produces 72-bit AMBE
-//! frames intended for the AMBE chips inside real D-STAR radios (DVSI
-//! AMBE-2020 / AMBE-3000 / AMBE-3003), but reliable hardware
-//! interoperability is not yet validated. The algorithmic structure is a
-//! Rust port of Max H. Parke's (KA1RBI) `ambe_encoder.cc` from OP25,
-//! which chains Pavel Yazev's IMBE analyzer (OP25 `imbe_vocoder`, 2009,
-//! GPLv3) with AMBE-specific parameter requantization against the
-//! szechyjs mbelib codebooks shipped in [`crate::tables`].
-//!
-//! The top-level entry point is [`AmbeEncoder::encode_frame`]. The
-//! individual stage functions (`analyze_frame`, `PitchTracker`,
-//! `detect_vuv`, `extract_spectral_amplitudes`) remain public so
-//! diagnostic tooling (`examples/validate_*.rs`) can feed known-good
-//! inputs at each stage boundary. Constructors check sample, spectrum,
-//! pitch, count, padding and predictor domains before numerical work.
+//! A port of `ambe_encoder.cc` by Max H. Parke (KA1RBI) and of the IMBE
+//! analyzer `imbe_vocoder` by Pavel Yazev, both from OP25. It uses the
+//! codebooks of the decoder, [`crate::tables`].
 
-pub use analyze::{FftPlan, analyze_frame};
 pub use encoder::{AmbeEncoder, EncoderOptions, PitchTracking};
-pub use pack::pack_frame;
-pub use pitch::{PitchEstimate, PitchTracker, compute_e_p};
-pub use spectral::{MAX_HARMONICS, SpectralAmplitudes, extract_spectral_amplitudes};
-pub use stage::{
-    CodewordBits, FundamentalBin, PITCH_ERROR_CANDIDATES, PITCH_HISTORY_SAMPLES, PitchErrors,
-    PitchHistory, PitchMetric, SPECTRUM_BINS, Spectrum, StageError, StageField,
-};
-pub use state::{EncoderBuffers, InputFilter};
-pub use vuv::{MAX_BANDS, VuvDecisions, VuvState, detect_vuv, detect_vuv_and_sa};
+pub use state::InputFilter;
 
 mod analyze;
 mod dc_rmv;
@@ -50,13 +29,58 @@ mod wr_sp;
 #[cfg(feature = "kenwood-tables")]
 pub mod kenwood;
 
-/// Checked quantizer inputs and inspection results for diagnostic tools.
-///
-/// External diagnostic tools can feed known-good OP25 reference
-/// inputs into [`validation::quantize`] and compare the resulting
-/// `b[0..8]` bit assignments against OP25's dumped values. The candidate
-/// constructors and fallible stage enforce the same documented domains as
-/// the other public encoder stages.
-pub mod validation {
+pub mod stages {
+    //! The steps of the encoder one by one, to compare them with another encoder.
+    //!
+    //! To encode, use [`AmbeEncoder`](crate::AmbeEncoder); it does all of them.
+    //!
+    //! | Step | Function | Result |
+    //! |---|---|---|
+    //! | filter a frame and transform it | [`analyze_frame`] | [`Spectrum`], and the [`PitchHistory`] in [`EncoderBuffers`] |
+    //! | find the pitch | [`PitchTracker::estimate`], or [`compute_e_p`] for three frames and [`PitchTracker::estimate_with_lookahead`] | [`PitchEstimate`] |
+    //! | measure each harmonic and tell voice from noise | [`detect_vuv_and_sa`] | [`VuvDecisions`], [`SpectralAmplitudes`] |
+    //! | choose the codebook entries | [`quantize()`] | the 49 data bits in [`QuantizeOutcome`] |
+    //! | order the 72 bits of a frame with its error correction | [`pack_frame`] | the nine bytes |
+    //!
+    //! Every input type checks its values. A function returns a [`StageError`] if
+    //! valid inputs lead to a number that is too large for an `f32`, and leaves the
+    //! state that it was given as it was.
+    //!
+    //! ```
+    //! use mbelib_rs::PcmFrame;
+    //! use mbelib_rs::stages::{
+    //!     EncoderBuffers, FftPlan, FundamentalBin, PitchMetric, PitchTracker, PrevFrameState,
+    //!     VuvState, analyze_frame, detect_vuv_and_sa, quantize,
+    //! };
+    //!
+    //! let sound = PcmFrame::from([0; 160]);
+    //! let mut buffers = EncoderBuffers::new();
+    //! let spectrum = analyze_frame(&sound, &mut buffers, &mut FftPlan::new());
+    //! let pitch = PitchTracker::new().estimate(buffers.pitch_est_buf())?;
+    //! let (voicing, amplitudes) = detect_vuv_and_sa(
+    //!     &spectrum,
+    //!     FundamentalBin::new(256.0 / pitch.period_samples())?,
+    //!     &mut VuvState::new(),
+    //!     PitchMetric::new(1.0 - pitch.confidence())?,
+    //! )?;
+    //! let outcome = quantize(pitch, voicing, &amplitudes, &PrevFrameState::ZERO)?;
+    //! assert!(outcome.data_bits().iter().all(|&bit| bit <= 1));
+    //! # Ok::<(), Box<dyn std::error::Error>>(())
+    //! ```
+    //!
+    //! The examples `validate_analysis_vs_op25`, `validate_dp_vs_op25`,
+    //! `validate_quantize_vs_op25` and `validate_bvec_vs_op25` compare these steps
+    //! with a trace that OP25 wrote for the same sound.
+
+    pub use super::analyze::{FftPlan, analyze_frame};
+    pub use super::pack::pack_frame;
+    pub use super::pitch::{PitchEstimate, PitchTracker, compute_e_p};
     pub use super::quantize::{PrevFrameState, QuantizeOutcome, quantize};
+    pub use super::spectral::{MAX_HARMONICS, SpectralAmplitudes};
+    pub use super::stage::{
+        CodewordBits, FundamentalBin, PITCH_ERROR_CANDIDATES, PITCH_HISTORY_SAMPLES, PitchErrors,
+        PitchHistory, PitchMetric, SPECTRUM_BINS, Spectrum, StageError, StageField,
+    };
+    pub use super::state::EncoderBuffers;
+    pub use super::vuv::{MAX_BANDS, VuvDecisions, VuvState, detect_vuv_and_sa};
 }

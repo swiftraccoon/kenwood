@@ -1,28 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
-//
-// Direct-form-I biquad runner for the filter banks in
-// [`crate::encode::kenwood::biquads`]. The COEFFICIENTS are lifted
-// from the TH-D75 firmware verbatim; this file owns the ARITHMETIC
-// (add / multiply / update delay line) that consumes them. Keeping
-// the two separated preserves the "data only" provenance of the
-// sibling `biquads.rs` file without scattering filter-runner code
-// elsewhere in the encoder.
 
-//! Stateful biquad filters for the Kenwood coefficient banks.
-//!
-//! A direct-form-I biquad implements:
-//!
-//! ```text
-//! y[n] = b0·x[n] + b1·x[n-1] + b2·x[n-2] − a1·y[n-1] − a2·y[n-2]
-//! ```
-//!
-//! The coefficient layout in [`crate::encode::kenwood::biquads`] is
-//! `[b0, b1, b2, a1, a2]` with the standard DSP convention
-//! (`H(z) = B(z) / (1 + a1·z⁻¹ + a2·z⁻²)`, feedback terms
-//! subtracted from the new output).
+//! The filter that uses a section of [`biquads`](super::biquads).
 
-/// Per-stream delay-line state for one biquad section.
+/// The last two inputs and the last two outputs of a section.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Biquad2State {
     x1: f32,
@@ -32,7 +13,7 @@ pub(crate) struct Biquad2State {
 }
 
 impl Biquad2State {
-    /// Fresh state, all four history taps zero.
+    /// The state before the first sample: all zero.
     #[must_use]
     pub(crate) const fn new() -> Self {
         Self {
@@ -44,14 +25,8 @@ impl Biquad2State {
     }
 }
 
-/// Run one biquad section over an input block, writing to the output
-/// block in place. `coeffs` is `[b0, b1, b2, a1, a2]`; the last two
-/// are the feedback coefficients and are SUBTRACTED from the new
-/// output per the standard DF-I convention. `state` carries the
-/// four-tap delay line across calls.
-///
-/// Processes the shorter slice length. Any remaining output elements stay
-/// unchanged, and the state advances only for samples actually processed.
+/// Filters `input` into `output` with the section `[b0, b1, b2, a1, a2]`, up to
+/// the end of the shorter one. The next call goes on with `state`.
 #[inline]
 pub(crate) fn biquad_df1_section(
     coeffs: &[f32; 5],
@@ -60,9 +35,6 @@ pub(crate) fn biquad_df1_section(
     state: &mut Biquad2State,
 ) {
     let [b0, b1, b2, a1, a2] = *coeffs;
-    // Precompute the negated feedback coefficients so the inner
-    // loop's fused multiply-add chain stays additive (`mul_add` is
-    // one instruction per term on modern CPUs).
     let minus_a1 = -a1;
     let minus_a2 = -a2;
     for (i, y_slot) in output.iter_mut().enumerate() {
@@ -87,117 +59,67 @@ pub(crate) fn biquad_df1_section(
 #[cfg(test)]
 mod tests {
     use super::{Biquad2State, biquad_df1_section};
-    use crate::encode::kenwood::biquads::HPF_345HZ_COEFFS;
+    use crate::encode::kenwood::biquads::HIGH_PASS_33HZ;
 
-    /// DC input decays to zero through the 345 Hz HPF: the filter's
-    /// zeros sit on the unit circle at DC, so steady-state gain at
-    /// ω=0 is mathematically zero.
+    fn sine(hertz: f32) -> Vec<f32> {
+        let step = std::f32::consts::TAU * hertz / 8000.0;
+        (0_u16..16_000)
+            .map(|n| (step * f32::from(n)).sin())
+            .collect()
+    }
+
+    fn filtered(input: &[f32]) -> Vec<f32> {
+        let mut output = vec![0.0; input.len()];
+        biquad_df1_section(
+            &HIGH_PASS_33HZ,
+            input,
+            &mut output,
+            &mut Biquad2State::new(),
+        );
+        output
+    }
+
     #[test]
-    fn hpf_345hz_kills_dc() {
-        let mut state = Biquad2State::new();
-        let input = [1.0_f32; 2000];
-        let mut output = [0.0_f32; 2000];
-        biquad_df1_section(&HPF_345HZ_COEFFS, &input, &mut output, &mut state);
-        let tail_max = output
-            .iter()
-            .skip(1500)
-            .map(|&v| v.abs())
-            .fold(0.0_f32, f32::max);
+    fn the_high_pass_removes_what_is_below_the_voice() {
+        let loudness = |sound: &[f32]| sound.iter().skip(4000).map(|s| s * s).sum::<f32>().sqrt();
+        for (hertz, expected) in [
+            (5.0, 0.022),
+            (20.0, 0.339),
+            (33.3, 0.707),
+            (100.0, 0.994),
+            (1000.0, 1.0),
+        ] {
+            let sound = sine(hertz);
+            let gain = loudness(&filtered(&sound)) / loudness(&sound);
+            assert!((gain - expected).abs() < 0.003, "{hertz} Hz: {gain}");
+        }
+        let constant = filtered(&[1.0; 4000]);
         assert!(
-            tail_max < 1e-3,
-            "DC should decay to near-zero; tail_max={tail_max}"
+            constant.iter().skip(2000).all(|s| s.abs() < 1e-3),
+            "a constant disappears"
         );
     }
 
-    /// A 1 kHz tone passes through the 345 Hz HPF essentially
-    /// intact (1 kHz is well above the corner, so the gain should be
-    /// close to unity).
     #[test]
-    fn hpf_345hz_passes_1khz_tone() {
+    fn the_next_call_goes_on_where_the_last_one_stopped() {
+        let sound = sine(150.0);
+        let whole = filtered(&sound);
         let mut state = Biquad2State::new();
-        let input: Vec<f32> = (0..4000)
-            .map(|i| {
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "test tone generator: i < 4000, exact in f32."
-                )]
-                let t = i as f32;
-                (t * 2.0 * std::f32::consts::PI * 1000.0 / 8000.0).sin()
-            })
-            .collect();
-        let mut output = vec![0.0_f32; input.len()];
-        biquad_df1_section(&HPF_345HZ_COEFFS, &input, &mut output, &mut state);
-        // Skip first 200 samples to let the transient die.
-        let rms_in = rms(input.split_at(200).1);
-        let rms_out = rms(output.split_at(200).1);
-        let ratio = rms_out / rms_in;
-        assert!(
-            (0.85..1.15).contains(&ratio),
-            "1 kHz tone should pass through ~intact; rms ratio = {ratio}"
-        );
+        let mut parts = Vec::new();
+        for frame in sound.chunks(160) {
+            let mut output = [0.0; 160];
+            biquad_df1_section(&HIGH_PASS_33HZ, frame, &mut output, &mut state);
+            parts.extend(output);
+        }
+        assert_eq!(parts, whole, "frames of 160 samples or all at once");
     }
 
-    /// The filter's pole pair sits very close to its double zero at
-    /// DC, so the notch is narrow. At 100 Hz, well above the
-    /// effective cutoff, the signal passes through nearly intact.
-    /// Documents Kenwood's actual design (DC trap, not sub-corner
-    /// attenuator).
     #[test]
-    fn hpf_100hz_passes_nearly_intact() {
+    fn the_shorter_slice_ends_it() {
         let mut state = Biquad2State::new();
-        let input: Vec<f32> = (0..4000)
-            .map(|i| {
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "test tone generator: i < 4000, exact in f32."
-                )]
-                let t = i as f32;
-                (t * 2.0 * std::f32::consts::PI * 100.0 / 8000.0).sin()
-            })
-            .collect();
-        let mut output = vec![0.0_f32; input.len()];
-        biquad_df1_section(&HPF_345HZ_COEFFS, &input, &mut output, &mut state);
-        let rms_in = rms(input.split_at(200).1);
-        let rms_out = rms(output.split_at(200).1);
-        let ratio = rms_out / rms_in;
-        assert!(
-            (0.9..1.1).contains(&ratio),
-            "100 Hz tone should pass through; got ratio {ratio}"
-        );
-    }
-
-    /// A true sub-audible rumble at 5 Hz IS attenuated, because 5 Hz
-    /// falls inside the narrow notch around DC.
-    #[test]
-    fn hpf_attenuates_sub_10hz_rumble() {
-        let mut state = Biquad2State::new();
-        let input: Vec<f32> = (0..16000)
-            .map(|i| {
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "test tone generator: i < 16000, exact in f32."
-                )]
-                let t = i as f32;
-                (t * 2.0 * std::f32::consts::PI * 5.0 / 8000.0).sin()
-            })
-            .collect();
-        let mut output = vec![0.0_f32; input.len()];
-        biquad_df1_section(&HPF_345HZ_COEFFS, &input, &mut output, &mut state);
-        let rms_in = rms(input.split_at(4000).1);
-        let rms_out = rms(output.split_at(4000).1);
-        let ratio = rms_out / rms_in;
-        assert!(
-            ratio < 0.5,
-            "5 Hz rumble should be attenuated >6 dB; got ratio {ratio}"
-        );
-    }
-
-    fn rms(xs: &[f32]) -> f32 {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "test RMS helper: xs.len() <= 16000 in this module; exact in f32."
-        )]
-        let n = xs.len() as f32;
-        (xs.iter().map(|x| x * x).sum::<f32>() / n).sqrt()
+        let mut output = [7.0; 4];
+        biquad_df1_section(&HIGH_PASS_33HZ, &[0.25, 0.5], &mut output, &mut state);
+        assert_eq!(output.map(|s| s < 7.0), [true, true, false, false]);
+        assert_eq!([state.x2, state.x1], [0.25, 0.5], "the last two inputs");
     }
 }

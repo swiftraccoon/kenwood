@@ -2,93 +2,64 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Adaptive parameter smoothing for graceful degradation under bit
-//! errors (JMBE algorithms #111-116).
+//! Keeps damaged frames from being too loud (algorithms 111 to 116 of JMBE),
+//! and makes the quiet noise for lost ones.
 //!
-//! When the channel deteriorates (high BER), the FEC-decoded parameters
-//! become unreliable: spurious magnitude spikes, wrong voicing
-//! decisions, and sudden gain swings produce loud "blips" and
-//! intelligibility loss. This module damps those artifacts by:
+//! A frame with corrected bits can have wrong parameters, which sound like a
+//! crack. Two limits soften it:
 //!
-//! 1. Tracking a smoothed estimate of the local spectral energy
-//!    (Algorithm #111) using an IIR with α=0.95, β=0.05.
-//! 2. Computing an adaptive voicing threshold `VM` (Algorithm #112) that
-//!    forces bands with magnitudes far above the local energy to be
-//!    voiced (preventing noisy unvoiced spikes).
-//! 3. Computing an adaptive amplitude threshold `Tm` (Algorithm #115)
-//!    that caps the total spectral energy. When exceeded, all
-//!    magnitudes are scaled down (Algorithm #116).
+//! 1. A harmonic that is much louder than the frames before is played as a
+//!    voice, not as noise (112, 113). This limit is only for frames with
+//!    corrected bits.
+//! 2. The amplitudes of a frame add up to at most 20,480, or else all are
+//!    scaled down (114 to 116). For a damaged frame the limit is that of the
+//!    frame before plus 6000, less 300 for each corrected bit. A D-STAR frame
+//!    has at most six of them, so there the limit never falls.
 //!
-//! A separate frame-muting check (Algorithms outside this module's
-//! scope but related) substitutes comfort noise when the error rate
-//! exceeds 9.6% (AMBE) or after 3 consecutive parameter repeats.
-//!
-//! Algorithm port from arancormonk/mbelib-neo (`mbe_adaptive.c`,
-//! GPL-2.0-or-later).
+//! A port of `mbe_adaptive.c` in arancormonk/mbelib-neo (GPL-2.0-or-later).
 
+use crate::history::MAX_FRAME_REPEATS;
 use crate::params::MbeParams;
 
-/// Default local energy initial value (Algorithm #111).
+/// Loudness in front of the first frame.
 const DEFAULT_LOCAL_ENERGY: f32 = 75_000.0;
-/// Floor for the smoothed local energy estimate.
+/// The least loudness that is remembered.
 const MIN_LOCAL_ENERGY: f32 = 10_000.0;
-/// IIR smoothing weight on the previous frame's energy.
+/// Share of the loudness so far in the new one.
 const ENERGY_SMOOTH_ALPHA: f32 = 0.95;
-/// IIR smoothing weight on the current frame's RM0.
+/// Share of this frame in the new loudness.
 const ENERGY_SMOOTH_BETA: f32 = 0.05;
-/// Default amplitude threshold (Algorithm #115).
+/// The most that the amplitudes of a good frame can add up to.
 const DEFAULT_AMPLITUDE_THRESHOLD: i32 = 20_480;
-/// Error rate above which adaptive smoothing engages.
+/// Above this share of corrected bits [`ADAPTIVE_ALT`] sets the limit. With the
+/// 72 bits of D-STAR a single one is above it.
 const ERROR_THRESHOLD_ENTRY: f32 = 0.0125;
-/// Error rate below which no smoothing is applied.
+/// Up to this share, and with at most four corrected bits, no harmonic is made
+/// a voice.
 const ERROR_THRESHOLD_LOW: f32 = 0.005;
-/// Adaptive gain constant for the exponential decay formula (Algorithm #112).
+/// Factor of the limit for few corrected bits.
 const ADAPTIVE_GAIN: f32 = 45.255;
-/// Exponent used in the error-rate decay formula.
+/// How fast that limit falls with the share of corrected bits.
 const ADAPTIVE_EXPONENT: f32 = 277.26;
-/// Alternative multiplier used for higher error conditions.
+/// Factor of the limit for many corrected bits.
 const ADAPTIVE_ALT: f32 = 1.414;
-/// Penalty applied to the amplitude threshold per bit error.
+/// What each corrected bit takes away again.
 const AMPLITUDE_PENALTY_PER_ERROR: i32 = 300;
-/// Base constant for the amplitude threshold formula (Algorithm #115).
+/// What a damaged frame adds to the limit of the frame before.
 const AMPLITUDE_BASE: i32 = 6_000;
-/// AMBE 3600x2400 frame muting threshold (9.6%).
-///
-/// When the FEC-reported error rate for the frame exceeds this, the
-/// decoder emits comfort noise instead of synthesized speech. IMBE
-/// uses 8.75% instead, but this crate is AMBE-only (D-STAR).
+/// Above this share of corrected bits noise is played. D-STAR does not get
+/// there: a frame has at most six corrected bits of 72, 8.3 %.
 const MUTING_THRESHOLD_AMBE: f32 = 0.096;
 
-/// Maximum consecutive frame repeats before muting. Mirrors the
-/// reference's `cur_mp->repeat <= 3` synthesis gate
-/// (`mbelib/ambe3600x2400.c:694`).
-pub(crate) const MAX_FRAME_REPEATS: i32 = 3;
-
-/// Maximum total FEC-corrected bits per frame before the decoded
-/// parameters are considered untrustworthy and the previous frame is
-/// repeated instead. Golay mis-corrects silently at higher error
-/// densities, so "successfully corrected" stops meaning "correct".
-/// Mirrors the reference's `*errs2 > 3` (`mbelib/ambe3600x2400.c:680`).
-pub(crate) const MAX_CORRECTED_BITS: u32 = 3;
-
-/// Returns true if frame muting should be applied based on the error
-/// rate threshold OR sustained C0-uncorrectable frames.
+/// Whether to play noise instead of this frame.
 pub(crate) fn requires_muting(params: &MbeParams) -> bool {
     params.error_rate > MUTING_THRESHOLD_AMBE || params.repeat_count >= MAX_FRAME_REPEATS
 }
 
-/// Applies JMBE-compatible adaptive smoothing to the current frame's
-/// magnitudes and voicing decisions.
+/// Applies the limits to the amplitudes and the voicing of a frame.
 ///
-/// Operates in-place on `cur.ml`, `cur.vl`, `cur.local_energy`, and
-/// `cur.amplitude_threshold`. Should be called after the parameter
-/// decoder + spectral enhancement, before synthesis.
-///
-/// `pre_enhance_rm0` is the sum of squared magnitudes BEFORE spectral
-/// enhancement. JMBE specifies that local energy tracking uses
-/// pre-enhanced RM0; if the caller doesn't have it (e.g., for direct
-/// parameter feeds), passing `None` falls back to computing RM0 from
-/// the current (post-enhanced) magnitudes.
+/// `pre_enhance_rm0` is the sum of the squares of the amplitudes before the
+/// spectrum was sharpened. Without it the present amplitudes count.
 pub(crate) fn apply_adaptive_smoothing(
     cur: &mut MbeParams,
     prev: &MbeParams,
@@ -98,7 +69,7 @@ pub(crate) fn apply_adaptive_smoothing(
     let error_rate = cur.error_rate;
     let error_total = cur.error_count_total;
 
-    // Algorithm #111: local energy IIR.
+    // 111.
     let rm0 = pre_enhance_rm0.unwrap_or_else(|| {
         let mut sum = 0.0_f32;
         for l in 1..=big_l {
@@ -118,12 +89,11 @@ pub(crate) fn apply_adaptive_smoothing(
         .mul_add(prev_energy, ENERGY_SMOOTH_BETA * rm0)
         .max(MIN_LOCAL_ENERGY);
 
-    // Algorithm #112: adaptive voicing threshold VM.
+    // 112.
     let vm = if error_rate <= ERROR_THRESHOLD_LOW && error_total <= 4 {
-        // No smoothing at very low error rates.
         f32::MAX
     } else {
-        // x^(3/8) computed as (x^(1/8))^3 = (sqrt(sqrt(sqrt(x))))^3
+        // The loudness to the power of 3/8.
         let x8 = cur.local_energy.sqrt().sqrt().sqrt();
         let energy = x8 * x8 * x8;
         if error_rate <= ERROR_THRESHOLD_ENTRY {
@@ -133,7 +103,7 @@ pub(crate) fn apply_adaptive_smoothing(
         }
     };
 
-    // Algorithm #113: force voicing where amplitude exceeds VM.
+    // 113.
     for l in 1..=big_l {
         let ml = cur.ml.get(l).copied().unwrap_or(0.0);
         if ml > vm
@@ -143,13 +113,13 @@ pub(crate) fn apply_adaptive_smoothing(
         }
     }
 
-    // Algorithm #114: total amplitude.
+    // 114.
     let mut am = 0.0_f32;
     for l in 1..=big_l {
         am += cur.ml.get(l).copied().unwrap_or(0.0);
     }
 
-    // Algorithm #115: adaptive amplitude threshold Tm.
+    // 115.
     let prev_threshold = if prev.amplitude_threshold <= 0 {
         DEFAULT_AMPLITUDE_THRESHOLD
     } else {
@@ -162,10 +132,10 @@ pub(crate) fn apply_adaptive_smoothing(
     };
     cur.amplitude_threshold = tm;
 
-    // Algorithm #116: scale magnitudes if total amplitude exceeded.
+    // 116.
     #[expect(
         clippy::cast_precision_loss,
-        reason = "tm is at most ~30000; no precision loss in f32"
+        reason = "exact for 2700 damaged frames in a row, and close enough after that"
     )]
     let tm_f = tm as f32;
     if am > tm_f && am > 0.0 {
@@ -178,33 +148,22 @@ pub(crate) fn apply_adaptive_smoothing(
     }
 }
 
-/// Generates 160 samples of comfort noise for muted frames, using a
-/// JMBE-compatible Java `Random`-style 48-bit LCG.
-///
-/// JMBE specifies a uniform white-noise model with gain 0.003 (relative
-/// to the [-1, +1] range, before the float→i16 ×7 scaling). Translated
-/// to this crate's float-domain scale, this yields very low-level noise that
-/// fills the gap during frame muting without producing audible
-/// artifacts that would distract the listener.
+/// Makes the noise for a frame that is not played: white, with 0.3 % of the
+/// full scale, as in JMBE.
 pub(crate) fn synthesize_comfort_noise(output: &mut [f32; 160], rng_state: &mut u64) {
-    // JMBE muted-noise model: uniform white noise in [-1, +1] with
-    // gain 0.003. Translate to our float-domain scale (the float→i16
-    // path multiplies by 7).
+    // The samples are multiplied by 7 later.
     const GAIN: f32 = (0.003 * 32_767.0) / 7.0;
 
     for sample in output {
         let bits = java_random_next_bits(rng_state, 24);
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "bits is at most 2^24-1; representable in f32"
-        )]
+        #[expect(clippy::cast_precision_loss, reason = "24 bits are exact in f32")]
         let u = ((bits as f32) / 16_777_216.0_f32).mul_add(2.0, -1.0);
         *sample = u * GAIN;
     }
 }
 
-/// Java `Random.next(bits)` implementation: 48-bit LCG returning the
-/// top `bits` bits.
+/// The generator of `java.util.Random`, which JMBE uses. Returns its top `bits`
+/// bits.
 const fn java_random_next_bits(state: &mut u64, bits: u32) -> u32 {
     const MULT: u64 = 0x5_DEEC_E66D;
     const ADD: u64 = 0xB;
@@ -212,23 +171,20 @@ const fn java_random_next_bits(state: &mut u64, bits: u32) -> u32 {
     *state = (state.wrapping_mul(MULT).wrapping_add(ADD)) & MASK;
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "shifted value fits in u32 by construction"
+        reason = "at most 24 of the 48 bits are left"
     )]
     {
         (*state >> (48 - bits)) as u32
     }
 }
 
-/// Initial seed for the comfort-noise RNG (matches JMBE's
-/// `MBENoiseSequenceGenerator` initial state).
+/// The state after `new Random(0x12345678)`, as in JMBE.
 pub(crate) const COMFORT_NOISE_INIT_SEED: u64 = 0x1234_5678 ^ 0x5_DEEC_E66D;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// With zero error rate, smoothing should be skipped (no magnitude
-    /// changes from VM threshold logic).
     #[test]
     fn no_smoothing_at_zero_error() {
         let mut cur = MbeParams::new();
@@ -244,7 +200,6 @@ mod tests {
 
         apply_adaptive_smoothing(&mut cur, &prev, Some(3.0));
 
-        // Magnitudes should be unchanged (no VM force, no Tm scaling).
         for (l, (got, expected)) in cur
             .ml
             .iter()
@@ -260,31 +215,26 @@ mod tests {
         }
     }
 
-    /// High error rate should engage smoothing and modify state.
     #[test]
     fn high_error_engages_smoothing() {
         let mut cur = MbeParams::new();
         let prev = MbeParams::new();
         cur.l = 20;
-        cur.error_rate = 0.05; // 5% - well above entry threshold
+        cur.error_rate = 0.05;
         cur.error_count_total = 10;
         let l = cur.l;
         for slot in cur.ml.iter_mut().skip(1).take(l) {
-            *slot = 1000.0; // huge magnitudes to trigger Tm scaling
+            *slot = 1000.0;
         }
 
         apply_adaptive_smoothing(&mut cur, &prev, Some(20_000_000.0));
 
-        // Local energy should have updated (IIR smoothed toward RM0).
         assert!(cur.local_energy >= MIN_LOCAL_ENERGY);
-        // amplitude threshold should be set.
         assert!(cur.amplitude_threshold != DEFAULT_AMPLITUDE_THRESHOLD);
     }
 
-    /// Comfort noise generator produces deterministic output for the
-    /// same seed and stays within the expected amplitude bound.
     #[test]
-    fn comfort_noise_deterministic_and_bounded() {
+    fn the_noise_is_quiet_and_always_the_same() {
         let mut state1 = COMFORT_NOISE_INIT_SEED;
         let mut state2 = COMFORT_NOISE_INIT_SEED;
         let mut buf1 = [0.0_f32; 160];
@@ -292,19 +242,15 @@ mod tests {
         synthesize_comfort_noise(&mut buf1, &mut state1);
         synthesize_comfort_noise(&mut buf2, &mut state2);
 
-        // Bit-exact reproducibility.
         for (i, (&a, &b)) in buf1.iter().zip(buf2.iter()).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "sample {i}: {a} vs {b}");
         }
 
-        // Amplitude bounded by gain (well below ±1.0).
         let max_abs = buf1.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
         assert!(max_abs < 20.0, "max abs {max_abs} too large");
         assert!(max_abs > 0.0, "should not be silent");
     }
 
-    /// `requires_muting` is true when `error_rate` exceeds the AMBE
-    /// muting threshold OR when `repeat_count` reaches the max.
     #[test]
     fn muting_threshold() {
         let mut params = MbeParams::new();
@@ -314,7 +260,6 @@ mod tests {
         assert!(requires_muting(&params));
     }
 
-    /// `requires_muting` fires on sustained C0-uncorrectable frames.
     #[test]
     fn repeat_count_muting() {
         let mut params = MbeParams::new();

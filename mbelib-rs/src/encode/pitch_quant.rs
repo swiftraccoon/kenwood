@@ -2,30 +2,23 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Pitch-index (`b0`) quantization: OP25-compatible port.
+//! Chooses the pitch index `b0` as OP25 does (`ambe_encoder.cc:158-192`).
 //!
-//! OP25's `ambe_encoder.cc:158-192` picks `b[0]` by first mapping
-//! `ref_pitch` (Q8.8) through a 827-entry lookup table, then
-//! incrementing or decrementing the lookup-table index until
-//! `AmbePlusLtable[b[0]] == imbe_param->num_harms`. This mirrors
-//! OP25's exact decision policy, which differs from a pure
-//! L-constrained nearest-`W0_TABLE` search:
+//! [`B0_LOOKUP`] has an index for every pitch period. Its number of harmonics
+//! can differ from the number for which the amplitudes were computed, so the
+//! search moves on through the table until the two agree.
 //!
-//! - OP25's lookup returns the canonical `b0` for a given pitch
-//!   interval, walks ±1 slots in `b0_lookup[]` (NOT in `b0` itself)
-//!   until the `L` constraint is met.
-//! - The nearest-`W0` search picks whichever `b0` at the same `L`
-//!   has the smallest `|W0_TABLE[b0] − target_W0|`.
-//!
-//! Both produce decoder-compatible output; OP25's walk is what the
-//! reference encoder actually emits, so matching it is the only way
-//! to achieve bit-exact `b0` against the OP25 traces.
+//! The table does not fit [`crate::tables::W0_TABLE`], from which a decoder
+//! reads the pitch: it is made for steps of 1.54 %, and these are 1.49 %. So
+//! the pitch in the table is too high, by 0.5 % for the highest voices and by 6
+//! % for the lowest. With the search it is between 3 % too low and 8 % too
+//! high. The nearest entry of [`crate::tables::W0_TABLE`] would be right to 1 %
+//! down to 68 Hz, but its number of harmonics is often not that of the
+//! amplitudes.
 
-/// OP25 `b0_lookup[]` table: 827 entries (`ambe_encoder.cc:41-146`).
-///
-/// Indexed by `(ref_pitch >> 5) - 159` where `ref_pitch` is the
-/// pitch period in Q8.8 format. Each entry is a 7-bit `b0` index in
-/// `0..=119`.
+/// `b0_lookup[]` of OP25 (`ambe_encoder.cc:41-146`): the pitch index, from 0 to
+/// 119, for each pitch period. Entry `n` stands for periods from
+/// `(n + 159) / 8` to `(n + 160) / 8` samples.
 #[rustfmt::skip]
 pub(crate) const B0_LOOKUP: [u8; 827] = [
       0,   0,   0,   1,   1,   2,   2,   2,   3,   3,   4,   4,   4,   5,   5,   5,
@@ -82,77 +75,48 @@ pub(crate) const B0_LOOKUP: [u8; 827] = [
     118, 118, 118, 119, 119, 119, 119, 119, 119, 119, 119,
 ];
 
-/// Pick `b0` for a given pitch and target harmonic count via OP25's
-/// lookup + ±1 walk policy.
+/// Returns the pitch index for a period in steps of 1/256 sample and a number
+/// of harmonics.
 ///
-/// `ref_pitch_q8_8` is the pitch period in Q8.8 format (samples × 256).
-/// `target_l` is the desired `AmbePlusLtable[b0]` value, usually
-/// `num_harms` from the V/UV + SA stage.
-/// `ltable` is the L-table to look up against. For D-STAR / AMBE+
-/// this is `AmbePlusLtable` (126 entries; codes 120–127 are
-/// reserved for silence / tone / erasure and are not visited by the
-/// walk). Only `ltable[0..120]` matters here.
-///
-/// Behaviour:
-/// 1. `b0_i = (ref_pitch_q8_8 >> 5) - 159`, clamped to
-///    `0..B0_LOOKUP.len()`.
-/// 2. `b0 = B0_LOOKUP[b0_i]`, then `L = ltable[b0]`.
-/// 3. Walk `b0_i` up or down by 1 until `L == target_l` OR the
-///    lookup table bounds are hit (in which case the nearest
-///    in-range `b0` is returned).
-///
-/// Mirrors `ambe_encoder.cc:158-192` exactly.
+/// `ltable` is [`crate::tables::L_TABLE`], the number of harmonics by index. It
+/// has every number from 9 to 56; any other number gives the first or the last
+/// index of [`B0_LOOKUP`].
 #[must_use]
 pub(crate) fn pitch_index(ref_pitch_q8_8: u32, target_l: usize, ltable: &[f32]) -> u8 {
-    // Compile-time const; B0_LOOKUP is a fixed-size array whose
-    // length is 827 (see table definition). Asserting the literal
-    // here instead of casting the const `B0_LOOKUP.len() as i32`
-    // avoids the usize→i32 cast lints without a per-site `#[expect]`.
+    // `B0_LOOKUP.len()` as a signed number.
     const LOOKUP_LEN: i32 = 827;
     const LOOKUP_MAX: i32 = LOOKUP_LEN - 1;
     debug_assert_eq!(
         B0_LOOKUP.len(),
         LOOKUP_LEN as usize,
-        "B0_LOOKUP length must equal LOOKUP_LEN=827 per OP25 ambe_encoder.cc:41-146; the \
-         walk algorithm's bounds rely on this invariant"
+        "LOOKUP_LEN is the length of B0_LOOKUP"
     );
     #[expect(
         clippy::cast_possible_wrap,
-        reason = "Initial b0_lookup index: ref_pitch_q8_8 is Q8.8 with period < 256, so the \
-                  value is < 2^16; `>> 5` yields <= 2047, which fits safely in i32, so the \
-                  u32->i32 cast cannot wrap at these magnitudes."
+        reason = "a period is below 256 samples, so this is at most 2047"
     )]
     let initial = (ref_pitch_q8_8 >> 5) as i32 - 159;
     let mut b0_i: i32 = initial.clamp(0, LOOKUP_MAX);
 
-    // Walk until AmbePlusLtable[b0] matches target_l, or we bump
-    // into a boundary. OP25 treats boundary hits as silent aborts
-    // (it returns without emitting a frame); we return whatever the
-    // clamped b0 is; the caller has already validated the pitch
-    // range, so boundary hits here indicate a pitch the codec can't
-    // represent, and returning the closest b0 is the least-bad
-    // fallback.
+    // At an end of the table OP25 gives up and sends no frame; here the index at
+    // the end is taken.
     #[expect(
         clippy::cast_sign_loss,
         clippy::indexing_slicing,
-        reason = "b0_i is clamped to [0, LOOKUP_MAX] on the previous line, so the \
-                  i32-to-usize cast cannot lose a sign bit and the index is within \
-                  B0_LOOKUP's 827 entries. A `.get()` fallback would add a dead \
-                  silent-wrong-b0 branch to a bit-exact codec path."
+        reason = "the line above limits the entry to the table"
     )]
     let mut b0 = B0_LOOKUP[b0_i as usize];
     let current_l = |b0: u8| -> usize {
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "L_TABLE entries are whole positive integers in 9..=56 stored as f32; \
-                      the f32-to-usize cast is exact within this range."
+            reason = "the entries of L_TABLE are whole numbers from 9 to 56"
         )]
         let l = ltable.get(b0 as usize).copied().unwrap_or(0.0) as usize;
         l
     };
 
-    // Bounded walk: never more than `B0_LOOKUP.len()` steps.
+    // No search is longer than the table.
     for _ in 0..B0_LOOKUP.len() {
         let l = current_l(b0);
         if l == target_l {
@@ -168,9 +132,7 @@ pub(crate) fn pitch_index(ref_pitch_q8_8: u32, target_l: usize, ltable: &[f32]) 
             #[expect(
                 clippy::cast_sign_loss,
                 clippy::indexing_slicing,
-                reason = "b0_i was just set to 0 on the previous line, so the i32-to-usize \
-                          cast is trivially safe and index 0 is in-bounds for the \
-                          827-entry table."
+                reason = "the first entry"
             )]
             {
                 b0 = B0_LOOKUP[b0_i as usize];
@@ -182,9 +144,7 @@ pub(crate) fn pitch_index(ref_pitch_q8_8: u32, target_l: usize, ltable: &[f32]) 
             #[expect(
                 clippy::cast_sign_loss,
                 clippy::indexing_slicing,
-                reason = "b0_i was just set to LOOKUP_MAX (826), a non-negative integer and \
-                          the last valid index of the 827-entry table, so both the cast \
-                          and the index are trivially safe."
+                reason = "the last entry"
             )]
             {
                 b0 = B0_LOOKUP[b0_i as usize];
@@ -194,9 +154,7 @@ pub(crate) fn pitch_index(ref_pitch_q8_8: u32, target_l: usize, ltable: &[f32]) 
         #[expect(
             clippy::cast_sign_loss,
             clippy::indexing_slicing,
-            reason = "b0_i has been verified non-negative (the `< 0` branch above) and \
-                      below LOOKUP_LEN (the `>= LOOKUP_LEN` branch above), so the cast \
-                      is safe and the index is within the 827-entry table."
+            reason = "both ends of the table are handled above"
         )]
         {
             b0 = B0_LOOKUP[b0_i as usize];
@@ -212,17 +170,12 @@ mod tests {
 
     #[test]
     fn table_size_matches_op25() {
-        // OP25 source has 827 entries; `ambe_encoder.cc` computes
-        // `b0_lmax = sizeof(b0_lookup) / sizeof(b0_lookup[0])` and
-        // treats `b0_i > b0_lmax` as an error.
         assert_eq!(B0_LOOKUP.len(), 827);
     }
 
     #[test]
     fn table_is_monotonic_non_decreasing() {
-        // Longer pitch → larger b0_lookup entry (lower f0 → later
-        // b0). A regression in the dump ordering would show up as a
-        // monotonicity break.
+        // A longer period never has a lower index.
         for w in B0_LOOKUP.windows(2) {
             let [prev, next] = w else {
                 continue;
@@ -237,27 +190,20 @@ mod tests {
         assert_eq!(B0_LOOKUP.last(), Some(&119));
     }
 
-    /// On an input whose `(ref_pitch >> 5) − 159` points at a slot
-    /// Convert an `L_TABLE` float entry to the `usize` the walk
-    /// compares against. Factored to centralise the one numeric cast.
+    /// The number of harmonics of a pitch index.
     fn l_of(b0: u8) -> usize {
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "L_TABLE entries are whole positive integers in 9..=56 stored as f32; \
-                      the f32-to-usize cast is exact within this range."
+            reason = "the entries of L_TABLE are whole numbers from 9 to 56"
         )]
         let v = L_TABLE.get(b0 as usize).copied().unwrap_or(0.0) as usize;
         v
     }
 
-    /// where `L_TABLE[b0] == target_l`, the walk exits immediately
-    /// and returns the lookup's value.
     #[test]
     fn no_walk_needed_when_initial_b0_matches_target_l() -> Result<(), Box<dyn std::error::Error>> {
-        // Pick ref_pitch such that b0_lookup entry happens to match.
-        // For ref_pitch = 0x1800 (period = 24.0 samples), b0_i = 0x1800>>5 - 159 = 192 - 159 = 33.
-        // B0_LOOKUP[33] = 12. L_TABLE[12] is whatever mbelib says.
+        // A period of 24 samples: entry 33, which is the index 12.
         let ref_pitch_q8_8 = 0x1800_u32;
         let b0_i = (ref_pitch_q8_8 >> 5) as usize - 159;
         let start_b0 = *B0_LOOKUP.get(b0_i).ok_or("b0_i out of table range")?;
@@ -270,9 +216,6 @@ mod tests {
         Ok(())
     }
 
-    /// If the target L exceeds the initial slot's L, the walk must
-    /// increment (not decrement); this corresponds to a longer-period
-    /// pitch needing more harmonics.
     #[test]
     fn walk_increments_when_target_l_is_larger() -> Result<(), Box<dyn std::error::Error>> {
         let ref_pitch_q8_8 = 0x1800_u32;

@@ -2,25 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later OR GPL-3.0-or-later
 
-//! Pitch-refinement window coefficients (Hamming-family, half-length).
-//!
-//! The encoder's spectral-analysis stage uses a 221-sample
-//! (2·110 + 1 center) symmetric window against a 256-point FFT. The
-//! window half-curve lives in [`WR_HALF`]; the full window is built
-//! at runtime by the encoder front-end by mirroring it around the
-//! center sample; see [`crate::encode::analyze`].
-//!
-//! Values copied verbatim from Yazev's `imbe_vocoder/tbls.cc`. They're
-//! the Q1.15 fixed-point ints divided by 32768 to recover the
-//! floating-point gain. Peak (index 110) is 32760 / 32768 ≈ 0.99976.
+//! The windows of the encoder, from OP25's `imbe_vocoder/tbls.cc`. The numbers
+//! there are integers in steps of 1/32768.
 
 use crate::encode::state::WR_HALF_LEN;
 
-/// Half-window coefficients, ascending from 0 to peak.
-///
-/// Length is [`WR_HALF_LEN`] = 111 but the front-end uses only
-/// `WR_HALF[0..110]` (the peak at index 110 is unused because the
-/// center sample is handled unwindowed: gain 1.0 by construction).
+/// The first half of the window in front of the transform (see
+/// [`crate::encode::analyze`]), rising. The second half is its mirror image.
 #[rustfmt::skip]
 pub(crate) const WR_HALF: [f32; WR_HALF_LEN] = [
     487.0 / 32768.0,   570.0 / 32768.0,   658.0 / 32768.0,   753.0 / 32768.0,
@@ -51,16 +39,12 @@ pub(crate) const WR_HALF: [f32; WR_HALF_LEN] = [
   32033.0 / 32768.0, 32172.0 / 32768.0, 32296.0 / 32768.0, 32406.0 / 32768.0,
   32502.0 / 32768.0, 32583.0 / 32768.0, 32649.0 / 32768.0, 32701.0 / 32768.0,
   32738.0 / 32768.0, 32760.0 / 32768.0,
-  //  ^ index 110 (peak): unused by front-end; present for spec fidelity.
+  // The middle of the window has weight 1, so this entry is not used.
   32760.0 / 32768.0,
 ];
 
-/// Pitch-estimation window (full symmetric 301-sample tapered curve).
-///
-/// Verbatim from Yazev's `imbe_vocoder/tbls.cc` `wi[301]`. Peak at
-/// index 150 (17779 / 32768 ≈ 0.5425). Note this window does NOT
-/// reach unity; it's squared-and-tapered to concentrate energy around
-/// the center sample for robust pitch autocorrelation.
+/// The window of the pitch search (see [`crate::encode::pitch`]). It is
+/// symmetric, and its middle has the greatest weight, 0.54.
 #[rustfmt::skip]
 pub(crate) const WI: [f32; 301] = [
     15.0 / 32768.0, 18.0 / 32768.0, 21.0 / 32768.0, 25.0 / 32768.0, 29.0 / 32768.0, 34.0 / 32768.0,
@@ -127,9 +111,7 @@ mod tests {
 
     #[test]
     fn half_window_is_monotonic() {
-        // Matches the original index walk `1..WR_HALF_LEN - 1`: the
-        // final (peak) pair is deliberately excluded.
-        for (i, pair) in WR_HALF.windows(2).take(WR_HALF_LEN - 2).enumerate() {
+        for (i, pair) in WR_HALF.windows(2).enumerate() {
             let [prev, next] = pair else {
                 continue;
             };
@@ -150,8 +132,6 @@ mod tests {
 
     #[test]
     fn pitch_window_is_symmetric() {
-        // wi[] is symmetric around the center index 150: pair index
-        // `i` (forward) with index `300 - i` (reverse iteration).
         for (i, (left, right)) in WI.iter().zip(WI.iter().rev()).take(150).enumerate() {
             assert!(
                 (left - right).abs() < 1e-9,

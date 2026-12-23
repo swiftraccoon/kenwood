@@ -1,19 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//
-// Strict-validation harness for the encoder's analysis stages 1–4.
-//
-// For each 160-sample PCM frame, runs our analysis pipeline
-// (analyze_frame → pitch tracker → V/UV detector → spectral
-// amplitudes) and compares the outputs frame-by-frame against OP25's
-// `imbe_param` values dumped by an `ambe_encode_dump` harness built
-// against OP25.
-//
-// This isolates Stages 1–4 from Stages 5–8; stage-5+ divergences
-// are covered by `validate_quantize_vs_op25`. Together, the two
-// harnesses cover the entire encoder path against the reference.
-//
-// Usage:
-//   validate_analysis_vs_op25 <pcm_file> <op25_trace_file>
+
+//! Compares what the encoder finds in a sound with what OP25 finds: the pitch
+//! period, the number of harmonics and, in the first five frames, the voicing.
+//!
+//! ```text
+//! cargo run -p mbelib-rs --features encoder --example validate_analysis_vs_op25 -- \
+//!     sound.s16 op25.trace
+//! ```
+//!
+//! `sound.s16` is mono at 8 kHz, signed 16-bit little-endian. The example
+//! `validate_quantize_vs_op25` describes the trace.
 
 #![expect(
     clippy::print_stdout,
@@ -23,22 +19,20 @@
     clippy::cast_possible_wrap,
     clippy::uninlined_format_args,
     clippy::too_many_lines,
-    missing_docs,
-    reason = "Stages 1-4 analysis A/B harness (PCM + OP25 trace -> metrics): a \
-              diagnostic CLI that prints its comparison tables to stdout/stderr; the \
-              summary math casts frame counts and harmonic deltas for display only. \
-              Docs are skipped since the tool is an internal validation harness."
+    reason = "a program that prints numbers of frames and harmonics, one step after the \
+              other"
 )]
 
-// Dev-dependencies pulled in by sibling tests/examples. Acknowledge them here so
-// `unused_crate_dependencies` stays silent for this compilation unit.
+// Dev-dependencies pulled in by sibling tests/examples. Acknowledge them here
+// so `unused_crate_dependencies` stays silent for this compilation unit.
 use proptest as _;
 use wide as _;
 
-use mbelib_rs::{
-    EncoderBuffers, FftPlan, FundamentalBin, PcmFrame, PitchMetric, PitchTracker, VuvState,
-    analyze_frame, detect_vuv_and_sa,
+use mbelib_rs::stages::{
+    EncoderBuffers, FftPlan, FundamentalBin, PitchMetric, PitchTracker, VuvState, analyze_frame,
+    detect_vuv_and_sa,
 };
+use mbelib_rs::{PcmFrame, sample_to_f32};
 use realfft as _;
 use std::io::{BufRead, BufReader, Read};
 
@@ -92,7 +86,7 @@ fn load_pcm(path: &str) -> Result<Vec<f32>, std::io::Error> {
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0)
+        .map(|b| sample_to_f32(i16::from_le_bytes(*b)))
         .collect())
 }
 
@@ -162,7 +156,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
 
-        // Also compute per-harmonic voicing comparison
         if frame_idx < 5 {
             let mut our_voiced_per_harm: Vec<bool> = Vec::new();
             for i in 0..our_l {
@@ -183,7 +176,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Summary statistics
     let mean_period_diff =
         pitch_period_diffs.iter().sum::<f32>() / pitch_period_diffs.len().max(1) as f32;
     let max_abs_period_diff = pitch_period_diffs

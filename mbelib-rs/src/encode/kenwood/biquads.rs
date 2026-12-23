@@ -1,32 +1,28 @@
-//! Biquad SOS filter banks for pitch analysis and pre-emphasis.
+//! Filters of the TH-D75's AMBE module.
 //!
-//! Each bank is a cascade of biquads in direct-form-I with
-//! coefficient layout `[b0, b1, b2, a1, a2]` (standard DSP
-//! convention; the runner in the crate-private `encode::kenwood::filter`
-//! module subtracts `a1·y[n-1]` and `a2·y[n-2]` from the new output).
+//! A section is five numbers, `[b0, b1, b2, a1, a2]`:
 //!
-//! Banks H, I, and J share a common 5-tap preamble
-//! `[0.98168, -1.96336, 0.98168, -1.96302, 0.96370]` that acts as a
-//! DC blocker, exposed as [`HPF_345HZ_COEFFS`] for direct
-//! substitution into single-biquad contexts.
+//! ```text
+//! y[n] = b0 x[n] + b1 x[n-1] + b2 x[n-2] - a1 y[n-1] - a2 y[n-2]
+//! ```
+//!
+//! A filter is a row of sections: the output of one is the input of the next. A
+//! bank is a piece of the radio's memory with one or more filters. Each starts
+//! at a multiple of 8 bytes there, so a 0 stands behind a filter with an odd
+//! number of values.
+//!
+//! The frequencies are those at which 3 dB are lost, for 8000 samples per
+//! second.
 
-/// DC-blocker biquad used as the pre-pitch-analysis input filter
-/// (direct-form-I `[b0, b1, b2, a1, a2]`).
+/// A section that takes away what is below the voice: a Butterworth high-pass
+/// of the second order at 33 Hz. 5 Hz lose 33 dB, 10 Hz 21 dB, 20 Hz 9 dB and
+/// 50 Hz less than 1 dB.
 ///
-/// First SOS section of `BIQUAD_BANK_H_HPF` / `BIQUAD_BANK_I` /
-/// `BIQUAD_BANK_J`. The "345 Hz HPF" label from the Bristow-Johnson
-/// HPF form `b0 = (1 + cos(ω₀))/2 = 0.98168` ⇒ `ω₀ ≈ 0.2712 rad` ⇒
-/// `f₀ ≈ 345 Hz` describes the filter's characteristic frequency;
-/// the actual frequency response is a narrow notch at DC with unity
-/// gain everywhere above ≈20 Hz: Kenwood tuned the pole pair (at
-/// `z = 0.982 ± 0.019i`, `r ≈ 0.9817`) very close to the double
-/// zero at `z = 1`, so the HPF shape collapses into a DC trap.
+/// [`BIQUAD_BANK_H`], [`BIQUAD_BANK_I`] and [`BIQUAD_BANK_J`] begin with it.
 ///
-/// In the encoder pipeline this displaces OP25's first-order
-/// `dc_rmv` integrator (corner ≈13 Hz) with a stiffer 2nd-order
-/// zero-at-DC structure, measurable as a cleaner pitch-analysis
-/// buffer on signals with low-frequency microphone artefacts.
-pub const HPF_345HZ_COEFFS: [f32; 5] = [
+/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01) at DSP VA
+/// 0x1183C670.
+pub const HIGH_PASS_33HZ: [f32; 5] = [
     9.8168003559e-01,
     -1.9633600712e+00,
     9.8168003559e-01,
@@ -34,9 +30,11 @@ pub const HPF_345HZ_COEFFS: [f32; 5] = [
     9.6369576454e-01,
 ];
 
-/// 11 biquad SOS sections, [b0,b1,b2,-a1,-a2]
-/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01)
-/// at DSP VA 0x1183B70C.
+/// A band-pass from 800 to 2800 Hz: eleven sections, of which the last value is
+/// missing. The bank begins with a value that belongs to something else.
+///
+/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01) at DSP VA
+/// 0x1183B70C.
 pub const BIQUAD_BANK_A: [f32; 55] = [
     -4.2552133091e-03,
     8.6714613438e-01,
@@ -95,9 +93,10 @@ pub const BIQUAD_BANK_A: [f32; 55] = [
     -1.6646428406e-01, // row 10
 ];
 
-/// 11 biquad SOS sections
-/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01)
-/// at DSP VA 0x1183B7F0.
+/// A band-pass from 550 to 3050 Hz: eleven sections.
+///
+/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01) at DSP VA
+/// 0x1183B7F0.
 pub const BIQUAD_BANK_B: [f32; 55] = [
     9.0301728249e-01,
     -1.6969404221e+00,
@@ -156,9 +155,10 @@ pub const BIQUAD_BANK_B: [f32; 55] = [
     -4.1592192650e-01, // row 10
 ];
 
-/// 11 biquad SOS sections
-/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01)
-/// at DSP VA 0x1183B8D0.
+/// A band-pass from 1050 to 2550 Hz: eleven sections.
+///
+/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01) at DSP VA
+/// 0x1183B8D0.
 pub const BIQUAD_BANK_C: [f32; 55] = [
     8.2135659456e-01,
     -1.2390128374e+00,
@@ -217,9 +217,12 @@ pub const BIQUAD_BANK_C: [f32; 55] = [
     -3.5894826055e-02, // row 10
 ];
 
-/// 19 biquad SOS sections
-/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01)
-/// at DSP VA 0x1183B9B0.
+/// A band-pass from 1300 to 2300 Hz: ten sections. Then follow the first 45 of
+/// the 48 coefficients of a symmetrical FIR filter, a band-pass from 1963 to
+/// 3037 Hz.
+///
+/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01) at DSP VA
+/// 0x1183B9B0.
 pub const BIQUAD_BANK_D: [f32; 95] = [
     7.4701642990e-01,
     -9.2458677292e-01,
@@ -318,9 +321,10 @@ pub const BIQUAD_BANK_D: [f32; 95] = [
     -7.3957424611e-03, // row 18
 ];
 
-/// 7 biquad SOS sections
-/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01)
-/// at DSP VA 0x1183BC70.
+/// A band-pass from 1400 to 1766 Hz: seven sections.
+///
+/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01) at DSP VA
+/// 0x1183BC70.
 pub const BIQUAD_BANK_E: [f32; 35] = [
     5.2228599787e-01,
     -5.8202356100e-01,
@@ -359,9 +363,12 @@ pub const BIQUAD_BANK_E: [f32; 35] = [
     7.0760440826e-01, // row 6
 ];
 
-/// 21 biquad SOS sections
-/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01)
-/// at DSP VA 0x1183BD00.
+/// Three band-passes of seven sections: from value 0 on 1367 to 1766 Hz, from
+/// 36 on 1334 to 1766 Hz, from 72 on about 1300 to 1766 Hz. The last two values
+/// are missing.
+///
+/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01) at DSP VA
+/// 0x1183BD00.
 pub const BIQUAD_BANK_F: [f32; 105] = [
     5.4440832138e-01,
     -6.2877362967e-01,
@@ -470,9 +477,29 @@ pub const BIQUAD_BANK_F: [f32; 105] = [
     -1.8716795743e-01, // row 20
 ];
 
-/// 88 biquad SOS sections (large bank)
-/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01)
-/// at DSP VA 0x1183BEB0.
+/// Sixteen filters, by the place of their first value:
+///
+/// | From value | Filter |
+/// | --- | --- |
+/// | 0 | band-pass from 1834 to 2233 Hz, seven sections |
+/// | 36 | band-pass from 1834 to 2266 Hz, seven sections |
+/// | 72 | band-pass from 1834 to 2300 Hz, seven sections |
+/// | 108 | low-pass at 2484 Hz, a symmetrical FIR filter with 31 coefficients |
+/// | 140 | band-pass from 1675 to 1925 Hz, six sections |
+/// | 170 | band-pass from 1634 to 1966 Hz, six sections |
+/// | 200 | band-pass from 1434 to 1766 Hz, six sections |
+/// | 230 | high-pass at 2554 Hz, one section |
+/// | 235 | high-pass at 221 Hz, one section |
+/// | 240 | high-pass at 148 Hz, four sections |
+/// | 260 | band-pass from 735 to 765 Hz, six sections |
+/// | 290 | band-pass from 980 to 1020 Hz, six sections |
+/// | 320 | band-pass from 1117 to 1163 Hz, six sections |
+/// | 350 | band-pass from 1834 to 2166 Hz, six sections |
+/// | 380 | band-pass from 1834 to 2200 Hz, six sections |
+/// | 410 | band-pass from 519 to 531 Hz, six sections |
+///
+/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01) at DSP VA
+/// 0x1183BEB0.
 pub const BIQUAD_BANK_G: [f32; 440] = [
     5.2810823917e-01,
     3.3180847764e-01,
@@ -916,10 +943,13 @@ pub const BIQUAD_BANK_G: [f32; 440] = [
     9.8927319050e-01, // row 87
 ];
 
-/// 10 SOS, starts with 345 Hz HPF
-/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01)
-/// at DSP VA 0x1183C670.
-pub const BIQUAD_BANK_H_HPF: [f32; 50] = [
+/// Two filters of five sections that begin with [`HIGH_PASS_33HZ`]: from value
+/// 0 on a band-pass from 34 to 750 Hz, from 26 on a similar one, whose last
+/// value is missing.
+///
+/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01) at DSP VA
+/// 0x1183C670.
+pub const BIQUAD_BANK_H: [f32; 50] = [
     9.8168003559e-01,
     -1.9633600712e+00,
     9.8168003559e-01,
@@ -972,9 +1002,19 @@ pub const BIQUAD_BANK_H_HPF: [f32; 50] = [
     -6.3707250357e-01, // row 9
 ];
 
-/// 40 biquad SOS sections
-/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01)
-/// at DSP VA 0x1183C740.
+/// Six filters, by the place of their first value:
+///
+/// | From value | Filter |
+/// | --- | --- |
+/// | 0 | band-pass from 34 to 1250 Hz, five sections, of which the first is [`HIGH_PASS_33HZ`] |
+/// | 26 | band-pass from 1717 to 1883 Hz, five sections |
+/// | 52 | low-pass at 272 Hz, five sections |
+/// | 78 | band-pass from 151 to 1565 Hz, five sections |
+/// | 104 | low-pass at 3301 Hz that makes 24,000 samples per second out of 8000: three rows of 24 coefficients, one for each new sample; taken by columns they are three zeros and a symmetrical FIR filter |
+/// | 176 | a 0, then a band-pass from 1463 to 3543 Hz, a symmetrical FIR filter with 23 coefficients |
+///
+/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01) at DSP VA
+/// 0x1183C740.
 pub const BIQUAD_BANK_I: [f32; 200] = [
     9.8168003559e-01,
     -1.9633600712e+00,
@@ -1178,9 +1218,18 @@ pub const BIQUAD_BANK_I: [f32; 200] = [
     7.9420981929e-03, // row 39
 ];
 
-/// 16 biquad SOS sections
-/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01)
-/// at DSP VA 0x1183CB18.
+/// Five filters, by the place of their first value:
+///
+/// | From value | Filter |
+/// | --- | --- |
+/// | 0 | band-pass from 34 to 500 Hz, four sections, of which the first is [`HIGH_PASS_33HZ`] |
+/// | 20 | low-pass at 780 Hz, four sections |
+/// | 40 | band-pass from 1759 to 1841 Hz, four sections |
+/// | 60 | low-pass at 25 Hz, one section |
+/// | 65 | high-pass at 147 Hz, three sections |
+///
+/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01) at DSP VA
+/// 0x1183CB18.
 pub const BIQUAD_BANK_J: [f32; 80] = [
     9.8168003559e-01,
     -1.9633600712e+00,
@@ -1264,9 +1313,19 @@ pub const BIQUAD_BANK_J: [f32; 80] = [
     8.3958387375e-01, // row 15
 ];
 
-/// 12 biquad SOS sections
-/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01)
-/// at DSP VA 0x1183D028.
+/// Seven filters, by the place of their first value:
+///
+/// | From value | Filter |
+/// | --- | --- |
+/// | 0 | band-pass from 201 to 3799 Hz, two sections |
+/// | 10 | low-pass at 2520 Hz, two sections |
+/// | 20, 25 | one section each, `[b0, 0, 0, a1, a2]` |
+/// | 30 | high-pass at 98 Hz, two sections |
+/// | 40 | low-pass at 679 Hz, two sections |
+/// | 50 | removes 980 to 1021 Hz, two sections |
+///
+/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01) at DSP VA
+/// 0x1183D028.
 pub const BIQUAD_BANK_K: [f32; 60] = [
     8.9482891560e-01,
     -1.7896386385e+00,

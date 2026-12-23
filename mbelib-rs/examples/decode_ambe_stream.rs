@@ -1,19 +1,25 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Thin CLI: read a concatenated 9-byte-per-frame AMBE stream from
-//! argv[1], decode each frame with `AmbeDecoder`, and write 160
-//! s16le PCM samples per frame to argv[2].
+//! Decodes a file of AMBE frames, nine bytes each, to mono sound at 8 kHz
+//! (signed 16-bit little-endian).
 //!
-//! Used by the validation harness that compares this decoder's output
-//! against mbelib's for identical AMBE input, and by the synthesis
-//! tuning sweep, which sets the `MBELIB_TUNING` environment variable
-//! to a comma-separated `key=value` list (keys: `alpha`, `exp`, `lo`,
-//! `hi`, `uv`; anything omitted stays at mbelib parity).
+//! ```text
+//! cargo run -p mbelib-rs --example decode_ambe_stream -- input.ambe output.s16 [trace]
+//! ```
+//!
+//! `trace` gets the bytes, the data bits and the parameters of each frame.
+//! Environment variables change the sound:
+//!
+//! - `MBELIB_TUNING=alpha=0.9,uv=0.8` sets coefficients of `TuningSpec`:
+//!   `alpha`, `exp`, `lo`, `hi`, `uv` and `jit`. The others keep their
+//!   defaults.
+//! - `MBELIB_WAVE_ENHANCE=1` applies `enhance_wave` (feature `wave-enhance`).
+//! - `MBELIB_KENWOOD_POSTFILTER=1` selects `EnvelopePostfilter::Kenwood`
+//!   (feature `kenwood-tables`).
 
 #![expect(
     clippy::print_stderr,
-    reason = "CLI tool: uses stderr for usage/error messages (standard pattern for a \
-              binary example, not a library)."
+    reason = "a program tells on the standard error what it did"
 )]
 
 // Dev-dependencies pulled in by sibling test/example targets. Acknowledge them
@@ -24,9 +30,8 @@ use wide as _;
 
 use std::io::{Read, Write};
 
-/// Parse `MBELIB_TUNING="alpha=0.9,exp=0.3,lo=0.5,hi=1.4,uv=0.8"`;
-/// unknown keys and malformed numbers abort loudly rather than run a
-/// sweep with a silently-ignored knob.
+/// The coefficients of `MBELIB_TUNING`. An unknown key or a bad number ends the
+/// program.
 fn tuning_from_env() -> std::io::Result<mbelib_rs::SynthesisTuning> {
     let mut candidate = mbelib_rs::TuningSpec::default();
     let spec = std::env::var("MBELIB_TUNING").unwrap_or_default();
@@ -85,16 +90,8 @@ fn main() -> std::io::Result<()> {
     };
     let mut dec = mbelib_rs::AmbeDecoder::with_tuning(tuning_from_env()?);
     #[cfg(feature = "wave-enhance")]
-    let wave = match std::env::var("MBELIB_WAVE_ENHANCE").as_deref() {
-        Ok("1") => match mbelib_rs::enhance_wave::WaveEnhancer::new() {
-            Ok(e) => Some(e),
-            Err(e) => {
-                eprintln!("wave enhancer init failed: {e}");
-                std::process::exit(2);
-            }
-        },
-        _ => None,
-    };
+    let wave = matches!(std::env::var("MBELIB_WAVE_ENHANCE").as_deref(), Ok("1"))
+        .then(mbelib_rs::enhance_wave::WaveEnhancer::new);
     #[cfg(feature = "wave-enhance")]
     let mut all_pcm: Vec<i16> = Vec::new();
     let mut frame = [0u8; 9];
@@ -106,9 +103,7 @@ fn main() -> std::io::Result<()> {
             Err(e) => return Err(e),
         }
         if let Some(t) = trace.as_mut() {
-            // Run the bit-extraction path exposed via the test
-            // helper so we can diff against mbelib's per-frame
-            // ambe_d / b[] / w0 / L values.
+            // The names are those of mbelib.
             let inspected = mbelib_rs::decode_trace(&frame);
             let b = inspected.parameters();
             let w0 = inspected.angular_frequency_rad();
@@ -132,8 +127,7 @@ fn main() -> std::io::Result<()> {
             writeln!(t, "  w0 = {w0:.6}  L = {big_l}")?;
         }
         let pcm = dec.decode_frame(&frame);
-        // Whole-clip enhancement buffers everything and writes once
-        // after EOF (the masking network is non-causal).
+        // `enhance_wave` needs the whole sound, so it is written at the end.
         #[cfg(feature = "wave-enhance")]
         let buffering = wave.is_some();
         #[cfg(not(feature = "wave-enhance"))]
@@ -158,7 +152,7 @@ fn main() -> std::io::Result<()> {
             bytes.extend_from_slice(&s.to_le_bytes());
         }
         output.write_all(&bytes)?;
-        eprintln!("wave-enhanced output");
+        eprintln!("enhanced the sound");
     }
     eprintln!("decoded {frame_idx} frames");
     Ok(())

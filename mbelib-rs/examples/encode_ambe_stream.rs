@@ -1,20 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Thin CLI: read s16le 8 kHz mono PCM from argv[1] in 160-sample
-//! frames, encode each with `AmbeEncoder`, write 9 AMBE bytes per
-//! frame to argv[2].
+//! Encodes mono sound at 8 kHz (signed 16-bit little-endian) to a file of AMBE
+//! frames, nine bytes each.
 //!
-//! Used by the validation harness.
+//! ```text
+//! cargo run -p mbelib-rs --features encoder --example encode_ambe_stream -- \
+//!     input.s16 output.ambe [trace]
+//! ```
+//!
+//! `trace` gets the bytes of each frame in hexadecimal digits. If
+//! `MBELIB_LOOKAHEAD` is set, the encoder uses `PitchTracking::Lookahead`,
+//! which delays the frames by two.
 
 #![cfg(feature = "encoder")]
 #![expect(
     clippy::print_stderr,
-    reason = "CLI tool: uses stderr for usage/error messages (standard pattern for a \
-              binary example, not a library)."
+    reason = "a program tells on the standard error what it did"
 )]
 
-// Dev-dependencies pulled in by sibling tests/examples. Acknowledge them here so
-// `unused_crate_dependencies` stays silent for this compilation unit.
+// Dev-dependencies pulled in by sibling tests/examples. Acknowledge them here
+// so `unused_crate_dependencies` stays silent for this compilation unit.
 use proptest as _;
 use realfft as _;
 use wide as _;

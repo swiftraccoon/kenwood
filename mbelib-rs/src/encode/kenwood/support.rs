@@ -1,9 +1,12 @@
-//! Supporting f32 tables: FIR taps, enhancement weights,
-//! harmonic decay, math LUT, and the sec-4 envelope table.
+//! Single filters, weights and coefficients.
+//!
+//! The frequencies are those at which 3 dB are lost, for 8000 samples per
+//! second.
 
-/// symmetric FIR, DC gain ≈ 1.0, center 0.859
-/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01)
-/// at DSP VA 0x1183C958.
+/// A low-pass at 3281 Hz, a symmetrical FIR filter.
+///
+/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01) at DSP VA
+/// 0x1183C958.
 pub const SYMMETRIC_FIR_13TAP: [f32; 13] = [
     -1.3647841290e-02,
     3.4962352365e-02,
@@ -20,10 +23,12 @@ pub const SYMMETRIC_FIR_13TAP: [f32; 13] = [
     -1.3647841290e-02,
 ];
 
-/// contains cos(π/16) ≈ 0.98068, 0.11433 × 3
-/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01)
-/// at DSP VA 0x1183CE00.
-pub const STRUCTURED_COSINE_TABLE: [f32; 15] = [
+/// A band-pass from 1775 to 1825 Hz: three sections as in
+/// [`biquads`](super::biquads).
+///
+/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01) at DSP VA
+/// 0x1183CE00.
+pub const BAND_PASS_1800HZ: [f32; 15] = [
     1.1432613432e-01,
     -7.3271945119e-02,
     1.1432613432e-01,
@@ -41,10 +46,12 @@ pub const STRUCTURED_COSINE_TABLE: [f32; 15] = [
     9.6112281084e-01,
 ];
 
-/// 0.427 → 0.997 rising sequence
-/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01)
-/// at DSP VA 0x1183D244.
-pub const RISING_COSINE_CURVE: [f32; 9] = [
+/// Five values that rise, then four that rise again, up to almost 1. What they
+/// are for is not known.
+///
+/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01) at DSP VA
+/// 0x1183D244.
+pub const TWO_RISING_GROUPS: [f32; 9] = [
     -7.8858844936e-02,
     4.2733475566e-01,
     8.8615840673e-01,
@@ -56,28 +63,31 @@ pub const RISING_COSINE_CURVE: [f32; 9] = [
     9.9691915512e-01,
 ];
 
-/// Coefficient layout `[0, 0, b1, b2, b3, a1, a2]`, applied twice.
-/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01)
-/// at DSP VA 0x1183D2C4.
-pub const BIQUAD_PATTERN_TWICE: [f32; 13] = [
+/// Two zeros, five values, a zero and the same five values again. What they are
+/// for is not known.
+///
+/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01) at DSP VA
+/// 0x1183D2C4.
+pub const PATTERN_TWICE: [f32; 13] = [
     0.0000000000e+00,
     0.0000000000e+00,
     1.8371582031e-02,
     4.8248291016e-02,
     1.6229248047e-01,
     -2.2579956055e-01,
-    9.9679565430e-01, // row 0
+    9.9679565430e-01,
     0.0000000000e+00,
     1.8371582031e-02,
     4.8248291016e-02,
     1.6229248047e-01,
     -2.2579956055e-01,
-    9.9679565430e-01, // tail (6 vals)
+    9.9679565430e-01,
 ];
 
-/// 1/(1+0.15k) for k=0..3
-/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01)
-/// at DSP VA 0x1183D458.
+/// `1 / (1 + 0.15 k)` for `k` from 0 to 3.
+///
+/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01) at DSP VA
+/// 0x1183D458.
 pub const HARMONIC_DECAY: [f32; 4] = [
     1.0000000000e+00,
     8.6956518888e-01,
@@ -85,10 +95,16 @@ pub const HARMONIC_DECAY: [f32; 4] = [
     6.8965518475e-01,
 ];
 
-/// ln(2), ln(10), 0.5, 1.0, 1/6, ...
-/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01)
-/// at DSP VA 0x1183EC6C.
-pub const MATH_CONSTANTS_LUT: [f32; 11] = [
+/// Coefficients of x³, x² and x for e^x (entries 1 to 3), 2^x (4 to 6) and 10^x
+/// (7 to 9).
+///
+/// They differ from those of the series, `c³/6`, `c²/2` and `c` with `c` = 1,
+/// ln 2 and ln 10, by less than 0.001. What entry 0 is for is not known; entry
+/// 10 is 0.
+///
+/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01) at DSP VA
+/// 0x1183EC6C.
+pub const EXPONENTIAL_SERIES: [f32; 11] = [
     -1.7821520567e+00,
     1.6673618555e-01,
     4.9999997020e-01,
@@ -102,9 +118,15 @@ pub const MATH_CONSTANTS_LUT: [f32; 11] = [
     0.0000000000e+00,
 ];
 
-/// rises 0.88→1.0 @ idx 51, decays to 0.83
-/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01)
-/// at DSP VA 0x80049044.
+/// 103 weights. With
+/// [`EnvelopePostfilter::Kenwood`](crate::EnvelopePostfilter::Kenwood) the
+/// decoder takes entry `n` for `n * 4000 / 102` Hz.
+///
+/// They rise from 0.87 to 1 (entry 51) and fall to 0.83. Entry 101 is 0.63; the
+/// first and the last entry are 0.
+///
+/// Extracted from TH-D75 AMBE DSP firmware (E5210 AMBE DSHP1.00.01) at DSP VA
+/// 0x80049044.
 pub const ENVELOPE_WEIGHTS: [f32; 103] = [
     0.0000000000e+00,
     8.8003510237e-01,
