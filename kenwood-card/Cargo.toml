@@ -1,0 +1,23 @@
+[package]
+name = "kenwood-card"
+version = "0.1.0"
+authors = ["swiftraccoon"]
+categories = ["encoding", "parser-implementations"]
+edition = "2024"
+keywords = ["kenwood", "ham-radio", "dstar", "repeater", "microsd"]
+license = "GPL-2.0-or-later"
+publish = false
+readme = "README.md"
+repository = "https://github.com/swiftraccoon/kenwood"
+rust-version = "1.99"
+description = "Reads and writes the files on the microSD cards of the Kenwood TH-D75 and TM-D750"
+
+[dependencies]
+encoding_rs = "0.8.42"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+proptest = "1.12.0"
+
+[lints]
+workspace = true

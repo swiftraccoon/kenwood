@@ -4,6 +4,7 @@ members = [
     "durable-file",
     "kenwood-schema",
     "kenwood-transport",
+    "kenwood-card",
     "thd75",
     "thd75-tui",
     "thd75-repl",

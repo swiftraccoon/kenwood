@@ -21,6 +21,10 @@ name = "kenwood-transport"
 path = "kenwood-transport"
 
 [[packages]]
+name = "kenwood-card"
+path = "kenwood-card"
+
+[[packages]]
 name = "kenwood-thd75"
 path = "thd75"
 
@@ -134,6 +138,9 @@ path = "workspace-policy"
 
 [[fuzz]]
 manifest = "dstar-gateway-core/fuzz/Cargo.toml"
+
+[[fuzz]]
+manifest = "kenwood-card/fuzz/Cargo.toml"
 
 [[fuzz]]
 manifest = "nmea-codec/fuzz/Cargo.toml"
