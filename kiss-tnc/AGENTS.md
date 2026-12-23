@@ -12,15 +12,18 @@ path dependencies. The layering rule lives in the root `AGENTS.md` section
   `0xFF`; encoding it omits the frame record's port and payload.
 - Reject malformed escape sequences for the whole frame. Preserve this strict
   decoding policy and document its difference from the specification.
-- The decoder limit counts stuffed wire bytes and both delimiters. Enforce it
-  during polling without dropping later valid frames in the same input chunk.
-- Input ingestion retains the whole chunk. Do not describe the frame limit as
-  a bound on queued bytes or retained allocation.
+- The decoder limit counts bytes on the wire: both delimiters and every escape
+  sequence. A new decoder takes every packet of 1,024 bytes, as the
+  specification asks. Enforce the limit while frames are taken out, without
+  dropping later valid frames of the same input.
+- `push` keeps the whole input. Do not describe the limit as a bound on queued
+  bytes or on the memory that stays allocated.
 - Keep the closing delimiter after consuming a completed frame, including
-  malformed and oversized frames, so shared delimiters remain supported.
+  malformed and oversized frames, so shared delimiters remain supported. Only a
+  decoder with separate delimiters consumes it.
 - Preserve the dependency policy and add traits only when their semantics fit.
 
 ## Tests
 
 Proptest strategies build validated newtypes with `prop_filter_map`, never
-`unwrap`; for example `(0u8..=15).prop_filter_map("valid port", KissPort::new)`.
+`unwrap`.

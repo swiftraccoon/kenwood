@@ -139,22 +139,98 @@ fn resyncs_to_next_frame_after_overlong_frame() -> TestResult {
 }
 
 #[test]
-fn rejects_unframed_buffer_exceeding_cap() {
-    // Bytes that never contain a FEND must not grow the buffer unbounded.
-    let mut d = KissDecoder::with_max_frame_len(8);
-    d.push(&[0x11; 20]);
-    let result = d.next_frame();
-    assert!(
-        matches!(result, Err(KissError::FrameTooLong)),
-        "expected FrameTooLong, got {result:?}",
+fn nothing_is_kept_of_bytes_without_a_delimiter() -> TestResult {
+    let mut decoder = KissDecoder::new();
+    decoder.push(&[0x11; 5_000]);
+    assert_eq!(decoder.next_frame()?, None);
+    assert_eq!(
+        format!("{decoder:?}"),
+        format!("{:?}", KissDecoder::new()),
+        "the decoder is as empty as a new one",
     );
+    decoder.push(&[FEND, 0x00, 0xAA, FEND]);
+    assert_eq!(drain_payloads(&mut decoder)?, vec![vec![0xAA]]);
+    Ok(())
 }
 
 #[test]
-fn default_cap_accepts_a_normal_frame() -> TestResult {
-    let mut d = KissDecoder::new();
-    d.push(&[FEND, 0x00, 0xAA, 0xBB, FEND]);
-    assert_eq!(drain_payloads(&mut d)?, vec![vec![0xAA, 0xBB]]);
+fn text_between_two_frames_is_a_frame_only_with_shared_delimiters() -> TestResult {
+    let mut stream = vec![FEND, 0x00, 0xAA, FEND];
+    stream.extend_from_slice(b"ID TH-D75\r");
+    stream.extend_from_slice(&[FEND, 0x00, 0xBB, FEND]);
+
+    let mut separate = KissDecoder::new().with_separate_delimiters();
+    separate.push(&stream);
+    assert_eq!(
+        drain_payloads(&mut separate)?,
+        vec![vec![0xAA], vec![0xBB]],
+        "the text is skipped"
+    );
+
+    let mut shared = KissDecoder::new();
+    shared.push(&stream);
+    let first = shared.next_frame()?.ok_or("no first frame")?;
+    assert_eq!(first.data, [0xAA], "the first frame");
+    assert_eq!(
+        shared.next_frame(),
+        Err(KissError::UnknownCommand(b'I' & 0x0F)),
+        "the text is read as a frame"
+    );
+    assert_eq!(
+        drain_payloads(&mut shared)?,
+        vec![vec![0xBB]],
+        "the second frame"
+    );
+    Ok(())
+}
+
+#[test]
+fn separate_delimiters_go_on_behind_a_wrong_frame() -> TestResult {
+    let mut d = KissDecoder::with_max_frame_len(8).with_separate_delimiters();
+    d.push(&[FEND, 0x00, FESC, 0x99, FEND, 0x11, FEND, 0x00, 0xAA, FEND]);
+    assert_eq!(
+        d.next_frame(),
+        Err(KissError::InvalidEscapeSequence),
+        "a wrong escape sequence"
+    );
+    assert_eq!(
+        drain_payloads(&mut d)?,
+        vec![vec![0xAA]],
+        "the frame behind the wrong one"
+    );
+
+    d.push(&[FEND, 0x00]);
+    d.push(&[0xAA; 20]);
+    d.push(&[FEND, FEND, FEND, 0x00, 0xBB, FEND]);
+    assert_eq!(
+        d.next_frame(),
+        Err(KissError::FrameTooLong),
+        "more bytes than the limit"
+    );
+    assert_eq!(
+        drain_payloads(&mut d)?,
+        vec![vec![0xBB]],
+        "the frame behind the long one"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_new_decoder_takes_every_packet_of_1024_bytes() -> TestResult {
+    let frame = |length| KissFrame {
+        port: KissPort::MAX,
+        command: KissCommand::Data,
+        data: vec![FEND; length],
+    };
+    let mut decoder = KissDecoder::new();
+    decoder.push(&frame(1_024).to_bytes());
+    assert_eq!(decoder.next_frame()?, Some(frame(1_024)));
+    decoder.push(&frame(1_025).to_bytes());
+    let result = decoder.next_frame();
+    assert!(
+        matches!(result, Err(KissError::FrameTooLong)),
+        "a longer packet of the same kind does not fit: {result:?}",
+    );
     Ok(())
 }
 

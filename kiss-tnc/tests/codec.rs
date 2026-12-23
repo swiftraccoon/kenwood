@@ -4,7 +4,7 @@
 use proptest as _;
 use thiserror as _;
 
-use kiss_tnc::{CMD_RETURN, FEND, FESC, KissCommand, KissError, KissFrame, KissPort, TFEND, TFESC};
+use kiss_tnc::{FEND, FESC, KissCommand, KissError, KissFrame, KissPort, TFEND, TFESC};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -25,7 +25,7 @@ fn roundtrip_preserves_port_command_and_data() -> TestResult {
     // survive encode -> decode unchanged, including a payload that
     // exercises FEND/FESC byte stuffing.
     for raw_port in 0..=KissPort::MAX.get() {
-        let port = KissPort::new(raw_port).ok_or("port in range")?;
+        let port = KissPort::new(raw_port)?;
         for command in NIBBLE_COMMANDS {
             let data = vec![0x11, FEND, FESC, 0x22];
             let frame = KissFrame {
@@ -49,7 +49,7 @@ fn roundtrip_preserves_port_command_and_data() -> TestResult {
 fn port_15_data_frame_does_not_collide_with_return() -> TestResult {
     // Port 15 + a low command nibble must never encode to the 0xFF
     // type byte reserved for the whole-byte Return command.
-    let port = KissPort::new(15).ok_or("15 is a valid port")?;
+    let port = KissPort::new(15)?;
     let frame = KissFrame {
         port,
         command: KissCommand::Data,
@@ -58,7 +58,7 @@ fn port_15_data_frame_does_not_collide_with_return() -> TestResult {
     let wire = frame.to_bytes();
     assert_ne!(
         wire.get(1).copied(),
-        Some(CMD_RETURN),
+        Some(0xFF),
         "type byte must not be 0xFF",
     );
     let decoded = KissFrame::from_bytes(&wire)?;
@@ -72,7 +72,7 @@ fn type_byte_equal_to_fend_is_escaped() -> TestResult {
     // Port 12 + command Data yields type byte 0xC0, which equals FEND.
     // It must be byte-stuffed like any frame content, never emitted raw,
     // or the frame is unparseable / mis-framed.
-    let port = KissPort::new(12).ok_or("12 is a valid port")?;
+    let port = KissPort::new(12)?;
     let frame = KissFrame {
         port,
         command: KissCommand::Data,
@@ -98,7 +98,7 @@ fn type_byte_equal_to_fend_is_escaped() -> TestResult {
 fn return_frame_encodes_as_three_bare_bytes() -> TestResult {
     // A Return frame is the whole-byte 0xFF command: FEND 0xFF FEND.
     let wire = KissFrame::return_command().to_bytes();
-    assert_eq!(wire, vec![FEND, CMD_RETURN, FEND]);
+    assert_eq!(wire, vec![FEND, 0xFF, FEND]);
     let decoded = KissFrame::from_bytes(&wire)?;
     assert_eq!(decoded.command, KissCommand::Return);
     assert!(decoded.data.is_empty(), "return constructor has no payload");
@@ -110,11 +110,11 @@ fn return_frame_ignores_port_and_data_on_the_wire() -> TestResult {
     // Even built with a non-zero port and a payload, a Return frame's
     // wire form is the canonical bare 0xFF frame (Return carries neither).
     let frame = KissFrame {
-        port: KissPort::new(7).ok_or("7 is a valid port")?,
+        port: KissPort::new(7)?,
         command: KissCommand::Return,
         data: vec![0xDE, 0xAD],
     };
-    assert_eq!(frame.to_bytes(), vec![FEND, CMD_RETURN, FEND]);
+    assert_eq!(frame.to_bytes(), vec![FEND, 0xFF, FEND]);
     Ok(())
 }
 
@@ -154,13 +154,22 @@ fn decode_accepts_minimum_length_empty_payload_frame() -> TestResult {
 }
 
 #[test]
+fn decode_skips_delimiters_in_front_of_the_frame() -> TestResult {
+    let frame = KissFrame::from_bytes(&[FEND, FEND, FEND, 0x00, 0x41, FEND])?;
+    assert_eq!(frame, KissFrame::data(vec![0x41]));
+    Ok(())
+}
+
+#[test]
 fn decode_rejects_unknown_command_nibble() {
-    // Low nibble 0x07 is not an assigned KISS command.
-    let result = KissFrame::from_bytes(&[FEND, 0x07, FEND]);
-    assert!(
-        matches!(result, Err(KissError::UnknownCommand(0x07))),
-        "expected UnknownCommand(7), got {result:?}",
-    );
+    for nibble in 0x07..=0x0E {
+        let result = KissFrame::from_bytes(&[FEND, 0x30 | nibble, FEND]);
+        assert_eq!(
+            result,
+            Err(KissError::UnknownCommand(nibble)),
+            "the error names the command without the port",
+        );
+    }
 }
 
 #[test]
@@ -232,10 +241,10 @@ fn decode_rejects_raw_fend_inside_body() {
 
 #[test]
 fn return_decode_preserves_received_payload_and_normalizes_port() -> TestResult {
-    let frame = KissFrame::from_bytes(&[FEND, CMD_RETURN, 0x41, FEND])?;
+    let frame = KissFrame::from_bytes(&[FEND, 0xFF, 0x41, FEND])?;
     assert_eq!(frame.port, KissPort::ZERO);
     assert_eq!(frame.command, KissCommand::Return);
     assert_eq!(frame.data, vec![0x41]);
-    assert_eq!(frame.to_bytes(), vec![FEND, CMD_RETURN, FEND]);
+    assert_eq!(frame.to_bytes(), vec![FEND, 0xFF, FEND]);
     Ok(())
 }

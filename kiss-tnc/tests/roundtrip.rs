@@ -26,7 +26,7 @@ proptest! {
     /// data round-trips through encode -> decode unchanged.
     #[test]
     fn kiss_codec_roundtrip(
-        port in (0u8..=15).prop_filter_map("valid port", KissPort::new),
+        port in (0u8..=15).prop_filter_map("valid port", |port| KissPort::new(port).ok()),
         command in nibble_command(),
         data in prop::collection::vec(any::<u8>(), 0..256),
     ) {
