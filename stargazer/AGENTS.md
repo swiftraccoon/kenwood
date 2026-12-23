@@ -1,55 +1,91 @@
 # stargazer
 
-D-STAR recording, published-file collection and activity archiving.
+Receive-only recorder for D-STAR reflectors, with a survey of their activity and
+a downloader for the recordings that they publish.
 
-## Capture and storage
+## Recordings
 
-- Keep capture clock-injected and I/O-free. The session shell owns UDP/time;
-  filesystem work runs through explicit blocking tasks.
-- Preserve all raw sequence, AMBE and slow-data bytes. Only sequence values
-  0 through 20 infer gaps; duplicates and invalid observations infer none.
-- Use a fresh `AmbeDecoder` for each transmission and conceal inferred gaps.
-  No codec arithmetic, tables or tuning changes belong in archive remediation.
-- Require positive, representable duration/concurrent-state bounds and checked
-  filesystem target components. Local module A-E is application policy; target
-  module validation remains the core A-Z domain.
-- Reserve the entire artifact stem exclusively. Sync and publish AMBE first,
-  optional WAV second and JSON last without replacement. WAV failure is retained
-  in metadata; raw failure prevents JSON publication. Preserve the explicit Unix
-  directory-sync seam and qualify other platforms' durability.
-- Treat `WriteError::MetadataVisible` as an inspect-before-retry result. Never
-  describe visible metadata as proof of completed directory sync or power-loss
-  survival. Imported recordings retain absent live endpoint/peer metadata.
-- Validate every recognized dvrec stream identity and fixed-width header before
-  storing it. Filename identities must match the checked log identity.
+- `capture` reads no clock, no socket and no file: its caller gives it each
+  packet with the time. `session` has the link and the clock, and saves
+  recordings in blocking tasks.
+- Keep the sequence byte, the AMBE and the slow data of a frame as received,
+  also when they are damaged.
+- Only sequence bytes from 0 to 20 tell of lost frames. A frame that came late
+  or twice tells of none. `capture::GapInference` counts for the recording, the
+  audio, the features and the import; never add a second count.
+- Decode each transmission with a new `AmbeDecoder`, and let it fill in lost
+  frames. The arithmetic, the tables and the tuning of the codec belong to
+  `mbelib-rs`; never change them for the sake of an archive.
+- Save a recording with `recorder_core::RecordingFiles`: the archive first,
+  which takes the name, then the WAV if it is wanted, the metadata last. A
+  failed WAV is noted in the metadata. Without an archive there is no metadata.
+- After `recorder_core::Error::MetadataVisible` the recording is there and only
+  a later step failed. Look at it before you save it again.
+- Every other file is saved with `durable-file`. `writer::create_log` creates a
+  log before lines are added to it.
+- An imported recording has no protocol, host or peer. Never invent them.
+- A packet log becomes a recording only if all its lines and its file name have
+  the same stream ID, and if its header fields fit into a D-STAR header.
+- The layout of the `.ambe` file, described at `features::FrameArchive`, is a
+  contract with its readers. A change of the layout changes the version.
+
+## Settings and documents
+
+- `max_capture_seconds` and `max_concurrent_captures` have no default, and zero
+  is refused.
+- The name of a reflector is also the name of a directory, so `ReflectorName`
+  refuses what a file system does not take. The local module is A to E, a choice
+  of this program; the modules of a reflector are A to Z.
+- `stargazer.example.toml` in the workspace root explains the settings, the
+  table in the README the metadata, and the help the commands and options. A
+  test compares the table with a document, and another one the sample with the
+  defaults. A new setting, field or option needs its text there.
+- `stargazer.toml`, `recordings/` and `survey/` are ignored by git.
 
 ## Sessions and control
 
-- Retain retiring supervisor handles and typed completion outcomes until joined.
-  Endpoint/protocol changes require retirement before replacement.
-- Race the complete DNS/auth/connect attempt against stop and its deadline.
-  Closed control channels stop processing. Pending filesystem work must finish
-  before successful shutdown; do not detach it behind a timeout.
-- Recorder/control CLI support requires Unix sockets and an exclusive recorder
-  directory lock. Responses describe local session state, not remote slot state.
+- `Coordinator` keeps the task of a stopped target until it has ended, and hands
+  out its `TargetSummary`. A target whose host, port or protocol changes ends
+  before the new one starts.
+- `dstar_gateway::tokio_shell::Connector` has its own time limit for an attempt
+  to link. A stop request, or the end of the channel that brings it, ends the
+  attempt at any point.
+- The end of the recorder waits for the disk without a time limit. Never leave a
+  task behind that still saves a recording.
+- Recording and `ctl` need Unix sockets. A lock in the recordings directory
+  keeps a second recorder out.
+- An answer to `ctl` says what the recorder does, never what the reflector
+  knows.
+- A command returns the error that ends it and `main` prints that error; events
+  tell what happened before. Results are printed with `aprintln!` of
+  `cli-console`, and `src/main.rs` denies the print lints.
 
-## HTTP and survey
+## Websites
 
-- Harvest robots rules follow RFC 9309, including agent groups, wildcards,
-  end anchors, allow ties and complete disallow for unreachable policy.
-- Require an operator User-Agent, bounded responses, at most five redirects,
-  sequential downloads with at least two seconds between attempts, and a stop
-  after three consecutive failures. Cancellation preserves download pacing.
-- Reserve the survey's 30-second minimum poll interval before network I/O,
-  including failures/cancellation. Keep resource bounds caller-selected.
-- Publish raw snapshots without replacement before parsing. Append complete,
-  bounded JSON lines under a file lock; sync before committing seen identities.
-  Failed writes attempt truncate-and-sync rollback and retain both errors if it
-  fails. Do not silently ignore malformed/truncated JSONL or directory entries.
-- Stream growing archive reads and feature export. Preserve exact observed
-  text; metadata matching selects candidates without proving byte identity,
-  audio quality, service coverage or retention.
-- Use controlled local HTTP/UDP fixtures and temporary files for regressions;
-  tests must not contact live services or radios. Join or abort fixture tasks.
-- All-zero AMBE is not the zero-error FEC fixture; retain the DVSI silence vector
-  used by the existing decoder tests.
+- Each request names the callsign of the operator, follows at most five
+  redirects and refuses an answer above its size limit.
+- `harvest` follows `robots.txt` as RFC 9309 says: the rules for this program
+  before those for all, the longest match, `*` and `$`, and `Allow` before an
+  equally long `Disallow`. If the server does not say that there is no such
+  file (a status from 400 to 499), a failure to read it forbids everything.
+- Downloads come one after the other, at least two seconds apart, also after a
+  cancelled one. Three failures in a row end the run.
+- A match says that station, stream ID and time agree. It never says that the
+  frames are the same or which audio is better.
+- The survey polls at most every 30 seconds, counted from the start of a poll,
+  also of one that failed or was cancelled.
+- Save a page before it is read, and never replace one. Keep its texts as they
+  are.
+- Add a line to a log of the survey under a lock, and sync it before its
+  transmission counts as known. After a failed write, cut the file back to its
+  old length; if that fails, too, return both errors.
+- Never skip a damaged line or an unreadable directory entry without an error.
+  Read the log line by line and export features row by row, since both can be
+  larger than the memory.
+
+## Tests
+
+- Tests use servers on the loopback interface and temporary directories. None
+  reaches a website, a reflector or a radio. Each ends the tasks that it starts.
+- A frame of zeros has two bit errors. A test that needs a frame without errors
+  uses `VoiceFrame::silence()`.

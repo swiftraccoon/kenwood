@@ -1,30 +1,35 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Checked target commands and retained supervisor retirement.
+//! The targets of a running recorder, and the commands that change them.
 //!
-//! Unix socket requests are bounded to 128 bytes, 32 concurrent clients and
-//! ten seconds including the coordinator reply. A forwarded command continues
-//! if its client disconnects. Other platforms can use the coordinator directly;
-//! the command-line socket transport is Unix-only.
+//! [`Coordinator`] starts and stops the targets. On Unix, [`serve_socket`]
+//! takes commands for it from a socket in the recordings directory, and
+//! [`request`] sends one. A client sends one line of at most 128 bytes. The
+//! first line of the answer is `ok` or `error`, and its text follows. At most
+//! 32 clients are served at a time, each for at most ten seconds. A command
+//! that the recorder has begun goes on when its client is gone.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use durable_file::Access;
 use tokio::sync::watch;
 #[cfg(unix)]
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{Config, ConfigError, Target, TargetKey};
-use crate::session::SupervisorSummary;
+use crate::session::TargetSummary;
 use crate::writer::Writer;
 
-/// Unix control socket filename under the recordings directory.
+/// The name of the control socket in the recordings directory.
 pub const SOCKET_FILE: &str = ".stargazer-ctl.sock";
-/// Persisted disabled target identities under the recordings directory.
+/// The name of the file in the recordings directory that lists the disabled
+/// targets, one in each line, such as `REF030-C`.
 pub const DISABLED_FILE: &str = ".disabled-targets";
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(6);
 #[cfg(unix)]
@@ -32,30 +37,45 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(unix)]
 const MAX_COMMAND_BYTES: usize = 128;
 #[cfg(unix)]
+const MAX_ANSWER_BYTES: u64 = 1 << 20;
+#[cfg(unix)]
 const MAX_CLIENTS: usize = 32;
 
-/// A validated local recorder command.
+/// A command to the running recorder.
+///
+/// Its text is what [`request`] sends: `status`, `disable REF030-C`,
+/// `enable REF030-C` or `reload`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// Report configured and retiring targets.
+    /// List the targets and what each one does.
     Status,
-    /// Stop this target and persist its disabled state.
+    /// Stop a target. It stays off, also after a restart, until it is enabled.
     Disable(TargetKey),
-    /// Clear this target's disabled state and start after retirement finishes.
+    /// Record a disabled target again.
     Enable(TargetKey),
-    /// Apply endpoint/protocol/target changes from the configuration file.
+    /// Read the settings file again, and start and stop targets as it says.
     Reload,
 }
+impl fmt::Display for Command {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Status => f.write_str("status"),
+            Self::Disable(target) => write!(f, "disable {target}"),
+            Self::Enable(target) => write!(f, "enable {target}"),
+            Self::Reload => f.write_str("reload"),
+        }
+    }
+}
 
-/// A request has invalid command syntax or target identity.
+/// Why a text is no [`Command`].
 #[derive(Debug, thiserror::Error)]
 pub enum CommandError {
-    /// Unknown verb or wrong number of arguments.
-    #[error("usage: status | disable <TARGET> | enable <TARGET> | reload")]
+    /// There is no such command, or it has another number of arguments.
+    #[error("the commands are: status, disable TARGET, enable TARGET, reload")]
     Usage,
-    /// The target is not a safe reflector/module identity.
-    #[error("target: {0}")]
-    Target(#[source] ConfigError),
+    /// The argument is no target.
+    #[error(transparent)]
+    Target(ConfigError),
 }
 impl FromStr for Command {
     type Err = CommandError;
@@ -98,7 +118,7 @@ fn load_disabled(path: &Path) -> std::io::Result<BTreeSet<TargetKey>> {
         if line.len() == 12 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "disabled target line exceeds its routing width",
+                "a line is too long for a target",
             ));
         }
         let text = std::str::from_utf8(&line)
@@ -115,60 +135,100 @@ fn load_disabled(path: &Path) -> std::io::Result<BTreeSet<TargetKey>> {
     Ok(disabled)
 }
 
-fn save_disabled(
-    path: &Path,
-    disabled: &BTreeSet<TargetKey>,
-) -> Result<(), crate::writer::WriteError> {
+fn save_disabled(path: &Path, disabled: &BTreeSet<TargetKey>) -> Result<(), durable_file::Error> {
     use std::fmt::Write as _;
     let mut body = String::new();
     for target in disabled {
         let _written = writeln!(body, "{target}");
     }
-    crate::writer::replace_state(path, body.as_bytes())
+    durable_file::replace(path, body, Access::Standard)
 }
 
-/// One completed target supervisor and its typed final outcome.
+/// A target that has stopped, and what it did.
 #[derive(Debug)]
 pub struct TargetCompletion {
-    /// Reflector/module whose task was joined.
+    /// The target.
     pub target: TargetKey,
-    /// Bounded write/connect/session statistics, or a task panic/cancellation.
-    pub result: Result<SupervisorSummary, tokio::task::JoinError>,
+    /// What it saved and what failed, or that its task panicked.
+    pub result: Result<TargetSummary, tokio::task::JoinError>,
 }
 
-/// Human-readable command response and joined task outcomes.
+/// What the recorder answers to a command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// The command was carried out. The text says what is so now.
+    Done(String),
+    /// The command was refused, or a part of it failed. The text says why, and
+    /// what was done all the same.
+    Failed(String),
+}
+
+#[cfg(unix)]
+impl Answer {
+    /// The answer as it goes through the socket.
+    fn to_message(&self) -> String {
+        match self {
+            Self::Done(text) => format!("ok\n{text}\n"),
+            Self::Failed(text) => format!("error\n{text}\n"),
+        }
+    }
+
+    /// Read what came through the socket. `None` for a part of an answer.
+    fn from_message(message: &str) -> Option<Self> {
+        let (word, text) = message.strip_suffix('\n')?.split_once('\n')?;
+        match word {
+            "ok" => Some(Self::Done(text.to_owned())),
+            "error" => Some(Self::Failed(text.to_owned())),
+            _ => None,
+        }
+    }
+}
+
+/// The answer to a command, and the targets that stopped before it was given.
 #[derive(Debug)]
 pub struct CommandResponse {
-    message: String,
-    completions: Vec<TargetCompletion>,
-}
-impl CommandResponse {
-    /// State and next action suitable for a terminal response.
-    #[must_use]
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-    /// Joined supervisors, including typed failures.
-    #[must_use]
-    pub fn completions(&self) -> &[TargetCompletion] {
-        &self.completions
-    }
+    /// The answer for the one who sent the command.
+    pub answer: Answer,
+    /// The targets that have stopped since the last command.
+    pub completions: Vec<TargetCompletion>,
 }
 
 #[derive(Debug)]
 struct RunningTarget {
     target: Target,
     shutdown: watch::Sender<bool>,
-    join: tokio::task::JoinHandle<SupervisorSummary>,
+    join: tokio::task::JoinHandle<TargetSummary>,
+    /// Whether it was told to stop.
     retiring: bool,
 }
 
-/// Target supervisor registry that retains every task until it is joined.
+/// Runs the targets of the settings, each in a task, and carries out commands.
 ///
-/// Failed/cancelled command waits preserve retiring entries. Call [`Self::reconcile`]
-/// periodically to collect completed retirements and start queued replacements.
-/// Complete [`Self::shutdown_all`] before dropping the registry to observe all
-/// outcomes. Drop requests stop without blocking; it cannot await task completion.
+/// Call [`Self::reconcile`] every now and then: it starts a target whose old
+/// task needed long to stop. End with [`Self::shutdown_all`]. Dropping tells
+/// the targets to stop, but does not wait until their recordings are saved.
+///
+/// ```no_run
+/// use std::path::Path;
+/// use std::sync::Arc;
+///
+/// use stargazer::config::Config;
+/// use stargazer::control::Coordinator;
+/// use stargazer::writer::Writer;
+///
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let settings = Path::new("stargazer.toml");
+/// let config = Config::load(settings)?;
+/// let writer = Writer::new(config.recordings_dir().to_owned(), config.write_wav());
+/// let mut recorder = Coordinator::new(config, settings.to_owned(), Arc::new(writer))?;
+/// recorder.spawn_initial();
+/// tokio::signal::ctrl_c().await?;
+/// for stopped in recorder.shutdown_all().await {
+///     println!("{}: {} recordings", stopped.target, stopped.result?.recordings_written());
+/// }
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct Coordinator {
     config: Config,
@@ -181,11 +241,14 @@ pub struct Coordinator {
 }
 
 impl Coordinator {
-    /// Read persisted disabled targets before spawning any network task.
+    /// Prepare the targets of `config` and read which of them are disabled.
+    ///
+    /// `config_path` is the settings file that [`Command::Reload`] reads.
     ///
     /// # Errors
     ///
-    /// Returns filesystem or malformed persisted-target errors.
+    /// Returns an error when [`DISABLED_FILE`] exists and cannot be read, or has
+    /// a line that is no target.
     pub fn new(config: Config, config_path: PathBuf, writer: Arc<Writer>) -> std::io::Result<Self> {
         let disabled = load_disabled(&config.recordings_dir.join(DISABLED_FILE))?;
         Ok(Self {
@@ -198,24 +261,25 @@ impl Coordinator {
             stopping: false,
         })
     }
-    /// Local socket pathname for the configured archive root.
+    /// The path of the control socket.
     #[must_use]
     pub fn socket_path(&self) -> PathBuf {
         self.config.recordings_dir.join(SOCKET_FILE)
     }
-    /// Start configured targets that are neither disabled nor already retained.
+    /// Start all targets that are neither disabled nor running. Needs a Tokio
+    /// runtime.
     pub fn spawn_initial(&mut self) {
         let keys: Vec<_> = self.config.targets.iter().map(Target::key).collect();
         for key in keys {
             self.spawn_target(&key);
         }
     }
-    /// Active plus retiring supervisor tasks whose outcomes remain owned here.
+    /// How many targets are running or still stopping.
     #[must_use]
     pub fn running_len(&self) -> usize {
         self.running.len()
     }
-    /// Whether a target is stopping while its task is still retained.
+    /// Whether a target was told to stop and has not ended yet.
     #[must_use]
     pub fn is_retiring(&self, key: &TargetKey) -> bool {
         self.running.get(key).is_some_and(|target| target.retiring)
@@ -235,7 +299,7 @@ impl Coordinator {
             return;
         };
         let (shutdown, receiver) = watch::channel(false);
-        let join = tokio::spawn(crate::session::run_supervisor(
+        let join = tokio::spawn(crate::session::record_target(
             target.clone(),
             self.config.callsign,
             self.config.local_module,
@@ -261,9 +325,16 @@ impl Coordinator {
         };
         running.retiring = true;
         let _delivered = running.shutdown.send(true);
-        let Ok(result) = tokio::time::timeout(DRAIN_TIMEOUT, &mut running.join).await else {
+        let _ended_in_time = tokio::time::timeout(DRAIN_TIMEOUT, self.join(key)).await;
+    }
+
+    /// Wait for the end of a task and keep its result. The task stays in
+    /// `running` until then, also when this call is cancelled.
+    async fn join(&mut self, key: &TargetKey) {
+        let Some(running) = self.running.get_mut(key) else {
             return;
         };
+        let result = (&mut running.join).await;
         let _joined = self.running.remove(key);
         self.completions.push(TargetCompletion {
             target: key.clone(),
@@ -271,10 +342,8 @@ impl Coordinator {
         });
     }
 
-    /// Join finished tasks and start enabled replacements after their old task ends.
-    ///
-    /// Cancellation retains every task not yet returned in the result. This method
-    /// awaits only handles already marked finished by Tokio.
+    /// Return the targets that have ended since the last call, and start those
+    /// that waited for the end of their old task. Does not wait for a target.
     pub async fn reconcile(&mut self) -> Vec<TargetCompletion> {
         self.collect_finished().await;
         std::mem::take(&mut self.completions)
@@ -288,75 +357,73 @@ impl Coordinator {
             .map(|(key, _)| key.clone())
             .collect();
         for key in keys {
-            if let Some(target) = self.running.get_mut(&key) {
-                let result = (&mut target.join).await;
-                let _joined = self.running.remove(&key);
-                self.completions.push(TargetCompletion {
-                    target: key,
-                    result,
-                });
-            }
+            self.join(&key).await;
         }
         self.spawn_initial();
     }
 
-    fn persist_disabled(&self) -> String {
-        match save_disabled(
-            &self.config.recordings_dir.join(DISABLED_FILE),
-            &self.disabled,
-        ) {
-            Ok(()) => String::new(),
-            Err(error) => format!("; persistence failed: {error}"),
+    /// Carry out a command.
+    ///
+    /// Disabling a target and removing one from the settings waits up to six
+    /// seconds for its end, until its recordings are saved and the link is
+    /// closed. A target that needs longer ends later, and starts again only
+    /// then. What the command has changed stays so if this call is cancelled.
+    pub async fn handle(&mut self, command: Command) -> CommandResponse {
+        self.collect_finished().await;
+        let answer = match command {
+            Command::Status => Answer::Done(self.status_text()),
+            Command::Disable(target) => self.disable(&target).await,
+            Command::Enable(target) => self.enable(&target),
+            Command::Reload => self.reload().await,
+        };
+        CommandResponse {
+            answer,
+            completions: std::mem::take(&mut self.completions),
         }
     }
 
-    /// Apply a command and return state text plus all task outcomes joined during it.
-    ///
-    /// Disable waits up to six seconds, then reports retirement while retaining
-    /// the handle. Enable/reload cannot create a replacement until that handle
-    /// is joined. Local retirement makes no claim that a peer acknowledged an
-    /// interrupted handshake. Cancellation preserves applied stop/disable state.
-    pub async fn handle(&mut self, command: Command) -> CommandResponse {
-        self.collect_finished().await;
-        let message = match command {
-            Command::Status => self.status_text(),
-            Command::Disable(key) => {
-                if !self.config.targets.iter().any(|target| target.key() == key)
-                    && !self.running.contains_key(&key)
-                {
-                    format!("unknown target {key}; see status")
-                } else {
-                    let _inserted = self.disabled.insert(key.clone());
-                    let warning = self.persist_disabled();
-                    self.stop_target(&key).await;
-                    if self.running.contains_key(&key) {
-                        format!("{key} disabled; retiring local session{warning}")
-                    } else {
-                        format!("{key} disabled; local supervisor stopped{warning}")
-                    }
-                }
-            }
-            Command::Enable(key) => {
-                if self.config.targets.iter().any(|target| target.key() == key) {
-                    let _removed = self.disabled.remove(&key);
-                    let warning = self.persist_disabled();
-                    self.spawn_target(&key);
-                    if self.is_retiring(&key) {
-                        format!("{key} enabled; waiting for previous supervisor{warning}")
-                    } else {
-                        format!("{key} enabled; supervising{warning}")
-                    }
-                } else {
-                    format!("unknown target {key}; see status")
-                }
-            }
-            Command::Reload => self.reload().await,
-        };
-        let completions = std::mem::take(&mut self.completions);
-        CommandResponse {
-            message,
-            completions,
+    async fn disable(&mut self, key: &TargetKey) -> Answer {
+        if !self.is_configured(key) && !self.running.contains_key(key) {
+            return unknown_target(key);
         }
+        let _inserted = self.disabled.insert(key.clone());
+        let saved = self.save_disabled();
+        self.stop_target(key).await;
+        let state = if self.is_retiring(key) {
+            "is disabled and still stopping"
+        } else {
+            "is disabled"
+        };
+        switched(key, state, saved)
+    }
+
+    fn enable(&mut self, key: &TargetKey) -> Answer {
+        if !self.is_configured(key) {
+            return unknown_target(key);
+        }
+        let _removed = self.disabled.remove(key);
+        let saved = self.save_disabled();
+        self.spawn_target(key);
+        let state = if self.is_retiring(key) {
+            "is enabled and starts when it has stopped"
+        } else {
+            "is enabled"
+        };
+        switched(key, state, saved)
+    }
+
+    fn is_configured(&self, key: &TargetKey) -> bool {
+        self.config
+            .targets
+            .iter()
+            .any(|target| target.key() == *key)
+    }
+
+    fn save_disabled(&self) -> Result<(), durable_file::Error> {
+        save_disabled(
+            &self.config.recordings_dir.join(DISABLED_FILE),
+            &self.disabled,
+        )
     }
 
     fn status_text(&self) -> String {
@@ -365,24 +432,26 @@ impl Coordinator {
         keys.into_iter()
             .map(|key| {
                 let state = if self.is_retiring(&key) {
-                    "retiring local session"
+                    "stopping"
                 } else if self.disabled.contains(&key) {
-                    "DISABLED (local supervisor stopped)"
+                    "disabled"
                 } else if self.running.contains_key(&key) {
                     "running"
                 } else {
                     "starting"
                 };
-                format!("{key:<12} {state}")
+                format!("{key} {state}")
             })
             .collect::<Vec<_>>()
             .join("\n")
     }
 
-    async fn reload(&mut self) -> String {
+    async fn reload(&mut self) -> Answer {
         let new = match Config::load(&self.config_path) {
             Ok(config) => config,
-            Err(error) => return format!("config reload failed; targets unchanged: {error}"),
+            Err(error) => {
+                return Answer::Failed(format!("the targets stay as they are: {error}"));
+            }
         };
         let mut notes = Vec::new();
         if new.callsign != self.config.callsign
@@ -392,7 +461,7 @@ impl Coordinator {
             || new.capture_limit != self.config.capture_limit
             || new.concurrent_capture_limit != self.config.concurrent_capture_limit
         {
-            notes.push("global recorder settings need a restart".to_owned());
+            notes.push("the other changes need a restart of the recorder".to_owned());
         }
         self.config.targets = new.targets;
         let stop: Vec<_> = self
@@ -404,7 +473,7 @@ impl Coordinator {
         for key in stop {
             self.stop_target(&key).await;
             notes.push(if self.is_retiring(&key) {
-                format!("retiring {key}")
+                format!("stopping {key}")
             } else {
                 format!("stopped {key}")
             });
@@ -421,16 +490,16 @@ impl Coordinator {
             notes.push(format!("started {key}"));
         }
         if notes.is_empty() {
-            notes.push("no target changes".to_owned());
+            notes.push("no target changed".to_owned());
         }
-        format!("reloaded: {}", notes.join("; "))
+        Answer::Done(format!("reloaded: {}", notes.join("; ")))
     }
 
-    /// Request stop for every task, then join every task and blocking writer.
+    /// Stop all targets, and wait until their recordings are saved and their
+    /// links closed. No target starts after this.
     ///
-    /// There is no timeout on filesystem completion. Cancellation leaves the
-    /// registry in its stopping state with unjoined handles retained; call again
-    /// to finish. No new supervisor starts once shutdown begins.
+    /// There is no time limit, since a slow disk may need long. If this call is
+    /// cancelled, a second one waits for the rest.
     pub async fn shutdown_all(&mut self) -> Vec<TargetCompletion> {
         self.stopping = true;
         for target in self.running.values_mut() {
@@ -439,14 +508,7 @@ impl Coordinator {
         }
         let keys: Vec<_> = self.running.keys().cloned().collect();
         for key in keys {
-            if let Some(target) = self.running.get_mut(&key) {
-                let result = (&mut target.join).await;
-                let _joined = self.running.remove(&key);
-                self.completions.push(TargetCompletion {
-                    target: key,
-                    result,
-                });
-            }
+            self.join(&key).await;
         }
         std::mem::take(&mut self.completions)
     }
@@ -459,34 +521,120 @@ impl Drop for Coordinator {
     }
 }
 
-/// A bounded Unix socket request forwarded to the registry.
+fn unknown_target(key: &TargetKey) -> Answer {
+    Answer::Failed(format!(
+        "the recorder has no target {key}; `stargazer ctl status` lists its targets"
+    ))
+}
+
+/// The answer for a target that was switched on or off. A failed save is a
+/// failure, since the target is switched back at the next start.
+fn switched(key: &TargetKey, state: &str, saved: Result<(), durable_file::Error>) -> Answer {
+    match saved {
+        Ok(()) => Answer::Done(format!("{key} {state}")),
+        Err(error) => Answer::Failed(format!(
+            "{key} {state}, but only until the recorder restarts: {error}"
+        )),
+    }
+}
+
+/// A command that came through the socket.
 #[cfg(unix)]
 #[derive(Debug)]
 pub struct CommandRequest {
-    /// Validated command.
+    /// The command.
     pub command: Command,
-    /// Terminal response channel; a dropped receiver does not roll back the command.
-    pub reply: oneshot::Sender<String>,
+    /// Where the answer goes. Its receiver is gone when the client did not wait.
+    pub reply: oneshot::Sender<Answer>,
 }
 
-/// Failure determining whether a Unix socket already has a listener.
+/// Why a command to a recorder was not carried out, or not completely.
 #[cfg(unix)]
 #[derive(Debug, thiserror::Error)]
-pub enum ProbeError {
-    /// Connection attempt exceeded two seconds; occupancy remains unknown.
-    #[error("control socket probe exceeded two seconds")]
-    Deadline,
-    /// Error other than an absent or refused socket.
-    #[error("control socket probe: {0}")]
-    Io(#[source] std::io::Error),
+pub enum RequestError {
+    /// No recorder listens at the socket, or the connection broke.
+    #[error("no answer from a recorder at {}: {source}", socket.display())]
+    Connection {
+        /// The socket.
+        socket: PathBuf,
+        /// What the system reports.
+        source: std::io::Error,
+    },
+    /// The recorder closed the connection without a complete answer, as it does
+    /// when it ends or serves 32 clients already.
+    #[error(
+        "the recorder closed the connection without an answer; \
+         `stargazer ctl status` shows the state of its targets"
+    )]
+    NoAnswer,
+    /// The recorder did not answer within ten seconds. It may still carry the
+    /// command out.
+    #[error(
+        "the recorder did not answer within 10 seconds; \
+         `stargazer ctl status` shows the state of its targets"
+    )]
+    Timeout,
+    /// The recorder refused the command, or a part of it failed. These are its
+    /// words.
+    #[error("{0}")]
+    Failed(String),
 }
 
-/// Detect an occupied Unix control socket without requiring a status reply.
+/// Send a command to the recorder that listens at `socket`, and return its
+/// answer.
 ///
 /// # Errors
 ///
-/// A two-second timeout or uncertain I/O failure returns [`ProbeError`]; callers
-/// must not treat either as permission to remove the socket and start a recorder.
+/// Returns [`RequestError::Failed`] when the answer is [`Answer::Failed`], and
+/// another [`RequestError`] when no answer came.
+#[cfg(unix)]
+pub async fn request(socket: &Path, command: &Command) -> Result<String, RequestError> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let exchange = async {
+        let mut stream = tokio::net::UnixStream::connect(socket).await?;
+        stream.write_all(format!("{command}\n").as_bytes()).await?;
+        let mut message = String::new();
+        let _length = stream
+            .take(MAX_ANSWER_BYTES)
+            .read_to_string(&mut message)
+            .await?;
+        Ok(message)
+    };
+    let message = tokio::time::timeout(REQUEST_TIMEOUT, exchange)
+        .await
+        .map_err(|_elapsed| RequestError::Timeout)?
+        .map_err(|source| RequestError::Connection {
+            socket: socket.to_path_buf(),
+            source,
+        })?;
+    match Answer::from_message(&message) {
+        Some(Answer::Done(text)) => Ok(text),
+        Some(Answer::Failed(text)) => Err(RequestError::Failed(text)),
+        None => Err(RequestError::NoAnswer),
+    }
+}
+
+/// Why it is not known whether a recorder listens at a socket.
+#[cfg(unix)]
+#[derive(Debug, thiserror::Error)]
+pub enum ProbeError {
+    /// The connection did not come about within two seconds.
+    #[error("no answer within two seconds")]
+    Deadline,
+    /// The system reports another error than a missing or a deserted socket.
+    #[error("{0}")]
+    Io(#[source] std::io::Error),
+}
+
+/// Whether a recorder listens at the socket `path`. Sends no command.
+///
+/// `false` means that the file is missing or was left over, so a new recorder
+/// may remove it.
+///
+/// # Errors
+///
+/// Returns a [`ProbeError`] when it cannot tell. The socket may be in use then.
 #[cfg(unix)]
 pub async fn recorder_already_running(path: &Path) -> Result<bool, ProbeError> {
     match tokio::time::timeout(
@@ -509,27 +657,27 @@ pub async fn recorder_already_running(path: &Path) -> Result<bool, ProbeError> {
     }
 }
 
-/// Bounded Unix socket server failures.
+/// Why [`serve_socket`] ended.
 #[cfg(unix)]
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
-    /// Eight consecutive listener accept operations failed.
-    #[error("control socket accept: {0}")]
+    /// The system refused a new connection eight times in a row.
+    #[error("control socket: {0}")]
     Accept(#[source] std::io::Error),
-    /// A retained request handler panicked or was cancelled unexpectedly.
-    #[error("control request task: {0}")]
+    /// The task of a client panicked.
+    #[error("control client: {0}")]
     Task(#[source] tokio::task::JoinError),
 }
 
-/// Serve bounded requests while retaining every client task in a join set.
+/// Take commands from the socket until the receiver of `requests` is gone.
 ///
-/// Closing `requests` stops acceptance and aborts/joins pending clients. Cancelling
-/// the server aborts its client tasks through the join set. Each client has a
-/// ten-second total budget; already-forwarded commands continue in the registry.
+/// Whoever has the receiver gives each command to [`Coordinator::handle`] and
+/// sends the answer to [`CommandRequest::reply`]. Clients that still wait at
+/// the end get no answer.
 ///
 /// # Errors
 ///
-/// Returns [`ServerError`] after repeated listener errors or a handler task failure.
+/// Returns a [`ServerError`] when it can no longer serve clients.
 #[cfg(unix)]
 pub async fn serve_socket(
     listener: tokio::net::UnixListener,
@@ -591,25 +739,19 @@ async fn serve_client(
     }
     let line = std::str::from_utf8(&bytes)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    let response = match line.parse::<Command>() {
-        Err(error) => error.to_string(),
+    let answer = match line.parse::<Command>() {
+        Err(error) => Answer::Failed(error.to_string()),
         Ok(command) => {
             let (reply, receiver) = oneshot::channel();
-            if requests
-                .send(CommandRequest { command, reply })
-                .await
-                .is_err()
-            {
-                "recorder is shutting down".to_owned()
-            } else {
-                receiver
-                    .await
-                    .unwrap_or_else(|_| "recorder dropped the request".to_owned())
-            }
+            let sent = requests.send(CommandRequest { command, reply }).await;
+            let answer = match sent {
+                Ok(()) => receiver.await.ok(),
+                Err(_closed) => None,
+            };
+            answer.unwrap_or_else(|| Answer::Failed("the recorder is ending".to_owned()))
         }
     };
-    stream.write_all(response.as_bytes()).await?;
-    stream.write_all(b"\n").await?;
+    stream.write_all(answer.to_message().as_bytes()).await?;
     stream.shutdown().await
 }
 
@@ -636,6 +778,34 @@ mod tests {
         )
     }
 
+    /// A registry with the configured target `XRF001-C` and no task.
+    fn one_target(directory: &Path) -> Result<(Coordinator, Target), Box<dyn std::error::Error>> {
+        let path = directory.join("stargazer.toml");
+        config(&path, directory, "127.0.0.1", 1, "XRF001")?;
+        let writer = Arc::new(Writer::new(directory.to_path_buf(), false));
+        let registry = Coordinator::new(Config::load(&path)?, path, writer)?;
+        let target = registry.config.targets.first().ok_or("target")?.clone();
+        Ok((registry, target))
+    }
+
+    /// Adds the running task of a target.
+    fn insert(
+        registry: &mut Coordinator,
+        target: Target,
+        join: tokio::task::JoinHandle<TargetSummary>,
+    ) {
+        let (shutdown, _receiver) = watch::channel(false);
+        let _previous = registry.running.insert(
+            target.key(),
+            RunningTarget {
+                target,
+                shutdown,
+                join,
+                retiring: false,
+            },
+        );
+    }
+
     #[test]
     fn commands_validate_syntax_and_path_identity() -> TestResult {
         assert_eq!(" status ".parse::<Command>()?, Command::Status);
@@ -658,7 +828,94 @@ mod tests {
         ] {
             assert!(invalid.parse::<Command>().is_err(), "{invalid}");
         }
+        for command in [
+            Command::Status,
+            Command::Disable("REF030-C".parse()?),
+            Command::Enable("REF030-C".parse()?),
+            Command::Reload,
+        ] {
+            assert_eq!(
+                command.to_string().parse::<Command>()?,
+                command,
+                "the text that is sent"
+            );
+        }
         Ok(())
+    }
+
+    /// The text of a refusal.
+    fn refusal(response: CommandResponse) -> Result<String, Box<dyn std::error::Error>> {
+        match response.answer {
+            Answer::Failed(text) => Ok(text),
+            Answer::Done(text) => Err(format!("this is no refusal: {text}").into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_target_and_damaged_settings_are_refused() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(directory.path().join(DISABLED_FILE), "XRF001-C\n")?;
+        let (mut registry, target) = one_target(directory.path())?;
+        for command in ["disable REF030-C", "enable REF030-C"] {
+            let text = refusal(registry.handle(command.parse()?).await)?;
+            assert!(
+                text.starts_with("the recorder has no target REF030-C"),
+                "{command}: {text}"
+            );
+        }
+
+        std::fs::write(&registry.config_path, "callsign = \"")?;
+        let text = refusal(registry.handle(Command::Reload).await)?;
+        assert!(
+            text.starts_with("the targets stay as they are: ") && text.contains("stargazer.toml"),
+            "{text}"
+        );
+        assert_eq!(registry.config.targets, [target], "the targets stay");
+        assert_eq!(registry.running_len(), 0, "the target is still disabled");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_target_that_is_switched_only_until_the_restart_is_a_failure() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (mut registry, target) = one_target(directory.path())?;
+        let file = directory.path().join(DISABLED_FILE);
+        std::fs::create_dir(&file)?;
+        let text = refusal(registry.handle(Command::Disable(target.key())).await)?;
+        assert!(
+            text.starts_with("XRF001-C is disabled, but only until the recorder restarts: "),
+            "{text}"
+        );
+        assert_eq!(registry.running_len(), 0, "the target has stopped");
+
+        std::fs::remove_dir(&file)?;
+        let answer = registry.handle(Command::Disable(target.key())).await.answer;
+        assert_eq!(
+            answer,
+            Answer::Done("XRF001-C is disabled".to_owned()),
+            "the file can be written again"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_goes_through_the_socket_as_it_is() {
+        for answer in [
+            Answer::Done("REF030-C running\nREF030-D disabled".to_owned()),
+            Answer::Failed("two\nlines".to_owned()),
+            Answer::Done(String::new()),
+        ] {
+            let message = answer.to_message();
+            assert_eq!(
+                Answer::from_message(&message),
+                Some(answer),
+                "read again: {message:?}"
+            );
+        }
+        for message in ["", "ok", "ok\n", "error\ncut", "REF030-C running\n\n"] {
+            assert_eq!(Answer::from_message(message), None, "{message:?}");
+        }
     }
 
     #[tokio::test]
@@ -677,9 +934,13 @@ mod tests {
         assert_eq!(registry.running_len(), 1);
         let key = "XRF001-C".parse::<TargetKey>()?;
         let response = registry.handle(Command::Disable(key.clone())).await;
-        assert!(response.message().contains("disabled"));
+        assert_eq!(
+            response.answer,
+            Answer::Done("XRF001-C is disabled".to_owned()),
+            "the target has stopped"
+        );
         assert_eq!(registry.running_len(), 0);
-        assert_eq!(response.completions().len(), 1);
+        assert_eq!(response.completions.len(), 1);
         assert!(load_disabled(&recordings.join(DISABLED_FILE))?.contains(&key));
         let _enabled = registry.handle(Command::Enable(key.clone())).await;
         assert_eq!(registry.running_len(), 1);
@@ -687,9 +948,9 @@ mod tests {
         config(&path, &recordings, "127.0.0.2", 2, "XRF001")?;
         let response = registry.handle(Command::Reload).await;
         assert_eq!(
-            response.completions().len(),
+            response.completions.len(),
             1,
-            "same-key endpoint change must retire the old task"
+            "a target with another address starts again"
         );
         assert_eq!(
             registry
@@ -697,14 +958,18 @@ mod tests {
                 .get(&key)
                 .ok_or("replacement")?
                 .target
-                .port()
+                .endpoint()
+                .port
                 .get(),
             2
         );
         config(&path, &recordings, "127.0.0.1", 1, "XRF002")?;
         let response = registry.handle(Command::Reload).await;
-        assert!(response.message().contains("stopped XRF001-C"));
-        assert!(response.message().contains("started XRF002-C"));
+        assert_eq!(
+            response.answer,
+            Answer::Done("reloaded: stopped XRF001-C; started XRF002-C".to_owned()),
+            "another target"
+        );
         let completed = registry.shutdown_all().await;
         assert_eq!(completed.len(), 1);
         assert!(completed.iter().all(|entry| entry.result.is_ok()));
@@ -713,32 +978,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_ended_task_is_reported_and_its_target_starts_again() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (mut registry, target) = one_target(directory.path())?;
+        let key = target.key();
+        let join = tokio::spawn(async { TargetSummary::default() });
+        while !join.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        insert(&mut registry, target, join);
+        let ended = registry.reconcile().await;
+        assert!(
+            matches!(ended.as_slice(), [TargetCompletion { target, result: Ok(_) }] if *target == key),
+            "{ended:?}"
+        );
+        assert!(registry.running.contains_key(&key), "the target runs again");
+        let stopped = registry.shutdown_all().await;
+        assert_eq!(stopped.len(), 1, "{stopped:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cancelled_retirement_keeps_handle_and_prevents_replacement() -> TestResult {
         let directory = tempfile::tempdir()?;
-        let path = directory.path().join("stargazer.toml");
-        config(&path, directory.path(), "127.0.0.1", 1, "XRF001")?;
-        let mut registry = Coordinator::new(
-            Config::load(&path)?,
-            path,
-            Arc::new(Writer::new(directory.path().to_path_buf(), false)),
-        )?;
-        let target = registry.config.targets.first().ok_or("target")?.clone();
+        let (mut registry, target) = one_target(directory.path())?;
         let key = target.key();
         let (release, released) = oneshot::channel();
-        let (shutdown, _receiver) = watch::channel(false);
         let join = tokio::spawn(async move {
             let _released = released.await;
-            SupervisorSummary::default()
+            TargetSummary::default()
         });
-        let _previous = registry.running.insert(
-            key.clone(),
-            RunningTarget {
-                target,
-                shutdown,
-                join,
-                retiring: false,
-            },
-        );
+        insert(&mut registry, target, join);
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(1),
@@ -749,7 +1019,11 @@ mod tests {
         );
         assert!(registry.is_retiring(&key));
         let response = registry.handle(Command::Enable(key.clone())).await;
-        assert!(response.message().contains("waiting for previous"));
+        assert_eq!(
+            response.answer,
+            Answer::Done("XRF001-C is enabled and starts when it has stopped".to_owned()),
+            "the task has not ended"
+        );
         assert_eq!(registry.running_len(), 1);
         let mut shutdown = Box::pin(registry.shutdown_all());
         assert!(
@@ -770,47 +1044,21 @@ mod tests {
     #[tokio::test]
     async fn cancelled_shutdown_retains_already_joined_outcomes() -> TestResult {
         let directory = tempfile::tempdir()?;
-        let path = directory.path().join("stargazer.toml");
-        config(&path, directory.path(), "127.0.0.1", 1, "XRF001")?;
-        let mut registry = Coordinator::new(
-            Config::load(&path)?,
-            path,
-            Arc::new(Writer::new(directory.path().to_path_buf(), false)),
-        )?;
-        let first = registry.config.targets.first().ok_or("target")?.clone();
+        let (mut registry, first) = one_target(directory.path())?;
         let second = Target::new(
             crate::config::ReflectorName::new("XRF002")?,
-            first.protocol(),
-            first.host().clone(),
-            first.port(),
+            first.protocol().kind(),
+            first.endpoint().clone(),
             first.module(),
         )?;
         let (release, released) = oneshot::channel();
-        let first_join = tokio::spawn(async { SupervisorSummary::default() });
+        let first_join = tokio::spawn(async { TargetSummary::default() });
         let second_join = tokio::spawn(async move {
             let _released = released.await;
-            SupervisorSummary::default()
+            TargetSummary::default()
         });
-        let (first_stop, _first_receiver) = watch::channel(false);
-        let (second_stop, _second_receiver) = watch::channel(false);
-        let _old = registry.running.insert(
-            first.key(),
-            RunningTarget {
-                target: first,
-                shutdown: first_stop,
-                join: first_join,
-                retiring: false,
-            },
-        );
-        let _old = registry.running.insert(
-            second.key(),
-            RunningTarget {
-                target: second,
-                shutdown: second_stop,
-                join: second_join,
-                retiring: false,
-            },
-        );
+        insert(&mut registry, first, first_join);
+        insert(&mut registry, second, second_join);
         assert!(
             tokio::time::timeout(Duration::from_millis(10), registry.shutdown_all())
                 .await
@@ -823,7 +1071,7 @@ mod tests {
         assert_eq!(
             completed.len(),
             2,
-            "cancellation must preserve outcomes already joined before another task completes"
+            "the target that had stopped before the first call was cancelled is still reported"
         );
         Ok(())
     }
@@ -849,6 +1097,32 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_recorder_that_says_nothing_has_not_answered() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join(SOCKET_FILE);
+        let result = request(&path, &Command::Status).await;
+        assert!(
+            matches!(&result, Err(RequestError::Connection { socket, .. }) if *socket == path),
+            "nobody listens: {result:?}"
+        );
+        let listener = tokio::net::UnixListener::bind(&path)?;
+        let (result, accepted) = tokio::join!(request(&path, &Command::Status), async {
+            let (mut stream, _address) = listener.accept().await?;
+            tokio::io::AsyncReadExt::read_u8(&mut stream).await
+        });
+        assert_eq!(accepted?, b's', "the command came");
+        assert!(
+            matches!(
+                result,
+                Err(RequestError::NoAnswer | RequestError::Connection { .. })
+            ),
+            "the connection was closed: {result:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn socket_roundtrip_and_occupied_listener_probe_are_bounded() -> TestResult {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let directory = tempfile::tempdir()?;
@@ -857,25 +1131,26 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&path)?;
         assert!(
             recorder_already_running(&path).await?,
-            "an occupied listener need not answer status before excluding a second recorder"
+            "a recorder that does not answer yet is there, too"
         );
         let (sender, mut receiver) = mpsc::channel::<CommandRequest>(4);
         let server = tokio::spawn(serve_socket(listener, sender));
         let responder = tokio::spawn(async move {
             while let Some(request) = receiver.recv().await {
-                let _delivered = request.reply.send(format!("got {:?}", request.command));
+                let text = format!("got {:?}", request.command);
+                let _delivered = request.reply.send(Answer::Done(text));
             }
         });
-        let mut stream = tokio::net::UnixStream::connect(&path).await?;
-        stream.write_all(b"disable ref030-c\n").await?;
-        let mut response = String::new();
-        let _count = stream.read_to_string(&mut response).await?;
-        assert!(response.contains("Disable"));
+        let answer = request(&path, &Command::Disable("REF030-C".parse()?)).await?;
+        assert!(answer.contains("Disable"), "{answer}");
         let mut stream = tokio::net::UnixStream::connect(&path).await?;
         stream.write_all(b"explode\n").await?;
         let mut response = String::new();
         let _count = stream.read_to_string(&mut response).await?;
-        assert!(response.contains("usage"));
+        assert!(
+            response.starts_with("error\nthe commands are: "),
+            "{response}"
+        );
         let mut stream = tokio::net::UnixStream::connect(&path).await?;
         stream.write_all(&[b'x'; MAX_COMMAND_BYTES + 1]).await?;
         let mut byte = [0];

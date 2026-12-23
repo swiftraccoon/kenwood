@@ -1,46 +1,56 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! AMBE → PCM decoding with seq-gap concealment.
-//!
-//! One fresh [`AmbeDecoder`] per stream: its adaptive-smoothing
-//! state must never bleed across talkers. Missing frames (seq
-//! discontinuities) are filled with the decoder's concealment output
-//! so the WAV timeline matches the transmission's codec time.
+//! Decodes the speech of a recording.
 
 use mbelib_rs::AmbeDecoder;
 
-use crate::capture::FrameRecord;
+use crate::capture::{FrameRecord, GapInference};
 
-/// Result of decoding one stream's frames.
+/// The speech of a transmission.
+///
+/// The decoder fills in lost frames, so the audio is as long as the
+/// transmission was: 160 samples, 20 ms, for each frame that was sent.
+///
+/// ```
+/// use dstar_gateway_core::VoiceFrame;
+/// use stargazer::audio::DecodedAudio;
+/// use stargazer::capture::FrameRecord;
+///
+/// let VoiceFrame { ambe, slow_data } = VoiceFrame::silence();
+/// // The frames 1 and 2 got lost.
+/// let frames = [0, 3].map(|seq| FrameRecord { seq, ambe, slow_data });
+/// let audio = DecodedAudio::from_frames(&frames)?;
+/// assert_eq!((audio.pcm().len(), audio.concealed_frames()), (4 * 160, 2));
+/// # Ok::<(), stargazer::audio::AudioError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedAudio {
-    /// 8 kHz mono PCM, 160 samples per (received or concealed) frame.
     pcm: Vec<i16>,
-    /// Frames synthesized by concealment to fill seq gaps.
     concealed_frames: u64,
 }
 
-/// A decoded stream cannot be represented or allocated.
+/// Why frames were not decoded.
 #[derive(Debug, thiserror::Error)]
 pub enum AudioError {
-    /// Received frames and inferred gaps exceed the platform's sample capacity.
-    #[error("decoded audio exceeds the platform's addressable sample count")]
+    /// There are more samples than this system can address.
+    #[error("the audio is too long for this system")]
     TooLong,
-    /// Reserving the complete sample buffer failed.
-    #[error("PCM allocation: {0}")]
+    /// There is not enough memory for the samples.
+    #[error("no memory for the audio: {0}")]
     Allocation(#[source] std::collections::TryReserveError),
 }
 
 impl DecodedAudio {
-    /// Decode a stream with a fresh decoder and conceal each inferred sequence gap.
+    /// Decode the frames of one transmission.
     ///
-    /// Raw sequence bytes outside 0..=20 and duplicates infer no missing frames.
+    /// A frame that came late or twice, or whose sequence byte is above 20, is
+    /// decoded in the place where it came.
     ///
     /// # Errors
     ///
-    /// Returns [`AudioError::TooLong`] before decoding when the complete sample
-    /// count cannot be represented, or [`AudioError::Allocation`] when reservation fails.
+    /// Returns an [`AudioError`], before anything is decoded, when there is no
+    /// room for the samples.
     pub fn from_frames(frames: &[FrameRecord]) -> Result<Self, AudioError> {
         let expected = expected_frames(frames).ok_or(AudioError::TooLong)?;
         let samples = usize::try_from(expected)
@@ -52,18 +62,13 @@ impl DecodedAudio {
         pcm.try_reserve_exact(samples)
             .map_err(AudioError::Allocation)?;
         let mut concealed_frames: u64 = 0;
-        let mut prev_seq: Option<u8> = None;
+        let mut inference = GapInference::new();
 
         for frame in frames {
-            // Out-of-alphabet sequence bytes remain lossless observations;
-            // only the 21-value alphabet contributes inferred gaps.
-            if let Some(prev) = prev_seq {
-                for _ in 0..crate::capture::seq_gap(prev, frame.seq) {
-                    pcm.extend_from_slice(&decoder.conceal_frame());
-                    concealed_frames += 1;
-                }
+            for _ in 0..inference.missing_before(frame.seq) {
+                pcm.extend_from_slice(&decoder.conceal_frame());
+                concealed_frames += 1;
             }
-            prev_seq = Some(frame.seq);
             pcm.extend_from_slice(&decoder.decode_frame(&frame.ambe));
         }
 
@@ -72,29 +77,24 @@ impl DecodedAudio {
             concealed_frames,
         })
     }
-    /// Borrow the complete 8 kHz signed PCM stream.
+    /// The samples, 8000 per second.
     #[must_use]
     pub fn pcm(&self) -> &[i16] {
         &self.pcm
     }
-    /// Number of inferred missing frames synthesized by the decoder.
+    /// How many lost frames the decoder filled in.
     #[must_use]
     pub const fn concealed_frames(&self) -> u64 {
         self.concealed_frames
     }
-    /// Take the PCM buffer without copying.
-    #[must_use]
-    pub fn into_pcm(self) -> Vec<i16> {
-        self.pcm
-    }
 }
 
+/// How many frames were sent: those received and those lost.
 pub(crate) fn expected_frames(frames: &[FrameRecord]) -> Option<u64> {
     let received = u64::try_from(frames.len()).ok()?;
-    frames.windows(2).try_fold(received, |total, pair| {
-        let previous = pair.first()?;
-        let next = pair.get(1)?;
-        total.checked_add(crate::capture::seq_gap(previous.seq, next.seq))
+    let mut inference = GapInference::new();
+    frames.iter().try_fold(received, |total, frame| {
+        total.checked_add(u64::from(inference.missing_before(frame.seq)))
     })
 }
 
@@ -121,7 +121,7 @@ mod tests {
 
     #[test]
     fn seq_gap_is_concealed_to_keep_the_timeline() -> Result<(), Box<dyn std::error::Error>> {
-        // 18, 19, [20, 0 missing], 1 → 3 received + 2 concealed
+        // The frames 20 and 0 are missing.
         let out = DecodedAudio::from_frames(&[rec(18), rec(19), rec(1)])?;
         assert_eq!(out.pcm.len(), 5 * 160);
         assert_eq!(out.concealed_frames, 2);
@@ -138,8 +138,6 @@ mod tests {
 
     #[test]
     fn out_of_alphabet_seq_decodes_without_concealment() -> Result<(), Box<dyn std::error::Error>> {
-        // Same corrupted-wire-byte scenario the capture core guards:
-        // decode must not underflow or conceal against wild seqs.
         let out = DecodedAudio::from_frames(&[rec(3), rec(200), rec(3), rec(255), rec(4)])?;
         assert_eq!(out.pcm.len(), 5 * 160);
         assert_eq!(out.concealed_frames, 0);

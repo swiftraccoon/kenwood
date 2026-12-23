@@ -1,36 +1,33 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Pure, I/O-free capture core: assembles session voice events into
-//! completed per-transmission recordings.
+//! Joins the voice packets of a link to recordings, one for each transmission.
 //!
-//! Sans-io discipline: nothing here reads the clock or touches the
-//! filesystem; the session shell passes `now` into every event
-//! method, and the writer consumes the completed values.
+//! Nothing here reads the clock, a socket or a file: the caller gives each
+//! event with its time to the [`CaptureManager`], and saves the
+//! [`CompletedRecording`]s with a [`Writer`](crate::writer::Writer).
 
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
 
+use aprs::dprs::{DprsPacket, DprsSource};
+use aprs::{AprsData, AprsPosition};
 use chrono::{DateTime, Utc};
-use dstar_gateway_core::dprs::DprsReport;
-use dstar_gateway_core::slowdata::{SlowDataAssembler, SlowDataBlock, SlowDataTextCollector};
-use dstar_gateway_core::{DstarHeader, StreamId, VoiceFrame};
+use dstar_gateway_core::{
+    DstarHeader, FrameOrder, FrameSequence, GpsLine, SlowData, SlowDataCollector,
+    SlowDataTextMessage, StreamId, VoiceFrame,
+};
 
 use crate::config::{Target, TargetKey};
 
-/// D-STAR voice seq values cycle 0..=20 (one 21-frame superframe).
-pub(crate) const SEQ_MODULUS: u16 = 21;
-
-/// D-STAR voice frames carried per second of codec time.
+/// Voice frames in a second.
 const FRAMES_PER_SECOND: usize = 50;
 
-/// Validated operator policy for the largest retained stream prefix.
+/// How much of a transmission is recorded.
 ///
-/// This is a storage policy, not a claim about a protocol maximum. The
-/// configured number of seconds is converted to the exact number of 20 ms
-/// D-STAR voice frames that may be retained in memory and written to disk.
+/// The frames of a transmission stay in memory until it ends, so the limit also
+/// protects against a station that never stops sending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CaptureDurationLimit {
     seconds: NonZeroU64,
@@ -38,14 +35,13 @@ pub struct CaptureDurationLimit {
 }
 
 impl CaptureDurationLimit {
-    /// Validate an operator-supplied duration in seconds.
+    /// A limit of this many seconds, which are 50 received frames each.
     ///
     /// # Errors
     ///
-    /// Returns [`CaptureLimitError::Zero`] for zero or
-    /// [`CaptureLimitError::TooLarge`] when retained frames exceed this
-    /// platform's address space or worst-case inferred codec time exceeds u64.
-    pub fn try_from_seconds(seconds: u64) -> Result<Self, CaptureLimitError> {
+    /// Returns a [`CaptureLimitError`] for zero, and for more seconds than this
+    /// system can count the frames of.
+    pub fn new(seconds: u64) -> Result<Self, CaptureLimitError> {
         let seconds = NonZeroU64::new(seconds).ok_or(CaptureLimitError::Zero)?;
         let seconds_as_usize =
             usize::try_from(seconds.get()).map_err(|_| CaptureLimitError::TooLarge { seconds })?;
@@ -66,47 +62,45 @@ impl CaptureDurationLimit {
         Ok(Self { seconds, frames })
     }
 
-    /// Configured duration in seconds.
+    /// The limit in seconds.
     #[must_use]
     pub const fn as_seconds(self) -> u64 {
         self.seconds.get()
     }
 
-    /// Exact maximum number of retained voice frames.
+    /// The limit in voice frames of 20 ms.
     #[must_use]
     pub const fn as_frames(self) -> usize {
         self.frames.get()
     }
 }
 
-/// Invalid capture-duration policy.
+/// Why a number of seconds is no [`CaptureDurationLimit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CaptureLimitError {
-    /// A zero-second limit cannot retain a recording.
-    #[error("capture duration must be greater than zero seconds")]
+    /// It is zero.
+    #[error("the limit must be at least 1 second")]
     Zero,
-    /// Retained frames or inferred codec time cannot be represented.
-    #[error("capture duration {seconds} seconds exceeds retained-frame or codec-time capacity")]
+    /// This system cannot count so many frames.
+    #[error("a limit of {seconds} seconds is too large")]
     TooLarge {
-        /// Rejected operator-supplied duration.
+        /// The number.
         seconds: NonZeroU64,
     },
 }
 
-/// Validated maximum number of simultaneous stream states retained for one
-/// reflector session.
+/// How many transmissions of one link are recorded at the same time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConcurrentCaptureLimit(NonZeroUsize);
 
 impl ConcurrentCaptureLimit {
-    /// Validate an operator-supplied simultaneous-capture count.
+    /// A limit of this many transmissions.
     ///
     /// # Errors
     ///
-    /// Returns [`ConcurrentCaptureLimitError::Zero`] for zero or
-    /// [`ConcurrentCaptureLimitError::TooLarge`] when the count cannot be
-    /// represented on this platform.
-    pub fn try_from_count(count: u64) -> Result<Self, ConcurrentCaptureLimitError> {
+    /// Returns a [`ConcurrentCaptureLimitError`] for zero, and for more than
+    /// this system can address.
+    pub fn new(count: u64) -> Result<Self, ConcurrentCaptureLimitError> {
         let count = NonZeroU64::new(count).ok_or(ConcurrentCaptureLimitError::Zero)?;
         let count = usize::try_from(count.get())
             .map_err(|_| ConcurrentCaptureLimitError::TooLarge { count })?;
@@ -114,120 +108,102 @@ impl ConcurrentCaptureLimit {
         Ok(Self(count))
     }
 
-    /// Maximum number of simultaneous retained or suppressed streams.
+    /// The limit.
     #[must_use]
     pub const fn get(self) -> usize {
         self.0.get()
     }
 }
 
-impl TryFrom<u64> for CaptureDurationLimit {
-    type Error = CaptureLimitError;
-    fn try_from(value: u64) -> Result<Self, Self::Error> {
-        Self::try_from_seconds(value)
-    }
-}
-impl From<CaptureDurationLimit> for u64 {
-    fn from(value: CaptureDurationLimit) -> Self {
-        value.as_seconds()
-    }
-}
-impl TryFrom<u64> for ConcurrentCaptureLimit {
-    type Error = ConcurrentCaptureLimitError;
-    fn try_from(value: u64) -> Result<Self, Self::Error> {
-        Self::try_from_count(value)
-    }
-}
-impl From<ConcurrentCaptureLimit> for usize {
-    fn from(value: ConcurrentCaptureLimit) -> Self {
-        value.get()
-    }
-}
-
-macro_rules! numeric_format {
-    ($value:ty, $getter:ident; $($format:ident),+ $(,)?) => {
-        $(impl fmt::$format for $value {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::$format::fmt(&self.$getter(), formatter) }
-        })+
-    };
-}
-numeric_format!(CaptureDurationLimit, as_seconds; Display, Binary, Octal, LowerHex, UpperHex, LowerExp, UpperExp);
-numeric_format!(ConcurrentCaptureLimit, get; Display, Binary, Octal, LowerHex, UpperHex, LowerExp, UpperExp);
-
-/// Invalid simultaneous-capture policy.
+/// Why a number is no [`ConcurrentCaptureLimit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ConcurrentCaptureLimitError {
-    /// A zero count would reject every transmission.
-    #[error("concurrent capture count must be greater than zero")]
+    /// It is zero.
+    #[error("the limit must be at least 1")]
     Zero,
-    /// The count cannot be represented on this platform.
-    #[error("concurrent capture count {count} exceeds this platform's addressable capacity")]
+    /// This system cannot address so many.
+    #[error("a limit of {count} is too large")]
     TooLarge {
-        /// Rejected operator-supplied count.
+        /// The number.
         count: NonZeroU64,
     },
 }
 
-/// A new stream could not be admitted without exceeding the operator's
-/// aggregate capture-state bound.
+/// A transmission began while as many as allowed were open. It is not recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "stream {stream_id:04X} exceeds the configured maximum of {max_concurrent} concurrent captures"
+    "transmission {stream_id:04X} is one more than the {max_concurrent} that are recorded at the same time"
 )]
 pub struct CaptureCapacityError {
-    /// Stream identifier that was rejected.
+    /// The stream ID of the transmission.
     pub stream_id: u16,
-    /// Configured simultaneous-capture limit.
+    /// The limit.
     pub max_concurrent: usize,
 }
 
-/// Frames missing between consecutive received seq values.
+/// Counts the frames that were lost between the received ones.
 ///
-/// The single source of truth for D-STAR gap accounting, shared by
-/// the capture core, the audio decoder, the feature extractor, and
-/// the dvrec importer so they can never diverge. Both the wire seq
-/// and the previous seq are untrusted bytes: a corrupted frame (or
-/// the 0x40 EOT flag riding the seq byte) can be out of the 0..=20
-/// alphabet, and such a value must contribute no gaps rather than
-/// underflow the modular distance. A duplicate seq is zero gaps.
-#[must_use]
-pub(crate) fn seq_gap(prev: u8, seq: u8) -> u64 {
-    if u16::from(seq) >= SEQ_MODULUS || u16::from(prev) >= SEQ_MODULUS {
-        return 0;
-    }
-    let distance = (u16::from(seq) + SEQ_MODULUS - u16::from(prev)) % SEQ_MODULUS;
-    u64::from(distance.saturating_sub(1))
+/// The recording, its audio, its features and the import all count with it, so
+/// their times agree.
+#[derive(Debug, Default)]
+pub(crate) struct GapInference {
+    order: FrameOrder,
 }
 
-/// One received voice frame, archived exactly as it arrived.
+impl GapInference {
+    pub(crate) const fn new() -> Self {
+        Self {
+            order: FrameOrder::new(),
+        }
+    }
+
+    /// How many frames were lost directly before the frame with this sequence
+    /// byte.
+    ///
+    /// Zero for a frame that came late or twice. A byte above 20 is no frame
+    /// number: nothing is lost before it, and the frame after it starts a new
+    /// order.
+    pub(crate) const fn missing_before(&mut self, seq: u8) -> u8 {
+        if let Some(sequence) = FrameSequence::new(seq) {
+            self.order.observe(sequence).missing()
+        } else {
+            self.order = FrameOrder::new();
+            0
+        }
+    }
+}
+
+/// A voice frame as it was received, 20 ms of speech.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FrameRecord {
-    /// Raw sequence byte, including values outside the 0..=20 sequence alphabet.
+    /// The sequence byte. A sender counts from 0 to 20 and starts again;
+    /// another value is damage.
     pub seq: u8,
-    /// 9-byte AMBE voice payload.
+    /// The speech in AMBE.
     pub ambe: [u8; 9],
-    /// 3-byte slow-data payload.
+    /// The slow data beside the speech, scrambled as it was sent.
     pub slow_data: [u8; 3],
 }
 
-/// Why a recording ended.
+/// Why a recording ends where it does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EndReason {
-    /// Real end-of-transmission packet.
+    /// The station ended its transmission.
     Eot,
-    /// Synthesized after the protocol inactivity window.
+    /// No packet came any more, and none that says that the transmission is
+    /// over.
     Inactivity,
-    /// The session dropped while the stream was open.
+    /// The link ended before the transmission.
     Disconnect,
-    /// Stargazer was shut down while the stream was open.
+    /// The recorder or the target was stopped before the transmission ended.
     Shutdown,
-    /// The operator's retention limit was reached; the archived prefix is
-    /// complete, and the rest of the stream was deliberately discarded.
+    /// The transmission was longer than the [`CaptureDurationLimit`]. The
+    /// recording has its beginning.
     CaptureLimit,
 }
 
 impl EndReason {
-    /// Lowercase name used in metadata JSON.
+    /// The name in the metadata of a recording.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -240,7 +216,7 @@ impl EndReason {
     }
 }
 
-/// Recording target and optional live connection metadata.
+/// Where a transmission was heard, and over which connection it came.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamOrigin {
     target: TargetKey,
@@ -249,7 +225,7 @@ pub struct StreamOrigin {
 }
 
 impl StreamOrigin {
-    /// Stamp a live connection's checked target and resolved peer.
+    /// Received over a link to this target, from this address.
     #[must_use]
     pub fn new(target: Target, peer: SocketAddr) -> Self {
         Self {
@@ -258,7 +234,7 @@ impl StreamOrigin {
             peer: Some(peer),
         }
     }
-    /// Identify an imported archive without claiming a live host or peer.
+    /// Read from a file. The connection is not known.
     #[must_use]
     pub const fn imported(target: TargetKey) -> Self {
         Self {
@@ -267,224 +243,282 @@ impl StreamOrigin {
             peer: None,
         }
     }
-    /// Checked reflector/module path component.
+    /// The reflector and the module.
     #[must_use]
     pub const fn target(&self) -> &TargetKey {
         &self.target
     }
-    /// Live configured endpoint, absent for imported packet logs.
+    /// The target with its protocol and host. `None` for an imported recording.
     #[must_use]
     pub const fn endpoint(&self) -> Option<&Target> {
         self.endpoint.as_ref()
     }
-    /// Resolved peer, absent for imported packet logs.
+    /// The address of the reflector. `None` for an imported recording.
     #[must_use]
     pub const fn peer(&self) -> Option<SocketAddr> {
         self.peer
     }
 }
 
-/// A DPRS position report seen inside a stream's slow data.
-#[derive(Debug, Clone)]
+/// Where a station said that it is, in a D-PRS sentence of its slow data.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DprsSeen {
-    /// The parsed report.
-    pub report: DprsReport,
-    /// Index into the recording's frames (arrival order) of the
-    /// frame whose fragment completed the report.
+    /// The station, by the sentence.
+    pub source: DprsSource,
+    /// Its place, symbol and comment.
+    pub report: AprsPosition,
+    /// The index in [`CompletedRecording::frames`] of the frame that completed
+    /// the sentence.
     pub at_frame: usize,
 }
 
-/// A finished transmission, ready to be written to disk.
+/// A finished transmission. A [`Writer`](crate::writer::Writer) saves it.
 #[derive(Debug, Clone)]
 pub struct CompletedRecording {
-    /// Connection the stream arrived on.
     pub(crate) origin: StreamOrigin,
-    /// D-STAR stream id.
     pub(crate) stream_id: StreamId,
-    /// Decoded voice header, if one was received.
     pub(crate) header: Option<DstarHeader>,
-    /// Stringified lenient-parse diagnostics from the header.
     pub(crate) header_diagnostics: Vec<String>,
-    /// Wall clock when the stream opened.
     pub(crate) started_at: DateTime<Utc>,
-    /// Wall clock when the stream was finalized.
     pub(crate) ended_at: DateTime<Utc>,
-    /// Why the stream ended.
     pub(crate) end_reason: EndReason,
-    /// Frames in arrival order.
     pub(crate) frames: Vec<FrameRecord>,
-    /// Missing frames inferred from seq discontinuities.
     pub(crate) gaps: u64,
-    /// Validated printable-ASCII D-STAR TX message, without trailing
-    /// wire-space padding. Invalid textual bytes remain available through
-    /// [`Self::text_bytes`] and never receive replacement characters.
     pub(crate) text: Option<String>,
-    /// The TX message's raw 20 wire bytes, kept losslessly.
     pub(crate) text_bytes: Option<[u8; 20]>,
-    /// DPRS position reports in arrival order.
     pub(crate) dprs: Vec<DprsSeen>,
 }
 
 impl CompletedRecording {
-    /// Frames the transmission should have had: received + gaps.
+    /// How many frames were sent: those received and those lost.
     #[must_use]
     pub fn expected_frames(&self) -> u64 {
         u64::try_from(self.frames.len()).unwrap_or_else(|_| unreachable!("validated capture count"))
             + self.gaps
     }
 
-    /// Codec-time duration: expected frames × 20 ms.
+    /// How long the audio is, in seconds: 0.02 for each frame that was sent.
     #[must_use]
     #[expect(
         clippy::cast_precision_loss,
-        reason = "codec duration is the nearest representable f64 projection of a checked u64 frame count"
+        reason = "a count of frames that f64 cannot hold is a recording of millions of years"
     )]
     pub fn duration_s(&self) -> f64 {
         self.expected_frames() as f64 * 0.02
     }
 
-    /// Recording target and live metadata, if available.
+    /// The reflector, the module and the connection.
     #[must_use]
     pub const fn origin(&self) -> &StreamOrigin {
         &self.origin
     }
-    /// Nonzero stream identifier.
+    /// The stream ID, which all packets of the transmission have in common.
     #[must_use]
     pub const fn stream_id(&self) -> StreamId {
         self.stream_id
     }
-    /// Received header, if present.
+    /// The header with the callsigns. `None` if it was not received.
     #[must_use]
     pub const fn header(&self) -> Option<&DstarHeader> {
         self.header.as_ref()
     }
-    /// Header parser diagnostics in arrival order.
+    /// What is unusual about the header, in words.
     #[must_use]
     pub fn header_diagnostics(&self) -> &[String] {
         &self.header_diagnostics
     }
-    /// Caller-supplied stream opening time.
+    /// When the first packet came.
     #[must_use]
     pub const fn started_at(&self) -> DateTime<Utc> {
         self.started_at
     }
-    /// Caller-supplied finalization time.
+    /// When the recording ended. Packets can come late, so this is not
+    /// [`Self::started_at`] plus [`Self::duration_s`].
     #[must_use]
     pub const fn ended_at(&self) -> DateTime<Utc> {
         self.ended_at
     }
-    /// Finalization trigger.
+    /// Why the recording ended.
     #[must_use]
     pub const fn end_reason(&self) -> EndReason {
         self.end_reason
     }
-    /// Losslessly retained received frames.
+    /// The received frames, in the order in which they came.
     #[must_use]
     pub fn frames(&self) -> &[FrameRecord] {
         &self.frames
     }
-    /// Missing codec frames inferred from the sequence alphabet.
+    /// How many frames were lost, as the sequence bytes tell.
     #[must_use]
     pub const fn gaps(&self) -> u64 {
         self.gaps
     }
-    /// Printable received TX text without trailing padding.
+    /// The first text of the transmission, without the spaces at its end.
+    /// `None` if there was none, or if it is empty or not printable ASCII.
     #[must_use]
     pub fn text(&self) -> Option<&str> {
         self.text.as_deref()
     }
-    /// Lossless received TX message bytes.
+    /// The bytes of the first text, also when they are not printable.
     #[must_use]
     pub const fn text_bytes(&self) -> Option<&[u8; 20]> {
         self.text_bytes.as_ref()
     }
-    /// Parsed position reports and their frame indexes.
+    /// The positions that the station sent, in the order in which they came.
     #[must_use]
     pub fn dprs(&self) -> &[DprsSeen] {
         &self.dprs
     }
 }
 
-/// One in-progress stream.
+/// A transmission whose end has not come yet.
+///
+/// Received streams and imported packet logs are both put together with it.
 #[derive(Debug)]
-struct StreamCapture {
-    header: Option<DstarHeader>,
+pub(crate) struct StreamCapture {
+    pub(crate) header: Option<DstarHeader>,
     header_diagnostics: Vec<String>,
     started_at: DateTime<Utc>,
-    frames: Vec<FrameRecord>,
-    prev_seq: Option<u8>,
+    pub(crate) frames: Vec<FrameRecord>,
+    inference: GapInference,
     gaps: u64,
-    text_collector: SlowDataTextCollector,
-    assembler: SlowDataAssembler,
+    slow_data: SlowDataCollector,
     text: Option<String>,
     text_bytes: Option<[u8; 20]>,
     dprs: Vec<DprsSeen>,
 }
 
 impl StreamCapture {
-    const fn new(started_at: DateTime<Utc>) -> Self {
+    pub(crate) const fn new(started_at: DateTime<Utc>) -> Self {
         Self {
             header: None,
             header_diagnostics: Vec::new(),
             started_at,
             frames: Vec::new(),
-            prev_seq: None,
+            inference: GapInference::new(),
             gaps: 0,
-            text_collector: SlowDataTextCollector::new(),
-            assembler: SlowDataAssembler::new(),
+            slow_data: SlowDataCollector::new(),
             text: None,
             text_bytes: None,
             dprs: Vec::new(),
         }
     }
 
-    fn push_frame(&mut self, seq: u8, frame: &VoiceFrame) {
-        if let Some(prev) = self.prev_seq {
-            self.gaps += seq_gap(prev, seq);
+    /// Keep a header and what the decoder noted about it, unless one came
+    /// before.
+    pub(crate) fn set_header(&mut self, header: DstarHeader, diagnostics: Vec<String>) {
+        if self.header.is_none() {
+            self.header = Some(header);
+            self.header_diagnostics = diagnostics;
         }
-        self.prev_seq = Some(seq);
+    }
+
+    /// Add a frame, and read the text and the position that it completes.
+    pub(crate) fn push_frame(&mut self, seq: u8, frame: &VoiceFrame) {
+        self.gaps += u64::from(self.inference.missing_before(seq));
         self.frames.push(FrameRecord {
             seq,
             ambe: frame.ambe,
             slow_data: frame.slow_data,
         });
 
-        // Text: the collector wants every frame index, and index 0 is
-        // its documented reset signal for superframe sync.
-        self.text_collector.push(frame.slow_data, seq);
-        if self.text_bytes.is_none()
-            && let Some(msg) = self.text_collector.take_message()
-        {
-            self.text_bytes = Some(msg.into_bytes());
-            if let Ok(text) = msg.text()
-                && !text.is_empty()
-            {
-                self.text = Some(text.to_owned());
+        // A byte above 20 is no frame number; the frame after it shows a gap.
+        let Some(sequence) = FrameSequence::new(seq) else {
+            return;
+        };
+        for received in self.slow_data.push(sequence, frame.slow_data) {
+            match received {
+                Ok(SlowData::Text(message)) => self.keep_first_text(message),
+                Ok(SlowData::Gps(line)) => self.keep_report(&line),
+                // The archived frames hold everything else and damaged data.
+                Ok(_) | Err(_) => {}
             }
-        }
-
-        if let Some(SlowDataBlock::Gps(sentence_bytes)) = self.assembler.push(frame.slow_data, seq)
-            && let Ok(sentence) = std::str::from_utf8(&sentence_bytes)
-        {
-            self.consume_gps_sentence(sentence);
         }
     }
 
-    /// Parse a completed GPS slow-data sentence; keep DPRS reports,
-    /// silently skip plain NMEA (common from GPS-equipped radios).
-    fn consume_gps_sentence(&mut self, sentence: &str) {
-        if let Ok(report) = sentence.parse::<DprsReport>() {
+    fn keep_first_text(&mut self, message: SlowDataTextMessage) {
+        if self.text_bytes.is_some() {
+            return;
+        }
+        self.text_bytes = Some(*message.as_bytes());
+        self.text = message
+            .text()
+            .ok()
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned);
+    }
+
+    /// Keep the place of the station, if the line that the last frame completed
+    /// is a D-PRS sentence with it. The sentences of GPS receivers name no
+    /// station and stay in the archived frames only.
+    fn keep_report(&mut self, line: &GpsLine) {
+        let packet = line
+            .candidates()
+            .find_map(|text| text.parse::<DprsPacket>().ok());
+        if let Some(packet) = packet
+            && let Ok(AprsData::Position(report)) = packet.data()
+        {
             self.dprs.push(DprsSeen {
+                source: packet.source().clone(),
                 report,
                 at_frame: self.frames.len().saturating_sub(1),
             });
         }
     }
+
+    /// The recording of the finished transmission.
+    pub(crate) fn complete(
+        self,
+        origin: StreamOrigin,
+        stream_id: StreamId,
+        end_reason: EndReason,
+        ended_at: DateTime<Utc>,
+    ) -> CompletedRecording {
+        CompletedRecording {
+            origin,
+            stream_id,
+            header: self.header,
+            header_diagnostics: self.header_diagnostics,
+            started_at: self.started_at,
+            ended_at,
+            end_reason,
+            frames: self.frames,
+            gaps: self.gaps,
+            text: self.text,
+            text_bytes: self.text_bytes,
+            dprs: self.dprs,
+        }
+    }
 }
 
-/// Assembles voice events into [`CompletedRecording`]s, keyed by
-/// stream id and tolerant of every arrival order the protocols
-/// produce (frames before header, interleaved streams, missing EOT).
+/// Joins the voice events of one link to [`CompletedRecording`]s.
+///
+/// The stream ID of a packet tells its transmission. A transmission can begin
+/// without its header, end without a last packet, and overlap others.
+///
+/// ```
+/// use chrono::Utc;
+/// use dstar_gateway_core::{StreamId, VoiceFrame};
+/// use stargazer::capture::{
+///     CaptureDurationLimit, CaptureManager, ConcurrentCaptureLimit, EndReason, StreamOrigin,
+/// };
+///
+/// let mut captures = CaptureManager::new(
+///     StreamOrigin::imported("REF030-C".parse()?),
+///     CaptureDurationLimit::new(3600)?,
+///     ConcurrentCaptureLimit::new(4)?,
+/// );
+/// let stream = StreamId::new(0x1234).ok_or("zero is no stream ID")?;
+/// // The frames 2 and 3 got lost.
+/// for seq in [0, 1, 4] {
+///     captures.on_voice_frame(stream, seq, &VoiceFrame::silence(), Utc::now())?;
+/// }
+/// let recording = captures
+///     .on_voice_end(stream, EndReason::Eot, Utc::now())
+///     .ok_or("nothing was received")?;
+/// assert_eq!((recording.frames().len(), recording.gaps()), (3, 2));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug)]
 pub struct CaptureManager {
     origin: StreamOrigin,
@@ -495,7 +529,7 @@ pub struct CaptureManager {
 }
 
 impl CaptureManager {
-    /// Create a manager for one connection's streams and retention policy.
+    /// Record what comes from `origin`, within these limits.
     #[must_use]
     pub fn new(
         origin: StreamOrigin,
@@ -511,13 +545,15 @@ impl CaptureManager {
         }
     }
 
-    /// Handle a `VoiceStart`: open a capture, or attach the header
-    /// to a capture opened by frames that beat the header.
+    /// A header came, with what the decoder noted about it.
+    ///
+    /// It begins a transmission, or belongs to one whose frames came first. A
+    /// second header of the same transmission changes nothing.
     ///
     /// # Errors
     ///
-    /// Returns [`CaptureCapacityError`] when admitting a new stream would
-    /// exceed the configured simultaneous-capture limit.
+    /// Returns [`CaptureCapacityError`] when as many transmissions as allowed
+    /// are open. This one is not recorded.
     pub fn on_voice_start(
         &mut self,
         stream_id: StreamId,
@@ -532,29 +568,23 @@ impl CaptureManager {
         if !self.open.contains_key(&raw_id) {
             self.ensure_capacity(raw_id)?;
         }
-        let entry = self
-            .open
+        self.open
             .entry(raw_id)
-            .or_insert_with(|| StreamCapture::new(now));
-        // Attach without touching accumulated frames; keep the first
-        // header if the core ever re-emits one.
-        if entry.header.is_none() {
-            entry.header = Some(header);
-            entry.header_diagnostics = diagnostics;
-        }
+            .or_insert_with(|| StreamCapture::new(now))
+            .set_header(header, diagnostics);
         Ok(())
     }
 
-    /// Handle a `VoiceFrame`, opening a headerless capture if necessary.
+    /// A voice frame came. It begins a transmission if its header is missing.
     ///
-    /// Returns a partial recording with [`EndReason::CaptureLimit`] when this
-    /// is the first frame beyond the configured retained prefix. Later frames
-    /// for that stream are rejected until its end event and return `None`.
+    /// Returns a recording, with [`EndReason::CaptureLimit`], when the
+    /// transmission already has as many frames as the limit allows. This frame
+    /// and all later ones of the transmission are dropped.
     ///
     /// # Errors
     ///
-    /// Returns [`CaptureCapacityError`] when a headerless new stream would
-    /// exceed the configured simultaneous-capture limit.
+    /// Returns [`CaptureCapacityError`] when the frame begins a transmission
+    /// and as many as allowed are open. This one is not recorded.
     pub fn on_voice_frame(
         &mut self,
         stream_id: StreamId,
@@ -575,9 +605,9 @@ impl CaptureManager {
                 return Ok(None);
             };
             let _newly_limited = self.limit_reached.insert(raw_id);
-            return Ok(Some(self.complete(
+            return Ok(Some(capture.complete(
+                self.origin.clone(),
                 stream_id,
-                capture,
                 EndReason::CaptureLimit,
                 now,
             )));
@@ -585,16 +615,15 @@ impl CaptureManager {
         if !self.open.contains_key(&raw_id) {
             self.ensure_capacity(raw_id)?;
         }
-        let entry = self
-            .open
+        self.open
             .entry(raw_id)
-            .or_insert_with(|| StreamCapture::new(now));
-        entry.push_frame(seq, frame);
+            .or_insert_with(|| StreamCapture::new(now))
+            .push_frame(seq, frame);
         Ok(None)
     }
 
-    /// Handle a `VoiceEnd`: finalize and return the recording.
-    /// Returns `None` for unknown stream ids.
+    /// A transmission ended. Returns its recording, or `None` if nothing of it
+    /// came or its recording was returned at the limit.
     pub fn on_voice_end(
         &mut self,
         stream_id: StreamId,
@@ -606,10 +635,10 @@ impl CaptureManager {
             return None;
         }
         let capture = self.open.remove(&raw_id)?;
-        Some(self.complete(stream_id, capture, end_reason, now))
+        Some(capture.complete(self.origin.clone(), stream_id, end_reason, now))
     }
 
-    /// Finalize every open stream (session drop / shutdown).
+    /// The link ended. Returns the recordings of all open transmissions.
     pub fn finalize_all(
         &mut self,
         end_reason: EndReason,
@@ -620,13 +649,13 @@ impl CaptureManager {
         let drained: Vec<(u16, StreamCapture)> = self.open.drain().collect();
         for (raw_id, capture) in drained {
             if let Some(stream_id) = StreamId::new(raw_id) {
-                done.push(self.complete(stream_id, capture, end_reason, now));
+                done.push(capture.complete(self.origin.clone(), stream_id, end_reason, now));
             }
         }
         done
     }
 
-    /// Number of currently open streams.
+    /// How many transmissions are open, with those whose rest is dropped.
     #[must_use]
     pub fn active_count(&self) -> usize {
         self.open.len() + self.limit_reached.len()
@@ -642,35 +671,12 @@ impl CaptureManager {
             Ok(())
         }
     }
-
-    fn complete(
-        &self,
-        stream_id: StreamId,
-        capture: StreamCapture,
-        end_reason: EndReason,
-        now: DateTime<Utc>,
-    ) -> CompletedRecording {
-        CompletedRecording {
-            origin: self.origin.clone(),
-            stream_id,
-            header: capture.header,
-            header_diagnostics: capture.header_diagnostics,
-            started_at: capture.started_at,
-            ended_at: now,
-            end_reason,
-            frames: capture.frames,
-            gaps: capture.gaps,
-            text: capture.text,
-            text_bytes: capture.text_bytes,
-            dprs: capture.dprs,
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dstar_gateway_core::{Callsign, HeaderFlags, Suffix};
+    use dstar_gateway_core::{Callsign, HeaderFlags, SlowDataBlock, Suffix};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -704,11 +710,11 @@ mod tests {
     }
 
     fn limit(seconds: u64) -> TestResult<CaptureDurationLimit> {
-        Ok(CaptureDurationLimit::try_from_seconds(seconds)?)
+        Ok(CaptureDurationLimit::new(seconds)?)
     }
 
     fn concurrent(count: u64) -> TestResult<ConcurrentCaptureLimit> {
-        Ok(ConcurrentCaptureLimit::try_from_count(count)?)
+        Ok(ConcurrentCaptureLimit::new(count)?)
     }
 
     fn manager() -> TestResult<CaptureManager> {
@@ -719,15 +725,42 @@ mod tests {
         assert!(
             mgr.on_voice_start(stream_id, header(), Vec::new(), t0())
                 .is_ok(),
-            "ordinary test traffic must remain below the concurrent capture limit"
+            "as few transmissions at once as the limit allows"
         );
     }
 
-    fn retain(mgr: &mut CaptureManager, stream_id: StreamId, seq: u8, frame: &VoiceFrame) {
+    fn receive(mgr: &mut CaptureManager, stream_id: StreamId, seq: u8, frame: &VoiceFrame) {
         assert!(
             matches!(mgr.on_voice_frame(stream_id, seq, frame, t0()), Ok(None)),
-            "ordinary test traffic must remain below the capture limit"
+            "a transmission that is shorter than the limit"
         );
+    }
+
+    /// Receive the frames that carry these blocks, from frame 0 on.
+    fn receive_blocks(mgr: &mut CaptureManager, stream_id: StreamId, blocks: &[SlowDataBlock]) {
+        let mut sequence = FrameSequence::ZERO;
+        for slow_data in blocks.iter().copied().flat_map(SlowDataBlock::fragments) {
+            if sequence == FrameSequence::ZERO {
+                receive(mgr, stream_id, 0, &frame(0));
+                sequence = sequence.next();
+            }
+            let voice = VoiceFrame {
+                ambe: [0; 9],
+                slow_data,
+            };
+            receive(mgr, stream_id, sequence.get(), &voice);
+            sequence = sequence.next();
+        }
+    }
+
+    /// Receive 50 frames in order, from frame 0 on.
+    fn receive_one_second(mgr: &mut CaptureManager, stream_id: StreamId) {
+        let mut sequence = FrameSequence::ZERO;
+        for _ in 0..50 {
+            let seq = sequence.get();
+            receive(mgr, stream_id, seq, &frame(seq));
+            sequence = sequence.next();
+        }
     }
 
     fn t0() -> DateTime<Utc> {
@@ -735,14 +768,28 @@ mod tests {
     }
 
     #[test]
-    fn seq_gap_helper_covers_wrap_dup_and_wild() {
-        assert_eq!(seq_gap(0, 1), 0, "adjacent = no gap");
-        assert_eq!(seq_gap(1, 3), 1, "one missing");
-        assert_eq!(seq_gap(19, 1), 2, "wrap: 20 and 0 missing between 19 and 1");
-        assert_eq!(seq_gap(5, 5), 0, "duplicate = no gap (was 20 in dvrec)");
-        assert_eq!(seq_gap(5, 200), 0, "out-of-alphabet seq guarded");
-        assert_eq!(seq_gap(200, 5), 0, "out-of-alphabet prev guarded");
-        assert_eq!(seq_gap(20, 0), 0, "20 -> 0 is adjacent across the wrap");
+    fn gaps_come_from_frame_numbers_only() {
+        let missing = |numbers: &[u8]| {
+            let mut inference = GapInference::new();
+            numbers
+                .iter()
+                .map(|&seq| inference.missing_before(seq))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(missing(&[0, 1, 3]), [0, 0, 1], "2 is missing");
+        assert_eq!(missing(&[19, 1]), [0, 2], "20 and 0 are missing");
+        assert_eq!(missing(&[20, 0]), [0, 0], "0 follows 20");
+        assert_eq!(missing(&[5, 5, 6]), [0, 0, 0], "5 came twice");
+        assert_eq!(
+            missing(&[5, 7, 6, 8]),
+            [0, 1, 0, 0],
+            "6 came late, and nothing is missing before it"
+        );
+        assert_eq!(
+            missing(&[5, 200, 9, 255, 3]),
+            [0, 0, 0, 0, 0],
+            "a byte above 20 starts a new order"
+        );
     }
 
     #[test]
@@ -750,22 +797,16 @@ mod tests {
         let one_second = limit(1)?;
         assert_eq!(one_second.as_seconds(), 1);
         assert_eq!(one_second.as_frames(), 50);
+        assert_eq!(CaptureDurationLimit::new(0), Err(CaptureLimitError::Zero));
         assert_eq!(
-            CaptureDurationLimit::try_from_seconds(0),
-            Err(CaptureLimitError::Zero)
-        );
-        assert_eq!(
-            ConcurrentCaptureLimit::try_from_count(0),
+            ConcurrentCaptureLimit::new(0),
             Err(ConcurrentCaptureLimitError::Zero)
         );
-        assert!(CaptureDurationLimit::try_from_seconds(u64::MAX / 50).is_err());
+        assert!(CaptureDurationLimit::new(u64::MAX / 50).is_err());
         let maximum = (u64::try_from(usize::MAX)? / 50).min(u64::MAX / 1000);
-        assert_eq!(
-            CaptureDurationLimit::try_from_seconds(maximum)?.as_seconds(),
-            maximum
-        );
+        assert_eq!(CaptureDurationLimit::new(maximum)?.as_seconds(), maximum);
         assert!(matches!(
-            CaptureDurationLimit::try_from_seconds(maximum + 1),
+            CaptureDurationLimit::new(maximum + 1),
             Err(CaptureLimitError::TooLarge { .. })
         ));
         Ok(())
@@ -775,15 +816,12 @@ mod tests {
     fn exact_capture_limit_can_still_end_normally() -> TestResult {
         let mut mgr = CaptureManager::new(origin()?, limit(1)?, concurrent(1)?);
         start(&mut mgr, sid(1));
-        for index in 0..50usize {
-            let seq = u8::try_from(index % usize::from(SEQ_MODULUS))?;
-            retain(&mut mgr, sid(1), seq, &frame(seq));
-        }
+        receive_one_second(&mut mgr, sid(1));
 
         let recording = mgr.on_voice_end(sid(1), EndReason::Eot, t0());
         assert!(
             matches!(recording, Some(ref value) if value.frames.len() == 50 && value.end_reason == EndReason::Eot),
-            "the configured frame count itself must not be treated as loss: {recording:?}"
+            "a transmission of exactly the limit is complete: {recording:?}"
         );
         Ok(())
     }
@@ -792,36 +830,33 @@ mod tests {
     fn first_excess_frame_finalizes_visible_prefix_and_suppresses_tail() -> TestResult {
         let mut mgr = CaptureManager::new(origin()?, limit(1)?, concurrent(1)?);
         start(&mut mgr, sid(1));
-        for index in 0..50usize {
-            let seq = u8::try_from(index % usize::from(SEQ_MODULUS))?;
-            retain(&mut mgr, sid(1), seq, &frame(seq));
-        }
+        receive_one_second(&mut mgr, sid(1));
 
         let overflow = mgr.on_voice_frame(sid(1), 8, &frame(8), t0());
         assert!(
             matches!(overflow, Ok(Some(ref value)) if value.frames.len() == 50 && value.end_reason == EndReason::CaptureLimit),
-            "the first unretained frame must return an explicitly partial recording: {overflow:?}"
+            "the first frame beyond the limit gives the recording of the beginning: {overflow:?}"
         );
         assert_eq!(
             mgr.active_count(),
             1,
-            "the limited stream remains suppressed"
+            "the rest of the transmission is dropped"
         );
         assert!(
             matches!(mgr.on_voice_frame(sid(1), 9, &frame(9), t0()), Ok(None)),
-            "the tail must not start a second headerless recording"
+            "the rest does not begin a second recording"
         );
         start(&mut mgr, sid(1));
         assert!(
             mgr.on_voice_end(sid(1), EndReason::Eot, t0()).is_none(),
-            "the real end only clears suppression; the partial recording was already emitted"
+            "its recording was returned at the limit"
         );
         assert_eq!(mgr.active_count(), 0);
         start(&mut mgr, sid(1));
         assert_eq!(
             mgr.active_count(),
             1,
-            "a stream id must be reusable after its normal end"
+            "the stream ID can come again after the end"
         );
         Ok(())
     }
@@ -847,14 +882,14 @@ mod tests {
                     max_concurrent: 1,
                 })
             ),
-            "frames that beat their header must obey the same aggregate bound"
+            "the limit holds also for a transmission without a header"
         );
         assert_eq!(mgr.active_count(), 1);
 
         assert!(
             mgr.on_voice_end(sid(1), EndReason::Inactivity, t0())
                 .is_some(),
-            "inactivity must finalize the admitted stream"
+            "a transmission that ends without a last packet"
         );
         start(&mut mgr, sid(2));
         assert_eq!(mgr.active_count(), 1);
@@ -866,7 +901,7 @@ mod tests {
         let mut mgr = manager()?;
         start(&mut mgr, sid(0x04D2));
         for seq in 0..=4u8 {
-            retain(&mut mgr, sid(0x04D2), seq, &frame(seq));
+            receive(&mut mgr, sid(0x04D2), seq, &frame(seq));
         }
         let rec = mgr
             .on_voice_end(sid(0x04D2), EndReason::Eot, t0())
@@ -885,9 +920,9 @@ mod tests {
     fn seq_gap_is_counted_including_wrap() -> TestResult {
         let mut mgr = manager()?;
         start(&mut mgr, sid(1));
-        // seq 18, 19, then jump to 1 (missing 20, 0) = gap 2
+        // The frames 20 and 0 are missing.
         for seq in [18u8, 19, 1] {
-            retain(&mut mgr, sid(1), seq, &frame(seq));
+            receive(&mut mgr, sid(1), seq, &frame(seq));
         }
         let rec = mgr.on_voice_end(sid(1), EndReason::Eot, t0());
         assert!(
@@ -897,18 +932,17 @@ mod tests {
         Ok(())
     }
 
-    /// Raw sequence bytes outside the alphabet are retained without inferred gaps.
     #[test]
     fn out_of_alphabet_seq_does_not_panic_or_count_gaps() -> TestResult {
         let mut mgr = manager()?;
         start(&mut mgr, sid(1));
         for seq in [3u8, 200, 3, 0xFF, 4] {
-            retain(&mut mgr, sid(1), seq, &frame(seq));
+            receive(&mut mgr, sid(1), seq, &frame(seq));
         }
         let rec = mgr.on_voice_end(sid(1), EndReason::Eot, t0());
         assert!(
             matches!(rec, Some(ref r) if r.frames.len() == 5 && r.gaps == 0),
-            "wild seq must be archived but never drive gap math: {rec:?}"
+            "a damaged sequence byte is kept and tells no gap: {rec:?}"
         );
         Ok(())
     }
@@ -918,7 +952,7 @@ mod tests {
         let mut mgr = manager()?;
         start(&mut mgr, sid(1));
         for seq in [3u8, 3, 4] {
-            retain(&mut mgr, sid(1), seq, &frame(seq));
+            receive(&mut mgr, sid(1), seq, &frame(seq));
         }
         let rec = mgr.on_voice_end(sid(1), EndReason::Eot, t0());
         assert!(matches!(rec, Some(ref r) if r.gaps == 0), "got {rec:?}");
@@ -928,15 +962,15 @@ mod tests {
     #[test]
     fn frames_before_header_open_a_capture_and_header_attaches() -> TestResult {
         let mut mgr = manager()?;
-        retain(&mut mgr, sid(7), 0, &frame(0));
-        retain(&mut mgr, sid(7), 1, &frame(1));
+        receive(&mut mgr, sid(7), 0, &frame(0));
+        receive(&mut mgr, sid(7), 1, &frame(1));
         assert_eq!(mgr.active_count(), 1);
         start(&mut mgr, sid(7));
-        retain(&mut mgr, sid(7), 2, &frame(2));
+        receive(&mut mgr, sid(7), 2, &frame(2));
         let rec = mgr.on_voice_end(sid(7), EndReason::Eot, t0());
         assert!(
             matches!(rec, Some(ref r) if r.frames.len() == 3 && r.header.is_some()),
-            "header attach must not reset frames: {rec:?}"
+            "the header joins the frames that came before it: {rec:?}"
         );
         Ok(())
     }
@@ -944,7 +978,7 @@ mod tests {
     #[test]
     fn never_headered_stream_completes_headerless() -> TestResult {
         let mut mgr = manager()?;
-        retain(&mut mgr, sid(9), 0, &frame(0));
+        receive(&mut mgr, sid(9), 0, &frame(0));
         let rec = mgr.on_voice_end(sid(9), EndReason::Inactivity, t0());
         assert!(
             matches!(rec, Some(ref r) if r.header.is_none()),
@@ -958,9 +992,9 @@ mod tests {
         let mut mgr = manager()?;
         start(&mut mgr, sid(1));
         start(&mut mgr, sid(2));
-        retain(&mut mgr, sid(1), 0, &frame(0));
-        retain(&mut mgr, sid(2), 0, &frame(0));
-        retain(&mut mgr, sid(1), 1, &frame(1));
+        receive(&mut mgr, sid(1), 0, &frame(0));
+        receive(&mut mgr, sid(2), 0, &frame(0));
+        receive(&mut mgr, sid(1), 1, &frame(1));
         assert_eq!(mgr.active_count(), 2);
         let r1 = mgr.on_voice_end(sid(1), EndReason::Eot, t0());
         assert!(
@@ -975,7 +1009,7 @@ mod tests {
     fn finalize_all_flushes_open_streams_with_reason() -> TestResult {
         let mut mgr = manager()?;
         start(&mut mgr, sid(1));
-        retain(&mut mgr, sid(1), 0, &frame(0));
+        receive(&mut mgr, sid(1), 0, &frame(0));
         start(&mut mgr, sid(2));
         let recs = mgr.finalize_all(EndReason::Shutdown, t0());
         assert_eq!(recs.len(), 2);
@@ -992,118 +1026,79 @@ mod tests {
     }
 
     #[test]
-    fn text_message_is_collected_from_encoded_fragments() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn text_message_is_collected_from_encoded_fragments() -> TestResult {
         let mut mgr = manager()?;
         start(&mut mgr, sid(1));
-        let message =
-            dstar_gateway_core::slowdata::SlowDataTextMessage::try_from_text("Asheville NC")?;
-        let fragments = message.encode();
-        // Frame 0 is the sync frame; text fragments ride frames 1..
-        retain(&mut mgr, sid(1), 0, &frame(0));
-        for (i, frag) in fragments.iter().enumerate() {
-            let seq = u8::try_from((i + 1) % 21)?;
-            let vf = VoiceFrame {
-                ambe: [0u8; 9],
-                slow_data: *frag,
-            };
-            retain(&mut mgr, sid(1), seq, &vf);
-        }
-        let rec = mgr.on_voice_end(sid(1), EndReason::Eot, t0());
-        assert!(
-            matches!(rec, Some(ref r) if r.text.as_deref() == Some("Asheville NC")),
-            "got {rec:?}"
-        );
-        assert!(
-            matches!(rec, Some(ref r) if r.text_bytes == Some(*b"Asheville NC        ")),
-            "raw message bytes must be kept losslessly: {rec:?}"
+        let message: SlowDataTextMessage = "Made-up text".parse()?;
+        receive_blocks(&mut mgr, sid(1), &message.blocks());
+        let rec = mgr
+            .on_voice_end(sid(1), EndReason::Eot, t0())
+            .ok_or("recording")?;
+        assert_eq!(rec.text(), Some("Made-up text"), "the text");
+        assert_eq!(
+            rec.text_bytes(),
+            Some(b"Made-up text        "),
+            "its bytes as received"
         );
         Ok(())
     }
 
     #[test]
-    fn invalid_first_text_message_is_retained_losslessly() -> Result<(), Box<dyn std::error::Error>>
-    {
-        use dstar_gateway_core::slowdata::SlowDataTextMessage;
-
+    fn a_first_text_that_is_not_ascii_is_kept_as_bytes() -> TestResult {
         let mut mgr = manager()?;
         start(&mut mgr, sid(1));
-        retain(&mut mgr, sid(1), 0, &frame(0));
-
         let mut invalid_bytes = *b"FIRST MESSAGE       ";
         invalid_bytes[0] = 0xB6;
         let invalid = SlowDataTextMessage::from_wire_bytes(invalid_bytes);
-        let valid = SlowDataTextMessage::try_from_text("later valid")?;
-        for (index, fragment) in invalid
-            .encode()
-            .into_iter()
-            .chain(valid.encode())
-            .enumerate()
-        {
-            let seq = u8::try_from(index + 1)?;
-            retain(
-                &mut mgr,
-                sid(1),
-                seq,
-                &VoiceFrame {
-                    ambe: [0; 9],
-                    slow_data: fragment,
-                },
-            );
-        }
-
-        let recording = mgr.on_voice_end(sid(1), EndReason::Eot, t0());
-        assert!(
-            matches!(
-                recording,
-                Some(ref value)
-                    if value.text.is_none() && value.text_bytes == Some(invalid_bytes)
-            ),
-            "the later valid message replaced the first raw message: {recording:?}"
+        let valid: SlowDataTextMessage = "later valid".parse()?;
+        receive_blocks(
+            &mut mgr,
+            sid(1),
+            &[invalid.blocks(), valid.blocks()].concat(),
+        );
+        let rec = mgr
+            .on_voice_end(sid(1), EndReason::Eot, t0())
+            .ok_or("recording")?;
+        assert_eq!(rec.text(), None, "the first message is no printable text");
+        assert_eq!(
+            rec.text_bytes(),
+            Some(&invalid_bytes),
+            "a later message does not replace the first"
         );
         Ok(())
     }
 
     #[test]
-    fn dprs_sentence_parses_into_report_with_frame_index() -> TestResult {
-        use dstar_gateway_core::dprs::{
-            DprsComment, DprsPosition, DprsSource, DprsSymbol, Latitude, Longitude, SymbolCode,
-            SymbolTable,
+    fn dprs_reports_are_kept_with_the_frame_that_completes_them() -> TestResult {
+        const REPORT: &str = "$$CRCB607,W1AW>APDPRS,DSTAR*:!4030.00N/06015.00W#/Test";
+        let mut mgr = manager()?;
+        start(&mut mgr, sid(1));
+        let blocks = [
+            GpsLine::new("$GPGGA,,,,,,0,,,,,,,,*66")?.blocks(),
+            GpsLine::new(&REPORT.replace("B607", "0000"))?.blocks(),
+            // The line end before the report is damaged.
+            GpsLine::new(&format!("$GPGGA,,,,,,0{REPORT}"))?.blocks(),
+        ]
+        .concat();
+        receive_blocks(&mut mgr, sid(1), &blocks);
+        let rec = mgr
+            .on_voice_end(sid(1), EndReason::Eot, t0())
+            .ok_or("recording")?;
+
+        let [seen] = rec.dprs() else {
+            return Err(format!("one report has a valid checksum: {:?}", rec.dprs()).into());
         };
-        let sentence = DprsReport::new(
-            DprsSource::new("W1AW")?,
-            DprsPosition {
-                latitude: Latitude::new(35.5)?,
-                longitude: Longitude::new(-82.55)?,
-            },
-            DprsSymbol::new(SymbolTable::Primary, SymbolCode::new('#')?),
-            DprsComment::new("/Asheville test")?,
-        )
-        .to_sentence();
-        let mut capture = StreamCapture::new(t0());
-        capture.push_frame(0, &frame(0));
-        capture.consume_gps_sentence(&sentence);
-        assert_eq!(capture.dprs.len(), 1);
-        let seen = capture.dprs.first().map(|d| d.at_frame);
-        assert_eq!(seen, Some(0));
-        let lat = capture.dprs.first().map(|d| d.report.latitude().degrees());
-        assert!(lat.is_some_and(|l| (l - 35.5).abs() < 0.001), "got {lat:?}");
-        capture.consume_gps_sentence(
-            "$$CRC0000,W1AW*>APDPRS,DSTAR*:!3530.00N/08233.00W#/Asheville test",
+        let packet: DprsPacket = REPORT.parse()?;
+        assert_eq!(
+            (&seen.source, AprsData::Position(seen.report.clone())),
+            (packet.source(), packet.data()?),
+            "the station and the position in the sentence"
         );
         assert_eq!(
-            capture.dprs.len(),
-            1,
-            "invalid checksums must not enter metadata"
+            seen.at_frame,
+            rec.frames().len() - 1,
+            "the last frame completes the line"
         );
         Ok(())
-    }
-
-    #[test]
-    fn non_dprs_gps_is_ignored() {
-        let mut capture = StreamCapture::new(t0());
-        capture.push_frame(0, &frame(0));
-        capture.consume_gps_sentence("$GPGGA,junk,fields*00");
-        assert!(capture.dprs.is_empty());
     }
 }

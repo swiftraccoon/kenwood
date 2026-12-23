@@ -1,8 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! TOML configuration: global settings plus one `[[record]]` entry
-//! per reflector, expanded into per-module [`Target`]s at load time.
+//! The settings of the recorder, a TOML file. The sample
+//! `stargazer.example.toml` in the workspace explains each of them.
+//!
+//! A `[[record]]` table names a reflector and one or more of its modules.
+//! [`Config::targets`] has a [`Target`] for each module.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -10,13 +13,17 @@ use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use dstar_gateway_core::hosts::{HostAddress, HostAddressError};
-use dstar_gateway_core::{DcsReflector, Module, ProtocolKind, RoutingCallsign};
+use checked_newtype::checked_text_traits;
+use dstar_gateway_core::hosts::{HostAddressError, HostEndpoint};
+use dstar_gateway_core::{ClientProtocol, Module, ProtocolKind, RoutingCallsign};
 use serde::Deserialize;
 
 use crate::capture::{CaptureDurationLimit, ConcurrentCaptureLimit};
 
-/// Reflector routing name safe as one filesystem component on supported platforms.
+/// The name of a reflector in upper case, such as `REF030`.
+///
+/// It is also a part of the name of a directory, so it has only characters that
+/// Windows, macOS and Linux allow there.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ReflectorName {
     text: String,
@@ -24,21 +31,15 @@ pub struct ReflectorName {
 }
 
 impl ReflectorName {
-    /// Validate at most seven ASCII routing bytes and normalize letters to uppercase.
+    /// Check a name of 1 to 7 ASCII characters. Lower case becomes upper case.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::ReflectorName`] for an empty or oversized name,
-    /// a path separator, Windows reserved name, control byte or reserved punctuation.
+    /// Returns [`ConfigError::ReflectorName`] for a name of another length, one
+    /// with a control character or one of `<>:"/\|?*`, one that ends in a space
+    /// or a dot, and one that Windows keeps for a device, such as `CON`,
+    /// `COM1` or `NUL.txt`.
     pub fn new(value: &str) -> Result<Self, ConfigError> {
-        let routing = Self::validate(value)?;
-        Ok(Self {
-            text: value.to_ascii_uppercase(),
-            routing,
-        })
-    }
-
-    fn validate(value: &str) -> Result<RoutingCallsign, ConfigError> {
         if value.is_empty()
             || value.len() > 7
             || value.ends_with([' ', '.'])
@@ -62,60 +63,27 @@ impl ReflectorName {
         {
             return Err(ConfigError::ReflectorName);
         }
-        RoutingCallsign::from_padded_bytes(upper).map_err(ConfigError::Callsign)
+        Ok(Self {
+            text: value.to_ascii_uppercase(),
+            routing: RoutingCallsign::from_padded_bytes(upper).map_err(ConfigError::Callsign)?,
+        })
     }
 
-    /// Borrow the normalized routing name.
+    /// The name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.text
     }
 
-    /// Obtain the validated padded routing callsign.
+    /// The name as the headers of the reflector have it.
     #[must_use]
     pub const fn routing_callsign(&self) -> RoutingCallsign {
         self.routing
     }
 }
 
-impl fmt::Display for ReflectorName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-impl AsRef<str> for ReflectorName {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-impl FromStr for ReflectorName {
-    type Err = ConfigError;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::new(value)
-    }
-}
-impl TryFrom<&str> for ReflectorName {
-    type Error = ConfigError;
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-impl TryFrom<String> for ReflectorName {
-    type Error = ConfigError;
-    fn try_from(mut value: String) -> Result<Self, Self::Error> {
-        let routing = Self::validate(&value)?;
-        value.make_ascii_uppercase();
-        Ok(Self {
-            text: value,
-            routing,
-        })
-    }
-}
-impl From<ReflectorName> for String {
-    fn from(value: ReflectorName) -> Self {
-        value.text
-    }
-}
+checked_text_traits!(ReflectorName, ConfigError);
+
 impl Ord for ReflectorName {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.text.cmp(&other.text)
@@ -127,24 +95,34 @@ impl PartialOrd for ReflectorName {
     }
 }
 
-/// A checked reflector/module directory and control identity.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// A module of a reflector, written as `REF030-C`.
+///
+/// This names a target of the recorder and the directory of its recordings.
+///
+/// ```
+/// use stargazer::config::TargetKey;
+///
+/// let target: TargetKey = "ref030-c".parse()?;
+/// assert_eq!(target.to_string(), "REF030-C");
+/// # Ok::<(), stargazer::config::ConfigError>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TargetKey {
     reflector: ReflectorName,
     module: Module,
 }
 impl TargetKey {
-    /// Pair a checked reflector name and module.
+    /// This module of this reflector.
     #[must_use]
     pub const fn new(reflector: ReflectorName, module: Module) -> Self {
         Self { reflector, module }
     }
-    /// Reflector routing name.
+    /// The name of the reflector.
     #[must_use]
     pub const fn reflector(&self) -> &ReflectorName {
         &self.reflector
     }
-    /// Remote module.
+    /// The module.
     #[must_use]
     pub const fn module(&self) -> Module {
         self.module
@@ -162,181 +140,160 @@ impl FromStr for TargetKey {
         Ok(Self::new(ReflectorName::new(name)?, parse_module(module)?))
     }
 }
-impl Ord for TargetKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.reflector
-            .cmp(&other.reflector)
-            .then_with(|| self.module.as_char().cmp(&other.module.as_char()))
-    }
-}
-impl PartialOrd for TargetKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
 
-pub(crate) const fn protocol_name(protocol: ProtocolKind) -> &'static str {
-    match protocol {
-        ProtocolKind::DPlus => "dplus",
-        ProtocolKind::DExtra => "dextra",
-        ProtocolKind::Dcs => "dcs",
-        _ => "unsupported",
-    }
-}
-
-/// One expanded record target: a single `(reflector, module)` pair.
+/// A module that is recorded, and how to reach its reflector.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
-    /// Reflector callsign as written in config, uppercased (e.g. `"REF030"`).
-    pub(crate) reflector: ReflectorName,
-    /// Typed reflector callsign (used in session setup; DCS embeds it
-    /// in wire packets and validates it).
-    pub(crate) reflector_callsign: RoutingCallsign,
-    /// Protocol to connect with.
-    pub(crate) protocol: ProtocolKind,
-    /// Host name or IP to connect to (resolved at connect time).
-    pub(crate) host: HostAddress,
-    /// UDP port.
-    pub(crate) port: NonZeroU16,
-    /// Reflector module to link to.
-    pub(crate) module: Module,
+    reflector: ReflectorName,
+    protocol: ClientProtocol,
+    endpoint: HostEndpoint,
+    module: Module,
 }
 
 impl Target {
-    /// Construct an endpoint; DCS additionally requires a `DCS` routing prefix.
+    /// A target for one module of a reflector.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::Callsign`] for an invalid DCS identity or
-    /// [`ConfigError::Protocol`] for an unsupported future protocol.
+    /// Returns [`ConfigError::Callsign`] for [`ProtocolKind::Dcs`] and a
+    /// reflector whose name does not begin with `DCS`.
     pub fn new(
         reflector: ReflectorName,
         protocol: ProtocolKind,
-        host: HostAddress,
-        port: NonZeroU16,
+        endpoint: HostEndpoint,
         module: Module,
     ) -> Result<Self, ConfigError> {
-        let reflector_callsign = reflector.routing_callsign();
-        match protocol {
-            ProtocolKind::Dcs => {
-                let _identity =
-                    DcsReflector::try_from(reflector_callsign).map_err(ConfigError::Callsign)?;
-            }
-            ProtocolKind::DPlus | ProtocolKind::DExtra => {}
-            _ => return Err(ConfigError::Protocol),
-        }
+        let protocol = ClientProtocol::for_reflector(protocol, reflector.routing_callsign())
+            .map_err(ConfigError::Callsign)?;
         Ok(Self {
             reflector,
-            reflector_callsign,
             protocol,
-            host,
-            port,
+            endpoint,
             module,
         })
     }
-    /// Reflector/module directory identity.
+    /// The reflector and the module.
     #[must_use]
     pub fn key(&self) -> TargetKey {
         TargetKey::new(self.reflector.clone(), self.module)
     }
-    /// Normalized reflector name.
+    /// The name of the reflector.
     #[must_use]
     pub const fn reflector(&self) -> &ReflectorName {
         &self.reflector
     }
-    /// Selected transport protocol.
+    /// The protocol of the reflector.
     #[must_use]
-    pub const fn protocol(&self) -> ProtocolKind {
+    pub const fn protocol(&self) -> ClientProtocol {
         self.protocol
     }
-    /// DNS name or IP literal resolved at connection time.
+    /// The host and the UDP port. Each attempt to connect looks the host up.
     #[must_use]
-    pub const fn host(&self) -> &HostAddress {
-        &self.host
+    pub const fn endpoint(&self) -> &HostEndpoint {
+        &self.endpoint
     }
-    /// Nonzero UDP port.
-    #[must_use]
-    pub const fn port(&self) -> NonZeroU16 {
-        self.port
-    }
-    /// Remote reflector module.
+    /// The module of the reflector.
     #[must_use]
     pub const fn module(&self) -> Module {
         self.module
     }
 }
 
-/// Fully validated configuration.
+/// The checked settings.
+///
+/// ```
+/// use stargazer::config::Config;
+///
+/// let config: Config = r#"
+///     callsign = "N0CALL"
+///     max_capture_seconds = 3600
+///     max_concurrent_captures = 4
+///
+///     [[record]]
+///     reflector = "XRF000"
+///     protocol = "dextra"
+///     host = "127.0.0.1"
+///     modules = ["A", "B"]
+/// "#
+/// .parse()?;
+/// let targets: Vec<_> = config.targets().iter().map(|target| target.key().to_string()).collect();
+/// assert_eq!(targets, ["XRF000-A", "XRF000-B"]);
+/// # Ok::<(), stargazer::config::ConfigError>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Operator callsign used for reflector login and `DPlus` auth.
     pub(crate) callsign: RoutingCallsign,
-    /// Base directory recordings are written under.
     pub(crate) recordings_dir: PathBuf,
-    /// Whether to decode and write a WAV alongside the raw AMBE.
     pub(crate) write_wav: bool,
-    /// Operator-selected maximum retained prefix for one transmission.
     pub(crate) capture_limit: CaptureDurationLimit,
-    /// Operator-selected maximum number of simultaneous stream states.
     pub(crate) concurrent_capture_limit: ConcurrentCaptureLimit,
-    /// Local module letter presented in rpt1 (A-E).
     pub(crate) local_module: Module,
-    /// Expanded record targets, one per `(reflector, module)`.
     pub(crate) targets: Vec<Target>,
 }
 
-/// Configuration loading and validation failures.
+/// Why a settings file is not used. The text names the file.
 #[derive(Debug, thiserror::Error)]
-pub enum ConfigError {
-    /// The file could not be read.
-    #[error("read {path}: {source}")]
-    Io {
-        /// Path that failed to read.
+pub enum LoadError {
+    /// It cannot be read.
+    #[error("read {}: {source}", path.display())]
+    Read {
+        /// The file.
         path: PathBuf,
-        /// Underlying I/O error.
-        #[source]
+        /// What the system reports.
         source: std::io::Error,
     },
-    /// The file is not valid TOML for the stargazer schema.
-    #[error("parse: {0}")]
+    /// It says something that is not allowed.
+    #[error("{}: {source}", path.display())]
+    Settings {
+        /// The file.
+        path: PathBuf,
+        /// What is wrong in it.
+        source: ConfigError,
+    },
+}
+
+/// What is wrong in a settings file, or in the name of a target.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// The text is not TOML, or a setting is missing, unknown or of the wrong
+    /// kind.
+    #[error(transparent)]
     Parse(#[from] toml::de::Error),
-    /// A routing callsign is invalid for the selected protocol.
-    #[error("routing callsign: {0}")]
-    Callsign(#[source] dstar_gateway_core::TypeError),
-    /// Reflector text is not a safe seven-byte routing/path component.
-    #[error("invalid reflector path component")]
+    /// `callsign` is not one of 1 to 7 ASCII characters, or the name of a
+    /// reflector with the protocol DCS does not begin with `DCS`.
+    #[error(transparent)]
+    Callsign(dstar_gateway_core::TypeError),
+    /// The text is no [`ReflectorName`].
+    #[error("reflector must be 1 to 7 characters that a directory name can have, such as REF030")]
     ReflectorName,
-    /// A target key is not a reflector name followed by one module.
-    #[error("target must be <reflector>-<module>")]
+    /// The text is no [`TargetKey`].
+    #[error("a target must be a reflector and a module, such as REF030-C")]
     TargetKey,
-    /// A protocol is not one of dplus, dextra and dcs.
+    /// `protocol` has another value.
     #[error("protocol must be dplus, dextra or dcs")]
     Protocol,
-    /// A module is not exactly one ASCII letter.
-    #[error("module must be one ASCII letter A-Z")]
+    /// A module is not one letter.
+    #[error("a module must be a letter from A to Z")]
     Module,
-    /// The local module exceeds the application's A-E policy.
-    #[error("local_module must be A-E under this application's configuration policy")]
+    /// `local_module` is another letter.
+    #[error("local_module must be a letter from A to E")]
     LocalModule,
-    /// A UDP endpoint has port zero.
-    #[error("UDP port must be nonzero")]
-    Port,
-    /// A DNS hostname or IP literal is invalid.
+    /// `host` is neither a host name nor an IP address.
     #[error("host: {0}")]
     Host(#[source] HostAddressError),
-    /// A record has no selected modules.
-    #[error("modules list is empty")]
+    /// `modules` is empty.
+    #[error("modules must have at least one letter")]
     NoModules,
-    /// The same reflector/module appears more than once.
-    #[error("duplicate target {0}")]
+    /// A module of a reflector is there twice.
+    #[error("{0} is there twice")]
     Duplicate(TargetKey),
-    /// No recording target was supplied.
-    #[error("no [[record]] targets configured")]
+    /// There is no `[[record]]` table.
+    #[error("there is no [[record]] table")]
     NoTargets,
-    /// The duration cannot be represented by the capture engine.
+    /// `max_capture_seconds` is 0 or too large.
     #[error("max_capture_seconds: {0}")]
     CaptureLimit(#[source] crate::capture::CaptureLimitError),
-    /// The concurrent stream bound cannot be represented.
+    /// `max_concurrent_captures` is 0 or too large.
     #[error("max_concurrent_captures: {0}")]
     ConcurrentLimit(#[source] crate::capture::ConcurrentCaptureLimitError),
 }
@@ -363,7 +320,7 @@ struct RawRecord {
     reflector: String,
     protocol: String,
     host: String,
-    port: Option<u16>,
+    port: Option<NonZeroU16>,
     modules: Vec<String>,
 }
 
@@ -379,42 +336,33 @@ fn default_local_module() -> String {
     "D".to_string()
 }
 
-impl Config {
-    /// Parse a complete checked configuration from TOML text.
-    ///
-    /// # Errors
-    ///
-    /// Returns the corresponding [`ConfigError`] for malformed TOML, routing or
-    /// endpoint syntax, invalid capture limits, empty targets or duplicate identities.
-    pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
+impl FromStr for Config {
+    type Err = ConfigError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
         let raw: RawConfig = toml::from_str(text)?;
 
-        let callsign = RoutingCallsign::new(&raw.callsign).map_err(ConfigError::Callsign)?;
+        let callsign = raw.callsign.parse().map_err(ConfigError::Callsign)?;
 
         let local_module = parse_module(&raw.local_module)?;
         if !matches!(local_module.as_char(), 'A'..='E') {
             return Err(ConfigError::LocalModule);
         }
 
-        let capture_limit = CaptureDurationLimit::try_from_seconds(raw.max_capture_seconds)
+        let capture_limit = CaptureDurationLimit::new(raw.max_capture_seconds)
             .map_err(ConfigError::CaptureLimit)?;
-        let concurrent_capture_limit =
-            ConcurrentCaptureLimit::try_from_count(raw.max_concurrent_captures)
-                .map_err(ConfigError::ConcurrentLimit)?;
+        let concurrent_capture_limit = ConcurrentCaptureLimit::new(raw.max_concurrent_captures)
+            .map_err(ConfigError::ConcurrentLimit)?;
 
         let mut targets = Vec::new();
         let mut seen = HashSet::new();
         for rec in &raw.records {
             let reflector = ReflectorName::new(rec.reflector.trim())?;
-            let protocol = match rec.protocol.as_str() {
-                "dplus" => ProtocolKind::DPlus,
-                "dextra" => ProtocolKind::DExtra,
-                "dcs" => ProtocolKind::Dcs,
-                _ => return Err(ConfigError::Protocol),
+            let protocol: ProtocolKind = rec.protocol.parse().map_err(|_| ConfigError::Protocol)?;
+            let endpoint = HostEndpoint {
+                address: rec.host.parse().map_err(ConfigError::Host)?,
+                port: rec.port.unwrap_or_else(|| protocol.default_port()),
             };
-            let host = HostAddress::new(&rec.host).map_err(ConfigError::Host)?;
-            let port = NonZeroU16::new(rec.port.unwrap_or_else(|| protocol.default_port()))
-                .ok_or(ConfigError::Port)?;
             if rec.modules.is_empty() {
                 return Err(ConfigError::NoModules);
             }
@@ -427,8 +375,7 @@ impl Config {
                 targets.push(Target::new(
                     reflector.clone(),
                     protocol,
-                    host.clone(),
-                    port,
+                    endpoint.clone(),
                     module,
                 )?);
             }
@@ -447,71 +394,66 @@ impl Config {
             targets,
         })
     }
+}
 
-    /// Load and validate the configuration file at `path`.
+impl Config {
+    /// Read a settings file.
     ///
     /// # Errors
     ///
-    /// [`ConfigError::Io`] if the file cannot be read, otherwise as
-    /// [`Config::from_toml`].
-    pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+    /// Returns [`LoadError::Read`] for a file that cannot be read, and
+    /// [`LoadError::Settings`] for one that says something wrong.
+    pub fn load(path: &Path) -> Result<Self, LoadError> {
+        let text = std::fs::read_to_string(path).map_err(|source| LoadError::Read {
             path: path.to_path_buf(),
             source,
         })?;
-        Self::from_toml(&text)
+        text.parse().map_err(|source| LoadError::Settings {
+            path: path.to_path_buf(),
+            source,
+        })
     }
 
-    /// Checked login routing identity.
+    /// The callsign that links to the reflectors.
     #[must_use]
     pub const fn callsign(&self) -> RoutingCallsign {
         self.callsign
     }
-    /// Root of the recording archive.
+    /// The directory of the recordings.
     #[must_use]
     pub fn recordings_dir(&self) -> &Path {
         &self.recordings_dir
     }
-    /// Whether to publish decoded WAV files.
+    /// Whether a recording gets a WAV file.
     #[must_use]
     pub const fn write_wav(&self) -> bool {
         self.write_wav
     }
-    /// Maximum retained codec duration for one stream.
+    /// How much of a transmission is recorded.
     #[must_use]
     pub const fn capture_limit(&self) -> CaptureDurationLimit {
         self.capture_limit
     }
-    /// Maximum simultaneous retained or suppressed stream states.
+    /// How many transmissions are recorded at the same time on one module.
     #[must_use]
     pub const fn concurrent_capture_limit(&self) -> ConcurrentCaptureLimit {
         self.concurrent_capture_limit
     }
-    /// Local A-E module used when linking.
+    /// The letter, A to E, with which the recorder tells its module to the
+    /// reflector.
     #[must_use]
     pub const fn local_module(&self) -> Module {
         self.local_module
     }
-    /// Complete expanded immutable target list.
+    /// The modules to record, in the order of the file.
     #[must_use]
     pub fn targets(&self) -> &[Target] {
         &self.targets
     }
 }
 
-impl FromStr for Config {
-    type Err = ConfigError;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::from_toml(value)
-    }
-}
-
-fn parse_module(s: &str) -> Result<Module, ConfigError> {
-    let mut chars = s.trim().chars();
-    let (Some(c), None) = (chars.next(), chars.next()) else {
-        return Err(ConfigError::Module);
-    };
-    Module::try_from_char(c.to_ascii_uppercase()).map_err(|_| ConfigError::Module)
+fn parse_module(text: &str) -> Result<Module, ConfigError> {
+    text.trim().parse().map_err(|_| ConfigError::Module)
 }
 
 #[cfg(test)]
@@ -541,7 +483,7 @@ modules = ["A", "B"]
 
     #[test]
     fn parses_and_expands_targets() -> TestResult {
-        let cfg = Config::from_toml(GOOD)?;
+        let cfg: Config = GOOD.parse()?;
         assert_eq!(cfg.targets.len(), 3);
         assert_eq!(cfg.recordings_dir, PathBuf::from("recordings"));
         assert!(cfg.write_wav);
@@ -551,18 +493,39 @@ modules = ["A", "B"]
         assert_eq!(cfg.local_module, Module::D);
         let t0 = cfg.targets.first().ok_or("no target 0")?;
         assert_eq!(t0.reflector.as_str(), "REF030", "reflector is uppercased");
-        assert_eq!(t0.port.get(), 20001, "dplus default port");
+        assert_eq!(t0.endpoint.port.get(), 20001, "dplus default port");
         assert_eq!(t0.module, Module::C);
         let t2 = cfg.targets.get(2).ok_or("no target 2")?;
-        assert_eq!(t2.port.get(), 30201, "explicit port wins");
+        assert_eq!(t2.endpoint.port.get(), 30201, "explicit port wins");
         assert_eq!(t2.module, Module::B);
         Ok(())
     }
 
     #[test]
+    fn the_sample_has_the_default_of_each_optional_setting() -> TestResult {
+        const SAMPLE: &str = include_str!("../../stargazer.example.toml");
+        let config: Config = SAMPLE.parse()?;
+        let target = config.targets.first().ok_or("no target")?;
+        assert_eq!(target.key().to_string(), "REF030-C", "the target");
+
+        let optional = ["recordings_dir", "write_wav", "local_module", "port"];
+        let required: Vec<&str> = SAMPLE
+            .lines()
+            .filter(|line| !optional.iter().any(|name| line.starts_with(name)))
+            .collect();
+        assert_eq!(
+            required.len() + optional.len(),
+            SAMPLE.lines().count(),
+            "the sample has all of them"
+        );
+        let defaults: Config = required.join("\n").parse()?;
+        assert_eq!(format!("{config:?}"), format!("{defaults:?}"), "the values");
+        Ok(())
+    }
+
+    #[test]
     fn rejects_unknown_protocol() {
-        let bad = GOOD.replace("dextra", "dmr");
-        let result = Config::from_toml(&bad);
+        let result = GOOD.replace("dextra", "dmr").parse::<Config>();
         assert!(
             matches!(result, Err(ConfigError::Protocol)),
             "got {result:?}"
@@ -571,15 +534,13 @@ modules = ["A", "B"]
 
     #[test]
     fn rejects_bad_module() {
-        let bad = GOOD.replace("\"C\"", "\"CC\"");
-        let result = Config::from_toml(&bad);
+        let result = GOOD.replace("\"C\"", "\"CC\"").parse::<Config>();
         assert!(matches!(result, Err(ConfigError::Module)), "got {result:?}");
     }
 
     #[test]
     fn rejects_local_module_outside_a_to_e() {
-        let bad = format!("local_module = \"G\"\n{GOOD}");
-        let result = Config::from_toml(&bad);
+        let result = format!("local_module = \"G\"\n{GOOD}").parse::<Config>();
         assert!(
             matches!(result, Err(ConfigError::LocalModule)),
             "got {result:?}"
@@ -588,8 +549,9 @@ modules = ["A", "B"]
 
     #[test]
     fn rejects_duplicate_target() {
-        let bad = GOOD.replace("[\"A\", \"B\"]", "[\"A\", \"A\"]");
-        let result = Config::from_toml(&bad);
+        let result = GOOD
+            .replace("[\"A\", \"B\"]", "[\"A\", \"A\"]")
+            .parse::<Config>();
         assert!(
             matches!(result, Err(ConfigError::Duplicate(_))),
             "got {result:?}"
@@ -598,9 +560,8 @@ modules = ["A", "B"]
 
     #[test]
     fn rejects_empty_config() {
-        let result = Config::from_toml(
-            "callsign = \"W1AW\"\nmax_capture_seconds = 60\nmax_concurrent_captures = 1\n",
-        );
+        let result = "callsign = \"W1AW\"\nmax_capture_seconds = 60\nmax_concurrent_captures = 1\n"
+            .parse::<Config>();
         assert!(
             matches!(result, Err(ConfigError::NoTargets)),
             "got {result:?}"
@@ -620,12 +581,15 @@ modules = ["A", "B"]
         assert_eq!(target.to_string(), "REF030-C");
         assert!("../..-C".parse::<TargetKey>().is_err());
         assert!("REF030-C/D".parse::<TargetKey>().is_err());
-        assert!(Config::from_toml(&GOOD.replace("port = 30201", "port = 0")).is_err());
-        assert!(
-            Config::from_toml(&GOOD.replace("xlx039.example.org", "https://example.org")).is_err()
-        );
-        assert!(Config::from_toml(&GOOD.replace("dextra", "dcs")).is_err());
-        assert!(Config::from_toml(&GOOD.replace("W1AW", "12345678")).is_err());
+        for (old, new) in [
+            ("port = 30201", "port = 0"),
+            ("xlx039.example.org", "https://example.org"),
+            ("dextra", "dcs"),
+            ("W1AW", "12345678"),
+        ] {
+            let result = GOOD.replace(old, new).parse::<Config>();
+            assert!(result.is_err(), "accepted {new:?}: {result:?}");
+        }
         Ok(())
     }
 
@@ -633,12 +597,12 @@ modules = ["A", "B"]
     fn capture_limit_is_required_and_positive() {
         let missing = GOOD.replace("max_capture_seconds = 3600\n", "");
         assert!(
-            matches!(Config::from_toml(&missing), Err(ConfigError::Parse(_))),
-            "a missing retention policy must fail closed"
+            matches!(missing.parse::<Config>(), Err(ConfigError::Parse(_))),
+            "max_capture_seconds has no default"
         );
 
         let zero = GOOD.replace("max_capture_seconds = 3600", "max_capture_seconds = 0");
-        let result = Config::from_toml(&zero);
+        let result = zero.parse::<Config>();
         assert!(
             matches!(
                 result,
@@ -652,15 +616,15 @@ modules = ["A", "B"]
         let missing_concurrent = GOOD.replace("max_concurrent_captures = 4\n", "");
         assert!(
             matches!(
-                Config::from_toml(&missing_concurrent),
+                missing_concurrent.parse::<Config>(),
                 Err(ConfigError::Parse(_))
             ),
-            "a missing aggregate retention policy must fail closed"
+            "max_concurrent_captures has no default"
         );
 
         let zero_concurrent =
             GOOD.replace("max_concurrent_captures = 4", "max_concurrent_captures = 0");
-        let result = Config::from_toml(&zero_concurrent);
+        let result = zero_concurrent.parse::<Config>();
         assert!(
             matches!(
                 result,

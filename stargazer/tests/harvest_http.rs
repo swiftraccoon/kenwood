@@ -1,9 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! End-to-end harvest against a canned HTTP server: dry-run plans
-//! without writing, a real run downloads and records provenance, and
-//! a re-run is idempotent (retrying only past failures).
+//! Harvests from a local HTTP server that answers with prepared pages.
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -11,28 +9,34 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use stargazer::harvest::{FetchStage, HarvestFailure, HarvestOptions, Harvester, ManifestRecord};
+use stargazer::harvest::{
+    FetchStage, HarvestError, HarvestFailure, HarvestOptions, Harvester, ManifestRecord,
+};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 
-// Compilation-unit dep acknowledgements (unused_crate_dependencies):
+// The library and the program use these packages.
+use aprs as _;
+use checked_newtype as _;
 use chrono as _;
 use clap as _;
+use cli_console as _;
 use dstar_gateway as _;
-use dstar_gateway_core::RoutingCallsign;
+use dstar_gateway_core as _;
+use durable_file as _;
 use mbelib_rs as _;
+use recorder_core as _;
 use reqwest as _;
 use serde as _;
 use thiserror as _;
 use toml as _;
 use tracing as _;
-use tracing_subscriber as _;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const DATE_PATH: &str = "/streams/2026/07/11/";
-const STEM_A: &str = "REF030-C--20260711-175407.594--MM3TWA--e658";
-const STEM_B: &str = "REF030-C--20260711-180144.540--WB3JSW--9485";
+const STEM_A: &str = "REF030-C--20260711-175407.594--W1AW--e658";
+const STEM_B: &str = "REF030-C--20260711-180144.540--W1TEST--9485";
 const STEM_C: &str = "REF030-C--20260711-181000.000--N0CALL--0c0c";
 
 fn listing_html() -> String {
@@ -47,8 +51,7 @@ fn listing_html() -> String {
             );
         }
     }
-    // Listed but deleted server-side before we fetch it (retention
-    // race): the file route below intentionally 404s.
+    // The server lists this file, but has it no more.
     let _unused = write!(
         rows,
         "<tr><td><a href=\"{STEM_C}.mp3\">{STEM_C}.mp3</a></td></tr>"
@@ -57,7 +60,7 @@ fn listing_html() -> String {
     rows
 }
 
-/// Canned routes: path → (status, body).
+/// What the server answers: a status and a body for each path.
 fn routes() -> HashMap<String, (u16, Vec<u8>)> {
     let mut map = HashMap::new();
     let _unused = map.insert(DATE_PATH.to_string(), (200, listing_html().into_bytes()));
@@ -69,7 +72,6 @@ fn routes() -> HashMap<String, (u16, Vec<u8>)> {
             );
         }
     }
-    // STEM_C.mp3 deliberately absent → 404.
     map
 }
 
@@ -146,7 +148,7 @@ async fn spawn_wire_server(
                             break;
                         }
                         if buf.len() > 16_384 {
-                            return Err(std::io::Error::other("fixture request too long"));
+                            return Err(std::io::Error::other("the request is too long"));
                         }
                     }
                 }
@@ -172,17 +174,17 @@ async fn spawn_wire_server(
     })
 }
 
-/// A real-shaped local sidecar matching `STEM_A` (gap-free).
+/// The metadata of a local recording of `STEM_A` without lost frames.
 fn write_local_recording(date_dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(date_dir)?;
     std::fs::write(
-        date_dir.join("20260711T175407Z_MM3TWA_E658.json"),
+        date_dir.join("20260711T175407Z_W1AW_E658.json"),
         r#"{
           "schema": "stargazer-recording/1",
           "stream_id": "E658",
           "started_at": "2026-07-11T17:54:07.608Z",
           "frames": { "received": 3975, "expected": 3975, "gaps": 0 },
-          "header": { "my_callsign": "MM3TWA" }
+          "header": { "my_callsign": "W1AW" }
         }"#,
     )
 }
@@ -198,7 +200,7 @@ fn read_manifest(published: &Path) -> Result<Vec<ManifestRecord>, Box<dyn std::e
 
 fn harvester(base_url: &str, dry_run: bool) -> Result<Harvester, Box<dyn std::error::Error>> {
     Ok(Harvester::new(
-        HarvestOptions::new(RoutingCallsign::new("N0CALL")?)
+        HarvestOptions::new("N0CALL".parse()?)
             .with_base_url(base_url.parse()?)
             .with_dry_run(dry_run),
     )?)
@@ -214,7 +216,6 @@ async fn harvest_end_to_end_dry_run_real_run_and_idempotent_rerun() -> TestResul
     let date = chrono::NaiveDate::from_ymd_opt(2026, 7, 11).ok_or("date")?;
     let published = date_dir.join("published");
 
-    // -- Phase 1: dry run plans but writes nothing --
     let rec = harvester(base_url, true)?
         .harvest_dir(recordings.path(), &"REF030-C".parse()?, date)
         .await?;
@@ -224,13 +225,11 @@ async fn harvest_end_to_end_dry_run_real_run_and_idempotent_rerun() -> TestResul
     assert_eq!(rec.matched, 1);
     assert_eq!(rec.published_only, 2);
     assert_eq!(rec.local_only, 0);
-    // A: mp3+txt (paired, gap-free) + B: all three (salvage) + C: mp3.
-    assert_eq!(rec.planned, 6);
+    assert_eq!(rec.planned, 6, "two files of A, three of B and one of C");
     assert_eq!(rec.downloaded, 0);
     assert!(rec.dry_run);
-    assert!(!published.exists(), "dry run must not create published/");
+    assert!(!published.exists(), "a dry run writes nothing");
 
-    // -- Phase 2: real run downloads and records provenance --
     let rec = harvester(base_url, false)?
         .harvest_dir(recordings.path(), &"REF030-C".parse()?, date)
         .await?;
@@ -255,7 +254,6 @@ async fn harvest_end_to_end_dry_run_real_run_and_idempotent_rerun() -> TestResul
         !published.join(format!("{STEM_C}.mp3")).exists(),
         "failed download leaves no file"
     );
-    // No temp litter.
     let mut litter = Vec::new();
     for entry in std::fs::read_dir(&published)? {
         let name = entry?.file_name().to_string_lossy().into_owned();
@@ -294,12 +292,11 @@ async fn harvest_end_to_end_dry_run_real_run_and_idempotent_rerun() -> TestResul
         matches!(
             paired,
             Some(ManifestRecord::File(f))
-                if f.local_stem.as_deref() == Some("20260711T175407Z_MM3TWA_E658")
+                if f.local_stem.as_deref() == Some("20260711T175407Z_W1AW_E658")
         ),
         "paired download carries the local stem"
     );
 
-    // -- Phase 3: re-run is idempotent, retrying only the failure --
     let rec = harvester(base_url, false)?
         .harvest_dir(recordings.path(), &"REF030-C".parse()?, date)
         .await?;
@@ -314,12 +311,51 @@ async fn harvest_end_to_end_dry_run_real_run_and_idempotent_rerun() -> TestResul
 }
 
 #[tokio::test]
+async fn a_file_that_appears_during_the_run_is_not_replaced() -> TestResult {
+    let server = spawn_server(routes()).await?;
+    let recordings = tempfile::tempdir()?;
+    let date_dir = recordings.path().join("REF030-C").join("2026-07-11");
+    write_local_recording(&date_dir)?;
+    let date = chrono::NaiveDate::from_ymd_opt(2026, 7, 11).ok_or("date")?;
+    let published = date_dir.join("published");
+    let second = published.join(format!("{STEM_A}.txt"));
+
+    let mut harvester = harvester(server.url(), false)?;
+    let target = "REF030-C".parse()?;
+    let run = harvester.harvest_dir(recordings.path(), &target, date);
+    // The run knows by its first download which files exist. The second one
+    // follows two seconds later.
+    let somebody_else = tokio::time::timeout(Duration::from_secs(10), async {
+        let first = format!("{DATE_PATH}{STEM_A}.mp3");
+        while !server.requests()?.iter().any(|(path, _)| *path == first) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        std::fs::create_dir_all(&published)?;
+        std::fs::write(&second, b"somebody else's")?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    });
+    let (run, written) = tokio::join!(run, somebody_else);
+    written??;
+
+    assert!(
+        matches!(&run, Err(HarvestError::Save(error)) if error.path() == second),
+        "the run stops at the file: {run:?}"
+    );
+    assert_eq!(
+        std::fs::read(&second)?,
+        b"somebody else's",
+        "the file stays as it is"
+    );
+    server.stop().await
+}
+
+#[tokio::test]
 async fn harvest_records_listing_absence_without_failing() -> TestResult {
     let server = spawn_server(routes()).await?;
     let base_url = server.url();
     let recordings = tempfile::tempdir()?;
     std::fs::create_dir_all(recordings.path().join("REF030-C"))?;
-    // A date the server has nothing for → 404 listing, zero coverage.
+    // The server has nothing for this day.
     let date = chrono::NaiveDate::from_ymd_opt(2026, 7, 10).ok_or("date")?;
     let rec = harvester(base_url, false)?
         .harvest_dir(recordings.path(), &"REF030-C".parse()?, date)
@@ -350,7 +386,7 @@ async fn harvest_respects_download_limit() -> TestResult {
     let date = chrono::NaiveDate::from_ymd_opt(2026, 7, 11).ok_or("date")?;
 
     let mut harvester = Harvester::new(
-        HarvestOptions::new(RoutingCallsign::new("N0CALL")?)
+        HarvestOptions::new("N0CALL".parse()?)
             .with_base_url(base_url.parse()?)
             .with_limit(NonZeroUsize::new(2).ok_or("limit")?),
     )?;
@@ -388,7 +424,11 @@ async fn robots_disallow_stops_the_run_before_the_listing() -> TestResult {
     let rec = harvester(base_url, false)?
         .harvest_dir(recordings.path(), &"REF030-C".parse()?, date)
         .await?;
-    assert!(rec.error().is_some_and(|e| e.contains("robots")), "{rec:?}");
+    assert_eq!(
+        rec.error(),
+        Some("robots.txt forbids the listing"),
+        "{rec:?}"
+    );
     assert_eq!(rec.published_tx, 0, "listing never fetched");
     assert_eq!(rec.planned, 0);
     assert_eq!(rec.downloaded, 0);
@@ -410,15 +450,13 @@ async fn robots_disallow_stops_the_run_before_the_listing() -> TestResult {
 
 #[tokio::test]
 async fn consecutive_failures_trip_the_breaker() -> TestResult {
-    // Listing advertises four salvage transmissions whose files have
-    // all been purged server-side (every download 404s): the breaker
-    // must stop after three straight failures instead of marching on.
+    // The server lists four files and has none of them.
     use std::fmt::Write as _;
     let mut html = String::from("<html><body><table>");
     for sid in ["aa01", "aa02", "aa03", "aa04"] {
         let _unused = write!(
             html,
-            "<tr><td><a href=\"REF030-C--20260711-190000.000--K0GNE--{sid}.mp3\">x</a></td></tr>"
+            "<tr><td><a href=\"REF030-C--20260711-190000.000--N0CALL--{sid}.mp3\">x</a></td></tr>"
         );
     }
     html.push_str("</table></body></html>");
@@ -440,8 +478,16 @@ async fn consecutive_failures_trip_the_breaker() -> TestResult {
     );
     assert_eq!(rec.downloaded, 0);
     assert!(
-        rec.error().is_some_and(|e| e.contains("consecutive")),
+        matches!(rec.failure(), Some(HarvestFailure::DownloadBreaker(_))),
         "{rec:?}"
+    );
+    assert_eq!(
+        rec.error(),
+        Some(
+            "stopped after three failed downloads in a row, \
+             the last with download: HTTP 404 Not Found"
+        ),
+        "the same in words"
     );
     server.stop().await?;
     Ok(())
@@ -475,7 +521,7 @@ async fn robots_server_failure_prevents_listing_and_downloads() -> TestResult {
 }
 
 #[tokio::test]
-async fn robots_wildcards_and_allow_exceptions_filter_individual_artifacts() -> TestResult {
+async fn robots_wildcards_and_allow_exceptions_filter_individual_files() -> TestResult {
     let mut table = routes();
     let robots = format!(
         "User-agent: stargazer-harvest\nDisallow: /*.mp3$\nAllow: {DATE_PATH}{STEM_A}.mp3$\n"
@@ -503,7 +549,7 @@ async fn declared_and_chunked_responses_enforce_the_selected_bound() -> TestResu
         let server = spawn_wire_server(HashMap::from([(DATE_PATH.to_owned(), response)])).await?;
         let directory = tempfile::tempdir()?;
         let maximum = NonZeroUsize::new(32).ok_or("limit")?;
-        let options = HarvestOptions::new(RoutingCallsign::new("N0CALL")?).with_base_url(server.url().parse()?).with_response_limit(maximum).with_dry_run(true);
+        let options = HarvestOptions::new("N0CALL".parse()?).with_base_url(server.url().parse()?).with_response_limit(maximum).with_dry_run(true);
         let date = chrono::NaiveDate::from_ymd_opt(2026, 7, 11).ok_or("date")?;
         let record = Harvester::new(options)?.harvest_dir(directory.path(), &"REF030-C".parse()?, date).await?;
         assert!(matches!(record.failure(), Some(HarvestFailure::Fetch { stage: FetchStage::Listing, source: stargazer::FetchError::TooLarge { maximum: actual } }) if *actual == maximum), "{record:?}");

@@ -1,42 +1,72 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! End-to-end: a fake `DExtra` reflector pushes one transmission and
-//! the supervisor writes the three recording files.
+//! Records a transmission from a local `DExtra` reflector.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use dstar_gateway_core::codec::dextra as dextra_codec;
+use dstar_gateway_core::codec::StreamEncoder;
 use dstar_gateway_core::{
-    Callsign, DstarHeader, FrameSequence, HeaderFlags, Module, RepeaterIdentity, RoutingCallsign,
-    StreamId, Suffix, VoiceFrame,
+    Callsign, DstarHeader, FrameSequence, HeaderFlags, ProtocolKind, StreamId, Suffix, VoiceFrame,
 };
 use stargazer::config::Config;
 use stargazer::control::Coordinator;
 use stargazer::writer::Writer;
 use tokio::net::UdpSocket;
 
-// Compilation-unit dep acknowledgements (unused_crate_dependencies):
+// The library and the program use these packages.
+use aprs as _;
+use checked_newtype as _;
 use chrono as _;
 use clap as _;
+use cli_console as _;
 use dstar_gateway as _;
+use durable_file as _;
 use mbelib_rs as _;
+use recorder_core as _;
 use reqwest as _;
 use serde as _;
 use thiserror as _;
 use tracing as _;
-use tracing_subscriber as _;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// Minimal `DExtra` reflector: ACKs the 11-byte LINK, then pushes a
-/// header, three voice frames, and an EOT to the linked client.
+/// What the reflector sends to a client: a header, three voice frames and the
+/// end.
+fn transmission() -> Vec<Vec<u8>> {
+    const SEQUENCES: [FrameSequence; 3] = [
+        FrameSequence::ZERO,
+        FrameSequence::new(1).unwrap(),
+        FrameSequence::new(2).unwrap(),
+    ];
+    let stream = StreamEncoder {
+        protocol: ProtocolKind::DExtra,
+        stream_id: const { StreamId::new(0x1234).unwrap() },
+        header: DstarHeader {
+            flags: HeaderFlags::NONE,
+            rpt2: Callsign::from_wire_bytes(*b"XRF001 G"),
+            rpt1: Callsign::from_wire_bytes(*b"XRF001 B"),
+            ur_call: Callsign::from_wire_bytes(*b"CQCQCQ  "),
+            my_call: Callsign::from_wire_bytes(*b"W1AW    "),
+            my_suffix: Suffix::from_wire_bytes(*b"D75 "),
+        },
+    };
+    let mut packets = Vec::from_iter(stream.encode_header());
+    // The encoder writes no flags, but other senders do.
+    if let Some(flag) = packets.first_mut().and_then(|header| header.get_mut(15)) {
+        *flag = 0x40;
+    }
+    packets.extend(SEQUENCES.map(|seq| stream.encode_frame(seq, &VoiceFrame::silence())));
+    packets.push(stream.encode_end(const { FrameSequence::new(3).unwrap() }));
+    packets
+}
+
+/// A `DExtra` reflector that accepts a link and then sends the transmission.
 async fn fake_reflector()
 -> Result<(SocketAddr, tokio::task::JoinHandle<std::io::Result<()>>), std::io::Error> {
-    const SID: StreamId = StreamId::new(0x1234).unwrap();
     let sock = UdpSocket::bind("127.0.0.1:0").await?;
     let addr = sock.local_addr()?;
     let handle = tokio::spawn(async move {
@@ -44,61 +74,15 @@ async fn fake_reflector()
         loop {
             let (n, src) = sock.recv_from(&mut buf).await?;
             if n == 11 && buf.get(9) == Some(&b'B') {
-                // Acknowledge LINK, then send one transmission.
-                let identity = RepeaterIdentity {
-                    callsign: RoutingCallsign::new("N0CALL").map_err(std::io::Error::other)?,
-                    module: Module::D,
-                };
-                let mut out = [0u8; 64];
-                let length = dextra_codec::encode_connect_ack(&mut out, identity, Module::B)
-                    .map_err(std::io::Error::other)?;
-                send_packet(&sock, src, &out, length).await?;
-                let header = DstarHeader {
-                    flags: HeaderFlags::NONE,
-                    rpt2: Callsign::from_wire_bytes(*b"XRF001 G"),
-                    rpt1: Callsign::from_wire_bytes(*b"XRF001 B"),
-                    ur_call: Callsign::from_wire_bytes(*b"CQCQCQ  "),
-                    my_call: Callsign::from_wire_bytes(*b"W1AW    "),
-                    my_suffix: Suffix::from_wire_bytes(*b"D75 "),
-                };
-                let length = dextra_codec::encode_voice_header(&mut out, SID, &header)
-                    .map_err(std::io::Error::other)?;
-                send_packet(&sock, src, &out, length).await?;
-                for seq in 0..3u8 {
-                    let vf = VoiceFrame::silence();
-                    let seq = FrameSequence::new(seq)
-                        .ok_or_else(|| std::io::Error::other("fixture sequence"))?;
-                    let length = dextra_codec::encode_voice_data(&mut out, SID, seq, &vf)
-                        .map_err(std::io::Error::other)?;
-                    send_packet(&sock, src, &out, length).await?;
+                let _sent = sock.send_to(b"N0CALL  DBACK\0", src).await?;
+                for packet in transmission() {
+                    let _sent = sock.send_to(&packet, src).await?;
                 }
-                let seq = FrameSequence::new(3)
-                    .ok_or_else(|| std::io::Error::other("fixture EOT sequence"))?;
-                let length = dextra_codec::encode_voice_eot(&mut out, SID, seq)
-                    .map_err(std::io::Error::other)?;
-                send_packet(&sock, src, &out, length).await?;
             }
-            // Ignore polls/unlinks; the test shuts the client down.
+            // Polls and the end of the link need no answer.
         }
     });
     Ok((addr, handle))
-}
-
-async fn send_packet(
-    socket: &UdpSocket,
-    peer: SocketAddr,
-    bytes: &[u8],
-    length: usize,
-) -> std::io::Result<()> {
-    let _sent = socket
-        .send_to(
-            bytes
-                .get(..length)
-                .ok_or_else(|| std::io::Error::other("encoded packet length"))?,
-            peer,
-        )
-        .await?;
-    Ok(())
 }
 
 #[tokio::test]
@@ -106,7 +90,7 @@ async fn records_one_transmission_end_to_end() -> TestResult {
     let (reflector_addr, mut reflector) = fake_reflector().await?;
     let dir = tempfile::tempdir()?;
 
-    let config = Config::from_toml(&format!(
+    let config: Config = format!(
         r#"
 callsign = "N0CALL"
 recordings_dir = {}
@@ -122,12 +106,12 @@ modules = ["B"]
         toml::Value::String(dir.path().to_string_lossy().into_owned()),
         reflector_addr.ip(),
         reflector_addr.port()
-    ))?;
+    )
+    .parse()?;
     let writer = Arc::new(Writer::new(dir.path().to_path_buf(), true));
     let mut coordinator = Coordinator::new(config, dir.path().join("recorder.toml"), writer)?;
     coordinator.spawn_initial();
 
-    // Wait for the JSON commit marker to appear (up to 10 s).
     let json_path = wait_for_json(dir.path().to_path_buf())
         .await?
         .ok_or("no recording appeared")?;
@@ -143,6 +127,13 @@ modules = ["B"]
     assert_eq!(at("/protocol"), "dextra");
     assert_eq!(at("/stream_id"), "1234");
     assert_eq!(at("/header/my_callsign"), "W1AW");
+    let flags = serde_json::json!([0x40, 0, 0]);
+    assert_eq!(at("/header/flags"), flags, "flags as they were received");
+    assert_eq!(
+        at("/header/diagnostics"),
+        serde_json::json!(["the flags of the DExtra header are 40 00 00, not zero"]),
+        "what the decoder tolerated is part of the recording"
+    );
     assert_eq!(at("/frames/received"), 3);
     assert_eq!(at("/end_reason"), "eot");
     assert!(json_path.with_extension("ambe").exists());
@@ -153,7 +144,7 @@ modules = ["B"]
     let summary = completed
         .into_iter()
         .next()
-        .ok_or("supervisor completion")?
+        .ok_or("the target has not ended")?
         .result?;
     assert_eq!(summary.recordings_written(), 1);
     assert_eq!(summary.failed_writes(), 0);

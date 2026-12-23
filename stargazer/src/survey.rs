@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Bounded HTTP activity polling and an append-only survey archive.
+//! Collects who was heard on which reflector, from the website DPLUSMON of
+//! NJ6N, and ranks the reflectors by it.
 //!
-//! Responses are published before parsing. Event identity is committed only
-//! after its JSON line is flushed. Poll starts are separated by at least
-//! 30 seconds, including cancelled or failed attempts. The feed is an observed
-//! window, so the archive and ranking describe received rows rather than a
-//! complete network census.
+//! The website shows the latest transmissions that gateways reported to it. A
+//! [`Surveyor`] reads the page now and then and adds the new ones to an
+//! [`Archive`]; an [`ActivityRanking`] counts them. A transmission is missing
+//! if its gateway does not report there, or if so many followed that the page
+//! no longer shows it at the next poll.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -18,18 +19,19 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use dstar_gateway_core::RoutingCallsign;
+use durable_file::{Access, LockedFile};
 use serde::{Deserialize, Serialize};
 
 use crate::http::HttpResponse;
-use crate::writer::{WriteError, WriteOperation};
 
-/// The DPLUSMON query endpoint (unfiltered: all gateways).
+/// The page with the transmissions of all stations and gateways.
 const FEED_URL: &str = "https://nj6n.com/dplusmon/query-dplusdb.php?mycall=&gateway=";
 
-/// Minimum number of seconds between poll starts, an application service policy.
+/// The least time from the start of one poll to the next, in seconds, to spare
+/// the website.
 pub const MIN_INTERVAL_SECS: u64 = 30;
 
-/// Positive resource limits for network responses, archived lines and identities.
+/// How much a survey reads and remembers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SurveyLimits {
     max_seen: NonZeroUsize,
@@ -38,7 +40,8 @@ pub struct SurveyLimits {
 }
 
 impl SurveyLimits {
-    /// Bound retained identities; default response and JSON-line bounds are 1 MiB.
+    /// Remember at most `max_seen` different transmissions, and accept pages and
+    /// lines of at most 1 MiB.
     #[must_use]
     pub const fn new(max_seen: NonZeroUsize) -> Self {
         Self {
@@ -48,40 +51,42 @@ impl SurveyLimits {
         }
     }
 
-    /// Set the maximum bytes accepted in one complete HTTP response.
+    /// Accept pages of at most this many bytes.
     #[must_use]
     pub const fn with_response_bytes(mut self, maximum: NonZeroUsize) -> Self {
         self.response_bytes = maximum;
         self
     }
 
-    /// Set the maximum JSON bytes per archive line, excluding its newline.
+    /// Read and write lines of at most this many bytes, without the line end.
     #[must_use]
     pub const fn with_line_bytes(mut self, maximum: NonZeroUsize) -> Self {
         self.line_bytes = maximum;
         self
     }
 
-    /// Return the maximum distinct archived identities retained in memory.
+    /// How many different transmissions a [`Surveyor`] remembers. It holds all
+    /// that its archive has in memory, and fails when there are more.
     #[must_use]
     pub const fn max_seen(self) -> NonZeroUsize {
         self.max_seen
     }
 
-    /// Return the maximum response body size.
+    /// How long a page of the website may be, in bytes.
     #[must_use]
     pub const fn response_bytes(self) -> NonZeroUsize {
         self.response_bytes
     }
 
-    /// Return the maximum JSON bytes per line.
+    /// How long a line of the archive may be, in bytes.
     #[must_use]
     pub const fn line_bytes(self) -> NonZeroUsize {
         self.line_bytes
     }
 }
 
-/// Event identity independent of poll time, with unambiguous field boundaries.
+/// What tells one transmission from another: its time, the gateway, the station
+/// and RPT1.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ActivityKey {
     timestamp: DateTime<Utc>,
@@ -90,104 +95,96 @@ pub struct ActivityKey {
     rpt1: String,
 }
 
-/// One transmission event parsed from the feed.
+/// A transmission, as the website shows it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ActivityEvent {
-    /// Transmission timestamp (UTC) as reported by the feed.
+    /// When it was.
     pub ts: DateTime<Utc>,
-    /// Reporting gateway (a reflector name or a gateway callsign).
+    /// The gateway that reported it, a reflector or a repeater.
     pub gateway: String,
-    /// Transmitting station as displayed (may carry a note suffix).
+    /// The station, with the note after its callsign if it sent one.
     pub mycall: String,
-    /// UR field.
+    /// The destination of the call.
     pub urcall: String,
-    /// Reflector the transmission used, if any (e.g. `"REF030"`).
+    /// The reflector over which it went, such as `REF030`.
     pub reflector: Option<String>,
-    /// Reflector module, if any.
+    /// The module of the reflector.
     pub module: Option<char>,
-    /// RPT1 as displayed.
+    /// The repeater that received it.
     pub rpt1: String,
-    /// RPT2 as displayed.
+    /// The repeater or gateway to which it was sent.
     pub rpt2: String,
-    /// When the poll first observed this event.
+    /// The first poll that saw it.
     pub polled_at: DateTime<Utc>,
 }
 
 impl ActivityEvent {
-    /// Stable dedupe key across polls.
+    /// What tells this transmission from others.
     #[must_use]
     pub fn key(&self) -> ActivityKey {
-        ActivityKey::from(self)
-    }
-}
-
-impl From<&ActivityEvent> for ActivityKey {
-    fn from(event: &ActivityEvent) -> Self {
-        Self {
-            timestamp: event.ts,
-            gateway: event.gateway.clone(),
-            mycall: event.mycall.clone(),
-            rpt1: event.rpt1.clone(),
+        ActivityKey {
+            timestamp: self.ts,
+            gateway: self.gateway.clone(),
+            mycall: self.mycall.clone(),
+            rpt1: self.rpt1.clone(),
         }
     }
 }
 
-/// Provenance record for one poll of the feed.
+/// What one poll of the website brought.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PollRecord {
-    /// When the poll ran.
+    /// When the poll began.
     pub polled_at: DateTime<Utc>,
-    /// HTTP status, if a response arrived.
+    /// The HTTP status of the answer. `None` if none came.
     pub http_status: Option<u16>,
-    /// Response body size in bytes.
+    /// The length of the page in bytes.
     pub bytes: usize,
-    /// Rows the parser recognized.
+    /// How many transmissions the page shows.
     pub rows: usize,
-    /// Rows the parser skipped (unexpected cell count).
+    /// How many rows of the page were not understood.
     pub parse_skips: usize,
-    /// Events not seen in any earlier poll.
+    /// How many transmissions were not known from earlier polls.
     pub new_events: usize,
-    /// Oldest row timestamp in this window.
+    /// The time of the oldest transmission on the page.
     pub window_oldest: Option<DateTime<Utc>>,
-    /// Newest row timestamp in this window.
+    /// The time of the newest transmission on the page.
     pub window_newest: Option<DateTime<Utc>>,
-    /// True when the window may have overflowed since the previous
-    /// poll (no overlap: every row is newer than the previous poll's
-    /// newest row); rows may have been missed.
+    /// Whether all transmissions on the page are newer than the newest one
+    /// known before. Others between them may have been missed.
     pub gap_risk: bool,
-    /// Fetch/parse error, if the poll failed.
     error: Option<String>,
-    /// Live typed fetch/status failure; historical JSON retains the error text.
     #[serde(skip)]
     failure: Option<std::sync::Arc<PollFailure>>,
 }
 
 impl PollRecord {
-    /// Return the persisted failure description, if any.
+    /// Why the poll failed, in words.
     #[must_use]
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
 
-    /// Return the typed failure for a poll performed by this process.
+    /// Why the poll failed. `None` for a record that was read from a file; it
+    /// has [`Self::error`] only.
     #[must_use]
     pub fn failure(&self) -> Option<&PollFailure> {
         self.failure.as_deref()
     }
 }
 
-/// A network failure retained alongside the poll's serializable description.
+/// Why a poll brought no transmissions.
 #[derive(Debug, thiserror::Error)]
 pub enum PollFailure {
-    /// Request, response-size or allocation failure.
-    #[error("fetch: {0}")]
-    Fetch(#[source] crate::FetchError),
-    /// A complete response had a non-success status.
-    #[error("HTTP status {0}")]
+    /// No complete answer came.
+    #[error(transparent)]
+    Fetch(crate::FetchError),
+    /// The website answered with a status that is no success.
+    #[error("HTTP {0}")]
     HttpStatus(reqwest::StatusCode),
 }
 
-/// Strip HTML tags and decode the entities the feed uses.
+/// The text of a cell without tags, with the entities that the page uses.
 fn strip_tags(cell: &str) -> String {
     let mut out = String::with_capacity(cell.len());
     let mut in_tag = false;
@@ -207,7 +204,7 @@ fn strip_tags(cell: &str) -> String {
         .to_string()
 }
 
-/// Split one `<tr>` chunk into its `<td>` cell texts.
+/// The texts of the `<td>` cells in a row.
 fn row_cells(row: &str) -> Vec<String> {
     let mut cells = Vec::new();
     let mut rest = row;
@@ -227,7 +224,7 @@ fn row_cells(row: &str) -> Vec<String> {
     cells
 }
 
-/// Parse the feed's `"YYYY-MM-DD HH:MM:SS UTC"` timestamps.
+/// A time of the page, such as `2026-07-11 18:03:05 UTC`.
 fn parse_feed_ts(s: &str) -> Option<DateTime<Utc>> {
     let trimmed = s.trim().trim_end_matches(" UTC");
     chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S")
@@ -235,7 +232,7 @@ fn parse_feed_ts(s: &str) -> Option<DateTime<Utc>> {
         .map(|naive| naive.and_utc())
 }
 
-/// Split a `"REF030 C"` reflector cell into name and module.
+/// The name and the module in a cell such as `REF030 C`.
 fn split_reflector(cell: &str) -> (Option<String>, Option<char>) {
     let t = cell.trim();
     if t.is_empty() {
@@ -253,17 +250,20 @@ fn split_reflector(cell: &str) -> (Option<String>, Option<char>) {
     (name, module)
 }
 
-/// Result of parsing one feed response.
+/// What a page of the website has.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedFeed {
-    /// Recognized events, newest first (feed order).
+    /// The transmissions in the order of the page, the newest first.
     pub events: Vec<ActivityEvent>,
-    /// Rows skipped for unexpected shape.
+    /// How many rows do not have seven cells and a time.
     pub parse_skips: usize,
 }
 
 impl ParsedFeed {
-    /// Parse the recognized DPLUSMON table grammar into events and skip counts.
+    /// Read a page that came at `polled_at`.
+    ///
+    /// The cells of a row are the time, the gateway, the station, the
+    /// destination, the reflector with its module, RPT1 and RPT2.
     #[must_use]
     pub fn from_html(html: &str, polled_at: DateTime<Utc>) -> Self {
         let mut events = Vec::new();
@@ -271,7 +271,7 @@ impl ParsedFeed {
         for row in html.split("<tr>").skip(1) {
             let cells = row_cells(row);
             if cells.is_empty() {
-                continue; // header row uses <th>, not <td>
+                continue; // The headings are in <th> cells.
             }
             if cells.len() != 7 {
                 parse_skips += 1;
@@ -302,14 +302,26 @@ impl ParsedFeed {
     }
 }
 
-/// On-disk layout for the survey archive.
+/// The files of a survey, in the directory `dplusmon` below its base.
+///
+/// | File | Content |
+/// | --- | --- |
+/// | `activity.jsonl` | a JSON object for each transmission, an [`ActivityEvent`] |
+/// | `polls.jsonl` | a JSON object for each poll, a [`PollRecord`] |
+/// | `raw/2026-01-02/20260102T030405Z.html` | the page of each poll, by the UTC time of the poll |
+///
+/// The first two have one object in each line. A line is added under a lock on
+/// the file, and is on the disk when the call returns. One that could not be
+/// written completely is removed again.
+///
+/// The calls block until the disk has done its work.
 #[derive(Debug, Clone)]
 pub struct Archive {
     base: PathBuf,
 }
 
 impl Archive {
-    /// Root the archive at `<base>/dplusmon`.
+    /// The archive below `base`. Nothing is read or written yet.
     #[must_use]
     pub fn new(base: &Path) -> Self {
         Self {
@@ -317,19 +329,19 @@ impl Archive {
         }
     }
 
-    /// Path of the append-only event log.
+    /// The path of the transmissions.
     #[must_use]
     pub fn activity_path(&self) -> PathBuf {
         self.base.join("activity.jsonl")
     }
 
-    /// Path of the append-only poll provenance log.
+    /// The path of the polls.
     #[must_use]
     pub fn polls_path(&self) -> PathBuf {
         self.base.join("polls.jsonl")
     }
 
-    /// Path for one raw response, date-partitioned by poll time.
+    /// The path of the page that came at `polled_at`.
     #[must_use]
     pub fn raw_path(&self, polled_at: DateTime<Utc>) -> PathBuf {
         self.base
@@ -338,40 +350,29 @@ impl Archive {
             .join(format!("{}.html", polled_at.format("%Y%m%dT%H%M%SZ")))
     }
 
-    /// Publish response bytes before parsing, without replacing an earlier file.
+    /// Save a page and return its path, which has a number at the end when
+    /// another page has the name.
     ///
     /// # Errors
     ///
-    /// Returns publication errors or [`ArchiveError::NameExhausted`] after 1000
-    /// occupied variants. File bytes are flushed before publication; containing
-    /// directories are synced on Unix. Other platforms omit directory syncing.
+    /// Returns [`ArchiveError::Save`] when the file could not be saved, and
+    /// [`ArchiveError::NameExhausted`] when 1000 names are taken.
     pub fn store_raw(
         &self,
         polled_at: DateTime<Utc>,
         body: &[u8],
     ) -> Result<PathBuf, ArchiveError> {
         let nominal = self.raw_path(polled_at);
-        crate::writer::create_directories(
-            nominal.parent().unwrap_or_else(|| Path::new(".")),
-            &mut |_, _| Ok(()),
-        )?;
-        for variant in 0..1000 {
-            let path = if variant == 0 {
-                nominal.clone()
-            } else {
-                nominal.with_file_name(format!(
-                    "{}-{variant}.html",
-                    polled_at.format("%Y%m%dT%H%M%SZ")
-                ))
-            };
-            match crate::writer::publish_bytes(&path, body, &mut |_, _| Ok(())) {
+        if let Some(directory) = nominal.parent() {
+            durable_file::create_directories(directory, Access::Standard)?;
+        }
+        let stem = polled_at.format("%Y%m%dT%H%M%SZ").to_string();
+        for name in recorder_core::numbered_names(&stem) {
+            let path = nominal.with_file_name(format!("{name}.html"));
+            match durable_file::create_new(&path, body, Access::Standard) {
                 Ok(()) => return Ok(path),
-                Err(WriteError::Io {
-                    source,
-                    operation: WriteOperation::CreateTemporary | WriteOperation::Publish,
-                    ..
-                }) if source.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(ArchiveError::Publication(error)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
             }
         }
         Err(ArchiveError::NameExhausted(nominal))
@@ -403,13 +404,11 @@ impl Archive {
         append_bytes(path, &line.bytes, io::Write::write_all)
     }
 
-    /// Append and flush one complete event, bounded by `maximum` JSON bytes.
+    /// Add a transmission, as a line of at most `maximum` bytes.
     ///
     /// # Errors
     ///
-    /// Returns serialization, lock or I/O failures. Failed writes are truncated
-    /// back to the original length and synced. A rollback failure is returned
-    /// with both errors; the next append rejects an unterminated tail.
+    /// Returns an [`ArchiveError`] when the line was not added.
     pub fn append_event(
         &self,
         event: &ActivityEvent,
@@ -418,11 +417,11 @@ impl Archive {
         Self::append_line(&self.activity_path(), event, maximum)
     }
 
-    /// Append one poll provenance record.
+    /// Add a poll, as a line of at most `maximum` bytes.
     ///
     /// # Errors
     ///
-    /// Returns the same bounded, locked append failures as [`Self::append_event`].
+    /// Returns an [`ArchiveError`] when the line was not added.
     pub fn append_poll(
         &self,
         poll: &PollRecord,
@@ -431,14 +430,15 @@ impl Archive {
         Self::append_line(&self.polls_path(), poll, maximum)
     }
 
-    /// Stream an activity-log snapshot with at most `maximum` JSON bytes per line.
+    /// Read the transmissions that the archive has now, one line of at most
+    /// `maximum` bytes at a time. Those that are added later are not read. An
+    /// archive that does not exist has none.
     ///
     /// # Errors
     ///
-    /// Returns opening, locking or metadata errors. Each iterator item reports
-    /// malformed, oversized or unterminated lines with its path and line number.
-    /// A missing log produces an empty iterator. Appends after snapshot creation
-    /// are excluded. The shared lock is held only while selecting the file length.
+    /// Returns an [`ArchiveError`] when the file cannot be read or is just being
+    /// written. The iterator returns an [`EventReadError`] for a line that it
+    /// cannot read.
     pub fn events(&self, maximum: NonZeroUsize) -> Result<EventLines, ArchiveError> {
         let path = self.activity_path();
         let reader = match File::open(&path) {
@@ -446,7 +446,7 @@ impl Archive {
                 file.try_lock_shared()
                     .map_err(|source| ArchiveError::Lock {
                         path: path.clone(),
-                        source,
+                        source: source.into(),
                     })?;
                 let length = file.metadata().map_err(archive_io(&path))?.len();
                 file.unlock().map_err(archive_io(&path))?;
@@ -465,63 +465,68 @@ impl Archive {
     }
 }
 
-/// Archive operation failure; lock contention returns immediately.
+/// Why an archive was not read or written.
 #[derive(Debug, thiserror::Error)]
 pub enum ArchiveError {
-    /// Filesystem operation failed at the named path.
-    #[error("archive {path}: {source}")]
+    /// The system reports an error. Nothing was added.
+    #[error("{}: {source}", path.display())]
     Io {
-        /// Archive path.
+        /// The file.
         path: PathBuf,
-        /// Underlying filesystem error.
+        /// What the system reports.
         #[source]
         source: io::Error,
     },
-    /// Another reader or writer holds an incompatible file lock.
-    #[error("archive lock {path}: {source}")]
+    /// Another program has the file locked. This is not waited for.
+    #[error("{} is in use: {source}", path.display())]
     Lock {
-        /// Archive path.
+        /// The file.
         path: PathBuf,
-        /// Lock acquisition error.
+        /// What the system reports.
         #[source]
-        source: std::fs::TryLockError,
+        source: io::Error,
     },
-    /// A value could not be encoded within the selected line bound.
-    #[error("serialize archive {path}: {source}")]
+    /// The value has no JSON form.
+    #[error("{}: {source}", path.display())]
     Serialize {
-        /// Archive path.
+        /// The file.
         path: PathBuf,
-        /// Serializer or bounded-writer error.
+        /// What is wrong.
         #[source]
         source: serde_json::Error,
     },
-    /// Serialized JSON would exceed the selected line bound.
-    #[error("archive {path} exceeds {maximum} JSON bytes per line")]
+    /// The line is longer than allowed.
+    #[error("{}: a line has more than {maximum} bytes", path.display())]
     LineTooLong {
-        /// Archive path.
+        /// The file.
         path: PathBuf,
-        /// Selected maximum.
+        /// How long a line may be.
         maximum: NonZeroUsize,
     },
-    /// Existing data ends without the newline required by an append transaction.
-    #[error("archive {0} has an unterminated final line")]
+    /// The file ends in the middle of a line. Nothing is added until somebody
+    /// has completed or removed it.
+    #[error("{} ends in the middle of a line", _0.display())]
     Unterminated(PathBuf),
-    /// Failed append could not be rolled back to its starting length.
-    #[error("archive {path}: append failed ({write}); rollback failed ({rollback})")]
+    /// The line was written in part, and what is there of it could not be
+    /// removed.
+    #[error(
+        "{}: a line was not written ({write}), and its beginning not removed ({rollback})",
+        path.display()
+    )]
     Rollback {
-        /// Archive path.
+        /// The file.
         path: PathBuf,
-        /// Initial write or sync failure.
+        /// Why the line was not written.
         #[source]
         write: io::Error,
-        /// Truncate or rollback-sync failure.
+        /// Why its beginning was not removed.
         rollback: io::Error,
     },
-    /// Raw snapshot publication failed.
+    /// A page was not saved, or a file not created.
     #[error(transparent)]
-    Publication(#[from] WriteError),
-    /// All 1000 raw-snapshot filename variants were occupied.
-    #[error("raw snapshot names exhausted for {0}")]
+    Save(#[from] durable_file::Error),
+    /// 1000 pages have the name with this time.
+    #[error("there is no free name for {}", _0.display())]
     NameExhausted(PathBuf),
 }
 
@@ -549,7 +554,7 @@ impl io::Write for BoundedLine {
             self.exceeded = true;
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "JSON line exceeds selected byte limit",
+                "the line is too long",
             ));
         }
         self.bytes
@@ -568,21 +573,16 @@ fn append_bytes(
     bytes: &[u8],
     mut write: impl FnMut(&mut File, &[u8]) -> io::Result<()>,
 ) -> Result<(), ArchiveError> {
-    let directory = path.parent().unwrap_or_else(|| Path::new("."));
-    crate::writer::create_directories(directory, &mut |_, _| Ok(()))?;
-    let mut file = OpenOptions::new()
+    crate::writer::create_log(path)?;
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
-        .truncate(false)
         .open(path)
         .map_err(archive_io(path))?;
-    file.try_lock().map_err(|source| ArchiveError::Lock {
+    let mut file = LockedFile::new(file).map_err(|source| ArchiveError::Lock {
         path: path.to_owned(),
         source,
     })?;
-    #[cfg(unix)]
-    crate::writer::sync_directory(directory, WriteOperation::SyncDirectory, &mut |_, _| Ok(()))?;
     let original = file.seek(io::SeekFrom::End(0)).map_err(archive_io(path))?;
     if original != 0 {
         let _position = file.seek(io::SeekFrom::End(-1)).map_err(archive_io(path))?;
@@ -611,9 +611,9 @@ fn append_bytes(
     Ok(())
 }
 
-/// A malformed or unreadable activity-log line.
+/// A line of the archive that could not be read.
 #[derive(Debug, thiserror::Error)]
-#[error("activity log {path}, line {line}: {reason}")]
+#[error("{}, line {line}: {reason}", path.display())]
 pub struct EventReadError {
     path: PathBuf,
     line: u64,
@@ -622,47 +622,48 @@ pub struct EventReadError {
 }
 
 impl EventReadError {
-    /// Return the archive path.
+    /// The file.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
-    /// Return the one-based line number.
+    /// The number of the line. The first is 1.
     #[must_use]
     pub const fn line(&self) -> u64 {
         self.line
     }
-    /// Return the structured line failure.
+    /// What is wrong.
     #[must_use]
     pub const fn reason(&self) -> &EventReadReason {
         &self.reason
     }
 }
 
-/// Activity-log line failure category.
+/// Why a line of the archive could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum EventReadReason {
-    /// Filesystem read failed.
-    #[error("read: {0}")]
+    /// The system reports an error.
+    #[error("{0}")]
     Io(#[source] io::Error),
-    /// Reserving the bounded line buffer failed.
-    #[error("allocation: {0}")]
+    /// There is not enough memory for the line.
+    #[error("no memory for the line: {0}")]
     Allocation(#[source] std::collections::TryReserveError),
-    /// JSON could not be decoded as an event.
-    #[error("JSON: {0}")]
+    /// The line is no [`ActivityEvent`]. The lines after it can still be read.
+    #[error("{0}")]
     Json(#[source] serde_json::Error),
-    /// The line exceeded its selected JSON byte bound.
-    #[error("line exceeds {maximum} JSON bytes")]
+    /// The line is longer than allowed.
+    #[error("the line has more than {maximum} bytes")]
     TooLong {
-        /// Selected maximum.
+        /// How long a line may be.
         maximum: NonZeroUsize,
     },
-    /// The file snapshot ended before the committing newline.
-    #[error("unterminated final line")]
+    /// The file ends in the middle of the line.
+    #[error("the file ends in the middle of the line")]
     Unterminated,
 }
 
-/// A bounded, fallible activity-log snapshot iterator.
+/// The transmissions of an [`Archive`]. After an error, other than
+/// [`EventReadReason::Json`], no more follow.
 #[derive(Debug)]
 pub struct EventLines {
     path: PathBuf,
@@ -728,43 +729,62 @@ impl Iterator for EventLines {
 
 impl std::iter::FusedIterator for EventLines {}
 
-/// Survey failures.
+/// Why a survey cannot go on.
 #[derive(Debug, thiserror::Error)]
 pub enum SurveyError {
-    /// HTTP client configuration failed.
+    /// The HTTP client could not be made.
     #[error("HTTP client: {0}")]
     Client(#[source] reqwest::Error),
-    /// The configured service endpoint could not be parsed.
-    #[error("survey endpoint: {0}")]
+    /// The address of the website is no URL.
+    #[error("address of the website: {0}")]
     Endpoint(#[source] <reqwest::Url as std::str::FromStr>::Err),
-    /// Archive publication or append failed.
+    /// The archive could not be read or written.
     #[error(transparent)]
     Archive(#[from] ArchiveError),
-    /// An existing activity-log line is invalid.
+    /// The archive has a damaged line.
     #[error(transparent)]
     Event(#[from] EventReadError),
-    /// The selected identity bound would be exceeded.
-    #[error("survey identity limit reached ({maximum})")]
+    /// The archive has as many transmissions as [`SurveyLimits::max_seen`]
+    /// allows, and another one came.
+    #[error("the archive has {maximum} transmissions, as many as the limit allows")]
     SeenLimit {
-        /// Selected maximum retained identities.
+        /// The limit.
         maximum: NonZeroUsize,
     },
-    /// A poll was attempted before the 30-second service interval elapsed.
-    #[error("poll interval has {retry_after:?} remaining")]
+    /// The last poll began less than [`MIN_INTERVAL_SECS`] ago.
+    #[error("the next poll has to wait for {retry_after:?}")]
     TooSoon {
-        /// Time remaining before another poll may start.
+        /// How long to wait.
         retry_after: Duration,
     },
-    /// The next monotonic poll deadline cannot be represented.
-    #[error("poll deadline cannot be represented")]
+    /// The clock of this system cannot hold the time of the next poll.
+    #[error("the time of the next poll is out of range")]
     Deadline,
-    /// Reserving deduplication storage failed.
-    #[error("identity allocation: {0}")]
+    /// There is not enough memory for the transmissions.
+    #[error("no memory for the transmissions: {0}")]
     Allocation(#[source] std::collections::TryReserveError),
 }
 
-/// Stateful poller: fetches the feed, archives raw + events + poll
-/// provenance, and deduplicates across polls.
+/// Reads the website and adds what is new to an [`Archive`].
+///
+/// It knows the transmissions of its archive only as it was when it began, so
+/// two surveyors would write the same transmissions twice.
+///
+/// ```no_run
+/// use std::num::NonZeroUsize;
+/// use std::path::Path;
+///
+/// use stargazer::survey::{SurveyLimits, Surveyor};
+///
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let limits = SurveyLimits::new(NonZeroUsize::new(1_000_000).ok_or("zero")?);
+/// let operator = "N0CALL".parse()?;
+/// let mut survey = Surveyor::new(Path::new("survey"), limits, operator)?;
+/// let poll = survey.poll_once().await?;
+/// println!("{} new transmissions, error: {:?}", poll.new_events, poll.error());
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct Surveyor {
     client: reqwest::Client,
@@ -777,13 +797,13 @@ pub struct Surveyor {
 }
 
 impl Surveyor {
-    /// Create a poller rooted at the archive base directory, seeding
-    /// the dedupe set from any existing archive.
+    /// Read which transmissions the archive below `base` has. The website learns
+    /// the callsign `operator` with each request.
     ///
     /// # Errors
     ///
-    /// Returns client configuration, archive-line, allocation or identity-limit
-    /// errors. Every archived event is read through a bounded line iterator.
+    /// Returns a [`SurveyError`] when the archive cannot be read, has a damaged
+    /// line, or has more transmissions than the limit.
     pub fn new(
         base: &Path,
         limits: SurveyLimits,
@@ -820,22 +840,27 @@ impl Surveyor {
         })
     }
 
-    /// Number of distinct events observed so far (all time).
+    /// How many different transmissions the archive has.
     #[must_use]
     pub fn total_seen(&self) -> usize {
         self.seen.len()
     }
 
-    /// Run one poll cycle: fetch, archive raw, parse, dedupe, append
-    /// events, append provenance. Returns the poll record.
+    /// Read the page once: save it, add the new transmissions, then the
+    /// [`PollRecord`] that is also returned.
+    ///
+    /// A failure of the network or of the website is no error; the record has
+    /// it. An answer must come within 15 seconds. The writes to the archive
+    /// block the thread.
+    ///
+    /// If this call is cancelled, the archive has no record of the poll, and the
+    /// next one must wait all the same.
     ///
     /// # Errors
     ///
-    /// Returns [`SurveyError::TooSoon`] within 30 seconds of a previous start,
-    /// or archive/resource failures. Network failures are returned in the poll
-    /// record, with a typed live source and persisted text. Cancellation retains
-    /// the poll deadline and any events already flushed; cancelled downloads
-    /// may lack a poll record. Local archive operations are synchronous.
+    /// Returns [`SurveyError::TooSoon`] less than [`MIN_INTERVAL_SECS`] after the
+    /// start of the last poll, and another [`SurveyError`] when the archive
+    /// cannot take the result.
     pub async fn poll_once(&mut self) -> Result<PollRecord, SurveyError> {
         self.reserve_poll(tokio::time::Instant::now())?;
         let polled_at = Utc::now();
@@ -861,7 +886,6 @@ impl Surveyor {
             Ok(HttpResponse { status, body }) => {
                 record.http_status = Some(status.as_u16());
                 record.bytes = body.len();
-                // Archive-first: raw bytes land before parsing.
                 let _raw_path = self.archive.store_raw(polled_at, &body)?;
                 if status.is_success() {
                     let parsed = ParsedFeed::from_html(&String::from_utf8_lossy(&body), polled_at);
@@ -869,8 +893,6 @@ impl Surveyor {
                     record.parse_skips = parsed.parse_skips;
                     record.window_oldest = parsed.events.iter().map(|e| e.ts).min();
                     record.window_newest = parsed.events.iter().map(|e| e.ts).max();
-                    // Full window of unseen rows after a previous poll
-                    // means the window may have rolled past us.
                     record.gap_risk = self.last_newest.is_some_and(|prev| {
                         !parsed.events.is_empty() && parsed.events.iter().all(|e| e.ts > prev)
                     });
@@ -882,8 +904,9 @@ impl Surveyor {
                         self.last_newest = Some(newest);
                     }
                 } else {
-                    record.error = Some(format!("http status {status}"));
-                    record.failure = Some(std::sync::Arc::new(PollFailure::HttpStatus(status)));
+                    let failure = PollFailure::HttpStatus(status);
+                    record.error = Some(failure.to_string());
+                    record.failure = Some(std::sync::Arc::new(failure));
                 }
             }
         }
@@ -946,22 +969,22 @@ fn reserve_identity(
     seen.try_reserve(1).map_err(SurveyError::Allocation)
 }
 
-/// One row of the activity ranking.
+/// How busy a module of a reflector was.
 #[derive(Debug, Clone, Serialize)]
 pub struct ReflectorActivity {
-    /// Reflector name (e.g. `"REF001"`).
+    /// The reflector, such as `REF001`.
     pub reflector: String,
-    /// Module letter.
+    /// The module.
     pub module: char,
-    /// Transmissions observed inside the window.
+    /// How many transmissions there were.
     pub transmissions: usize,
-    /// Distinct transmitting callsigns (first token of `mycall`).
+    /// How many different stations sent them. The note after a callsign does
+    /// not count.
     pub distinct_callsigns: usize,
-    /// Most recent transmission observed.
+    /// When the last one was.
     pub last_heard: DateTime<Utc>,
 }
 
-/// Per-module accumulator used while ranking.
 #[derive(Debug)]
 struct Tally {
     transmissions: usize,
@@ -969,7 +992,25 @@ struct Tally {
     last_heard: DateTime<Utc>,
 }
 
-/// Incremental ranking accumulator; retains grouped counters and unique callsigns.
+/// Counts the transmissions of each module since a moment.
+///
+/// ```no_run
+/// use std::num::NonZeroUsize;
+/// use std::path::Path;
+///
+/// use chrono::{TimeDelta, Utc};
+/// use stargazer::survey::{ActivityRanking, Archive};
+///
+/// let mut ranking = ActivityRanking::new(Utc::now() - TimeDelta::hours(24));
+/// let line_limit = NonZeroUsize::new(1 << 20).ok_or("zero")?;
+/// for event in Archive::new(Path::new("survey")).events(line_limit)? {
+///     ranking.observe(&event?);
+/// }
+/// for row in ranking.into_rows() {
+///     println!("{} {}: {}", row.reflector, row.module, row.transmissions);
+/// }
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug)]
 pub struct ActivityRanking {
     since: DateTime<Utc>,
@@ -977,7 +1018,7 @@ pub struct ActivityRanking {
 }
 
 impl ActivityRanking {
-    /// Select the inclusive UTC beginning of the ranking window.
+    /// Count transmissions at `since` and later.
     #[must_use]
     pub fn new(since: DateTime<Utc>) -> Self {
         Self {
@@ -986,7 +1027,7 @@ impl ActivityRanking {
         }
     }
 
-    /// Accumulate one event; rows lacking a reflector/module are excluded.
+    /// Count a transmission, unless it is too old or has no reflector or module.
     pub fn observe(&mut self, event: &ActivityEvent) {
         if event.ts < self.since {
             return;
@@ -1013,9 +1054,8 @@ impl ActivityRanking {
         tally.last_heard = tally.last_heard.max(event.ts);
     }
 
-    /// Return descending transmission counts, breaking ties by name and module.
-    ///
-    /// A count saturates at `usize::MAX`; unique-call storage grows with the input.
+    /// The modules, the busiest first, and those with as many transmissions by
+    /// name.
     #[must_use]
     pub fn into_rows(self) -> Vec<ReflectorActivity> {
         let mut rows: Vec<_> = self
@@ -1039,21 +1079,19 @@ impl ActivityRanking {
     }
 }
 
-/// Rank reflector modules by observed transmissions since `since`.
-#[must_use]
-pub fn rank_activity(events: &[ActivityEvent], since: DateTime<Utc>) -> Vec<ReflectorActivity> {
-    let mut ranking = ActivityRanking::new(since);
-    for event in events {
-        ranking.observe(event);
-    }
-    ranking.into_rows()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn rank_activity(events: &[ActivityEvent], since: DateTime<Utc>) -> Vec<ReflectorActivity> {
+        let mut ranking = ActivityRanking::new(since);
+        for event in events {
+            ranking.observe(event);
+        }
+        ranking.into_rows()
+    }
 
     /// Rows covering reflector routing, a local gateway and a note suffix.
     const FIXTURE: &str = concat!(
@@ -1062,19 +1100,19 @@ mod tests {
         "<th>Reflector</th><th>RPT1</th><th>RPT2</th></tr>",
         "<tr><td class=odd><center>2026-07-11 03:51:34 UTC</center></td>",
         "<td class=odd><a href=\"?gateway=REF030\">REF030</a></td>",
-        "<td class=odd><a class='TS1' href=\"http://qrz.com/db/K4CEM\">K4CEM</a></td>",
+        "<td class=odd><a class='TS1' href=\"http://qrz.com/db/W1AW\">W1AW</a></td>",
         "<td class=odd>CQCQCQ</td><td class=odd>REF030 C</td>",
-        "<td class=odd>K4CEM  C</td><td class=odd>REF030 C</td></tr>",
+        "<td class=odd>W1AW   C</td><td class=odd>REF030 C</td></tr>",
         "<tr><td class=even><center>2026-07-11 03:51:30 UTC</center></td>",
-        "<td class=even><a href=\"?gateway=W4LCO\">W4LCO</a></td>",
-        "<td class=even><a class='TS1' href=\"http://qrz.com/db/KQ4SCY\">KQ4SCY (ID52)</a></td>",
+        "<td class=even><a href=\"?gateway=W1TEST\">W1TEST</a></td>",
+        "<td class=even><a class='TS1' href=\"http://qrz.com/db/N0CALL\">N0CALL (ID52)</a></td>",
         "<td class=even>CQCQCQ</td><td class=even></td>",
-        "<td class=even>W4LCO  C</td><td class=even>W4LCO  G</td></tr>",
+        "<td class=even>W1TEST C</td><td class=even>W1TEST G</td></tr>",
         "<tr><td class=odd><center>2026-07-11 03:51:16 UTC</center></td>",
         "<td class=odd><a href=\"?gateway=REF004\">REF004</a></td>",
-        "<td class=odd><a class='TS1' href=\"http://qrz.com/db/KB6MAT\">KB6MAT</a></td>",
+        "<td class=odd><a class='TS1' href=\"http://qrz.com/db/N0CALL\">N0CALL</a></td>",
         "<td class=odd>CQCQCQ</td><td class=odd>REF004 C</td>",
-        "<td class=odd>KB6MAT B</td><td class=odd>REF004 C</td></tr>",
+        "<td class=odd>N0CALL B</td><td class=odd>REF004 C</td></tr>",
         "</table>"
     );
 
@@ -1083,31 +1121,39 @@ mod tests {
     }
 
     #[test]
-    fn parses_real_feed_rows() -> TestResult {
+    fn parses_feed_rows() -> TestResult {
         let parsed = ParsedFeed::from_html(FIXTURE, t0());
-        assert_eq!(parsed.events.len(), 3);
-        assert_eq!(parsed.parse_skips, 0);
+        assert_eq!(parsed.events.len(), 3, "the header row is no event");
+        assert_eq!(parsed.parse_skips, 0, "every row is read");
 
         let first = parsed.events.first().ok_or("row 0")?;
-        assert_eq!(first.gateway, "REF030");
-        assert_eq!(first.mycall, "K4CEM");
-        assert_eq!(first.reflector.as_deref(), Some("REF030"));
-        assert_eq!(first.module, Some('C'));
-        assert_eq!(first.ts.to_rfc3339(), "2026-07-11T03:51:34+00:00");
+        assert_eq!(first.gateway, "REF030", "the gateway");
+        assert_eq!(first.mycall, "W1AW", "the station");
+        assert_eq!(first.reflector.as_deref(), Some("REF030"), "the reflector");
+        assert_eq!(first.module, Some('C'), "the module");
+        assert_eq!(
+            first.ts.to_rfc3339(),
+            "2026-07-11T03:51:34+00:00",
+            "the time"
+        );
 
         let local = parsed.events.get(1).ok_or("row 1")?;
-        assert_eq!(local.gateway, "W4LCO");
-        assert_eq!(local.mycall, "KQ4SCY (ID52)");
-        assert!(local.reflector.is_none());
-        assert!(local.module.is_none());
+        assert_eq!(local.gateway, "W1TEST", "the gateway");
+        assert_eq!(local.mycall, "N0CALL (ID52)", "the station with its note");
+        assert!(local.reflector.is_none(), "local traffic");
+        assert!(local.module.is_none(), "local traffic");
         Ok(())
     }
 
     #[test]
     fn strip_tags_handles_nested_markup_and_entities() {
-        assert_eq!(strip_tags("<center>2026</center>"), "2026");
-        assert_eq!(strip_tags("<a href=\"x\">K4CEM</a>"), "K4CEM");
-        assert_eq!(strip_tags("A&nbsp;B &amp; C"), "A B & C");
+        for (markup, text) in [
+            ("<center>2026</center>", "2026"),
+            ("<a href=\"x\">W1AW</a>", "W1AW"),
+            ("A&nbsp;B &amp; C", "A B & C"),
+        ] {
+            assert_eq!(strip_tags(markup), text, "{markup}");
+        }
     }
 
     #[test]
@@ -1132,20 +1178,18 @@ mod tests {
         );
         let ka: Vec<ActivityKey> = a.events.iter().map(ActivityEvent::key).collect();
         let kb: Vec<ActivityKey> = b.events.iter().map(ActivityEvent::key).collect();
-        assert_eq!(ka, kb, "polled_at must not affect identity");
+        assert_eq!(ka, kb, "the time of the poll does not count");
     }
 
     #[test]
     fn ranking_counts_and_sorts() -> TestResult {
         let parsed = ParsedFeed::from_html(FIXTURE, t0());
         let ranked = rank_activity(&parsed.events, t0());
-        // Two reflector rows (REF030 C, REF004 C); local gateway row excluded.
-        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked.len(), 2, "local traffic does not count");
         let top = ranked.first().ok_or("top")?;
         assert_eq!(top.transmissions, 1);
         assert_eq!(top.distinct_callsigns, 1);
-        // Tie on count → alphabetical.
-        assert_eq!(top.reflector, "REF004");
+        assert_eq!(top.reflector, "REF004", "equally busy ones by name");
         Ok(())
     }
 
@@ -1190,11 +1234,7 @@ mod tests {
     }
 
     fn surveyor(base: &Path) -> Result<Surveyor, Box<dyn std::error::Error>> {
-        Ok(Surveyor::new(
-            base,
-            limits(),
-            RoutingCallsign::new("N0CALL")?,
-        )?)
+        Ok(Surveyor::new(base, limits(), "N0CALL".parse()?)?)
     }
 
     #[test]
@@ -1262,16 +1302,12 @@ mod tests {
             .next()
             .ok_or("event")?;
         archive.append_event(&event, limits().line_bytes)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(archive.activity_path())?;
-        file.try_lock()?;
+        let file = LockedFile::new(File::open(archive.activity_path())?)?;
         assert!(matches!(
             archive.append_event(&event, limits().line_bytes),
             Err(ArchiveError::Lock { .. })
         ));
-        file.unlock()?;
+        drop(file);
         let mut contents = b"invalid JSON\n".to_vec();
         contents.extend_from_slice(&serde_json::to_vec(&event)?);
         contents.push(b'\n');

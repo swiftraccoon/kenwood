@@ -1,25 +1,26 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Bounded HTTP responses shared by harvesting and activity polling.
+//! The HTTP client of the survey and the harvest.
 
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-/// An HTTP response exceeded its byte bound, could not be allocated, or failed in transit.
+/// Why no complete answer came from a server.
 #[derive(Debug, thiserror::Error)]
 pub enum FetchError {
-    /// DNS, connection, redirect, deadline or response-stream failure.
-    #[error("HTTP fetch: {0}")]
+    /// The server was not found or not reached, redirected more than five
+    /// times, or did not answer in time.
+    #[error("{0}")]
     Http(#[from] reqwest::Error),
-    /// Declared or received bytes exceed the selected memory bound.
-    #[error("HTTP response exceeds {maximum} bytes")]
+    /// The answer is longer than allowed.
+    #[error("the answer has more than {maximum} bytes")]
     TooLarge {
-        /// Caller-selected maximum retained response bytes.
+        /// How long it may be.
         maximum: NonZeroUsize,
     },
-    /// Reserving additional bounded response storage failed.
-    #[error("HTTP response allocation: {0}")]
+    /// There is not enough memory for the answer.
+    #[error("no memory for the answer: {0}")]
     Allocation(#[source] std::collections::TryReserveError),
 }
 
@@ -29,6 +30,7 @@ pub(crate) struct HttpResponse {
     pub(crate) body: Vec<u8>,
 }
 
+/// A client that names itself `user_agent` and gives up after `timeout`.
 pub(crate) fn client(
     user_agent: &str,
     timeout: Duration,
@@ -41,6 +43,7 @@ pub(crate) fn client(
         .build()
 }
 
+/// Get a page of at most `maximum` bytes. Every status is an answer.
 pub(crate) async fn fetch(
     client: &reqwest::Client,
     url: reqwest::Url,

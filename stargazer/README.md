@@ -1,252 +1,216 @@
 # stargazer
 
-D-STAR recording, archive conversion, published-file collection and activity
-surveying. The capture engine receives injected timestamps and performs no I/O.
-The session shell owns UDP and the clock; explicit shutdown joins sessions and
-pending filesystem work. Recording and recorder control require Unix sockets.
-The format, harvest, survey, report and import APIs also compile on Windows.
+Records D-STAR reflectors over the Internet. Stargazer links to the modules that
+you choose, only listens, and saves each transmission as audio, as the received
+frames and as a description in JSON. It needs no radio. It can also show which
+reflectors are busy, and download the recordings that REF reflectors publish.
 
-## Configuration and capture
+## Start
 
-Configuration validates routing names, protocol identities, host addresses,
-nonzero ports and required capture bounds. Reflector names are at most seven
-ASCII bytes and safe as one filesystem component, including Windows reserved
-names. This application's local module policy is A-E; target modules are A-Z.
-Capture bounds are caller-selected storage policy, not protocol limits.
+Recording works on macOS and Linux. In the directory of the workspace, copy the
+sample settings:
 
-```rust
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-
-use chrono::{DateTime, Utc};
-use dstar_gateway_core::{StreamId, VoiceFrame};
-use stargazer::audio::DecodedAudio;
-use stargazer::capture::{CaptureManager, EndReason, StreamOrigin};
-use stargazer::config::Config;
-use stargazer::wav::WavFile;
-
-let config = Config::from_toml(r#"
-callsign = "N0CALL"
-recordings_dir = "recordings"
-max_capture_seconds = 3600
-max_concurrent_captures = 4
-[[record]]
-reflector = "XRF001"
-protocol = "dextra"
-host = "127.0.0.1"
-modules = ["B"]
-"#)?;
-let target = config.targets().first().ok_or("target")?.clone();
-let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), target.port().get());
-let mut captures = CaptureManager::new(
-    StreamOrigin::new(target, peer),
-    config.capture_limit(),
-    config.concurrent_capture_limit(),
-);
-let stream = StreamId::new(0x1234).ok_or("stream")?;
-let now = DateTime::<Utc>::UNIX_EPOCH;
-assert!(captures.on_voice_frame(stream, 0, &VoiceFrame::silence(), now)?.is_none());
-let recording = captures.on_voice_end(stream, EndReason::Eot, now).ok_or("recording")?;
-assert_eq!(recording.expected_frames(), 1);
-let audio = DecodedAudio::from_frames(recording.frames())?;
-assert_eq!(audio.pcm().len(), 160);
-let wav = WavFile::from_pcm(audio.pcm())?;
-assert_eq!(wav.as_bytes().len(), 44 + 160 * 2);
-# Ok::<(), Box<dyn std::error::Error>>(())
+```sh
+cp stargazer.example.toml stargazer.toml
 ```
 
-Save equivalent TOML as `stargazer.toml`, then run:
+Set `callsign` in the copy, and the reflector with its modules. The comments in
+the file explain each setting. Then record:
 
-```bash
-cargo run -p stargazer -- --config stargazer.toml
+```sh
+cargo run -p stargazer
+```
+
+Stargazer records until Ctrl-C, which saves the transmissions that are still
+open. An event on stderr says when a target, which is a module of a reflector,
+is linked, and names the JSON file of each recording:
+
+```text
+2026-01-02T03:04:01.211795Z  INFO stargazer::session: linked target=REF030-C peer=192.0.2.30:20001
+2026-01-02T03:04:44.577432Z  INFO stargazer::session: recorded path=recordings/REF030-C/2026-01-02/20260102T030405Z_W1AW_1A2B.json
+```
+
+After a lost link Stargazer links again. `cargo run -p stargazer -- --help` has
+the options, the commands and the exit codes; `--help` after a command explains
+it.
+
+## Try it without the Internet
+
+The workspace has a reflector for tests. This table in `stargazer.toml`, in
+place of the other one, records its module A:
+
+```toml
+[[record]]
+reflector = "XRF000"
+protocol = "dextra"
+host = "127.0.0.1"
+modules = ["A"]
+```
+
+Start the reflector and the recorder, each in its own terminal, then send 1.2
+seconds of silence from a third one:
+
+```sh
+cargo run -p dstar-gateway-server --bin polaris
+cargo run -p stargazer
+cargo run -p dstar-gateway --example send_voice -- N0CALL XRF000 127.0.0.1:30001 A --transmit
+```
+
+## Recordings
+
+Each transmission has three files with the same name:
+
+```text
+recordings/REF030-C/2026-01-02/
+    20260102T030405Z_W1AW_1A2B.ambe
+    20260102T030405Z_W1AW_1A2B.wav
+    20260102T030405Z_W1AW_1A2B.json
+```
+
+- The directories are the target and the date. The name has the start of the
+  transmission, the station and the stream ID. Dates and times are UTC. A
+  station is `UNKNOWN` if its header did not arrive. If there is a recording
+  with the name, a number follows: `-1` to `-999`.
+- The `.ambe` file has the frames as they arrived. The type
+  `stargazer::features::FrameArchive` describes its layout and reads it.
+- The `.wav` file has the audio: one channel, 8000 samples per second, 16 bits.
+  Lost frames are filled in, so it is as long as the transmission. The setting
+  `write_wav` switches it off.
+- The `.json` file is the description. It is saved last: a recording is complete
+  when it exists. Files without it are left over from a failure.
+- No file is replaced.
+
+The description has these fields. A dot leads into an object, and `[]` into each
+element of a list. Unless the table says otherwise, a field without a value is
+`null`.
+
+| Field | Meaning | Unit or values |
+| --- | --- | --- |
+| `schema` | layout of this file | `stargazer-recording/1` |
+| `writer` | program that wrote it | such as `stargazer/0.2.0` |
+| `reflector`, `module` | the target | such as `REF030` and `C` |
+| `protocol` | protocol of the link; none after an import | `dplus`, `dextra`, `dcs` |
+| `host` | the reflector in the settings; none after an import | host and port |
+| `peer` | where the frames came from; none after an import | IP address and port |
+| `stream_id` | number that the frames of the transmission share | 4 hexadecimal digits |
+| `started_at` | when its first packet came | UTC |
+| `ended_at` | when the recording ended | UTC |
+| `duration_s` | length of the audio | seconds |
+| `end_reason` | why the recording ended | `eot`: the station ended it; `inactivity`: no packet came any more; `disconnect`: the link ended; `shutdown`: the recorder or the target was stopped; `capture_limit`: it reached `max_capture_seconds` |
+| `header` | the header; none if it did not arrive | object |
+| `header.my_callsign` | the station | text |
+| `header.my_suffix` | the note behind its callsign | text |
+| `header.ur_callsign` | the destination | text; `CQCQCQ` is everybody |
+| `header.rpt1`, `header.rpt2` | the repeater or module that received it, and the one to which it was sent | text |
+| `header.flags` | flags of the header | 3 bytes as numbers |
+| `header.raw_hex` | the header with its checksum | 41 bytes in hexadecimal |
+| `header.diagnostics` | notes: what is unusual about the header, or that it comes from a packet log | list of texts |
+| `frames.received` | frames that arrived | frames of 20 ms |
+| `frames.expected` | frames that were sent: received and lost | frames |
+| `frames.gaps` | frames that got lost, by the sequence numbers | frames |
+| `fec.corrected_bits` | bits of the speech that the error correction changed | bits |
+| `fec.frames_with_errors` | frames with such bits | frames |
+| `fec.erasure_frames` | frames that the sender marks as lost | frames |
+| `fec.tone_frames` | frames with a tone instead of speech | frames |
+| `slow_data.text` | first text of the station | up to 20 characters |
+| `slow_data.text_hex` | the text if it is not printable ASCII; else the field is missing | 20 bytes in hexadecimal |
+| `slow_data.dprs` | positions that the station sent | list of objects |
+| `slow_data.dprs[].callsign` | the station, as the position names it | text |
+| `slow_data.dprs[].lat`, `slow_data.dprs[].lon` | the position; north and east are positive | degrees |
+| `slow_data.dprs[].symbol` | code of the APRS symbol, without its table | 1 character |
+| `slow_data.dprs[].comment` | text after the position | text |
+| `slow_data.dprs[].at_frame` | received frame that completed the position | index from 0 |
+| `audio.wav` | whether there is a `.wav` file | `true`, `false` |
+| `audio.concealed_frames` | lost frames that the audio fills in | frames |
+| `audio.error` | why the audio was not saved; else the field is missing | text |
+
+## Control the recorder
+
+These commands go to the running recorder that uses the same settings file:
+
+```sh
 cargo run -p stargazer -- ctl status
-cargo run -p stargazer -- ctl disable XRF001-B
-cargo run -p stargazer -- ctl enable XRF001-B
+cargo run -p stargazer -- ctl disable REF030-C
+cargo run -p stargazer -- ctl enable REF030-C
 cargo run -p stargazer -- ctl reload
 ```
 
-Protocol values are `dplus`, `dextra` and `dcs`; default ports are 20001, 30001
-and 30051 respectively. `DPlus` authentication failure is recorded before the
-configured unauthenticated connection attempt. A complete connect attempt has a
-30-second deadline. Disabled targets persist in `.disabled-targets` under the
-recording root. A file lock prevents concurrent recorder instances in that root.
-Reload compares effective target identity, including protocol and endpoint.
-Global configuration changes require a restart.
+A disabled target stays disabled, also after a restart, until you enable it.
+`reload` reads the settings file again and starts and stops targets as it says.
+The other settings need a restart of the recorder.
 
-Reaching the per-stream duration writes the retained prefix with
-`end_reason = "capture_limit"` and suppresses its remainder until the end event.
-Exceeding the concurrent-state bound finalizes existing prefixes and reconnects.
-Disable waits up to six seconds before reporting a still-retiring local session.
-Replacements wait for the prior task to join; no response asserts remote slot
-availability. Normal shutdown has no filesystem timeout and observes all tasks.
-Process termination can interrupt that explicit shutdown.
+## Find busy reflectors
 
-```rust,no_run
-use std::path::Path;
-use std::sync::Arc;
-use stargazer::config::Config;
-use stargazer::control::Coordinator;
-use stargazer::writer::Writer;
+The website DPLUSMON of NJ6N shows the latest transmissions on many gateways.
+`survey` collects them until Ctrl-C, and `report` ranks the modules by what is
+collected:
 
-# async fn example() -> Result<(), Box<dyn std::error::Error>> {
-let path = Path::new("stargazer.toml");
-let config = Config::load(path)?;
-let writer = Arc::new(Writer::new(config.recordings_dir().to_owned(), config.write_wav()));
-let mut recorder = Coordinator::new(config, path.to_owned(), writer)?;
-recorder.spawn_initial();
-let response = recorder.handle("status".parse()?).await;
-println!("{}", response.message());
-for completed in recorder.shutdown_all().await {
-    let summary = completed.result?;
-    println!("{}: {} recordings", completed.target, summary.recordings_written());
-}
-# Ok(())
-# }
-```
-
-## Storage and formats
-
-Artifacts live under `<root>/<REFLECTOR>-<MODULE>/<UTC date>/`. Stems contain the
-UTC start time, sanitized station label and hexadecimal stream ID. Writers
-exclusively reserve the whole stem and try up to 1000 suffix variants. Existing
-artifacts are preserved. Each file is written to an exclusive temporary file,
-synced and published by a non-replacing hard link. Raw AMBE is published first,
-optional WAV second and JSON metadata last. A WAV failure is retained in
-`audio.error`; raw-file failure prevents metadata publication.
-
-On Unix the writer also syncs containing directories and newly created ancestor
-entries. Other platforms omit directory syncing. Filesystem support and its sync
-semantics determine persistence across power loss; no power-loss test is claimed.
-Failures may leave partial sets or temporary files. `WriteError::MetadataVisible`
-means complete JSON bytes are visible but a later completion step failed; inspect
-that path before retrying. Imported recordings have `null` live endpoint/peer
-metadata instead of fabricated network identities.
-
-The version-1 `.ambe` header is 16 bytes: `STGZAMBE`, little-endian version 1,
-little-endian record length 13 and four reserved bytes. Each record is one raw
-sequence byte, nine AMBE bytes and three slow-data bytes in arrival order. All
-256 sequence-byte values and reserved header bytes remain inspectable. Only
-0 through 20 participate in inferred sequence gaps; duplicates infer no gap.
-
-```rust
-use stargazer::features::FrameArchive;
-
-let mut bytes = Vec::from(*b"STGZAMBE\x01\x00\x0d\x00\x00\x00\x00\x00");
-bytes.extend_from_slice(&[255; 13]);
-let archive = FrameArchive::from_bytes(&bytes)?;
-assert_eq!(archive.iter().len(), 1);
-assert_eq!(archive.iter().next().ok_or("frame")?.seq, 255);
-assert_eq!(archive.as_bytes(), bytes);
-# Ok::<(), Box<dyn std::error::Error>>(())
-```
-
-Decoded WAV is 8 kHz mono signed PCM16. One fresh decoder handles each stream;
-inferred gaps call its concealment operation. RIFF counts and output allocations
-are checked. `features::export_file` streams input records into 170 little-endian
-f32 values per received or concealed frame and publishes only a complete output.
-It preserves existing output files and rejects a truncated container.
-
-```rust,no_run
-use std::path::Path;
-use stargazer::features::export_file;
-
-let frames = export_file(Path::new("capture.ambe"), Path::new("capture.f32"))?;
-println!("exported {frames} frames");
-# Ok::<(), Box<dyn std::error::Error>>(())
-```
-
-`ParsedDvrec::from_text` checks stream identity, header field widths and the
-selected frame bound. `import_tree` also bounds input bytes and checks the
-filename identity against recognized log lines. Per-file failures are counted
-and logged; tree-walk errors fail the operation. Existing local counterparts are
-preserved, including gapped captures.
-
-```rust,no_run
-use std::num::NonZeroUsize;
-use std::path::Path;
-use stargazer::capture::CaptureDurationLimit;
-use stargazer::dvrec::{ImportLimits, import_tree};
-use stargazer::writer::Writer;
-
-let root = Path::new("recordings");
-let limits = ImportLimits::new(
-    NonZeroUsize::new(64 * 1024 * 1024).ok_or("byte bound")?,
-    CaptureDurationLimit::try_from_seconds(3600)?,
-);
-let summary = import_tree(root, &Writer::new(root.to_owned(), true), limits)?;
-println!("imported {}, failed {}", summary.imported, summary.failed);
-# Ok::<(), Box<dyn std::error::Error>>(())
-```
-
-## Harvesting and surveying
-
-Both HTTP clients identify the operator, enforce response-size bounds and follow
-at most five redirects. Harvest policy follows
-[RFC 9309](https://www.rfc-editor.org/rfc/rfc9309.html): matching agent groups,
-longest wildcard/end-anchored match and allow ties; unreachable robots policy
-prevents further collection. Downloads run sequentially, at least two seconds
-apart, including after cancellation. Three consecutive failures stop the run.
-Filename/path validation and non-replacing publication preserve existing files.
-Matching station, stream ID and time selects candidates; it does not establish
-byte identity or relative audio quality.
-
-```rust,no_run
-use chrono::NaiveDate;
-use dstar_gateway_core::RoutingCallsign;
-use stargazer::harvest::{HarvestOptions, Harvester};
-
-# async fn example() -> Result<(), Box<dyn std::error::Error>> {
-let options = HarvestOptions::new(RoutingCallsign::new("N0CALL")?).with_dry_run(true);
-let mut harvester = Harvester::new(options)?;
-let target = "REF030-C".parse()?;
-let date = NaiveDate::from_ymd_opt(2026, 7, 11).ok_or("date")?;
-let report = harvester.harvest_dir(std::path::Path::new("recordings"), &target, date).await?;
-println!("planned {}, failure {:?}", report.planned, report.failure());
-# Ok(())
-# }
-```
-
-Surveying collects rows returned by the configured NJ6N DPLUSMON endpoint.
-Each poll start reserves a 30-second minimum interval before network I/O, retained
-after cancellation. Complete response bytes are archived before parsing under
-`<survey root>/dplusmon/raw/<date>/`; timestamp collisions receive unique suffixes.
-Events append to `activity.jsonl`, and completed poll summaries to `polls.jsonl`.
-An event enters in-memory deduplication only after its complete JSON line syncs.
-Each failed append attempts truncate-and-sync rollback; a rollback failure retains
-both errors. File locks serialize append transactions. Separate pollers have
-separate deduplication sets, so use one surveyor for an archive.
-
-```rust,no_run
-use std::num::NonZeroUsize;
-use std::path::Path;
-use dstar_gateway_core::RoutingCallsign;
-use stargazer::survey::{SurveyLimits, Surveyor};
-
-# async fn example() -> Result<(), Box<dyn std::error::Error>> {
-let limits = SurveyLimits::new(NonZeroUsize::new(1_000_000).ok_or("identity bound")?);
-let mut survey = Surveyor::new(Path::new("survey"), limits, RoutingCallsign::new("N0CALL")?)?;
-let poll = survey.poll_once().await?;
-println!("new {}, failure {:?}", poll.new_events, poll.failure());
-# Ok(())
-# }
-```
-
-Archive iteration streams a fixed-length snapshot, bounds each line and reports
-malformed, oversized or unterminated JSON with path and line number. Survey
-identity storage has a caller-selected bound; reaching it fails without silently
-discarding history. Ranking incrementally reads events. The observed feed window
-can omit transmissions; `gap_risk` records a window entirely newer than the
-previous newest row. Archive operations are synchronous and may block.
-
-```bash
-cargo run -p stargazer -- survey --operator N0CALL --max-seen 1000000
+```sh
+cargo run -p stargazer -- survey --operator N0CALL
 cargo run -p stargazer -- report --window-hours 24
-cargo run -p stargazer -- harvest --operator N0CALL --target REF030-C --dry-run
-cargo run -p stargazer -- import-dvrec --max-capture-seconds 3600
 ```
 
-The CLI defaults to 60-second polling, 1 MiB survey response/line and harvest
-sidecar bounds, 64 MiB harvest response and import-input bounds, and a one-hour
-imported capture bound. Import uses its input-byte bound for local sidecars too.
-Survey/harvest use `--operator` or a valid recorder configuration. Published
-content, retention and service policies depend on the endpoint. The license is
-GPL-2.0-or-later; operators choose permitted sources and uses.
+```text
+DPLUS voice activity: last 24h (1204 events archived)
+REFLECTOR  MODULE TRANSMISSIONS  STATIONS  LAST HEARD (UTC)
+REF030     C                311        42  2026-01-02 03:04:05
+REF001     A                 87        19  2026-01-02 02:58:11
+```
+
+The website learns the callsign. If you leave `--operator` out, it is the one in
+the settings file.
+
+## Get the recordings of a reflector
+
+A REF reflector can publish the transmissions of each day on its dashboard.
+`harvest` downloads what your recordings lack, here for one day and one target.
+With `--dry-run` it only says how much that is:
+
+```sh
+cargo run -p stargazer -- harvest --date 2026-01-02 --target REF030-C --dry-run
+cargo run -p stargazer -- harvest --date 2026-01-02 --target REF030-C
+cargo run -p stargazer -- import-dvrec
+```
+
+The files go to the directory `published` beside the recordings of the day.
+`import-dvrec` makes recordings from the packet logs among them, for the
+transmissions that the recorder missed.
+
+## In your own program
+
+```toml
+[dependencies.stargazer]
+git = "https://github.com/swiftraccoon/kenwood"
+```
+
+This makes a WAV file from the frames of a recording:
+
+```rust,no_run
+use stargazer::{audio::DecodedAudio, features::FrameArchive, wav};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let file = std::fs::read("recording.ambe")?;
+    let frames: Vec<_> = FrameArchive::from_bytes(&file)?.iter().collect();
+    let audio = DecodedAudio::from_frames(&frames)?;
+    std::fs::write("recording.wav", wav::encode(audio.pcm())?)?;
+    Ok(())
+}
+```
+
+`stargazer::control` has the whole recorder. If your frames come from another
+source, `stargazer::capture` joins them to transmissions and `stargazer::writer`
+saves these.
+
+## Limits
+
+- Record and download only what the law and the owner of the reflector allow.
+- Recording and `ctl` need Unix sockets, which Windows does not have. The other
+  commands work there, too.
+- `survey` knows only what gateways report to the website, and misses
+  transmissions when more than a page of them come between two polls.
+- `harvest` takes a published and a local transmission for the same one if
+  station, stream ID and time agree. It does not compare their frames.
+- The API is experimental and changes without notice.
+
+Part of the [kenwood workspace](https://github.com/swiftraccoon/kenwood).
+License: GPL-2.0-or-later.

@@ -1,57 +1,87 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Lossless AMBE container inspection and streaming vocoder-parameter export.
+//! Reads the `.ambe` archive of a recording, and exports the speech model of
+//! its frames for the training of a speech recognizer.
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
+use durable_file::{Access, Writer};
 use mbelib_rs::{AmbeParamExtractor, FrameParams, PARAM_BANDS};
+use recorder_core::ArchiveHeader;
 
-use crate::capture::FrameRecord;
+use crate::capture::{FrameRecord, GapInference};
+use crate::writer::ARCHIVE_HEADER;
 
-/// Features per codec frame: f0, harmonic count, then amplitude, voicing and mask planes.
+/// How many values [`feature_row`] gives for a frame: 170.
 pub const FEATURE_DIM: usize = 2 + PARAM_BANDS * 3;
 
-/// A validated borrowed version-1 AMBE container, including its reserved header bytes.
+/// The bytes of an `.ambe` file: the frames of a transmission as they were
+/// received.
+///
+/// | Bytes | Content |
+/// | --- | --- |
+/// | 0 to 7 | `STGZAMBE` |
+/// | 8 and 9 | version of the layout, 1, low byte first |
+/// | 10 and 11 | length of a record, 13, low byte first |
+/// | 12 to 15 | zero, ignored when read |
+/// | from 16 on | the records, one for each frame, in the order in which they came |
+///
+/// | Byte of a record | Content |
+/// | --- | --- |
+/// | 0 | sequence byte: 0 to 20, or damaged |
+/// | 1 to 9 | speech in AMBE |
+/// | 10 to 12 | slow data, scrambled as it was sent |
+///
+/// ```
+/// use stargazer::features::FrameArchive;
+///
+/// let mut file = b"STGZAMBE\x01\x00\x0d\x00\x00\x00\x00\x00".to_vec();
+/// file.extend_from_slice(&[7; 13]);
+/// let archive = FrameArchive::from_bytes(&file)?;
+/// let sequence: Vec<u8> = archive.iter().map(|frame| frame.seq).collect();
+/// assert_eq!(sequence, [7]);
+/// # Ok::<(), stargazer::features::ContainerError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FrameArchive<'a> {
     bytes: &'a [u8],
 }
 
-/// AMBE container framing errors.
+/// Why a file is no complete `.ambe` archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ContainerError {
-    /// The 16-byte header has another magic, version or record length.
-    #[error("invalid STGZAMBE version-1 header")]
+    /// It does not begin with the header of version 1.
+    #[error("this is no .ambe file of stargazer")]
     BadHeader,
-    /// A final frame is shorter than 13 bytes.
-    #[error("truncated AMBE record: {0} trailing bytes")]
+    /// The last record is cut off. It has this many bytes instead of 13.
+    #[error("the file is cut off: its last record has {0} bytes instead of 13")]
     Truncated(usize),
 }
 
 impl<'a> FrameArchive<'a> {
-    /// Validate framing without allocating or discarding raw bytes.
-    ///
-    /// The four reserved header bytes and all 256 sequence values are retained.
+    /// Read an archive. Nothing is copied.
     ///
     /// # Errors
     ///
-    /// Returns [`ContainerError`] for an invalid header or incomplete final record.
+    /// Returns a [`ContainerError`] for another header and for a file that was
+    /// cut off.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, ContainerError> {
-        validate_header(bytes.get(..16).ok_or(ContainerError::BadHeader)?)?;
-        let trailing = (bytes.len() - 16) % 13;
+        let (header, records) = bytes.split_first_chunk().ok_or(ContainerError::BadHeader)?;
+        validate_header(*header)?;
+        let trailing = records.len() % 13;
         if trailing != 0 {
             return Err(ContainerError::Truncated(trailing));
         }
         Ok(Self { bytes })
     }
-    /// Borrow every original byte, including the complete header.
+    /// The bytes of the file, with the header.
     #[must_use]
     pub const fn as_bytes(self) -> &'a [u8] {
         self.bytes
     }
-    /// Iterate copied fixed-width records in arrival order.
+    /// The frames, in the order in which they came.
     #[must_use]
     pub fn iter(self) -> FrameRecords<'a> {
         FrameRecords {
@@ -66,17 +96,6 @@ impl<'a> FrameArchive<'a> {
     }
 }
 
-impl<'a> TryFrom<&'a [u8]> for FrameArchive<'a> {
-    type Error = ContainerError;
-    fn try_from(bytes: &'a [u8]) -> Result<Self, Self::Error> {
-        Self::from_bytes(bytes)
-    }
-}
-impl AsRef<[u8]> for FrameArchive<'_> {
-    fn as_ref(&self) -> &[u8] {
-        self.bytes
-    }
-}
 impl<'a> IntoIterator for FrameArchive<'a> {
     type Item = FrameRecord;
     type IntoIter = FrameRecords<'a>;
@@ -92,7 +111,7 @@ impl<'a> IntoIterator for &FrameArchive<'a> {
     }
 }
 
-/// Borrowed, exact-size iterator over validated 13-byte frame records.
+/// The frames of a [`FrameArchive`].
 #[derive(Debug, Clone)]
 pub struct FrameRecords<'a> {
     chunks: std::slice::Iter<'a, [u8; 13]>,
@@ -114,14 +133,12 @@ impl DoubleEndedIterator for FrameRecords<'_> {
     }
 }
 
-fn validate_header(bytes: &[u8]) -> Result<(), ContainerError> {
-    if bytes.len() != 16
-        || bytes.get(..8) != Some(b"STGZAMBE".as_slice())
-        || bytes.get(8..12) != Some(&[1, 0, 13, 0])
-    {
-        return Err(ContainerError::BadHeader);
+fn validate_header(bytes: [u8; ArchiveHeader::LEN]) -> Result<(), ContainerError> {
+    if ArchiveHeader::from_bytes(bytes) == ARCHIVE_HEADER {
+        Ok(())
+    } else {
+        Err(ContainerError::BadHeader)
     }
-    Ok(())
 }
 
 fn record(bytes: &[u8]) -> Option<FrameRecord> {
@@ -132,7 +149,15 @@ fn record(bytes: &[u8]) -> Option<FrameRecord> {
     })
 }
 
-/// Flatten one checked vocoder parameter record into a feature row.
+/// The speech model of a frame as a row of numbers.
+///
+/// | Index | Value |
+/// | --- | --- |
+/// | 0 | pitch in hertz |
+/// | 1 | number of harmonics, up to 56 |
+/// | 2 to 57 | strength of each harmonic, on a linear scale |
+/// | 58 to 113 | 1 for a voiced harmonic, 0 for noise |
+/// | 114 to 169 | 1 where the frame has a harmonic, else 0 |
 #[must_use]
 pub fn feature_row(parameters: &FrameParams) -> [f32; FEATURE_DIM] {
     let mut row = [0.0; FEATURE_DIM];
@@ -168,35 +193,40 @@ pub fn feature_row(parameters: &FrameParams) -> [f32; FEATURE_DIM] {
     row
 }
 
-/// Feature extraction or file publication failure.
+/// Why features were not extracted or not saved.
 #[derive(Debug, thiserror::Error)]
 pub enum FeatureError {
-    /// Input framing is invalid.
+    /// The input is no complete archive.
     #[error(transparent)]
     Container(#[from] ContainerError),
-    /// The result cannot fit the platform's address space.
-    #[error("feature rows exceed addressable capacity")]
+    /// There are more rows than this system can count.
+    #[error("the recording is too long for this system")]
     TooLarge,
-    /// Reserving the complete row buffer failed.
-    #[error("feature allocation: {0}")]
+    /// There is not enough memory for the rows.
+    #[error("no memory for the features: {0}")]
     Allocation(#[source] std::collections::TryReserveError),
-    /// Input or temporary-output I/O failed.
-    #[error("feature file {path}: {source}")]
+    /// The input could not be read, or a row could not be written.
+    #[error("{}: {source}", path.display())]
     Io {
-        /// File being read, written or installed.
+        /// The input or the output.
         path: PathBuf,
-        /// Underlying filesystem error.
+        /// What the system reports.
         #[source]
         source: std::io::Error,
     },
+    /// The output could not be saved.
+    #[error(transparent)]
+    Save(#[from] durable_file::Error),
 }
 
-/// Extract codec-time rows, concealing sequence gaps with a fresh parameter extractor.
+/// The [`feature_row`]s of a transmission, one for each frame that was sent. A
+/// lost frame gets the values with which the decoder fills it in.
 ///
 /// # Errors
 ///
-/// Returns a capacity/allocation error before extraction when the complete result
-/// cannot be reserved. Use [`export_file`] to avoid accumulating complete files.
+/// Returns [`FeatureError::TooLarge`] or [`FeatureError::Allocation`] when
+/// there is no room for the rows. [`export_file`] needs memory for one row
+/// only.
 pub fn extract_features(records: &[FrameRecord]) -> Result<Vec<[f32; FEATURE_DIM]>, FeatureError> {
     let count = crate::audio::expected_frames(records)
         .and_then(|count| usize::try_from(count).ok())
@@ -205,14 +235,11 @@ pub fn extract_features(records: &[FrameRecord]) -> Result<Vec<[f32; FEATURE_DIM
     rows.try_reserve_exact(count)
         .map_err(FeatureError::Allocation)?;
     let mut extractor = AmbeParamExtractor::new();
-    let mut previous = None;
+    let mut inference = GapInference::new();
     for frame in records {
-        if let Some(previous) = previous {
-            for _ in 0..crate::capture::seq_gap(previous, frame.seq) {
-                rows.push(feature_row(&extractor.conceal()));
-            }
+        for _ in 0..inference.missing_before(frame.seq) {
+            rows.push(feature_row(&extractor.conceal()));
         }
-        previous = Some(frame.seq);
         rows.push(feature_row(&extractor.extract(&frame.ambe)));
     }
     Ok(rows)
@@ -223,54 +250,45 @@ fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> FeatureError {
     move |source| FeatureError::Io { path, source }
 }
 
-/// Stream a container into little-endian f32 rows without replacing an existing file.
+/// Write the [`feature_row`]s of an `.ambe` file to a new file, and return how
+/// many there are.
 ///
-/// Memory holds one archive record, one feature row and one extractor. The output
-/// is synced in an exclusive temporary file and installed only after complete
-/// parsing. Errors may leave that temporary file; the destination is never replaced.
+/// The output has nothing but the values, as `f32` with the low byte first, 170
+/// for each frame that was sent. It appears when it is complete.
+///
+/// ```no_run
+/// use std::path::Path;
+///
+/// use stargazer::features::export_file;
+///
+/// let rows = export_file(Path::new("recording.ambe"), Path::new("recording.f32"))?;
+/// println!("{rows} rows");
+/// # Ok::<(), stargazer::features::FeatureError>(())
+/// ```
 ///
 /// # Errors
 ///
-/// Returns typed input/framing, count overflow, filesystem or existing-output errors.
+/// Returns [`FeatureError::Container`] for an input that is no complete
+/// archive, [`FeatureError::Io`] when a file cannot be read or written, and
+/// [`FeatureError::Save`] when the output exists already or could not be saved.
 pub fn export_file(input: &Path, output: &Path) -> Result<usize, FeatureError> {
     let mut source = std::fs::File::open(input).map_err(io_error(input))?;
-    let mut header = [0; 16];
+    let mut header = [0; ArchiveHeader::LEN];
     source.read_exact(&mut header).map_err(io_error(input))?;
-    validate_header(&header)?;
-    let mut temporary = output.as_os_str().to_owned();
-    temporary.push(".tmp");
-    let temporary = PathBuf::from(temporary);
-    let mut destination = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(io_error(&temporary))?;
-    let result = export_records(&mut source, &mut destination, input, &temporary);
-    drop(destination);
-    match result {
-        Ok(count) => {
-            if let Err(source) = std::fs::hard_link(&temporary, output) {
-                let _cleanup = std::fs::remove_file(&temporary);
-                return Err(io_error(output)(source));
-            }
-            std::fs::remove_file(&temporary).map_err(io_error(&temporary))?;
-            Ok(count)
-        }
-        Err(error) => {
-            let _cleanup = std::fs::remove_file(&temporary);
-            Err(error)
-        }
-    }
+    validate_header(header)?;
+    let mut destination = Writer::create_new(output, Access::Standard)?;
+    let count = export_records(&mut source, &mut destination, input)?;
+    destination.finish()?;
+    Ok(count)
 }
 
 fn export_records(
     source: &mut std::fs::File,
-    destination: &mut std::fs::File,
+    destination: &mut Writer,
     input: &Path,
-    output: &Path,
 ) -> Result<usize, FeatureError> {
     let mut extractor = AmbeParamExtractor::new();
-    let mut previous = None;
+    let mut inference = GapInference::new();
     let mut count = 0_usize;
     loop {
         let mut bytes = [0; 13];
@@ -291,39 +309,36 @@ fn export_records(
             return Err(ContainerError::Truncated(filled).into());
         }
         let frame = record(&bytes).ok_or(ContainerError::Truncated(filled))?;
-        if let Some(previous) = previous {
-            for _ in 0..crate::capture::seq_gap(previous, frame.seq) {
-                write_row(destination, &feature_row(&extractor.conceal()))
-                    .map_err(io_error(output))?;
-                count = count.checked_add(1).ok_or(FeatureError::TooLarge)?;
-            }
+        for _ in 0..inference.missing_before(frame.seq) {
+            write_row(destination, &feature_row(&extractor.conceal()))?;
+            count = count.checked_add(1).ok_or(FeatureError::TooLarge)?;
         }
-        previous = Some(frame.seq);
-        write_row(destination, &feature_row(&extractor.extract(&frame.ambe)))
-            .map_err(io_error(output))?;
+        write_row(destination, &feature_row(&extractor.extract(&frame.ambe)))?;
         count = count.checked_add(1).ok_or(FeatureError::TooLarge)?;
     }
-    destination.sync_all().map_err(io_error(output))?;
     Ok(count)
 }
 
-fn write_row(file: &mut std::fs::File, row: &[f32; FEATURE_DIM]) -> std::io::Result<()> {
-    for value in row {
-        file.write_all(&value.to_le_bytes())?;
-    }
-    Ok(())
+fn write_row(output: &mut Writer, row: &[f32; FEATURE_DIM]) -> Result<(), FeatureError> {
+    let bytes: Vec<u8> = row.iter().flat_map(|value| value.to_le_bytes()).collect();
+    output.write_all(&bytes).map_err(|source| FeatureError::Io {
+        path: output.path().to_owned(),
+        source,
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use dstar_gateway_core::AMBE_SILENCE;
+
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
-    const SILENCE: [u8; 9] = [0x9E, 0x8D, 0x32, 0x88, 0x26, 0x1A, 0x3F, 0x61, 0xE8];
+
     fn frame(seq: u8) -> FrameRecord {
         FrameRecord {
             seq,
-            ambe: SILENCE,
+            ambe: AMBE_SILENCE,
             slow_data: [1, 2, 3],
         }
     }
@@ -403,7 +418,11 @@ mod tests {
             .flat_map(|value| value.to_le_bytes())
             .collect();
         assert_eq!(std::fs::read(&output)?, expected);
-        assert!(export_file(&input, &output).is_err());
+        let again = export_file(&input, &output);
+        assert!(
+            matches!(&again, Err(FeatureError::Save(error)) if error.path() == output),
+            "an output that exists is not replaced: {again:?}"
+        );
         assert_eq!(std::fs::read(&output)?, expected);
         std::fs::write(
             &input,

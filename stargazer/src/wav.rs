@@ -1,73 +1,65 @@
 // SPDX-FileCopyrightText: 2026 Swift Raccoon
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Minimal WAV writer: 8 kHz, mono, 16-bit PCM, 44-byte RIFF header.
+//! WAV files with the decoded audio: one channel, 8000 samples per second and
+//! 16 bits per sample.
 
-/// Sample rate of mbelib-rs decoder output.
+/// Samples per second that the AMBE decoder gives.
 const SAMPLE_RATE: u32 = 8000;
 
-/// Complete 8 kHz mono PCM16 WAV bytes with exact RIFF size fields.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WavFile(Vec<u8>);
-
-/// A PCM recording cannot be represented or allocated as a RIFF file.
+/// Why samples do not become a WAV file.
 #[derive(Debug, thiserror::Error)]
 pub enum WavError {
-    /// The data and 36-byte RIFF payload header exceed the 32-bit RIFF size.
-    #[error("{samples} PCM samples exceed the RIFF/WAVE size fields")]
+    /// There are more than the 2,147,483,629 samples, about 74 hours, that the
+    /// format can hold, or more than this system can address.
+    #[error("{samples} samples do not fit into a WAV file")]
     TooLong {
-        /// Supplied PCM sample count.
+        /// How many samples there are.
         samples: usize,
     },
-    /// The complete output buffer could not be reserved.
-    #[error("WAV allocation: {0}")]
+    /// There is not enough memory.
+    #[error("no memory for the WAV file: {0}")]
     Allocation(#[source] std::collections::TryReserveError),
 }
 
-impl WavFile {
-    /// Serialize signed samples without changing their values or order.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WavError::TooLong`] before allocation if RIFF's 32-bit
-    /// size or this platform's address space cannot hold the output, and
-    /// [`WavError::Allocation`] if reserving that exact output fails.
-    pub fn from_pcm(pcm: &[i16]) -> Result<Self, WavError> {
-        let WavSizes {
-            data_len,
-            riff_len,
-            total,
-        } = sizes(pcm.len())?;
-        let mut out = Vec::new();
-        out.try_reserve_exact(total).map_err(WavError::Allocation)?;
-        out.extend_from_slice(b"RIFF");
-        out.extend_from_slice(&riff_len.to_le_bytes());
-        out.extend_from_slice(b"WAVE");
-        out.extend_from_slice(b"fmt ");
-        out.extend_from_slice(&16u32.to_le_bytes()); // fmt chunk size
-        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
-        out.extend_from_slice(&1u16.to_le_bytes()); // mono
-        out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-        out.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes()); // byte rate
-        out.extend_from_slice(&2u16.to_le_bytes()); // block align
-        out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
-        out.extend_from_slice(b"data");
-        out.extend_from_slice(&data_len.to_le_bytes());
-        for s in pcm {
-            out.extend_from_slice(&s.to_le_bytes());
-        }
-        Ok(Self(out))
+/// The bytes of a WAV file with these samples.
+///
+/// ```
+/// let file = stargazer::wav::encode(&[0; 160])?;
+/// assert_eq!(file.len(), 44 + 2 * 160, "a header and two bytes per sample");
+/// assert!(file.starts_with(b"RIFF"));
+/// # Ok::<(), stargazer::wav::WavError>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns a [`WavError`] for more samples than a file or the memory can hold.
+pub fn encode(samples: &[i16]) -> Result<Vec<u8>, WavError> {
+    let WavSizes {
+        data_len,
+        riff_len,
+        total,
+    } = sizes(samples.len())?;
+    let mut file = Vec::new();
+    file.try_reserve_exact(total)
+        .map_err(WavError::Allocation)?;
+    file.extend_from_slice(b"RIFF");
+    file.extend_from_slice(&riff_len.to_le_bytes());
+    file.extend_from_slice(b"WAVE");
+    file.extend_from_slice(b"fmt ");
+    file.extend_from_slice(&16u32.to_le_bytes()); // bytes of the format that follow
+    file.extend_from_slice(&1u16.to_le_bytes()); // plain samples
+    file.extend_from_slice(&1u16.to_le_bytes()); // channels
+    file.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    file.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes()); // bytes per second
+    file.extend_from_slice(&2u16.to_le_bytes()); // bytes per sample
+    file.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    file.extend_from_slice(b"data");
+    file.extend_from_slice(&data_len.to_le_bytes());
+    for sample in samples {
+        file.extend_from_slice(&sample.to_le_bytes());
     }
-    /// Borrow the complete RIFF/WAVE file.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-    /// Take the encoded file without copying.
-    #[must_use]
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.0
-    }
+    Ok(file)
 }
 
 struct WavSizes {
@@ -93,23 +85,6 @@ fn sizes(samples: usize) -> Result<WavSizes, WavError> {
         total,
     })
 }
-impl TryFrom<&[i16]> for WavFile {
-    type Error = WavError;
-    fn try_from(value: &[i16]) -> Result<Self, Self::Error> {
-        Self::from_pcm(value)
-    }
-}
-impl AsRef<[u8]> for WavFile {
-    fn as_ref(&self) -> &[u8] {
-        self.as_bytes()
-    }
-}
-impl From<WavFile> for Vec<u8> {
-    fn from(value: WavFile) -> Self {
-        value.into_bytes()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,7 +105,7 @@ mod tests {
 
     #[test]
     fn header_is_canonical_for_known_length() -> TestResult {
-        let bytes = WavFile::from_pcm(&[0i16; 160])?.into_bytes();
+        let bytes = encode(&[0i16; 160])?;
         assert_eq!(bytes.len(), 44 + 320);
         assert_eq!(bytes.get(..4).ok_or("riff")?, b"RIFF");
         assert_eq!(bytes.get(8..12).ok_or("wave")?, b"WAVE");
@@ -151,7 +126,7 @@ mod tests {
 
     #[test]
     fn samples_are_little_endian_in_order() -> TestResult {
-        let bytes = WavFile::from_pcm(&[1i16, -2])?.into_bytes();
+        let bytes = encode(&[1i16, -2])?;
         assert_eq!(bytes.get(44..).ok_or("samples")?, &[0x01, 0x00, 0xFE, 0xFF]);
         Ok(())
     }

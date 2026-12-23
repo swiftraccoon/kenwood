@@ -3,10 +3,9 @@
 
 #![doc = include_str!("../README.md")]
 
-// Binary-only dependencies (used by `main.rs`); acknowledged here so
-// `unused_crate_dependencies` stays quiet on the lib target.
+// The program uses these packages.
 use clap as _;
-use tracing_subscriber as _;
+use cli_console as _;
 
 pub use http::FetchError;
 
