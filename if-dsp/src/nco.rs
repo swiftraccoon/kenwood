@@ -1,14 +1,22 @@
-//! Numerically controlled oscillator.
+//! A generator for complex tones.
 
 use crate::{Complex32, Frequency, SampleRate};
 
-/// Complex oscillator with an `f64` phase accumulator.
+/// A generator for a complex tone, to move a signal to another frequency.
 ///
-/// The accumulator stays in `f64` so phase error does not build up
-/// over long runs, and phase is wrapped to `[-PI, PI]` every sample so
-/// the trigonometric argument never grows. Samples are emitted as
-/// unit-magnitude [`Complex32`] values.
-/// See the [standalone stages example](crate#use-standalone-stages).
+/// Every sample has the magnitude 1. Multiplied with a signal, it moves the
+/// signal up by the frequency of the generator, or down if that is negative.
+///
+/// ```
+/// use if_dsp::{Frequency, Nco, SampleRate};
+///
+/// let mut down = Nco::new(Frequency::new(-12_000.0)?, SampleRate::new(48_000.0)?);
+/// let signal = [1.0, 0.0, -1.0, 0.0]; // a cosine of 12 kHz
+/// let moved: Vec<_> = signal.iter().map(|&sample| down.next_sample() * sample).collect();
+/// assert!((moved[0].re - 1.0).abs() < 1e-6);
+/// assert!((moved[2].re - 1.0).abs() < 1e-6); // the cosine stands still now
+/// # Ok::<(), if_dsp::DspError>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct Nco {
     phase: f64,
@@ -16,11 +24,9 @@ pub struct Nco {
 }
 
 impl Nco {
-    /// Create a zero-phase oscillator with a finite signed frequency.
+    /// Create a generator that begins with the phase 0.
     ///
-    /// Frequencies are reduced modulo the sample rate before division,
-    /// including frequencies beyond Nyquist. Negative frequencies rotate
-    /// clockwise, as used to mix an IF down to baseband.
+    /// A frequency beyond half the sample rate gives its alias, as sampling does.
     #[must_use]
     pub fn new(frequency: Frequency, sample_rate: SampleRate) -> Self {
         let rate = f64::from(sample_rate.get());
@@ -31,7 +37,7 @@ impl Nco {
         Self { phase: 0.0, step }
     }
 
-    /// Return the current unit-magnitude sample, then advance the phase.
+    /// Return the next sample.
     #[expect(
         clippy::cast_possible_truncation,
         reason = "sin/cos of a wrapped phase are within [-1, 1]; narrowing \

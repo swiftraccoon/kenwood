@@ -1,11 +1,29 @@
-//! Integer-factor rate conversion: FIR-protected decimation and
-//! zero-stuffing interpolation.
+//! Changes a sample rate by a whole factor.
 
 use crate::fir::{FirReal, FirRealTaps, LowpassDesign};
 use crate::{Complex32, DspError, RateFactor};
 
-/// Anti-aliased decimator: lowpass then keep one sample in `factor`.
-/// See the [rate conversion example](crate#convert-sample-rates).
+/// Divides a sample rate by a whole number.
+///
+/// It filters the signal, so that nothing above the new half of the rate comes
+/// back as an alias, and then keeps one sample in `factor`.
+///
+/// ```
+/// use if_dsp::fir::LowpassDesign;
+/// use if_dsp::resample::Decimator;
+/// use if_dsp::{Bandwidth, Complex32, RateFactor, SampleRate, TapCount};
+///
+/// let filter = LowpassDesign::new(
+///     Bandwidth::new(5_000.0)?,
+///     SampleRate::new(48_000.0)?, // the rate of the input
+///     TapCount::new(63)?,
+/// )?;
+/// let mut to_12_khz = Decimator::new(RateFactor::new(4)?, filter)?;
+/// let mut output = Vec::new();
+/// to_12_khz.process(&[Complex32::new(1.0, 0.0); 480], &mut output);
+/// assert_eq!(output.len(), 120);
+/// # Ok::<(), if_dsp::DspError>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct Decimator {
     fir: FirRealTaps,
@@ -14,18 +32,12 @@ pub struct Decimator {
 }
 
 impl Decimator {
-    /// Build a decimator with a cutoff below the output Nyquist limit.
+    /// Create a decimator. The filter is designed for the rate of the input.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidCutoff`] when the cutoff reaches
-    /// `design.sample_rate() / (2 * factor)`, or [`DspError::InvalidTaps`]
-    /// if designed coefficients are nonfinite.
-    ///
-    /// # Panics
-    ///
-    /// Standard vector capacity limits can panic; see
-    /// [allocation and samples](crate#allocation-and-samples).
+    /// Returns [`DspError::InvalidCutoff`] unless the cutoff is below half the rate
+    /// of the output, and [`DspError::InvalidTaps`] if a coefficient is not finite.
     pub fn new(factor: RateFactor, design: LowpassDesign) -> Result<Self, DspError> {
         validate_cutoff(factor, design)?;
         Ok(Self {
@@ -35,17 +47,10 @@ impl Decimator {
         })
     }
 
-    /// Filter `input` and append every `factor`-th sample to `out`
-    /// (which is cleared first). Phase carries across calls, so
-    /// arbitrary chunk sizes are fine.
+    /// Replace the content of `out` with the result for `input`.
     ///
-    /// The first input sample produces an output; later outputs are separated
-    /// by `factor` inputs. Output growth may allocate; see
-    /// [allocation and samples](crate#allocation-and-samples).
-    ///
-    /// # Panics
-    ///
-    /// Standard output-vector capacity limits can panic.
+    /// The first sample of all gives an output, and then every `factor`-th. A block
+    /// can have any length: the next call goes on where this one ends.
     pub fn process(&mut self, input: &[Complex32], out: &mut Vec<Complex32>) {
         out.clear();
         for &x in input {
@@ -61,9 +66,27 @@ impl Decimator {
     }
 }
 
-/// Zero-stuffing interpolator: insert `factor - 1` zeros per input
-/// sample, lowpass at the output rate, gain-compensate by `factor`.
-/// See the [rate conversion example](crate#convert-sample-rates).
+/// Multiplies a sample rate by a whole number.
+///
+/// It puts zeros between the samples and filters the result, which leaves the
+/// signal without its images. The amplitude stays the same.
+///
+/// ```
+/// use if_dsp::fir::LowpassDesign;
+/// use if_dsp::resample::Interpolator;
+/// use if_dsp::{Bandwidth, RateFactor, SampleRate, TapCount};
+///
+/// let filter = LowpassDesign::new(
+///     Bandwidth::new(5_000.0)?,
+///     SampleRate::new(48_000.0)?, // the rate of the output
+///     TapCount::new(63)?,
+/// )?;
+/// let mut to_48_khz = Interpolator::new(RateFactor::new(4)?, filter)?;
+/// let mut output = Vec::new();
+/// to_48_khz.process(&[0.5; 120], &mut output);
+/// assert_eq!(output.len(), 480);
+/// # Ok::<(), if_dsp::DspError>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct Interpolator {
     fir: FirReal,
@@ -72,18 +95,12 @@ pub struct Interpolator {
 }
 
 impl Interpolator {
-    /// Build an interpolator with a cutoff below the input Nyquist limit.
+    /// Create an interpolator. The filter is designed for the rate of the output.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidCutoff`] when the cutoff reaches
-    /// `design.sample_rate() / (2 * factor)`, or [`DspError::InvalidTaps`]
-    /// if designed coefficients are nonfinite.
-    ///
-    /// # Panics
-    ///
-    /// Standard vector capacity limits can panic; see
-    /// [allocation and samples](crate#allocation-and-samples).
+    /// Returns [`DspError::InvalidCutoff`] unless the cutoff is below half the rate
+    /// of the input, and [`DspError::InvalidTaps`] if a coefficient is not finite.
     #[expect(
         clippy::cast_precision_loss,
         reason = "the gain is the integer factor rounded to f32 precision; large factors can lose low bits"
@@ -97,15 +114,12 @@ impl Interpolator {
         })
     }
 
-    /// Interpolate `input` into `out` (cleared first); output length is
-    /// `input.len() * factor`.
-    ///
-    /// Filter state carries across calls. Output growth may allocate; see
-    /// [allocation and samples](crate#allocation-and-samples).
+    /// Replace the content of `out` with the result for `input`, `factor` times as
+    /// many samples. The next call goes on where this one ends.
     ///
     /// # Panics
     ///
-    /// Panics if the expanded length exceeds the output vector's capacity limit.
+    /// Panics if the result is longer than a vector can be.
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
         out.clear();
         for &x in input {

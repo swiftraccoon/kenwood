@@ -1,4 +1,4 @@
-//! Tone amplitudes and averaged windowed FFT bin powers.
+//! The strength of the frequencies in a signal.
 
 use std::borrow::Borrow;
 use std::sync::Arc;
@@ -7,18 +7,22 @@ use rustfft::{Fft, FftPlanner};
 
 use crate::{Complex32, FftSize, Frequency, SampleRate};
 
-/// Amplitude of the `freq_hz` component of `samples` (Goertzel).
+/// Return the amplitude of one frequency in `samples`.
 ///
-/// Returns the amplitude a pure tone at `freq_hz` would need to
-/// produce the observed correlation; for a clean unit tone the result
-/// is ~1.0.
-/// Frequencies alias modulo the sample rate. DC and Nyquist use one-sided
-/// amplitude normalization; other frequencies use twice the correlation.
-/// Finite blocks need not contain an integral number of cycles, so leakage
-/// can affect the estimate. See the
-/// [spectrum example](crate#measure-a-spectrum).
-/// Empty input returns zero. Owned and borrowed sample iterators are accepted;
-/// the normalization count accumulates at `f64` precision.
+/// A tone of the amplitude 1.0 gives 1.0. This is exact if `samples` are whole
+/// periods of it, and near enough for many periods. A frequency beyond half the
+/// sample rate counts as its alias. Without samples, the result is 0.0.
+///
+/// ```
+/// use if_dsp::spectrum::goertzel;
+/// use if_dsp::{Frequency, SampleRate};
+///
+/// let tone = [0.0, 0.5, 0.0, -0.5].repeat(100); // 12 kHz at 48 kHz
+/// let rate = SampleRate::new(48_000.0)?;
+/// assert!((goertzel(&tone, rate, Frequency::new(12_000.0)?) - 0.5).abs() < 1e-3);
+/// assert!(goertzel(&tone, rate, Frequency::new(6_000.0)?) < 1e-3);
+/// # Ok::<(), if_dsp::DspError>(())
+/// ```
 #[expect(
     clippy::cast_possible_truncation,
     reason = "Goertzel accumulates and normalizes in f64 before rounding the amplitude to f32"
@@ -66,12 +70,26 @@ where
     (2.0 * power.max(0.0).sqrt() / count.max(1.0)) as f32
 }
 
-/// Average squared FFT magnitudes of periodically Hann-windowed real segments.
+/// Measures how strong each frequency of a signal is, averaged over time.
 ///
-/// The retained bins are `0..=floor(size / 2)`. No one-sided doubling,
-/// window-energy normalization, sample-rate division or dB conversion occurs.
-/// See the [spectrum example](crate#measure-a-spectrum).
-/// Cloning shares the immutable FFT plan and independently copies stream state.
+/// It cuts the signal into segments of `size` samples, each of which begins
+/// `size / 2` samples after the one before, multiplies them with a Hann window
+/// and averages the squares of the magnitudes of their FFT.
+///
+/// ```
+/// use if_dsp::{FftSize, SampleRate, SpectrumEstimator};
+///
+/// let tone = [0.0, 0.5, 0.0, -0.5].repeat(1_000); // 12 kHz at 48 kHz
+/// let mut spectrum = SpectrumEstimator::new(FftSize::new(1_024)?);
+/// spectrum.feed(&tone);
+/// assert_eq!(spectrum.peak_hz(SampleRate::new(48_000.0)?), 12_000.0);
+///
+/// let mut power = Vec::new();
+/// spectrum.write_bin_power(&mut power);
+/// let amplitude = 2.0 * power[256].sqrt() / spectrum.window_sum();
+/// assert!((amplitude - 0.5).abs() < 1e-3);
+/// # Ok::<(), if_dsp::DspError>(())
+/// ```
 #[derive(Clone)]
 pub struct SpectrumEstimator {
     fft: Arc<dyn Fft<f32>>,
@@ -94,16 +112,8 @@ impl std::fmt::Debug for SpectrumEstimator {
 }
 
 impl SpectrumEstimator {
-    /// Allocate a plan, periodic Hann window, segment and FFT scratch buffers.
-    ///
-    /// The hop is `size / 2`; it is exactly 50% overlap for even sizes.
-    /// Odd sizes retain one additional sample in the overlapping half.
-    /// Power-of-two sizes are usually efficient; every checked size is accepted.
-    ///
-    /// # Panics
-    ///
-    /// Standard vector capacity limits can panic; see
-    /// [allocation and samples](crate#allocation-and-samples).
+    /// Create an estimator for segments of `size` samples. This allocates all
+    /// memory that [`feed`](Self::feed) needs.
     #[expect(
         clippy::cast_precision_loss,
         reason = "window coordinates are evaluated in f64; unusually large FFT sizes can round at f64 precision"
@@ -137,13 +147,10 @@ impl SpectrumEstimator {
         }
     }
 
-    /// Consume a block, processing every completed overlapping segment.
+    /// Add samples to the average. A block can have any length; what is left of it
+    /// waits for the next call.
     ///
-    /// Internal buffers retain their construction-time capacities regardless
-    /// of block size. This method does not allocate. Partial segments survive
-    /// calls. Power sums use `f32` arithmetic and can overflow; the segment
-    /// counter saturates at `usize::MAX`. Reset when starting a new average.
-    /// Nonfinite samples follow [the PCM contract](crate#allocation-and-samples).
+    /// For a new average, call [`reset`](Self::reset) first.
     pub fn feed(&mut self, mut samples: &[f32]) {
         while !samples.is_empty() {
             let take = (self.size - self.pending.len()).min(samples.len());
@@ -170,17 +177,15 @@ impl SpectrumEstimator {
         }
     }
 
-    /// Write averaged unnormalized FFT bin powers into `out`, clearing it first.
+    /// Replace the content of `out` with the average power of each frequency, or
+    /// with zeros before the first full segment.
     ///
-    /// Produces `size / 2 + 1` bins and all zeros before the first segment.
-    /// Values are squared magnitudes of the windowed DFT sums, before any
-    /// one-sided, window-gain or spectral-density calibration.
-    /// Caller-owned output storage can grow; see
-    /// [allocation and samples](crate#allocation-and-samples).
-    ///
-    /// # Panics
-    ///
-    /// Standard output-vector capacity limits can panic.
+    /// There are `size / 2 + 1` values. The one at `n` belongs to the frequency
+    /// `n * sample_rate / size`. They are the squares of the magnitudes and are not
+    /// calibrated: the amplitude of a tone at this frequency is
+    /// `2.0 * power.sqrt() / window_sum`, with the [`window_sum`](Self::window_sum)
+    /// of this estimator. For the first value, and for the last one if `size` is
+    /// even, leave out the factor 2.
     #[expect(
         clippy::cast_precision_loss,
         reason = "the segment-count normalization is rounded to f32, matching the accumulated bin powers"
@@ -195,22 +200,17 @@ impl SpectrumEstimator {
         out.extend(self.acc.iter().map(|&a| a * norm));
     }
 
-    /// Sum of the actual window coefficients for coherent-amplitude calibration.
-    ///
-    /// For a bin-centered real tone away from DC and Nyquist, divide a bin's
-    /// square-root power by this sum and multiply by two to estimate its peak
-    /// amplitude. DC and even-size Nyquist bins omit that factor of two.
-    /// See the [spectrum example](crate#measure-a-spectrum).
+    /// Return the sum of the window, for calculating amplitudes from
+    /// [`write_bin_power`](Self::write_bin_power).
     #[must_use]
     pub fn window_sum(&self) -> f32 {
         self.window.iter().sum()
     }
 
-    /// Frequency of the strongest bin, in hertz.
+    /// Return the strongest frequency in hertz, or 0.0 if nothing was measured.
     ///
-    /// Returns zero before any segment, or when all powers are zero. Ties
-    /// select the lowest index. Frequencies follow the supplied sample rate;
-    /// no additional transform is computed.
+    /// It is a multiple of `sample_rate / size`. If several are equally strong, it
+    /// is the lowest of them.
     #[expect(
         clippy::cast_precision_loss,
         reason = "bin coordinates are rounded to f32; dividing before scaling avoids intermediate overflow"
@@ -225,7 +225,7 @@ impl SpectrumEstimator {
         (idx as f32 / self.size as f32) * sample_rate.get()
     }
 
-    /// Discard partial input, powers and segment count, retaining all allocations.
+    /// Forget all samples and the average.
     pub fn reset(&mut self) {
         self.pending.clear();
         self.acc.fill(0.0);

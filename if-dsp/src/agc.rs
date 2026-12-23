@@ -3,26 +3,31 @@
 use crate::parameters::positive;
 use crate::{DspError, DspParameter, SampleRate};
 
-/// Finite positive AGC tuning parameters.
+/// Settings of [`Agc`].
 ///
-/// [`Self::default`] selects a 0.25 target, 5 ms attack, 250 ms decay and
-/// 1,000 gain ceiling. See the [AGC example](crate#use-standalone-stages).
+/// | Setting | Default |
+/// | --- | --- |
+/// | level that it aims at | 0.25 |
+/// | attack, when the signal gets louder | 5 ms |
+/// | decay, when it gets quieter | 250 ms |
+/// | largest gain | 1,000 |
+///
+/// The times are time constants: after one of them, 63 percent of a step is
+/// done.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AgcConfig {
-    /// Target peak amplitude of the output.
+    /// Level that the output shall have, as a peak amplitude.
     target: f32,
-    /// Attack time constant in milliseconds (gain reduction on loud
-    /// input).
+    /// Time constant in milliseconds while the signal is above the followed level.
     attack_ms: f32,
-    /// Decay time constant in milliseconds (gain recovery on quiet
-    /// input).
+    /// Time constant in milliseconds while the signal is below the followed level.
     decay_ms: f32,
-    /// Upper bound on applied gain (limits noise pumping on silence).
+    /// Largest gain, so that silence is not amplified without end.
     max_gain: f32,
 }
 
 impl AgcConfig {
-    /// Default listening parameters, also returned by [`Self::default`].
+    /// Create the default settings.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -33,65 +38,69 @@ impl AgcConfig {
         }
     }
 
-    /// Target peak amplitude.
+    /// Return the level that the output shall have, as a peak amplitude.
     #[must_use]
     pub const fn target(self) -> f32 {
         self.target
     }
 
-    /// Attack time constant in milliseconds.
+    /// Return the attack time in milliseconds.
     #[must_use]
     pub const fn attack_ms(self) -> f32 {
         self.attack_ms
     }
 
-    /// Decay time constant in milliseconds.
+    /// Return the decay time in milliseconds.
     #[must_use]
     pub const fn decay_ms(self) -> f32 {
         self.decay_ms
     }
 
-    /// Maximum applied gain.
+    /// Return the largest gain.
     #[must_use]
     pub const fn max_gain(self) -> f32 {
         self.max_gain
     }
 
-    /// Select a finite positive target amplitude.
+    /// Set the level that the output shall have, as a peak amplitude.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidParameter`] for nonfinite or nonpositive input.
+    /// Returns [`DspError::InvalidParameter`] unless the number is finite and above
+    /// zero.
     pub fn with_target(mut self, target: f32) -> Result<Self, DspError> {
         self.target = positive(target, DspParameter::Target)?;
         Ok(self)
     }
 
-    /// Select a finite positive attack time in milliseconds.
+    /// Set the attack time in milliseconds.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidParameter`] for nonfinite or nonpositive input.
+    /// Returns [`DspError::InvalidParameter`] unless the number is finite and above
+    /// zero.
     pub fn with_attack_ms(mut self, milliseconds: f32) -> Result<Self, DspError> {
         self.attack_ms = positive(milliseconds, DspParameter::AttackTime)?;
         Ok(self)
     }
 
-    /// Select a finite positive decay time in milliseconds.
+    /// Set the decay time in milliseconds.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidParameter`] for nonfinite or nonpositive input.
+    /// Returns [`DspError::InvalidParameter`] unless the number is finite and above
+    /// zero.
     pub fn with_decay_ms(mut self, milliseconds: f32) -> Result<Self, DspError> {
         self.decay_ms = positive(milliseconds, DspParameter::DecayTime)?;
         Ok(self)
     }
 
-    /// Select a finite positive gain ceiling.
+    /// Set the largest gain.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidParameter`] for nonfinite or nonpositive input.
+    /// Returns [`DspError::InvalidParameter`] unless the number is finite and above
+    /// zero.
     pub fn with_max_gain(mut self, gain: f32) -> Result<Self, DspError> {
         self.max_gain = positive(gain, DspParameter::MaximumGain)?;
         Ok(self)
@@ -104,7 +113,23 @@ impl Default for AgcConfig {
     }
 }
 
-/// Envelope-tracking AGC applied in place.
+/// An automatic gain control: brings quiet and loud signals to the same level.
+///
+/// It follows the level of the signal and needs a moment for that. When a
+/// signal begins after silence, the output is far above the target for some
+/// milliseconds, also above 1.0. Limit it before you play it.
+///
+/// ```
+/// use if_dsp::{Agc, AgcConfig, SampleRate};
+///
+/// let settings = AgcConfig::new().with_target(0.5)?.with_decay_ms(100.0)?;
+/// let mut agc = Agc::new(settings, SampleRate::new(8_000.0)?)?;
+///
+/// let mut samples = [0.01; 8_000]; // one second
+/// agc.process(&mut samples);
+/// assert!((samples[7_999] - 0.5).abs() < 0.01);
+/// # Ok::<(), if_dsp::DspError>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct Agc {
     env: f32,
@@ -115,14 +140,12 @@ pub struct Agc {
 }
 
 impl Agc {
-    /// Build an AGC at the configured sample rate.
-    ///
-    /// See the [standalone stages example](crate#use-standalone-stages).
+    /// Create a gain control for samples at `sample_rate`.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidAgcTiming`] if a rate/time combination rounds
-    /// its tracking coefficient to zero at `f32` precision.
+    /// Returns [`DspError::InvalidAgcTiming`] if a time is so long at this rate
+    /// that the gain would never change.
     pub fn new(config: AgcConfig, sample_rate: SampleRate) -> Result<Self, DspError> {
         let coeff = |ms: f32| {
             // Dividing by the larger factor first avoids an overflowing
@@ -147,10 +170,7 @@ impl Agc {
         })
     }
 
-    /// Scale samples in place, preserving the envelope across calls.
-    ///
-    /// No allocation occurs. Nonfinite samples and arithmetic overflow follow
-    /// [the PCM contract](crate#allocation-and-samples).
+    /// Change `samples` in place. The next call goes on with the same gain.
     pub fn process(&mut self, samples: &mut [f32]) {
         for s in samples {
             let a = s.abs();

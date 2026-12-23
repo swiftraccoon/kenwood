@@ -18,15 +18,15 @@ mod parameters;
 pub mod resample;
 pub mod spectrum;
 
-/// Sample rate of the incoming IF stream in hertz.
+/// Sample rate of the input of [`Channelizer`], in hertz.
 pub const INPUT_RATE: f32 = 48_000.0;
-/// Center frequency of the low IF within the input stream, in hertz.
+/// Frequency of the IF in this input, in hertz.
 pub const IF_CENTER_HZ: f32 = 12_000.0;
-/// Complex baseband rate after decimation, in hertz.
+/// Sample rate at which [`Channelizer`] filters and demodulates, in hertz.
 pub const BASEBAND_RATE: f32 = 12_000.0;
-/// Output audio rate after interpolation, in hertz.
+/// Sample rate of the audio of [`Channelizer`], in hertz.
 pub const OUTPUT_RATE: f32 = 48_000.0;
-/// Decimation / interpolation factor between input and baseband rates.
+/// [`INPUT_RATE`] and [`OUTPUT_RATE`] divided by [`BASEBAND_RATE`].
 pub const RATE_FACTOR: usize = 4;
 
 #[cfg(test)]

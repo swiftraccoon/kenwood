@@ -1,27 +1,27 @@
-//! Validated scalar domains shared by the DSP stages.
+//! The numbers that all parts take, checked when they are created.
 
-use std::cmp::Ordering;
 use std::fmt;
-use std::hash::{Hash, Hasher};
 
-/// Numeric parameter rejected by a checked constructor.
-///
-/// See the [configuration example](crate#configure-and-process-an-if-stream).
+use checked_newtype::{
+    checked_integer_traits, checked_value_traits, finite_float_traits, forward_formats,
+};
+
+/// Which number is not valid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DspParameter {
-    /// Samples per second, finite and greater than zero.
+    /// A sample rate.
     SampleRate,
-    /// Signed oscillator or passband frequency, finite.
+    /// A frequency.
     Frequency,
-    /// Filter width or cutoff in hertz, finite and greater than zero.
+    /// A width or a cutoff frequency.
     Bandwidth,
-    /// AGC target amplitude, finite and greater than zero.
+    /// The level that the gain control aims at.
     Target,
-    /// AGC attack time in milliseconds, finite and greater than zero.
+    /// The time in which the gain falls.
     AttackTime,
-    /// AGC decay time in milliseconds, finite and greater than zero.
+    /// The time in which the gain rises.
     DecayTime,
-    /// AGC gain ceiling, finite and greater than zero.
+    /// The largest gain.
     MaximumGain,
 }
 
@@ -39,57 +39,55 @@ impl fmt::Display for DspParameter {
     }
 }
 
-/// Invalid DSP metadata, coefficient, or combination of otherwise valid values.
-///
-/// No allocation failure is represented here; see
-/// [allocation and samples](crate#allocation-and-samples).
+/// Why a number, or a combination of numbers, was refused.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DspError {
-    /// A scalar is nonfinite, or a positive parameter is zero or negative.
+    /// The number is not finite, or it is not above zero where it must be.
     InvalidParameter {
-        /// Rejected domain.
+        /// Which number it is.
         parameter: DspParameter,
-        /// Supplied value in the parameter's documented units.
+        /// Rejected number.
         value: f64,
     },
-    /// A windowed-sinc tap count is even or below three.
+    /// The number of coefficients is even or below 3.
     InvalidTapCount {
-        /// Supplied number of coefficients.
+        /// Rejected number.
         count: usize,
     },
-    /// A rate-conversion factor is zero.
+    /// The factor between two sample rates is 0.
     InvalidRateFactor,
-    /// An FFT size is below two, so an overlapping segment cannot advance.
+    /// The size of an FFT is below 2.
     InvalidFftSize {
-        /// Supplied number of samples per segment.
+        /// Rejected size.
         size: usize,
     },
-    /// A cutoff reaches or exceeds the applicable Nyquist limit.
+    /// The cutoff frequency is too high for the sample rate.
     InvalidCutoff {
-        /// Supplied cutoff in hertz.
+        /// Rejected frequency in hertz.
         cutoff_hz: f64,
-        /// Exclusive upper bound in hertz.
+        /// The frequency that it must be below, in hertz.
         maximum_hz: f64,
     },
-    /// A band is unordered or reaches either Nyquist boundary.
+    /// The passband is empty, or reaches half the sample rate on one side.
     InvalidPassband {
-        /// Supplied lower edge in hertz.
+        /// Rejected lower edge in hertz.
         low_hz: f64,
-        /// Supplied upper edge in hertz.
+        /// Rejected upper edge in hertz.
         high_hz: f64,
-        /// Samples per second used to interpret the edges.
+        /// Sample rate in hertz.
         sample_rate_hz: f32,
     },
-    /// A streaming FIR has no coefficients or contains a nonfinite coefficient.
+    /// There are no coefficients, or one is not finite.
     InvalidTaps {
-        /// First nonfinite coefficient; `None` means the vector was empty.
+        /// Position of the first one that is not finite, or `None` if there are none.
         index: Option<usize>,
     },
-    /// A rate and time constant cannot produce a positive tracking coefficient.
+    /// A time of the gain control is so long at this sample rate that the gain
+    /// would never change.
     InvalidAgcTiming {
-        /// Samples per second.
+        /// Sample rate in hertz.
         sample_rate_hz: f32,
-        /// Rejected attack or decay time in milliseconds.
+        /// Rejected time in milliseconds.
         milliseconds: f32,
     },
 }
@@ -148,18 +146,16 @@ impl fmt::Display for DspError {
 
 impl std::error::Error for DspError {}
 
-/// A finite positive sample rate in samples per second.
-///
-/// See the [standalone stages example](crate#use-standalone-stages).
+/// A sample rate in hertz.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SampleRate(f32);
 
 impl SampleRate {
-    /// Check a sample rate, including subnormal positive values.
+    /// Accept a finite rate above zero.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidParameter`] for nonfinite or nonpositive input.
+    /// Returns [`DspError::InvalidParameter`] for any other number.
     pub const fn new(hz: f32) -> Result<Self, DspError> {
         if hz.is_finite() && hz > 0.0 {
             Ok(Self(hz))
@@ -171,67 +167,28 @@ impl SampleRate {
         }
     }
 
-    /// Samples per second.
+    /// Return the rate in hertz.
     #[must_use]
     pub const fn get(self) -> f32 {
         self.0
     }
 }
 
-impl TryFrom<f32> for SampleRate {
-    type Error = DspError;
-    fn try_from(hz: f32) -> Result<Self, Self::Error> {
-        Self::new(hz)
-    }
-}
+checked_value_traits!(SampleRate, f32, get, DspError);
+finite_float_traits!(SampleRate, get);
+forward_formats!(SampleRate, get: Display);
 
-impl From<SampleRate> for f32 {
-    fn from(rate: SampleRate) -> Self {
-        rate.get()
-    }
-}
-
-impl fmt::Display for SampleRate {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-impl Eq for SampleRate {}
-
-impl PartialOrd for SampleRate {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for SampleRate {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0.total_cmp(&other.0)
-    }
-}
-
-impl Hash for SampleRate {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.to_bits().hash(state);
-    }
-}
-
-/// A finite signed frequency in hertz.
-///
-/// Oscillators interpret aliases modulo their sample rate; filter designs
-/// additionally check their Nyquist boundaries. Signed zero is stored as
-/// positive zero so equality, ordering and hashing agree. See the
-/// [standalone stages example](crate#use-standalone-stages).
+/// A frequency in hertz. It can be negative: in a complex signal, these are the
+/// frequencies below the center.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Frequency(f64);
 
 impl Frequency {
-    /// Check a signed frequency; zero is a valid DC frequency.
+    /// Accept a finite frequency.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidParameter`] for NaN or either infinity.
+    /// Returns [`DspError::InvalidParameter`] for any other number.
     pub const fn new(hz: f64) -> Result<Self, DspError> {
         if hz.is_finite() {
             Ok(Self(if hz == 0.0 { 0.0 } else { hz }))
@@ -243,65 +200,28 @@ impl Frequency {
         }
     }
 
-    /// Signed hertz.
+    /// Return the frequency in hertz.
     #[must_use]
     pub const fn get(self) -> f64 {
         self.0
     }
 }
 
-impl TryFrom<f64> for Frequency {
-    type Error = DspError;
-    fn try_from(hz: f64) -> Result<Self, Self::Error> {
-        Self::new(hz)
-    }
-}
+checked_value_traits!(Frequency, f64, get, DspError);
+finite_float_traits!(Frequency, get);
+forward_formats!(Frequency, get: Display);
 
-impl From<Frequency> for f64 {
-    fn from(frequency: Frequency) -> Self {
-        frequency.get()
-    }
-}
-
-impl fmt::Display for Frequency {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-impl Eq for Frequency {}
-
-impl PartialOrd for Frequency {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Frequency {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0.total_cmp(&other.0)
-    }
-}
-
-impl Hash for Frequency {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.to_bits().hash(state);
-    }
-}
-
-/// A finite positive filter width or cutoff in hertz.
-///
-/// A design also checks this width against its sample rate. See the
-/// [configuration example](crate#configure-and-process-an-if-stream).
+/// The width or the cutoff frequency of a filter, in hertz.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bandwidth(f32);
 
 impl Bandwidth {
-    /// Check a positive width without imposing a particular sample rate.
+    /// Accept a finite width above zero. Whether it suits a sample rate is checked
+    /// when a filter is designed.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidParameter`] for nonfinite or nonpositive input.
+    /// Returns [`DspError::InvalidParameter`] for any other number.
     pub const fn new(hz: f32) -> Result<Self, DspError> {
         if hz.is_finite() && hz > 0.0 {
             Ok(Self(hz))
@@ -313,65 +233,31 @@ impl Bandwidth {
         }
     }
 
-    /// Width in hertz.
+    /// Return the width in hertz.
     #[must_use]
     pub const fn get(self) -> f32 {
         self.0
     }
 }
 
-impl TryFrom<f32> for Bandwidth {
-    type Error = DspError;
-    fn try_from(hz: f32) -> Result<Self, Self::Error> {
-        Self::new(hz)
-    }
-}
+checked_value_traits!(Bandwidth, f32, get, DspError);
+finite_float_traits!(Bandwidth, get);
+forward_formats!(Bandwidth, get: Display);
 
-impl From<Bandwidth> for f32 {
-    fn from(width: Bandwidth) -> Self {
-        width.get()
-    }
-}
-
-impl fmt::Display for Bandwidth {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-impl Eq for Bandwidth {}
-
-impl PartialOrd for Bandwidth {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Bandwidth {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0.total_cmp(&other.0)
-    }
-}
-
-impl Hash for Bandwidth {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.to_bits().hash(state);
-    }
-}
-
-/// An odd windowed-sinc coefficient count of at least three.
+/// The number of coefficients of a designed filter. It is odd and at least 3.
 ///
-/// Allocation limits remain the caller's responsibility. See the
-/// [filter design example](crate#design-and-stream-a-filter).
+/// More coefficients make the edges of the filter steeper, but cost more time
+/// and delay the signal by about half as many samples. There is no upper limit;
+/// a filter that does not fit into the memory panics or aborts the program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TapCount(usize);
 
 impl TapCount {
-    /// Check an odd count whose Hamming window has a nonzero denominator.
+    /// Accept an odd number from 3.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidTapCount`] for zero, one, or an even count.
+    /// Returns [`DspError::InvalidTapCount`] for any other number.
     pub const fn new(count: usize) -> Result<Self, DspError> {
         if count >= 3 && count % 2 == 1 {
             Ok(Self(count))
@@ -380,44 +266,26 @@ impl TapCount {
         }
     }
 
-    /// Number of coefficients.
+    /// Return the number.
     #[must_use]
     pub const fn get(self) -> usize {
         self.0
     }
 }
 
-impl TryFrom<usize> for TapCount {
-    type Error = DspError;
-    fn try_from(count: usize) -> Result<Self, Self::Error> {
-        Self::new(count)
-    }
-}
+checked_integer_traits!(TapCount, usize, get, DspError);
+forward_formats!(TapCount, get: Display);
 
-impl From<TapCount> for usize {
-    fn from(count: TapCount) -> Self {
-        count.get()
-    }
-}
-
-impl fmt::Display for TapCount {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-/// A positive integer rate-conversion factor.
-///
-/// See the [rate conversion example](crate#convert-sample-rates).
+/// The whole number by which a sample rate is divided or multiplied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RateFactor(usize);
 
 impl RateFactor {
-    /// Reject a zero rate-conversion factor.
+    /// Accept a number from 1.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidRateFactor`] when `factor` is zero.
+    /// Returns [`DspError::InvalidRateFactor`] for 0.
     pub const fn new(factor: usize) -> Result<Self, DspError> {
         if factor > 0 {
             Ok(Self(factor))
@@ -426,45 +294,29 @@ impl RateFactor {
         }
     }
 
-    /// Integer ratio of the two rates.
+    /// Return the number.
     #[must_use]
     pub const fn get(self) -> usize {
         self.0
     }
 }
 
-impl TryFrom<usize> for RateFactor {
-    type Error = DspError;
-    fn try_from(factor: usize) -> Result<Self, Self::Error> {
-        Self::new(factor)
-    }
-}
+checked_integer_traits!(RateFactor, usize, get, DspError);
+forward_formats!(RateFactor, get: Display);
 
-impl From<RateFactor> for usize {
-    fn from(factor: RateFactor) -> Self {
-        factor.get()
-    }
-}
-
-impl fmt::Display for RateFactor {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-/// An FFT segment size of at least two samples.
+/// The number of samples in one FFT, at least 2.
 ///
-/// Odd sizes are supported with a hop of `size / 2` samples. See the
-/// [spectrum example](crate#measure-a-spectrum).
+/// Powers of two are usually the fastest. There is no upper limit; a size that
+/// does not fit into the memory panics or aborts the program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FftSize(usize);
 
 impl FftSize {
-    /// Check that a half-segment hop can advance.
+    /// Accept a number from 2.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidFftSize`] for zero or one.
+    /// Returns [`DspError::InvalidFftSize`] for 0 and 1.
     pub const fn new(size: usize) -> Result<Self, DspError> {
         if size >= 2 {
             Ok(Self(size))
@@ -473,31 +325,15 @@ impl FftSize {
         }
     }
 
-    /// Samples per FFT segment.
+    /// Return the number.
     #[must_use]
     pub const fn get(self) -> usize {
         self.0
     }
 }
 
-impl TryFrom<usize> for FftSize {
-    type Error = DspError;
-    fn try_from(size: usize) -> Result<Self, Self::Error> {
-        Self::new(size)
-    }
-}
-
-impl From<FftSize> for usize {
-    fn from(size: FftSize) -> Self {
-        size.get()
-    }
-}
-
-impl fmt::Display for FftSize {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
+checked_integer_traits!(FftSize, usize, get, DspError);
+forward_formats!(FftSize, get: Display);
 
 pub(crate) fn positive(value: f32, parameter: DspParameter) -> Result<f32, DspError> {
     if value.is_finite() && value > 0.0 {

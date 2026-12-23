@@ -12,6 +12,7 @@ rust-version = "1.99"
 description = "Sans-io filtering and demodulation for low-IF audio streams"
 
 [dependencies]
+checked-newtype = { path = "../checked-newtype" }
 rustfft = "6.4.1"
 
 [dev-dependencies]

@@ -1,16 +1,25 @@
-//! Windowed-sinc FIR design and streaming filters.
-//!
-//! The streaming filters keep their history in a plain `Vec` rotated by
-//! one slot per sample and compute the output as a `zip` multiply-
-//! accumulate without slice indexing.
+//! Design of filters, and filters that take one sample after the other.
 
 use std::ops::Range;
 
 use crate::{Bandwidth, Complex32, DspError, Frequency, SampleRate, TapCount};
 
-/// Checked lowpass design parameters.
+/// The design of a filter that lets low frequencies pass.
 ///
-/// See the [filter design example](crate#design-and-stream-a-filter).
+/// ```
+/// use if_dsp::fir::{FirReal, LowpassDesign};
+/// use if_dsp::{Bandwidth, SampleRate, TapCount};
+///
+/// let design = LowpassDesign::new(
+///     Bandwidth::new(5_000.0)?,
+///     SampleRate::new(48_000.0)?,
+///     TapCount::new(63)?,
+/// )?;
+/// let mut filter = FirReal::new(design.to_taps())?;
+/// let output: Vec<f32> = (0..63).map(|_| filter.push(1.0)).collect();
+/// assert!((output[62] - 1.0).abs() < 1e-3); // a constant passes unchanged
+/// # Ok::<(), if_dsp::DspError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LowpassDesign {
     cutoff: Bandwidth,
@@ -19,11 +28,12 @@ pub struct LowpassDesign {
 }
 
 impl LowpassDesign {
-    /// Select a positive cutoff strictly below half the sample rate.
+    /// Describe a filter.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidCutoff`] at or above Nyquist.
+    /// Returns [`DspError::InvalidCutoff`] unless `cutoff` is below half of
+    /// `sample_rate`.
     pub fn new(
         cutoff: Bandwidth,
         sample_rate: SampleRate,
@@ -43,29 +53,29 @@ impl LowpassDesign {
         })
     }
 
-    /// Positive cutoff in hertz.
+    /// Return the cutoff frequency.
     #[must_use]
     pub const fn cutoff(self) -> Bandwidth {
         self.cutoff
     }
 
-    /// Input sample rate.
+    /// Return the sample rate.
     #[must_use]
     pub const fn sample_rate(self) -> SampleRate {
         self.sample_rate
     }
 
-    /// Odd coefficient count.
+    /// Return the number of coefficients.
     #[must_use]
     pub const fn taps(self) -> TapCount {
         self.taps
     }
 }
 
-/// Checked complex bandpass design parameters.
+/// The design of a filter for complex signals that lets one band pass.
 ///
-/// Negative bands select the lower sideband. See the
-/// [standalone stages example](crate#use-standalone-stages).
+/// Both edges have a sign. A band below 0 Hz is the lower sideband.
+/// [`SsbDemod`](crate::demod::SsbDemod) has an example.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BandpassDesign {
     low: Frequency,
@@ -75,13 +85,13 @@ pub struct BandpassDesign {
 }
 
 impl BandpassDesign {
-    /// Select an ordered band strictly inside both Nyquist boundaries.
+    /// Describe a filter for the frequencies of `band`.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidPassband`] for reversed or equal edges, or
-    /// an edge at or outside half the positive or negative sample rate.
-    /// Also rejects a normalized prototype cutoff that rounds to zero or Nyquist.
+    /// Returns [`DspError::InvalidPassband`] unless the start is below the end, the
+    /// band is wide enough to be calculated, and both edges are nearer to 0 Hz than
+    /// half of `sample_rate`.
     pub fn new(
         band: Range<Frequency>,
         sample_rate: SampleRate,
@@ -111,25 +121,25 @@ impl BandpassDesign {
         })
     }
 
-    /// Lower design edge in hertz.
+    /// Return the lower edge.
     #[must_use]
     pub const fn low(self) -> Frequency {
         self.low
     }
 
-    /// Upper edge in hertz.
+    /// Return the upper edge.
     #[must_use]
     pub const fn high(self) -> Frequency {
         self.high
     }
 
-    /// Complex sample rate.
+    /// Return the sample rate.
     #[must_use]
     pub const fn sample_rate(self) -> SampleRate {
         self.sample_rate
     }
 
-    /// Odd coefficient count.
+    /// Return the number of coefficients.
     #[must_use]
     pub const fn taps(self) -> TapCount {
         self.taps
@@ -137,14 +147,8 @@ impl BandpassDesign {
 }
 
 impl LowpassDesign {
-    /// Design a linear-phase lowpass with a Hamming window and unity DC gain
-    /// to floating-point precision.
-    /// See the [filter design example](crate#design-and-stream-a-filter).
-    ///
-    /// # Panics
-    ///
-    /// Standard vector capacity limits can panic; see
-    /// [allocation and samples](crate#allocation-and-samples).
+    /// Calculate the coefficients, as a sinc function with a Hamming window. The
+    /// gain at 0 Hz is 1.
     #[must_use]
     pub fn to_taps(self) -> Vec<f32> {
         lowpass_coefficients(
@@ -178,15 +182,8 @@ fn lowpass_coefficients(fc: f64, taps: usize) -> Vec<f32> {
 }
 
 impl BandpassDesign {
-    /// Shift a real lowpass prototype into the selected complex bandpass.
-    ///
-    /// Negative bands select the lower sideband. See the
-    /// [filter design example](crate#design-and-stream-a-filter).
-    ///
-    /// # Panics
-    ///
-    /// Standard vector capacity limits can panic; see
-    /// [allocation and samples](crate#allocation-and-samples).
+    /// Calculate the coefficients: those of a low-pass, moved to the middle of the
+    /// band.
     #[expect(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
@@ -213,8 +210,7 @@ impl BandpassDesign {
     }
 }
 
-/// Streaming FIR with real taps over complex samples (the decimation
-/// lowpass ahead of a rate change).
+/// A filter with real coefficients for a complex signal.
 #[derive(Debug, Clone)]
 pub struct FirRealTaps {
     taps: Vec<f32>,
@@ -222,28 +218,19 @@ pub struct FirRealTaps {
 }
 
 impl FirRealTaps {
-    /// Retain finite real coefficients and allocate zeroed complex history.
-    ///
-    /// See the [filter design example](crate#design-and-stream-a-filter).
+    /// Create a filter from coefficients, designed or your own. One is enough.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidTaps`] for empty or nonfinite coefficients.
-    ///
-    /// # Panics
-    ///
-    /// Standard vector capacity limits can panic; see
-    /// [allocation and samples](crate#allocation-and-samples).
+    /// Returns [`DspError::InvalidTaps`] if there are none or one is not finite.
     pub fn new(taps: Vec<f32>) -> Result<Self, DspError> {
         validate_taps(taps.iter().copied())?;
         let hist = vec![Complex32::new(0.0, 0.0); taps.len()];
         Ok(Self { taps, hist })
     }
 
-    /// Advance zero-initialized history and return its convolution with the taps.
-    ///
-    /// No allocation occurs. Sample arithmetic follows
-    /// [the PCM contract](crate#allocation-and-samples).
+    /// Return the next output for the next sample. Before the first sample, the
+    /// signal counts as 0.
     pub fn push(&mut self, x: Complex32) -> Complex32 {
         self.hist.rotate_right(1);
         if let Some(h) = self.hist.first_mut() {
@@ -257,8 +244,7 @@ impl FirRealTaps {
     }
 }
 
-/// Streaming FIR with complex taps over complex samples (the mode
-/// bandpass in SSB demodulation).
+/// A filter with complex coefficients for a complex signal.
 #[derive(Debug, Clone)]
 pub struct FirComplexTaps {
     taps: Vec<Complex32>,
@@ -266,19 +252,11 @@ pub struct FirComplexTaps {
 }
 
 impl FirComplexTaps {
-    /// Retain finite complex coefficients and allocate zeroed history.
-    ///
-    /// See the [standalone stages example](crate#use-standalone-stages).
+    /// Create a filter from coefficients, designed or your own. One is enough.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidTaps`] for empty coefficients or a nonfinite
-    /// component.
-    ///
-    /// # Panics
-    ///
-    /// Standard vector capacity limits can panic; see
-    /// [allocation and samples](crate#allocation-and-samples).
+    /// Returns [`DspError::InvalidTaps`] if there are none or one is not finite.
     pub fn new(taps: Vec<Complex32>) -> Result<Self, DspError> {
         if taps.is_empty() {
             return Err(DspError::InvalidTaps { index: None });
@@ -293,10 +271,8 @@ impl FirComplexTaps {
         Ok(Self { taps, hist })
     }
 
-    /// Advance zero-initialized history and return its convolution with the taps.
-    ///
-    /// No allocation occurs. Sample arithmetic follows
-    /// [the PCM contract](crate#allocation-and-samples).
+    /// Return the next output for the next sample. Before the first sample, the
+    /// signal counts as 0.
     pub fn push(&mut self, x: Complex32) -> Complex32 {
         self.hist.rotate_right(1);
         if let Some(h) = self.hist.first_mut() {
@@ -310,8 +286,7 @@ impl FirComplexTaps {
     }
 }
 
-/// Streaming FIR with real taps over real samples (the interpolation
-/// lowpass on demodulated audio).
+/// A filter with real coefficients for a real signal.
 #[derive(Debug, Clone)]
 pub struct FirReal {
     taps: Vec<f32>,
@@ -319,28 +294,19 @@ pub struct FirReal {
 }
 
 impl FirReal {
-    /// Retain finite real coefficients and allocate zeroed real history.
-    ///
-    /// See the [filter design example](crate#design-and-stream-a-filter).
+    /// Create a filter from coefficients, designed or your own. One is enough.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidTaps`] for empty or nonfinite coefficients.
-    ///
-    /// # Panics
-    ///
-    /// Standard vector capacity limits can panic; see
-    /// [allocation and samples](crate#allocation-and-samples).
+    /// Returns [`DspError::InvalidTaps`] if there are none or one is not finite.
     pub fn new(taps: Vec<f32>) -> Result<Self, DspError> {
         validate_taps(taps.iter().copied())?;
         let hist = vec![0.0; taps.len()];
         Ok(Self { taps, hist })
     }
 
-    /// Advance zero-initialized history and return its convolution with the taps.
-    ///
-    /// No allocation occurs. Sample arithmetic follows
-    /// [the PCM contract](crate#allocation-and-samples).
+    /// Return the next output for the next sample. Before the first sample, the
+    /// signal counts as 0.
     pub fn push(&mut self, x: f32) -> f32 {
         self.hist.rotate_right(1);
         if let Some(h) = self.hist.first_mut() {

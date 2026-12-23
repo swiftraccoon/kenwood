@@ -1,50 +1,53 @@
-//! Demodulators operating on complex baseband.
+//! Demodulators for a complex signal whose center is at 0 Hz.
 //!
-//! All demodulators consume complex baseband samples (IF already mixed
-//! to 0 Hz and decimated) and produce real audio at the same rate.
-//! `process` clears its output before filling it.
+//! They return audio at the sample rate of their input.
 
 use crate::fir::{BandpassDesign, FirComplexTaps, FirRealTaps, LowpassDesign};
 use crate::{Bandwidth, Complex32, DspError, Frequency, SampleRate, TapCount};
 
-/// Single-sideband demodulator (filter method): select one sideband
-/// with a complex bandpass, take twice the real part.
+/// Demodulates one sideband.
 ///
-/// The factor of two restores the amplitude halved by the real-to-
-/// complex mix upstream, so a unit-amplitude IF tone demodulates to a
-/// unit-amplitude audio tone.
-/// See the [standalone stages example](crate#use-standalone-stages).
+/// The passband selects the sideband: positive frequencies are the upper one,
+/// negative ones the lower. The output is twice the real part, because mixing a
+/// real signal down has halved its amplitude. A tone of the amplitude 1 in the
+/// IF becomes a tone of the amplitude 1.
+///
+/// ```
+/// use if_dsp::demod::SsbDemod;
+/// use if_dsp::fir::BandpassDesign;
+/// use if_dsp::{Complex32, Frequency, SampleRate, TapCount};
+///
+/// let lower_sideband = Frequency::new(-2_700.0)?..Frequency::new(-100.0)?;
+/// let filter = BandpassDesign::new(
+///     lower_sideband,
+///     SampleRate::new(12_000.0)?,
+///     TapCount::new(127)?,
+/// )?;
+/// let mut demodulator = SsbDemod::new(filter)?;
+/// let mut audio = Vec::new();
+/// demodulator.process(&[Complex32::new(0.5, 0.0); 480], &mut audio);
+/// assert_eq!(audio.len(), 480);
+/// # Ok::<(), if_dsp::DspError>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct SsbDemod {
     bpf: FirComplexTaps,
 }
 
 impl SsbDemod {
-    /// Select a checked complex passband with zero-initialized history.
+    /// Create a demodulator for the sideband that `design` lets pass.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidTaps`] if coefficient calculation is nonfinite.
-    ///
-    /// # Panics
-    ///
-    /// Standard vector capacity limits can panic; see
-    /// [allocation and samples](crate#allocation-and-samples).
+    /// Returns [`DspError::InvalidTaps`] if a coefficient is not finite.
     pub fn new(design: BandpassDesign) -> Result<Self, DspError> {
         Ok(Self {
             bpf: FirComplexTaps::new(design.to_taps())?,
         })
     }
 
-    /// Demodulate `input` into `out` (cleared first).
-    ///
-    /// Emits one audio sample per complex input and retains filter history.
-    /// Output growth may allocate;
-    /// [sample arithmetic](crate#allocation-and-samples) is unchecked.
-    ///
-    /// # Panics
-    ///
-    /// Standard output-vector capacity limits can panic.
+    /// Replace the content of `out` with the audio, one sample for each of `input`.
+    /// The next call goes on where this one ends.
     pub fn process(&mut self, input: &[Complex32], out: &mut Vec<f32>) {
         out.clear();
         for &x in input {
@@ -53,30 +56,40 @@ impl SsbDemod {
     }
 }
 
-/// CW demodulator with an adjustable passband around a sidetone pitch.
+/// Makes Morse code audible as a tone.
 ///
-/// Tune so the carrier lands at the selected baseband pitch. The default
-/// channelizer uses a narrow positive-frequency band; wider explicit bands
-/// may cross zero while staying inside Nyquist.
-/// See the [standalone stages example](crate#use-standalone-stages).
+/// Tune the receiver so that the carrier is above the center by the pitch that
+/// you want to hear.
+///
+/// ```
+/// use if_dsp::demod::CwDemod;
+/// use if_dsp::{Bandwidth, Complex32, Frequency, SampleRate, TapCount};
+///
+/// let mut demodulator = CwDemod::new(
+///     Frequency::new(700.0)?,
+///     Bandwidth::new(500.0)?,
+///     SampleRate::new(12_000.0)?,
+///     TapCount::new(255)?,
+/// )?;
+/// let mut audio = Vec::new();
+/// demodulator.process(&[Complex32::new(0.0, 0.0); 480], &mut audio);
+/// assert_eq!(audio.len(), 480);
+/// # Ok::<(), if_dsp::DspError>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct CwDemod {
     inner: SsbDemod,
 }
 
 impl CwDemod {
-    /// Passband is `pitch_hz ± width_hz / 2`.
+    /// Create a demodulator that lets `width` pass, half of it on each side of
+    /// `pitch`. The lower edge can be negative.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidPassband`] when either edge reaches Nyquist
-    /// or the width cannot be represented around the pitch, and
-    /// [`DspError::InvalidTaps`] for nonfinite designed coefficients.
-    ///
-    /// # Panics
-    ///
-    /// Standard vector capacity limits can panic; see
-    /// [allocation and samples](crate#allocation-and-samples).
+    /// Returns [`DspError::InvalidPassband`] if an edge reaches half the sample
+    /// rate or the width is too small for two edges, and [`DspError::InvalidTaps`]
+    /// if a coefficient is not finite.
     pub fn new(
         pitch: Frequency,
         width: Bandwidth,
@@ -94,40 +107,50 @@ impl CwDemod {
         })
     }
 
-    /// Demodulate `input` into `out` (cleared first).
-    ///
-    /// Emits one sample per input and retains filter history. Output growth
-    /// may allocate; see [allocation and samples](crate#allocation-and-samples).
-    ///
-    /// # Panics
-    ///
-    /// Standard output-vector capacity limits can panic.
+    /// Replace the content of `out` with the audio, one sample for each of `input`.
+    /// The next call goes on where this one ends.
     pub fn process(&mut self, input: &[Complex32], out: &mut Vec<f32>) {
         self.inner.process(input, out);
     }
 }
 
-/// AM envelope demodulator: two-sided lowpass, magnitude, single-pole
-/// DC block (removes the carrier's envelope offset).
-/// See the [standalone stages example](crate#use-standalone-stages).
+/// Demodulates amplitude modulation.
+///
+/// It filters both sidebands, takes the magnitude and removes its constant
+/// part, which is the carrier, with a high-pass of about 50 Hz. The audio gets
+/// louder with the carrier and with the depth of the modulation.
+///
+/// ```
+/// use if_dsp::demod::AmDemod;
+/// use if_dsp::fir::LowpassDesign;
+/// use if_dsp::{Bandwidth, Complex32, SampleRate, TapCount};
+///
+/// let filter = LowpassDesign::new(
+///     Bandwidth::new(4_500.0)?,
+///     SampleRate::new(12_000.0)?,
+///     TapCount::new(63)?,
+/// )?;
+/// let mut demodulator = AmDemod::new(filter)?;
+/// let mut audio = Vec::new();
+/// demodulator.process(&[Complex32::new(0.5, 0.0); 12_000], &mut audio);
+/// assert!(audio[11_999].abs() < 1e-3); // a carrier without modulation
+/// # Ok::<(), if_dsp::DspError>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct AmDemod {
     lpf: FirRealTaps,
+    /// The constant part, followed slowly.
     dc: f32,
+    /// How far it moves with each sample.
     dc_alpha: f32,
 }
 
 impl AmDemod {
-    /// Select the one-sided cutoff and a single-pole DC blocker near 50 Hz.
+    /// Create a demodulator that lets the audio up to the cutoff of `design` pass.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidTaps`] for nonfinite designed coefficients.
-    ///
-    /// # Panics
-    ///
-    /// Standard vector capacity limits can panic; see
-    /// [allocation and samples](crate#allocation-and-samples).
+    /// Returns [`DspError::InvalidTaps`] if a coefficient is not finite.
     pub fn new(design: LowpassDesign) -> Result<Self, DspError> {
         // Single-pole DC blocker around 50 Hz.
         let dc_alpha = -(-std::f32::consts::TAU * 50.0 / design.sample_rate().get()).exp_m1();
@@ -138,15 +161,8 @@ impl AmDemod {
         })
     }
 
-    /// Demodulate `input` into `out` (cleared first).
-    ///
-    /// Emits one sample per input and retains filter and DC-block state.
-    /// Output growth may allocate; see
-    /// [allocation and samples](crate#allocation-and-samples).
-    ///
-    /// # Panics
-    ///
-    /// Standard output-vector capacity limits can panic.
+    /// Replace the content of `out` with the audio, one sample for each of `input`.
+    /// The next call goes on where this one ends.
     pub fn process(&mut self, input: &[Complex32], out: &mut Vec<f32>) {
         out.clear();
         for &x in input {

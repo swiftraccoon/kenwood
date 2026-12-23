@@ -1,14 +1,30 @@
-# if-dsp (sans-io)
+# if-dsp
 
-Pure DSP for the TH-D75 12 kHz IF-over-USB-audio stream. NO I/O, NO
-`Instant::now()`. Processing reuses buffers; `process` clears caller-owned output.
-Channelizer scratch and output vectors may grow for a larger block. FIR sample
-steps and AGC allocate nothing. Spectrum feeding allocates only at construction.
+Signal processing for the 12 kHz IF that a TH-D75 sends over USB audio. No I/O,
+no `Instant::now()`, no threads.
 
-- Filters use rotate-history plus zip-MAC, with no slice indexing. Never add expectations for `indexing_slicing` or `unwrap_used` in filter code. Numeric cast expectations state the kernel's rounding or precision contract.
-- SSB amplitude invariant: a unit IF tone produces roughly unit audio before AGC (mix x0.5, SSB x2). AM output instead follows carrier level and modulation depth.
-- `SpectrumEstimator` retains FFT scratch from `get_inplace_scratch_len` and uses `process_with_scratch`; never switch to the allocating `Fft::process` convenience method. Pending input stays within one segment regardless of feed size.
-- Rates, frequencies, widths, tap counts, rate factors and FFT sizes enter through validated types. Config fields remain private, and mode/filter replacement validates and builds before mutating stream state.
-- Consumers must import `if_dsp::Complex32`, the re-export of `rustfft::num_complex::Complex32`, and not their own `num-complex`, or the types will not unify.
-- `demod`, `fir` and `resample` have no root re-export: reach them module-qualified.
-- All tests are in-module with synthetic signals (tones asserted via Goertzel): no hardware, no fixtures.
+## Rules
+
+- `process` clears the output of the caller and allocates only when a block is
+  longer than all before it. A step of a filter and the gain control allocate
+  nothing, and `SpectrumEstimator` allocates only in `new`.
+- Filters turn their history by one place and add up with `zip`, without slice
+  indexing. Never add an expectation for `indexing_slicing` or `unwrap_used` in
+  filter code. An expectation for a numeric cast says how the value is rounded.
+- A tone of the amplitude 1 in the IF gives audio of about 1 in SSB and CW,
+  before the gain control: mixing halves it and the demodulator doubles it. The
+  audio of AM follows the carrier and the depth of the modulation.
+- `SpectrumEstimator` keeps the scratch memory of `get_inplace_scratch_len` and
+  uses `process_with_scratch`. Never switch to `Fft::process`, which allocates.
+  At most one segment waits in it, however much is fed.
+- Rates, frequencies, widths, numbers of coefficients, factors and FFT sizes
+  come in as checked types, and the fields of the settings stay private. A
+  change of mode or filter builds the new filter first and only then replaces
+  the old one.
+- Users import `if_dsp::Complex32`, which is
+  `rustfft::num_complex::Complex32`. The type of their own `num-complex` may be
+  another one.
+- `demod`, `fir` and `resample` are not re-exported at the root. Name them with
+  their module.
+- All tests are in the modules and use calculated signals, measured with
+  `goertzel`: no hardware, no recordings.

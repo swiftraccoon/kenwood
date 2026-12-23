@@ -1,4 +1,4 @@
-//! The full IF-to-audio pipeline.
+//! The whole way from the IF to audio.
 
 use crate::agc::{Agc, AgcConfig};
 use crate::demod::{AmDemod, CwDemod, SsbDemod};
@@ -10,22 +10,31 @@ use crate::{
     RATE_FACTOR, RateFactor, SampleRate, TapCount,
 };
 
-/// Demodulation mode.
-/// See the [configuration example](crate#configure-and-process-an-if-stream).
+/// What the received signal is.
+///
+/// The width is the default of [`Channelizer`], and the limit is what
+/// [`with_filter_width`](ChannelizerConfig::with_filter_width) accepts at most.
+///
+/// | Mode | Signals that are heard | Width | Below |
+/// | --- | --- | --- | --- |
+/// | [`Usb`](Self::Usb) | from 100 Hz above the IF upward | 2,600 Hz | 5,900 Hz |
+/// | [`Lsb`](Self::Lsb) | from 100 Hz below the IF downward | 2,600 Hz | 5,900 Hz |
+/// | [`Cw`](Self::Cw) | around 700 Hz above the IF | 500 Hz | 10,600 Hz |
+/// | [`Am`](Self::Am) | on both sides of the IF, each of this width | 4,500 Hz | 6,000 Hz |
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DemodMode {
     /// Upper sideband.
     Usb,
     /// Lower sideband.
     Lsb,
-    /// CW reception centered on a 700 Hz sidetone.
+    /// Morse code. A carrier that is 700 Hz above the IF becomes a tone of 700 Hz.
     Cw,
-    /// Amplitude modulation (envelope detection).
+    /// Amplitude modulation.
     Am,
 }
 
 impl DemodMode {
-    /// Default audio passband width for the mode, in hertz.
+    /// Return the default width in hertz.
     #[must_use]
     pub const fn default_filter_hz(self) -> f32 {
         match self {
@@ -47,21 +56,31 @@ impl std::fmt::Display for DemodMode {
     }
 }
 
-/// Validated mode, passband width and optional gain control.
+/// Settings of [`Channelizer`]: mode, width of the filter, gain control.
 ///
-/// See the [configuration example](crate#configure-and-process-an-if-stream).
+/// ```
+/// use if_dsp::{Bandwidth, Channelizer, ChannelizerConfig, DemodMode};
+///
+/// let settings = ChannelizerConfig::new(DemodMode::Cw)
+///     .with_filter_width(Bandwidth::new(250.0)?)?
+///     .with_agc(None);
+/// let receiver = Channelizer::new(settings)?;
+/// assert_eq!(receiver.filter_hz(), 250.0);
+/// # Ok::<(), if_dsp::DspError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChannelizerConfig {
-    /// Demodulation mode.
+    /// What the received signal is.
     mode: DemodMode,
-    /// Resolved audio passband width.
+    /// Width of the filter.
     filter_width: Bandwidth,
-    /// Optional envelope-tracking stage.
+    /// Settings of the gain control, or `None` without one.
     agc: Option<AgcConfig>,
 }
 
 impl ChannelizerConfig {
-    /// Select a mode's default width and default AGC parameters.
+    /// Create settings with the default width of the mode and the default gain
+    /// control.
     #[must_use]
     pub const fn new(mode: DemodMode) -> Self {
         Self {
@@ -74,38 +93,37 @@ impl ChannelizerConfig {
         }
     }
 
-    /// Selected demodulator.
+    /// Return the mode.
     #[must_use]
     pub const fn mode(self) -> DemodMode {
         self.mode
     }
 
-    /// Resolved audio width in hertz.
+    /// Return the width of the filter.
     #[must_use]
     pub const fn filter_width(self) -> Bandwidth {
         self.filter_width
     }
 
-    /// Gain-control parameters; `None` bypasses the AGC stage.
+    /// Return the settings of the gain control, or `None` without one.
     #[must_use]
     pub const fn agc(self) -> Option<AgcConfig> {
         self.agc
     }
 
-    /// Override the width while keeping every mode edge within Nyquist.
+    /// Set the width of the filter. [`DemodMode`] has the limits.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidCutoff`] for widths at or above 5,900 Hz in
-    /// SSB, 10,600 Hz in CW, or 6,000 Hz in AM. Returns
-    /// [`DspError::InvalidPassband`] when distinct edges cannot be represented.
+    /// Returns [`DspError::InvalidCutoff`] for a width that is too large, and
+    /// [`DspError::InvalidPassband`] for one that is too small to be calculated.
     pub fn with_filter_width(mut self, width: Bandwidth) -> Result<Self, DspError> {
         validate_width(self.mode, width)?;
         self.filter_width = width;
         Ok(self)
     }
 
-    /// Select validated gain parameters, or bypass the stage with `None`.
+    /// Set the gain control. With `None`, the audio is as loud as the signal.
     #[must_use]
     pub const fn with_agc(mut self, config: Option<AgcConfig>) -> Self {
         self.agc = config;
@@ -119,15 +137,16 @@ impl Default for ChannelizerConfig {
     }
 }
 
-/// SSB passband low edge in hertz (keeps hum and the carrier slot out).
+/// Lower edge of the audio of a sideband in hertz. It keeps out hum and the
+/// carrier.
 const SSB_LOW_EDGE_HZ: f32 = 100.0;
-/// CW sidetone pitch in hertz.
+/// Pitch of Morse code in hertz.
 const CW_PITCH_HZ: f32 = 700.0;
-/// Taps for the decimation anti-alias lowpass (at the input rate).
+/// Coefficients of the filter before the rate is divided, and of the AM filter.
 const DECIM_TAPS: usize = 63;
-/// Taps for the mode passband (at the baseband rate).
+/// Coefficients of the filter for a sideband or for Morse code.
 const MODE_TAPS: usize = 255;
-/// Taps for the interpolation image filter (at the output rate).
+/// Coefficients of the filter after the rate was multiplied.
 const INTERP_TAPS: usize = 63;
 
 #[derive(Clone)]
@@ -213,9 +232,30 @@ fn build_demod(mode: DemodMode, width: Bandwidth) -> Result<ModeDemod, DspError>
     })
 }
 
-/// IF stream in, demodulated audio out. See the crate docs for the
-/// pipeline stages and buffer conventions.
-/// Cloning copies all stream history into an independent processor.
+/// Turns the IF of a receiver into audio.
+///
+/// The input is a real signal at 48 kHz with the IF at 12 kHz, the output audio
+/// at 48 kHz. In between, the signal is moved to 0 Hz, brought to 12 kHz,
+/// filtered, demodulated, set to an even level and brought back to 48 kHz.
+///
+/// ```
+/// use if_dsp::{Channelizer, ChannelizerConfig, DemodMode};
+///
+/// let mut receiver = Channelizer::new(ChannelizerConfig::new(DemodMode::Usb))?;
+/// let mut audio = Vec::new();
+/// receiver.process(&[0.0; 480], &mut audio);
+/// assert_eq!(audio.len(), 480);
+///
+/// receiver.set_mode(DemodMode::Lsb)?;
+/// receiver.process(&[0.0; 480], &mut audio);
+/// # Ok::<(), if_dsp::DspError>(())
+/// ```
+///
+/// Nothing limits the audio. With the gain control, it is above 1.0 for some
+/// milliseconds when a signal begins, see [`Agc`].
+///
+/// All samples must be finite. One that is not can spoil everything that
+/// follows; create a new receiver then.
 #[derive(Debug, Clone)]
 pub struct Channelizer {
     nco: Nco,
@@ -231,19 +271,12 @@ pub struct Channelizer {
 }
 
 impl Channelizer {
-    /// Build the pipeline for [`INPUT_RATE`] input centered on
-    /// [`IF_CENTER_HZ`].
+    /// Create a receiver.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidAgcTiming`] for unrepresentable AGC tracking
-    /// coefficients, or [`DspError::InvalidTaps`] for nonfinite designed
-    /// coefficients.
-    ///
-    /// # Panics
-    ///
-    /// Standard vector capacity limits can panic; see
-    /// [allocation and samples](crate#allocation-and-samples).
+    /// Returns [`DspError::InvalidAgcTiming`] if a time of the gain control is so
+    /// long that the gain would never change.
     pub fn new(config: ChannelizerConfig) -> Result<Self, DspError> {
         let input_rate = SampleRate::new(INPUT_RATE)?;
         let factor = RateFactor::new(RATE_FACTOR)?;
@@ -276,31 +309,28 @@ impl Channelizer {
         })
     }
 
-    /// Current demodulation mode.
+    /// Return the mode.
     #[must_use]
     pub const fn mode(&self) -> DemodMode {
         self.mode
     }
 
-    /// Current audio passband width in hertz.
+    /// Return the width of the filter in hertz.
     #[must_use]
     pub const fn filter_hz(&self) -> f32 {
         self.filter_width.get()
     }
 
-    /// Switch demodulation mode. The mode path is rebuilt with the
-    /// mode's default passband; mixer, decimator, and AGC state carry
-    /// over. The new mode filter starts with zero history, so its transient is
-    /// present. Failure preserves every previous state value.
+    /// Change the mode, and the width to the default of the new mode.
+    ///
+    /// The next [`process`](Self::process) goes on in the signal where the last one
+    /// ended. The new filter is calculated here, which allocates memory, and needs
+    /// a moment until it has its full output.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidTaps`] for nonfinite designed coefficients.
-    ///
-    /// # Panics
-    ///
-    /// Standard vector capacity limits can panic; see
-    /// [allocation and samples](crate#allocation-and-samples).
+    /// The default widths have valid filters, so this does not fail. After an
+    /// error, nothing has changed.
     pub fn set_mode(&mut self, mode: DemodMode) -> Result<(), DspError> {
         let filter_width = ChannelizerConfig::new(mode).filter_width;
         let demod = build_demod(mode, filter_width)?;
@@ -310,21 +340,18 @@ impl Channelizer {
         Ok(())
     }
 
-    /// Override the width, or reset to the current mode's default with `None`.
+    /// Change the width of the filter, with `None` to the default of the mode.
+    /// [`DemodMode`] has the limits.
     ///
-    /// Replaces only mode-filter history. Rejection preserves the previous
-    /// width, demodulator history, and every other stage.
+    /// The next [`process`](Self::process) goes on in the signal where the last one
+    /// ended. The new filter is calculated here, which allocates memory, and needs
+    /// a moment until it has its full output.
     ///
     /// # Errors
     ///
-    /// Returns [`DspError::InvalidCutoff`] at the mode's width limit, or
-    /// [`DspError::InvalidPassband`] when distinct edges cannot be represented,
-    /// or [`DspError::InvalidTaps`] for nonfinite designed coefficients.
-    ///
-    /// # Panics
-    ///
-    /// Standard vector capacity limits can panic; see
-    /// [allocation and samples](crate#allocation-and-samples).
+    /// Returns [`DspError::InvalidCutoff`] for a width that is too large, and
+    /// [`DspError::InvalidPassband`] for one that is too small to be calculated.
+    /// Nothing has changed then.
     pub fn set_filter_width(&mut self, width: Option<Bandwidth>) -> Result<(), DspError> {
         let width = width.unwrap_or_else(|| ChannelizerConfig::new(self.mode).filter_width);
         validate_width(self.mode, width)?;
@@ -334,19 +361,15 @@ impl Channelizer {
         Ok(())
     }
 
-    /// Process one block of IF samples into demodulated audio at the
-    /// output rate. `out` is cleared first. Arbitrary block sizes are
-    /// fine; stream state carries across calls.
+    /// Replace the content of `out` with the audio for `input`.
     ///
-    /// Each emitted baseband sample produces four output samples. The
-    /// decimator's phase determines the count for input lengths not divisible
-    /// by four, so individual blocks need not preserve their input length.
-    /// Scratch and output vectors grow when needed; see
-    /// [allocation and samples](crate#allocation-and-samples).
+    /// A block can have any length, and how a signal is cut into blocks does not
+    /// change the audio. The output comes in groups of four samples: with a length
+    /// that four does not divide, some calls return up to three samples more or
+    /// fewer than they got.
     ///
-    /// # Panics
-    ///
-    /// Standard vector capacity limits can panic.
+    /// With the same `out` for all calls, memory is allocated only when a block is
+    /// longer than all before it.
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
         self.mixed.clear();
         for &x in input {
