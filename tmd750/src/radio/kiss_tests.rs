@@ -368,7 +368,7 @@ async fn another_answer_than_the_requested_one_is_an_error() -> TestResult {
 async fn a_radio_that_this_crate_does_not_change_is_not_asked() -> TestResult {
     let mut mock = MockTransport::new();
     mock.expect(b"ID\r", b"ID TM-D750\r");
-    mock.expect(b"FV\r", b"FV 1.03\r");
+    mock.expect(b"FV\r", b"FV 1.00\r");
     mock.expect(b"TY\r", b"TY K,2,1\r");
     let (radio, error) = refused(mock).await?;
     assert!(

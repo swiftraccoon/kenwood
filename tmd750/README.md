@@ -243,8 +243,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   back afterwards.
 - A setting with which the radio transmits by itself, or loses the computer,
   needs `Change::allow_transmit` or `Change::allow_disconnect`.
-- Writing needs firmware 1.02 and the type `K,2,1`, and in programming mode a
-  radio with DV Gateway Mode (Menu 650) off.
+- Writing needs firmware 1.02 or 1.03 and the type `K,2,1`, and in programming
+  mode a radio with DV Gateway Mode (Menu 650) off.
 
 No write is tried again or taken back by itself. If a call fails, its error says
 whether anything was written, where the backup is, and whether you have to turn
@@ -253,7 +253,8 @@ use it, not even over another port: what it sends can end the transfer.
 
 ## Limits
 
-- Tested with one TM-D750, firmware 1.02, type `K,2,1`.
+- Tested with one TM-D750, firmware 1.02, type `K,2,1`. Firmware 1.03 with
+  type `K,2,1` is also a write target.
   [`HARDWARE.md`](https://github.com/swiftraccoon/kenwood/blob/main/tmd750/HARDWARE.md)
   lists what was tried on it, and what never was.
 - You are responsible for what you transmit.

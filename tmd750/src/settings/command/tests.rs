@@ -294,7 +294,7 @@ async fn a_failed_change_says_how_to_go_back() -> TestResult {
     for (command, reply) in [
         ("VG", "VG 4"),
         ("ID", "ID TM-D750"),
-        ("FV", "FV 1.03"),
+        ("FV", "FV 1.00"),
         ("TY", "TY K,2,1"),
     ] {
         other.expect(

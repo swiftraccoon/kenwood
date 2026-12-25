@@ -234,7 +234,7 @@ fn preparation_rejects_partial_pages_and_every_other_exact_target() -> TestResul
             "a {len}-byte input is not a complete canonical page"
         );
     }
-    for firmware in ["1.00", "1.01", "1.03", "1.02E"] {
+    for firmware in ["1.00", "1.01", "1.04", "1.02E"] {
         let mut identity = fixture.identity.clone();
         identity.firmware = FirmwareIdentity::new(firmware)?;
         assert!(

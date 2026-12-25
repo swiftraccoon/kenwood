@@ -26,16 +26,18 @@ fn every_listed_write_target_admits_exactly_its_own_identity() -> TestResult {
 
 #[test]
 fn the_observed_firmware_and_type_are_a_write_target() -> TestResult {
-    assert!(
-        identity("1.02", "K,2,1")?.is_write_target(),
-        "TM-D750 / 1.02 / K,2,1 is admitted"
-    );
+    for firmware in ["1.02", "1.03"] {
+        assert!(
+            identity(firmware, "K,2,1")?.is_write_target(),
+            "TM-D750 / {firmware} / K,2,1 is admitted"
+        );
+    }
     Ok(())
 }
 
 #[test]
 fn another_firmware_or_type_is_not_a_write_target() -> TestResult {
-    for (firmware, radio_type) in [("1.03", "K,2,1"), ("1.00", "K,2,1"), ("1.02", "K,2,2")] {
+    for (firmware, radio_type) in [("1.00", "K,2,1"), ("1.01", "K,2,1"), ("1.02", "J,2,1")] {
         assert!(
             !identity(firmware, radio_type)?.is_write_target(),
             "{firmware} with {radio_type} is refused"

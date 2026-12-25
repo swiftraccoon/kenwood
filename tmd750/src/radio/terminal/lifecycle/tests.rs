@@ -594,7 +594,7 @@ async fn an_unsettled_active_route_control_endpoint_is_never_programmed() -> Tes
 async fn unsupported_identity_stops_before_opening_the_modem() -> TestResult {
     let mut wrong = MockTransport::new();
     wrong.expect(b"ID\r", b"ID TM-D750\r");
-    wrong.expect(b"FV\r", b"FV 1.03\r");
+    wrong.expect(b"FV\r", b"FV 1.00\r");
     wrong.expect(b"TY\r", b"TY K,2,1\r");
     wrong.expect(b"GW\r", b"GW 0\r");
     let log: Log = Arc::default();

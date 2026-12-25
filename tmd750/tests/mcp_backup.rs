@@ -221,7 +221,7 @@ fn assert_data(report: &McpBackupReport, pages: &[Page]) {
 #[tokio::test]
 async fn guarded_backup_refuses_unqualified_identity_before_gateway_or_entry() -> TestResult {
     for (firmware, radio_type) in [
-        (b"FV 1.03\r".as_slice(), b"TY K,2,1\r".as_slice()),
+        (b"FV 1.01\r".as_slice(), b"TY K,2,1\r".as_slice()),
         (b"FV 1.02\r".as_slice(), b"TY K,2,2\r".as_slice()),
     ] {
         let mut mock = MockTransport::new();

@@ -180,7 +180,7 @@ async fn a_plan_is_written_then_verified_on_a_fresh_identity() -> TestResult {
 
 #[tokio::test]
 async fn another_identity_or_an_active_gateway_stops_before_entry() -> TestResult {
-    for (firmware, gateway) in [("1.03", None), ("1.02", Some(&b"GW 2\r"[..]))] {
+    for (firmware, gateway) in [("1.00", None), ("1.02", Some(&b"GW 2\r"[..]))] {
         let mut session = MockTransport::new();
         identify(&mut session, firmware);
         if let Some(reply) = gateway {

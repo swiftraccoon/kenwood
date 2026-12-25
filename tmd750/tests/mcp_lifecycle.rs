@@ -230,7 +230,7 @@ async fn cancelling_wire_writes_poison_entry_read_and_exit() -> TestResult {
 async fn another_firmware_refuses_all_page_traffic_and_leaves_empty_journal() -> TestResult {
     let page = Page::new(Address::new(8)?, 40)?;
     let (replacement, _) = replacement(page)?;
-    let mut mock = ready_mock("1.03");
+    let mut mock = ready_mock("1.01");
     mock.expect(&[EXIT], &[ACK]);
     let mut radio = Radio::new(mock);
     let mut session = radio.enter_mcp().await?;
@@ -240,7 +240,7 @@ async fn another_firmware_refuses_all_page_traffic_and_leaves_empty_journal() ->
         .await;
     assert!(
         matches!(result, Err(Error::UnsupportedWriteTarget { ref actual })
-            if actual.firmware.as_str() == "1.03"),
+            if actual.firmware.as_str() == "1.01"),
         "{result:?}"
     );
     assert_eq!(session.journal().possibly_written, []);

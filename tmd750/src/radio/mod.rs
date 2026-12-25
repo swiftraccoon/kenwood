@@ -37,7 +37,7 @@
 //! On USB, [`UsbRadio`](crate::UsbRadio) opens and closes the connection for
 //! each of its calls and does most of this with one of them.
 //!
-//! What this module says about the radio holds for firmware 1.02.
+//! What this module says about the radio holds for firmware 1.02 and 1.03.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -210,10 +210,16 @@ impl fmt::Display for WriteTarget {
 /// Everything that does so checks the radio first and returns
 /// [`Error::UnsupportedWriteTarget`] for any other, before the command is sent.
 /// What only reads is sent to every TM-D750.
-pub const WRITE_TARGETS: &[WriteTarget] = &[WriteTarget {
-    firmware: "1.02",
-    radio_type: "K,2,1",
-}];
+pub const WRITE_TARGETS: &[WriteTarget] = &[
+    WriteTarget {
+        firmware: "1.02",
+        radio_type: "K,2,1",
+    },
+    WriteTarget {
+        firmware: "1.03",
+        radio_type: "K,2,1",
+    },
+];
 
 /// How far a transfer of several pages is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -452,7 +452,7 @@ fn preparation_rejects_incomplete_pages_and_every_changed_identity_component() -
             "control length {length}"
         );
     }
-    for firmware in ["1.00", "1.01", "1.03", "1.020", "1.02E"] {
+    for firmware in ["1.00", "1.01", "1.04", "1.020", "1.02E"] {
         let mut identity = fixture.identity.clone();
         identity.firmware = FirmwareIdentity::new(firmware)?;
         assert!(

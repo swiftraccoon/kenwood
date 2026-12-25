@@ -463,7 +463,7 @@ async fn two_sessions_pin_every_command_and_preserve_non_callsign_bytes() -> Tes
 
 #[tokio::test]
 async fn mismatching_fresh_identity_blocks_gateway_entry_and_intent() -> TestResult {
-    for (firmware, radio_type) in [("1.03", "K,2,1"), ("1.02", "J,2,1")] {
+    for (firmware, radio_type) in [("1.01", "K,2,1"), ("1.02", "J,2,1")] {
         let mut update = fixture()?;
         let mut mock = MockTransport::new();
         identity(&mut mock, firmware, radio_type);

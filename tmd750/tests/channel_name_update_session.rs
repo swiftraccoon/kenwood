@@ -318,7 +318,7 @@ async fn exact_two_session_scope_writes_the_name_page_once_and_requires_external
 
 #[tokio::test]
 async fn firmware_or_type_mismatch_prevents_entry_and_the_intent_journal() -> TestResult {
-    for (firmware, radio_type) in [("1.03", "K,2,1"), ("1.02", "J,2,1")] {
+    for (firmware, radio_type) in [("1.01", "K,2,1"), ("1.02", "J,2,1")] {
         let mut update = fixture()?;
         let mut mock = MockTransport::new();
         identity(&mut mock, firmware, radio_type);
