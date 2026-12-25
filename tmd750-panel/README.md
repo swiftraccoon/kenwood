@@ -45,3 +45,22 @@ assert_eq!(start.to_string(), "/sbin/stm32_usbotg_msc_config.sh start");
 
 Text has `Display` and `FromStr`, binary data `from_bytes` and `to_bytes`. An
 error has no password.
+
+## `QuickBoot`
+
+The panel boots with Ubiquitous `QuickBoot`. The `ubiquitous-snapshot` package
+`1.0-r0.10` owns `/home/root/falcon.ko`, `/home/root/snap.sh` and
+`/home/root/snap_platform`. The kernel also contains a built-in Falcon block
+and storage driver (`drivers/falcon/block.c` and `storage_common.c`), and the
+kernel package's boot file list names the A/B device trees
+`stm32mp151a-ex5240-mx-falcon-a.dtb` and `stm32mp151a-ex5240-mx-falcon-b.dtb`.
+
+`falcon.ko` is a newBSD snapshot driver built for kernel 6.1.158 with the
+`jk-ex5240-0s` platform target. It is not in `/lib/modules`; `snap.sh` loads it
+on demand with `insmod`, creates `/dev/falcon`, and controls it through
+`/proc/falcon`. `imgutil` uses `/dev/falcon` for snapshot image operations, and
+`ex5240-Head_main` runs `bash /home/root/snap.sh`. The `ubiquitous-biosfiles`
+package lists `/boot/bios.bin` and `/boot/s-bios.bin`; the firmware 1.02 root
+filesystem has an empty `/boot`.
+
+`QuickBoot` resume preserves `boot_id` and uptime; it is not a cold boot.
