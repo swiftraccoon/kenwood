@@ -81,6 +81,47 @@ All of them were written in programming mode, unless it says otherwise.
 | Configuration file, exported with Menu 800 | the header that this library writes is the same; 17 received D-STAR calls read, one of them with a position |
 | Repeater list with 1,455 rows, callsign list and hotspot list without entries | the files that this library writes from the stored lists are the same, byte for byte |
 
+## Panel Linux and QuickBoot
+
+The operation panel runs OpenSTLinux on the STM32MP1 EX-5240 board with Linux
+6.1.158. The kernel package's boot file list names the A/B device trees
+`stm32mp151a-ex5240-mx-falcon-a.dtb` and `stm32mp151a-ex5240-mx-falcon-b.dtb`.
+
+The panel uses Ubiquitous QuickBoot. The `ubiquitous-snapshot` package
+`1.0-r0.10` owns `/home/root/falcon.ko`, `/home/root/snap.sh` and
+`/home/root/snap_platform`; `ubiquitous-biosfiles` `1.0-r0.0` lists
+`/boot/bios.bin` and `/boot/s-bios.bin`. `/etc/build` names `meta-ubiquitous`.
+The kernel contains a built-in Falcon block and storage driver
+(`drivers/falcon/block.c` and `storage_common.c`, `Falcon Block device
+driver`), and the kernel package has `kernel/drivers/falcon/block.ko` in
+`modules.builtin`. Upstream Linux 6.1 has no `drivers/falcon` directory.
+
+`falcon.ko` is a newBSD snapshot driver built from `ubiquitous-snapshot/1.0-r0`
+with the `jk-ex5240-0s` platform target and `vermagic=6.1.158 SMP preempt
+mod_unload modversions ARMv7 p2v8`. It is not in `/lib/modules` or
+`modules.dep`; `snap.sh` loads it on demand with `insmod`, creates
+`/dev/falcon`, and controls it through `/proc/falcon`. `snap.sh` supports
+QuickBoot banks `0,1,2...` and hibernation banks `0h,1h,2h...`; `snap_platform`
+removes `hci_uart` and remounts `/vendor` read-only before the snapshot, then
+remounts `/vendor` read-write and modprobes `hci_uart` on resume. `imgutil`
+uses `/dev/falcon` for snapshot image operations, and `ex5240-Head_main` runs
+`bash /home/root/snap.sh`.
+
+The QuickBoot banks are `p16` and `p17` (`qbbank1` and `qbbank2`, 256 MiB
+each, `UBIQ` at offset `0x30`). QuickBoot resume preserves `boot_id` and
+uptime; it is not a cold boot. The leading explanation for the panel's ext4
+corruption after installing files is a resumed kernel using stale filesystem
+metadata.
+
+Not known:
+
+- what the Falcon driver's `learning` and `idleload` modes do; the proc files
+  and script options are known, but their behavior is not verified
+- where `ubiquitous-biosfiles` places `/boot/bios.bin` and `/boot/s-bios.bin`
+  on the running system; the firmware 1.02 root filesystem has an empty `/boot`
+- what triggers `ex5240-Head_main` to run `snap.sh`; the call is present, but
+  the condition is not verified
+
 ## Only tried in the emulator
 
 [`tmd750-emu`](https://github.com/swiftraccoon/kenwood/tree/main/tmd750-emu)
