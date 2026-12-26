@@ -172,7 +172,8 @@ tmd750-emu-cli compare before.jsonl --candidate after.jsonl
 
 ## Limits
 
-- The tests of the emulated radio run firmware 1.02. None runs firmware 1.03.
+- The CLI tests use a small test program. The `tmd750-emu` integration tests
+  accept deck firmware 1.02 and 1.03.
 - The program is tested on Linux, macOS and Windows. `head-plan --run` needs
   Linux.
 
