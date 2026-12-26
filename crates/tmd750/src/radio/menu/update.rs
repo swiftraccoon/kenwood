@@ -9,16 +9,14 @@ use crate::memory::{
     MenuWritePolicyError, PatchPlanner, menu_field,
 };
 use crate::protocol::mcp::PagePatch;
-use crate::radio::Identity;
 use crate::radio::programming::PageReplacement;
-use crate::types::{DvGatewayMode, Page, Profile, Region};
+use crate::radio::{Identity, write_targets_list};
+use crate::types::{Page, Profile, Region};
 use kenwood_schema::DecodedFieldValue;
 
 #[cfg(test)]
 mod tests;
 
-const PM_FIELD: &str = "pm.PmSelect";
-const GATEWAY_FIELD: &str = "dv.DvGatewayModeDvGateway";
 const FORMAT: &str = "memory format";
 /// The byte that says how the settings are stored.
 const FORMAT_BYTE: Region = Region::const_new(10, 11);
@@ -125,11 +123,8 @@ impl MenuAssignment {
 /// ```
 ///
 /// [`McpSession::compare_exchange_menu_update`] writes the plan, after a
-/// comparison of all its pages with the radio.
-///
-/// Three of them are there for the comparison, even if no field in them
-/// changes: the one with the format of the memory, the one with the profile in
-/// use, and the one that says whether DV Gateway is on in that profile.
+/// comparison of all its pages with the radio. The page with the format of the
+/// memory is one of them, even if no field in it changes.
 ///
 /// To change settings by the names that the radio shows, use
 /// [`UsbRadio::change_settings`], which does all of this in one call.
@@ -152,8 +147,7 @@ impl MenuUpdatePlan {
     ///
     /// Returns an error if this crate does not write to the radio, `assignments`
     /// is empty or has two values for one field of a profile, a page that the
-    /// plan needs was not read, the memory has another format than 0, or DV
-    /// Gateway is on in the profile in use.
+    /// plan needs was not read, or the memory has another format than 0.
     pub fn new(
         memory: &Configuration,
         assignments: Vec<MenuAssignment>,
@@ -181,7 +175,7 @@ impl MenuUpdatePlan {
             field.validate_ordinary_value(assignment.value.as_field_value())?;
             let _planned = planner.set_menu(field, profile, assignment.value.as_field_value())?;
         }
-        let mut relied_on = guard_pages(memory)?;
+        let mut relied_on = format_page(memory)?;
         let patches = planner.finish()?;
         relied_on.extend(patches.pages().iter().map(PagePatch::page));
         let mut changed = memory.clone();
@@ -227,9 +221,9 @@ impl MenuUpdatePlan {
     }
 }
 
-/// The pages that say whether the menu can be changed, after a check that it
-/// can.
-fn guard_pages(memory: &Configuration) -> Result<Vec<Page>, MenuUpdateError> {
+/// The page with the format of the memory, after a check that this crate knows
+/// the format.
+fn format_page(memory: &Configuration) -> Result<Vec<Page>, MenuUpdateError> {
     let format = memory.array(FORMAT_BYTE);
     let [format] = format.map_err(|source| SchemaError::NotRead {
         field: FORMAT,
@@ -238,51 +232,7 @@ fn guard_pages(memory: &Configuration) -> Result<Vec<Page>, MenuUpdateError> {
     if format != 0 {
         return Err(MenuUpdateError::MemoryFormat { actual: format });
     }
-    let pm = guard_selection(PM_FIELD, None)?;
-    let raw = unsigned_guard(memory, pm)?;
-    let active = u8::try_from(raw)
-        .ok()
-        .and_then(|index| Profile::try_from(index).ok())
-        .ok_or(MenuUpdateError::PmSelection { actual: raw })?;
-    let gateway = guard_selection(GATEWAY_FIELD, Some(active))?;
-    let raw = unsigned_guard(memory, gateway)?;
-    let actual =
-        DvGatewayMode::from(
-            u8::try_from(raw).map_err(|_| MenuUpdateError::GuardDescriptor {
-                field: GATEWAY_FIELD,
-            })?,
-        );
-    if actual != DvGatewayMode::Off {
-        return Err(MenuUpdateError::GatewayMode {
-            profile: active,
-            actual,
-        });
-    }
-    let mut pages = FORMAT_PAGE.pages();
-    pages.extend(pm.pages());
-    pages.extend(gateway.pages());
-    Ok(pages)
-}
-
-fn guard_selection(
-    name: &'static str,
-    profile: Option<Profile>,
-) -> Result<ScopedMenuField<'static>, MenuUpdateError> {
-    let field = menu_field(name).ok_or(MenuUpdateError::GuardDescriptor { field: name })?;
-    Ok(ScopedMenuField::new(field, profile)?)
-}
-
-fn unsigned_guard(
-    memory: &Configuration,
-    selection: ScopedMenuField<'_>,
-) -> Result<u64, MenuUpdateError> {
-    let descriptor = &selection.field().descriptor;
-    match memory.field(descriptor, selection.profile())? {
-        DecodedFieldValue::Unsigned(raw) => Ok(raw),
-        _ => Err(MenuUpdateError::GuardDescriptor {
-            field: descriptor.name,
-        }),
-    }
+    Ok(FORMAT_PAGE.pages())
 }
 
 /// Why a field of the menu does not get a new value.
@@ -316,8 +266,12 @@ pub enum MenuUpdateError {
         /// The profile, or `None` for a field that all profiles share.
         profile: Option<Profile>,
     },
-    /// This crate does not write to the radio that the memory was read from.
-    #[error("menu updates require TM-D750 firmware 1.02 and type K,2,1")]
+    /// This crate does not write to the radio that the memory was read from: it
+    /// is not one of [`WRITE_TARGETS`](crate::WRITE_TARGETS).
+    #[error(
+        "menu updates support only {targets}; the memory was read from {actual}",
+        targets = write_targets_list()
+    )]
     UnsupportedIdentity {
         /// The radio.
         actual: Identity,
@@ -330,32 +284,11 @@ pub enum MenuUpdateError {
         /// The radio in the session.
         actual: Identity,
     },
-    /// The registry does not have the profile in use or DV Gateway Mode in the
-    /// form that is expected.
-    #[error("menu guard {field} has an unsupported descriptor")]
-    GuardDescriptor {
-        /// The name of the field.
-        field: &'static str,
-    },
     /// The memory has a format that this crate does not know.
     #[error("menu updates require memory-format byte zero, got {actual}")]
     MemoryFormat {
         /// The format.
         actual: u8,
-    },
-    /// The number of the profile in use stands for none of the six.
-    #[error("menu updates require a valid active PM, got selector {actual}")]
-    PmSelection {
-        /// The number.
-        actual: u64,
-    },
-    /// DV Gateway is on in the profile in use.
-    #[error("menu updates require Gateway Off in {profile}, got {actual}")]
-    GatewayMode {
-        /// The profile in use.
-        profile: Profile,
-        /// The mode of DV Gateway.
-        actual: DvGatewayMode,
     },
     /// The text stands for no value of the field.
     #[error(transparent)]
@@ -363,8 +296,8 @@ pub enum MenuUpdateError {
     /// A [`MenuUpdatePlan`] does not give the field this value.
     #[error(transparent)]
     Policy(#[from] MenuWritePolicyError),
-    /// There is a profile too many or too few, or the memory format, the profile
-    /// in use or its DV Gateway Mode was not read.
+    /// There is a profile too many or too few, or the format of the memory was
+    /// not read.
     #[error(transparent)]
     Schema(#[from] SchemaError),
     /// A page that the plan needs was not read.

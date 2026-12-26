@@ -21,8 +21,9 @@ pub enum Effect {
     /// The radio can transmit without anyone pressing PTT, or call for help.
     /// [`Change::allow_transmit`] accepts it.
     Transmits,
-    /// The computer loses the radio until the setting is changed back at the
-    /// radio. [`Change::allow_disconnect`] accepts it.
+    /// The port that the computer uses can stop taking commands. The setting then
+    /// has to be changed back at the radio or through another port.
+    /// [`Change::allow_disconnect`] accepts it.
     Disconnects,
 }
 
@@ -34,7 +35,7 @@ impl fmt::Display for Effect {
                  Change::allow_transmit accepts that"
             }
             Self::Disconnects => {
-                "the computer loses the radio until this is changed back at the radio; \
+                "the computer can lose the radio until this is changed back at the radio; \
                  Change::allow_disconnect accepts that"
             }
         })
@@ -131,6 +132,13 @@ impl Change {
     /// [`Self::allow_transmit`] or [`Self::allow_disconnect`]. `None` for most
     /// changes.
     ///
+    /// Three effects depend on more than the value, and are not told here:
+    /// recalling a profile that holds such a value, moving Terminal Mode or DV
+    /// Data Mode to another port while it is on, and turning Bluetooth off over
+    /// Bluetooth. [`Settings::plan`](super::Settings::plan) refuses the first two
+    /// without the permission, and
+    /// [`Radio::set_settings`](crate::Radio::set_settings) the third.
+    ///
     /// A program can ask before it allows it:
     ///
     /// ```
@@ -164,12 +172,13 @@ impl Change {
         self
     }
 
-    /// Allow a value that ends the connection to the computer until it is
-    /// changed back at the radio: USB Function `Mass Storage`. Without this call
-    /// it is refused before anything is sent to the radio.
+    /// Allow a value that can end the connection to the computer until it is
+    /// changed back at the radio: USB Function `Mass Storage`, DV Gateway Mode
+    /// `Terminal Mode`, and Bluetooth `Off` over Bluetooth. Without this call it
+    /// is refused before anything is sent to the radio.
     ///
-    /// [`UsbRadio::change_memory`](crate::UsbRadio::change_memory) refuses it in
-    /// any case.
+    /// [`UsbRadio::change_memory`](crate::UsbRadio::change_memory) refuses the
+    /// first two in any case.
     pub const fn allow_disconnect(mut self) -> Self {
         self.disconnect = true;
         self
@@ -237,7 +246,7 @@ mod tests {
         let error = Setting::RemoteControlCode.to("12345");
         assert_eq!(
             error.map_err(|error| error.to_string()),
-            Err("Secret Access Code accepts 3 digits".to_owned())
+            Err("Menu 948 Secret Access Code accepts 3 digits".to_owned())
         );
     }
 }

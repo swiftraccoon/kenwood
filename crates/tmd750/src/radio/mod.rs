@@ -253,7 +253,8 @@ pub struct Identity {
     pub model: RadioModel,
     /// The firmware version.
     pub firmware: FirmwareIdentity,
-    /// The type. What its three parts mean is not known.
+    /// The type: the market that the radio was made for, a code for its model,
+    /// and whether it has the repeater functions.
     pub radio_type: RadioType,
 }
 
@@ -382,6 +383,8 @@ pub struct Radio<T: Transport = SerialTransport> {
     /// What [`Self::set_timeout`] has set.
     timeout: Option<Duration>,
     next_reply_timeout: Option<Duration>,
+    /// Whether the program said that this is a Bluetooth connection.
+    over_bluetooth: bool,
     identity: Option<Identity>,
     receive_buffer: VecDeque<u8>,
     /// What the radio sent by itself while a command waited for its reply.
@@ -413,6 +416,7 @@ impl<T: Transport> Radio<T> {
             transport,
             timeout: None,
             next_reply_timeout: None,
+            over_bluetooth: false,
             identity: None,
             receive_buffer: VecDeque::new(),
             output: VecDeque::new(),
@@ -434,6 +438,7 @@ impl<T: Transport> Radio<T> {
     /// later one may take [`DEFAULT_TIMEOUT`].
     pub const fn new_bluetooth(transport: T) -> Self {
         let mut radio = Self::new(transport);
+        radio.over_bluetooth = true;
         radio.set_next_reply_timeout(BLUETOOTH_FIRST_REPLY_TIMEOUT);
         radio
     }
@@ -445,6 +450,7 @@ impl<T: Transport> Radio<T> {
     /// later one may take [`DEFAULT_TIMEOUT`].
     pub const fn new_bluetooth_after_exit(transport: T, since_exit: Duration) -> Self {
         let mut radio = Self::new(transport);
+        radio.over_bluetooth = true;
         radio.set_next_reply_timeout(bluetooth_first_reply_timeout_after_exit(since_exit));
         radio
     }
@@ -471,6 +477,13 @@ impl<T: Transport> Radio<T> {
     /// mode. [`Self::new_bluetooth`] and [`Self::new_bluetooth_after_exit`] use it.
     pub const fn set_next_reply_timeout(&mut self, timeout: Duration) {
         self.next_reply_timeout = Some(timeout);
+    }
+
+    /// Whether this is a Bluetooth connection: the transport says so, or the
+    /// program did, with [`Self::new_bluetooth`] or
+    /// [`Self::new_bluetooth_after_exit`].
+    pub(crate) fn is_over_bluetooth(&self) -> bool {
+        self.over_bluetooth || self.transport.uses_bluetooth()
     }
 
     /// What the last successful [`Self::identify`] read, without asking the radio.

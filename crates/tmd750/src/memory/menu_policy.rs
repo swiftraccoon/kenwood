@@ -13,7 +13,8 @@ pub enum MenuWritePolicy {
     /// It changes the field, to a value that
     /// [`MenuField::validate_ordinary_value`] accepts.
     Ordinary,
-    /// It is not known which values the menu offers.
+    /// The registry does not say which values the menu offers.
+    /// [`Setting::accepts`](crate::Setting::accepts) does.
     UnresolvedDomain,
     /// The field decides which profile is in use, what the radio transmits by
     /// itself, how it connects to other devices or when it turns itself off.
@@ -36,13 +37,6 @@ pub enum MenuWritePolicyError {
         field: &'static str,
         /// Why it is not changed.
         policy: MenuWritePolicy,
-    },
-    /// The text holds a NUL or the byte that fills the field. It would end
-    /// there when it is read.
-    #[error("{field} text contains a storage terminator")]
-    EmbeddedTerminator {
-        /// The name of the field.
-        field: &'static str,
     },
     /// The text is no callsign that DV Gateway takes as the own one.
     #[error("{field} requires empty text or a supported MY callsign of at most eight ASCII bytes")]
@@ -91,10 +85,9 @@ impl MenuField {
     /// # Errors
     ///
     /// Returns [`MenuWritePolicyError::NotOrdinary`] for any other field,
-    /// [`MenuWritePolicyError::EmbeddedTerminator`] and
-    /// [`MenuWritePolicyError::InvalidMyCallsign`] for a text, and
-    /// [`MenuWritePolicyError::Schema`] for a number that is not accepted, a
-    /// text that is too long and a value of another kind.
+    /// [`MenuWritePolicyError::InvalidMyCallsign`] for a text that is no such
+    /// callsign, and [`MenuWritePolicyError::Schema`] for a number that is not
+    /// accepted, a text that cannot be stored and a value of another kind.
     pub fn validate_ordinary_value(
         &self,
         value: FieldValue<'_>,
@@ -107,15 +100,6 @@ impl MenuField {
         if let Some(domain) = supplemental_domain(field) {
             validate_choices(value, domain.choices(), None::<u64>)
                 .map_err(|source| SchemaError::Choice { field, source })?;
-        }
-        if let (CodecSpec::FixedString { padding, .. }, FieldValue::Text(text)) =
-            (self.descriptor.codec.spec(), value)
-            && text
-                .as_bytes()
-                .iter()
-                .any(|byte| *byte == 0 || *byte == padding)
-        {
-            return Err(MenuWritePolicyError::EmbeddedTerminator { field });
         }
         if is_my_callsign(field)
             && let FieldValue::Text(text) = value
@@ -541,10 +525,10 @@ mod tests {
         let name = field("pm.PmName1")?;
         assert_eq!(
             name.validate_ordinary_value(FieldValue::Text("A\0B")),
-            Err(MenuWritePolicyError::EmbeddedTerminator {
+            Err(MenuWritePolicyError::Schema(SchemaError::NotText {
                 field: "pm.PmName1",
-            }),
-            "ordinary typed text must reject embedded storage terminators"
+            })),
+            "a text cannot hold a NUL, which would end it"
         );
         assert_eq!(
             name.validate_ordinary_value(FieldValue::Text("12345678901234567")),

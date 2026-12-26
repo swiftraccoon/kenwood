@@ -49,11 +49,35 @@ impl fmt::Display for RadioModel {
     }
 }
 
-/// What the radio reports as its type (`TY`), such as `K,2,1` on a radio for
-/// North America.
+/// The market that a radio was made for: the first part of its [`RadioType`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Market {
+    /// The U.S.A. and Canada, reported as `K`: the TM-D750A.
+    K,
+    /// Europe, reported as `E`: the TM-D750E.
+    E,
+    /// Japan, reported as `J`: the TM-D750.
+    J,
+}
+
+/// What the radio reports as its type (`TY`), such as `K,2,1`.
 ///
-/// The meaning of the parts is not known. Other radios may report a text of
-/// another form.
+/// The three parts are the market that the radio was made for, a code for its
+/// model, and whether it has the repeater functions:
+///
+/// ```
+/// use kenwood_tmd750::types::{Market, RadioType};
+///
+/// let radio_type = RadioType::new("K,2,1")?;
+/// assert_eq!(radio_type.market(), Some(Market::K));
+/// assert_eq!(radio_type.model_code(), Some(2));
+/// assert_eq!(radio_type.has_repeater_functions(), Some(true));
+/// # Ok::<(), kenwood_tmd750::ValidationError>(())
+/// ```
+///
+/// The three methods return `None` for a text of another form. Only `K,2,1` has
+/// been read from a radio; other types were tried with the firmware running in an
+/// emulator.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RadioType(String);
 
@@ -84,6 +108,55 @@ impl RadioType {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The market that the radio was made for.
+    ///
+    /// `None` also for the `0` that a radio reports in its place when it cannot
+    /// tell.
+    #[must_use]
+    pub fn market(&self) -> Option<Market> {
+        match self.parts()? {
+            [b'K', ..] => Some(Market::K),
+            [b'E', ..] => Some(Market::E),
+            [b'J', ..] => Some(Market::J),
+            _ => None,
+        }
+    }
+
+    /// The code for the model, 0 to 15, which the text has as a hexadecimal
+    /// digit.
+    ///
+    /// The frequency ranges of the radio depend on it. A TM-D750A reports 2;
+    /// which model has which other code is not known. The model code of
+    /// [`SerialInformation`](super::SerialInformation) is another one.
+    #[must_use]
+    pub fn model_code(&self) -> Option<u8> {
+        let [_, digit, _] = self.parts()?;
+        match digit {
+            b'0'..=b'9' => Some(digit - b'0'),
+            b'A'..=b'F' => Some(digit - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    /// Whether the radio has the functions of a cross-band repeater and of the
+    /// remote control by DTMF tones: Menus 143 to 146, 313, 948 and 949.
+    #[must_use]
+    pub fn has_repeater_functions(&self) -> Option<bool> {
+        match self.parts()? {
+            [.., b'0'] => Some(false),
+            [.., b'1'] => Some(true),
+            _ => None,
+        }
+    }
+
+    /// The three characters between the commas.
+    const fn parts(&self) -> Option<[u8; 3]> {
+        match *self.0.as_bytes() {
+            [market, b',', model, b',', repeater] => Some([market, model, repeater]),
+            _ => None,
+        }
     }
 }
 
@@ -199,6 +272,26 @@ mod tests {
             "{rejected:?}"
         );
         assert!(RadioType::new("K,\r,1").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn radio_type_tells_its_three_parts() -> TestResult {
+        for (text, market, model_code, repeater) in [
+            ("K,2,1", Some(Market::K), Some(2), Some(true)),
+            ("E,0,0", Some(Market::E), Some(0), Some(false)),
+            ("J,A,0", Some(Market::J), Some(10), Some(false)),
+            ("0,F,1", None, Some(15), Some(true)),
+            ("k,G,2", None, None, None),
+            ("K,2", None, None, None),
+            ("K,12,1", None, None, None),
+            ("K,2,1,0", None, None, None),
+        ] {
+            let radio_type = RadioType::new(text)?;
+            assert_eq!(radio_type.market(), market, "{text}");
+            assert_eq!(radio_type.model_code(), model_code, "{text}");
+            assert_eq!(radio_type.has_repeater_functions(), repeater, "{text}");
+        }
         Ok(())
     }
 

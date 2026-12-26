@@ -22,7 +22,7 @@ pub use address::{
 pub use channel::{CHANNEL_FIELD_COUNT, CatChannelRecord, CatMemoryChannelRecord};
 pub use coordinate::{Coordinate, Latitude, LatitudeHemisphere, Longitude, LongitudeHemisphere};
 pub use frequency::{Frequency, OffsetFrequency, StepSize, TransmitSetting, WIRE_DIGITS};
-pub use identity::{FirmwareIdentity, RadioModel, RadioType};
+pub use identity::{FirmwareIdentity, Market, RadioModel, RadioType};
 pub use mode::{
     Band, DvGatewayMode, OperatingMode, SelectableMode, UnnamedDvGatewayMode, UnnamedOperatingMode,
 };

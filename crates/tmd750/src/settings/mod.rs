@@ -23,6 +23,7 @@
 //! | read what is set in a `.d750` file | [`Settings::from_d750`] |
 //! | see what changes would do | [`Settings::plan`] |
 //! | compare two radios or files | [`Settings::differences`] |
+//! | see whether a USB port takes commands, and what else it is used for | [`Settings::port_taken_by`], [`Settings::port_use`] |
 //! | find a setting by a part of its name | [`Setting::matching`] |
 //! | list every setting | [`Setting::ALL`] |
 //! | look up a menu number | [`Menu::new`] and [`Menu::settings`] |
@@ -33,7 +34,8 @@
 //! `N0CALL-9`. [`Setting::to`] takes the same words and makes a [`Change`] of
 //! them. It is not strict about capitals, spaces and units, and it refuses what
 //! the setting does not accept with a message that says what it does. A name, a
-//! message or an address is stored as it is given.
+//! message or an address is stored as it is given; [`Setting::accepts`] tells
+//! which characters it can have.
 //!
 //! ```
 //! use kenwood_tmd750::Setting;
@@ -54,8 +56,8 @@
 //! The radio holds most settings six times: once for each of the programmable
 //! memory (PM) profiles PM1 to PM5, and once for use without a profile, PM Off. A
 //! change goes to the [`Profile`](crate::Profile) in use, unless
-//! [`Change::in_profile`] names another. [`Setting::is_per_profile`] is false for the few settings that hold
-//! one value for the whole radio.
+//! [`Change::in_profile`] names another. [`Setting::is_per_profile`] is false for
+//! the few settings that hold one value for the whole radio.
 //!
 //! # What a change cannot do
 //!
@@ -63,16 +65,15 @@
 //!
 //! - Some settings exclude one another, and [`PlanError::Rule`] says what has to
 //!   hold. Priority Scan and the weather alert cannot both be on, for example.
+//!   Such a condition counts when one of its settings is changed; a radio that
+//!   breaks it already can be changed elsewhere.
 //! - A value with which the radio can transmit without anyone pressing PTT, or
 //!   call for help, is refused unless [`Change::allow_transmit`] accepts it. The
 //!   documentation of a [`Setting`] names these values.
-//! - USB Function Mass Storage ends the connection to the computer, and is
-//!   refused unless [`Change::allow_disconnect`] accepts it.
-//! - DV Gateway Mode cannot be turned on. [`TerminalLifecycle`](crate::TerminalLifecycle)
-//!   starts Terminal Mode; Direct Mode is turned on in Menu 650 at the radio.
-//!   While either is on in the profile in use, nothing is written in programming
-//!   mode; the settings that [have a command](Setting::has_command) can still be
-//!   changed.
+//! - USB Function Mass Storage and Terminal Mode can take the port that the
+//!   computer uses away from commands. They are refused unless
+//!   [`Change::allow_disconnect`] accepts them. [`Settings::port_taken_by`] tells
+//!   whether a port takes commands with these settings.
 //!
 //! # Other connections
 //!
@@ -110,6 +111,7 @@ mod kind;
 mod menu;
 mod numbers;
 mod plan;
+mod ports;
 mod report;
 mod rules;
 mod setting;

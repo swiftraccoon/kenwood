@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use super::labels;
 use super::typed::{Quantity, squeeze, thousandths};
 
 /// The words of a setting that offers a fixed list.
@@ -54,17 +55,24 @@ impl Choices {
             .map(|(_, word)| word)
     }
 
-    /// The number stored for what was typed: the whole word, an unambiguous
-    /// part of it (`Mode1` of `Mode1: 23 ch`, `Off` of `Off (Ignore)`), or
-    /// just its number in a list where every word but one has a number.
+    /// The number stored for what was typed: the whole word, the other word that
+    /// the manual or the radio has for it, an unambiguous part of it (`Mode1` of
+    /// `Mode1: 23 ch`, `Off` of `Off (Ignore)`), or just its number in a list
+    /// where every word but one has a number.
     pub(super) fn code(self, typed: &str) -> Option<i32> {
         let wanted = squeeze(typed);
-        let exact = self.coded().find(|(_, word)| squeeze(word) == wanted);
-        exact
-            .map(|(code, _)| code)
+        self.listed(&wanted)
+            .or_else(|| self.listed(&squeeze(labels::listed_word(typed)?)))
             .or_else(|| self.only(|word| parts(word).any(|part| squeeze(part) == wanted)))
             .or_else(|| self.numbered(Quantity::parse(typed)?))
             .map(i32::from)
+    }
+
+    /// The stored number of the word that is `wanted` once it is squeezed.
+    fn listed(self, wanted: &str) -> Option<u8> {
+        self.coded()
+            .find(|(_, word)| squeeze(word) == wanted)
+            .map(|(code, _)| code)
     }
 
     /// The stored number of the only word `matches` accepts.
@@ -147,7 +155,6 @@ impl fmt::Display for Choices {
 
 #[cfg(test)]
 mod tests {
-    use super::super::labels;
     use super::*;
 
     #[test]
@@ -181,6 +188,25 @@ mod tests {
         let sizes = Choices::new(labels::SPEED_DISTANCE_UNITS, 0);
         assert_eq!(sizes.code("km"), Some(1));
         assert_eq!(sizes.code("knots"), Some(2));
+    }
+
+    #[test]
+    fn a_value_is_found_by_the_words_of_the_manual_and_of_the_radio() {
+        let code = |words, typed| Choices::new(words, 0).code(typed);
+        for word in ["My Station Only", "Mine", "mine"] {
+            assert_eq!(code(labels::DISPLAY_METHODS, word), Some(3), "{word}");
+            assert_eq!(code(labels::CALLSIGN_ANNOUNCES, word), Some(3), "{word}");
+        }
+        for word in ["Terminal Mode", "TERM Mode"] {
+            assert_eq!(code(labels::GATEWAY_MODES, word), Some(2), "{word}");
+        }
+        assert_eq!(code(labels::PACKET_OUTPUTS, "Waypoints"), Some(2));
+        assert_eq!(
+            code(labels::RX_BEEPS, "Mine"),
+            Some(2),
+            "a listed word stands for itself"
+        );
+        assert_eq!(code(labels::VOX_MODES, "Mine"), None);
     }
 
     #[test]

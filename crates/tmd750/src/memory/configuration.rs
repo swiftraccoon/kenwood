@@ -300,14 +300,14 @@ impl Configuration {
     /// profiles share, or any profile.
     ///
     /// A number that the menu does not offer is returned as it is. A boolean
-    /// is true for every byte but zero, and a text ends at its first NUL or
-    /// padding byte.
+    /// is true for every byte but zero, and a text ends at its first NUL.
     ///
     /// # Errors
     ///
     /// Returns [`SchemaError::ProfileRequired`] when a field with a value for
     /// each profile gets none, [`SchemaError::NotRead`] when it was not read,
-    /// and [`SchemaError::Codec`] for text that its encoding does not allow.
+    /// and [`SchemaError::NotText`] for a text field with other bytes than
+    /// [`StoredText`](super::StoredText) has.
     pub fn field(
         &self,
         field: &FieldDescriptor,

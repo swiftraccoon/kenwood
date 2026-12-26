@@ -4,7 +4,7 @@ use kenwood_schema::DecodedFieldValue;
 use kenwood_transport::Transport;
 
 use super::Setting;
-use super::change::Change;
+use super::change::{Change, Effect};
 use super::plan::{PlanError, check};
 use super::report::ChangeReport;
 use super::rules::NO_GPS_SENTENCE;
@@ -208,6 +208,13 @@ impl<T: Transport> Radio<T> {
     /// }
     /// ```
     ///
+    /// Over Bluetooth, turning Bluetooth off ends the connection. It is refused
+    /// there unless [`Change::allow_disconnect`] accepts it. It goes out last, and
+    /// when the connection ends before the radio has confirmed it, the result is
+    /// [`CommandError::Interrupted`]. A connection counts as one over Bluetooth
+    /// when [`Transport::uses_bluetooth`] says so or [`Radio::new_bluetooth`] made
+    /// the `Radio`.
+    ///
     /// # Errors
     ///
     /// Returns [`CommandError::NoCommand`], [`CommandError::NamedProfile`] or
@@ -222,6 +229,9 @@ impl<T: Transport> Radio<T> {
     ) -> Result<ChangeReport, CommandError> {
         let changes: Vec<Change> = changes.into_iter().collect();
         check(&changes)?;
+        if self.is_over_bluetooth() {
+            check_bluetooth(&changes)?;
+        }
         let mut exchanges: Vec<Exchange> = Vec::new();
         let mut differences = Vec::new();
         let mut undo = Vec::new();
@@ -275,6 +285,8 @@ impl<T: Transport> Radio<T> {
             }
         }
         exchanges.retain(|exchange| exchange.after != exchange.before);
+        // Turning Bluetooth off can end the connection that carries the others.
+        exchanges.sort_by_key(|exchange| exchange.command == Command::Bluetooth);
         if !exchanges.is_empty() {
             self.require_write_target().await?;
         }
@@ -413,6 +425,26 @@ impl<T: Transport> Radio<T> {
             }
         }
     }
+}
+
+/// Refuse to end the Bluetooth connection that carries `changes`, unless that
+/// is allowed.
+fn check_bluetooth(changes: &[Change]) -> Result<(), PlanError> {
+    let effect = Effect::Disconnects;
+    changes
+        .iter()
+        .find(|change| {
+            change.setting() == Setting::Bluetooth
+                && change.value().is_off()
+                && !change.allows(effect)
+        })
+        .map_or(Ok(()), |change| {
+            Err(PlanError::NotAllowed {
+                setting: change.setting(),
+                value: change.value().clone(),
+                effect,
+            })
+        })
 }
 
 /// The value at `place`, the way the radio shows it.

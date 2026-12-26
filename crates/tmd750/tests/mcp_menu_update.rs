@@ -159,8 +159,9 @@ async fn session_identity_disagreement_refuses_menu_pages_before_any_traffic() -
 }
 
 #[tokio::test]
-async fn changed_format_pm_or_gateway_guard_prevents_every_menu_write() -> TestResult {
+async fn a_page_that_was_changed_since_prevents_every_menu_write() -> TestResult {
     let plan = plan()?;
+    // The format, and a neighbour of the PM name and of the callsign.
     for (address, offset) in [(8, 2), (323_584, 9), (331_776, 0)] {
         let mut mock = entry("1.02");
         let mut guarded = false;

@@ -3,6 +3,8 @@
 //! Each list is in the order the radio stores its values, which is not always
 //! the order of the radio's menu.
 
+use super::typed::squeeze;
+
 /// Define word lists, and `label_text!`, which yields one list as text for a
 /// setting's documentation.
 macro_rules! labels {
@@ -31,6 +33,7 @@ labels! {
     AM_HIGH_CUTS = ["3.0 kHz", "4.5 kHz", "6.0 kHz", "7.5 kHz"];
     SCAN_RESUMES = ["Time", "Carrier", "Seek"];
     VISUAL_SCANS = ["Mode1: 23 ch", "Mode2: 37 ch", "Mode3: 57 ch", "Mode4: 115 ch"];
+    WATERFALL_SPEEDS = ["Speed1", "Speed2", "Speed3"];
     WEATHER_SCAN_TIMES = ["Off", "15 min", "30 min", "60 min"];
     VOX_MODES = ["Off", "On (AF)", "On (Data)"];
     VOX_DELAYS = [
@@ -131,20 +134,21 @@ labels! {
         "Off", "0.2 min", "0.5 min", "1 min", "2 min", "3 min", "5 min", "10 min", "20 min",
         "30 min", "60 min",
     ];
-    DISPLAY_METHODS = ["Off", "All", "Related to DSQ", "Mine"];
+    DISPLAY_METHODS = ["Off", "All", "Related to DSQ", "My Station Only"];
     DISPLAY_SIZES = ["Half Display", "Entire Display"];
     HOLD_TIMES = [
         "0 sec", "3 sec", "5 sec", "10 sec", "20 sec", "30 sec", "60 sec", "Infinite",
     ];
-    CALLSIGN_ANNOUNCES = ["Off", "Kerchunk", "Except Kerchunk", "Mine", "All"];
+    CALLSIGN_ANNOUNCES = ["Off", "Kerchunk", "Except Kerchunk", "My Station Only", "All"];
     GATEWAY_MODES = ["Off", "Direct Mode", "Terminal Mode"];
     GATEWAY_TYPES = ["Japan", "Global"];
     HOST_UPDATES = ["Auto Update", "SD Card"];
     TERMINAL_MODES = ["Reflector TERM Mode", "Repeater TERM Mode"];
     MONITOR_TIMES = ["10 min", "20 min", "30 min", "60 min"];
-    ONLY_ENTRY = ["1"];
+    ADDRESS_NUMBERS = ["1", "2"];
 
     // Configuration.
+    SD_CARD_SLOTS = ["Main Unit", "Operation Panel"];
     SINGLE_BAND_DISPLAYS = ["Off", "GPS", "Date", "Demodulation Mode"];
     METER_TYPES = ["Type 1", "Type 2", "Type 3"];
     BACKGROUND_COLORS = ["Black", "White"];
@@ -183,6 +187,23 @@ labels! {
     HIGH_LOW = ["High", "Low"];
     LANGUAGES = ["English", "Japanese"];
     AUTO_OFF_TIMES = ["Off", "30 min", "60 min", "90 min", "120 min", "180 min"];
+}
+
+/// Where the User Manual and the radio's display have two words for one value:
+/// the other word, and the one that the lists above hold.
+const OTHER_WORDS: [(&str, &str); 3] = [
+    ("Mine", "My Station Only"),
+    ("TERM Mode", "Terminal Mode"),
+    ("Waypoints", "Waypoint"),
+];
+
+/// The listed word for a value that was typed by its other name.
+pub(super) fn listed_word(typed: &str) -> Option<&'static str> {
+    let typed = squeeze(typed);
+    OTHER_WORDS
+        .iter()
+        .find(|(other, _)| squeeze(other) == typed)
+        .map(|(_, listed)| *listed)
 }
 
 /// `Level 1` upward, for settings that count levels.

@@ -421,86 +421,46 @@ fn choice_domains_and_codec_bounds_are_both_required_after_parsing() -> TestResu
 }
 
 #[test]
-fn strings_preserve_exact_text_and_use_encoded_byte_limits() -> TestResult {
-    let utf8 = field("pm.PmName1")?;
-    for text in [
-        "",
-        " Home /a ",
-        "caf\u{e9}",
-        "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}",
-    ] {
-        assert_eq!(
-            utf8.parse_value(text)?,
-            DecodedFieldValue::Text(text.to_owned()),
-            "UTF-8 strings must preserve all supplied text within the encoded width"
-        );
-    }
-    for text in [
-        "ABCDEFGHIJKLMNOPQ",
-        "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}",
-    ] {
-        assert!(
-            matches!(
-                utf8.parse_value(text),
-                Err(MenuValueError::Schema(SchemaError::Codec {
-                    source: CodecError::TextTooLong { .. },
-                    ..
-                }))
-            ),
-            "UTF-8 byte length, not character count or truncation, must enforce storage limits"
-        );
-    }
-    let ascii = field("radio.PowerOnMessage")?;
-    assert_eq!(
-        ascii.parse_value(" Ready /1 ")?,
-        DecodedFieldValue::Text(" Ready /1 ".to_owned()),
-        "memory-map text must preserve admitted ASCII punctuation and spacing"
-    );
-    for text in ["caf\u{e9}", "line\n", "tab\t"] {
-        assert!(
-            matches!(
-                ascii.parse_value(text),
-                Err(MenuValueError::Schema(SchemaError::Codec {
-                    source: CodecError::InvalidMemoryMapTextByte { .. },
-                    ..
-                }))
-            ),
-            "the actual memory-map encoding must reject unsupported text bytes"
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn string_terminators_are_rejected_instead_of_silently_shortening_the_value() -> TestResult {
-    let utf8 = field("pm.PmName1")?;
-    for text in ["\0", "A\0B", "\0START", "END\0"] {
-        assert!(
-            matches!(
-                utf8.parse_value(text),
-                Err(MenuValueError::EmbeddedTerminator { .. })
-            ),
-            "NUL-containing input must not decode to a different shorter string"
-        );
-    }
-    let padded = scalar(FieldCodec::new(CodecSpec::FixedString {
-        len: 8,
-        encoding: StringEncoding::Utf8,
-        padding: b' ',
-    })?);
-    assert_eq!(
-        padded.parse_value("TEXT")?,
-        DecodedFieldValue::Text("TEXT".to_owned()),
-        "text without the configured padding byte remains representable"
-    );
-    for text in [" TEXT", "TEXT ", "A B", "A\0B"] {
-        assert!(
-            matches!(
-                padded.parse_value(text),
-                Err(MenuValueError::EmbeddedTerminator { .. })
-            ),
-            "embedded configured padding must not be trimmed or accepted as exact text"
-        );
+fn a_text_is_kept_as_it_is_and_counts_in_stored_bytes() -> TestResult {
+    for name in ["pm.PmName1", "radio.PowerOnMessage"] {
+        let text_field = field(name)?;
+        for text in [
+            "",
+            " Home /a ",
+            "caf\u{e9}",
+            &"\u{e9}".repeat(16),
+            &"\u{119}".repeat(8),
+        ] {
+            assert_eq!(
+                text_field.parse_value(text)?,
+                DecodedFieldValue::Text(text.to_owned()),
+                "{name}: {text:?}"
+            );
+        }
+        for text in [
+            "ABCDEFGHIJKLMNOPQ",
+            &"\u{e9}".repeat(17),
+            &"\u{119}".repeat(9),
+        ] {
+            let result = text_field.parse_value(text);
+            assert!(
+                matches!(
+                    result,
+                    Err(MenuValueError::Schema(SchemaError::Codec {
+                        source: CodecError::TextTooLong { .. },
+                        ..
+                    }))
+                ),
+                "{name}: {text:?}: {result:?}"
+            );
+        }
+        for text in ["\0", "A\0B", "END\0", "line\n", "tab\t", "\u{20ac}"] {
+            assert_eq!(
+                text_field.parse_value(text),
+                Err(MenuValueError::Schema(SchemaError::NotText { field: name })),
+                "{text:?}"
+            );
+        }
     }
     Ok(())
 }

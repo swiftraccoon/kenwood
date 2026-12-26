@@ -173,6 +173,7 @@ pub struct KissSession<T: Transport + 'static = SerialTransport> {
 struct Kept {
     timeout: Option<Duration>,
     identity: Option<Identity>,
+    over_bluetooth: bool,
     output: VecDeque<PcOutput>,
 }
 
@@ -456,6 +457,7 @@ impl<T: Transport + 'static> Radio<T> {
             kept: Kept {
                 timeout: self.timeout,
                 identity: self.identity,
+                over_bluetooth: self.over_bluetooth,
                 output: self.output,
             },
         })
@@ -625,6 +627,7 @@ impl<T: Transport> Radio<T> {
         let mut radio = Self::new(transport);
         radio.timeout = kept.timeout;
         radio.identity = kept.identity;
+        radio.over_bluetooth = kept.over_bluetooth;
         radio.output = kept.output;
         radio.protocol_state = ProtocolState::CatUncertain;
         radio

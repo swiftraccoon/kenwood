@@ -5,7 +5,7 @@ use std::{fmt, str::FromStr};
 use super::{Configuration, MenuField, PatchPlanner, PatchSet, menu_field};
 use crate::error::SchemaError;
 use crate::types::Profile;
-use kenwood_schema::{CodecSpec, FieldValue, StringEncoding};
+use kenwood_schema::{CodecSpec, DecodedFieldValue, FieldValue};
 
 #[cfg(test)]
 #[path = "text_tests.rs"]
@@ -124,27 +124,17 @@ impl TextSetting {
     /// text.
     pub fn metadata(self) -> Result<TextMetadata, TextError> {
         let field = self.field()?;
-        let CodecSpec::FixedString {
-            len,
-            encoding,
-            padding,
-        } = field.descriptor.codec.spec()
-        else {
-            return Err(TextError::RegistryFieldNotText { setting: self });
-        };
-        if field.is_blob {
-            return Err(TextError::RegistryFieldNotText { setting: self });
+        match field.descriptor.codec.spec() {
+            CodecSpec::FixedString { len, .. } if !field.is_blob => Ok(TextMetadata {
+                field_name: field.descriptor.name,
+                per_profile: field.descriptor.is_per_profile(),
+                max_bytes: len,
+            }),
+            _ => Err(TextError::RegistryFieldNotText { setting: self }),
         }
-        Ok(TextMetadata {
-            field_name: field.descriptor.name,
-            per_profile: field.descriptor.is_per_profile(),
-            max_bytes: len,
-            encoding,
-            padding,
-        })
     }
 
-    /// The text that `memory` holds, without the padding at its end.
+    /// The text that `memory` holds, up to its first NUL.
     ///
     /// `profile` is `None` for a text that all profiles share.
     ///
@@ -152,55 +142,56 @@ impl TextSetting {
     ///
     /// Returns [`SchemaError::ProfileRequired`] or
     /// [`SchemaError::UnexpectedProfile`] for a profile too few or too many,
-    /// [`SchemaError::NotRead`] when the text was not read, and an error for
-    /// bytes that are no text and for control characters.
+    /// [`SchemaError::NotRead`] when the text was not read, and
+    /// [`SchemaError::NotText`] for bytes that are no text.
     pub fn read(
         self,
         memory: &Configuration,
         profile: Option<Profile>,
     ) -> Result<String, TextError> {
-        let metadata = self.metadata_in(profile)?;
-        let descriptor = &self.field()?.descriptor;
-        let stored = memory
-            .bytes(descriptor.region(profile)?)
-            .map_err(|source| descriptor.not_read(source))?;
-        decode(self, metadata, stored)
+        let descriptor = &self.field_in(profile)?.descriptor;
+        match memory.field(descriptor, profile)? {
+            DecodedFieldValue::Text(text) => Ok(text),
+            _ => Err(TextError::RegistryFieldNotText { setting: self }),
+        }
     }
 
     /// Check a new text and say what storing it changes in `memory`.
     ///
-    /// The length counts in bytes of [`TextMetadata::encoding`]. Nothing is
-    /// cut off, and a callsign is not checked for being one.
+    /// The text is stored in the form of [`StoredText`](super::StoredText), and
+    /// its length counts in that form. Nothing is cut off, and a callsign is not
+    /// checked for being one. [`Setting`](crate::Setting) also knows which
+    /// characters each text can have.
     ///
     /// # Errors
     ///
     /// Returns the errors of [`Self::read`] for the text that `memory` holds,
-    /// and an error for a new text that is too long, that the encoding does
-    /// not allow or that holds a control character or the padding byte.
+    /// [`SchemaError::NotText`] for a new text with a character that cannot be
+    /// stored, and [`SchemaError::Codec`] for one that is too long.
     pub fn preview(
         self,
         memory: &Configuration,
         profile: Option<Profile>,
         value: &str,
     ) -> Result<TextPreview, TextError> {
-        let metadata = self.metadata_in(profile)?;
-        validate_characters(self, value)?;
+        let field = self.field_in(profile)?;
         let mut planner = PatchPlanner::new();
-        let _planned = planner.set_menu(self.field()?, profile, FieldValue::Text(value))?;
+        let _planned = planner.set_menu(field, profile, FieldValue::Text(value))?;
         Ok(TextPreview {
             setting: self,
             profile,
             before: self.read(memory, profile)?,
-            after: decode(self, metadata, value.as_bytes())?,
+            after: value.to_owned(),
             patches: planner.finish()?,
         })
     }
 
-    /// The metadata, if a profile is named for a text that each profile has,
-    /// and none for another one.
-    fn metadata_in(self, profile: Option<Profile>) -> Result<TextMetadata, TextError> {
-        self.field()?.descriptor.check_profile(profile)?;
-        self.metadata()
+    /// The field, if a profile is named for a text that each profile has, and
+    /// none for another one.
+    fn field_in(self, profile: Option<Profile>) -> Result<&'static MenuField, TextError> {
+        let field = self.field()?;
+        field.descriptor.check_profile(profile)?;
+        Ok(field)
     }
 
     fn field(self) -> Result<&'static MenuField, TextError> {
@@ -299,13 +290,8 @@ pub struct TextMetadata {
     pub field_name: &'static str,
     /// Whether each profile has a text of its own.
     pub per_profile: bool,
-    /// How many bytes it has. In UTF-8, a character takes up to four.
+    /// How many bytes it can take. Characters up to U+00FF take one, others two.
     pub max_bytes: usize,
-    /// How it is stored. A text in [`StringEncoding::MemoryMap`] is printable
-    /// ASCII.
-    pub encoding: StringEncoding,
-    /// The byte that fills the rest of a shorter text.
-    pub padding: u8,
 }
 
 /// A text and the one to store in its place, from [`TextSetting::preview`].
@@ -337,7 +323,7 @@ impl TextPreview {
         &self.before
     }
 
-    /// The new text, without padding at its end.
+    /// The new text.
     #[must_use]
     pub fn after(&self) -> &str {
         &self.after
@@ -372,56 +358,8 @@ pub enum TextError {
         /// The text.
         setting: TextSetting,
     },
-    /// The old or the new text has a control character.
-    #[error("{setting} contains control character {character:?}")]
-    ControlCharacter {
-        /// The text.
-        setting: TextSetting,
-        /// The character.
-        character: char,
-    },
-    /// The memory holds bytes that are not UTF-8.
-    #[error("{setting} is not valid UTF-8: {source}")]
-    InvalidUtf8 {
-        /// The text.
-        setting: TextSetting,
-        /// What is wrong with the bytes.
-        source: std::str::Utf8Error,
-    },
-    /// The text was not read, is too long or not allowed in its encoding, or a
-    /// profile is missing or one too many.
+    /// The text was not read, is no text or too long, or a profile is missing or
+    /// one too many.
     #[error(transparent)]
     Schema(#[from] SchemaError),
-}
-
-fn decode(setting: TextSetting, metadata: TextMetadata, bytes: &[u8]) -> Result<String, TextError> {
-    let end = bytes
-        .iter()
-        .rposition(|byte| *byte != metadata.padding)
-        .map_or(0, |index| index + 1);
-    let meaningful = bytes.get(..end).unwrap_or_default();
-    if metadata.encoding == StringEncoding::MemoryMap
-        && let Some((offset, value)) = meaningful
-            .iter()
-            .copied()
-            .enumerate()
-            .find(|(_, byte)| !byte.is_ascii_graphic() && *byte != b' ')
-    {
-        return Err(SchemaError::Codec {
-            field: metadata.field_name,
-            source: kenwood_schema::CodecError::InvalidMemoryMapTextByte { offset, value },
-        }
-        .into());
-    }
-    let text = std::str::from_utf8(meaningful)
-        .map_err(|source| TextError::InvalidUtf8 { setting, source })?;
-    validate_characters(setting, text)?;
-    Ok(text.to_owned())
-}
-
-fn validate_characters(setting: TextSetting, value: &str) -> Result<(), TextError> {
-    if let Some(character) = value.chars().find(|character| character.is_control()) {
-        return Err(TextError::ControlCharacter { setting, character });
-    }
-    Ok(())
 }

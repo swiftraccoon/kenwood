@@ -67,6 +67,7 @@ pub use my_callsigns::{MyCallsignError, MyCallsignList};
 pub use schema::{FieldDescriptor, PatchPlanner, PatchSet};
 pub use startup_picture::{StartupPicture, StartupPictureError};
 pub use stored_text::{StoredText, StoredTextError};
+pub(crate) use stored_text::{decode_lossy, encode_text};
 pub use terminal::{
     ReflectorTerminalPreflight, TerminalFinding, TerminalGatewayMode, TerminalGatewayRoute,
     TerminalMode, TerminalMyCallsignIndex, TerminalPreflightError, TerminalUsbFunction,

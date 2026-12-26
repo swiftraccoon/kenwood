@@ -53,13 +53,6 @@ pub enum MenuValueError {
         /// The name of the field.
         field: &'static str,
     },
-    /// The text holds a NUL or the byte that fills the field. It would end
-    /// there when it is read.
-    #[error("{field} text contains a storage terminator and cannot round-trip exactly")]
-    EmbeddedTerminator {
-        /// The name of the field.
-        field: &'static str,
-    },
     /// The field cannot hold the value, or the menu does not offer it.
     #[error(transparent)]
     Schema(#[from] SchemaError),
@@ -73,7 +66,7 @@ impl MenuField {
     /// | on or off | `on`, `yes`, `true`, `1`, `off`, `no`, `false`, `0`, in capitals too |
     /// | a choice | its label, in capitals too, or its stored number |
     /// | a number | the stored number, in decimal or, unless it can be negative, after `0x` |
-    /// | a text | the text as it is, with its spaces |
+    /// | a text | the text as it is, with its spaces, if [`StoredText`](super::StoredText) can hold it |
     ///
     /// A text that is a number is the stored number, even if a choice has it as
     /// its label. [`Setting::to`](crate::Setting::to) takes the numbers that the
@@ -122,16 +115,7 @@ impl MenuField {
                 text.parse()
                     .map_err(|_| MenuValueError::InvalidSigned { field })?,
             ),
-            CodecSpec::FixedString { padding, .. } => {
-                if text
-                    .as_bytes()
-                    .iter()
-                    .any(|byte| *byte == 0 || *byte == padding)
-                {
-                    return Err(MenuValueError::EmbeddedTerminator { field });
-                }
-                DecodedFieldValue::Text(text.to_owned())
-            }
+            CodecSpec::FixedString { .. } => DecodedFieldValue::Text(text.to_owned()),
             CodecSpec::Bytes { .. } => {
                 return Err(MenuValueError::UnsupportedBinaryField { field });
             }

@@ -2,12 +2,15 @@
 
 use std::fmt;
 
-use crate::memory::is_gateway_callsign_text;
+use crate::memory::{encode_text, is_gateway_callsign_text};
 use crate::types::AprsCallsign;
 
 /// The text a setting accepts.
 ///
 /// Its `Display` describes the text, such as `at most 16 characters`.
+///
+/// The length counts in the bytes that the radio stores. A character takes one,
+/// and those after `ÿ` (U+00FF), such as `ę`, take two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Text {
     form: Form,
@@ -17,18 +20,29 @@ pub struct Text {
 }
 
 /// What a nonempty text has to look like.
+///
+/// The characters of a free text are those of the list that the radio has for
+/// typing it. The first five forms keep the text exactly as typed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Form {
-    /// Printable ASCII, kept exactly as typed.
-    Printable,
-    /// Printable ASCII without a comma, kept exactly as typed.
+    /// Printable ASCII and the letters and signs up to `ſ` (U+017F).
+    Name,
+    /// Printable ASCII and the letters and signs up to `ÿ` (U+00FF).
+    Latin,
+    /// Printable ASCII.
+    Ascii,
+    /// Printable ASCII without `{`, `|` and `~`, which an APRS message cannot
+    /// hold.
+    Message,
+    /// Printable ASCII without a comma: the command `DC` separates the callsign
+    /// and its memo with commas.
     Memo,
+    /// Capital letters, digits, spaces, `-`, `/` and `@`.
+    RepeaterId,
     /// Digits only.
     Digits,
     /// Capital letters and digits.
     Letters,
-    /// Capital letters, digits, commas and hyphens.
-    Alias,
     /// One APRS callsign, with an SSID or without.
     Callsign,
     /// An APRS callsign, or the start of one followed by `*`.
@@ -71,13 +85,13 @@ impl Text {
         }
     }
 
-    /// The fewest characters accepted: 0 when the setting may be empty.
+    /// The fewest bytes accepted: 0 when the setting may be empty.
     #[must_use]
     pub const fn shortest(self) -> usize {
         self.shortest
     }
 
-    /// The most characters accepted.
+    /// The most bytes accepted.
     #[must_use]
     pub const fn longest(self) -> usize {
         self.longest
@@ -89,37 +103,41 @@ impl Text {
     /// spaces; names and messages are stored as typed.
     pub(super) fn normalize(self, typed: &str) -> Option<String> {
         let text = match self.form {
-            Form::Printable | Form::Memo => typed.to_owned(),
+            Form::Name | Form::Latin | Form::Ascii | Form::Message | Form::Memo => typed.to_owned(),
             Form::Digits | Form::Server | Form::Url => typed.trim().to_owned(),
             Form::Path(_) | Form::Codes(_) | Form::CodesOrStar(_) => typed
                 .split_whitespace()
                 .collect::<String>()
                 .to_ascii_uppercase(),
-            Form::Letters
-            | Form::Alias
+            Form::RepeaterId
+            | Form::Letters
             | Form::Callsign
             | Form::Recipient
             | Form::DstarCallsign
             | Form::GatewayOwnCallsign
             | Form::GatewayCallsign => typed.trim().to_ascii_uppercase(),
         };
-        let fits = (self.shortest..=self.longest).contains(&text.len());
-        let printable = text.bytes().all(|byte| (b' '..=b'~').contains(&byte));
-        (fits && printable && (text.is_empty() || self.form.accepts(&text))).then_some(text)
+        let fits = (self.shortest..=self.longest).contains(&encode_text(&text)?.len());
+        (fits && (text.is_empty() || self.form.accepts(&text))).then_some(text)
     }
 }
 
 impl Form {
-    /// Whether nonempty printable `text` has this form.
+    /// Whether nonempty `text` has this form.
     fn accepts(self, text: &str) -> bool {
         match self {
-            Self::Printable => true,
-            Self::Memo => !text.contains(','),
+            Self::Name => text.chars().all(|sign| is_latin(sign) || is_extended(sign)),
+            Self::Latin => text.chars().all(is_latin),
+            Self::Ascii => text.chars().all(is_ascii),
+            Self::Message => text
+                .chars()
+                .all(|sign| is_ascii(sign) && !matches!(sign, '{' | '|' | '~')),
+            Self::Memo => text.chars().all(|sign| is_ascii(sign) && sign != ','),
+            Self::RepeaterId => text
+                .bytes()
+                .all(|byte| is_letter_or_digit(byte) || matches!(byte, b' ' | b'-' | b'/' | b'@')),
             Self::Digits => text.bytes().all(|byte| byte.is_ascii_digit()),
             Self::Letters => text.bytes().all(is_letter_or_digit),
-            Self::Alias => text
-                .bytes()
-                .all(|byte| is_letter_or_digit(byte) || matches!(byte, b',' | b'-')),
             Self::Callsign => is_callsign(text),
             Self::Recipient => text.strip_suffix('*').map_or_else(
                 || is_callsign(text),
@@ -142,6 +160,23 @@ impl Form {
                 .any(|rest| !rest.is_empty() && rest.bytes().all(is_address_byte)),
         }
     }
+}
+
+/// Printable ASCII.
+const fn is_ascii(sign: char) -> bool {
+    matches!(sign, ' '..='~')
+}
+
+/// Printable ASCII, and what follows up to U+00FF without the no-break space
+/// and the soft hyphen.
+const fn is_latin(sign: char) -> bool {
+    is_ascii(sign) || matches!(sign, '\u{A1}'..='\u{AC}' | '\u{AE}'..='\u{FF}')
+}
+
+/// The letters from U+0101 to U+017F, each stored in two bytes. The second byte
+/// of U+0100 would be a NUL, which ends a text.
+const fn is_extended(sign: char) -> bool {
+    matches!(sign, '\u{101}'..='\u{17F}')
 }
 
 const fn is_letter_or_digit(byte: u8) -> bool {
@@ -216,21 +251,60 @@ mod tests {
     }
 
     #[test]
-    fn plain_text_is_kept_as_typed() {
+    fn free_text_is_kept_as_typed() {
         check(
-            rule(Form::Printable, 0, 16),
+            rule(Form::Ascii, 0, 16),
             &[("  Hello, 73! ", "  Hello, 73! "), ("", "")],
             &["seventeen letters", "caf\u{e9}", "a\nb", "a\0"],
         );
+        check(rule(Form::Ascii, 1, 19), &[("TM-D750", "TM-D750")], &[""]);
         check(
-            rule(Form::Printable, 1, 19),
-            &[("TM-D750", "TM-D750")],
-            &[""],
+            rule(Form::Message, 0, 32),
+            &[("At 5 & [home], ok?", "At 5 & [home], ok?")],
+            &["a{b", "a|b", "a~b", "caf\u{e9}"],
         );
         check(
             rule(Form::Memo, 0, 4),
             &[("D750", "D750")],
-            &["a,b", "12345"],
+            &["a,b", "12345", "\u{e9}"],
+        );
+    }
+
+    #[test]
+    fn a_letter_after_u_00ff_counts_twice() {
+        let z_caron = "\u{17e}".repeat(8);
+        check(
+            rule(Form::Name, 0, 16),
+            &[
+                ("Z\u{fc}rich \u{119}", "Z\u{fc}rich \u{119}"),
+                (&z_caron, &z_caron),
+                (&"\u{ff}".repeat(16), &"\u{ff}".repeat(16)),
+                ("\u{101}\u{17f}", "\u{101}\u{17f}"),
+            ],
+            &[
+                &(z_caron.clone() + "a"),
+                &"\u{ff}".repeat(17),
+                "\u{100}",
+                "\u{180}",
+                "\u{a0}",
+                "\u{ad}",
+                "e\u{301}",
+                "\u{20ac}",
+            ],
+        );
+        check(
+            rule(Form::Latin, 0, 4),
+            &[("\u{a1}\u{e9}\u{ff},", "\u{a1}\u{e9}\u{ff},")],
+            &["\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}", "\u{119}", "\u{a0}"],
+        );
+    }
+
+    #[test]
+    fn identifications_and_codes_take_few_characters() {
+        check(
+            rule(Form::RepeaterId, 0, 12),
+            &[("n0call/r 1-@", "N0CALL/R 1-@"), (" N0CALL ", "N0CALL")],
+            &["N0CALL,R", "N0CALL.R", "THIRTEENCHARS", "\u{c9}"],
         );
         check(
             rule(Form::Digits, 3, 3),
@@ -240,12 +314,7 @@ mod tests {
         check(
             rule(Form::Letters, 0, 5),
             &[("kwd", "KWD")],
-            &["K-1", "KENWOOD"],
-        );
-        check(
-            rule(Form::Alias, 1, 5),
-            &[("wide", "WIDE"), ("ca,az", "CA,AZ"), ("CA-1", "CA-1")],
-            &["", "WIDE 2", "WIDE2-1", "CA/1"],
+            &["K-1", "K,1", "KENWOOD"],
         );
     }
 
@@ -255,6 +324,11 @@ mod tests {
             rule(Form::Callsign, 1, 9),
             &[("n0call-9", "N0CALL-9"), (" NOCALL ", "NOCALL")],
             &["", "N0CALL-16", "N0CALL-0", "N0CALLS", "N0 CALL"],
+        );
+        check(
+            rule(Form::Callsign, 0, 6),
+            &[("test-1", "TEST-1"), ("ABCDEF", "ABCDEF"), ("", "")],
+            &["TESTS-1", "TEST,1"],
         );
         check(
             rule(Form::Recipient, 1, 9),

@@ -65,14 +65,10 @@ fn supported_keys_are_finite_unique_and_registry_backed() -> TestResult {
         assert!(fields.insert(metadata.field_name));
         let field = menu_field(metadata.field_name).ok_or("generated field missing")?;
         assert!(!field.is_blob);
-        assert_eq!(
+        assert!(matches!(
             field.descriptor.codec.spec(),
-            CodecSpec::FixedString {
-                len: metadata.max_bytes,
-                encoding: metadata.encoding,
-                padding: metadata.padding,
-            }
-        );
+            CodecSpec::FixedString { len, padding: 0, .. } if len == metadata.max_bytes
+        ));
         assert_eq!(field.descriptor.is_per_profile(), metadata.per_profile);
     }
     for rejected in [
@@ -120,51 +116,19 @@ fn dv_gateway_settings_name_the_dv_gateway_list() -> TestResult {
 }
 
 #[test]
-fn generated_storage_constraints_are_exposed_without_ui_assumptions() -> TestResult {
-    for (setting, per_profile, max_bytes, encoding, padding) in [
-        (TextSetting::PmName1, false, 16, StringEncoding::Utf8, 0),
-        (TextSetting::PmName5, false, 16, StringEncoding::Utf8, 0),
-        (
-            TextSetting::DvGatewayMyCallsign1,
-            true,
-            8,
-            StringEncoding::Utf8,
-            0,
-        ),
-        (
-            TextSetting::DvGatewayMyCallsign6,
-            true,
-            8,
-            StringEncoding::Utf8,
-            0,
-        ),
-        (
-            TextSetting::DvGatewayMemo6,
-            true,
-            4,
-            StringEncoding::Utf8,
-            0,
-        ),
-        (
-            TextSetting::DstarMessage5,
-            true,
-            20,
-            StringEncoding::MemoryMap,
-            0,
-        ),
-        (
-            TextSetting::PowerOnMessage,
-            true,
-            16,
-            StringEncoding::MemoryMap,
-            0,
-        ),
+fn metadata_tells_the_length_and_whether_each_profile_has_the_text() -> TestResult {
+    for (setting, per_profile, max_bytes) in [
+        (TextSetting::PmName1, false, 16),
+        (TextSetting::PmName5, false, 16),
+        (TextSetting::DvGatewayMyCallsign1, true, 8),
+        (TextSetting::DvGatewayMyCallsign6, true, 8),
+        (TextSetting::DvGatewayMemo6, true, 4),
+        (TextSetting::DstarMessage5, true, 20),
+        (TextSetting::PowerOnMessage, true, 16),
     ] {
         let metadata = setting.metadata()?;
-        assert_eq!(metadata.per_profile, per_profile);
-        assert_eq!(metadata.max_bytes, max_bytes);
-        assert_eq!(metadata.encoding, encoding);
-        assert_eq!(metadata.padding, padding);
+        assert_eq!(metadata.per_profile, per_profile, "{setting}");
+        assert_eq!(metadata.max_bytes, max_bytes, "{setting}");
     }
     Ok(())
 }
@@ -212,61 +176,52 @@ fn a_profile_too_many_or_too_few_is_refused_for_reads_and_previews() -> TestResu
 }
 
 #[test]
-fn unicode_capacity_is_checked_in_bytes_without_truncation() -> TestResult {
-    let mut memory = holding(TextSetting::PmName1, None, "OLD")?;
-    let too_long = TextSetting::PmName1.preview(&memory, None, &"é".repeat(9));
-    let exact = "é".repeat(8);
-    let preview = TextSetting::PmName1.preview(&memory, None, &exact)?;
-    assert_eq!(preview.after(), exact);
-    assert_eq!(TextSetting::PmName1.read(&memory, None)?, "OLD");
-    preview.patches().apply(&mut memory)?;
-    assert_eq!(memory.stored(0x4_F00A, 16)?, exact.as_bytes());
-    assert!(matches!(
-        too_long,
-        Err(TextError::Schema(SchemaError::Codec {
-            source: CodecError::TextTooLong {
-                actual: 18,
-                max: 16
-            },
-            ..
-        }))
-    ));
-    Ok(())
-}
-
-#[test]
-fn memory_map_strings_reject_non_ascii_and_keep_exact_capacity() -> TestResult {
+fn the_length_counts_in_stored_bytes_and_nothing_is_cut_off() -> TestResult {
     let profile = Some(Profile::Pm5);
-    for setting in [TextSetting::DstarMessage1, TextSetting::PowerOnMessage] {
-        let memory = holding(setting, profile, "OLD")?;
-        let exact = "X".repeat(setting.metadata()?.max_bytes);
-        assert_eq!(setting.preview(&memory, profile, &exact)?.after(), exact);
-        assert!(matches!(
-            setting.preview(&memory, profile, "café"),
-            Err(TextError::Schema(SchemaError::Codec {
-                source: CodecError::InvalidMemoryMapTextByte { .. },
-                ..
-            }))
-        ));
-        assert!(matches!(
-            setting.preview(&memory, profile, &(exact + "X")),
-            Err(TextError::Schema(SchemaError::Codec {
-                source: CodecError::TextTooLong { .. },
-                ..
-            }))
-        ));
+    for (setting, profile) in [
+        (TextSetting::PmName1, None),
+        (TextSetting::PowerOnMessage, profile),
+    ] {
+        let start = setting.field()?.descriptor.address(profile)?.as_u32();
+        for (letter, bytes) in [("X", &b"X"[..]), ("é", b"\xe9"), ("ę", b"\x01\x19")] {
+            let mut memory = holding(setting, profile, "OLD")?;
+            let exact = letter.repeat(16 / bytes.len());
+            let preview = setting.preview(&memory, profile, &exact)?;
+            assert_eq!(preview.after(), exact);
+            assert_eq!(setting.read(&memory, profile)?, "OLD");
+            preview.patches().apply(&mut memory)?;
+            assert_eq!(memory.stored(start, 16)?, bytes.repeat(16 / bytes.len()));
+            assert_eq!(setting.read(&memory, profile)?, exact);
+
+            let too_long = setting.preview(&memory, profile, &(exact + letter));
+            assert!(
+                matches!(
+                    too_long,
+                    Err(TextError::Schema(SchemaError::Codec {
+                        source: CodecError::TextTooLong { actual, max: 16 },
+                        ..
+                    })) if actual == 16 + bytes.len()
+                ),
+                "{setting}, {letter}: {too_long:?}"
+            );
+        }
     }
     Ok(())
 }
 
 #[test]
-fn input_control_characters_are_refused_before_patch_creation() -> TestResult {
+fn characters_that_cannot_be_stored_are_refused() -> TestResult {
     let setting = TextSetting::PmName1;
     let memory = holding(setting, None, "OLD")?;
-    for character in ['\0', '\n', '\r', '\t', '\u{1b}', '\u{7f}', '\u{85}'] {
+    for character in [
+        '\0', '\n', '\r', '\t', '\u{1b}', '\u{7f}', '\u{85}', '\u{100}', '€',
+    ] {
         assert_eq!(
             setting.preview(&memory, None, &format!("A{character}B")),
-            Err(TextError::ControlCharacter { setting, character })
+            Err(TextError::Schema(SchemaError::NotText {
+                field: "pm.PmName1"
+            })),
+            "{character:?}"
         );
     }
     Ok(())
@@ -302,37 +257,31 @@ fn a_nul_filled_callsign_reads_empty_and_previews_its_replacement() -> TestResul
 }
 
 #[test]
-fn corrupt_stored_text_is_not_silently_truncated_or_replacement_decoded() -> TestResult {
+fn a_text_ends_at_its_first_nul_and_other_control_bytes_are_refused() -> TestResult {
     let setting = TextSetting::PmName1;
     let mut memory = holding(setting, None, "AB CD")?;
     memory.put(0x4_F00C, &[0])?;
+    assert_eq!(setting.read(&memory, None)?, "AB");
+    let preview = setting.preview(&memory, None, "NEW")?;
+    preview.patches().apply(&mut memory)?;
     assert_eq!(
-        setting.read(&memory, None),
-        Err(TextError::ControlCharacter {
-            setting,
-            character: '\0'
-        })
+        memory.stored(0x4_F00A, 16)?,
+        b"NEW\0\0\0\0\0\0\0\0\0\0\0\0\0"
     );
-    assert!(matches!(
-        setting.preview(&memory, None, "NEW"),
-        Err(TextError::ControlCharacter { .. })
-    ));
-    memory.put(0x4_F00A, &[0xFF])?;
-    assert!(matches!(
-        setting.read(&memory, None),
-        Err(TextError::InvalidUtf8 { .. })
-    ));
-    let setting = TextSetting::PowerOnMessage;
-    let profile = Some(Profile::PmOff);
-    let mut memory = holding(setting, profile, "ABC")?;
-    memory.put(0x5_0571, &[0])?;
-    assert!(matches!(
-        setting.read(&memory, profile),
-        Err(TextError::Schema(SchemaError::Codec {
-            source: CodecError::InvalidMemoryMapTextByte { value: 0, .. },
-            ..
-        }))
-    ));
+    for odd in [b"\x82\xa0", b"A\x01"] {
+        memory.put(0x4_F00A, odd)?;
+        memory.put(0x4_F00C, &[0])?;
+        let error = TextError::Schema(SchemaError::NotText {
+            field: "pm.PmName1",
+        });
+        assert_eq!(
+            setting.read(&memory, None),
+            Err(error.clone()),
+            "{odd:02X?}"
+        );
+        let preview = setting.preview(&memory, None, "NEW");
+        assert_eq!(preview, Err(error), "{odd:02X?}");
+    }
     Ok(())
 }
 

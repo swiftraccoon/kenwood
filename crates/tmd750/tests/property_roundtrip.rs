@@ -681,28 +681,27 @@ fn filled(pages: &[Page], fill: u8) -> Result<Configuration, TestCaseError> {
     Configuration::from_pages(pinned_identity()?, pages).map_err(to_test_err)
 }
 
-/// The guard pages of a PM Off, Gateway Off capture plus `target`, with every
-/// other byte set to `seed`: format byte 2 zero, PM selector zero at control
-/// page offset 9, Gateway Off at the PM Off Gateway page's first byte.
+/// The page with the format of the memory and `target`, with every byte set to
+/// `seed` but the format, which is 0.
 fn plan_pages(target: Page, seed: u8) -> Result<Vec<(Page, Vec<u8>)>, TestCaseError> {
-    let mut pages = std::collections::BTreeMap::new();
     let format = Page::new(Address::new(8).map_err(to_test_err)?, 40).map_err(to_test_err)?;
-    let control =
-        Page::new(Address::new(0x4F000).map_err(to_test_err)?, 256).map_err(to_test_err)?;
-    let gateway =
-        Page::new(Address::new(0x51000).map_err(to_test_err)?, 256).map_err(to_test_err)?;
-    for page in [format, control, gateway, target] {
-        let _previous = pages.insert(page.address().as_u32(), (page, vec![seed; page.len()]));
+    let mut pages = vec![(format, vec![seed; format.len()])];
+    set_format(&mut pages, 0)?;
+    if target != format {
+        pages.push((target, vec![seed; target.len()]));
     }
-    for (address, offset) in [(8_u32, 2_usize), (0x4F000, 9), (0x51000, 0)] {
-        let (_, bytes) = pages
-            .get_mut(&address)
-            .ok_or_else(|| to_test_err("guard page"))?;
-        *bytes
-            .get_mut(offset)
-            .ok_or_else(|| to_test_err("guard byte"))? = 0;
-    }
-    Ok(pages.into_values().collect())
+    pages.sort_by_key(|(page, _)| page.address());
+    Ok(pages)
+}
+
+/// Store the number of the memory format.
+fn set_format(pages: &mut [(Page, Vec<u8>)], format: u8) -> Result<(), TestCaseError> {
+    let (_, bytes) = pages
+        .iter_mut()
+        .find(|(page, _)| page.address().as_u32() == 8)
+        .ok_or_else(|| to_test_err("format page"))?;
+    *bytes.get_mut(2).ok_or_else(|| to_test_err("format byte"))? = format;
+    Ok(())
 }
 
 // ============================================================================
@@ -923,7 +922,7 @@ proptest! {
     }
 
     #[test]
-    fn menu_plans_change_only_the_assigned_bytes_and_refuse_broken_guards(
+    fn menu_plans_change_only_the_assigned_bytes_and_refuse_another_format(
         (field, profile, value, text) in arb_ordinary_assignment(),
         seed in any::<u8>(),
     ) {
@@ -942,7 +941,7 @@ proptest! {
             .map(|replacement| replacement.page().address().as_u32())
             .collect();
         let captured: Vec<u32> = pages.iter().map(|(page, _)| page.address().as_u32()).collect();
-        prop_assert_eq!(planned, captured, "the plan covers the guards and the target, in address order");
+        prop_assert_eq!(planned, captured, "the plan covers the format and the target, in address order");
         let claims = descriptor.encode(value.as_field_value()).map_err(to_test_err)?;
         let base = start.as_usize() - target.address().as_usize();
         for replacement in plan.replacements() {
@@ -954,7 +953,7 @@ proptest! {
                 .ok_or_else(|| to_test_err("captured page"))?;
             prop_assert_eq!(replacement.expected(), before, "the expected image is the captured page");
             if page != target {
-                prop_assert!(replacement.is_noop(), "a guard page is compared, not written");
+                prop_assert!(replacement.is_noop(), "the format is compared, not written");
                 continue;
             }
             for (offset, (old, new)) in before.iter().zip(replacement.replacement()).enumerate() {
@@ -970,28 +969,15 @@ proptest! {
                 Configuration::from_pages(identity.clone(), written).map_err(to_test_err)?;
             prop_assert_eq!(&written.field(descriptor, profile).map_err(to_test_err)?, &value);
         }
-        for (address, offset, broken) in [(8_u32, 2_usize, 1_u8), (0x4F000, 9, 7), (0x51000, 0, 2)] {
-            let mut pages = pages.clone();
-            let (_, bytes) = pages
-                .iter_mut()
-                .find(|(page, _)| page.address().as_u32() == address)
-                .ok_or_else(|| to_test_err("guard page"))?;
-            *bytes.get_mut(offset).ok_or_else(|| to_test_err("guard byte"))? = broken;
-            let memory =
-                Configuration::from_pages(identity.clone(), pages).map_err(to_test_err)?;
-            let assignment = MenuAssignment::new(descriptor.name, profile, &text).map_err(to_test_err)?;
-            prop_assert!(
-                matches!(
-                    MenuUpdatePlan::new(&memory, vec![assignment]),
-                    Err(MenuUpdateError::MemoryFormat { .. }
-                        | MenuUpdateError::PmSelection { .. }
-                        | MenuUpdateError::GatewayMode { .. })
-                ),
-                "guard byte {} of page {} must refuse the plan",
-                offset,
-                address
-            );
-        }
+        let mut pages = pages;
+        set_format(&mut pages, 1)?;
+        let memory = Configuration::from_pages(identity, pages).map_err(to_test_err)?;
+        let assignment = MenuAssignment::new(descriptor.name, profile, &text).map_err(to_test_err)?;
+        let refused = MenuUpdatePlan::new(&memory, vec![assignment]);
+        prop_assert!(
+            matches!(refused, Err(MenuUpdateError::MemoryFormat { actual: 1 })),
+            "{refused:?}"
+        );
     }
 
     #[test]

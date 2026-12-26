@@ -14,7 +14,7 @@ pub enum Section {
     TxRx,
     /// Menus 200 to 240: memory channels, lists and profiles.
     Memory,
-    /// Menus 300 to 312: recordings and voice messages.
+    /// Menus 300 to 313: recordings and voice messages.
     AudioFile,
     /// Menus 400 to 422: the GPS receiver, track log and GPS port.
     Gps,
@@ -67,6 +67,9 @@ impl fmt::Display for Section {
 pub enum MenuAccess {
     /// Through one or more [`Setting`]s: [`Menu::settings`] lists them.
     Settings,
+    /// Through one or more [`Setting`]s, and for the rest of the menu through
+    /// this item of the library, named by its path in the crate.
+    SettingsAndLibrary(&'static str),
     /// Through this item of the library, named by its path in the crate.
     Library(&'static str),
     /// Only at the radio itself.
@@ -88,6 +91,9 @@ macro_rules! access {
     (radio) => {
         MenuAccess::RadioOnly
     };
+    ((settings and $item:literal)) => {
+        MenuAccess::SettingsAndLibrary($item)
+    };
     ($item:literal) => {
         MenuAccess::Library($item)
     };
@@ -99,6 +105,9 @@ macro_rules! access_text {
     };
     (radio) => {
         "at the radio"
+    };
+    ((settings and $item:literal)) => {
+        concat!("[`Setting`] and ", access_text!($item))
     };
     ($item:literal) => {
         concat!("[`", $item, "`](crate::", $item, ")")
@@ -180,6 +189,10 @@ menus! {
         "140" "Offset Frequency" => "Radio::set_channel_record";
         "141" "Auto Offset";
         "142" "1750Hz TX Hold";
+        "143" "Repeater Mode";
+        "144" "Repeater TX Hold";
+        "145" "Repeater ID";
+        "146" "Repeater ID TX";
     }
     TxRx "VOX" {
         "150" "VOX";
@@ -226,6 +239,7 @@ menus! {
         "310" "View List" => radio;
         "311" "TX Monitor";
         "312" "Digital Auto Reply";
+        "313" "Repeater ID Voice";
     }
     Gps "Basic Settings" {
         "400" "Built-in GPS";
@@ -425,7 +439,7 @@ menus! {
         "841" "Operation Panel" => radio;
     }
     SdCard "Configuration" {
-        "850" "SD Card Slot" => radio;
+        "850" "SD Card Slot";
     }
     Configuration "Display" {
         "900" "LCD Brightness";
@@ -469,9 +483,11 @@ menus! {
         "945" "PF3 (Mic)";
         "946" "PF4 (Mic)";
         "947" "Cursor Shift";
+        "948" "Secret Access Code";
+        "949" "Remote Answer Back";
     }
     Configuration "Date & Time" {
-        "950" "Setting";
+        "950" "Setting" => (settings and "Radio::set_real_time_clock");
         "951" "NTP Auto Correction";
         "952" "NTP Server Address";
         "953" "NTP Time Correction" => radio;
@@ -543,7 +559,12 @@ impl Menu {
         self.0.number
     }
 
-    /// The title as the radio shows it, such as `Beep Volume`.
+    /// The title in the menu list of the User Manual, such as `Beep Volume`.
+    ///
+    /// The radio writes a few titles differently, such as `PM Auto Store` for
+    /// `Auto PM Store`. The manual leaves out the menus of the cross-band repeater
+    /// and the wireless remote control, 143 to 146, 313, 948 and 949; these have
+    /// the radio's titles.
     #[must_use]
     pub const fn title(self) -> &'static str {
         self.0.title
@@ -567,8 +588,8 @@ impl Menu {
         self.0.access
     }
 
-    /// The settings on this menu, in the radio's order; none unless
-    /// [`Self::access`] is [`MenuAccess::Settings`].
+    /// The settings on this menu, in the radio's order; none for
+    /// [`MenuAccess::Library`] and [`MenuAccess::RadioOnly`].
     pub fn settings(self) -> impl Iterator<Item = Setting> {
         Setting::ALL
             .iter()
@@ -646,7 +667,7 @@ mod tests {
 
     #[test]
     fn numbers_are_unique_and_in_the_order_of_the_radio() {
-        assert_eq!(Menu::ALL.len(), 249);
+        assert_eq!(Menu::ALL.len(), 256);
         assert!(
             Menu::ALL.is_sorted_by(|menu, next| menu < next),
             "50A follows 509 and 61A follows 619"
@@ -665,13 +686,22 @@ mod tests {
     }
 
     #[test]
-    fn a_menu_has_settings_exactly_when_it_says_so() {
+    fn a_menu_has_settings_exactly_when_it_says_so() -> Result<(), UnknownMenu> {
         for menu in Menu::ALL {
             assert_eq!(
                 menu.settings().next().is_some(),
-                menu.access() == MenuAccess::Settings,
+                matches!(
+                    menu.access(),
+                    MenuAccess::Settings | MenuAccess::SettingsAndLibrary(_)
+                ),
                 "{menu}"
             );
         }
+        assert_eq!(
+            Menu::new("950")?.access(),
+            MenuAccess::SettingsAndLibrary("Radio::set_real_time_clock"),
+            "the zone is a setting, the date and the time are not"
+        );
+        Ok(())
     }
 }

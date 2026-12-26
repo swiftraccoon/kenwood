@@ -30,11 +30,46 @@ const DV_GPS_SENTENCES: [Setting; 7] = [
 /// The lock types of Menu 960.
 const LOCK_TYPES: [Setting; 2] = [Setting::LockKeys, Setting::LockFrequency];
 
+/// The frequency ranges of band A.
+const BAND_A: [Setting; 4] = [
+    Setting::BandAShow118,
+    Setting::BandAShow144,
+    Setting::BandAShow220,
+    Setting::BandAShow430,
+];
+
+/// The frequency ranges of band B.
+const BAND_B: [Setting; 6] = [
+    Setting::BandBShow118,
+    Setting::BandBShow144,
+    Setting::BandBShowVhf,
+    Setting::BandBShow200,
+    Setting::BandBShow430,
+    Setting::BandBShowUhf,
+];
+
+/// The selected web address of the list of reflectors, and the two addresses.
+const REFLECTOR_HOSTS: [Setting; 3] = [
+    Setting::ReflectorHostsUrlSelect,
+    Setting::ReflectorHostsUrl,
+    Setting::ReflectorHostsUrl2,
+];
+
+/// The selected web address of the list of repeaters, and the two addresses.
+const REPEATER_HOSTS: [Setting; 3] = [
+    Setting::RepeaterHostsUrlSelect,
+    Setting::RepeaterHostsUrl,
+    Setting::RepeaterHostsUrl2,
+];
+
 /// A condition that the radio or the official program keeps by itself.
 #[derive(Debug)]
 pub(super) struct Rule {
     /// The settings it is about. A change of any other leaves it alone.
     settings: &'static [Setting],
+    /// Other settings that the condition depends on. They may change on their
+    /// own, even if the condition fails then.
+    depends_on: &'static [Setting],
     /// The condition as a sentence.
     pub(super) condition: &'static str,
     holds: fn(&Settings, Profile) -> bool,
@@ -43,11 +78,13 @@ pub(super) struct Rule {
 pub(super) const RULES: &[Rule] = &[
     Rule {
         settings: &GPS_SENTENCES,
+        depends_on: &[],
         condition: NO_GPS_SENTENCE,
         holds: |settings, profile| count_on(settings, &GPS_SENTENCES, profile) >= 1,
     },
     Rule {
         settings: &DV_GPS_SENTENCES,
+        depends_on: &[],
         condition: "one to four sentences of Menu 631 have to be on",
         holds: |settings, profile| {
             (1..=4).contains(&count_on(settings, &DV_GPS_SENTENCES, profile))
@@ -55,11 +92,25 @@ pub(super) const RULES: &[Rule] = &[
     },
     Rule {
         settings: &LOCK_TYPES,
+        depends_on: &[],
         condition: "at least one lock type of Menu 960 has to be on",
         holds: |settings, profile| count_on(settings, &LOCK_TYPES, profile) >= 1,
     },
     Rule {
+        settings: &BAND_A,
+        depends_on: &[],
+        condition: "at least one frequency range of band A has to be on",
+        holds: |settings, profile| count_on(settings, &BAND_A, profile) >= 1,
+    },
+    Rule {
+        settings: &BAND_B,
+        depends_on: &[],
+        condition: "at least one frequency range of band B has to be on",
+        holds: |settings, profile| count_on(settings, &BAND_B, profile) >= 1,
+    },
+    Rule {
         settings: &[Setting::WxAlert, Setting::PriorityScan],
+        depends_on: &[],
         condition: "WX Alert (Menu 107) and Priority Scan (Menu 134) cannot both be on",
         holds: |settings, profile| {
             count_on(
@@ -71,6 +122,7 @@ pub(super) const RULES: &[Rule] = &[
     },
     Rule {
         settings: &[Setting::PriorityScan],
+        depends_on: &[],
         condition: "Priority Scan (Menu 134) needs a frequency in the channel Pri",
         holds: |settings, profile| {
             !settings.get_in(Setting::PriorityScan, profile).is_on()
@@ -78,7 +130,18 @@ pub(super) const RULES: &[Rule] = &[
         },
     },
     Rule {
+        // The radio lets its user turn the GPS off while the track log is on.
+        settings: &[Setting::TrackLog],
+        depends_on: &[Setting::BuiltInGps],
+        condition: "Track Log (Menu 410) needs the built-in GPS (Menu 400)",
+        holds: |settings, profile| {
+            !settings.get_in(Setting::TrackLog, profile).is_on()
+                || settings.get_in(Setting::BuiltInGps, profile).is_on()
+        },
+    },
+    Rule {
         settings: &[Setting::AprsNetwork, Setting::AprsAltnetAddress],
+        depends_on: &[],
         condition: "the APRS network Altnet (Menu 591) needs an address",
         holds: |settings, profile| {
             settings.get_in(Setting::AprsNetwork, profile) != "Altnet"
@@ -87,18 +150,44 @@ pub(super) const RULES: &[Rule] = &[
     },
     Rule {
         settings: &[Setting::AprsStoppedSpeed, Setting::AprsMovingSpeed],
+        depends_on: &[],
         condition: "the APRS stopped speed has to be lower than the moving speed",
         holds: |settings, profile| {
-            // The official program takes 1 and 3 knots while none is stored.
-            let speed = |setting, unset| {
+            let knots = |setting, default| {
                 let speed = settings.get_in(setting, profile);
-                speed.number().unwrap_or(unset)
+                speed.number().unwrap_or(default)
             };
-            speed(Setting::AprsStoppedSpeed, 1.0) < speed(Setting::AprsMovingSpeed, 3.0)
+            knots(Setting::AprsStoppedSpeed, 1.0) < knots(Setting::AprsMovingSpeed, 3.0)
         },
     },
     Rule {
+        settings: &[
+            Setting::AprsSmartBeaconingSlowRate,
+            Setting::AprsSmartBeaconingFastRate,
+        ],
+        depends_on: &[],
+        condition: "the fast rate (Menu 532) has to be shorter than the slow rate (Menu 531)",
+        holds: |settings, profile| {
+            let time = |setting| settings.get_in(setting, profile).number();
+            let slow = time(Setting::AprsSmartBeaconingSlowRate).map(|minutes| minutes * 60.0);
+            time(Setting::AprsSmartBeaconingFastRate) < slow
+        },
+    },
+    Rule {
+        settings: &REFLECTOR_HOSTS,
+        depends_on: &[],
+        condition: "the address that Reflector Hosts URL Number selects cannot be empty",
+        holds: |settings, profile| selects_an_address(settings, REFLECTOR_HOSTS, profile),
+    },
+    Rule {
+        settings: &REPEATER_HOSTS,
+        depends_on: &[],
+        condition: "the address that Repeater Hosts URL Number selects cannot be empty",
+        holds: |settings, profile| selects_an_address(settings, REPEATER_HOSTS, profile),
+    },
+    Rule {
         settings: &[Setting::DvGatewayTerminalMode, Setting::DvGatewayInterface],
+        depends_on: &[],
         condition: "Repeater TERM Mode (Menu 670) needs the DV Gateway interface (Menu 986) to be USB (Panel)",
         holds: |settings, profile| {
             settings.get_in(Setting::DvGatewayTerminalMode, profile) != "Repeater TERM Mode"
@@ -107,14 +196,9 @@ pub(super) const RULES: &[Rule] = &[
     },
     Rule {
         settings: &[Setting::PmAutoStore],
+        depends_on: &[],
         condition: "Auto PM Store (Menu 240) belongs to PM1 to PM5",
         holds: |_, profile| profile != Profile::PmOff,
-    },
-    Rule {
-        settings: &[Setting::ActiveProfile],
-        condition: "the new profile has DV Gateway Mode (Menu 650) on, and no change of \
-                    settings turns that off again while the profile is in use",
-        holds: |settings, _| settings.get(Setting::DvGatewayMode).is_off(),
     },
 ];
 
@@ -126,13 +210,27 @@ fn count_on(settings: &Settings, among: &[Setting], profile: Profile) -> usize {
         .count()
 }
 
+/// Whether the number in `selected` stands for an address that is not empty.
+fn selects_an_address(
+    settings: &Settings,
+    [selected, first, second]: [Setting; 3],
+    profile: Profile,
+) -> bool {
+    let address = if settings.get_in(selected, profile) == "2" {
+        second
+    } else {
+        first
+    };
+    settings.get_in(address, profile) != ""
+}
+
 /// The settings that a change of `setting` has to fit together with, itself
 /// among them.
 pub(super) fn related(setting: Setting) -> impl Iterator<Item = Setting> {
     RULES
         .iter()
         .filter(move |rule| rule.settings.contains(&setting))
-        .flat_map(|rule| rule.settings.iter().copied())
+        .flat_map(|rule| rule.settings.iter().chain(rule.depends_on).copied())
 }
 
 /// The first rule about `changed` that `after` breaks in `profile`.

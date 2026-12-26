@@ -45,7 +45,7 @@ fn a_plan_says_what_changes_and_how_to_undo_it() -> TestResult {
             "Menu 921 Beep Volume: Level 5 -> Level 3",
             "Menu 500 APRS My Callsign: \"NOCALL\" -> \"N0CALL-9\"",
             "Menu 921 Beep Volume in PM1: Level 5 -> Level 1",
-            "Repeater ID: \"\" -> \"N0CALL\"",
+            "Menu 145 Repeater ID: \"\" -> \"N0CALL\"",
         ],
         "the beep was already on"
     );
@@ -56,7 +56,7 @@ fn a_plan_says_what_changes_and_how_to_undo_it() -> TestResult {
             "Menu 921 Beep Volume in PM Off: Level 5",
             "Menu 500 APRS My Callsign in PM Off: \"NOCALL\"",
             "Menu 921 Beep Volume in PM1: Level 5",
-            "Repeater ID: \"\"",
+            "Menu 145 Repeater ID: \"\"",
         ]
     );
     assert_eq!(plan.after().get(Setting::BeepVolume), "Level 3");
@@ -131,11 +131,13 @@ fn a_plan_names_the_pages_it_relies_on() -> TestResult {
     assert_eq!(same.replacements(), []);
     assert!(relies_on(&same, Setting::Beep, Profile::PmOff));
     let route = settings.plan([Setting::DvGatewayInterface.to("USB (Panel)")?])?;
-    assert!(relies_on(
-        &route,
-        Setting::DvGatewayTerminalMode,
-        Profile::PmOff
-    ));
+    for decides in [Setting::DvGatewayTerminalMode, Setting::DvGatewayMode] {
+        assert!(relies_on(&route, decides, Profile::PmOff), "{decides}");
+    }
+    let data = settings.plan([Setting::DvInterface.to("Bluetooth")?])?;
+    assert!(relies_on(&data, Setting::DvDataMode, Profile::PmOff));
+    // The two share a page, so what a plan names does not show it.
+    assert!(related(Setting::TrackLog).any(|setting| setting == Setting::BuiltInGps));
     let scan = settings.plan([Setting::PriorityScan.to("Off")?])?;
     assert!(compares(&scan, priority_flag()));
     let limit = settings.plan([Setting::AprsPositionLimit.to("100 miles")?])?;
@@ -145,8 +147,19 @@ fn a_plan_names_the_pages_it_relies_on() -> TestResult {
         Profile::PmOff
     ));
     let recall = settings.plan([Setting::ActiveProfile.to("PM1")?])?;
-    for brought in [Setting::Vox, Setting::UsbFunction, Setting::DvGatewayMode] {
-        assert!(relies_on(&recall, brought, Profile::Pm1), "{brought}");
+    for brought in [
+        Setting::Vox,
+        Setting::UsbFunction,
+        Setting::DvGatewayMode,
+        Setting::DvInterface,
+    ] {
+        // What the profile brings is news only where the other did not have it.
+        for profile in [Profile::PmOff, Profile::Pm1] {
+            assert!(
+                relies_on(&recall, brought, profile),
+                "{brought} in {profile}"
+            );
+        }
     }
     Ok(())
 }
@@ -187,7 +200,6 @@ fn no_two_settings_share_a_bit() -> TestResult {
 fn every_setting_takes_and_keeps_another_value() -> TestResult {
     let settings = factory()?;
     let mut changes = Vec::new();
-    let mut fixed = Vec::new();
     for setting in Setting::ALL {
         let samples = [
             "Off",
@@ -214,10 +226,7 @@ fn every_setting_takes_and_keeps_another_value() -> TestResult {
             .into_iter()
             .filter_map(|sample| setting.to(sample).ok())
             .filter(|change| change.stored != settings.stored(*setting, Profile::PmOff));
-        let Some(first) = others.next() else {
-            fixed.push(*setting);
-            continue;
-        };
+        let first = others.next().ok_or_else(|| format!("{setting}"))?;
         if setting.is_per_profile() {
             let second = others.next().unwrap_or_else(|| first.clone());
             for (place, profile) in Profile::ALL.into_iter().enumerate() {
@@ -228,14 +237,6 @@ fn every_setting_takes_and_keeps_another_value() -> TestResult {
             changes.push(first);
         }
     }
-    assert_eq!(
-        fixed,
-        [
-            Setting::ReflectorHostsUrlSelect,
-            Setting::AutoUpdateUrlSelect
-        ],
-        "each of these accepts one value"
-    );
     let all = holding(&settings, &changes)?;
     for change in &changes {
         let profile = change.profile().unwrap_or(Profile::PmOff);
@@ -261,7 +262,7 @@ fn a_value_with_an_effect_has_to_be_allowed() -> TestResult {
             &settings,
             [Setting::UsbFunction.to("Mass Storage")?.allow_transmit()]
         )?,
-        "Menu 980 USB Function: with Mass Storage the computer loses the radio until this is \
+        "Menu 980 USB Function: with Mass Storage the computer can lose the radio until this is \
          changed back at the radio; Change::allow_disconnect accepts that"
     );
     // Each of the two allows one effect only.
@@ -274,6 +275,11 @@ fn a_value_with_an_effect_has_to_be_allowed() -> TestResult {
         Setting::Vox.to("On (AF)")?.allow_transmit(),
         Setting::Vox.to("Off")?,
         Setting::UsbFunction.to("Mass Storage")?.allow_disconnect(),
+        Setting::DvDataMode.to("On")?.allow_transmit(),
+        Setting::DvGatewayMode.to("Direct Mode")?,
+        Setting::DvGatewayMode
+            .to("Terminal Mode")?
+            .allow_disconnect(),
     ] {
         let _plan = settings.plan([change])?;
     }
@@ -317,13 +323,60 @@ fn a_list_that_contradicts_itself_is_refused() -> TestResult {
             &settings,
             [Setting::RepeaterId.to("N0CALL")?.in_profile(Profile::Pm1)]
         )?,
-        "Repeater ID holds one value for the whole radio; name no profile for it"
+        "Menu 145 Repeater ID holds one value for the whole radio; name no profile for it"
     );
+    Ok(())
+}
+
+/// A mode that takes a port away has the same effect when it is on already and
+/// goes to another port.
+#[test]
+fn moving_a_mode_to_another_port_has_to_be_allowed() -> TestResult {
+    let factory = factory()?;
+    let terminal = Setting::DvGatewayMode.to("Terminal Mode")?;
+    let to_main = || Setting::DvGatewayInterface.to("USB (Main Unit)");
+    let on = holding(&factory, std::slice::from_ref(&terminal))?;
     assert_eq!(
-        refusal(&settings, [Setting::DvGatewayMode.to("Terminal Mode")?])?,
-        "Menu 650 DV Gateway Mode cannot be turned on here: TerminalLifecycle starts \
-         Terminal Mode, and Direct Mode is turned on at the radio"
+        refusal(&on, [to_main()?.allow_transmit()])?,
+        "Menu 986 DV Gateway Interface: with USB (Main Unit) the computer can lose the radio \
+         until this is changed back at the radio; Change::allow_disconnect accepts that"
     );
+    for (settings, changes) in [
+        (&on, vec![to_main()?.allow_disconnect()]),
+        // Off, or on only after this: then the mode itself needs the permission.
+        (&factory, vec![to_main()?]),
+        (&factory, vec![to_main()?, terminal.allow_disconnect()]),
+        (&on, vec![to_main()?, Setting::DvGatewayMode.to("Off")?]),
+        (&on, vec![to_main()?.in_profile(Profile::Pm1)]),
+    ] {
+        let _plan = settings.plan(changes)?;
+    }
+
+    let data = holding(&factory, &[Setting::DvDataMode.to("On")?])?;
+    let to_panel = || Setting::DvInterface.to("USB (Panel)");
+    assert!(
+        matches!(
+            data.plan([to_panel()?]),
+            Err(PlanError::NotAllowed {
+                setting: Setting::DvInterface,
+                effect: Effect::Transmits,
+                ..
+            })
+        ),
+        "the radio transmits what a computer writes there"
+    );
+    let _allowed = data.plan([to_panel()?.allow_transmit()])?;
+
+    // Data mode is on in every profile, and PM1 names another port for it.
+    let elsewhere = holding(&data, &[to_panel()?.in_profile(Profile::Pm1)])?;
+    let recall = || Setting::ActiveProfile.to("PM1");
+    assert_eq!(
+        refusal(&elsewhere, [recall()?])?,
+        "PM1 sets Menu 985 DV/DR Interface to USB (Panel): then the radio may transmit by itself \
+         or call for help; Change::allow_transmit accepts that"
+    );
+    let _allowed = elsewhere.plan([recall()?.allow_transmit()])?;
+    let _same = data.plan([recall()?])?;
     Ok(())
 }
 
@@ -366,47 +419,79 @@ fn a_typed_unit_has_to_be_the_one_in_use() -> TestResult {
     Ok(())
 }
 
-/// Each rule with a radio it applies to and the change that breaks it.
-#[test]
-fn settings_that_exclude_one_another_are_refused() -> TestResult {
-    let factory = factory()?;
-    let on = |setting: Setting| setting.to("On");
-    let off = |setting: Setting| setting.to("Off");
-    let cases: Vec<(Vec<Change>, Vec<Change>, &str)> = vec![
+/// What a radio holds, the change that breaks a rule there, and the refusal.
+type RuleCase = (Vec<Change>, Vec<Change>, &'static str);
+
+/// Changes that set each of `settings` to `value`.
+fn all_to(value: &str, settings: &[Setting]) -> Result<Vec<Change>, InvalidValue> {
+    settings.iter().map(|setting| setting.to(value)).collect()
+}
+
+/// The rules that count how many of a list are on.
+fn counting_rule_cases() -> Result<Vec<RuleCase>, InvalidValue> {
+    Ok(vec![
         (
             vec![],
-            [
-                Setting::GpsSentenceGga,
-                Setting::GpsSentenceGll,
-                Setting::GpsSentenceGsa,
-                Setting::GpsSentenceGsv,
-                Setting::GpsSentenceRmc,
-                Setting::GpsSentenceVtg,
-            ]
-            .into_iter()
-            .map(off)
-            .collect::<Result<_, _>>()?,
+            all_to(
+                "Off",
+                &[
+                    Setting::GpsSentenceGga,
+                    Setting::GpsSentenceGll,
+                    Setting::GpsSentenceGsa,
+                    Setting::GpsSentenceGsv,
+                    Setting::GpsSentenceRmc,
+                    Setting::GpsSentenceVtg,
+                ],
+            )?,
             "at least one sentence of Menu 405 has to be on",
         ),
         (
             vec![],
-            [
-                Setting::DvGpsSentenceGga,
-                Setting::DvGpsSentenceGll,
-                Setting::DvGpsSentenceGsa,
-                Setting::DvGpsSentenceGsv,
-                Setting::DvGpsSentenceRmc,
-            ]
-            .into_iter()
-            .map(on)
-            .collect::<Result<_, _>>()?,
+            all_to(
+                "On",
+                &[
+                    Setting::DvGpsSentenceGga,
+                    Setting::DvGpsSentenceGll,
+                    Setting::DvGpsSentenceGsa,
+                    Setting::DvGpsSentenceGsv,
+                    Setting::DvGpsSentenceRmc,
+                ],
+            )?,
             "one to four sentences of Menu 631 have to be on",
         ),
         (
             vec![],
-            vec![off(Setting::LockKeys)?, off(Setting::LockFrequency)?],
+            all_to("Off", &[Setting::LockKeys, Setting::LockFrequency])?,
             "at least one lock type of Menu 960 has to be on",
         ),
+        (
+            all_to("Off", &[Setting::BandAShow118, Setting::BandAShow220])?,
+            all_to("Off", &[Setting::BandAShow144, Setting::BandAShow430])?,
+            "at least one frequency range of band A has to be on",
+        ),
+        (
+            vec![],
+            all_to(
+                "Off",
+                &[
+                    Setting::BandBShow118,
+                    Setting::BandBShow144,
+                    Setting::BandBShowVhf,
+                    Setting::BandBShow200,
+                    Setting::BandBShow430,
+                    Setting::BandBShowUhf,
+                ],
+            )?,
+            "at least one frequency range of band B has to be on",
+        ),
+    ])
+}
+
+/// The rules about two or three settings.
+fn pair_rule_cases() -> Result<Vec<RuleCase>, InvalidValue> {
+    let on = |setting: Setting| setting.to("On");
+    let off = |setting: Setting| setting.to("Off");
+    Ok(vec![
         (
             vec![on(Setting::PriorityScan)?],
             vec![on(Setting::WxAlert)?],
@@ -416,6 +501,11 @@ fn settings_that_exclude_one_another_are_refused() -> TestResult {
             vec![],
             vec![on(Setting::PriorityScan)?.in_profile(Profile::Pm3)],
             "PM3: Priority Scan (Menu 134) needs a frequency in the channel Pri",
+        ),
+        (
+            vec![off(Setting::BuiltInGps)?],
+            vec![on(Setting::TrackLog)?],
+            "Track Log (Menu 410) needs the built-in GPS (Menu 400)",
         ),
         (
             vec![],
@@ -428,6 +518,26 @@ fn settings_that_exclude_one_another_are_refused() -> TestResult {
             "the APRS stopped speed has to be lower than the moving speed",
         ),
         (
+            vec![],
+            vec![Setting::AprsMovingSpeed.to(1)?],
+            "the APRS stopped speed has to be lower than the moving speed",
+        ),
+        (
+            vec![],
+            vec![Setting::AprsSmartBeaconingSlowRate.to("2 min")?],
+            "the fast rate (Menu 532) has to be shorter than the slow rate (Menu 531)",
+        ),
+        (
+            vec![],
+            vec![Setting::ReflectorHostsUrlSelect.to(2)?],
+            "the address that Reflector Hosts URL Number selects cannot be empty",
+        ),
+        (
+            vec![],
+            vec![Setting::RepeaterHostsUrl.to("")?],
+            "the address that Repeater Hosts URL Number selects cannot be empty",
+        ),
+        (
             vec![Setting::DvGatewayInterface.to("Bluetooth")?],
             vec![Setting::DvGatewayTerminalMode.to("Repeater TERM Mode")?],
             "Repeater TERM Mode (Menu 670) needs the DV Gateway interface (Menu 986) \
@@ -438,17 +548,14 @@ fn settings_that_exclude_one_another_are_refused() -> TestResult {
             vec![off(Setting::PmAutoStore)?],
             "Auto PM Store (Menu 240) belongs to PM1 to PM5",
         ),
-        (
-            vec![
-                Setting::DvGatewayMode
-                    .to("Direct Mode")?
-                    .in_profile(Profile::Pm1),
-            ],
-            vec![Setting::ActiveProfile.to("PM1")?],
-            "the new profile has DV Gateway Mode (Menu 650) on, and no change of settings turns \
-             that off again while the profile is in use",
-        ),
-    ];
+    ])
+}
+
+#[test]
+fn settings_that_exclude_one_another_are_refused() -> TestResult {
+    let factory = factory()?;
+    let mut cases = counting_rule_cases()?;
+    cases.extend(pair_rule_cases()?);
     for (held, changes, reason) in &cases {
         let settings = holding(&factory, held)?;
         assert_eq!(refusal(&settings, changes.clone())?, *reason);
@@ -477,6 +584,12 @@ fn settings_that_fit_together_are_accepted() -> TestResult {
         Setting::AprsAltnetAddress.to("MYNET")?,
         Setting::AprsStoppedSpeed.to(4)?,
         Setting::AprsMovingSpeed.to(5)?,
+        Setting::AprsSmartBeaconingSlowRate.to("3 min")?,
+        Setting::BandAShow144.to("Off")?,
+        Setting::TrackLog.to("On")?,
+        Setting::RepeaterHostsUrlSelect.to(2)?,
+        Setting::RepeaterHostsUrl.to("")?,
+        Setting::RepeaterHostsUrl2.to("http://example.com/hosts.txt")?,
         Setting::DvGatewayTerminalMode.to("Repeater TERM Mode")?,
         Setting::PmAutoStore.to("Off")?.in_profile(Profile::Pm1),
     ])?;
@@ -488,6 +601,66 @@ fn settings_that_fit_together_are_accepted() -> TestResult {
     )?;
     let _elsewhere = broken.plan([Setting::BeepVolume.to("Level 3")?])?;
     let _repaired = broken.plan([Setting::PriorityScan.to("Off")?])?;
+    // The radio lets its user turn the GPS off while the track log is on.
+    let recording = holding(&factory, &[Setting::TrackLog.to("On")?])?;
+    let _off = recording.plan([Setting::BuiltInGps.to("Off")?])?;
+    Ok(())
+}
+
+#[test]
+fn letters_beyond_ascii_are_stored_in_the_form_of_the_radio() -> TestResult {
+    let factory = factory()?;
+    let named = factory.plan([
+        Setting::Profile1Name.to("Café")?,
+        Setting::Profile2Name.to("Łódź")?,
+    ])?;
+    let after = named.after();
+    let stored = |start, end| after.configuration().bytes(Region::const_new(start, end));
+    assert_eq!(stored(0x4_F00A, 0x4_F00F)?, b"Caf\xE9\0");
+    assert_eq!(stored(0x4_F01A, 0x4_F021)?, b"\x01\x41\xF3d\x01\x7A\0");
+    for (setting, name) in [
+        (Setting::Profile1Name, "Café"),
+        (Setting::Profile2Name, "Łódź"),
+    ] {
+        let value = after.get(setting);
+        assert_eq!((value.as_str(), value.is_recognized()), (name, true));
+    }
+    let renamed = after.plan([Setting::Profile2Name.to("HOME")?])?;
+    let undo = renamed.undo().to_vec();
+    assert_eq!(renamed.after().plan(undo)?.after(), after);
+    Ok(())
+}
+
+/// A new radio stores no APRS speed. That counts as 1 knot for the stopped speed
+/// and as 3 for the moving speed, and it can be put back.
+#[test]
+fn an_aprs_speed_can_go_back_to_its_default() -> TestResult {
+    let factory = factory()?;
+    let speeds = factory.configuration().bytes(Region::const_new(14, 16))?;
+    assert_eq!(speeds, [255, 255]);
+    assert_eq!(factory.get(Setting::AprsStoppedSpeed), "Default");
+    assert_eq!(factory.get(Setting::AprsMovingSpeed), "Default");
+    let faster = factory.plan([
+        Setting::AprsStoppedSpeed.to(4)?,
+        Setting::AprsMovingSpeed.to("9 knots")?,
+    ])?;
+    let lines: Vec<String> = faster.undo().iter().map(ToString::to_string).collect();
+    assert_eq!(
+        lines,
+        ["APRS Stopped Speed: Default", "APRS Moving Speed: Default"]
+    );
+    let back = faster.after().plan(faster.undo().to_vec())?;
+    assert_eq!(back.after(), &factory);
+
+    let default = |setting: Setting| setting.to("Default");
+    assert!(
+        matches!(
+            faster.after().plan([default(Setting::AprsMovingSpeed)?]),
+            Err(PlanError::Rule { .. })
+        ),
+        "4 knots is above the default moving speed of 3"
+    );
+    let _below = factory.plan([Setting::AprsMovingSpeed.to(2)?])?;
     Ok(())
 }
 
@@ -510,8 +683,8 @@ fn a_profile_is_recalled_with_what_it_brings() -> TestResult {
     let both = holding(&settings, &[Setting::Vox.to("On (AF)")?])?;
     let _same = both.plan([recall()?])?;
     // What holds for the whole radio does not come with the profile.
-    let repeater = Setting::RepeaterMode.to("Cross Band")?.allow_transmit();
-    let _allowed = factory.plan([recall()?, repeater])?;
+    let repeater = Setting::RepeaterMode.to("Locked TX:A Band")?;
+    let _allowed = factory.plan([recall()?, repeater.allow_transmit()])?;
     // What the same list puts into the profile counts too.
     assert!(
         matches!(
@@ -525,33 +698,34 @@ fn a_profile_is_recalled_with_what_it_brings() -> TestResult {
         "VOX is on in PM1 when it is recalled"
     );
 
-    let storage = Setting::UsbFunction
-        .to("Mass Storage")?
-        .in_profile(Profile::Pm1);
-    let settings = holding(&factory, &[storage])?;
-    assert!(
-        matches!(
-            settings.plan([recall()?.allow_transmit()]),
-            Err(PlanError::Recall {
-                effect: Effect::Disconnects,
-                ..
-            })
-        ),
-        "the computer would lose the radio"
-    );
+    for takes_a_port in [
+        Setting::UsbFunction.to("Mass Storage")?,
+        Setting::DvGatewayMode.to("Terminal Mode")?,
+    ] {
+        let settings = holding(&factory, &[takes_a_port.in_profile(Profile::Pm1)])?;
+        assert!(
+            matches!(
+                settings.plan([recall()?.allow_transmit()]),
+                Err(PlanError::Recall {
+                    effect: Effect::Disconnects,
+                    ..
+                })
+            ),
+            "the computer would lose the radio"
+        );
+        let _allowed = settings.plan([recall()?.allow_disconnect()])?;
+    }
+    let direct = Setting::DvGatewayMode.to("Direct Mode")?;
+    let settings = holding(&factory, &[direct.in_profile(Profile::Pm1)])?;
+    let _plan = settings.plan([recall()?])?;
     Ok(())
 }
 
 #[test]
 fn an_unknown_old_value_has_no_undo() -> TestResult {
-    let settings = factory()?;
     let mut odd = Setting::AprsStoppedSpeed.to(0)?;
-    odd.stored = vec![DecodedFieldValue::Unsigned(0xFF)];
-    assert_eq!(
-        settings.stored(Setting::AprsStoppedSpeed, Profile::PmOff),
-        odd.stored,
-        "a new radio stores no speed"
-    );
+    odd.stored = vec![DecodedFieldValue::Unsigned(200)];
+    let settings = holding(&factory()?, &[odd])?;
     let plan = settings.plan([Setting::AprsStoppedSpeed.to(0)?])?;
     let [only] = plan.changed() else {
         return Err("one setting changes".into());

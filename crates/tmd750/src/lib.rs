@@ -81,7 +81,7 @@ pub use settings::{Change, Setting, Settings};
 pub use status::{BandStatus, LiveStatus, Status, StatusEvent};
 pub use transport::{TMD750_MSC_PID, UsbRole};
 pub use types::{
-    Address, Band, DvGatewayMode, FirmwareIdentity, IMAGE_LENGTH, OperatingMode, Page,
+    Address, Band, DvGatewayMode, FirmwareIdentity, IMAGE_LENGTH, Market, OperatingMode, Page,
     PhysicalChannel, Profile, RadioModel, RadioType, Region, ResetKind, SelectableMode,
     StoredChannel, StoredChannelEntry,
 };

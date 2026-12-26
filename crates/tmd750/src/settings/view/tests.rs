@@ -16,20 +16,39 @@ fn with_bytes(settings: &Settings, address: u32, bytes: &[u8]) -> Result<Configu
 fn a_new_radio_holds_the_factory_defaults() -> TestResult {
     let settings = factory()?;
     assert_eq!(settings.active_profile(), Profile::PmOff);
+    let mut undetermined = Vec::new();
     for setting in Setting::ALL {
-        if let Some(default) = setting.factory_default() {
-            for profile in Profile::ALL {
-                let value = settings.get_in(*setting, profile);
-                // The unit of a distance or a speed depends on Menu 970, so the
-                // default leaves it out.
-                assert!(
-                    value == default || value.as_str().starts_with(&format!("{default} ")),
-                    "{setting} in {profile} is {value:?}"
-                );
-                assert!(value.is_recognized(), "{setting} in {profile}");
-            }
+        for profile in Profile::ALL {
+            let Some(default) = setting.factory_default_in(profile) else {
+                undetermined.push(*setting);
+                continue;
+            };
+            let value = settings.get_in(*setting, profile);
+            // The unit of a distance or a speed depends on Menu 970, so the
+            // default leaves it out.
+            assert!(
+                value == default || value.as_str().starts_with(&format!("{default} ")),
+                "{setting} in {profile} is {value:?}"
+            );
+            assert!(value.is_recognized(), "{setting} in {profile}");
         }
     }
+    undetermined.dedup();
+    assert_eq!(
+        undetermined,
+        [
+            Setting::TimeZone,
+            Setting::SpeedDistanceUnits,
+            Setting::AltitudeRainUnits,
+            Setting::TemperatureUnit,
+        ],
+        "what these hold depends on the market"
+    );
+    assert_eq!(
+        Profile::ALL.map(|profile| Setting::PowerOnMessage.factory_default_in(profile)),
+        ["HELLO !!", "PM 1", "PM 2", "PM 3", "PM 4", "PM 5"].map(Some)
+    );
+    assert_eq!(Setting::PowerOnMessage.factory_default(), Some("HELLO !!"));
     assert_eq!(settings.iter().count(), Setting::ALL.len());
     assert!(
         settings
@@ -141,14 +160,12 @@ fn stored_values_without_a_name_are_shown_as_they_are() -> TestResult {
         ("unknown (200)", false)
     );
     let message = at(Setting::PowerOnMessage)?;
-    let odd = Settings::new(with_bytes(&settings, message, b"A\x81B\xFFC")?)?;
+    let odd = Settings::new(with_bytes(&settings, message, b"A\x81B\xFFC\0")?)?;
     let value = odd.get(Setting::PowerOnMessage);
     assert_eq!(
         (value.as_str(), value.is_recognized()),
-        ("A\u{FFFD}B", false)
+        ("A\u{FFFD}B\u{FF}C", false)
     );
-    let erased = Settings::new(with_bytes(&settings, message, &[0xFF; 16])?)?;
-    assert_eq!(erased.get(Setting::PowerOnMessage), "");
     Ok(())
 }
 
@@ -169,7 +186,7 @@ fn differences_are_those_of_what_is_stored() -> TestResult {
     assert_eq!(
         differences,
         [
-            "Repeater ID: \"\" -> \"N0CALL\"",
+            "Menu 145 Repeater ID: \"\" -> \"N0CALL\"",
             "Menu 550 APRS Position Limit in PM1: Off -> 100 mile",
             "Menu 970 Speed, Distance Units: mi/h, mile -> km/h, km",
         ]

@@ -14,7 +14,7 @@ use super::value::Value;
 use crate::error::{FileError, debug_is_message};
 use crate::file::D750File;
 use crate::memory::channels::flag_region;
-use crate::memory::{Configuration, ConfigurationError, NotRead};
+use crate::memory::{Configuration, ConfigurationError, NotRead, decode_lossy};
 use crate::protocol::mcp::regions::pages_holding;
 use crate::radio::Identity;
 use crate::radio::programming::PageReplacement;
@@ -229,15 +229,13 @@ impl Settings {
             .collect()
     }
 
-    /// Read `field`. Only text can be stored in a way its codec refuses; it is
-    /// then shown up to its end, with a mark for each byte that is no text.
+    /// Read `field`. Only the bytes of a text can be none of its values; the
+    /// text is then shown with a mark for each byte that is no text.
     fn read(&self, field: Field, profile: Profile) -> DecodedFieldValue {
         let stored = self.bytes(place(field, profile));
-        field.decode(stored).unwrap_or_else(|_| {
-            let bytes = stored.iter().copied();
-            let text: Vec<u8> = bytes.take_while(|byte| !matches!(byte, 0 | 0xFF)).collect();
-            DecodedFieldValue::Text(String::from_utf8_lossy(&text).into_owned())
-        })
+        field
+            .decode(stored)
+            .unwrap_or_else(|_| DecodedFieldValue::Text(decode_lossy(stored)))
     }
 
     /// Bytes of a setting, or of what [`Self::pages`] holds beside them.
@@ -261,6 +259,10 @@ impl Settings {
 
     /// The memory of `wanted`, with the values of these settings wherever a
     /// [`Change`] to the value of `wanted` needs permission.
+    ///
+    /// Menus 985 and 986 are not held back here, although a change of them can
+    /// need it to move a mode that is on. A restore keeps them in any case, as
+    /// fields of the operating modes.
     pub(crate) fn hold_back(&self, wanted: &Self) -> Configuration {
         let mut target = wanted.configuration.clone();
         for setting in Setting::ALL {

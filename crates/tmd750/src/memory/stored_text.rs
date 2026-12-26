@@ -1,4 +1,4 @@
-//! The texts in the lists of the memory.
+//! The form in which the memory stores a text.
 
 use std::fmt;
 
@@ -170,6 +170,23 @@ fn encode(character: char) -> Option<([u8; 2], usize)> {
     }
 }
 
+/// The stored bytes of `text` without padding, or `None` if it has a character
+/// that cannot be stored.
+pub(crate) fn encode_text(text: &str) -> Option<Vec<u8>> {
+    let mut stored = Vec::with_capacity(text.len());
+    for character in text.chars() {
+        let (encoded, width) = encode(character)?;
+        stored.extend(encoded.into_iter().take(width));
+    }
+    Some(stored)
+}
+
+/// The text in stored bytes up to the first NUL, whatever follows that, or `None`
+/// if they are none.
+pub(crate) fn decode_start(bytes: &[u8]) -> Option<String> {
+    bytes.split(|&byte| byte == 0).next().and_then(decode)
+}
+
 /// The text in stored bytes, or `None` if they are none.
 fn decode(bytes: &[u8]) -> Option<String> {
     let mut text = String::new();
@@ -178,21 +195,37 @@ fn decode(bytes: &[u8]) -> Option<String> {
         if byte == 0 {
             return tail.iter().all(|&padding| padding == 0).then_some(text);
         }
-        let character = if byte == LEAD_BYTE {
-            let (&low, after) = tail.split_first()?;
-            rest = after;
-            if low == 0 {
-                return None;
-            }
-            char::from_u32(0x100 | u32::from(low))?
-        } else {
-            rest = tail;
-            char::from(byte)
-        };
-        if character.is_control() {
-            return None;
-        }
-        text.push(character);
+        let (character, after) = decode_character(byte, tail);
+        text.push(character?);
+        rest = after;
     }
     Some(text)
+}
+
+/// The text in stored bytes up to the first NUL, with U+FFFD for what is no
+/// character.
+pub(crate) fn decode_lossy(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    let mut rest = bytes;
+    while let Some((&byte, tail)) = rest.split_first()
+        && byte != 0
+    {
+        let (character, after) = decode_character(byte, tail);
+        text.push(character.unwrap_or(char::REPLACEMENT_CHARACTER));
+        rest = after;
+    }
+    text
+}
+
+/// The character that begins with `byte` and goes on in `tail`, or `None` if it
+/// is none, and what follows it.
+fn decode_character(byte: u8, tail: &[u8]) -> (Option<char>, &[u8]) {
+    if byte != LEAD_BYTE {
+        let character = char::from(byte);
+        return ((!character.is_control()).then_some(character), tail);
+    }
+    match tail.split_first() {
+        Some((&low, after)) if low != 0 => (char::from_u32(0x100 | u32::from(low)), after),
+        _ => (None, tail),
+    }
 }

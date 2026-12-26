@@ -9,8 +9,8 @@ use crate::memory::{Configuration, PatchPlanner};
 use crate::protocol::mcp::regions::menu_regions;
 use crate::types::{Profile, Region};
 
-/// A radio in PM Off with every factory default the table states, no channel
-/// stored, and miles in Menu 970.
+/// A radio with every factory default the table states, no channel stored, and
+/// miles in Menu 970.
 pub(crate) fn factory() -> Result<Settings, Box<dyn Error>> {
     let blank = menu_regions()
         .into_iter()
@@ -24,23 +24,17 @@ pub(crate) fn factory() -> Result<Settings, Box<dyn Error>> {
             (page, bytes)
         });
     let configuration = Configuration::from_pages(identity()?, blank)?;
-    let mut defaults = vec![
-        Setting::ActiveProfile.to("PM Off")?,
-        Setting::Language.to("English")?,
-    ];
+    let mut defaults = Vec::new();
     for profile in Profile::ALL {
         defaults.push(
             Setting::SpeedDistanceUnits
                 .to("mi/h, mile")?
                 .in_profile(profile),
         );
-    }
-    for setting in Setting::ALL {
-        let Some(default) = setting.factory_default() else {
-            continue;
-        };
-        for profile in Profile::ALL {
-            defaults.push(setting.to(default)?.in_profile(profile));
+        for setting in Setting::ALL {
+            if let Some(default) = setting.factory_default_in(profile) {
+                defaults.push(setting.to(default)?.in_profile(profile));
+            }
         }
     }
     Ok(Settings::new(stored(&configuration, &defaults)?)?)

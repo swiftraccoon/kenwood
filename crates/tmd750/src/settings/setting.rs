@@ -8,6 +8,7 @@ use super::change::{Change, InvalidValue};
 use super::menu::{Menu, MenuAccess, Section};
 use super::value::Accepts;
 use crate::error::debug_is_message;
+use crate::types::Profile;
 
 impl Setting {
     /// The name of the variant, such as `BeepVolume`. It is a key for files and
@@ -41,11 +42,32 @@ impl Setting {
         self.spec().description
     }
 
-    /// What a new radio holds. `None` where that depends on the model or the
-    /// profile, or is not known.
+    /// What a new radio holds, for a setting that each profile has: in PM Off.
+    ///
+    /// `None` for [`Self::TimeZone`] and the units of [`Self::SpeedDistanceUnits`],
+    /// [`Self::AltitudeRainUnits`] and [`Self::TemperatureUnit`]: they depend on
+    /// the market that the radio was made for.
     #[must_use]
     pub const fn factory_default(self) -> Option<&'static str> {
-        self.spec().default
+        self.factory_default_in(Profile::PmOff)
+    }
+
+    /// What a new radio holds in `profile`, which differs from
+    /// [`Self::factory_default`] only for a few settings, such as
+    /// [`Self::PowerOnMessage`].
+    #[must_use]
+    pub const fn factory_default_in(self, profile: Profile) -> Option<&'static str> {
+        let Some([pm_off, pm1, pm2, pm3, pm4, pm5]) = self.spec().defaults else {
+            return None;
+        };
+        Some(match profile {
+            Profile::PmOff => pm_off,
+            Profile::Pm1 => pm1,
+            Profile::Pm2 => pm2,
+            Profile::Pm3 => pm3,
+            Profile::Pm4 => pm4,
+            Profile::Pm5 => pm5,
+        })
     }
 
     /// What [`Self::to`] accepts.
@@ -54,8 +76,8 @@ impl Setting {
         self.spec().kind.accepts()
     }
 
-    /// Whether each [`Profile`](crate::Profile) holds a value of its own. The
-    /// other settings hold one value for the whole radio.
+    /// Whether each [`Profile`] holds a value of its own. The other settings hold
+    /// one value for the whole radio.
     #[must_use]
     pub fn is_per_profile(self) -> bool {
         self.spec()
@@ -93,8 +115,8 @@ impl Setting {
         Change::new(self, &value.to_string())
     }
 
-    /// The settings whose name or label holds every word of `words`, in any
-    /// order:
+    /// The settings whose name, label or menu title holds every word of `words`,
+    /// in any order. When there is none, those whose description has them all.
     ///
     /// ```
     /// use kenwood_tmd750::settings::Setting;
@@ -103,21 +125,38 @@ impl Setting {
     /// assert_eq!(found, [Setting::IpPrimaryDns, Setting::IpSecondaryDns]);
     /// assert_eq!(Setting::matching("volume").count(), 3);
     /// assert_eq!(Setting::matching("volume beep").count(), 1);
+    /// assert_eq!(Setting::matching("fluttering").count(), 1);
     /// ```
     pub fn matching(words: &str) -> impl Iterator<Item = Self> {
-        let words: Vec<String> = words
-            .split(|character: char| !character.is_ascii_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .map(str::to_ascii_lowercase)
-            .collect();
-        Self::ALL.iter().copied().filter(move |setting| {
-            let keys = [key(setting.name()), key(setting.label())];
-            !words.is_empty()
-                && keys
+        let words: Vec<String> = words_of(words).collect();
+        let all = Self::ALL.iter().copied().filter(|_| !words.is_empty());
+        let mut found: Vec<Self> = all
+            .clone()
+            .filter(|setting| {
+                let title = setting.menu().map_or("", Menu::title);
+                [setting.name(), setting.label(), title]
+                    .map(key)
                     .iter()
                     .any(|key| words.iter().all(|word| key.contains(word.as_str())))
-        })
+            })
+            .collect();
+        if found.is_empty() {
+            found.extend(all.filter(|setting| {
+                let about: Vec<String> = words_of(setting.description()).collect();
+                words
+                    .iter()
+                    .all(|word| about.iter().any(|other| other.starts_with(word.as_str())))
+            }));
+        }
+        found.into_iter()
     }
+}
+
+/// The words of `text` in lower case. Anything but a letter or a digit ends one.
+fn words_of(text: &str) -> impl Iterator<Item = String> {
+    text.split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
 }
 
 /// Writes the menu number, when there is one, and the label:
@@ -211,7 +250,9 @@ impl fmt::Display for UnknownSetting {
 
         match self.menu {
             Some(menu) => match menu.access() {
-                MenuAccess::Settings => write!(formatter, "{menu} holds several settings")?,
+                MenuAccess::Settings | MenuAccess::SettingsAndLibrary(_) => {
+                    write!(formatter, "{menu} holds several settings")?;
+                }
                 MenuAccess::Library(item) => {
                     return write!(formatter, "{menu} is not a setting: use {item}");
                 }
@@ -315,5 +356,25 @@ mod tests {
                 "{nonsense:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_search_knows_the_words_of_the_menu_and_of_the_description() {
+        let found = |words| Setting::matching(words).collect::<Vec<_>>();
+        assert_eq!(
+            found("Moni Timer"),
+            [Setting::RepeaterMonitorTimer],
+            "the title of Menu 680"
+        );
+        assert_eq!(found("PM Auto Store"), [Setting::PmAutoStore]);
+        let ranges = found("band mask");
+        assert_eq!(ranges.len(), 10, "{ranges:?}");
+        assert!(ranges.contains(&Setting::BandBShowUhf), "{ranges:?}");
+        assert!(
+            !found("volume").contains(&Setting::Mute),
+            "a description counts only when no name fits"
+        );
+        assert_eq!(found("flutter"), [Setting::SMeterSquelchHangupTime]);
+        assert_eq!(found("lutter"), [], "in a description the start counts");
     }
 }

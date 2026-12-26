@@ -52,6 +52,8 @@ fn every_registered_field_belongs_to_one_setting() {
         [
             "aprs.MovingSpeed",
             "aprs.StoppedSpeed",
+            "dv.AutoUpdateUrlList[1].Url",
+            "dv.DataMode",
             "dv.MyCallsignList[0].Memo",
             "dv.MyCallsignList[0].MyCallsign",
             "dv.MyCallsignList[1].Memo",
@@ -65,7 +67,22 @@ fn every_registered_field_belongs_to_one_setting() {
             "dv.MyCallsignList[5].Memo",
             "dv.MyCallsignList[5].MyCallsign",
             "dv.MyCallsignSelect",
+            "dv.ReflectorHostsUrlList[1].Url",
+            "radio.BandAShow118",
+            "radio.BandAShow144",
+            "radio.BandAShow220",
+            "radio.BandAShow430",
+            "radio.BandBShow118",
+            "radio.BandBShow144",
+            "radio.BandBShow200",
+            "radio.BandBShow430",
+            "radio.BandBShowUhf",
+            "radio.BandBShowVhf",
             "radio.CustomStartupScreen",
+            "radio.Mute",
+            "radio.SdCardSlot",
+            "radio.VisualScanWaterfall",
+            "radio.VisualScanWaterfallSpeed",
         ]
     );
 }
@@ -78,7 +95,7 @@ fn each_row_agrees_with_the_menu_and_with_itself() {
             assert_eq!(spec.section, menu.section(), "{setting}");
         }
         let gated = spec.gate.map(|gate| gate.values).unwrap_or_default();
-        for value in spec.default.iter().chain(gated) {
+        for value in spec.defaults.iter().flatten().chain(gated) {
             let change = setting.to(value);
             assert!(
                 change.as_ref().is_ok_and(|change| change.value() == value),
@@ -92,6 +109,11 @@ fn each_row_agrees_with_the_menu_and_with_itself() {
             .map(|field| field.is_per_profile())
             .collect();
         assert_eq!(scopes.len(), 1, "{setting} is stored in two scopes");
+        let defaults: BTreeSet<&str> = spec.defaults.into_iter().flatten().collect();
+        assert!(
+            defaults.len() <= 1 || scopes.contains(&true),
+            "{setting} holds one value for the whole radio: {defaults:?}"
+        );
         assert!(
             spec.description.ends_with('.') && !spec.description.contains("  "),
             "{setting}: {:?}",
@@ -138,7 +160,7 @@ fn numbered_settings_are_stored_in_order() {
 }
 
 /// Labels of the registry that the radio writes in other words.
-const RENAMED: [(&str, &str); 23] = [
+const RENAMED: [(&str, &str); 22] = [
     ("1", "Voice Message 1"),
     ("2", "Voice Message 2"),
     ("3", "Voice Message 3"),
@@ -154,8 +176,7 @@ const RENAMED: [(&str, &str); 23] = [
     ("Auto (60[min])", "Auto (60min)"),
     ("Time Operate", "Time"),
     ("Carrier Operate", "Carrier"),
-    ("My Station", "Mine"),
-    ("My Station Only", "Mine"),
+    ("My Station", "My Station Only"),
     ("Reflector Terminal Mode", "Reflector TERM Mode"),
     ("Repeater Terminal Mode", "Repeater TERM Mode"),
     ("Waypoints", "Waypoint"),
@@ -308,6 +329,54 @@ fn every_value_shown_can_be_typed() {
                     "{setting} {shown}"
                 );
             }
+        }
+    }
+}
+
+/// The radio has a list of characters for each text. These tell the lists apart.
+#[test]
+fn a_text_takes_the_characters_of_its_list() {
+    let signs = ["ę", "é", "{", ",", ".", "@"];
+    for (settings, taken) in [
+        (
+            &[
+                Setting::Profile1Name,
+                Setting::Profile2Name,
+                Setting::Profile3Name,
+                Setting::Profile4Name,
+                Setting::Profile5Name,
+                Setting::MyPosition1Name,
+                Setting::AprsStatusText1,
+                Setting::PowerOnMessage,
+            ][..],
+            "ęé{,.@",
+        ),
+        (
+            &[Setting::DvTxMessage1, Setting::DvGatewayMyCallsign1Memo],
+            "é{,.@",
+        ),
+        (
+            &[
+                Setting::AprsObject1Name,
+                Setting::AprsObject1Comment,
+                Setting::DvGatewayDeviceName,
+                Setting::BluetoothDeviceName,
+            ],
+            "{,.@",
+        ),
+        (&[Setting::DvMyCallsign1Memo], "{.@"),
+        (
+            &[Setting::AprsUserPhrase1, Setting::AprsAutoReplyMessage],
+            ",.@",
+        ),
+        (&[Setting::RepeaterId], "@"),
+    ] {
+        for setting in settings {
+            let found: String = signs
+                .into_iter()
+                .filter(|sign| setting.to(sign).is_ok())
+                .collect();
+            assert_eq!(found, taken, "{setting}");
         }
     }
 }

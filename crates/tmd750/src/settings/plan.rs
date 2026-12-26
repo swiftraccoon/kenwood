@@ -5,6 +5,7 @@ use std::fmt;
 
 use super::Setting;
 use super::change::{Change, Effect, InvalidValue};
+use super::ports::{effect_of_moving, mode_at};
 use super::rules::{broken, related};
 use super::value::Value;
 use super::view::{Difference, MEMORY_FORMAT, Settings, SettingsError, places, priority_flag};
@@ -179,14 +180,27 @@ impl Settings {
     }
 
     /// Check that the settings of `after` fit together where these were
-    /// `touched`, each in its profile.
+    /// `touched`, each in its profile, and that the changes allow what they do
+    /// together.
     fn check_outcome(
         &self,
         after: &Self,
         touched: &[(&Change, Option<Profile>)],
     ) -> Result<(), PlanError> {
+        let active = self.active_profile();
         for (change, scope) in touched {
-            after.check_rules(change.setting(), *scope)?;
+            let setting = change.setting();
+            after.check_rules(setting, *scope)?;
+            let profile = scope.unwrap_or(active);
+            if let Some(effect) = effect_of_moving(setting, (self, profile), (after, profile))
+                && !change.allows(effect)
+            {
+                return Err(PlanError::NotAllowed {
+                    setting,
+                    value: change.value().clone(),
+                    effect,
+                });
+            }
         }
         touched
             .iter()
@@ -229,14 +243,18 @@ impl Settings {
             let profile = change.profile().unwrap_or(active);
             settings.push((setting, profile));
             settings.extend(related(setting).map(|related| (related, profile)));
+            settings.extend(mode_at(setting).map(|mode| (mode, profile)));
             if change.units.is_some() {
                 settings.push((Setting::SpeedDistanceUnits, profile));
             }
             if setting == Setting::ActiveProfile {
-                let recalled = Setting::ALL.iter().filter(|setting| {
-                    setting.spec().gate.is_some() || **setting == Setting::DvGatewayMode
-                });
-                settings.extend(recalled.map(|setting| (*setting, after.active_profile())));
+                let compared = Setting::ALL
+                    .iter()
+                    .copied()
+                    .filter(|setting| setting.spec().gate.is_some() || mode_at(*setting).is_some());
+                settings.extend(compared.flat_map(|setting| {
+                    [active, after.active_profile()].map(|profile| (setting, profile))
+                }));
             }
         }
         let priority = changes
@@ -275,17 +293,22 @@ impl Settings {
 
     /// Check what the profile that `change` recalls brings into effect.
     fn check_recall(&self, after: &Self, change: &Change) -> Result<(), PlanError> {
-        for setting in Setting::ALL {
-            let recalled = after.get(*setting);
-            if let Some(effect) = setting.spec().effect(&recalled)
-                && setting.is_per_profile()
-                && recalled != self.get(*setting)
+        let (active, recalled) = (self.active_profile(), after.active_profile());
+        for setting in Setting::ALL.iter().copied() {
+            let value = after.get(setting);
+            if !setting.is_per_profile() || value == self.get(setting) {
+                continue;
+            }
+            let effect = after
+                .effect_of(setting, recalled)
+                .or_else(|| effect_of_moving(setting, (self, active), (after, recalled)));
+            if let Some(effect) = effect
                 && !change.allows(effect)
             {
                 return Err(PlanError::Recall {
-                    profile: after.active_profile(),
-                    setting: *setting,
-                    value: recalled,
+                    profile: recalled,
+                    setting,
+                    value,
                     effect,
                 });
             }
@@ -342,9 +365,6 @@ pub(crate) fn check(changes: &[Change]) -> Result<(), PlanError> {
         }
         if !seen.insert((setting, change.profile())) {
             return Err(PlanError::Repeated { setting });
-        }
-        if setting == Setting::DvGatewayMode && !change.value().is_off() {
-            return Err(PlanError::GatewayMode);
         }
         if let Some(effect) = change.effect()
             && !change.allows(effect)
@@ -425,12 +445,6 @@ pub enum PlanError {
         /// The setting.
         setting: Setting,
     },
-    /// [`Setting::DvGatewayMode`] was to be turned on.
-    #[error(
-        "Menu 650 DV Gateway Mode cannot be turned on here: TerminalLifecycle starts \
-         Terminal Mode, and Direct Mode is turned on at the radio"
-    )]
-    GatewayMode,
     /// The settings cannot be read from the memory that was to be changed. Only
     /// [`Configuration::change_settings`] returns this.
     #[error(transparent)]

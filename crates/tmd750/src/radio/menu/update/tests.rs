@@ -1,4 +1,4 @@
-//! Pure assignment, whole-page binding, and active-state guard tests.
+//! Pure assignment, whole-page binding, and guard tests.
 
 use super::*;
 use crate::memory::configuration::fixture::{self, identity};
@@ -12,25 +12,14 @@ fn assignment(name: &str, profile: Profile, text: &str) -> Result<MenuAssignment
     MenuAssignment::new(name, Some(profile), text)
 }
 
-/// The pages of `assignments` and of the guards, with `fill` in every byte but
-/// those that the guards look at.
-fn fixture(
-    assignments: &[MenuAssignment],
-    active: Profile,
-    fill: u8,
-) -> Result<Configuration, TestError> {
-    let mut required = vec![
-        Region::new(8, 48)?,
-        Region::new(323_584, 323_840)?,
-        Region::new(331_776, 332_032)?.offset_by(active.offset())?,
-    ];
+/// The pages of `assignments` and the one with the format of the memory, with
+/// `fill` in every byte but the format.
+fn fixture(assignments: &[MenuAssignment], fill: u8) -> Result<Configuration, TestError> {
+    let mut required = vec![Region::new(8, 48)?];
     required.extend(assignments.iter().map(|item| item.selection().region()));
     let pages = crate::protocol::mcp::regions::pages_holding(&required);
     let regions: Vec<Region> = pages.into_iter().map(Page::region).collect();
-    let memory = fixture::filled(&regions, fill)?;
-    let memory = changed(&memory, 10, 0)?;
-    let memory = changed(&memory, 323_593, active.index())?;
-    changed(&memory, 331_776 + active.offset(), 0)
+    changed(&fixture::filled(&regions, fill)?, 10, 0)
 }
 
 /// `memory` with `value` at `address`.
@@ -196,7 +185,7 @@ fn multiple_groups_and_profiles_merge_shared_bits_without_replacing_guard_page_c
             "KQ4NIT",
         )?,
     ];
-    let snapshot = fixture(&assignments, Profile::Pm2, 0xA5)?;
+    let snapshot = fixture(&assignments, 0xA5)?;
     let original = snapshot.clone();
     let plan = MenuUpdatePlan::new(&snapshot, assignments.clone())?;
     assert_eq!(
@@ -252,26 +241,29 @@ fn multiple_groups_and_profiles_merge_shared_bits_without_replacing_guard_page_c
         snapshot, original,
         "plan preparation must not modify any source page or coverage"
     );
+    let kept = |id: MenuFieldId, profile| -> Result<DecodedFieldValue, TestError> {
+        Ok(preview.field(&id.field().descriptor, profile)?)
+    };
     assert_eq!(
-        value(&preview, guard_selection(PM_FIELD, None)?)?,
-        DecodedFieldValue::Unsigned(2),
+        kept(MenuFieldId::PM_PM_SELECT, None)?,
+        DecodedFieldValue::Unsigned(0xA5),
         "PM-name writes sharing the control page must preserve its active selector"
     );
     assert_eq!(
-        value(
-            &preview,
-            guard_selection(GATEWAY_FIELD, Some(Profile::Pm2))?
+        kept(
+            MenuFieldId::DV_DV_GATEWAY_MODE_DV_GATEWAY,
+            Some(Profile::Pm2)
         )?,
-        DecodedFieldValue::Unsigned(0),
-        "MY1 writes sharing the active Gateway page must preserve Gateway Off"
+        DecodedFieldValue::Unsigned(0xA5),
+        "MY1 writes sharing the page of the Gateway mode must preserve it"
     );
     Ok(())
 }
 
 #[test]
-fn exact_identity_format_active_pm_and_gateway_are_independent_guards() -> TestResult {
+fn exact_identity_and_format_are_independent_guards() -> TestResult {
     let assignments = vec![assignment("radio.Beep", Profile::PmOff, "off")?];
-    let baseline = fixture(&assignments, Profile::PmOff, 0)?;
+    let baseline = fixture(&assignments, 0)?;
     for firmware in ["1.00", "1.2", "1.02x"] {
         let mut wrong = identity()?;
         wrong.firmware = FirmwareIdentity::new(firmware)?;
@@ -294,29 +286,21 @@ fn exact_identity_format_active_pm_and_gateway_are_independent_guards() -> TestR
             "actual captured format must be zero before layout admission"
         );
     }
-    for actual in [6, 255] {
-        assert!(
-            matches!(MenuUpdatePlan::new(&changed(&baseline, 323_593, actual)?, assignments.clone()), Err(MenuUpdateError::PmSelection { actual: observed }) if observed == u64::from(actual)),
-            "an unknown active PM must not select a default bank"
-        );
-    }
-    for profile in Profile::ALL {
-        let snapshot = fixture(&assignments, profile, 0)?;
-        let plan = MenuUpdatePlan::new(&snapshot, assignments.clone())?;
-        assert!(
-            plan.replacements()
-                .iter()
-                .any(|change| change.page().address().as_u32() == 331_776 + profile.offset()),
-            "each active PM requires its own complete Gateway guard page"
-        );
-        for raw in [1, 2, 255] {
-            let snapshot = changed(&snapshot, 331_776 + profile.offset(), raw)?;
-            assert!(
-                matches!(MenuUpdatePlan::new(&snapshot, assignments.clone()), Err(MenuUpdateError::GatewayMode { profile: active, actual }) if active == profile && actual == DvGatewayMode::from(raw)),
-                "Gateway admission must follow active PM, rejecting Terminal and unknown states"
-            );
-        }
-    }
+    let old = of_another(
+        &baseline,
+        &Identity {
+            firmware: FirmwareIdentity::new("1.00")?,
+            ..identity()?
+        },
+    )?;
+    let refused = MenuUpdatePlan::new(&old, assignments);
+    assert_eq!(
+        refused.err().map(|error| error.to_string()).as_deref(),
+        Some(
+            "menu updates support only TM-D750 / 1.02 / K,2,1, TM-D750 / 1.03 / K,2,1; the \
+             memory was read from TM-D750 / 1.00 / K,2,1"
+        )
+    );
     Ok(())
 }
 
@@ -324,7 +308,7 @@ fn exact_identity_format_active_pm_and_gateway_are_independent_guards() -> TestR
 fn missing_whole_pages_empty_requests_and_duplicate_assignments_are_rejected() -> TestResult {
     let requested = assignment("radio.Beep", Profile::PmOff, "on")?;
     let assignments = vec![requested.clone()];
-    let snapshot = fixture(&assignments, Profile::PmOff, 0)?;
+    let snapshot = fixture(&assignments, 0)?;
     for (missing, _) in snapshot.pages() {
         let partial = without(&snapshot, missing.address().as_u32())?;
         assert!(
@@ -380,12 +364,12 @@ fn missing_whole_pages_empty_requests_and_duplicate_assignments_are_rejected() -
 #[test]
 fn nonempty_noop_plans_retain_all_expected_pages_as_comparisons() -> TestResult {
     let assignments = vec![assignment("radio.Beep", Profile::PmOff, "off")?];
-    let snapshot = fixture(&assignments, Profile::PmOff, 0)?;
+    let snapshot = fixture(&assignments, 0)?;
     let plan = MenuUpdatePlan::new(&snapshot, assignments)?;
     assert_eq!(
         plan.replacements().len(),
-        4,
-        "a no-op still compares the field page and all three complete guard pages"
+        2,
+        "a no-op still compares the field page and the page with the format"
     );
     assert!(
         plan.replacements().iter().all(PageReplacement::is_noop),
@@ -411,7 +395,7 @@ fn nonempty_noop_plans_retain_all_expected_pages_as_comparisons() -> TestResult 
 #[test]
 fn unknown_current_enum_remains_an_exact_before_image_for_a_supported_replacement() -> TestResult {
     let requested = assignment("radio.MeterType", Profile::PmOff, "1")?;
-    let snapshot = fixture(std::slice::from_ref(&requested), Profile::PmOff, 255)?;
+    let snapshot = fixture(std::slice::from_ref(&requested), 255)?;
     assert_eq!(
         value(&snapshot, requested.selection())?,
         DecodedFieldValue::Unsigned(255),

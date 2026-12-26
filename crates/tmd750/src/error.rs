@@ -853,6 +853,14 @@ pub enum SchemaError {
         /// The name of the field.
         field: &'static str,
     },
+    /// The text has a character that the radio cannot store, or the bytes in the
+    /// memory are no text. [`StoredText`](crate::memory::StoredText) names the
+    /// characters.
+    #[error("field {field}: not a text of characters from U+0020 to U+01FF")]
+    NotText {
+        /// The name of the field.
+        field: &'static str,
+    },
     /// The field would reach past the end of the memory.
     #[error("field {field} at {address} (len {len}) exceeds the image ({image_length})")]
     OutOfBounds {

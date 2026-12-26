@@ -21,7 +21,7 @@ fn model_decoding_keeps_stored_domains_nonzero_booleans_and_first_terminators() 
         FieldCodec::new(CodecSpec::FixedString {
             len: 5,
             encoding: StringEncoding::Utf8,
-            padding: b' ',
+            padding: 0,
         })?,
     );
     let mut memory = filled(&[Region::new(8, 48)?], 0)?;
@@ -33,7 +33,7 @@ fn model_decoding_keeps_stored_domains_nonzero_booleans_and_first_terminators() 
     assert_eq!(memory.field(&flag, None)?, DecodedFieldValue::Bool(true));
     assert_eq!(
         memory.field(&text, None)?,
-        DecodedFieldValue::Text("A".to_owned())
+        DecodedFieldValue::Text("A \u{FF}BC".to_owned())
     );
     memory.put(10, b"B\0\xFFCD")?;
     assert_eq!(
@@ -41,7 +41,6 @@ fn model_decoding_keeps_stored_domains_nonzero_booleans_and_first_terminators() 
         DecodedFieldValue::Text("B".to_owned())
     );
     assert!(number.encode(FieldValue::Unsigned(255)).is_err());
-    assert!(text.encode(FieldValue::Text("A B")).is_err());
     assert!(text.encode(FieldValue::Text("A\0B")).is_err());
     Ok(())
 }
@@ -239,26 +238,6 @@ fn every_contiguous_bitfield_shape_preserves_neighbor_bits() -> TestResult {
                 "every single-bit boolean mask must encode without rejecting valid shapes"
             );
         }
-    }
-    Ok(())
-}
-
-#[test]
-fn direct_text_encoding_rejects_storage_terminators() -> TestResult {
-    for (padding, text) in [(0, "A\0B"), (b' ', "A B")] {
-        let field = FieldDescriptor::new(
-            "test.Text",
-            8,
-            FieldCodec::new(CodecSpec::FixedString {
-                len: 8,
-                encoding: StringEncoding::Utf8,
-                padding,
-            })?,
-        );
-        assert!(
-            field.encode(FieldValue::Text(text)).is_err(),
-            "descriptor encoding must not accept text that its decoder would shorten"
-        );
     }
     Ok(())
 }

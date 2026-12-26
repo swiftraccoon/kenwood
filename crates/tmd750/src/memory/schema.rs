@@ -28,10 +28,11 @@
 use std::collections::BTreeMap;
 
 use kenwood_schema::{
-    BooleanDecoding, ByteClaims, CodecSpec, DecodeOptions, DecodedFieldValue, FieldCodec,
-    FieldValue, MaskedByte, TextPolicy, ValueDomain,
+    BooleanDecoding, ByteClaims, CodecError, CodecSpec, DecodeOptions, DecodedFieldValue,
+    FieldCodec, FieldValue, MaskedByte, TextPolicy, ValueDomain,
 };
 
+use super::stored_text::{decode_start, encode_text};
 use super::{Configuration, NotRead};
 use crate::error::SchemaError;
 use crate::protocol::mcp::regions::writable_page_for;
@@ -60,7 +61,10 @@ pub struct FieldDescriptor {
     /// Bytes from the value of one profile to that of the next, or `None` for a
     /// field that all profiles share.
     pub stride: Option<u32>,
-    /// The form in which the value is stored.
+    /// The form in which the value is stored. For a text only its length counts:
+    /// the radio stores each text in the form of
+    /// [`StoredText`](super::StoredText), whatever encoding and padding are
+    /// named here.
     pub codec: FieldCodec,
 }
 
@@ -199,6 +203,11 @@ impl FieldDescriptor {
         } else {
             stored
         };
+        if matches!(self.codec.spec(), CodecSpec::FixedString { .. }) {
+            return decode_start(stored)
+                .map(DecodedFieldValue::Text)
+                .ok_or(SchemaError::NotText { field: self.name });
+        }
         self.codec
             .decode(
                 stored,
@@ -208,44 +217,75 @@ impl FieldDescriptor {
                     text: TextPolicy::FirstTerminator,
                 },
             )
-            .map_err(|source| SchemaError::Codec {
-                field: self.name,
-                source,
-            })
+            .map_err(|source| self.refused(source))
     }
 
     /// The bits to set so that the field holds `value`. Their offsets count from
     /// the start of the field.
     ///
-    /// The radio stores the SSID of the APRS callsign apart from the rest; the
-    /// value here is the callsign in one piece.
+    /// A text takes the form of [`StoredText`](super::StoredText). The radio
+    /// stores the SSID of the APRS callsign apart from the rest; the value here
+    /// is the callsign in one piece.
     ///
     /// # Errors
     ///
     /// Returns [`SchemaError::Choice`] for a number that the menu does not
     /// offer, [`SchemaError::InvalidCallsign`] for an APRS callsign that the
-    /// radio would refuse, and [`SchemaError::Codec`] for a value of another
-    /// kind, a number out of range, a text that is too long and one that holds a
-    /// NUL or the byte that fills the field. A descriptor with the name of a
-    /// registered field and another content is a
+    /// radio would refuse, [`SchemaError::NotText`] for a text with a character
+    /// that cannot be stored, and [`SchemaError::Codec`] for a value of another
+    /// kind, a number out of range and a text that is too long. A descriptor
+    /// with the name of a registered field and another content is a
     /// [`SchemaError::CatalogDescriptorMismatch`].
     pub fn encode(&self, value: FieldValue<'_>) -> Result<Vec<MaskedByte>, SchemaError> {
         self.validate()?;
         if let Some(registered) = super::menu_field(self.name) {
             registered.validate_value_domain(value)?;
         }
-        let encoded = self
-            .codec
-            .encode(value, ValueDomain::Writable, TextPolicy::FirstTerminator)
-            .map_err(|source| SchemaError::Codec {
-                field: self.name,
-                source,
-            })?;
+        let encoded = match (self.codec.spec(), value) {
+            (CodecSpec::FixedString { len, .. }, FieldValue::Text(text)) => {
+                let stored = self.stored_text(text, len)?;
+                self.encode_with(CodecSpec::Bytes { len }, FieldValue::Bytes(&stored))?
+            }
+            (spec, value) => self.encode_with(spec, value)?,
+        };
         Ok(if self.name == APRS_CALLSIGN {
             split_callsign(encoded)
         } else {
             encoded
         })
+    }
+
+    /// `text` in the form of [`StoredText`](super::StoredText), filled with NUL
+    /// up to `len` bytes.
+    fn stored_text(&self, text: &str, len: usize) -> Result<Vec<u8>, SchemaError> {
+        let mut stored = encode_text(text).ok_or(SchemaError::NotText { field: self.name })?;
+        if stored.len() > len {
+            return Err(self.refused(CodecError::TextTooLong {
+                actual: stored.len(),
+                max: len,
+            }));
+        }
+        stored.resize(len, 0);
+        Ok(stored)
+    }
+
+    fn encode_with(
+        &self,
+        spec: CodecSpec,
+        value: FieldValue<'_>,
+    ) -> Result<Vec<MaskedByte>, SchemaError> {
+        FieldCodec::new(spec)
+            .and_then(|codec| {
+                codec.encode(value, ValueDomain::Writable, TextPolicy::FirstTerminator)
+            })
+            .map_err(|source| self.refused(source))
+    }
+
+    const fn refused(&self, source: CodecError) -> SchemaError {
+        SchemaError::Codec {
+            field: self.name,
+            source,
+        }
     }
 }
 
@@ -430,9 +470,10 @@ impl PatchSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kenwood_schema::{CodecError, CodecSpec, Endian, PatchError, StringEncoding};
+    use kenwood_schema::{Endian, PatchError, StringEncoding};
 
     use crate::memory::configuration::fixture::standard;
+    use crate::memory::menu_field;
     use crate::types::PROFILE_STRIDE;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -546,6 +587,42 @@ mod tests {
                 })
             ),
             "{wrong_kind:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_text_is_stored_like_the_texts_of_the_lists() -> TestResult {
+        let utf8 = menu_field("pm.PmName1").ok_or("no such field")?.descriptor;
+        for (name, profile) in [(&NAME, Some(Profile::Pm1)), (&utf8, None)] {
+            let mut memory = standard(0)?;
+            memory.set_field(name, profile, FieldValue::Text("Gm\u{fc}nd \u{119}"))?;
+            let stored = memory.stored(name.address(profile)?.as_u32(), 8)?;
+            assert_eq!(stored, b"Gm\xfcnd \x01\x19", "{}", name.name);
+            assert_eq!(
+                memory.field(name, profile)?,
+                DecodedFieldValue::Text("Gm\u{fc}nd \u{119}".to_owned())
+            );
+        }
+        let too_long = NAME.encode(FieldValue::Text("\u{119}\u{119}\u{119}\u{119}\u{119}"));
+        assert!(
+            matches!(
+                too_long,
+                Err(SchemaError::Codec {
+                    source: CodecError::TextTooLong { actual: 10, max: 8 },
+                    ..
+                })
+            ),
+            "{too_long:?}"
+        );
+        for text in ["\u{100}", "\u{20ac}", "a\nb", "a\0"] {
+            let refused = NAME.encode(FieldValue::Text(text));
+            let error = SchemaError::NotText { field: NAME.name };
+            assert_eq!(refused, Err(error), "{text:?}");
+        }
+        assert_eq!(
+            NAME.decode(b"A\x82\xa0\0\0\0\0\0"),
+            Err(SchemaError::NotText { field: NAME.name })
         );
         Ok(())
     }
