@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::error::ValidationError;
+use crate::types::Frequency;
 
 unnamed_wire_value!(
     /// The number of a mode above 4, for which this crate has no name.
@@ -20,6 +21,33 @@ pub enum Band {
     A = 0,
     /// Band B (`1`).
     B = 1,
+}
+
+impl Band {
+    /// Whether the band receives `frequency`.
+    ///
+    /// ```
+    /// use kenwood_tmd750::types::{Band, Frequency};
+    ///
+    /// let frequency = Frequency::from_mhz_str("300")?;
+    /// assert!(Band::B.receives(frequency));
+    /// assert!(!Band::A.receives(frequency));
+    /// # Ok::<(), kenwood_tmd750::ValidationError>(())
+    /// ```
+    ///
+    /// Band A receives 108 to 174 MHz, 216 to 260 MHz and 410 to 470 MHz. Band B
+    /// receives 108 to 524 MHz. The last frequency of each range is not received
+    /// any more.
+    #[must_use]
+    pub const fn receives(self, frequency: Frequency) -> bool {
+        match self {
+            Self::A => matches!(
+                frequency.as_hz(),
+                108_000_000..174_000_000 | 216_000_000..260_000_000 | 410_000_000..470_000_000
+            ),
+            Self::B => matches!(frequency.as_hz(), 108_000_000..524_000_000),
+        }
+    }
 }
 
 impl fmt::Display for Band {
@@ -110,7 +138,9 @@ impl From<OperatingMode> for u8 {
     }
 }
 
-/// A mode for [`Radio::set_operating_mode`](crate::Radio::set_operating_mode).
+/// A mode that a command sets, with
+/// [`Radio::tune`](crate::Radio::tune) or
+/// [`Radio::set_operating_mode`](crate::Radio::set_operating_mode).
 ///
 /// DR is not among them. It is a tuning mode,
 /// [`TuningMode::DStarRepeater`](crate::types::TuningMode::DStarRepeater).
@@ -210,6 +240,27 @@ mod tests {
         ] {
             assert_eq!(OperatingMode::from(raw), mode);
             assert_eq!(u8::from(mode), raw);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_band_receives_its_ranges_up_to_their_last_hertz() -> TestResult {
+        let on_both = |hz: u32| -> Result<(bool, bool), ValidationError> {
+            let frequency = Frequency::new(hz)?;
+            Ok((Band::A.receives(frequency), Band::B.receives(frequency)))
+        };
+        for (first, end) in [
+            (108_000_000, 174_000_000),
+            (216_000_000, 260_000_000),
+            (410_000_000, 470_000_000),
+        ] {
+            assert_eq!(on_both(first)?, (true, true), "{first}");
+            assert_eq!(on_both(end - 1)?, (true, true), "before {end}");
+            assert_eq!(on_both(end)?, (false, true), "{end}");
+        }
+        for hz in [215_999_999, 409_999_999, 523_999_999] {
+            assert_eq!(on_both(hz)?, (false, true), "{hz}");
         }
         Ok(())
     }

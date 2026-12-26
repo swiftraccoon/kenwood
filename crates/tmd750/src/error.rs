@@ -15,17 +15,15 @@
 //! often: the radio does not take the command in its present state.
 //!
 //! ```
-//! use kenwood_tmd750::types::{Band, CurrentMemorySelector};
+//! use kenwood_tmd750::types::{Band, SelectableMode};
 //! use kenwood_tmd750::{Error, ProtocolError, Radio};
 //! use kenwood_transport::Transport;
 //!
-//! /// The channel of band A, or `None` while the band is not in Memory mode.
-//! async fn channel<T: Transport>(
-//!     radio: &mut Radio<T>,
-//! ) -> Result<Option<CurrentMemorySelector>, Error> {
-//!     match radio.get_current_channel(Band::A).await {
-//!         Ok(channel) => Ok(Some(channel)),
-//!         Err(Error::Protocol(ProtocolError::NotAvailable { .. })) => Ok(None),
+//! /// Set band A to FM. This is `false` while the band is not in VFO mode.
+//! async fn set_fm<T: Transport>(radio: &mut Radio<T>) -> Result<bool, Error> {
+//!     match radio.set_operating_mode(Band::A, SelectableMode::Fm).await {
+//!         Ok(()) => Ok(true),
+//!         Err(Error::Protocol(ProtocolError::NotAvailable { .. })) => Ok(false),
 //!         Err(error) => Err(error),
 //!     }
 //! }
@@ -125,9 +123,16 @@ pub enum Error {
          port; use another port of the radio, or turn Menu 650 off at the radio"
     )]
     ModemOnThisPort,
-    /// The band does not receive the frequency that was asked for. The radio has
-    /// tuned it to another one nearby.
-    #[error("band {band} tuned {tuned}, not the requested {requested}")]
+    /// The radio tuned the band to another frequency than the one asked for.
+    ///
+    /// The band has a step that does not lead to it, and `tuned` is
+    /// `requested.rounded_to(step)`. Otherwise the frequency is outside the limits
+    /// of the band's VFO (Menu 100). [`Radio::tune`](crate::Radio::tune) takes a
+    /// step that leads to it, and goes beyond the limits.
+    #[error(
+        "band {band} tuned {tuned}, not {requested}, because {}",
+        adjustment_cause(*.requested, *.tuned, *.step)
+    )]
     FrequencyAdjusted {
         /// The band.
         band: crate::types::Band,
@@ -135,6 +140,58 @@ pub enum Error {
         requested: crate::types::Frequency,
         /// The frequency that the band has now.
         tuned: crate::types::Frequency,
+        /// The step that the band has there.
+        step: crate::types::StepSize,
+    },
+    /// The band does not receive the frequency, so it stays as it was.
+    ///
+    /// [`Band::receives`](crate::types::Band::receives) says what each band
+    /// receives.
+    #[error("band {band} does not receive {frequency}")]
+    NotReceived {
+        /// The band.
+        band: crate::types::Band,
+        /// The frequency.
+        frequency: crate::types::Frequency,
+    },
+    /// A band cannot be tuned to the frequency with this step. Nothing was sent.
+    #[error("a step of {step} does not lead to {frequency}")]
+    StepDoesNotFit {
+        /// The frequency.
+        frequency: crate::types::Frequency,
+        /// The step.
+        step: crate::types::StepSize,
+    },
+    /// A band cannot be tuned to the frequency, because it is between the multiples
+    /// of all steps. Nothing was sent.
+    ///
+    /// A memory channel can have it.
+    #[error("no step of the radio leads to {frequency}")]
+    NoStepFits {
+        /// The frequency.
+        frequency: crate::types::Frequency,
+    },
+    /// A band in VFO mode was to transmit on a frequency of its own. The radio takes
+    /// the number for an offset there, so nothing was sent.
+    ///
+    /// A memory channel can have such a frequency. Store one with
+    /// [`Radio::write_memory_channel`](crate::Radio::write_memory_channel), and go
+    /// to it with [`Radio::recall_channel`](crate::Radio::recall_channel).
+    #[error(
+        "band {band} can only transmit at an offset in VFO mode, not on {transmit}; a memory \
+         channel can have a transmit frequency of its own"
+    )]
+    SplitNeedsChannel {
+        /// The band.
+        band: crate::types::Band,
+        /// The transmit frequency.
+        transmit: crate::types::Frequency,
+    },
+    /// Nothing is stored in the channel, so the band did not go to it.
+    #[error("channel {channel} is empty")]
+    ChannelEmpty {
+        /// The channel.
+        channel: crate::types::ChannelSelector,
     },
     /// The radio steps only its control band, and `band` is the other one.
     ///
@@ -246,16 +303,15 @@ pub enum Error {
         /// The radio that answered.
         actual: crate::radio::Identity,
     },
-    /// The radio acknowledged a step of the frequency, but goes on reporting the
-    /// same frequency.
-    #[error("band {band} still reports {frequency} after an acknowledged {step} step")]
+    /// The radio acknowledged a step, but the band is still where it was.
+    #[error("band {band} is still on {position} after a step {direction}")]
     StepNotApplied {
         /// The band.
         band: crate::types::Band,
-        /// The frequency before the step and after it.
-        frequency: crate::types::Frequency,
-        /// The command, `UP` or `DW`.
-        step: CommandName,
+        /// Which way it was to go.
+        direction: crate::types::StepDirection,
+        /// Where it was before the step, and still is.
+        position: crate::types::Stepped,
     },
     /// The radio may still transmit, because it did not confirm the end (`RX`) of a
     /// transmission.
@@ -279,6 +335,19 @@ pub enum Error {
         /// The radio that is connected.
         actual: crate::radio::Identity,
     },
+}
+
+/// Why the radio tuned `tuned` when it was asked for `requested`.
+fn adjustment_cause(
+    requested: crate::types::Frequency,
+    tuned: crate::types::Frequency,
+    step: crate::types::StepSize,
+) -> String {
+    if requested.rounded_to(step) == tuned {
+        format!("its step is {step}")
+    } else {
+        "of the limits of its VFO (Menu 100)".to_owned()
+    }
 }
 
 /// A value that its type does not take.
@@ -414,6 +483,27 @@ pub enum ValidationError {
     InvalidMegahertzText {
         /// The text.
         text: String,
+    },
+    /// A text is none of the CTCSS tones in hertz.
+    /// [`CTCSS_DECIHERTZ`](kenwood_schema::CTCSS_DECIHERTZ) lists them.
+    #[error("{text:?} is none of the CTCSS tones in Hz, such as 88.5 or 100.0")]
+    UnknownTone {
+        /// The text.
+        text: String,
+    },
+    /// A text is none of the DCS codes. [`DCS_CODES`](kenwood_schema::DCS_CODES)
+    /// lists them.
+    #[error("{text:?} is none of the DCS codes, such as 023 or 754")]
+    UnknownDcsCode {
+        /// The text.
+        text: String,
+    },
+    /// A number of seconds since 1970 is outside the years 2000 to 2099, which the
+    /// clock of the radio has.
+    #[error("{seconds} seconds after 1970-01-01 are outside the years 2000 to 2099")]
+    UnixTimeOutOfRange {
+        /// The seconds.
+        seconds: i64,
     },
     /// A step size is not one digit from `0` to `9` or from `A` to `C`.
     #[error("step size {value:?} is not one hexadecimal digit from 0 to C")]

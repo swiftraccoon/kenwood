@@ -13,10 +13,10 @@ use crate::error::{SettingName, ValidationError};
 /// ```
 /// use kenwood_tmd750::types::ToneCode;
 ///
-/// let tone = ToneCode::from_decihertz(885).ok_or("not a tone of the radio")?;
-/// assert_eq!(tone.as_raw(), 8);
+/// let tone = ToneCode::from_hz_str("88.5")?;
 /// assert_eq!(tone.to_string(), "88.5 Hz");
-/// # Ok::<(), &str>(())
+/// assert_eq!(tone.as_raw(), 8);
+/// # Ok::<(), kenwood_tmd750::ValidationError>(())
 /// ```
 ///
 /// A command carries the place of the tone in
@@ -50,6 +50,26 @@ impl ToneCode {
         }
     }
 
+    /// The tone with this frequency in hertz, such as `88.5`, `100.0` or `100`.
+    ///
+    /// The text has at most one digit after the point, and no unit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::UnknownTone`] for another text, and for a
+    /// frequency that is none of the tones.
+    pub fn from_hz_str(text: &str) -> Result<Self, ValidationError> {
+        let (hertz, tenth) = text.split_once('.').unwrap_or((text, "0"));
+        let is_number = |digits: &str| digits.bytes().all(|byte| byte.is_ascii_digit());
+        Some(format!("{hertz}{tenth}"))
+            .filter(|digits| tenth.len() == 1 && is_number(digits))
+            .and_then(|digits| digits.parse().ok())
+            .and_then(Self::from_decihertz)
+            .ok_or_else(|| ValidationError::UnknownTone {
+                text: text.to_owned(),
+            })
+    }
+
     /// The tone with this frequency in tenths of a hertz, or `None` when the radio
     /// does not have it.
     #[must_use]
@@ -72,6 +92,16 @@ impl ToneCode {
     }
 }
 
+/// 88.5 Hz, the tone of a new radio.
+impl Default for ToneCode {
+    fn default() -> Self {
+        Self {
+            index: 8,
+            decihertz: 885,
+        }
+    }
+}
+
 impl fmt::Display for ToneCode {
     /// The frequency as the User Manual writes it, for example `88.5 Hz`.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -89,10 +119,10 @@ impl fmt::Display for ToneCode {
 /// ```
 /// use kenwood_tmd750::types::DcsCode;
 ///
-/// let code = DcsCode::from_code(23).ok_or("not a DCS code")?;
-/// assert_eq!(code.as_raw(), 0);
+/// let code = DcsCode::from_code_str("023")?;
 /// assert_eq!(code.to_string(), "D023");
-/// # Ok::<(), &str>(())
+/// assert_eq!(code.as_raw(), 0);
+/// # Ok::<(), kenwood_tmd750::ValidationError>(())
 /// ```
 ///
 /// A command carries the place of the code in
@@ -125,6 +155,25 @@ impl DcsCode {
         }
     }
 
+    /// The code with these three digits, such as `023`. A `D` may stand before
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::UnknownDcsCode`] for another text, and for digits
+    /// that are none of the codes.
+    pub fn from_code_str(text: &str) -> Result<Self, ValidationError> {
+        let digits = text.strip_prefix('D').unwrap_or(text);
+        Some(digits)
+            .filter(|digits| digits.len() == 3)
+            .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|digits| digits.parse().ok())
+            .and_then(Self::from_code)
+            .ok_or_else(|| ValidationError::UnknownDcsCode {
+                text: text.to_owned(),
+            })
+    }
+
     /// The code with these digits, for example `23` for `D023`, or `None` when the
     /// radio does not have it.
     #[must_use]
@@ -144,6 +193,13 @@ impl DcsCode {
     #[must_use]
     pub const fn code(self) -> u16 {
         self.code
+    }
+}
+
+/// D023, the code of a new radio.
+impl Default for DcsCode {
+    fn default() -> Self {
+        Self { index: 0, code: 23 }
     }
 }
 
@@ -398,7 +454,7 @@ impl fmt::Display for DigitalSquelch {
 }
 
 /// The code for [`DigitalSquelch::Code`], 0 to 99 (Menu 621).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct DigitalCode(u8);
 
 checked_integer_traits!(DigitalCode, u8, as_raw, ValidationError);
@@ -502,10 +558,17 @@ impl UrCallsign {
     /// one.
     pub(crate) fn kept(&self) -> Self {
         if self.0.is_empty() {
-            Self("CQCQCQ".to_owned())
+            Self::default()
         } else {
             self.clone()
         }
+    }
+}
+
+/// `CQCQCQ`, which calls everybody.
+impl Default for UrCallsign {
+    fn default() -> Self {
+        Self("CQCQCQ".to_owned())
     }
 }
 
@@ -563,6 +626,47 @@ mod tests {
         ] {
             let tone = ToneCode::new(number - 1)?;
             assert_eq!(tone.to_string(), text, "manual table number {number}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_tone_is_read_in_hertz() -> TestResult {
+        for (index, decihertz) in (0..=ToneCode::MAX).zip(CTCSS_DECIHERTZ) {
+            let text = format!("{}.{}", decihertz / 10, decihertz % 10);
+            assert_eq!(ToneCode::from_hz_str(&text)?, ToneCode::new(index)?);
+        }
+        assert_eq!(ToneCode::from_hz_str("100")?, ToneCode::new(12)?);
+        assert_eq!(ToneCode::default(), ToneCode::new(8)?);
+        for text in [
+            "", ".", "100.", ".5", "88", "88.50", "885", "88,5", "88.5 Hz", "+88.5", "100.1",
+            "6553.7",
+        ] {
+            let refused = ToneCode::from_hz_str(text);
+            assert!(
+                matches!(&refused, Err(ValidationError::UnknownTone { text: named }) if named == text),
+                "{text:?}: {refused:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_dcs_code_is_read_with_its_three_digits() -> TestResult {
+        for (index, digits) in (0..=DcsCode::MAX).zip(DCS_CODES) {
+            let code = DcsCode::new(index)?;
+            assert_eq!(DcsCode::from_code_str(&format!("{digits:03}"))?, code);
+            assert_eq!(DcsCode::from_code_str(&code.to_string())?, code);
+        }
+        assert_eq!(DcsCode::default(), DcsCode::new(0)?);
+        for text in [
+            "", "D", "23", "0023", "024", "d023", "DD023", "D023N", "+23",
+        ] {
+            let refused = DcsCode::from_code_str(text);
+            assert!(
+                matches!(&refused, Err(ValidationError::UnknownDcsCode { text: named }) if named == text),
+                "{text:?}: {refused:?}"
+            );
         }
         Ok(())
     }

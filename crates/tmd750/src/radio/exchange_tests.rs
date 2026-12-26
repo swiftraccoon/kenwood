@@ -5,7 +5,7 @@ use tokio::time::{Instant, timeout};
 
 use super::*;
 use crate::protocol::line::CatLine;
-use crate::types::{BandControl, SquelchLevel, TuningMode, VolumeLevel};
+use crate::types::{BandControl, SquelchLevel, StepCount, StepDirection, TuningMode, VolumeLevel};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -138,14 +138,15 @@ async fn what_does_more_the_second_time_is_sent_once() -> TestResult {
     let mut radio = identified(&[
         ("BE", "N\r"),
         ("BC", "BC 0,0\r"),
+        ("VM 0", "VM 0,0\r"),
         ("FQ 0", "FQ 0,0145000000\r"),
-        ("UP", "N\r"),
+        ("UP 001", "N\r"),
         ("VM 0,1", "N\r"),
     ])
     .await?;
     let beacon = radio.send_aprs_beacon().await;
     assert!(is_not_available(&beacon), "{beacon:?}");
-    let step = radio.frequency_up(Band::A).await;
+    let step = radio.step(Band::A, StepDirection::Up, StepCount::ONE).await;
     assert!(is_not_available(&step), "{step:?}");
     let line = radio.send_cat_line(&CatLine::new("VM 0,1")?).await?;
     assert_eq!(line, Response::NotAvailable);

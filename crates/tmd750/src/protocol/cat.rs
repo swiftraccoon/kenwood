@@ -26,18 +26,32 @@
 //!
 //! The methods of [`Radio`](crate::Radio) send these commands. They say what
 //! each one does and when the radio refuses it.
+//!
+//! # Commands without a method
+//!
+//! The radio knows some more commands, which do nothing in normal operation or
+//! which a program should not send:
+//!
+//! | Command | What the radio does |
+//! |---|---|
+//! | `AI`, `BL`, `FS`, `FT`, `FR`, `GM` | It answers `?`, whatever values follow |
+//! | `PS 0` | It answers `?`. No command switches it off |
+//! | `0E` | It answers `N`. The command ends a test mode, which `0G` begins |
+//! | `GE` | It does not answer |
+//! | `0G`, `US` | [`CatLine`] refuses them and says why |
 
 use std::borrow::Cow;
 
 use crate::error::{CommandName, ProtocolError, ReplyField, ReplyFieldError};
 use crate::types::{
     AmHighCut, AprsCallsign, BacklightControl, Band, BandControl, BandDisplay, BeaconMethod,
-    CHANNEL_FIELD_COUNT, CatChannelRecord, CatMemoryChannelRecord, CurrentMemorySelector,
-    DstarCallsignEntry, DstarCallsignText, DstarSlot, DvGatewayMode, FirmwareIdentity, Frequency,
-    GpsSettings, MemoryChannelAddress, MyPositionSelection, NmeaSentences, OperatingMode,
-    PacketDataRate, PowerLevel, RadioModel, RadioType, RealTimeClock, ResetKind, SMeterReading,
-    SelectableMode, SelectableTncMode, SelectableVoxMode, SerialInformation, SquelchLevel,
-    StepSize, TncMode, TuningMode, VolumeLevel, VoxDelay, VoxGain, VoxMode, WeatherChannel,
+    CHANNEL_FIELD_COUNT, CatChannelRecord, CatMemoryChannelRecord, ChannelSelector,
+    CurrentMemorySelector, DstarCallsignEntry, DstarCallsignText, DstarSlot, DvGatewayMode,
+    FirmwareIdentity, Frequency, GpsSettings, MemoryChannelAddress, MyPositionSelection,
+    NmeaSentences, OperatingMode, PacketDataRate, PowerLevel, RadioModel, RadioType, RealTimeClock,
+    ResetKind, SMeterReading, SelectableMode, SelectableTncMode, SelectableVoxMode,
+    SerialInformation, SquelchLevel, StepCount, StepDirection, StepSize, TncMode, TuningMode,
+    VolumeLevel, VoxDelay, VoxGain, VoxMode,
 };
 
 use super::channel::{parse_channel_fields, parse_memory_channel};
@@ -197,38 +211,33 @@ pub enum Command {
         /// Frequency to set.
         cut: AmHighCut,
     },
-    /// `UP`: step the frequency of the control band up.
-    FrequencyUp,
-    /// `DW`: step the frequency of the control band down.
-    FrequencyDown,
+    /// `UP <nnn>` or `DW <nnn>`: step the control band. The count always has three
+    /// digits.
+    ///
+    /// The radio goes so many steps in VFO and CALL mode, and one in Memory and DR
+    /// mode, whatever the count is.
+    Step {
+        /// `UP` or `DW`.
+        direction: StepDirection,
+        /// How many steps.
+        count: StepCount,
+    },
     /// `MR <band>`: read which channel the band is on.
     GetCurrentChannel {
         /// Band to query.
         band: Band,
     },
-    /// `MR <band>,<address>`: go to a memory channel.
-    RecallMemoryChannel {
+    /// `MR <band>,<channel>`: go to a memory channel or a weather channel.
+    RecallChannel {
         /// Band to change.
         band: Band,
         /// Channel to go to.
-        address: MemoryChannelAddress,
+        channel: ChannelSelector,
     },
-    /// `MR <band>,<A01 to A10>`: go to a weather channel.
-    RecallWeatherChannel {
-        /// Band to change.
-        band: Band,
-        /// Channel to go to.
-        channel: WeatherChannel,
-    },
-    /// `ME <address>`: read a memory channel.
+    /// `ME <channel>`: read a memory channel or a weather channel.
     GetMemoryChannel {
         /// Channel to read.
-        address: MemoryChannelAddress,
-    },
-    /// `ME <A01 to A10>`: read a weather channel.
-    GetWeatherChannel {
-        /// Channel to read.
-        channel: WeatherChannel,
+        channel: ChannelSelector,
     },
     /// `ME <address>,<20 values>`: store a memory channel.
     WriteMemoryChannel {
@@ -426,13 +435,12 @@ impl Command {
             Self::GetAttenuator { .. } | Self::SetAttenuator { .. } => CommandName::Ra,
             Self::GetStepSize { .. } | Self::SetStepSize { .. } => CommandName::Sf,
             Self::GetAmHighCut | Self::SetAmHighCut { .. } => CommandName::Sh,
-            Self::FrequencyUp => CommandName::Up,
-            Self::FrequencyDown => CommandName::Dw,
-            Self::GetCurrentChannel { .. }
-            | Self::RecallMemoryChannel { .. }
-            | Self::RecallWeatherChannel { .. } => CommandName::Mr,
+            Self::Step { direction, .. } => match direction {
+                StepDirection::Up => CommandName::Up,
+                StepDirection::Down => CommandName::Dw,
+            },
+            Self::GetCurrentChannel { .. } | Self::RecallChannel { .. } => CommandName::Mr,
             Self::GetMemoryChannel { .. }
-            | Self::GetWeatherChannel { .. }
             | Self::WriteMemoryChannel { .. }
             | Self::ClearMemoryChannel { .. } => CommandName::Me,
             Self::GetDstarCallsign { .. } | Self::SetDstarCallsign { .. } => CommandName::Dc,
@@ -481,10 +489,8 @@ impl Command {
                 | Self::SetStepSize { .. }
                 | Self::SetAmHighCut { .. }
                 | Self::SetRealTimeClock { .. }
-                | Self::FrequencyUp
-                | Self::FrequencyDown
-                | Self::RecallMemoryChannel { .. }
-                | Self::RecallWeatherChannel { .. }
+                | Self::Step { .. }
+                | Self::RecallChannel { .. }
                 | Self::WriteMemoryChannel { .. }
                 | Self::ClearMemoryChannel { .. }
                 | Self::SetBandControl { .. }
@@ -540,8 +546,7 @@ impl Command {
         self.is_write()
             && !matches!(
                 self,
-                Self::FrequencyUp
-                    | Self::FrequencyDown
+                Self::Step { .. }
                     | Self::Transmit
                     | Self::Receive
                     | Self::SendAprsBeacon
@@ -589,8 +594,6 @@ impl Command {
             | Self::PowerStatus
             | Self::RealTimeClock
             | Self::GetGatewayMode
-            | Self::FrequencyUp
-            | Self::FrequencyDown
             | Self::GetBandControl
             | Self::GetBandDisplay
             | Self::GetDstarSlot
@@ -653,15 +656,14 @@ impl Command {
             Self::SetStepSize { band, step } => {
                 Some(format!("{},{}", u8::from(band), step.wire_char()))
             }
+            Self::Step { count, .. } => Some(format!("{count:03}")),
             Self::GetAmHighCut
             | Self::GetMemoryCard
             | Self::SetAmHighCut { .. }
             | Self::SetRealTimeClock { .. }
             | Self::Reset { .. }
-            | Self::RecallMemoryChannel { .. }
-            | Self::RecallWeatherChannel { .. }
+            | Self::RecallChannel { .. }
             | Self::GetMemoryChannel { .. }
-            | Self::GetWeatherChannel { .. }
             | Self::WriteMemoryChannel { .. }
             | Self::ClearMemoryChannel { .. }
             | Self::GetDstarCallsign { .. }
@@ -695,14 +697,10 @@ impl Command {
             Self::SetAmHighCut { cut } => Some(format!("0,{}", cut.as_raw())),
             Self::SetRealTimeClock { clock } => Some(clock.to_wire_string()),
             Self::Reset { kind } => Some(kind.as_raw().to_string()),
-            Self::RecallMemoryChannel { band, address } => {
-                Some(format!("{},{}", u8::from(band), address.to_wire_string()))
-            }
-            Self::RecallWeatherChannel { band, channel } => {
+            Self::RecallChannel { band, channel } => {
                 Some(format!("{},{}", u8::from(band), channel.to_wire_string()))
             }
-            Self::GetMemoryChannel { address } => Some(address.to_wire_string()),
-            Self::GetWeatherChannel { channel } => Some(channel.to_wire_string()),
+            Self::GetMemoryChannel { channel } => Some(channel.to_wire_string()),
             Self::WriteMemoryChannel {
                 address,
                 ref record,
@@ -786,8 +784,9 @@ impl Command {
             Self::GetAmHighCut | Self::SetAmHighCut { .. } => {
                 matches!(response, Response::AmHighCut(_))
             }
-            Self::FrequencyUp => matches!(response, Response::FrequencyUpAck),
-            Self::FrequencyDown => matches!(response, Response::FrequencyDownAck),
+            Self::Step { direction, .. } => {
+                matches!(response, Response::StepAck { direction: reply } if *reply == direction)
+            }
             Self::Reset { .. } => false,
             Self::Raw { ref line } => line.mnemonic().as_str() == response.mnemonic(),
             Self::GetOperatingMode { .. }
@@ -811,10 +810,8 @@ impl Command {
             | Self::GetStepSize { .. }
             | Self::SetStepSize { .. }
             | Self::GetCurrentChannel { .. }
-            | Self::RecallMemoryChannel { .. }
-            | Self::RecallWeatherChannel { .. }
+            | Self::RecallChannel { .. }
             | Self::GetMemoryChannel { .. }
-            | Self::GetWeatherChannel { .. }
             | Self::WriteMemoryChannel { .. }
             | Self::ClearMemoryChannel { .. } => self.correlates_band(response),
             Self::GetDstarCallsign { .. }
@@ -896,26 +893,20 @@ impl Command {
                 matches!(response, Response::StepSize { band: reply, .. } if *reply == band)
             }
             Self::GetCurrentChannel { .. } => matches!(response, Response::CurrentChannel(_)),
-            Self::RecallMemoryChannel { band, address } => matches!(
+            Self::RecallChannel { band, channel } => matches!(
                 response,
-                Response::MemoryRecallAck { band: reply_band, address: reply_address }
-                    if *reply_band == band && *reply_address == address
-            ),
-            Self::RecallWeatherChannel { band, channel } => matches!(
-                response,
-                Response::WeatherRecallAck { band: reply_band, channel: reply_channel }
+                Response::RecallAck { band: reply_band, channel: reply_channel }
                     if *reply_band == band && *reply_channel == channel
             ),
-            Self::GetWeatherChannel { channel } => matches!(
+            Self::GetMemoryChannel { channel } => matches!(
                 response,
-                Response::WeatherChannel { channel: reply, .. } if *reply == channel
+                Response::MemoryChannel { channel: reply, .. } if *reply == channel
             ),
-            Self::GetMemoryChannel { address } | Self::WriteMemoryChannel { address, .. } => {
-                matches!(
-                    response,
-                    Response::MemoryChannel { address: reply, .. } if *reply == address
-                )
-            }
+            Self::WriteMemoryChannel { address, .. } => matches!(
+                response,
+                Response::MemoryChannel { channel: ChannelSelector::Memory(reply), .. }
+                    if *reply == address
+            ),
             Self::ClearMemoryChannel { address } => matches!(
                 response,
                 Response::MemoryChannelCleared { address: reply } if *reply == address
@@ -1093,38 +1084,25 @@ pub enum Response {
     },
     /// `SH 0,<cut>`.
     AmHighCut(AmHighCut),
-    /// `UP`.
-    FrequencyUpAck,
-    /// `DW`.
-    FrequencyDownAck,
+    /// `UP` or `DW`, without the count.
+    StepAck {
+        /// `UP` or `DW`.
+        direction: StepDirection,
+    },
     /// `MR <channel>`: the channel that the band is on. The reply does not name the
     /// band.
     CurrentChannel(CurrentMemorySelector),
-    /// `MR <band>,<address>`: the band has gone to this memory channel.
-    MemoryRecallAck {
+    /// `MR <band>,<channel>`: the band has gone to this channel.
+    RecallAck {
         /// Band reported by the radio.
         band: Band,
         /// The channel.
-        address: MemoryChannelAddress,
+        channel: ChannelSelector,
     },
-    /// `MR <band>,<A01 to A10>`: the band has gone to this weather channel.
-    WeatherRecallAck {
-        /// Band reported by the radio.
-        band: Band,
-        /// The channel.
-        channel: WeatherChannel,
-    },
-    /// `ME <address>,<record>`.
+    /// `ME <channel>,<record>`.
     MemoryChannel {
-        /// Address reported by the radio.
-        address: MemoryChannelAddress,
-        /// The stored channel.
-        record: CatMemoryChannelRecord,
-    },
-    /// `ME <A01 to A10>,<record>`.
-    WeatherChannel {
         /// Channel reported by the radio.
-        channel: WeatherChannel,
+        channel: ChannelSelector,
         /// The stored channel.
         record: CatMemoryChannelRecord,
     },
@@ -1231,14 +1209,14 @@ impl Response {
             Self::Attenuator { .. } => "RA",
             Self::StepSize { .. } => "SF",
             Self::AmHighCut(_) => "SH",
-            Self::FrequencyUpAck => "UP",
-            Self::FrequencyDownAck => "DW",
-            Self::CurrentChannel(_)
-            | Self::MemoryRecallAck { .. }
-            | Self::WeatherRecallAck { .. } => "MR",
-            Self::MemoryChannel { .. }
-            | Self::WeatherChannel { .. }
-            | Self::MemoryChannelCleared { .. } => "ME",
+            Self::StepAck {
+                direction: StepDirection::Up,
+            } => "UP",
+            Self::StepAck {
+                direction: StepDirection::Down,
+            } => "DW",
+            Self::CurrentChannel(_) | Self::RecallAck { .. } => "MR",
+            Self::MemoryChannel { .. } | Self::MemoryChannelCleared { .. } => "ME",
             Self::DstarCallsign(_) => "DC",
             Self::BandControl(_) => "BC",
             Self::BandDisplay(_) => "DL",
@@ -1534,55 +1512,51 @@ fn parse_band_levels(mnemonic: &str, payload: &str) -> Result<Option<Response>, 
     Ok(Some(response))
 }
 
-/// Read the three characters of a memory channel.
-fn memory_address(name: &str, command: CommandName) -> Result<MemoryChannelAddress, ProtocolError> {
-    MemoryChannelAddress::from_wire_str(name)
+/// Read the three characters of a memory channel or a weather channel.
+fn channel_selector(name: &str, command: CommandName) -> Result<ChannelSelector, ProtocolError> {
+    ChannelSelector::from_wire_str(name)
         .map_err(|error| field_error(command, ReplyField::Address, error))
+}
+
+/// Read the reply to a step, which has no values.
+fn step_ack(direction: StepDirection, payload: &str) -> Result<Response, ProtocolError> {
+    if payload.is_empty() {
+        return Ok(Response::StepAck { direction });
+    }
+    Err(field_error(
+        match direction {
+            StepDirection::Up => CommandName::Up,
+            StepDirection::Down => CommandName::Dw,
+        },
+        ReplyField::Payload,
+        ReplyFieldError::UnexpectedPayload {
+            value: payload.to_owned(),
+        },
+    ))
 }
 
 fn parse_memory(mnemonic: &str, payload: &str) -> Result<Option<Response>, ProtocolError> {
     let response = match mnemonic {
-        "UP" | "DW" if !payload.is_empty() => {
-            return Err(field_error(
-                if mnemonic == "UP" {
-                    CommandName::Up
-                } else {
-                    CommandName::Dw
-                },
-                ReplyField::Payload,
-                ReplyFieldError::UnexpectedPayload {
-                    value: payload.to_owned(),
-                },
-            ));
-        }
-        "UP" => Response::FrequencyUpAck,
-        "DW" => Response::FrequencyDownAck,
+        "UP" => step_ack(StepDirection::Up, payload)?,
+        "DW" => step_ack(StepDirection::Down, payload)?,
         "MR" => match payload.split_once(',') {
-            Some((band_field, name)) => {
-                let band = band(band_field, CommandName::Mr)?;
-                if let Ok(channel) = WeatherChannel::from_wire_str(name) {
-                    Response::WeatherRecallAck { band, channel }
-                } else {
-                    let address = memory_address(name, CommandName::Mr)?;
-                    Response::MemoryRecallAck { band, address }
-                }
-            }
+            Some((band_field, name)) => Response::RecallAck {
+                band: band(band_field, CommandName::Mr)?,
+                channel: channel_selector(name, CommandName::Mr)?,
+            },
             None => Response::CurrentChannel(
                 CurrentMemorySelector::from_wire_str(payload)
                     .map_err(|error| field_error(CommandName::Mr, ReplyField::Selector, error))?,
             ),
         },
         "ME" if !payload.contains(',') => Response::MemoryChannelCleared {
-            address: memory_address(payload, CommandName::Me)?,
+            address: MemoryChannelAddress::from_wire_str(payload)
+                .map_err(|error| field_error(CommandName::Me, ReplyField::Address, error))?,
         },
         "ME" => {
             let (name, record) = parse_memory_channel(payload)?;
-            if let Ok(channel) = WeatherChannel::from_wire_str(name) {
-                Response::WeatherChannel { channel, record }
-            } else {
-                let address = memory_address(name, CommandName::Me)?;
-                Response::MemoryChannel { address, record }
-            }
+            let channel = channel_selector(name, CommandName::Me)?;
+            Response::MemoryChannel { channel, record }
         }
         "DC" => {
             let [slot, callsign, memo] = split_exact::<3>(payload, CommandName::Dc)?;
@@ -1724,6 +1698,7 @@ fn parse_transmit(mnemonic: &str, payload: &str) -> Result<Option<Response>, Pro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::WeatherChannel;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1768,12 +1743,10 @@ mod tests {
             (Command::GetSmeter { band: Band::A }, b"SM 0\r"),
             (Command::GetBusy { band: Band::B }, b"BY 1\r"),
             (Command::GetAmHighCut, b"SH 0\r"),
-            (Command::FrequencyUp, b"UP\r"),
-            (Command::FrequencyDown, b"DW\r"),
             (Command::GetCurrentChannel { band: Band::A }, b"MR 0\r"),
             (
                 Command::GetMemoryChannel {
-                    address: MemoryChannelAddress::Priority,
+                    channel: MemoryChannelAddress::Priority.into(),
                 },
                 b"ME Pri\r",
             ),
@@ -1788,8 +1761,8 @@ mod tests {
             (Command::GetVox, b"VX\r"),
             (Command::GetVolume { band: Band::B }, b"AG 1\r"),
             (
-                Command::GetWeatherChannel {
-                    channel: WeatherChannel::new(1)?,
+                Command::GetMemoryChannel {
+                    channel: WeatherChannel::new(1)?.into(),
                 },
                 b"ME A01\r",
             ),
@@ -1902,22 +1875,43 @@ mod tests {
     }
 
     #[test]
-    fn global_setter_commands_encode_their_arguments() -> TestResult {
+    fn steps_and_recalls_encode_their_arguments() -> TestResult {
         assert_encodings(vec![
             (
-                Command::RecallMemoryChannel {
+                Command::Step {
+                    direction: StepDirection::Up,
+                    count: StepCount::ONE,
+                },
+                b"UP 001\r",
+            ),
+            (
+                Command::Step {
+                    direction: StepDirection::Down,
+                    count: StepCount::new(100)?,
+                },
+                b"DW 100\r",
+            ),
+            (
+                Command::RecallChannel {
                     band: Band::A,
-                    address: MemoryChannelAddress::regular(21)?,
+                    channel: MemoryChannelAddress::regular(21)?.into(),
                 },
                 b"MR 0,021\r",
             ),
             (
-                Command::RecallWeatherChannel {
+                Command::RecallChannel {
                     band: Band::B,
-                    channel: WeatherChannel::new(10)?,
+                    channel: WeatherChannel::new(10)?.into(),
                 },
                 b"MR 1,A10\r",
             ),
+        ]);
+        Ok(())
+    }
+
+    #[test]
+    fn global_setter_commands_encode_their_arguments() -> TestResult {
+        assert_encodings(vec![
             (
                 Command::SetBandControl {
                     roles: BandControl {
@@ -2247,22 +2241,22 @@ mod tests {
     fn weather_channel_replies_parse() -> TestResult {
         assert_eq!(
             Response::from_bytes(b"MR 1,A07")?,
-            Response::WeatherRecallAck {
+            Response::RecallAck {
                 band: Band::B,
-                channel: WeatherChannel::new(7)?
+                channel: WeatherChannel::new(7)?.into()
             }
         );
         assert_eq!(
             Response::from_bytes(b"MR A07")?,
             Response::CurrentChannel(CurrentMemorySelector::Weather(WeatherChannel::new(7)?))
         );
-        let Response::WeatherChannel { channel, record } = Response::from_bytes(
+        let Response::MemoryChannel { channel, record } = Response::from_bytes(
             b"ME A07,0162525000,0000000000,2,2,0,0,0,0,0,0,0,0,08,08,000,0,CQCQCQ,0,00,0",
         )?
         else {
-            return Err("ME A07 must parse as a weather channel".into());
+            return Err("ME A07 must parse as a channel".into());
         };
-        assert_eq!(channel, WeatherChannel::new(7)?);
+        assert_eq!(channel, WeatherChannel::new(7)?.into());
         assert_eq!(record.channel.receive_frequency.as_hz(), 162_525_000);
         for unknown in [
             b"ME A11,0162525000,0000000000,2,2,0,0,0,0,0,0,0,0,08,08,000,0,CQCQCQ,0,00,0"
@@ -2289,10 +2283,10 @@ mod tests {
     fn an_erased_ur_callsign_reads_as_empty() -> TestResult {
         let stored =
             b"ME A01,0162550000,0000000000,2,2,0,0,0,0,1,0,0,0,08,08,000,7,\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF,0,00,0";
-        let Response::WeatherChannel { channel, record } = Response::from_bytes(stored)? else {
-            return Err("ME A01 must parse as a weather channel".into());
+        let Response::MemoryChannel { channel, record } = Response::from_bytes(stored)? else {
+            return Err("ME A01 must parse as a channel".into());
         };
-        assert_eq!(channel, WeatherChannel::new(1)?);
+        assert_eq!(channel, WeatherChannel::new(1)?.into());
         assert_eq!(record.channel.receive_frequency.as_hz(), 162_550_000);
         assert_eq!(record.channel.ur_call.as_str(), "");
         let current =
@@ -2331,26 +2325,32 @@ mod tests {
 
     #[test]
     fn memory_replies_parse() -> TestResult {
-        assert_eq!(Response::from_bytes(b"UP")?, Response::FrequencyUpAck);
-        assert_eq!(Response::from_bytes(b"DW")?, Response::FrequencyDownAck);
+        for (line, direction) in [
+            (b"UP".as_slice(), StepDirection::Up),
+            (b"DW", StepDirection::Down),
+        ] {
+            let reply = Response::from_bytes(line)?;
+            assert_eq!(reply, Response::StepAck { direction });
+            assert_eq!(reply.mnemonic().as_bytes(), line);
+        }
         assert_eq!(
             Response::from_bytes(b"MR AP ")?,
             Response::CurrentChannel(CurrentMemorySelector::Aprs)
         );
         assert_eq!(
             Response::from_bytes(b"MR 0,021")?,
-            Response::MemoryRecallAck {
+            Response::RecallAck {
                 band: Band::A,
-                address: MemoryChannelAddress::regular(21)?
+                channel: MemoryChannelAddress::regular(21)?.into()
             }
         );
-        let Response::MemoryChannel { address, record } = Response::from_bytes(
+        let Response::MemoryChannel { channel, record } = Response::from_bytes(
             b"ME 021,0446000000,0000000000,2,2,0,0,0,0,0,0,0,0,08,08,000,0,CQCQCQ,0,00,0",
         )?
         else {
             return Err("ME must parse as a memory channel".into());
         };
-        assert_eq!(address, MemoryChannelAddress::regular(21)?);
+        assert_eq!(channel, MemoryChannelAddress::regular(21)?.into());
         assert!(!record.split());
         assert_eq!(
             Response::from_bytes(b"DC 1,,")?,
@@ -2558,11 +2558,13 @@ mod tests {
     #[test]
     fn memory_channel_writes_encode_parse_and_correlate() -> TestResult {
         let payload = "998,0146520000,0146540000,2,2,0,1,0,0,0,0,1,0,08,08,000,0,CQCQCQ,0,00,1";
-        let Response::MemoryChannel { address, record } =
+        let Response::MemoryChannel { channel, record } =
             Response::from_bytes(format!("ME {payload}").as_bytes())?
         else {
             return Err("ME must parse as a memory channel".into());
         };
+        let address = MemoryChannelAddress::regular(998)?;
+        assert_eq!(channel, address.into());
         let write = Command::WriteMemoryChannel {
             address,
             record: record.clone(),
@@ -2570,9 +2572,21 @@ mod tests {
         assert_eq!(write.encode(), format!("ME {payload}\r").into_bytes());
         assert!(write.is_write());
         assert!(write.correlates(&Response::MemoryChannel {
-            address,
+            channel,
             record: record.clone()
         }));
+        for other in [
+            MemoryChannelAddress::regular(997)?.into(),
+            WeatherChannel::new(1)?.into(),
+        ] {
+            let reply = Response::MemoryChannel {
+                channel: other,
+                record: record.clone(),
+            };
+            assert!(!write.correlates(&reply), "{reply:?}");
+            assert!(!Command::GetMemoryChannel { channel }.correlates(&reply));
+            assert!(Command::GetMemoryChannel { channel: other }.correlates(&reply));
+        }
         let clear = Command::ClearMemoryChannel { address };
         assert_eq!(clear.encode(), b"ME 998,\r");
         assert_eq!(
@@ -2580,11 +2594,52 @@ mod tests {
             Response::MemoryChannelCleared { address }
         );
         assert!(clear.correlates(&Response::MemoryChannelCleared { address }));
-        assert!(!clear.correlates(&Response::MemoryChannel { address, record }));
+        assert!(!clear.correlates(&Response::MemoryChannel { channel, record }));
         assert!(
             Response::from_bytes(b"ME 99").is_err(),
             "a cleared address keeps the three-character form"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn steps_and_recalls_correlate_by_direction_band_and_channel() -> TestResult {
+        let stepped = Response::StepAck {
+            direction: StepDirection::Up,
+        };
+        assert!(!Command::GetFrequency { band: Band::A }.correlates(&stepped));
+        for direction in [StepDirection::Up, StepDirection::Down] {
+            let step = Command::Step {
+                direction,
+                count: StepCount::ONE,
+            };
+            assert_eq!(
+                step.correlates(&stepped),
+                direction == StepDirection::Up,
+                "{direction:?}"
+            );
+        }
+        let memory: ChannelSelector = MemoryChannelAddress::regular(3)?.into();
+        let weather: ChannelSelector = WeatherChannel::new(3)?.into();
+        for (channel, other) in [
+            (memory, MemoryChannelAddress::regular(4)?.into()),
+            (weather, WeatherChannel::new(4)?.into()),
+            (memory, weather),
+        ] {
+            let recall = Command::RecallChannel {
+                band: Band::B,
+                channel,
+            };
+            for (reply, matches) in [
+                ((Band::B, channel), true),
+                ((Band::A, channel), false),
+                ((Band::B, other), false),
+            ] {
+                let (band, channel) = reply;
+                let ack = Response::RecallAck { band, channel };
+                assert_eq!(recall.correlates(&ack), matches, "{recall:?}: {ack:?}");
+            }
+        }
         Ok(())
     }
 
@@ -2600,7 +2655,6 @@ mod tests {
         };
         assert!(Command::GetFrequency { band: Band::A }.correlates(&frequency_a));
         assert!(!Command::GetFrequency { band: Band::A }.correlates(&frequency_b));
-        assert!(!Command::GetFrequency { band: Band::A }.correlates(&Response::FrequencyUpAck));
         assert!(Command::GetFrequency { band: Band::A }.correlates(&Response::Rejected));
         assert!(Command::GetFrequency { band: Band::A }.correlates(&Response::NotAvailable));
         assert!(
@@ -2609,35 +2663,6 @@ mod tests {
                 payload: String::new()
             })
         );
-        let recall = Command::RecallMemoryChannel {
-            band: Band::A,
-            address: MemoryChannelAddress::regular(21)?,
-        };
-        assert!(recall.correlates(&Response::MemoryRecallAck {
-            band: Band::A,
-            address: MemoryChannelAddress::regular(21)?
-        }));
-        assert!(!recall.correlates(&Response::MemoryRecallAck {
-            band: Band::A,
-            address: MemoryChannelAddress::regular(22)?
-        }));
-        let channel = WeatherChannel::new(3)?;
-        let recall = Command::RecallWeatherChannel {
-            band: Band::B,
-            channel,
-        };
-        assert!(recall.correlates(&Response::WeatherRecallAck {
-            band: Band::B,
-            channel
-        }));
-        assert!(!recall.correlates(&Response::WeatherRecallAck {
-            band: Band::A,
-            channel
-        }));
-        assert!(!recall.correlates(&Response::WeatherRecallAck {
-            band: Band::B,
-            channel: WeatherChannel::new(4)?
-        }));
         let slot = Command::GetDstarCallsign {
             slot: DstarSlot::new(2)?,
         };
@@ -2802,9 +2827,13 @@ mod tests {
             band,
             frequency: Frequency::new(145_190_000)?,
         };
-        let recall = Command::RecallMemoryChannel {
+        let recall = Command::RecallChannel {
             band,
-            address: MemoryChannelAddress::regular(1)?,
+            channel: MemoryChannelAddress::regular(1)?.into(),
+        };
+        let step = |direction| Command::Step {
+            direction,
+            count: StepCount::ONE,
         };
         let clear = Command::ClearMemoryChannel {
             address: MemoryChannelAddress::regular(1)?,
@@ -2822,8 +2851,8 @@ mod tests {
             (clear, false, true),
             (Command::EnterKiss { data_band: band }, false, true),
             (Command::Receive, true, true),
-            (Command::FrequencyUp, false, false),
-            (Command::FrequencyDown, false, false),
+            (step(StepDirection::Up), false, false),
+            (step(StepDirection::Down), false, false),
             (Command::Transmit, false, false),
             (Command::SendAprsBeacon, false, false),
             (reset, false, false),

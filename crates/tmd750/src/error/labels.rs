@@ -94,9 +94,9 @@ labels! {
         Sf => "SF",
         /// The highest audio frequency in AM.
         Sh => "SH",
-        /// One step up.
+        /// Steps up.
         Up => "UP",
-        /// One step down.
+        /// Steps down.
         Dw => "DW",
         /// The channel that a band is on.
         Mr => "MR",
@@ -328,6 +328,8 @@ labels! {
         ClockSecond => "clock second",
         /// The tuning mode: VFO, Memory, CALL or DR.
         TuningMode => "tuning mode",
+        /// The number of steps.
+        StepCount => "step count",
         /// The direction of the shift.
         ShiftDirection => "shift direction",
         /// The place of a channel in the memory.

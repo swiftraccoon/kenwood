@@ -17,8 +17,10 @@ pub const WIRE_DIGITS: usize = 10;
 /// | B | 108 to 524 MHz |
 ///
 /// The last frequency of each range is not received any more.
-/// [`Radio::set_frequency`](crate::Radio::set_frequency) says what the radio
-/// does with one that a band does not receive.
+/// [`Band::receives`](crate::types::Band::receives) tells it for one frequency.
+///
+/// A band is tuned in [steps](StepSize), so it takes only a frequency that is a
+/// multiple of its step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Frequency(u32);
 
@@ -93,7 +95,54 @@ impl Frequency {
     /// Whether the frequency is a multiple of `step`.
     #[must_use]
     pub const fn is_aligned_to(self, step: StepSize) -> bool {
-        self.0.is_multiple_of(step.as_hz())
+        self.multiple_below(step).0 == self.0
+    }
+
+    /// The frequency to which [`Radio::set_frequency`](crate::Radio::set_frequency)
+    /// tunes a band with `step` when it is asked for this one.
+    ///
+    /// This is the next lower multiple of the step. Only close below a multiple the
+    /// radio goes up to it, so that `118.016` stands for 118.016670 MHz: by at most
+    /// 750 Hz with 6.25 and 12.5 kHz, and by at most 670 Hz with 8.33 kHz. The radio
+    /// also goes up to 524 MHz in this way, but that is above [`Self::MAX_HZ`], so
+    /// there this is the multiple below.
+    ///
+    /// ```
+    /// use kenwood_tmd750::types::{Frequency, StepSize};
+    ///
+    /// let entered = Frequency::from_mhz_str("118.016")?;
+    /// assert_eq!(entered.rounded_to(StepSize::Hz8330).to_string(), "118.016670 MHz");
+    /// assert_eq!(entered.rounded_to(StepSize::Hz5000).to_string(), "118.015000 MHz");
+    /// # Ok::<(), kenwood_tmd750::ValidationError>(())
+    /// ```
+    #[must_use]
+    pub const fn rounded_to(self, step: StepSize) -> Self {
+        let reach = match step {
+            StepSize::Hz6250 | StepSize::Hz12500 => 750,
+            StepSize::Hz8330 => 670,
+            _ => 0,
+        };
+        match self.checked_add_hz(reach) {
+            Some(reached) => reached.multiple_below(step),
+            None => self.multiple_below(step),
+        }
+    }
+
+    /// The highest multiple of `step` that is not above the frequency. The lowest
+    /// frequency is a multiple of every step.
+    const fn multiple_below(self, step: StepSize) -> Self {
+        let above = match step {
+            StepSize::Hz8330 => {
+                let above_25_khz = self.0 % 25_000;
+                match above_25_khz {
+                    16_670.. => above_25_khz - 16_670,
+                    8_330.. => above_25_khz - 8_330,
+                    _ => above_25_khz,
+                }
+            }
+            _ => self.0 % step.as_hz(),
+        };
+        Self(self.0 - above)
     }
 
     /// The frequency `offset_hz` higher, or `None` above [`Self::MAX_HZ`].
@@ -134,6 +183,8 @@ pub struct OffsetFrequency(u32);
 checked_integer_traits!(OffsetFrequency, u32, as_hz, ValidationError);
 
 impl OffsetFrequency {
+    /// No offset.
+    pub const ZERO: Self = Self(0);
     /// The largest offset, 29.95 MHz.
     pub const MAX_HZ: u32 = 29_950_000;
 
@@ -242,8 +293,8 @@ impl fmt::Display for TransmitSetting {
 
 /// A frequency step (`SF`).
 ///
-/// [`Radio::set_step_size`](crate::Radio::set_step_size) says where the radio
-/// takes it.
+/// A band tunes only to multiples of its step. [`Self::for_frequency`] finds a
+/// step for a frequency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StepSize {
     /// 1 kHz (`0`).
@@ -254,7 +305,9 @@ pub enum StepSize {
     Hz5000 = 2,
     /// 6.25 kHz (`3`).
     Hz6250 = 3,
-    /// 8.33 kHz (`4`), only for the air band at 118 MHz.
+    /// 8.33 kHz (`4`), only below 136 MHz, where the air band is.
+    ///
+    /// It is a third of 25 kHz: 118.000000, 118.008330, 118.016670, 118.025000 MHz.
     Hz8330 = 4,
     /// 10 kHz (`5`).
     Hz10000 = 5,
@@ -292,7 +345,38 @@ impl StepSize {
         Self::Hz100000,
     ];
 
-    /// The step in hertz. That of 8.33 kHz is 8,330.
+    /// The first of the steps 5, 12.5, 6.25, 2.5, 1 and 8.33 kHz with which the
+    /// radio tunes to `frequency`, or `None` for one between all of them.
+    ///
+    /// ```
+    /// use kenwood_tmd750::types::{Frequency, StepSize};
+    ///
+    /// let channel = Frequency::from_mhz_str("446.00625")?;
+    /// assert_eq!(StepSize::for_frequency(channel), Some(StepSize::Hz6250));
+    /// # Ok::<(), kenwood_tmd750::ValidationError>(())
+    /// ```
+    #[must_use]
+    pub fn for_frequency(frequency: Frequency) -> Option<Self> {
+        [
+            Self::Hz5000,
+            Self::Hz12500,
+            Self::Hz6250,
+            Self::Hz2500,
+            Self::Hz1000,
+            Self::Hz8330,
+        ]
+        .into_iter()
+        .find(|step| step.fits(frequency))
+    }
+
+    /// Whether the radio tunes to `frequency` with this step.
+    pub(crate) const fn fits(self, frequency: Frequency) -> bool {
+        let radio_has_it = !matches!(self, Self::Hz8330) || frequency.as_hz() < 136_000_000;
+        radio_has_it && frequency.is_aligned_to(self)
+    }
+
+    /// The step in hertz. That of 8.33 kHz is 8,330, of which several do not add up
+    /// to a frequency with this step.
     #[must_use]
     pub const fn as_hz(self) -> u32 {
         match self {
@@ -507,6 +591,92 @@ mod tests {
         );
         assert_eq!(Frequency::new(Frequency::MAX_HZ)?.checked_add_hz(1), None);
         assert_eq!(Frequency::new(Frequency::MIN_HZ)?.checked_sub_hz(1), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_step_of_8_33_khz_divides_25_khz_into_three() -> TestResult {
+        let raster = [
+            118_000_000,
+            118_008_330,
+            118_016_670,
+            118_025_000,
+            118_033_330,
+            118_041_670,
+            118_050_000,
+        ];
+        for hz in raster {
+            assert!(
+                Frequency::new(hz)?.is_aligned_to(StepSize::Hz8330),
+                "{hz} Hz is on the raster"
+            );
+        }
+        for hz in [118_008_331, 118_016_660, 118_024_990, 118_029_170] {
+            assert!(
+                !Frequency::new(hz)?.is_aligned_to(StepSize::Hz8330),
+                "{hz} Hz is not on the raster"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rounding_goes_down_except_close_below_a_multiple() -> TestResult {
+        for (asked, step, tuned) in [
+            (433_920_000, StepSize::Hz25000, 433_900_000),
+            (433_999_999, StepSize::Hz100000, 433_900_000),
+            (146_522_499, StepSize::Hz2500, 146_520_000),
+            (146_018_000, StepSize::Hz6250, 146_018_750),
+            (146_017_999, StepSize::Hz6250, 146_012_500),
+            (146_011_750, StepSize::Hz12500, 146_012_500),
+            (146_011_749, StepSize::Hz12500, 146_000_000),
+            (118_008_000, StepSize::Hz8330, 118_008_330),
+            (118_016_000, StepSize::Hz8330, 118_016_670),
+            (118_015_999, StepSize::Hz8330, 118_008_330),
+            (118_024_330, StepSize::Hz8330, 118_025_000),
+            (118_024_329, StepSize::Hz8330, 118_016_670),
+            (Frequency::MIN_HZ, StepSize::Hz30000, Frequency::MIN_HZ),
+            (Frequency::MAX_HZ, StepSize::Hz6250, 523_993_750),
+        ] {
+            assert_eq!(
+                Frequency::new(asked)?.rounded_to(step).as_hz(),
+                tuned,
+                "{asked} Hz with {step}"
+            );
+        }
+        for step in StepSize::ALL {
+            for hz in [118_000_000, 145_000_000, 446_100_000] {
+                let tuned = Frequency::new(hz)?.rounded_to(step);
+                assert_eq!(tuned.rounded_to(step), tuned, "{tuned} with {step}");
+                assert!(tuned.is_aligned_to(step), "{tuned} with {step}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_step_for_a_frequency_is_one_with_which_the_radio_tunes_to_it() -> TestResult {
+        for (hz, step) in [
+            (146_520_000, Some(StepSize::Hz5000)),
+            (145_612_500, Some(StepSize::Hz12500)),
+            (446_006_250, Some(StepSize::Hz6250)),
+            (145_002_500, Some(StepSize::Hz2500)),
+            (145_001_000, Some(StepSize::Hz1000)),
+            (118_016_670, Some(StepSize::Hz8330)),
+            (135_991_670, Some(StepSize::Hz8330)),
+            (136_008_330, None),
+            (145_000_500, None),
+        ] {
+            assert_eq!(
+                StepSize::for_frequency(Frequency::new(hz)?),
+                step,
+                "{hz} Hz"
+            );
+        }
+        assert!(
+            !StepSize::Hz8330.fits(Frequency::new(145_000_000)?),
+            "the radio takes 8.33 kHz only below 136 MHz"
+        );
         Ok(())
     }
 

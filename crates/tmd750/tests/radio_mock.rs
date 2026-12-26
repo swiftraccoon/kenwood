@@ -184,29 +184,6 @@ async fn mode_selection_refuses_a_mismatched_write_echo_before_readback() -> Tes
 }
 
 #[tokio::test]
-async fn an_out_of_range_frequency_reports_where_the_radio_tuned() -> TestResult {
-    use kenwood_tmd750::types::Frequency;
-
-    let mut mock = MockTransport::new();
-    scripted_live_identity(&mut mock);
-    mock.expect(b"FQ 0,0300000000\r", b"FQ 0,0410000000\r");
-    let mut radio = Radio::new(mock);
-    let requested = Frequency::new(300_000_000)?;
-    let expected_tuned = Frequency::new(410_000_000)?;
-    let result = radio.set_frequency(Band::A, requested).await;
-    assert!(
-        matches!(
-            result,
-            Err(Error::FrequencyAdjusted { band: Band::A, requested: asked, tuned })
-                if asked == requested && tuned == expected_tuned
-        ),
-        "{result:?}"
-    );
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
 async fn mode_selection_reports_a_rejected_or_unavailable_write() -> TestResult {
     let mut mock = MockTransport::new();
     scripted_live_identity(&mut mock);
@@ -431,234 +408,9 @@ async fn aprs_callsign_write_refuses_a_mismatched_echo() -> TestResult {
 }
 
 #[tokio::test]
-async fn frequency_stepping_requires_the_control_band() -> TestResult {
-    use kenwood_tmd750::types::Frequency;
-
-    let mut mock = MockTransport::new();
-    scripted_live_identity(&mut mock);
-    mock.expect(b"BC\r", b"BC 0,0\r");
-    mock.expect(b"FQ 0\r", b"FQ 0,0145190000\r");
-    mock.expect(b"UP\r", b"UP\r");
-    mock.expect(b"FQ 0\r", b"FQ 0,0145190000\r");
-    mock.expect(b"FQ 0\r", b"FQ 0,0145195000\r");
-    mock.expect(b"BC\r", b"BC 0,0\r");
-    let mut radio = Radio::new(mock);
-    assert_eq!(
-        radio.frequency_up(Band::A).await?,
-        Frequency::new(145_195_000)?,
-        "a readback that still shows the old frequency is retried"
-    );
-    let refused = radio.frequency_down(Band::B).await;
-    assert!(
-        matches!(
-            refused,
-            Err(Error::NotControlBand {
-                band: Band::B,
-                control: Band::A
-            })
-        ),
-        "{refused:?}"
-    );
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_acknowledged_step_that_never_applies_is_an_error() -> TestResult {
-    use kenwood_tmd750::radio::STEP_READBACK_ATTEMPTS;
-
-    let mut mock = MockTransport::new();
-    scripted_live_identity(&mut mock);
-    mock.expect(b"BC\r", b"BC 0,0\r");
-    mock.expect(b"FQ 0\r", b"FQ 0,0145190000\r");
-    mock.expect(b"DW\r", b"DW\r");
-    for _ in 0..STEP_READBACK_ATTEMPTS {
-        mock.expect(b"FQ 0\r", b"FQ 0,0145190000\r");
-    }
-    let mut radio = Radio::new(mock);
-    let result = radio.frequency_down(Band::A).await;
-    assert!(
-        matches!(
-            result,
-            Err(Error::StepNotApplied {
-                band: Band::A,
-                step: CommandName::Dw,
-                ..
-            })
-        ),
-        "{result:?}"
-    );
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn memory_channel_writes_verify_the_echo_and_the_readback() -> TestResult {
-    use kenwood_tmd750::types::{CatMemoryChannelRecord, MemoryChannelAddress, UrCallsign};
-
-    const VFO: &str = "0145190000,0000600000,2,2,0,0,0,0,0,0,2,08,08,000,0,CQCQCQ,0,00";
-    const STORED: &str = "995,0145190000,0000600000,2,2,0,0,0,0,0,0,0,2,08,08,000,0,CQCQCQ,0,00,0";
-    const EMPTY_UR: &str = "995,0145190000,0000600000,2,2,0,0,0,0,0,0,0,2,08,08,000,0,,0,00,0";
-    let address = MemoryChannelAddress::regular(995)?;
-
-    let mut mock = MockTransport::new();
-    mock.expect(b"FO 0\r", format!("FO 0,{VFO}\r").as_bytes());
-    scripted_live_identity(&mut mock);
-    mock.expect(
-        format!("ME {STORED}\r").as_bytes(),
-        format!("ME {STORED}\r").as_bytes(),
-    );
-    mock.expect(b"ME 995\r", format!("ME {STORED}\r").as_bytes());
-    mock.expect(
-        format!("ME {EMPTY_UR}\r").as_bytes(),
-        format!("ME {EMPTY_UR}\r").as_bytes(),
-    );
-    mock.expect(b"ME 995\r", format!("ME {STORED}\r").as_bytes());
-    mock.expect(
-        format!("ME {STORED}\r").as_bytes(),
-        format!("ME {STORED}\r").as_bytes(),
-    );
-    mock.expect(
-        b"ME 995\r",
-        format!(
-            "ME {}\r",
-            STORED.replace("0145190000,0000", "0145200000,0000")
-        )
-        .as_bytes(),
-    );
-    let mut radio = Radio::new(mock);
-
-    let channel = radio.get_channel_record(Band::A).await?;
-    let request = CatMemoryChannelRecord::from_channel(channel.clone(), false);
-    assert_eq!(
-        radio.write_memory_channel(address, request.clone()).await?,
-        request
-    );
-
-    let mut empty_ur = request.clone();
-    empty_ur.channel.ur_call = UrCallsign::new("")?;
-    let stored = radio.write_memory_channel(address, empty_ur).await?;
-    assert_eq!(
-        stored.channel.ur_call.as_str(),
-        "CQCQCQ",
-        "an empty URCALL reads back as CQCQCQ"
-    );
-
-    let differing = radio.write_memory_channel(address, request).await;
-    assert!(
-        matches!(
-            differing,
-            Err(Error::Protocol(ProtocolError::ReadbackMismatch {
-                command: CommandName::Me,
-                ref observed,
-                ..
-            })) if observed.starts_with("0145200000,")
-        ),
-        "a readback that differs in another field is refused: {differing:?}"
-    );
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_vfo_record_write_reports_echo_and_readback_differences_as_wire_fields() -> TestResult {
-    use kenwood_tmd750::types::Frequency;
-
-    const BEFORE: &str = "0223020000,0001600000,8,8,0,0,0,0,0,0,0,08,08,000,0,CQCQCQ,0,00";
-    let after = BEFORE.replacen("0223020000", "0223040000", 1);
-    let mut mock = MockTransport::new();
-    mock.expect(b"FO 1\r", format!("FO 1,{BEFORE}\r").as_bytes());
-    scripted_live_identity(&mut mock);
-    mock.expect(
-        format!("FO 1,{after}\r").as_bytes(),
-        format!("FO 1,{after}\r").as_bytes(),
-    );
-    mock.expect(b"FO 1\r", format!("FO 1,{after}\r").as_bytes());
-    mock.expect(
-        format!("FO 1,{BEFORE}\r").as_bytes(),
-        format!("FO 1,{after}\r").as_bytes(),
-    );
-    mock.expect(
-        format!("FO 1,{after}\r").as_bytes(),
-        format!("FO 1,{after}\r").as_bytes(),
-    );
-    mock.expect(b"FO 1\r", format!("FO 1,{BEFORE}\r").as_bytes());
-    let mut radio = Radio::new(mock);
-
-    let original = radio.get_channel_record(Band::B).await?;
-    let mut moved = original.clone();
-    moved.receive_frequency = Frequency::new(223_040_000)?;
-    assert_eq!(radio.set_channel_record(Band::B, &moved).await?, moved);
-
-    let echoed = radio.set_channel_record(Band::B, &original).await;
-    assert!(
-        matches!(
-            echoed,
-            Err(Error::Protocol(ProtocolError::EchoMismatch {
-                command: CommandName::Fo,
-                ref requested,
-                ref echoed,
-            })) if requested == BEFORE && *echoed == after
-        ),
-        "{echoed:?}"
-    );
-    let read_back = radio.set_channel_record(Band::B, &moved).await;
-    assert!(
-        matches!(
-            read_back,
-            Err(Error::Protocol(ProtocolError::ReadbackMismatch {
-                command: CommandName::Fo,
-                ref requested,
-                ref observed,
-            })) if *requested == after && observed == BEFORE
-        ),
-        "{read_back:?}"
-    );
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_vfo_record_without_a_urcall_is_stored_with_cq() -> TestResult {
-    use kenwood_tmd750::types::UrCallsign;
-
-    const STORED: &str = "0223020000,0001600000,8,8,0,0,0,0,0,0,0,08,08,000,0,CQCQCQ,0,00";
-    let empty = STORED.replacen("CQCQCQ", "", 1);
-    let other = STORED.replacen("CQCQCQ", "N0CALL", 1);
-    let reply = |fields: &str| format!("FO 1,{fields}\r").into_bytes();
-    let mut mock = MockTransport::new();
-    mock.expect(b"FO 1\r", reply(STORED));
-    scripted_live_identity(&mut mock);
-    mock.expect(reply(&empty), reply(STORED));
-    mock.expect(b"FO 1\r", reply(STORED));
-    mock.expect(reply(&empty), reply(&other));
-    let mut radio = Radio::new(mock);
-
-    let stored = radio.get_channel_record(Band::B).await?;
-    let mut without = stored.clone();
-    without.ur_call = UrCallsign::new("")?;
-    assert_eq!(radio.set_channel_record(Band::B, &without).await?, stored);
-    let result = radio.set_channel_record(Band::B, &without).await;
-    assert!(
-        matches!(
-            result,
-            Err(Error::Protocol(ProtocolError::EchoMismatch {
-                command: CommandName::Fo,
-                ref requested,
-                ref echoed,
-            })) if requested == STORED && *echoed == other
-        ),
-        "{result:?}"
-    );
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
 async fn typed_reads_cover_the_remaining_state() -> TestResult {
     use kenwood_tmd750::types::{
-        BeaconMethod, CurrentMemorySelector, DstarSlot, MemoryChannelAddress, PacketDataRate,
-        TncMode, TncState, TuningMode, VoxMode,
+        BeaconMethod, DstarSlot, MemoryChannelAddress, PacketDataRate, TncMode, TncState, VoxMode,
     };
 
     let mut mock = MockTransport::new();
@@ -669,8 +421,6 @@ async fn typed_reads_cover_the_remaining_state() -> TestResult {
         b"FO 0\r",
         b"FO 0,0145190000,0000600000,2,2,0,0,0,0,0,0,2,08,08,000,0,CQCQCQ,0,00\r",
     );
-    mock.expect(b"VM 0\r", b"VM 0,1\r");
-    mock.expect(b"MR 0\r", b"MR AP \r");
     mock.expect(b"ME 000\r", b"N\r");
     mock.expect(b"DC 1\r", b"DC 1,,\r");
     mock.expect(b"DS\r", b"DS 1\r");
@@ -699,11 +449,6 @@ async fn typed_reads_cover_the_remaining_state() -> TestResult {
             .as_hz(),
         145_190_000
     );
-    assert_eq!(radio.get_tuning_mode(Band::A).await?, TuningMode::Memory);
-    assert_eq!(
-        radio.get_current_channel(Band::A).await?,
-        CurrentMemorySelector::Aprs
-    );
     assert_eq!(
         radio
             .get_memory_channel(MemoryChannelAddress::regular(0)?)
@@ -731,62 +476,6 @@ async fn typed_reads_cover_the_remaining_state() -> TestResult {
     assert_eq!(radio.get_smeter(Band::B).await?.as_raw(), 9);
     assert!(radio.get_busy(Band::B).await?);
     assert!(radio.get_memory_card_ready().await?);
-    radio.into_transport().assert_complete();
-    Ok(())
-}
-
-#[tokio::test]
-async fn weather_channels_are_named_read_and_recalled() -> TestResult {
-    use kenwood_tmd750::types::{CurrentMemorySelector, WeatherChannel};
-
-    let channel = WeatherChannel::new(1)?;
-    let mut mock = MockTransport::new();
-    mock.expect(b"MR 1\r", b"MR A07\r");
-    mock.expect(
-        b"ME A01\r",
-        b"ME A01,0162550000,0000000000,2,2,0,0,0,0,0,0,0,0,08,08,000,0,CQCQCQ,0,00,0\r",
-    );
-    mock.expect(b"ME A10\r", b"N\r");
-    mock.expect(b"ID\r", b"ID TM-D750\r");
-    mock.expect(b"FV\r", b"FV 1.02\r");
-    mock.expect(b"TY\r", b"TY K,2,1\r");
-    mock.expect(b"MR 1,A01\r", b"MR 1,A01\r");
-    mock.expect(b"MR 1\r", b"MR A01\r");
-    mock.expect(b"MR 0,A01\r", b"N\r");
-    mock.expect(b"MR 0,A01\r", b"N\r");
-    mock.expect(b"MR 1,A01\r", b"MR 1,A01\r");
-    mock.expect(b"MR 1\r", b"MR A02\r");
-    let mut radio = Radio::new(mock);
-    assert_eq!(
-        radio.get_current_channel(Band::B).await?,
-        CurrentMemorySelector::Weather(WeatherChannel::new(7)?)
-    );
-    let stored = radio
-        .get_weather_channel(channel)
-        .await?
-        .ok_or("a stored weather channel")?;
-    assert_eq!(stored.channel.receive_frequency.as_hz(), 162_550_000);
-    assert_eq!(
-        radio.get_weather_channel(WeatherChannel::new(10)?).await?,
-        None
-    );
-    radio.recall_weather_channel(Band::B, channel).await?;
-    let refused = radio.recall_weather_channel(Band::A, channel).await;
-    assert!(
-        matches!(
-            refused,
-            Err(Error::Protocol(ProtocolError::NotAvailable { .. }))
-        ),
-        "{refused:?}"
-    );
-    let elsewhere = radio.recall_weather_channel(Band::B, channel).await;
-    assert!(
-        matches!(
-            elsewhere,
-            Err(Error::Protocol(ProtocolError::ReadbackMismatch { .. }))
-        ),
-        "{elsewhere:?}"
-    );
     radio.into_transport().assert_complete();
     Ok(())
 }

@@ -70,7 +70,7 @@ use std::fmt;
 
 use kenwood_transport::Transport;
 
-use crate::error::{Error, ProtocolError};
+use crate::error::Error;
 use crate::radio::Radio;
 use crate::types::{
     Band, BandControl, BandDisplay, BeaconMethod, CatChannelRecord, CurrentMemorySelector,
@@ -361,25 +361,6 @@ impl<T: Transport> Radio<T> {
             volume: self.get_volume(band).await?,
             attenuator: self.get_attenuator(band).await?,
         })
-    }
-
-    /// The tuning mode, with the channel in use in Memory mode.
-    async fn read_tuning(
-        &mut self,
-        band: Band,
-    ) -> Result<(TuningMode, Option<CurrentMemorySelector>), Error> {
-        let tuning = self.get_tuning_mode(band).await?;
-        if tuning != TuningMode::Memory {
-            return Ok((tuning, None));
-        }
-        match self.get_current_channel(band).await {
-            Ok(channel) => Ok((tuning, Some(channel))),
-            // The band left Memory mode between the two commands.
-            Err(Error::Protocol(ProtocolError::NotAvailable { .. })) => {
-                Ok((self.get_tuning_mode(band).await?, None))
-            }
-            Err(error) => Err(error),
-        }
     }
 }
 

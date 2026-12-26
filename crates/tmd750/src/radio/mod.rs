@@ -5,27 +5,26 @@
 //! into programming mode, in which a program reads and writes its memory.
 //!
 //! ```rust,no_run
-//! use kenwood_tmd750::types::{Band, Frequency, PowerLevel, StepSize, TuningMode};
+//! use kenwood_tmd750::types::{Band, Frequency, PowerLevel, SelectableMode, Tuning};
 //! use kenwood_tmd750::{Error, Radio};
 //! use kenwood_transport::Transport;
 //!
 //! async fn tune<T: Transport>(radio: &mut Radio<T>) -> Result<(), Error> {
-//!     radio.set_tuning_mode(Band::A, TuningMode::Vfo).await?;
-//!     radio.set_step_size(Band::A, StepSize::Hz5000).await?;
-//!     radio.set_frequency(Band::A, Frequency::from_mhz_str("146.520")?).await?;
-//!     radio.set_power_level(Band::A, PowerLevel::Low).await?;
-//!     println!("{}", radio.get_channel_record(Band::A).await?);
-//!     Ok(())
+//!     let simplex = Tuning::new(Frequency::from_mhz_str("146.520")?, SelectableMode::Fm);
+//!     println!("{}", radio.tune(Band::A, &simplex).await?);
+//!     radio.set_power_level(Band::A, PowerLevel::Low).await
 //! }
 //! ```
 //!
 //! | To | Use |
 //! |---|---|
+//! | tune a band, with its mode, offset and tone | [`Radio::tune`] |
+//! | step to the next frequency or channel | [`Radio::step`] |
+//! | scan | no command starts a scan. Call [`Radio::step`] or [`Radio::recall_channel`], and [`Radio::get_busy`] after each |
 //! | read or change one thing | the `get_*` and `set_*` methods of [`Radio`] |
+//! | set the clock | [`Radio::set_real_time_clock`] |
 //! | see everything at once, or follow it | [`Radio::read_status`], [`Radio::watch`] |
-//! | step the frequency | [`Radio::frequency_up`], [`Radio::frequency_down`] |
-//! | scan | the radio has no command for it; step or recall channels, and call [`Radio::get_busy`] after each |
-//! | use memory channels | [`Radio::get_memory_channel`], [`Radio::recall_memory_channel`], [`Radio::program_memory_channels`] |
+//! | use memory channels | [`Radio::recall_channel`], [`Radio::get_memory_channel`], [`Radio::write_memory_channel`], [`Radio::program_memory_channels`] |
 //! | transmit | [`Radio::transmit_for`], [`Radio::transmit_until`], [`Radio::send_aprs_beacon`] |
 //! | get the position, packets, waypoints and D-STAR data | [`Radio::read_position`], [`Radio::next_output`] |
 //! | send a command that has no method | [`Radio::send_cat_line`] |
@@ -56,7 +55,6 @@ use crate::types::{
 };
 use kenwood_transport::Transport;
 
-pub use cat::{STEP_READBACK_ATTEMPTS, STEP_READBACK_INTERVAL, STEP_SETTLE, STEP_SPACING};
 pub use channel_batch::{ChannelBatchError, ChannelWrite, ProgrammedChannels};
 pub use position::POSITION_TIMEOUT;
 pub use programming::{KEEP_ALIVE_INTERVAL, McpJournal, McpSession, SESSION_IDLE_LIMIT};

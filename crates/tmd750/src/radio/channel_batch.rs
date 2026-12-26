@@ -36,15 +36,15 @@ impl<T: Transport> Radio<T> {
     /// ```rust,no_run
     /// use kenwood_tmd750::Radio;
     /// use kenwood_tmd750::radio::ChannelWrite;
-    /// use kenwood_tmd750::types::{CatMemoryChannelRecord, MemoryChannelAddress};
+    /// use kenwood_tmd750::types::{Frequency, MemoryChannelAddress, SelectableMode, Tuning};
     /// use kenwood_transport::Transport;
     ///
     /// async fn fill<T: Transport>(
     ///     radio: &mut Radio<T>,
-    ///     simplex: CatMemoryChannelRecord,
     /// ) -> Result<(), Box<dyn std::error::Error>> {
+    ///     let simplex = Tuning::new(Frequency::from_mhz_str("146.520")?, SelectableMode::Fm);
     ///     let writes = [
-    ///         (MemoryChannelAddress::regular(40)?, ChannelWrite::Store(simplex)),
+    ///         (MemoryChannelAddress::regular(40)?, ChannelWrite::Store(simplex.into())),
     ///         (MemoryChannelAddress::regular(41)?, ChannelWrite::Clear),
     ///     ];
     ///     let done = radio.program_memory_channels(&writes, |_| {}).await?;

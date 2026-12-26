@@ -1296,6 +1296,8 @@ pub struct ClockComponents {
 /// assert_eq!(RealTimeClock::new(noon)?.to_string(), "2026-06-01 12:00:00");
 /// # Ok::<(), kenwood_tmd750::ValidationError>(())
 /// ```
+///
+/// [`Self::from_unix_time`] makes it from the clock of a computer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RealTimeClock(ClockComponents);
 
@@ -1362,6 +1364,54 @@ impl RealTimeClock {
             });
         }
         Ok(Self(components))
+    }
+
+    /// The date and the time so many seconds after 1970-01-01 00:00:00.
+    ///
+    /// The clock of a computer counts these seconds in UTC. Add the seconds by
+    /// which the local time is ahead of UTC, and subtract those by which it is
+    /// behind:
+    ///
+    /// ```
+    /// use std::time::SystemTime;
+    ///
+    /// use kenwood_tmd750::types::RealTimeClock;
+    ///
+    /// let utc = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
+    /// let four_hours_behind = RealTimeClock::from_unix_time(i64::try_from(utc)? - 4 * 3600)?;
+    /// # let _ = four_hours_behind;
+    /// assert_eq!(RealTimeClock::from_unix_time(1_780_315_200)?.to_string(), "2026-06-01 12:00:00");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::UnixTimeOutOfRange`] outside the years 2000 to
+    /// 2099.
+    pub fn from_unix_time(seconds: i64) -> Result<Self, ValidationError> {
+        const DAY: i64 = 24 * 60 * 60;
+        const DAYS_FROM_1970_TO_2000: i64 = 10_957;
+        let mut days = (2000..2100)
+            .flat_map(|year| (1..=12).map(move |month| (year, month)))
+            .flat_map(|(year, month)| {
+                (1..=days_in_month(year, month)).map(move |day| (year, month, day))
+            });
+        let (year, month, day) = usize::try_from(seconds.div_euclid(DAY) - DAYS_FROM_1970_TO_2000)
+            .ok()
+            .and_then(|day| days.nth(day))
+            .ok_or(ValidationError::UnixTimeOutOfRange { seconds })?;
+        let time = seconds.rem_euclid(DAY);
+        let part = |value: i64| {
+            u8::try_from(value).unwrap_or_else(|_| unreachable!("no part of a time is above 59"))
+        };
+        Self::new(ClockComponents {
+            year,
+            month,
+            day,
+            hour: part(time / 3600),
+            minute: part(time / 60 % 60),
+            second: part(time % 60),
+        })
     }
 
     /// Read the twelve digits of a command.
@@ -1887,6 +1937,37 @@ mod tests {
                 RealTimeClock::from_wire_str(text)?.seconds_since_2000(),
                 seconds,
                 "{text}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_unix_time_becomes_a_date_and_a_time_of_the_century() -> TestResult {
+        for (seconds, text) in [
+            (946_684_800, "2000-01-01 00:00:00"),
+            (951_782_399, "2000-02-28 23:59:59"),
+            (951_782_400, "2000-02-29 00:00:00"),
+            (951_868_800, "2000-03-01 00:00:00"),
+            (1_234_567_890, "2009-02-13 23:31:30"),
+            (1_709_251_199, "2024-02-29 23:59:59"),
+            (1_798_761_599, "2026-12-31 23:59:59"),
+            (1_798_761_600, "2027-01-01 00:00:00"),
+            (4_102_444_799, "2099-12-31 23:59:59"),
+        ] {
+            let clock = RealTimeClock::from_unix_time(seconds)?;
+            assert_eq!(clock.to_string(), text, "{seconds}");
+            assert_eq!(
+                i64::from(clock.seconds_since_2000()) + 946_684_800,
+                seconds,
+                "{text}"
+            );
+        }
+        for seconds in [946_684_799, 4_102_444_800, 0, -1, i64::MIN, i64::MAX] {
+            let refused = RealTimeClock::from_unix_time(seconds);
+            assert!(
+                matches!(refused, Err(ValidationError::UnixTimeOutOfRange { seconds: named }) if named == seconds),
+                "{seconds}: {refused:?}"
             );
         }
         Ok(())

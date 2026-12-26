@@ -4,24 +4,26 @@
 //! 40:
 //!
 //! ```rust,no_run
-//! use kenwood_tmd750::types::{Band, CatMemoryChannelRecord, MemoryChannelAddress};
+//! use kenwood_tmd750::types::{Band, MemoryChannelAddress};
 //! use kenwood_tmd750::{Error, Radio};
 //! use kenwood_transport::Transport;
 //!
 //! async fn keep<T: Transport>(radio: &mut Radio<T>) -> Result<(), Error> {
 //!     let tuned = radio.get_channel_record(Band::A).await?;
-//!     let channel = CatMemoryChannelRecord::from_channel(tuned, false);
-//!     radio.write_memory_channel(MemoryChannelAddress::regular(40)?, channel).await?;
+//!     radio.write_memory_channel(MemoryChannelAddress::regular(40)?, tuned).await?;
 //!     Ok(())
 //! }
 //! ```
+//!
+//! [`Tuning`] is the short form for a frequency, an offset and a tone. Both
+//! records can be made from it.
 
 use std::fmt;
 
 use crate::types::{
-    CrossTone, CrossToneField, DcsCode, DigitalCode, DigitalSquelch, Frequency,
-    MemoryChannelAddress, OperatingMode, ShiftDirection, StepSize, ToneCode, ToneMode,
-    TransmitSetting, UrCallsign,
+    ChannelTone, ChannelTransmit, CrossTone, CrossToneField, DcsCode, DigitalCode, DigitalSquelch,
+    Frequency, MemoryChannelAddress, OffsetFrequency, OperatingMode, ShiftDirection, StepSize,
+    ToneCode, ToneMode, TransmitSetting, Tuning, UrCallsign,
 };
 
 /// How many fields a [`CatChannelRecord`] has in a command.
@@ -34,18 +36,23 @@ pub struct CatChannelRecord {
     /// Where it receives.
     pub receive_frequency: Frequency,
     /// Where it transmits: at an offset, or on a frequency of its own (split).
+    ///
+    /// Only a memory channel can have a frequency of its own. A band in VFO mode
+    /// always has an offset, which counts when `shift` is not
+    /// [`ShiftDirection::Simplex`]. [`Self::set_transmit`] sets both.
     pub transmit: TransmitSetting,
     /// The step for tuning.
     pub receive_step: StepSize,
-    /// The step for the transmit frequency. For a band it is the same as the one
-    /// for tuning.
+    /// The step for a transmit frequency of its own.
+    /// [`Radio::set_step_size`](crate::Radio::set_step_size) does not change it.
     pub transmit_step: StepSize,
     /// The mode.
     pub mode: OperatingMode,
-    /// Which of the tones and codes below are in use.
+    /// Which of the tones and codes below are in use. [`Self::set_tone`] sets it
+    /// together with them.
     pub tone_mode: ToneMode,
     /// Whether reverse is on. The band then receives where it would transmit, and
-    /// the other way round.
+    /// the other way round. The frequencies in the record stay as they are.
     pub reverse: bool,
     /// On which side the offset is.
     pub shift: ShiftDirection,
@@ -69,6 +76,75 @@ pub struct CatChannelRecord {
 }
 
 impl CatChannelRecord {
+    /// Set where it transmits.
+    ///
+    /// [`ChannelTransmit::Simplex`] keeps an offset in the record, so that it is
+    /// there when the operator turns the shift on.
+    pub const fn set_transmit(&mut self, transmit: ChannelTransmit) {
+        (self.shift, self.transmit) = match transmit {
+            ChannelTransmit::Simplex => (
+                ShiftDirection::Simplex,
+                match self.transmit {
+                    TransmitSetting::Offset(offset) => TransmitSetting::Offset(offset),
+                    TransmitSetting::Split(_) => TransmitSetting::Offset(OffsetFrequency::ZERO),
+                },
+            ),
+            ChannelTransmit::Plus(offset) => {
+                (ShiftDirection::Plus, TransmitSetting::Offset(offset))
+            }
+            ChannelTransmit::Minus(offset) => {
+                (ShiftDirection::Minus, TransmitSetting::Offset(offset))
+            }
+            ChannelTransmit::Split(frequency) => {
+                (ShiftDirection::Simplex, TransmitSetting::Split(frequency))
+            }
+        };
+    }
+
+    /// Set what it sends beside the voice, and what opens the squelch.
+    ///
+    /// The tones and codes that `tone` does not name stay in the record.
+    pub fn set_tone(&mut self, tone: ChannelTone) {
+        self.tone_mode = match tone {
+            ChannelTone::Off => ToneMode::Off,
+            ChannelTone::Tone(tone) => {
+                self.tone_code = tone;
+                ToneMode::Tone
+            }
+            ChannelTone::Ctcss(tone) => {
+                self.ctcss_code = tone;
+                ToneMode::Ctcss
+            }
+            ChannelTone::Dcs(code) => {
+                self.dcs_code = code;
+                ToneMode::Dcs
+            }
+            ChannelTone::DcsOff(code) => {
+                self.dcs_code = code;
+                self.cross_tone = CrossTone::DcsOff.into();
+                ToneMode::CrossTone
+            }
+            ChannelTone::ToneDcs(tone, code) => {
+                self.tone_code = tone;
+                self.dcs_code = code;
+                self.cross_tone = CrossTone::ToneDcs.into();
+                ToneMode::CrossTone
+            }
+            ChannelTone::DcsCtcss(code, tone) => {
+                self.dcs_code = code;
+                self.ctcss_code = tone;
+                self.cross_tone = CrossTone::DcsCtcss.into();
+                ToneMode::CrossTone
+            }
+            ChannelTone::ToneCtcss(sent, needed) => {
+                self.tone_code = sent;
+                self.ctcss_code = needed;
+                self.cross_tone = CrossTone::ToneCtcss.into();
+                ToneMode::CrossTone
+            }
+        };
+    }
+
     /// The 18 fields for a command, separated by commas.
     #[must_use]
     pub fn to_wire_fields(&self) -> String {
@@ -99,6 +175,41 @@ impl CatChannelRecord {
             self.digital_squelch.as_raw().to_string(),
             format!("{:02}", self.digital_code.as_raw()),
         ]
+    }
+}
+
+/// The rest is as on a new radio: reverse and the squelch for D-STAR are off,
+/// URCALL is `CQCQCQ`, and the tones and codes that are not in use are 88.5 Hz
+/// and D023.
+///
+/// Without a step in the tuning it is [`StepSize::for_frequency`], or 1 kHz for a
+/// frequency between all steps.
+impl From<Tuning> for CatChannelRecord {
+    fn from(tuning: Tuning) -> Self {
+        let step = tuning
+            .step
+            .or_else(|| StepSize::for_frequency(tuning.frequency))
+            .unwrap_or(StepSize::Hz1000);
+        let mut record = Self {
+            receive_frequency: tuning.frequency,
+            transmit: TransmitSetting::Offset(OffsetFrequency::ZERO),
+            receive_step: step,
+            transmit_step: step,
+            mode: tuning.mode.into(),
+            tone_mode: ToneMode::Off,
+            reverse: false,
+            shift: ShiftDirection::Simplex,
+            tone_code: ToneCode::default(),
+            ctcss_code: ToneCode::default(),
+            dcs_code: DcsCode::default(),
+            cross_tone: CrossTone::DcsOff.into(),
+            ur_call: UrCallsign::default(),
+            digital_squelch: DigitalSquelch::Off,
+            digital_code: DigitalCode::default(),
+        };
+        record.set_transmit(tuning.transmit);
+        record.set_tone(tuning.tone);
+        record
     }
 }
 
@@ -154,6 +265,9 @@ impl CatChannelRecord {
 }
 
 /// A memory channel, without its name (`ME`).
+///
+/// [`From`] makes it from a [`Tuning`] or a [`CatChannelRecord`], without a
+/// lockout.
 ///
 /// In the command, the split flag follows the reverse flag, and the lockout is
 /// the last field.
@@ -213,10 +327,22 @@ impl CatMemoryChannelRecord {
     }
 }
 
+impl From<CatChannelRecord> for CatMemoryChannelRecord {
+    fn from(channel: CatChannelRecord) -> Self {
+        Self::from_channel(channel, false)
+    }
+}
+
+impl From<Tuning> for CatMemoryChannelRecord {
+    fn from(tuning: Tuning) -> Self {
+        CatChannelRecord::from(tuning).into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::OffsetFrequency;
+    use crate::types::SelectableMode;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -253,6 +379,105 @@ mod tests {
             memory.to_wire_fields(),
             "0145190000,0447000000,2,2,0,0,0,0,0,0,1,2,08,08,000,0,CQCQCQ,0,00,1"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_tuning_becomes_the_record_of_a_band_or_of_a_memory_channel() -> TestResult {
+        let frequency = Frequency::new(146_940_000)?;
+        let simplex = Tuning::new(frequency, SelectableMode::Fm);
+        let offset = OffsetFrequency::new(600_000)?;
+        let repeater = simplex
+            .transmit(ChannelTransmit::Minus(offset))
+            .tone(ChannelTone::Tone(ToneCode::new(12)?));
+        let narrow = Tuning::new(Frequency::new(446_006_250)?, SelectableMode::Nfm);
+        let between = Tuning::new(Frequency::new(145_000_300)?, SelectableMode::Dv);
+        for (tuning, fields) in [
+            (
+                simplex,
+                "0146940000,0000000000,2,2,0,0,0,0,0,0,0,08,08,000,0,CQCQCQ,0,00",
+            ),
+            (
+                repeater,
+                "0146940000,0000600000,2,2,0,1,0,0,0,0,2,12,08,000,0,CQCQCQ,0,00",
+            ),
+            (
+                repeater.step(StepSize::Hz20000),
+                "0146940000,0000600000,8,8,0,1,0,0,0,0,2,12,08,000,0,CQCQCQ,0,00",
+            ),
+            (
+                narrow,
+                "0446006250,0000000000,3,3,3,0,0,0,0,0,0,08,08,000,0,CQCQCQ,0,00",
+            ),
+            (
+                between,
+                "0145000300,0000000000,0,0,1,0,0,0,0,0,0,08,08,000,0,CQCQCQ,0,00",
+            ),
+        ] {
+            let record = CatChannelRecord::from(tuning);
+            assert_eq!(record.to_wire_fields(), fields);
+            let stored = CatMemoryChannelRecord::from(tuning);
+            assert_eq!(stored, CatMemoryChannelRecord::from_channel(record, false));
+        }
+        let split = simplex.transmit(ChannelTransmit::Split(Frequency::new(147_500_000)?));
+        assert_eq!(
+            CatMemoryChannelRecord::from(split).to_wire_fields(),
+            "0146940000,0147500000,2,2,0,0,0,0,0,0,1,0,08,08,000,0,CQCQCQ,0,00,0"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_tone_changes_its_flag_and_only_the_codes_that_it_names() -> TestResult {
+        let (tone, needed, code) = (ToneCode::new(12)?, ToneCode::new(20)?, DcsCode::new(50)?);
+        for (set, flags, codes) in [
+            (ChannelTone::Off, "0,0,0,0", "08,08,000,0"),
+            (ChannelTone::Tone(tone), "1,0,0,0", "12,08,000,0"),
+            (ChannelTone::Ctcss(tone), "0,1,0,0", "08,12,000,0"),
+            (ChannelTone::Dcs(code), "0,0,1,0", "08,08,050,0"),
+            (ChannelTone::DcsOff(code), "0,0,0,1", "08,08,050,0"),
+            (ChannelTone::ToneDcs(tone, code), "0,0,0,1", "12,08,050,1"),
+            (
+                ChannelTone::DcsCtcss(code, needed),
+                "0,0,0,1",
+                "08,20,050,2",
+            ),
+            (
+                ChannelTone::ToneCtcss(tone, needed),
+                "0,0,0,1",
+                "12,20,000,3",
+            ),
+        ] {
+            let mut record = repeater()?;
+            record.set_tone(set);
+            assert_eq!(
+                record.to_wire_fields(),
+                format!("0145190000,0000600000,2,2,0,{flags},0,2,{codes},CQCQCQ,0,00"),
+                "{set:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn simplex_keeps_an_offset_but_not_a_frequency_of_its_own() -> TestResult {
+        let offset = OffsetFrequency::new(5_000_000)?;
+        let own = Frequency::new(146_000_000)?;
+        let mut record = repeater()?;
+        for (set, transmit, shift) in [
+            (ChannelTransmit::Simplex, "0000600000", "0"),
+            (ChannelTransmit::Plus(offset), "0005000000", "1"),
+            (ChannelTransmit::Minus(offset), "0005000000", "2"),
+            (ChannelTransmit::Split(own), "0146000000", "0"),
+            (ChannelTransmit::Simplex, "0000000000", "0"),
+        ] {
+            record.set_transmit(set);
+            assert_eq!(
+                record.to_wire_fields(),
+                format!("0145190000,{transmit},2,2,0,0,0,0,0,0,{shift},08,08,000,0,CQCQCQ,0,00"),
+                "{set:?}"
+            );
+        }
         Ok(())
     }
 

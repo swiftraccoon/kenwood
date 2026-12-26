@@ -10,7 +10,7 @@
 //! a connection that it handles without it, and for the names of the parts of
 //! the memory.
 //!
-//! What they say about the radio holds for firmware 1.02.
+//! What they say about the radio holds for firmware 1.02 and 1.03.
 
 pub mod cat;
 pub(crate) mod channel;

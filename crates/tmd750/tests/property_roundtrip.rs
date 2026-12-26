@@ -42,13 +42,14 @@ use kenwood_tmd750::protocol::mcp::regions::{menu_regions, writable_page_for};
 use kenwood_tmd750::protocol::mcp::{BytePatch, Header, HeaderCommand, PagePatch};
 use kenwood_tmd750::types::{
     Address, AmHighCut, AprsCallsign, BacklightControl, Band, BandControl, BandDisplay,
-    BeaconMethod, CHANNEL_NAME_SIZE, ChannelModeBits, CrossToneField, DcsCode, DigitalCode,
+    BeaconMethod, CHANNEL_NAME_SIZE, CatChannelRecord, CatMemoryChannelRecord, ChannelModeBits,
+    ChannelSelector, ChannelTone, ChannelTransmit, CrossToneField, DcsCode, DigitalCode,
     DigitalSquelch, DstarCallsignEntry, DstarCallsignText, DstarSlot, FirmwareIdentity, Frequency,
     GpsSettings, IMAGE_LENGTH, IMAGE_LENGTH_U32, MemoryChannelAddress, MyPositionSelection,
     NmeaSentences, OffsetFrequency, OperatingMode, PacketDataRate, Page, PowerLevel, Profile,
     RadioType, Region, RouteField, SelectableMode, ShiftDirection, SquelchLevel, StepSize,
     StoredCallsign, StoredChannel, StoredChannelFlag, StoredMode, ToneCode, ToneMode,
-    TransmitSetting, TuningMode, VoxDelay, VoxGain, WIRE_DIGITS,
+    TransmitSetting, Tuning, TuningMode, VoxDelay, VoxGain, WIRE_DIGITS, WeatherChannel,
 };
 use kenwood_tmd750::{Identity, MenuAssignment, MenuUpdateError, MenuUpdatePlan, RadioModel};
 
@@ -265,6 +266,60 @@ fn arb_memory_address() -> impl Strategy<Value = MemoryChannelAddress> {
     ]
 }
 
+fn arb_channel_selector() -> impl Strategy<Value = ChannelSelector> {
+    prop_oneof![
+        arb_memory_address().prop_map(ChannelSelector::from),
+        proptest::sample::select(WeatherChannel::all().collect::<Vec<_>>())
+            .prop_map(ChannelSelector::from),
+    ]
+}
+
+fn arb_channel_transmit() -> impl Strategy<Value = ChannelTransmit> {
+    prop_oneof![
+        Just(ChannelTransmit::Simplex),
+        arb_offset().prop_map(ChannelTransmit::Plus),
+        arb_offset().prop_map(ChannelTransmit::Minus),
+        arb_frequency().prop_map(ChannelTransmit::Split),
+    ]
+}
+
+fn arb_channel_tone() -> impl Strategy<Value = ChannelTone> {
+    let tones = || (arb_tone_code(), arb_tone_code());
+    let both = || (arb_tone_code(), arb_dcs_code());
+    prop_oneof![
+        Just(ChannelTone::Off),
+        arb_tone_code().prop_map(ChannelTone::Tone),
+        arb_tone_code().prop_map(ChannelTone::Ctcss),
+        arb_dcs_code().prop_map(ChannelTone::Dcs),
+        arb_dcs_code().prop_map(ChannelTone::DcsOff),
+        both().prop_map(|(tone, code)| ChannelTone::ToneDcs(tone, code)),
+        both().prop_map(|(tone, code)| ChannelTone::DcsCtcss(code, tone)),
+        tones().prop_map(|(sent, needed)| ChannelTone::ToneCtcss(sent, needed)),
+    ]
+}
+
+fn arb_tuning() -> impl Strategy<Value = Tuning> {
+    (
+        arb_frequency(),
+        proptest::sample::select(vec![
+            SelectableMode::Fm,
+            SelectableMode::Dv,
+            SelectableMode::Am,
+            SelectableMode::Nfm,
+        ]),
+        arb_channel_transmit(),
+        arb_channel_tone(),
+        proptest::option::of(arb_step()),
+    )
+        .prop_map(|(frequency, mode, transmit, tone, step)| Tuning {
+            frequency,
+            mode,
+            transmit,
+            tone,
+            step,
+        })
+}
+
 fn arb_dstar_entry() -> impl Strategy<Value = DstarCallsignEntry> {
     (arb_dstar_slot(), "[ -~]{0,8}", "[ -~]{0,4}").prop_filter_map(
         "entry inside the accepted text domain",
@@ -350,9 +405,9 @@ fn arb_band_setter_echo() -> impl Strategy<Value = (Command, Response)> {
                     mode: OperatingMode::from(mode),
                 },
             )),
-        (arb_band(), arb_memory_address()).prop_map(|(band, address)| (
-            Command::RecallMemoryChannel { band, address },
-            Response::MemoryRecallAck { band, address },
+        (arb_band(), arb_channel_selector()).prop_map(|(band, channel)| (
+            Command::RecallChannel { band, channel },
+            Response::RecallAck { band, channel },
         )),
     ]
 }
@@ -1113,6 +1168,35 @@ proptest! {
         let text = step.wire_char().to_string();
         prop_assert_eq!(StepSize::from_wire_str(&text).map_err(to_test_err)?, step);
         prop_assert_eq!(StepSize::try_from(step.as_raw()).map_err(to_test_err)?, step);
+    }
+
+    #[test]
+    fn a_rounded_frequency_is_on_the_raster_and_stays_there(
+        frequency in arb_frequency(),
+        step in arb_step(),
+    ) {
+        let tuned = frequency.rounded_to(step);
+        prop_assert!(tuned.is_aligned_to(step), "{tuned} with {step}");
+        prop_assert_eq!(tuned.rounded_to(step), tuned);
+        prop_assert!(tuned.as_hz().abs_diff(frequency.as_hz()) < step.as_hz() + 10);
+        prop_assert_eq!(frequency.is_aligned_to(step), tuned == frequency);
+    }
+
+    #[test]
+    fn a_tuning_becomes_records_that_the_commands_carry(tuning in arb_tuning()) {
+        let record = CatChannelRecord::from(tuning);
+        prop_assert_eq!(record.receive_frequency, tuning.frequency);
+        prop_assert!(tuning.step.is_none_or(|step| step == record.receive_step));
+        let reply = Response::from_bytes(format!("FO 1,{}", record.to_wire_fields()).as_bytes());
+        let read = Response::ChannelRecord { band: Band::B, record };
+        prop_assert_eq!(reply.map_err(to_test_err)?, read);
+
+        let stored = CatMemoryChannelRecord::from(tuning);
+        prop_assert_eq!(stored.split(), matches!(tuning.transmit, ChannelTransmit::Split(_)));
+        let reply = Response::from_bytes(format!("ME 021,{}", stored.to_wire_fields()).as_bytes());
+        let channel = MemoryChannelAddress::regular(21).map_err(to_test_err)?.into();
+        let read = Response::MemoryChannel { channel, record: stored };
+        prop_assert_eq!(reply.map_err(to_test_err)?, read);
     }
 
     #[test]

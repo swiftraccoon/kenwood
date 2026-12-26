@@ -1,12 +1,12 @@
-//! VFO, memory and CALL mode, the addresses of memory channels, and the roles
-//! of the two bands.
+//! VFO, memory and CALL mode, the addresses of memory channels, steps, and the
+//! roles of the two bands.
 
 use std::fmt;
 
 use checked_newtype::{checked_integer_traits, forward_formats};
 
 use crate::error::{SettingName, ValidationError};
-use crate::types::Band;
+use crate::types::{Band, Frequency};
 
 /// The number of a regular memory channel, 0 to 999.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -81,7 +81,7 @@ forward_formats!(ProgramScanIndex, get: Display);
 /// Where a band takes its frequency from (`VM`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TuningMode {
-    /// From its VFO (`0`).
+    /// From its VFO (`0`), which [`Radio::tune`](crate::Radio::tune) sets.
     Vfo = 0,
     /// From a memory channel (`1`).
     /// [`Radio::get_current_channel`](crate::Radio::get_current_channel) says
@@ -313,9 +313,9 @@ impl fmt::Display for MemoryChannelAddress {
 /// One of the ten weather channels, 1 to 10, which a TM-D750A for the USA and
 /// Canada has.
 ///
-/// A band in Memory mode can be on one, and
-/// [`Radio::recall_weather_channel`](crate::Radio::recall_weather_channel) sets
-/// it to one. A command has `A01` to `A10` for them.
+/// [`Radio::recall_channel`](crate::Radio::recall_channel) sets a band to one, and
+/// a step from the last memory channel leads to them. A command has `A01` to `A10`
+/// for them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WeatherChannel(u8);
 
@@ -379,6 +379,62 @@ impl fmt::Display for WeatherChannel {
     }
 }
 
+/// A channel that commands read and go to: a memory channel or a weather channel.
+///
+/// [`Radio::recall_channel`](crate::Radio::recall_channel) and
+/// [`Radio::get_memory_channel`](crate::Radio::get_memory_channel) take a
+/// [`MemoryChannelAddress`] or a [`WeatherChannel`] as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChannelSelector {
+    /// A memory channel.
+    Memory(MemoryChannelAddress),
+    /// A weather channel.
+    Weather(WeatherChannel),
+}
+
+impl ChannelSelector {
+    /// The three characters for a command.
+    #[must_use]
+    pub fn to_wire_string(self) -> String {
+        match self {
+            Self::Memory(address) => address.to_wire_string(),
+            Self::Weather(channel) => channel.to_wire_string(),
+        }
+    }
+
+    /// Read the three characters of a command.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::InvalidMemoryAddress`] for any other text.
+    pub fn from_wire_str(text: &str) -> Result<Self, ValidationError> {
+        MemoryChannelAddress::from_wire_str(text)
+            .map(Self::Memory)
+            .or_else(|_| WeatherChannel::from_wire_str(text).map(Self::Weather))
+    }
+}
+
+impl From<MemoryChannelAddress> for ChannelSelector {
+    fn from(address: MemoryChannelAddress) -> Self {
+        Self::Memory(address)
+    }
+}
+
+impl From<WeatherChannel> for ChannelSelector {
+    fn from(channel: WeatherChannel) -> Self {
+        Self::Weather(channel)
+    }
+}
+
+impl fmt::Display for ChannelSelector {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Memory(address) => address.fmt(formatter),
+            Self::Weather(channel) => channel.fmt(formatter),
+        }
+    }
+}
+
 /// The channel that a band in Memory mode is on (`MR`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CurrentMemorySelector {
@@ -412,10 +468,7 @@ impl CurrentMemorySelector {
         if text == Self::APRS_WIRE {
             return Some(Self::Aprs);
         }
-        MemoryChannelAddress::from_wire_str(text)
-            .map(Self::Address)
-            .or_else(|_| WeatherChannel::from_wire_str(text).map(Self::Weather))
-            .ok()
+        ChannelSelector::from_wire_str(text).map(Self::from).ok()
     }
 
     /// The address for commands. `None` for weather channels, the APRS channel and
@@ -425,6 +478,15 @@ impl CurrentMemorySelector {
         match self {
             Self::Address(address) => Some(address),
             Self::Weather(_) | Self::Aprs | Self::Unnamed(_) => None,
+        }
+    }
+}
+
+impl From<ChannelSelector> for CurrentMemorySelector {
+    fn from(channel: ChannelSelector) -> Self {
+        match channel {
+            ChannelSelector::Memory(address) => Self::Address(address),
+            ChannelSelector::Weather(channel) => Self::Weather(channel),
         }
     }
 }
@@ -479,11 +541,88 @@ impl fmt::Display for UnnamedChannel {
     }
 }
 
+/// Which way [`Radio::step`](crate::Radio::step) goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StepDirection {
+    /// To a higher frequency, or to the next channel (`UP`).
+    Up,
+    /// To a lower frequency, or to the channel before (`DW`).
+    Down,
+}
+
+impl fmt::Display for StepDirection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Up => "up",
+            Self::Down => "down",
+        })
+    }
+}
+
+/// How many steps [`Radio::step`](crate::Radio::step) goes, 1 to 100.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StepCount(u8);
+
+impl StepCount {
+    /// One step.
+    pub const ONE: Self = Self(1);
+    /// The most steps.
+    pub const MAX: u8 = 100;
+
+    /// Check a number of steps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::SettingOutOfRange`] for 0 and above
+    /// [`Self::MAX`].
+    pub const fn new(count: u8) -> Result<Self, ValidationError> {
+        if count == 0 || count > Self::MAX {
+            Err(ValidationError::SettingOutOfRange {
+                setting: SettingName::StepCount,
+                value: count as u64,
+                max: Self::MAX as u64,
+            })
+        } else {
+            Ok(Self(count))
+        }
+    }
+
+    /// The number of steps.
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+checked_integer_traits!(StepCount, u8, get, ValidationError);
+forward_formats!(StepCount, get: Display);
+
+/// Where a band is after [`Radio::step`](crate::Radio::step).
+///
+/// Its text is `145.190000 MHz`, or `channel 021 on 145.190000 MHz` in Memory
+/// mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Stepped {
+    /// The frequency on which the band receives.
+    pub frequency: Frequency,
+    /// The channel that the band is on, or `None` outside Memory mode.
+    pub channel: Option<CurrentMemorySelector>,
+}
+
+impl fmt::Display for Stepped {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(channel) = self.channel {
+            write!(formatter, "channel {channel} on ")?;
+        }
+        self.frequency.fmt(formatter)
+    }
+}
+
 /// Which band the panel controls, and on which one the radio transmits (`BC`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BandControl {
-    /// The control band, which the panel and
-    /// [`Radio::frequency_up`](crate::Radio::frequency_up) tune.
+    /// The control band, which the panel and [`Radio::step`](crate::Radio::step)
+    /// tune.
     pub control: Band,
     /// The PTT band, on which the radio transmits.
     pub ptt: Band,
@@ -628,6 +767,79 @@ mod tests {
                 "{text:?} is not three printable characters"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_channel_selector_is_a_memory_channel_or_a_weather_channel() -> TestResult {
+        let memory = MemoryChannelAddress::regular(21)?;
+        let weather = WeatherChannel::new(3)?;
+        for (selector, wire, text, current) in [
+            (
+                ChannelSelector::from(memory),
+                "021",
+                "021",
+                CurrentMemorySelector::Address(memory),
+            ),
+            (
+                ChannelSelector::from(weather),
+                "A03",
+                "WX 3",
+                CurrentMemorySelector::Weather(weather),
+            ),
+        ] {
+            assert_eq!(selector.to_wire_string(), wire);
+            assert_eq!(selector.to_string(), text);
+            assert_eq!(ChannelSelector::from_wire_str(wire)?, selector);
+            assert_eq!(CurrentMemorySelector::from(selector), current);
+        }
+        for text in ["AP ", "A11", "1000", ""] {
+            let refused = ChannelSelector::from_wire_str(text);
+            assert!(
+                matches!(refused, Err(ValidationError::InvalidMemoryAddress { .. })),
+                "{text:?}: {refused:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_step_count_is_1_to_100() -> TestResult {
+        assert_eq!(StepCount::new(1)?, StepCount::ONE);
+        assert_eq!(StepCount::new(100)?.get(), 100);
+        assert_eq!(StepCount::try_from(12)?.to_string(), "12");
+        for count in [0, 101, u8::MAX] {
+            let refused = StepCount::new(count);
+            assert!(
+                matches!(
+                    refused,
+                    Err(ValidationError::SettingOutOfRange {
+                        setting: SettingName::StepCount,
+                        max: 100,
+                        ..
+                    })
+                ),
+                "{count}: {refused:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_step_ends_on_a_frequency_or_on_a_channel() -> TestResult {
+        let frequency = Frequency::new(145_190_000)?;
+        let vfo = Stepped {
+            frequency,
+            channel: None,
+        };
+        assert_eq!(vfo.to_string(), "145.190000 MHz");
+        let memory = Stepped {
+            frequency,
+            channel: Some(CurrentMemorySelector::from_wire_str("021")?),
+        };
+        assert_eq!(memory.to_string(), "channel 021 on 145.190000 MHz");
+        assert_eq!(StepDirection::Up.to_string(), "up");
+        assert_eq!(StepDirection::Down.to_string(), "down");
         Ok(())
     }
 

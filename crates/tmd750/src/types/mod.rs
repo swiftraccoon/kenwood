@@ -14,7 +14,7 @@
 //! Some types have a variant `Unnamed`. It holds what the radio reports and
 //! this crate has no name for.
 //!
-//! What these types say about the radio holds for firmware 1.02.
+//! What these types say about the radio holds for firmware 1.02 and 1.03.
 
 pub use address::{
     Address, IMAGE_LENGTH, IMAGE_LENGTH_U32, PAGE_SIZE, PAGE_SIZE_U32, Page, Region,
@@ -45,10 +45,11 @@ pub use stored::{
     FLAG_RECORD_SIZE, PHYSICAL_CHANNEL_COUNT, PhysicalChannel, RouteField, StoredCallsign,
     StoredChannel, StoredChannelEntry, StoredChannelFlag, StoredMode,
 };
-pub use tune::{ChannelTone, ChannelTransmit};
+pub use tune::{ChannelTone, ChannelTransmit, Tuning};
 pub use tuning::{
-    BandControl, CurrentMemorySelector, MemoryChannelAddress, ProgramScanIndex, RegularChannel,
-    ShiftDirection, TuningMode, UnnamedChannel, WeatherChannel,
+    BandControl, ChannelSelector, CurrentMemorySelector, MemoryChannelAddress, ProgramScanIndex,
+    RegularChannel, ShiftDirection, StepCount, StepDirection, Stepped, TuningMode, UnnamedChannel,
+    WeatherChannel,
 };
 
 pub mod address;
