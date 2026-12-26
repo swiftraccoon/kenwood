@@ -29,12 +29,12 @@ use thiserror as _;
 use tokio_serial as _;
 use tracing as _;
 
-use kenwood_tmd750::UsbRadio;
+use kenwood_tmd750::TmD750;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let mut radio = UsbRadio::find()?;
+    let mut radio = TmD750::find()?;
     radio.stop_when(tokio::signal::ctrl_c());
     radio.on_progress(|step| eprint!("\r{step}\x1B[K"));
     match arguments.as_slice() {

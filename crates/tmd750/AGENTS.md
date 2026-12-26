@@ -75,7 +75,7 @@
   the old band back, and a refusal of it is no error. After a refused `TN 2`,
   `MD` shows whether the band is the reason.
 - KISS mode stays on when a program is stopped, and its port is silent then. So
-  every connection that `UsbRadio` opens begins with `identify_or_end_kiss`.
+  every connection that `TmD750` opens begins with `identify_or_end_kiss`.
   `Radio::identify` never ends KISS mode: it can be called on a port that
   belongs to another device.
 - Transmit tests: PTT band Low (`PC band,2`), FM simplex 223.440 MHz once `FO`
@@ -151,12 +151,12 @@
   `every_registered_field_belongs_to_one_setting` until a row holds it. A value
   with which the radio transmits without PTT, calls for help or leaves the
   computer is marked `needs allow_transmit` or `needs allow_disconnect` in its
-  row; `Settings::plan`, `Radio::set_settings` and `UsbRadio::restore` read that
+  row; `Settings::plan`, `Radio::set_settings` and `TmD750::restore` read that
   mark, so never list such values anywhere else.
-- `UsbRadio` is the API for programs that only want the thing done: one call
-  each, a backup in a new file before the first write, an error that says
-  whether anything was written. It runs on `radio::session::read_then_write`,
-  the one engine that reads, decides and writes in a single programming session.
+- `TmD750` is the API for programs that only want the thing done: one call each,
+  a backup in a new file before the first write, an error that says whether
+  anything was written. It runs on `radio::session::read_then_write`, the one
+  engine that reads, decides and writes in a single programming session.
   Settings with a command (`src/settings/command.rs`) use the stored form of
   their value, so both ways show and change the same thing.
 - `status::LiveStatus` polls, because firmware 1.02 reports no change by itself
@@ -172,7 +172,7 @@
   list reads from it and stores into it, `Configuration::change_settings`
   changes settings in it, and only `Configuration::replacements` works out the
   pages to write. A list never handles pages itself.
-- An error type of `settings` or `usb` gets its `Debug` from
+- An error type of `settings` or `tm_d750` gets its `Debug` from
   `debug_is_message!`, so that a `main` function returning it prints the
   message.
 - `file::D750File::from_configuration` is the one place unread image bytes get a

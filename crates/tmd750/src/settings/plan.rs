@@ -320,18 +320,18 @@ impl Settings {
 impl Configuration {
     /// Give settings other values, all of them together or none.
     ///
-    /// This is how [`UsbRadio::change_memory`](crate::UsbRadio::change_memory)
+    /// This is how [`TmD750::change_memory`](crate::TmD750::change_memory)
     /// changes settings together with channels and lists:
     ///
     /// ```no_run
-    /// use kenwood_tmd750::{Profile, Setting, UsbRadio};
+    /// use kenwood_tmd750::{Profile, Setting, TmD750};
     ///
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
     /// let quiet = [
     ///     Setting::Beep.to("Off")?,
     ///     Setting::Beep.to("Off")?.in_profile(Profile::Pm1),
     /// ];
-    /// let _report = UsbRadio::find()?
+    /// let _report = TmD750::find()?
     ///     .change_memory("before.d750", move |memory| {
     ///         memory.change_settings(quiet)?;
     ///         Ok(())
@@ -386,8 +386,8 @@ debug_is_message!(PlanError);
 #[non_exhaustive]
 pub enum PlanError {
     /// The value is none that the setting accepts. Only
-    /// [`UsbRadio::change_memory`](crate::UsbRadio::change_memory) can bring
-    /// this, because [`Setting::to`] refuses such a value.
+    /// [`TmD750::change_memory`](crate::TmD750::change_memory) can bring this,
+    /// because [`Setting::to`] refuses such a value.
     #[error(transparent)]
     Value(#[from] InvalidValue),
     /// The value has an effect that the change does not allow.

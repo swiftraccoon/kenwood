@@ -17,7 +17,6 @@ use thiserror as _;
 use tokio_serial as _;
 use tracing as _;
 
-use kenwood_tmd750::memory::ChannelNameText;
 use kenwood_tmd750::protocol::mcp::{ACK, Header};
 use kenwood_tmd750::radio::{ChannelBatchError, ChannelWrite, Radio};
 use kenwood_tmd750::types::{CatMemoryChannelRecord, MemoryChannelAddress};
@@ -188,8 +187,7 @@ async fn channel_names_are_read_changed_and_written_in_one_session() -> TestResu
         .read_regions(&Channels::regions(), |_| async {})
         .await?;
     let mut channels = Channels::read(&memory)?;
-    let name = ChannelNameText::new("Repeater 1")?;
-    channels.set_name(MemoryChannelAddress::regular(0)?, &name);
+    channels.set_name(MemoryChannelAddress::regular(0)?, "Repeater 1".parse()?);
     let mut changed = memory.clone();
     channels.store(&mut changed)?;
     let mut intents = 0;

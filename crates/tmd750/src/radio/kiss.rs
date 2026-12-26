@@ -5,11 +5,11 @@
 //! does nothing else with them: no beacons, no APRS messages, no relaying.
 //!
 //! ```no_run
-//! use kenwood_tmd750::{Band, UsbRadio};
+//! use kenwood_tmd750::{Band, TmD750};
 //! use kiss_link::Received;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let mut kiss = UsbRadio::find()?.enter_kiss(Band::A).await?;
+//! let mut kiss = TmD750::find()?.enter_kiss(Band::A).await?;
 //! for _ in 0..10 {
 //!     if let Received::Packet(packet) = kiss.receive().await? {
 //!         println!("{packet}");
@@ -33,7 +33,7 @@
 //! port of the main unit, the USB port of the panel, or Bluetooth. All other
 //! ports go on to take commands.
 //!
-//! [`UsbRadio::enter_kiss`] opens the right USB port by itself. For Bluetooth,
+//! [`TmD750::enter_kiss`] opens the right USB port by itself. For Bluetooth,
 //! open the connection, give it to [`Radio::new_bluetooth`], and call
 //! [`Radio::enter_kiss`].
 //!
@@ -45,11 +45,11 @@
 //! stops the radio for about 15 seconds:
 //!
 //! ```no_run
-//! use kenwood_tmd750::{Setting, UsbRadio};
+//! use kenwood_tmd750::{Setting, TmD750};
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let panel = Setting::KissInterface.to("USB (Panel)")?;
-//! let _report = UsbRadio::find()?
+//! let _report = TmD750::find()?
 //!     .change_settings("before-kiss.d750", [panel])
 //!     .await?;
 //! # Ok(())
@@ -60,7 +60,7 @@
 //!
 //! KISS mode stays on until something ends it, also when the radio is switched
 //! off and on. Its port does not answer commands then. The next call of
-//! [`UsbRadio`] at this port ends it. On a connection of your own, call
+//! [`TmD750`] at this port ends it. On a connection of your own, call
 //! [`Radio::end_kiss`].
 //!
 //! If the program was stopped in the middle of a packet, **the radio transmits
@@ -74,8 +74,8 @@
 //!
 //! [`Setting::AprsDataBand`]: crate::Setting::AprsDataBand
 //! [`Setting::KissInterface`]: crate::Setting::KissInterface
-//! [`UsbRadio`]: crate::UsbRadio
-//! [`UsbRadio::enter_kiss`]: crate::UsbRadio::enter_kiss
+//! [`TmD750`]: crate::TmD750
+//! [`TmD750::enter_kiss`]: crate::TmD750::enter_kiss
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -155,10 +155,10 @@ const MODEM_REPLY_TIME: Duration = Duration::from_millis(300);
 /// # When the connection fails
 ///
 /// Every method then returns an error, and the radio stays in KISS mode. Begin
-/// anew with [`UsbRadio::enter_kiss`]. On a new connection of your own, call
+/// anew with [`TmD750::enter_kiss`]. On a new connection of your own, call
 /// [`Radio::end_kiss`] first.
 ///
-/// [`UsbRadio::enter_kiss`]: crate::UsbRadio::enter_kiss
+/// [`TmD750::enter_kiss`]: crate::TmD750::enter_kiss
 #[derive(Debug)]
 pub struct KissSession<T: Transport + 'static = RadioPort> {
     link: KissLink<T>,
@@ -474,11 +474,11 @@ impl<T: Transport> Radio<T> {
     ///
     /// ```no_run
     /// use kenwood_tmd750::types::SelectableTncMode;
-    /// use kenwood_tmd750::{Band, UsbRadio};
+    /// use kenwood_tmd750::{Band, TmD750};
     ///
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
     /// // The other program uses the USB port of the main unit. This is the panel.
-    /// let mut radio = UsbRadio::at("/dev/cu.usbmodem101")?.connect().await?;
+    /// let mut radio = TmD750::at("/dev/cu.usbmodem101")?.connect().await?;
     /// radio.start_kiss_on_other_port(Band::A).await?;
     /// // Tune, change the power, and so on. This ends KISS mode:
     /// radio.set_tnc_mode(SelectableTncMode::Off, Band::A).await?;
@@ -561,18 +561,41 @@ impl<T: Transport> Radio<T> {
         Ok(())
     }
 
-    /// [`Self::identify`] for the first exchange on a new connection, whatever an
-    /// earlier program has left at the port.
+    /// [`Self::identify`] for the first exchange on a connection to a TM-D750,
+    /// whatever an earlier program has left at the port.
     ///
     /// - What stands in front of the first `ID` makes the radio refuse both. Then
     ///   [`Self::identify`] asks again.
     /// - The `?` for that can go to another port, so that nothing comes here. This
     ///   asks again then.
     /// - In KISS mode the radio answers nothing, but perhaps a packet comes. This
-    ///   ends KISS mode when the second `ID` has no answer either.
+    ///   ends KISS mode when the second `ID` has no answer either, which takes three
+    ///   to five seconds.
     ///
-    /// When the port stays silent, the error says why, as far as that can be told.
-    pub(crate) async fn identify_or_end_kiss(&mut self) -> Result<Identity, Error> {
+    /// ```no_run
+    /// use kenwood_tmd750::Radio;
+    /// use kenwood_tmd750::transport::{DEFAULT_BAUD, RadioPort, discover_serial};
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// for port in discover_serial()?.iter().filter(|port| port.is_tmd750()) {
+    ///     let mut radio = Radio::new(RadioPort::open(&port.path, DEFAULT_BAUD)?);
+    ///     println!("{}: {}", port.path, radio.identify_or_end_kiss().await?);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [`TmD750`](crate::TmD750) begins each connection with it, and so do
+    /// [`Self::probe_mcp`] and [`Self::backup_mcp_until_exit`]. Do not send it to a
+    /// port that can belong to another device: [`Self::identify`] only sends
+    /// commands.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ModemOnThisPort`] when a D-STAR modem answers there, and
+    /// [`Error::Silent`] when nothing does, which takes about seven seconds. See also
+    /// the [errors of every command](Self#errors).
+    pub async fn identify_or_end_kiss(&mut self) -> Result<Identity, Error> {
         const ENDS: [&[u8]; 4] = [&[], &[], &END, &END_AFTER_A_PART];
         for end in ENDS {
             if !end.is_empty() {

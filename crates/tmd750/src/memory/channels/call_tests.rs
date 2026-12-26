@@ -216,6 +216,41 @@ fn a_changed_call_channel_changes_only_its_record() -> TestResult {
 }
 
 #[test]
+fn a_call_channel_gets_another_name() -> TestResult {
+    let before = stored_channels()?;
+    let mut channels = Channels::read(&before)?;
+    let channel = CallChannel::new(CallBand::Uhf, CallMode::Dv);
+    channels.set_call_channel_name(channel, "Größe".parse()?);
+    let (after, pages) = stored(&before, &channels)?;
+    let mut expected = before;
+    expected.put(0x1_4750, b"Gr\xF6\xDFe\0\0\0\0\0\0\0\0\0\0\0")?;
+    assert!(after == expected, "only its name changes");
+    assert_eq!(pages, [0x1_4700], "the page to write");
+    assert_eq!(channels.call_channel(channel)?.name().text(), "Größe");
+
+    channels.set_call_channel_name(channel, ChannelName::EMPTY);
+    let entry = channels.call_channel(channel)?;
+    assert_eq!(entry.to_string(), "CALL UHF DV: 440.000000 MHz DV");
+    Ok(())
+}
+
+#[test]
+fn a_call_channel_with_two_frequencies_has_no_reverse() -> TestResult {
+    let mut channels = Channels::read(&stored_channels()?)?;
+    let channel = CallChannel::new(CallBand::Vhf, CallMode::Fm);
+    let mut record = stored_record(&channels, channel)?;
+    record.reverse = true;
+    channels.set_call_channel(channel, &record)?;
+    assert!(stored_record(&channels, channel)?.reverse, "with an offset");
+    record.transmit = TransmitSetting::Split(Frequency::new(147_000_000)?);
+    channels.set_call_channel(channel, &record)?;
+    let stored = stored_record(&channels, channel)?;
+    assert!(!stored.reverse, "with a frequency of its own");
+    assert_eq!(stored.transmit, record.transmit);
+    Ok(())
+}
+
+#[test]
 fn call_channels_lie_on_two_pages() -> TestResult {
     let before = stored_channels()?;
     let mut channels = Channels::read(&before)?;

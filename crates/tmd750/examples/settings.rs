@@ -30,7 +30,7 @@ use thiserror as _;
 use tokio_serial as _;
 use tracing as _;
 
-use kenwood_tmd750::{Change, Setting, UsbRadio};
+use kenwood_tmd750::{Change, Setting, TmD750};
 
 /// The change that `NAME=VALUE` asks for.
 fn change(text: &str) -> Result<Change, Box<dyn std::error::Error>> {
@@ -43,7 +43,7 @@ fn change(text: &str) -> Result<Change, Box<dyn std::error::Error>> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let mut radio = UsbRadio::find()?;
+    let mut radio = TmD750::find()?;
     // A program that is killed here would leave the radio in programming mode.
     radio.stop_when(tokio::signal::ctrl_c());
 

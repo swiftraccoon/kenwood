@@ -127,10 +127,10 @@ impl MenuAssignment {
 /// memory is one of them, even if no field in it changes.
 ///
 /// To change settings by the names that the radio shows, use
-/// [`UsbRadio::change_settings`], which does all of this in one call.
+/// [`TmD750::change_settings`], which does all of this in one call.
 ///
 /// [`McpSession::compare_exchange_menu_update`]: crate::radio::McpSession::compare_exchange_menu_update
-/// [`UsbRadio::change_settings`]: crate::UsbRadio::change_settings
+/// [`TmD750::change_settings`]: crate::TmD750::change_settings
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuUpdatePlan {
     identity: Identity,

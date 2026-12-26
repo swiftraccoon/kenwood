@@ -48,9 +48,9 @@ Gateway Off. No packets arrived during this check.
 
 | Tried | Over |
 | --- | --- |
-| `UsbRadio::read_status` and `UsbRadio::watch` | M, P |
+| `TmD750::read_status` and `TmD750::watch` | M, P |
 | 25 changes made through one port, each reported through the other: frequency, mode, power, squelch level, volume, attenuator, control and PTT band, display, beacon method, tuning mode, and squelch and signal of a weather station; also when the program gave up waiting in between | M, P |
-| `UsbRadio::read_position` with a fix; 16 GPS sentences received among 352 readings | M, which Menu 982 named |
+| `TmD750::read_position` with a fix; 16 GPS sentences received among 352 readings | M, which Menu 982 named |
 | `Error::NoGpsData`, because Menu 982 named the other port | P |
 
 ## Programming mode
@@ -59,8 +59,8 @@ Gateway Off. No packets arrived during this check.
 | --- | --- | --- |
 | `Radio::probe_mcp` and a full backup | M, P, B | |
 | `radio::session::backup`, with the wait for the panel's port and a new identity check at the end | P | yes |
-| `UsbRadio::read_settings`, equal to the values in a full backup; the file of `UsbRadio::back_up`, equal to it byte for byte | M, P | |
-| `UsbRadio::read_memory` reads the paired devices and Wi-Fi networks that standard backups omit | P | |
+| `TmD750::read_settings`, equal to the values in a full backup; the file of `TmD750::back_up`, equal to it byte for byte | M, P | |
+| `TmD750::read_memory` reads the paired devices and Wi-Fi networks that standard backups omit | P | |
 | A page asked for at each of the two places that the radio refuses to read: it answered nothing more until it was turned off and on. This library does not ask for them | M, P | |
 | One setting changed, which changed its byte only, and set back | M; back over P | yes |
 | A change worked out from an old backup, stopped before its first write | M | |
@@ -149,10 +149,10 @@ runs the main unit firmware without a radio. Its `radio_firmware` tests
 exercise commands and settings on 1.02 and 1.03. The following checks
 used the emulator.
 
-- the writes of `UsbRadio::change_settings`, `UsbRadio::change_memory`,
-  `UsbRadio::restore` and `UsbRadio::change_startup_picture`; the changes in the
+- the writes of `TmD750::change_settings`, `TmD750::change_memory`,
+  `TmD750::restore` and `TmD750::change_startup_picture`; the changes in the
   tables above write their pages in the same way
-- writing the last Wi-Fi slot with `UsbRadio::change_memory_with` and reading it
+- writing the last Wi-Fi slot with `TmD750::change_memory_with` and reading it
   after restart with `MemoryPart::AccessPoints`
 - listening in KISS mode on panel USB at both Menu 505 settings, including
   the return to commands after a receive timeout
@@ -163,7 +163,7 @@ used the emulator.
 - most settings in the profiles PM1 to PM5, and most levels of the volume
 - packets and waypoints that the radio passes on
 - packets in both directions during a KISS session, automatic selection
-  of the USB port by `UsbRadio::enter_kiss` and the refusal at a port
+  of the USB port by `TmD750::enter_kiss` and the refusal at a port
   that Menu 984 does not name
 - the next call after a program was stopped in KISS mode, between two packets
   and in the middle of one
@@ -179,7 +179,7 @@ used the emulator.
 
 ## Not tried
 
-- `UsbRadio::enter_kiss` with both USB ports connected
+- `TmD750::enter_kiss` with both USB ports connected
 - firmware other than 1.02 and 1.03, and types other than `K,2,1`
 - importing a file written by this library, at the radio (Menus 810 and 812 to
   814) or in the program MCP-D750

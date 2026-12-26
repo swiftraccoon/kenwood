@@ -186,7 +186,7 @@ menus! {
         "137" "Auto Weather Scan";
     }
     TxRx "Repeater" {
-        "140" "Offset Frequency" => "Radio::set_channel_record";
+        "140" "Offset Frequency" => "Radio::set_transmit";
         "141" "Auto Offset";
         "142" "1750Hz TX Hold";
         "143" "Repeater Mode";
@@ -377,7 +377,8 @@ menus! {
         "645" "Standby Beep";
     }
     Digital "DV Gateway" {
-        "650" "DV Gateway Mode";
+        "650" "DV Gateway Mode"
+            => (settings and "memory::gateway_destination::GatewayDestinations");
         "651" "My Callsign";
     }
     Digital "Direct Mode" {
@@ -388,7 +389,8 @@ menus! {
         "664" "Reflector Hosts";
     }
     Digital "TERM Mode" {
-        "670" "TERM Mode Select";
+        "670" "TERM Mode Select"
+            => (settings and "memory::gateway_destination::GatewayDestinations");
         "671" "RPT1";
         "672" "RPT2";
         "673" "Device Information";

@@ -65,8 +65,8 @@ fn changes(plan: &RestorePlan) -> Vec<(u32, u8, u8)> {
         .collect()
 }
 
-/// The plan of a restore as [`UsbRadio::restore`](crate::UsbRadio::restore)
-/// makes it.
+/// The plan of a restore as [`TmD750::restore`](crate::TmD750::restore) makes
+/// it.
 fn plan(current: &Configuration, saved: &Configuration) -> Result<RestorePlan, RestoreError> {
     plan_with(current, saved, &[])
 }
@@ -310,10 +310,11 @@ fn whole(fill: u8, parts: &[MemoryPart]) -> Result<Configuration, Box<dyn std::e
     Ok(Configuration::from_pages(identity("1.02")?, pages)?)
 }
 
-const PARTS: [MemoryPart; 4] = [
+const PARTS: [MemoryPart; 5] = [
     MemoryPart::PairedDevices,
     MemoryPart::AccessPoints,
     MemoryPart::PositionMemory,
+    MemoryPart::ReceivedLists,
     MemoryPart::StartupPicture(Profile::Pm2),
 ];
 
@@ -324,6 +325,7 @@ fn a_part_is_restored_when_it_is_asked_for() -> TestResult {
         (0x5_1200, 0x5_1200),
         (0x5_1500, 0x5_1480),
         (315_391, 315_136),
+        (0x1_5105, 0x1_5100),
         (905_300, 905_216),
     ];
     let mut saved = current.clone();
@@ -371,6 +373,7 @@ fn a_part_has_to_be_in_both() -> TestResult {
         "the paired Bluetooth devices",
         "the Wi-Fi networks",
         "the position memory",
+        "the received stations, messages and calls",
         "the start-up picture of PM2",
     ]) {
         for saved in [&standard, &filled] {
@@ -392,16 +395,73 @@ fn a_part_has_to_be_in_both() -> TestResult {
     Ok(())
 }
 
+/// A target point is the slot of a position, which is another one or none when the
+/// positions are not restored.
 #[test]
-fn what_the_radio_receives_is_not_put_back() -> TestResult {
-    let whole = whole(0, &MemoryPart::ALL)?;
-    let refused = plan_with(&whole, &whole, &MemoryPart::ALL).err();
-    let error = refused.ok_or("the received lists")?;
-    let part = MemoryPart::ReceivedLists;
-    assert_eq!(error, RestoreError::NotRestorable { part });
+fn the_target_points_are_restored_with_the_positions() -> TestResult {
+    let parts = [MemoryPart::PositionMemory];
+    let current = whole(0xFF, &parts)?;
+    let mut saved = current.clone();
+    let targets = PositionMemory::target_regions();
+    for (region, slot) in targets.into_iter().zip(1..) {
+        saved.bytes_mut(region)?.fill(slot);
+    }
+    assert_eq!(changes(&plan(&current, &saved)?), [], "they stay");
+    let expected: Vec<(u32, u8, u8)> = targets
+        .into_iter()
+        .zip(1..)
+        .map(|(region, slot)| (region.start(), 0xFF, slot))
+        .collect();
+    let plan = plan_with(&current, &saved, &parts)?;
+    assert_eq!(changes(&plan), expected);
+    Ok(())
+}
+
+#[test]
+fn a_restored_message_is_not_sent_again() -> TestResult {
+    const ORDER: u32 = 0x1_5080;
+    const RECORDS: [u32; 3] = [0x1_C000, 0x1_C080, 0x1_C100];
+    /// What the first byte of a sent message is.
+    const SENT: u8 = 0x1D;
+    /// Where it has the transmissions that are left.
+    const LEFT: u32 = 18;
+
+    let parts = [MemoryPart::ReceivedLists];
+    let empty = whole(0xFF, &parts)?;
+    // The messages in slots 2 and 0 were being sent. The one in slot 1 is not in
+    // the list any more. The next message gets the number 7.
+    let mut saved = empty.clone();
+    let mut bytes = vec![(ORDER, 2), (ORDER + 1, 0), (0x1_50E4, 7)];
+    for record in RECORDS {
+        bytes.extend([(record, SENT), (record + LEFT, 4)]);
+    }
+    for &(address, value) in &bytes {
+        let place = Region::new(address, address + 1)?;
+        saved.bytes_mut(place)?.fill(value);
+    }
+
+    let stopped = [RECORDS[0] + LEFT, RECORDS[2] + LEFT];
+    let expected: Vec<(u32, u8, u8)> = bytes
+        .iter()
+        .map(|&(address, value)| {
+            let is_stopped = stopped.contains(&address);
+            (address, 0xFF, if is_stopped { 0 } else { value })
+        })
+        .collect();
+    let plan = plan_with(&empty, &saved, &parts)?;
+    assert_eq!(changes(&plan), expected, "nothing is left to send");
+
+    // The radio has sent the message in slot 2 once more, and lost the other one.
+    let mut radio = saved.clone();
+    for (address, value) in [(ORDER + 1, 0xFF), (RECORDS[2] + LEFT, 3)] {
+        let place = Region::new(address, address + 1)?;
+        radio.bytes_mut(place)?.fill(value);
+    }
+    let plan = plan_with(&radio, &saved, &parts)?;
     assert_eq!(
-        error.to_string(),
-        "the received stations, messages and calls can be saved, but not restored"
+        changes(&plan),
+        [(ORDER + 1, 0xFF, 0), (RECORDS[0] + LEFT, 4, 0)],
+        "the radio goes on with its message"
     );
     Ok(())
 }

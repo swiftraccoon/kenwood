@@ -348,6 +348,31 @@ async fn a_backup_reads_its_parts_after_the_standard_pages() -> TestResult {
     Ok(())
 }
 
+/// An earlier program can leave the port in KISS mode, where nothing answers.
+#[tokio::test(start_paused = true)]
+async fn a_backup_ends_the_kiss_mode_that_was_left_on() -> TestResult {
+    let mut mock = MockTransport::new();
+    mock.expect_hang(b"ID\r");
+    mock.expect_hang(b"ID\r");
+    mock.expect_hang(&[0xC0, 0xFF, 0xC0]);
+    identity(&mut mock);
+    let mut radio = Radio::new(mock);
+    let mut asked = 0;
+    let report = radio
+        .backup_mcp_until_exit(
+            || {
+                asked += 1;
+                asked > 1
+            },
+            |_| ready(()),
+        )
+        .await;
+    assert!(report.identity.is_some(), "{report:?}");
+    assert_eq!(report.exit, SessionExit::NotEntered, "stopped before it");
+    radio.into_transport().assert_complete();
+    Ok(())
+}
+
 #[tokio::test]
 async fn cancellation_at_a_page_boundary_preserves_progress_and_exits() -> TestResult {
     let pages = expected_pages()?.into_iter().take(2).collect::<Vec<_>>();

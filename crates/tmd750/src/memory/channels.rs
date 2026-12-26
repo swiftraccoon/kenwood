@@ -6,7 +6,7 @@
 //! channels. [`Channels`] reads and stores all of them:
 //!
 //! ```
-//! use kenwood_tmd750::memory::{ChannelNameText, Channels, Configuration, MemoryGroup};
+//! use kenwood_tmd750::memory::{Channels, Configuration, MemoryGroup};
 //! use kenwood_tmd750::types::{CatMemoryChannelRecord, MemoryChannelAddress};
 //!
 //! fn store_a_channel(
@@ -16,12 +16,24 @@
 //!     let mut channels = Channels::read(memory)?;
 //!     let channel = MemoryChannelAddress::regular(40)?;
 //!     channels.set(channel, record)?;
-//!     channels.set_name(channel, &ChannelNameText::new("Simplex")?);
+//!     channels.set_name(channel, "Simplex".parse()?);
 //!     channels.set_group(channel, MemoryGroup::new(3)?)?;
 //!     channels.store(memory)?;
 //!     Ok(())
 //! }
 //! ```
+//!
+//! | To | Use |
+//! |---|---|
+//! | read one channel, or all that are stored | [`Channels::entry`], [`Channels::programmed`] |
+//! | store what a command has read | [`Channels::set`] |
+//! | change some fields, or give a channel a D-STAR repeater | [`Channels::edit`] |
+//! | copy a channel with its repeaters | [`Channels::set_record`] |
+//! | empty a channel, or all of a group | [`Channels::clear`], [`Channels::clear_group`] |
+//! | name a channel or a group | [`Channels::set_name`], [`Channels::set_group_name`] |
+//! | read or change the CALL channels | [`Channels::call_channel`], [`Channels::set_call_channel`] |
+//! | read or change the weather channels | [`Channels::weather_channel`], [`Channels::set_weather_channel`] |
+//! | change the APRS channel | [`Channels::set_aprs_channel`] |
 //!
 //! # Stored format
 //!
@@ -58,19 +70,20 @@
 use std::fmt;
 
 pub use call::{CallBand, CallChannel, CallChannelEntry, CallMode};
-pub use edit::{ChannelEdit, ChannelNameEdit};
+pub use edit::ChannelEdit;
 pub use group::{MEMORY_GROUPS, MemoryGroup};
 pub use weather::WeatherChannelEntry;
 
-use super::{ChannelNameText, Configuration, NotRead};
+use super::{Configuration, NotRead};
 use crate::error::ValidationError;
 use crate::types::stored::EMPTY_CHANNEL_RECORD;
 use crate::types::{
     BandCode, CHANNEL_NAME_SIZE, CHANNEL_RECORD_SIZE, CatMemoryChannelRecord, ChannelName,
-    FLAG_RECORD_SIZE, Frequency, MemoryChannelAddress, OperatingMode, PhysicalChannel, Region,
-    StoredChannel, StoredChannelEntry, WeatherChannel,
+    CurrentMemorySelector, FLAG_RECORD_SIZE, Frequency, MemoryChannelAddress, OperatingMode,
+    PhysicalChannel, Region, StepSize, StoredChannel, StoredChannelEntry, WeatherChannel,
 };
 
+mod aprs;
 mod call;
 mod edit;
 mod group;
@@ -173,16 +186,23 @@ impl Channels {
             .filter(|entry| !matches!(entry, Ok(entry) if entry.record().is_none()))
     }
 
-    /// Store a channel. It keeps its name and its group.
+    /// Store a channel as the command `ME` does
+    /// ([`Radio::write_memory_channel`](crate::Radio::write_memory_channel)). It
+    /// keeps its name and its group.
     ///
-    /// The record is the one that the command `ME` stores
-    /// ([`Radio::write_memory_channel`](crate::Radio::write_memory_channel)).
-    /// The priority channel is accepted too, which `ME` refuses.
+    /// - The record has no repeaters, so a D-STAR channel gets `DIRECT` as RPT1 and
+    ///   RPT2, also when it had others before. [`Self::edit`] and
+    ///   [`Self::set_record`] store repeaters.
+    /// - A channel with a transmit frequency of its own is stored without reverse,
+    ///   and an empty URCALL as `CQCQCQ`.
+    /// - The priority channel is accepted too, which `ME` refuses.
     ///
     /// # Errors
     ///
-    /// Returns [`ChannelsError::Channel`] for a mode above 15, which the record
-    /// has no room for.
+    /// Returns [`ChannelsError::NoLockout`] for a lockout of a limit for Program
+    /// Scan or of the priority channel, where `ME` leaves it out, and
+    /// [`ChannelsError::Channel`] for a mode above 15, which the record has no
+    /// room for.
     pub fn set(
         &mut self,
         address: MemoryChannelAddress,
@@ -191,17 +211,85 @@ impl Channels {
         let channel = PhysicalChannel::from(address);
         let stored = StoredChannel::from_cat_record(record)
             .map_err(|source| ChannelsError::Channel { channel, source })?;
-        let code = BandCode::for_frequency(record.channel.receive_frequency).as_raw();
-        self.put(channel, code, record.scan_lockout, stored.to_bytes());
+        self.set_record(address, &stored, record.scan_lockout)
+    }
+
+    /// Store a channel whole, with its repeaters. It keeps its name and its group.
+    ///
+    /// This copies a channel, here with its name:
+    ///
+    /// ```
+    /// use kenwood_tmd750::memory::Channels;
+    /// use kenwood_tmd750::types::MemoryChannelAddress;
+    ///
+    /// fn copy(
+    ///     channels: &mut Channels,
+    ///     from: MemoryChannelAddress,
+    ///     to: MemoryChannelAddress,
+    /// ) -> Result<(), Box<dyn std::error::Error>> {
+    ///     let entry = channels.entry(from)?;
+    ///     let record = entry.record().ok_or("the channel is empty")?;
+    ///     channels.set_record(to, record, entry.flag().scan_lockout())?;
+    ///     channels.set_name(to, entry.name());
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// The record can also be that of a CALL channel, of a VFO or of a band in DR
+    /// mode. A channel with a transmit frequency of its own is stored without
+    /// reverse, and an empty URCALL as `CQCQCQ`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChannelsError::NoLockout`] for a lockout of another channel than
+    /// 000 to 999. The channels then stay as they were.
+    pub fn set_record(
+        &mut self,
+        address: MemoryChannelAddress,
+        record: &StoredChannel,
+        scan_lockout: bool,
+    ) -> Result<(), ChannelsError> {
+        let channel = PhysicalChannel::from(address);
+        check_lockout(address, scan_lockout)?;
+        let mut record = record.clone();
+        record.keep();
+        let code = BandCode::for_frequency(record.receive_frequency).as_raw();
+        self.put(channel, code, scan_lockout, record.to_bytes());
         Ok(())
     }
 
     /// Empty a channel and remove its name, as the command `ME` does
     /// ([`Radio::clear_memory_channel`](crate::Radio::clear_memory_channel)).
+    ///
+    /// One of the channels 000 to 999 returns to the group of its first digit.
     pub fn clear(&mut self, address: MemoryChannelAddress) {
         let channel = PhysicalChannel::from(address);
         self.put(channel, BandCode::EMPTY, false, EMPTY_CHANNEL_RECORD);
-        self.clear_name(channel);
+        self.set_name(channel, ChannelName::EMPTY);
+        if let MemoryChannelAddress::Regular(number) = address {
+            let [_code, _lockout, group, _other] = of_mut(&mut self.flags, channel.index());
+            *group = u8::try_from(number.get() / 100)
+                .unwrap_or_else(|_| unreachable!("a regular channel has three digits"));
+        }
+    }
+
+    /// Empty all channels of a memory group and remove their names. Returns how
+    /// many there were. The group keeps its name.
+    ///
+    /// At the radio `G.CLR` in Menu 200 clears a group.
+    pub fn clear_group(&mut self, group: MemoryGroup) -> usize {
+        let members: Vec<_> = (0..PhysicalChannel::FIRST_PROGRAM_SCAN)
+            .filter(|&slot| {
+                let flag = *of(&self.flags, slot);
+                let [_code, _lockout, stored, _other] = flag;
+                !is_empty(flag) && stored == group.index()
+            })
+            .filter_map(|slot| MemoryChannelAddress::regular(slot).ok())
+            .collect();
+        for &channel in &members {
+            self.clear(channel);
+        }
+        members.len()
     }
 
     /// Give a channel its band code, its lockout and its record.
@@ -219,14 +307,24 @@ impl Channels {
         *of_mut(&mut self.records, slot) = record;
     }
 
-    /// Name a channel. No command does that.
-    pub fn set_name(&mut self, channel: impl Into<PhysicalChannel>, name: &ChannelNameText) {
-        *of_mut(&mut self.names, channel.into().index()) = name.to_field();
-    }
-
-    /// Remove the name of a channel.
-    pub fn clear_name(&mut self, channel: impl Into<PhysicalChannel>) {
-        *of_mut(&mut self.names, channel.into().index()) = [0; CHANNEL_NAME_SIZE];
+    /// Name a channel, or remove its name with [`ChannelName::EMPTY`]. No command
+    /// does that.
+    ///
+    /// ```
+    /// use kenwood_tmd750::memory::Channels;
+    /// use kenwood_tmd750::types::{MemoryChannelAddress, PhysicalChannel};
+    ///
+    /// fn name_two(channels: &mut Channels) -> Result<(), Box<dyn std::error::Error>> {
+    ///     channels.set_name(MemoryChannelAddress::regular(40)?, "Simplex".parse()?);
+    ///     channels.set_name(PhysicalChannel::APRS, "APRS Europe".parse()?);
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// The CALL and the weather channels have methods of their own:
+    /// [`Self::set_call_channel_name`] and [`Self::set_weather_channel_name`].
+    pub fn set_name(&mut self, channel: impl Into<PhysicalChannel>, name: ChannelName) {
+        self.put_name(channel.into().index(), name);
     }
 
     /// Move a stored channel to another memory group.
@@ -274,6 +372,44 @@ impl Channels {
     fn name(&self, slot: u16) -> ChannelName {
         ChannelName::from_bytes(*of(&self.names, slot))
     }
+
+    /// Store a name in a slot.
+    fn put_name(&mut self, slot: u16, name: ChannelName) {
+        *of_mut(&mut self.names, slot) = *name.as_bytes();
+    }
+
+    /// Give the APRS channel or a weather channel, which have the record in
+    /// `slot`, another frequency and step. The other bytes stay.
+    ///
+    /// The code in the flags of such a channel is certain only for the frequencies
+    /// from 136 to 174 MHz, so others are refused.
+    fn retune(
+        &mut self,
+        channel: CurrentMemorySelector,
+        slot: u16,
+        frequency: Frequency,
+        step: StepSize,
+    ) -> Result<(), ChannelsError> {
+        if !CallBand::Vhf.contains(frequency) {
+            return Err(ChannelsError::VhfFrequency { channel, frequency });
+        }
+        let record = of_mut(&mut self.records, slot);
+        for (stored, byte) in record.iter_mut().zip(frequency.as_hz().to_le_bytes()) {
+            *stored = byte;
+        }
+        let [_, _, _, _, _, _, _, _, steps, ..] = record;
+        *steps = step.as_raw() << 4 | *steps & 0x0F;
+        Ok(())
+    }
+}
+
+/// Refuse a lockout for a channel that has none.
+fn check_lockout(address: MemoryChannelAddress, lockout: bool) -> Result<(), ChannelsError> {
+    if lockout && !matches!(address, MemoryChannelAddress::Regular(_)) {
+        let channel = address.into();
+        return Err(ChannelsError::NoLockout { channel });
+    }
+    Ok(())
 }
 
 impl fmt::Debug for Channels {
@@ -357,13 +493,25 @@ pub enum ChannelsError {
     },
     /// The limits for Program Scan, the priority channel and the APRS channel
     /// have groups of their own.
-    #[error("physical channel {} is not a regular channel; its group is fixed", channel.index())]
+    #[error("channel {channel} has a fixed group; only 000 to 999 can be moved to another one")]
     GroupFixed {
         /// The channel.
         channel: PhysicalChannel,
     },
-    /// An empty channel cannot be moved to another group.
-    #[error("physical channel {} holds no stored record", channel.index())]
+    /// The limits for Program Scan and the priority channel have no scan lockout.
+    #[error("channel {channel} has no scan lockout; only 000 to 999 have one")]
+    NoLockout {
+        /// The channel.
+        channel: PhysicalChannel,
+    },
+    /// A channel in DR mode needs a repeater.
+    #[error("channel {channel} would be in DR mode without a repeater")]
+    NoRepeater {
+        /// The channel.
+        channel: PhysicalChannel,
+    },
+    /// An empty channel cannot be changed.
+    #[error("channel {channel} is empty")]
     Empty {
         /// The channel.
         channel: PhysicalChannel,
@@ -373,6 +521,21 @@ pub enum ChannelsError {
     CallChannelEmpty {
         /// The channel.
         channel: CallChannel,
+    },
+    /// An empty weather channel cannot be changed.
+    #[error("{channel} is empty")]
+    WeatherChannelEmpty {
+        /// The channel.
+        channel: WeatherChannel,
+    },
+    /// The APRS channel and the weather channels are changed only to frequencies
+    /// from 136 to 174 MHz.
+    #[error("{channel}: receive frequency {frequency} is outside 136 to 174 MHz")]
+    VhfFrequency {
+        /// The channel.
+        channel: CurrentMemorySelector,
+        /// The receive frequency.
+        frequency: Frequency,
     },
     /// The receive frequency of a CALL channel lies outside its band.
     #[error(

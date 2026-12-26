@@ -26,7 +26,7 @@ use tracing as _;
 
 use std::time::SystemTime;
 
-use kenwood_tmd750::UsbRadio;
+use kenwood_tmd750::TmD750;
 use kenwood_tmd750::types::RealTimeClock;
 
 #[tokio::main(flavor = "current_thread")]
@@ -36,7 +36,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_or(Ok(0), |offset| offset.parse())?;
     let ahead = (ahead / 100 * 60 + ahead % 100) * 60;
 
-    let mut radio = UsbRadio::find()?.connect().await?;
+    let mut radio = TmD750::find()?.connect().await?;
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
     let clock = RealTimeClock::from_unix_time(i64::try_from(now.as_secs())? + ahead)?;
     radio.set_real_time_clock(clock).await?;

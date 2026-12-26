@@ -27,13 +27,13 @@ use thiserror as _;
 use tokio_serial as _;
 use tracing as _;
 
-use kenwood_tmd750::UsbRadio;
+use kenwood_tmd750::TmD750;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut radio = match std::env::args().nth(1) {
-        Some(port) => UsbRadio::at(&port)?,
-        None => UsbRadio::find()?,
+        Some(port) => TmD750::at(&port)?,
+        None => TmD750::find()?,
     };
     println!("{}", radio.read_status().await?);
     Ok(())

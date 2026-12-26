@@ -111,7 +111,8 @@ async fn what_comes_around_the_answer_to_the_id_is_discarded() -> TestResult {
     Ok(())
 }
 
-/// While the radio scans, it refuses the first change and ends the scan.
+/// While the radio scans, it refuses the first change and ends the scan. For up to
+/// 20 ms after that it refuses others, too.
 #[tokio::test(start_paused = true)]
 async fn a_change_that_is_not_available_is_sent_again_once() -> TestResult {
     let mut radio = identified(&[
@@ -124,7 +125,10 @@ async fn a_change_that_is_not_available_is_sent_again_once() -> TestResult {
     ])
     .await?;
     let level = SquelchLevel::new(7)?;
+    let started = Instant::now();
     radio.set_squelch(Band::A, level).await?;
+    let waited = started.elapsed();
+    assert!(waited > Duration::from_millis(20), "{waited:?}");
     let refused = radio.set_squelch(Band::A, level).await;
     assert!(is_not_available(&refused), "{refused:?}");
     let refused = radio.get_squelch(Band::A).await;

@@ -16,7 +16,7 @@
 //! }
 //! ```
 //!
-//! [`UsbRadio::read_memory`] reads [`RxHistory::regions`] from a radio. A
+//! [`TmD750::read_memory`] reads [`RxHistory::regions`] from a radio. A
 //! standard backup does not hold them. The file that the radio saves with Menu
 //! 800 does.
 //!
@@ -70,7 +70,7 @@
 //!
 //! The record of an empty slot can have another form, and is not read.
 //!
-//! [`UsbRadio::read_memory`]: crate::UsbRadio::read_memory
+//! [`TmD750::read_memory`]: crate::TmD750::read_memory
 
 use std::fmt;
 

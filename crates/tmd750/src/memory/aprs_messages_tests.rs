@@ -182,12 +182,28 @@ fn a_stored_message_is_not_sent_again() -> TestResult {
         );
     }
 
-    let mut same = old.clone();
-    let mut messages = AprsMessages::read(&same)?;
+    // Since the list was read, the radio has sent it twice more, or had an answer.
+    let mut messages = AprsMessages::read(&old)?;
     let _received = messages.remove(2).ok_or("the received message")?;
-    messages.store(&mut same)?;
-    let mut expected = old;
-    expected.put(ORDER.start() + 2, &[0xFF])?;
-    assert!(same == expected, "the radio goes on with its own message");
+    for left in [4, 2, 0, b'*'] {
+        let mut later = old.clone();
+        later.put(RECORDS.start() + 18, &[left])?;
+        let mut expected = later.clone();
+        expected.put(ORDER.start() + 2, &[0xFF])?;
+        messages.store(&mut later)?;
+        assert!(
+            later == expected,
+            "{left}: the radio goes on with its message"
+        );
+    }
+
+    // Another message to the same station has its slot now.
+    let mut later = old;
+    later.put(RECORDS.start() + 10, b"8")?;
+    messages.store(&mut later)?;
+    let first = AprsMessages::read(&later)?.get(0).cloned();
+    let first = first.ok_or("the message with number 7")?;
+    assert_eq!(first.number().as_deref(), Some("7"));
+    assert_eq!(first.state(), MessageState::NotAcknowledged);
     Ok(())
 }

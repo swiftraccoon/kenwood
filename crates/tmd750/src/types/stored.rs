@@ -2,6 +2,20 @@
 //! ([`StoredChannel`]), four bytes of flags ([`StoredChannelFlag`]) and a name of
 //! 16 bytes ([`ChannelName`]).
 //!
+//! ```
+//! use kenwood_tmd750::memory::Channels;
+//! use kenwood_tmd750::types::MemoryChannelAddress;
+//!
+//! fn show_channel_40(channels: &Channels) -> Result<(), Box<dyn std::error::Error>> {
+//!     let entry = channels.entry(MemoryChannelAddress::regular(40)?)?;
+//!     if let Some(channel) = entry.record() {
+//!         println!("{} {}", channel.receive_frequency, entry.name());
+//!         println!("D-STAR: to {} by {}", channel.ur_call, channel.rpt1);
+//!     }
+//!     Ok(())
+//! }
+//! ```
+//!
 //! [`Channels`](crate::memory::Channels) reads and changes channels with these
 //! types, and [`channels`](crate::memory::channels) says where they are in the
 //! memory. Bits whose meaning is unknown are kept as they were read. Commands
@@ -11,12 +25,18 @@ use std::fmt;
 
 use checked_newtype::{checked_integer_traits, forward_formats};
 
+pub use name::{CHANNEL_NAME_SIZE, ChannelName};
+pub use repeater::{ChannelRepeater, RepeaterRoute, StoredTone};
+
 use crate::error::{SettingName, ValidationError};
 use crate::types::{
     CatChannelRecord, CatMemoryChannelRecord, CrossToneField, CurrentMemorySelector, DcsCode,
     DigitalCode, DigitalSquelch, Frequency, MemoryChannelAddress, OperatingMode, ProgramScanIndex,
-    ShiftDirection, StepSize, ToneCode, ToneMode, TransmitSetting, UrCallsign,
+    SelectableMode, ShiftDirection, StepSize, ToneCode, ToneMode, TransmitSetting, UrCallsign,
 };
+
+mod name;
+mod repeater;
 
 /// How many bytes the record of a channel has.
 pub const CHANNEL_RECORD_SIZE: usize = 40;
@@ -26,8 +46,6 @@ pub const CHANNEL_RECORD_SIZE: usize = 40;
 pub(crate) const EMPTY_CHANNEL_RECORD: [u8; CHANNEL_RECORD_SIZE] = *b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFFCQCQCQ\0\0DIRECT\0\0DIRECT\0\0\0";
 /// How many bytes the flags of a channel have.
 pub const FLAG_RECORD_SIZE: usize = 4;
-/// How many bytes the name of a channel has.
-pub const CHANNEL_NAME_SIZE: usize = 16;
 /// How many channels a [`PhysicalChannel`] can be: 1,000 memory channels, 100
 /// limits for Program Scan, the priority channel and the APRS channel.
 pub const PHYSICAL_CHANNEL_COUNT: u16 = 1102;
@@ -141,6 +159,17 @@ impl StoredCallsign {
     /// `DIRECT`, which stands for no repeater. Empty channels and those that the
     /// command `ME` stores have it as RPT1 and RPT2.
     pub const DIRECT: Self = Self(*b"DIRECT\0\0");
+    /// `CQCQCQ`, a call to everybody. Empty channels have it as URCALL.
+    pub const CQCQCQ: Self = Self(*b"CQCQCQ\0\0");
+    /// `U` after seven spaces: as URCALL, the command to a repeater to end its link
+    /// to a reflector.
+    pub const UNLINK: Self = Self(*b"       U");
+    /// `E` after seven spaces: as URCALL, the command to a repeater to send back what
+    /// it receives.
+    pub const ECHO_TEST: Self = Self(*b"       E");
+    /// `I` after seven spaces: as URCALL, the command to a repeater to say what it is
+    /// linked to.
+    pub const REFLECTOR_INFO: Self = Self(*b"       I");
 
     /// The callsign with these stored bytes.
     #[must_use]
@@ -203,42 +232,6 @@ impl StoredCallsign {
 impl fmt::Display for StoredCallsign {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.text())
-    }
-}
-
-/// Two bits of a stored channel, `0` to `3`, whose meaning is unknown.
-///
-/// The command `ME` stores 3. The radio's APRS channel has 0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RouteField(u8);
-
-checked_integer_traits!(RouteField, u8, as_raw, ValidationError);
-
-impl RouteField {
-    /// The highest value.
-    pub const MAX: u8 = 3;
-
-    /// The two bits with this value.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError::SettingOutOfRange`] above [`Self::MAX`].
-    pub const fn new(value: u8) -> Result<Self, ValidationError> {
-        if value > Self::MAX {
-            Err(ValidationError::SettingOutOfRange {
-                setting: SettingName::RouteField,
-                value: value as u64,
-                max: Self::MAX as u64,
-            })
-        } else {
-            Ok(Self(value))
-        }
-    }
-
-    /// The value, 0 to 3.
-    #[must_use]
-    pub const fn as_raw(self) -> u8 {
-        self.0
     }
 }
 
@@ -321,13 +314,13 @@ forward_formats!(StoredMode, mode: Display);
 /// | 8 | 7 to 4 | step for receiving |
 /// | 8 | 3 to 0 | step for transmitting |
 /// | 9 | 7 to 4 | mode |
-/// | 9 | 3 | [`mode_flag`](Self::mode_flag) |
+/// | 9 | 3 | [`narrow_fm`](Self::narrow_fm) |
 /// | 9 | 2 to 0 | [`mode_low_bits`](Self::mode_low_bits) |
 /// | 10 | 7 to 4 | tone mode: 8 tone, 4 CTCSS, 2 DCS, 1 cross tone |
 /// | 10 | 3 | reverse |
 /// | 10 | 2 | split |
 /// | 10 | 1 to 0 | shift |
-/// | 11 | | number of the tone |
+/// | 11 | | number of the tone, or the list of the repeater ([`StoredTone`]) |
 /// | 12 | | number of the CTCSS tone |
 /// | 13 | | number of the DCS code |
 /// | 14 | 7 to 4 | cross tone |
@@ -347,12 +340,22 @@ pub struct StoredChannel {
     pub receive_step: StepSize,
     /// The tuning step for transmitting.
     pub transmit_step: StepSize,
-    /// The mode.
+    /// The mode, for which there is [`Self::set_mode`]. A channel that the radio
+    /// stored from its DR mode has [`OperatingMode::Dr`].
     pub mode: StoredMode,
-    /// A bit whose meaning is unknown. The command `ME` sets it in DV and AM
-    /// channels and clears it in FM ones. It is clear in the APRS channel, the
-    /// weather channels and the CALL channels, those for DV included.
-    pub mode_flag: bool,
+    /// Whether FM becomes narrow FM when the VFO of band B is tuned to another
+    /// frequency and takes the mode FM for it, as
+    /// [`VfoMemory::frequency_record`](crate::memory::vfo::VfoMemory::frequency_record)
+    /// says. The radio is not known to use it anywhere else: a channel in the mode
+    /// FM is in FM with both values.
+    ///
+    /// The command `FO` turns it on with narrow FM and off with FM. The command
+    /// `MD` turns it off with FM and leaves it as it is with every other mode, so
+    /// narrow FM that was selected with `MD` on band B ends with the next
+    /// frequency. In a channel, the command `ME` turns it on for every mode but FM.
+    /// It is off in the APRS channel, the weather channels and the CALL channels of
+    /// a new radio.
+    pub narrow_fm: bool,
     /// Three bits whose meaning is unknown: 0 in the channels that the command
     /// `ME` stores and in the APRS channel, 1 in the weather and CALL channels.
     pub mode_low_bits: ChannelModeBits,
@@ -362,16 +365,18 @@ pub struct StoredChannel {
     pub reverse: bool,
     /// The direction of the offset.
     pub shift: ShiftDirection,
-    /// The tone, as in [`CatChannelRecord::tone_code`].
-    pub tone_code: ToneCode,
+    /// The tone that is sent, as in [`CatChannelRecord::tone_code`], or the list of
+    /// a D-STAR repeater.
+    pub tone: StoredTone,
     /// The CTCSS tone, as in [`CatChannelRecord::ctcss_code`].
     pub ctcss_code: ToneCode,
     /// The DCS code, as in [`CatChannelRecord::dcs_code`].
     pub dcs_code: DcsCode,
     /// The cross tone, as in [`CatChannelRecord::cross_tone`].
     pub cross_tone: CrossToneField,
-    /// Two bits whose meaning is unknown.
-    pub route: RouteField,
+    /// The D-STAR route. [`Self::set_repeater`] sets it together with the two
+    /// repeaters.
+    pub route: RepeaterRoute,
     /// The callsign that a D-STAR transmission is addressed to (URCALL).
     pub ur_call: StoredCallsign,
     /// The D-STAR repeater that receives the transmission (RPT1).
@@ -389,6 +394,17 @@ impl StoredChannel {
     #[must_use]
     pub const fn split(&self) -> bool {
         matches!(self.transmit, TransmitSetting::Split(_))
+    }
+
+    /// Give the channel another mode, as the command `FO` does: FM and narrow FM
+    /// also set [`Self::narrow_fm`], which stays as it is for the others.
+    pub fn set_mode(&mut self, mode: SelectableMode) {
+        self.mode = StoredMode(mode.into());
+        match mode {
+            SelectableMode::Fm => self.narrow_fm = false,
+            SelectableMode::Nfm => self.narrow_fm = true,
+            SelectableMode::Dv | SelectableMode::Am => {}
+        }
     }
 
     /// The channel with this stored record.
@@ -429,16 +445,16 @@ impl StoredChannel {
             receive_step: StepSize::try_from(byte(8) >> 4)?,
             transmit_step: StepSize::try_from(byte(8) & 0x0F)?,
             mode: StoredMode(OperatingMode::from(byte(9) >> 4)),
-            mode_flag: byte(9) & 0x08 != 0,
+            narrow_fm: byte(9) & 0x08 != 0,
             mode_low_bits: ChannelModeBits(byte(9) & 0x07),
             tone_mode,
             reverse: byte(10) & 0x08 != 0,
             shift: ShiftDirection::try_from(byte(10) & 0x03)?,
-            tone_code: ToneCode::new(byte(11))?,
+            tone: StoredTone::from_byte(byte(11))?,
             ctcss_code: ToneCode::new(byte(12))?,
             dcs_code: DcsCode::new(byte(13))?,
             cross_tone: CrossToneField::new(byte(14) >> 4)?,
-            route: RouteField::new((byte(14) >> 2) & 0x03)?,
+            route: RepeaterRoute::from_low_bits(byte(14) >> 2),
             ur_call: callsign(15),
             rpt1: callsign(23),
             rpt2: callsign(31),
@@ -477,7 +493,7 @@ impl StoredChannel {
             ),
             (
                 9,
-                u8::from(self.mode) << 4 | u8::from(self.mode_flag) << 3 | self.mode_low_bits.get(),
+                u8::from(self.mode) << 4 | u8::from(self.narrow_fm) << 3 | self.mode_low_bits.get(),
             ),
             (
                 10,
@@ -486,7 +502,7 @@ impl StoredChannel {
                     | u8::from(self.split()) << 2
                     | self.shift.as_raw(),
             ),
-            (11, self.tone_code.as_raw()),
+            (11, self.tone.to_byte()),
             (12, self.ctcss_code.as_raw()),
             (13, self.dcs_code.as_raw()),
             (
@@ -505,8 +521,9 @@ impl StoredChannel {
         bytes
     }
 
-    /// The channel as the commands `FO` and `ME` have it: without its repeaters
-    /// and the bits of unknown meaning.
+    /// The channel as the commands `FO` and `ME` report it: without its repeaters,
+    /// its route, [`Self::narrow_fm`] and the bits of unknown meaning, and with
+    /// [`StoredTone::reported`] as the tone.
     ///
     /// # Errors
     ///
@@ -522,7 +539,7 @@ impl StoredChannel {
             tone_mode: self.tone_mode,
             reverse: self.reverse,
             shift: self.shift,
-            tone_code: self.tone_code,
+            tone_code: self.tone.reported(),
             ctcss_code: self.ctcss_code,
             dcs_code: self.dcs_code,
             cross_tone: self.cross_tone,
@@ -532,12 +549,12 @@ impl StoredChannel {
         })
     }
 
-    /// The channel that the command `ME` stores for `record`, as a radio with
-    /// firmware 1.02 does it.
+    /// The channel that the command `ME` stores for `record`.
     ///
-    /// Its repeaters are [`StoredCallsign::DIRECT`], [`Self::route`] is 3,
-    /// [`Self::mode_flag`] is set for every mode but FM, and an empty URCALL
-    /// becomes `CQCQCQ`.
+    /// The command has no repeaters, so the channel gets
+    /// [`ChannelRepeater::Direct`]. [`Self::narrow_fm`] is on for every mode but
+    /// FM, reverse is off for a channel with a transmit frequency of its own, and
+    /// an empty URCALL becomes `CQCQCQ`.
     ///
     /// # Errors
     ///
@@ -545,28 +562,40 @@ impl StoredChannel {
     /// and the errors of [`StoredCallsign::new`].
     pub fn from_cat_record(record: &CatMemoryChannelRecord) -> Result<Self, ValidationError> {
         let channel = &record.channel;
-        Ok(Self {
+        let mut stored = Self {
             receive_frequency: channel.receive_frequency,
             transmit: channel.transmit,
             receive_step: channel.receive_step,
             transmit_step: channel.transmit_step,
             mode: StoredMode::new(channel.mode)?,
-            mode_flag: channel.mode != OperatingMode::Fm,
+            narrow_fm: channel.mode != OperatingMode::Fm,
             mode_low_bits: ChannelModeBits::ZERO,
             tone_mode: channel.tone_mode,
             reverse: channel.reverse,
             shift: channel.shift,
-            tone_code: channel.tone_code,
+            tone: channel.tone_code.into(),
             ctcss_code: channel.ctcss_code,
             dcs_code: channel.dcs_code,
             cross_tone: channel.cross_tone,
-            route: RouteField(3),
-            ur_call: StoredCallsign::new(channel.ur_call.kept().as_str())?,
+            route: RepeaterRoute::DirectInput,
+            ur_call: StoredCallsign::new(channel.ur_call.as_str())?,
             rpt1: StoredCallsign::DIRECT,
             rpt2: StoredCallsign::DIRECT,
             digital_squelch: channel.digital_squelch,
             digital_code: channel.digital_code,
-        })
+        };
+        stored.keep();
+        Ok(stored)
+    }
+
+    /// Change what the radio does not keep in a channel that a command stores: it
+    /// turns reverse off when the channel transmits on a frequency of its own, and
+    /// makes `CQCQCQ` of an empty URCALL.
+    pub(crate) fn keep(&mut self) {
+        self.reverse &= !self.split();
+        if self.ur_call.text().is_empty() {
+            self.ur_call = StoredCallsign::CQCQCQ;
+        }
     }
 }
 
@@ -738,46 +767,6 @@ impl StoredChannelFlag {
     #[must_use]
     pub const fn trailing(self) -> u8 {
         self.trailing
-    }
-}
-
-/// The name of a channel or of a memory group: 16 bytes, filled up with zeros.
-///
-/// The command `ME` keeps the name of a channel that it stores and erases that of
-/// one that it clears. No command reads or changes a name. The radio's APRS
-/// channel is named `APRS Channel`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ChannelName([u8; CHANNEL_NAME_SIZE]);
-
-impl ChannelName {
-    /// The name with these stored bytes.
-    #[must_use]
-    pub const fn from_bytes(bytes: [u8; CHANNEL_NAME_SIZE]) -> Self {
-        Self(bytes)
-    }
-
-    /// The stored bytes.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; CHANNEL_NAME_SIZE] {
-        &self.0
-    }
-
-    /// The text up to the first zero, with U+FFFD for what is not UTF-8. It is
-    /// empty for a channel without a name.
-    #[must_use]
-    pub fn text(&self) -> String {
-        let end = self
-            .0
-            .iter()
-            .position(|&byte| byte == 0)
-            .unwrap_or(CHANNEL_NAME_SIZE);
-        String::from_utf8_lossy(self.0.get(..end).unwrap_or_default()).into_owned()
-    }
-}
-
-impl fmt::Display for ChannelName {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.text())
     }
 }
 
@@ -959,6 +948,36 @@ mod tests {
     }
 
     #[test]
+    fn a_new_mode_changes_the_narrow_bit_only_with_fm() -> TestResult {
+        let mut channel = StoredChannel::from_bytes(&APRS_RECORD)?;
+        for (mode, byte) in [
+            (SelectableMode::Dv, 0x10),
+            (SelectableMode::Nfm, 0x38),
+            (SelectableMode::Am, 0x28),
+            (SelectableMode::Dv, 0x18),
+            (SelectableMode::Fm, 0x00),
+            (SelectableMode::Am, 0x20),
+        ] {
+            channel.set_mode(mode);
+            assert_eq!(channel.to_bytes().get(9), Some(&byte), "{mode:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_split_channel_is_stored_without_reverse() -> TestResult {
+        let split = "998,0146520000,0146540000,2,2,0,1,0,0,0,1,1,0,08,08,000,0,CQCQCQ,0,00,1";
+        let simplex = "998,0146520000,0000600000,2,2,0,1,0,0,0,1,0,0,08,08,000,0,CQCQCQ,0,00,1";
+        for (payload, reverse) in [(split, false), (simplex, true)] {
+            let sent = cat_record(payload)?;
+            assert!(sent.channel.reverse, "asked for: {payload}");
+            let stored = StoredChannel::from_cat_record(&sent)?;
+            assert_eq!(stored.reverse, reverse, "stored: {payload}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn stored_mode_and_raw_bits_reject_values_the_wire_cannot_retain() -> TestResult {
         for raw in 0..=u8::MAX {
             let mode = StoredMode::try_from(raw);
@@ -981,7 +1000,7 @@ mod tests {
         let mut channel = StoredChannel::from_bytes(&APRS_RECORD)?;
         channel.mode = StoredMode::try_from(15)?;
         channel.mode_low_bits = ChannelModeBits::new(7)?;
-        channel.mode_flag = true;
+        channel.narrow_fm = true;
         assert_eq!(channel.to_bytes().get(9), Some(&u8::MAX));
         assert_eq!(StoredChannel::from_bytes(&channel.to_bytes())?, channel);
         Ok(())
@@ -1118,7 +1137,6 @@ mod tests {
         );
         assert!(StoredCallsign::new("W1AW/XYZ9").is_err());
         assert!(StoredCallsign::new("W1\rAW").is_err());
-        assert!(RouteField::new(4).is_err());
         assert!(BandCode::new(0xFF).is_err());
         let bad_lockout = StoredChannelFlag::from_bytes([0x05, 0x02, 0x09, 0x00]);
         assert!(bad_lockout.is_err());

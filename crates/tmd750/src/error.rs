@@ -29,8 +29,8 @@
 //! }
 //! ```
 //!
-//! [`UsbRadio`](crate::UsbRadio) has an error of its own,
-//! [`UsbRadioError`](crate::UsbRadioError).
+//! [`TmD750`](crate::TmD750) has an error of its own,
+//! [`TmD750Error`](crate::TmD750Error).
 
 use kenwood_transport::TransportError;
 use kiss_link::KissLinkError;
@@ -448,7 +448,7 @@ pub enum ValidationError {
         /// The number.
         index: u8,
     },
-    /// A frequency is below 108 MHz, or not below 524 MHz.
+    /// A frequency is below 108 MHz or above 524 MHz.
     #[error("frequency {hz} Hz is outside 108-524 MHz")]
     FrequencyOutOfRange {
         /// The frequency in hertz.

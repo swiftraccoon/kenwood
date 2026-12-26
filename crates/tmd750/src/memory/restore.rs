@@ -1,9 +1,9 @@
 //! Putting a configuration back into the radio.
 //!
-//! [`UsbRadio::restore`] and [`UsbRadio::restore_with`] do all of it in one
-//! call. [`RestorePlan`] is the part of it that needs no radio: it compares what
-//! the radio holds with what it is to hold, a backup or a `.d750` file, and
-//! lists the pages to write:
+//! [`TmD750::restore`] and [`TmD750::restore_with`] do all of it in one call.
+//! [`RestorePlan`] is the part of it that needs no radio: it compares what the
+//! radio holds with what it is to hold, a backup or a `.d750` file, and lists
+//! the pages to write:
 //!
 //! ```
 //! use kenwood_tmd750::memory::Configuration;
@@ -26,6 +26,11 @@
 //! the lists and the state of the bands. A [`MemoryPart`] is restored besides
 //! when it is asked for.
 //!
+//! A restore never makes the radio send an APRS message. One that was being sent
+//! when the configuration was saved ([`MessageState::Sending`]) keeps the state
+//! that it has in the radio, and becomes [`MessageState::NotAcknowledged`] when
+//! the list there does not have it.
+//!
 //! The settings of the operating modes ([`MenuWritePolicy::OperatingMode`]) keep
 //! the value that the radio has, unless [`OperatingModes::Restore`] asks for
 //! them. They decide which profile is in use, what the radio transmits by
@@ -40,10 +45,18 @@
 //! - Whether the radio starts as a cross-band repeater or for wireless remote
 //!   control. It does not enter programming mode then.
 //!
+//! The target points of the navigation stay, too, unless the positions are
+//! restored with them ([`MemoryPart::PositionMemory`]): a target point is the
+//! place of a position in that memory.
+//!
 //! [`McpSession::compare_exchange_pages`]: crate::radio::McpSession::compare_exchange_pages
-//! [`UsbRadio::restore`]: crate::UsbRadio::restore
-//! [`UsbRadio::restore_with`]: crate::UsbRadio::restore_with
+//! [`MessageState::NotAcknowledged`]: super::aprs_messages::MessageState::NotAcknowledged
+//! [`MessageState::Sending`]: super::aprs_messages::MessageState::Sending
+//! [`TmD750::restore`]: crate::TmD750::restore
+//! [`TmD750::restore_with`]: crate::TmD750::restore_with
 
+use super::aprs_messages::AprsMessages;
+use super::position::PositionMemory;
 use super::{Configuration, ConfigurationError, MemoryPart, MenuFieldId, MenuWritePolicy, NotRead};
 use crate::protocol::mcp::regions::menu_regions;
 use crate::radio::programming::PageReplacement;
@@ -114,19 +127,17 @@ impl RestorePlan {
     ///
     /// # Errors
     ///
-    /// Returns [`RestoreError::NotRestorable`] for
-    /// [`MemoryPart::ReceivedLists`], [`RestoreError::Configuration`] for a
-    /// configuration of another radio, [`RestoreError::Incomplete`] when `saved`
-    /// holds less than a standard backup, [`RestoreError::NotHeld`] when it does
-    /// not hold one of the `parts`, and [`RestoreError::RadioNotRead`] when
-    /// `current` does not hold what is to be restored.
+    /// Returns [`RestoreError::Configuration`] for a configuration of another
+    /// radio, [`RestoreError::Incomplete`] when `saved` holds less than a standard
+    /// backup, [`RestoreError::NotHeld`] when it does not hold one of the `parts`,
+    /// and [`RestoreError::RadioNotRead`] when `current` does not hold what is to
+    /// be restored.
     pub fn new(
         current: &Configuration,
         saved: &Configuration,
         parts: &[MemoryPart],
         modes: OperatingModes,
     ) -> Result<Self, RestoreError> {
-        check_parts(parts)?;
         current.check_same(saved)?;
         let mut regions = menu_regions();
         saved.require(&regions).map_err(RestoreError::Incomplete)?;
@@ -144,12 +155,20 @@ impl RestorePlan {
                 .map_err(RestoreError::RadioNotRead)?;
             place.copy_from_slice(saved.bytes(region).map_err(RestoreError::Incomplete)?);
         }
-        for region in OWN_BYTES {
+        let mut kept_regions = OWN_BYTES.to_vec();
+        if !parts.contains(&MemoryPart::PositionMemory) {
+            kept_regions.extend(PositionMemory::target_regions());
+        }
+        for region in kept_regions {
             let own = current.bytes(region).map_err(RestoreError::RadioNotRead)?;
             let place = restored
                 .bytes_mut(region)
                 .map_err(RestoreError::RadioNotRead)?;
             place.copy_from_slice(own);
+        }
+        if parts.contains(&MemoryPart::ReceivedLists) {
+            AprsMessages::stop_sending(&mut restored, current)
+                .map_err(RestoreError::RadioNotRead)?;
         }
         let kept = match modes {
             OperatingModes::Keep => {
@@ -175,12 +194,6 @@ impl RestorePlan {
     pub fn kept(&self) -> &[KeptField] {
         &self.kept
     }
-}
-
-/// Refuse a part that no restore puts back.
-pub(crate) fn check_parts(parts: &[MemoryPart]) -> Result<(), RestoreError> {
-    let refused = parts.iter().copied().find(|part| !part.is_restorable());
-    refused.map_or(Ok(()), |part| Err(RestoreError::NotRestorable { part }))
 }
 
 /// Give the settings of the operating modes in `restored` the values that they
@@ -232,12 +245,6 @@ pub enum RestoreError {
     /// It does not hold a part that was asked for.
     #[error("the saved configuration does not hold {part}")]
     NotHeld {
-        /// The part.
-        part: MemoryPart,
-    },
-    /// The radio fills this part by itself.
-    #[error("{part} can be saved, but not restored")]
-    NotRestorable {
         /// The part.
         part: MemoryPart,
     },

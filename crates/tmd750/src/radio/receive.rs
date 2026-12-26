@@ -84,10 +84,10 @@ impl<T: Transport> Radio<T> {
     /// one, use `tokio::time::timeout`.
     ///
     /// ```no_run
-    /// use kenwood_tmd750::UsbRadio;
+    /// use kenwood_tmd750::TmD750;
     ///
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut radio = UsbRadio::find()?.connect().await?;
+    /// let mut radio = TmD750::find()?.connect().await?;
     /// loop {
     ///     println!("{}", radio.next_output().await?);
     /// }

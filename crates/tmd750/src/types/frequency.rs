@@ -9,7 +9,7 @@ use crate::error::ValidationError;
 /// The number of digits that a command has for a frequency or an offset.
 pub const WIRE_DIGITS: usize = 10;
 
-/// A frequency in hertz that at least one band of the radio receives.
+/// A frequency in hertz, from 108 to 524 MHz.
 ///
 /// | Band | Receives |
 /// |---|---|
@@ -29,8 +29,9 @@ checked_integer_traits!(Frequency, u32, as_hz, ValidationError);
 impl Frequency {
     /// The lowest frequency, 108 MHz.
     pub const MIN_HZ: u32 = 108_000_000;
-    /// The highest frequency, one hertz below 524 MHz.
-    pub const MAX_HZ: u32 = 523_999_999;
+    /// The highest frequency, 524 MHz. No band receives it, but the radio can round
+    /// up to it ([`Self::rounded_to`]) and show it then.
+    pub const MAX_HZ: u32 = 524_000_000;
 
     /// Check a frequency in hertz.
     ///
@@ -103,9 +104,7 @@ impl Frequency {
     ///
     /// This is the next lower multiple of the step. Only close below a multiple the
     /// radio goes up to it, so that `118.016` stands for 118.016670 MHz: by at most
-    /// 750 Hz with 6.25 and 12.5 kHz, and by at most 670 Hz with 8.33 kHz. The radio
-    /// also goes up to 524 MHz in this way, but that is above [`Self::MAX_HZ`], so
-    /// there this is the multiple below.
+    /// 750 Hz with 6.25 and 12.5 kHz, and by at most 670 Hz with 8.33 kHz.
     ///
     /// ```
     /// use kenwood_tmd750::types::{Frequency, StepSize};
@@ -122,10 +121,12 @@ impl Frequency {
             StepSize::Hz8330 => 670,
             _ => 0,
         };
-        match self.checked_add_hz(reach) {
-            Some(reached) => reached.multiple_below(step),
-            None => self.multiple_below(step),
-        }
+        let reached = match self.checked_add_hz(reach) {
+            Some(reached) => reached,
+            // It is a multiple of the steps that reach it.
+            None => Self(Self::MAX_HZ),
+        };
+        reached.multiple_below(step)
     }
 
     /// The highest multiple of `step` that is not above the frequency. The lowest
@@ -510,16 +511,16 @@ mod tests {
         assert_eq!(frequency.to_wire_string(), "0145190000");
         assert_eq!(frequency.to_string(), "145.190000 MHz");
         assert_eq!(
-            Frequency::from_wire_str("0523999999")?.as_hz(),
+            Frequency::from_wire_str("0524000000")?.as_hz(),
             Frequency::MAX_HZ
         );
-        let excluded = Frequency::from_wire_str("0524000000");
+        let above = Frequency::from_wire_str("0524000001");
         assert!(
             matches!(
-                excluded,
-                Err(ValidationError::FrequencyOutOfRange { hz: 524_000_000 })
+                above,
+                Err(ValidationError::FrequencyOutOfRange { hz: 524_000_001 })
             ),
-            "Band B's upper edge is excluded: {excluded:?}"
+            "{above:?}"
         );
         for text in ["145190000", "01451900000", "0145190O00", "", "-145190000"] {
             let result = Frequency::from_wire_str(text);
@@ -636,7 +637,12 @@ mod tests {
             (118_024_330, StepSize::Hz8330, 118_025_000),
             (118_024_329, StepSize::Hz8330, 118_016_670),
             (Frequency::MIN_HZ, StepSize::Hz30000, Frequency::MIN_HZ),
-            (Frequency::MAX_HZ, StepSize::Hz6250, 523_993_750),
+            (523_999_249, StepSize::Hz6250, 523_993_750),
+            (523_999_250, StepSize::Hz6250, Frequency::MAX_HZ),
+            (523_999_999, StepSize::Hz12500, Frequency::MAX_HZ),
+            (523_999_999, StepSize::Hz8330, Frequency::MAX_HZ),
+            (523_999_999, StepSize::Hz5000, 523_995_000),
+            (Frequency::MAX_HZ, StepSize::Hz30000, 523_980_000),
         ] {
             assert_eq!(
                 Frequency::new(asked)?.rounded_to(step).as_hz(),

@@ -22,7 +22,7 @@
 //! The USB ids do not tell two radios of this kind apart. When several are
 //! connected, leave the ports of the others out of the list, and
 //! [identify](crate::Radio::identify) the radio after opening the port.
-//! [`UsbRadio`](crate::UsbRadio) does both and waits for the radio.
+//! [`TmD750`](crate::TmD750) does both and waits for the radio.
 
 use super::SerialCandidate;
 

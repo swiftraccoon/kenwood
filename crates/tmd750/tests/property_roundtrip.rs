@@ -29,10 +29,10 @@ use tracing as _;
 use kenwood_schema::{CodecSpec, DecodedFieldValue};
 use kenwood_tmd750::error::SchemaError;
 use kenwood_tmd750::file::{D750File, D750Header, D750Layout};
-use kenwood_tmd750::memory::repeater_list::REPEATER_TEXT_SIZE;
+use kenwood_tmd750::memory::repeater_list::{REPEATER_TEXT_SIZE, RepeaterListKind};
 use kenwood_tmd750::memory::{
-    ChannelNameText, Configuration, ConfigurationError, MCP_D750_MENU_FIELDS, MenuField,
-    MenuWritePolicy, PatchPlanner, StoredText, TextSetting,
+    Configuration, ConfigurationError, MCP_D750_MENU_FIELDS, MenuField, MenuWritePolicy,
+    PatchPlanner, StoredText, TextSetting,
 };
 
 /// The stored text of one repeater-list name.
@@ -43,13 +43,14 @@ use kenwood_tmd750::protocol::mcp::{BytePatch, Header, HeaderCommand, PagePatch}
 use kenwood_tmd750::types::{
     Address, AmHighCut, AprsCallsign, BacklightControl, Band, BandControl, BandDisplay,
     BeaconMethod, CHANNEL_NAME_SIZE, CatChannelRecord, CatMemoryChannelRecord, ChannelModeBits,
-    ChannelSelector, ChannelTone, ChannelTransmit, CrossToneField, DcsCode, DigitalCode,
-    DigitalSquelch, DstarCallsignEntry, DstarCallsignText, DstarSlot, FirmwareIdentity, Frequency,
-    GpsSettings, IMAGE_LENGTH, IMAGE_LENGTH_U32, MemoryChannelAddress, MyPositionSelection,
-    NmeaSentences, OffsetFrequency, OperatingMode, PacketDataRate, Page, PowerLevel, Profile,
-    RadioType, Region, RouteField, SelectableMode, ShiftDirection, SquelchLevel, StepSize,
-    StoredCallsign, StoredChannel, StoredChannelFlag, StoredMode, ToneCode, ToneMode,
-    TransmitSetting, Tuning, TuningMode, VoxDelay, VoxGain, WIRE_DIGITS, WeatherChannel,
+    ChannelName, ChannelSelector, ChannelTone, ChannelTransmit, CrossToneField, DcsCode,
+    DigitalCode, DigitalSquelch, DstarCallsignEntry, DstarCallsignText, DstarSlot,
+    FirmwareIdentity, Frequency, GpsSettings, IMAGE_LENGTH, IMAGE_LENGTH_U32, MemoryChannelAddress,
+    MyPositionSelection, NmeaSentences, OffsetFrequency, OperatingMode, PacketDataRate, Page,
+    PowerLevel, Profile, RadioType, Region, RepeaterRoute, SelectableMode, ShiftDirection,
+    SquelchLevel, StepSize, StoredCallsign, StoredChannel, StoredChannelFlag, StoredMode,
+    StoredTone, ToneCode, ToneMode, TransmitSetting, Tuning, TuningMode, VoxDelay, VoxGain,
+    WIRE_DIGITS, WeatherChannel,
 };
 use kenwood_tmd750::{Identity, MenuAssignment, MenuUpdateError, MenuUpdatePlan, RadioModel};
 
@@ -137,6 +138,14 @@ fn arb_tone_code() -> impl Strategy<Value = ToneCode> {
     (0..=ToneCode::MAX).prop_filter_map("tone table index", |index| ToneCode::new(index).ok())
 }
 
+fn arb_stored_tone() -> impl Strategy<Value = StoredTone> {
+    prop_oneof![
+        arb_tone_code().prop_map(StoredTone::Tone),
+        Just(StoredTone::List(RepeaterListKind::Repeater)),
+        Just(StoredTone::List(RepeaterListKind::Hotspot)),
+    ]
+}
+
 fn arb_dcs_code() -> impl Strategy<Value = DcsCode> {
     (0..=DcsCode::MAX).prop_filter_map("DCS table index", |index| DcsCode::new(index).ok())
 }
@@ -187,12 +196,12 @@ fn arb_stored_channel() -> impl Strategy<Value = StoredChannel> {
         arb_shift(),
     );
     let signaling = (
-        arb_tone_code(),
+        arb_stored_tone(),
         arb_tone_code(),
         arb_dcs_code(),
         (0..=CrossToneField::MAX)
             .prop_filter_map("cross tone nibble", |value| CrossToneField::new(value).ok()),
-        (0..=RouteField::MAX).prop_filter_map("route field", |value| RouteField::new(value).ok()),
+        proptest::sample::select(RepeaterRoute::ALL.to_vec()),
         arb_callsign_field(),
         arb_callsign_field(),
         arb_callsign_field(),
@@ -208,14 +217,14 @@ fn arb_stored_channel() -> impl Strategy<Value = StoredChannel> {
                 receive_step,
                 transmit_step,
                 mode_nibble,
-                mode_flag,
+                narrow_fm,
                 mode_low_bits,
                 tone_mode,
                 reverse,
                 shift,
             ),
             (
-                tone_code,
+                tone,
                 ctcss_code,
                 dcs_code,
                 cross_tone,
@@ -232,12 +241,12 @@ fn arb_stored_channel() -> impl Strategy<Value = StoredChannel> {
             receive_step,
             transmit_step,
             mode: mode_nibble,
-            mode_flag,
+            narrow_fm,
             mode_low_bits,
             tone_mode,
             reverse,
             shift,
-            tone_code,
+            tone,
             ctcss_code,
             dcs_code,
             cross_tone,
@@ -1273,10 +1282,10 @@ proptest! {
     }
 
     #[test]
-    fn channel_name_text_is_nul_padded_to_the_field(text in "[ -~]{1,16}") {
-        let name = ChannelNameText::new(&text).map_err(to_test_err)?;
-        prop_assert_eq!(name.as_str(), text.as_str());
-        let field = name.to_field();
+    fn a_channel_name_is_filled_with_nul(text in "[ -~]{0,16}") {
+        let name = ChannelName::new(&text).map_err(to_test_err)?;
+        prop_assert_eq!(name.text(), text.as_str());
+        let field = name.as_bytes();
         prop_assert_eq!(field.len(), CHANNEL_NAME_SIZE);
         let (prefix, padding) = field.split_at(text.len());
         prop_assert_eq!(prefix, text.as_bytes());
@@ -1284,10 +1293,19 @@ proptest! {
     }
 
     #[test]
-    fn channel_name_text_outside_the_field_is_rejected(
+    fn a_channel_name_outside_the_field_is_rejected(
         text in prop_oneof!["[ -~]{17,32}", "[ -~]{0,15}[\\x00-\\x1f\\x7f][ -~]{0,15}"],
     ) {
-        prop_assert!(ChannelNameText::new(&text).is_err(), "{text:?}");
+        prop_assert!(ChannelName::new(&text).is_err(), "{text:?}");
+    }
+
+    #[test]
+    fn a_stored_channel_name_keeps_its_bytes(bytes in any::<[u8; CHANNEL_NAME_SIZE]>()) {
+        let name = ChannelName::from_bytes(bytes);
+        prop_assert_eq!(name.as_bytes(), &bytes);
+        if let Ok(typed) = ChannelName::new(&name.text()) {
+            prop_assert_eq!(typed.text(), name.text());
+        }
     }
 
     #[test]

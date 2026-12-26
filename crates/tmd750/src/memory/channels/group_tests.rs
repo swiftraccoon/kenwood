@@ -17,7 +17,7 @@ fn default_names() -> Result<Configuration, Box<dyn std::error::Error>> {
 
 /// The sixteen bytes that store a name.
 fn field(text: &str) -> Result<[u8; 16], Box<dyn std::error::Error>> {
-    Ok(ChannelNameText::new(text)?.to_field())
+    Ok(*ChannelName::new(text)?.as_bytes())
 }
 
 #[test]
@@ -57,14 +57,14 @@ fn every_group_has_its_name() -> TestResult {
 fn a_new_name_changes_no_other() -> TestResult {
     let before = default_names()?;
     let mut channels = Channels::read(&before)?;
-    for (group, name) in [(3, "Repeaters"), (20, "Simplex 2m"), (29, "GRP-29")] {
-        channels.set_group_name(MemoryGroup::new(group)?, &ChannelNameText::new(name)?);
+    for (group, name) in [(3, "Repeaters"), (20, "Zürich 2m"), (29, "GRP-29")] {
+        channels.set_group_name(MemoryGroup::new(group)?, name.parse()?);
     }
     let mut after = before.clone();
     channels.store(&mut after)?;
     let mut expected = before.clone();
     expected.put(0x1_4830, &field("Repeaters")?)?;
-    expected.put(0x1_4940, &field("Simplex 2m")?)?;
+    expected.put(0x1_4940, b"Z\xFCrich 2m\0\0\0\0\0\0\0")?;
     assert!(after == expected, "only the two names change");
     let pages = before.replacements(&after)?;
     let pages: Vec<u32> = pages
@@ -72,5 +72,23 @@ fn a_new_name_changes_no_other() -> TestResult {
         .map(|page| page.page().address().as_u32())
         .collect();
     assert_eq!(pages, [0x1_4800, 0x1_4900], "the pages to write");
+    Ok(())
+}
+
+#[test]
+fn a_group_without_a_name_gets_the_one_of_a_new_radio() -> TestResult {
+    let before = default_names()?;
+    let mut channels = Channels::read(&before)?;
+    let group = MemoryGroup::new(12)?;
+    channels.set_group_name(group, "Club".parse()?);
+    channels.set_weather_group_name("Wetter".parse()?);
+    assert_eq!(channels.group_name(group).text(), "Club");
+    assert_eq!(channels.weather_group_name().text(), "Wetter");
+
+    channels.set_group_name(group, ChannelName::EMPTY);
+    channels.set_weather_group_name(ChannelName::EMPTY);
+    let mut after = before.clone();
+    channels.store(&mut after)?;
+    assert!(after == before, "GRP-12 and Weather are back");
     Ok(())
 }

@@ -218,12 +218,11 @@ async fn what_the_radio_cannot_do_sends_nothing() -> TestResult {
     let cases = [
         (
             vec![Setting::VoxGain.to(1)?, Setting::BeepVolume.to(1)?],
-            "Menu 921 Beep Volume has no command; UsbRadio reads and changes it in programming \
-             mode",
+            "Menu 921 Beep Volume has no command; TmD750 reads and changes it in programming mode",
         ),
         (
             vec![Setting::VoxGain.to(1)?.in_profile(Profile::Pm1)],
-            "a command reaches the profile in use; UsbRadio changes Menu 151 VOX Gain in another",
+            "a command reaches the profile in use; TmD750 changes Menu 151 VOX Gain in another",
         ),
         (
             vec![Setting::Vox.to("On (Data)")?],

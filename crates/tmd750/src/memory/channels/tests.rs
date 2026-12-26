@@ -1,10 +1,11 @@
 use super::*;
 use crate::memory::configuration::fixture;
+use crate::memory::repeater_list::RepeaterListKind;
 use crate::protocol::channel::parse_memory_channel;
 use crate::types::{
-    ChannelTone, ChannelTransmit, CrossTone, DcsCode, DigitalCode, DigitalSquelch, OffsetFrequency,
-    PHYSICAL_CHANNEL_COUNT, SelectableMode, ShiftDirection, StepSize, ToneCode, ToneMode,
-    TransmitSetting, UrCallsign,
+    ChannelRepeater, ChannelTone, ChannelTransmit, CrossTone, DcsCode, DigitalCode, DigitalSquelch,
+    OffsetFrequency, PHYSICAL_CHANNEL_COUNT, RepeaterRoute, ShiftDirection, StepSize,
+    StoredCallsign, StoredTone, ToneCode, ToneMode, TransmitSetting, UrCallsign,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -16,9 +17,37 @@ const RECORD: &str = "996,0223500000,0001600000,8,8,1,0,0,1,0,0,0,2,20,20,050,0,
 const STORED_RECORD: [u8; 40] =
     *b"\xE0\x56\x52\x0D\x00\x6A\x18\x00\x88\x18\x22\x14\x14\x32\x0EW1AW/XYZDIRECT\0\0DIRECT\0\0\x07";
 
+/// The bytes of a DV channel that uses the repeater W1AW B and its gateway, with a
+/// transmit frequency of its own, reverse and unknown bits. `ME` cannot store
+/// it.
+const REPEATER_RECORD: [u8; 40] =
+    *b"\xE0\x56\x52\x0D\x60\xE3\x5F\x0D\x88\x1B\x2C\x14\x14\x32\x06W1AW/XYZW1AW   BW1AW   G\x07";
+
 fn record() -> Result<CatMemoryChannelRecord, Box<dyn std::error::Error>> {
     let (_address, record) = parse_memory_channel(RECORD)?;
     Ok(record)
+}
+
+/// [`RECORD`] without its lockout.
+fn unlocked() -> Result<CatMemoryChannelRecord, Box<dyn std::error::Error>> {
+    let mut record = record()?;
+    record.scan_lockout = false;
+    Ok(record)
+}
+
+/// [`RECORD`] as the radio stores it.
+fn stored() -> Result<StoredChannel, Box<dyn std::error::Error>> {
+    Ok(StoredChannel::from_cat_record(&record()?)?)
+}
+
+/// The channels without groups and lockouts: two limits for Program Scan and the
+/// priority channel.
+fn without_lockout() -> Result<[MemoryChannelAddress; 3], ValidationError> {
+    Ok([
+        MemoryChannelAddress::program_scan_lower(0)?,
+        MemoryChannelAddress::program_scan_upper(49)?,
+        MemoryChannelAddress::Priority,
+    ])
 }
 
 /// A standard configuration of `0x42` whose memory channels, limits for Program
@@ -220,7 +249,8 @@ fn an_edit_preserves_the_route_repeaters_and_unknown_bits() -> TestResult {
     let mut before = empty_channels()?;
     let address = regular(996)?;
     let start = record_region(996).start();
-    before.put(flag_region(996).start(), &[2, 1, 9, 0xAB])?;
+    // The code for 223.5 MHz is 2.
+    before.put(flag_region(996).start(), &[0x42, 1, 9, 0xAB])?;
     before.put(start, &STORED_RECORD)?;
     before.put(start + 9, &[0x1B])?;
     before.put(start + 14, &[0x06])?;
@@ -240,6 +270,17 @@ fn an_edit_preserves_the_route_repeaters_and_unknown_bits() -> TestResult {
     expected.put(start + 39, &[42])?;
     assert!(after == expected, "only URCALL, squelch and code changed");
     assert_eq!(pages, [0xE600]);
+
+    let (after, _pages) = changed(&after, |channels| {
+        let edit = ChannelEdit {
+            frequency: Some(Frequency::from_mhz_str("223.5")?),
+            ..ChannelEdit::default()
+        };
+        channels.edit(address, &edit)?;
+        Ok(())
+    })?;
+    expected.put(flag_region(996).start(), &[2])?;
+    assert!(after == expected, "a frequency brings its code");
     Ok(())
 }
 
@@ -251,33 +292,41 @@ fn an_edit_can_program_a_repeater_and_change_it_to_a_split() -> TestResult {
     let tone = ToneCode::from_decihertz(885).ok_or("88.5 Hz")?;
     let dcs = DcsCode::from_code(23).ok_or("D023")?;
     let edit = ChannelEdit {
-        source: Some(record()?),
+        source: Some(stored()?),
         frequency: Some(Frequency::from_mhz_str("146.940")?),
         transmit: Some(ChannelTransmit::Minus(offset)),
-        mode: Some(SelectableMode::Fm),
+        mode: Some(OperatingMode::Fm),
         tone: Some(ChannelTone::ToneDcs(tone, dcs)),
-        scan_lockout: Some(false),
-        name: Some(ChannelNameEdit::Set(ChannelNameText::new("Club")?)),
+        name: Some("Club".parse()?),
         group: Some(MemoryGroup::new(29)?),
         ..ChannelEdit::default()
     };
     channels.edit(address, &edit)?;
     let entry = channels.entry(address)?;
     let stored = entry.record().ok_or("empty")?;
-    assert_eq!(entry.name().text(), "Club");
-    assert_eq!(entry.flag().group(), 29);
+    assert_eq!(entry.name().text(), "Club", "the name");
+    assert_eq!(entry.flag().group(), 29, "the group");
     assert!(!entry.flag().scan_lockout(), "scan the channel");
     assert_eq!(
         entry.flag().band(),
-        Some(BandCode::for_frequency(stored.receive_frequency))
+        Some(BandCode::for_frequency(stored.receive_frequency)),
+        "the code of the new frequency"
     );
-    assert_eq!(stored.mode.mode(), OperatingMode::Fm);
-    assert!(!stored.mode_flag, "FM");
-    assert_eq!(stored.shift, ShiftDirection::Minus);
-    assert_eq!(stored.transmit, TransmitSetting::Offset(offset));
-    assert_eq!(stored.tone_mode, ToneMode::CrossTone);
-    assert_eq!(stored.cross_tone.combination(), Some(CrossTone::ToneDcs));
-    assert_eq!((stored.tone_code, stored.dcs_code), (tone, dcs));
+    assert_eq!(stored.mode.mode(), OperatingMode::Fm, "the mode");
+    assert!(!stored.narrow_fm, "FM");
+    assert_eq!(stored.shift, ShiftDirection::Minus, "the shift");
+    assert_eq!(stored.transmit, TransmitSetting::Offset(offset), "offset");
+    assert_eq!(stored.tone_mode, ToneMode::CrossTone, "the signaling");
+    assert_eq!(
+        stored.cross_tone.combination(),
+        Some(CrossTone::ToneDcs),
+        "the combination"
+    );
+    assert_eq!(
+        (stored.tone, stored.dcs_code),
+        (tone.into(), dcs),
+        "the codes"
+    );
 
     let transmit = Frequency::from_mhz_str("446.100")?;
     channels.edit(
@@ -286,19 +335,196 @@ fn an_edit_can_program_a_repeater_and_change_it_to_a_split() -> TestResult {
             transmit: Some(ChannelTransmit::Split(transmit)),
             transmit_step: Some(StepSize::Hz12500),
             tone: Some(ChannelTone::Off),
-            name: Some(ChannelNameEdit::Clear),
+            name: Some(ChannelName::EMPTY),
             ..ChannelEdit::default()
         },
     )?;
     let entry = channels.entry(address)?;
     let stored = entry.record().ok_or("empty")?;
-    assert_eq!(stored.shift, ShiftDirection::Simplex);
-    assert_eq!(stored.transmit, TransmitSetting::Split(transmit));
-    assert_eq!(stored.transmit_step, StepSize::Hz12500);
-    assert_eq!(stored.tone_mode, ToneMode::Off);
-    assert_eq!(stored.tone_code, tone, "the inactive code stays");
-    assert_eq!(entry.name().text(), "");
-    assert_eq!(entry.flag().group(), 29);
+    assert_eq!(stored.shift, ShiftDirection::Simplex, "no shift");
+    assert_eq!(stored.transmit, TransmitSetting::Split(transmit), "split");
+    assert_eq!(stored.transmit_step, StepSize::Hz12500, "the step");
+    assert_eq!(stored.tone_mode, ToneMode::Off, "no signaling");
+    assert_eq!(stored.tone, tone.into(), "the inactive code stays");
+    assert_eq!(entry.name().text(), "", "no name");
+    assert_eq!(entry.flag().group(), 29, "the group stays");
+    Ok(())
+}
+
+/// The bit for narrow FM is off in DR mode and on in DV mode, as the radio stores
+/// it.
+#[test]
+fn an_edit_stores_a_dstar_channel_with_its_repeater() -> TestResult {
+    let mut channels = Channels::read(&empty_channels()?)?;
+    let address = regular(41)?;
+    let (repeater, gateway) = (
+        StoredCallsign::new("W1AW   B")?,
+        StoredCallsign::new("W1AW   G")?,
+    );
+    let other = StoredCallsign::new("W1AW   C")?;
+    let direct = StoredCallsign::DIRECT;
+    let list = StoredTone::List(RepeaterListKind::Repeater);
+    for (mode, choice, rpt1, rpt2, route) in [
+        (
+            OperatingMode::Dv,
+            ChannelRepeater::Gateway { repeater, gateway },
+            repeater,
+            gateway,
+            RepeaterRoute::InterZone,
+        ),
+        (
+            OperatingMode::Dv,
+            ChannelRepeater::Repeater(repeater),
+            repeater,
+            repeater,
+            RepeaterRoute::Repeater,
+        ),
+        (
+            OperatingMode::Dr,
+            ChannelRepeater::IntraZone { repeater, other },
+            repeater,
+            other,
+            RepeaterRoute::IntraZone,
+        ),
+        (
+            OperatingMode::Dv,
+            ChannelRepeater::Direct,
+            direct,
+            direct,
+            RepeaterRoute::DirectInput,
+        ),
+    ] {
+        let edit = ChannelEdit {
+            source: Some(StoredChannel {
+                tone: list,
+                ..stored()?
+            }),
+            mode: Some(mode),
+            repeater: Some(choice),
+            ..ChannelEdit::default()
+        };
+        channels.edit(address, &edit)?;
+        let entry = channels.entry(address)?;
+        let record = entry.record().ok_or("empty")?;
+        assert_eq!(record.mode.mode(), mode, "{choice:?}: the mode");
+        assert_eq!(
+            record.narrow_fm,
+            mode == OperatingMode::Dv,
+            "{choice:?}: the bit for narrow FM"
+        );
+        assert_eq!(
+            (record.rpt1, record.rpt2, record.route),
+            (rpt1, rpt2, route),
+            "{choice:?}: the repeaters"
+        );
+        assert_eq!(
+            record.tone.list(),
+            Some(RepeaterListKind::Repeater),
+            "{choice:?}: the list of the source stays"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_channel_in_dr_mode_needs_a_repeater() -> TestResult {
+    let mut channels = Channels::read(&empty_channels()?)?;
+    let address = regular(41)?;
+    let dr = ChannelEdit {
+        source: Some(stored()?),
+        mode: Some(OperatingMode::Dr),
+        ..ChannelEdit::default()
+    };
+    let channel = PhysicalChannel::from(address);
+    let refused = Err(ChannelsError::NoRepeater { channel });
+    let before = channels.clone();
+    assert_eq!(channels.edit(address, &dr), refused, "RPT1 is DIRECT");
+    let blank = ChannelEdit {
+        repeater: Some(ChannelRepeater::Repeater(StoredCallsign::new("        ")?)),
+        ..dr.clone()
+    };
+    assert_eq!(channels.edit(address, &blank), refused, "RPT1 is empty");
+    assert_eq!(channels, before, "nothing changed");
+
+    let named = ChannelEdit {
+        repeater: Some(ChannelRepeater::Repeater(StoredCallsign::new("W1AW   B")?)),
+        ..dr
+    };
+    channels.edit(address, &named)?;
+    let mode = ChannelEdit {
+        mode: Some(OperatingMode::Dr),
+        ..ChannelEdit::default()
+    };
+    channels.edit(address, &mode)?;
+    let entry = channels.entry(address)?;
+    let record = entry.record().ok_or("empty")?;
+    assert_eq!(
+        record.rpt1.text(),
+        "W1AW   B",
+        "the stored record has a repeater already"
+    );
+    Ok(())
+}
+
+/// What the radio changes in a channel that it stores, an edit changes too.
+#[test]
+fn an_edit_leaves_out_what_the_radio_does_not_keep() -> TestResult {
+    let mut channels = Channels::read(&empty_channels()?)?;
+    let address = regular(40)?;
+    let edit = ChannelEdit {
+        source: Some(stored()?),
+        transmit: Some(ChannelTransmit::Split(Frequency::from_mhz_str("224.5")?)),
+        reverse: Some(true),
+        ur_call: Some(UrCallsign::new("")?),
+        ..ChannelEdit::default()
+    };
+    channels.edit(address, &edit)?;
+    let entry = channels.entry(address)?;
+    let record = entry.record().ok_or("empty")?;
+    assert!(!record.reverse, "a split channel has no reverse");
+    assert_eq!(
+        record.ur_call,
+        StoredCallsign::CQCQCQ,
+        "an empty URCALL is CQCQCQ"
+    );
+
+    let simplex = ChannelEdit {
+        transmit: Some(ChannelTransmit::Simplex),
+        reverse: Some(true),
+        ..ChannelEdit::default()
+    };
+    channels.edit(address, &simplex)?;
+    let entry = channels.entry(address)?;
+    let record = entry.record().ok_or("empty")?;
+    assert!(record.reverse, "another channel has it");
+    assert_eq!(
+        record.transmit,
+        TransmitSetting::Offset(OffsetFrequency::new(0)?),
+        "the transmit frequency is no offset"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_source_leaves_the_lockout_the_name_and_the_group() -> TestResult {
+    let mut memory = empty_channels()?;
+    // The record in the slot cannot be read.
+    memory.put(flag_region(40).start(), &[0x05, 0x01, 12, 0x00])?;
+    memory.put(name_region(40).start(), b"Old name\0\0\0\0\0\0\0\0")?;
+    let address = regular(40)?;
+    let edit = ChannelEdit {
+        source: Some(stored()?),
+        ..ChannelEdit::default()
+    };
+    let (after, _pages) = changed(&memory, |channels| {
+        assert!(channels.entry(address).is_err(), "it cannot be read");
+        channels.edit(address, &edit)?;
+        Ok(())
+    })?;
+    let mut expected = memory;
+    expected.put(flag_region(40).start(), &[0x02])?;
+    expected.put(record_region(40).start(), &STORED_RECORD)?;
+    assert!(after == expected, "only the code and the record change");
     Ok(())
 }
 
@@ -309,7 +535,7 @@ fn refused_channel_edits_change_nothing() -> TestResult {
     let address = regular(40)?;
     let mut edit = ChannelEdit {
         group: Some(MemoryGroup::new(1)?),
-        name: Some(ChannelNameEdit::Set(ChannelNameText::new("Club")?)),
+        name: Some("Club".parse()?),
         ..ChannelEdit::default()
     };
     assert!(
@@ -319,7 +545,7 @@ fn refused_channel_edits_change_nothing() -> TestResult {
         ),
         "no record"
     );
-    edit.source = Some(record()?);
+    edit.source = Some(stored()?);
     assert!(
         matches!(
             channels.edit(MemoryChannelAddress::Priority, &edit),
@@ -339,7 +565,68 @@ fn refused_channel_edits_change_nothing() -> TestResult {
         ),
         "above the last frequency"
     );
-    assert_eq!(channels, before);
+    assert_eq!(channels, before, "nothing changed");
+    Ok(())
+}
+
+#[test]
+fn a_channel_is_copied_with_its_repeaters() -> TestResult {
+    let mut before = empty_channels()?;
+    before.put(flag_region(996).start(), &[2, 1, 9, 0xAB])?;
+    before.put(record_region(996).start(), &REPEATER_RECORD)?;
+    let (after, pages) = changed(&before, |channels| {
+        let entry = channels.entry(regular(996)?)?;
+        let record = entry.record().ok_or("empty")?;
+        channels.set_record(regular(7)?, record, entry.flag().scan_lockout())?;
+        Ok(())
+    })?;
+    let mut expected = before;
+    expected.put(flag_region(7).start(), &[2, 1])?;
+    expected.put(record_region(7).start(), &REPEATER_RECORD)?;
+    // The radio keeps no reverse in a channel with a transmit frequency.
+    expected.put(record_region(7).start() + 10, &[0x24])?;
+    assert!(after == expected, "the callsigns, the route and all bits");
+    assert_eq!(pages, [0x2000, 0x4100], "the pages to write");
+    Ok(())
+}
+
+#[test]
+fn a_lockout_is_refused_where_there_is_none() -> TestResult {
+    let mut channels = Channels::read(&empty_channels()?)?;
+    let lock = ChannelEdit {
+        source: Some(stored()?),
+        scan_lockout: Some(true),
+        ..ChannelEdit::default()
+    };
+    for address in without_lockout()? {
+        let before = channels.clone();
+        let channel = PhysicalChannel::from(address);
+        let refused = Err(ChannelsError::NoLockout { channel });
+        assert_eq!(channels.set(address, &record()?), refused, "{channel}: set");
+        assert_eq!(
+            channels.set_record(address, &stored()?, true),
+            refused,
+            "{channel}: set_record"
+        );
+        assert_eq!(channels.edit(address, &lock), refused, "{channel}: edit");
+        assert_eq!(channels, before, "{channel}: nothing changed");
+        channels.set_record(address, &stored()?, false)?;
+        let entry = channels.entry(address)?;
+        assert!(entry.record().is_some(), "{channel}: stored without one");
+    }
+    let error = ChannelsError::NoLockout {
+        channel: PhysicalChannel::PRIORITY,
+    };
+    assert_eq!(
+        error.to_string(),
+        "channel Pri has no scan lockout; only 000 to 999 have one",
+        "the message"
+    );
+    channels.set(regular(990)?, &record()?)?;
+    assert!(
+        channels.entry(regular(990)?)?.flag().scan_lockout(),
+        "a regular channel has one"
+    );
     Ok(())
 }
 
@@ -347,11 +634,11 @@ fn refused_channel_edits_change_nothing() -> TestResult {
 fn the_priority_channel_is_stored_like_the_others() -> TestResult {
     let before = empty_channels()?;
     let (after, pages) = changed(&before, |channels| {
-        channels.set(MemoryChannelAddress::Priority, &record()?)?;
+        channels.set(MemoryChannelAddress::Priority, &unlocked()?)?;
         Ok(())
     })?;
     let mut expected = before;
-    expected.put(0x3130, &[0x02, 0x01])?;
+    expected.put(0x3130, &[0x02, 0x00])?;
     expected.put(0xF750, &STORED_RECORD)?;
     assert!(after == expected, "only its flags and its record change");
     assert_eq!(pages, [0x3100, 0xF700], "the pages to write");
@@ -383,6 +670,67 @@ fn a_cleared_channel_is_what_me_leaves() -> TestResult {
 }
 
 #[test]
+fn a_cleared_channel_returns_to_the_group_of_its_digit() -> TestResult {
+    let mut before = empty_channels()?;
+    let limit = MemoryChannelAddress::program_scan_upper(3)?;
+    let slot = PhysicalChannel::from(limit).index();
+    before.put(flag_region(712).start(), &[0x05, 0x01, 17, 0x00])?;
+    before.put(record_region(712).start(), &STORED_RECORD)?;
+    before.put(flag_region(slot).start(), &[0x05, 0x00, 10, 0x00])?;
+    before.put(record_region(slot).start(), &STORED_RECORD)?;
+    let (after, _pages) = changed(&before, |channels| {
+        channels.clear(regular(712)?);
+        channels.clear(limit);
+        Ok(())
+    })?;
+    assert_eq!(
+        after.stored(flag_region(712).start(), 4)?,
+        [0xFF, 0x00, 7, 0x00],
+        "channel 712"
+    );
+    assert_eq!(
+        after.stored(flag_region(slot).start(), 4)?,
+        [0xFF, 0x00, 10, 0x00],
+        "the group of a limit stays"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_group_is_cleared_with_its_names() -> TestResult {
+    let mut before = empty_channels()?;
+    // Channel 003 cannot be read, and 004 is empty.
+    for (slot, flags) in [
+        (2, [0x05, 0x00, 17, 0x00]),
+        (3, [0x05, 0x01, 17, 0x00]),
+        (4, [0xFF, 0x00, 17, 0xFF]),
+        (5, [0x05, 0x00, 0, 0x00]),
+        (999, [0x05, 0x00, 17, 0x00]),
+        (1000, [0x05, 0x00, 17, 0x00]),
+    ] {
+        before.put(flag_region(slot).start(), &flags)?;
+        if slot != 3 {
+            before.put(record_region(slot).start(), &STORED_RECORD)?;
+        }
+        before.put(name_region(slot).start(), b"Channel\0\0\0\0\0\0\0\0\0")?;
+    }
+    let mut channels = Channels::read(&before)?;
+    let group = MemoryGroup::new(17)?;
+    assert_eq!(channels.clear_group(group), 3, "002, 003 and 999");
+    let mut after = before.clone();
+    channels.store(&mut after)?;
+    let mut expected = before;
+    for (slot, group) in [(2, 0), (3, 0), (999, 9)] {
+        expected.put(flag_region(slot).start(), &[0xFF, 0x00, group])?;
+        expected.put(record_region(slot).start(), &EMPTY_CHANNEL_RECORD)?;
+        expected.put(name_region(slot).start(), &[0; 16])?;
+    }
+    assert!(after == expected, "the other channels and the names stay");
+    assert_eq!(channels.clear_group(group), 0, "the group is empty now");
+    Ok(())
+}
+
+#[test]
 fn a_mode_that_a_record_has_no_room_for_is_refused() -> TestResult {
     let mut channels = Channels::read(&empty_channels()?)?;
     let before = channels.clone();
@@ -409,18 +757,13 @@ fn names_are_set_and_removed() -> TestResult {
     before.put(0x1_00F0, b"Old\0\0\0\0\0\0\0\0\0\0\0\0\0")?;
     before.put(0x1_0110, b"Kept\0\0\0\0\0\0\0\0\0\0\0\0")?;
     before.put(0x1_3E70, b"Repeater 1\0\0\0\0\0\0")?;
-    let (first, second) = (
-        ChannelNameText::new("Repeater 1")?,
-        ChannelNameText::new("Simplex")?,
-    );
-    let (kept, aprs) = (ChannelNameText::new("Kept")?, ChannelNameText::new("APRS")?);
     let (after, pages) = changed(&before, |channels| {
-        channels.set_name(regular(0)?, &first);
-        channels.set_name(regular(15)?, &second);
-        channels.set_name(regular(17)?, &kept);
-        channels.clear_name(regular(18)?);
-        channels.clear_name(regular(999)?);
-        channels.set_name(PhysicalChannel::APRS, &aprs);
+        channels.set_name(regular(0)?, "Repeater 1".parse()?);
+        channels.set_name(regular(15)?, "Simplex".parse()?);
+        channels.set_name(regular(17)?, "Kept".parse()?);
+        channels.set_name(regular(18)?, ChannelName::EMPTY);
+        channels.set_name(regular(999)?, ChannelName::EMPTY);
+        channels.set_name(PhysicalChannel::APRS, "APRS".parse()?);
         Ok(())
     })?;
     let mut expected = before;
@@ -434,6 +777,35 @@ fn names_are_set_and_removed() -> TestResult {
         [0x1_0000, 0x1_3E00, 0x1_4400],
         "a name that stays needs no page"
     );
+    Ok(())
+}
+
+#[test]
+fn names_with_other_characters_are_read_and_written() -> TestResult {
+    let mut before = empty_channels()?;
+    before.put(0x1_0000, b"Z\xFCrich\0\0\0\0\0\0\0\0\0\0")?;
+    // The second letter is a control character.
+    let broken = b"Z\x02rich\0\0\0\0\0\0\0\0\0\0";
+    before.put(0x1_0010, broken)?;
+    let (after, pages) = changed(&before, |channels| {
+        let name = channels.entry(regular(0)?)?.name();
+        assert_eq!(name.text(), "Zürich", "a name from the radio");
+        assert_eq!(
+            channels.entry(regular(1)?)?.name().text(),
+            "Z\u{FFFD}rich",
+            "a byte that is no text"
+        );
+        channels.set_name(regular(2)?, name);
+        channels.set_name(regular(3)?, "Łódź".parse()?);
+        channels.set_name(regular(4)?, channels.entry(regular(1)?)?.name());
+        Ok(())
+    })?;
+    let mut expected = before;
+    expected.put(0x1_0020, b"Z\xFCrich\0\0\0\0\0\0\0\0\0\0")?;
+    expected.put(0x1_0030, b"\x01A\xF3d\x01z\0\0\0\0\0\0\0\0\0\0")?;
+    expected.put(0x1_0040, broken)?;
+    assert!(after == expected, "copied names have the same bytes");
+    assert_eq!(pages, [0x1_0000], "the page to write");
     Ok(())
 }
 
@@ -491,8 +863,8 @@ fn the_later_of_two_changes_counts() -> TestResult {
     let mut channels = Channels::read(&empty_channels()?)?;
     let address = regular(40)?;
     channels.set(address, &record()?)?;
-    channels.set_name(address, &ChannelNameText::new("One")?);
-    channels.set_name(address, &ChannelNameText::new("Two")?);
+    channels.set_name(address, "One".parse()?);
+    channels.set_name(address, "Two".parse()?);
     assert_eq!(channels.entry(address)?.name().text(), "Two", "the name");
     channels.clear(address);
     let entry = channels.entry(address)?;

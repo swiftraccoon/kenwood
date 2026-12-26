@@ -27,11 +27,11 @@ use tracing as _;
 
 use std::time::Duration;
 
-use kenwood_tmd750::UsbRadio;
+use kenwood_tmd750::TmD750;
 
 /// Print the status and then every change, until the connection is lost.
 async fn watch() -> Result<(), Box<dyn std::error::Error>> {
-    let mut live = UsbRadio::find()?.watch().await?;
+    let mut live = TmD750::find()?.watch().await?;
     println!("{}", live.status());
     while let Some(event) = live.next().await {
         match event {

@@ -7,7 +7,9 @@
 
 use std::cmp::Reverse;
 
-use crate::types::{ClockComponents, Frequency, RealTimeClock, StoredCallsign};
+use super::record;
+pub(super) use super::record::field;
+use crate::types::{Frequency, RealTimeClock, StoredCallsign};
 
 /// The first byte of a slot that holds a call.
 const CALL: u8 = 0x7F;
@@ -107,14 +109,6 @@ pub(super) fn put<const N: usize>(
     }
 }
 
-/// The `N` bytes of `record` from `start` on.
-pub(super) fn field<const N: usize>(record: &[u8], start: usize) -> [u8; N] {
-    record
-        .get(start..start + N)
-        .and_then(|bytes| bytes.try_into().ok())
-        .unwrap_or_else(|| unreachable!("a record has all of its fields"))
-}
-
 /// The callsign at `start`, with zeros in place of the spaces that fill it.
 pub(super) fn callsign(record: &[u8], start: usize) -> StoredCallsign {
     let mut bytes: [u8; 8] = field(record, start);
@@ -132,16 +126,7 @@ pub(super) fn frequency(record: &[u8], start: usize) -> Option<Frequency> {
 
 /// What the clock of the radio showed, or `None` if it was not set.
 pub(super) fn clock(time: [u8; 6]) -> Option<RealTimeClock> {
-    let [year, month, day, hour, minute, second] = time;
-    let components = ClockComponents {
-        year: 2000 + u16::from(year),
-        month,
-        day,
-        hour,
-        minute,
-        second,
-    };
-    RealTimeClock::new(components).ok()
+    record::clock(time).ok()
 }
 
 /// The text up to the first carriage return, without the spaces and zeros that

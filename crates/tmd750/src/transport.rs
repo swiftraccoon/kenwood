@@ -1,28 +1,20 @@
 //! Connections that a program opens itself.
 //!
-//! [`UsbRadio`](crate::UsbRadio) finds the radio and opens a connection for
-//! each call. For a connection of your own, open the port inside a Tokio
-//! runtime, give it to [`Radio`](crate::Radio), and close it at the end, also
-//! after an error:
+//! [`TmD750`](crate::TmD750) finds the radio and opens a connection for each
+//! call. For a connection of your own, open the port inside a Tokio runtime, and
+//! give it to [`Radio`](crate::Radio):
 //!
 //! ```rust,no_run
 //! use kenwood_tmd750::transport::{DEFAULT_BAUD, RadioPort};
-//! use kenwood_tmd750::{Band, Error, OperatingMode, Radio};
-//! use kenwood_transport::Transport;
-//!
-//! async fn mode_of_band_a(radio: &mut Radio<RadioPort>) -> Result<OperatingMode, Error> {
-//!     let _identity = radio.identify().await?;
-//!     radio.get_operating_mode(Band::A).await
-//! }
+//! use kenwood_tmd750::{Band, Radio};
 //!
 //! #[tokio::main(flavor = "current_thread")]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let port = RadioPort::open("/dev/cu.usbmodem101", DEFAULT_BAUD)?;
 //!     let mut radio = Radio::new(port);
-//!     let mode = mode_of_band_a(&mut radio).await;
-//!     let closed = radio.into_transport().close().await;
-//!     println!("Band A: {}", mode?);
-//!     closed?;
+//!     println!("{}", radio.identify_or_end_kiss().await?);
+//!     println!("Band A: {}", radio.get_operating_mode(Band::A).await?);
+//!     radio.close().await?;
 //!     Ok(())
 //! }
 //! ```
@@ -200,7 +192,7 @@ pub fn prioritize(candidates: Vec<SerialCandidate>) -> Vec<SerialCandidate> {
 /// An open serial port of the radio, with the settings that the radio needs: flow
 /// control with RTS and CTS, and DTR and RTS switched on.
 ///
-/// [`UsbRadio`](crate::UsbRadio) opens the ports of the radio as this type.
+/// [`TmD750`](crate::TmD750) opens the ports of the radio as this type.
 ///
 /// [`Transport::reopen`] returns [`TransportError::ReopenUnsupported`]: when a
 /// port comes back, another device can have its path. Open it anew, and

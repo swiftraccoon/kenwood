@@ -15,7 +15,9 @@ use super::schema::FieldDescriptor;
 use super::tx_history::{LinkHistory, TxHistory};
 use crate::error::{SchemaError, ValidationError};
 use crate::file::D750File;
-use crate::protocol::mcp::regions::{card_import, menu_regions, pages_holding, writable_page_for};
+use crate::protocol::mcp::regions::{
+    card_import, menu_regions, pages_holding, profile_menu, writable_page_for,
+};
 use crate::radio::Identity;
 use crate::radio::backup::McpBackupReport;
 use crate::radio::programming::PageReplacement;
@@ -29,6 +31,9 @@ pub(crate) mod fixture;
 mod order;
 #[cfg(test)]
 mod tests;
+
+/// Where PM Off says whether it shows its start-up picture.
+const CUSTOM_STARTUP_SCREEN: u32 = 0x5_0002;
 
 /// What was read of a TM-D750's memory, and the radio it belongs to.
 ///
@@ -377,6 +382,68 @@ impl Configuration {
                 *byte = change.apply(*byte);
             }
         }
+        Ok(())
+    }
+
+    /// Copy the profile `from` to `to`:
+    ///
+    /// ```no_run
+    /// use kenwood_tmd750::TmD750;
+    /// use kenwood_tmd750::types::Profile;
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut radio = TmD750::find()?;
+    /// let report = radio
+    ///     .change_memory("before.d750", |memory| {
+    ///         memory.copy_profile(Profile::PmOff, Profile::Pm3)?;
+    ///         Ok(())
+    ///     })
+    ///     .await?;
+    /// println!("{report}");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// If `from` is in use ([`Settings::active_profile`]), this is what `PM.IN` does
+    /// at the radio: it stores the present settings as one of PM 1 to PM 5.
+    ///
+    /// The copy has all settings of which each profile has its own, the function
+    /// keys, and what the bands use ([`VfoMemory`](super::vfo::VfoMemory),
+    /// [`DrSelection`](super::dr::DrSelection)). It does not have
+    ///
+    /// - the name of the profile, such as
+    ///   [`Setting::Profile3Name`](crate::Setting::Profile3Name),
+    /// - the start-up picture, which [`StartupPicture`](crate::StartupPicture)
+    ///   copies, and
+    ///   [`Setting::CustomStartupScreen`](crate::Setting::CustomStartupScreen),
+    /// - the key lock.
+    ///
+    /// These stay as they are in `to`. The channels and the lists belong to all
+    /// profiles.
+    ///
+    /// [`TmD750::change_memory`](crate::TmD750::change_memory) checks a copied
+    /// setting like one that is changed alone. It refuses the copy when the radio
+    /// would transmit by itself with `to`, for example with VOX on, and did not
+    /// before.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotRead`] unless both profiles were read whole, as a standard
+    /// backup does. Nothing is copied then.
+    ///
+    /// [`Settings::active_profile`]: crate::Settings::active_profile
+    pub fn copy_profile(&mut self, from: Profile, to: Profile) -> Result<(), NotRead> {
+        let (source, target) = (profile_menu(from), profile_menu(to));
+        self.require(&source)?;
+        self.require(&target)?;
+        let start = CUSTOM_STARTUP_SCREEN + to.offset();
+        let shows_picture = Region::const_new(start, start + 1);
+        let kept: [u8; 1] = self.array(shows_picture)?;
+        for (source, target) in source.into_iter().zip(target) {
+            let bytes = self.bytes(source)?.to_vec();
+            self.bytes_mut(target)?.copy_from_slice(&bytes);
+        }
+        self.bytes_mut(shows_picture)?.copy_from_slice(&kept);
         Ok(())
     }
 

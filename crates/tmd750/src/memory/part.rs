@@ -4,12 +4,12 @@
 //! edits. The rest is named with a [`MemoryPart`]:
 //!
 //! ```no_run
-//! use kenwood_tmd750::UsbRadio;
+//! use kenwood_tmd750::TmD750;
 //! use kenwood_tmd750::memory::MemoryPart;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let parts = [MemoryPart::AccessPoints, MemoryPart::PositionMemory];
-//! let mut radio = UsbRadio::find()?;
+//! let mut radio = TmD750::find()?;
 //! let _saved = radio.back_up_with("whole.d750", &parts).await?;
 //! // Later, to put it all back:
 //! let report = radio
@@ -55,7 +55,8 @@ pub enum MemoryPart {
     /// ([`RxHistory`]) and sent ([`TxHistory`]) D-STAR calls, and the reflectors
     /// that it was linked to ([`LinkHistory`]).
     ///
-    /// They can be read and saved. No restore puts them back.
+    /// A restore puts them back in place of what the radio has received since,
+    /// and [sends no message](super::restore#what-is-restored).
     ReceivedLists,
 }
 
@@ -97,13 +98,6 @@ impl MemoryPart {
     #[must_use]
     pub fn pages(self) -> Vec<Page> {
         pages_holding(&self.regions())
-    }
-
-    /// Whether a restore can put it back, which is true for all parts but
-    /// [`Self::ReceivedLists`].
-    #[must_use]
-    pub const fn is_restorable(self) -> bool {
-        !matches!(self, Self::ReceivedLists)
     }
 }
 

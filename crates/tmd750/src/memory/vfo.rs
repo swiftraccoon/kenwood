@@ -1,6 +1,6 @@
-//! The VFO memory of a profile: the frequency that each band is tuned to in VFO
-//! mode, the one that each VFO band was tuned to last, and the limits of the
-//! VFO bands (Menu 100).
+//! The VFO memory of a profile: what each band uses, the frequency of its VFO, the
+//! one that each VFO band was tuned to last, and the limits of the VFO bands
+//! (Menu 100).
 //!
 //! Band A has four VFO bands and band B has six. Each of them keeps a record: a
 //! frequency with its mode, step, shift and tones. Tuning to a frequency in
@@ -13,15 +13,26 @@
 //!
 //! fn retune_band_b(memory: &mut Configuration) -> Result<(), Box<dyn std::error::Error>> {
 //!     let mut vfo = VfoMemory::read(memory, Profile::PmOff)?;
-//!     vfo.tune_frequency(Band::B, Frequency::from_mhz_str("446.1")?)?;
+//!     let _tuned = vfo.tune_frequency(Band::B, Frequency::from_mhz_str("446.1")?)?;
+//!     // If band B is on a memory channel, it leaves it for the new frequency.
+//!     vfo.switch_to_vfo(Band::B);
 //!     vfo.store(memory)?;
 //!     Ok(())
 //! }
 //! ```
 //!
-//! The radio copies the record in use to that of its VFO band when it enters
-//! programming mode, at the latest. A VFO band that was left before that can
-//! still have an earlier record.
+//! A band is in one of four modes, and [`VfoMemory::tuning_mode`] says in which:
+//!
+//! | Mode | What the band uses, [`VfoMemory::in_use`] | Where to change it |
+//! |---|---|---|
+//! | VFO | the VFO | [`VfoMemory::tune_frequency`], [`VfoMemory::tune`] |
+//! | Memory | a copy of the channel [`VfoMemory::memory_channel`] | [`Channels`](super::Channels) |
+//! | CALL | a copy of the CALL channel for the selected VFO band | [`Channels`](super::Channels) |
+//! | DR | a repeater and a destination | [`DrSelection`](super::dr::DrSelection) |
+//!
+//! The VFO keeps its record in every mode, and [`VfoMemory::vfo`] and the calls
+//! that tune are about this record. At its start the radio reads the copies again
+//! from the channel and from the repeater.
 //!
 //! # Stored format
 //!
@@ -32,19 +43,32 @@
 //! |---|---|---|
 //! | `0x50100` | 40 | record in use of band A, a [`StoredChannel`] |
 //! | `0x50128` | 40 | record in use of band B |
-//! | `0x50154` | 1 | VFO band of band A, 0 to 3 |
-//! | `0x50164` | 1 | VFO band of band B, 4 to 9 |
+//! | `0x50150` | 5 | the state of band A, see below |
+//! | `0x50160` | 5 | the state of band B |
 //! | `0x50200` | 4 × 48 | records of band A's VFO bands |
 //! | `0x50300` | 5 × 48 | records of band B's first five VFO bands |
 //! | `0x50400` | 48 | record of band B's last VFO band |
 //! | `0x50488` | 10 × 8 | limits of the VFO bands |
-//! | `0x504DA` | 17 × 2 | the steps of band B, one for each [`StepSegment`] |
+//! | `0x504DA` | 17 × 2 | the step and the mode of band B in each [`StepSegment`] |
+//!
+//! The state of a band:
+//!
+//! | Offset | Bytes | Field |
+//! |---|---|---|
+//! | 0 | 2 | the last memory channel: a [`PhysicalChannel`], or 1102 to 1111 for the weather channels |
+//! | 2 | 1 | 1 in CALL mode, else 0 |
+//! | 3 | 1 | 0 for VFO, 1 for Memory, 2 for DR |
+//! | 4 | 1 | the selected VFO band, 0 to 3 for band A and 4 to 9 for band B |
 //!
 //! The VFO bands are in the order of [`VfoBand::ALL`]. The record of one has 40
 //! bytes, a [`StoredChannel`], and eight more without a known meaning, which
-//! are kept. Limits are two numbers in hertz, little-endian and in whole
-//! megahertz: the lower limit, and the first frequency above the upper limit. A
-//! step is followed by a byte for the mode, which is kept.
+//! are kept. Limits are two numbers in hertz and in whole megahertz: the lower
+//! limit, and the first frequency above the upper limit. A segment has the number
+//! of the step, and 0 for FM, 1 for DV or 2 for AM. Numbers are little-endian.
+//!
+//! In VFO mode the record in use counts: at its start the radio copies it to that
+//! of its VFO band. A frequency that the command `FQ` has set is not stored in the
+//! record of a VFO band when `FQ` then leads to another VFO band.
 
 use std::fmt;
 
@@ -53,7 +77,9 @@ use checked_newtype::checked_integer_traits;
 use super::{Configuration, MenuFieldId, NotRead};
 use crate::error::{SettingName, ValidationError};
 use crate::types::{
-    Band, Frequency, OperatingMode, Page, Profile, Region, ShiftDirection, StepSize, StoredChannel,
+    Band, CurrentMemorySelector, Frequency, OperatingMode, PHYSICAL_CHANNEL_COUNT, Page,
+    PhysicalChannel, Profile, Region, SelectableMode, ShiftDirection, StepSize, StoredChannel,
+    TuningMode, WeatherChannel,
 };
 
 #[cfg(test)]
@@ -86,8 +112,7 @@ const SEGMENT_RANGES_MHZ: [(u16, u16); 17] = [
 ];
 
 /// Where the TM-D750A shifts by itself, from the User Manual: the first
-/// frequency in hertz, the first one above, and the shift. Other frequencies
-/// are simplex.
+/// frequency in hertz, the first one above, and the shift.
 const TYPE_K_OFFSETS: [(u32, u32, ShiftDirection); 8] = [
     (145_100_000, 145_500_000, ShiftDirection::Minus),
     (146_000_000, 146_400_000, ShiftDirection::Plus),
@@ -99,21 +124,25 @@ const TYPE_K_OFFSETS: [(u32, u32, ShiftDirection); 8] = [
     (447_000_000, 450_000_000, ShiftDirection::Minus),
 ];
 
-/// The shift that the setting Auto Repeater Offset gives a TM-D750A.
-fn type_k_shift(frequency: Frequency) -> ShiftDirection {
+/// The shift that the setting Auto Repeater Offset gives a TM-D750A, or `None`
+/// where it leaves the shift as it is.
+fn type_k_shift(frequency: Frequency) -> Option<ShiftDirection> {
     let hz = frequency.as_hz();
-    TYPE_K_OFFSETS
+    if !matches!(hz, 136_000_000..174_000_000 | 216_000_000..470_000_000) {
+        return None;
+    }
+    let offset = TYPE_K_OFFSETS
         .iter()
-        .find(|(lower, end, _)| (*lower..*end).contains(&hz))
-        .map_or(ShiftDirection::Simplex, |(_, _, shift)| *shift)
+        .find(|(lower, end, _)| (*lower..*end).contains(&hz));
+    Some(offset.map_or(ShiftDirection::Simplex, |(_, _, shift)| *shift))
 }
 
-/// A range of frequencies for which band B remembers a step.
+/// A range of frequencies for which band B remembers a step and a mode.
 ///
-/// The radio remembers the step that is selected in a segment, and takes it
-/// again when band B is tuned to a frequency there from another segment. These
-/// are the segments that the official program knows for radio type `K`. Six of
-/// them, 7 to 12, have the same range.
+/// The radio remembers the step and the mode that are selected in a segment, and
+/// takes them again when band B is tuned to a frequency there. These are the
+/// segments that the official program knows for radio type `K`. Six of them, 7
+/// to 12, have the same range; the radio uses the first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StepSegment(u8);
 
@@ -160,7 +189,8 @@ impl StepSegment {
         }
     }
 
-    /// The segment of a frequency, the first if there are several.
+    /// The segment of a frequency, the first if there are several. 524 MHz, the end
+    /// of the last one, is in that.
     #[must_use]
     pub fn of(frequency: Frequency) -> Self {
         let mhz = frequency.as_hz() / 1_000_000;
@@ -170,7 +200,7 @@ impl StepSegment {
                 let (lower, end) = segment.range_mhz();
                 (u32::from(lower)..u32::from(end)).contains(&mhz)
             })
-            .unwrap_or_else(|| unreachable!("the segments cover every Frequency"))
+            .unwrap_or(Self(Self::MAX))
     }
 
     /// The number, 0 to 16.
@@ -421,7 +451,8 @@ impl VfoBandMemory {
         self.band
     }
 
-    /// The record.
+    /// The record. While its band is in VFO mode on this VFO band,
+    /// [`VfoMemory::in_use`] is the one that counts.
     #[must_use]
     pub const fn record(&self) -> &StoredChannel {
         &self.record
@@ -434,26 +465,103 @@ impl VfoBandMemory {
     }
 }
 
+/// The stored bytes that say what a band uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BandState {
+    /// The number of the last memory channel.
+    channel: u16,
+    /// Not zero in CALL mode.
+    call: u8,
+    /// [`VFO_MODE`], [`MEMORY_MODE`] or [`DR_MODE`]. In CALL mode it is the mode
+    /// from which the band went there.
+    mode: u8,
+    /// The VFO band that the band is tuned to.
+    selected: VfoBand,
+}
+
+/// The stored mode of a band in VFO mode.
+const VFO_MODE: u8 = 0;
+/// The stored mode of a band in Memory mode.
+const MEMORY_MODE: u8 = 1;
+/// The stored mode of a band in DR mode.
+pub(super) const DR_MODE: u8 = 2;
+
+impl BandState {
+    /// The state of `band` that these bytes store.
+    fn from_bytes(band: Band, bytes: [u8; 5]) -> Result<Self, VfoError> {
+        let [low, high, call, mode, index] = bytes;
+        if mode > DR_MODE {
+            return Err(VfoError::TuningMode { band, value: mode });
+        }
+        Ok(Self {
+            channel: u16::from_le_bytes([low, high]),
+            call,
+            mode,
+            selected: VfoBand::from_index(index)
+                .filter(|selected| selected.band() == band)
+                .ok_or(VfoError::Selection { band, index })?,
+        })
+    }
+
+    /// The bytes that store it.
+    const fn to_bytes(self) -> [u8; 5] {
+        let [low, high] = self.channel.to_le_bytes();
+        [low, high, self.call, self.mode, self.selected.index()]
+    }
+
+    /// The mode that the band is in.
+    const fn tuning_mode(self) -> TuningMode {
+        match (self.call, self.mode) {
+            (0, VFO_MODE) => TuningMode::Vfo,
+            (0, MEMORY_MODE) => TuningMode::Memory,
+            (0, _) => TuningMode::DStarRepeater,
+            _ => TuningMode::Call,
+        }
+    }
+}
+
+/// What tuning the VFO of a band did, from [`VfoMemory::tune`] and
+/// [`VfoMemory::tune_frequency`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a band uses the new frequency only in VFO mode"]
+pub struct Tuned {
+    /// The VFO band that has the frequency.
+    pub vfo_band: VfoBand,
+    /// The mode that the band is in.
+    ///
+    /// - In VFO mode it uses the new frequency at once.
+    /// - In Memory and DR mode it goes on with its channel or repeater.
+    /// - In CALL mode it takes the CALL channel of the new VFO band. There is none
+    ///   below 136 MHz, from 174 to 216 MHz and from 470 MHz on: the band then
+    ///   changes to VFO mode.
+    ///
+    /// [`VfoMemory::switch_to_vfo`] makes the band use the new frequency.
+    pub tuning_mode: TuningMode,
+}
+
 /// The VFO memory of one profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VfoMemory {
     profile: Profile,
-    current_a: StoredChannel,
-    current_b: StoredChannel,
-    selected_a: VfoBand,
-    selected_b: VfoBand,
+    in_use_a: StoredChannel,
+    in_use_b: StoredChannel,
+    state_a: BandState,
+    state_b: BandState,
     bands: [VfoBandMemory; 10],
     segments: [[u8; 2]; 17],
     auto_offset: bool,
 }
 
 impl VfoMemory {
-    /// The pages holding the current record of `band` in this profile.
-    /// Include them in [`Configuration::guarded_replacements`] when copying
-    /// the VFO to a memory channel.
+    /// The pages from which [`Self::vfo`] of `band` is read. Include them in
+    /// [`Configuration::guarded_replacements`] when copying the VFO to a memory
+    /// channel.
     #[must_use]
-    pub fn current_pages(profile: Profile, band: Band) -> Vec<Page> {
-        crate::protocol::mcp::regions::pages_holding(&[current(profile, band)])
+    pub fn vfo_pages(profile: Profile, band: Band) -> Vec<Page> {
+        let mut regions = vec![record_in_use(profile, band), band_state(profile, band)];
+        let vfo_bands = VfoBand::ALL.into_iter().filter(|vfo| vfo.band() == band);
+        regions.extend(vfo_bands.map(|vfo| vfo.record(profile)));
+        crate::protocol::mcp::regions::pages_holding(&regions)
     }
 
     /// Where the VFO memory of `profile` is, and its setting Auto Repeater
@@ -473,19 +581,16 @@ impl VfoMemory {
     /// Returns [`VfoError::NotRead`] when it was not read,
     /// [`VfoError::Record`] for a record that [`StoredChannel::from_bytes`]
     /// refuses, [`VfoError::Selection`] when a band has selected a VFO band that
-    /// it does not have, and [`VfoError::MalformedLimits`] for limits that
-    /// [`VfoLimits::new`] refuses or that are not in whole megahertz.
+    /// it does not have, [`VfoError::TuningMode`] for a mode that is none, and
+    /// [`VfoError::MalformedLimits`] for limits that [`VfoLimits::new`] refuses or
+    /// that are not in whole megahertz.
     pub fn read(memory: &Configuration, profile: Profile) -> Result<Self, VfoError> {
         let record = |region: Region, what: VfoRecord| {
             StoredChannel::from_bytes(&memory.array(region)?)
                 .map_err(|source| VfoError::Record { what, source })
         };
-        let selected = |band: Band| {
-            let [index] = memory.array(selection(profile, band))?;
-            VfoBand::from_index(index)
-                .filter(|selected| selected.band() == band)
-                .ok_or(VfoError::Selection { band, index })
-        };
+        let state =
+            |band: Band| BandState::from_bytes(band, memory.array(band_state(profile, band))?);
         let mut bands = Vec::with_capacity(VfoBand::ALL.len());
         for band in VfoBand::ALL {
             bands.push(VfoBandMemory {
@@ -499,12 +604,13 @@ impl VfoMemory {
             *stored = memory.array(segment.region(profile))?;
         }
         let [auto_offset] = memory.array(auto_repeater_offset(profile))?;
+        let in_use = |band: Band| record(record_in_use(profile, band), VfoRecord::InUse(band));
         Ok(Self {
             profile,
-            current_a: record(current(profile, Band::A), VfoRecord::Current(Band::A))?,
-            current_b: record(current(profile, Band::B), VfoRecord::Current(Band::B))?,
-            selected_a: selected(Band::A)?,
-            selected_b: selected(Band::B)?,
+            in_use_a: in_use(Band::A)?,
+            in_use_b: in_use(Band::B)?,
+            state_a: state(Band::A)?,
+            state_b: state(Band::B)?,
             bands: bands
                 .try_into()
                 .unwrap_or_else(|_| unreachable!("one memory per VFO band")),
@@ -519,23 +625,51 @@ impl VfoMemory {
         self.profile
     }
 
-    /// The record that `band` uses in VFO mode. While PM Off is in use, the CAT
-    /// command `FO` reports its records.
+    /// The mode that `band` is in. It says what [`Self::in_use`] is.
     #[must_use]
-    pub const fn current(&self, band: Band) -> &StoredChannel {
+    pub const fn tuning_mode(&self, band: Band) -> TuningMode {
+        self.state(band).tuning_mode()
+    }
+
+    /// The record that `band` uses, which the command `FO` reports while the
+    /// profile is in use: its VFO, or a copy of its memory channel, of its CALL
+    /// channel, or of its repeater. [`Self::tuning_mode`] says which.
+    #[must_use]
+    pub const fn in_use(&self, band: Band) -> &StoredChannel {
         match band {
-            Band::A => &self.current_a,
-            Band::B => &self.current_b,
+            Band::A => &self.in_use_a,
+            Band::B => &self.in_use_b,
         }
     }
 
-    /// The VFO band that `band` is tuned to.
+    /// The VFO of `band`: the record that it uses in VFO mode. In another mode this
+    /// is what it uses when it changes to VFO mode.
+    #[must_use]
+    pub fn vfo(&self, band: Band) -> &StoredChannel {
+        if self.tuning_mode(band) == TuningMode::Vfo {
+            self.in_use(band)
+        } else {
+            &self.band(self.selected(band)).record
+        }
+    }
+
+    /// The channel that `band` uses in Memory mode. In another mode this is the one
+    /// that it used last. `None` for a number that stands for no channel.
+    #[must_use]
+    pub fn memory_channel(&self, band: Band) -> Option<CurrentMemorySelector> {
+        let number = self.state(band).channel;
+        if let Ok(channel) = PhysicalChannel::new(number) {
+            return Some(channel.selector());
+        }
+        let weather = u8::try_from(number - PHYSICAL_CHANNEL_COUNT + 1).ok()?;
+        let channel = WeatherChannel::new(weather).ok()?;
+        Some(CurrentMemorySelector::Weather(channel))
+    }
+
+    /// The VFO band that the VFO of `band` is tuned to.
     #[must_use]
     pub const fn selected(&self, band: Band) -> VfoBand {
-        match band {
-            Band::A => self.selected_a,
-            Band::B => self.selected_b,
-        }
+        self.state(band).selected
     }
 
     /// What a VFO band keeps.
@@ -551,12 +685,27 @@ impl VfoMemory {
         self.bands.iter()
     }
 
-    /// The step that band B remembers for `segment`, or `None` when the stored
-    /// number stands for none.
+    /// The step that band B takes in `segment`, or `None` when the stored number
+    /// stands for none.
     #[must_use]
     pub fn segment_step(&self, segment: StepSegment) -> Option<StepSize> {
         let [step, _mode] = self.segments.get(usize::from(segment.0)).copied()?;
-        StepSize::try_from(step).ok()
+        // The radio takes the four low bits.
+        StepSize::try_from(step & 0x0F).ok()
+    }
+
+    /// The mode that band B takes in `segment`: FM, DV or AM. FM becomes narrow FM
+    /// for a record with [`StoredChannel::narrow_fm`]. `None` when the stored
+    /// number stands for no mode.
+    #[must_use]
+    pub fn segment_mode(&self, segment: StepSegment) -> Option<SelectableMode> {
+        let [_step, mode] = self.segments.get(usize::from(segment.0)).copied()?;
+        match mode {
+            0 => Some(SelectableMode::Fm),
+            1 => Some(SelectableMode::Dv),
+            2 => Some(SelectableMode::Am),
+            _ => None,
+        }
     }
 
     /// Whether the setting Auto Repeater Offset is on in this profile.
@@ -565,112 +714,127 @@ impl VfoMemory {
         self.auto_offset
     }
 
-    /// What `band` would use after somebody enters a frequency on the radio, or
-    /// sends it with the CAT command `FQ`: the VFO band and the record.
+    /// What the VFO of `band` becomes when somebody enters a frequency on the
+    /// radio, or sends it with the command `FQ`: the VFO band and the record.
     ///
-    /// 1. The record in use goes on when its VFO band holds the frequency.
-    ///    Otherwise the record of the VFO band that holds it does.
-    /// 2. Band B takes the step of the frequency's [`StepSegment`] if the record
-    ///    was in another segment.
-    /// 3. The frequency is rounded down to a multiple of the step, except for
-    ///    the step of 8.33 kHz.
-    /// 4. With [`Self::auto_repeater_offset`], the shift is the one that the
-    ///    User Manual gives for the TM-D750A, unless the record is in DV mode,
-    ///    reversed, or has a frequency of its own for transmitting.
+    /// 1. The VFO goes on when its VFO band holds the frequency. Otherwise the
+    ///    record of the VFO band that holds it does.
+    /// 2. Band B takes the step and the mode of the frequency's [`StepSegment`],
+    ///    also when it was there before. FM becomes narrow FM if the record has
+    ///    [`StoredChannel::narrow_fm`].
+    /// 3. The frequency is [rounded](Frequency::rounded_to) to a multiple of the
+    ///    step.
+    /// 4. With [`Self::auto_repeater_offset`], the shift is the one that the User
+    ///    Manual gives for the TM-D750A from 136 to 174 MHz and from 216 to
+    ///    470 MHz. Elsewhere it stays, and so it does for a record with reverse
+    ///    on, and on band A in DV mode.
     ///
     /// Everything else in the record stays.
     ///
     /// # Errors
     ///
     /// Returns [`VfoError::OutsideLimits`] when no VFO band of `band` holds the
-    /// frequency, or the rounded one.
+    /// frequency, or the VFO band does not hold the rounded one.
     pub fn frequency_record(
         &self,
         band: Band,
         frequency: Frequency,
     ) -> Result<(VfoBand, StoredChannel), VfoError> {
         let target = self.vfo_band_for(band, frequency)?;
-        let start = if target == self.selected(band) {
-            self.current(band)
+        let mut record = if target == self.selected(band) {
+            self.vfo(band)
         } else {
             &self.band(target).record
-        };
-        let mut record = start.clone();
-        let segment = StepSegment::of(frequency);
-        if band == Band::B
-            && StepSegment::of(start.receive_frequency) != segment
-            && let Some(step) = self.segment_step(segment)
-        {
-            record.receive_step = step;
         }
-        let step = record.receive_step;
-        let hz = if step == StepSize::Hz8330 {
-            frequency.as_hz()
-        } else {
-            frequency.as_hz() / step.as_hz() * step.as_hz()
-        };
-        let outside = VfoError::OutsideLimits { band, hz };
-        let tuned = Frequency::new(hz).map_err(|_| outside.clone())?;
+        .clone();
+        if band == Band::B {
+            let segment = StepSegment::of(frequency);
+            if let Some(step) = self.segment_step(segment) {
+                record.receive_step = step;
+            }
+            if let Some(mode) = self.segment_mode(segment) {
+                record.set_mode(match mode {
+                    SelectableMode::Fm if record.narrow_fm => SelectableMode::Nfm,
+                    mode => mode,
+                });
+            }
+        }
+        let tuned = frequency.rounded_to(record.receive_step);
         if !self.band(target).limits.contains(tuned) {
-            return Err(outside);
+            let hz = tuned.as_hz();
+            return Err(VfoError::OutsideLimits { band, hz });
         }
         record.receive_frequency = tuned;
-        if self.auto_offset
+        let shifted = self.auto_offset
             && !record.reverse
-            && !record.split()
-            && record.mode.mode() != OperatingMode::Dv
-        {
-            record.shift = type_k_shift(tuned);
+            && (band == Band::B || record.mode.mode() != OperatingMode::Dv);
+        if let Some(shift) = type_k_shift(tuned).filter(|_| shifted) {
+            record.shift = shift;
         }
         Ok((target, record))
     }
 
-    /// Tune `band` to a frequency, as [`Self::frequency_record`] says. Returns
-    /// its new VFO band.
+    /// Tune the VFO of `band` to a frequency, as [`Self::frequency_record`] says.
     ///
     /// # Errors
     ///
     /// Returns the error of [`Self::frequency_record`]; the memory then stays as
     /// it was.
-    pub fn tune_frequency(
-        &mut self,
-        band: Band,
-        frequency: Frequency,
-    ) -> Result<VfoBand, VfoError> {
+    pub fn tune_frequency(&mut self, band: Band, frequency: Frequency) -> Result<Tuned, VfoError> {
         let (_, record) = self.frequency_record(band, frequency)?;
         self.tune(band, record)
     }
 
-    /// Let `band` use `record`, as the CAT command `FO` does. Returns its new
-    /// VFO band, which keeps the record too. Band B also remembers the step for
-    /// the [`StepSegment`] of the frequency.
+    /// Let the VFO of `band` be `record`, best a changed one of [`Self::vfo`] or
+    /// [`Self::frequency_record`]:
+    ///
+    /// ```
+    /// use kenwood_tmd750::memory::vfo::VfoMemory;
+    /// use kenwood_tmd750::types::{Band, Frequency, SelectableMode};
+    ///
+    /// fn narrow_fm(vfo: &mut VfoMemory) -> Result<(), Box<dyn std::error::Error>> {
+    ///     let frequency = Frequency::from_mhz_str("446.00625")?;
+    ///     let (_, mut record) = vfo.frequency_record(Band::A, frequency)?;
+    ///     record.set_mode(SelectableMode::Nfm);
+    ///     let _tuned = vfo.tune(Band::A, record)?;
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// The VFO band of the frequency keeps the record, and band B also remembers
+    /// the step and the mode for the [`StepSegment`] of the frequency.
     ///
     /// # Errors
     ///
     /// Returns [`VfoError::OutsideLimits`] when no VFO band of `band` holds the
     /// receive frequency; the memory then stays as it was.
-    pub fn tune(&mut self, band: Band, record: StoredChannel) -> Result<VfoBand, VfoError> {
-        let selected = self.vfo_band_for(band, record.receive_frequency)?;
-        if band == Band::B {
-            self.remember_step(&record);
+    pub fn tune(&mut self, band: Band, record: StoredChannel) -> Result<Tuned, VfoError> {
+        let vfo_band = self.vfo_band_for(band, record.receive_frequency)?;
+        self.keep_record(vfo_band, record);
+        let tuning_mode = self.tuning_mode(band);
+        self.state_mut(band).selected = vfo_band;
+        if tuning_mode == TuningMode::Vfo {
+            self.use_vfo(band);
         }
-        self.band_mut(selected).record = record.clone();
-        match band {
-            Band::A => {
-                self.current_a = record;
-                self.selected_a = selected;
-            }
-            Band::B => {
-                self.current_b = record;
-                self.selected_b = selected;
-            }
-        }
-        Ok(selected)
+        Ok(Tuned {
+            vfo_band,
+            tuning_mode,
+        })
     }
 
-    /// Let a VFO band keep `record`. If its band is tuned to this VFO band, it
-    /// uses the record at once. Band B also remembers the step for the
-    /// [`StepSegment`] of the frequency.
+    /// Put `band` in VFO mode: it then uses [`Self::vfo`].
+    pub fn switch_to_vfo(&mut self, band: Band) {
+        if self.tuning_mode(band) != TuningMode::Vfo {
+            let state = self.state_mut(band);
+            state.call = 0;
+            state.mode = VFO_MODE;
+            self.use_vfo(band);
+        }
+    }
+
+    /// Let a VFO band keep `record`. In VFO mode its band uses the record at once
+    /// if it is tuned to this VFO band. Band B also remembers the step and the mode
+    /// for the [`StepSegment`] of the frequency.
     ///
     /// # Errors
     ///
@@ -678,25 +842,24 @@ impl VfoMemory {
     /// outside the limits of the VFO band; the memory then stays as it was.
     pub fn set_band_record(
         &mut self,
-        band: VfoBand,
+        vfo_band: VfoBand,
         record: StoredChannel,
     ) -> Result<(), VfoError> {
-        if !self.band(band).limits.contains(record.receive_frequency) {
+        let band = vfo_band.band();
+        if !self
+            .band(vfo_band)
+            .limits
+            .contains(record.receive_frequency)
+        {
             return Err(VfoError::OutsideLimits {
-                band: band.band(),
+                band,
                 hz: record.receive_frequency.as_hz(),
             });
         }
-        if band.band() == Band::B {
-            self.remember_step(&record);
+        self.keep_record(vfo_band, record);
+        if self.selected(band) == vfo_band && self.tuning_mode(band) == TuningMode::Vfo {
+            self.use_vfo(band);
         }
-        if self.selected(band.band()) == band {
-            match band.band() {
-                Band::A => self.current_a = record.clone(),
-                Band::B => self.current_b = record.clone(),
-            }
-        }
-        self.band_mut(band).record = record;
         Ok(())
     }
 
@@ -717,7 +880,7 @@ impl VfoMemory {
         let limits = VfoLimits::new(band, lower_mhz, upper_mhz)?;
         let selected = self.selected(band.band()) == band;
         let excluded = |record: &StoredChannel| !limits.contains(record.receive_frequency);
-        if excluded(&self.band(band).record) || (selected && excluded(self.current(band.band()))) {
+        if excluded(&self.band(band).record) || (selected && excluded(self.vfo(band.band()))) {
             return Err(VfoError::LimitsExcludeRecord { band });
         }
         self.band_mut(band).limits = limits;
@@ -740,8 +903,8 @@ impl VfoMemory {
                 .map(|stored| stored.copy_from_slice(bytes))
         };
         for band in [Band::A, Band::B] {
-            put(current(profile, band), &self.current(band).to_bytes())?;
-            put(selection(profile, band), &[self.selected(band).index()])?;
+            put(record_in_use(profile, band), &self.in_use(band).to_bytes())?;
+            put(band_state(profile, band), &self.state(band).to_bytes())?;
         }
         for VfoBandMemory {
             band,
@@ -758,11 +921,43 @@ impl VfoMemory {
         Ok(())
     }
 
-    /// Remember the step of `record` for the segment of its frequency.
-    fn remember_step(&mut self, record: &StoredChannel) {
-        let segment = StepSegment::of(record.receive_frequency);
-        if let Some([step, _mode]) = self.segments.get_mut(usize::from(segment.0)) {
-            *step = record.receive_step.as_raw();
+    /// Let a VFO band keep `record`, and band B its step and mode for the segment
+    /// of the frequency.
+    fn keep_record(&mut self, vfo_band: VfoBand, record: StoredChannel) {
+        if vfo_band.band() == Band::B {
+            let segment = StepSegment::of(record.receive_frequency);
+            if let Some(stored) = self.segments.get_mut(usize::from(segment.0)) {
+                let mode = match record.mode.mode() {
+                    OperatingMode::Dv | OperatingMode::Dr => 1,
+                    OperatingMode::Am => 2,
+                    _ => 0,
+                };
+                *stored = [record.receive_step.as_raw(), mode];
+            }
+        }
+        self.band_mut(vfo_band).record = record;
+    }
+
+    /// Let `band` use the record of the VFO band that it is tuned to.
+    fn use_vfo(&mut self, band: Band) {
+        let record = self.band(self.selected(band)).record.clone();
+        match band {
+            Band::A => self.in_use_a = record,
+            Band::B => self.in_use_b = record,
+        }
+    }
+
+    const fn state(&self, band: Band) -> &BandState {
+        match band {
+            Band::A => &self.state_a,
+            Band::B => &self.state_b,
+        }
+    }
+
+    const fn state_mut(&mut self, band: Band) -> &mut BandState {
+        match band {
+            Band::A => &mut self.state_a,
+            Band::B => &mut self.state_b,
         }
     }
 
@@ -786,24 +981,33 @@ impl VfoMemory {
 }
 
 /// The `len` bytes at `address`, which is an address of PM Off, in `profile`.
-const fn at(profile: Profile, address: u32, len: u32) -> Region {
+pub(super) const fn at(profile: Profile, address: u32, len: u32) -> Region {
     let start = address + profile.offset();
     Region::const_new(start, start + len)
 }
 
 /// The record that `band` uses.
-const fn current(profile: Profile, band: Band) -> Region {
+pub(super) const fn record_in_use(profile: Profile, band: Band) -> Region {
     match band {
         Band::A => at(profile, 0x5_0100, 40),
         Band::B => at(profile, 0x5_0128, 40),
     }
 }
 
-/// The VFO band that `band` is tuned to.
-const fn selection(profile: Profile, band: Band) -> Region {
+/// The five bytes of a [`BandState`].
+const fn band_state(profile: Profile, band: Band) -> Region {
     match band {
-        Band::A => at(profile, 0x5_0154, 1),
-        Band::B => at(profile, 0x5_0164, 1),
+        Band::A => at(profile, 0x5_0150, 5),
+        Band::B => at(profile, 0x5_0160, 5),
+    }
+}
+
+/// The two bytes for the mode of `band`: whether it is in CALL mode, and the mode
+/// [`DR_MODE`] or another.
+pub(super) const fn tuning(profile: Profile, band: Band) -> Region {
+    match band {
+        Band::A => at(profile, 0x5_0152, 2),
+        Band::B => at(profile, 0x5_0162, 2),
     }
 }
 
@@ -819,7 +1023,7 @@ fn auto_repeater_offset(profile: Profile) -> Region {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VfoRecord {
     /// The one that a band uses.
-    Current(Band),
+    InUse(Band),
     /// The one that a VFO band keeps.
     Band(VfoBand),
 }
@@ -827,7 +1031,7 @@ pub enum VfoRecord {
 impl fmt::Display for VfoRecord {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Current(band) => write!(formatter, "band {band}'s current VFO record"),
+            Self::InUse(band) => write!(formatter, "the record that band {band} uses"),
             Self::Band(band) => write!(formatter, "the {band} VFO record"),
         }
     }
@@ -855,6 +1059,15 @@ pub enum VfoError {
         band: Band,
         /// The stored number of the VFO band.
         index: u8,
+    },
+    /// The stored number for the mode of a band is none of 0 (VFO), 1 (Memory) and
+    /// 2 (DR).
+    #[error("band {band} has the stored mode {value}, which is not VFO, Memory or DR")]
+    TuningMode {
+        /// The band.
+        band: Band,
+        /// The stored number.
+        value: u8,
     },
     /// Stored limits are not in whole megahertz, reversed, or outside the VFO
     /// band.

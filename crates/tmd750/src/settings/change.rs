@@ -132,12 +132,15 @@ impl Change {
     /// [`Self::allow_transmit`] or [`Self::allow_disconnect`]. `None` for most
     /// changes.
     ///
-    /// Three effects depend on more than the value, and are not told here:
-    /// recalling a profile that holds such a value, moving Terminal Mode or DV
-    /// Data Mode to another port while it is on, and turning Bluetooth off over
-    /// Bluetooth. [`Settings::plan`](super::Settings::plan) refuses the first two
-    /// without the permission, and
-    /// [`Radio::set_settings`](crate::Radio::set_settings) the third.
+    /// Four effects depend on more than the value, and are not told here:
+    ///
+    /// - recalling a profile that holds such a value, and moving Terminal Mode or
+    ///   DV Data Mode to another port while it is on, which
+    ///   [`Settings::plan`](super::Settings::plan) refuses without the permission,
+    /// - turning on DV Data Mode at the port that the computer uses, which
+    ///   [`TmD750::change_settings`](crate::TmD750::change_settings) refuses,
+    /// - turning Bluetooth off over Bluetooth, which
+    ///   [`Radio::set_settings`](crate::Radio::set_settings) refuses.
     ///
     /// A program can ask before it allows it:
     ///
@@ -165,8 +168,8 @@ impl Change {
     /// [`Setting`] names these values; without this call they are refused before
     /// anything is sent to the radio.
     ///
-    /// [`UsbRadio::change_memory`](crate::UsbRadio::change_memory) refuses them in
-    /// any case.
+    /// [`TmD750::change_memory`](crate::TmD750::change_memory) refuses them in any
+    /// case.
     pub const fn allow_transmit(mut self) -> Self {
         self.transmit = true;
         self
@@ -174,11 +177,12 @@ impl Change {
 
     /// Allow a value that can end the connection to the computer until it is
     /// changed back at the radio: USB Function `Mass Storage`, DV Gateway Mode
-    /// `Terminal Mode`, and Bluetooth `Off` over Bluetooth. Without this call it
-    /// is refused before anything is sent to the radio.
+    /// `Terminal Mode`, DV Data Mode at the port that the computer uses, and
+    /// Bluetooth `Off` over Bluetooth. Without this call it is refused, and
+    /// nothing is written.
     ///
-    /// [`UsbRadio::change_memory`](crate::UsbRadio::change_memory) refuses the
-    /// first two in any case.
+    /// [`TmD750::change_memory`](crate::TmD750::change_memory) refuses the first
+    /// three in any case.
     pub const fn allow_disconnect(mut self) -> Self {
         self.disconnect = true;
         self

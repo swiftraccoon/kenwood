@@ -30,11 +30,11 @@ tokio = { version = "1", features = ["macros", "rt", "time"] }
 This one prints what the radio is doing, and then makes its beep quieter:
 
 ```rust,no_run
-use kenwood_tmd750::{Setting, UsbRadio};
+use kenwood_tmd750::{Setting, TmD750};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut radio = UsbRadio::find()?;
+    let mut radio = TmD750::find()?;
     println!("{}", radio.read_status().await?);
 
     let quieter = Setting::BeepVolume.to("Level 3")?;
@@ -62,8 +62,8 @@ The settings from before are in before.d750.
 
 ## One call for each thing
 
-Each call of `UsbRadio` opens the port and checks that a TM-D750 answers. All
-but `connect`, `watch`, `enter_kiss` and `start_terminal` close it again:
+Each call of `TmD750` opens the port and checks that a TM-D750 answers. All but
+`connect`, `watch`, `enter_kiss` and `start_terminal` close it again:
 
 | To | Call | The radio |
 | --- | --- | --- |
@@ -109,11 +109,11 @@ that put the old values back.
 ## Follow the radio
 
 ```rust,no_run
-use kenwood_tmd750::{StatusEvent, UsbRadio};
+use kenwood_tmd750::{StatusEvent, TmD750};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut live = UsbRadio::find()?.watch().await?;
+    let mut live = TmD750::find()?.watch().await?;
     while let Some(event) = live.next().await {
         match event? {
             StatusEvent::Frequency { band, to, .. } => println!("Band {band} is on {to}"),
@@ -134,12 +134,12 @@ readings.
 
 ```rust,no_run
 use kenwood_tmd750::types::{Frequency, TuningMode};
-use kenwood_tmd750::{Band, UsbRadio};
+use kenwood_tmd750::{Band, TmD750};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut usb = UsbRadio::find()?;
-    let mut radio = usb.connect().await?;
+    let mut tm_d750 = TmD750::find()?;
+    let mut radio = tm_d750.connect().await?;
     radio.set_tuning_mode(Band::A, TuningMode::Vfo).await?;
     radio.set_frequency(Band::A, Frequency::from_mhz_str("146.520")?).await?;
     println!("Band A: {}", radio.get_channel_record(Band::A).await?);
@@ -162,12 +162,12 @@ In KISS mode the program gets every packet that the radio hears on a band, and
 the radio transmits those of the program:
 
 ```rust,no_run
-use kenwood_tmd750::{Band, UsbRadio};
+use kenwood_tmd750::{Band, TmD750};
 use kiss_link::Received;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut kiss = UsbRadio::find()?.enter_kiss(Band::A).await?;
+    let mut kiss = TmD750::find()?.enter_kiss(Band::A).await?;
     loop {
         if let Received::Packet(packet) = kiss.receive().await? {
             println!("{packet}");
@@ -188,18 +188,17 @@ makes an APRS station of the session, with messages, a digipeater and a gateway.
 the closure has changed:
 
 ```rust,no_run
-use kenwood_tmd750::memory::{ChannelNameText, Channels};
+use kenwood_tmd750::memory::Channels;
 use kenwood_tmd750::types::MemoryChannelAddress;
-use kenwood_tmd750::UsbRadio;
+use kenwood_tmd750::TmD750;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let channel = MemoryChannelAddress::regular(40)?;
-    let name = ChannelNameText::new("Club repeater")?;
-    let report = UsbRadio::find()?
+    let report = TmD750::find()?
         .change_memory("before.d750", move |memory| {
             let mut channels = Channels::read(memory)?;
-            channels.set_name(channel, &name);
+            channels.set_name(channel, "Club repeater".parse()?);
             channels.store(memory)?;
             Ok(())
         })
@@ -228,7 +227,7 @@ Wi-Fi networks holds their passwords as plain text.
 
 ## Use a file in place of the radio
 
-`UsbRadio::back_up`, the radio (Menu 800) and the program MCP-D750 write `.d750`
+`TmD750::back_up`, the radio (Menu 800) and the program MCP-D750 write `.d750`
 files:
 
 ```rust,no_run

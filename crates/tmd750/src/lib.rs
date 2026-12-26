@@ -2,13 +2,13 @@
 //!
 //! ## Tasks
 //!
-//! Beside the calls of [`UsbRadio`], which the table above lists:
+//! Beside the calls of [`TmD750`], which the table above lists:
 //!
 //! | To | Use |
 //! |---|---|
 //! | find a setting by its number, its name or a word | [`Setting`], and [`settings::Menu`] for every number of the radio's menu |
 //! | send commands over a connection of your own | [`Radio::new`], or [`Radio::new_bluetooth`]; [`radio`] lists the methods by task |
-//! | get an event for each change | [`UsbRadio::watch`] or [`Radio::watch`], and [`StatusEvent`] |
+//! | get an event for each change | [`TmD750::watch`] or [`Radio::watch`], and [`StatusEvent`] |
 //! | send and receive packets over a connection of your own | [`Radio::enter_kiss`]; [`radio::kiss`] says at which port |
 //! | give the packets to another program | [`Radio::start_kiss_on_other_port`] |
 //! | read and change the channels, or one of the lists | [`memory`], which has a type for each |
@@ -70,20 +70,16 @@ pub use radio::terminal::transition::{
 pub use radio::terminal::{
     TerminalGatewayIdentity, TerminalPlan, TerminalPlanError, TerminalTarget,
 };
-pub use radio::text_field_update::{
-    SessionGuards, TextFieldUpdateSessionError, TextFieldUpdateSessionOutcome,
-    TextFieldUpdateSessionReport, TextFieldUpdateSessionStage, TextFieldUpdateWriteDisposition,
-};
 pub use radio::{Identity, Progress, Radio, WRITE_TARGETS, WriteTarget};
 pub use settings::{Change, Setting, Settings};
 pub use status::{BandStatus, LiveStatus, Status, StatusEvent};
+pub use tm_d750::{TmD750, TmD750Error};
 pub use transport::{TMD750_MSC_PID, UsbRole};
 pub use types::{
     Address, Band, DvGatewayMode, FirmwareIdentity, IMAGE_LENGTH, Market, OperatingMode, Page,
     PhysicalChannel, Profile, RadioModel, RadioType, Region, ResetKind, SelectableMode,
     StoredChannel, StoredChannelEntry,
 };
-pub use usb::{UsbRadio, UsbRadioError};
 
 // Descendant modules use these lexical macros, so this declaration precedes
 // their declarations even though its name sorts after `file`.
@@ -98,6 +94,6 @@ pub mod protocol;
 pub mod radio;
 pub mod settings;
 pub mod status;
+pub mod tm_d750;
 pub mod transport;
 pub mod types;
-pub mod usb;

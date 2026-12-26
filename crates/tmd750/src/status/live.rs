@@ -31,7 +31,7 @@ const IN_TURN_PER_ROUND: usize = 2;
 /// Follows what a radio is doing, and reports every change and what the radio sends
 /// by itself.
 ///
-/// [`UsbRadio::watch`](crate::UsbRadio::watch) and [`Radio::watch`] start it.
+/// [`TmD750::watch`](crate::TmD750::watch) and [`Radio::watch`] start it.
 /// [`Self::next`] waits for the next change, [`Self::status`] has everything as it
 /// was read last, and [`Self::radio`] gives commands to the same radio in between:
 ///
@@ -39,10 +39,10 @@ const IN_TURN_PER_ROUND: usize = 2;
 /// use std::time::Duration;
 ///
 /// use kenwood_tmd750::types::PowerLevel;
-/// use kenwood_tmd750::{Band, UsbRadio};
+/// use kenwood_tmd750::{Band, TmD750};
 ///
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let mut live = UsbRadio::find()?.watch().await?;
+/// let mut live = TmD750::find()?.watch().await?;
 /// live.radio().await.set_power_level(Band::A, PowerLevel::Low).await?;
 ///
 /// let mut minutes = tokio::time::interval(Duration::from_secs(60));
@@ -139,7 +139,7 @@ impl<T: Transport + 'static> LiveStatus<T> {
     /// A value that cannot be read is an error, once until it can be read again, and
     /// the next call goes on with the others. When the connection fails, that is the
     /// last error, and every call after it returns `None`;
-    /// [`UsbRadio::watch`](crate::UsbRadio::watch) makes a new connection.
+    /// [`TmD750::watch`](crate::TmD750::watch) makes a new connection.
     ///
     /// # Cancellation safety
     ///
@@ -173,9 +173,9 @@ impl<T: Transport + 'static> LiveStatus<T> {
     /// ```no_run
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
     /// use kenwood_tmd750::types::Frequency;
-    /// use kenwood_tmd750::{Band, UsbRadio};
+    /// use kenwood_tmd750::{Band, TmD750};
     ///
-    /// let mut live = UsbRadio::find()?.watch().await?;
+    /// let mut live = TmD750::find()?.watch().await?;
     /// let frequency = Frequency::from_mhz_str("146.520")?;
     /// live.radio().await.set_frequency(Band::A, frequency).await?;
     /// # Ok(())
@@ -336,7 +336,7 @@ const fn is_unanswered(outcome: &Result<(), Error>) -> bool {
 impl<T: Transport + 'static> Radio<T> {
     /// Read the status, and report every change from there.
     ///
-    /// [`UsbRadio::watch`](crate::UsbRadio::watch) does the same and makes the
+    /// [`TmD750::watch`](crate::TmD750::watch) does the same and makes the
     /// connection too.
     ///
     /// # Errors

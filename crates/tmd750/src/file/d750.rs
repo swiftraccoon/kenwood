@@ -9,14 +9,14 @@
 //!
 //! ```no_run
 //! use kenwood_tmd750::file::D750File;
-//! use kenwood_tmd750::memory::{ChannelNameText, Channels, Configuration};
+//! use kenwood_tmd750::memory::{Channels, Configuration};
 //! use kenwood_tmd750::types::MemoryChannelAddress;
 //!
 //! let mut file = D750File::from_bytes(&std::fs::read("radio.d750")?)?;
 //! let mut memory = Configuration::from_d750(&file)?;
 //! let mut channels = Channels::read(&memory)?;
 //! let channel = MemoryChannelAddress::regular(40)?;
-//! channels.set_name(channel, &ChannelNameText::new("Simplex")?);
+//! channels.set_name(channel, "Simplex".parse()?);
 //! channels.store(&mut memory)?;
 //! memory.store(&mut file)?;
 //! std::fs::write("changed.d750", file.to_bytes())?;

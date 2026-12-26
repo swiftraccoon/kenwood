@@ -26,13 +26,13 @@ use tracing as _;
 
 use std::time::Duration;
 
-use kenwood_tmd750::UsbRadio;
+use kenwood_tmd750::TmD750;
 use kenwood_transport::Transport;
 use mmdvm::probe::probe_version;
 
 /// Use the modem until Ctrl-C. A program for D-STAR makes its calls here.
 async fn work(
-    radio: &mut UsbRadio,
+    radio: &mut TmD750,
     mut modem: impl Transport,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let version = probe_version(&mut modem, Duration::from_secs(2)).await?;
@@ -50,7 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (Some(before), Some(between)) = (files.next(), files.next()) else {
         return Err("name two new files".into());
     };
-    let mut radio = UsbRadio::find()?;
+    let mut radio = TmD750::find()?;
     radio.stop_when(tokio::signal::ctrl_c());
     let (modem, report) = radio.start_terminal(before).await?;
     println!("{report}");

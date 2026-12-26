@@ -1,16 +1,16 @@
 //! Edit one channel without rebuilding the fields that the edit leaves alone.
 
 use super::{
-    ChannelNameText, Channels, ChannelsError, MemoryGroup, flag_region, name_region, of_mut,
+    Channels, ChannelsError, MemoryGroup, check_lockout, flag_region, name_region, of, of_mut,
     record_region,
 };
 use crate::error::ValidationError;
 use crate::protocol::mcp::regions::pages_holding;
 use crate::types::{
-    BandCode, CatMemoryChannelRecord, ChannelTone, ChannelTransmit, CrossTone, DigitalCode,
+    BandCode, ChannelName, ChannelRepeater, ChannelTone, ChannelTransmit, CrossTone, DigitalCode,
     DigitalSquelch, Frequency, MemoryChannelAddress, OffsetFrequency, OperatingMode, Page,
-    PhysicalChannel, SelectableMode, ShiftDirection, StepSize, StoredCallsign, StoredChannel,
-    StoredMode, ToneMode, TransmitSetting, UrCallsign,
+    PhysicalChannel, ShiftDirection, StepSize, StoredCallsign, StoredChannel, StoredMode, ToneMode,
+    TransmitSetting, UrCallsign,
 };
 
 /// Store the signaling and its codes in `channel`.
@@ -18,7 +18,7 @@ fn set_tone(channel: &mut StoredChannel, tone: ChannelTone) {
     channel.tone_mode = match tone {
         ChannelTone::Off => ToneMode::Off,
         ChannelTone::Tone(tone) => {
-            channel.tone_code = tone;
+            channel.tone = tone.into();
             ToneMode::Tone
         }
         ChannelTone::Ctcss(tone) => {
@@ -35,7 +35,7 @@ fn set_tone(channel: &mut StoredChannel, tone: ChannelTone) {
             ToneMode::CrossTone
         }
         ChannelTone::ToneDcs(tone, code) => {
-            channel.tone_code = tone;
+            channel.tone = tone.into();
             channel.dcs_code = code;
             channel.cross_tone = CrossTone::ToneDcs.into();
             ToneMode::CrossTone
@@ -47,7 +47,7 @@ fn set_tone(channel: &mut StoredChannel, tone: ChannelTone) {
             ToneMode::CrossTone
         }
         ChannelTone::ToneCtcss(send, receive) => {
-            channel.tone_code = send;
+            channel.tone = send.into();
             channel.ctcss_code = receive;
             channel.cross_tone = CrossTone::ToneCtcss.into();
             ToneMode::CrossTone
@@ -55,20 +55,10 @@ fn set_tone(channel: &mut StoredChannel, tone: ChannelTone) {
     };
 }
 
-/// A change to the name of a memory channel.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum ChannelNameEdit {
-    /// Replace the name.
-    Set(ChannelNameText),
-    /// Empty all sixteen bytes of the name.
-    Clear,
-}
-
 /// One change to a memory channel, applied by [`Channels::edit`].
 ///
-/// Each omitted field keeps its value. With a source, the record and lockout
-/// start with its values and the name and group start with the destination's.
-/// Without one, the destination must already hold a channel.
+/// What the edit does not name stays as it is in the channel. An empty channel
+/// needs a [`source`](Self::source).
 ///
 /// ```
 /// use kenwood_tmd750::memory::{ChannelEdit, Channels};
@@ -81,41 +71,75 @@ pub enum ChannelNameEdit {
 ///         frequency: Some(Frequency::from_mhz_str("146.940")?),
 ///         transmit: Some(ChannelTransmit::Minus(OffsetFrequency::new(600_000)?)),
 ///         tone: Some(ChannelTone::Tone(ToneCode::from_decihertz(885).ok_or("tone")?)),
+///         name: Some("Club".parse()?),
 ///         ..ChannelEdit::default()
 ///     };
 ///     channels.edit(MemoryChannelAddress::regular(40)?, &edit)?;
 ///     Ok(())
 /// }
 /// ```
+///
+/// A D-STAR channel has the callsigns of its repeater too. This one uses the
+/// repeater W1AW B and the reflector that it is linked to:
+///
+/// ```
+/// use kenwood_tmd750::memory::{ChannelEdit, Channels};
+/// use kenwood_tmd750::types::{
+///     ChannelRepeater, ChannelTransmit, Frequency, MemoryChannelAddress, OffsetFrequency,
+///     OperatingMode, StoredCallsign,
+/// };
+///
+/// fn dstar(channels: &mut Channels) -> Result<(), Box<dyn std::error::Error>> {
+///     let edit = ChannelEdit {
+///         frequency: Some(Frequency::from_mhz_str("442.100")?),
+///         transmit: Some(ChannelTransmit::Plus(OffsetFrequency::new(5_000_000)?)),
+///         mode: Some(OperatingMode::Dv),
+///         repeater: Some(ChannelRepeater::Gateway {
+///             repeater: StoredCallsign::new("W1AW   B")?,
+///             gateway: StoredCallsign::new("W1AW   G")?,
+///         }),
+///         ..ChannelEdit::default()
+///     };
+///     channels.edit(MemoryChannelAddress::regular(41)?, &edit)?;
+///     Ok(())
+/// }
+/// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChannelEdit {
-    /// A replacement record, as in [`Channels::set`]. For a VFO use
-    /// [`CatMemoryChannelRecord::from_channel`] with its [`StoredChannel::cat_record`].
-    pub source: Option<CatMemoryChannelRecord>,
+    /// The record to start from in place of the stored one: that of another
+    /// channel or of a VFO. The lockout, the name and the group stay those of the
+    /// changed channel.
+    pub source: Option<StoredChannel>,
     /// Receive frequency. The band code follows this frequency.
     pub frequency: Option<Frequency>,
-    /// Shift and offset or independent transmit frequency.
+    /// Shift and offset, or a transmit frequency of its own.
+    /// [`ChannelTransmit::Simplex`] keeps an offset in the record.
     pub transmit: Option<ChannelTransmit>,
     /// Step on receive.
     pub receive_step: Option<StepSize>,
     /// Step on transmit for a split channel.
     pub transmit_step: Option<StepSize>,
-    /// Operating mode.
-    pub mode: Option<SelectableMode>,
-    /// Exchange the receive and transmit frequencies.
+    /// Operating mode. A channel in the mode [`OperatingMode::Dr`] is one that the
+    /// radio would store from its DR mode, and needs a repeater.
+    pub mode: Option<OperatingMode>,
+    /// Exchange the receive and transmit frequencies. A channel with a transmit
+    /// frequency of its own has no reverse.
     pub reverse: Option<bool>,
     /// Analog signaling.
     pub tone: Option<ChannelTone>,
     /// D-STAR destination. An empty callsign becomes `CQCQCQ`.
     pub ur_call: Option<UrCallsign>,
+    /// The repeaters of a D-STAR channel.
+    pub repeater: Option<ChannelRepeater>,
     /// D-STAR squelch mode.
     pub digital_squelch: Option<DigitalSquelch>,
     /// D-STAR code, retained even with code squelch off.
     pub digital_code: Option<DigitalCode>,
-    /// Exclude the channel from a scan.
+    /// Exclude the channel from a scan. Only the channels 000 to 999 can have
+    /// this; a weather channel has [`Channels::set_weather_lockout`].
     pub scan_lockout: Option<bool>,
-    /// Set or remove the name.
-    pub name: Option<ChannelNameEdit>,
+    /// The name, or [`ChannelName::EMPTY`] to remove it.
+    pub name: Option<ChannelName>,
     /// Group of a regular memory channel.
     pub group: Option<MemoryGroup>,
 }
@@ -129,7 +153,10 @@ impl ChannelEdit {
             use ShiftDirection::{Minus, Plus, Simplex};
             use TransmitSetting::{Offset, Split};
             (record.shift, record.transmit) = match transmit {
-                ChannelTransmit::Simplex => (Simplex, Offset(OffsetFrequency::new(0)?)),
+                ChannelTransmit::Simplex => match record.transmit {
+                    Offset(offset) => (Simplex, Offset(offset)),
+                    Split(_) => (Simplex, Offset(OffsetFrequency::new(0)?)),
+                },
                 ChannelTransmit::Plus(offset) => (Plus, Offset(offset)),
                 ChannelTransmit::Minus(offset) => (Minus, Offset(offset)),
                 ChannelTransmit::Split(frequency) => (Simplex, Split(frequency)),
@@ -139,21 +166,25 @@ impl ChannelEdit {
             check_shift(record)?;
         }
         if let Some(mode) = self.mode {
-            let mode = OperatingMode::from(mode);
             record.mode = StoredMode::new(mode)?;
-            record.mode_flag = mode != OperatingMode::Fm;
+            // As the command `ME` and the DR mode of the radio store it.
+            record.narrow_fm = !matches!(mode, OperatingMode::Fm | OperatingMode::Dr);
         }
         if let Some(tone) = self.tone {
             set_tone(record, tone);
         }
         if let Some(call) = &self.ur_call {
-            record.ur_call = StoredCallsign::new(call.kept().as_str())?;
+            record.ur_call = StoredCallsign::new(call.as_str())?;
+        }
+        if let Some(repeater) = self.repeater {
+            record.set_repeater(repeater);
         }
         record.receive_step = self.receive_step.unwrap_or(record.receive_step);
         record.transmit_step = self.transmit_step.unwrap_or(record.transmit_step);
         record.reverse = self.reverse.unwrap_or(record.reverse);
         record.digital_squelch = self.digital_squelch.unwrap_or(record.digital_squelch);
         record.digital_code = self.digital_code.unwrap_or(record.digital_code);
+        record.keep();
         Ok(())
     }
 }
@@ -182,61 +213,66 @@ impl Channels {
         pages_holding(&[flag_region(slot), record_region(slot), name_region(slot)])
     }
 
-    /// Apply all fields of an edit together. Editing a stored channel in place
-    /// preserves its route, repeater callsigns and unknown mode bits. A source
-    /// initializes those fields as [`StoredChannel::from_cat_record`] does.
+    /// Apply all fields of an edit together. The repeaters, the route and the
+    /// bits of unknown meaning stay unless the edit has a source or a repeater.
     ///
     /// # Errors
     ///
-    /// Returns [`ChannelsError::Empty`] without a record, [`ChannelsError::GroupFixed`]
-    /// for a group outside channels 000 to 999, and [`ChannelsError::Channel`]
-    /// for an invalid record or a changed frequency or offset that puts the
-    /// shifted frequency outside [`Frequency`]. On error nothing changes.
+    /// On error nothing changes. Returns
+    ///
+    /// - [`ChannelsError::Empty`] for an empty channel and an edit without a
+    ///   source,
+    /// - [`ChannelsError::GroupFixed`] for a group and
+    ///   [`ChannelsError::NoLockout`] for a lockout of another channel than 000 to
+    ///   999,
+    /// - [`ChannelsError::NoRepeater`] for the mode DR when neither the edit nor
+    ///   the record has a repeater,
+    /// - [`ChannelsError::Channel`] for a stored record that cannot be read, and
+    ///   when the shift would lead to a transmit frequency outside [`Frequency`].
     pub fn edit(
         &mut self,
         address: MemoryChannelAddress,
         edit: &ChannelEdit,
     ) -> Result<(), ChannelsError> {
         let channel = PhysicalChannel::from(address);
-        let slot = channel.index();
-        if edit.group.is_some() && slot >= PhysicalChannel::FIRST_PROGRAM_SCAN {
+        if edit.group.is_some() && !matches!(address, MemoryChannelAddress::Regular(_)) {
             return Err(ChannelsError::GroupFixed { channel });
         }
-        let invalid = |source| ChannelsError::Channel { channel, source };
-        let (mut record, lockout, band) = if let Some(source) = &edit.source {
-            (
-                StoredChannel::from_cat_record(source).map_err(invalid)?,
-                source.scan_lockout,
-                None,
-            )
+        check_lockout(address, edit.scan_lockout == Some(true))?;
+        let mut record = if let Some(source) = &edit.source {
+            // It also replaces a record that cannot be read.
+            source.clone()
         } else {
-            let entry = self.entry(address)?;
-            let record = entry.record().ok_or(ChannelsError::Empty { channel })?;
-            (
-                record.clone(),
-                entry.flag().scan_lockout(),
-                entry.flag().band(),
-            )
+            let stored = self.entry(address)?.record().cloned();
+            stored.ok_or(ChannelsError::Empty { channel })?
         };
-        edit.apply(&mut record).map_err(invalid)?;
-        let code = band
-            .filter(|_| edit.frequency.is_none())
-            .unwrap_or_else(|| BandCode::for_frequency(record.receive_frequency));
-        self.put(
-            channel,
-            code.as_raw(),
-            edit.scan_lockout.unwrap_or(lockout),
-            record.to_bytes(),
-        );
+        edit.apply(&mut record)
+            .map_err(|source| ChannelsError::Channel { channel, source })?;
+        if edit.mode == Some(OperatingMode::Dr) && !has_repeater(&record) {
+            return Err(ChannelsError::NoRepeater { channel });
+        }
+        let [stored_code, stored_lockout, ..] = *of(&self.flags, channel.index());
+        let lockout = matches!(address, MemoryChannelAddress::Regular(_))
+            && edit.scan_lockout.unwrap_or(stored_lockout == 1);
+        // A code that this crate does not compute stays while the frequency does.
+        let code = if edit.source.is_none() && edit.frequency.is_none() {
+            stored_code
+        } else {
+            BandCode::for_frequency(record.receive_frequency).as_raw()
+        };
+        self.put(channel, code, lockout, record.to_bytes());
         if let Some(group) = edit.group {
-            let [_, _, stored, _] = of_mut(&mut self.flags, slot);
+            let [_code, _lockout, stored, _other] = of_mut(&mut self.flags, channel.index());
             *stored = group.index();
         }
-        match &edit.name {
-            Some(ChannelNameEdit::Set(name)) => self.set_name(channel, name),
-            Some(ChannelNameEdit::Clear) => self.clear_name(channel),
-            None => {}
+        if let Some(name) = edit.name {
+            self.set_name(channel, name);
         }
         Ok(())
     }
+}
+
+/// Whether the record names a repeater as RPT1.
+fn has_repeater(record: &StoredChannel) -> bool {
+    record.rpt1 != StoredCallsign::DIRECT && !record.rpt1.text().trim().is_empty()
 }

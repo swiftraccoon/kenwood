@@ -135,13 +135,13 @@ debug_is_message!(CommandError);
 #[non_exhaustive]
 pub enum CommandError {
     /// The setting has no command: [`Setting::has_command`] is false.
-    #[error("{setting} has no command; UsbRadio reads and changes it in programming mode")]
+    #[error("{setting} has no command; TmD750 reads and changes it in programming mode")]
     NoCommand {
         /// The setting.
         setting: Setting,
     },
     /// The change names a profile, but a command reaches the one in use.
-    #[error("a command reaches the profile in use; UsbRadio changes {setting} in another")]
+    #[error("a command reaches the profile in use; TmD750 changes {setting} in another")]
     NamedProfile {
         /// The setting.
         setting: Setting,

@@ -1,7 +1,7 @@
 //! One programming session: read, work out what to write, save and write.
 //!
 //! [`read_then_write`] does it on a connection that is open and has been
-//! identified. [`UsbRadio`](crate::UsbRadio) opens and closes the connection, and
+//! identified. [`TmD750`](crate::TmD750) opens and closes the connection, and
 //! waits for the radio before and after.
 
 use std::any::Any;

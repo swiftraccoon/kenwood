@@ -1,7 +1,7 @@
 //! Which fields of the menu a [`MenuUpdatePlan`](crate::MenuUpdatePlan)
 //! changes, and which values it gives them.
 
-use super::{MenuField, My1Callsign};
+use super::MenuField;
 use crate::error::SchemaError;
 use kenwood_schema::{CodecSpec, FieldCodec, FieldValue, validate_choices};
 
@@ -125,10 +125,11 @@ fn is_my_callsign(name: &str) -> bool {
 /// Whether DV Gateway takes `text` as the own callsign. An empty text, which
 /// clears an entry, is none.
 pub(crate) fn is_gateway_callsign_text(text: &str) -> bool {
-    if My1Callsign::new(text).is_err() {
+    let mut padded = [b' '; 8];
+    let is_accepted = |byte: u8| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b' ';
+    if text.len() > padded.len() || !text.bytes().all(is_accepted) {
         return false;
     }
-    let mut padded = [b' '; 8];
     for (padded, byte) in padded.iter_mut().zip(text.bytes()) {
         *padded = byte;
     }

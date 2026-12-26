@@ -13,7 +13,7 @@
 //! }
 //! ```
 //!
-//! [`UsbRadio::read_memory`] reads [`TxHistory::regions`] or
+//! [`TmD750::read_memory`] reads [`TxHistory::regions`] or
 //! [`LinkHistory::regions`] from a radio. A standard backup does not hold them.
 //! The file that the radio saves with Menu 800 does.
 //!
@@ -49,7 +49,7 @@
 //! Five commands of eight bytes from `0x23200` on, the newest first. An empty
 //! place has zeros, or `0xFF` where the radio never wrote.
 //!
-//! [`UsbRadio::read_memory`]: crate::UsbRadio::read_memory
+//! [`TmD750::read_memory`]: crate::TmD750::read_memory
 
 use std::fmt;
 

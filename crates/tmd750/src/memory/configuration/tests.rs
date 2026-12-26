@@ -338,6 +338,62 @@ fn a_field_that_was_not_read_is_neither_shown_nor_changed() -> TestResult {
     Ok(())
 }
 
+/// A profile has 8,192 bytes. The first one is the key lock, which no program can
+/// write, and the third one says whether the profile shows its start-up picture.
+#[test]
+fn a_profile_is_copied_without_its_picture_and_its_key_lock() -> TestResult {
+    let mut before = whole(0)?;
+    for region in [0x5_0000..0x5_C000, 0x6_0000..0x7_0000] {
+        for address in region {
+            before.put(address, &[u8::try_from(address * 7 % 251)?])?;
+        }
+    }
+    for (from, to) in [
+        (Profile::PmOff, Profile::Pm3),
+        (Profile::Pm5, Profile::PmOff),
+        (Profile::Pm2, Profile::Pm2),
+    ] {
+        let mut after = before.clone();
+        after.copy_profile(from, to)?;
+        let mut expected = before.clone();
+        for region in profile_menu(Profile::PmOff) {
+            let source = region.offset_by(from.offset())?;
+            expected.put(region.start() + to.offset(), before.bytes(source)?)?;
+        }
+        let shows_picture = 0x5_0002 + to.offset();
+        expected.put(shows_picture, before.stored(shows_picture, 1)?)?;
+        assert!(after == expected, "{from} to {to}: the bytes");
+
+        let pages = before.replacements(&after)?;
+        let (first, last) = (0x5_0000 + to.offset(), 0x5_2000 + to.offset());
+        assert!(
+            pages
+                .iter()
+                .all(|page| (first..last).contains(&page.page().address().as_u32())),
+            "{from} to {to}: only pages of the copy are written"
+        );
+        assert_eq!(pages.is_empty(), from == to, "{from} to {to}: any page");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_profile_that_was_not_read_is_not_copied() -> TestResult {
+    let mut memory = filled(&profile_menu(Profile::Pm1), 1)?;
+    let before = memory.clone();
+    for (from, to) in [(Profile::Pm1, Profile::Pm2), (Profile::Pm2, Profile::Pm1)] {
+        let [missing, ..] = profile_menu(Profile::Pm2);
+        assert_eq!(
+            memory.copy_profile(from, to),
+            Err(NotRead { region: missing }),
+            "{from} to {to}"
+        );
+        assert_eq!(memory, before, "{from} to {to}: nothing is copied");
+    }
+    memory.copy_profile(Profile::Pm1, Profile::Pm1)?;
+    Ok(())
+}
+
 #[test]
 fn the_pages_to_write_are_those_with_a_changed_byte() -> TestResult {
     let before = whole(0x11)?;

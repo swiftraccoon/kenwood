@@ -23,7 +23,24 @@ use tokio as _;
 use tokio_serial as _;
 use tracing as _;
 
+use std::fmt::Display;
+
+use kenwood_tmd750::memory::ChannelsError;
 use kenwood_tmd750::{Channels, Configuration, D750File};
+
+/// Print a line for each channel and return how many there are. In place of a
+/// channel that cannot be read, the line says what is wrong with it.
+fn list(channels: impl Iterator<Item = Result<impl Display, ChannelsError>>) -> usize {
+    let mut listed = 0;
+    for channel in channels {
+        match channel {
+            Ok(channel) => println!("{channel}"),
+            Err(error) => println!("{error}"),
+        }
+        listed += 1;
+    }
+    listed
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args()
@@ -33,17 +50,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let memory = Configuration::from_d750(&file)?;
     println!("{path}: {}", memory.identity());
     let channels = Channels::read(&memory)?;
-    let mut programmed = 0usize;
-    for entry in channels.programmed() {
-        println!("{}", entry?);
-        programmed += 1;
-    }
+    let programmed = list(channels.programmed());
     println!("{programmed} programmed channels");
-    for entry in channels.call_channels() {
-        println!("{}", entry?);
-    }
-    for entry in channels.weather_channels() {
-        println!("{}", entry?);
-    }
+    let _six = list(channels.call_channels());
+    let _ten = list(channels.weather_channels());
     Ok(())
 }

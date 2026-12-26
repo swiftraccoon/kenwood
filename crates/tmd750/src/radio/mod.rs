@@ -34,8 +34,8 @@
 //! | use the radio as a D-STAR modem for a reflector | [`terminal`] |
 //! | use the radio as a packet modem, for APRS and others | [`kiss`] |
 //!
-//! On USB, [`UsbRadio`](crate::UsbRadio) opens and closes the connection for
-//! each of its calls and does most of this with one of them.
+//! On USB, [`TmD750`](crate::TmD750) opens and closes the connection for each
+//! of its calls and does most of this with one of them.
 //!
 //! [`WRITE_TARGETS`] lists the firmware versions and radio types the library
 //! accepts for writes. [Hardware checks](https://github.com/swiftraccoon/kenwood/blob/main/crates/tmd750/HARDWARE.md)
@@ -76,7 +76,6 @@ mod kiss_tests;
 pub mod menu;
 #[cfg(test)]
 mod output_tests;
-mod pm1_page;
 mod position;
 pub mod probe;
 pub mod programming;
@@ -85,7 +84,6 @@ mod receive;
 mod reset;
 pub(crate) mod session;
 pub mod terminal;
-pub mod text_field_update;
 mod transmit;
 #[cfg(test)]
 mod transmit_tests;
@@ -287,7 +285,7 @@ impl fmt::Display for Identity {
 
 /// A connection to a TM-D750 that sends its commands.
 ///
-/// [`UsbRadio::connect`](crate::UsbRadio::connect) finds the radio on USB and
+/// [`TmD750::connect`](crate::TmD750::connect) finds the radio on USB and
 /// returns one. [`Self::new`] and [`Self::new_bluetooth`] take a connection
 /// that the program has opened itself, as [`transport`](crate::transport)
 /// shows. [`Self::close`] closes it.
@@ -528,7 +526,9 @@ impl<T: Transport> Radio<T> {
     /// answers, the connection takes commands again.
     ///
     /// A program that was stopped can leave part of a command at the port, and the
-    /// radio refuses that together with the `ID`. This sends a second `ID` then.
+    /// radio refuses that together with the `ID`. This sends a second `ID` then. A
+    /// port that was left in KISS mode does not answer;
+    /// [`Self::identify_or_end_kiss`] ends that mode.
     ///
     /// # Errors
     ///

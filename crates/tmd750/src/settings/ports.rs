@@ -1,7 +1,8 @@
 //! What the settings make of the ports of the radio.
 
 use super::Setting;
-use super::change::Effect;
+use super::change::{Change, Effect};
+use super::plan::{Plan, PlanError};
 use super::view::Settings;
 use crate::transport::UsbRole;
 use crate::types::Profile;
@@ -107,6 +108,30 @@ impl Settings {
             .filter(move |menu| name.is_some_and(|name| self.get(*menu) == name))
     }
 
+    /// [`Self::plan`] for a computer that is connected to the USB port `role`. The
+    /// changes also have to allow it when they take this port away from commands.
+    pub(crate) fn plan_at(
+        &self,
+        role: Option<UsbRole>,
+        changes: Vec<Change>,
+    ) -> Result<Plan, PlanError> {
+        let effect = Effect::Disconnects;
+        let is_allowed = changes.iter().any(|change| change.allows(effect));
+        let plan = self.plan(changes)?;
+        let taken = |settings: &Self| settings.port_taken_by(role?);
+        if !is_allowed
+            && taken(self).is_none()
+            && let Some(setting) = taken(plan.after())
+        {
+            return Err(PlanError::NotAllowed {
+                setting,
+                value: plan.after().get(setting),
+                effect,
+            });
+        }
+        Ok(plan)
+    }
+
     /// What the radio does with the value of `setting` in `profile` that a
     /// change has to allow.
     pub(super) fn effect_of(&self, setting: Setting, profile: Profile) -> Option<Effect> {
@@ -118,7 +143,6 @@ impl Settings {
 mod tests {
     use super::*;
     use crate::memory::{MenuWritePolicy, menu_field};
-    use crate::settings::Change;
     use crate::settings::fixture::{factory, stored};
 
     type TestError = Box<dyn std::error::Error>;
@@ -179,6 +203,50 @@ mod tests {
         assert_eq!(taken(std::slice::from_ref(&terminal))?, [None, None]);
         let recalled = [terminal, Setting::ActiveProfile.to("PM1")?];
         assert_eq!(taken(&recalled)?, [None, Some(Setting::DvGatewayMode)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_change_that_takes_the_port_in_use_has_to_be_allowed() -> TestResult {
+        let data_mode = || Ok::<_, TestError>(Setting::DvDataMode.to("On")?.allow_transmit());
+        let at_panel = Setting::DvInterface.to("USB (Panel)")?;
+        let settings = factory()?;
+        // Menu 985 of a new radio names the port of the main unit.
+        for (role, changes, is_taken) in [
+            (UsbRole::MainUnit, vec![data_mode()?], true),
+            (UsbRole::OperationPanel, vec![data_mode()?], false),
+            (
+                UsbRole::MainUnit,
+                vec![data_mode()?, at_panel.clone()],
+                false,
+            ),
+            (UsbRole::OperationPanel, vec![at_panel, data_mode()?], true),
+        ] {
+            let planned = settings.plan_at(Some(role), changes.clone());
+            assert_eq!(
+                planned.is_err(),
+                is_taken,
+                "{role:?}, {changes:?}: {planned:?}"
+            );
+            if let Err(refused) = planned {
+                assert_eq!(
+                    refused,
+                    PlanError::NotAllowed {
+                        setting: Setting::DvDataMode,
+                        value: data_mode()?.value().clone(),
+                        effect: Effect::Disconnects,
+                    }
+                );
+            }
+            let allowed = changes.into_iter().map(Change::allow_disconnect).collect();
+            let _plan = settings.plan_at(Some(role), allowed)?;
+        }
+        let _unknown_port = settings.plan_at(None, vec![data_mode()?])?;
+
+        // A port that takes no commands already has nothing to lose.
+        let taken = set_to(&[data_mode()?])?;
+        let louder = Setting::BeepVolume.to("Level 7")?;
+        let _plan = taken.plan_at(Some(UsbRole::MainUnit), vec![louder])?;
         Ok(())
     }
 

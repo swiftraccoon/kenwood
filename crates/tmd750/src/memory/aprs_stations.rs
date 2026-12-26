@@ -16,7 +16,7 @@
 //! }
 //! ```
 //!
-//! [`UsbRadio::read_memory`] reads [`AprsStations::regions`] from a radio. A
+//! [`TmD750::read_memory`] reads [`AprsStations::regions`] from a radio. A
 //! standard backup does not hold them. The file that the radio saves with Menu
 //! 800 does.
 //!
@@ -67,7 +67,7 @@
 //! All other bytes are zero. The record of a station that was taken out of the
 //! list stays in its slot.
 //!
-//! [`UsbRadio::read_memory`]: crate::UsbRadio::read_memory
+//! [`TmD750::read_memory`]: crate::TmD750::read_memory
 
 use std::fmt;
 

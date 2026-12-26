@@ -131,6 +131,72 @@ fn stored_weather_records_decode_losslessly() -> TestResult {
     Ok(())
 }
 
+/// A standard configuration with WX 1 and WX 10, and eight empty ones between
+/// them.
+fn two_channels() -> Result<crate::memory::Configuration, Box<dyn std::error::Error>> {
+    let mut memory = fixture::standard(0xFF)?;
+    for stored in [WX_1, WX_10] {
+        let slot = slot(WeatherChannel::new(stored.number)?);
+        memory.put(flag_region(slot).start(), &stored.flag)?;
+        memory.put(record_region(slot).start(), &record(stored.head))?;
+        memory.put(name_region(slot).start(), &name(stored.name))?;
+    }
+    Ok(memory)
+}
+
+#[test]
+fn a_changed_weather_channel_keeps_its_other_bytes() -> TestResult {
+    let before = two_channels()?;
+    let mut channels = Channels::read(&before)?;
+    let last = WeatherChannel::new(10)?;
+    channels.set_weather_channel(last, Frequency::new(162_400_000)?, StepSize::Hz25000)?;
+    channels.set_weather_channel_name(last, "NOAA".parse()?);
+    channels.set_weather_lockout(last, true)?;
+    let mut after = before.clone();
+    channels.store(&mut after)?;
+    let mut expected = before;
+    expected.put(0x3138 + 36 + 1, &[1])?;
+    expected.put(0xF928, &[0x00, 0x07, 0xAE, 0x09])?;
+    expected.put(0xF928 + 8, &[0x92])?;
+    expected.put(0x1_44E0 + 144, &name("NOAA"))?;
+    assert!(after == expected, "nothing else changes");
+    let entry = channels.weather_channel(last)?;
+    assert_eq!(entry.to_string(), "WX 10: 162.400000 MHz lockout");
+    assert_eq!(entry.name().text(), "NOAA");
+    channels.set_weather_lockout(last, false)?;
+    let entry = channels.weather_channel(last)?;
+    assert!(!entry.flag().scan_lockout(), "scanned again");
+    Ok(())
+}
+
+#[test]
+fn a_weather_channel_is_changed_only_when_it_is_stored_and_to_vhf() -> TestResult {
+    let mut channels = Channels::read(&two_channels()?)?;
+    let before = channels.clone();
+    let empty = WeatherChannel::new(2)?;
+    let error = ChannelsError::WeatherChannelEmpty { channel: empty };
+    let frequency = Frequency::new(162_400_000)?;
+    assert_eq!(
+        channels.set_weather_channel(empty, frequency, StepSize::Hz5000),
+        Err(error.clone())
+    );
+    assert_eq!(channels.set_weather_lockout(empty, true), Err(error));
+    let first = WeatherChannel::new(1)?;
+    let frequency = Frequency::new(446_000_000)?;
+    let refused = channels.set_weather_channel(first, frequency, StepSize::Hz5000);
+    let expected = ChannelsError::VhfFrequency {
+        channel: CurrentMemorySelector::Weather(first),
+        frequency,
+    };
+    assert_eq!(
+        expected.to_string(),
+        "WX 1: receive frequency 446.000000 MHz is outside 136 to 174 MHz"
+    );
+    assert_eq!(refused, Err(expected));
+    assert_eq!(channels, before, "nothing was changed");
+    Ok(())
+}
+
 #[test]
 fn an_error_names_the_weather_channel() -> TestResult {
     let mut memory = fixture::standard(0xFF)?;

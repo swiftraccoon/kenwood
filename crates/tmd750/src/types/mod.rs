@@ -43,8 +43,8 @@ pub use signaling::{
 };
 pub use stored::{
     BandCode, CHANNEL_NAME_SIZE, CHANNEL_RECORD_SIZE, ChannelModeBits, ChannelName,
-    FLAG_RECORD_SIZE, PHYSICAL_CHANNEL_COUNT, PhysicalChannel, RouteField, StoredCallsign,
-    StoredChannel, StoredChannelEntry, StoredChannelFlag, StoredMode,
+    ChannelRepeater, FLAG_RECORD_SIZE, PHYSICAL_CHANNEL_COUNT, PhysicalChannel, RepeaterRoute,
+    StoredCallsign, StoredChannel, StoredChannelEntry, StoredChannelFlag, StoredMode, StoredTone,
 };
 pub use tune::{ChannelTone, ChannelTransmit, Tuning};
 pub use tuning::{

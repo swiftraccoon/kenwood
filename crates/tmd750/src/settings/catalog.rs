@@ -752,8 +752,7 @@ settings! {
         => "240" switch default "On";
 
     /// The programmable memory (PM) profile in use. Each profile holds its own
-    /// copy of most settings. At the radio: PM. Selecting one this way has not been
-    /// tested on a radio.
+    /// copy of most settings. At the radio: PM.
     ActiveProfile "Active Profile" PM_PM_SELECT
         => none choice(PROFILES) default "PM Off";
 

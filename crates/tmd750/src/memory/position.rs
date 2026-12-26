@@ -405,8 +405,13 @@ impl PositionMemory {
     /// Where the positions and the target points are in the memory.
     #[must_use]
     pub fn regions() -> Vec<Region> {
-        let targets = Profile::ALL.map(target_region);
+        let targets = Self::target_regions();
         POSITION_MEMORY.into_iter().chain(targets).collect()
+    }
+
+    /// Where the target points are.
+    pub(super) fn target_regions() -> [Region; 6] {
+        Profile::ALL.map(target_region)
     }
 
     /// Read the positions and the target points. A number whose position cannot be

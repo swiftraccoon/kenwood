@@ -194,8 +194,8 @@ impl CallChannelEntry {
         self.record.as_ref()
     }
 
-    /// The name, such as `Call VHF (FM)` in a new radio. Whether the radio shows
-    /// it is unknown.
+    /// The name, such as `Call VHF (FM)` in a new radio. The radio shows it, and
+    /// Menu 204 changes it.
     #[must_use]
     pub const fn name(&self) -> ChannelName {
         self.name
@@ -262,9 +262,13 @@ impl Channels {
     ///     let mut record = entry.record().ok_or("the channel is empty")?.clone();
     ///     record.receive_frequency = Frequency::new(446_100_000)?;
     ///     channels.set_call_channel(channel, &record)?;
+    ///     channels.set_call_channel_name(channel, "Club".parse()?);
     ///     Ok(())
     /// }
     /// ```
+    ///
+    /// As in [`Self::set_record`], a channel with a transmit frequency of its own
+    /// is stored without reverse, and an empty URCALL as `CQCQCQ`.
     ///
     /// # Errors
     ///
@@ -288,7 +292,15 @@ impl Channels {
         if is_empty(*of(&self.flags, channel.slot())) {
             return Err(ChannelsError::CallChannelEmpty { channel });
         }
+        let mut record = record.clone();
+        record.keep();
         *of_mut(&mut self.records, channel.slot()) = record.to_bytes();
         Ok(())
+    }
+
+    /// Name a CALL channel (Menu 204), or remove its name with
+    /// [`ChannelName::EMPTY`].
+    pub fn set_call_channel_name(&mut self, channel: CallChannel, name: ChannelName) {
+        self.put_name(channel.name_slot(), name);
     }
 }

@@ -127,9 +127,9 @@ impl RestoreReport {
     /// These decide what the radio transmits by itself, how it connects to other
     /// devices, when it turns itself off and which profile is in use.
     /// [`Difference::to_change`] makes a change of each for
-    /// [`UsbRadio::change_settings`](crate::UsbRadio::change_settings); a value
-    /// that needs [`Change::allow_transmit`] or [`Change::allow_disconnect`]
-    /// needs it there too.
+    /// [`TmD750::change_settings`](crate::TmD750::change_settings); a value that
+    /// needs [`Change::allow_transmit`] or [`Change::allow_disconnect`] needs it
+    /// there too.
     #[must_use]
     pub fn kept(&self) -> &[Difference] {
         &self.kept

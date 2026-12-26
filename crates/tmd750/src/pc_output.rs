@@ -13,7 +13,7 @@ use nmea_codec::Sentence;
 /// Something that the radio sent by itself.
 ///
 /// [`Radio::next_output`](crate::Radio::next_output) waits for it, and while a
-/// radio is [watched](crate::UsbRadio::watch) it is a
+/// radio is [watched](crate::TmD750::watch) it is a
 /// [`StatusEvent::Output`](crate::StatusEvent::Output). The radio sends:
 ///
 /// | What | When | To the port of |

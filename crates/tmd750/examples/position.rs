@@ -24,11 +24,11 @@ use thiserror as _;
 use tokio_serial as _;
 use tracing as _;
 
-use kenwood_tmd750::UsbRadio;
+use kenwood_tmd750::TmD750;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut radio = UsbRadio::find()?;
+    let mut radio = TmD750::find()?;
     // If the program is killed here, the radio goes on sending.
     radio.stop_when(tokio::signal::ctrl_c());
     match radio.read_position().await? {

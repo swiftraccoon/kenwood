@@ -234,16 +234,12 @@ mod tests {
 
     #[test]
     fn checked_text_conversions_transfer_the_callers_allocation() -> TestResult {
-        use crate::memory::{ChannelNameText, My1Callsign, Pm1Name};
         use crate::types::{AprsCallsign, UrCallsign};
 
         assert_owned_transfer::<RadioType>("K,2,1")?;
         assert_owned_transfer::<FirmwareIdentity>("1.02")?;
         assert_owned_transfer::<AprsCallsign>("N0CALL-7")?;
         assert_owned_transfer::<UrCallsign>("CQCQCQ")?;
-        assert_owned_transfer::<Pm1Name>("TRAVEL")?;
-        assert_owned_transfer::<ChannelNameText>("LOCAL")?;
-        assert_owned_transfer::<My1Callsign>("N0CALL A")?;
         Ok(())
     }
 

@@ -2,11 +2,11 @@
 
 use std::fmt;
 
-use super::{Channels, ChannelsError, of};
+use super::{Channels, ChannelsError, is_empty, of, of_mut};
 use crate::error::ValidationError;
 use crate::types::{
-    CHANNEL_NAME_SIZE, CHANNEL_RECORD_SIZE, ChannelName, FLAG_RECORD_SIZE, StoredChannel,
-    StoredChannelFlag, WeatherChannel,
+    CHANNEL_NAME_SIZE, CHANNEL_RECORD_SIZE, ChannelName, CurrentMemorySelector, FLAG_RECORD_SIZE,
+    Frequency, StepSize, StoredChannel, StoredChannelFlag, WeatherChannel,
 };
 
 #[cfg(test)]
@@ -115,5 +115,73 @@ impl Channels {
         &self,
     ) -> impl Iterator<Item = Result<WeatherChannelEntry, ChannelsError>> {
         WeatherChannel::all().map(|channel| self.weather_channel(channel))
+    }
+
+    /// Give a weather channel another receive frequency and step. It keeps its
+    /// name and its lockout.
+    ///
+    /// ```
+    /// use kenwood_tmd750::memory::Channels;
+    /// use kenwood_tmd750::types::{Frequency, StepSize, WeatherChannel};
+    ///
+    /// fn change_the_first(channels: &mut Channels) -> Result<(), Box<dyn std::error::Error>> {
+    ///     let channel = WeatherChannel::new(1)?;
+    ///     let frequency = Frequency::from_mhz_str("162.400")?;
+    ///     channels.set_weather_channel(channel, frequency, StepSize::Hz5000)?;
+    ///     channels.set_weather_channel_name(channel, "NOAA".parse()?);
+    ///     channels.set_weather_lockout(channel, false)?;
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChannelsError::VhfFrequency`] for a frequency outside 136 to 174
+    /// MHz, and [`ChannelsError::WeatherChannelEmpty`] for an empty channel, as a
+    /// radio without weather channels has them.
+    pub fn set_weather_channel(
+        &mut self,
+        channel: WeatherChannel,
+        frequency: Frequency,
+        step: StepSize,
+    ) -> Result<(), ChannelsError> {
+        let slot = self.stored_weather_slot(channel)?;
+        self.retune(
+            CurrentMemorySelector::Weather(channel),
+            slot,
+            frequency,
+            step,
+        )
+    }
+
+    /// Name a weather channel, or remove its name with [`ChannelName::EMPTY`].
+    pub fn set_weather_channel_name(&mut self, channel: WeatherChannel, name: ChannelName) {
+        self.put_name(slot(channel), name);
+    }
+
+    /// Say whether a scan skips a weather channel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChannelsError::WeatherChannelEmpty`] for an empty channel.
+    pub fn set_weather_lockout(
+        &mut self,
+        channel: WeatherChannel,
+        scan_lockout: bool,
+    ) -> Result<(), ChannelsError> {
+        let slot = self.stored_weather_slot(channel)?;
+        let [_code, lockout, _group, _other] = of_mut(&mut self.flags, slot);
+        *lockout = u8::from(scan_lockout);
+        Ok(())
+    }
+
+    /// The slot of a weather channel that is stored.
+    fn stored_weather_slot(&self, channel: WeatherChannel) -> Result<u16, ChannelsError> {
+        let slot = slot(channel);
+        if is_empty(*of(&self.flags, slot)) {
+            Err(ChannelsError::WeatherChannelEmpty { channel })
+        } else {
+            Ok(slot)
+        }
     }
 }

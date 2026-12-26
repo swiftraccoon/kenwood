@@ -20,7 +20,7 @@
 //!
 //! | To | Use |
 //! |---|---|
-//! | do all of it in one call, from opening the port to the first answer afterwards | [`UsbRadio`](crate::UsbRadio) |
+//! | do all of it in one call, from opening the port to the first answer afterwards | [`TmD750`](crate::TmD750) |
 //! | save the settings, channels and lists | [`backup`](super::backup) |
 //! | read pages | [`McpSession::read_page`], [`McpSession::read_regions`] |
 //! | write pages | [`McpSession::compare_exchange_pages`] |
@@ -278,7 +278,7 @@ impl<T: Transport> McpSession<'_, T> {
     ///
     /// ```no_run
     /// use kenwood_tmd750::Radio;
-    /// use kenwood_tmd750::memory::{ChannelNameText, Channels};
+    /// use kenwood_tmd750::memory::Channels;
     /// use kenwood_tmd750::types::MemoryChannelAddress;
     /// use kenwood_transport::Transport;
     ///
@@ -288,8 +288,7 @@ impl<T: Transport> McpSession<'_, T> {
     ///     let mut session = radio.enter_mcp().await?;
     ///     let before = session.read_regions(&Channels::regions(), |_| async {}).await?;
     ///     let mut channels = Channels::read(&before)?;
-    ///     let name = ChannelNameText::new("Simplex")?;
-    ///     channels.set_name(MemoryChannelAddress::regular(40)?, &name);
+    ///     channels.set_name(MemoryChannelAddress::regular(40)?, "Simplex".parse()?);
     ///     let mut after = before.clone();
     ///     channels.store(&mut after)?;
     ///     let _report = session

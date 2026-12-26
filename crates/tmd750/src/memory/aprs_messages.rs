@@ -12,7 +12,7 @@
 //! }
 //! ```
 //!
-//! [`UsbRadio::read_memory`] reads [`AprsMessages::regions`] from a radio. A
+//! [`TmD750::read_memory`] reads [`AprsMessages::regions`] from a radio. A
 //! standard backup does not hold them. The file that the radio saves with Menu
 //! 800 does.
 //!
@@ -45,7 +45,7 @@
 //!
 //! The record of a message that was taken out of the list stays in its slot.
 //!
-//! [`UsbRadio::read_memory`]: crate::UsbRadio::read_memory
+//! [`TmD750::read_memory`]: crate::TmD750::read_memory
 
 use std::fmt;
 
@@ -218,13 +218,19 @@ impl AprsMessage {
     /// The bytes to store in a slot that has `present` in the list of the memory.
     ///
     /// The radio transmits a message that has transmissions left. Such a message
-    /// gets into a list only by the hands of a person at the radio.
+    /// gets into a list only by the hands of a person at the radio, so one that is
+    /// not `present` has none left.
     fn over(&self, present: Option<&Self>) -> [u8; APRS_MESSAGE_RECORD_SIZE] {
-        let mut record = self.record;
-        if matches!(self.state(), MessageState::Sending { .. }) && present != Some(self) {
-            record[KIND] = 0;
+        if !matches!(self.state(), MessageState::Sending { .. }) {
+            return self.record;
         }
-        record
+        let unsent = |message: &Self| {
+            let mut record = message.record;
+            record[KIND] = 0;
+            record
+        };
+        let same = present.filter(|present| unsent(present) == unsent(self));
+        same.map_or_else(|| unsent(self), |present| present.record)
     }
 
     fn field<const N: usize>(&self, start: usize) -> [u8; N] {
@@ -324,22 +330,36 @@ impl AprsMessages {
     ///
     /// No message is sent again by this: one that is [`MessageState::Sending`]
     /// becomes [`MessageState::NotAcknowledged`], unless the list in `memory` has
-    /// the same message in the same slot.
+    /// the same message in the same slot. It gets the state from there then.
     ///
     /// # Errors
     ///
     /// Returns [`NotRead`] when `memory` does not hold the messages; it then stays
     /// as it was.
     pub fn store(&self, memory: &mut Configuration) -> Result<(), NotRead> {
-        let present = Self::read(memory)?.listed;
-        if present == self.listed {
+        let present = Self::read(memory)?;
+        if present == *self {
             return Ok(());
         }
         self.listed.write_order(memory.bytes_mut(ORDER)?);
-        self.listed
-            .write_records(memory.bytes_mut(RECORDS)?, |slot, message| {
-                message.over(present.in_slot(slot))
-            });
+        self.write_records(memory, &present)
+    }
+
+    /// Do with the messages in the list of `restored` what [`Self::store`] does, for
+    /// a radio that holds `current`: none of them is sent again.
+    pub(super) fn stop_sending(
+        restored: &mut Configuration,
+        current: &Configuration,
+    ) -> Result<(), NotRead> {
+        Self::read(restored)?.write_records(restored, &Self::read(current)?)
+    }
+
+    /// Put each message into its slot of a radio that has `present` in its list.
+    fn write_records(&self, memory: &mut Configuration, present: &Self) -> Result<(), NotRead> {
+        let records = memory.bytes_mut(RECORDS)?;
+        self.listed.write_records(records, |slot, message| {
+            message.over(present.listed.in_slot(slot))
+        });
         Ok(())
     }
 }

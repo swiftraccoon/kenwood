@@ -5,7 +5,7 @@
 //! [`Setting::CustomStartupScreen`](crate::Setting::CustomStartupScreen) is on
 //! there, and a built-in one otherwise.
 //!
-//! [`UsbRadio::change_startup_picture`](crate::UsbRadio::change_startup_picture)
+//! [`TmD750::change_startup_picture`](crate::TmD750::change_startup_picture)
 //! stores a picture in a radio and turns the setting on. This module makes the
 //! picture, and reads and stores it in memory that was read:
 //!

@@ -18,8 +18,8 @@
 //!
 //! | To | Use |
 //! |---|---|
-//! | read what a radio is set to | [`UsbRadio::read_settings`](crate::UsbRadio::read_settings) |
-//! | change settings of a radio | [`Setting::to`] and [`UsbRadio::change_settings`](crate::UsbRadio::change_settings) |
+//! | read what a radio is set to | [`TmD750::read_settings`](crate::TmD750::read_settings) |
+//! | change settings of a radio | [`Setting::to`] and [`TmD750::change_settings`](crate::TmD750::change_settings) |
 //! | read what is set in a `.d750` file | [`Settings::from_d750`] |
 //! | see what changes would do | [`Settings::plan`] |
 //! | compare two radios or files | [`Settings::differences`] |
@@ -71,13 +71,14 @@
 //!   call for help, is refused unless [`Change::allow_transmit`] accepts it. The
 //!   documentation of a [`Setting`] names these values.
 //! - USB Function Mass Storage and Terminal Mode can take the port that the
-//!   computer uses away from commands. They are refused unless
-//!   [`Change::allow_disconnect`] accepts them. [`Settings::port_taken_by`] tells
-//!   whether a port takes commands with these settings.
+//!   computer uses away from commands, and so can DV Data Mode when Menu 985 names
+//!   that port. They are refused unless [`Change::allow_disconnect`] accepts them.
+//!   [`Settings::port_taken_by`] tells whether a port takes commands with these
+//!   settings.
 //!
 //! # Other connections
 //!
-//! [`UsbRadio`](crate::UsbRadio) reaches every setting. A connection of your own,
+//! [`TmD750`](crate::TmD750) reaches every setting. A connection of your own,
 //! such as one over Bluetooth, reaches those that
 //! [have a command](Setting::has_command) with
 //! [`Radio::get_setting`](crate::Radio::get_setting) and

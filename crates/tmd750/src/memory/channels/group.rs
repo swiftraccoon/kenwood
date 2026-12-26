@@ -4,7 +4,7 @@ use std::fmt;
 
 use checked_newtype::checked_integer_traits;
 
-use super::{ChannelNameText, Channels, of_mut};
+use super::Channels;
 use crate::error::{SettingName, ValidationError};
 use crate::types::ChannelName;
 
@@ -23,7 +23,7 @@ const WEATHER_SLOT: u16 = 1182;
 /// One of the groups for the memory channels 000 to 999, `0` to `29`.
 ///
 /// A new radio names them `GRP-0` to `GRP-29`, and shows the name when a group
-/// is selected. How it shows a name that a program wrote was not checked.
+/// is selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MemoryGroup(u8);
 
@@ -88,8 +88,33 @@ impl Channels {
         self.name(WEATHER_SLOT)
     }
 
-    /// Name a memory group.
-    pub fn set_group_name(&mut self, group: MemoryGroup, name: &ChannelNameText) {
-        *of_mut(&mut self.names, group.slot()) = name.to_field();
+    /// Name a memory group (Menu 201). With [`ChannelName::EMPTY`] it gets back
+    /// the name of a new radio, `GRP-3` for group 3.
+    ///
+    /// ```
+    /// use kenwood_tmd750::memory::{Channels, MemoryGroup};
+    ///
+    /// fn name_a_group(channels: &mut Channels) -> Result<(), Box<dyn std::error::Error>> {
+    ///     channels.set_group_name(MemoryGroup::new(3)?, "Repeaters".parse()?);
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn set_group_name(&mut self, group: MemoryGroup, name: ChannelName) {
+        self.put_name(group.slot(), or_default(name, &format!("GRP-{}", group.0)));
+    }
+
+    /// Name the group of the weather channels. With [`ChannelName::EMPTY`] it gets
+    /// back the name of a new radio, `Weather`.
+    pub fn set_weather_group_name(&mut self, name: ChannelName) {
+        self.put_name(WEATHER_SLOT, or_default(name, "Weather"));
+    }
+}
+
+/// `name`, or the name of a new radio in place of an empty one.
+fn or_default(name: ChannelName, default: &str) -> ChannelName {
+    if name.is_empty() {
+        ChannelName::new(default).unwrap_or_else(|_| unreachable!("a short ASCII name"))
+    } else {
+        name
     }
 }

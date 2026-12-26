@@ -19,8 +19,8 @@ impl<T: Transport> Radio<T> {
     /// Read where the radio is, with its altitude, speed and course and the time,
     /// or `None` while its GPS receiver has no fix.
     ///
-    /// [`UsbRadio::read_position`](crate::UsbRadio::read_position) does the same
-    /// and makes the connection too.
+    /// [`TmD750::read_position`](crate::TmD750::read_position) does the same and
+    /// makes the connection too.
     ///
     /// The radio has no command for this. It is told to send the data of its
     /// receiver to the computer, and what was set before is put back when the data

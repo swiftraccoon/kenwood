@@ -334,8 +334,6 @@ labels! {
         ShiftDirection => "shift direction",
         /// The place of a channel in the memory.
         PhysicalChannel => "physical channel",
-        /// The number for the D-STAR route of a stored channel.
-        RouteField => "route field",
         /// The band code of a stored channel.
         BandCode => "band code",
         /// The flag for scan lockout.
@@ -368,8 +366,6 @@ labels! {
         Exit => "MCP exit",
         /// A page that was written.
         PageWrite => "MCP page write",
-        /// A page that was written for a [text field](crate::radio::text_field_update).
-        TextFieldWrite => "text field page write",
     }
 }
 

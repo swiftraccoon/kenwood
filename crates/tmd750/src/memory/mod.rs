@@ -3,7 +3,7 @@
 //! A [`Configuration`] holds what was read of the memory, from a radio or from
 //! a file. Each list has a type with the same calls: `regions` says where the
 //! list is in the memory, `read` takes it out of a configuration, and `store`
-//! puts it back after a change. [`UsbRadio::change_memory`] reads the memory of
+//! puts it back after a change. [`TmD750::change_memory`] reads the memory of
 //! a radio, lets a function change it this way, and writes what changed.
 //!
 //! | For | Use |
@@ -12,8 +12,9 @@
 //! | the fields of the menu, by their names in the registry | [`menu_field`], [`Configuration::field`], [`Configuration::set_field`], [`MenuUpdatePlan`] |
 //! | the texts of the menu | [`TextSetting`] |
 //! | the settings of Reflector Terminal Mode | [`ReflectorTerminalPreflight`], [`TerminalPlan`] |
-//! | the memory, CALL and weather channels and the memory groups | [`Channels`] |
+//! | the memory, CALL, weather and APRS channels and the memory groups | [`Channels`] |
 //! | the VFO | [`vfo::VfoMemory`] |
+//! | the repeater and the destination of a band in DR mode | [`dr::DrSelection`] |
 //! | the DTMF and `EchoLink` memories | [`dtmf::DtmfMemories`] |
 //! | the D-STAR repeaters and hotspots | [`repeater_list::RepeaterList`] |
 //! | the names of the regions, countries and groups of repeaters | [`repeater_list::RepeaterNames`] |
@@ -31,27 +32,27 @@
 //! | the Wi-Fi networks | [`AccessPointList`] |
 //! | the paired Bluetooth devices | [`PairedDeviceList`] |
 //! | the start-up picture | [`StartupPicture`] |
-//! | reading any part of a radio's memory | [`UsbRadio::read_memory`] |
+//! | reading any part of a radio's memory | [`TmD750::read_memory`] |
 //! | what a backup or a `.d750` file holds | [`Configuration::from_backup`], [`Configuration::from_d750`] |
 //! | comparing two configurations | [`Configuration::diff`] |
 //! | the pages to write after a change | [`Configuration::replacements`] |
-//! | one name or callsign, written in one session and checked in a second | [`TextFieldUpdate`] |
+//! | copying a profile to another one | [`Configuration::copy_profile`] |
 //! | naming what a backup has only on request | [`MemoryPart`] |
-//! | restoring a saved configuration | [`UsbRadio::restore`], [`restore::RestorePlan`] |
+//! | restoring a saved configuration | [`TmD750::restore`], [`restore::RestorePlan`] |
 //! | changes in a `.d750` file | [`Configuration::store`] |
 //! | lists as files of the microSD card | [`card`] |
 //!
 //! [`MenuUpdatePlan`]: crate::MenuUpdatePlan
 //! [`TerminalPlan`]: crate::TerminalPlan
-//! [`UsbRadio::change_memory`]: crate::UsbRadio::change_memory
-//! [`UsbRadio::read_memory`]: crate::UsbRadio::read_memory
-//! [`UsbRadio::restore`]: crate::UsbRadio::restore
+//! [`TmD750::change_memory`]: crate::TmD750::change_memory
+//! [`TmD750::read_memory`]: crate::TmD750::read_memory
+//! [`TmD750::restore`]: crate::TmD750::restore
 
 pub use access_point::{AccessPoint, AccessPointError, AccessPointList, AccessPointSecurity};
 pub use bluetooth::{PairedDevice, PairedDeviceError, PairedDeviceList};
 pub use channels::{
-    CallBand, CallChannel, CallChannelEntry, CallMode, ChannelEdit, ChannelNameEdit, Channels,
-    ChannelsError, MEMORY_GROUPS, MemoryGroup, WeatherChannelEntry,
+    CallBand, CallChannel, CallChannelEntry, CallMode, ChannelEdit, Channels, ChannelsError,
+    MEMORY_GROUPS, MemoryGroup, WeatherChannelEntry,
 };
 pub use configuration::{
     ChangedByte, ChangedPage, Configuration, ConfigurationDiff, ConfigurationError, NotRead,
@@ -78,12 +79,6 @@ pub use terminal::{
     TerminalUsbRoute,
 };
 pub use text::{TextError, TextMetadata, TextPreview, TextSetting};
-pub use text_field_update::{
-    ChannelNameText, ChannelNameUpdate, ControlPage, GuardKind, GuardPolicy, My1Callsign,
-    My1CallsignUpdate, NoGuards, Pm1Name, Pm1NameUpdate, PmOffGatewayFinal, PmOffGatewayFresh,
-    PmOffGatewayGuards, TextField, TextFieldUpdate, TextFieldUpdateError, TextFieldUpdateEvent,
-    TextFieldUpdateSession, TextFieldUpdateStatus, TextValue,
-};
 
 pub mod access_point;
 mod aprs_list;
@@ -95,6 +90,7 @@ pub mod card;
 mod chain;
 pub mod channels;
 pub(crate) mod configuration;
+pub mod dr;
 pub mod dtmf;
 pub mod gateway_destination;
 mod history;
@@ -114,7 +110,6 @@ pub mod startup_picture;
 mod stored_text;
 mod terminal;
 mod text;
-mod text_field_update;
 pub mod tx_history;
 pub mod vfo;
 pub mod voice_message;

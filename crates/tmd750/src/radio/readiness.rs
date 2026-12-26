@@ -23,7 +23,7 @@
 //! }
 //! ```
 //!
-//! A [`ControlHost`] opens and closes the ports. [`UsbRadio`](crate::UsbRadio)
+//! A [`ControlHost`] opens and closes the ports. [`TmD750`](crate::TmD750)
 //! does all of this by itself.
 //!
 //! # After a programming session
@@ -91,7 +91,7 @@ pub const SETTLE_BUDGET: Duration = Duration::from_secs(60);
 #[non_exhaustive]
 pub enum ControlStage {
     /// Commands in normal operation, as
-    /// [`UsbRadio::connect`](crate::UsbRadio::connect) sends them.
+    /// [`TmD750::connect`](crate::TmD750::connect) sends them.
     Commands,
     /// A programming session, with the wait for a steady port before it.
     Programming,
@@ -102,7 +102,7 @@ pub enum ControlStage {
     /// Waiting until the radio answers after that session, or after another restart.
     ReadinessAfterProgramming,
     /// The modem of Terminal Mode at the radio's other USB port, for
-    /// [`UsbRadio::start_terminal`](crate::UsbRadio::start_terminal).
+    /// [`TmD750::start_terminal`](crate::TmD750::start_terminal).
     Modem,
     /// Reading the identity and DV Gateway Mode before Reflector Terminal is
     /// entered.
@@ -140,13 +140,13 @@ pub enum CloseFailure {
 
 /// Finds, opens and closes the port for commands, and keeps the time.
 ///
-/// [`UsbRadio`](crate::UsbRadio), the functions of this module and those of
+/// [`TmD750`](crate::TmD750), the functions of this module and those of
 /// [`terminal`](super::terminal) send the commands. A host gives them the port.
 ///
 /// Each connection from [`Self::open`] comes back through [`Self::close`], with two
-/// exceptions. A call such as [`UsbRadio::connect`](crate::UsbRadio::connect) gives
-/// it to its caller. A call that is dropped leaves it to its session, which closes
-/// it without the host.
+/// exceptions. A call such as [`TmD750::connect`](crate::TmD750::connect) gives it
+/// to its caller. A call that is dropped leaves it to its session, which closes it
+/// without the host.
 ///
 /// [`SystemControlHost`] uses the ports of this computer. Write your own to
 /// record what goes over a port, or for tests.

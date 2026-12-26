@@ -26,6 +26,9 @@ use kenwood_transport::MockTransport;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// What ends KISS mode.
+const END_KISS: &[u8] = &[0xC0, 0xFF, 0xC0];
+
 /// The two parts that a probe reads.
 fn parts() -> Result<[Page; 2], Error> {
     Ok([
@@ -83,6 +86,31 @@ async fn a_probe_reads_two_parts_and_leaves_programming_mode() -> TestResult {
     assert!(
         matches!(command, Err(Error::Mcp(McpError::ConnectionRetired))),
         "{command:?}"
+    );
+    radio.into_transport().assert_complete();
+    Ok(())
+}
+
+/// An earlier program can leave the port in KISS mode, where nothing answers.
+#[tokio::test(start_paused = true)]
+async fn a_probe_ends_the_kiss_mode_that_was_left_on() -> TestResult {
+    let [global, profile] = parts()?;
+    let mut mock = MockTransport::new();
+    mock.expect_hang(b"ID\r");
+    mock.expect_hang(b"ID\r");
+    mock.expect_hang(END_KISS);
+    mock.expect(b"ID\r", b"ID TM-D750\r");
+    mock.expect(b"FV\r", b"FV 1.03\r");
+    mock.expect(b"TY\r", b"TY K,2,1\r");
+    mock.expect(ENTER, b"0M\r");
+    read(&mut mock, global, 7);
+    read(&mut mock, profile, 7);
+    mock.expect(&[EXIT], &[ACK]);
+    let mut radio = Radio::new(mock);
+    let report = radio.probe_mcp(|| false).await;
+    assert!(
+        matches!(report.outcome, McpProbeOutcome::AwaitingCatVerification),
+        "{report:?}"
     );
     radio.into_transport().assert_complete();
     Ok(())

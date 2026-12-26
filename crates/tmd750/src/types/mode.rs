@@ -262,6 +262,7 @@ mod tests {
         for hz in [215_999_999, 409_999_999, 523_999_999] {
             assert_eq!(on_both(hz)?, (false, true), "{hz}");
         }
+        assert_eq!(on_both(Frequency::MAX_HZ)?, (false, false), "524 MHz");
         Ok(())
     }
 

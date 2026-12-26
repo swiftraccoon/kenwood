@@ -28,6 +28,13 @@ use crate::pc_output::PcOutput;
 use crate::protocol::cat::{Command, Response};
 use crate::types::RadioModel;
 
+/// The time from an `N` until a change is sent again.
+///
+/// The first one has ended a scan, if there was one. The radio refuses changes for
+/// up to 20 ms after that. This was tried with firmware 1.02 and 1.03 in an
+/// emulator.
+const SCAN_END: Duration = Duration::from_millis(50);
+
 /// A command whose reply was not read, because the future that waited for it was
 /// dropped.
 #[derive(Debug, Clone)]
@@ -151,6 +158,9 @@ impl<T: Transport> Radio<T> {
     pub(super) async fn exchange(&mut self, command: &Command) -> Result<Response, Error> {
         let response = self.ask(command).await?;
         if command.is_sent_again_after(&response) {
+            if matches!(response, Response::NotAvailable) && !matches!(command, Command::Receive) {
+                tokio::time::sleep(SCAN_END).await;
+            }
             return self.ask(command).await;
         }
         Ok(response)

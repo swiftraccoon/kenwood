@@ -2,16 +2,16 @@
 //!
 //! [`Status`] holds what an operator sees on the panel: the frequency, mode,
 //! channel and signal of both bands, their power, squelch and volume, and the
-//! state of the TNC, VOX, DV Gateway, GPS and Bluetooth. [`UsbRadio::watch`] reads
+//! state of the TNC, VOX, DV Gateway, GPS and Bluetooth. [`TmD750::watch`] reads
 //! it and then reports each [`StatusEvent`], whether the change was made at the
 //! radio, over another connection or by this program:
 //!
 //! ```no_run
-//! use kenwood_tmd750::{StatusEvent, UsbRadio};
+//! use kenwood_tmd750::{StatusEvent, TmD750};
 //!
 //! #[tokio::main(flavor = "current_thread")]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let mut radio = UsbRadio::find()?;
+//!     let mut radio = TmD750::find()?;
 //!     let mut live = radio.watch().await?;
 //!     println!("{}", live.status());
 //!
@@ -26,7 +26,7 @@
 //! }
 //! ```
 //!
-//! [`UsbRadio::read_status`] reads the status once. On a connection of your own,
+//! [`TmD750::read_status`] reads the status once. On a connection of your own,
 //! such as one over Bluetooth, [`Radio::read_status`] and [`Radio::watch`] do the
 //! same.
 //!
@@ -44,8 +44,8 @@
 //! # What to look out for
 //!
 //! - Stop following before another program reads or writes the radio in programming
-//!   mode, as [`UsbRadio::read_settings`] and [`UsbRadio::back_up`] do, even if it
-//!   uses the radio's other USB port. A reading that arrives just as programming mode
+//!   mode, as [`TmD750::read_settings`] and [`TmD750::back_up`] do, even if it uses
+//!   the radio's other USB port. A reading that arrives just as programming mode
 //!   begins can take the answer that the other program waits for. That program fails
 //!   then, and the radio can stay in programming mode. Once it has begun, the radio
 //!   answers no reading and [`LiveStatus::next`] ends with a timeout. The few
@@ -61,10 +61,10 @@
 //! on a radio. The third was not tried.
 //!
 //! [`Setting::DvInterface`]: crate::Setting::DvInterface
-//! [`UsbRadio::back_up`]: crate::UsbRadio::back_up
-//! [`UsbRadio::read_settings`]: crate::UsbRadio::read_settings
-//! [`UsbRadio::read_status`]: crate::UsbRadio::read_status
-//! [`UsbRadio::watch`]: crate::UsbRadio::watch
+//! [`TmD750::back_up`]: crate::TmD750::back_up
+//! [`TmD750::read_settings`]: crate::TmD750::read_settings
+//! [`TmD750::read_status`]: crate::TmD750::read_status
+//! [`TmD750::watch`]: crate::TmD750::watch
 
 use std::fmt;
 
@@ -90,10 +90,9 @@ mod tests;
 
 /// What the radio is doing, as far as its commands tell.
 ///
-/// [`UsbRadio::read_status`](crate::UsbRadio::read_status) and
-/// [`Radio::read_status`] read it, one value after the other, so that two values can
-/// be from slightly different moments. Its `Display` is the whole status in a few
-/// lines of text.
+/// [`TmD750::read_status`](crate::TmD750::read_status) and [`Radio::read_status`]
+/// read it, one value after the other, so that two values can be from slightly
+/// different moments. Its `Display` is the whole status in a few lines of text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
     a: BandStatus,

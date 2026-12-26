@@ -130,7 +130,7 @@ impl<T: Transport> Radio<T> {
             report.outcome = McpProbeOutcome::Cancelled;
             return report;
         }
-        match self.identify().await {
+        match self.identify_or_end_kiss().await {
             Ok(identity) => report.identity = Some(identity),
             Err(error) => {
                 report.fail(McpProbeStage::Identity, error);
