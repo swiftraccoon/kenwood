@@ -102,24 +102,54 @@ fn quoted_cells_are_read_and_written_as_they_are() -> TestResult {
 }
 
 #[test]
-fn a_loose_double_quote_is_kept_and_reported() -> TestResult {
-    for name in ["\"Club", "Cl\"ub", "\"Cl\"ub", "Club\"", "\"", "\"Club\" "] {
-        let rows = format!("{name}\tW1AW\tmemo\r\n");
+fn a_loose_double_quote_is_a_character_except_for_a_th_d75() -> TestResult {
+    for (name, memo) in [
+        ("\"Club", "memo"),
+        ("Cl\"ub", "memo"),
+        ("\"Cl\"ub", "memo"),
+        ("Club\"", "memo"),
+        ("\"", "memo"),
+        ("\"Club\" ", "memo"),
+        ("\"Club", "memo\""),
+        ("\"", "\""),
+    ] {
+        let rows = format!("{name}\tW1AW\t{memo}\r\n");
         let list = read(&rows)?;
-        let cells: Vec<_> = list
-            .unrecognized()
-            .map(|cell| (cell.line, cell.column, cell.text))
-            .collect();
-        assert_eq!(cells, [(2, "Name", name.to_owned())], "{name}");
-        assert_eq!(
-            list.rows().first().map(|row| row.memo.as_str()),
-            Some("memo"),
-            "{name}"
+        list.check()?;
+        let [row] = list.rows() else {
+            return Err(format!("{rows:?} is one row").into());
+        };
+        assert_eq!([row.name.cell(), row.memo.cell()], [name, memo], "{rows:?}");
+        assert_eq!(row.name, name, "the text is the cell");
+        assert_eq!(row.name, ListText::from_cell(name)?, "{name:?}");
+        let refused = list.check_for_th_d75();
+        assert!(
+            matches!(
+                refused,
+                Err(Error::Unrecognized(Unrecognized {
+                    line: 2,
+                    column: "Name",
+                    ..
+                }))
+            ),
+            "{refused:?}"
         );
+        assert_eq!(written(list)?, format!("{HEADER}{rows}"), "{rows:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cell_is_taken_as_it_stands() -> TestResult {
+    let quoted = ListText::from_cell("\"a\tb \"\"c\"\"\"")?;
+    assert_eq!(quoted, ListText::new("a\tb \"c\"")?);
+    assert_eq!(quoted.cell(), "\"a\tb \"\"c\"\"\"");
+    for (cell, offset, character) in [("a\tb", 1, '\t'), ("\"a\"\t", 3, '\t'), ("\"\r\"", 1, '\r')]
+    {
         assert_eq!(
-            written(list)?,
-            format!("{HEADER}{rows}"),
-            "{name} is written again"
+            ListText::from_cell(cell),
+            Err(CardTextError { offset, character }),
+            "{cell:?}"
         );
     }
     Ok(())
@@ -202,8 +232,8 @@ fn a_th_d75_keeps_a_callsign_once() -> TestResult {
 }
 
 #[test]
-fn a_text_has_no_line_end_and_no_nul() {
-    for (text, offset, character) in [("a\nb", 1, '\n'), ("a\tb\r", 3, '\r'), ("\0", 0, '\0')] {
+fn a_text_has_no_line_end() {
+    for (text, offset, character) in [("a\nb", 1, '\n'), ("a\tb\r", 3, '\r')] {
         assert_eq!(
             ListText::new(text),
             Err(CardTextError { offset, character }),
@@ -212,10 +242,38 @@ fn a_text_has_no_line_end_and_no_nul() {
     }
 }
 
+#[test]
+fn the_nul_that_a_tm_d750_writes_behind_a_text_is_kept() -> TestResult {
+    let rows = "M\u{101}\0\tW1AW\tm\u{101}\0\r\n";
+    let list = read(rows)?;
+    list.check()?;
+    let [row] = list.rows() else {
+        return Err("one row".into());
+    };
+    assert_eq!(
+        [row.name.as_str(), row.memo.as_str()],
+        ["M\u{101}\0", "m\u{101}\0"]
+    );
+    assert_eq!(written(list.clone())?, format!("{HEADER}{rows}"));
+    // A Shift-JIS text has no `ā`, so the NUL is seen in another one.
+    let refused = read("M\0\tW1AW\t\r\n")?.check_for_th_d75();
+    assert!(
+        matches!(
+            refused,
+            Err(Error::Unrecognized(Unrecognized {
+                expected: "a text without NUL",
+                ..
+            }))
+        ),
+        "{refused:?}"
+    );
+    Ok(())
+}
+
 proptest! {
     #[test]
     fn any_text_is_read_as_it_was_written(
-        name in "[^\\r\\n\\x00]{0,12}",
+        name in "[^\\r\\n]{0,12}",
         memo in "[a\"\\t ]{0,12}",
     ) {
         let error = |error: Box<dyn std::error::Error>| TestCaseError::fail(error.to_string());

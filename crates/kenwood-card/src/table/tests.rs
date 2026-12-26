@@ -127,9 +127,9 @@ fn a_line_with_a_wrong_number_of_cells_is_named() {
 #[test]
 fn a_character_that_no_cell_can_hold_is_named() {
     for (row, column, character) in [
-        ("a\0\tW1AW\tm", "Name", '\0'),
+        ("a\r\tW1AW\tm", "Name", '\r'),
         ("a\tW1\rAW\tm", "Callsign", '\r'),
-        ("a\tW1AW\tm\0", "Memo", '\0'),
+        ("a\tW1AW\t\rm", "Memo", '\r'),
         ("a\t\"W1\tAW\"\tm", "Callsign", '\t'),
     ] {
         let file = format!("Name\tCallsign\tMemo\r\n\tN0CALL\t\r\n{row}\r\n");

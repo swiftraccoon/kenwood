@@ -33,16 +33,23 @@ spellings! {
 
 spellings! {
     /// The kind of a repeater: the column `Mode`.
-    pub enum RepeaterMode: "`Digital`" {
+    ///
+    /// Kenwood's list has `Digital` alone. A TM-D750 writes and reads all three.
+    pub enum RepeaterMode: "`Digital`, `FM` or `FM-N`" {
         /// `Digital`: a D-STAR repeater.
         Digital = "Digital",
+        /// `FM`: an analog repeater.
+        Fm = "FM",
+        /// `FM-N`: an analog repeater with narrow FM.
+        FmNarrow = "FM-N",
     }
 }
 
 spellings! {
     /// How well the position of a repeater is known: the column `Position`.
     pub enum PositionAccuracy: "`Invalid`, `Approx.` or `Exact`" {
-        /// `Invalid`: the row has no position, whatever its other cells say.
+        /// `Invalid`: the row has no position, whatever the cells of its latitude
+        /// and longitude say.
         Invalid = "Invalid",
         /// `Approx.`: the position is approximate.
         Approximate = "Approx.",
@@ -316,8 +323,8 @@ impl Value for Degrees {
 /// The minutes of an [`Angle`](super::Angle), below 60: the columns `Lat MM.mm`
 /// and `Lon MM.mm`.
 ///
-/// The file has them with at most four digits after the point; Kenwood's own
-/// lists have at most two.
+/// The file has them with at most four digits after the point. Kenwood's own
+/// list and the files of a TM-D750 have at most two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Minutes(u32);
 

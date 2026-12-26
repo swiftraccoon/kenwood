@@ -46,7 +46,8 @@ pub enum Error {
         /// How many cells this line has.
         found: usize,
     },
-    /// A cell holds a character that no cell can hold: a `CR` or NUL.
+    /// A cell holds a `CR`, or a tab between double quotes in another column than
+    /// a name or memo.
     #[error("line {line}, column {column}: a cell cannot hold {character:?}")]
     Character {
         /// The line of the cell.

@@ -1,6 +1,8 @@
-//! The voice recordings of the TH-D75, in the folder `REC`.
+//! The voice recordings of both radios, in the folder `REC`.
 //!
-//! Menu 301 starts and stops a recording, and Menu 302 chooses the band.
+//! Menu 301 starts and stops a recording, and Menu 302 chooses the band. A
+//! TM-D750 records only to the card in its main unit. Its user manual names the
+//! format that a TH-D75 writes, which is unverified for a TM-D750.
 
 use std::time::Duration;
 
@@ -87,8 +89,8 @@ impl<'a> Recording<'a> {
     /// Returns [`RecordingError::NotWav`] for another kind of file,
     /// [`RecordingError::Length`] and [`RecordingError::Damaged`] for one that
     /// is cut or changed, [`RecordingError::Missing`] for one without a format
-    /// or sound, and [`RecordingError::Format`] for sound that no TH-D75
-    /// recorded.
+    /// or sound, and [`RecordingError::Format`] for sound in another form than
+    /// that of the radios.
     pub fn parse(file: &'a [u8]) -> Result<Self, RecordingError> {
         let (length, mut rest) = file
             .strip_prefix(b"RIFF")

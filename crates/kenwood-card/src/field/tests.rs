@@ -13,6 +13,7 @@ fn a_cell_holds_any_text_that_leaves_the_table_as_it_is() -> TestResult {
         "\u{6771}\u{4EAC}",
         "\u{1F4FB}",
         "\u{7F}",
+        "M\u{101}\0",
     ] {
         assert_eq!(CardText::new(text)?.as_str(), text, "{text:?} is kept");
     }
@@ -20,7 +21,7 @@ fn a_cell_holds_any_text_that_leaves_the_table_as_it_is() -> TestResult {
         ("a\tb", 1, '\t'),
         ("\u{E9}\r", 2, '\r'),
         ("\n", 0, '\n'),
-        ("one\0two\t", 3, '\0'),
+        ("one\0two\t\n", 7, '\t'),
     ] {
         assert_eq!(
             CardText::new(text),

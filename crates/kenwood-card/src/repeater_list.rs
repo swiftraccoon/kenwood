@@ -10,7 +10,7 @@
 //!
 //! Kenwood publishes one repeater list for all regions. It can have more rows
 //! than the 1,500 that a radio keeps, and so can a [`RepeaterList`].
-//! [`RepeaterList::select`] gives the part of it that a TH-D75 imports.
+//! [`RepeaterList::select`] gives the part of it that a radio imports.
 
 use crate::columns::{Cell, Cells, Columns, columns};
 use crate::error::Error;
@@ -77,7 +77,7 @@ pub struct RepeaterRow {
     pub aux_1: CardText,
     /// `Aux 2`: the voice code of the group, such as `JA1`.
     pub aux_2: CardText,
-    /// `Aux 3`.
+    /// `Aux 3`, which a TM-D750 leaves empty.
     pub aux_3: CardText,
 }
 
@@ -138,17 +138,14 @@ impl Layout for RepeaterRow {
     const SHIFT_JIS: bool = true;
 }
 
-/// A row of the [`HotspotList`].
-///
-/// Its form is unverified: it follows the rows of the repeater list, because no
-/// radio has exported a hotspot list with rows yet.
+/// A row of the [`HotspotList`]. A TM-D750 leaves its three `Aux` cells empty.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HotspotRow {
     /// `Callsign` to `Time Zone`.
     pub repeater: Repeater,
-    /// `Aux 1`, as in a [`RepeaterRow`].
+    /// `Aux 1`.
     pub aux_1: CardText,
-    /// `Aux 2`, as in a [`RepeaterRow`].
+    /// `Aux 2`.
     pub aux_2: CardText,
     /// `Aux 3`.
     pub aux_3: CardText,
@@ -237,12 +234,8 @@ pub struct Repeater {
     pub uplink_tone: CardText,
     /// `Downlink Tone`. Every known row has `Off`.
     pub downlink_tone: CardText,
-    /// `Position`: how well the position is known.
-    pub position: Field<PositionAccuracy>,
-    /// `Lat DD`, `Lat MM.mm` and `N/S`.
-    pub latitude: Latitude,
-    /// `Lon DDD`, `Lon MM.mm` and `E/W`.
-    pub longitude: Longitude,
+    /// `Position` to `E/W`.
+    pub position: Position,
     /// `Time Zone`: the offset of its local time from UTC.
     pub time_zone: Field<UtcOffset>,
 }
@@ -260,10 +253,59 @@ columns!(Repeater {
     uplink_tone,
     downlink_tone,
     position,
-    latitude,
-    longitude,
     time_zone,
 });
+
+/// The position of a repeater in its seven columns.
+///
+/// A row whose accuracy is [`Invalid`](PositionAccuracy::Invalid) has no
+/// position. A TM-D750 leaves the other six cells empty then, and Kenwood's
+/// list has `0`, `0`, `N`, `0`, `0` and `E` there.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Position {
+    /// `Position`: how well it is known.
+    pub accuracy: Field<PositionAccuracy>,
+    /// `Lat DD`, `Lat MM.mm` and `N/S`.
+    pub latitude: Latitude,
+    /// `Lon DDD`, `Lon MM.mm` and `E/W`.
+    pub longitude: Longitude,
+}
+
+impl Position {
+    /// No position, as a TM-D750 writes it: `Invalid`, and six empty cells.
+    #[must_use]
+    pub fn none() -> Self {
+        Self {
+            accuracy: PositionAccuracy::Invalid.into(),
+            latitude: Angle::empty(),
+            longitude: Angle::empty(),
+        }
+    }
+}
+
+impl Columns for Position {
+    fn read(cells: &mut Cells<'_>) -> Result<Self, Error> {
+        Ok(Self {
+            accuracy: Field::read(cells)?,
+            latitude: Angle::read(cells)?,
+            longitude: Angle::read(cells)?,
+        })
+    }
+
+    fn write<'a>(&'a self, cells: &mut Vec<Cell<'a>>) {
+        self.accuracy.write(cells);
+        let angles = cells.len();
+        self.latitude.write(cells);
+        self.longitude.write(cells);
+        if self.accuracy.value() == Some(PositionAccuracy::Invalid) {
+            for cell in cells.iter_mut().skip(angles) {
+                if cell.text.is_empty() {
+                    cell.expected = None;
+                }
+            }
+        }
+    }
+}
 
 /// A latitude or longitude in its three columns.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -283,6 +325,15 @@ pub type Latitude = Angle<NorthSouth>;
 pub type Longitude = Angle<EastWest>;
 
 impl<H: Hemisphere> Angle<H> {
+    /// Three empty cells.
+    fn empty() -> Self {
+        Self {
+            degrees: Field::new(CardText::default()),
+            minutes: Field::new(CardText::default()),
+            hemisphere: Field::new(CardText::default()),
+        }
+    }
+
     /// The angle in degrees, which is negative in the south and west. It is
     /// `None` if a cell has an unknown value, or if the angle is larger than 90
     /// or 180 degrees.
@@ -326,8 +377,8 @@ impl<H: Hemisphere> Columns for Angle<H> {
     }
 }
 
-/// The models that take a row. Kenwood's list serves the TH-D74 and the TH-D75;
-/// its columns have the names of the TH-D74.
+/// The models that take a row. The columns have the names of the TH-D74, and
+/// the TH-D75 and TM-D750 of the same [`Market`] go by them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Models {
     /// `TH-D74A`.
@@ -344,31 +395,33 @@ columns!(Models {
     th_d74,
 });
 
-/// A model of the TH-D75, which selects the rows of an import.
+/// The part of the world for which a radio is made. A radio imports the rows
+/// whose column for it is `On`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ImportModel {
-    /// The TH-D75A of the Americas: column `TH-D74A`.
-    ThD75A,
-    /// The TH-D75E of Europe: column `TH-D74E`.
-    ThD75E,
-    /// The TH-D75 of other regions: column `TH-D74`.
-    ThD75,
+pub enum Market {
+    /// The Americas, with the TH-D75A and TM-D750A: column `TH-D74A`.
+    Americas,
+    /// Europe, with the TH-D75E and TM-D750E: column `TH-D74E`.
+    Europe,
+    /// Every other part: column `TH-D74`.
+    Other,
 }
 
 impl Models {
-    /// Whether `model` takes the row.
+    /// Whether the radios of `market` take the row.
     #[must_use]
-    pub fn include(&self, model: ImportModel) -> bool {
-        let column = match model {
-            ImportModel::ThD75A => &self.th_d74a,
-            ImportModel::ThD75E => &self.th_d74e,
-            ImportModel::ThD75 => &self.th_d74,
+    pub fn include(&self, market: Market) -> bool {
+        let column = match market {
+            Market::Americas => &self.th_d74a,
+            Market::Europe => &self.th_d74e,
+            Market::Other => &self.th_d74,
         };
         column.value() == Some(Switch::On)
     }
 }
 
-/// The part of the world that selects the rows of an import.
+/// Where the repeaters of an import stand. A TH-D75 can import a part of a
+/// list; a TM-D750 always takes [`World`](Self::World).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImportArea {
     /// The whole world.
@@ -436,15 +489,15 @@ impl RepeaterList {
         }
     }
 
-    /// The part of this list that a TH-D75 imports for `model` and `area`, in
-    /// the same form.
+    /// The rows of this list for the radios of `market` and the repeaters in
+    /// `area`, in the same form.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::TooManyRows`] if it is more than the radio
+    /// Returns [`Error::TooManyRows`] if they are more than a radio
     /// [keeps](Self::RADIO_CAPACITY).
-    pub fn select(&self, model: ImportModel, area: ImportArea) -> Result<Self, Error> {
-        let imported = |row: &&RepeaterRow| row.models.include(model) && row.is_in(area);
+    pub fn select(&self, market: Market, area: ImportArea) -> Result<Self, Error> {
+        let imported = |row: &&RepeaterRow| row.models.include(market) && row.is_in(area);
         let rows: Vec<RepeaterRow> = self.rows.iter().filter(imported).cloned().collect();
         check_count::<RepeaterRow>(rows.len(), Self::RADIO_CAPACITY)?;
         Ok(Self {

@@ -11,7 +11,10 @@ use crate::error::Error;
 #[cfg(test)]
 mod tests;
 
-/// The text of one cell: any text without a tab, `CR`, `LF` or NUL.
+/// The text of one cell: any text without a tab, `CR` or `LF`.
+///
+/// It can hold a NUL, with which the text ends for a radio. A TM-D750 can write
+/// one behind a text that ends with `ā`.
 ///
 /// ```
 /// use kenwood_card::CardText;
@@ -29,10 +32,10 @@ impl CardText {
     ///
     /// # Errors
     ///
-    /// Returns [`CardTextError`] for a text with a tab, `CR`, `LF` or NUL.
+    /// Returns [`CardTextError`] for a text with a tab, `CR` or `LF`.
     pub fn new(text: impl Into<String>) -> Result<Self, CardTextError> {
         let text = text.into();
-        CardTextError::find(&text, &['\t', '\r', '\n', '\0'])?;
+        CardTextError::find(&text, &['\t', '\r', '\n'])?;
         Ok(Self(text))
     }
 

@@ -113,7 +113,7 @@ impl<R: Row> Table<R> {
     /// [`Error::Header`] for another first line, [`Error::LineEnd`] for lines
     /// that end in different ways, [`Error::CellCount`] for a line with more or
     /// fewer cells than columns, as an empty line between the rows has,
-    /// [`Error::Character`] for a `CR` or NUL in a cell, and
+    /// [`Error::Character`] for a character that a cell cannot hold, and
     /// [`Error::TooManyRows`] for a hotspot or callsign list that no radio can
     /// keep.
     pub fn parse(file: &[u8]) -> Result<Self, Error> {

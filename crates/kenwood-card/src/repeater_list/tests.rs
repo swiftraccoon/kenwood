@@ -33,7 +33,7 @@ fn a_row_has_the_values_of_its_cells() -> TestResult {
     let repeater = &simplex.repeater;
     assert_eq!(repeater.callsign.text(), "DIRECT", "no repeater");
     assert_eq!(repeater.shift.value(), Some(Shift::Off), "and no shift");
-    let accuracy = repeater.position.value();
+    let accuracy = repeater.position.accuracy.value();
     assert_eq!(accuracy, Some(PositionAccuracy::Invalid), "no position");
     assert_eq!(simplex.aux_3, "reserved", "the last column");
 
@@ -77,13 +77,14 @@ fn a_row_has_the_values_of_its_cells() -> TestResult {
         "offset"
     );
     assert_eq!(repeater.mode.value(), Some(RepeaterMode::Digital), "mode");
+    let position = &repeater.position;
     assert_eq!(
-        repeater.position.value(),
+        position.accuracy.value(),
         Some(PositionAccuracy::Exact),
         "accuracy"
     );
-    assert_eq!(repeater.latitude.in_degrees(), Some(41.5), "latitude");
-    let longitude = &repeater.longitude;
+    assert_eq!(position.latitude.in_degrees(), Some(41.5), "latitude");
+    let longitude = &position.longitude;
     assert_eq!(
         longitude.degrees.value().map(Degrees::get),
         Some(72),
@@ -101,8 +102,8 @@ fn a_row_has_the_values_of_its_cells() -> TestResult {
         Some(-300),
         "time zone"
     );
-    assert!(row.models.include(ImportModel::ThD75A), "for the Americas");
-    assert!(!row.models.include(ImportModel::ThD75E), "not for Europe");
+    assert!(row.models.include(Market::Americas), "for the Americas");
+    assert!(!row.models.include(Market::Europe), "not for Europe");
     assert_eq!(
         (row.aux_1.as_str(), row.aux_2.as_str()),
         ("USA", "CT"),
@@ -133,7 +134,7 @@ fn an_unknown_value_costs_no_row() -> TestResult {
         ),
         ("Shift", &["", "DUP+", "0"], &["Off", "-"]),
         ("Offset", &["", "-0.6"], &["0", "0.6", "20"]),
-        ("Mode", &["", "DV", "Analog"], &["Digital"]),
+        ("Mode", &["", "DV", "Analog", "FMN"], &["FM", "FM-N"]),
         (
             "Position",
             &["", "Approx", "Approximate"],
@@ -198,12 +199,12 @@ fn a_position_beyond_a_pole_or_the_date_line_is_none() -> TestResult {
     let read = |[degrees, minutes, side]: [&str; 3], [column, cells]: [&str; 2]| {
         let row = REPEATER.replacen(cells, &[degrees, minutes, side].join("\t"), 1);
         let list = RepeaterList::parse(file(HEADER, &[&row]).as_bytes())?;
-        let repeater = list.rows().first().map(|row| row.repeater.clone());
-        let repeater = repeater.ok_or("one row")?;
+        let row = list.rows().first().ok_or("one row")?;
+        let position = &row.repeater.position;
         let angle = if column.starts_with("Lat") {
-            repeater.latitude.in_degrees()
+            position.latitude.in_degrees()
         } else {
-            repeater.longitude.in_degrees()
+            position.longitude.in_degrees()
         };
         let cells: Vec<_> = reported(&list)
             .into_iter()
@@ -230,11 +231,36 @@ fn a_position_beyond_a_pole_or_the_date_line_is_none() -> TestResult {
 }
 
 #[test]
-fn a_selection_has_the_rows_for_its_model_and_area() -> TestResult {
+fn a_row_without_a_position_can_leave_its_cells_empty() -> TestResult {
+    let place = "Exact\t41\t30\tN\t72\t15.5\tW";
+    for (cells, wrong) in [
+        ("Invalid\t\t\t\t\t\t", vec![]),
+        ("Invalid\t0\t0\tN\t0\t0\tE", vec![]),
+        ("Invalid\t\t61\tN\t\t0\teast", vec!["Lat MM.mm", "E/W"]),
+        ("Exact\t\t30\tN\t72\t\tW", vec!["Lat DD", "Lon MM.mm"]),
+        ("Maybe\t\t30\tN\t72\t15.5\tW", vec!["Position", "Lat DD"]),
+    ] {
+        let file = file(HEADER, &[&REPEATER.replacen(place, cells, 1)]);
+        let list = RepeaterList::parse(file.as_bytes())?;
+        let columns: Vec<_> = list.unrecognized().map(|cell| cell.column).collect();
+        assert_eq!(columns, wrong, "{cells:?}");
+        assert_eq!(list.to_bytes()?, file.as_bytes(), "{cells:?} are kept");
+    }
+    let mut list = RepeaterList::parse(file(HEADER, &[REPEATER]).as_bytes())?;
+    for row in list.rows_mut() {
+        row.repeater.position = Position::none();
+    }
+    let without = REPEATER.replacen(place, "Invalid\t\t\t\t\t\t", 1);
+    assert_eq!(list.to_bytes()?, file(HEADER, &[&without]).as_bytes());
+    Ok(())
+}
+
+#[test]
+fn a_selection_has_the_rows_for_its_market_and_area() -> TestResult {
     let list = RepeaterList::parse(file(HEADER, &[SIMPLEX, REPEATER]).as_bytes())?;
     let number = PlaceNumber::new;
-    let selected = |model, area| -> Result<Vec<String>, Error> {
-        let list = list.select(model, area)?;
+    let selected = |market, area| -> Result<Vec<String>, Error> {
+        let list = list.select(market, area)?;
         Ok(list
             .rows()
             .iter()
@@ -251,26 +277,26 @@ fn a_selection_has_the_rows_for_its_model_and_area() -> TestResult {
     let hilltop = vec!["Hilltop".to_owned()];
     let simplex = vec!["145.300MHz".to_owned()];
     let none: Vec<String> = Vec::new();
-    for (model, area, expected) in [
-        (ImportModel::ThD75A, ImportArea::World, &hilltop),
-        (ImportModel::ThD75E, ImportArea::World, &none),
-        (ImportModel::ThD75, ImportArea::World, &simplex),
+    for (market, area, expected) in [
+        (Market::Americas, ImportArea::World, &hilltop),
+        (Market::Europe, ImportArea::World, &none),
+        (Market::Other, ImportArea::World, &simplex),
         (
-            ImportModel::ThD75A,
+            Market::Americas,
             ImportArea::Region {
                 world_region: number(4)?,
             },
             &hilltop,
         ),
         (
-            ImportModel::ThD75A,
+            Market::Americas,
             ImportArea::Region {
                 world_region: number(1)?,
             },
             &none,
         ),
         (
-            ImportModel::ThD75,
+            Market::Other,
             ImportArea::Country {
                 world_region: number(1)?,
                 country: number(1)?,
@@ -278,19 +304,19 @@ fn a_selection_has_the_rows_for_its_model_and_area() -> TestResult {
             &simplex,
         ),
         (
-            ImportModel::ThD75,
+            Market::Other,
             ImportArea::Country {
                 world_region: number(4)?,
                 country: number(1)?,
             },
             &none,
         ),
-        (ImportModel::ThD75, group(1, 1, 11)?, &simplex),
-        (ImportModel::ThD75, group(1, 1, 7)?, &none),
-        (ImportModel::ThD75A, group(4, 1, 7)?, &hilltop),
-        (ImportModel::ThD75A, group(4, 2, 7)?, &none),
+        (Market::Other, group(1, 1, 11)?, &simplex),
+        (Market::Other, group(1, 1, 7)?, &none),
+        (Market::Americas, group(4, 1, 7)?, &hilltop),
+        (Market::Americas, group(4, 2, 7)?, &none),
     ] {
-        assert_eq!(&selected(model, area)?, expected, "{model:?} in {area:?}");
+        assert_eq!(&selected(market, area)?, expected, "{market:?} in {area:?}");
     }
     Ok(())
 }
@@ -301,7 +327,7 @@ fn only_the_part_that_a_radio_imports_has_to_fit_into_it() -> TestResult {
     let world = list(2_466)?;
     assert_eq!(world.rows().len(), 2_466, "Kenwood's list has more rows");
     assert_eq!(
-        world.select(ImportModel::ThD75A, ImportArea::World),
+        world.select(Market::Americas, ImportArea::World),
         Err(Error::TooManyRows {
             file: "repeater list",
             rows: 2_466,
@@ -309,10 +335,14 @@ fn only_the_part_that_a_radio_imports_has_to_fit_into_it() -> TestResult {
         }),
         "a radio has no room for all of them"
     );
-    let none = world.select(ImportModel::ThD75E, ImportArea::World)?;
-    assert_eq!(none.rows().len(), 0, "there is room for those of one model");
+    let none = world.select(Market::Europe, ImportArea::World)?;
+    assert_eq!(
+        none.rows().len(),
+        0,
+        "there is room for those of one market"
+    );
     let full = list(1_500)?;
-    let all = full.select(ImportModel::ThD75A, ImportArea::World)?;
+    let all = full.select(Market::Americas, ImportArea::World)?;
     assert_eq!(all, full, "a full list fits");
     Ok(())
 }
@@ -333,16 +363,18 @@ fn a_new_list_has_the_form_of_the_radios() -> TestResult {
                 mode: RepeaterMode::Digital.into(),
                 uplink_tone: "Off".parse()?,
                 downlink_tone: "Off".parse()?,
-                position: PositionAccuracy::Approximate.into(),
-                latitude: Angle {
-                    degrees: Degrees::new(3)?.into(),
-                    minutes: Minutes::from_ten_thousandths(41_900)?.into(),
-                    hemisphere: NorthSouth::South.into(),
-                },
-                longitude: Angle {
-                    degrees: Degrees::new(120)?.into(),
-                    minutes: Minutes::default().into(),
-                    hemisphere: EastWest::East.into(),
+                position: Position {
+                    accuracy: PositionAccuracy::Approximate.into(),
+                    latitude: Angle {
+                        degrees: Degrees::new(3)?.into(),
+                        minutes: Minutes::from_ten_thousandths(41_900)?.into(),
+                        hemisphere: NorthSouth::South.into(),
+                    },
+                    longitude: Angle {
+                        degrees: Degrees::new(120)?.into(),
+                        minutes: Minutes::default().into(),
+                        hemisphere: EastWest::East.into(),
+                    },
                 },
                 time_zone: UtcOffset::from_minutes(480)?.into(),
             },

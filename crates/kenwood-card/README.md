@@ -50,7 +50,7 @@ assert_eq!(
 | QSO log | `QSO_LOG/*.csv` | `QSO_LOG/*.tsv` | [`qso_log`] |
 | Packet monitor | | `PKT_MONI/*.txt` | [`packet_monitor`] |
 | Screen capture | `CAPTURE/*.bmp`, 240 by 180 | `CAPTURE/*.bmp`, 320 by 240 | [`picture`] |
-| Voice recording | `REC/*.wav` | | [`recording`] |
+| Voice recording | `REC/*.wav` | `REC/*.wav` | [`recording`] |
 
 The first menu number exports the list to the card, the second one imports it.
 The configuration files belong to the radio libraries, [`kenwood-thd75`] for
